@@ -25,7 +25,7 @@ Do not recreate historical design ledgers or use Git history as current acceptan
 
 ## Working rules
 
-Follow the user's task scope. Reuse the current branch/worktree; do not create repositories, worktrees or PRs just to satisfy a workflow. Preserve unrelated edits. Do not commit or push without task authorization.
+Follow the user's task scope. Reuse the current branch/worktree; do not create repositories, worktrees or PRs just to satisfy a workflow. Place any new git worktree under `.worktrees/` inside the project directory. Preserve unrelated edits. Do not commit or push without task authorization.
 
 Use a focused change and verify its actual risks. Existing contracts belong at their boundary; do not add redundant guards, fallback frameworks or new approval gates. Keep logs only when needed for a current failure or requested result.
 
