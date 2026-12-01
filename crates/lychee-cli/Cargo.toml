@@ -1,0 +1,24 @@
+[package]
+name = "lychee-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lycheedev"
+path = "src/main.rs"
+
+[features]
+default = ["publish"]
+publish = ["dep:lychee-publish"]
+
+[dependencies]
+clap.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+lychee-core = { path = "../lychee-core" }
+lychee-publish = { path = "../lychee-publish", optional = true }
+
+[dev-dependencies]
+jsonschema.workspace = true

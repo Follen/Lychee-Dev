@@ -1,0 +1,5 @@
+[package]
+name = "lychee-source"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
