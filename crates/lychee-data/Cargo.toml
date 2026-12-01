@@ -3,3 +3,33 @@ name = "lychee-data"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+arrow = { version = "=60.1.0", default-features = false }
+bytes = "1"
+datafusion-common = { version = "=56.0.0", default-features = false }
+datafusion-execution = { version = "=56.0.0", default-features = false }
+datafusion-expr = { version = "=56.0.0", default-features = false }
+datafusion-optimizer = { version = "=56.0.0", default-features = false }
+datafusion-physical-expr = { version = "=56.0.0", default-features = false }
+datafusion-physical-plan = { version = "=56.0.0", default-features = false }
+datafusion-sql = { version = "=56.0.0", default-features = false }
+flate2 = "1"
+futures = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+lychee-core = { path = "../lychee-core" }
+lz4_flex = "0.11"
+md-5 = "0.10"
+memmap2 = "0.9"
+rayon = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+salsa20 = "0.10"
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snap = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,268 @@
+use bytes::Bytes;
+use lychee_data::{Error, asset, dbd, listfile};
+use std::collections::BTreeMap;
+
+fn set32(dest: &mut [u8], at: usize, val: u32) {
+    dest[at..at + 4].copy_from_slice(&val.to_le_bytes());
+}
+
+fn blp(encoding: u8, alpha: u8, mode: u8, data: &[u8]) -> Vec<u8> {
+    let start = if encoding == 1 { 1172 } else { 148 };
+    let mut bytes = vec![0; start];
+    bytes[..4].copy_from_slice(b"BLP2");
+    set32(&mut bytes, 4, 1);
+    bytes[8..12].copy_from_slice(&[encoding, alpha, mode, 0x11]);
+    set32(&mut bytes, 12, 1);
+    set32(&mut bytes, 16, 1);
+    set32(&mut bytes, 20, start as u32);
+    set32(&mut bytes, 84, data.len() as u32);
+    if encoding == 1 {
+        bytes[152..156].copy_from_slice(&[7, 80, 191, 0]);
+    }
+    bytes.extend(data);
+    bytes
+}
+
+#[test]
+fn textures_decode_all_formats_and_write_safe_png_webp() {
+    let bc1 = [0x00, 0xf8, 0, 0, 0, 0, 0, 0];
+    let mut bc2 = vec![0x0a; 8];
+    bc2.extend(bc1);
+    let mut bc3 = vec![222, 77, 0, 0, 0, 0, 0, 0];
+    bc3.extend(bc1);
+    let options = asset::TextureOptions::default();
+    let fixtures = [
+        (blp(1, 4, 0, &[1, 0x0a]), [191, 80, 7, 170]),
+        (blp(3, 8, 0, &[1, 2, 3, 4]), [3, 2, 1, 4]),
+        (blp(2, 0, 0, &bc1), [255, 0, 0, 255]),
+        (blp(2, 4, 1, &bc2), [255, 0, 0, 170]),
+        (blp(2, 8, 7, &bc3), [255, 0, 0, 222]),
+    ];
+    for (bytes, rgba) in fixtures {
+        let texture = asset::decode_blp2(&bytes, &options).unwrap();
+        assert_eq!(texture.rgba, rgba);
+        for end in 0..bytes.len() {
+            assert!(asset::decode_blp2(&bytes[..end], &options).is_err());
+        }
+    }
+    let mut bytes = blp(3, 8, 0, &[1, 2, 3, 4]);
+    let start = bytes.len() as u32;
+    set32(&mut bytes, 20 + 15 * 4, start);
+    set32(&mut bytes, 84 + 15 * 4, 4);
+    bytes.extend([3, 4, 5, 90]);
+    let texture = asset::decode_blp2(
+        &bytes,
+        &asset::TextureOptions {
+            mipmap: 15,
+            channel: asset::Channel::Alpha,
+            max_pixels: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(texture.rgba, [90, 90, 90, 255]);
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("game");
+    std::fs::create_dir(&game).unwrap();
+    assert!(matches!(
+        asset::export_raw(&bytes, &game.join("deny"), std::slice::from_ref(&game)),
+        Err(Error::Output(_))
+    ));
+    for (format, name) in [
+        (asset::ImageFormat::Png, "texture.png"),
+        (asset::ImageFormat::Webp, "texture.webp"),
+    ] {
+        let file = asset::export_texture(
+            &texture,
+            format,
+            &dir.path().join(name),
+            std::slice::from_ref(&game),
+        )
+        .unwrap();
+        let png = image::open(file).unwrap().into_rgba8();
+        assert_eq!(png.into_raw(), texture.rgba);
+    }
+}
+
+fn chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut encoded = id.to_vec();
+    encoded.extend((payload.len() as u32).to_le_bytes());
+    encoded.extend(payload);
+    if payload.len() % 2 == 1 {
+        encoded.push(0);
+    }
+    encoded
+}
+
+#[test]
+fn avi_rejects_video_chunks_without_vp9_metadata() {
+    let movi = chunk(
+        b"LIST",
+        &[b"movi", chunk(b"00dc", b"vp9").as_slice()].concat(),
+    );
+    let raw = Bytes::from(chunk(b"RIFF", &[b"AVI ", movi.as_slice()].concat()));
+    assert!(matches!(
+        asset::demux_avi(raw, &Default::default()),
+        Err(Error::Unsupported("AVI video codec"))
+    ));
+}
+
+#[test]
+fn avi_frames_are_borrowed_and_bounded() {
+    let mut strf = [0; 40];
+    set32(&mut strf, 4, 32);
+    set32(&mut strf, 8, 16);
+    strf[16..20].copy_from_slice(b"VP90");
+    let frame = chunk(b"00dc", b"abc");
+    let audio = chunk(b"01wb", b"audio");
+    let list = chunk(
+        b"LIST",
+        &[
+            b"movi",
+            frame.as_slice(),
+            audio.as_slice(),
+            frame.as_slice(),
+        ]
+        .concat(),
+    );
+    let avih = chunk(b"avih", &10_000_u32.to_le_bytes());
+    let format = chunk(b"strf", &strf);
+    let riff = Bytes::from(chunk(
+        b"RIFF",
+        &[b"AVI ", avih.as_slice(), format.as_slice(), list.as_slice()].concat(),
+    ));
+    let complete = asset::demux_avi(riff.clone(), &Default::default()).unwrap();
+    assert_eq!(
+        (complete.width, complete.height, complete.frames.len()),
+        (32, 16, 2)
+    );
+    assert_eq!(complete.frames[1].timestamp_us, 10_000);
+    let opts = asset::AviOptions {
+        max_frames: 1,
+        max_bytes: 3,
+        allow_partial: true,
+    };
+    let partial = asset::demux_avi(riff.clone(), &opts).unwrap();
+    assert!(partial.truncated.is_some());
+    let frame = &partial.frames[0];
+    assert_eq!(&frame.payload(&riff).unwrap()[..], b"abc");
+    assert_eq!(
+        frame.payload(&riff).unwrap().as_ptr(),
+        riff[frame.offset..].as_ptr()
+    );
+    let opts = asset::AviOptions {
+        allow_partial: false,
+        ..opts
+    };
+    assert!(matches!(
+        asset::demux_avi(riff.clone(), &opts),
+        Err(Error::Limit(_))
+    ));
+    for end in 0..riff.len() {
+        assert!(asset::demux_avi(riff.slice(..end), &Default::default()).is_err());
+    }
+}
+
+#[test]
+fn both_text_listfiles_and_binary_listfile_find_the_same_bounded_paths() {
+    let raw = b"\xef\xbb\xbf12;Interface\\Icons\\Lychee.BLP\r\n22,\"other/lychee.blp\"\n22,other/lychee.blp\n";
+    let opts = listfile::Query {
+        query: Some("LYCHEE".into()),
+        extension: Some(".BLP".into()),
+        limit: 1,
+        ..Default::default()
+    };
+    let mut paths = Vec::new();
+    for format in [
+        listfile::Format::CommunityCsv,
+        listfile::Format::WowexportText,
+    ] {
+        let list = listfile::Listfile::parse_text(format, raw, &Default::default()).unwrap();
+        let matches = list.search(&opts);
+        assert!(matches.truncated);
+        paths.push(matches.entries[0].clone());
+    }
+    let index = [0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 22, 0, 0, 0, 0, 2];
+    let pools: BTreeMap<_, _> = listfile::Listfile::binary_components()
+        .map(|name| {
+            (
+                name.to_owned(),
+                match name {
+                    "listfile-id-index.dat" => index.as_slice(),
+                    "listfile-strings.dat" => b"interface/icons/lychee.blp\0",
+                    "listfile-pf-textures.dat" => b"other/lychee.blp\0",
+                    _ => b"",
+                },
+            )
+        })
+        .collect();
+    let binary = listfile::Listfile::parse_binary(&pools, &Default::default()).unwrap();
+    paths.push(binary.search(&opts).entries[0].clone());
+    assert!(paths.windows(2).all(|w| w[0] == w[1]));
+    let second = binary.search(&listfile::Query {
+        file_id: Some(22),
+        path: Some("OTHER\\LYCHEE.BLP".into()),
+        ..Default::default()
+    });
+    assert_eq!(second.entries[0].id, 22);
+}
+
+#[test]
+fn dbd_layout_overrides_build_and_keeps_array_and_relation_types() {
+    let dbd = dbd::parse("COLUMNS\nint ID\nint<Test::ID> Parent?\nstring Label\n\nBUILD 1.0.0.1-1.0.0.9\n$id$ID<32>\nLabel\n\nLAYOUT 12345678\nBUILD 2.0.0.1\n$noninline,id$ID<u32>\n$noninline,relation$Parent<u16>\nLabel[1]\n").unwrap();
+    let selected = dbd.select(Some(0x12345678), Some("1.0.0.4")).unwrap();
+    assert_eq!(selected.fields[0].kind, dbd::Kind::Uint);
+    assert_eq!(
+        selected.fields[1].foreign_key.as_ref().unwrap().table,
+        "Test"
+    );
+    assert!(!selected.fields[1].verified);
+    assert!(selected.fields[1].relation);
+    assert_eq!(selected.fields[2].elements, Some(1));
+    let build = dbd.select(None, Some("1.0.0.4")).unwrap();
+    assert_eq!(build.fields.len(), 2);
+    assert!(dbd.select(None, Some("1.0.1.4")).is_err());
+}
+
+#[test]
+fn avi_maps_vp9_track_after_audio_and_uses_stream_rate() {
+    let mut video = [0; 56];
+    video[..8].copy_from_slice(b"vidsVP90");
+    set32(&mut video, 20, 1);
+    set32(&mut video, 24, 25);
+    let mut audio = [0; 56];
+    audio[..4].copy_from_slice(b"auds");
+    let audio = chunk(
+        b"LIST",
+        &[
+            b"strl",
+            chunk(b"strh", &audio).as_slice(),
+            chunk(b"strf", &[0; 44]).as_slice(),
+        ]
+        .concat(),
+    );
+    let video = chunk(
+        b"LIST",
+        &[b"strl", chunk(b"strh", &video).as_slice()].concat(),
+    );
+    let tracks = chunk(
+        b"LIST",
+        &[b"hdrl", audio.as_slice(), video.as_slice()].concat(),
+    );
+    let movi = chunk(
+        b"LIST",
+        &[
+            b"movi",
+            chunk(b"00wb", b"audio").as_slice(),
+            chunk(b"01dc", b"vp9").as_slice(),
+        ]
+        .concat(),
+    );
+    let raw = Bytes::from(chunk(
+        b"RIFF",
+        &[b"AVI ", tracks.as_slice(), movi.as_slice()].concat(),
+    ));
+    let result = asset::demux_avi(raw.clone(), &Default::default()).unwrap();
+    assert_eq!(result.frame_duration_us, 40_000);
+    assert_eq!(result.frames.len(), 1);
+    assert_eq!(&result.frames[0].payload(&raw).unwrap()[..], b"vp9");
+}

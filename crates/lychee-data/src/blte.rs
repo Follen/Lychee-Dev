@@ -1,0 +1,200 @@
+//! Bounded BLTE frame decoding with checksum verification.
+
+use crate::binary::{array, product, range};
+use crate::tact::Keyset;
+use crate::{Error, Result};
+use bytes::Bytes;
+use md5::{Digest, Md5};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::ops::Range;
+
+const MAX_NESTING: u8 = 8;
+const FRAME_HEADER: usize = 24;
+
+/// Decode BLTE, reusing the source allocation for a single raw frame.
+/// A missing TACT key or corrupt segment fails the entire read.
+pub fn decode(encoded: Bytes, keys: &Keyset, max_bytes: usize) -> Result<Bytes> {
+    container(encoded, keys, max_bytes, 0, None)
+}
+
+/// An unavailable ciphertext frame in the decoded byte coordinate space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Gap {
+    pub bytes: Range<usize>,
+    pub key: u64,
+}
+
+/// Decode independently authenticated chunks and mark missing-key byte ranges.
+/// Marked ranges contain zeros and must never be interpreted as decoded data.
+pub fn decode_available(
+    encoded: Bytes,
+    keys: &Keyset,
+    max_bytes: usize,
+) -> Result<(Bytes, Vec<Gap>)> {
+    let mut missing = Vec::new();
+    let bytes = container(encoded, keys, max_bytes, 0, Some((&mut missing, 0)))?;
+    Ok((bytes, missing))
+}
+
+pub(crate) fn encoding_key(encoded: &[u8]) -> Result<[u8; 16]> {
+    let size = header_size(encoded)?;
+    let hashed = if size == 0 { encoded } else { &encoded[..size] };
+    Ok(Md5::digest(hashed).into())
+}
+
+fn header_size(encoded: &[u8]) -> Result<usize> {
+    if !encoded.starts_with(b"BLTE") {
+        return Err(Error::Invalid("BLTE signature"));
+    }
+    let size = u32::from_be_bytes(array(encoded, 4)?) as usize;
+    if size != 0 && !(12..=encoded.len()).contains(&size) {
+        return Err(Error::Invalid("BLTE header size"));
+    }
+    Ok(size)
+}
+
+fn container(
+    encoded: Bytes,
+    keys: &Keyset,
+    max_bytes: usize,
+    depth: u8,
+    mut missing: Option<(&mut Vec<Gap>, usize)>,
+) -> Result<Bytes> {
+    let header = header_size(&encoded)?;
+    if header == 0 {
+        return frame(encoded.slice(8..), keys, max_bytes, depth, 0, missing);
+    }
+    if encoded[8] != 0x0f {
+        return Err(Error::Invalid("BLTE header flags"));
+    }
+    let count = u32::from_be_bytes([0, encoded[9], encoded[10], encoded[11]]);
+    if count == 0 || 12 + product(count as usize, FRAME_HEADER)? != header {
+        return Err(Error::Invalid("BLTE frame table"));
+    }
+    let mut output = Vec::new();
+    let mut offset = header;
+    for (index, entry) in (0..count).zip(encoded[12..header].as_chunks::<FRAME_HEADER>().0) {
+        let compressed = u32::from_be_bytes(array(entry, 0)?) as usize;
+        let decoded_len = u32::from_be_bytes(array(entry, 4)?) as usize;
+        if decoded_len > max_bytes - output.len() {
+            return Err(Error::Limit("BLTE output"));
+        }
+        let span = range(offset, compressed, encoded.len())?;
+        offset = span.end;
+        let payload = encoded.slice(span);
+        if Md5::digest(&payload)[..] != entry[8..24] {
+            return Err(Error::Invalid("BLTE frame checksum"));
+        }
+        let previous_gaps = missing.as_ref().map_or(0, |(gaps, _)| gaps.len());
+        let frame_gaps = missing
+            .as_mut()
+            .map(|(gaps, base)| (&mut **gaps, *base + output.len()));
+        let decoded = match frame(payload, keys, decoded_len, depth, index, frame_gaps) {
+            Ok(decoded) => decoded,
+            Err(Error::MissingKey(key)) if missing.is_some() && decoded_len > 0 => {
+                let start = output.len();
+                output.resize(start + decoded_len, 0);
+                if let Some((gaps, base)) = &mut missing {
+                    gaps.truncate(previous_gaps);
+                    gaps.push(Gap {
+                        bytes: *base + start..*base + output.len(),
+                        key,
+                    });
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if decoded.len() != decoded_len {
+            return Err(Error::Invalid("BLTE decoded size"));
+        }
+        if count == 1 && offset == encoded.len() {
+            return Ok(decoded);
+        }
+        output.extend_from_slice(&decoded);
+    }
+    if offset != encoded.len() {
+        return Err(Error::Invalid("BLTE trailing bytes"));
+    }
+    Ok(Bytes::from(output))
+}
+
+fn frame(
+    data: Bytes,
+    keys: &Keyset,
+    max: usize,
+    depth: u8,
+    index: u32,
+    missing: Option<(&mut Vec<Gap>, usize)>,
+) -> Result<Bytes> {
+    if depth > MAX_NESTING {
+        return Err(Error::Limit("BLTE recursion"));
+    }
+    let mode = *data.first().ok_or(Error::Invalid("empty BLTE frame"))?;
+    let bytes = data.slice(1..);
+    match mode {
+        b'N' => {
+            if bytes.len() > max {
+                return Err(Error::Limit("BLTE output"));
+            }
+            Ok(bytes)
+        }
+        b'Z' => {
+            let mut reader = flate2::bufread::ZlibDecoder::new(&bytes[..]);
+            let mut decoded = Vec::new();
+            (&mut reader)
+                .take((max as u64).saturating_add(1))
+                .read_to_end(&mut decoded)?;
+            if decoded.len() > max {
+                return Err(Error::Limit("BLTE output"));
+            }
+            if reader.total_in() != bytes.len() as u64 {
+                return Err(Error::Invalid("zlib frame length"));
+            }
+            Ok(Bytes::from(decoded))
+        }
+        b'4' => {
+            let size = usize::try_from(u64::from_le_bytes(array(&bytes, 0)?))
+                .map_err(|_| Error::Limit("BLTE output"))?;
+            if size > max {
+                return Err(Error::Limit("BLTE output"));
+            }
+            let compressed = &bytes[8..];
+            if size > compressed.len().saturating_mul(255) {
+                return Err(Error::Invalid("LZ4 output length"));
+            }
+            let decoded = lz4_flex::block::decompress(compressed, size)
+                .map_err(|_| Error::Invalid("LZ4 block"))?;
+            if size != decoded.len() {
+                return Err(Error::Invalid("LZ4 output length"));
+            }
+            Ok(Bytes::from(decoded))
+        }
+        b'S' => {
+            let len =
+                snap::raw::decompress_len(&bytes).map_err(|_| Error::Invalid("Snappy frame"))?;
+            if len > max {
+                return Err(Error::Limit("BLTE output"));
+            }
+            if len > bytes.len().saturating_mul(255) {
+                return Err(Error::Invalid("Snappy output length"));
+            }
+            let output = snap::raw::Decoder::new()
+                .decompress_vec(&bytes)
+                .map_err(|_| Error::Invalid("Snappy frame"))?;
+            Ok(Bytes::from(output))
+        }
+        b'F' => container(bytes, keys, max, depth + 1, missing),
+        b'E' => frame(
+            Bytes::from(keys.decrypt(&bytes, index)?),
+            keys,
+            max,
+            depth + 1,
+            index,
+            missing,
+        ),
+        _ => Err(Error::Unsupported("BLTE frame mode")),
+    }
+}

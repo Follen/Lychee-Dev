@@ -1,1 +1,18 @@
-//! WoW game data and asset access.
+//! Read-only World of Warcraft data, relational queries, and asset export.
+
+pub mod asset;
+pub mod blte;
+pub mod casc;
+pub mod cdn;
+pub mod db2;
+pub mod dbd;
+pub mod graph;
+pub mod hotfix;
+pub mod listfile;
+pub mod sql;
+pub mod tact;
+
+mod binary;
+mod error;
+
+pub use error::{Error, Result};
