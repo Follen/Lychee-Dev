@@ -1,0 +1,4 @@
+local envelope = LycheeDevSlotEnvelope
+LycheeDevSlotEnvelope = nil
+local ns = LycheeDevInternal
+if ns and ns.SlotRuntime then ns.SlotRuntime.Receive(@INDEX@, envelope) end

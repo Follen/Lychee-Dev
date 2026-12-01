@@ -3,3 +3,21 @@ name = "lychee-live"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+blake3 = "1"
+flate2 = "1"
+getrandom = "0.4"
+hex = "0.4"
+lychee-core = { path = "../lychee-core" }
+memchr = "2"
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

@@ -1,7 +1,8 @@
 local _, ns = ...
 
-local engine,receiving,inputLease,expectedSlot,skipLoaded,mailbox,runtimeToken
+local engine,receiving,inputLease,expectedSlot,mailbox,runtimeToken
 local slotReloadRequired,slotEnableSavePending=false,false
+local route,reloadAccepted
 local LIMIT=ns.SlotProtocol.Count
 local zero=string.rep("0",32)
 -- Latest private callback outcome only. This is diagnostic data, never a
@@ -15,7 +16,8 @@ local function noteAttempt(stage,reason,slot)
     if reason and not attemptReasons[reason] then
         reason=type(reason)=="string" and reason:match("^slot_inventory_incomplete:") and "slot_inventory_incomplete" or "slot_wake_rejected"
     end
-    lastAttempt={schema="Lycheedev mailbox protocol v1",runtime=runtimeToken,attemptSeq=attemptSequence,
+    if stage=="load_failed" or stage=="no_dispatch" or stage=="exception" or stage=="rejected" then engine.Note(stage,reason,slot or engine.NextSlot()) end
+    lastAttempt={schema=ns.SlotProtocol.Schema,runtime=runtimeToken,attemptSeq=attemptSequence,
         slot=slot or engine.NextSlot(),stage=stage,reason=reason or "",received=attemptReceived}
 end
 local function attemptSnapshot()
@@ -43,7 +45,7 @@ local function activity(state,ticket)
 end
 local function publishMailbox(runtime)
     if not mailbox then
-        mailbox={schema="Lycheedev mailbox protocol v1",release=ns.Release,runtime=runtime,receipts={},bodies={}}
+        mailbox={schema=ns.SlotProtocol.Schema,release=ns.Release,runtime=runtime,receipts={},bodies={}}
         engine.AttachMailbox(mailbox)
     end
     ns.Mailbox=mailbox
@@ -78,7 +80,7 @@ local function start()
         local name=string.format("Lychee Dev Slot %02d",i)
         if ns.Compat.GetAddOnMetadata(name,"X-Lychee-Slot")==tostring(i)
             and ns.Compat.GetAddOnMetadata(name,"Version")==ns.Release
-            and ns.Compat.GetAddOnMetadata(name,"X-Lychee-Transport")=="Lycheedev mailbox protocol v1" then
+            and ns.Compat.GetAddOnMetadata(name,"X-Lychee-Transport")==ns.SlotProtocol.Schema then
             available=available+1
             local changed,failure=ns.Compat.EnsureInputSlotEnabled(name,actor.guid)
             if changed then slotEnableSavePending=true elseif changed==nil then enableFailure=enableFailure or failure end
@@ -91,7 +93,8 @@ local function start()
     if enableFailure then return nil,enableFailure end
     ns.AutomationHistory.Begin(runtime,{character=actor.character,realm=actor.realm,guid=actor.guid,build=build.build,product=build.product})
     engine=ns.SlotProtocol.Create({runtime=runtime,build=build.build,product=build.product,release=ns.Release,inventory=available,
-        inputState=ns.InputState and "Lycheedev mailbox protocol v1" or nil,
+        clock=function()local t=ns.Compat.MonotonicSeconds();return t and math.floor(t*1000) end,
+        refresh=function()if ns.InputState then ns.InputState.Refresh() end end,
         actor=function()
             local current=ns.Platform.ObserveActor()
             if current and current.guid==actor.guid then return current end
@@ -111,7 +114,7 @@ local function inventory()
         local name=string.format("Lychee Dev Slot %02d",i)
         if ns.Compat.GetAddOnMetadata(name,"X-Lychee-Slot")~=tostring(i)
             or ns.Compat.GetAddOnMetadata(name,"Version")~=ns.Release
-            or ns.Compat.GetAddOnMetadata(name,"X-Lychee-Transport")~="Lycheedev mailbox protocol v1" then return nil,"slot_inventory_incomplete:"..i end
+            or ns.Compat.GetAddOnMetadata(name,"X-Lychee-Transport")~=ns.SlotProtocol.Schema then return nil,"slot_inventory_incomplete:"..i end
     end
     return true
 end
@@ -126,29 +129,21 @@ local function wake()
     ok,reason=inventory();if not ok then return nil,reason end
     state.options.bridgeEnabled=true -- Explicit wake opts in; explicit off stays off.
     ok,reason=protectInput();if not ok then releaseInput();return nil,reason end
-    -- One wake may traverse foreign/empty physical slots, but can process at
-    -- most one own-runtime envelope. A rejected own envelope is still a stop.
-    for attempt=1,LIMIT do
-        local index=engine.NextSlot()
-        if index>LIMIT then noteAttempt("rejected","slot_exhausted",index);releaseInput();engine.Describe();return nil,"slot_exhausted" end
-        expectedSlot,skipLoaded=index,nil
-        attemptReceived=false
-        noteAttempt("loading",nil,index)
-        local loaded,failure=ns.Compat.LoadInputSlot(string.format("Lychee Dev Slot %02d",index))
-        expectedSlot=nil
-        if not loaded then noteAttempt("load_failed",failure=="slot_addon_disabled" and failure or "slot_load_failed",index);releaseInput();engine.Describe();return nil,failure end
-        if skipLoaded==nil then noteAttempt("no_dispatch","slot_loader_no_dispatch",index);releaseInput();engine.Describe();return nil,"slot_loader_no_dispatch" end
-        if not skipLoaded then break end
-    end
-    if skipLoaded and engine.NextSlot()>LIMIT then noteAttempt("rejected","slot_exhausted",engine.NextSlot());releaseInput();engine.Describe();return nil,"slot_exhausted" end
-    -- Control transactions have no long-lived keyboard ownership. A fresh
-    -- wake protects each input burst; business entry already released it.
+    local index=engine.NextSlot()
+    if index>LIMIT then return nil,"slot_exhausted" end
+    expectedSlot=index
+    noteAttempt("loading",nil,index)
+    local loaded,failure=ns.Compat.LoadInputSlot(string.format("Lychee Dev Slot %02d",index))
+    expectedSlot=nil
+    if not loaded then noteAttempt("load_failed",failure=="slot_addon_disabled" and failure or "slot_load_failed",index);return nil,failure end
+    if not attemptReceived then noteAttempt("no_dispatch","slot_loader_no_dispatch",index);return nil,"slot_loader_no_dispatch" end
     releaseInput()
     engine.Describe()
     return true
 end
-local function guardedWake()
+local function guardedWake(action)
     attemptActive=false
+    route,reloadAccepted=action,false
     local ok,result,reason=pcall(wake)
     if attemptActive then
         if not ok then noteAttempt("exception","slot_wake_failed",lastAttempt and lastAttempt.slot)
@@ -157,11 +152,11 @@ local function guardedWake()
         end
     end
     attemptActive=false
-    expectedSlot,skipLoaded=nil,nil
+    expectedSlot,route=nil,nil
     releaseInput()
     if ns.InputState then ns.InputState.Refresh() end
     if not ok then return nil,"slot_wake_failed" end
-    return result,reason
+    return result,reason,reloadAccepted
 end
 local function close()
     releaseInput()
@@ -171,6 +166,12 @@ local function close()
 end
 ns.SlotRuntime={
     Start=start,Wake=guardedWake,Close=close,
+    Reload=function(reload)
+        if not engine or not ns.Mailbox then return reload() end
+        local ok,reason,accepted=guardedWake("reload")
+        if not ok or not accepted then return nil,reason or "slot_reload_not_authorized" end
+        return reload()
+    end,
     IsActive=function()return ns.InputProtection.IsActive()end,
     InputDiagnostic=attemptSnapshot,
     SlotReloadRequired=function()return slotReloadRequired end,
@@ -178,9 +179,10 @@ ns.SlotRuntime={
         if not engine or index~=expectedSlot then return nil,"slot_not_requested" end
         attemptReceived=true
         noteAttempt("received",nil,index)
-        local record,value,skip=engine.Receive(index,envelope)
-        skipLoaded=skip==true
-        return record,value
+        local record,result=engine.Receive(index,envelope,route)
+        reloadAccepted=record~=nil and result=="reload"
+        return record,result
     end,
+    ObserveCombat=function(inCombat)if engine then engine.ObserveCombat(inCombat) end end,
     Snapshot=function()return engine and engine.Snapshot()end,
 }

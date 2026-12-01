@@ -1,234 +1,196 @@
 local _, ns = ...
 
--- Pure bounded protocol engine. Host input, frames, file loading and async
--- execution are adapters; there is only one owner and one active business job.
+local SCHEMA="Lycheedev mailbox protocol v2"
 local ZERO=string.rep("0",32)
-local LIMIT=500
-local MAX_OPERATIONS=math.floor((LIMIT-16)/4)
-local function plain(v)return not (issecretvalue and issecretvalue(v)) and type(v)=="table" and getmetatable(v)==nil end
+local LIMIT,RING=128,16
 local function safe(v)return not (issecretvalue and issecretvalue(v))end
-local envelopeFields={"schema","index","runtime","owner","fence","nonce","ticket","action","guid","build",
-    "challenge","preparedNonce","reportBytes","reportChecksum","codeBytes","codeChecksum","budget"}
-local function copyEnvelope(e,withCode)
-    local copy={}
-    for _,key in ipairs(envelopeFields) do
-        local value=e[key]
-        if safe(value) and (type(value)=="string" or type(value)=="number" or type(value)=="boolean") then copy[key]=value end
-    end
-    if withCode then copy.code=e.code end
-    return copy
-end
+local function plain(v)return safe(v) and type(v)=="table" and getmetatable(v)==nil end
+local function integer(v,min,max)return type(v)=="number" and v>=min and v<=max and v%1==0 end
 
-ns.SlotProtocol = { Count=LIMIT, Create=function(adapter)
-    assert(plain(adapter) and ns.MemoryProtocol.Token(adapter.runtime),"invalid slot adapter")
+ns.SlotProtocol={Count=LIMIT,Schema=SCHEMA,Create=function(adapter)
     local wire=ns.MemoryProtocol
-    local owner,fence,active,pending
-    local sequence,count,cursor=0,0,1
-    local consumed,operations,receipts={},{},{}
-    local descriptor
-    local closing=false
-    -- Passive copies only. Public maps must never alias protocol state: callers
-    -- may inspect or overwrite them without changing nonce/owner decisions.
-    local mailbox,mailboxReceipts,mailboxBodies
+    assert(plain(adapter) and wire.Token(adapter.runtime),"invalid slot adapter")
+    local mailbox,owner,fence,active,descriptor
+    local cursor,sequence,diagnosticSequence=1,0,0
+    local receipts,bodies,bodyOrder={schema=SCHEMA},{schema=SCHEMA},{}
+    local errors,events={},{}
+    local nextChallenge,inCombat
     local api={}
-    function api.AttachMailbox(publication)
-        assert(plain(publication) and publication.schema=="Lycheedev mailbox protocol v1"
-            and publication.runtime==adapter.runtime and publication.release==adapter.release,"invalid slot mailbox")
-        -- A fixed non-token key keeps each public hash allocated before the
-        -- first receipt and after the last BODY is released. Missing token
-        -- lookups remain absent; private protocol maps contain only records.
-        mailbox,mailboxReceipts,mailboxBodies=publication,{schema=publication.schema},{schema=publication.schema}
-        rawset(mailbox,"receipts",mailboxReceipts);rawset(mailbox,"bodies",mailboxBodies)
-        rawset(mailbox,"identity",descriptor)
-        for nonce,record in pairs(receipts) do rawset(mailboxReceipts,nonce,record) end
-        for ticket,op in pairs(operations) do if op.body then rawset(mailboxBodies,ticket,op.body) end end
+    local function rotate()
+        -- Random prefix plus the physical slot cursor keeps challenges unique
+        -- within a runtime even if the client's random generator repeats.
+        nextChallenge=string.format("%04x%04x%04x%04x%04x%04x%04x%04x",
+            math.random(0,65535),math.random(0,65535),math.random(0,65535),math.random(0,65535),
+            math.random(0,65535),math.random(0,65535),math.random(0,65535),cursor)
     end
-    local function observe(op)
-        if adapter.observe then
-            local ok,result,reason=pcall(adapter.observe,op)
-            op.historyError=not ok and "automation_history_failed" or (not result and reason or nil)
-        end
-    end
-    local function nextSlot()
-        while cursor<=LIMIT and consumed[cursor] do cursor=cursor+1 end
-        return cursor
-    end
-    local function actor()
-        local value=adapter.actor()
-        if not plain(value) or not safe(value.guid) or not safe(value.character) or not safe(value.realm)
-            or type(value.guid)~="string" or type(value.character)~="string" or type(value.realm)~="string" then return nil end
-        return value
-    end
-    local function encode(value,limit)
+    rotate()
+    local function record(ticket,kind,seq,value,limit)
         local text,reason=adapter.encode(value,limit)
         if not text then return nil,reason end
-        return text
+        return wire.Encode(ticket,adapter.runtime,ticket,kind,1,seq,text)
     end
-    local function publish(e,state,extra,kind)
-        if sequence>=4294967295 then return nil,"slot_sequence_exhausted" end
-        local a=actor();if not a then return nil,"slot_actor_unavailable" end
-        sequence=sequence+1
-        local value={schema="Lycheedev mailbox protocol v1",runtime=adapter.runtime,owner=owner or "",fence=fence or 0,
-            nonce=e.nonce,ticket=e.ticket or ZERO,action=e.action,state=state,sequence=sequence,
-            nextSlot=nextSlot(),slots=LIMIT,character=a.character,realm=a.realm,guid=a.guid,
-            build=adapter.build,product=adapter.product,release=adapter.release,inventory=adapter.inventory,inputState=adapter.inputState}
-        for k,v in pairs(extra or {}) do value[k]=v end
-        local text,reason=encode(value,16384);if not text then return nil,reason end
-        local record;record,reason=wire.Encode(e.nonce,adapter.runtime,e.ticket or ZERO,kind or 2,1,sequence,text)
-        if not record then return nil,reason end
-        receipts[e.nonce]=record
-        if mailboxReceipts then rawset(mailboxReceipts,e.nonce,record) end
-        return record,value
+    local function publishDiagnostics()
+        if not mailbox then return end
+        local errorRecord=record(adapter.runtime,7,diagnosticSequence,errors,8192)
+        local eventRecord=record(adapter.runtime,8,diagnosticSequence,events,8192)
+        rawset(mailbox,"errors",errorRecord)
+        rawset(mailbox,"events",eventRecord)
+        rawset(mailbox,"diagnostics",{errors=errorRecord,events=eventRecord})
     end
-    function api.Describe()
-        local a=actor();if not a then return nil,"slot_actor_unavailable" end
-        local text=encode({schema="Lycheedev mailbox protocol v1",runtime=adapter.runtime,owner=owner or "",fence=fence or 0,
-            nextSlot=nextSlot(),slots=LIMIT,character=a.character,realm=a.realm,guid=a.guid,
-            build=adapter.build,product=adapter.product,release=adapter.release,inventory=adapter.inventory,inputState=adapter.inputState},16384)
-        if not text then return nil,"slot_identity_encoding" end
-        descriptor=wire.Encode(ZERO,adapter.runtime,ZERO,1,1,sequence,text)
-        if mailbox then rawset(mailbox,"identity",descriptor) end
-        return descriptor
+    function api.Note(stage,reason,index)
+        diagnosticSequence=diagnosticSequence+1
+        local ring=reason and errors or events
+        if #ring==RING then table.remove(ring,1) end
+        ring[#ring+1]={sequence=diagnosticSequence,stage=stage,reason=reason or "",slot=index}
+        publishDiagnostics()
     end
-    local function finish(op,ok,value,metadata)
-        if op.state~="running" then return nil,"slot_not_running" end
-        op.resourcesReleased=not metadata or metadata.resourcesReleased~=false
-        local report={ok=ok,resourcesReleased=op.resourcesReleased,logs=metadata and metadata.logs or nil}
-        if ok then report.result=value else report.error=value end
-        local text,reason=encode(report,524288)
-        if not text then ok=false;text=assert(encode({ok=false,error=type(reason)=="string" and reason or "report_encoding_failed"},16384)) end
-        -- Store body and outcome before constructing its public response.
-        op.payload=text;op.bytes=#text;op.checksum=wire.Checksum(text)
-        op.body=assert(wire.Encode(op.envelope.nonce,adapter.runtime,op.envelope.ticket,3,3,op.sequence,text))
-        if mailboxBodies then rawset(mailboxBodies,op.envelope.ticket,op.body) end
-        op.state="reported";op.ok=ok;op.execution=nil
-        observe(op)
-        local record,value=publish(op.envelope,"reported",{reportBytes=op.bytes,reportChecksum=op.checksum,challenge=op.challenge})
-        if adapter.activity and not closing then adapter.activity("collecting",op.envelope.ticket) end
-        return record,value
-    end
-    local function reject(e,reason)
-        if plain(e) and wire.Token(e.nonce) and (e.ticket==nil or wire.Token(e.ticket)) then return publish(e,"rejected",{reason=reason}) end
-        return nil,reason
-    end
-    function api.Receive(index,e)
-        if type(index)~="number" or index%1~=0 or index<1 or index>LIMIT then return nil,"slot_index_invalid" end
-        if consumed[index] then return nil,"slot_already_consumed" end
-        consumed[index]=true -- Load-on-demand is consumed even by invalid data.
-        if e==nil then return nil,"slot_skipped_empty",true end
-        if not plain(e) then return nil,"slot_envelope_invalid" end
-        -- Never inspect or execute encoded business code before these checks.
-        for _,key in ipairs({"schema","index","runtime","owner","fence","nonce","ticket","action","guid","build","challenge","preparedNonce","reportBytes","reportChecksum"}) do if not safe(e[key]) then return nil,"slot_secret_envelope" end end
-        if e.schema~="Lycheedev mailbox protocol v1" or e.index~=index or not wire.Token(e.nonce)
-            or not wire.Token(e.ticket) or not wire.Token(e.owner) or not wire.Token(e.runtime) then return nil,"slot_envelope_invalid" end
-        if e.runtime~=adapter.runtime then
-            if type(e.guid)~="string" or type(e.build)~="string"
-                or type(e.fence)~="number" or e.fence<1 or e.fence%1~=0 or e.fence>9007199254740991
-                or (e.action~="bind" and e.action~="prepare" and e.action~="commit" and e.action~="confirm" and e.action~="release" and e.action~="unbind") then return nil,"slot_envelope_invalid" end
-            return nil,"slot_skipped_foreign",true
-        end
-        if receipts[e.nonce] then return receipts[e.nonce],"slot_nonce_reused" end
-        local a=actor();if not a or a.guid~=e.guid or e.build~=adapter.build then return reject(e,"slot_target_changed") end
-        if type(e.fence)~="number" or e.fence<1 or e.fence%1~=0 or e.fence>9007199254740991 then return reject(e,"slot_fence_invalid") end
-        if e.action=="bind" then
-            if owner and owner~=e.owner then return reject(e,"slot_owner_busy") end
-            if fence and e.fence<fence then return reject(e,"slot_stale_driver") end
-            owner,fence=e.owner,e.fence
-            api.Describe()
-            return publish(e,"bound")
-        end
-        if owner~=e.owner or fence~=e.fence then return reject(e,"slot_owner_mismatch") end
-        if e.action=="prepare" then
-            if active or pending then return reject(e,"slot_busy") end
-            if operations[e.ticket] then return reject(e,"slot_operation_exists") end
-            if nextSlot()>LIMIT-3 or count>=MAX_OPERATIONS then return reject(e,"slot_capacity") end
-            if not safe(e.code) or type(e.code)~="string" or #e.code<1 or #e.code>262144 or e.code:byte(1)==27
-                or not safe(e.codeBytes) or e.codeBytes~=#e.code or not safe(e.codeChecksum) or e.codeChecksum~=wire.Checksum(e.code)
-                or not safe(e.budget) or type(e.budget)~="number" or e.budget%1~=0 or e.budget<1 or e.budget>120 then return reject(e,"slot_code_invalid") end
-            -- The loading addon owns e. Retain only checked immutable values,
-            -- never its mutable table or unknown fields, before adapter calls.
-            e=copyEnvelope(e,true)
-            local fn,reason=adapter.compile(e.code)
-            local challenge=adapter.runtime:sub(1,24)..string.format("%08x",sequence+1)
-            if not fn then
-                local op={envelope=e,challenge=challenge,sequence=sequence+1,state="running"}
-                operations[e.ticket]=op;active=op;count=count+1
-                if adapter.releaseInput then adapter.releaseInput() end
-                return finish(op,false,{kind="compile_error",message=reason or "slot_compile_failed"})
-            end
-            pending={envelope=e,fn=fn,challenge=challenge,sequence=sequence+1,state="prepared"}
-            operations[e.ticket]=pending;count=count+1
-            observe(pending)
-            return publish(e,"prepared",{challenge=challenge})
-        elseif e.action=="commit" then
-            if not pending or pending.envelope.ticket~=e.ticket or pending.challenge~=e.challenge
-                or pending.envelope.nonce~=e.preparedNonce then return reject(e,"slot_commit_mismatch") end
-            active=pending;pending=nil;active.state="running"
-            local op=active
-            observe(op)
-            local record,value=publish(e,"accepted")
-            if adapter.releaseInput then adapter.releaseInput() end
-            if adapter.activity then adapter.activity("running",e.ticket) end
-            local ok,execution=pcall(adapter.execute,op.fn,op.envelope.budget,function(ok,result,metadata)return finish(op,ok,result,metadata)end)
-            if ok and op.state=="running" then op.execution=execution end
-            if not ok and op.state=="running" then finish(op,false,"probe_executor_error") end
-            return record,value
-        elseif e.action=="confirm" then
-            local op=operations[e.ticket]
-            if not op then return publish(e,"absent",nil,4) end
-            return publish(e,op.state,{preparedNonce=op.envelope.nonce,reportBytes=op.bytes,reportChecksum=op.checksum,challenge=op.challenge},4)
-        elseif e.action=="release" then
-            local op=operations[e.ticket]
-            if not op or (op.state~="reported" and op.state~="released")
-                or e.reportBytes~=op.bytes or e.reportChecksum~=op.checksum then return reject(e,"slot_release_mismatch") end
-            if op.resourcesReleased==false then return reject(e,"slot_resources_pending") end
-            op.payload=nil;op.body=nil;op.fn=nil;op.state="released"
-            if mailboxBodies then rawset(mailboxBodies,e.ticket,nil) end
-            -- Retain identity/digest tombstone; never re-admit its ticket.
-            op.envelope.code=nil
-            observe(op)
-            if active==op then active=nil end
-            if adapter.activity then adapter.activity("idle",e.ticket) end
-            return publish(e,"released")
-        elseif e.action=="unbind" then
-            if active or pending then return reject(e,"slot_busy") end
-            local record,value=publish(e,"unbound")
-            owner,fence=nil,nil;api.Describe();return record,value
-        end
-        return reject(e,"slot_action_invalid")
-    end
-    function api.NextSlot()return nextSlot()end
-    function api.Close()
-        closing=true
-        if active and active.state=="running" and active.execution then
-            active.execution:Cancel()
-            active.execution=nil
-        end
-        if pending then
-            local op=pending;pending=nil;active=op;op.state="running"
-            finish(op,false,"probe_cancelled")
-        end
-        closing=false
+    local function actor()
+        local a=adapter.actor()
+        if not plain(a) or not safe(a.guid) or not safe(a.character) or not safe(a.realm)
+            or type(a.guid)~="string" or type(a.character)~="string" or type(a.realm)~="string" then return nil end
+        return a
     end
     function api.InputIdentity()
         local a=actor();if not a then return nil end
-        return {runtime=adapter.runtime,owner=owner or "",fence=fence or 0,nextSlot=nextSlot(),
-            guid=a.guid,build=adapter.build,character=a.character,realm=a.realm}
+        return {runtime=adapter.runtime,owner=owner or "",fence=fence or 0,nextSlot=cursor,
+            nextChallenge=nextChallenge,guid=a.guid,build=adapter.build,character=a.character,realm=a.realm}
+    end
+    function api.Describe()
+        local state=api.InputIdentity();if not state then return nil end
+        state.nextChallenge=nil
+        state.schema,state.release,state.product,state.slots,state.inventory=SCHEMA,adapter.release,adapter.product,LIMIT,adapter.inventory
+        state.running=active~=nil
+        state.inCombat=inCombat==true
+        descriptor=record(adapter.runtime,1,sequence,state,4096)
+        if mailbox then
+            rawset(mailbox,"identity",descriptor)
+            rawset(mailbox,"state",descriptor)
+        end
+        return descriptor
+    end
+    function api.ObserveCombat(value)
+        if value~=inCombat then inCombat=value;api.Describe() end
+    end
+    function api.AttachMailbox(publication)
+        assert(plain(publication) and publication.schema==SCHEMA and publication.runtime==adapter.runtime
+            and publication.release==adapter.release,"invalid slot mailbox")
+        mailbox=publication
+        rawset(mailbox,"receipts",{schema=SCHEMA})
+        rawset(mailbox,"bodies",{schema=SCHEMA})
+        for ticket,head in pairs(receipts) do rawset(mailbox.receipts,ticket,head) end
+        for ticket,body in pairs(bodies) do rawset(mailbox.bodies,ticket,body) end
+        api.Describe()
+        publishDiagnostics()
+    end
+    local function publish(ticket,status,extra)
+        local value={ticket=ticket,runtime=adapter.runtime,state=status,owner=owner or "",fence=fence or 0}
+        for key,item in pairs(extra or {}) do value[key]=item end
+        local head=assert(record(ticket,2,sequence,value,4096))
+        receipts[ticket]=head
+        if mailbox then rawset(mailbox.receipts,ticket,head) end
+        return head
+    end
+    local function removeBody(ticket)
+        bodies[ticket]=nil
+        if mailbox then rawset(mailbox.bodies,ticket,nil) end
+        for i,retained in ipairs(bodyOrder) do
+            if retained==ticket then table.remove(bodyOrder,i);break end
+        end
+    end
+    local function finish(op,ok,value,metadata)
+        if active~=op then return end
+        active=nil
+        local report={ok=ok,resourcesReleased=not metadata or metadata.resourcesReleased~=false,logs=metadata and metadata.logs}
+        if ok then report.result=value else report.error=value end
+        local text=adapter.encode(report,524288)
+        if not text then
+            ok=false;text=assert(adapter.encode({ok=false,error="report_encoding_failed"},4096))
+        end
+        local ticket=op.envelope.ticket
+        if #bodyOrder==RING then removeBody(bodyOrder[1]) end
+        bodyOrder[#bodyOrder+1]=ticket
+        local body=assert(wire.Encode(ticket,adapter.runtime,ticket,3,1,sequence,text))
+        bodies[ticket]=body
+        if mailbox then rawset(mailbox.bodies,ticket,body) end
+        publish(ticket,"reported",{reportBytes=#text,reportChecksum=wire.Checksum(text)})
+        api.Note(ok and "reported" or "probe_failed",not ok and "probe_failed" or nil,op.envelope.index)
+        op.state,op.payload,op.ok="reported",text,ok
+        if adapter.observe then
+            pcall(adapter.observe,op)
+            op.state="released"
+            pcall(adapter.observe,op)
+        end
+        if adapter.activity then adapter.activity("idle",ticket) end
+        api.Describe()
+    end
+    local function reject(reason,index)
+        api.Note("rejected",reason,index)
+        return nil,reason
+    end
+    function api.Receive(index,e,route)
+        if index~=cursor or cursor>LIMIT then return reject("slot_index_invalid",index) end
+        cursor=cursor+1 -- Load-on-demand consumes the physical slot even for inert payloads.
+        if not plain(e) then return reject(e==nil and "slot_empty" or "slot_envelope_invalid",index) end
+        for _,key in ipairs({"schema","index","runtime","owner","fence","nextChallenge","ticket",
+            "ackTicket","action","guid","build","deadlineMillis","budget","code"}) do
+            if not safe(e[key]) then return reject("slot_secret_envelope",index) end
+        end
+        if e.schema~=SCHEMA or e.index~=index or e.runtime~=adapter.runtime
+            or not wire.Token(e.owner) or e.owner==ZERO or not wire.Token(e.ticket) or e.ticket==ZERO
+            or not wire.Token(e.ackTicket) or not integer(e.fence,1,9007199254740991) then
+            return reject("slot_envelope_invalid",index)
+        end
+        local now=adapter.clock()
+        local a=actor()
+        if not now or not integer(e.deadlineMillis,1,9007199254740991) or now>=e.deadlineMillis
+            or not a or e.guid~=a.guid or e.build~=adapter.build then return reject("slot_target_changed",index) end
+        if e.nextChallenge~=nextChallenge or receipts[e.ticket] then return reject("slot_challenge_stale",index) end
+        if active then return reject("slot_busy",index) end
+        if (e.action=="reload")~=(route=="reload") then return reject("slot_action_mismatch",index) end
+        if e.action=="bind" then
+            if owner and (owner~=e.owner or fence~=e.fence) then return reject("slot_owner_busy",index) end
+        elseif owner~=e.owner or fence~=e.fence then return reject("slot_owner_mismatch",index)
+        elseif e.action~="run" and e.action~="reload" then return reject("slot_action_invalid",index) end
+
+        rotate()
+        sequence=sequence+1
+        if adapter.refresh then adapter.refresh() end
+        if e.ackTicket~=ZERO then removeBody(e.ackTicket) end
+        if e.action=="bind" then
+            owner,fence=e.owner,e.fence
+            api.Describe()
+            api.Note("bound",nil,index)
+            return publish(e.ticket,"bound")
+        end
+        if e.action=="reload" then
+            api.Note("reload_accepted",nil,index)
+            return publish(e.ticket,"reload_accepted"),"reload"
+        end
+        local ticket=e.ticket
+        if type(e.code)~="string" or #e.code<1 or #e.code>262144 or e.code:byte(1)==27
+            or not integer(e.budget,1,120) then
+            return publish(ticket,"rejected",{reason="slot_code_invalid"})
+        end
+        local fn,reason=adapter.compile(e.code)
+        local op={envelope={ticket=ticket,nonce=ticket,index=index,codeBytes=#e.code,
+            codeChecksum=wire.Checksum(e.code)},state="running"}
+        active=op
+        if adapter.releaseInput then adapter.releaseInput() end
+        publish(ticket,"running")
+        api.Describe()
+        if adapter.activity then adapter.activity("running",ticket) end
+        if not fn then finish(op,false,reason);return receipts[ticket] end
+        local called,execution=pcall(adapter.execute,fn,e.budget,function(ok,value,metadata)finish(op,ok,value,metadata)end)
+        if not called then finish(op,false,"probe_execute_failed")
+        elseif active==op then op.execution=execution end
+        return receipts[ticket]
+    end
+    function api.NextSlot()return cursor end
+    function api.Close()
+        if active and active.execution then active.execution:Cancel() end
     end
     function api.Snapshot()
-        -- At most 500 receipts/consumed bits and 121 operation fact objects.
-        -- Immutable strings may be shared; execution functions, callbacks,
-        -- code and writable private tables never leave the engine.
-        local result={descriptor=descriptor,receipts={},operations={},owner=owner,fence=fence,consumed={}}
-        for nonce,record in pairs(receipts) do result.receipts[nonce]=record end
-        for i=1,LIMIT do if consumed[i] then result.consumed[i]=true end end
-        for ticket,op in pairs(operations) do
-            result.operations[ticket]={envelope=copyEnvelope(op.envelope,false),challenge=op.challenge,
-                sequence=op.sequence,state=op.state,body=op.body,bytes=op.bytes,checksum=op.checksum,
-                ok=op.ok,resourcesReleased=op.resourcesReleased}
-        end
-        return result
+        return {descriptor=descriptor,owner=owner,fence=fence}
     end
-    if adapter.mailbox then api.AttachMailbox(adapter.mailbox) end
     return api
-end }
+end}

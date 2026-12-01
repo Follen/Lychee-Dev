@@ -102,6 +102,7 @@ end
 ns.ReceiverBindings = {
     Dispatch = function(action)
         if not handlers or not handlers[action] then return nil, "receiver_binding_not_ready" end
+        if action=="reload" and ns.SlotRuntime then return ns.SlotRuntime.Reload(handlers.reload) end
         return handlers[action]()
     end,
     Current = current,

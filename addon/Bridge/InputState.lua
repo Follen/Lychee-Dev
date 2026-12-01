@@ -23,12 +23,14 @@ local function sample()
     local ready,reason=ns.Platform.ObserveInputState(forwarded==true)
     if ns.FocusBindings and reason=="input_keyboard_focus" then reason="input_focus_unavailable" end
     if issecretvalue and (issecretvalue(ready) or issecretvalue(reason)) then ready,reason=nil,"input_observation_unavailable" end
+    local combat=reason=="input_combat_lockdown"
     local bindings=nativeBindings()
     if not bindings then ready,reason=false,"input_binding_unavailable" end
     if ready~=true and (type(reason)~="string" or reason=="") then reason="input_observation_unavailable" end
     sequence=sequence+1
     if sequence>=4294967295 then ns.InputState.Stop();return end
-    identity.schema="Lycheedev mailbox protocol v1"
+    if ns.SlotRuntime then ns.SlotRuntime.ObserveCombat(combat) end
+    identity.schema=ns.SlotProtocol.Schema
     identity.bindings=bindings or {wake="",reload=""}
     identity.sampleMillis=math.floor(tick*1000)
     identity.inputBlocked=ready~=true
@@ -81,7 +83,7 @@ ns.InputState={
         frame:SetScript("OnShow",refresh)
         frame:SetScript("OnUpdate",function(_,elapsed)
             last=last+elapsed
-            if last<1 then return end
+            if last<0.2 then return end
             last=0
             refresh()
         end)

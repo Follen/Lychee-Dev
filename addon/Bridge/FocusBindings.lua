@@ -11,43 +11,46 @@ local function focus()
     if not ok or restricted(value) then return nil end
     return value
 end
-local function detach()
-    if attached and attached:GetScript("OnKeyDown") == wrapper then
-        -- Keep ownership until restoration is legal; INPUT handles the
-        -- combat-end cleanup if the bridge is stopped in the meantime.
-        if InCombatLockdown() then return false end
-        attached:SetScript("OnKeyDown", original)
-        attached:SetPropagateKeyboardInput(propagation)
-    end
-    attached, original, wrapper, propagation = nil, nil, nil, nil
-    return true
-end
 local function eligible(editBox)
-    if not editBox or editBox:IsForbidden() then return false end
-    for _, method in ipairs({ "IsProtected", "IsPassword", "IsSecureText" }) do
+    if not editBox or InCombatLockdown() then return false end
+    for _, method in ipairs({ "IsForbidden", "IsProtected", "IsPassword", "IsSecureText" }) do
         if type(editBox[method]) ~= "function" then return false end
         local value = editBox[method](editBox)
         if restricted(value) or value ~= false then return false end
     end
     return true
 end
+local function detach()
+    if attached then
+        -- Keep ownership until both script and propagation restoration are legal.
+        if not eligible(attached) then return false end
+        if attached:GetScript("OnKeyDown") == wrapper then
+            attached:SetScript("OnKeyDown", original)
+            attached:SetPropagateKeyboardInput(propagation)
+        end
+    end
+    attached, original, wrapper, propagation = nil, nil, nil, nil
+    return true
+end
+local function ownsHandler(editBox)
+    return editBox == attached and eligible(editBox) and editBox:GetScript("OnKeyDown") == wrapper
+end
 local function refresh()
     if not enabled or InCombatLockdown() then return false end
     local editBox = focus()
-    if editBox == attached and attached and attached:GetScript("OnKeyDown") == wrapper then return true end
-    detach()
-    if not eligible(editBox) then return false end
+    if ownsHandler(editBox) then return true end
+    if not detach() or not eligible(editBox) then return false end
     local prior = editBox:GetScript("OnKeyDown")
     local propagate = editBox:GetPropagateKeyboardInput()
     if restricted(prior) or restricted(propagate) then return false end
     local function onKeyDown(self, key, ...)
-        if enabled and not InCombatLockdown() then
+        if enabled and eligible(self) then
             self:SetPropagateKeyboardInput(propagate)
         end
         if prior then prior(self, key, ...) end
         -- The original handler may change state, so check again before
         -- forwarding our shortcut.
-        if not enabled or InCombatLockdown() or restricted(key) then return end
+        if not enabled or not eligible(self) or restricted(key) then return end
         local chord = ns.Compat.ReceiverChord(key)
         if not chord then return end
         local profile = ns.ReceiverBindings.Current()
@@ -61,7 +64,7 @@ local function refresh()
 end
 ns.FocusBindings = {
     Refresh = refresh,
-    Ready = function() return enabled and not InCombatLockdown() and attached ~= nil and focus() == attached and attached:GetScript("OnKeyDown") == wrapper end,
+    Ready = function() return enabled and not InCombatLockdown() and ownsHandler(focus()) end,
     Start = function()
         if enabled then return end
         enabled = true
