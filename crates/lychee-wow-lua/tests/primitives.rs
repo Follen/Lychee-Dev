@@ -1,0 +1,84 @@
+use lychee_wow_lua::{
+    analyzer::scan_lua, api_doc::extract_api, encoding::Document, toc::parse_toc, xml::parse_xml,
+};
+use proptest::prelude::*;
+
+proptest! {
+    #[test]
+    fn arbitrary_input_preserves_offsets(raw in proptest::collection::vec(any::<u8>(), 0..512)) {
+        let document = Document::new(raw.clone());
+        let offsets: Vec<_> = (0..=document.text().len()).map(|i| document.raw_offset(i)).collect();
+        prop_assert!(offsets.windows(2).all(|pair| pair[0] <= pair[1]));
+        prop_assert_eq!(offsets.last(), Some(&raw.len()));
+        parse_toc(&document);
+        parse_xml(&document);
+        scan_lua("random.lua", &document);
+        extract_api("random.lua", &document);
+    }
+}
+
+#[test]
+fn excessive_lua_nesting_becomes_explicit_coverage() {
+    let raw = format!("return {}1{}", "(".repeat(2048), ")".repeat(2048));
+    let facts = scan_lua("deep.lua", &Document::new(raw.into_bytes()));
+    assert_eq!(facts.diagnostics[0].code, "syntax-limit");
+    assert_eq!(facts.diagnostics[0].location.line, 1);
+}
+
+#[test]
+fn load_closure_keeps_dependency_order_conditions_and_cycles() {
+    use lychee_wow_lua::toc::{LoadContext, LoadStatus, LoadStep, load_closure};
+    let documents: std::collections::BTreeMap<String, Document> = [
+        ("Addon/Addon.toc", "## Interface: 120105, 120100\n## Dependencies: Library\n## OptionalDeps: Unavailable\n[Family]\\View.xml\n[Game]\\Extra.lua\nOmit.lua [AllowLoadGameType classic]\nMissing.lua\n"),
+        ("Library/Library.toc", "Library.lua\n"),
+        ("Library/Library.lua", ""),
+        ("Addon/Mainline/View.xml", r#"<Ui><sCriPt FiLE="Nested.lua"/><Include file="View.xml"/><Include file="Nested.lua"/></Ui>"#),
+        ("Addon/Mainline/Nested.lua", ""),
+        ("Addon/Standard/Extra.lua", ""),
+    ].into_iter().map(|(path, raw)| (path.into(), Document::new(raw.as_bytes().to_vec()))).collect();
+    let toc = parse_toc(&documents["Addon/Addon.toc"]);
+    assert_eq!(toc.interfaces, [120105, 120100]);
+    let closure = load_closure(
+        "Addon/Addon.toc",
+        &documents,
+        &LoadContext {
+            family: "Mainline".into(),
+            game: "Standard".into(),
+        },
+    );
+    assert_eq!(
+        closure.steps,
+        [
+            LoadStep::Lua("Library/Library.lua".into()),
+            LoadStep::Lua("Addon/Mainline/Nested.lua".into()),
+            LoadStep::Lua("Addon/Standard/Extra.lua".into()),
+        ]
+    );
+    for status in [
+        LoadStatus::OptionalMissing,
+        LoadStatus::Cycle,
+        LoadStatus::Duplicate,
+        LoadStatus::Excluded,
+        LoadStatus::Missing,
+    ] {
+        assert!(
+            closure.trace.iter().any(|entry| entry.status == status),
+            "{status:?}"
+        );
+    }
+}
+
+#[test]
+fn xml_inline_and_encoding_keep_original_locations() {
+    let xml = Document::new(b"\xef\xbb\xbf<Ui>\n<Frame name=\"Widget\"><Scripts>\n<OnLoad><![CDATA[\nself:Show()\n]]></OnLoad></Scripts></Frame>\n<!--\xff--></Ui>".to_vec());
+    let result = parse_xml(&xml);
+    assert_eq!(xml.raw_offset(0), 3);
+    assert_eq!(xml.warning().unwrap().line, 6);
+    assert!(result.scripts.iter().any(|script| {
+        script.line
+            + script.code[..script.code.find("self").unwrap()]
+                .matches('\n')
+                .count()
+            == 4
+    }));
+}

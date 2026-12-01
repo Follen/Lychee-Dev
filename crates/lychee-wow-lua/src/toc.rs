@@ -1,0 +1,428 @@
+//! TOC metadata and deterministic addon loading.
+use std::collections::{BTreeMap, BTreeSet};
+
+use lychee_core::ProductId;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    encoding::Document,
+    xml::{XmlDocument, XmlStep, parse_xml},
+};
+
+/// One header, retaining the original spelling and line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Header {
+    pub key: String,
+    pub value: String,
+    pub line: usize,
+}
+
+/// One ordered load directive from a TOC or XML document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Load {
+    pub path: String,
+    pub line: usize,
+}
+
+impl Load {
+    /// Dependency addon name for discovery, without its trailing conditions.
+    pub fn dependency_name(&self) -> &str {
+        self.path.split('[').next().unwrap_or_default().trim_end()
+    }
+}
+
+/// A manifest's headers, client interfaces, dependency names and load list.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Toc {
+    pub headers: Vec<Header>,
+    pub interfaces: Vec<u32>,
+    pub dependencies: Vec<Load>,
+    pub optional_dependencies: Vec<Load>,
+    pub loads: Vec<Load>,
+}
+
+/// Parse metadata and preserve load directives in source order.
+pub fn parse_toc(document: &Document) -> Toc {
+    let mut toc = Toc::default();
+    for (index, raw) in document.lines().enumerate() {
+        let line = index + 1;
+        let raw = raw.trim();
+        if let Some(header) = raw.strip_prefix("##") {
+            let Some((key, value)) = header.split_once(':') else {
+                continue;
+            };
+            let (key, value) = (key.trim(), value.trim());
+            match key.to_ascii_lowercase().as_str() {
+                "interface" => toc.interfaces.extend(
+                    value
+                        .split(',')
+                        .filter_map(|part| part.trim().parse::<u32>().ok()),
+                ),
+                "dep" | "dependencies" | "requireddeps" | "optionaldep" | "optionaldeps" => {
+                    let entries = if key.eq_ignore_ascii_case("optionaldep")
+                        || key.eq_ignore_ascii_case("optionaldeps")
+                    {
+                        &mut toc.optional_dependencies
+                    } else {
+                        &mut toc.dependencies
+                    };
+                    parse_dependencies(value, line, entries);
+                }
+                _ => {}
+            }
+            toc.headers.push(Header {
+                key: key.into(),
+                value: value.into(),
+                line,
+            });
+        } else if !raw.is_empty() && !raw.starts_with('#') {
+            toc.loads.push(Load {
+                path: raw.into(),
+                line,
+            });
+        }
+    }
+    toc
+}
+
+fn parse_dependencies(mut value: &str, line: usize, entries: &mut Vec<Load>) {
+    let separator = |c: char| c == ',' || c.is_whitespace();
+    while {
+        value = value.trim_start_matches(separator);
+        !value.is_empty()
+    } {
+        let mut end = value.find(separator).unwrap_or(value.len());
+        while let Some(condition) = value[end..].trim_start().strip_prefix('[') {
+            end = condition.find(']').map_or(value.len(), |close| {
+                value.len() - condition.len() + close + 1
+            });
+        }
+        entries.push(Load {
+            path: value[..end].into(),
+            line,
+        });
+        value = &value[end..];
+    }
+}
+
+/// Client substitutions applied in normal in-game load mode.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoadContext {
+    pub family: String,
+    pub game: String,
+}
+
+impl From<ProductId> for LoadContext {
+    fn from(product: ProductId) -> Self {
+        let (family, game) = match product {
+            ProductId::Retail => ("Mainline", "Standard"),
+            ProductId::Classic => ("Classic", "Mists"),
+            ProductId::ClassicEra => ("Classic", "Vanilla"),
+            ProductId::Titan => ("Classic", "Camelot"),
+            ProductId::Forever => ("Classic", "Vanilla"),
+            ProductId::Anniversary => ("Classic", "TBC"),
+        };
+        Self {
+            family: family.into(),
+            game: game.into(),
+        }
+    }
+}
+
+impl LoadContext {
+    fn condition(&self, key: &str, value: &str) -> Option<bool> {
+        match key.to_ascii_lowercase().as_str() {
+            "allowload" => match value.trim().to_ascii_lowercase().as_str() {
+                "game" | "both" => Some(true),
+                "glue" => Some(false),
+                _ => None,
+            },
+            "allowloadgametype" | "excludeloadgametype" => {
+                let mut matched = false;
+                let mut unknown = false;
+                let tags: Vec<_> = value
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|tag| !tag.is_empty())
+                    .collect();
+                for tag in &tags {
+                    match self.matches_tag(&tag.to_ascii_lowercase()) {
+                        Some(true) => matched = true,
+                        Some(false) => {}
+                        None => unknown = true,
+                    }
+                }
+                (matched || (!unknown && !tags.is_empty()))
+                    .then_some(matched != key.eq_ignore_ascii_case("excludeloadgametype"))
+            }
+            _ => None,
+        }
+    }
+
+    fn matches_tag(&self, tag: &str) -> Option<bool> {
+        match tag {
+            "mainline" | "classic" if !self.family.is_empty() => {
+                Some(self.family.eq_ignore_ascii_case(tag))
+            }
+            "standard" if !self.game.is_empty() => Some(!self.game.eq_ignore_ascii_case("camelot")),
+            "plunderstorm" | "wowhack" => Some(false),
+            "vanilla" | "tbc" | "wrath" | "cata" | "mists" | "camelot" if !self.game.is_empty() => {
+                Some(self.game.eq_ignore_ascii_case(tag))
+            }
+            _ => None,
+        }
+    }
+
+    fn target(&self, raw: &str) -> (String, LoadStatus) {
+        let mut path = raw.trim();
+        let mut status = LoadStatus::Loaded;
+        while let Some((prefix, tail)) = path
+            .strip_suffix(']')
+            .and_then(|value| value.rsplit_once('['))
+        {
+            if !prefix.ends_with(char::is_whitespace) {
+                break;
+            }
+            let (key, value) = tail
+                .split_once(|c: char| c == ':' || c.is_whitespace())
+                .unwrap_or((tail, ""));
+            match self.condition(key, value.trim_start_matches(':')) {
+                Some(false) => status = LoadStatus::Excluded,
+                None if status != LoadStatus::Excluded => status = LoadStatus::Unresolved,
+                _ => {}
+            }
+            path = prefix.trim_end();
+        }
+        let mut path = path.to_owned();
+        for (placeholder, value) in [("[Family]", &self.family), ("[Game]", &self.game)] {
+            if path.contains(placeholder) && !value.is_empty() {
+                path = path.replace(placeholder, value);
+            }
+        }
+        if status == LoadStatus::Loaded && path.contains(['[', ']']) {
+            status = LoadStatus::Unresolved;
+        }
+        (path, status)
+    }
+}
+
+/// Outcome of an individual load edge, including duplicate attempts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadStatus {
+    Loaded,
+    Duplicate,
+    Cycle,
+    Missing,
+    OptionalMissing,
+    Excluded,
+    Unresolved,
+}
+
+/// Original directive and its resolved target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoadTrace {
+    pub from: String,
+    pub line: usize,
+    pub requested: String,
+    pub target: String,
+    pub status: LoadStatus,
+}
+
+/// Action in the effective execution order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum LoadStep {
+    Lua(String),
+    Inline { path: String, script: usize },
+}
+
+/// Ordered files and inline code with a trace for every attempt.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoadClosure {
+    pub files: Vec<String>,
+    pub steps: Vec<LoadStep>,
+    pub trace: Vec<LoadTrace>,
+    pub xml: BTreeMap<String, XmlDocument>,
+}
+
+/// Locate an include relative to its owner without leaving the indexed input root.
+pub fn relative_path(owner: &str, requested: &str) -> Option<String> {
+    if requested.starts_with(['/', '\\']) || requested.contains([':', '\0']) {
+        return None;
+    }
+    let mut parts: Vec<_> = owner
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.split('/').collect())
+        .unwrap_or_default();
+    for part in requested.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+enum Work {
+    Load(LoadTrace),
+    Finish(String),
+    Inline { path: String, script: usize },
+}
+
+/// Resolve TOC dependencies and XML includes with cycle and duplicate evidence.
+pub fn load_closure(
+    root: &str,
+    documents: &BTreeMap<String, Document>,
+    context: &LoadContext,
+) -> LoadClosure {
+    let paths: BTreeMap<_, _> = documents
+        .keys()
+        .map(|path| (path.to_ascii_lowercase(), path.as_str()))
+        .collect();
+    let mut manifests = BTreeMap::<String, Vec<&str>>::new();
+    for path in documents
+        .keys()
+        .filter(|name| name.to_ascii_lowercase().ends_with(".toc"))
+    {
+        let name = path.rsplit('/').nth(1).unwrap_or_else(|| {
+            path.rsplit_once('.')
+                .map_or(path.as_str(), |(stem, _)| stem)
+        });
+        manifests
+            .entry(name.to_ascii_lowercase())
+            .or_default()
+            .push(path);
+    }
+    let mut result = LoadClosure::default();
+    let (mut active, mut seen) = (BTreeSet::new(), BTreeSet::new());
+    let mut work = vec![Work::Load(LoadTrace {
+        from: String::new(),
+        line: 1,
+        requested: root.into(),
+        target: root.into(),
+        status: LoadStatus::Loaded,
+    })];
+    while let Some(item) = work.pop() {
+        let mut trace = match item {
+            Work::Finish(path) => {
+                active.remove(&path);
+                continue;
+            }
+            Work::Inline { path, script } => {
+                result.steps.push(LoadStep::Inline { path, script });
+                continue;
+            }
+            Work::Load(trace) => trace,
+        };
+        let resolved = paths.get(&trace.target.to_ascii_lowercase()).copied();
+        if trace.status == LoadStatus::Loaded {
+            trace.status = match resolved {
+                Some(path) if active.contains(path) => LoadStatus::Cycle,
+                Some(path) if seen.contains(path) => LoadStatus::Duplicate,
+                Some(_) => LoadStatus::Loaded,
+                None => LoadStatus::Missing,
+            };
+        }
+        if let Some(path) = resolved {
+            trace.target = path.into();
+        }
+        let path = trace.target.clone();
+        let status = trace.status;
+        result.trace.push(trace);
+        if status != LoadStatus::Loaded {
+            continue;
+        }
+        let Some(document) = documents.get(&path) else {
+            continue;
+        };
+        active.insert(path.clone());
+        seen.insert(path.clone());
+        result.files.push(path.clone());
+        work.push(Work::Finish(path.clone()));
+        let edge = |load: &Load| {
+            let (target, mut status) = context.target(&load.path);
+            let target = relative_path(&path, &target).unwrap_or_else(|| {
+                if status == LoadStatus::Loaded {
+                    status = LoadStatus::Unresolved;
+                }
+                target
+            });
+            Work::Load(LoadTrace {
+                from: path.clone(),
+                line: load.line,
+                requested: load.path.clone(),
+                target,
+                status,
+            })
+        };
+        match path
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "toc" => {
+                let toc = parse_toc(document);
+                work.extend(toc.loads.iter().rev().map(edge));
+                for (deps, missing) in [
+                    (&toc.optional_dependencies, LoadStatus::OptionalMissing),
+                    (&toc.dependencies, LoadStatus::Missing),
+                ] {
+                    for dep in deps.iter().rev() {
+                        let (name, mut status) = context.target(&dep.path);
+                        let mut target = name.as_str();
+                        if status == LoadStatus::Loaded {
+                            match manifests.get(&name.to_ascii_lowercase()) {
+                                Some(paths) => match choose_manifest(paths, &name, context) {
+                                    Some(manifest) => target = manifest,
+                                    None => status = LoadStatus::Unresolved,
+                                },
+                                None => status = missing,
+                            }
+                        };
+                        work.push(Work::Load(LoadTrace {
+                            from: path.clone(),
+                            line: dep.line,
+                            requested: dep.path.clone(),
+                            target: target.into(),
+                            status,
+                        }));
+                    }
+                }
+            }
+            "xml" => {
+                let xml = parse_xml(document);
+                work.extend(xml.order.iter().rev().map(|step| match *step {
+                    XmlStep::Load(i) => edge(&xml.loads[i]),
+                    XmlStep::Inline(script) => Work::Inline {
+                        path: path.clone(),
+                        script,
+                    },
+                }));
+                result.xml.insert(path, xml);
+            }
+            "lua" => result.steps.push(LoadStep::Lua(path)),
+            _ => {}
+        }
+    }
+    result
+}
+
+fn choose_manifest<'a>(paths: &[&'a str], addon: &str, context: &LoadContext) -> Option<&'a str> {
+    [&context.game, &context.family]
+        .into_iter()
+        .filter(|tag| !tag.is_empty())
+        .map(|tag| format!("{addon}_{tag}.toc"))
+        .chain(std::iter::once(format!("{addon}.toc")))
+        .find_map(|name| {
+            paths.iter().copied().find(|path| {
+                path.rsplit('/')
+                    .next()
+                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(&name))
+            })
+        })
+}

@@ -3,3 +3,22 @@ name = "lychee-source"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+aho-corasick = "1"
+blake3 = "1"
+fst = "0.4"
+lychee-core = { path = "../lychee-core" }
+lychee-wow-lua = { path = "../lychee-wow-lua" }
+memchr = "2"
+memmap2 = "0.9"
+rayon = "1"
+regex = "1"
+rkyv = "0.8"
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
