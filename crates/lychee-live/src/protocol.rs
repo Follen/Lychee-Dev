@@ -209,6 +209,26 @@ pub struct Receipt {
     pub report: Option<Value>,
 }
 
+impl Receipt {
+    /// Verify that the receipt belongs to this connection and has the expected report body.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid data for a different connection, ticket or mismatched body.
+    pub fn validate_for(&self, connection: &Connection, ticket: &Token) -> io::Result<()> {
+        let head = &self.head;
+        if &head.ticket != ticket
+            || head.runtime != connection.runtime
+            || head.owner != connection.owner.as_str()
+            || head.fence != connection.fence
+            || (head.state == ReceiptState::Reported) != self.report.is_some()
+        {
+            return Err(invalid("receipt connection, ticket or body mismatch"));
+        }
+        Ok(())
+    }
+}
+
 /// Read-only access that never requires a slot or an input driver.
 pub trait Mailbox {
     fn input(&self) -> io::Result<Option<InputSample>>;

@@ -2658,13 +2658,22 @@ dependencies = [
 name = "lychee-cli"
 version = "3.2.10"
 dependencies = [
+ "arrow",
+ "bytes",
  "clap",
  "jsonschema",
  "lychee-core",
+ "lychee-data",
+ "lychee-live",
  "lychee-publish",
+ "lychee-source",
+ "lychee-wow-lua",
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
 ]
 
 [[package]]

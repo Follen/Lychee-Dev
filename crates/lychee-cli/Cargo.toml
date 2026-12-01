@@ -10,15 +10,24 @@ path = "src/main.rs"
 
 [features]
 default = ["publish"]
-publish = ["dep:lychee-publish"]
+publish = ["dep:lychee-publish", "dep:url"]
 
 [dependencies]
 clap.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+bytes = "1"
+arrow = { version = "=60.1.0", default-features = false, features = ["json"] }
 lychee-core = { path = "../lychee-core" }
+lychee-source = { path = "../lychee-source" }
+lychee-wow-lua = { path = "../lychee-wow-lua" }
+lychee-data = { path = "../lychee-data" }
+lychee-live = { path = "../lychee-live" }
+url = { version = "2", optional = true }
 lychee-publish = { path = "../lychee-publish", optional = true }
 
 [dev-dependencies]
 jsonschema.workspace = true
+tempfile.workspace = true

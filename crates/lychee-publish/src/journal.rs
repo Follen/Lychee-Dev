@@ -253,7 +253,7 @@ fn stage_file(directory: &Path) -> Result<(PathBuf, File), PublishError> {
 }
 
 pub(crate) fn invalid_record() -> PublishError {
-    PublishError::Journal("invalid original publishing journal".into())
+    PublishError::Protocol("invalid original publishing journal".into())
 }
 
 fn journal_io(error: io::Error) -> PublishError {

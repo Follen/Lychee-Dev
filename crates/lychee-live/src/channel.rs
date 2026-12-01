@@ -7,7 +7,7 @@ use crate::{
     journal::{IntentState, Journal, JournalEntry, PublishedSlot},
     pending,
     protocol::{
-        AllowedKeyAction, Binding, Connection, InputSample, MAX_FENCE, Mailbox, Operation,
+        AllowedKeyAction, Binding, Connection, InputSample, MAX_FENCE, Mailbox, Operation, Receipt,
         ReceiptState, Request, SCHEMA, SLOT_COUNT, SlotEnvelope, Token,
     },
 };
@@ -140,11 +140,7 @@ impl<D: InputDriver> LiveChannel<'_, D> {
         let (guard, sample, binding, envelope, bytes) = match ready {
             Ok(ready) => ready,
             Err(error) => {
-                journal.transition(
-                    &request.ticket,
-                    IntentState::NotSent,
-                    Some(error.to_string()),
-                )?;
+                journal.not_sent(&request.ticket, &error)?;
                 return Ok(journal.entry(&request.ticket)?.clone());
             }
         };
@@ -171,11 +167,7 @@ impl<D: InputDriver> LiveChannel<'_, D> {
         })();
         if let Err(error) = preflight {
             // Publication hasn't been attempted, so this intent can still be retried safely.
-            journal.transition(
-                &request.ticket,
-                IntentState::NotSent,
-                Some(error.to_string()),
-            )?;
+            journal.not_sent(&request.ticket, &error)?;
             if new_lock {
                 lease.remove_lock(&claim)?;
             }
@@ -220,35 +212,21 @@ impl<D: InputDriver> LiveChannel<'_, D> {
         if !matches!(entry.state, IntentState::Submitted | IntentState::Uncertain) {
             return Ok(entry);
         }
-        self.input.verify(&self.connection.window)?;
-        let record = self.mailbox.receipt(&self.connection.runtime, ticket)?;
-        let reason = if let Some(receipt) = record {
-            let head = &receipt.head;
-            if &head.ticket != ticket
-                || head.runtime != self.connection.runtime
-                || head.owner != self.connection.owner.as_str()
-                || head.fence != self.connection.fence
-            {
-                return Err(invalid("receipt connection or ticket mismatch"));
-            }
-            if head.state != ReceiptState::Running {
-                if (head.state == ReceiptState::Reported) != receipt.report.is_some() {
-                    return Err(invalid("receipt body absent or unexpected"));
-                }
+        let reason = match readback(self.connection, &entry, self.mailbox, self.input)? {
+            Some(Readback::Receipt(receipt)) if receipt.head.state != ReceiptState::Running => {
                 journal.finish(ticket, receipt)?;
                 complete_cleanup(&lease, &mut journal, &entry)?;
                 return Ok(journal.entry(ticket)?.clone());
             }
-            "original deadline elapsed with a running receipt; execution outcome unknown"
-        } else if entry.reload
-            && self.input.now_millis() < entry.deadline_millis
-            && let Some(runtime) = self.replacement_runtime(entry.deadline_millis)?
-        {
-            journal.finish_reload(ticket, runtime)?;
-            complete_cleanup(&lease, &mut journal, &entry)?;
-            return Ok(journal.entry(ticket)?.clone());
-        } else {
-            "original deadline elapsed without a receipt; execution outcome unknown"
+            Some(Readback::RuntimeReplaced(runtime)) => {
+                journal.finish_reload(ticket, runtime)?;
+                complete_cleanup(&lease, &mut journal, &entry)?;
+                return Ok(journal.entry(ticket)?.clone());
+            }
+            Some(Readback::Receipt(_)) => {
+                "original deadline elapsed with a running receipt; execution outcome unknown"
+            }
+            None => "original deadline elapsed without a receipt; execution outcome unknown",
         };
         if self.input.now_millis() >= entry.deadline_millis {
             journal.transition(ticket, IntentState::Expired, Some(reason.into()))?;
@@ -364,34 +342,6 @@ impl<D: InputDriver> LiveChannel<'_, D> {
         Ok(())
     }
 
-    fn replacement_runtime(&self, deadline: u64) -> io::Result<Option<Token>> {
-        let connection = self.connection;
-        let Some(current) = self.mailbox.state()? else {
-            return Ok(None);
-        };
-        if current.runtime == connection.runtime
-            || current.schema != SCHEMA
-            || current.release != VERSION
-            || current.guid != connection.guid
-            || current.build != connection.build
-            || current.slots != SLOT_COUNT
-        {
-            return Ok(None);
-        }
-        let Some(sample) = self.mailbox.input()? else {
-            return Ok(None);
-        };
-        self.input.verify(&connection.window)?;
-        let now = self.input.now_millis();
-        Ok((now < deadline
-            && sample.fresh_at(now)
-            && sample.schema == SCHEMA
-            && sample.runtime == current.runtime
-            && sample.guid == current.guid
-            && sample.build == current.build)
-            .then_some(current.runtime))
-    }
-
     fn checked_input(&self, operation: &Operation) -> io::Result<InputSample> {
         self.input.verify(&self.connection.window)?;
         let sample = self
@@ -421,6 +371,70 @@ impl<D: InputDriver> LiveChannel<'_, D> {
         }
         Ok(sample)
     }
+}
+
+/// Evidence observed for the original ticket.
+#[derive(Debug)]
+pub enum Readback {
+    Receipt(Receipt),
+    RuntimeReplaced(Token),
+}
+
+/// Look up a receipt or verify a reload's replacement runtime without writing or sending input.
+///
+/// # Errors
+///
+/// Returns an error if the bound window or the mailbox evidence cannot be validated.
+pub fn readback(
+    connection: &Connection,
+    entry: &JournalEntry,
+    mailbox: &dyn Mailbox,
+    input: &impl InputDriver,
+) -> io::Result<Option<Readback>> {
+    input.verify(&connection.window)?;
+    if let Some(receipt) = mailbox.receipt(&connection.runtime, &entry.ticket)? {
+        receipt.validate_for(connection, &entry.ticket)?;
+        return Ok(Some(Readback::Receipt(receipt)));
+    }
+    if entry.is_reload() && input.now_millis() < entry.deadline_millis {
+        return Ok(
+            replacement_runtime(connection, entry.deadline_millis, mailbox, input)?
+                .map(Readback::RuntimeReplaced),
+        );
+    }
+    Ok(None)
+}
+
+fn replacement_runtime(
+    connection: &Connection,
+    deadline: u64,
+    mailbox: &dyn Mailbox,
+    input: &impl InputDriver,
+) -> io::Result<Option<Token>> {
+    let Some(current) = mailbox.state()? else {
+        return Ok(None);
+    };
+    if current.runtime == connection.runtime
+        || current.schema != SCHEMA
+        || current.release != VERSION
+        || current.guid != connection.guid
+        || current.build != connection.build
+        || current.slots != SLOT_COUNT
+    {
+        return Ok(None);
+    }
+    let Some(sample) = mailbox.input()? else {
+        return Ok(None);
+    };
+    input.verify(&connection.window)?;
+    let now = input.now_millis();
+    Ok((now < deadline
+        && sample.fresh_at(now)
+        && sample.schema == SCHEMA
+        && sample.runtime == current.runtime
+        && sample.guid == current.guid
+        && sample.build == current.build)
+        .then_some(current.runtime))
 }
 
 fn complete_cleanup(

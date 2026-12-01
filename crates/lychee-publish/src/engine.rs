@@ -373,7 +373,7 @@ pub fn validate_backup_output(
 }
 
 pub(crate) fn load_artifact(path: &Path, platform: PlatformId) -> Result<Artifact, PublishError> {
-    let info = fs::symlink_metadata(path).map_err(|_| artifact_error())?;
+    let info = fs::symlink_metadata(path).map_err(artifact_io)?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -398,7 +398,7 @@ pub(crate) fn load_artifact(path: &Path, platform: PlatformId) -> Result<Artifac
 }
 
 fn read_artifact(path: &Path, limit: u64) -> Result<Vec<u8>, PublishError> {
-    let file = File::open(path).map_err(|_| artifact_error())?;
+    let file = File::open(path).map_err(artifact_io)?;
     let metadata = file.metadata().map_err(|_| artifact_error())?;
     if !metadata.is_file() || metadata.len() > limit {
         return Err(artifact_error());
@@ -459,6 +459,10 @@ fn is_link(info: &fs::Metadata) -> bool {
     }
     #[cfg(not(windows))]
     info.is_symlink()
+}
+
+fn artifact_io(error: std::io::Error) -> PublishError {
+    PublishError::Capability(format!("artifact is unavailable ({})", error.kind()))
 }
 
 fn artifact_error() -> PublishError {

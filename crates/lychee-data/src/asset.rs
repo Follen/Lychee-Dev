@@ -7,8 +7,7 @@ use image::{ExtendedColorType, ImageEncoder};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io::BufWriter,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -257,31 +256,32 @@ pub fn export_texture(
         return Err(Error::Invalid("texture export dimensions"));
     }
     let path = lychee_core::safe_output_path(path, game_roots)?;
-    let mut out = BufWriter::new(fs::File::create(&path)?);
-    use std::io::Write;
-    match format {
-        ImageFormat::Png => image::codecs::png::PngEncoder::new(&mut out).write_image(
-            &texture.rgba,
-            texture.width,
-            texture.height,
-            ExtendedColorType::Rgba8,
-        )?,
-        ImageFormat::Webp => image::codecs::webp::WebPEncoder::new_lossless(&mut out).write_image(
-            &texture.rgba,
-            texture.width,
-            texture.height,
-            ExtendedColorType::Rgba8,
-        )?,
-        ImageFormat::Rgba => out.write_all(&texture.rgba)?,
-    }
-    out.flush()?;
+    lychee_core::replace_output(&path, |out| -> Result<()> {
+        match format {
+            ImageFormat::Png => image::codecs::png::PngEncoder::new(&mut *out).write_image(
+                &texture.rgba,
+                texture.width,
+                texture.height,
+                ExtendedColorType::Rgba8,
+            )?,
+            ImageFormat::Webp => image::codecs::webp::WebPEncoder::new_lossless(&mut *out)
+                .write_image(
+                    &texture.rgba,
+                    texture.width,
+                    texture.height,
+                    ExtendedColorType::Rgba8,
+                )?,
+            ImageFormat::Rgba => out.write_all(&texture.rgba)?,
+        }
+        Ok(())
+    })?;
     Ok(path)
 }
 
 /// Export unmodified bytes outside every supplied game root.
 pub fn export_raw(bytes: &[u8], path: &Path, game_roots: &[PathBuf]) -> Result<PathBuf> {
     let path = lychee_core::safe_output_path(path, game_roots)?;
-    fs::write(&path, bytes)?;
+    lychee_core::replace_output(&path, |file| file.write_all(bytes))?;
     Ok(path)
 }
 

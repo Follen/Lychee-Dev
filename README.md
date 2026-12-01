@@ -3,9 +3,9 @@
 Lychee Dev helps addon authors work with World of Warcraft client data, UI source,
 and a local Lua workbench.
 
-This branch starts the Rust implementation. The CLI can list supported products and
-describe its command contracts offline. Domain commands show which phase will
-implement them.
+The Rust CLI covers pinned UI source, local and CDN game data, texture and video
+exports, Live v2 workbench operations, and add-on publishing. Use
+`--no-default-features` when building or installing to omit publishing.
 
 ## Build or install
 

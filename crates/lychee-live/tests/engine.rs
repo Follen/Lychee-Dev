@@ -7,7 +7,7 @@ use lychee_live::{
     doctor::{
         Discovery, DoctorRequest, DoctorTarget, Inventory, Owner, ProcessImage, Severity, doctor,
     },
-    journal::IntentState,
+    journal::{IntentState, NotSentCode},
     memory::locate_mailbox,
     protocol::{
         AllowedKeyAction, Bootstrap, Connection, Diagnostic, InputSample, Mailbox, MailboxState,
@@ -268,6 +268,7 @@ fn audit_input_that_ages_after_quiet_wait_never_publishes() {
             })
             .unwrap();
         assert!(aged.get());
+        assert_eq!(result.not_sent_code, Some(NotSentCode::Pending));
         assert!(env.installation().slots().unwrap().occupied.is_empty());
         assert!(env.installation().connection_lock().unwrap().is_none());
         assert!(env.input.events().is_empty());

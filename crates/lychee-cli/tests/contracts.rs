@@ -68,15 +68,40 @@ fn all_commands_have_valid_schemas() {
     paths.sort_unstable();
     let mut expected = vec![
         "asset",
+        "asset export",
         "data",
+        "data build-info",
+        "data db2",
+        "data graph",
+        "data listfile",
+        "data sql",
         "describe",
         "live",
+        "live doctor",
+        "live exec",
+        "live recover",
+        "live reload",
+        "live status",
         "products",
         "source",
+        "source build",
+        "source context",
+        "source diff",
+        "source export-defs",
+        "source inspect",
         "source query",
+        "source refs",
+        "source validate",
     ];
     if cfg!(feature = "publish") {
-        expected.insert(5, "publish");
+        expected.extend([
+            "publish",
+            "publish delete",
+            "publish plan",
+            "publish run",
+            "publish status",
+        ]);
+        expected.sort_unstable();
     }
     assert_eq!(paths, expected);
     assert_eq!(summary["data"]["products"].as_array().unwrap().len(), 6);
@@ -108,37 +133,48 @@ fn all_commands_have_valid_schemas() {
         let response = envelope(&args, 0);
         let detail = &response["data"];
         assert_eq!(detail["command"]["path"], path);
-        assert_eq!(detail["command"]["mutating"], false);
+        assert_eq!(detail["command"]["implemented"], true);
+        assert_eq!(
+            detail["command"]["mutating"],
+            matches!(
+                path,
+                "asset export"
+                    | "live doctor"
+                    | "live exec"
+                    | "live reload"
+                    | "source build"
+                    | "source export-defs"
+                    | "publish delete"
+                    | "publish run"
+                    | "publish status"
+            )
+        );
         for key in ["input_schema", "output_schema"] {
             assert!(detail[key].is_object(), "{path} {key}");
             jsonschema::meta::validate(&detail[key])
                 .unwrap_or_else(|error| panic!("{path} {key}: {error}"));
         }
-        let output = jsonschema::validator_for(&detail["output_schema"]).unwrap();
-        let examples = detail["examples"].as_array().unwrap();
-        assert_eq!(examples.len(), 2);
-        for example in examples {
-            let example = example.as_str().unwrap();
-            let args: Vec<_> = example
-                .strip_prefix("lycheedev ")
-                .unwrap()
-                .split_whitespace()
-                .collect();
-            let expected_exit = if !detail["command"]["implemented"].as_bool().unwrap()
-                && !args.contains(&"--help")
-            {
-                3
-            } else {
-                0
-            };
-            if args.contains(&"--help") {
-                assert!(invoke(&args).status.success(), "{example}");
-            } else {
-                output
-                    .validate(&envelope(&args, expected_exit))
-                    .unwrap_or_else(|error| panic!("{example}: {error}"));
+        if let Some(files) = detail["file_schemas"].as_object() {
+            for (name, schema) in files {
+                jsonschema::meta::validate(schema)
+                    .unwrap_or_else(|error| panic!("{path} {name}: {error}"));
             }
         }
+        let validator = jsonschema::validator_for(&detail["output_schema"]).unwrap();
+        let examples = detail["examples"].as_array().unwrap();
+        assert_eq!(examples.len(), 2);
+        assert!(examples.iter().all(|example| {
+            example
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("lycheedev {path}"))
+        }));
+        let mut args: Vec<_> = path.split_whitespace().collect();
+        if args.len() == 1 {
+            validator.validate(&envelope(&args, 0)).unwrap();
+        }
+        args.push("--help");
+        assert!(invoke(&args).status.success(), "{args:?}");
     }
 }
 
@@ -184,6 +220,8 @@ fn minimal_md_gate() {
 fn command_and_product_errors_use_envelopes() {
     for (args, hint) in [
         (&["prodcts"][..], "products"),
+        (&["live", "doctr"][..], "doctor"),
+        (&["asset", "export", "--outpt", "path"][..], "--output"),
         (&["describe", "source", "qery"][..], "source query"),
         (&["products", "--resolv", "titan"][..], "--resolve"),
         (&["products", "--hlep"][..], "--help"),
@@ -203,6 +241,13 @@ fn command_and_product_errors_use_envelopes() {
     }
 }
 
+#[cfg(not(feature = "publish"))]
+#[test]
+fn publishing_is_absent_without_its_feature() {
+    envelope(&["publish"], 2);
+    envelope(&["describe", "publish"], 2);
+}
+
 #[test]
 fn release_version_matches_binary() {
     let version: Value =
@@ -214,4 +259,199 @@ fn release_version_matches_binary() {
         String::from_utf8(output.stdout).unwrap().trim(),
         format!("lycheedev {}", version["version"].as_str().unwrap())
     );
+}
+
+#[test]
+fn input_schemas_enforce_argument_groups() {
+    use serde_json::json;
+
+    let cases = [
+        (
+            "source build",
+            vec![
+                (
+                    json!({"repo":"missing.git","output":"index"}),
+                    vec!["--repo", "missing.git", "--output", "index"],
+                    false,
+                ),
+                (
+                    json!({"repo":"missing.git","output":"index","commit":"abc","product":"retail"}),
+                    vec![
+                        "--repo",
+                        "missing.git",
+                        "--output",
+                        "index",
+                        "--commit",
+                        "abc",
+                        "--product",
+                        "retail",
+                    ],
+                    false,
+                ),
+                (
+                    json!({"repo":"missing.git","output":"index","commit":"abc"}),
+                    vec![
+                        "--repo",
+                        "missing.git",
+                        "--output",
+                        "index",
+                        "--commit",
+                        "abc",
+                    ],
+                    true,
+                ),
+            ],
+        ),
+        (
+            "data build-info",
+            vec![
+                (json!({}), vec![], false),
+                (
+                    json!({"client":"missing-client"}),
+                    vec!["--client", "missing-client"],
+                    true,
+                ),
+            ],
+        ),
+        (
+            "data db2",
+            vec![
+                (
+                    json!({"dbd":"missing.dbd"}),
+                    vec!["--dbd", "missing.dbd"],
+                    false,
+                ),
+                (
+                    json!({"dbd":"missing.dbd","file_id":1}),
+                    vec!["--dbd", "missing.dbd", "--file-id", "1"],
+                    false,
+                ),
+                (
+                    json!({"dbd":"missing.dbd","file":"missing.db2"}),
+                    vec!["--dbd", "missing.dbd", "--file", "missing.db2"],
+                    true,
+                ),
+            ],
+        ),
+        (
+            "asset export",
+            vec![
+                (
+                    json!({"output":"badge.png","file":"missing.blp","frame":0}),
+                    vec![
+                        "--output",
+                        "badge.png",
+                        "--file",
+                        "missing.blp",
+                        "--frame",
+                        "0",
+                    ],
+                    false,
+                ),
+                (
+                    json!({"output":"badge.png","file_id":1}),
+                    vec!["--output", "badge.png", "--file-id", "1"],
+                    false,
+                ),
+                (
+                    json!({"output":"badge.png","file_id":1,"client":"missing-client"}),
+                    vec![
+                        "--output",
+                        "badge.png",
+                        "--file-id",
+                        "1",
+                        "--client",
+                        "missing-client",
+                    ],
+                    true,
+                ),
+            ],
+        ),
+        (
+            "data sql",
+            vec![
+                (
+                    json!({"dbd":"missing.dbd","text":"SELECT 1","table_file_id":[],"client":"missing-client"}),
+                    vec![
+                        "--dbd",
+                        "missing.dbd",
+                        "--client",
+                        "missing-client",
+                        "SELECT 1",
+                    ],
+                    false,
+                ),
+                (
+                    json!({"dbd":"missing.dbd","text":"SELECT 1","db2":"missing.db2"}),
+                    vec!["--dbd", "missing.dbd", "--db2", "missing.db2", "SELECT 1"],
+                    true,
+                ),
+            ],
+        ),
+        (
+            "data graph",
+            vec![
+                (
+                    json!({"dbd":"missing.dbd","db2":"missing.db2","table":"A"}),
+                    vec![
+                        "--dbd",
+                        "missing.dbd",
+                        "--db2",
+                        "missing.db2",
+                        "--table",
+                        "A",
+                    ],
+                    false,
+                ),
+                (
+                    json!({"dbd":"missing.dbd","db2":"missing.db2","table":"A","id":1,"search":"A"}),
+                    vec![
+                        "--dbd",
+                        "missing.dbd",
+                        "--db2",
+                        "missing.db2",
+                        "--table",
+                        "A",
+                        "--id",
+                        "1",
+                        "--search",
+                        "A",
+                    ],
+                    false,
+                ),
+                (
+                    json!({"dbd":"missing.dbd","db2":"missing.db2","table":"A","id":1}),
+                    vec![
+                        "--dbd",
+                        "missing.dbd",
+                        "--db2",
+                        "missing.db2",
+                        "--table",
+                        "A",
+                        "--id",
+                        "1",
+                    ],
+                    true,
+                ),
+            ],
+        ),
+        (
+            "live doctor",
+            vec![(json!({"fix":true}), vec!["--fix"], false)],
+        ),
+    ];
+    for (path, cases) in cases {
+        let words: Vec<_> = path.split_whitespace().collect();
+        let response = envelope(&[&["describe"], words.as_slice()].concat(), 0);
+        let validator = jsonschema::validator_for(&response["data"]["input_schema"]).unwrap();
+        for (input, flags, valid) in cases {
+            assert_eq!(validator.is_valid(&input), valid, "{path}: {input}");
+            let output = invoke(&[words.as_slice(), flags.as_slice()].concat());
+            assert_eq!(
+                output.status.code() != Some(2),
+                valid,
+                "{path}: {flags:?} {output:?}"
+            );
+        }
+    }
 }

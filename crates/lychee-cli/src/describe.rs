@@ -1,10 +1,17 @@
+use std::collections::BTreeMap;
+
 use clap::CommandFactory;
 use lychee_core::{Envelope, ExitCode, ProductCatalog, ProductId, ProductSpec};
-use schemars::{JsonSchema, schema_for};
+use schemars::{JsonSchema, Schema, schema_for};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::{Cli, DescribeInput, NoInput, ProductsInput, SourceInput};
+use crate::data::{AssetCommand, DataCommand};
+use crate::live::LiveCommand;
+#[cfg(feature = "publish")]
+use crate::publish::PublishCommand;
+use crate::source::SourceCommand;
+use crate::{Cli, DescribeInput, ProductsInput};
 
 #[derive(Serialize, JsonSchema)]
 #[serde(untagged)]
@@ -52,33 +59,46 @@ pub(crate) struct Detail {
     command: CommandSummary,
     input_schema: Value,
     output_schema: Value,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    file_schemas: BTreeMap<&'static str, Value>,
     examples: [&'static str; 2],
 }
 
 pub(crate) struct Contract {
     path: &'static str,
-    pub(crate) phase: Option<u8>,
+    mutating: bool,
     schemas: fn() -> (Value, Value),
+    file_schemas: fn() -> BTreeMap<&'static str, Value>,
     examples: [&'static str; 2],
 }
 
 impl Contract {
-    const fn new<I: JsonSchema, O: JsonSchema>(
+    pub(crate) const fn new<I: JsonSchema, O: JsonSchema>(
         path: &'static str,
-        phase: Option<u8>,
+        mutating: bool,
         examples: [&'static str; 2],
     ) -> Self {
         Self {
             path,
-            phase,
+            mutating,
             schemas: || {
                 (
                     schema_for!(I).to_value(),
                     schema_for!(Envelope<O>).to_value(),
                 )
             },
+            file_schemas: BTreeMap::new,
             examples,
         }
+    }
+
+    #[cfg(feature = "publish")]
+    pub(crate) const fn with_files(
+        mut self,
+        schemas: fn() -> BTreeMap<&'static str, Value>,
+    ) -> Self {
+        self.file_schemas = schemas;
+        self
     }
 
     fn summary(&self, tree: &clap::Command) -> CommandSummary {
@@ -92,8 +112,8 @@ impl Contract {
                 .and_then(clap::Command::get_about)
                 .map(ToString::to_string)
                 .unwrap_or_default(),
-            mutating: false,
-            implemented: self.phase.is_none(),
+            mutating: self.mutating,
+            implemented: true,
         }
     }
 
@@ -103,60 +123,65 @@ impl Contract {
             command: self.summary(&Cli::command()),
             input_schema,
             output_schema,
+            file_schemas: (self.file_schemas)(),
             examples: self.examples,
         }
     }
 }
 
-const CONTRACTS: &[Contract] = &[
-    Contract::new::<DescribeInput, Description>(
-        "describe",
-        None,
-        ["lycheedev describe", "lycheedev describe products"],
-    ),
-    Contract::new::<ProductsInput, ProductOutput>(
-        "products",
-        None,
-        ["lycheedev products", "lycheedev products --resolve 时光服"],
-    ),
-    Contract::new::<SourceInput, ()>(
-        "source",
-        Some(2),
-        ["lycheedev source", "lycheedev source --help"],
-    ),
-    Contract::new::<NoInput, ()>(
-        "source query",
-        Some(2),
-        ["lycheedev source query", "lycheedev source query --help"],
-    ),
-    Contract::new::<NoInput, ()>("data", Some(3), ["lycheedev data", "lycheedev data --help"]),
-    Contract::new::<NoInput, ()>(
-        "asset",
-        Some(3),
-        ["lycheedev asset", "lycheedev asset --help"],
-    ),
-    Contract::new::<NoInput, ()>("live", Some(4), ["lycheedev live", "lycheedev live --help"]),
+const CONTRACTS: &[&[Contract]] = &[
+    &[
+        Contract::new::<DescribeInput, Description>(
+            "describe",
+            false,
+            ["lycheedev describe", "lycheedev describe products"],
+        ),
+        Contract::new::<ProductsInput, ProductOutput>(
+            "products",
+            false,
+            ["lycheedev products", "lycheedev products --resolve 时光服"],
+        ),
+    ],
+    SourceCommand::CONTRACTS,
+    DataCommand::CONTRACTS,
+    AssetCommand::CONTRACTS,
+    LiveCommand::CONTRACTS,
     #[cfg(feature = "publish")]
-    Contract::new::<NoInput, ()>(
-        "publish",
-        Some(5),
-        ["lycheedev publish", "lycheedev publish --help"],
-    ),
+    PublishCommand::CONTRACTS,
 ];
 
+fn contracts() -> impl Iterator<Item = &'static Contract> {
+    CONTRACTS.iter().flat_map(|group| group.iter())
+}
+
 pub(crate) fn find(path: &str) -> Option<&'static Contract> {
-    CONTRACTS.iter().find(|contract| contract.path == path)
+    contracts().find(|contract| contract.path == path)
 }
 
 pub(crate) fn paths() -> Vec<&'static str> {
-    CONTRACTS.iter().map(|contract| contract.path).collect()
+    contracts().map(|contract| contract.path).collect()
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct Group {
+    commands: Vec<CommandSummary>,
+}
+
+pub(crate) fn group(path: &str) -> Group {
+    let tree = Cli::command();
+    let prefix = format!("{path} ");
+    Group {
+        commands: contracts()
+            .filter(|command| command.path.starts_with(&prefix))
+            .map(|command| command.summary(&tree))
+            .collect(),
+    }
 }
 
 pub(crate) fn catalog() -> Catalog {
     let tree = Cli::command();
     Catalog {
-        commands: CONTRACTS
-            .iter()
+        commands: contracts()
             .map(|contract| contract.summary(&tree))
             .collect(),
         exit_codes: ExitCode::ALL
@@ -175,4 +200,13 @@ pub(crate) fn catalog() -> Catalog {
             })
             .collect(),
     }
+}
+
+/// A condition only matches when the argument is present and non-null.
+pub(crate) fn argument(name: &str) -> Value {
+    json!({"required": [name], "properties": {(name): {"not": {"type": "null"}}}})
+}
+
+pub(crate) fn exclusive_arguments(schema: &mut Schema, left: &str, right: &str) {
+    schema.insert("oneOf".into(), json!([argument(left), argument(right)]));
 }

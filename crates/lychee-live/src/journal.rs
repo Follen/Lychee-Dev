@@ -43,11 +43,43 @@ pub struct JournalEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_evidence: Option<RecoveryEvidence>,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_sent_code: Option<NotSentCode>,
     pub cleanup_error: Option<String>,
     request_digest: String,
     pub(crate) slot: Option<PublishedSlot>,
     #[serde(default)]
     pub(crate) reload: bool,
+}
+
+impl JournalEntry {
+    /// Whether the original operation requested a runtime reload.
+    pub fn is_reload(&self) -> bool {
+        self.reload
+    }
+}
+
+/// The class of a failure before any input was submitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NotSentCode {
+    InvalidArgs,
+    InvalidData,
+    CapabilityOrEnv,
+    Pending,
+    Cancelled,
+}
+
+impl From<io::ErrorKind> for NotSentCode {
+    fn from(kind: io::ErrorKind) -> Self {
+        match kind {
+            io::ErrorKind::InvalidInput => Self::InvalidArgs,
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => Self::InvalidData,
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Self::Pending,
+            io::ErrorKind::Interrupted => Self::Cancelled,
+            _ => Self::CapabilityOrEnv,
+        }
+    }
 }
 
 /// An observation that can settle a reload when its old mailbox has retired.
@@ -154,6 +186,7 @@ impl Journal {
                 receipt: None,
                 recovery_evidence: None,
                 reason: None,
+                not_sent_code: None,
                 cleanup_error: None,
                 request_digest: digest,
                 slot: None,
@@ -177,6 +210,11 @@ impl Journal {
     pub(crate) fn prepare(&mut self, ticket: &Token, slot: PublishedSlot) -> io::Result<()> {
         self.entry_mut(ticket)?.slot = Some(slot);
         self.transition(ticket, IntentState::Sending, None)
+    }
+
+    pub(crate) fn not_sent(&mut self, ticket: &Token, error: &io::Error) -> io::Result<()> {
+        self.entry_mut(ticket)?.not_sent_code = Some(error.kind().into());
+        self.transition(ticket, IntentState::NotSent, Some(error.to_string()))
     }
 
     pub(crate) fn transition(

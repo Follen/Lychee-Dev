@@ -2,7 +2,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug)]
@@ -46,10 +46,8 @@ pub fn safe_output_path(
     forbidden_game_roots: &[PathBuf],
 ) -> Result<PathBuf, PathSafetyError> {
     let destination = resolve(candidate)?;
-    let destination_ids: Vec<FileIdentity> = destination
-        .ancestors()
-        .filter_map(file_identity)
-        .collect();
+    let destination_ids: Vec<FileIdentity> =
+        destination.ancestors().filter_map(file_identity).collect();
     for root in forbidden_game_roots {
         let root = resolve(root)?;
         let mut destination_parts = destination.components();
@@ -254,6 +252,33 @@ fn file_identity(path: &Path) -> Option<FileIdentity> {
         volume: meta.dev(),
         index: meta.ino(),
     })
+}
+
+/// Write and sync a unique sibling before atomically replacing a validated destination.
+///
+/// # Errors
+///
+/// Returns a write or filesystem error if the output cannot be staged or published.
+pub fn replace_output<E: From<io::Error>>(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&mut fs::File>) -> Result<(), E>,
+) -> Result<(), E> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output requires a parent directory",
+        )
+    })?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = BufWriter::new(staged.as_file_mut());
+        write(&mut writer)?;
+        writer.flush()?;
+    }
+    staged.as_file().sync_all()?;
+    // persist replaces the directory entry on Windows and Unix, including hard links.
+    staged.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 #[cfg(test)]

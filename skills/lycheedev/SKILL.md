@@ -16,8 +16,7 @@ command catalog before choosing a domain or assembling a command.
    side effects, implementation status, and examples.
 3. Resolve colloquial server names through the products command. Carry the
    returned product ID into later commands.
-4. Use the command's schema and examples to assemble its arguments. If a command
-   is marked unimplemented, report the missing capability.
+4. Use the command's schema and examples to assemble its arguments.
 5. Read the JSON result and the process exit status. Use returned hints to
    correct invalid arguments. Preserve any partial coverage in your report.
 
