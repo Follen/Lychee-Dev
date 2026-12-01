@@ -1,0 +1,221 @@
+<#
+.SYNOPSIS
+    Runs TLC model checking across all TLA+ specifications in formal/ plus exit-12
+    negative mutation proofs to prove every invariant catches real broken variants.
+#>
+[CmdletBinding()]
+param(
+    [string]$TlaJar = "",
+    [switch]$SkipMutations
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$FormalDir = Join-Path $RepoRoot "formal"
+
+if (-not $TlaJar) {
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA "lycheedev\tools\tla2tools.jar"),
+        (Join-Path $env:LOCALAPPDATA "wewe\tools\tla2tools.jar")
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path $c) { $TlaJar = $c; break }
+    }
+}
+if (-not $TlaJar -or -not (Test-Path $TlaJar)) {
+    throw "tla2tools.jar not found. Install it to $env:LOCALAPPDATA\lycheedev\tools\tla2tools.jar or pass -TlaJar <path>."
+}
+
+$TmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("lychee-tlc-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+New-Item -ItemType Directory -Force -Path $TmpRoot | Out-Null
+
+try {
+    $specs = Get-ChildItem -Path $FormalDir -Filter "*.tla" | Sort-Object Name
+    if ($specs.Count -eq 0) { throw "No .tla specs found in $FormalDir" }
+
+    Write-Host "=== Running TLC on $($specs.Count) TLA+ specifications ==="
+    foreach ($spec in $specs) {
+        $base = [System.IO.Path]::GetFileNameWithoutExtension($spec.Name)
+        $cfg = Join-Path $FormalDir "$base.cfg"
+        if (-not (Test-Path $cfg)) { throw "Missing config $cfg" }
+        $meta = Join-Path $TmpRoot "clean-$base"
+        $out = & java -XX:+UseParallelGC -cp $TlaJar tlc2.TLC -workers auto -metadir $meta -config $cfg $spec.FullName 2>&1
+        $code = $LASTEXITCODE
+        $distinctLine = ($out | Select-String "distinct states found" | Select-Object -Last 1).Line
+        if ($code -ne 0) {
+            Write-Host ($out -join "`n")
+            throw "TLC failed on $base (exit $code)"
+        }
+        Write-Host ("[PASS] {0,-24} | {1}" -f $base, $distinctLine)
+    }
+
+    if (-not $SkipMutations) {
+        Write-Host "`n=== Running Negative Mutation Proofs (each MUST fail with exit 12) ==="
+        $mutations = @(
+            @{
+                Name = "LiveV2Protocol"
+                Desc = "allow retrying an uncertain intent (replay bug)"
+                Find = "NoInFlightOp ==`n    \A x \in Ops : intentState[x] \notin {`"waiting`", `"sending`", `"submitted`", `"uncertain`"}"
+                Repl = "NoInFlightOp ==`n    \A x \in Ops : intentState[x] \notin {`"waiting`", `"sending`", `"submitted`"}"
+                ExtraFind = 'intentState[o] \in {"none", "not_sent"}'
+                ExtraRepl = 'intentState[o] \in {"none", "not_sent", "uncertain"}'
+                ExtraFind2 = "sendCount[activeOp] = 0"
+                ExtraRepl2 = "sendCount[activeOp] < 2"
+                Expect = "NoReplayOfSubmittedOrUncertain"
+            },
+            @{
+                Name = "LiveV2Protocol"
+                Desc = "do not rotate nextChallenge on execution (double exec bug)"
+                Find = "nextChallenge' = nextChallenge + 1"
+                Repl = "nextChallenge' = nextChallenge"
+                Expect = "SingleUseChallenge"
+            },
+            @{
+                Name = "LiveV2Protocol"
+                Desc = "send Esc fallback key (violates zero-Esc rule)"
+                Find = 'sentKey'' = "wake"'
+                Repl = 'sentKey'' = "esc"'
+                Expect = "ZeroEscapeZeroChat"
+            },
+            @{
+                Name = "LiveV2Protocol"
+                Desc = "forget to unhook keyboard listener on cancel"
+                Find = "CancelMidSendUncertain ==`n    /\ cliPhase = `"sending`"`n    /\ activeOp \in Ops`n    /\ cliPhase' = `"idle`"`n    /\ keysDown' = FALSE`n    /\ hookInstalled' = FALSE"
+                Repl = "CancelMidSendUncertain ==`n    /\ cliPhase = `"sending`"`n    /\ activeOp \in Ops`n    /\ cliPhase' = `"idle`"`n    /\ keysDown' = FALSE`n    /\ hookInstalled' = TRUE"
+                Expect = "NoOrphanKeyDownOrHook"
+            },
+            @{
+                Name = "LiveV2Protocol"
+                Desc = "doctor --fix tears down active connection lock"
+                Find = "doctorRan' = TRUE`n    /\ UNCHANGED <<cliPhase, keysDown, hookInstalled, sentKey, intentState,`n                   sendCount, activeOp, connActive"
+                Repl = "doctorRan' = TRUE`n    /\ connActive' = FALSE`n    /\ UNCHANGED <<cliPhase, keysDown, hookInstalled, sentKey, intentState,`n                   sendCount, activeOp"
+                Expect = "DoctorNonDestructive"
+            },
+            @{
+                Name = "PublishIdempotency"
+                Desc = "allow re-submitting unknown publish op (duplicate write bug)"
+                Find = 'opState[o] = "persisted"'
+                Repl = 'opState[o] \in {"persisted", "unknown"}'
+                Expect = "NoDuplicateRemoteWrite"
+            },
+            @{
+                Name = "PublishIdempotency"
+                Desc = "allow deleting a rejected op (violates terminal rejection)"
+                Find = "ExecuteDelete(o) ==`n    /\ opState[o] = `"verified`""
+                Repl = "ExecuteDelete(o) ==`n    /\ opState[o] \in {`"verified`", `"rejected`"}"
+                ExtraFind = "CheckDeleteRefsPass(o) ==`n    /\ opState[o] = `"verified`""
+                ExtraRepl = "CheckDeleteRefsPass(o) ==`n    /\ opState[o] \in {`"verified`", `"rejected`"}"
+                ExtraFind2 = "opState' = [opState EXCEPT ![o] = `"deleted`"]"
+                ExtraRepl2 = "opState' = [opState EXCEPT ![o] = IF opState[o] = `"rejected`" THEN `"rejected`" ELSE `"deleted`"]"
+                Expect = "RejectedNeverResumed"
+            },
+            @{
+                Name = "PublishIdempotency"
+                Desc = "delete without checking paginationValid"
+                Find = "CheckDeleteRefsBadPage(o) ==`n    /\ opState[o] = `"verified`"`n    /\ paginationValid' = [paginationValid EXCEPT ![o] = FALSE]`n    /\ refCheckPassed' = [refCheckPassed EXCEPT ![o] = FALSE]"
+                Repl = "CheckDeleteRefsBadPage(o) ==`n    /\ opState[o] = `"verified`"`n    /\ paginationValid' = [paginationValid EXCEPT ![o] = FALSE]`n    /\ refCheckPassed' = [refCheckPassed EXCEPT ![o] = TRUE]"
+                ExtraFind = "/\ paginationValid[o] = TRUE`n    /\ refCheckPassed[o] = TRUE"
+                ExtraRepl = "/\ refCheckPassed[o] = TRUE"
+                Expect = "NoUnverifiedDelete"
+            },
+            @{
+                Name = "PublishIdempotency"
+                Desc = "--plan mutates external IO state"
+                Find = "planRuns' = planRuns + 1`n    /\ UNCHANGED <<opState, remoteWrites, remoteDeletes, refCheckPassed, paginationValid, planTouchedIO>>"
+                Repl = "planRuns' = planRuns + 1`n    /\ planTouchedIO' = TRUE`n    /\ UNCHANGED <<opState, remoteWrites, remoteDeletes, refCheckPassed, paginationValid>>"
+                Expect = "PlanHasZeroSideEffects"
+            },
+            @{
+                Name = "AtomicIndexPublish"
+                Desc = "write directly to target path before verification (torn read bug)"
+                Find = "StartWriteTmp(w) ==`n    /\ writerPhase[w] = `"idle`"`n    /\ writerPhase' = [writerPhase EXCEPT ![w] = `"writing_tmp`"]`n    /\ tmpExists' = [tmpExists EXCEPT ![w] = TRUE]`n    /\ tmpComplete' = [tmpComplete EXCEPT ![w] = FALSE]`n    /\ UNCHANGED <<published, readerView>>"
+                Repl = "StartWriteTmp(w) ==`n    /\ writerPhase[w] = `"idle`"`n    /\ writerPhase' = [writerPhase EXCEPT ![w] = `"writing_tmp`"]`n    /\ tmpExists' = [tmpExists EXCEPT ![w] = TRUE]`n    /\ tmpComplete' = [tmpComplete EXCEPT ![w] = FALSE]`n    /\ published' = `"torn`"`n    /\ UNCHANGED <<readerView>>"
+                Expect = "PublishedNeverTorn"
+            },
+            @{
+                Name = "AtomicIndexPublish"
+                Desc = "abort without deleting temp file (temp leak bug)"
+                Find = "AbortWrite(w) ==`n    /\ writerPhase[w] \in {`"writing_tmp`", `"verified_tmp`"}`n    /\ writerPhase' = [writerPhase EXCEPT ![w] = `"aborted`"]`n    /\ tmpExists' = [tmpExists EXCEPT ![w] = FALSE]"
+                Repl = "AbortWrite(w) ==`n    /\ writerPhase[w] \in {`"writing_tmp`", `"verified_tmp`"}`n    /\ writerPhase' = [writerPhase EXCEPT ![w] = `"aborted`"]`n    /\ tmpExists' = [tmpExists EXCEPT ![w] = TRUE]"
+                Expect = "NoTempLeakWhenFinished"
+            },
+            @{
+                Name = "HotfixMerge"
+                Desc = "NotPublic erases base row instead of preserving prior (v7/v8/v9 bug)"
+                Find = "ELSE IF patchKind[id] = `"removed`" THEN 0`n               ELSE baseVal[id]"
+                Repl = "ELSE IF patchKind[id] \in {`"removed`", `"not_public`"} THEN 0`n               ELSE baseVal[id]"
+                Expect = "NotPublicPreservesPrior"
+            },
+            @{
+                Name = "HotfixMerge"
+                Desc = "emit duplicate IDs during streaming merge"
+                Find = "outIds' = IF resolved > 0 THEN Append(outIds, id) ELSE outIds"
+                Repl = "outIds' = IF resolved > 0 THEN Append(Append(outIds, id), id) ELSE outIds"
+                Expect = "StrictlyMonotonicIDs"
+            },
+            @{
+                Name = "SecretFlowSoundness"
+                Desc = "silently treat dynamic call result as clean (false negative bug)"
+                Find = 'valState'' = IF valState = "secret" THEN "secret" ELSE "unknown"'
+                Repl = 'valState'' = "clean"'
+                Expect = "NoSilentSecretDrop"
+            },
+            @{
+                Name = "SecretFlowSoundness"
+                Desc = "do not raise finding when unknown value reaches restricted sink"
+                Find = 'findingRaised'' = (findingRaised \/ valState \in {"secret", "unknown"})'
+                Repl = 'findingRaised'' = (findingRaised \/ valState = "secret")'
+                Expect = "NoFalseNegativeAtSink"
+            }
+        )
+
+        # Normalize line endings on match so LF/CRLF never causes false misses
+        $mutIndex = 0
+        foreach ($m in $mutations) {
+            $mutIndex++
+            $origTla = Join-Path $FormalDir "$($m.Name).tla"
+            $origCfg = Join-Path $FormalDir "$($m.Name).cfg"
+            $content = ([System.IO.File]::ReadAllText($origTla)) -replace "`r`n", "`n"
+            if (-not $content.Contains($m.Find)) {
+                throw "Mutation #$mutIndex ($($m.Name) - $($m.Desc)) pattern not found!"
+            }
+            $mutated = $content.Replace($m.Find, $m.Repl)
+            if ($m.ExtraFind) {
+                if (-not $mutated.Contains($m.ExtraFind)) {
+                    throw "Mutation #$mutIndex ($($m.Name) - $($m.Desc)) ExtraFind pattern not found!"
+                }
+                $mutated = $mutated.Replace($m.ExtraFind, $m.ExtraRepl)
+            }
+            if ($m.ExtraFind2) {
+                if (-not $mutated.Contains($m.ExtraFind2)) {
+                    throw "Mutation #$mutIndex ($($m.Name) - $($m.Desc)) ExtraFind2 pattern not found!"
+                }
+                $mutated = $mutated.Replace($m.ExtraFind2, $m.ExtraRepl2)
+            }
+            $dir = Join-Path $TmpRoot ("mut-$mutIndex-" + $m.Name)
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            $mutTla = Join-Path $dir "$($m.Name).tla"
+            $mutCfg = Join-Path $dir "$($m.Name).cfg"
+            [System.IO.File]::WriteAllText($mutTla, $mutated, (New-Object System.Text.UTF8Encoding($false)))
+            Copy-Item $origCfg $mutCfg
+
+            $meta = Join-Path $dir "meta"
+            $out = & java -XX:+UseParallelGC -cp $TlaJar tlc2.TLC -workers auto -metadir $meta -config $mutCfg $mutTla 2>&1
+            $code = $LASTEXITCODE
+            $joined = $out -join "`n"
+            if ($code -ne 12) {
+                Write-Host $joined
+                throw "Mutation #$mutIndex ($($m.Name) - $($m.Desc)) expected TLC exit 12 (invariant violation), got exit $code!"
+            }
+            if ($m.Expect -and ($joined -notmatch [regex]::Escape($m.Expect))) {
+                Write-Host $joined
+                throw "Mutation #$mutIndex ($($m.Name)) failed with exit 12, but did not report expected invariant $($m.Expect)!"
+            }
+            Write-Host ("[MUT-RED OK] #{0,-2} {1,-20} | caught {2} ({3})" -f $mutIndex, $m.Name, $m.Expect, $m.Desc)
+        }
+    }
+
+    Write-Host "`nAll TLA+ specs and negative mutation proofs succeeded."
+} finally {
+    if (Test-Path $TmpRoot) { Remove-Item -Recurse -Force $TmpRoot -ErrorAction SilentlyContinue }
+}
