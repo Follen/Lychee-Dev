@@ -1,0 +1,1335 @@
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use common::{Response, Server, archive};
+use lychee_publish::platforms::blackbox::{Authorization, Blackbox};
+use lychee_publish::platforms::curseforge::CurseForge;
+use lychee_publish::platforms::dd::{Dd, DdSigner, SignedRequest};
+use lychee_publish::platforms::modus::Modus;
+use lychee_publish::platforms::newbee::{NewBee, Options};
+use lychee_publish::{
+    Action, Outcome, PlanMode, PlatformId, PublishEngine, PublishError, PublishPlatform,
+    PublishRequest, Readback, Receipt, Resource, Run, State, Target,
+};
+use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
+use tempfile::tempdir;
+use url::Url;
+
+fn request(platform: PlatformId, resource: Resource, project: &str) -> PublishRequest {
+    PublishRequest {
+        op_id: "test-operation".into(),
+        platform,
+        action: Action::Upload,
+        target: Target {
+            project: project.into(),
+            resource,
+            id: None,
+        },
+        artifact: None,
+        backup_output: None,
+        metadata: json!({}),
+    }
+}
+
+fn cf_request(root: &Path, archive: &[u8]) -> PublishRequest {
+    let path = root.join("Fixture.zip");
+    fs::write(&path, archive).unwrap();
+    let mut request = request(PlatformId::Curseforge, Resource::Plugin, "23");
+    request.artifact = Some(path);
+    request.metadata =
+        json!({"releaseType": "release", "changelog": "Fixture", "gameVersions": [123]});
+    request
+}
+
+fn fixture_key() -> Result<String, PublishError> {
+    Ok("fictional-fixture-only".into())
+}
+
+fn cf(server: &Server) -> CurseForge {
+    CurseForge::with_endpoints(
+        "fixture",
+        &server.url,
+        &server.url,
+        fixture_key,
+        fixture_key,
+    )
+    .unwrap()
+}
+
+async fn execute(
+    engine: &PublishEngine<'_, impl PublishPlatform>,
+    request: &PublishRequest,
+) -> Outcome {
+    let Run::Execute(outcome) = engine.run(PlanMode::Execute, request).await.unwrap() else {
+        panic!("execute mode returned a plan");
+    };
+    outcome
+}
+
+fn file_row(bytes: &[u8]) -> Value {
+    json!({"id": 81, "modId": 23, "fileLength": bytes.len(),
+        "hashes": [{"algo": 1, "value": hex::encode(Sha1::digest(bytes))}]})
+}
+
+fn list(files: &[Value]) -> Response {
+    Response::json(
+        200,
+        json!({"data": files, "pagination": {
+            "index": 0, "resultCount": files.len(), "totalCount": files.len()
+        }}),
+    )
+}
+
+#[tokio::test]
+async fn plan_has_zero_side_effects() {
+    let mock = Server::start(|_, _| Response::json(500, json!({}))).await;
+    let credential_reads = Arc::new(AtomicUsize::new(0));
+    let reads = credential_reads.clone();
+    let platform = CurseForge::with_endpoints(
+        "fixture",
+        &mock.url,
+        &mock.url,
+        move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Err(PublishError::Capability(
+                "missing fixture credential".into(),
+            ))
+        },
+        fixture_key,
+    )
+    .unwrap();
+    let dir = tempdir().unwrap();
+    let journal = dir.path().join("journal");
+    let game = dir.path().join("game");
+    fs::create_dir(&game).unwrap();
+    let mut request = cf_request(dir.path(), &archive());
+    request.backup_output = Some(dir.path().join("safe/new.backup"));
+    let engine = PublishEngine::new(&platform, &journal, std::slice::from_ref(&game)).unwrap();
+    let Run::Plan(plan) = engine.run(PlanMode::Plan, &request).await.unwrap() else {
+        panic!("plan mode executed");
+    };
+    assert!(plan.operation.artifact.is_some());
+    assert!(!plan.remote_prerequisites.is_empty());
+    request.backup_output = Some(game.join("forbidden.backup"));
+    assert_eq!(
+        engine
+            .run(PlanMode::Plan, &request)
+            .await
+            .unwrap_err()
+            .exit_code(),
+        4
+    );
+    assert_eq!(credential_reads.load(Ordering::SeqCst), 0);
+    assert!(mock.calls().is_empty());
+    assert!(!journal.exists());
+}
+
+#[tokio::test]
+async fn server_error_after_commit_resumes_by_readback_only() {
+    let dir = tempdir().unwrap();
+    let journal = dir.path().join("journal");
+    let bytes = archive();
+    let request = cf_request(dir.path(), &bytes);
+    let file = file_row(&bytes);
+    let persisted = journal.join(blake3::hash(request.op_id.as_bytes()).to_hex().as_str());
+    let submitted = Arc::new(AtomicBool::new(false));
+    let remote = submitted.clone();
+    let mock = Server::start(move |request, _| {
+        if request.method == "POST" {
+            let record: Value =
+                serde_json::from_slice(&fs::read(persisted.join("persisted.json")).unwrap())
+                    .unwrap();
+            assert_eq!(record["state"], "persisted");
+            let claim: Value =
+                serde_json::from_slice(&fs::read(persisted.join("submitted.json")).unwrap())
+                    .unwrap();
+            assert_eq!(claim["baseline"], json!([]));
+            let payload = String::from_utf8_lossy(&request.body);
+            assert!(payload.contains("Fixture.zip") && payload.contains("releaseType"));
+            remote.store(true, Ordering::SeqCst);
+            Response::json(500, json!({}))
+        } else if remote.load(Ordering::SeqCst) {
+            list(std::slice::from_ref(&file))
+        } else {
+            list(&[])
+        }
+    })
+    .await;
+    let platform = cf(&mock);
+    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let result = execute(&engine, &request).await;
+    assert_eq!(
+        (result.operation.state, result.exit_code()),
+        (State::Unknown, 6)
+    );
+    assert!(submitted.load(Ordering::SeqCst));
+    let reloaded = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let verified = reloaded.resume(&request.op_id).await.unwrap();
+    assert_eq!(
+        (verified.operation.state, verified.exit_code()),
+        (State::Verified, 0)
+    );
+    assert_eq!(execute(&reloaded, &request).await, verified);
+    assert_eq!(mock.count("POST", "/api/projects/23/upload-file"), 1);
+    assert_eq!(mock.count("GET", "/v1/mods/23/files"), 2);
+}
+
+#[tokio::test]
+async fn cancelled_caller_after_submit_leaves_one_remote_write() {
+    let dir = tempdir().unwrap();
+    let bytes = archive();
+    let request = cf_request(dir.path(), &bytes);
+    let file = file_row(&bytes);
+    let uploaded = AtomicBool::new(false);
+    let mock = Server::start(move |request, _| {
+        if request.method == "POST" {
+            uploaded.store(true, Ordering::SeqCst);
+            Response::json(200, json!({"id": 81})).delayed(Duration::from_secs(10))
+        } else if uploaded.load(Ordering::SeqCst) {
+            list(std::slice::from_ref(&file))
+        } else {
+            list(&[])
+        }
+    })
+    .await;
+    let platform = cf(&mock);
+    let journal = dir.path().join("journal");
+    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    {
+        let execute = engine.run(PlanMode::Execute, &request);
+        tokio::pin!(execute);
+        tokio::select! {
+            _ = async {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while mock.count("POST", "/api/projects/23/upload-file") == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }).await.unwrap();
+            } => {},
+            result = &mut execute => panic!("upload returned before cancellation: {result:?}"),
+        }
+    }
+    let fresh = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    assert_eq!(
+        fresh.status(&request.op_id).await.unwrap().operation.state,
+        State::Verified
+    );
+    assert_eq!(execute(&fresh, &request).await.exit_code(), 0);
+    assert_eq!(mock.count("POST", "/api/projects/23/upload-file"), 1);
+}
+
+#[tokio::test]
+async fn concurrent_callers_share_one_submission_claim() {
+    let dir = tempdir().unwrap();
+    let bytes = archive();
+    let request = cf_request(dir.path(), &bytes);
+    let file = file_row(&bytes);
+    let mock = Server::start(move |request, _| {
+        if request.method == "POST" {
+            Response::json(200, json!({"id": 81})).delayed(Duration::from_millis(20))
+        } else if request.path == "/v1/mods/23/files/81" {
+            Response::json(200, json!({"data": file}))
+        } else {
+            list(&[])
+        }
+    })
+    .await;
+    let platform = cf(&mock);
+    let journal = dir.path().join("journal");
+    let first = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let second = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let (a, b) = tokio::join!(execute(&first, &request), execute(&second, &request));
+    assert!(a.exit_code() == 0 || b.exit_code() == 0);
+    assert_eq!(first.status(&request.op_id).await.unwrap().exit_code(), 0);
+    assert_eq!(mock.count("POST", "/api/projects/23/upload-file"), 1);
+}
+
+#[tokio::test]
+async fn rejected_never_resumes_or_deletes() {
+    let dir = tempdir().unwrap();
+    let request = cf_request(dir.path(), &archive());
+    let mock = Server::start(|request, _| {
+        if request.method == "POST" {
+            Response::json(403, json!({}))
+        } else {
+            list(&[])
+        }
+    })
+    .await;
+    let platform = cf(&mock);
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let rejected = execute(&engine, &request).await;
+    assert_eq!(
+        (rejected.operation.state, rejected.exit_code()),
+        (State::Rejected, 5)
+    );
+    let calls = mock.calls().len();
+    assert_eq!(engine.status(&request.op_id).await.unwrap(), rejected);
+    assert_eq!(engine.resume(&request.op_id).await.unwrap(), rejected);
+    assert_eq!(execute(&engine, &request).await, rejected);
+    assert_eq!(
+        engine.delete(&request.op_id).await.unwrap_err().exit_code(),
+        5
+    );
+    assert_eq!(mock.calls().len(), calls);
+}
+
+#[tokio::test]
+async fn curseforge_reads_official_game_versions() {
+    let mock = Server::start(|request, _| {
+        assert_eq!(request.path, "/api/game/versions");
+        Response::json(200, json!([{"id": 11, "name": "fixture"}]))
+    })
+    .await;
+    assert_eq!(cf(&mock).game_versions().await.unwrap()[0]["id"], 11);
+}
+
+fn blackbox(server: &Server) -> Blackbox {
+    Blackbox::with_endpoint("fixture", &server.url, |_| {
+        Ok(Authorization {
+            cookie: "fixture=only".into(),
+            query: vec![],
+        })
+    })
+    .unwrap()
+}
+
+fn blackbox_reply(value: Value) -> Response {
+    Response::json(200, json!({"status": "ok", "result": value}))
+}
+
+fn query(request: &common::Request, field: &str) -> usize {
+    let url = Url::parse(&format!("http://127.0.0.1{}", request.path)).unwrap();
+    url.query_pairs()
+        .find(|(key, _)| key == field)
+        .unwrap()
+        .1
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn blackbox_total_zero_inherits_first_page_for_133_173_205() {
+    for total in [133, 173, 205] {
+        let server = Server::start(move |request, _| {
+            let offset = query(request, "offset");
+            let rows: Vec<_> = (offset + 1..=(offset + 100).min(total))
+                .map(|id| json!({"id": id, "moduleId": 23}))
+                .collect();
+            blackbox_reply(
+                json!({"total": if offset == 0 { total } else { 0 }, "versionList": rows}),
+            )
+        })
+        .await;
+        let platform = blackbox(&server);
+        let versions = platform.versions("23").await.unwrap();
+        assert_eq!(versions.len(), total);
+        assert_eq!(versions[total - 1]["id"], total);
+    }
+}
+
+#[tokio::test]
+async fn blackbox_rejects_invalid_continuation_pages() {
+    for continuation in [
+        json!({"total": 0, "versionList": []}),
+        json!({"total": -1, "versionList": [{"id": 101}]}),
+        json!({"total": "0", "versionList": [{"id": 101}]}),
+        json!({"total": 104, "versionList": [{"id": 101}]}),
+        json!({"count": 0, "versionList": [{"id": 101}]}),
+        json!({"total": 0, "count": 0, "versionList": [{"id": 101}]}),
+        json!({"total": 0, "count": 101, "versionList": [{"id": 101}]}),
+        json!({"total": 0, "versionList": [{"id": 100}]}),
+        json!({"total": 0, "versionList": [{"id": 101, "moduleId": 99}]}),
+        json!({"total": 0, "versionList": [{"id": 0}]}),
+        json!({"total": 0, "versionList": [{"id": 101}, {"id": 102}]}),
+    ] {
+        let server = Server::start(move |request, _| {
+            if query(request, "offset") == 0 {
+                blackbox_reply(json!({"total": 101, "versionList": (1..=100).map(|id| json!({"id": id})).collect::<Vec<_>>()}))
+            } else {
+                blackbox_reply(continuation.clone())
+            }
+        }).await;
+        assert!(blackbox(&server).versions("23").await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn blackbox_delete_readback_finds_target_on_continuation_page() {
+    let server = Server::start(|request, _| {
+        let offset = query(request, "offset");
+        blackbox_reply(json!({"total": if offset == 0 { 101 } else { 0 },
+            "versionList": (offset + 1..=(offset + 100).min(101)).map(|id| json!({"id": id})).collect::<Vec<_>>()}))
+    }).await;
+    let platform = blackbox(&server);
+    let dir = tempdir().unwrap();
+    let mut request = request(PlatformId::Blackbox, Resource::Plugin, "23");
+    let file = dir.path().join("Fixture.zip");
+    fs::write(&file, archive()).unwrap();
+    request.artifact = Some(file);
+    request.metadata = json!({"name": "fixture", "type": 1, "gameVersions": [23]});
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let Run::Plan(plan) = engine.run(PlanMode::Plan, &request).await.unwrap() else {
+        panic!("expected plan");
+    };
+    assert_eq!(
+        platform
+            .readback_delete(
+                &plan.operation,
+                &Receipt {
+                    remote_id: "101".into()
+                }
+            )
+            .await
+            .unwrap(),
+        Readback::Pending
+    );
+    assert_eq!(
+        platform
+            .readback_delete(
+                &plan.operation,
+                &Receipt {
+                    remote_id: "102".into()
+                }
+            )
+            .await
+            .unwrap(),
+        Readback::Deleted
+    );
+}
+
+#[derive(Clone, Copy)]
+enum Reference {
+    Active,
+    Broken,
+    Clear,
+}
+
+async fn check_blackbox_delete(reference: Reference) {
+    let renamed = AtomicBool::new(false);
+    let deleted = AtomicBool::new(false);
+    let server = Server::start(move |request, _| {
+        let path = request.path.split('?').next().unwrap();
+        match path {
+            "/wow/get_user_configuration_backup_list/" => {
+                let rows = if deleted.load(Ordering::SeqCst) {
+                    json!([])
+                } else {
+                    let name = if renamed.load(Ordering::SeqCst) {
+                        "After"
+                    } else {
+                        "Before"
+                    };
+                    json!([{"ID": "backup", "IsClassic": false, "Name": name}])
+                };
+                blackbox_reply(json!({"backupList": rows}))
+            }
+            "/wow/rename_user_configuration_backup/" => {
+                renamed.store(true, Ordering::SeqCst);
+                blackbox_reply(json!({}))
+            }
+            "/wow/v2/share/list/" => match reference {
+                Reference::Active => {
+                    blackbox_reply(json!({"shares": [{"ShareID": "public", "BackupID": "backup"}]}))
+                }
+                Reference::Broken => blackbox_reply(
+                    json!({"shares": [{"ShareID": "same", "BackupID": "unrelated"}]}),
+                ),
+                Reference::Clear => blackbox_reply(json!({"shares": []})),
+            },
+            "/wow/remove_user_configuration_backup/" => {
+                deleted.store(true, Ordering::SeqCst);
+                blackbox_reply(json!({}))
+            }
+            _ => Response::json(500, json!({})),
+        }
+    })
+    .await;
+    let platform = blackbox(&server);
+    let dir = tempdir().unwrap();
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let mut request = request(PlatformId::Blackbox, Resource::Backup, "wowretail");
+    request.target.id = Some("backup".into());
+    request.action = Action::Update;
+    request.metadata = json!({"name": "After"});
+    assert_eq!(execute(&engine, &request).await.exit_code(), 0);
+    let result = engine.delete(&request.op_id).await;
+    let deletes = server.count("POST", "/wow/remove_user_configuration_backup/");
+    match reference {
+        Reference::Clear => {
+            assert_eq!(result.unwrap().operation.state, State::Deleted);
+            assert_eq!(
+                engine.delete(&request.op_id).await.unwrap().operation.state,
+                State::Deleted
+            );
+            assert_eq!(deletes, 1);
+        }
+        Reference::Active => {
+            assert_eq!(result.unwrap_err().exit_code(), 5);
+            assert_eq!(deletes, 0);
+        }
+        Reference::Broken => {
+            assert_eq!(result.unwrap_err().exit_code(), 4);
+            assert_eq!(deletes, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_unverified_delete_with_active_reference() {
+    check_blackbox_delete(Reference::Active).await;
+}
+
+#[tokio::test]
+async fn no_unverified_delete_with_broken_pagination() {
+    check_blackbox_delete(Reference::Broken).await;
+}
+
+#[tokio::test]
+async fn verified_delete_is_submitted_once_and_read_back() {
+    check_blackbox_delete(Reference::Clear).await;
+}
+
+struct MockDdSigner;
+
+impl DdSigner for MockDdSigner {
+    fn sign(&self, url: &Url, _body: Option<&[u8]>) -> Result<SignedRequest, PublishError> {
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        Ok(SignedRequest {
+            url: url.to_string(),
+            headers: vec![("x-w163-token".into(), "fixture".into())],
+        })
+    }
+}
+
+#[tokio::test]
+async fn dd_weakaura_author_submission_and_content_readback() {
+    let code = "!WA:2!not-real-fixture";
+    let server = Server::start(move |request, _| {
+        assert_eq!(request.headers["x-w163-token"], "fixture");
+        let result = if request.path == "/wa/create" {
+            assert_eq!(serde_json::from_slice::<Value>(&request.body).unwrap()["content"], code);
+            json!({"sn": "fixture"})
+        } else {
+            assert_eq!(request.path, "/wa/detail?sn=fixture");
+            json!({"sn": "fixture", "game_type": 1, "name": "Fixture", "version": "1.0", "content": code})
+        };
+        Response::json(200, json!({"code": 200, "result": result}))
+    }).await;
+    let platform = Dd::with_endpoint("fixture", &server.url, MockDdSigner).unwrap();
+    let dir = tempdir().unwrap();
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let mut request = request(PlatformId::Dd, Resource::WeakAura, "1");
+    let path = dir.path().join("wa.txt");
+    fs::write(&path, code).unwrap();
+    request.artifact = Some(path);
+    request.metadata = json!({"name": "Fixture", "version": "1.0"});
+    assert_eq!(execute(&engine, &request).await.exit_code(), 0);
+    assert_eq!(server.count("POST", "/wa/create"), 1);
+    assert_eq!(server.count("GET", "/wa/detail"), 1);
+}
+
+#[tokio::test]
+async fn modus_release_uses_reserved_identity_and_verified_archive() {
+    let bytes = archive();
+    let published = bytes.clone();
+    let server = Server::start(move |request, base| {
+        let games = json!([{"gameVersion": "12.1.5", "server": "wow_retail"}]);
+        let value = match request.path.as_str() {
+            "/api/game/data/author/project/fileId/200000023" => json!({"fileId": 81}),
+            "/api/game/data/author/project/upload" => {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["fileId"], 81);
+                assert_eq!(body["tocVersion"], "120105");
+                json!({})
+            }
+            "/api/game/data/author/project/file/upload/signature/200000023/81" => {
+                json!({"signedUrl": format!("{base}/object?s=fixture")})
+            }
+            "/object?s=fixture" => {
+                assert_eq!(request.method, "PUT");
+                assert_eq!(request.body, published);
+                return Response::bytes(200, vec![]);
+            }
+            "/api/game/data/author/project/file/detail/81" => json!({
+                "fileId": 81, "projectId": 200000023, "path": format!("{base}/object"),
+                "version": "v1", "type": 1, "supportedGameVersions": games
+            }),
+            "/object" => return Response::bytes(200, published.clone()),
+            _ => panic!("unexpected fixture request {:?}", request.path),
+        };
+        Response::json(200, json!({"code": 200, "data": value}))
+    })
+    .await;
+    let platform = Modus::with_endpoint("fixture", None, &server.url, fixture_key).unwrap();
+    let dir = tempdir().unwrap();
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let mut request = request(PlatformId::Modus, Resource::Plugin, "200000023");
+    let file = dir.path().join("Fixture.zip");
+    fs::write(&file, &bytes).unwrap();
+    request.artifact = Some(file);
+    request.metadata = json!({"version": "v1", "type": 1, "supportedGameVersionsReqs": [{"gameVersion": "12.1.5", "server": "wow_retail"}]});
+    assert_eq!(execute(&engine, &request).await.exit_code(), 0);
+    assert_eq!(server.count("PUT", "/object"), 1);
+    assert_eq!(
+        server.count("POST", "/api/game/data/author/project/upload"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn modus_image_mutations_stay_pending_without_image_readback() {
+    let server = Server::start(|request, _| {
+        assert_eq!(request.path, "/api/game/data/author/project/update");
+        Response::json(200, json!({"code": 200, "data": {}}))
+    })
+    .await;
+    let platform = Modus::with_endpoint("fixture", None, &server.url, fixture_key).unwrap();
+    let dir = tempdir().unwrap();
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let mut request = request(PlatformId::Modus, Resource::Project, "200000023");
+    request.target.id = Some("200000023".into());
+    request.action = Action::Update;
+    request.metadata = json!({"imagesOps": [{"op": "delete", "name": "fixture.webp"}]});
+    assert_eq!(execute(&engine, &request).await.exit_code(), 6);
+    assert_eq!(engine.status(&request.op_id).await.unwrap().exit_code(), 6);
+    assert_eq!(server.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn newbee_mock_official_cli_verifies_original_receipt() {
+    let dir = tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("ncc.json"), r#"{"id":23}"#).unwrap();
+    fs::write(project.join("Fixture.toc"), "## Interface: 120105").unwrap();
+    let cli = dir.path().join("ncc.cjs");
+    fs::write(
+        &cli,
+        r#"
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const root = process.env.USERPROFILE;
+const state = path.join(root, "mock-remote.json");
+let value;
+if (args[0] === "whoami") {
+  value = { id: 15 };
+} else if (args[2] === "versions") {
+  if (args[5] !== "23") process.exit(9);
+  const list = fs.existsSync(state) ? [JSON.parse(fs.readFileSync(state))] : [];
+  value = {total: list.length, list};
+} else if (args[2] === "push") {
+  if (args[5] !== "23" || args[7] !== "v1" || fs.existsSync(state)) process.exit(10);
+  value = { uploaded: true, mod_id: 23, version: "v1", server_result: {file_id: 81} };
+  fs.writeFileSync(state, JSON.stringify({file_id: 81, version_name: "v1"}));
+} else {
+  process.exit(11);
+}
+process.stdout.write(JSON.stringify(value));
+"#,
+    )
+    .unwrap();
+    let platform = NewBee::new(
+        "15",
+        Options {
+            cli_path: Some(cli),
+            profile: Some(dir.path().to_owned()),
+        },
+    )
+    .unwrap();
+    let journal = dir.path().join("journal");
+    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let mut request = request(PlatformId::Newbee, Resource::Plugin, "23");
+    request.artifact = Some(project);
+    request.metadata = json!({"version": "v1"});
+    assert!(matches!(
+        engine.run(PlanMode::Plan, &request).await.unwrap(),
+        Run::Plan(_)
+    ));
+    assert!(!dir.path().join("mock-remote.json").exists());
+    assert!(!journal.exists());
+    let result = execute(&engine, &request).await;
+    assert_eq!(result.exit_code(), 0, "{result:?}");
+    assert_eq!(result.receipt.as_ref().unwrap().remote_id, "81");
+    assert_eq!(engine.resume(&request.op_id).await.unwrap(), result);
+}
+
+fn newbee_push_fixture(root: &Path, reply: &Value, exit: i32) -> NewBee {
+    fs::write(
+        root.join("push.json"),
+        json!({"reply": reply, "exit": exit}).to_string(),
+    )
+    .unwrap();
+    let cli = root.join("ncc.cjs");
+    fs::write(
+        &cli,
+        r#"
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const pushed = "push.called";
+let value;
+if (args[0] === "whoami") {
+  value = {id: 15};
+} else if (args[2] === "push") {
+  const {reply, exit} = JSON.parse(fs.readFileSync("push.json"));
+  fs.writeFileSync(pushed, "once", {flag: "wx"});
+  if (reply === null) process.exit(exit);
+  value = reply;
+  process.exitCode = exit;
+} else if (args[2] === "info") {
+  value = {wa_id: 23, wa_str: "!WA:fixture"};
+} else if (args[2] === "versions") {
+  const list = fs.existsSync(pushed) ? [{file_id: 81, version_name: "1.0.1"}] : [];
+  value = {total: list.length, list};
+} else {
+  process.exit(11);
+}
+process.stdout.write(JSON.stringify(value));
+"#,
+    )
+    .unwrap();
+    NewBee::new(
+        "15",
+        Options {
+            cli_path: Some(cli),
+            profile: Some(root.to_owned()),
+        },
+    )
+    .unwrap()
+}
+
+fn newbee_push_request(root: &Path, resource: Resource) -> PublishRequest {
+    let mut request = request(PlatformId::Newbee, resource, "23");
+    let artifact = if resource == Resource::Plugin {
+        let dir = root.join("project");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("ncc.json"), r#"{"id":23}"#).unwrap();
+        dir
+    } else {
+        let file = root.join("wa.txt");
+        fs::write(&file, "!WA:fixture").unwrap();
+        file
+    };
+    request.artifact = Some(artifact);
+    request.metadata = json!({"version": "1.0.1", "changelog": "Fixture"});
+    request
+}
+
+#[tokio::test]
+async fn newbee_verifies_official_pushed_weakaura_receipt() {
+    let dir = tempdir().unwrap();
+    let platform = newbee_push_fixture(
+        dir.path(),
+        &json!({"pushed": true, "wa_id": 23, "version": "1.0.1"}),
+        0,
+    );
+    let request = newbee_push_request(dir.path(), Resource::WeakAura);
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let result = execute(&engine, &request).await;
+    assert_eq!(result.operation.state, State::Verified);
+    assert_eq!(result.receipt.unwrap().remote_id, "23");
+}
+
+#[tokio::test]
+async fn newbee_does_not_verify_a_weakaura_receipt_for_another_version() {
+    let dir = tempdir().unwrap();
+    let platform = newbee_push_fixture(
+        dir.path(),
+        &json!({"updated": true, "wa_id": 23, "version": "1.0.2"}),
+        0,
+    );
+    let request = newbee_push_request(dir.path(), Resource::WeakAura);
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    assert_eq!(execute(&engine, &request).await.exit_code(), 6);
+    assert_eq!(engine.resume(&request.op_id).await.unwrap().exit_code(), 6);
+}
+
+#[tokio::test]
+async fn newbee_explicit_push_rejection_is_terminal() {
+    let dir = tempdir().unwrap();
+    let platform = newbee_push_fixture(
+        dir.path(),
+        &json!({"error": "version_conflict", "message": "Version already exists"}),
+        1,
+    );
+    let request = newbee_push_request(dir.path(), Resource::Plugin);
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let result = execute(&engine, &request).await;
+    assert_eq!(
+        (result.operation.state, result.exit_code()),
+        (State::Rejected, 5)
+    );
+    assert_eq!(engine.resume(&request.op_id).await.unwrap(), result);
+    assert_eq!(execute(&engine, &request).await, result);
+}
+
+#[tokio::test]
+async fn newbee_transport_and_crash_responses_stay_uncertain() {
+    for reply in [
+        json!({"error": "network_error", "message": "connection reset"}),
+        json!({"error": "api_error", "message": "unconfirmed response"}),
+        Value::Null,
+    ] {
+        let dir = tempdir().unwrap();
+        let platform = newbee_push_fixture(dir.path(), &reply, 3);
+        let request = newbee_push_request(dir.path(), Resource::WeakAura);
+        let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+        let result = execute(&engine, &request).await;
+        assert_eq!(
+            (result.operation.state, result.exit_code()),
+            (State::Unknown, 6)
+        );
+        assert_eq!(engine.resume(&request.op_id).await.unwrap(), result);
+    }
+}
+
+#[tokio::test]
+async fn newbee_wrong_project_receipt_blocks_version_name_recovery() {
+    let dir = tempdir().unwrap();
+    let platform = newbee_push_fixture(
+        dir.path(),
+        &json!({"uploaded": true, "mod_id": 24, "version": "1.0.1", "server_result": {"file_id": 81}}),
+        0,
+    );
+    let request = newbee_push_request(dir.path(), Resource::Plugin);
+    let journal = dir.path().join("journal");
+    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let result = execute(&engine, &request).await;
+    assert_eq!(result.exit_code(), 6);
+    let reopened = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    assert_eq!(reopened.resume(&request.op_id).await.unwrap(), result);
+    let operation = serde_json::to_value(&result.operation).unwrap();
+    assert_eq!(operation["receipt_conflict"]["reported_project"], "24");
+    assert_eq!(operation["receipt_conflict"]["reported_file"], "81");
+}
+
+#[tokio::test]
+async fn status_cannot_settle_a_live_submission_before_its_explicit_rejection() {
+    let mock = Server::start(|request, _| {
+        if request.method == "POST" {
+            Response::json(403, json!({})).delayed(Duration::from_millis(100))
+        } else {
+            Response::json(
+                200,
+                json!({"code": 200, "data": {"projectId": 200000023, "name": "existing"}}),
+            )
+        }
+    })
+    .await;
+    let platform = Modus::with_endpoint("fixture", None, &mock.url, fixture_key).unwrap();
+    let dir = tempdir().unwrap();
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let mut request = request(PlatformId::Modus, Resource::Project, "200000023");
+    request.target.id = Some("200000023".into());
+    request.action = Action::Update;
+    request.metadata = json!({"name": "existing"});
+    let in_flight = execute(&engine, &request);
+    tokio::pin!(in_flight);
+    tokio::select! {
+        _ = async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while mock.count("POST", "/api/game/data/author/project/update") == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+        } => {},
+        result = &mut in_flight => panic!("fixture did not leave a pending request: {result:?}"),
+    }
+    assert_eq!(
+        engine.status(&request.op_id).await.unwrap().operation.state,
+        State::Submitted
+    );
+    assert_eq!(in_flight.await.operation.state, State::Rejected);
+    assert_eq!(mock.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn blackbox_cos_upload_and_final_module_readback() {
+    let uploaded = AtomicBool::new(false);
+    let bytes = archive();
+    let data = bytes.clone();
+    let mock = Server::start(move |request, base| {
+        let path = request.path.split('?').next().unwrap();
+        if path == "/wow/open_platform/module_version/list/" && uploaded.load(Ordering::SeqCst) {
+            return blackbox_reply(json!({"total": 1, "versionList": [{
+                "id": 81, "moduleId": 23, "name": "fixture", "type": 1, "gameVersions": "23",
+                "fileUrl": format!("{base}/wow/wow_module_file/wowretail/fixture.zip"),
+            }]}));
+        }
+        match path {
+            "/wow/open_platform/module_version/list/" => blackbox_reply(json!({"total": 0, "versionList": []})),
+            "/wow/cos/upload/token/" => blackbox_reply(json!({
+                "info": {"bucket": "fixture-123", "region": "ap-shanghai", "host": "wow.max-c.com",
+                    "Credentials": {"TmpSecretID": "fixture-id", "TmpSecretKey": "fixture-key", "Token": "fixture-token"}},
+                "files": [{"key": "wow/module/fixture.zip"}]
+            })),
+            "/wow/module/fixture.zip" => {
+                assert_eq!(request.method, "PUT");
+                assert_eq!(request.body, data);
+                assert_eq!(request.headers["host"], "fixture-123.cos.ap-shanghai.myqcloud.com");
+                assert_eq!(request.headers["x-cos-security-token"], "fixture-token");
+                assert!(request.headers["authorization"].starts_with("q-sign-algorithm=sha1&"));
+                Response::bytes(200, vec![]).header("ETag", format!("\"{}\"", hex::encode(md5::Md5::digest(&data))))
+            }
+            "/wow/open_platform/module_version/upsert/" => {
+                assert!(String::from_utf8_lossy(&request.body).contains("moduleId=23"));
+                uploaded.store(true, Ordering::SeqCst);
+                blackbox_reply(json!({"versionId": 81}))
+            }
+            "/wow/wow_module_file/wowretail/fixture.zip" => Response::bytes(200, data.clone()),
+            _ => panic!("unexpected fixture route {path}"),
+        }
+    }).await;
+    let platform = blackbox(&mock);
+    let dir = tempdir().unwrap();
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let mut request = request(PlatformId::Blackbox, Resource::Plugin, "23");
+    let file = dir.path().join("Fixture.zip");
+    fs::write(&file, bytes).unwrap();
+    request.artifact = Some(file);
+    request.metadata = json!({"name": "fixture", "type": 1, "gameVersions": [23]});
+    let outcome = execute(&engine, &request).await;
+    assert_eq!(outcome.exit_code(), 0, "{outcome:?}");
+    assert_eq!(mock.count("PUT", "/wow/module/fixture.zip"), 1);
+    assert_eq!(
+        mock.count("POST", "/wow/open_platform/module_version/upsert/"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn http_timeout_after_commit_does_not_replay() {
+    let dir = tempdir().unwrap();
+    let bytes = archive();
+    let request = cf_request(dir.path(), &bytes);
+    let file = file_row(&bytes);
+    let committed = AtomicBool::new(false);
+    let mock = Server::start(move |request, _| {
+        if request.method == "POST" {
+            committed.store(true, Ordering::SeqCst);
+            Response::json(200, json!({"id": 81})).delayed(Duration::from_secs(5))
+        } else if committed.load(Ordering::SeqCst) {
+            list(std::slice::from_ref(&file))
+        } else {
+            list(&[])
+        }
+    })
+    .await;
+    let platform = cf(&mock).with_upload_timeout(Duration::from_millis(500));
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let first = execute(&engine, &request).await;
+    assert_eq!(
+        (first.operation.state, first.exit_code()),
+        (State::Unknown, 6)
+    );
+    let readback = engine.status(&request.op_id).await.unwrap();
+    assert_eq!(
+        (readback.operation.state, readback.exit_code()),
+        (State::Verified, 0)
+    );
+    assert_eq!(mock.count("POST", "/api/projects/23/upload-file"), 1);
+}
+
+#[tokio::test]
+async fn dd_backup_reads_back_finalized_manifest_and_protects_public_shares() {
+    let (result, deletion, writes) = dd_backup_replay(None, true).await;
+    assert_eq!(result.exit_code(), 0);
+    assert_eq!(deletion.unwrap_err().exit_code(), 5);
+    assert_eq!(writes, 0);
+}
+
+#[tokio::test]
+async fn dd_conflicting_total_aliases_block_delete() {
+    let (result, deletion, writes) = dd_backup_replay(None, false).await;
+    assert_eq!(result.exit_code(), 0);
+    assert!(matches!(deletion, Err(PublishError::Protocol(_))));
+    assert_eq!(writes, 0);
+}
+
+#[tokio::test]
+async fn dd_backup_readback_rejects_conflicting_component_size() {
+    let (result, _, writes) = dd_backup_replay(Some(("size", json!(1))), true).await;
+    assert_eq!(result.exit_code(), 6);
+    assert_eq!(writes, 0);
+}
+
+#[tokio::test]
+async fn dd_backup_readback_rejects_conflicting_component_md5() {
+    let (result, _, writes) = dd_backup_replay(Some(("md5", json!("0".repeat(32)))), true).await;
+    assert_eq!(result.exit_code(), 6);
+    assert_eq!(writes, 0);
+}
+
+fn dd_backup_zip(component: &[u8]) -> (Vec<u8>, Value) {
+    let manifest = json!({
+        "name": "Fixture", "game_type": 1,
+        "known_addon": {"items": ["Fixture"], "size": component.len(), "md5": hex::encode(md5::Md5::digest(component))},
+        "unknown_addon": {"items": [], "size": 0, "md5": ""},
+        "wtf": {"accounts": [], "size": 0, "md5": ""},
+        "material": {"items": [], "size": 0, "md5": ""},
+        "font": {"items": [], "size": 0, "md5": ""},
+    });
+    let bytes = zip_members(&[
+        ("manifest.json", manifest.to_string().as_bytes()),
+        ("known_addon.zip", component),
+    ]);
+    (bytes, manifest)
+}
+
+#[tokio::test]
+async fn dd_backup_plan_rejects_non_zip_component_with_matching_digest() {
+    let (bytes, _) = dd_backup_zip(b"release notes only");
+    let mock =
+        Server::start(|request, _| panic!("plan made a request to {:?}", request.path)).await;
+    let platform = Dd::with_endpoint("fixture", &mock.url, MockDdSigner).unwrap();
+    let dir = tempdir().unwrap();
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let mut request = request(PlatformId::Dd, Resource::Backup, "1");
+    let artifact = dir.path().join("backup.zip");
+    fs::write(&artifact, bytes).unwrap();
+    request.artifact = Some(artifact);
+    assert!(matches!(
+        engine.run(PlanMode::Plan, &request).await,
+        Err(PublishError::Input(_))
+    ));
+}
+
+async fn dd_backup_replay(
+    detail_override: Option<(&'static str, Value)>,
+    has_public_share: bool,
+) -> (Outcome, Result<Outcome, PublishError>, usize) {
+    let expected_component = archive();
+    let (bytes, manifest) = dd_backup_zip(&expected_component);
+    let finalized = AtomicBool::new(false);
+    let deleted = AtomicBool::new(false);
+    let mock = Server::start(move |request, base| {
+        let path = request.path.split('?').next().unwrap();
+        let result = match path {
+            "/backup/pre_create" => {
+                json!({"sn": "81", "known_addon": {"u_url": format!("{base}/object?mock=1")}})
+            }
+            "/object" => {
+                assert_eq!(request.method, "PUT");
+                assert_eq!(request.body, expected_component);
+                return Response::bytes(200, vec![]);
+            }
+            "/backup/finish_create" => {
+                finalized.store(true, Ordering::SeqCst);
+                json!({})
+            }
+            "/backup/modify_name" => json!({}),
+            "/backup/detail" => {
+                assert!(finalized.load(Ordering::SeqCst));
+                let mut detail = manifest.clone();
+                detail["sn"] = json!("81");
+                if let Some((field, value)) = &detail_override {
+                    detail["known_addon"][*field] = value.clone();
+                }
+                detail
+            }
+            "/backup/list" if deleted.load(Ordering::SeqCst) => json!({"list": [], "total": 0}),
+            "/backup/list" => json!({"list": [{"sn": "81", "game_type": 1}], "total": 1}),
+            "/game_type/list" => json!([{"game_type": 1}]),
+            "/share/list" if has_public_share => {
+                json!({"list": [{"sn": "public", "backup_sn": "81"}], "total": 1})
+            }
+            "/share/list" => json!({"list": [], "total": 0, "total_count": 1}),
+            "/backup/delete" => {
+                deleted.store(true, Ordering::SeqCst);
+                json!({})
+            }
+            _ => panic!("unexpected route {path}"),
+        };
+        Response::json(200, json!({"code": 200, "result": result}))
+    })
+    .await;
+    let platform = Dd::with_endpoint("fixture", &mock.url, MockDdSigner).unwrap();
+    let dir = tempdir().unwrap();
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let mut request = request(PlatformId::Dd, Resource::Backup, "1");
+    let artifact = dir.path().join("backup.zip");
+    fs::write(&artifact, bytes).unwrap();
+    request.artifact = Some(artifact);
+    let result = execute(&engine, &request).await;
+    let deletion = engine.delete(&request.op_id).await;
+    assert_eq!(mock.count("POST", "/backup/pre_create"), 1);
+    assert_eq!(mock.count("POST", "/backup/finish_create"), 1);
+    (result, deletion, mock.count("POST", "/backup/delete"))
+}
+
+#[tokio::test]
+async fn modus_backup_rename_skips_equal_name_and_references_still_block_delete() {
+    let server = Server::start(|request, _| {
+        let value = match request.path.as_str() {
+            "/api/system/user/backup/detail/81" => {
+                json!({"id": 81, "serverType": 0, "backupName": "same"})
+            }
+            "/api/system/user/backup/list" => json!([{"id": 81}]),
+            "/api/system/user/share/list" => {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                if body["server"] == 4 {
+                    json!({"list": [{"shareId": 20}], "total": 1})
+                } else {
+                    json!({"list": [], "total": 0})
+                }
+            }
+            "/api/system/user/share/detail" => json!([{"shareId": 20, "backupId": 81}]),
+            _ => panic!("unexpected request {:?}", request.path),
+        };
+        Response::json(200, json!({"code": 200, "data": value}))
+    })
+    .await;
+    let platform =
+        Modus::with_endpoint("fixture", Some("mock-device"), &server.url, fixture_key).unwrap();
+    let dir = tempdir().unwrap();
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let mut request = request(PlatformId::Modus, Resource::Backup, "0");
+    request.target.id = Some("81".into());
+    request.action = Action::Update;
+    request.metadata = json!({"backupName": "same"});
+    assert_eq!(execute(&engine, &request).await.exit_code(), 0);
+    assert_eq!(
+        engine.delete(&request.op_id).await.unwrap_err().exit_code(),
+        5
+    );
+    assert_eq!(server.count("POST", "/api/system/user/share/list"), 5);
+    assert_eq!(server.count("POST", "/api/system/user/backup/update"), 0);
+    assert_eq!(
+        server.count("DELETE", "/api/system/user/backup/delete/81"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn modus_delete_stays_pending_until_detail_confirms_not_found() {
+    let deleted = AtomicBool::new(false);
+    let readbacks = AtomicUsize::new(0);
+    let server = Server::start(move |request, _| {
+        let value = match request.path.as_str() {
+            "/api/system/user/backup/detail/81" if deleted.load(Ordering::SeqCst) => {
+                return match readbacks.fetch_add(1, Ordering::SeqCst) {
+                    0 => Response::json(403, json!({})),
+                    1 => Response::json(200, json!({"code": 403, "success": false})),
+                    _ => Response::json(404, json!({})),
+                };
+            }
+            "/api/system/user/backup/detail/81" => {
+                json!({"id": 81, "serverType": 0, "backupName": "same"})
+            }
+            "/api/system/user/backup/list" if deleted.load(Ordering::SeqCst) => json!([]),
+            "/api/system/user/backup/list" => json!([{"id": 81}]),
+            "/api/system/user/share/list" => json!({"list": [], "total": 0}),
+            "/api/system/user/backup/delete/81" => {
+                assert_eq!(request.method, "DELETE");
+                deleted.store(true, Ordering::SeqCst);
+                json!({})
+            }
+            _ => panic!("unexpected request {:?}", request.path),
+        };
+        Response::json(200, json!({"code": 200, "data": value}))
+    })
+    .await;
+    let platform =
+        Modus::with_endpoint("fixture", Some("mock-device"), &server.url, fixture_key).unwrap();
+    let dir = tempdir().unwrap();
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let mut request = request(PlatformId::Modus, Resource::Backup, "0");
+    request.target.id = Some("81".into());
+    request.action = Action::Update;
+    request.metadata = json!({"backupName": "same"});
+    assert_eq!(execute(&engine, &request).await.exit_code(), 0);
+    assert_eq!(engine.delete(&request.op_id).await.unwrap().exit_code(), 6);
+    assert_eq!(engine.resume(&request.op_id).await.unwrap().exit_code(), 6);
+    assert_eq!(
+        engine.resume(&request.op_id).await.unwrap().operation.state,
+        State::Deleted
+    );
+    assert_eq!(
+        server.count("DELETE", "/api/system/user/backup/delete/81"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn curseforge_readback_rejection_is_terminal() {
+    let bytes = archive();
+    let file = file_row(&bytes);
+    let readback_ready = AtomicBool::new(false);
+    let server = Server::start(move |request, _| match request.path.as_str() {
+        "/api/projects/23/upload-file" => Response::json(200, json!({"id": 81})),
+        "/v1/mods/23/files/81" if readback_ready.swap(true, Ordering::SeqCst) => {
+            let mut file = file.clone();
+            file["fileStatus"] = json!(5);
+            Response::json(200, json!({"data": file}))
+        }
+        "/v1/mods/23/files/81" => Response::json(404, json!({})),
+        _ => list(&[]),
+    })
+    .await;
+    let platform = cf(&server);
+    let dir = tempdir().unwrap();
+    let request = cf_request(dir.path(), &bytes);
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    assert_eq!(execute(&engine, &request).await.exit_code(), 6);
+    let rejected = engine.status(&request.op_id).await.unwrap();
+    assert_eq!(
+        (rejected.operation.state, rejected.exit_code()),
+        (State::Rejected, 5)
+    );
+    assert_eq!(engine.resume(&request.op_id).await.unwrap(), rejected);
+    assert_eq!(server.count("GET", "/v1/mods/23/files/81"), 2);
+    assert_eq!(server.count("POST", "/api/projects/23/upload-file"), 1);
+}
+
+#[tokio::test]
+async fn exact_execute_recovers_persisted_only_operation_for_one_write() {
+    let bytes = archive();
+    let file = file_row(&bytes);
+    let server = Server::start(move |request, _| match request.path.as_str() {
+        "/api/projects/23/upload-file" => Response::json(200, json!({"id": 81})),
+        "/v1/mods/23/files/81" => Response::json(200, json!({"data": file})),
+        "/v1/mods/23/files?index=0&pageSize=50" => list(&[]),
+        _ => panic!("unexpected request {:?}", request.path),
+    })
+    .await;
+    let platform = cf(&server);
+    let dir = tempdir().unwrap();
+    let request = cf_request(dir.path(), &bytes);
+    let journal = dir.path().join("journal");
+    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let Run::Plan(plan) = engine.run(PlanMode::Plan, &request).await.unwrap() else {
+        panic!("expected a local plan");
+    };
+    let record = journal.join(blake3::hash(request.op_id.as_bytes()).to_hex().as_str());
+    fs::create_dir_all(&record).unwrap();
+    fs::write(
+        record.join("persisted.json"),
+        serde_json::to_vec(&plan.operation).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        engine.resume(&request.op_id).await.unwrap().operation.state,
+        State::Persisted
+    );
+    let mut different = request.clone();
+    different.metadata["changelog"] = json!("changed input");
+    assert_eq!(
+        engine
+            .run(PlanMode::Execute, &different)
+            .await
+            .unwrap_err()
+            .exit_code(),
+        2
+    );
+    assert!(server.calls().is_empty());
+    assert_eq!(
+        execute(&engine, &request).await.operation.state,
+        State::Verified
+    );
+    assert_eq!(
+        execute(&engine, &request).await.operation.state,
+        State::Verified
+    );
+    assert_eq!(server.count("POST", "/api/projects/23/upload-file"), 1);
+}
+
+#[tokio::test]
+async fn curseforge_baseline_503_leaves_first_write_available() {
+    let bytes = archive();
+    let file = file_row(&bytes);
+    let baseline_unavailable = Arc::new(AtomicBool::new(true));
+    let unavailable = Arc::clone(&baseline_unavailable);
+    let server = Server::start(move |request, _| match request.path.as_str() {
+        "/api/projects/23/upload-file" => Response::json(200, json!({"id": 81})),
+        "/v1/mods/23/files/81" => Response::json(200, json!({"data": file})),
+        "/v1/mods/23/files?index=0&pageSize=50" if unavailable.load(Ordering::SeqCst) => {
+            Response::json(503, json!({}))
+        }
+        "/v1/mods/23/files?index=0&pageSize=50" => list(&[]),
+        _ => panic!("unexpected request {:?}", request.path),
+    })
+    .await;
+    let platform = cf(&server);
+    let dir = tempdir().unwrap();
+    let request = cf_request(dir.path(), &bytes);
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+
+    assert_eq!(
+        execute(&engine, &request).await.operation.state,
+        State::Persisted
+    );
+    baseline_unavailable.store(false, Ordering::SeqCst);
+    assert_eq!(engine.resume(&request.op_id).await.unwrap().exit_code(), 6);
+    assert_eq!(server.count("GET", "/v1/mods/23/files"), 1);
+    assert_eq!(server.count("POST", "/api/projects/23/upload-file"), 0);
+    assert_eq!(
+        execute(&engine, &request).await.operation.state,
+        State::Verified
+    );
+    assert_eq!(server.count("POST", "/api/projects/23/upload-file"), 1);
+}
+
+fn zip_members(members: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::{Cursor, Write as _};
+
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for &(name, bytes) in members {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+async fn check_curseforge_zip_plan(bytes: &[u8]) -> Result<Run, PublishError> {
+    let server =
+        Server::start(|request, _| panic!("plan made a request to {:?}", request.path)).await;
+    let platform = cf(&server);
+    let dir = tempdir().unwrap();
+    let request = cf_request(dir.path(), bytes);
+    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    engine.run(PlanMode::Plan, &request).await
+}
+
+#[tokio::test]
+async fn archive_plan_rejects_duplicate_zip_members() {
+    let mut zip = zip_members(&[("Fixture/a.txt", b"a"), ("Fixture/b.txt", b"b")]);
+    let original = b"Fixture/b.txt";
+    let replacement = b"Fixture/a.txt";
+    let duplicates: Vec<_> = zip
+        .windows(original.len())
+        .enumerate()
+        .filter_map(|(offset, name)| (name == original).then_some(offset))
+        .collect();
+    assert_eq!(duplicates.len(), 2, "local and central ZIP headers");
+    for offset in duplicates {
+        zip[offset..offset + original.len()].copy_from_slice(replacement);
+    }
+    assert!(matches!(
+        check_curseforge_zip_plan(&zip).await,
+        Err(PublishError::Input(_))
+    ));
+}
+
+#[tokio::test]
+async fn archive_plan_rejects_windows_forbidden_member_characters() {
+    for forbidden in ['?', '*', '<', '>', ':', '"', '|', '\u{001f}', '\u{007f}'] {
+        let name = format!("Fixture/item{forbidden}.txt");
+        let zip = zip_members(&[(&name, b"fixture")]);
+        assert!(
+            matches!(
+                check_curseforge_zip_plan(&zip).await,
+                Err(PublishError::Input(_))
+            ),
+            "accepted {name:?}"
+        );
+    }
+}
