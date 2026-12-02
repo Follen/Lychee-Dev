@@ -3,6 +3,7 @@
 mod engine;
 mod journal;
 pub mod leveldb;
+pub mod metadata;
 mod platform;
 pub mod platforms;
 pub mod sqlite_wal;

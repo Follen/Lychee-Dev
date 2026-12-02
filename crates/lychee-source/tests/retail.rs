@@ -5,8 +5,8 @@ use lychee_source::{
     git_store::{GitSelection, GitStore, read_addon},
     index::{Snapshot, SnapshotFile, Topic},
     ops::{
-        ContextQuery, Direction, Query, RefQuery, ValidateOptions, ValidateTarget, context, query,
-        refs, validate,
+        ContextQuery, Direction, Query, RefQuery, ValidateDetail, ValidateTarget, context, query,
+        refs, validate_with,
     },
 };
 use lychee_wow_lua::{api_doc::ApiKind, encoding::Document, flow::FindingKind, toc::parse_toc};
@@ -16,16 +16,19 @@ const COMMIT: &str = "18c6d677b605b312f3d813d498404631fb941977";
 #[test]
 fn retail_pinned_snapshot_and_multifile_addon() {
     let using_override = std::env::var_os("LYCHEE_SOURCE_TEST_MIRROR");
-    let mirror = using_override.clone().map(PathBuf::from).or_else(|| {
-        std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(|home| PathBuf::from(home).join(".lycheedev/mirrors/wow-ui-source.git"))
-    });
-    let Some(mirror) = mirror.filter(|path| path.is_dir()) else {
+    let mirror = using_override
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            lychee_core::lycheedev_cache_root()
+                .expect("resolve cache root")
+                .join("mirrors/wow-ui-source.git")
+        });
+    if !mirror.is_dir() {
         assert!(using_override.is_none(), "explicit test mirror is missing");
         eprintln!("SKIP pinned Retail fixture: local mirror unavailable");
         return;
-    };
+    }
     let store = GitStore::new(mirror);
     let selection = GitSelection::Commit(COMMIT.into());
     if let Err(error) = store.resolve(&selection) {
@@ -103,7 +106,7 @@ fn retail_pinned_snapshot_and_multifile_addon() {
         &ContextQuery {
             name: "C_UnitAuras".into(),
             examples: Some(4),
-            flow: false,
+            ..ContextQuery::default()
         },
     )
     .unwrap();
@@ -165,7 +168,7 @@ fn retail_pinned_snapshot_and_multifile_addon() {
     fs::write(addon.join("Main.lua"), main).unwrap();
     fs::write(addon.join("View.xml"), "<Ui>\n<Frame name=\"FixtureFrame\"><Scripts>\n<OnLoad><![CDATA[\n  self:RegisterEvent('UNIT_AURA')\n]]></OnLoad>\n</Scripts></Frame>\n</Ui>").unwrap();
     let tree = read_addon(&addon).unwrap();
-    let validated = validate(
+    let validated = validate_with(
         &tree,
         &index,
         &ValidateTarget {
@@ -173,9 +176,15 @@ fn retail_pinned_snapshot_and_multifile_addon() {
             interface: None,
             manifest: None,
         },
-        &ValidateOptions { flow: true },
+        &ValidateDetail {
+            flow: true,
+            include_analysis: true,
+            include_unknown_flow: false,
+        },
     )
     .unwrap();
+    let analysis = validated.analysis.as_ref().unwrap();
+    assert!(analysis.unresolved.is_empty());
     assert!(
         validated
             .closure
@@ -197,22 +206,16 @@ fn retail_pinned_snapshot_and_multifile_addon() {
             .any(|edge| edge.to == "MissingFixtureGlobal")
     );
     assert!(
-        !validated
-            .analysis
-            .facts
-            .iter()
-            .flat_map(|facts| &facts.diagnostics)
-            .any(|diag| {
-                diag.location.path.ends_with("Main.lua")
-                    && diag.location.line == main.lines().count()
-                    && matches!(diag.code.as_str(), "undefined-global" | "undefined-field")
-            }),
+        !validated.diagnostics.iter().any(|diag| {
+            diag.location.path.ends_with("Main.lua")
+                && diag.location.line == main.lines().count()
+                && matches!(diag.code.as_str(), "undefined-global" | "undefined-field")
+        }),
         "{:#?}",
-        validated.analysis.facts
+        validated.diagnostics
     );
     assert!(
-        validated
-            .analysis
+        analysis
             .facts
             .iter()
             .flat_map(|facts| &facts.relationships)
@@ -220,20 +223,13 @@ fn retail_pinned_snapshot_and_multifile_addon() {
                 && edge.location.line == 4
                 && edge.location.path.ends_with("View.xml"))
     );
-    assert!(
-        !validated
-            .analysis
-            .facts
-            .iter()
-            .flat_map(|facts| &facts.diagnostics)
-            .any(|diagnostic| {
-                diagnostic.location.path.ends_with("View.xml")
-                    && matches!(
-                        diagnostic.code.as_str(),
-                        "syntax-error" | "undefined-global" | "undefined-field"
-                    )
-            })
-    );
+    assert!(!validated.diagnostics.iter().any(|diagnostic| {
+        diagnostic.location.path.ends_with("View.xml")
+            && matches!(
+                diagnostic.code.as_str(),
+                "syntax-error" | "undefined-global" | "undefined-field"
+            )
+    }));
     assert!(validated.flow.unwrap().findings.iter().any(|finding| {
         finding.kind == FindingKind::SecretArgument
             && finding.location.path.ends_with("Main.lua")

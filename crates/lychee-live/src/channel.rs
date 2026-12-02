@@ -213,6 +213,12 @@ impl<D: InputDriver> LiveChannel<'_, D> {
             return Ok(entry);
         }
         let reason = match readback(self.connection, &entry, self.mailbox, self.input)? {
+            Some(Readback::Receipt(receipt))
+                if receipt.head.state == ReceiptState::ReloadAccepted =>
+            {
+                journal.record_acceptance(ticket, receipt)?;
+                "reload accepted but replacement runtime was not verified before the deadline"
+            }
             Some(Readback::Receipt(receipt)) if receipt.head.state != ReceiptState::Running => {
                 journal.finish(ticket, receipt)?;
                 complete_cleanup(&lease, &mut journal, &entry)?;
@@ -246,9 +252,9 @@ impl<D: InputDriver> LiveChannel<'_, D> {
             return Err(pending("original connection lock unavailable"));
         }
         let journal = self.open_journal()?;
-        if journal.has_in_flight() {
+        if journal.has_in_flight() || journal.has_pending_cleanup() {
             return Err(pending(
-                "original connection still has an in-flight operation",
+                "original connection still has an in-flight operation or pending slot cleanup",
             ));
         }
         let current = self
@@ -392,17 +398,42 @@ pub fn readback(
     input: &impl InputDriver,
 ) -> io::Result<Option<Readback>> {
     input.verify(&connection.window)?;
-    if let Some(receipt) = mailbox.receipt(&connection.runtime, &entry.ticket)? {
-        receipt.validate_for(connection, &entry.ticket)?;
-        return Ok(Some(Readback::Receipt(receipt)));
+    let receipt = mailbox.receipt(&connection.runtime, &entry.ticket)?;
+    if let Some(observed) = &receipt {
+        observed.validate_for(connection, &entry.ticket)?;
+        if observed.head.state != ReceiptState::ReloadAccepted {
+            if entry.is_reload()
+                && !matches!(
+                    observed.head.state,
+                    ReceiptState::Running | ReceiptState::Rejected
+                )
+            {
+                return Err(invalid("unexpected receipt for reload ticket"));
+            }
+            return Ok(receipt.map(Readback::Receipt));
+        }
+        if !entry.is_reload() {
+            return Err(invalid("reload acceptance for a non-reload ticket"));
+        }
     }
-    if entry.is_reload() && input.now_millis() < entry.deadline_millis {
-        return Ok(
+    if receipt.is_none()
+        && let Some(saved) = &entry.receipt
+    {
+        saved.validate_for(connection, &entry.ticket)?;
+    }
+    let accepted = receipt
+        .as_ref()
+        .or(entry.receipt.as_ref())
+        .is_some_and(|r| r.head.state == ReceiptState::ReloadAccepted);
+    if entry.is_reload()
+        && accepted
+        && input.now_millis() < entry.deadline_millis
+        && let Some(runtime) =
             replacement_runtime(connection, entry.deadline_millis, mailbox, input)?
-                .map(Readback::RuntimeReplaced),
-        );
+    {
+        return Ok(Some(Readback::RuntimeReplaced(runtime)));
     }
-    Ok(None)
+    Ok(receipt.map(Readback::Receipt))
 }
 
 fn replacement_runtime(

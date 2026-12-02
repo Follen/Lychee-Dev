@@ -159,6 +159,11 @@ impl Document {
                 return Ok(&first.definition);
             }
         }
+        if build.is_some_and(|value| value.trim().is_empty()) {
+            return Err(Error::Missing(
+                "matching DBD layout; provide an a.b.c.d build version".into(),
+            ));
+        }
         if let Some(build) = build {
             let build = parse_build(build)?;
             for explicit in [true, false] {

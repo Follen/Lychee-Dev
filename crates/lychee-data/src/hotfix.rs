@@ -332,7 +332,7 @@ pub fn wago_json(json: &[u8], table: &str, schema: &Definition) -> Result<Overla
                         .iter()
                         .filter(|f| f.inline || !f.identity)
                         .count();
-                    if values.len() > schema.fields.len() {
+                    if values.len() != expected && values.len() != schema.fields.len() {
                         return Err(Error::Invalid("Wago positional row"));
                     }
                     schema

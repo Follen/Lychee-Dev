@@ -30,10 +30,43 @@ const MAX_ROWS: usize = 16_000_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Gap {
     pub section: usize,
+    #[serde(with = "crate::binary::hex_u64")]
+    #[schemars(with = "String")]
     pub key: u64,
     pub rows: usize,
     pub copies: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ids: Vec<u32>,
+}
+
+/// Compact summary of unavailable encrypted WDC sections.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GapSummary {
+    pub encrypted_sections: usize,
+    pub encrypted_rows: usize,
+    pub missing_keys: Vec<String>,
+}
+
+impl GapSummary {
+    /// Summarize per-section WDC encryption gaps without duplicating encrypted ID lists.
+    pub fn from_gaps(gaps: &[Gap]) -> Self {
+        let mut keys = BTreeSet::new();
+        let mut encrypted_rows = 0usize;
+        for gap in gaps {
+            encrypted_rows = encrypted_rows.saturating_add(gap.rows);
+            keys.insert(format!("{:016x}", gap.key));
+        }
+        Self {
+            encrypted_sections: gaps.len(),
+            encrypted_rows,
+            missing_keys: keys.into_iter().collect(),
+        }
+    }
+
+    /// True when no encrypted sections are missing.
+    pub fn is_empty(&self) -> bool {
+        self.encrypted_sections == 0
+    }
 }
 
 /// WDC header and known gaps, independent of schema selection.
@@ -43,8 +76,15 @@ pub struct Metadata {
     pub table_hash: u32,
     pub layout_hash: u32,
     pub row_count: usize,
+    #[serde(default)]
+    pub physical_row_count: usize,
+    #[serde(default)]
+    pub copy_row_count: usize,
     pub field_count: usize,
     pub stride: usize,
+    #[serde(default, skip_serializing_if = "GapSummary::is_empty")]
+    pub gap_summary: GapSummary,
+    #[serde(default, skip_serializing)]
     pub gaps: Vec<Gap>,
 }
 
@@ -61,6 +101,11 @@ pub struct Scan {
 pub struct ScanStats {
     pub rows: usize,
     pub cells: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "GapSummary::is_empty")]
+    pub gap_summary: GapSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<Gap>,
 }
 
@@ -296,7 +341,7 @@ pub fn parse_available(bytes: Bytes, unavailable: &[crate::blte::Gap]) -> Result
             }
         } else {
             let bits = 32_i32 - i32::from(u16(placement, 0)? as i16);
-            if bits <= 0 {
+            if bits < 0 {
                 return Err(Error::Invalid("WDC field placement"));
             }
             Storage {
@@ -332,8 +377,11 @@ pub fn parse_available(bytes: Bytes, unavailable: &[crate::blte::Gap]) -> Result
         table_hash: u32(h, 16)?,
         layout_hash: u32(h, 20)?,
         row_count,
+        physical_row_count: row_count,
+        copy_row_count: 0,
         field_count,
         stride,
+        gap_summary: GapSummary::default(),
         gaps: Vec::new(),
     };
     let mut db = Db2 {
@@ -356,7 +404,11 @@ pub fn parse_available(bytes: Bytes, unavailable: &[crate::blte::Gap]) -> Result
     for (number, section) in sections.into_iter().enumerate() {
         index.add(number, section)?;
     }
+    let physical_available = index.db.rows.len();
     resolve_copies(&mut index.db.rows, index.copies, &index.db.meta.gaps)?;
+    db.meta.row_count = db.rows.len();
+    db.meta.copy_row_count = db.rows.len().saturating_sub(physical_available);
+    db.meta.gap_summary = GapSummary::from_gaps(&db.meta.gaps);
     Ok(db)
 }
 
@@ -512,8 +564,14 @@ impl Index<'_> {
                     .get_mut(&id)
                     .filter(|row| row.ordinal >= self.ordinal)
                     .ok_or(Error::Invalid("WDC relation row"))?;
-                if row.relation.replace(u32(rel, 0)?).is_some() {
-                    return Err(Error::Invalid("duplicate WDC relation"));
+                // Copy rows can repeat the source ordinal and its parent.
+                let parent = u32(rel, 0)?;
+                if row
+                    .relation
+                    .replace(parent)
+                    .is_some_and(|prior| prior != parent)
+                {
+                    return Err(Error::Invalid("conflicting WDC relation"));
                 }
             }
         }
@@ -633,7 +691,13 @@ impl Scalar {
                 if v.len() > i32::MAX as usize - b.values_slice().len() {
                     return Err(Error::Limit("Arrow strings"));
                 }
-                charge(budget, product(v.len(), 2)?)?;
+                let required = b.values_slice().len() + v.len();
+                let capacity = b.values_capacity();
+                if required > capacity {
+                    // Arrow 60's StringBuilder extends a Vec<u8> from a slice.
+                    let next = required.max(capacity * 2).max(8);
+                    charge(budget, next - capacity)?;
+                }
                 b.append_value(v);
             }
             (Self::Int(b), Cell::Null) => b.append_null(),
@@ -705,7 +769,8 @@ impl Db2 {
         if pointer == 0 {
             return Ok("");
         }
-        let row_start = (row.ordinal as i64 - self.meta.row_count as i64) * self.meta.stride as i64;
+        let row_start =
+            (row.ordinal as i64 - self.meta.physical_row_count as i64) * self.meta.stride as i64;
         let target = row_start + offset as i64 + i64::from(pointer as i32);
         let target = usize::try_from(target).map_err(|_| Error::Invalid("WDC string pointer"))?;
         let index = self.strings.partition_point(|s| s.virtual_end <= target);
@@ -745,17 +810,39 @@ impl Table {
 
     /// Materialize only the projected columns for the selected logical IDs and limit.
     pub fn scan(&self, scan: &Scan, effective: bool) -> Result<(RecordBatch, ScanStats)> {
+        self.scan_impl(scan, effective, false)
+    }
+
+    /// Materialize projected columns and include full per-section encrypted gap details.
+    pub fn scan_with_gaps(&self, scan: &Scan, effective: bool) -> Result<(RecordBatch, ScanStats)> {
+        self.scan_impl(scan, effective, true)
+    }
+
+    fn scan_impl(
+        &self,
+        scan: &Scan,
+        effective: bool,
+        include_gaps: bool,
+    ) -> Result<(RecordBatch, ScanStats)> {
         let projection = scan.projection.as_deref();
         let schema = Arc::new(self.definition.arrow_schema(projection)?);
-        let rows: Vec<_> = self
-            .selected(scan.ids.as_deref(), effective)
+        let mut iter = self.selected(scan.ids.as_deref(), effective);
+        let rows: Vec<_> = iter
+            .by_ref()
             .take(scan.limit.unwrap_or(usize::MAX))
             .collect();
+        let truncated = iter.next().is_some();
         let batch = self.batch(&rows, projection, schema, None)?;
         let stats = ScanStats {
             rows: rows.len(),
             cells: rows.len().saturating_mul(batch.num_columns()),
-            gaps: self.db.meta.gaps.clone(),
+            truncated,
+            gap_summary: self.db.meta.gap_summary.clone(),
+            gaps: if include_gaps {
+                self.db.meta.gaps.clone()
+            } else {
+                Vec::new()
+            },
         };
         Ok((batch, stats))
     }
@@ -803,18 +890,16 @@ impl Table {
                 return Err(Error::Limit("Arrow list elements"));
             }
             let bytes = if matches!(f.kind, Kind::String | Kind::Locstring) {
-                // StringBuilder stores one extra offset, resets it on finish, and
-                // grows its byte vector geometrically from a minimum capacity of 8.
-                product(elements + 2, 4)? + 8
+                product(elements + 1, 4)?
             } else {
                 product(elements, 8)?
             };
-            charge(budget, bytes)?;
+            charge(budget, bytes.next_multiple_of(64))?;
             charge(budget, validity_bytes(elements))?;
             if f.elements.is_some() {
                 charge(
                     budget,
-                    product(rows.len() + 1, 4)? + validity_bytes(rows.len()),
+                    product(rows.len() + 1, 4)?.next_multiple_of(64) + validity_bytes(rows.len()),
                 )?;
             }
             let mut scalar = Scalar::new(f.kind, elements);
@@ -1143,7 +1228,7 @@ impl Table {
         effective: bool,
     ) -> Result<ScanStats> {
         let mut stats = ScanStats {
-            gaps: self.db.meta.gaps.clone(),
+            gap_summary: self.db.meta.gap_summary.clone(),
             ..ScanStats::default()
         };
         let projection = scan.projection.as_deref();
@@ -1168,12 +1253,15 @@ impl Table {
             stats.cells += columns.len();
         }
         let truncated = rows.next().is_some();
-        let envelope = lychee_core::Envelope::success(
-            "data db2 stream",
-            serde_json::json!({
-                "records":stats.rows,"truncated":truncated,"gaps":stats.gaps
-            }),
-        );
+        stats.truncated = truncated;
+        let mut end = serde_json::json!({
+            "records": stats.rows,
+            "truncated": truncated,
+        });
+        if !stats.gap_summary.is_empty() {
+            end["gap_summary"] = serde_json::to_value(&stats.gap_summary)?;
+        }
+        let envelope = lychee_core::Envelope::success("data db2 stream", end);
         frame(
             &mut writer,
             &serde_json::json!({"type":"end","envelope":envelope}),

@@ -28,15 +28,7 @@ fn install() -> PathBuf {
     )
 }
 
-async fn load_table(source: &Data<Local>, name: &str, id: u32, build: &str) -> db2::Table {
-    let selection = FileSelection {
-        locale_mask: 0x40,
-        ..FileSelection::default()
-    };
-    let binary = source
-        .db2(id, selection)
-        .await
-        .unwrap_or_else(|err| panic!("{name} #{id}: {err}"));
+async fn fetch_dbd(name: &str) -> dbd::Document {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
@@ -45,7 +37,7 @@ async fn load_table(source: &Data<Local>, name: &str, id: u32, build: &str) -> d
         "https://raw.githubusercontent.com/wowdev/WoWDBDefs/{DBD_REVISION}/definitions/{name}.dbd"
     );
     let mut attempts = 0;
-    let dbd = loop {
+    let text = loop {
         attempts += 1;
         match client
             .get(&url)
@@ -58,7 +50,15 @@ async fn load_table(source: &Data<Local>, name: &str, id: u32, build: &str) -> d
             Err(error) => panic!("pinned {name}.dbd after {attempts} attempt(s): {error}"),
         }
     };
-    let dbd = dbd::parse(&dbd).unwrap_or_else(|err| panic!("{name} definitions: {err}"));
+    dbd::parse(&text).unwrap_or_else(|err| panic!("{name} definitions: {err}"))
+}
+
+async fn load_table(source: &Data<Local>, name: &str, id: u32, build: &str) -> db2::Table {
+    let binary = source
+        .db2(id, FileSelection::default())
+        .await
+        .unwrap_or_else(|err| panic!("{name} #{id}: {err}"));
+    let dbd = fetch_dbd(name).await;
     let definition = dbd
         .select(Some(binary.metadata().layout_hash), Some(build))
         .unwrap_or_else(|err| {
@@ -148,12 +148,24 @@ async fn local_retail_casc_arrow_sql_graph_png_and_cache() {
         })
         .unwrap();
     assert_eq!(linked.entities.len(), rows);
-    assert!(
-        linked
-            .entities
-            .iter()
-            .all(|spec| spec.fields["ClassID"] == 1)
-    );
+    let full_specs: std::collections::BTreeMap<u64, &lychee_data::graph::Entity> = graph.entities
+        [0]
+    .links
+    .iter()
+    .flat_map(|link| link.entities.iter())
+    .filter(|entity| entity.table == "chrspecialization" && !entity.ref_only)
+    .map(|entity| (entity.id, entity))
+    .collect();
+    assert!(linked.entities.iter().all(|spec| {
+        if spec.ref_only {
+            spec.fields.is_empty()
+                && full_specs
+                    .get(&spec.id)
+                    .is_some_and(|full| full.fields["ClassID"] == 1)
+        } else {
+            spec.fields["ClassID"] == 1
+        }
+    }));
 
     let icon = u32::try_from(row["IconFileDataID"].as_u64().unwrap()).unwrap();
     let texture = cas
@@ -265,27 +277,32 @@ async fn local_retail_casc_arrow_sql_graph_png_and_cache() {
 }
 
 #[tokio::test]
-#[ignore = "requires Blizzard regional endpoint and live CN CDN"]
+#[ignore = "requires Blizzard regional endpoint and live CN/US CDN"]
 async fn cn_version_config_and_live_blte_range() {
+    let cache = tempfile::tempdir().unwrap();
+    let dbd = fetch_dbd("ChrClasses").await;
+
     let start = Instant::now();
-    let source = Cdn::discover(Region::Cn, "wow").await.unwrap();
+    let source = Cdn::discover_with_cache(Region::Cn, "wow", Some(cache.path().to_path_buf()))
+        .await
+        .unwrap();
+    let info = source.info().clone();
     let build = source.build_config().await.unwrap();
     let encoding_len = build.encoding_bytes;
-    let version = source.info().version.clone();
+    let version = info.version.clone();
     let cas = Data::open(source, &build, Keyset::default(), MAX_BYTES)
         .await
         .unwrap();
-    let table = cas
-        .db2(
-            CLASS,
-            FileSelection {
-                locale_mask: 0x40,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let table = cas.db2(CLASS, FileSelection::default()).await.unwrap();
     assert!(table.metadata().row_count > 0);
+    let def = dbd
+        .select(Some(table.metadata().layout_hash), Some(&version))
+        .unwrap()
+        .clone();
+    let bound = table.bind(def).unwrap();
+    let mage_cn = bound.row(8, false).unwrap().unwrap();
+    assert_eq!(mage_cn["Name_lang"], "法师");
+
     let icon = cas.file(626_008, FileSelection::default()).await.unwrap();
     assert_eq!(
         asset::decode_blp2(&icon, &Default::default())
@@ -293,15 +310,238 @@ async fn cn_version_config_and_live_blte_range() {
             .width,
         64
     );
-    eprintln!(
-        "CN CDN verified ChrClasses WDC{} ({} physical rows) and BLP2 #626008",
-        table.metadata().version,
-        table.metadata().row_count
+    let cold = start.elapsed();
+
+    // Repeat open + DB2 fetch with unreachable CDN host proves 100% disk-cache hit (0 network I/O).
+    let warm_start = Instant::now();
+    let mut offline_info = info.clone();
+    offline_info.cdn_hosts = vec!["127.0.0.1".into()];
+    let cached_source = Cdn::open_with_cache(offline_info, Some(cache.path().to_path_buf()))
+        .await
+        .unwrap();
+    let cached_build = cached_source.build_config().await.unwrap();
+    let cached_cas = Data::open(cached_source, &cached_build, Keyset::default(), MAX_BYTES)
+        .await
+        .unwrap();
+    let cached_table = cached_cas
+        .db2(CLASS, FileSelection::default())
+        .await
+        .unwrap();
+    assert!(cached_table.metadata().row_count > 0);
+    let warm = warm_start.elapsed();
+    assert!(
+        warm < cold,
+        "expected cached CDN repeat read ({warm:.2?}) to beat cold network read ({cold:.2?})"
     );
     eprintln!(
-        "CN live CDN {} encoding object decoded {} bytes in {:.2?}",
-        version,
-        encoding_len,
-        start.elapsed()
+        "CN CDN verified ChrClasses#8={} (cold {cold:.2?}, warm offline-cached {warm:.2?}, encoding {encoding_len} bytes)",
+        mage_cn["Name_lang"]
+    );
+
+    // US CDN default locale must resolve enUS ("Mage"), never Korean.
+    let us_start = Instant::now();
+    let us_source = Cdn::discover_with_cache(Region::Us, "wow", Some(cache.path().to_path_buf()))
+        .await
+        .unwrap();
+    let us_version = us_source.info().version.clone();
+    let us_build = us_source.build_config().await.unwrap();
+    let t_cfg = us_start.elapsed();
+    let us_cas = Data::open(us_source, &us_build, Keyset::default(), MAX_BYTES)
+        .await
+        .unwrap();
+    let t_open = us_start.elapsed();
+    let us_table = us_cas.db2(CLASS, FileSelection::default()).await.unwrap();
+    let t_db2 = us_start.elapsed();
+    let us_def = dbd
+        .select(Some(us_table.metadata().layout_hash), Some(&us_version))
+        .unwrap()
+        .clone();
+    let us_bound = us_table.bind(us_def).unwrap();
+    let mage_us = us_bound.row(8, false).unwrap().unwrap();
+    assert_eq!(mage_us["Name_lang"], "Mage");
+    eprintln!(
+        "US CDN ({us_version}) verified ChrClasses#8={} (cfg {t_cfg:.2?}, open {t_open:.2?}, db2 {t_db2:.2?})",
+        mage_us["Name_lang"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires local WoW Retail/Classic Era/Anniversary installations"]
+async fn real_client_wave1_regressions() {
+    let root = install();
+    // 1. Mount.db2 (FID 921760) on classic-era and anniversary must parse cleanly (0 rows).
+    for product in ["wow_classic_era", "wow_anniversary"] {
+        let local = Local::open(&root, product).unwrap();
+        let cfg = local.build_config().unwrap();
+        let cas = Data::open(local, &cfg, Keyset::default(), MAX_BYTES)
+            .await
+            .unwrap();
+        let mount = cas.db2(921_760, FileSelection::default()).await.unwrap();
+        assert_eq!(mount.metadata().row_count, 0, "{product} Mount.db2");
+    }
+
+    // 2. Retail FID 7702507 (mdn_1210_urf_640.avi): sparse unfetched local chunks report Missing (not invalid checksum).
+    let local = Local::open(&root, "wow").unwrap();
+    let info = local.info().clone();
+    let cfg = local.build_config().unwrap();
+    let cas = Data::open(local, &cfg, Keyset::default(), MAX_BYTES)
+        .await
+        .unwrap();
+    match cas.file(7_702_507, FileSelection::default()).await {
+        Ok(avi) => {
+            let demux = asset::demux_avi(avi, &Default::default()).unwrap();
+            assert!(!demux.frames.is_empty());
+            eprintln!(
+                "Retail FID 7702507 decoded locally: {} frames",
+                demux.frames.len()
+            );
+        }
+        Err(lychee_data::Error::Missing(msg)) => {
+            eprintln!("Retail FID 7702507 cleanly reported unfetched local payload: {msg}");
+        }
+        Err(other) => panic!("unexpected FID 7702507 error: {other}"),
+    }
+
+    // 3. Retail SpellName metadata.row_count matches SQL scan rows and JSON metadata is compact.
+    let spell_name = load_table(&cas, "SpellName", SPELL_NAME, &info.version).await;
+    let meta_json = serde_json::to_string(spell_name.metadata()).unwrap();
+    assert!(
+        meta_json.len() < 4096,
+        "SpellName metadata JSON should stay compact, got {} bytes",
+        meta_json.len()
+    );
+    let expected_rows = spell_name.metadata().row_count;
+    assert!(expected_rows >= spell_name.metadata().physical_row_count);
+    let mut catalog = Catalog::default();
+    catalog.insert("SpellName", spell_name).unwrap();
+    let engine = sql::Engine::new(Arc::new(catalog));
+    let out = engine
+        .query(&sql::Query {
+            text: "SELECT (SELECT COUNT(*) FROM SpellName) AS total".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let total = out.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .unwrap()
+        .value(0) as usize;
+    assert_eq!(total, expected_rows);
+    assert_eq!(out.scans[0].rows, expected_rows);
+    eprintln!(
+        "Retail SpellName verified: logical rows={expected_rows}, metadata JSON={} bytes",
+        meta_json.len()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires installed Retail CASC and LYCHEE_TEST_DBD_DIR"]
+async fn retail_transmog_join() {
+    let local = Local::open(&install(), "wow").unwrap();
+    let build = local.info().version.clone();
+    let cfg = local.build_config().unwrap();
+    let keys = match std::env::var_os("LYCHEE_TEST_TACT_KEYS") {
+        Some(path) => Keyset::from_wow_text(&std::fs::read_to_string(path).unwrap()).unwrap(),
+        None => Keyset::default(),
+    };
+    let data = Data::open(local, &cfg, keys, MAX_BYTES).await.unwrap();
+    let definitions = PathBuf::from(std::env::var_os("LYCHEE_TEST_DBD_DIR").unwrap());
+    let table = async |name: &str, fdid| {
+        let bin = data.db2(fdid, FileSelection::default()).await.unwrap();
+        let doc =
+            dbd::parse(&std::fs::read_to_string(definitions.join(format!("{name}.dbd"))).unwrap())
+                .unwrap();
+        let def = doc
+            .select(Some(bin.metadata().layout_hash), Some(&build))
+            .unwrap();
+        bin.bind(def.clone()).unwrap()
+    };
+    let members = table("TransmogSetItem", 1376212).await;
+    let source = members.row(101116, false).unwrap().unwrap();
+    let copy = members.row(104768, false).unwrap().unwrap();
+    assert_eq!(source["TransmogSetID"], copy["TransmogSetID"]);
+    assert_eq!(
+        source["ItemModifiedAppearanceID"],
+        copy["ItemModifiedAppearanceID"]
+    );
+    let set_id = copy["TransmogSetID"].as_u64().unwrap();
+    let appearance_id = copy["ItemModifiedAppearanceID"].as_u64().unwrap();
+    let set = table("TransmogSet", 1376213)
+        .await
+        .row(set_id, false)
+        .unwrap()
+        .unwrap();
+    let appearance = table("ItemModifiedAppearance", 982457)
+        .await
+        .row(appearance_id, false)
+        .unwrap()
+        .unwrap();
+    let item_id = appearance["ItemID"].as_u64().unwrap();
+    let item = table("ItemSparse", 1572924)
+        .await
+        .row(item_id, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(set["ID"], set_id);
+    assert_eq!(item["ID"], item_id);
+    eprintln!(
+        "{build}: {} available rows, {} copies, {} encrypted rows; set {} {} -> member 104768 -> appearance {} -> item {} {}",
+        members.metadata().row_count,
+        members.metadata().copy_row_count,
+        members.metadata().gap_summary.encrypted_rows,
+        set_id,
+        set["Name_lang"],
+        appearance_id,
+        item_id,
+        item["Display_lang"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires live US version and CDN endpoints"]
+async fn us_pinned_transmog() {
+    let cache = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let dir = || Some(cache.path().to_owned());
+    let live = Cdn::discover_with_cache(Region::Us, "wow", dir())
+        .await
+        .unwrap();
+    let info = live.info();
+    for (build, cdn) in [(Some(info.build_key), None), (None, Some(info.cdn_key))] {
+        let partial = Cdn::discover_pinned_with_cache(Region::Us, "wow", build, cdn, dir())
+            .await
+            .unwrap();
+        assert_eq!(partial.info(), info);
+    }
+    let pinned = Cdn::discover_pinned_with_cache(
+        Region::Us,
+        "wow",
+        Some(info.build_key),
+        Some(info.cdn_key),
+        dir(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pinned.info().build_key, info.build_key);
+    assert_eq!(pinned.info().cdn_key, info.cdn_key);
+    let build = pinned.build_config().await.unwrap();
+    let cas = Data::open(pinned, &build, Keyset::default(), MAX_BYTES)
+        .await
+        .unwrap();
+    let members = cas.db2(1376212, FileSelection::default()).await.unwrap();
+    assert!(members.metadata().row_count > 0);
+    let paths =
+        lychee_data::cdn::collect_cached_build_keys(cache.path(), info.build_key, info.cdn_key)
+            .unwrap();
+    // Cold cache contains precisely the encoding table, root and requested DB2.
+    assert_eq!(paths.iter().filter(|p| p.starts_with("data")).count(), 3);
+    eprintln!(
+        "US {} {} {}: {} available TransmogSetItem rows, {} retained cache files",
+        info.version,
+        info.build_key_hex(),
+        info.cdn_key_hex(),
+        members.metadata().row_count,
+        paths.len()
     );
 }

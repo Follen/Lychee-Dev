@@ -166,6 +166,48 @@ try {
                 Find = 'findingRaised'' = (findingRaised \/ valState \in {"secret", "unknown"})'
                 Repl = 'findingRaised'' = (findingRaised \/ valState = "secret")'
                 Expect = "NoFalseNegativeAtSink"
+            },
+            @{
+                Name = "CacheLifecycleGC"
+                Desc = "clean includes live state in its deletion scope"
+                Find = 'DeleteFiles(scope)'
+                Repl = 'DeleteFiles(scope \cup {"state/live/hash"})'
+                Expect = "StateNeverTouched"
+            },
+            @{
+                Name = "CacheLifecycleGC"
+                Desc = "prune sweeps marked objects as well as garbage"
+                Find = 'p \in Present \ marked'
+                Repl = 'p \in Present'
+                Expect = "NoLiveRootDeleted"
+            },
+            @{
+                Name = "CacheLifecycleGC"
+                Desc = "clean takes the writer lock despite active readers"
+                Find = "readers = {}`n    /\ phase' = `"clean`""
+                Repl = "TRUE`n    /\ phase' = `"clean`""
+                Expect = "NoConcurrentDeleteWhileReading"
+            },
+            @{
+                Name = "CacheLifecycleGC"
+                Desc = "prune sweeps after a final enumeration error"
+                Find = "Sweep(p) ==`n    /\ phase = `"sweep`""
+                Repl = "Sweep(p) ==`n    /\ (phase = `"sweep`" \/ (phase = `"error`" /\ todo = {}))"
+                Expect = "GcErrorAbortsDelete"
+            },
+            @{
+                Name = "CacheLifecycleGC"
+                Desc = "clean forgets to retire CDN roots"
+                Find = 'cdnRoots'' = IF Builds \subseteq scope THEN {} ELSE cdnRoots'
+                Repl = 'cdnRoots'' = cdnRoots'
+                Expect = "CleanRetiresRoots"
+            },
+            @{
+                Name = "CacheLifecycleGC"
+                Desc = "scan trusts registered targets without checking disk"
+                Find = 'LET valid == \A o \in Closure(s) : disk[o] = 1 IN'
+                Repl = 'LET valid == TRUE IN'
+                Expect = "ScanChecksDisk"
             }
         )
 
@@ -176,21 +218,20 @@ try {
             $origTla = Join-Path $FormalDir "$($m.Name).tla"
             $origCfg = Join-Path $FormalDir "$($m.Name).cfg"
             $content = ([System.IO.File]::ReadAllText($origTla)) -replace "`r`n", "`n"
-            if (-not $content.Contains($m.Find)) {
-                throw "Mutation #$mutIndex ($($m.Name) - $($m.Desc)) pattern not found!"
-            }
-            $mutated = $content.Replace($m.Find, $m.Repl)
-            if ($m.ExtraFind) {
-                if (-not $mutated.Contains($m.ExtraFind)) {
-                    throw "Mutation #$mutIndex ($($m.Name) - $($m.Desc)) ExtraFind pattern not found!"
+            $mutated = $content
+            foreach ($pair in @(
+                @{ Find = "Find"; Repl = "Repl" },
+                @{ Find = "ExtraFind"; Repl = "ExtraRepl" },
+                @{ Find = "ExtraFind2"; Repl = "ExtraRepl2" }
+            )) {
+                if ($pair.Find -ne "Find" -and -not $m.ContainsKey($pair.Find) -and -not $m.ContainsKey($pair.Repl)) {
+                    continue
                 }
-                $mutated = $mutated.Replace($m.ExtraFind, $m.ExtraRepl)
-            }
-            if ($m.ExtraFind2) {
-                if (-not $mutated.Contains($m.ExtraFind2)) {
-                    throw "Mutation #$mutIndex ($($m.Name) - $($m.Desc)) ExtraFind2 pattern not found!"
+                $pattern = $m[$pair.Find]
+                if ([string]::IsNullOrEmpty($pattern) -or -not $mutated.Contains($pattern) -or -not $m.ContainsKey($pair.Repl)) {
+                    throw "Mutation #$mutIndex ($($m.Name) - $($m.Desc)) missing pattern or replacement for $($pair.Find)"
                 }
-                $mutated = $mutated.Replace($m.ExtraFind2, $m.ExtraRepl2)
+                $mutated = $mutated.Replace($pattern, $m[$pair.Repl])
             }
             $dir = Join-Path $TmpRoot ("mut-$mutIndex-" + $m.Name)
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -207,7 +248,7 @@ try {
                 Write-Host $joined
                 throw "Mutation #$mutIndex ($($m.Name) - $($m.Desc)) expected TLC exit 12 (invariant violation), got exit $code!"
             }
-            if ($m.Expect -and ($joined -notmatch [regex]::Escape($m.Expect))) {
+            if ($joined -notmatch ("(?m)^Error: Invariant {0} is violated\.?\r?$" -f [regex]::Escape($m.Expect))) {
                 Write-Host $joined
                 throw "Mutation #$mutIndex ($($m.Name)) failed with exit 12, but did not report expected invariant $($m.Expect)!"
             }

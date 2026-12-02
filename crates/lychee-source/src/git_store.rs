@@ -33,6 +33,90 @@ pub struct SourceTree {
     pub files: Vec<(String, Vec<u8>)>,
 }
 
+const SKIPPED_DIRS: &[&str] = &[".git", "node_modules", "target", ".tmp"];
+
+fn is_source_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("lua")
+                || ext.eq_ignore_ascii_case("xml")
+                || ext.eq_ignore_ascii_case("toc")
+        })
+}
+
+fn should_skip_dir(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|s| {
+        SKIPPED_DIRS
+            .iter()
+            .any(|skipped| s.eq_ignore_ascii_case(skipped))
+    })
+}
+
+impl SourceTree {
+    /// Recursively index `.lua`, `.xml`, and `.toc` files from any local directory without Git.
+    ///
+    /// Computes a deterministic blake3 revision digest over sorted relative paths and file bytes.
+    ///
+    /// # Errors
+    /// Returns an I/O error if `root` is unreadable, non-directory, contains oversized files, or
+    /// has no `.lua`/`.xml`/`.toc` files.
+    pub fn from_directory(root: &Path) -> Result<Self> {
+        let meta = fs::metadata(root)?;
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("expected a source directory: {}", root.display()),
+            ));
+        }
+        let root = root.canonicalize()?;
+        let mut pending = vec![root.clone()];
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    if !should_skip_dir(&entry.file_name()) {
+                        pending.push(path);
+                    }
+                } else if kind.is_file() && is_source_file(&path) {
+                    let relative = path
+                        .strip_prefix(&root)
+                        .ok()
+                        .and_then(Path::to_str)
+                        .ok_or_else(|| invalid("source file path cannot be represented"))?
+                        .replace('\\', "/");
+                    if entry.metadata()?.len() > MAX_BLOB_BYTES as u64 {
+                        return Err(invalid(format!("oversized source file {relative}")));
+                    }
+                    files.push((relative, fs::read(path)?));
+                }
+            }
+        }
+        if files.is_empty() {
+            return Err(invalid(
+                "source directory contains no .lua, .xml, or .toc files",
+            ));
+        }
+        files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut hasher = blake3::Hasher::new();
+        for (path, bytes) in &files {
+            hasher.update(path.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        let commit = hasher.finalize().to_hex().to_string();
+        Ok(Self {
+            commit,
+            product: None,
+            files,
+        })
+    }
+}
+
 /// Reader for an existing Git object store.
 #[derive(Debug, Clone)]
 pub struct GitStore {
@@ -221,10 +305,13 @@ fn read_blob(reader: &mut impl BufRead, expected: &str) -> Result<Vec<u8>> {
 }
 
 /// Files discovered for one addon and its sibling dependencies.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AddonTree {
     pub manifests: Vec<String>,
     pub files: BTreeMap<String, Vec<u8>>,
+    /// Lowercased sibling addon names discovered in the parent `AddOns/` folder.
+    #[serde(default)]
+    pub sibling_addons: BTreeSet<String>,
 }
 
 /// Read an addon directory, its libraries, and named sibling addon dependencies.
@@ -251,13 +338,32 @@ pub fn read_addon(root: &Path) -> Result<AddonTree> {
                 .then(|| (name.to_ascii_lowercase(), (name, entry.path())))
         })
         .collect();
+    let mut sibling_addons = BTreeSet::new();
+    for (folder_lower, (_, sibling_dir)) in &siblings {
+        if *sibling_dir == root || should_skip_dir(std::ffi::OsStr::new(folder_lower)) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(sibling_dir) else {
+            continue;
+        };
+        if entries.flatten().any(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("toc"))
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        }) {
+            sibling_addons.insert(folder_lower.clone());
+        }
+    }
     let mut tree = AddonTree {
         manifests: Vec::new(),
         files: BTreeMap::new(),
+        sibling_addons,
     };
-    let mut pending = vec![(name.to_owned(), root.clone())];
+    let mut pending = vec![(name.to_owned(), root.clone(), true)];
     let mut visited = BTreeSet::new();
-    while let Some((addon, directory)) = pending.pop() {
+    while let Some((addon, directory, is_primary)) = pending.pop() {
         if !visited.insert(addon.to_ascii_lowercase()) {
             continue;
         }
@@ -268,19 +374,22 @@ pub fn read_addon(root: &Path) -> Result<AddonTree> {
                 && !leaf.contains('/')
                 && leaf.to_ascii_lowercase().ends_with(".toc")
             {
-                if directory == root {
+                if is_primary {
                     tree.manifests.push(path.clone());
                 }
                 let toc = parse_toc(&Document::new(bytes.clone()));
-                for dep in toc
-                    .dependencies
-                    .into_iter()
-                    .chain(toc.optional_dependencies)
-                {
-                    if let Some(candidate) =
+                // Always follow required dependencies; follow optional dependencies only from
+                // the primary addon so we don't pull the entire AddOns/ directory transitively.
+                let deps = toc.dependencies.into_iter().chain(if is_primary {
+                    toc.optional_dependencies
+                } else {
+                    Vec::new()
+                });
+                for dep in deps {
+                    if let Some((dep_name, dep_dir)) =
                         siblings.get(&dep.dependency_name().to_ascii_lowercase())
                     {
-                        pending.push(candidate.clone());
+                        pending.push((dep_name.clone(), dep_dir.clone(), false));
                     }
                 }
             }
@@ -303,10 +412,10 @@ fn walk_addon(parent: &Path, directory: &Path) -> Result<BTreeMap<String, Vec<u8
             let path = entry.path();
             let kind = entry.file_type()?;
             if kind.is_dir() {
-                if entry.file_name() != ".git" {
+                if !should_skip_dir(&entry.file_name()) {
                     pending.push(path);
                 }
-            } else if kind.is_file() {
+            } else if kind.is_file() && is_source_file(&path) {
                 let relative = path
                     .strip_prefix(parent)
                     .ok()

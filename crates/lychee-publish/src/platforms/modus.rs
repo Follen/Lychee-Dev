@@ -16,6 +16,7 @@ use super::http::{
     self, Credential, Http, PageCoverage, identifier, input, number, positive, protocol, secret,
 };
 use crate::engine::load_artifact;
+use crate::metadata::{Fields, MODUS_PROJECT_FIELDS, integer, non_blank, non_empty_array};
 use crate::{
     Action, Artifact, Deletion, Operation, PlatformId, PublishError, PublishPlatform,
     PublishRequest, Readback, Receipt, Resource, Submission,
@@ -28,6 +29,7 @@ const STORAGE: &[&str] = &[
     ".aliyuncs.com",
     ".modus.cool",
 ];
+pub(crate) const MAX_ZIP_BYTES: usize = 200 * 1024 * 1024;
 const RESTRICTED_PROJECT: u64 = 200_000_000;
 
 /// Explicit member of a locally generated ModUs archive.
@@ -50,7 +52,7 @@ pub fn pack_zip(members: &[ZipMember]) -> Result<Vec<u8>, PublishError> {
     }
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let mut names = HashSet::new();
-    let mut remaining: usize = 200 * 1024 * 1024;
+    let mut remaining = MAX_ZIP_BYTES;
     for member in members {
         if !archive::safe_member(&member.name) || !names.insert(member.name.to_lowercase()) {
             return Err(input("ModUs ZIP member name is unsafe or duplicated"));
@@ -76,7 +78,10 @@ pub fn pack_zip(members: &[ZipMember]) -> Result<Vec<u8>, PublishError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GameVersion {
+    /// Game version label such as `"12.0.5"` or `"Classic Era"`.
     pub game_version: String,
+    /// ModUs server identifier (for example `wow_retail`, `wow_classic`, `wow_classic_era`,
+    /// `wow_classic_cata`, `wow_classic_titan`, `wow_anniversary`, or `wow_forever`).
     pub server: String,
 }
 
@@ -398,6 +403,12 @@ impl Modus {
         };
         submission.remember(&receipt)?;
         self.call(Method::POST, path, Some(&body), None).await?;
+        // Metadata is already committed. A rejected grant or PUT cannot undo it.
+        let partial = |error| {
+            PublishError::Pending(format!(
+                "ModUs file metadata committed; storage awaits readback: {error}"
+            ))
+        };
         let grant = self
             .call(
                 Method::GET,
@@ -405,7 +416,8 @@ impl Modus {
                 None,
                 None,
             )
-            .await?;
+            .await
+            .map_err(partial)?;
         let signed = grant
             .as_str()
             .or_else(|| grant["signedUrl"].as_str())
@@ -418,7 +430,8 @@ impl Modus {
                 .header("Content-Type", "application/zip")
                 .body(artifact.bytes().to_vec()),
         )
-        .await?;
+        .await
+        .map_err(partial)?;
         Ok(receipt)
     }
 }
@@ -437,84 +450,105 @@ impl PublishPlatform for Modus {
         request: &PublishRequest,
         artifact: Option<&Artifact>,
     ) -> Result<Vec<String>, PublishError> {
+        let project_id =
+            |id: &str| positive(id) && id.parse::<u64>().unwrap_or_default() >= RESTRICTED_PROJECT;
         match (request.target.resource, request.action, artifact) {
             (Resource::Plugin, Action::Upload | Action::Update, Some(artifact)) => {
-                if !positive(&request.target.project)
-                    || request.target.project.parse::<u64>().unwrap_or_default()
-                        < RESTRICTED_PROJECT
-                    || request.target.id.as_deref().is_some_and(|id| !positive(id))
-                    || request.action == Action::Upload && request.target.id.is_some()
-                {
-                    return Err(input("invalid ModUs project or file ID"));
+                let mut problems = Vec::new();
+                if !project_id(&request.target.project) {
+                    problems.push(format!(
+                        "ModUs target.project must be a ModUs project ID of at least \
+                         {RESTRICTED_PROJECT}; got {:?}",
+                        request.target.project
+                    ));
                 }
-                inspect_zip(artifact)?;
-                let games = serde_json::from_value::<Vec<GameVersion>>(
-                    request.metadata["supportedGameVersionsReqs"].clone(),
-                )
-                .map_err(|_| input("ModUs release requires explicit supported game versions"))?;
-                if games.is_empty()
-                    || games
-                        .iter()
-                        .any(|game| game.game_version.is_empty() || game.server.is_empty())
-                    || request.metadata["version"]
-                        .as_str()
-                        .is_none_or(|version| version.trim().is_empty())
-                    || request.metadata["type"].as_u64().is_none()
-                    || !metadata_keys(
-                        &request.metadata,
-                        &["version", "type", "changelog", "supportedGameVersionsReqs"],
+                if request.action == Action::Upload && request.target.id.is_some() {
+                    problems.push(
+                        "ModUs upload must not set target.id; use action update for an existing file"
+                            .into(),
+                    );
+                }
+                if request.target.id.as_deref().is_some_and(|id| !positive(id)) {
+                    problems.push("ModUs target.id must be the positive integer file ID".into());
+                }
+                if let Err(err) = inspect_zip(artifact) {
+                    problems.push(err.to_string());
+                }
+                if let Err(err) = Fields::new("ModUs release metadata", &request.metadata)
+                    .required("version", "non-blank string", non_blank)
+                    .required(
+                        "type",
+                        "non-negative integer (1 = release, 2 = beta, 3 = alpha)",
+                        integer,
                     )
+                    .required(
+                        "supportedGameVersionsReqs",
+                        "non-empty array of {\"gameVersion\": non-empty string, \"server\": \
+                         non-empty string}",
+                        non_empty_array(game_version),
+                    )
+                    .optional("changelog", "string", Value::is_string)
+                    .deny_unknown()
+                    .finish()
                 {
-                    return Err(input("invalid ModUs release metadata"));
+                    problems.push(err.to_string());
+                }
+                if !problems.is_empty() {
+                    return Err(input(&problems.join("; ")));
                 }
             }
             (Resource::Project, Action::Create | Action::Update, None) => {
-                if request.action == Action::Create && request.target.id.is_some()
-                    || request.target.id.as_deref().is_some_and(|id| {
-                        !positive(id) || id.parse::<u64>().unwrap_or_default() < RESTRICTED_PROJECT
-                    })
-                    || request
-                        .metadata
-                        .as_object()
-                        .is_none_or(|fields| fields.is_empty())
-                    || !metadata_keys(
-                        &request.metadata,
-                        &[
-                            "name",
-                            "altName",
-                            "summary",
-                            "repoUrl",
-                            "description",
-                            "categories",
-                            "requiredDependencies",
-                            "synchronizationType",
-                            "license",
-                            "requiredTierId",
-                            "images",
-                            "imagesOps",
-                            "screenshotBase64sReqs",
-                        ],
-                    )
-                    || request.action == Action::Create
-                        && request.metadata["name"]
-                            .as_str()
-                            .is_none_or(|name| name.trim().is_empty())
-                {
-                    return Err(input("invalid ModUs project metadata"));
+                if request.action == Action::Create && request.target.id.is_some() {
+                    return Err(input("ModUs project create must not set target.id"));
                 }
+                if request
+                    .target
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| !project_id(id))
+                {
+                    return Err(input(&format!(
+                        "ModUs target.id must be a ModUs project ID of at least {RESTRICTED_PROJECT}"
+                    )));
+                }
+                let fields = Fields::new("ModUs project metadata", &request.metadata);
+                let fields = if request.action == Action::Create {
+                    fields.required("name", "non-blank string", non_blank)
+                } else {
+                    fields.allow(&["name"])
+                };
+                fields
+                    .allow(&MODUS_PROJECT_FIELDS[1..])
+                    .rule(
+                        request
+                            .metadata
+                            .as_object()
+                            .is_some_and(|map| !map.is_empty()),
+                        &format!("set at least one of: {}", MODUS_PROJECT_FIELDS.join(", ")),
+                    )
+                    .deny_unknown()
+                    .finish()?;
             }
             (Resource::Backup, Action::Update, None) => {
                 build(&request.target.project)?;
-                if request.target.id.as_deref().is_none_or(|id| !positive(id))
-                    || !metadata_keys(&request.metadata, &["backupName"])
-                    || request.metadata["backupName"]
-                        .as_str()
-                        .is_none_or(|name| name.trim().is_empty())
-                {
-                    return Err(input("invalid ModUs backup rename"));
+                if request.target.id.as_deref().is_none_or(|id| !positive(id)) {
+                    return Err(input(
+                        "ModUs backup target.id must be the positive integer backup ID",
+                    ));
                 }
+                Fields::new("ModUs backup rename metadata", &request.metadata)
+                    .required("backupName", "non-blank string", non_blank)
+                    .deny_unknown()
+                    .finish()?;
             }
-            _ => return Err(input("unsupported ModUs operation or artifact")),
+            (resource, action, artifact) => {
+                return Err(input(&format!(
+                    "ModUs supports plugin upload or update with a ZIP artifact, project create \
+                     or update without an artifact, and backup update (rename) without an \
+                     artifact; got resource {resource}, action {action}, {} artifact",
+                    if artifact.is_some() { "with" } else { "no" }
+                )));
+            }
         }
         Ok(vec![
             "explicit ModUs publishing credential".into(),
@@ -764,10 +798,16 @@ impl PublishPlatform for Modus {
     }
 }
 
-fn metadata_keys(value: &Value, allowed: &[&str]) -> bool {
-    value
-        .as_object()
-        .is_some_and(|fields| fields.keys().all(|key| allowed.contains(&key.as_str())))
+fn game_version(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.len() == 2
+            && ["gameVersion", "server"].iter().all(|key| {
+                fields
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.is_empty())
+            })
+    })
 }
 
 fn rows(value: &Value) -> Result<&Vec<Value>, PublishError> {
@@ -794,34 +834,65 @@ fn build(value: &str) -> Result<u64, PublishError> {
         .parse::<u64>()
         .ok()
         .filter(|build| *build < 5 && build.to_string() == value)
-        .ok_or_else(|| input("invalid ModUs backup build"))
+        .ok_or_else(|| input("ModUs backup target.project must be the build number 0-4"))
 }
 
 fn inspect_zip(artifact: &Artifact) -> Result<ZipMetadata, PublishError> {
-    archive::check(artifact)?;
-    if artifact.bytes().len() > 200 * 1024 * 1024 {
+    if artifact.bytes().len() > MAX_ZIP_BYTES {
         return Err(input("ModUs ZIP exceeds 200 MiB"));
     }
-    let invalid = || input("invalid ModUs ZIP or TOC Interface");
-    let mut zip = zip::ZipArchive::new(Cursor::new(artifact.bytes())).map_err(|_| invalid())?;
+    let missing_toc = || {
+        input(
+            "ModUs ZIP is missing a .toc file; include <Addon>/<Addon>.toc with a numeric '## Interface:' line",
+        )
+    };
+    let archive_error =
+        |err: zip::result::ZipError| input(&format!("invalid ModUs ZIP archive: {err}"));
+    let mut zip = zip::ZipArchive::new(Cursor::new(artifact.bytes())).map_err(archive_error)?;
+    if zip.is_empty() {
+        return Err(missing_toc());
+    }
+    archive::check_entries(artifact.bytes(), &mut zip)
+        .map_err(|err| input(&format!("invalid ModUs ZIP archive: {err}")))?;
+    let mut base_tocs = BTreeSet::new();
     let mut groups: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     let mut unzip_size = 0u64;
     for index in 0..zip.len() {
-        let entry = zip.by_index(index).map_err(|_| invalid())?;
-        unzip_size = unzip_size.checked_add(entry.size()).ok_or_else(invalid)?;
+        let entry = zip.by_index(index).map_err(archive_error)?;
+        unzip_size = unzip_size
+            .checked_add(entry.size())
+            .ok_or_else(|| input("invalid ModUs ZIP archive: uncompressed size overflow"))?;
         let name = entry.name().to_ascii_lowercase();
-        if entry.is_dir() || !name.ends_with(".toc") || name.split('/').any(|part| part == "libs") {
+        let Some((folder, filename)) = name.split_once('/') else {
+            continue;
+        };
+        let base_toc = filename.strip_suffix(".toc") == Some(folder);
+        if entry.is_dir()
+            || !filename.ends_with(".toc")
+            || (!base_toc && flavor_group(filename) != folder)
+        {
             continue;
         }
+        if base_toc {
+            base_tocs.insert(folder.to_owned());
+        }
+        let entry_name = entry.name().to_owned();
+        let invalid_interface = || {
+            input(&format!(
+                "ModUs ZIP .toc '{entry_name}' is missing a valid numeric '## Interface:' line"
+            ))
+        };
         let mut raw = Vec::new();
         entry
             .take(1024 * 1024 + 1)
             .read_to_end(&mut raw)
-            .map_err(|_| invalid())?;
+            .map_err(|err| input(&format!("invalid ModUs ZIP archive: {entry_name}: {err}")))?;
         if raw.len() > 1024 * 1024 {
-            return Err(invalid());
+            return Err(input(&format!(
+                "ModUs ZIP .toc '{entry_name}' exceeds 1 MiB"
+            )));
         }
-        let group = flavor_group(&name);
+        let group = folder.to_owned();
         let mut codes = BTreeSet::new();
         for line in String::from_utf8_lossy(&raw)
             .trim_start_matches('\u{feff}')
@@ -840,18 +911,21 @@ fn inspect_zip(artifact: &Artifact) -> Result<ZipMetadata, PublishError> {
                     .filter(|value| !value.is_empty())
                 {
                     if !positive(code) {
-                        return Err(invalid());
+                        return Err(invalid_interface());
                     }
-                    codes.insert(code.parse::<u32>().map_err(|_| invalid())?);
+                    codes.insert(code.parse::<u32>().map_err(|_| invalid_interface())?);
                 }
             }
         }
         if codes.is_empty() {
-            return Err(invalid());
+            return Err(invalid_interface());
         }
         groups.entry(group).or_default().extend(codes);
     }
-    let expected = groups.values().next().ok_or_else(invalid)?;
+    if groups.keys().any(|folder| !base_tocs.contains(folder)) {
+        return Err(missing_toc());
+    }
+    let expected = groups.values().next().ok_or_else(missing_toc)?;
     if groups.values().any(|codes| codes != expected) {
         return Err(input("ModUs add-on TOC Interface unions disagree"));
     }

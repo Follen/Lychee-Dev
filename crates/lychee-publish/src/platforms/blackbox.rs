@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::archive;
 use super::cos::{self, CosObject, TemporaryCredential};
 use super::http::{self, Http, identifier, input, positive, protocol, required_id};
+use crate::metadata::{Fields, integer, non_blank, non_empty_array};
 use crate::{
     Action, Artifact, Deletion, Operation, PlatformId, PublishError, PublishPlatform,
     PublishRequest, Readback, Receipt, Resource, Submission,
@@ -380,32 +381,48 @@ impl PublishPlatform for Blackbox {
         match (request.target.resource, request.action, artifact) {
             (Resource::Plugin, Action::Upload | Action::Update, Some(artifact)) => {
                 archive::check(artifact)?;
-                if !positive(&request.target.project)
-                    || (request.action == Action::Upload && request.target.id.is_some())
-                    || request.target.id.as_deref().is_some_and(|id| !positive(id))
-                    || request.metadata["name"]
-                        .as_str()
-                        .is_none_or(|value| value.trim().is_empty())
-                    || request.metadata["type"].as_u64().is_none()
-                    || request.metadata["gameVersions"]
-                        .as_array()
-                        .is_none_or(|games| {
-                            games.is_empty()
-                                || games.iter().any(|value| identifier(value).is_none())
-                        })
-                {
-                    return Err(input("invalid Blackbox module version options"));
+                if !positive(&request.target.project) {
+                    return Err(input(
+                        "Blackbox target.project must be the positive integer module ID",
+                    ));
                 }
+                if request.action == Action::Upload && request.target.id.is_some() {
+                    return Err(input(
+                        "Blackbox upload must not set target.id; use action update for an existing version",
+                    ));
+                }
+                if request.target.id.as_deref().is_some_and(|id| !positive(id)) {
+                    return Err(input(
+                        "Blackbox target.id must be the positive integer version ID",
+                    ));
+                }
+                Fields::new("Blackbox module version metadata", &request.metadata)
+                    .required("name", "non-blank string", non_blank)
+                    .required(
+                        "type",
+                        "non-negative integer (1 = release, 2 = beta, 3 = alpha)",
+                        integer,
+                    )
+                    .required(
+                        "gameVersions",
+                        "non-empty array of game version IDs: integers or ID strings",
+                        non_empty_array(|value| identifier(value).is_some()),
+                    )
+                    .finish()?;
             }
             (Resource::Backup, Action::Update, None) => {
-                if request.metadata["name"]
-                    .as_str()
-                    .is_none_or(|name| name.trim().is_empty())
-                {
-                    return Err(input("Blackbox backup rename requires a name"));
-                }
+                Fields::new("Blackbox backup rename metadata", &request.metadata)
+                    .required("name", "non-blank string", non_blank)
+                    .finish()?;
             }
-            _ => return Err(input("unsupported Blackbox operation or artifact")),
+            (resource, action, artifact) => {
+                return Err(input(&format!(
+                    "Blackbox supports plugin upload or update with a ZIP artifact, and backup \
+                     update (rename) without an artifact; got resource {resource}, action \
+                     {action}, {} artifact",
+                    if artifact.is_some() { "with" } else { "no" }
+                )));
+            }
         }
         Ok(vec![
             "authorized Heybox workshop session".into(),
@@ -586,7 +603,6 @@ impl PublishPlatform for Blackbox {
         let branch = match (row["IsClassic"].as_bool(), identifier(&row["Strappid"])) {
             (Some(false), _) => "wowretail".into(),
             (_, Some(branch)) => branch,
-            (Some(true), None) => "wowclassicera".into(),
             _ => return Err(protocol("Blackbox backup branch is unknown")),
         };
         self.check_backup_refs(&branch, &receipt.remote_id).await

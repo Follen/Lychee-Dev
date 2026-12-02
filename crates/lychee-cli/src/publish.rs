@@ -27,20 +27,34 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
 
 use crate::{
-    error::{CliError, Result, read_json},
-    game_roots, run as block_on,
+    cache::clean_path,
+    checked_output,
+    error::{CliError, Result, read_json_detailed},
+    run as block_on,
 };
 
 commands! {
-    "publish", PublishCommand, PublishAction;
+    "publish", "plan --request release.json", PublishCommand, PublishAction;
     /// Validate and hash a local publish request without credentials, network or journal writes.
-    "plan" Plan(PlanInput) -> Plan, false, plan, "--request release.json", request_schemas;
+    "plan" Plan(PlanInput) -> Plan, false, plan,
+        "--request release.json",
+        "--request release.json --config auth.json",
+        request_schemas;
     /// Execute a publish request using the configured account and a durable journal.
-    "run" Run(RunInput) -> Outcome, true, run => outcome_status, "--request release.json --config auth.json --journal .lycheedev/publish", request_schemas;
+    "run" Run(RunInput) -> Outcome, true, run => outcome_status,
+        "--request release.json --config auth.json",
+        "--request release.json",
+        request_schemas;
     /// Read back an original operation. Verified observations are recorded in its journal.
-    "status" Status(OperationInput) -> Outcome, true, status => outcome_status, "--op-id release-1 --journal .lycheedev/publish --config auth.json", config_schemas;
+    "status" Status(OperationInput) -> Outcome, true, status => outcome_status,
+        "--op-id release-1 --config auth.json",
+        "--op-id release-1",
+        config_schemas;
     /// Delete a verified remote resource after the platform's reference checks.
-    "delete" Delete(OperationInput) -> Outcome, true, delete => outcome_status, "--op-id release-1 --journal .lycheedev/publish --config auth.json", config_schemas;
+    "delete" Delete(OperationInput) -> Outcome, true, delete => outcome_status,
+        "--op-id release-1 --config auth.json",
+        "--op-id release-1",
+        config_schemas;
 }
 
 impl From<PublishError> for CliError {
@@ -53,7 +67,23 @@ impl From<PublishError> for CliError {
             PublishError::Pending(_) => ExitCode::Pending,
             PublishError::Journal(_) => ExitCode::Internal,
         };
-        Self::new(code, error.to_string())
+        let mut cli_error = Self::new(code, error.to_string());
+        if matches!(
+            code,
+            ExitCode::InvalidArgs | ExitCode::InvalidInputOrProtocol
+        ) {
+            cli_error.hints.push(
+                "Run lycheedev describe publish plan to inspect required request and platform metadata schemas."
+                    .into(),
+            );
+        }
+        if matches!(error, PublishError::Input(ref message) if (message.contains("ModUs ZIP is missing a .toc") || message.contains("ModUs ZIP .toc") && message.contains("## Interface:")))
+        {
+            cli_error.hints.push(
+                "Ensure the ModUs ZIP archive contains <Addon>/<Addon>.toc with a numeric '## Interface:' line.".into(),
+            );
+        }
+        cli_error
     }
 }
 
@@ -79,17 +109,13 @@ struct PlanInput {
     /// Optional configuration JSON for the account and endpoint.
     #[arg(long)]
     config: Option<PathBuf>,
-    #[arg(long, default_value = ".lycheedev/publish")]
-    #[serde(default = "default_journal")]
-    journal: PathBuf,
+    /// Override the default state/publish journal directory. Planning leaves it untouched.
+    #[arg(long)]
+    journal: Option<PathBuf>,
     /// Additional protected game root. Repeat for multiple roots.
     #[arg(long)]
     #[serde(default)]
     game_root: Vec<PathBuf>,
-}
-
-fn default_journal() -> PathBuf {
-    PathBuf::from(".lycheedev/publish")
 }
 
 fn config_schemas() -> BTreeMap<&'static str, serde_json::Value> {
@@ -104,11 +130,13 @@ fn request_schemas() -> BTreeMap<&'static str, serde_json::Value> {
 
 #[derive(Args, Deserialize, JsonSchema)]
 struct JournalInput {
+    /// Override the default state/publish journal directory.
     #[arg(long)]
-    journal: PathBuf,
+    journal: Option<PathBuf>,
     /// Account and authorization JSON, or set LYCHEEDEV_PUBLISH_CONFIG to its path.
     #[arg(long)]
     config: Option<PathBuf>,
+    /// Additional protected game root. Repeat for multiple roots.
     #[arg(long)]
     #[serde(default)]
     game_root: Vec<PathBuf>,
@@ -126,6 +154,7 @@ struct RunInput {
 
 #[derive(Args, Deserialize, JsonSchema)]
 struct OperationInput {
+    /// Original operation ID recorded in the durable publishing journal.
     #[arg(long)]
     op_id: String,
     #[command(flatten)]
@@ -416,22 +445,37 @@ enum JobOutput {
     Outcome(Outcome),
 }
 
+const REQUEST_SCHEMA_HINT: &str = "Run `lycheedev describe publish plan` to inspect the PublishRequest schema and per-platform metadata examples.";
+const CONFIG_SCHEMA_HINT: &str =
+    "Run `lycheedev describe publish run` to inspect the account config JSON schema.";
+
+fn read_request(path: &Path) -> Result<PublishRequest> {
+    read_json_detailed(path, "--request", false, Some(REQUEST_SCHEMA_HINT))
+}
+
+fn read_config(path: &Path) -> Result<Config> {
+    read_json_detailed(path, "--config", true, Some(CONFIG_SCHEMA_HINT))
+}
+
 fn plan(input: PlanInput) -> Result<Plan> {
-    let request: PublishRequest = read_json(&input.request)?;
+    let request = read_request(&input.request)?;
     let config = input
         .config
         .as_deref()
-        .map(read_json)
+        .map(read_config)
         .transpose()?
         .unwrap_or_else(|| Config::for_plan(request.platform));
-    match perform(config, &input.journal, input.game_root, Job::Plan(request))? {
-        JobOutput::Plan(plan) => Ok(plan),
+    match perform(config, input.journal, input.game_root, Job::Plan(request))? {
+        JobOutput::Plan(mut plan) => {
+            plan.backup_output = plan.backup_output.map(|path| clean_path(&path));
+            Ok(plan)
+        }
         JobOutput::Outcome(_) => Err(invalid_mode()),
     }
 }
 
 fn run(input: RunInput) -> Result<Outcome> {
-    let request = read_json(&input.request)?;
+    let request = read_request(&input.request)?;
     outcome(input.journal, Job::Execute(request))
 }
 
@@ -450,7 +494,7 @@ fn outcome(input: JournalInput, job: Job) -> Result<Outcome> {
         .ok_or_else(|| {
             CliError::args("provide --config or set LYCHEEDEV_PUBLISH_CONFIG to its path")
         })?;
-    match perform(read_json(&path)?, &input.journal, input.game_root, job)? {
+    match perform(read_config(&path)?, input.journal, input.game_root, job)? {
         JobOutput::Outcome(outcome) => Ok(outcome),
         JobOutput::Plan(_) => Err(invalid_mode()),
     }
@@ -460,12 +504,23 @@ fn invalid_mode() -> CliError {
     CliError::new(ExitCode::Internal, "publish engine returned the wrong mode")
 }
 
-fn perform(config: Config, journal: &Path, roots: Vec<PathBuf>, job: Job) -> Result<JobOutput> {
-    let mut roots = game_roots(journal, roots)?;
+fn perform(
+    config: Config,
+    journal: Option<PathBuf>,
+    roots: Vec<PathBuf>,
+    job: Job,
+) -> Result<JobOutput> {
+    let journal = match journal {
+        Some(path) => path,
+        None => lychee_core::default_publish_journal_dir()
+            .map_err(|error| CliError::new(ExitCode::CapabilityOrEnv, error.to_string()))?,
+    };
+    let journal = journal.as_path();
+    checked_output(journal, roots.clone())?;
     if let Job::Plan(request) | Job::Execute(request) = &job
         && let Some(path) = &request.backup_output
     {
-        roots = game_roots(path, roots)?;
+        checked_output(path, roots.clone())?;
     }
     let execute = matches!(&job, Job::Execute(_));
     block_on(async {

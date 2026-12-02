@@ -26,6 +26,7 @@ local STATUS_LABELS = {
     cleared = "AUTO_STATUS_CLEARED",
     unavailable = "AUTO_STATUS_UNAVAILABLE",
     interrupted = "AUTO_STATUS_INTERRUPTED",
+    cleanup_failed = "AUTO_STATUS_CLEANUP_FAILED",
 }
 
 local KIND_LABELS = {

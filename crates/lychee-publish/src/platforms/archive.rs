@@ -8,8 +8,16 @@ pub(super) fn check(artifact: &Artifact) -> Result<(), PublishError> {
 }
 
 pub(super) fn check_bytes(bytes: &[u8]) -> Result<(), PublishError> {
-    let invalid = || PublishError::Input("expected a nonempty ZIP with safe, unique paths".into());
+    let invalid = || PublishError::Input("invalid ZIP central directory".into());
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| invalid())?;
+    check_entries(bytes, &mut archive)
+}
+
+pub(super) fn check_entries(
+    bytes: &[u8],
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+) -> Result<(), PublishError> {
+    let invalid = || PublishError::Input("invalid ZIP central directory".into());
     let directory = usize::try_from(archive.central_directory_start())
         .ok()
         .and_then(|start| bytes.get(start..))
@@ -21,8 +29,15 @@ pub(super) fn check_bytes(bytes: &[u8]) -> Result<(), PublishError> {
     for index in 0..archive.len() {
         let entry = archive.by_index_raw(index).map_err(|_| invalid())?;
         let name = entry.name().trim_end_matches('/');
-        if entry.is_symlink() || !safe_member(name) || !names.insert(name.to_lowercase()) {
-            return Err(invalid());
+        if entry.is_symlink() || !safe_member(name) {
+            return Err(PublishError::Input(format!(
+                "unsafe ZIP member path: {name:?}"
+            )));
+        }
+        if !names.insert(name.to_lowercase()) {
+            return Err(PublishError::Input(format!(
+                "duplicate ZIP member path: {name:?}"
+            )));
         }
     }
     Ok(())

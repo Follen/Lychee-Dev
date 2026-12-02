@@ -109,13 +109,20 @@ async fn plan_has_zero_side_effects() {
     let game = dir.path().join("game");
     fs::create_dir(&game).unwrap();
     let mut request = cf_request(dir.path(), &archive());
-    request.backup_output = Some(dir.path().join("safe/new.backup"));
     let engine = PublishEngine::new(&platform, &journal, std::slice::from_ref(&game)).unwrap();
     let Run::Plan(plan) = engine.run(PlanMode::Plan, &request).await.unwrap() else {
         panic!("plan mode executed");
     };
     assert!(plan.operation.artifact.is_some());
     assert!(!plan.remote_prerequisites.is_empty());
+    request.backup_output = Some(dir.path().join("safe/new.backup"));
+    for mode in [PlanMode::Plan, PlanMode::Execute] {
+        let error = engine.run(mode, &request).await.unwrap_err();
+        assert!(
+            matches!(error, PublishError::Selection(ref message) if message.contains("backup_output"))
+        );
+        assert!(!request.backup_output.as_ref().unwrap().exists());
+    }
     request.backup_output = Some(game.join("forbidden.backup"));
     assert_eq!(
         engine
@@ -406,6 +413,7 @@ async fn blackbox_delete_readback_finds_target_on_continuation_page() {
 
 #[derive(Clone, Copy)]
 enum Reference {
+    AmbiguousClassic,
     Active,
     Broken,
     Clear,
@@ -426,7 +434,7 @@ async fn check_blackbox_delete(reference: Reference) {
                     } else {
                         "Before"
                     };
-                    json!([{"ID": "backup", "IsClassic": false, "Name": name}])
+                    json!([{"ID": "backup", "IsClassic": matches!(reference, Reference::AmbiguousClassic), "Name": name}])
                 };
                 blackbox_reply(json!({"backupList": rows}))
             }
@@ -441,6 +449,7 @@ async fn check_blackbox_delete(reference: Reference) {
                 Reference::Broken => blackbox_reply(
                     json!({"shares": [{"ShareID": "same", "BackupID": "unrelated"}]}),
                 ),
+                Reference::AmbiguousClassic => panic!("attempted to guess branch scope"),
                 Reference::Clear => blackbox_reply(json!({"shares": []})),
             },
             "/wow/remove_user_configuration_backup/" => {
@@ -474,6 +483,16 @@ async fn check_blackbox_delete(reference: Reference) {
             assert_eq!(result.unwrap_err().exit_code(), 5);
             assert_eq!(deletes, 0);
         }
+        Reference::AmbiguousClassic => {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("branch is unknown")
+            );
+            assert_eq!(server.count("POST", "/wow/v2/share/list/"), 0);
+            assert_eq!(deletes, 0);
+        }
         Reference::Broken => {
             assert_eq!(result.unwrap_err().exit_code(), 4);
             assert_eq!(deletes, 0);
@@ -489,6 +508,11 @@ async fn no_unverified_delete_with_active_reference() {
 #[tokio::test]
 async fn no_unverified_delete_with_broken_pagination() {
     check_blackbox_delete(Reference::Broken).await;
+}
+
+#[tokio::test]
+async fn ambiguous_classic_backup_cannot_be_deleted() {
+    check_blackbox_delete(Reference::AmbiguousClassic).await;
 }
 
 #[tokio::test]
@@ -686,7 +710,7 @@ if (args[0] === "whoami") {
 } else if (args[2] === "info") {
   value = {wa_id: 23, wa_str: "!WA:fixture"};
 } else if (args[2] === "versions") {
-  const list = fs.existsSync(pushed) ? [{file_id: 81, version_name: "1.0.1"}] : [];
+  const list = fs.existsSync(pushed) || fs.existsSync("existing-version") ? [{file_id: 81, version_name: "1.0.1"}] : [];
   value = {total: list.length, list};
 } else {
   process.exit(11);
@@ -723,11 +747,11 @@ fn newbee_push_request(root: &Path, resource: Resource) -> PublishRequest {
 }
 
 #[tokio::test]
-async fn newbee_verifies_official_pushed_weakaura_receipt() {
+async fn newbee_verifies_official_pushed_weakaura_receipt_with_null_error() {
     let dir = tempdir().unwrap();
     let platform = newbee_push_fixture(
         dir.path(),
-        &json!({"pushed": true, "wa_id": 23, "version": "1.0.1"}),
+        &json!({"error":null, "pushed": true, "wa_id": 23, "version": "1.0.1"}),
         0,
     );
     let request = newbee_push_request(dir.path(), Resource::WeakAura);
@@ -1207,11 +1231,15 @@ async fn exact_execute_recovers_persisted_only_operation_for_one_write() {
     let Run::Plan(plan) = engine.run(PlanMode::Plan, &request).await.unwrap() else {
         panic!("expected a local plan");
     };
+    assert_eq!(plan.operation.state, State::Planned);
+    // Simulate a crash after Execute persisted the operation and before submission.
+    let mut persisted = plan.operation;
+    persisted.state = State::Persisted;
     let record = journal.join(blake3::hash(request.op_id.as_bytes()).to_hex().as_str());
     fs::create_dir_all(&record).unwrap();
     fs::write(
         record.join("persisted.json"),
-        serde_json::to_vec(&plan.operation).unwrap(),
+        serde_json::to_vec(&persisted).unwrap(),
     )
     .unwrap();
 
@@ -1331,5 +1359,63 @@ async fn archive_plan_rejects_windows_forbidden_member_characters() {
             ),
             "accepted {name:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn newbee_preclaim_conflict_stays_rejected_when_version_disappears() {
+    let dir = tempdir().unwrap();
+    let platform = newbee_push_fixture(dir.path(), &json!({}), 0);
+    let request = newbee_push_request(dir.path(), Resource::Plugin);
+    let journal = dir.path().join("journal");
+    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let conflict = dir.path().join("existing-version");
+    fs::write(&conflict, b"").unwrap();
+    let original = execute(&engine, &request).await;
+    assert_eq!(original.operation.state, State::Rejected);
+    fs::remove_file(conflict).unwrap();
+    assert_eq!(execute(&engine, &request).await, original);
+    assert_eq!(engine.resume(&request.op_id).await.unwrap(), original);
+    assert!(!journal.join(&request.op_id).join("submitted.json").exists());
+    assert!(!dir.path().join("push.called").exists());
+}
+
+#[tokio::test]
+async fn modus_metadata_committed_before_storage_rejection_requires_readback() {
+    for reject_grant in [true, false] {
+        let server = Server::start(move |request, base| {
+            let data = match request.path.as_str() {
+                "/api/game/data/author/project/fileId/200000023" => json!({"fileId": 81}),
+                "/api/game/data/author/project/upload" => json!({}),
+                "/api/game/data/author/project/file/upload/signature/200000023/81"
+                    if !reject_grant =>
+                {
+                    json!({"signedUrl":format!("{base}/object")})
+                }
+                _ => return Response::json(403, json!({})),
+            };
+            Response::json(200, json!({"code":200,"data":data}))
+        })
+        .await;
+        let dir = tempdir().unwrap();
+        let platform = Modus::with_endpoint("fixture", None, &server.url, fixture_key).unwrap();
+        let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+        let mut request = request(PlatformId::Modus, Resource::Plugin, "200000023");
+        let file = dir.path().join("Fixture.zip");
+        fs::write(&file, archive()).unwrap();
+        request.artifact = Some(file);
+        request.metadata = json!({"version":"v1","type":1,"supportedGameVersionsReqs":[{"gameVersion":"12.1.5","server":"wow_retail"}]});
+        let partial = execute(&engine, &request).await;
+        assert_eq!(
+            (partial.operation.state, partial.exit_code()),
+            (State::Unknown, 6)
+        );
+        assert_eq!(partial.receipt.as_ref().unwrap().remote_id, "81");
+        assert_eq!(execute(&engine, &request).await, partial);
+        assert_eq!(
+            server.count("POST", "/api/game/data/author/project/upload"),
+            1
+        );
+        assert_eq!(server.count("PUT", "/object"), usize::from(!reject_grant));
     }
 }

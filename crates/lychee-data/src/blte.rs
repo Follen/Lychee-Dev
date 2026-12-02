@@ -23,6 +23,8 @@ pub fn decode(encoded: Bytes, keys: &Keyset, max_bytes: usize) -> Result<Bytes> 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Gap {
     pub bytes: Range<usize>,
+    #[serde(with = "crate::binary::hex_u64")]
+    #[schemars(with = "String")]
     pub key: u64,
 }
 
@@ -42,6 +44,42 @@ pub(crate) fn encoding_key(encoded: &[u8]) -> Result<[u8; 16]> {
     let size = header_size(encoded)?;
     let hashed = if size == 0 { encoded } else { &encoded[..size] };
     Ok(Md5::digest(hashed).into())
+}
+
+/// Detect sparse/unfetched all-zero chunks in a locally stored BLTE container.
+/// Valid BLTE chunks always start with a non-zero ASCII mode byte, so complete
+/// files check only one byte per chunk without hashing.
+pub(crate) fn check_complete(encoded: &[u8]) -> Result<()> {
+    let header = header_size(encoded)?;
+    if header == 0 || encoded.get(8) != Some(&0x0f) {
+        return Ok(());
+    }
+    let count = u32::from_be_bytes([0, encoded[9], encoded[10], encoded[11]]);
+    if count == 0 || 12 + product(count as usize, FRAME_HEADER)? != header {
+        return Ok(());
+    }
+    let mut offset = header;
+    for (index, entry) in (0..count).zip(encoded[12..header].as_chunks::<FRAME_HEADER>().0) {
+        let compressed = u32::from_be_bytes(array(entry, 0)?) as usize;
+        let span = range(offset, compressed, encoded.len())
+            .map_err(|_| Error::Invalid("truncated BLTE payload"))?;
+        offset = span.end;
+        let payload = &encoded[span];
+        let digest = &entry[8..24];
+        if digest != [0; 16] && is_all_zero_chunk(payload) {
+            return Err(Error::Missing(format!(
+                "local BLTE chunk {index}/{count} is unfetched (sparse all-zero payload)"
+            )));
+        }
+    }
+    if offset != encoded.len() {
+        return Err(Error::Invalid("BLTE trailing bytes"));
+    }
+    Ok(())
+}
+
+fn is_all_zero_chunk(payload: &[u8]) -> bool {
+    payload.first() == Some(&0) && payload.iter().all(|&b| b == 0)
 }
 
 fn header_size(encoded: &[u8]) -> Result<usize> {
@@ -84,7 +122,13 @@ fn container(
         let span = range(offset, compressed, encoded.len())?;
         offset = span.end;
         let payload = encoded.slice(span);
-        if Md5::digest(&payload)[..] != entry[8..24] {
+        let digest = &entry[8..24];
+        if digest != [0; 16] && Md5::digest(&payload)[..] != *digest {
+            if is_all_zero_chunk(&payload) {
+                return Err(Error::Missing(format!(
+                    "local BLTE chunk {index}/{count} is unfetched (sparse all-zero payload)"
+                )));
+            }
             return Err(Error::Invalid("BLTE frame checksum"));
         }
         let previous_gaps = missing.as_ref().map_or(0, |(gaps, _)| gaps.len());

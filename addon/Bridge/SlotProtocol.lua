@@ -117,7 +117,7 @@ ns.SlotProtocol={Count=LIMIT,Schema=SCHEMA,Create=function(adapter)
         op.state,op.payload,op.ok="reported",text,ok
         if adapter.observe then
             pcall(adapter.observe,op)
-            op.state="released"
+            op.state=report.resourcesReleased and "released" or "cleanup_failed"
             pcall(adapter.observe,op)
         end
         if adapter.activity then adapter.activity("idle",ticket) end

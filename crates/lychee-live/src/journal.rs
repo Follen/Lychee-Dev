@@ -53,6 +53,11 @@ pub struct JournalEntry {
 }
 
 impl JournalEntry {
+    /// A terminal result is durable but its published payload still needs retirement.
+    pub fn needs_cleanup(&self) -> bool {
+        matches!(self.state, IntentState::Done | IntentState::Expired) && self.slot.is_some()
+    }
+
     /// Whether the original operation requested a runtime reload.
     pub fn is_reload(&self) -> bool {
         self.reload
@@ -165,7 +170,14 @@ impl Journal {
             .any(|entry| entry.state.in_flight())
     }
 
+    pub(crate) fn has_pending_cleanup(&self) -> bool {
+        self.data.entries.values().any(JournalEntry::needs_cleanup)
+    }
+
     pub(crate) fn begin(&mut self, request: &Request) -> io::Result<()> {
+        if self.has_pending_cleanup() {
+            return Err(pending("original ticket still needs slot cleanup"));
+        }
         if self.has_in_flight() {
             return Err(pending("connection already has an in-flight operation"));
         }
@@ -248,7 +260,16 @@ impl Journal {
         self.save()
     }
 
+    pub(crate) fn record_acceptance(&mut self, ticket: &Token, receipt: Receipt) -> io::Result<()> {
+        if self.entry(ticket)?.receipt.as_ref() == Some(&receipt) {
+            return Ok(());
+        }
+        self.entry_mut(ticket)?.receipt = Some(receipt);
+        self.save()
+    }
+
     pub(crate) fn finish_reload(&mut self, ticket: &Token, runtime: Token) -> io::Result<()> {
+        self.entry_mut(ticket)?.receipt = None;
         self.entry_mut(ticket)?.recovery_evidence =
             Some(RecoveryEvidence::RuntimeReplaced { runtime });
         self.transition(ticket, IntentState::Done, None)

@@ -16,6 +16,7 @@ use std::{
 };
 
 use common::{cli, data, fixture};
+use lychee_publish::platforms::modus::{ZipMember, pack_zip};
 use serde_json::{Value, json};
 
 const READBACK: &str = "/api/system/user/backup/detail/81";
@@ -176,7 +177,7 @@ fn plan_never_calls_transport_or_creates_a_journal() {
     let root = temp.path();
     let server = Server::start();
     server.config(root);
-    request(root, "planned", "same", Some("outside/backup.zip"));
+    request(root, "planned", "same", None);
     let args = [
         "publish",
         "plan",
@@ -188,16 +189,30 @@ fn plan_never_calls_transport_or_creates_a_journal() {
         "config.json",
     ];
     let plan = data(root, &args);
-    assert_eq!(plan["operation"]["state"], "persisted");
+    assert_eq!(plan["operation"]["state"], "planned");
     assert!(!plan["remote_prerequisites"].as_array().unwrap().is_empty());
-    data(root, &["publish", "plan", "--request", "request.json"]);
-    assert!(!root.join(".lycheedev").exists());
+    cli(root, &["publish", "plan", "--request", "request.json"], 0);
+    assert!(!root.join(".test-home").exists());
     assert!(!root.join("outside").exists());
 
+    request(root, "planned", "same", Some("outside/backup.zip"));
+    for action in ["plan", "run"] {
+        let mut args = args;
+        args[1] = action;
+        let response = cli(root, &args, 2);
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("backup_output is unsupported"),
+            "{response}"
+        );
+    }
+    assert!(!root.join("outside").exists());
     fs::create_dir(root.join("game")).unwrap();
     fs::write(root.join("game/.build.info"), "").unwrap();
     request(root, "planned", "same", Some("game/backup.zip"));
-    let denied = cli(root, &args, 4);
+    let denied = cli(root, &args, 2);
     assert!(
         denied["error"]["message"]
             .as_str()
@@ -207,6 +222,29 @@ fn plan_never_calls_transport_or_creates_a_journal() {
     assert!(!root.join("game/backup.zip").exists());
     assert!(!root.join("journal").exists());
     assert_eq!(server.remote.calls.load(Ordering::SeqCst), 0);
+
+    // Unknown field in request JSON surfaces exact serde_json error + schema hint.
+    fs::write(
+        root.join("bad_request.json"),
+        r#"{"op_id":"bad","platform":"modus","action":"update","target":{"project":"0","resource":"backup","id":"1"},"bogus_field":true}"#,
+    )
+    .unwrap();
+    let bad = cli(
+        root,
+        &["publish", "plan", "--request", "bad_request.json"],
+        4,
+    );
+    assert!(
+        bad["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field `bogus_field`"),
+        "{bad}"
+    );
+    assert!(
+        bad["hints"].to_string().contains("describe publish plan"),
+        "{bad}"
+    );
 }
 
 #[test]
@@ -278,6 +316,160 @@ fn publish_run_status_and_delete_preserve_terminal_and_uncertain_outcomes() {
     assert_eq!(check("status", 0)["data"]["operation"]["state"], "deleted");
     assert_eq!(check("delete", 0)["data"]["operation"]["state"], "deleted");
     assert_eq!(server.remote.writes.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn default_journal_tracks_the_operation_in_the_user_home() {
+    let temp = fixture();
+    let root = temp.path();
+    let server = Server::start();
+    server.config(root);
+    request(root, "default-journal", "same", None);
+    let run = cli(
+        root,
+        &[
+            "publish",
+            "run",
+            "--request",
+            "request.json",
+            "--config",
+            "config.json",
+        ],
+        0,
+    );
+    assert_eq!(run["data"]["operation"]["state"], "verified");
+    let journal = root.join(".test-home/state/publish");
+    let operation = fs::read_dir(journal)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(operation.join("persisted.json").is_file());
+    let status = cli(
+        root,
+        &[
+            "publish",
+            "status",
+            "--op-id",
+            "default-journal",
+            "--config",
+            "config.json",
+        ],
+        0,
+    );
+    assert_eq!(status["data"]["operation"], run["data"]["operation"]);
+}
+
+#[test]
+fn modus_zip_and_metadata_errors_include_both_fix_hints() {
+    let temp = fixture();
+    let root = temp.path();
+    let server = Server::start();
+    server.config(root);
+    let lua = root.join("Main.lua");
+    fs::write(&lua, "local addon = ...").unwrap();
+    let zip = pack_zip(&[ZipMember {
+        path: lua,
+        name: "Addon/Main.lua".into(),
+    }])
+    .unwrap();
+    fs::write(root.join("addon.zip"), zip).unwrap();
+    fs::write(
+        root.join("request.json"),
+        json!({
+            "op_id": "bad-zip", "platform": "modus", "action": "upload",
+            "target": {"project": "200000081", "resource": "plugin"},
+            "artifact": "addon.zip", "metadata": {},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for action in ["plan", "run"] {
+        let response = cli(
+            root,
+            &[
+                "publish",
+                action,
+                "--request",
+                "request.json",
+                "--config",
+                "config.json",
+            ],
+            4,
+        );
+        let message = response["error"]["message"].as_str().unwrap();
+        for problem in [
+            "missing a .toc file",
+            "ModUs release metadata",
+            "version",
+            "type",
+            "supportedGameVersionsReqs",
+        ] {
+            assert!(message.contains(problem), "{message}");
+        }
+        let hints = response["hints"].as_array().unwrap();
+        for hint in [
+            "<Addon>/<Addon>.toc with a numeric '## Interface:' line",
+            "describe publish plan",
+        ] {
+            assert!(
+                hints
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|text| text.contains(hint)),
+                "{response}"
+            );
+        }
+    }
+    let plan = ["publish", "plan", "--request", "request.json"];
+    let toc = root.join("Addon.toc");
+    fs::write(&toc, "## Title: Addon").unwrap();
+    fs::write(
+        root.join("addon.zip"),
+        pack_zip(&[ZipMember {
+            path: toc,
+            name: "Addon/Addon.toc".into(),
+        }])
+        .unwrap(),
+    )
+    .unwrap();
+    let missing_interface = cli(root, &plan, 4);
+    assert!(
+        missing_interface["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("missing a valid numeric")
+    );
+    assert!(
+        missing_interface["hints"]
+            .to_string()
+            .contains("## Interface:")
+    );
+
+    fs::write(root.join("addon.zip"), b"not a ZIP archive").unwrap();
+    let corrupt = cli(root, &plan, 4);
+    assert!(
+        corrupt["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid ModUs ZIP archive")
+    );
+    assert!(!corrupt["hints"].to_string().contains("## Interface:"));
+
+    fs::File::create(root.join("addon.zip"))
+        .unwrap()
+        .set_len(200 * 1024 * 1024 + 1)
+        .unwrap();
+    let oversized = cli(root, &plan, 4);
+    assert!(
+        oversized["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("200 MiB")
+    );
+    assert!(!oversized["hints"].to_string().contains("## Interface:"));
+    assert_eq!(server.remote.calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]

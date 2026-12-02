@@ -3,7 +3,8 @@ use std::fs;
 use std::path::Path;
 
 use lychee_core::{
-    PathSafetyError, ProductCatalog, fuzzy_suggest, resolve_product, safe_output_path,
+    PathSafetyError, ProductCatalog, ProductId, display_path, fuzzy_suggest, resolve_product,
+    safe_output_path,
 };
 use proptest::prelude::*;
 
@@ -21,10 +22,48 @@ fn resolves_every_id_and_alias() {
             assert_eq!(resolve_product(&alias.to_uppercase()), Ok(*product));
         }
     }
+    assert_eq!(resolve_product("国服时光").unwrap().id, ProductId::Titan);
+    assert_eq!(resolve_product("国服正式服").unwrap().id, ProductId::Retail);
+    assert_eq!(resolve_product("熊猫人服").unwrap().id, ProductId::Classic);
+    assert_eq!(resolve_product("mop").unwrap().id, ProductId::Classic);
+    assert_eq!(resolve_product("wlk").unwrap().id, ProductId::Titan);
+    assert_eq!(resolve_product("wotlk").unwrap().id, ProductId::Titan);
+    assert_eq!(resolve_product("tbc").unwrap().id, ProductId::Anniversary);
+    assert_eq!(resolve_product("60怀旧").unwrap().id, ProductId::ClassicEra);
     assert_eq!(
         resolve_product("时光服x").unwrap_err().suggestions[0],
         "titan"
     );
+    assert_eq!(
+        resolve_product("国服时光服").unwrap_err().suggestions[0],
+        "titan"
+    );
+    assert!(resolve_product("").unwrap_err().suggestions.is_empty());
+    assert!(
+        resolve_product("xyz123")
+            .unwrap_err()
+            .suggestions
+            .is_empty()
+    );
+    assert!(fuzzy_suggest("", &["retail", "titan"], 3).is_empty());
+    assert!(fuzzy_suggest("xyz123", &["retail", "titan"], 3).is_empty());
+    assert_eq!(
+        fuzzy_suggest("doctor", &["live doctor", "live status", "data db2"], 3)[0],
+        "live doctor"
+    );
+}
+
+#[test]
+fn display_path_strips_windows_verbatim_prefixes() {
+    assert_eq!(
+        display_path(Path::new(r"\\?\D:\Game\World of Warcraft")),
+        r"D:\Game\World of Warcraft"
+    );
+    assert_eq!(
+        display_path(Path::new(r"\\?\UNC\server\share\addon")),
+        r"\\server\share\addon"
+    );
+    assert_eq!(display_path(Path::new("relative/path")), "relative/path");
 }
 
 #[test]
@@ -78,6 +117,16 @@ fn output_path_blocks_real_windows_junction() {
     assert_eq!(
         junction.canonicalize().unwrap(),
         game.canonicalize().unwrap()
+    );
+    assert_eq!(
+        lychee_core::canonical_install_hash(&junction.join("future")).unwrap(),
+        lychee_core::canonical_install_hash(&game.join("future")).unwrap()
+    );
+    assert_eq!(
+        lychee_core::ensure_disjoint_roots(&junction.join("future"), &game)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
     );
     let result = safe_output_path(&junction.join("new/output.json"), &[game]);
     fs::remove_dir(&junction).unwrap();
@@ -147,7 +196,7 @@ proptest! {
         let outcome = resolve_product(&query);
         prop_assert_eq!(&outcome, &resolve_product(&query));
         if let Err(error) = outcome {
-            prop_assert_eq!(error.suggestions.len(), 3);
+            prop_assert!(error.suggestions.len() <= 3);
             prop_assert!(error.suggestions.iter().all(|id| resolve_product(id).is_ok()));
         }
     }
@@ -162,7 +211,7 @@ proptest! {
         inputs.extend(candidates.iter().map(String::as_str));
         let suggested = fuzzy_suggest(&query, &inputs, max);
         let input_count = candidates.iter().map(|candidate| candidate.to_lowercase()).collect::<HashSet<_>>().len();
-        prop_assert_eq!(suggested.len(), max.min(input_count));
+        prop_assert!(suggested.len() <= max.min(input_count));
         let unique: HashSet<_> = suggested.iter().map(|value| value.to_lowercase()).collect();
         prop_assert_eq!(unique.len(), suggested.len());
         prop_assert!(suggested.iter().all(|item| candidates.contains(item)));

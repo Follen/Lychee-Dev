@@ -24,6 +24,8 @@ pub enum ApiKind {
     Callback,
     ScriptObject,
     Constants,
+    /// A documented secret predicate or precondition, such as `SecretWhenInCombat`.
+    Predicate,
 }
 
 impl ApiKind {
@@ -43,6 +45,9 @@ pub struct ApiSlot {
     pub default: Option<Value>,
     pub enum_value: Option<Value>,
     pub security: BTreeMap<String, Value>,
+    /// Per-slot `Documentation` lines; absent in snapshots built before 3.2.10.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub documentation: Vec<String>,
 }
 
 /// One declaration and its source, signature and security metadata.
@@ -306,6 +311,10 @@ impl StaticValue {
             LuaExpr::ParenExpr(paren) => paren.get_expr().map_or(Self::Unresolved, |expr| {
                 Self::parse(&expr, bindings, depth + 1)
             }),
+            // Generated docs name enum members symbolically, e.g. `{ Enum.SecretAspect.BarValue }`.
+            LuaExpr::IndexExpr(_) => syntax::path(expr)
+                .filter(|path| path.starts_with("Enum.") && !bindings.contains_key("Enum"))
+                .map_or(Self::Unresolved, |path| Self::Literal(path.into())),
             LuaExpr::TableExpr(table) => {
                 let mut keyed = BTreeMap::new();
                 let mut sequence = Vec::new();
@@ -433,6 +442,7 @@ fn collect_records(
         ("Tables", None),
         ("Callbacks", Some(ApiKind::Callback)),
         ("ScriptObjects", Some(ApiKind::ScriptObject)),
+        ("Predicates", Some(ApiKind::Predicate)),
     ] {
         if let Some(StaticValue::Table { sequence, .. }) = fields.get(key) {
             for child in sequence {
@@ -511,15 +521,8 @@ fn push_record(
     } else {
         name.into()
     };
-    let documentation = match fields.get("Documentation") {
-        Some(StaticValue::Table { sequence, .. }) => sequence
-            .iter()
-            .filter_map(|v| v.string().map(str::to_owned))
-            .collect(),
-        Some(value) => value.string().map(str::to_owned).into_iter().collect(),
-        _ => Vec::new(),
-    };
-    let attributes = fields
+    let documentation = doc_lines(fields);
+    let mut attributes: BTreeMap<String, Value> = fields
         .iter()
         .filter(|(key, _)| {
             !matches!(
@@ -538,10 +541,16 @@ fn push_record(
                     | "Tables"
                     | "Callbacks"
                     | "ScriptObjects"
-            ) && !is_security(key)
+                    | "Predicates"
+            ) && (ctx.kind == ApiKind::Predicate || !is_security(key))
         })
         .map(|(key, value)| (key.clone(), value.json()))
         .collect();
+    if ctx.kind == ApiKind::Predicate
+        && let Some(kind) = string(fields, "Type")
+    {
+        attributes.insert("PredicateType".into(), kind.into());
+    }
     out.records.push(ApiRecord {
         kind: ctx.kind,
         name: qualified,
@@ -566,6 +575,17 @@ fn push_record(
     });
 }
 
+fn doc_lines(fields: &Fields) -> Vec<String> {
+    match fields.get("Documentation") {
+        Some(StaticValue::Table { sequence, .. }) => sequence
+            .iter()
+            .filter_map(|v| v.string().map(str::to_owned))
+            .collect(),
+        Some(value) => value.string().map(str::to_owned).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn slots(fields: &Fields, key: &str) -> Vec<ApiSlot> {
     let Some(StaticValue::Table { sequence, .. }) = fields.get(key) else {
         return Vec::new();
@@ -583,6 +603,7 @@ fn slots(fields: &Fields, key: &str) -> Vec<ApiSlot> {
                     default: None,
                     enum_value: None,
                     security: BTreeMap::new(),
+                    documentation: Vec::new(),
                 };
             };
             ApiSlot {
@@ -599,13 +620,15 @@ fn slots(fields: &Fields, key: &str) -> Vec<ApiSlot> {
                     .or_else(|| keyed.get("Value"))
                     .map(StaticValue::json),
                 security: security(keyed),
+                documentation: doc_lines(keyed),
             }
         })
         .collect()
 }
 
 fn is_security(key: &str) -> bool {
-    key.contains("Secret")
+    key == "StrideIndex"
+        || key.contains("Secret")
         || key.contains("Restrict")
         || key.contains("Protect")
         || key.starts_with("Requires")
@@ -621,13 +644,67 @@ fn security(fields: &Fields) -> BTreeMap<String, Value> {
 
 /// Emit a Lua 5.1 annotation file which can be indexed virtually or opened in an IDE.
 pub fn export_api_definitions(records: &[ApiRecord]) -> String {
+    export_api_definition_chunks(records).concat()
+}
+
+/// Emit definitions as self-contained chunks: a `---@meta` header with aliases and
+/// namespace tables first, then one chunk per declaration. Callers may pack chunks into
+/// several files, provided each file starts with `---@meta`.
+pub fn export_api_definition_chunks(records: &[ApiRecord]) -> Vec<String> {
+    export_api_definition_chunks_for_limit(records, usize::MAX)
+}
+
+/// Emit oversized table declarations using one complete field assignment per line.
+/// The byte budget excludes the per-file meta header.
+pub fn export_api_definition_chunks_for_limit(
+    records: &[ApiRecord],
+    body_limit: usize,
+) -> Vec<String> {
+    let mut callables = BTreeSet::new();
+    let duplicates: BTreeSet<(ApiKind, String)> = records
+        .iter()
+        .filter(|record| record.kind.is_callable())
+        .map(|record| (record.kind, record.name.clone()))
+        .filter(|key| !callables.insert(key.clone()))
+        .collect();
+    let combined = crate::builtins::with_builtins(records.to_vec());
     let mut out = String::from("---@meta\n");
-    let scripts: BTreeSet<_> = records
+    let scripts: BTreeSet<&str> = combined
         .iter()
         .filter(|r| r.kind == ApiKind::ScriptObject)
         .map(|r| r.name.as_str())
         .collect();
-    let declared: BTreeSet<_> = records
+    let widget_names: BTreeSet<&str> = crate::widgets::hierarchy()
+        .map(|(name, _, _)| name)
+        .collect();
+    const SIMPLE_ALIASES: &[(&str, &str)] = &[
+        ("SimpleObject", "Object"),
+        ("SimpleFrameScriptObject", "FrameScriptObject"),
+        ("SimpleScriptRegion", "ScriptRegion"),
+        ("SimpleRegion", "Region"),
+        ("SimpleTextureBase", "TextureBase"),
+        ("SimpleTexture", "Texture"),
+        ("SimpleMaskTexture", "MaskTexture"),
+        ("SimpleLine", "Line"),
+        ("SimpleFontString", "FontString"),
+        ("SimpleFont", "Font"),
+        ("SimpleFrame", "Frame"),
+        ("SimpleButton", "Button"),
+        ("SimpleCheckbox", "CheckButton"),
+        ("SimpleStatusBar", "StatusBar"),
+        ("SimpleSlider", "Slider"),
+        ("SimpleEditBox", "EditBox"),
+        ("SimpleScrollFrame", "ScrollFrame"),
+        ("SimpleMessageFrame", "MessageFrame"),
+        ("SimpleHTML", "SimpleHTML"),
+        ("SimpleColorSelect", "ColorSelect"),
+        ("SimpleCooldown", "Cooldown"),
+        ("SimpleAnimGroup", "AnimationGroup"),
+        ("SimpleAnim", "Animation"),
+        ("SimpleControlPoint", "ControlPoint"),
+        ("CScriptObject", "Object"),
+    ];
+    let mut declared: BTreeSet<&str> = combined
         .iter()
         .filter(|r| {
             matches!(
@@ -640,17 +717,14 @@ pub fn export_api_definitions(records: &[ApiRecord]) -> String {
         })
         .map(|r| r.name.as_str())
         .collect();
+    declared.extend(widget_names.iter().copied());
+    for (alias, _) in SIMPLE_ALIASES {
+        declared.insert(alias);
+    }
     let mut types = BTreeSet::new();
     let mut namespaces = BTreeSet::new();
     let mut emitted = BTreeSet::new();
-    let mut callables = BTreeSet::new();
-    let duplicates: BTreeSet<_> = records
-        .iter()
-        .filter(|record| record.kind.is_callable())
-        .map(|record| (record.kind, &record.name))
-        .filter(|key| !callables.insert(*key))
-        .collect();
-    for record in records {
+    for record in &combined {
         for slot in record
             .arguments
             .iter()
@@ -672,38 +746,117 @@ pub fn export_api_definitions(records: &[ApiRecord]) -> String {
         }
     }
     for ty in types {
-        let _ = writeln!(out, "---@alias {ty} any");
+        let target = alias_target(ty);
+        let _ = writeln!(out, "---@alias {ty} {target}");
+    }
+    for (widget, parent, classes) in crate::widgets::hierarchy() {
+        let mut bases = Vec::new();
+        if let Some(parent) = parent {
+            bases.push(parent);
+        }
+        for class in classes {
+            if scripts.contains(class) {
+                bases.push(*class);
+            }
+        }
+        if bases.is_empty() {
+            let _ = writeln!(out, "---@class {widget}");
+        } else {
+            let _ = writeln!(out, "---@class {widget}: {}", bases.join(", "));
+        }
+    }
+    for (alias, target) in SIMPLE_ALIASES {
+        if *alias != *target && !scripts.contains(alias) {
+            let _ = writeln!(out, "---@class {alias}: {target}");
+        }
     }
     for ns in namespaces.difference(&scripts) {
         let _ = writeln!(out, "{ns} = {{}}");
     }
-    if records
+    if combined
         .iter()
         .any(|record| record.kind == ApiKind::Enumeration)
     {
         out.push_str("Enum = Enum or {}\n");
     }
-    if records
+    if combined
         .iter()
         .any(|record| record.kind == ApiKind::Constants)
     {
         out.push_str("Constants = Constants or {}\n");
     }
-    let mut records: Vec<_> = records.iter().collect();
-    records.sort_by_key(|record| (record.kind == ApiKind::Function, &record.name));
-    for record in records {
-        let key = (record.kind, &record.name);
+    for (name, ty) in crate::builtins::BUILTIN_TYPED_GLOBALS {
+        let _ = writeln!(out, "---@type {ty}\n{name} = {name}");
+    }
+    out.push_str(
+        "---@class BitLib\n\
+         ---@field band fun(a: number, ...: number): number\n\
+         ---@field bor fun(a: number, ...: number): number\n\
+         ---@field bxor fun(a: number, ...: number): number\n\
+         ---@field bnot fun(a: number): number\n\
+         ---@field lshift fun(a: number, disp: number): number\n\
+         ---@field rshift fun(a: number, disp: number): number\n\
+         ---@field arshift fun(a: number, disp: number): number\n\
+         ---@field mod fun(a: number, b: number): number\n\
+         bit = bit or {}\n",
+    );
+    let mut chunks = vec![out];
+    let mut sorted: Vec<&ApiRecord> = combined.iter().collect();
+    sorted.sort_by_key(|record| (record.kind == ApiKind::Function, &record.name));
+    for record in sorted {
+        let key = (record.kind, record.name.clone());
         if duplicates.contains(&key)
             || !emitted.insert(key)
             || !record.name.split('.').all(is_lua_name)
         {
             continue;
         }
+        let mut out = String::new();
         for line in record.documentation.iter().flat_map(|text| text.lines()) {
             let _ = writeln!(out, "--- {}", line.replace('\r', ""));
         }
+        emit_security_comments(&mut out, &record.security);
         match record.kind {
             ApiKind::Function => {
+                if record.name.ends_with(".SetPoint") {
+                    let _ = writeln!(
+                        out,
+                        "---@overload fun(self: self, point: FramePoint, offsetX: number, offsetY: number)"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "---@overload fun(self: self, point: FramePoint, relativeTo?: ScriptRegion|string, offsetX?: number, offsetY?: number)"
+                    );
+                }
+                if record.name == "CreateFrame" {
+                    for (widget, _, _) in crate::widgets::hierarchy() {
+                        if matches!(
+                            widget,
+                            "Frame"
+                                | "Button"
+                                | "CheckButton"
+                                | "StatusBar"
+                                | "Slider"
+                                | "EditBox"
+                                | "ScrollFrame"
+                                | "MessageFrame"
+                                | "SimpleHTML"
+                                | "ColorSelect"
+                                | "Cooldown"
+                                | "GameTooltip"
+                                | "Model"
+                                | "PlayerModel"
+                                | "DressUpModel"
+                                | "ModelScene"
+                                | "Minimap"
+                        ) {
+                            let _ = writeln!(
+                                out,
+                                "---@overload fun(frameType: '{widget}', name?: string, parent?: Frame, template?: string, id?: number): {widget}"
+                            );
+                        }
+                    }
+                }
                 let params: Vec<_> = record
                     .arguments
                     .iter()
@@ -720,27 +873,39 @@ pub fn export_api_definitions(records: &[ApiRecord]) -> String {
                         }
                     })
                     .collect();
-                for (slot, name) in record.arguments.iter().zip(&params) {
+                for (idx, (slot, name)) in record.arguments.iter().zip(&params).enumerate() {
+                    let comment = slot_comment(slot);
+                    let optional = slot.nilable
+                        || slot.default.is_some()
+                        || (record.name.ends_with(".SetPoint") && idx > 0);
+                    let mut ty = slot_type(slot);
+                    if optional && let Some(stripped) = ty.strip_suffix('?') {
+                        ty = stripped.to_owned();
+                    }
+                    if slot.lua_type == "UnitTokenType" {
+                        ty = format!("string|{ty}");
+                    }
                     let _ = writeln!(
                         out,
-                        "---@param {name}{} {}",
-                        if slot.nilable || slot.default.is_some() {
-                            "?"
-                        } else {
-                            ""
-                        },
-                        slot_type(slot)
+                        "---@param {name}{} {ty}{comment}",
+                        if optional { "?" } else { "" },
                     );
                 }
                 let may_return_nothing =
                     record.attributes.get("MayReturnNothing") == Some(&Value::Bool(true));
                 for slot in &record.returns {
                     let ty = slot_type(slot);
+                    let comment = slot_comment(slot);
                     let _ = writeln!(
                         out,
-                        "---@return {ty}{}",
+                        "---@return {ty}{} {}{comment}",
                         if may_return_nothing && !slot.nilable {
                             "?"
+                        } else {
+                            ""
+                        },
+                        if is_lua_name(&slot.name) {
+                            slot.name.as_str()
                         } else {
                             ""
                         }
@@ -762,7 +927,13 @@ pub fn export_api_definitions(records: &[ApiRecord]) -> String {
                     .iter()
                     .filter(|field| is_lua_name(&field.name))
                 {
-                    let _ = writeln!(out, "---@field {} {}", field.name, slot_type(field));
+                    let comment = slot_comment(field);
+                    let _ = writeln!(
+                        out,
+                        "---@field {} {}{comment}",
+                        field.name,
+                        slot_type(field)
+                    );
                 }
                 if record.kind == ApiKind::ScriptObject {
                     let _ = writeln!(out, "{} = {{}}", record.name);
@@ -775,7 +946,10 @@ pub fn export_api_definitions(records: &[ApiRecord]) -> String {
                 } else {
                     "Constants"
                 };
-                let _ = writeln!(out, "{table}.{} = {{", record.name);
+                let name = format!("{table}.{}", record.name);
+                let table_start = out.len();
+                let _ = writeln!(out, "{name} = {{");
+                let fields_start = out.len();
                 for field in record
                     .fields
                     .iter()
@@ -788,7 +962,16 @@ pub fn export_api_definitions(records: &[ApiRecord]) -> String {
                         .map_or_else(|| "nil".into(), Value::to_string);
                     let _ = writeln!(out, "  {} = {value},", field.name);
                 }
-                out.push_str("}\n");
+                if out.len().saturating_add(2) > body_limit {
+                    let fields = out.split_off(fields_start);
+                    out.truncate(table_start);
+                    let _ = writeln!(out, "{name} = {{}}");
+                    for field in fields.lines() {
+                        let _ = writeln!(out, "{name}.{}", field.trim().trim_end_matches(','));
+                    }
+                } else {
+                    out.push_str("}\n");
+                }
             }
             ApiKind::Callback => {
                 if record.arguments.is_empty() && record.returns.is_empty() {
@@ -817,25 +1000,111 @@ pub fn export_api_definitions(records: &[ApiRecord]) -> String {
                     );
                 }
             }
-            ApiKind::Event => {}
+            ApiKind::Event | ApiKind::Predicate => {}
+        }
+        if !out.is_empty() {
+            out.push('\n');
+            chunks.push(out);
         }
     }
-    out
+    chunks
+}
+
+fn emit_security_comments(out: &mut String, security: &BTreeMap<String, Value>) {
+    if security.is_empty() {
+        return;
+    }
+    let summary: Vec<String> = security
+        .iter()
+        .map(|(k, v)| match v {
+            Value::Bool(true) => k.clone(),
+            Value::String(s) => format!("{k}={s}"),
+            other => format!("{k}={other}"),
+        })
+        .collect();
+    let _ = writeln!(out, "--- Security: {}", summary.join(", "));
+}
+
+fn slot_comment(slot: &ApiSlot) -> String {
+    let mut parts = Vec::new();
+    for (k, v) in &slot.security {
+        match v {
+            Value::Bool(true) => parts.push(format!("[{k}]")),
+            Value::Bool(false) => {}
+            other => parts.push(format!("[{k}={other}]")),
+        }
+    }
+    for line in slot.documentation.iter().flat_map(|t| t.lines()) {
+        let trimmed = line.replace('\r', "").trim().to_owned();
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" # {}", parts.join(" "))
+    }
+}
+
+fn map_primitive_type(ty: &str) -> Option<&'static str> {
+    match ty {
+        "bool" => Some("boolean"),
+        "cstring" | "stringView" | "luaString" => Some("string"),
+        "int" | "int32" | "int64" | "uint32" | "uint64" | "float" | "double" => Some("number"),
+        "luaTable" => Some("table"),
+        "luaFunction" => Some("function"),
+        _ => None,
+    }
+}
+
+fn alias_target(ty: &str) -> &'static str {
+    match ty {
+        "UnitToken" | "UnitTokenVariant" | "FrameEvent" | "WOWGUID" | "FramePoint"
+        | "AnchorPoint" | "DrawLayer" | "FrameStrata" | "BlendMode" | "JustifyHorizontal"
+        | "JustifyVertical" | "FontAlphabet" | "uiAddon" => "string",
+        "UnitTokenOptional" => "string?",
+        "FileAsset" | "TextureAsset" | "TextureAssetDisk" | "ModelAsset" | "SpellIdentifier" => {
+            "string|number"
+        }
+        "BigUInteger"
+        | "BigInteger"
+        | "WOWMONEY"
+        | "time_t"
+        | "uiUnit"
+        | "uiMapID"
+        | "luaIndex"
+        | "normalizedValue"
+        | "SingleColorValue"
+        | "CalendarEventID"
+        | "ClubId"
+        | "ClubStreamId"
+        | "GarrisonFollower"
+        | "RecruitAcceptanceID"
+        | "WeeklyRewardItemDBID" => "number",
+        other if other.starts_with("kstring") => "string",
+        _ => "any",
+    }
 }
 
 pub(crate) fn slot_type(slot: &ApiSlot) -> String {
     let mut ty = match slot.lua_type.as_str() {
-        "bool" => "boolean".into(),
-        "cstring" | "stringView" | "luaString" => "string".into(),
-        "int" | "int32" | "int64" | "uint32" | "uint64" => "integer".into(),
-        "float" | "double" => "number".into(),
-        "table" | "luaTable" if slot.inner_type.as_deref().is_some_and(is_lua_name) => {
-            format!("{}[]", slot.inner_type.as_deref().unwrap_or("any"))
+        "table" | "luaTable" => match slot.inner_type.as_deref() {
+            Some(inner) if map_primitive_type(inner).is_some() => {
+                format!("{}[]", map_primitive_type(inner).unwrap())
+            }
+            Some(inner) if is_lua_name(inner) => format!("{inner}[]"),
+            _ => "table".into(),
+        },
+        other => {
+            if let Some(mapped) = map_primitive_type(other) {
+                mapped.into()
+            } else if is_lua_name(other) || matches!(other, "nil" | "function") {
+                other.into()
+            } else {
+                "any".into()
+            }
         }
-        "luaTable" => "table".into(),
-        "luaFunction" => "function".into(),
-        other if is_lua_name(other) || matches!(other, "nil" | "function") => other.into(),
-        _ => "any".into(),
     };
     if slot.nilable {
         ty.push('?');

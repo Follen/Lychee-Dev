@@ -118,16 +118,43 @@ impl ManagedInstallation {
     }
 
     pub fn connection_lock(&self) -> io::Result<Option<ConnectionLock>> {
-        let path = self.addons.join(LOCK);
+        let addon = self.addons.join(ADDON);
+        check_directory(&addon)?;
+        let path = addon.join(LOCK);
         check_file(&path)?;
         read_json(&path, 32 * 1024)
     }
 
-    pub(crate) fn lease(&self) -> io::Result<InstallationLease<'_>> {
+    pub(crate) fn install_if_missing(&self) -> io::Result<bool> {
+        let addon = self.addons.join(ADDON);
+        if addon.try_exists()? {
+            return Ok(false);
+        }
         fs::create_dir_all(&self.addons)?;
         check_directory(&self.addons)?;
-        check_file(&self.addons.join(GUARD))?;
-        let guard = exclusive(&self.addons.join(GUARD))?;
+        stage_first_install(&self.addons, &addon, |stage| {
+            let digest = EMBEDDED_DIGEST.trim();
+            if ManagedInstallation::embedded_digest() != digest {
+                return Err(invalid("embedded addon digest mismatch"));
+            }
+            for &(name, bytes) in ADDON_FILES {
+                let target = stage.join(name);
+                fs::create_dir_all(target.parent().expect("embedded file parent"))?;
+                write_synced(&target, bytes)?;
+            }
+            write_synced(&stage.join(MARKER), digest.as_bytes())
+        })
+    }
+
+    pub(crate) fn lease(&self) -> io::Result<InstallationLease<'_>> {
+        let addon = self.addons.join(ADDON);
+        check_directory(&addon)?;
+        if !is_managed(&addon, ADDON)? {
+            return Err(unmanaged_directory(&addon));
+        }
+        let guard_path = addon.join(GUARD);
+        check_file(&guard_path)?;
+        let guard = exclusive(&guard_path)?;
         Ok(InstallationLease {
             install: self,
             _guard: guard,
@@ -248,7 +275,7 @@ impl InstallationLease<'_> {
             };
         }
         atomic_write(
-            &self.install.addons.join(LOCK),
+            &self.install.addons.join(ADDON).join(LOCK),
             &serde_json::to_vec(requested)?,
         )?;
         Ok(true)
@@ -258,7 +285,7 @@ impl InstallationLease<'_> {
         if self.lock()?.as_ref() != Some(expected) {
             return Err(pending("connection lock changed"));
         }
-        fs::remove_file(self.install.addons.join(LOCK))
+        fs::remove_file(self.install.addons.join(ADDON).join(LOCK))
     }
 
     pub(crate) fn repair_addon(&self) -> io::Result<bool> {
@@ -269,14 +296,17 @@ impl InstallationLease<'_> {
         if ManagedInstallation::embedded_digest() != digest {
             return Err(invalid("embedded addon digest mismatch"));
         }
-        self.replace_directory(ADDON, |path| {
-            for &(name, bytes) in ADDON_FILES {
-                let target = path.join(name);
+        // The leased guard must keep the same filesystem identity throughout repair.
+        let addon = self.install.addons.join(ADDON);
+        prune_addon(&addon, &addon)?;
+        for &(name, bytes) in ADDON_FILES {
+            let target = addon.join(name);
+            if !same_file(&target, bytes)? {
                 fs::create_dir_all(target.parent().expect("embedded file parent"))?;
-                write_synced(&target, bytes)?;
+                atomic_write(&target, bytes)?;
             }
-            write_synced(&path.join(MARKER), digest.as_bytes())
-        })?;
+        }
+        atomic_write(&addon.join(MARKER), digest.as_bytes())?;
         Ok(true)
     }
 
@@ -390,6 +420,99 @@ impl InstallationLease<'_> {
     }
 }
 
+fn stage_first_install(
+    parent: &Path,
+    target: &Path,
+    populate: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<bool> {
+    let stage = parent.join(format!(".lychee-live-next-{}", Token::random()?.as_str()));
+    fs::create_dir(&stage)?;
+    let result = populate(&stage).and_then(|()| match rename_new_directory(&stage, target) {
+        Ok(()) => Ok(true),
+        Err(_) if target.try_exists()? => Ok(false), // Another installer won. Lease validates ownership.
+        Err(error) => Err(error),
+    });
+    if !matches!(result, Ok(true)) {
+        fs::remove_dir_all(&stage)?;
+    }
+    result
+}
+
+#[cfg(windows)]
+fn rename_new_directory(stage: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    let from = wide(stage);
+    let to = wide(target);
+    // SAFETY: both paths are NUL-terminated and live through the call.
+    // MoveFileW fails even if a concurrently created destination is empty.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn rename_new_directory(stage: &Path, target: &Path) -> io::Result<()> {
+    use std::{
+        ffi::{CString, c_char, c_int},
+        os::unix::ffi::OsStrExt,
+    };
+    let from = CString::new(stage.as_os_str().as_bytes())?;
+    let to = CString::new(target.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" {
+        fn renameat2(
+            dir1: c_int,
+            from: *const c_char,
+            dir2: c_int,
+            to: *const c_char,
+            flags: u32,
+        ) -> c_int;
+    }
+    #[cfg(target_vendor = "apple")]
+    unsafe extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> c_int;
+    }
+    // SAFETY: both C strings live through the call. Use RENAME_NOREPLACE (Linux)
+    // or RENAME_EXCL (Darwin) so even an empty foreign directory is preserved.
+    let result = unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            renameat2(-100, from.as_ptr(), -100, to.as_ptr(), 1)
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            renamex_np(from.as_ptr(), to.as_ptr(), 4)
+        }
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_vendor = "apple")))]
+fn rename_new_directory(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn metadata_name(name: &str, expected: &str) -> bool {
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(expected)
+    } else {
+        name == expected
+    }
+}
+
 fn unmanaged_directory(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::AlreadyExists,
@@ -466,6 +589,42 @@ fn same_file(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     Ok(read_bounded(path, bytes.len())?.as_deref() == Some(bytes))
 }
 
+fn addon_directory(name: &str) -> bool {
+    ADDON_FILES.iter().any(|(file, _)| {
+        file.strip_prefix(name)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+    })
+}
+
+/// Remove obsolete payload entries while leaving the lease and connection record in place.
+fn prune_addon(root: &Path, directory: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let relative = path.strip_prefix(root).expect("entry inside addon root");
+        let name = relative
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        if entry.file_type()?.is_dir() {
+            check_directory(&path)?;
+            if addon_directory(&name) {
+                prune_addon(root, &path)?;
+            } else {
+                fs::remove_dir_all(path)?;
+            }
+        } else if ![LOCK, GUARD, MARKER]
+            .iter()
+            .any(|expected| metadata_name(&name, expected))
+            && ADDON_FILES
+                .binary_search_by_key(&name.as_str(), |(file, _)| file)
+                .is_err()
+        {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
 fn verify_addon_tree(root: &Path, directory: &Path, seen: &mut usize) -> io::Result<bool> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -474,19 +633,19 @@ fn verify_addon_tree(root: &Path, directory: &Path, seen: &mut usize) -> io::Res
             .strip_prefix(root)
             .expect("addon entry must be inside its root")
             .to_string_lossy()
-            .replace('\\', "/");
+            .replace(std::path::MAIN_SEPARATOR, "/");
         if entry.file_type()?.is_dir() {
             check_directory(&path)?;
-            if !ADDON_FILES.iter().any(|(file, _)| {
-                file.strip_prefix(name.as_str())
-                    .is_some_and(|suffix| suffix.starts_with('/'))
-            }) || !verify_addon_tree(root, &path, seen)?
-            {
+            if !addon_directory(&name) || !verify_addon_tree(root, &path, seen)? {
                 return Ok(false);
             }
         } else {
+            if metadata_name(&name, LOCK) || metadata_name(&name, GUARD) {
+                check_file(&path)?;
+                continue;
+            }
             *seen += 1;
-            if name != MARKER {
+            if !metadata_name(&name, MARKER) {
                 let Ok(index) = ADDON_FILES.binary_search_by_key(&name.as_str(), |(file, _)| file)
                 else {
                     return Ok(false);
@@ -532,5 +691,86 @@ mod tests {
             ManagedInstallation::embedded_digest(),
             EMBEDDED_DIGEST.trim()
         );
+    }
+
+    #[test]
+    fn interrupted_first_install_and_concurrent_destination_are_safe() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(ADDON);
+        stage_first_install(dir.path(), &target, |stage| {
+            write_synced(&stage.join("partial.lua"), b"partial")?;
+            assert!(!target.exists());
+            Err(io::Error::other("injected interruption"))
+        })
+        .unwrap_err();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(
+            !stage_first_install(dir.path(), &target, |stage| {
+                write_synced(&stage.join(MARKER), b"ready")?;
+                fs::create_dir(&target)
+            })
+            .unwrap()
+        );
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn repair_preserves_connection_and_exclusive_guard_in_addon() {
+        use super::*;
+        use crate::protocol::WindowIdentity;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let install = ManagedInstallation::new(tmp.path()).unwrap();
+        let addon = install.addons().join(ADDON);
+        assert_eq!(install.connection_lock().unwrap(), None);
+        assert!(!addon.exists());
+        assert!(install.install_if_missing().unwrap());
+        assert!(install.addon_current().unwrap());
+        let lease = install.lease().unwrap();
+        let lock = ConnectionLock {
+            connection: Connection {
+                window: WindowIdentity {
+                    installation: tmp.path().to_owned(),
+                    executable: tmp.path().join("Wow.exe"),
+                    pid: 42,
+                    creation_time: 123,
+                    hwnd: 1234,
+                },
+                runtime: Token::random().unwrap(),
+                owner: Token::random().unwrap(),
+                fence: 1,
+                guid: "Player-1".into(),
+                build: "12345".into(),
+            },
+            project_connection: tmp.path().join("project"),
+        };
+        assert!(lease.claim(&lock).unwrap());
+        assert!(addon.join(LOCK).is_file() && addon.join(GUARD).is_file());
+        assert!(install.addon_current().unwrap());
+        #[cfg(windows)]
+        for file in [LOCK, GUARD, MARKER] {
+            fs::rename(addon.join(file), addon.join(file.to_ascii_uppercase())).unwrap();
+        }
+        assert!(install.addon_current().unwrap());
+        for extra in ["unexpected.lua", "Core/.lychee-live.guard"] {
+            fs::write(addon.join(extra), b"unexpected").unwrap();
+            assert!(!install.addon_current().unwrap());
+            assert!(lease.repair_addon().unwrap());
+            assert!(!addon.join(extra).exists());
+            assert_eq!(install.connection_lock().unwrap().as_ref(), Some(&lock));
+            assert!(install.lease().is_err(), "guard changed during repair");
+        }
+        assert!(install.addon_current().unwrap());
+        assert!(fs::read_dir(install.addons()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".lychee-live.")
+        }));
+        drop(lease);
+        install.lease().unwrap().remove_lock(&lock).unwrap();
+        assert_eq!(install.connection_lock().unwrap(), None);
     }
 }

@@ -22,8 +22,10 @@ local function IsCombatBlocked()
 end
 
 local function RunCombatShutdown()
-    for index = 1, #shutdownCallbacks do
-        pcall(shutdownCallbacks[index])
+    -- A shutdown callback can unregister itself during dispatch.
+    local pending = {unpack(shutdownCallbacks)}
+    for index = 1, #pending do
+        pcall(pending[index])
     end
 end
 
@@ -32,12 +34,23 @@ local function RegisterCombatShutdown(callback)
         return
     end
     shutdownCallbacks[#shutdownCallbacks + 1] = callback
-    if driver then
-        return
-    end
-    driver = CreateFrame("Frame")
+    if #shutdownCallbacks > 1 then return end
+    driver = driver or CreateFrame("Frame")
     driver:RegisterEvent("PLAYER_REGEN_DISABLED")
     driver:SetScript("OnEvent", RunCombatShutdown)
+end
+
+local function UnregisterCombatShutdown(callback)
+    for index, registered in ipairs(shutdownCallbacks) do
+        if callback == registered then
+            table.remove(shutdownCallbacks, index)
+            if #shutdownCallbacks == 0 then
+                driver:UnregisterEvent("PLAYER_REGEN_DISABLED")
+                driver:SetScript("OnEvent", nil)
+            end
+            return
+        end
+    end
 end
 
 local function PrintBlocked()
@@ -47,6 +60,7 @@ end
 ns.Safety = {
     IsCombatBlocked = IsCombatBlocked,
     RegisterCombatShutdown = RegisterCombatShutdown,
+    UnregisterCombatShutdown = UnregisterCombatShutdown,
     RunCombatShutdown = RunCombatShutdown,
     PrintBlocked = PrintBlocked,
 }

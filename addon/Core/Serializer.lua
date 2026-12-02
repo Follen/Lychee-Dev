@@ -11,6 +11,15 @@ local STREAM_MAX_DEPTH = 32
 local STREAM_MAX_ENTRIES = 10000
 local STREAM_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 
+local function SafeString(value, includeType)
+    local ok, text = pcall(tostring, value)
+    if not ok or (issecretvalue and issecretvalue(text)) or type(text) ~= "string" then
+        return "<" .. type(value) .. ">"
+    end
+    if includeType then return "<" .. type(value) .. ": " .. text .. ">" end
+    return text
+end
+
 local function SortKey(value)
     if issecretvalue and issecretvalue(value) then
         return "0:<secret>"
@@ -18,13 +27,13 @@ local function SortKey(value)
 
     local valueType = type(value)
     if valueType == "number" then
-        return "1:" .. tostring(value)
+        return "1:" .. SafeString(value)
     elseif valueType == "string" then
         return "2:" .. value
     elseif valueType == "boolean" then
         return value and "3:1" or "3:0"
     end
-    return "4:" .. valueType .. ":" .. tostring(value)
+    return "4:" .. valueType .. ":" .. SafeString(value)
 end
 
 local function Append(state, text)
@@ -62,9 +71,9 @@ local function SerializeValue(value, state, depth, indent)
     if valueType == "string" then
         Append(state, string.format("%q", value))
     elseif valueType == "number" or valueType == "boolean" or valueType == "nil" then
-        Append(state, tostring(value))
+        Append(state, SafeString(value))
     elseif valueType ~= "table" then
-        Append(state, "<" .. valueType .. ": " .. tostring(value) .. ">")
+        Append(state, SafeString(value, true))
     elseif state.seen[value] then
         Append(state, "<cycle>")
     elseif depth >= state.maxDepth then
@@ -202,9 +211,9 @@ local function CreateStreamCoroutine(value, streamState)
             if valueType == "string" then
                 Emit(string.format("%q", current))
             elseif valueType == "number" or valueType == "boolean" or valueType == "nil" then
-                Emit(tostring(current))
+                Emit(SafeString(current))
             elseif valueType ~= "table" then
-                Emit("<" .. valueType .. ": " .. tostring(current) .. ">")
+                Emit(SafeString(current, true))
             elseif seen[current] then
                 Emit("<cycle>")
             elseif depth >= STREAM_MAX_DEPTH then

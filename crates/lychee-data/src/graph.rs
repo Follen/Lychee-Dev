@@ -2,7 +2,7 @@
 
 use crate::{
     Error, Result,
-    db2::{Gap, Table},
+    db2::{Gap, GapSummary, Table},
     dbd::Definition,
     hotfix::Fields,
 };
@@ -31,7 +31,10 @@ impl std::fmt::Debug for Slot {
 
 /// Case-insensitive table registry. DBD metadata can be registered before file I/O.
 #[derive(Debug, Default)]
-pub struct Catalog(BTreeMap<String, Slot>);
+pub struct Catalog {
+    slots: BTreeMap<String, Slot>,
+    table_names: BTreeSet<String>,
+}
 
 impl Catalog {
     /// Register already opened immutable data.
@@ -55,6 +58,25 @@ impl Catalog {
         self.put(name, definition, None, None)
     }
 
+    /// Register a known table name for `meta.tables` discovery without loading its schema or data.
+    pub fn register_table_name(&mut self, name: &str) {
+        let lower = name.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            self.table_names.insert(lower);
+        }
+    }
+
+    /// Sorted list of every registered or discovered table name for `meta.tables`.
+    pub fn table_names(&self) -> Vec<String> {
+        self.slots
+            .keys()
+            .chain(self.table_names.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     fn put(
         &mut self,
         name: &str,
@@ -64,10 +86,10 @@ impl Catalog {
     ) -> Result<()> {
         definition.validate()?;
         let name = name.to_ascii_lowercase();
-        if name.is_empty() || self.0.contains_key(&name) {
+        if name.is_empty() || self.slots.contains_key(&name) {
             return Err(Error::Invalid("duplicate or empty catalog table"));
         }
-        self.0.insert(
+        self.slots.insert(
             name,
             Slot {
                 definition,
@@ -80,7 +102,7 @@ impl Catalog {
 
     /// List registered tables and definitions, including metadata-only tables.
     pub fn definitions(&self) -> impl Iterator<Item = (&str, &Definition)> {
-        self.0
+        self.slots
             .iter()
             .map(|(name, slot)| (name.as_str(), &slot.definition))
     }
@@ -88,7 +110,7 @@ impl Catalog {
     /// Load a registered table on demand, or return an explicit missing-data error.
     pub fn table(&self, name: &str) -> Result<Arc<Table>> {
         let slot = self
-            .0
+            .slots
             .get(&name.to_ascii_lowercase())
             .ok_or_else(|| Error::Missing(format!("table {name}")))?;
         let mut opened = slot
@@ -113,7 +135,7 @@ impl Catalog {
 
     /// Resolve a schema without loading its binary data.
     pub fn definition(&self, name: &str) -> Option<&Definition> {
-        self.0
+        self.slots
             .get(&name.to_ascii_lowercase())
             .map(|slot| &slot.definition)
     }
@@ -126,7 +148,20 @@ impl Catalog {
         depth: u8,
         effective: bool,
     ) -> Result<Expansion> {
-        self.expand(table, query, depth, effective, None)
+        self.expand_entity_with_options(table, query, depth, effective, &ExpandOptions::default())
+    }
+
+    /// Expand matching rows over named DBD edges with optional column projection,
+    /// target table/direction filters, and opt-in full gap details.
+    pub fn expand_entity_with_options(
+        &self,
+        table: &str,
+        query: &EntityQuery,
+        depth: u8,
+        effective: bool,
+        options: &ExpandOptions,
+    ) -> Result<Expansion> {
+        self.expand(table, query, depth, effective, None, options)
     }
 
     fn expand(
@@ -136,8 +171,9 @@ impl Catalog {
         depth: u8,
         effective: bool,
         extra: Option<Hop>,
+        options: &ExpandOptions,
     ) -> Result<Expansion> {
-        if !(1..=2).contains(&depth) {
+        if !(1..=3).contains(&depth) {
             return Err(Error::Invalid("graph depth"));
         }
         let name = table.to_ascii_lowercase();
@@ -151,29 +187,75 @@ impl Catalog {
             EntityQuery::Search(text) => table.search(text, MAX_MATCHES + 1, effective)?,
         };
         let mut truncated = matches.len() > MAX_MATCHES;
+        let mut truncated_reasons = BTreeSet::new();
+        if truncated {
+            truncated_reasons.insert(format!("root match limit {MAX_MATCHES} reached"));
+        }
+        let roots: Vec<_> = matches.into_iter().take(MAX_MATCHES).collect();
         let mut entities = Vec::new();
         let mut budget = MAX_NODES;
-        let mut active = BTreeSet::new();
+        let mut ancestors = BTreeSet::new();
+        let mut expanded_depth = BTreeMap::new();
+        let mut reported_unavailable = BTreeSet::new();
+        let include_tables = options.include_tables.as_ref().map(|tables| {
+            tables
+                .iter()
+                .map(|t| t.to_ascii_lowercase())
+                .collect::<BTreeSet<_>>()
+        });
+        let columns = options
+            .columns
+            .as_ref()
+            .map(|cols| cols.iter().map(|s| ColumnSpec::new(s)).collect::<Vec<_>>());
         let mut traversal = Traversal {
             catalog: self,
             effective,
             budget: &mut budget,
-            active: &mut active,
+            ancestors: &mut ancestors,
+            expanded_depth: &mut expanded_depth,
+            reported_unavailable: &mut reported_unavailable,
             truncated: &mut truncated,
+            truncated_reasons: &mut truncated_reasons,
             extra: extra.as_ref().map(|hop| (name.as_str(), hop)),
+            include_tables: include_tables.as_ref(),
+            columns,
+            direction: options.direction.clone(),
+            include_gaps: options.include_gaps,
         };
-        for (id, fields) in matches.into_iter().take(MAX_MATCHES) {
+        let root_gaps = if options.include_gaps {
+            table.metadata().gaps.clone()
+        } else {
+            Vec::new()
+        };
+        for (id, fields) in roots {
             if *traversal.budget == 0 {
-                *traversal.truncated = true;
+                traversal.mark_truncated(format!("node budget limit {MAX_NODES} reached"));
                 break;
             }
-            entities.push(traversal.node(&name, id, fields, depth, &table.metadata().gaps)?);
+            entities.push(traversal.node(&name, id, fields, depth, &root_gaps)?);
         }
+        let available_hops = traversal
+            .hops(&name)
+            .into_iter()
+            .filter(|hop| traversal.allows_hop(hop))
+            .collect();
+        let unmatched_columns = traversal
+            .columns
+            .into_iter()
+            .flatten()
+            .filter(|c| !c.matched)
+            .map(|c| c.raw.to_owned())
+            .collect();
+        let truncated_reason = (!truncated_reasons.is_empty())
+            .then(|| truncated_reasons.into_iter().collect::<Vec<_>>().join("; "));
         Ok(Expansion {
+            unmatched_columns,
             entities,
-            available_hops: traversal.hops(&name),
+            available_hops,
             truncated,
-            gaps: table.metadata().gaps.clone(),
+            truncated_reason,
+            gap_summary: table.metadata().gap_summary.clone(),
+            gaps: root_gaps,
         })
     }
 
@@ -218,6 +300,18 @@ impl Catalog {
         depth: u8,
         effective: bool,
     ) -> Result<Expansion> {
+        self.view_with_options(view, query, depth, effective, &ExpandOptions::default())
+    }
+
+    /// Expand a common WoW entity using the same DBD graph with filtering and projection options.
+    pub fn view_with_options(
+        &self,
+        view: View,
+        query: &EntityQuery,
+        depth: u8,
+        effective: bool,
+        options: &ExpandOptions,
+    ) -> Result<Expansion> {
         let tables: &[&str] = match view {
             View::Spell => &["SpellName", "Spell"],
             View::Item => &["ItemSparse", "Item"],
@@ -244,7 +338,7 @@ impl Catalog {
                 remote_field: identity_field(self.definition(sibling)?)?,
             })
         });
-        self.expand(table, query, depth, effective, extra)
+        self.expand(table, query, depth, effective, extra, options)
     }
 }
 
@@ -255,16 +349,50 @@ fn identity_field(definition: &Definition) -> Option<String> {
 const MAX_MATCHES: usize = 32;
 const MAX_NODES: usize = 512;
 
+struct ColumnSpec<'a> {
+    raw: &'a str,
+    table: Option<&'a str>,
+    column: &'a str,
+    matched: bool,
+}
+
+impl<'a> ColumnSpec<'a> {
+    fn new(raw: &'a str) -> Self {
+        let (table, column) = match raw.trim().split_once('.') {
+            Some((table, column)) => (Some(table.trim()), column.trim()),
+            None => (None, raw.trim()),
+        };
+        Self {
+            raw,
+            table,
+            column,
+            matched: false,
+        }
+    }
+}
+
 struct Traversal<'a> {
     catalog: &'a Catalog,
     effective: bool,
     budget: &'a mut usize,
-    active: &'a mut BTreeSet<(String, u64)>,
+    ancestors: &'a mut BTreeSet<(String, u64)>,
+    expanded_depth: &'a mut BTreeMap<(String, u64), u8>,
+    reported_unavailable: &'a mut BTreeSet<(String, String)>,
     truncated: &'a mut bool,
+    truncated_reasons: &'a mut BTreeSet<String>,
     extra: Option<(&'a str, &'a Hop)>,
+    include_tables: Option<&'a BTreeSet<String>>,
+    columns: Option<Vec<ColumnSpec<'a>>>,
+    direction: Option<Direction>,
+    include_gaps: bool,
 }
 
 impl Traversal<'_> {
+    fn mark_truncated(&mut self, reason: String) {
+        *self.truncated = true;
+        self.truncated_reasons.insert(reason);
+    }
+
     fn hops(&self, name: &str) -> Vec<Hop> {
         let mut hops = self.catalog.hops(name);
         if let Some((table, hop)) = self.extra
@@ -275,6 +403,42 @@ impl Traversal<'_> {
         }
         hops
     }
+
+    fn allows_hop(&self, hop: &Hop) -> bool {
+        if let Some(direction) = &self.direction
+            && &hop.direction != direction
+        {
+            return false;
+        }
+        if let Some(tables) = self.include_tables
+            && !tables.contains(&hop.table)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn project_fields(&mut self, table: &str, fields: Fields) -> Fields {
+        let Some(columns) = self.columns.as_deref_mut() else {
+            return fields;
+        };
+        fields
+            .into_iter()
+            .filter(|(name, _)| {
+                let mut keep = false;
+                for spec in columns.iter_mut() {
+                    if spec.column.eq_ignore_ascii_case(name)
+                        && spec.table.is_none_or(|t| t.eq_ignore_ascii_case(table))
+                    {
+                        spec.matched = true;
+                        keep = true;
+                    }
+                }
+                keep
+            })
+            .collect()
+    }
+
     fn node(
         &mut self,
         name: &str,
@@ -284,13 +448,35 @@ impl Traversal<'_> {
         gaps: &[Gap],
     ) -> Result<Entity> {
         *self.budget -= 1;
-        let available_hops = self.hops(name);
+        let node_key = (name.to_owned(), id);
+        if self
+            .expanded_depth
+            .get(&node_key)
+            .is_some_and(|&depth| depth >= remaining)
+        {
+            return Ok(Entity {
+                table: name.into(),
+                id,
+                fields: Fields::new(),
+                available_hops: Vec::new(),
+                links: Vec::new(),
+                ref_only: true,
+                gap_summary: GapSummary::default(),
+                gaps: Vec::new(),
+            });
+        }
+        self.expanded_depth.insert(node_key.clone(), remaining);
         let mut links = Vec::new();
-        let key = (name.to_owned(), id);
-        if remaining > 0 && self.active.insert(key.clone()) {
-            for hop in &available_hops {
+        if remaining > 0 {
+            let hops = self.hops(name);
+            let source_definition = self.catalog.definition(name);
+            let inserted_ancestor = self.ancestors.insert(node_key.clone());
+            for hop in &hops {
+                if !self.allows_hop(hop) {
+                    continue;
+                }
                 if *self.budget == 0 {
-                    *self.truncated = true;
+                    self.mark_truncated(format!("node budget limit {MAX_NODES} reached"));
                     break;
                 }
                 let Some(value) = fields.get(&hop.field).filter(|v| !v.is_null()) else {
@@ -303,38 +489,64 @@ impl Traversal<'_> {
                     hop: hop.clone(),
                     entities: Vec::new(),
                     unavailable: None,
+                    gap_summary: GapSummary::default(),
                     gaps: Vec::new(),
                 };
                 match self.catalog.table(&hop.table) {
-                    Err(Error::Missing(problem)) => linked.unavailable = Some(problem),
+                    Err(Error::Missing(problem)) => {
+                        if self
+                            .reported_unavailable
+                            .insert((hop.table.clone(), problem.clone()))
+                        {
+                            linked.unavailable = Some(problem);
+                        }
+                    }
                     Err(error) => return Err(error),
                     Ok(target) => {
-                        linked.gaps = target.metadata().gaps.clone();
+                        linked.gap_summary = target.metadata().gap_summary.clone();
+                        if self.include_gaps {
+                            linked.gaps = target.metadata().gaps.clone();
+                        }
                         let Some(remote_index) = target.definition().column(&hop.remote_field)
                         else {
-                            linked.unavailable =
-                                Some(format!("missing column {}", hop.remote_field));
-                            links.push(linked);
+                            let problem = format!("missing column {}", hop.remote_field);
+                            if self
+                                .reported_unavailable
+                                .insert((hop.table.clone(), problem.clone()))
+                            {
+                                linked.unavailable = Some(problem);
+                            }
+                            if linked.unavailable.is_some() || !linked.gap_summary.is_empty() {
+                                links.push(linked);
+                            }
                             continue;
                         };
-                        let mut seen = BTreeSet::new();
-                        *self.truncated |= values.len() > MAX_MATCHES;
+                        let source_is_identity = source_definition
+                            .is_some_and(|def| def.column(&hop.field) == def.identity());
+                        let point = Some(remote_index) == target.definition().identity();
+                        let mut link_seen = BTreeSet::new();
+                        if values.len() > MAX_MATCHES {
+                            self.mark_truncated(format!(
+                                "max links per hop ({MAX_MATCHES}) reached"
+                            ));
+                        }
                         for value in values.into_iter().take(MAX_MATCHES) {
-                            if value.as_u64() == Some(0) {
-                                continue;
-                            }
-                            let point = Some(remote_index) == target.definition().identity();
                             let rows = if point {
-                                if let Some(id) = value.as_u64() {
+                                if let Some(target_id) = value.as_u64() {
                                     target
-                                        .row(id, self.effective)?
+                                        .row(target_id, self.effective)?
                                         .into_iter()
-                                        .map(|row| (id, row))
+                                        .map(|row| (target_id, row))
                                         .collect()
                                 } else {
                                     Vec::new()
                                 }
                             } else {
+                                if value.as_u64() == Some(0)
+                                    && !(hop.direction == Direction::Incoming && source_is_identity)
+                                {
+                                    continue;
+                                }
                                 target.foreign_key(
                                     &hop.remote_field,
                                     value,
@@ -342,38 +554,78 @@ impl Traversal<'_> {
                                     self.effective,
                                 )?
                             };
-                            *self.truncated |= rows.len() > MAX_MATCHES;
-                            for (id, row) in rows.into_iter().take(MAX_MATCHES) {
+                            if rows.len() > MAX_MATCHES {
+                                self.mark_truncated(format!(
+                                    "max links per hop ({MAX_MATCHES}) reached"
+                                ));
+                            }
+                            for (child_id, row) in rows.into_iter().take(MAX_MATCHES) {
                                 if *self.budget == 0 {
-                                    *self.truncated = true;
+                                    self.mark_truncated(format!(
+                                        "node budget limit {MAX_NODES} reached"
+                                    ));
                                     break;
                                 }
-                                if seen.insert(id) {
-                                    linked.entities.push(self.node(
-                                        &hop.table,
-                                        id,
-                                        row,
-                                        remaining - 1,
-                                        &linked.gaps,
-                                    )?);
+                                let child_key = (hop.table.clone(), child_id);
+                                if self.ancestors.contains(&child_key)
+                                    || !link_seen.insert(child_id)
+                                {
+                                    continue;
                                 }
+                                linked.entities.push(self.node(
+                                    &hop.table,
+                                    child_id,
+                                    row,
+                                    remaining - 1,
+                                    &linked.gaps,
+                                )?);
                             }
                         }
                     }
                 }
-                links.push(linked);
+                if !linked.entities.is_empty()
+                    || linked.unavailable.is_some()
+                    || !linked.gap_summary.is_empty()
+                {
+                    links.push(linked);
+                }
             }
-            self.active.remove(&key);
+            if inserted_ancestor {
+                self.ancestors.remove(&node_key);
+            }
         }
         Ok(Entity {
             table: name.into(),
             id,
-            fields,
-            available_hops,
+            fields: self.project_fields(name, fields),
+            available_hops: Vec::new(),
             links,
-            gaps: gaps.to_vec(),
+            ref_only: false,
+            gap_summary: GapSummary::default(),
+            gaps: if self.include_gaps {
+                gaps.to_vec()
+            } else {
+                Vec::new()
+            },
         })
     }
+}
+
+/// Filtering, column projection, and gap detail options for graph traversal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExpandOptions {
+    /// Case-insensitive column names to retain on emitted entities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<String>>,
+    /// Optional case-insensitive allowlist of target tables to traverse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_tables: Option<Vec<String>>,
+    /// Optional hop direction filter (`Outgoing` or `Incoming`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<Direction>,
+    /// Include full per-section encrypted gap details instead of only compact summaries.
+    #[serde(default)]
+    pub include_gaps: bool,
 }
 
 /// Select an entity by numeric ID or case-insensitive name search.
@@ -416,8 +668,13 @@ pub struct Hop {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Link {
     pub hop: Hop,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entities: Vec<Entity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "GapSummary::is_empty")]
+    pub gap_summary: GapSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<Gap>,
 }
 
@@ -426,17 +683,32 @@ pub struct Link {
 pub struct Entity {
     pub table: String,
     pub id: u64,
+    #[serde(default, skip_serializing_if = "Fields::is_empty")]
     pub fields: Fields,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_hops: Vec<Hop>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ref_only: bool,
+    #[serde(default, skip_serializing_if = "GapSummary::is_empty")]
+    pub gap_summary: GapSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<Gap>,
 }
 
 /// Result of one graph traversal.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Expansion {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmatched_columns: Vec<String>,
     pub entities: Vec<Entity>,
     pub available_hops: Vec<Hop>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "GapSummary::is_empty")]
+    pub gap_summary: GapSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<Gap>,
 }

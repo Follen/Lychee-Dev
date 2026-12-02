@@ -2,7 +2,7 @@ use lychee_wow_lua::{
     analyzer::{LuaUnit, RelationshipKind, WowLuaAnalyzer},
     api_doc::{ApiKind, extract_api},
     encoding::Document,
-    flow::{FindingKind, ValueState, analyze_flow},
+    flow::{FindingKind, FlowOptions, ValueState, analyze_flow, analyze_flow_with},
 };
 use proptest::prelude::*;
 
@@ -46,10 +46,21 @@ proptest! {
         lua.push_str(&format!("local value = t.v{fields}\n"));
         if guarded { lua.push_str("if issecretvalue(value) then return end\n"); }
         lua.push_str("C_Test.Sink(value)\nlocal f = loadstring('')\nC_Test.Sink(f())\n");
-        let report = analyze_flow(&[unit("a.lua", &lua)], &api());
+        let unit_a = unit("a.lua", &lua);
+        let confirmed = analyze_flow(std::slice::from_ref(&unit_a), &api());
         let direct_line = lua.lines().position(|line| line == "C_Test.Sink(value)").unwrap() + 1;
-        let direct = report.findings.iter().find(|f| f.kind == FindingKind::SecretArgument && f.location.line == direct_line);
+        let direct = confirmed.findings.iter().find(|f| f.kind == FindingKind::SecretArgument && f.location.line == direct_line);
         prop_assert_eq!(direct.map(|f| f.state), (!guarded).then_some(ValueState::Secret));
+        prop_assert!(confirmed.unknown_count >= 2);
+        prop_assert!(confirmed.findings.iter().all(|f| f.kind != FindingKind::Boundary));
+        let report = analyze_flow_with(
+            &[unit_a],
+            &api(),
+            &FlowOptions {
+                include_unknown: true,
+                ..FlowOptions::default()
+            },
+        );
         prop_assert!(report.findings.iter().any(|f| f.kind == FindingKind::Boundary && f.subject.contains("loadstring")));
         prop_assert!(report.findings.iter().any(|f| f.kind == FindingKind::SecretArgument && f.location.line == direct_line + 2 && f.state == ValueState::Unknown));
     }

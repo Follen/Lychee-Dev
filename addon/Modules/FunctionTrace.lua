@@ -130,6 +130,10 @@ end
 -- Hooks are never removed: Stop only disables recording and the hook stays a
 -- constant-time guard for the rest of the session.
 function trace.Stop()
+    if combatShutdownRegistered then
+        ns.Safety.UnregisterCombatShutdown(trace.Stop)
+        combatShutdownRegistered = false
+    end
     enabled, activePath, changedCallback = false, nil, nil
 end
 

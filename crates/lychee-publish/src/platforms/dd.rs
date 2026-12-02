@@ -16,6 +16,7 @@ use super::http::{
     self, Http, PageCoverage, identifier, input, number, positive, protocol, required_id,
 };
 use crate::journal::SubmissionEvidence;
+use crate::metadata::{Fields, non_blank};
 use crate::platform::BackupComponentDigest;
 use crate::{
     Action, Artifact, Deletion, Operation, PlatformId, PublishError, PublishPlatform,
@@ -343,20 +344,58 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                 return Err(input("DD backup manifest differs from selected game type"));
             }
         } else {
-            match request.target.resource {
-                Resource::Plugin => archive::check(artifact)?,
+            let subject = match request.target.resource {
+                Resource::Plugin => {
+                    archive::check(artifact)?;
+                    "DD add-on metadata"
+                }
                 Resource::WeakAura => {
                     wa_code(artifact)?;
+                    "DD WeakAura metadata"
                 }
-                _ => return Err(input("unsupported DD publishing resource")),
+                _ => {
+                    return Err(input(
+                        "DD supports target.resource plugin, weak_aura or backup",
+                    ));
+                }
+            };
+            if request.action == Action::Update && request.target.id.is_none() {
+                return Err(input(
+                    "DD update requires target.id (the existing resource sn)",
+                ));
             }
-            if request.action == Action::Update && request.target.id.is_none()
-                || request.action != Action::Update && request.target.id.is_some()
-                || metadata_projection(&request.metadata).is_none()
-                || request.metadata.get("sn").is_some()
-            {
-                return Err(input("invalid DD resource identity or metadata"));
+            if request.action != Action::Update && request.target.id.is_some() {
+                return Err(input(
+                    "DD target.id is only valid with action update; omit it to create a resource",
+                ));
             }
+            let fields = Fields::new(subject, &request.metadata).required(
+                "name",
+                "non-blank string",
+                non_blank,
+            );
+            // DD reads `latest_version.version` in preference to `version`.
+            let nested = request.metadata["latest_version"].get("version");
+            let fields = match nested {
+                Some(version) => fields.field(
+                    "latest_version.version",
+                    Some(version),
+                    Some("non-blank string"),
+                    "non-blank string",
+                    non_blank,
+                ),
+                None => fields.required(
+                    "version",
+                    "non-blank string, or latest_version.version",
+                    non_blank,
+                ),
+            };
+            fields
+                .rule(
+                    request.metadata.get("sn").is_none(),
+                    "sn must not be set in metadata; use target.id with action update",
+                )
+                .finish()?;
         }
         Ok(vec![
             "DD author authorization and request signer".into(),

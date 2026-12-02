@@ -10,6 +10,523 @@ use std::{
 use common::{cli, data, fixture};
 use serde_json::json;
 
+#[test]
+fn cleaners_reject_links_into_state_before_any_deletions() {
+    let fixture = fixture();
+    let root = fixture.path();
+    let cache = root.join(".test-cache");
+    let state = root.join(".test-home/state");
+    fs::create_dir_all(cache.join("cdn/config")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::write(cache.join("cdn/config/one"), b"cache").unwrap();
+    fs::write(state.join("journal"), b"state").unwrap();
+    #[cfg(windows)]
+    assert!(
+        Command::new("cmd.exe")
+            .current_dir(cache.join("cdn"))
+            .args([
+                "/D",
+                "/C",
+                "mklink",
+                "/J",
+                "data",
+                r"..\..\.test-home\state"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&state, cache.join("cdn/data")).unwrap();
+    for args in [
+        vec!["cache", "clean", "--scope", "all"],
+        vec!["cache", "prune"],
+    ] {
+        cli(root, &args, 4);
+        assert_eq!(fs::read(state.join("journal")).unwrap(), b"state");
+        assert_eq!(fs::read(cache.join("cdn/config/one")).unwrap(), b"cache");
+    }
+}
+
+#[test]
+fn explicit_invalid_source_mirror_names_the_setting() {
+    let dir = fixture();
+    let output = common::command(dir.path())
+        .env("LYCHEEDEV_SOURCE_MIRROR", dir.path().join("missing"))
+        .args(["source", "query", "--product", "ptr", "C_Spell"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("LYCHEEDEV_SOURCE_MIRROR"));
+}
+
+#[cfg(feature = "publish")]
+#[test]
+fn publish_plan_rejects_test_channels_as_backup_targets() {
+    let dir = fixture();
+    for channel in ["ptr", "beta"] {
+        let request = json!({
+            "op_id":"probe","platform":"modus","action":"update",
+            "target":{"project":channel,"resource":"backup","id":"81"},
+            "metadata":{"backupName":"sample"}
+        });
+        fs::write(dir.path().join("request.json"), request.to_string()).unwrap();
+        let reply = cli(
+            dir.path(),
+            &["publish", "plan", "--request", "request.json"],
+            4,
+        );
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("target.project")
+        );
+    }
+}
+
+#[test]
+fn empty_cache_status_does_not_create_storage() {
+    let fixture = fixture();
+    let root = fixture.path();
+    let result = data(root, &["cache", "status"]);
+    assert_eq!(result["files"], 0);
+    assert_eq!(result["bytes"], 0);
+    assert_eq!(
+        result["roots"],
+        json!({"version":1,"snapshots":{},"cdn_builds":{}})
+    );
+    assert!(!root.join(".test-home").exists());
+    assert!(!root.join(".test-cache").exists());
+}
+
+#[test]
+fn cache_commands_respect_game_installation_markers() {
+    let fixture = fixture();
+    let root = fixture.path();
+    let game = root.join("game");
+    let cache = game.join("sample-cache");
+    let definition = cache.join("dbd/Example.dbd");
+    let snapshot = cache.join("snapshots/orphan.lycsrc");
+    let registry = cache.join("gc-roots.json");
+    let roots = r#"{ "version": 1, "snapshots": {}, "cdn_builds": {} }"#;
+    fs::create_dir_all(cache.join("dbd")).unwrap();
+    fs::create_dir_all(cache.join("snapshots")).unwrap();
+    fs::write(&definition, b"definition").unwrap();
+    fs::write(&snapshot, b"snapshot").unwrap();
+    fs::write(&registry, roots).unwrap();
+    fs::write(game.join(".build.info"), "").unwrap();
+    fs::write(root.join("sample.csv"), "123;sample.blp\n").unwrap();
+
+    let run = |cache: &Path, args: &[&str]| {
+        common::command(root)
+            .env("LYCHEEDEV_CACHE_DIR", cache)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let clean = &["cache", "clean", "--scope", "dbd"][..];
+    let prune = &["cache", "prune"][..];
+    let status = &["cache", "status"][..];
+    let read = &["data", "listfile", "--file", "sample.csv"][..];
+    let fresh = game.join("fresh-cache");
+    for (dir, args) in [
+        (&cache, clean),
+        (&cache, prune),
+        (&cache, status),
+        (&fresh, read),
+    ] {
+        let output = run(dir, args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("game root"));
+        assert_eq!(fs::read(&definition).unwrap(), b"definition");
+        assert_eq!(fs::read(&snapshot).unwrap(), b"snapshot");
+        assert_eq!(fs::read_to_string(&registry).unwrap(), roots);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 3);
+        assert!(!fresh.exists());
+    }
+
+    fs::remove_file(game.join(".build.info")).unwrap();
+    assert!(run(&cache, status).status.success());
+    assert!(run(&cache, clean).status.success());
+    assert!(!definition.exists());
+    assert!(run(&cache, prune).status.success());
+    assert!(!snapshot.exists());
+    assert!(run(&fresh, read).status.success());
+    assert!(fresh.is_dir());
+}
+
+#[test]
+fn cache_status_distinguishes_missing_directories_from_blocking_files() {
+    let fixture = fixture();
+    let root = fixture.path();
+    let home = root.join("fresh-home");
+    let blocked = root.join("blocked");
+    let run = |home: &Path, cache: Option<&Path>| {
+        let mut cmd = common::command(root);
+        cmd.env("LYCHEEDEV_HOME", home)
+            .env_remove("LYCHEEDEV_CACHE_DIR");
+        if let Some(cache) = cache {
+            cmd.env("LYCHEEDEV_CACHE_DIR", cache);
+        }
+        cmd.args(["cache", "status"]).output().unwrap()
+    };
+    let fresh = run(&home, None);
+    assert_eq!(fresh.status.code(), Some(0));
+    let result: serde_json::Value = serde_json::from_slice(&fresh.stdout).unwrap();
+    assert_eq!(result["data"]["files"], 0);
+    assert_eq!(result["data"]["bytes"], 0);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+
+    fs::write(&blocked, b"keep").unwrap();
+    let nested = blocked.join("subdir/cache");
+    for (home, cache) in [
+        (&blocked, None),
+        (&blocked, Some(home.as_path())),
+        (&home, Some(blocked.as_path())),
+        (&home, Some(nested.as_path())),
+    ] {
+        let output = run(home, cache);
+        assert_eq!(output.status.code(), Some(3));
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("not a directory") && message.contains("blocked"),
+            "{message}"
+        );
+    }
+    assert_eq!(fs::read(&blocked).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+}
+
+#[test]
+fn prune_validates_every_root_before_removing_objects() {
+    let fixture = fixture();
+    let root = fixture.path();
+    let cache = root.join(".test-cache");
+    let snaps = cache.join("snapshots");
+    fs::create_dir_all(&snaps).unwrap();
+    let orphan = snaps.join("orphan.lycsrc");
+    fs::write(&orphan, b"orphan").unwrap();
+    let registry = cache.join("gc-roots.json");
+    let missing = cli(root, &["cache", "prune"], 4);
+    assert!(
+        missing["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("missing")
+    );
+    for corrupt in [
+        "{",
+        r#"{"version":2,"snapshots":{},"cdn_builds":{}}"#,
+        r#"{"version":1,"snapshots":{"channel:ptr":{"file":"lost.lycsrc","commit":"dead","source_ref":"ptr"}},"cdn_builds":{}}"#,
+        r#"{"version":1,"snapshots":{"channel:ptr":{"file":"orphan.lycsrc","commit":"dead","source_ref":"ptr"}},"cdn_builds":{}}"#,
+    ] {
+        fs::write(&registry, corrupt).unwrap();
+        cli(root, &["cache", "prune"], 4);
+        assert_eq!(fs::read(&orphan).unwrap(), b"orphan");
+    }
+
+    // Two distinct builds share an encoding table and its referenced root blob.
+    let cdn = cache.join("cdn");
+    let seed = |class: &str, hash: &str, bytes: &[u8]| {
+        let path = cdn
+            .join(class)
+            .join(&hash[..2])
+            .join(&hash[2..4])
+            .join(hash);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let digest = |hex: &str| -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let root_hash = "63a9f0ea7bb98050796b649e85481845";
+    let root_encoding = "f73447a62c198cb59065b3bea5e1c580";
+    let root_blob = seed("data", root_encoding, b"BLTE\0\0\0\0Nroot");
+    let mut page = vec![0; 1024];
+    page[0] = 1;
+    page[5] = 4;
+    page[6..22].copy_from_slice(&digest(root_hash));
+    page[22..38].copy_from_slice(&digest(root_encoding));
+    let mut encoding = vec![0; 22];
+    encoding[..7].copy_from_slice(b"EN\x01\x10\x10\0\x01");
+    encoding[12] = 1;
+    encoding.extend(digest(root_hash));
+    encoding.extend(digest("4f424f535845516e7db14943e15231e0"));
+    encoding.extend(page);
+    let mut blob = b"BLTE\0\0\0\0N".to_vec();
+    blob.extend(encoding);
+    let encoding_hash = "3efd85b40401672c87ddab716b11af16";
+    let encoding_path = seed("data", encoding_hash, &blob);
+    let build = format!(
+        "encoding = 76082a84b857f5b235a8668a74ef421b {encoding_hash}\nencoding-size = 1078 1087\nroot = {root_hash}\n"
+    );
+    let first = "40f0362b9f9ed09f66010d49d6a1267f";
+    let second = "d0ea0c935ee6c7cc10b033ded7f95f1a";
+    let cdn_key = "7b4aadf765de24f8ccb3cadab7b62515";
+    seed("config", first, build.as_bytes());
+    seed("config", cdn_key, b"archives =\n");
+    fs::remove_file(&registry).unwrap();
+    fs::create_dir_all(cdn.join("routes/us")).unwrap();
+    for (flag, value, tact) in [
+        ("--product", "ptr", "wowt"),
+        ("--product", "beta", "wow_beta"),
+        ("--cdn-product", "my_test", "my_test"),
+    ] {
+        fs::write(
+            cdn.join("routes/us").join(tact),
+            b"Name!STRING:0|Path!STRING:0|Hosts!STRING:0\nus|tpr/wow|127.0.0.1",
+        )
+        .unwrap();
+        let info = data(
+            root,
+            &[
+                "data",
+                "build-info",
+                flag,
+                value,
+                "--cdn",
+                "--build-key",
+                first,
+                "--cdn-key",
+                cdn_key,
+            ],
+        );
+        assert_eq!(info["product"], tact);
+        assert!(info.get("product_id").is_none());
+        if flag == "--product" {
+            assert_eq!(info["channel_id"], value);
+        } else {
+            assert!(info.get("channel_id").is_none());
+        }
+        assert!(!registry.exists());
+    }
+    fs::write(
+        &registry,
+        json!({"version":1,"snapshots":{},"cdn_builds":{
+            "wow:us":{"build_key":first,"cdn_key":cdn_key},
+            "wowt:us":{"build_key":second,"cdn_key":cdn_key}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    cli(root, &["cache", "prune"], 4);
+    assert!(orphan.exists());
+    seed("config", second, format!("{build}\n").as_bytes());
+    let stale = seed("data", "11111111111111111111111111111111", b"old");
+    let result = data(root, &["cache", "prune"]);
+    assert_eq!(result["deleted_files"], 2);
+    assert_eq!(result["freed_bytes"], 9);
+    assert_eq!(result["retained_cdn_builds"], 2);
+    assert!(root_blob.exists() && encoding_path.exists());
+    assert!(!stale.exists() && !orphan.exists());
+}
+
+#[test]
+fn cleanup_preserves_state_routes_and_the_lock() {
+    let fixture = fixture();
+    let root = fixture.path();
+    let cache = root.join(".test-cache");
+    let state = root.join(".test-home/state");
+    for dir in [
+        "cdn/config",
+        "cdn/data",
+        "cdn/index",
+        "cdn/routes",
+        "snapshots",
+        "mirrors",
+        "dbd",
+        "tact",
+        "listfile",
+    ] {
+        fs::create_dir_all(cache.join(dir)).unwrap();
+        fs::write(cache.join(dir).join("keep"), dir).unwrap();
+    }
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("journal"), [0, 255, 42]).unwrap();
+    let reg = json!({"version":1,"snapshots":{"channel:ptr":{"file":"x.lycsrc","commit":"x","source_ref":"ptr"}},"cdn_builds":{"wow:us":{"build_key":"abc","cdn_key":"def"}}});
+    fs::write(cache.join("gc-roots.json"), reg.to_string()).unwrap();
+    let changes = data(root, &["cache", "clean", "--scope", "cdn"]);
+    assert_eq!(changes["deleted_files"], 3);
+    assert_eq!(changes["retained_snapshots"], 1);
+    assert_eq!(changes["retained_cdn_builds"], 0);
+    assert_eq!(
+        data(root, &["cache", "clean", "--scope", "all"])["deleted_files"],
+        5
+    );
+    assert!(cache.join(".cache.lock").is_file() && cache.join("gc-roots.json").is_file());
+    assert_eq!(
+        fs::read(cache.join("cdn/routes/keep")).unwrap(),
+        b"cdn/routes"
+    );
+    assert_eq!(data(root, &["cache", "status"])["files"], 1);
+    for args in [
+        vec!["cache", "status"],
+        vec!["cache", "clean", "--scope", "all"],
+        vec!["cache", "prune"],
+    ] {
+        let refused = common::command(root)
+            .env("LYCHEEDEV_CACHE_DIR", &state)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&refused.stdout).contains("overlap"));
+    }
+    assert_eq!(fs::read(state.join("journal")).unwrap(), [0, 255, 42]);
+    assert_eq!(fs::read_dir(state).unwrap().count(), 1);
+}
+
+#[test]
+fn collectors_wait_for_a_shared_reader_in_another_process() {
+    let fixture = fixture();
+    let root = fixture.path();
+    let cache = root.join(".test-cache");
+    fs::create_dir(&cache).unwrap();
+    let lock = fs::File::create_new(cache.join(".cache.lock")).unwrap();
+    for args in [
+        vec!["cache", "prune"],
+        vec!["cache", "clean", "--scope", "dbd"],
+    ] {
+        lock.lock_shared().unwrap();
+        let mut collector = common::command(root)
+            .args(args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let pending = collector.try_wait().unwrap();
+        lock.unlock().unwrap();
+        let result = collector.wait_with_output().unwrap();
+        assert!(pending.is_none());
+        assert!(result.status.success(), "{result:?}");
+    }
+}
+
+#[test]
+fn pin_and_selector_conflicts_fail_at_argument_parsing() {
+    let fixture = fixture();
+    let root = fixture.path();
+    let key = "1234567890abcdef1234567890abcdef";
+    for args in [
+        vec!["data", "build-info", "--cdn", "--build-key", key],
+        vec!["data", "build-info", "--cdn", "--cdn-key", key],
+        vec!["data", "build-info", "--build-key", key, "--cdn-key", key],
+        vec![
+            "data",
+            "build-info",
+            "--cdn",
+            "--build-key",
+            "bad",
+            "--cdn-key",
+            key,
+        ],
+        vec![
+            "data",
+            "build-info",
+            "--cdn",
+            "--client",
+            ".",
+            "--build-key",
+            key,
+            "--cdn-key",
+            key,
+        ],
+        vec!["data", "build-info", "--cdn-product", "wow_beta"],
+        vec!["data", "build-info", "--cdn", "--cdn-product", "wow/beta"],
+        vec![
+            "data",
+            "build-info",
+            "--cdn",
+            "--cdn-product",
+            "wow_beta",
+            "--product",
+            "ptr",
+        ],
+        vec![
+            "data",
+            "db2",
+            "--file",
+            "a",
+            "--cdn",
+            "--build-key",
+            key,
+            "--cdn-key",
+            key,
+        ],
+        vec![
+            "data",
+            "sql",
+            "--db2",
+            "a",
+            "--cdn",
+            "--build-key",
+            key,
+            "--cdn-key",
+            key,
+            "SELECT 1",
+        ],
+        vec![
+            "source",
+            "query",
+            "--snapshot",
+            "a",
+            "--ref",
+            "live",
+            "spell",
+        ],
+    ] {
+        cli(root, &args, 2);
+    }
+    for arg in ["", "a b", "a..b", "a@{1}", "-x"] {
+        cli(root, &["source", "query", "--ref", arg, "spell"], 2);
+    }
+    for (side, hint) in [("--from", "--after-ref"), ("--to", "--before-ref")] {
+        assert!(
+            cli(root, &["source", "diff", side, "ptr"], 2)["hints"]
+                .to_string()
+                .contains(hint)
+        );
+    }
+}
+
+#[test]
+fn synced_channels_and_raw_refs_keep_distinct_snapshot_roots() {
+    let fixture = fixture();
+    let root = fixture.path();
+    source_repo(root);
+    git(root, &["--git-dir", "ui.git", "branch", "ptr", "live"]);
+    for selector in ["--product", "--ref"] {
+        let synced = data(
+            root,
+            &["source", "sync", selector, "ptr", "--url", "ui.git"],
+        );
+        let branch = &synced["synced"][0];
+        assert!(branch.get("product").is_none());
+        if selector == "--ref" {
+            assert!(branch.get("channel").is_none());
+        } else {
+            assert_eq!(branch["channel"], "ptr");
+        }
+        data(
+            root,
+            &["source", "query", selector, "ptr", "C_Test", "--limit", "3"],
+        );
+    }
+    let roots = &data(root, &["cache", "status"])["roots"]["snapshots"];
+    assert_eq!(roots["channel:ptr"]["file"], roots["ref:ptr"]["file"]);
+    assert!(roots["ref:ptr"]["commit"].is_string());
+    let changes = data(root, &["cache", "prune"]);
+    assert_eq!(changes["retained_snapshots"], 2);
+    assert_eq!(changes["deleted_files"], 0);
+}
+
 fn git(root: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(root)
@@ -189,6 +706,111 @@ fn pinned_source_commands_execute_against_bare_repository() {
     );
     assert_eq!(validation["manifest"], "Example/Example.toc");
     assert_eq!(validation["commit"], current["commit"]);
+    assert!(
+        validation["analysis"].is_null(),
+        "compact by default: {validation}"
+    );
+
+    // Canonical --manifest path inside --addon and opt-in --include-analysis.
+    let canonical_toc = cwd.join("Example/Example.toc").canonicalize().unwrap();
+    let verbose = data(
+        cwd,
+        &[
+            "source",
+            "validate",
+            "--addon",
+            "Example",
+            "--snapshot",
+            "new.index",
+            "--product",
+            "retail",
+            "--manifest",
+            canonical_toc.to_str().unwrap(),
+            "--include-analysis",
+        ],
+    );
+    assert!(verbose["analysis"].is_object());
+
+    // Failing addon validation exits 5 while still returning the full Validation payload.
+    fs::create_dir(cwd.join("Broken")).unwrap();
+    fs::write(
+        cwd.join("Broken/Broken.toc"),
+        "## Interface: 11509\nBroken.lua\n",
+    )
+    .unwrap();
+    fs::write(cwd.join("Broken/Broken.lua"), "C_Test.MissingApi()\n").unwrap();
+    let failed = cli(
+        cwd,
+        &[
+            "source",
+            "validate",
+            "--addon",
+            "Broken",
+            "--snapshot",
+            "new.index",
+            "--product",
+            "retail",
+        ],
+        5,
+    );
+    assert!(!failed["data"]["issues"].as_array().unwrap().is_empty());
+
+    // Filtered source diff (--filter, --topic, --change).
+    let filtered_diff = data(
+        cwd,
+        &[
+            "source",
+            "diff",
+            "--before",
+            "old.index",
+            "--after",
+            "new.index",
+            "--filter",
+            "Pong",
+            "--topic",
+            "function",
+            "--change",
+            "added",
+        ],
+    );
+    assert_eq!(filtered_diff["changes"]["items"][0]["name"], "C_Test.Pong");
+
+    // Normal Git worktree accepted by `source build --repo` and split directory export-defs.
+    git(cwd, &["clone", "ui.git", "worktree-ui"]);
+    let worktree_build = data(
+        cwd,
+        &[
+            "source",
+            "build",
+            "--repo",
+            "worktree-ui",
+            "--product",
+            "retail",
+            "--output",
+            "wt.index",
+        ],
+    );
+    assert_eq!(worktree_build["commit"], current["commit"]);
+    assert!(!worktree_build["output"].as_str().unwrap().contains(r"\\?\"));
+
+    let split_defs = data(
+        cwd,
+        &[
+            "source",
+            "export-defs",
+            "--snapshot",
+            "new.index",
+            "--output",
+            "split_defs",
+        ],
+    );
+    assert!(
+        !split_defs["directory"]["files"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(cwd.join("split_defs/wow_api_001.d.lua").is_file());
     let sentinel = cwd.join("sentinel");
     fs::write(&sentinel, b"original definitions sentinel").unwrap();
     fs::hard_link(&sentinel, cwd.join("defs.lua")).unwrap();
@@ -323,6 +945,10 @@ fn data_commands_project_filter_join_and_bound_queries() {
     );
     assert_eq!(rows["rows"], json!([{"Flags": 42}]));
     assert_eq!(rows["coverage"]["cells"], 1);
+    assert_eq!(rows["hotfix_applied"], true);
+    assert!(!rows["hotfix_path"].as_str().unwrap().contains(r"\\?\"));
+
+    // --dbd accepts a directory and auto-selects <Table>.dbd, and coverage.rows has no off-by-one.
     let bounded = data(
         cwd,
         &[
@@ -331,13 +957,40 @@ fn data_commands_project_filter_join_and_bound_queries() {
             "--file",
             "db2/Actor.db2",
             "--dbd",
-            "dbd/Actor.dbd",
+            "dbd",
             "--limit",
             "1",
         ],
     );
     assert_eq!(bounded["truncated"], true);
     assert_eq!(bounded["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(bounded["coverage"]["rows"], 1);
+    assert_eq!(bounded["hotfix_applied"], false);
+    let hinted = cli(
+        cwd,
+        &[
+            "data",
+            "graph",
+            "--db2",
+            "db2",
+            "--dbd",
+            "dbd",
+            "--table",
+            "Actor",
+            "--id",
+            "2",
+            "--columns",
+            "AbsentField",
+        ],
+        0,
+    );
+    assert!(
+        hinted["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hint| hint.as_str().unwrap().contains("AbsentField"))
+    );
 
     let graph = data(
         cwd,
@@ -377,6 +1030,51 @@ fn data_commands_project_filter_join_and_bound_queries() {
         ],
     );
     assert_eq!(sql["rows"], json!([{"flags": 42, "value": 50}]));
+
+    // With --hotfix, unqualified table names default to effective while explicit static.* stays static.
+    let sql_default_eff = data(
+        cwd,
+        &[
+            "data",
+            "sql",
+            "--db2",
+            "db2",
+            "--dbd",
+            "dbd",
+            "--hotfix",
+            "DBCache.bin",
+            "SELECT Flags FROM Actor WHERE ID = 2",
+        ],
+    );
+    assert_eq!(sql_default_eff["rows"], json!([{"flags": 42}]));
+    let sql_explicit_diff = data(
+        cwd,
+        &[
+            "data",
+            "sql",
+            "--db2",
+            "db2",
+            "--dbd",
+            "dbd",
+            "--hotfix",
+            "DBCache.bin",
+            "SELECT s.Flags AS static_flags, e.Flags AS eff_flags FROM static.Actor s JOIN effective.Actor e ON s.ID = e.ID WHERE s.ID = 2",
+        ],
+    );
+    assert_eq!(
+        sql_explicit_diff["rows"],
+        json!([{"static_flags": 1, "eff_flags": 42}])
+    );
+
+    // Missing --file must fail immediately with exit 3 before attempting any DBD download.
+    let missing_db2 = cli(cwd, &["data", "db2", "--file", "nonexistent.db2"], 3);
+    assert!(
+        missing_db2["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--file nonexistent.db2"),
+        "{missing_db2}"
+    );
     let limited = cli(
         cwd,
         &[
@@ -616,7 +1314,16 @@ fn build_info_resolves_an_alias_in_a_local_casc_manifest() {
         ],
     );
     assert_eq!(info["product"], "wow_classic");
+    assert_eq!(info["product_id"], "classic");
     assert_eq!(info["version"], "5.5.4.12345");
+    assert_eq!(info["build_key"], "11111111111111111111111111111111");
+    assert_eq!(info["cdn_key"], "22222222222222222222222222222222");
+    assert!(!info["client_root"].as_str().unwrap().contains(r"\\?\"));
+
+    // Auto-infer --product from --client flavor subdirectory when --product is omitted.
+    let inferred = data(cwd, &["data", "build-info", "--client", "WoW/_classic_"]);
+    assert_eq!(inferred["product"], "wow_classic");
+    assert_eq!(inferred["product_id"], "classic");
 }
 
 #[test]
@@ -777,4 +1484,95 @@ fn check_journal_entry(overrides: serde_json::Value, code: i32) {
         code,
     );
     assert_eq!(result["data"]["entry"]["ticket"], RECOVERY_TICKET);
+}
+
+#[test]
+fn source_dir_build_addon_query_listfile_positional_and_graph_hint_work_offline() {
+    let dir = fixture();
+    let cwd = dir.path();
+    let addon = cwd.join("SampleAddon");
+    fs::create_dir_all(&addon).unwrap();
+    fs::write(
+        addon.join("SampleAddon.toc"),
+        "## Interface: 120105\nCore.lua\n",
+    )
+    .unwrap();
+    fs::write(
+        addon.join("Core.lua"),
+        "SampleAddon = {}\nfunction SampleAddon:Greet(name)\n  return name\nend\nSampleAddon:Greet('hi')\n",
+    )
+    .unwrap();
+
+    // 1. source build --dir builds a valid snapshot without Git.
+    let built = data(
+        cwd,
+        &[
+            "source",
+            "build",
+            "--dir",
+            "SampleAddon",
+            "--output",
+            "sample.lycsrc",
+        ],
+    );
+    assert_eq!(built["commit"].as_str().unwrap().len(), 64);
+    assert_eq!(built["coverage"]["lua_files"], 1);
+    assert_eq!(built["coverage"]["toc_files"], 1);
+
+    // 2. source query & context --addon <local_dir> work directly.
+    let queried = data(
+        cwd,
+        &["source", "query", "--addon", "SampleAddon", "SampleAddon"],
+    );
+    assert!(
+        queried["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "SampleAddon.Greet"),
+        "{queried}"
+    );
+    let ctx = data(
+        cwd,
+        &[
+            "source",
+            "context",
+            "--addon",
+            "SampleAddon",
+            "SampleAddon.Greet",
+        ],
+    );
+    assert!(!ctx["declarations"].as_array().unwrap().is_empty(), "{ctx}");
+
+    // 3. data listfile accepts optional positional [QUERY] and rejects both positional + --query.
+    fs::write(
+        cwd.join("list.csv"),
+        "100;dbfilesclient/spellname.db2\n200;interface/icons/inv_sword.blp\n",
+    )
+    .unwrap();
+    let listed = data(
+        cwd,
+        &["data", "listfile", "--file", "list.csv", "spellname"],
+    );
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["entries"][0]["id"], 100);
+    cli(
+        cwd,
+        &[
+            "data",
+            "listfile",
+            "--file",
+            "list.csv",
+            "--query",
+            "spellname",
+            "other",
+        ],
+        2,
+    );
+
+    // 4. data graph missing --id/--search hint includes both --id and --search examples.
+    let missing = cli(cwd, &["data", "graph", "--table", "ChrClasses"], 2);
+    let hints = missing["hints"].to_string();
+    assert!(hints.contains("--id"), "{missing}");
+    assert!(hints.contains("--search"), "{missing}");
 }

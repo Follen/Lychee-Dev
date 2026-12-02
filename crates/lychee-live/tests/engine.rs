@@ -307,6 +307,27 @@ fn audit_reload_recovers_when_original_receipt_disappears_with_runtime() {
         fence: 0,
         ..state(false)
     };
+    // A fresh replacement alone could be an unrelated manual reload.
+    let mut manual = Fixture::new();
+    manual.mailbox(ROOT, &fresh, &current, None);
+    let manual_mailbox = locate_mailbox(&manual.memory, BASE, IMAGE_SIZE)
+        .unwrap()
+        .mailbox
+        .unwrap();
+    assert_eq!(
+        env.channel(&manual_mailbox)
+            .resume(&request.ticket)
+            .unwrap()
+            .state,
+        IntentState::Submitted
+    );
+    original.set_head(&request.ticket, ReceiptState::ReloadAccepted, None);
+    let accepted = env.channel(&original).resume(&request.ticket).unwrap();
+    assert_eq!(accepted.state, IntentState::Submitted);
+    assert_eq!(
+        accepted.receipt.unwrap().head.state,
+        ReceiptState::ReloadAccepted
+    );
     for rejected in [
         InputSample {
             sample_millis: fresh.sample_millis - 501,
@@ -440,7 +461,12 @@ fn audit_doctor_reports_unmanaged_addon_as_user_action() {
     let check = report.checks.iter().find(|c| c.check == "addon").unwrap();
     assert_eq!(check.owner, Owner::UserAction);
     assert_eq!(check.action_code, "unmanaged_addon_conflict");
-    assert!(check.detail.contains(addon.to_str().unwrap()));
+    let shown = addon.to_str().unwrap();
+    assert!(
+        check
+            .detail
+            .contains(shown.strip_prefix(r"\\?\").unwrap_or(shown))
+    );
     assert!(check.user_instruction.is_some());
     assert!(check.suggested_command.is_none());
     let repaired = doctor(&env.discovery, &env.request(true));
@@ -849,9 +875,65 @@ fn reload_uses_its_effective_chord_and_exact_ticket() {
     mailbox.set_head(&request.ticket, ReceiptState::ReloadAccepted, None);
     assert_eq!(
         channel.resume(&request.ticket).unwrap().state,
-        IntentState::Done
+        IntentState::Submitted
+    );
+    assert_eq!(env.installation().slots().unwrap().occupied, [1]);
+    env.input.wait(Duration::from_secs(3));
+    assert_eq!(
+        channel.resume(&request.ticket).unwrap().state,
+        IntentState::Expired
     );
     assert!(env.installation().slots().unwrap().occupied.is_empty());
+}
+
+#[test]
+fn automatic_dead_connection_release_requires_settled_matching_journal() {
+    use lychee_live::doctor::release_dead_connection;
+    let env = Environment::new();
+    env.install();
+    let install = env.installation();
+    let mailbox = MailboxFixture::new(&env.input);
+    let request = run(9, 4000);
+    env.channel(&mailbox).submit(&request, &|| false).unwrap();
+    let lock = install.connection_lock().unwrap().unwrap();
+    let path = env.project.join("journal.json");
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    env.discovery.alive.set(false);
+    fs::remove_file(&path).unwrap();
+    assert!(release_dead_connection(&env.discovery, &install, &lock).is_err());
+    for state in [
+        "submitted",
+        "uncertain",
+        "waiting",
+        "sending",
+        "done",
+        "expired",
+    ] {
+        snapshot["entries"][request.ticket.as_str()]["state"] = json!(state);
+        // Terminal cases still own the published slot.
+        fs::write(&path, snapshot.to_string()).unwrap();
+        assert!(
+            release_dead_connection(&env.discovery, &install, &lock).is_err(),
+            "{state}"
+        );
+        assert_eq!(install.connection_lock().unwrap().as_ref(), Some(&lock));
+    }
+    snapshot["entries"][request.ticket.as_str()]["slot"] = json!(null);
+    snapshot["connection"]["owner"] = json!(token(7));
+    fs::write(&path, snapshot.to_string()).unwrap();
+    assert!(release_dead_connection(&env.discovery, &install, &lock).is_err());
+    snapshot["connection"] = json!(lock.connection);
+    fs::write(&path, snapshot.to_string()).unwrap();
+    let mut other = lock.clone();
+    other.connection.owner = token(7);
+    assert!(release_dead_connection(&env.discovery, &install, &other).is_err());
+    env.discovery.alive.set(true);
+    assert!(release_dead_connection(&env.discovery, &install, &lock).is_err());
+    env.discovery.alive.set(false);
+    release_dead_connection(&env.discovery, &install, &lock).unwrap();
+    assert!(install.connection_lock().unwrap().is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), snapshot.to_string());
 }
 
 #[test]
@@ -948,4 +1030,44 @@ fn replacement_runtime_releases_original_owner_only_after_recovery() {
         channel.journal_entry(&request.ticket).unwrap().state,
         IntentState::Expired
     );
+}
+
+#[test]
+fn interrupted_terminal_cleanup_retires_only_the_original_payload() {
+    for overwritten in [false, true] {
+        let env = Environment::new();
+        env.install();
+        let mailbox = MailboxFixture::new(&env.input);
+        let channel = env.channel(&mailbox);
+        let request = run(9, 4000);
+        channel.submit(&request, &|| false).unwrap();
+        let path = env.project.join("journal.json");
+        let mut snapshot: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let entry = &mut snapshot["entries"][request.ticket.as_str()];
+        entry["state"] = json!("done");
+        mailbox.complete(&request.ticket);
+        entry["receipt"] = json!(*mailbox.receipt.borrow());
+        fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        if overwritten {
+            fs::write(env.payload(1), b"foreign payload").unwrap();
+        }
+        let interrupted = channel.journal_entry(&request.ticket).unwrap();
+        assert!(interrupted.needs_cleanup() && interrupted.cleanup_error.is_none());
+        assert!(channel.submit(&run(10, 4000), &|| false).is_err());
+        let release_error = channel.release_replaced_runtime().unwrap_err();
+        assert!(release_error.to_string().contains("pending slot cleanup"));
+        let completed = channel.resume(&request.ticket).unwrap();
+        assert!(!completed.needs_cleanup());
+        assert_eq!(completed.receipt, interrupted.receipt);
+        assert_eq!(
+            fs::read(env.payload(1)).unwrap(),
+            if overwritten {
+                b"foreign payload".as_slice()
+            } else {
+                b"LycheeDevSlotEnvelope = nil\n"
+            }
+        );
+        assert_eq!(env.input.events().len(), 6);
+    }
 }

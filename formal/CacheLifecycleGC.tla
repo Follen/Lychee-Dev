@@ -1,0 +1,180 @@
+-------------------------- MODULE CacheLifecycleGC --------------------------
+EXTENDS Naturals
+
+CONSTANT MaxReaders
+Readers == 1..MaxReaders
+Snapshots == {"snapA", "snapB"}
+Blobs == {"shared", "onlyA", "onlyB"}
+Builds == {"build"}
+Cache == Snapshots \cup Blobs \cup Builds
+StatePaths == {"state/live/hash", "state/publish"}
+Lock == "cache/lockFile"
+Paths == Cache \cup StatePaths \cup {Lock}
+
+\* Two channel snapshots reference the same CAS blob and one private blob each.
+Closure(s) == IF s \in Builds THEN {s} ELSE {s, "shared", IF s = "snapA" THEN "onlyA" ELSE "onlyB"}
+Reachable(roots) == UNION {Closure(s) : s \in roots}
+
+VARIABLES disk, stateImage, readers, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune
+vars == <<disk, stateImage, readers, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
+roots == sourceRoots \cup cdnRoots
+Present == {p \in Cache : disk[p] # 0}
+lockFilePresent == disk[Lock] # 0
+CleanPhases == {"delete_snapshots", "delete_cdn", "delete_all"}
+Scope(kind) == CASE kind = "delete_snapshots" -> Snapshots \cup Blobs
+                 [] kind = "delete_cdn" -> Builds
+                 [] OTHER -> Cache
+PrunePhases == {"scan", "sweep", "error"}
+
+TypeOK ==
+    /\ disk \in [Paths -> 0..2]
+    /\ stateImage \in [StatePaths -> 1..2]
+    /\ readers \subseteq Readers
+    /\ sourceRoots \subseteq Snapshots
+    /\ cdnRoots \subseteq Builds
+    /\ registration \subseteq Snapshots \cup Builds
+    /\ phase \in {"idle", "clean", "register"} \cup PrunePhases \cup CleanPhases
+    /\ todo \subseteq Snapshots \cup Builds
+    /\ marked \subseteq Cache
+    /\ beforePrune \subseteq Cache
+
+Init ==
+    /\ disk = [p \in Paths |-> 1]
+    /\ stateImage = [p \in StatePaths |-> 1]
+    /\ readers = {}
+    /\ sourceRoots = {} /\ cdnRoots = {} /\ registration = {}
+    /\ phase = "idle"
+    /\ todo = {}
+    /\ marked = {}
+    /\ beforePrune = {}
+
+ReadLock(r) ==
+    /\ phase = "idle" /\ lockFilePresent /\ r \notin readers
+    /\ readers' = readers \cup {r}
+    /\ UNCHANGED <<disk, stateImage, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
+
+\* Registration reads the registry under the exclusive lock, then writes it back.
+BeginRegister(s) ==
+    /\ phase = "idle" /\ readers = {} /\ lockFilePresent
+    /\ \A o \in Closure(s) : disk[o] = 1
+    /\ registration' = roots \cup {s}
+    /\ phase' = "register"
+    /\ UNCHANGED <<disk, stateImage, readers, sourceRoots, cdnRoots, todo, marked, beforePrune>>
+
+CommitRegister ==
+    /\ phase = "register"
+    /\ sourceRoots' = registration \cap Snapshots
+    /\ cdnRoots' = registration \cap Builds
+    /\ registration' = {}
+    /\ phase' = "idle"
+    /\ UNCHANGED <<disk, stateImage, readers, todo, marked, beforePrune>>
+
+ReadUnlock(r) ==
+    /\ r \in readers
+    /\ readers' = readers \ {r}
+    /\ UNCHANGED <<disk, stateImage, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
+
+\* The independent writer records its last committed payload (1 or 2).
+\* disk[p] = 0 represents an unlinked file.
+StateWrite(p) ==
+    LET v == 3 - stateImage[p] IN
+    /\ disk' = [disk EXCEPT ![p] = v]
+    /\ stateImage' = [stateImage EXCEPT ![p] = v]
+    /\ UNCHANGED <<readers, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
+
+BeginClean ==
+    /\ phase = "idle" /\ lockFilePresent
+    /\ readers = {}
+    /\ phase' = "clean"
+    /\ UNCHANGED <<disk, stateImage, readers, sourceRoots, cdnRoots, registration, todo, marked, beforePrune>>
+
+DeleteFiles(victims) == [p \in Paths |-> IF p \in victims THEN 0 ELSE disk[p]]
+
+RetireForClean(kind) ==
+    /\ phase = "clean"
+    /\ LET scope == Scope(kind) IN
+        /\ sourceRoots' = IF Snapshots \subseteq scope THEN {} ELSE sourceRoots
+        /\ cdnRoots' = IF Builds \subseteq scope THEN {} ELSE cdnRoots
+    /\ phase' = kind
+    /\ UNCHANGED <<disk, stateImage, readers, registration, todo, marked, beforePrune>>
+
+Clean(scope) ==
+    /\ phase \in CleanPhases /\ scope = Scope(phase)
+    /\ disk' = DeleteFiles(scope)
+    /\ phase' = "idle"
+    /\ UNCHANGED <<stateImage, readers, sourceRoots, cdnRoots, registration, todo, marked, beforePrune>>
+
+BeginPrune ==
+    /\ phase = "idle" /\ lockFilePresent /\ readers = {}
+    /\ phase' = "scan"
+    /\ todo' = roots
+    /\ beforePrune' = Present
+    /\ UNCHANGED <<disk, stateImage, readers, sourceRoots, cdnRoots, registration, marked>>
+
+ScanRoot(s) ==
+    /\ phase = "scan" /\ s \in todo
+    /\ LET valid == \A o \in Closure(s) : disk[o] = 1 IN
+        /\ phase' = IF valid THEN "scan" ELSE "error"
+        /\ marked' = IF valid THEN marked \cup Closure(s) ELSE marked
+    /\ todo' = todo \ {s}
+    /\ UNCHANGED <<disk, stateImage, readers, sourceRoots, cdnRoots, registration, beforePrune>>
+
+EndScan(result) ==
+    /\ phase = "scan"
+    /\ result = "error" \/ todo = {}
+    /\ phase' = result
+    /\ UNCHANGED <<disk, stateImage, readers, sourceRoots, cdnRoots, registration, todo, marked, beforePrune>>
+
+Sweep(p) ==
+    /\ phase = "sweep"
+    /\ p \in Present \ marked
+    /\ disk' = DeleteFiles({p})
+    /\ UNCHANGED <<stateImage, readers, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
+
+ReleaseWriter ==
+    /\ phase \in {"sweep", "error"}
+    /\ phase = "sweep" => Present \subseteq marked
+    /\ phase' = "idle"
+    /\ todo' = {}
+    /\ marked' = {}
+    /\ beforePrune' = {}
+    /\ UNCHANGED <<disk, stateImage, readers, sourceRoots, cdnRoots, registration>>
+
+Next ==
+    \/ \E r \in Readers : ReadLock(r) \/ ReadUnlock(r)
+    \/ \E s \in Snapshots \cup Builds : BeginRegister(s)
+    \/ CommitRegister
+    \* A target can be damaged after its registry entry was committed.
+    \/ \E damage \in {0, 2} :
+       /\ phase = "idle" /\ disk["shared"] = 1
+       /\ disk' = [disk EXCEPT !["shared"] = damage]
+       /\ UNCHANGED <<stateImage, readers, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
+    \/ \E p \in StatePaths : StateWrite(p)
+    \/ BeginClean
+    \/ \E kind \in CleanPhases : RetireForClean(kind) \/ Clean(Scope(kind))
+    \/ BeginPrune
+    \/ \E s \in Snapshots \cup Builds : ScanRoot(s)
+    \/ \E result \in {"sweep", "error"} : EndScan(result)
+    \/ \E p \in Cache : Sweep(p)
+    \/ ReleaseWriter
+
+ScanChecksDisk == phase = "sweep" => \A o \in Reachable(roots) : disk[o] = 1
+
+CleanRetiresRoots == roots \subseteq Present
+
+Spec == Init /\ [][Next]_vars
+
+StateNeverTouched == \A p \in StatePaths : disk[p] = stateImage[p]
+
+\* Compare actual files at lock acquisition with the live registry, independent
+\* of the scanner's mark set. A scoped clean may have removed older cache data.
+NoLiveRootDeleted ==
+    phase \in PrunePhases => beforePrune \cap Reachable(roots) \subseteq Present
+
+NoConcurrentDeleteWhileReading ==
+    lockFilePresent /\ (phase # "idle" => readers = {})
+
+GcErrorAbortsDelete ==
+    phase \in {"scan", "error"} => Present = beforePrune
+
+=============================================================================

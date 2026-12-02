@@ -134,6 +134,32 @@ impl Snapshot {
         Self::build(&tree.commit, tree.files)
     }
 
+    /// Build an index directly from any local directory of `.lua`, `.xml`, and `.toc` files.
+    ///
+    /// # Errors
+    /// Fails when the directory cannot be read, contains no source files, or exceeds archive limits.
+    pub fn from_directory(root: &Path) -> Result<Self> {
+        Self::from_tree(SourceTree::from_directory(root)?)
+    }
+
+    /// Re-index the archived files of an existing snapshot with the current analyzers.
+    ///
+    /// # Errors
+    /// Fails if the archived paths cannot be represented again.
+    pub fn rebuild(index: &SnapshotFile) -> Result<Self> {
+        let files = index
+            .files()
+            .iter()
+            .map(|file| {
+                (
+                    file.path.as_str().to_owned(),
+                    file.bytes.as_slice().to_vec(),
+                )
+            })
+            .collect();
+        Self::build(index.commit(), files)
+    }
+
     /// Scan source in parallel, and freeze file and symbol ordering before publication.
     ///
     /// # Errors
@@ -367,6 +393,7 @@ fn parse_file(path: String, bytes: Vec<u8>) -> Result<Parsed> {
                     facts
                         .relationships
                         .extend(bases.iter().map(|base| Relationship {
+                            parser_offset: None,
                             from: owner.clone(),
                             to: base.clone(),
                             kind,
@@ -376,13 +403,13 @@ fn parse_file(path: String, bytes: Vec<u8>) -> Result<Parsed> {
                 }
                 facts.declarations.push(Declaration {
                     name: owner,
-                    kind: if frame.virtual_template {
+                    kind: if frame.virtual_template && !frame.template_child {
                         DeclarationKind::Template
                     } else {
                         DeclarationKind::Frame
                     },
                     location: at(frame.line),
-                    end_line: frame.line,
+                    end_line: frame.end_line.max(frame.line),
                 });
             }
             for handler in xml.handlers {
@@ -393,6 +420,7 @@ fn parse_file(path: String, bytes: Vec<u8>) -> Result<Parsed> {
                     handler.target
                 };
                 facts.relationships.push(Relationship {
+                    parser_offset: None,
                     from,
                     to,
                     kind: RelationshipKind::XmlHandler,
@@ -440,6 +468,7 @@ fn parse_file(path: String, bytes: Vec<u8>) -> Result<Parsed> {
             }
             for load in xml.loads {
                 facts.relationships.push(Relationship {
+                    parser_offset: None,
                     from: file.path.clone(),
                     to: load.path,
                     kind: RelationshipKind::Load,
@@ -464,6 +493,7 @@ fn parse_file(path: String, bytes: Vec<u8>) -> Result<Parsed> {
                 .map(|load| (load.dependency_name(), load.line));
             for (target, line) in files.chain(dependencies) {
                 facts.relationships.push(Relationship {
+                    parser_offset: None,
                     from: file.path.clone(),
                     to: target.into(),
                     kind: RelationshipKind::Load,
@@ -614,6 +644,19 @@ impl SnapshotFile {
         }
         let content = rkyv::access::<ArchivedContent, ArchiveError>(payload)
             .map_err(|error| invalid(error.to_string()))?;
+        if content.symbols.iter().any(|row| {
+            row.file.to_native() as usize >= content.files.len()
+                || row
+                    .api
+                    .as_ref()
+                    .is_some_and(|id| id.to_native() as usize >= content.api.len())
+        }) || content
+            .edges
+            .iter()
+            .any(|edge| edge.file.to_native() as usize >= content.files.len())
+        {
+            return Err(invalid("index row refers outside archive"));
+        }
         // fst::Map::new checks version and root but trusts internal transition offsets.
         // Check that the archived map is exactly the one produced from the validated rows.
         if content.fst.as_slice()
@@ -774,6 +817,7 @@ pub(crate) fn decode_edge(
         _ => return None,
     };
     Some(Relationship {
+        parser_offset: None,
         from: edge.from.as_str().into(),
         to: edge.to.as_str().into(),
         kind,
@@ -795,5 +839,36 @@ impl From<&ArchivedTopic> for Topic {
             ArchivedTopic::Toc => Self::Toc,
             ArchivedTopic::Asset => Self::Asset,
         }
+    }
+}
+
+#[cfg(test)]
+mod index_validation {
+    use super::*;
+    #[test]
+    fn out_of_range_symbol_links_fail_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut snapshot = Snapshot::build(
+            "index",
+            vec![("test.lua".into(), b"function Known() end".to_vec())],
+        )
+        .unwrap();
+        snapshot.content.symbols[0].api = Some(u32::MAX);
+        assert_eq!(
+            snapshot
+                .publish(&dir.path().join("bad-api"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        snapshot.content.symbols[0].api = None;
+        snapshot.content.symbols[0].file = u32::MAX;
+        assert_eq!(
+            snapshot
+                .publish(&dir.path().join("bad-file"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

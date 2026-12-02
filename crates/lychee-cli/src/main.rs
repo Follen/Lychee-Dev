@@ -1,7 +1,7 @@
 macro_rules! commands {
-    ($group:literal, $command:ident, $action:ident;
+    ($group:literal, $group_example:literal, $command:ident, $action:ident;
      $( $(#[$about:meta])* $name:literal $variant:ident($input:ty) -> $output:ty, $mutating:literal,
-        $handler:ident $(=> $classify:ident)?, $example:literal $(, $files:ident)?; )+
+        $handler:ident $([$reader:ident])? $(=> $classify:ident)? $(+ $hints:ident)?, $example1:literal, $example2:literal $(, $files:ident)?; )+
     ) => {
         #[derive(clap::Args, serde::Deserialize, schemars::JsonSchema)]
         pub(crate) struct $command {
@@ -18,29 +18,41 @@ macro_rules! commands {
         impl $command {
             pub(crate) fn execute(self) -> lychee_core::ExitCode {
                 match self.action {
-                    None => crate::respond($group, Ok(crate::describe::group($group)), crate::complete),
+                    None => crate::respond($group, Ok(crate::describe::group($group)), crate::complete, |_| Vec::new()),
                     $(Some($action::$variant(input)) => crate::respond(
-                        concat!($group, " ", $name), $handler(input),
+                        concat!($group, " ", $name), commands!(@run $handler input $($reader)?),
                         commands!(@classifier $($classify)?),
+                        commands!(@hints $($hints)?),
                     ),)+
                 }
             }
 
             pub(crate) const CONTRACTS: &'static [crate::describe::Contract] = &[
                 crate::describe::Contract::new::<Self, crate::describe::Group>(
-                    $group, false, [concat!("lycheedev ", $group), concat!("lycheedev ", $group, " --help")],
+                    $group,
+                    false,
+                    [concat!("lycheedev ", $group), concat!("lycheedev ", $group, " ", $group_example)],
                 ),
                 $(crate::describe::Contract::new::<$input, $output>(
-                    concat!($group, " ", $name), $mutating,
-                    [concat!("lycheedev ", $group, " ", $name, " ", $example), concat!("lycheedev ", $group, " ", $name, " --help")],
+                    concat!($group, " ", $name),
+                    $mutating,
+                    [
+                        concat!("lycheedev ", $group, " ", $name, " ", $example1),
+                        concat!("lycheedev ", $group, " ", $name, " ", $example2),
+                    ],
                 )$(.with_files($files))?,)+
             ];
         }
     };
+    (@run $handler:ident $input:ident cache) => { crate::cache::with_reader(|session| $handler($input, session)) };
+    (@run $handler:ident $input:ident) => { $handler($input) };
+    (@hints $hints:ident) => { $hints };
+    (@hints) => { |_| Vec::new() };
     (@classifier $classify:ident) => { $classify };
     (@classifier) => { crate::complete };
 }
 
+mod cache;
 mod data;
 mod describe;
 mod error;
@@ -65,7 +77,7 @@ use lychee_core::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use error::{CliError, Result};
+use error::{CliError, Result, product_hints};
 
 use describe::{Description, ProductOutput};
 
@@ -87,6 +99,8 @@ enum Command {
     Describe(DescribeInput),
     /// List supported WoW products or resolve an alias.
     Products(ProductsInput),
+    /// Inspect, clean or prune the managed cache.
+    Cache(cache::CacheCommand),
     /// Inspect pinned WoW UI and addon source.
     Source(source::SourceCommand),
     /// Inspect WoW game data.
@@ -107,6 +121,10 @@ struct DescribeInput {
     #[arg(value_name = "COMMAND")]
     #[serde(default)]
     path: Vec<String>,
+    /// Return the complete expanded Envelope JSON Schema instead of the compact summary.
+    #[arg(long)]
+    #[serde(default)]
+    full: bool,
 }
 
 #[derive(Args, Deserialize, JsonSchema)]
@@ -148,7 +166,7 @@ fn execute(command: Command) -> ExitCode {
             match describe::find(&path) {
                 Some(contract) => write_envelope(Envelope::success(
                     "describe",
-                    Description::Detail(contract.detail()),
+                    Description::Detail(contract.detail(input.full)),
                 )),
                 None => {
                     let paths = describe::paths();
@@ -176,9 +194,10 @@ fn execute(command: Command) -> ExitCode {
                 "products",
                 ExitCode::InvalidArgs,
                 error.to_string(),
-                suggestions("product", &error.suggestions),
+                product_hints(&error.suggestions),
             ),
         },
+        Command::Cache(command) => command.execute(),
         Command::Source(command) => command.execute(),
         Command::Data(command) => command.execute(),
         Command::Asset(command) => command.execute(),
@@ -232,11 +251,14 @@ fn respond<T: Serialize>(
     command: &str,
     result: Result<T>,
     classify: impl FnOnce(&T) -> Option<CliError>,
+    success_hints: impl FnOnce(&T) -> Vec<String>,
 ) -> ExitCode {
     match result {
         Ok(data) => {
             let error = classify(&data);
+            let hints = success_hints(&data);
             let mut response = Envelope::success(command, data);
+            response.hints = hints;
             let Some(error) = error else {
                 return write_envelope(response);
             };
@@ -267,44 +289,120 @@ fn argument_failure(args: &[OsString], error: clap::Error) -> ExitCode {
         scope = command;
     }
 
+    let raw_args: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let mut hints = Vec::new();
-    for key in [ContextKind::InvalidSubcommand, ContextKind::InvalidArg] {
-        let Some(ContextValue::String(value)) = error.get(key) else {
-            continue;
-        };
-        if value.starts_with('-') {
-            if let Some(ContextValue::Strings(suggested)) = error.get(ContextKind::SuggestedArg)
-                && !suggested.is_empty()
+
+    if words == ["source", "diff"] && error.kind() == ErrorKind::MissingRequiredArgument {
+        hints.push("Select the baseline with --before, --before-product (--from), or --before-ref and the target with --after, --after-product (--to), or --after-ref.".into());
+    }
+    match error.kind() {
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
+            // Never suggest flag typos for value parsing/validation errors.
+            let invalid_arg = match error.get(ContextKind::InvalidArg) {
+                Some(ContextValue::String(s)) => s.as_str(),
+                _ => "",
+            };
+            if invalid_arg.contains("--interface") {
+                hints.push(
+                    "Use a numeric TOC interface like 120105 (not dotted strings like 12.1.5)."
+                        .into(),
+                );
+            } else if invalid_arg.contains("--depth") {
+                hints.push("Use --depth between 1 and 3.".into());
+            } else if invalid_arg.contains("--cdn-product") {
+                hints.push("Use a TACT product code containing letters, digits, or underscores with --cdn.".into());
+            } else if invalid_arg.contains("--build-key") || invalid_arg.contains("--cdn-key") {
+                hints.push(
+                    "Pass both 32-digit hexadecimal keys from data build-info with --cdn.".into(),
+                );
+            } else if invalid_arg.contains("--cdn") {
+                hints.push("Use --cdn=cn (with '=') or bare --cdn for default us. Valid regions: cn, us, eu, kr, tw.".into());
+            } else if invalid_arg.contains("--locale") {
+                hints.push("Use a WoW locale code like zhCN, enUS, zhTW, koKR, deDE, frFR.".into());
+            } else if invalid_arg.contains("--change") {
+                hints.push("Use --change added, removed, modified, or changed.".into());
+            } else if invalid_arg.contains("--direction") {
+                hints.push(
+                    "Use a valid direction value (check `lycheedev describe` for allowed values)."
+                        .into(),
+                );
+            } else if let Some(ContextValue::Strings(valid)) = error.get(ContextKind::ValidValue)
+                && !valid.is_empty()
             {
-                hints = suggestions("option", suggested);
-            } else {
-                let mut flags: Vec<_> = scope
-                    .get_arguments()
-                    .filter_map(|arg| arg.get_long())
-                    .map(|flag| format!("--{flag}"))
-                    .collect();
-                if !flags.iter().any(|flag| flag == "--help") {
-                    flags.push("--help".to_owned());
-                }
-                if words.is_empty() && !flags.iter().any(|flag| flag == "--version") {
-                    flags.push("--version".to_owned());
-                }
-                let candidates: Vec<_> = flags.iter().map(String::as_str).collect();
-                hints = suggestions("option", &fuzzy_suggest(value, &candidates, 3));
+                hints.push(format!("Valid values: {}.", valid.join(", ")));
             }
-        } else if let Some(ContextValue::Strings(suggested)) =
-            error.get(ContextKind::SuggestedSubcommand)
-            && !suggested.is_empty()
-        {
-            hints = suggestions("command", suggested);
-        } else {
-            let candidates: Vec<_> = scope
-                .get_subcommands()
-                .map(clap::Command::get_name)
-                .collect();
-            hints = suggestions("command", &fuzzy_suggest(value, &candidates, 3));
         }
-        break;
+        _ => {
+            // Detect space-separated `--cdn <region>` (e.g. `--cdn cn` instead of `--cdn=cn`).
+            if let Some(region) = space_separated_cdn_region(&raw_args) {
+                hints.push(format!(
+                    "Use --cdn={region} with '=' (not space-separated `--cdn {region}`)."
+                ));
+            } else {
+                for key in [ContextKind::InvalidSubcommand, ContextKind::InvalidArg] {
+                    let Some(ContextValue::String(value)) = error.get(key) else {
+                        continue;
+                    };
+                    if value.starts_with('-') {
+                        // Detect positional argument passed as a flag (e.g. `--text`).
+                        if let Some(pos_hint) = positional_as_flag_hint(scope, value) {
+                            hints.push(pos_hint);
+                        } else if let Some(ContextValue::Strings(suggested)) =
+                            error.get(ContextKind::SuggestedArg)
+                        {
+                            let filtered: Vec<String> = suggested
+                                .iter()
+                                .filter(|flag| *flag != "--help" && *flag != "--version")
+                                .cloned()
+                                .collect();
+                            hints.extend(suggestions("option", &filtered));
+                        } else {
+                            let flags: Vec<_> = scope
+                                .get_arguments()
+                                .filter_map(|arg| arg.get_long())
+                                .filter(|flag| *flag != "help" && *flag != "version")
+                                .map(|flag| format!("--{flag}"))
+                                .collect();
+                            let candidates: Vec<_> = flags.iter().map(String::as_str).collect();
+                            hints.extend(suggestions(
+                                "option",
+                                &fuzzy_suggest(value, &candidates, 3),
+                            ));
+                        }
+                    } else if let Some(ContextValue::Strings(suggested)) =
+                        error.get(ContextKind::SuggestedSubcommand)
+                        && !suggested.is_empty()
+                    {
+                        hints.extend(suggestions("command", suggested));
+                    } else if scope.has_subcommands() {
+                        let subcommands: Vec<_> = scope
+                            .get_subcommands()
+                            .map(clap::Command::get_name)
+                            .collect();
+                        let mut matched = if words.is_empty() {
+                            // Top-level unknown command: search full command paths (e.g. "doctor" -> "live doctor").
+                            let full_paths = describe::paths();
+                            fuzzy_suggest(value, &full_paths, 3)
+                        } else {
+                            fuzzy_suggest(value, &subcommands, 3)
+                        };
+                        if matched.is_empty() && !words.is_empty() {
+                            let full_paths = describe::paths();
+                            matched = fuzzy_suggest(value, &full_paths, 3);
+                        }
+                        hints.extend(suggestions("command", &matched));
+                    } else if matches!(value.to_ascii_lowercase().as_str(), "true" | "false") {
+                        hints.push(format!(
+                            "Boolean flags do not take a value; omit {value:?}."
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     hints.push(format!(
@@ -321,6 +419,43 @@ fn argument_failure(args: &[OsString], error: clap::Error) -> ExitCode {
         error.to_string(),
         hints,
     )
+}
+
+fn space_separated_cdn_region(args: &[String]) -> Option<&str> {
+    for pair in args.windows(2) {
+        if pair[0] == "--cdn" {
+            let candidate = pair[1].as_str();
+            if matches!(
+                candidate.to_ascii_lowercase().as_str(),
+                "cn" | "us" | "eu" | "kr" | "tw"
+            ) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn positional_as_flag_hint(scope: &clap::Command, raw_flag: &str) -> Option<String> {
+    let stripped = raw_flag.strip_prefix("--")?;
+    let normalized = stripped.replace('-', "_");
+    for arg in scope.get_arguments() {
+        if !arg.is_positional() {
+            continue;
+        }
+        let id = arg.get_id().as_str();
+        if id.eq_ignore_ascii_case(&normalized) || id.eq_ignore_ascii_case(stripped) {
+            let label = arg
+                .get_value_names()
+                .and_then(|names| names.first())
+                .map(|name| name.as_str().to_owned())
+                .unwrap_or_else(|| id.to_ascii_uppercase());
+            return Some(format!(
+                "Pass <{label}> as a positional argument, not {raw_flag}."
+            ));
+        }
+    }
+    None
 }
 
 fn suggestions(kind: &str, candidates: &[String]) -> Vec<String> {

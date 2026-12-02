@@ -5,8 +5,8 @@ local _, ns = ...
 -- evidence and retries; these records must never authorize execution.
 local MAX_RECORDS, REPORT_BYTES = 100, 32 * 1024
 local runtime, identity
-local statuses = { loaded=true, running=true, reported=true, acknowledged=true, interrupted=true }
-local phases = { prepared="loaded", running="running", reported="reported", released="acknowledged" }
+local statuses = { loaded=true, running=true, reported=true, acknowledged=true, interrupted=true, cleanup_failed=true }
+local phases = { prepared="loaded", running="running", reported="reported", released="acknowledged", cleanup_failed="cleanup_failed" }
 local fields={requestId=true,runtime=true,nonce=true,observedAt=true,codeBytes=true,codeAdler32=true,
     character=true,realm=true,guid=true,build=true,product=true,status=true,pending=true,hasReport=true,
     reportBody=true,reportTruncated=true,probeStatus=true,errorCode=true}
@@ -96,7 +96,7 @@ local function observe(op)
         saved.records[#saved.records+1]=record
     end
     record.status=phases[op.state]
-    record.pending=op.state~="released"
+    record.pending=op.state~="released" and op.state~="cleanup_failed"
     record.hasReport=op.state=="reported"
     if op.payload then
         record.reportBody=preview(op.payload)

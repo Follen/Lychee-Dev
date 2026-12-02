@@ -2,7 +2,7 @@
 
 use crate::{
     Error, Result,
-    db2::{Gap, Scan},
+    db2::{Gap, GapSummary, Scan},
     graph::Catalog,
 };
 use arrow::array::{
@@ -67,8 +67,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fmt, fs,
-    io::{BufWriter, Write},
+    fmt,
+    io::Write,
     ops::ControlFlow,
     panic::{AssertUnwindSafe, panic_any, resume_unwind},
     path::{Path, PathBuf},
@@ -211,9 +211,13 @@ fn reserve_array_buffers(
     registry: &Arc<ScanBuffers>,
     reservation: &MemoryReservation,
 ) -> Result<ArrayData> {
-    let attach = |buffer: Buffer| {
+    let attach = |buffer: Buffer| -> Result<Buffer> {
         if buffer.capacity() == 0 {
-            return buffer;
+            return Ok(buffer);
+        }
+        let delta = buffer.capacity().saturating_sub(reservation.size());
+        if delta != 0 {
+            reservation.try_grow(delta).map_err(sql_error)?;
         }
         let owner = ReservedScanBuffer {
             registry: Arc::clone(registry),
@@ -226,22 +230,24 @@ fn reserve_array_buffers(
             .lock()
             .expect("SQL scan buffer registry lock poisoned")
             .insert(owner.buffer.as_ptr() as usize);
-        Buffer::from(Bytes::from_owner(owner))
+        Ok(Buffer::from(Bytes::from_owner(owner)))
     };
     let (kind, len, nulls, offset, buffers, children) = data.into_parts();
-    let nulls = nulls.map(|nulls| {
-        let (offset, len) = (nulls.offset(), nulls.len());
-        NullBuffer::new(BooleanBuffer::new(
-            attach(nulls.into_inner().into_inner()),
-            offset,
-            len,
-        ))
-    });
+    let nulls = nulls
+        .map(|nulls| -> Result<NullBuffer> {
+            let (offset, len) = (nulls.offset(), nulls.len());
+            Ok(NullBuffer::new(BooleanBuffer::new(
+                attach(nulls.into_inner().into_inner())?,
+                offset,
+                len,
+            )))
+        })
+        .transpose()?;
     Ok(ArrayData::builder(kind)
         .len(len)
         .offset(offset)
         .nulls(nulls)
-        .buffers(buffers.into_iter().map(attach).collect())
+        .buffers(buffers.into_iter().map(attach).collect::<Result<_>>()?)
         .child_data(
             children
                 .into_iter()
@@ -280,6 +286,9 @@ pub struct ScanReport {
     pub scan: Scan,
     pub rows: usize,
     pub cells: usize,
+    #[serde(default, skip_serializing_if = "GapSummary::is_empty")]
+    pub gap_summary: GapSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<Gap>,
 }
 
@@ -312,17 +321,36 @@ type Reports = Arc<Mutex<Vec<ScanReport>>>;
 #[derive(Debug)]
 pub struct Engine {
     catalog: Arc<Catalog>,
+    default_effective: bool,
 }
 
 impl Engine {
     /// Create a read-only engine without loading any table.
     pub fn new(catalog: Arc<Catalog>) -> Self {
-        Self { catalog }
+        Self {
+            catalog,
+            default_effective: false,
+        }
+    }
+
+    /// Configure whether unqualified table names resolve to `effective` instead of `static`.
+    pub fn with_default_effective(mut self, default_effective: bool) -> Self {
+        self.default_effective = default_effective;
+        self
     }
 
     /// Parse, validate, optimize and execute one SELECT or EXPLAIN.
     pub async fn query(&self, query: &Query) -> Result<Output> {
-        self.execute(query, None).await.map(|(result, _)| result)
+        self.execute(query, None, false)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// Execute one SELECT or EXPLAIN and include full per-section encrypted gap details in scan reports.
+    pub async fn query_with_gaps(&self, query: &Query) -> Result<Output> {
+        self.execute(query, None, true)
+            .await
+            .map(|(result, _)| result)
     }
 
     /// Execute and write each batch as it arrives. JSONL ends only on success.
@@ -332,7 +360,9 @@ impl Engine {
         format: StreamFormat,
         mut writer: impl Write,
     ) -> Result<StreamSummary> {
-        let (result, rows) = self.execute(query, Some((format, &mut writer))).await?;
+        let (result, rows) = self
+            .execute(query, Some((format, &mut writer)), false)
+            .await?;
         Ok(StreamSummary {
             rows,
             scans: result.scans,
@@ -343,11 +373,12 @@ impl Engine {
         &self,
         query: &Query,
         delivery: Option<(StreamFormat, &mut dyn Write)>,
+        include_gaps: bool,
     ) -> Result<(Output, usize)> {
         if query.text.len() > 256 << 10 || query.memory_bytes == 0 {
             return Err(Error::Limit("SQL query"));
         }
-        match AssertUnwindSafe(self.run(query, delivery))
+        match AssertUnwindSafe(self.run(query, delivery, include_gaps))
             .catch_unwind()
             .await
         {
@@ -361,9 +392,11 @@ impl Engine {
         &self,
         query: &Query,
         mut delivery: Option<(StreamFormat, &mut dyn Write)>,
+        include_gaps: bool,
     ) -> Result<(Output, usize)> {
         let context = Planner {
             catalog: &self.catalog,
+            default_effective: self.default_effective,
             options: ConfigOptions::default(),
             flag: make_has_flag(),
             count: make_count(),
@@ -391,13 +424,21 @@ impl Engine {
         let plan = Analyzer::new()
             .execute_and_check(plan, &context.options, |_, _| {})
             .map_err(sql_error)?;
+        let mut optimizer_options = context.options.clone();
+        optimizer_options.optimizer.filter_null_join_keys = true;
+        optimizer_options
+            .optimizer
+            .enable_physical_uncorrelated_scalar_subquery = false;
+        let optimizer_context =
+            OptimizerContext::new_with_config_options(Arc::new(optimizer_options));
         let plan = Optimizer::new()
-            .optimize(plan, &OptimizerContext::new(), |_, _| {})
+            .optimize(plan, &optimizer_context, |_, _| {})
             .map_err(sql_error)?;
         let reports: Reports = Arc::default();
         let builder = Physical {
             catalog: Arc::clone(&self.catalog),
             reports: Arc::clone(&reports),
+            include_gaps,
         };
         if let LogicalPlan::Explain(explain) = plan {
             let physical = builder.build(&explain.plan).map_err(sql_error)?;
@@ -524,15 +565,16 @@ impl Output {
     /// Write RFC 4180 CSV outside the supplied game roots.
     pub fn export_csv(&self, path: &Path, game_roots: &[PathBuf]) -> Result<PathBuf> {
         let path = lychee_core::safe_output_path(path, game_roots)?;
-        let mut writer = BufWriter::new(fs::File::create(&path)?);
-        csv_row(
-            &mut writer,
-            self.schema.fields().iter().map(|f| f.name().as_str()),
-        )?;
-        for batch in &self.batches {
-            stream_batch(&mut writer, StreamFormat::Csv, batch)?;
-        }
-        writer.flush()?;
+        lychee_core::replace_output(&path, |writer| -> Result<()> {
+            csv_row(
+                writer,
+                self.schema.fields().iter().map(|f| f.name().as_str()),
+            )?;
+            for batch in &self.batches {
+                stream_batch(writer, StreamFormat::Csv, batch)?;
+            }
+            Ok(())
+        })?;
         Ok(path)
     }
 }
@@ -795,6 +837,7 @@ impl TableSource for Source {
 
 struct Planner<'a> {
     catalog: &'a Catalog,
+    default_effective: bool,
     options: ConfigOptions,
     flag: Arc<ScalarUDF>,
     count: Arc<AggregateUDF>,
@@ -814,7 +857,12 @@ impl ContextProvider for Planner<'_> {
                 hints: lychee_core::fuzzy_suggest(&table, &choices, 3),
             })
         };
-        let space = match name.schema().unwrap_or("static") {
+        let default_space = if self.default_effective {
+            "effective"
+        } else {
+            "static"
+        };
+        let space = match name.schema().unwrap_or(default_space) {
             "static" => Namespace::Static,
             "effective" => Namespace::Effective,
             "meta" => Namespace::Meta,
@@ -976,8 +1024,9 @@ fn meta_batch(catalog: &Catalog, name: &str) -> Result<RecordBatch> {
             schema,
             vec![Arc::new(
                 catalog
-                    .definitions()
-                    .map(|(name, _)| Some(name))
+                    .table_names()
+                    .into_iter()
+                    .map(Some)
                     .collect::<StringArray>(),
             )],
         )?,
@@ -1021,7 +1070,7 @@ fn meta_batch(catalog: &Catalog, name: &str) -> Result<RecordBatch> {
                 for gap in &table.metadata().gaps {
                     tables.push(name);
                     sections.push(gap.section as u64);
-                    keys.push(format!("{:016X}", gap.key));
+                    keys.push(format!("{:016x}", gap.key));
                     rows.push(gap.rows as u64);
                 }
             }
@@ -1042,6 +1091,7 @@ fn meta_batch(catalog: &Catalog, name: &str) -> Result<RecordBatch> {
 struct Physical {
     catalog: Arc<Catalog>,
     reports: Reports,
+    include_gaps: bool,
 }
 
 fn phys(expr: &Expr, input: &DFSchema) -> DfResult<Arc<dyn PhysicalExpr>> {
@@ -1084,6 +1134,7 @@ impl Physical {
                         ids: ids.map(|s| s.into_iter().collect()),
                         limit: scan.fetch,
                     },
+                    include_gaps: self.include_gaps,
                     properties: Arc::new(PlanProperties::new(
                         EquivalenceProperties::new(schema),
                         Partitioning::UnknownPartitioning(1),
@@ -1283,6 +1334,7 @@ struct ScanExec {
     table: String,
     space: Namespace,
     scan: Scan,
+    include_gaps: bool,
     properties: Arc<PlanProperties>,
 }
 
@@ -1356,6 +1408,7 @@ impl ExecutionPlan for ScanExec {
         let catalog = Arc::clone(&self.catalog);
         let report = Arc::clone(&self.report);
         let effective = self.space == Namespace::Effective;
+        let include_gaps = self.include_gaps;
         let mut builder = RecordBatchReceiverStreamBuilder::new(Arc::clone(&schema), 1);
         let sender = builder.tx();
         let batches = context.session_config().batch_size();
@@ -1372,7 +1425,12 @@ impl ExecutionPlan for ScanExec {
                 scan: scan.clone(),
                 rows: 0,
                 cells: 0,
-                gaps: db.metadata().gaps.clone(),
+                gap_summary: db.metadata().gap_summary.clone(),
+                gaps: if include_gaps {
+                    db.metadata().gaps.clone()
+                } else {
+                    Vec::new()
+                },
             };
             let index = {
                 let mut reports = report
@@ -1504,4 +1562,30 @@ fn make_count() -> Arc<AggregateUDF> {
         Arc::new(|_| Ok(Box::new(Count::default()))),
         vec![Arc::new(Field::new("count", DataType::Int64, false))],
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreserved_scan_buffer_charges_exact_capacity_or_returns_limit() {
+        let data = arrow::array::Int64Array::from(vec![1]).to_data();
+        let capacity = data.buffers()[0].capacity();
+        for cap in [capacity - 1, capacity] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(StrictMemoryPool::new(cap));
+            let reserve = MemoryConsumer::new("scan").register(&pool);
+            reserve.try_grow(1).unwrap();
+            let result = reserve_array_buffers(data.clone(), &Arc::default(), &reserve);
+            if cap == capacity {
+                assert_eq!(reserve.size(), 0);
+                assert_eq!(pool.reserved(), capacity);
+                drop(result.unwrap());
+            } else {
+                assert!(matches!(result, Err(Error::Limit(_))));
+            }
+            drop(reserve);
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
 }

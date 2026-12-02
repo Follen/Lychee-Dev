@@ -19,7 +19,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+        CloseHandle, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FILETIME, HANDLE, HWND, LPARAM,
+        LRESULT, SetLastError, WPARAM,
     },
     System::{
         LibraryLoader::GetModuleHandleW,
@@ -191,18 +192,44 @@ pub(crate) fn discover_windows() -> io::Result<Vec<WindowIdentity>> {
         if let Ok(identity) = identity {
             windows.push(identity);
         }
+        // SAFETY: Clears any per-window OpenProcess/QueryFullProcessImageNameW error so a
+        // subsequent zero return from EnumWindows is not misattributed to a skipped window.
+        unsafe { SetLastError(ERROR_SUCCESS) };
         1
     }
     let mut windows = Vec::new();
-    // SAFETY: Callback accesses a live output vector only for the duration of the call.
-    if unsafe {
+    // SAFETY: Clears the thread last-error slot before EnumWindows and passes a live vector
+    // pointer accessed only during the synchronous enumeration.
+    let enumerated = unsafe {
+        SetLastError(ERROR_SUCCESS);
         EnumWindows(
             Some(collect),
             &mut windows as *mut Vec<WindowIdentity> as LPARAM,
         )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
+    };
+    let last_error = if enumerated == 0 {
+        io::Error::last_os_error()
+    } else {
+        io::Error::from_raw_os_error(ERROR_SUCCESS as i32)
+    };
+    finish_enum_windows(enumerated, last_error, windows)
+}
+
+fn finish_enum_windows(
+    enumerated: i32,
+    last_error: io::Error,
+    windows: Vec<WindowIdentity>,
+) -> io::Result<Vec<WindowIdentity>> {
+    if enumerated == 0 {
+        // On Windows, EnumWindows can return 0 with ERROR_SUCCESS (0) in
+        // headless/non-interactive desktops or when no top-level windows exist.
+        // Because our callback always returns 1 and clears last error, a zero
+        // Win32 error code means no failure occurred; any non-zero OS error
+        // still propagates.
+        if last_error.raw_os_error() == Some(ERROR_SUCCESS as i32) {
+            return Ok(windows);
+        }
+        return Err(last_error);
     }
     Ok(windows)
 }
@@ -380,5 +407,49 @@ impl InputDriver for WindowsInputDriver {
             binding,
             cancelled,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{discover_windows, finish_enum_windows};
+    use std::io;
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS};
+
+    #[test]
+    fn enum_windows_zero_with_error_success_returns_collected_windows() {
+        let windows = finish_enum_windows(
+            0,
+            io::Error::from_raw_os_error(ERROR_SUCCESS as i32),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(windows.is_empty());
+        assert!(
+            finish_enum_windows(1, io::Error::from_raw_os_error(0), Vec::new())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn enum_windows_zero_with_os_error_returns_err() {
+        let error = finish_enum_windows(
+            0,
+            io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32),
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+    }
+
+    #[test]
+    fn discover_windows_never_fails_with_os_error_zero() {
+        let windows = discover_windows().expect("discover_windows must succeed when no error");
+        assert!(
+            windows
+                .iter()
+                .all(|window| window.pid != 0 && window.hwnd != 0)
+        );
     }
 }

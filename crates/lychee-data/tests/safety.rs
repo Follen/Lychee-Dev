@@ -201,3 +201,41 @@ fn tact_ciphers_missing_keys_and_authenticated_gaps() {
         b"test"
     );
 }
+
+#[test]
+fn blte_accepts_zeroed_chunk_digest_and_classifies_sparse_zero_chunks_as_missing() {
+    let payload = b"Nhello";
+    let mut zero_digest = b"BLTE".to_vec();
+    zero_digest.extend((12_u32 + 24).to_be_bytes());
+    zero_digest.extend((0x0f00_0001_u32).to_be_bytes());
+    zero_digest.extend((payload.len() as u32).to_be_bytes());
+    zero_digest.extend(5_u32.to_be_bytes());
+    zero_digest.extend([0_u8; 16]);
+    zero_digest.extend(payload);
+    let decoded = blte::decode(Bytes::from(zero_digest), &Keyset::default(), 5).unwrap();
+    assert_eq!(&decoded[..], b"hello");
+
+    let mut sparse = b"BLTE".to_vec();
+    sparse.extend((12_u32 + 24).to_be_bytes());
+    sparse.extend((0x0f00_0001_u32).to_be_bytes());
+    sparse.extend(65_u32.to_be_bytes());
+    sparse.extend(64_u32.to_be_bytes());
+    sparse.extend([0xab_u8; 16]); // non-zero expected MD5
+    sparse.extend([0_u8; 65]); // unfetched all-zero local chunk
+    assert!(matches!(
+        blte::decode(Bytes::from(sparse), &Keyset::default(), 64),
+        Err(Error::Missing(_))
+    ));
+}
+
+#[test]
+fn blte_gap_serializes_key_as_lowercase_hex_string() {
+    let gap = blte::Gap {
+        bytes: 4..12,
+        key: 0x1020_3040_5060_7080,
+    };
+    let json = serde_json::to_value(&gap).unwrap();
+    assert_eq!(json["key"], "1020304050607080");
+    let roundtrip: blte::Gap = serde_json::from_value(json).unwrap();
+    assert_eq!(roundtrip, gap);
+}

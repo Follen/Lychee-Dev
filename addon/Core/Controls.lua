@@ -33,7 +33,7 @@ ns.Controls = {
             ns.ActivityView.Stop()
             return true
         end
-        return {transport="Lycheedev mailbox protocol v1",enabled=ns.Persistence.BridgeEnabled()}
+        return {transport=ns.SlotProtocol.Schema,enabled=ns.Persistence.BridgeEnabled()}
     end,
     Register = function()
         if registered then return true end

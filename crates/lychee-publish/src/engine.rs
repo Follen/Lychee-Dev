@@ -50,7 +50,9 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
         if mode == PlanMode::Plan {
             return Ok(Run::Plan(plan));
         }
-        let operation = plan.operation;
+        let mut operation = plan.operation;
+        // Only an operation written to the journal is persisted.
+        operation.state = State::Persisted;
         let id = &operation.op_id;
         let is_new = self.journal.operation(id)?.is_none();
         if is_new {
@@ -61,7 +63,9 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
         let Some(lease) = self.journal.try_lease(id)? else {
             return self.original(id).map(Run::Execute);
         };
-        if self.journal.submission(id)?.is_some() {
+        if self.journal.submission(id)?.is_some()
+            || self.journal.read::<Readback>(id, "outcome")?.is_some()
+        {
             drop(lease);
             return self.status(id).await.map(Run::Execute);
         }
@@ -79,6 +83,10 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
             .await;
         if self.journal.submission(id)?.is_none() {
             return match result {
+                Err(PublishError::Rejected(_)) => {
+                    self.journal.settle(id, "outcome", &Readback::Rejected)?;
+                    self.outcome(operation).map(Run::Execute)
+                }
                 Err(PublishError::Pending(_)) => self.outcome(operation).map(Run::Execute),
                 Err(error) => Err(error),
                 Ok(_) => Err(invalid_record()),
@@ -213,22 +221,36 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
     }
 
     fn prepare(&self, request: &PublishRequest) -> Result<(Plan, Option<Artifact>), PublishError> {
-        if request.platform != self.platform.id()
-            || !valid_id(&request.op_id)
-            || !valid_id(&request.target.project)
-            || request.target.id.as_deref().is_some_and(|id| !valid_id(id))
-            || (request.action == Action::Update && request.target.id.is_none())
-            || !request.metadata.is_object()
-        {
-            return Err(PublishError::Selection(
-                "invalid publishing operation or target".into(),
+        let id_format = "1-128 ASCII letters, digits, '-' or '_'";
+        let selection = |problem: String| Err(PublishError::Selection(problem));
+        if request.platform != self.platform.id() {
+            return selection(format!(
+                "request platform {} does not match the configured platform {}",
+                platform_name(request.platform),
+                platform_name(self.platform.id())
             ));
         }
-        let backup_output = request
-            .backup_output
-            .as_deref()
-            .map(|path| validate_backup_output(path, self.game_roots))
-            .transpose()?;
+        if !valid_id(&request.op_id) {
+            return selection(format!("op_id must be {id_format}"));
+        }
+        if !valid_id(&request.target.project) {
+            return selection(format!("target.project must be {id_format}"));
+        }
+        if request.target.id.as_deref().is_some_and(|id| !valid_id(id)) {
+            return selection(format!("target.id must be {id_format}"));
+        }
+        if request.action == Action::Update && request.target.id.is_none() {
+            return selection("action update requires target.id (the existing remote ID)".into());
+        }
+        if !request.metadata.is_object() {
+            return selection("metadata must be a JSON object".into());
+        }
+        if let Some(path) = &request.backup_output {
+            validate_backup_output(path, self.game_roots)?;
+            return selection(
+                "backup_output is unsupported: this action produces no downloadable backup".into(),
+            );
+        }
         let artifact = request
             .artifact
             .as_deref()
@@ -249,7 +271,7 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
             action: request.action,
             target: request.target.clone(),
             artifact: digest,
-            state: State::Persisted,
+            state: State::Planned,
             binding: self.platform.binding().to_owned(),
             request_blake3: blake3::hash(&raw).to_hex().to_string(),
             evidence: self.platform.evidence(request, artifact.as_ref()),
@@ -261,7 +283,7 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
         Ok((
             Plan {
                 operation,
-                backup_output,
+                backup_output: None,
                 remote_prerequisites: prerequisites,
             },
             artifact,
@@ -311,7 +333,7 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
             {
                 State::Verified
             }
-            Some(Readback::Rejected) if submitted => State::Rejected,
+            Some(Readback::Rejected) => State::Rejected,
             Some(_) => return Err(invalid_record()),
             None if unknown && submitted => State::Unknown,
             None if submitted => State::Submitted,
@@ -381,6 +403,11 @@ pub(crate) fn load_artifact(path: &Path, platform: PlatformId) -> Result<Artifac
         .ok_or_else(artifact_error)?
         .to_owned();
     let bytes = if info.is_file() && !is_link(&info) {
+        if platform == PlatformId::Modus
+            && info.len() > crate::platforms::modus::MAX_ZIP_BYTES as u64
+        {
+            return Err(PublishError::Input("ModUs ZIP exceeds 200 MiB".into()));
+        }
         read_artifact(path, MAX_ARTIFACT_BYTES)?
     } else if info.is_dir() && platform == PlatformId::Newbee && !is_link(&info) {
         directory_snapshot(path)?
@@ -469,4 +496,14 @@ fn artifact_error() -> PublishError {
     PublishError::Input(
         "artifact is empty, changed, too large or not a readable regular file".into(),
     )
+}
+
+fn platform_name(platform: PlatformId) -> &'static str {
+    match platform {
+        PlatformId::Curseforge => "curseforge",
+        PlatformId::Blackbox => "blackbox",
+        PlatformId::Dd => "dd",
+        PlatformId::Newbee => "newbee",
+        PlatformId::Modus => "modus",
+    }
 }

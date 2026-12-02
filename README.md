@@ -23,3 +23,28 @@ Use `lycheedev describe` to see available commands and
 `lycheedev describe products` to see a command's JSON schemas and examples.
 
 [Agent workflow](skills/lycheedev/SKILL.md) · [Contributing](AGENTS.md)
+
+## Channels and pinned queries
+
+`products` lists the six publishing products. Source and data queries also accept
+`ptr`, `ptr2`, `beta`, `classic-ptr`, `classic-beta`, and `classic-era-ptr`.
+Use `source sync --product ptr` to fetch PTR, then compare it with retail using
+`source diff --from retail --to ptr`. Use `--ref <branch>` to select a Git ref
+directly. For a diff, use `--before-ref` or `--after-ref`.
+
+Use `data build-info --product ptr --cdn=us` to obtain both build keys. Pass the
+pair as `--build-key <hex> --cdn-key <hex>` with `--cdn` to replay that build.
+`--cdn-product <TACT-code>` selects a product directly. In SQL queries,
+`--hotfix` makes unqualified table names read the effective, patched rows.
+
+## Local storage
+
+On Windows, `LYCHEEDEV_HOME` defaults to `%LOCALAPPDATA%\lycheedev`.
+Its `cache/` holds rebuildable downloads and indexes. Its `state/live/` and
+`state/publish/` hold workbench and publication records outside the game tree.
+`LYCHEEDEV_CACHE_DIR` can point to a separate cache directory.
+
+`cache status` shows sizes and active roots. `cache prune` frees unreachable
+snapshot and CDN objects. `cache clean --scope dbd` clears cached table
+definitions. Other scopes are `cdn`, `snapshots`, `mirrors`, `listfile`,
+`tact`, and `all`. CDN cleanup preserves routing information.

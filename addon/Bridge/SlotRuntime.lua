@@ -52,12 +52,11 @@ local function publishMailbox(runtime)
     return mailbox
 end
 local function start()
+    local current=ns.Persistence.Current()
+    if not current or current.options.bridgeEnabled==false then return true end
     if engine then
-        local state=ns.Persistence.Current()
-        if state and state.options.bridgeEnabled~=false then
-            local publication=publishMailbox(runtimeToken)
-            if ns.InputState then ns.InputState.Start(engine.InputIdentity,publication) end
-        end
+        local publication=publishMailbox(runtimeToken)
+        if ns.InputState then ns.InputState.Start(engine.InputIdentity,publication) end
         return true
     end
     -- A new engine owns a new publication table. Never keep an older engine's

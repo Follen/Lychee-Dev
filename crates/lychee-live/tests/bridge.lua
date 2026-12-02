@@ -120,6 +120,11 @@ ns.InputProtection={
     IsActive=function()return acquired end,
 }
 assert(loadfile(bridge.."/SlotRuntime.lua"))("Lychee Dev",ns)
+saved.options.bridgeEnabled=false
+ns.Persistence.Bridge=function() error("disabled bridge accessed saved state") end
+assert(ns.SlotRuntime.Start() and not saved.memoryEpoch and not provider)
+saved.options.bridgeEnabled=true
+ns.Persistence.Bridge=function() return saved end
 assert(ns.SlotRuntime.Start())
 assert(not ns.SlotRuntime.Wake() and #loaded==0 and not acquired)
 blocked=false
@@ -137,3 +142,55 @@ pending=runtimeEnvelope("run")
 assert(not ns.SlotRuntime.Reload(reload) and #loaded==3 and reloads==0 and not acquired)
 pending=runtimeEnvelope("reload")
 assert(ns.SlotRuntime.Reload(reload) and #loaded==4 and reloads==1 and not acquired)
+
+local function loadAddon(file)
+    assert(loadfile(bridge.."/../"..file..".lua"))("Lychee Dev",ns)
+end
+ns.Startup={ready=true}
+ns.Persistence.BridgeEnabled=function() return true end
+loadAddon("Core/Controls")
+assert(ns.Controls.Handle("status").transport==schema)
+loadAddon("Core/Locale")
+assert(ns.L.AUTO_REPORT_HISTORY_LIMIT:find("state/live",1,true))
+loadAddon("Core/Locale_enUS")
+assert(ns.L.AUTO_REPORT_HISTORY_LIMIT:find("state/live",1,true))
+loadAddon("Core/Serializer")
+local bad=newproxy(true)
+getmetatable(bad).__tostring=function() error("bad tostring") end
+local values={[bad]=bad, other=21}
+for _,serialize in ipairs({ns.Serializer.Serialize,ns.Serializer.SerializeForExport}) do
+    assert(serialize(bad)=="<userdata>")
+    local text=serialize(values)
+    assert(text:find("<userdata>",1,true) and text:find("21",1,true))
+end
+local event,handler
+_G.CreateFrame=function()
+    return {RegisterEvent=function(_,e) event=e end,
+        UnregisterEvent=function(_,e) assert(event==e);event=nil end,
+        SetScript=function(_,_,callback) handler=callback end}
+end
+_G.GetTime=function() return 1 end
+_G.hooksecurefunc=function() end
+ns.ObjectInspector={ResolveFunctionTarget=function() return true,{},"f" end}
+loadAddon("Core/Safety")
+loadAddon("Modules/FunctionTrace")
+assert(ns.FunctionTrace.Start("f") and event=="PLAYER_REGEN_DISABLED")
+ns.FunctionTrace.Stop()
+assert(not event and not handler)
+assert(ns.FunctionTrace.Start("f") and event and handler)
+handler()
+assert(not event and not handler and not ns.FunctionTrace.IsRunning())
+
+loadAddon("Modules/AutomationHistory")
+loadAddon("Bridge/ProbeExecution")
+loadAddon("Bridge/SlotRuntime")
+assert(ns.SlotRuntime.Start())
+pending=runtimeEnvelope("bind")
+assert(ns.SlotRuntime.Wake())
+pending=runtimeEnvelope("run")
+pending.code="local api=...; api:OnCleanup(function() error('cleanup') end); return 73"
+assert(ns.SlotRuntime.Wake())
+local history=ns.AutomationHistory.List()
+local last=history[#history]
+assert(last.status=="cleanup_failed" and not last.pending and last.probeStatus=="completed")
+assert(last.reportBody:find('"resourcesReleased":false',1,true) and last.reportBody:find("73",1,true))

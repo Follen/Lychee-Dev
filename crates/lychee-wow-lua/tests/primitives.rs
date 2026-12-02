@@ -82,3 +82,35 @@ fn xml_inline_and_encoding_keep_original_locations() {
             == 4
     }));
 }
+
+#[test]
+fn nested_calls_keep_decoded_offsets_when_display_locations_are_remapped() {
+    use lychee_wow_lua::analyzer::{LuaUnit, RelationshipKind, WowLuaAnalyzer};
+    let text = "if UIParent then Outer(Inner()) else Legacy() end";
+    let mut bytes = vec![0xef, 0xbb, 0xbf];
+    bytes.extend(text.as_bytes());
+    let mut unit = LuaUnit::file("Example.xml".into(), bytes);
+    unit.inline_lines = vec![17];
+    unit.handler = Some("OnLoad".into());
+    let analyzer = WowLuaAnalyzer::new(Vec::new(), Vec::new());
+    let report = analyzer.analyze(&[unit]);
+    let facts = &report.facts[0];
+    let mut calls = 0;
+    for edge in facts
+        .relationships
+        .iter()
+        .filter(|e| e.kind == RelationshipKind::Call)
+    {
+        let offset = edge.parser_offset.unwrap();
+        assert_eq!(Some(offset), text.find(&edge.to));
+        assert_eq!((edge.location.line, edge.location.byte), (17, None));
+        assert_eq!(
+            facts
+                .guards
+                .inactive_fallback(offset, analyzer.environment()),
+            edge.to == "Legacy"
+        );
+        calls += 1;
+    }
+    assert_eq!(calls, 3);
+}

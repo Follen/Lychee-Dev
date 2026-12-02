@@ -3,9 +3,11 @@
 use crate::{
     delivery::{ConnectionLock, ManagedInstallation, VERSION},
     invalid,
-    journal::owned_slots,
+    journal::{IntentState, JournalEntry, owned_slots, read_json},
     memory::{MemoryReader, ScanEvidence, locate_mailbox},
-    protocol::{AllowedKeyAction, Diagnostic, SCHEMA, SLOT_COUNT, WindowIdentity},
+    protocol::{
+        AllowedKeyAction, Connection, Diagnostic, SCHEMA, SLOT_COUNT, Token, WindowIdentity,
+    },
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -68,7 +70,11 @@ pub struct DoctorReport {
     pub checks: Vec<Check>,
     pub addon_repaired: bool,
     pub repaired_slots: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repaired_slots_summary: Option<String>,
     pub retired_slots: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_slots_summary: Option<String>,
     pub zombie_lock_cleared: bool,
     pub user_action: Option<String>,
     pub windows: Vec<WindowReport>,
@@ -97,6 +103,21 @@ pub trait Discovery {
     fn process_alive(&self, target: &WindowIdentity) -> io::Result<bool>;
     fn image(&self, target: &WindowIdentity) -> io::Result<ProcessImage>;
     fn now_millis(&self) -> u64;
+
+    /// Whether this discovery can observe running clients at all. A disk-only
+    /// discovery skips window and mailbox checks instead of reporting them as
+    /// blockers. `verify` failing with [`io::ErrorKind::Unsupported`] declares
+    /// a disk-only discovery; override this to state it directly.
+    fn probes_processes(&self) -> bool {
+        let probe = WindowIdentity {
+            installation: PathBuf::new(),
+            executable: PathBuf::new(),
+            pid: 0,
+            creation_time: 0,
+            hwnd: 0,
+        };
+        !matches!(self.verify(&probe), Err(error) if error.kind() == io::ErrorKind::Unsupported)
+    }
 }
 
 struct Checks<'a> {
@@ -141,27 +162,82 @@ impl Checks<'_> {
         self.add(check, Severity::Blocker, Owner::UserAction, action, detail)
             .user_instruction = Some(instruction.into());
     }
-    fn fixable(
-        &mut self,
-        check: &str,
-        action: &str,
-        detail: impl Into<String>,
-        installation: &Path,
-    ) {
-        let path = installation.to_string_lossy().replace('\'', "''");
+    fn fixable(&mut self, check: &str, action: &str, detail: impl Into<String>, command: &str) {
         self.add(check, Severity::Warn, Owner::AutoFixable, action, detail)
-            .suggested_command = Some(format!("lycheedev doctor --fix --game-root '{path}'"));
+            .suggested_command = Some(command.into());
+    }
+    fn skipped(&mut self, check: &str, detail: &str) {
+        self.add(
+            check,
+            Severity::Ok,
+            Owner::None,
+            "skipped_disk_only",
+            detail,
+        );
     }
 }
 
+/// Display form of a path: Windows verbatim prefixes (`\\?\C:\`, `\\?\UNC\`)
+/// are dropped so the text can be pasted into a shell or Explorer.
+fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+        _ => text.into_owned(),
+    }
+}
+
+/// Re-run command for the selected installation. Double quotes work in both
+/// PowerShell and cmd.exe; Windows paths cannot contain `"`.
+fn fix_command(installation: &Path, probing: bool) -> String {
+    let probe = if probing { " --probe-processes" } else { "" };
+    format!(
+        "lycheedev live doctor --fix --installation \"{}\"{probe}",
+        display_path(installation)
+    )
+}
+
+/// Compact slot list: `1..=3, 7 (4 slots)`. Input is ascending.
+fn slot_ranges(slots: &[u16]) -> String {
+    let mut parts = Vec::new();
+    let mut rest = slots;
+    while let Some((&start, tail)) = rest.split_first() {
+        let run = tail
+            .iter()
+            .zip(1..)
+            .take_while(|&(&slot, step)| u32::from(slot) == u32::from(start) + step)
+            .count();
+        let end = rest[run];
+        parts.push(if run == 0 {
+            start.to_string()
+        } else {
+            format!("{start}..={end}")
+        });
+        rest = &rest[run + 1..];
+    }
+    let unit = if slots.len() == 1 { "slot" } else { "slots" };
+    format!("{} ({} {unit})", parts.join(", "), slots.len())
+}
+
+const DISK_ONLY: &str = "disk-only mode; pass --probe-processes to inspect running clients";
+
 pub fn doctor(discovery: &dyn Discovery, request: &DoctorRequest) -> DoctorReport {
+    let probing = discovery.probes_processes();
     let mut report = DoctorReport::default();
     let mut checks = Checks {
         out: &mut report.checks,
         window: None,
     };
     match discovery.inventory() {
-        Ok(inventory) => report.inventory = inventory,
+        Ok(mut inventory) => {
+            for path in &mut inventory.installations {
+                *path = PathBuf::from(display_path(path));
+            }
+            report.inventory = inventory;
+        }
         Err(error) => checks.unavailable("discovery", error.to_string()),
     }
     let Some(target) = &request.target else {
@@ -176,23 +252,19 @@ pub fn doctor(discovery: &dyn Discovery, request: &DoctorRequest) -> DoctorRepor
         }
         return report;
     };
-    let install = ManagedInstallation::new(&target.installation);
-    if let Ok(install) = &install {
-        inspect_disk(
-            &mut checks,
-            install,
-            discovery,
-            request,
-            &target.installation,
-        );
-    } else if let Err(error) = &install {
-        for name in ["addon", "slots", "connection_lock"] {
-            checks.unavailable(name, error.to_string());
-        }
+    let target_installation = PathBuf::from(display_path(&target.installation));
+    if !report
+        .inventory
+        .installations
+        .iter()
+        .any(|existing| same_path(existing, &target_installation))
+    {
+        report.inventory.installations.push(target_installation);
     }
-    let matching: Vec<_> = match &target.window {
-        Some(window) => vec![window.clone()],
-        None => report
+    let matching: Vec<_> = match (&target.window, probing) {
+        (_, false) => Vec::new(),
+        (Some(window), true) => vec![window.clone()],
+        (None, true) => report
             .inventory
             .windows
             .iter()
@@ -200,7 +272,37 @@ pub fn doctor(discovery: &dyn Discovery, request: &DoctorRequest) -> DoctorRepor
             .cloned()
             .collect(),
     };
-    if matching.is_empty() {
+    let install = ManagedInstallation::new(&target.installation);
+    // Repair first so the disk checks below describe the state actually left on disk.
+    let repaired = match &install {
+        Ok(install) if request.fix => repair(install, discovery, probing, &mut report),
+        _ => false,
+    };
+    let mut checks = Checks {
+        out: &mut report.checks,
+        window: None,
+    };
+    match &install {
+        Ok(install) => inspect_disk(
+            &mut checks,
+            install,
+            discovery,
+            request,
+            &fix_command(&target.installation, probing),
+            probing,
+        ),
+        Err(error) => {
+            for name in ["addon", "slots", "connection_lock"] {
+                checks.unavailable(name, error.to_string());
+            }
+        }
+    }
+    if !probing {
+        checks.skipped("window", DISK_ONLY);
+        for name in DYNAMIC_CHECKS {
+            checks.skipped(name, "disk-only mode; requires a probed client");
+        }
+    } else if matching.is_empty() {
         checks.user(
             "window",
             "start_client",
@@ -211,6 +313,36 @@ pub fn doctor(discovery: &dyn Discovery, request: &DoctorRequest) -> DoctorRepor
             checks.unavailable(name, "no window selected");
         }
     }
+    if repaired {
+        if !probing {
+            checks
+                .add(
+                    "activation",
+                    Severity::Warn,
+                    Owner::UserAction,
+                    "reload_if_running",
+                    "managed files repaired on disk; running clients were not probed",
+                )
+                .user_instruction = Some(
+                "If a client for this installation is already running, run /reload once in it. \
+                 Clients started later load the repaired files automatically."
+                    .into(),
+            );
+        } else if matching.is_empty() {
+            checks.ok(
+                "activation",
+                "managed files repaired on disk; no running client found, so the next client start loads them",
+            );
+        } else {
+            report.user_action = Some("manual_reload_required".into());
+            checks.user(
+                "activation",
+                "manual_reload_required",
+                "managed files repaired on disk",
+                "In the selected client, run /reload once so it can load the new files.",
+            );
+        }
+    }
     for window in &matching {
         report.windows.push(inspect_window(
             &mut report.checks,
@@ -218,11 +350,6 @@ pub fn doctor(discovery: &dyn Discovery, request: &DoctorRequest) -> DoctorRepor
             window,
             &target.installation,
         ));
-    }
-    if request.fix
-        && let Ok(install) = &install
-    {
-        repair(install, discovery, &mut report);
     }
     if report.user_action.is_none() {
         report.user_action = report
@@ -247,13 +374,14 @@ fn inspect_disk(
     install: &ManagedInstallation,
     discovery: &dyn Discovery,
     request: &DoctorRequest,
-    target: &Path,
+    fix: &str,
+    probing: bool,
 ) {
     match install.unmanaged_addon() {
         Ok(Some(path)) => checks.user(
             "addon",
             "unmanaged_addon_conflict",
-            format!("unmanaged addon at {}", path.display()),
+            format!("unmanaged addon at {}", display_path(&path)),
             "Move the existing Lychee Dev directory out of AddOns, then run doctor --fix.",
         ),
         Ok(None) => match install.addon_current() {
@@ -262,7 +390,7 @@ fn inspect_disk(
                 "addon",
                 "addon_missing_or_outdated",
                 "embedded addon absent or bytes differ",
-                target,
+                fix,
             ),
             Err(error) => checks.unavailable("addon", error.to_string()),
         },
@@ -276,8 +404,8 @@ fn inspect_disk(
                 checks.fixable(
                     "slots",
                     "slot_pool_damaged",
-                    format!("damaged or missing slots: {:?}", slots.damaged),
-                    target,
+                    format!("damaged or missing slots: {}", slot_ranges(&slots.damaged)),
+                    fix,
                 );
             }
             if !slots.excess_managed.is_empty() {
@@ -285,10 +413,10 @@ fn inspect_disk(
                     "slot_capacity",
                     "excess_managed_slots",
                     format!(
-                        "managed slots outside the v2 pool: {:?}",
-                        slots.excess_managed
+                        "managed slots outside the v2 pool: {}",
+                        slot_ranges(&slots.excess_managed)
                     ),
-                    target,
+                    fix,
                 );
             }
             if !slots.occupied.is_empty() {
@@ -297,7 +425,10 @@ fn inspect_disk(
                     Severity::Warn,
                     Owner::None,
                     "slot_payloads_present",
-                    format!("published envelopes in slots {:?}", slots.occupied),
+                    format!(
+                        "published envelopes in slots {}",
+                        slot_ranges(&slots.occupied)
+                    ),
                 );
             }
         }
@@ -305,12 +436,22 @@ fn inspect_disk(
     }
     match install.connection_lock() {
         Ok(None) => checks.ok("connection_lock", "no retained connection"),
+        Ok(Some(_)) if !probing => {
+            checks.add(
+                "connection_lock",
+                Severity::Warn,
+                Owner::None,
+                "skipped_disk_only",
+                "a connection is retained; disk-only mode cannot tell whether its client is \
+                 running; pass --probe-processes to check it",
+            );
+        }
         Ok(Some(lock)) => match live_lock(discovery, install, &lock) {
             Ok(false) => checks.fixable(
                 "connection_lock",
                 "zombie_lock",
                 "original process is gone",
-                target,
+                fix,
             ),
             Ok(true) => {
                 if request
@@ -358,6 +499,48 @@ fn live_lock(
         return Err(invalid("connection lock has unknown process identity"));
     }
     discovery.process_alive(window)
+}
+
+/// Release only the exact lock of a confirmed dead client with a settled journal.
+pub fn release_dead_connection(
+    discovery: &dyn Discovery,
+    install: &ManagedInstallation,
+    expected: &ConnectionLock,
+) -> io::Result<()> {
+    #[derive(Deserialize)]
+    struct SavedJournal {
+        connection: Connection,
+        entries: std::collections::BTreeMap<Token, JournalEntry>,
+    }
+    let lease = install.lease()?;
+    if lease.lock()?.as_ref() != Some(expected) {
+        return Err(crate::pending("original connection lock changed"));
+    }
+    if live_lock(discovery, install, expected)? {
+        return Err(crate::pending("original client process is still active"));
+    }
+    let directory = lychee_core::safe_output_path(
+        &expected.project_connection,
+        std::slice::from_ref(&expected.connection.window.installation),
+    )
+    .map_err(io::Error::other)?;
+    let journal: SavedJournal = read_json(&directory.join("journal.json"), 128 * 1024 * 1024)?
+        .ok_or_else(|| invalid("original connection journal is missing"))?;
+    if journal.connection != expected.connection {
+        return Err(invalid("journal connection identity mismatch"));
+    }
+    if journal.entries.values().any(|entry| {
+        !matches!(
+            entry.state,
+            IntentState::NotSent | IntentState::Done | IntentState::Expired
+        ) || entry.needs_cleanup()
+            || entry.cleanup_error.is_some()
+    }) {
+        return Err(crate::pending(
+            "original journal requires recovery or slot cleanup",
+        ));
+    }
+    lease.remove_lock(expected)
 }
 
 const DYNAMIC_CHECKS: &[&str] = &[
@@ -562,17 +745,39 @@ fn inspect_window(
     report
 }
 
-fn repair(install: &ManagedInstallation, discovery: &dyn Discovery, report: &mut DoctorReport) {
+/// Repair managed files; returns whether anything on disk changed.
+fn repair(
+    install: &ManagedInstallation,
+    discovery: &dyn Discovery,
+    probing: bool,
+    report: &mut DoctorReport,
+) -> bool {
     let mut checks = Checks {
         out: &mut report.checks,
         window: None,
     };
     let outcome = (|| {
-        let lease = install.lease()?;
         if install.unmanaged_addon()?.is_some() {
             return Ok(());
         }
+        report.addon_repaired = install.install_if_missing()?;
+        let lease = install.lease()?;
         if let Some(lock) = lease.lock()? {
+            if !probing {
+                checks.add(
+                    "repair",
+                    Severity::Warn,
+                    Owner::UserAction,
+                    "lock_owner_unverified",
+                    "a retained connection and its pending operations were preserved; \
+                     disk-only mode cannot verify that its client is gone",
+                )
+                .user_instruction = Some(
+                    "Rerun doctor --fix with --probe-processes so a dead connection can be cleared."
+                        .into(),
+                );
+                return Ok(());
+            }
             if live_lock(discovery, install, &lock)? {
                 checks.add(
                     "repair",
@@ -596,7 +801,7 @@ fn repair(install: &ManagedInstallation, discovery: &dyn Discovery, report: &mut
             checks.ok("repair_lock", "confirmed dead connection lock removed");
         }
         match lease.repair_addon() {
-            Ok(repaired) => report.addon_repaired = repaired,
+            Ok(repaired) => report.addon_repaired |= repaired,
             Err(error) => checks.unavailable("repair_addon", error.to_string()),
         }
         match lease.repair_slots() {
@@ -607,23 +812,29 @@ fn repair(install: &ManagedInstallation, discovery: &dyn Discovery, report: &mut
             Ok(slots) => report.retired_slots = slots,
             Err(error) => checks.unavailable("retire_slots", error.to_string()),
         }
-        if report.addon_repaired
-            || !report.repaired_slots.is_empty()
-            || !report.retired_slots.is_empty()
-        {
-            report.user_action = Some("manual_reload_required".into());
-            checks.user(
-                "activation",
-                "manual_reload_required",
-                "managed files repaired on disk",
-                "In the selected client, run /reload once so it can load the new files.",
-            );
+        let mut done = Vec::new();
+        if report.addon_repaired {
+            done.push(format!("reinstalled embedded addon {VERSION}"));
+        }
+        if !report.repaired_slots.is_empty() {
+            let summary = slot_ranges(&report.repaired_slots);
+            done.push(format!("rebuilt slots {summary}"));
+            report.repaired_slots_summary = Some(summary);
+        }
+        if !report.retired_slots.is_empty() {
+            let summary = slot_ranges(&report.retired_slots);
+            done.push(format!("retired slots {summary}"));
+            report.retired_slots_summary = Some(summary);
+        }
+        if !done.is_empty() {
+            checks.ok("repair", done.join("; "));
         }
         Ok::<(), io::Error>(())
     })();
     if let Err(error) = outcome {
         checks.unavailable("repair", error.to_string());
     }
+    report.addon_repaired || !report.repaired_slots.is_empty() || !report.retired_slots.is_empty()
 }
 
 #[cfg(windows)]
@@ -695,8 +906,59 @@ mod windows {
         fn now_millis(&self) -> u64 {
             windows_uptime()
         }
+        fn probes_processes(&self) -> bool {
+            true
+        }
     }
 }
 
 #[cfg(windows)]
 pub use windows::WindowsDiscovery;
+
+#[cfg(test)]
+mod tests {
+    use super::{display_path, fix_command, slot_ranges};
+    use std::path::Path;
+
+    #[test]
+    fn slot_ranges_compress_runs_and_singletons() {
+        assert_eq!(slot_ranges(&[7]), "7 (1 slot)");
+        assert_eq!(
+            slot_ranges(&(1..=128).collect::<Vec<_>>()),
+            "1..=128 (128 slots)"
+        );
+        assert_eq!(
+            slot_ranges(&[1, 2, 3, 7, 9, 10]),
+            "1..=3, 7, 9..=10 (6 slots)"
+        );
+        assert_eq!(
+            slot_ranges(&[u16::MAX - 1, u16::MAX]),
+            "65534..=65535 (2 slots)"
+        );
+    }
+
+    #[test]
+    fn display_path_drops_only_verbatim_prefixes() {
+        assert_eq!(
+            display_path(Path::new(r"\\?\E:\Games\WoW")),
+            r"E:\Games\WoW"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\WoW")),
+            r"\\server\share\WoW"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\Volume{1}\WoW")),
+            r"\\?\Volume{1}\WoW"
+        );
+        assert_eq!(display_path(Path::new(r"E:\WoW")), r"E:\WoW");
+    }
+
+    #[test]
+    fn fix_command_targets_live_doctor() {
+        assert_eq!(
+            fix_command(Path::new(r"\\?\E:\World of Warcraft\_retail_"), false),
+            r#"lycheedev live doctor --fix --installation "E:\World of Warcraft\_retail_""#
+        );
+    }
+}

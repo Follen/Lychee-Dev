@@ -7,8 +7,87 @@ use serde_json::Value;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_lycheedev");
 
+#[test]
+fn legacy_directory_paths_are_absent() {
+    fn check(dir: &Path) {
+        let legacy = concat!(".", "lycheedev");
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                check(&entry.path());
+                continue;
+            }
+            let bytes = fs::read(entry.path()).unwrap();
+            let Ok(content) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            for (line, raw) in content.lines().enumerate() {
+                let normalized = raw.replace('\\', "/");
+                let test_file = entry.path().components().any(|p| p.as_os_str() == "tests");
+                if test_file && raw.contains("assert!(!") && raw.contains(".exists()") {
+                    continue;
+                }
+                for (offset, _) in normalized.match_indices(legacy) {
+                    let tail = &normalized[offset + legacy.len()..];
+                    if tail.starts_with("-install.json") {
+                        continue;
+                    }
+                    assert!(
+                        !tail.is_empty() && !tail.starts_with(['/', '"', '\'', '\x60']),
+                        "legacy directory in {}:{}: {}",
+                        entry.path().display(),
+                        line + 1,
+                        raw
+                    );
+                }
+            }
+        }
+    }
+    for dir in ["crates", "skills"] {
+        check(&root().join(dir));
+    }
+}
+
+#[test]
+fn release_profile_matches_unwind_requirement() {
+    let sql = fs::read_to_string(root().join("crates/lychee-data/src/sql.rs")).unwrap();
+    if sql.contains("catch_unwind") {
+        let cargo = fs::read_to_string(root().join("Cargo.toml")).unwrap();
+        let release = cargo
+            .split_once("[profile.release]")
+            .map(|(_, tail)| tail.split_once("\n[").map_or(tail, |(sec, _)| sec))
+            .unwrap_or_default();
+        assert!(
+            !release.contains("panic = \"abort\""),
+            "Cargo.toml [profile.release] cannot use panic = \"abort\" while sql.rs relies on catch_unwind"
+        );
+    }
+}
+
+#[test]
+fn core_storage_paths_avoid_expect() {
+    let source = fs::read_to_string(root().join("crates/lychee-core/src/path.rs")).unwrap();
+    let prod = source
+        .split_once("#[cfg(test)]")
+        .map_or(source.as_str(), |(head, _)| head);
+    assert!(
+        !prod.contains(".expect("),
+        "crates/lychee-core/src/path.rs production code must return io::Result instead of .expect()"
+    );
+}
+
 fn invoke(args: &[&str]) -> Output {
-    Command::new(BINARY).args(args).output().unwrap()
+    let home = tempfile::tempdir().unwrap();
+    Command::new(BINARY)
+        .env("LYCHEEDEV_HOME", home.path())
+        .env("LYCHEEDEV_CACHE_DIR", home.path().join("cache"))
+        .env("LYCHEEDEV_WOW_ROOT", "")
+        .env("LYCHEEDEV_SOURCE_MIRROR", "")
+        .env("LYCHEEDEV_TACT_KEYS", "")
+        .env("LYCHEEDEV_OFFLINE", "1")
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 fn envelope(args: &[&str], exit: i32) -> Value {
@@ -58,6 +137,68 @@ fn skill_product_table_matches_catalog() {
 }
 
 #[test]
+fn source_selectors_and_cdn_pins_are_described_like_cli_arguments() {
+    use serde_json::json;
+    for leaf in [
+        "sync",
+        "build",
+        "query",
+        "inspect",
+        "refs",
+        "context",
+        "validate",
+        "export-defs",
+    ] {
+        let detail = envelope(&["describe", "source", leaf], 0);
+        assert!(detail["data"]["input_schema"]["properties"]["ref"].is_object());
+        assert!(
+            detail["data"]["cli_args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["flag"] == "--ref")
+        );
+    }
+    let diff = envelope(&["describe", "source", "diff"], 0);
+    let schema = jsonschema::validator_for(&diff["data"]["input_schema"]).unwrap();
+    assert!(schema.is_valid(&json!({"before_ref":"live","after_product":"ptr"})));
+    assert!(!schema.is_valid(&json!({"before_ref":"live","before":"a","after_ref":"ptr"})));
+    let detail = envelope(&["describe", "data", "build-info"], 0);
+    let schema = jsonschema::validator_for(&detail["data"]["input_schema"]).unwrap();
+    let key = "1234567890abcdef1234567890abcdef";
+    assert!(
+        schema.is_valid(&json!({"cdn":"us","cdn_product":"wowt","build_key":key,"cdn_key":key}))
+    );
+    for bad in [
+        json!({"cdn_product":"wowt"}),
+        json!({"cdn":"us","cdn_product":"wow/t"}),
+        json!({"cdn":"us","build_key":key}),
+        json!({"build_key":key,"cdn_key":key}),
+        json!({"cdn":"us","build_key":key,"cdn_key":"bad"}),
+        json!({"client":".","cdn":"us","build_key":key,"cdn_key":key}),
+    ] {
+        assert!(!schema.is_valid(&bad), "{bad}");
+    }
+    let asset = envelope(&["describe", "asset", "export"], 0);
+    assert!(
+        asset["data"]["cli_args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "path" && a["flag"] == "--path")
+    );
+    assert!(asset["data"]["input_schema"]["$defs"]["AssetFormat"]["description"].is_string());
+    let sql = envelope(&["describe", "data", "sql"], 0);
+    assert!(
+        sql["data"]["cli_args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "text" && a["required"] == true)
+    );
+}
+
+#[test]
 fn all_commands_have_valid_schemas() {
     let summary = envelope(&["describe"], 0);
     let commands = summary["data"]["commands"].as_array().unwrap();
@@ -69,6 +210,10 @@ fn all_commands_have_valid_schemas() {
     let mut expected = vec![
         "asset",
         "asset export",
+        "cache",
+        "cache clean",
+        "cache prune",
+        "cache status",
         "data",
         "data build-info",
         "data db2",
@@ -91,6 +236,7 @@ fn all_commands_have_valid_schemas() {
         "source inspect",
         "source query",
         "source refs",
+        "source sync",
         "source validate",
     ];
     if cfg!(feature = "publish") {
@@ -139,16 +285,29 @@ fn all_commands_have_valid_schemas() {
             matches!(
                 path,
                 "asset export"
+                    | "cache clean"
+                    | "cache prune"
                     | "live doctor"
                     | "live exec"
                     | "live reload"
                     | "source build"
                     | "source export-defs"
+                    | "source sync"
                     | "publish delete"
                     | "publish run"
                     | "publish status"
             )
         );
+        // Every CLI argument must have a non-empty description.
+        let cli_args = detail["cli_args"].as_array().unwrap();
+        for arg in cli_args {
+            let desc = arg["description"].as_str().unwrap_or_default();
+            assert!(
+                !desc.trim().is_empty(),
+                "blank description on {path} arg {:?}",
+                arg["name"]
+            );
+        }
         for key in ["input_schema", "output_schema"] {
             assert!(detail[key].is_object(), "{path} {key}");
             jsonschema::meta::validate(&detail[key])
@@ -160,18 +319,28 @@ fn all_commands_have_valid_schemas() {
                     .unwrap_or_else(|error| panic!("{path} {name}: {error}"));
             }
         }
-        let validator = jsonschema::validator_for(&detail["output_schema"]).unwrap();
+        let full_args: Vec<_> = ["describe", "--full"]
+            .into_iter()
+            .chain(path.split_whitespace())
+            .collect();
+        let full_response = envelope(&full_args, 0);
+        let full_output_schema = &full_response["data"]["output_schema"];
+        jsonschema::meta::validate(full_output_schema)
+            .unwrap_or_else(|error| panic!("{path} --full output_schema: {error}"));
+
+        let compact_validator = jsonschema::validator_for(&detail["output_schema"]).unwrap();
+        let full_validator = jsonschema::validator_for(full_output_schema).unwrap();
         let examples = detail["examples"].as_array().unwrap();
         assert_eq!(examples.len(), 2);
         assert!(examples.iter().all(|example| {
-            example
-                .as_str()
-                .unwrap()
-                .starts_with(&format!("lycheedev {path}"))
+            let text = example.as_str().unwrap();
+            text.starts_with(&format!("lycheedev {path}")) && !text.contains("--help")
         }));
         let mut args: Vec<_> = path.split_whitespace().collect();
         if args.len() == 1 {
-            validator.validate(&envelope(&args, 0)).unwrap();
+            let sample = envelope(&args, 0);
+            compact_validator.validate(&sample).unwrap();
+            full_validator.validate(&sample).unwrap();
         }
         args.push("--help");
         assert!(invoke(&args).status.success(), "{args:?}");
@@ -220,12 +389,30 @@ fn minimal_md_gate() {
 fn command_and_product_errors_use_envelopes() {
     for (args, hint) in [
         (&["prodcts"][..], "products"),
+        (&["doctor"][..], "live doctor"),
         (&["live", "doctr"][..], "doctor"),
         (&["asset", "export", "--outpt", "path"][..], "--output"),
         (&["describe", "source", "qery"][..], "source query"),
         (&["products", "--resolv", "titan"][..], "--resolve"),
-        (&["products", "--hlep"][..], "--help"),
-        (&["products", "--resolve", "wlkk"][..], "product"),
+        (&["products", "--resolve", "wlkk"][..], "titan"),
+        (&["products", "--resolve", "国服时光服"][..], "泰坦重铸"),
+        (
+            &[
+                "source",
+                "validate",
+                "--addon",
+                "A",
+                "--interface",
+                "12.1.5",
+            ][..],
+            "120105",
+        ),
+        (
+            &["data", "graph", "--table", "A", "--id", "1", "--depth", "4"][..],
+            "1 and 3",
+        ),
+        (&["data", "sql", "--text", "SELECT 1"][..], "positional"),
+        (&["data", "build-info", "--cdn", "cn"][..], "--cdn=cn"),
     ] {
         let response = envelope(args, 2);
         assert!(response["data"].is_null());
@@ -239,6 +426,24 @@ fn command_and_product_errors_use_envelopes() {
             "{args:?}: {response}"
         );
     }
+
+    // --help must never appear in flag typo suggestions, and unrelated queries must not dump 3 guesses.
+    let help_typo = envelope(&["products", "--hlep"], 2);
+    assert!(
+        !help_typo["hints"].to_string().contains("--help"),
+        "{help_typo}"
+    );
+    let unrelated = envelope(&["products", "--resolve", "xyz123"], 2);
+    assert!(
+        !unrelated["hints"].to_string().contains("Did you mean"),
+        "{unrelated}"
+    );
+    assert!(
+        unrelated["hints"]
+            .to_string()
+            .contains("lycheedev products"),
+        "{unrelated}"
+    );
 }
 
 #[cfg(not(feature = "publish"))]
@@ -300,35 +505,60 @@ fn input_schemas_enforce_argument_groups() {
                     ],
                     true,
                 ),
-            ],
-        ),
-        (
-            "data build-info",
-            vec![
-                (json!({}), vec![], false),
                 (
-                    json!({"client":"missing-client"}),
-                    vec!["--client", "missing-client"],
+                    json!({"dir":"missing-dir","output":"index"}),
+                    vec!["--dir", "missing-dir", "--output", "index"],
                     true,
                 ),
+                (
+                    json!({"dir":"missing-dir","repo":"missing.git","output":"index"}),
+                    vec![
+                        "--dir",
+                        "missing-dir",
+                        "--repo",
+                        "missing.git",
+                        "--output",
+                        "index",
+                    ],
+                    false,
+                ),
+                (
+                    json!({"dir":"missing-dir","product":"retail","output":"index"}),
+                    vec![
+                        "--dir",
+                        "missing-dir",
+                        "--product",
+                        "retail",
+                        "--output",
+                        "index",
+                    ],
+                    false,
+                ),
             ],
         ),
         (
-            "data db2",
+            "source diff",
             vec![
                 (
-                    json!({"dbd":"missing.dbd"}),
-                    vec!["--dbd", "missing.dbd"],
+                    json!({"before": "a.index"}),
+                    vec!["--before", "a.index"],
                     false,
                 ),
                 (
-                    json!({"dbd":"missing.dbd","file_id":1}),
-                    vec!["--dbd", "missing.dbd", "--file-id", "1"],
+                    json!({"before": "a.index", "before_product": "retail", "after": "b.index"}),
+                    vec![
+                        "--before",
+                        "a.index",
+                        "--before-product",
+                        "retail",
+                        "--after",
+                        "b.index",
+                    ],
                     false,
                 ),
                 (
-                    json!({"dbd":"missing.dbd","file":"missing.db2"}),
-                    vec!["--dbd", "missing.dbd", "--file", "missing.db2"],
+                    json!({"before": "a.index", "after": "b.index"}),
+                    vec!["--before", "a.index", "--after", "b.index"],
                     true,
                 ),
             ],
@@ -337,20 +567,46 @@ fn input_schemas_enforce_argument_groups() {
             "asset export",
             vec![
                 (
-                    json!({"output":"badge.png","file":"missing.blp","frame":0}),
+                    json!({"output":"badge.png","file":"missing.blp","format":"png","frame":0}),
                     vec![
                         "--output",
                         "badge.png",
                         "--file",
                         "missing.blp",
+                        "--format",
+                        "png",
                         "--frame",
                         "0",
                     ],
                     false,
                 ),
                 (
-                    json!({"output":"badge.png","file_id":1}),
-                    vec!["--output", "badge.png", "--file-id", "1"],
+                    json!({"output":"frame.vp9","file":"missing.avi","frame":0}),
+                    vec![
+                        "--output",
+                        "frame.vp9",
+                        "--file",
+                        "missing.avi",
+                        "--frame",
+                        "0",
+                    ],
+                    true,
+                ),
+                (
+                    json!({"output":"badge.png"}),
+                    vec!["--output", "badge.png"],
+                    false,
+                ),
+                (
+                    json!({"output":"badge.png","file":"missing.blp","file_id":1}),
+                    vec![
+                        "--output",
+                        "badge.png",
+                        "--file",
+                        "missing.blp",
+                        "--file-id",
+                        "1",
+                    ],
                     false,
                 ),
                 (
@@ -371,14 +627,8 @@ fn input_schemas_enforce_argument_groups() {
             "data sql",
             vec![
                 (
-                    json!({"dbd":"missing.dbd","text":"SELECT 1","table_file_id":[],"client":"missing-client"}),
-                    vec![
-                        "--dbd",
-                        "missing.dbd",
-                        "--client",
-                        "missing-client",
-                        "SELECT 1",
-                    ],
+                    json!({"db2": "missing.db2"}),
+                    vec!["--db2", "missing.db2"],
                     false,
                 ),
                 (

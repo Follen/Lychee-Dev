@@ -119,8 +119,8 @@ impl From<ProductId> for LoadContext {
             ProductId::Retail => ("Mainline", "Standard"),
             ProductId::Classic => ("Classic", "Mists"),
             ProductId::ClassicEra => ("Classic", "Vanilla"),
-            ProductId::Titan => ("Classic", "Camelot"),
-            ProductId::Forever => ("Classic", "Vanilla"),
+            ProductId::Titan => ("Classic", "Wrath"),
+            ProductId::Forever => ("Mainline", "Camelot"),
             ProductId::Anniversary => ("Classic", "TBC"),
         };
         Self {
@@ -131,6 +131,23 @@ impl From<ProductId> for LoadContext {
 }
 
 impl LoadContext {
+    /// Whether the manifest's `## AllowLoad*` / `## ExcludeLoadGameType` headers allow loading
+    /// in this client context.
+    pub fn allows_toc(&self, toc: &Toc) -> bool {
+        for header in &toc.headers {
+            if let Some(false) = self.condition(&header.key, &header.value) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Evaluate trailing `[AllowLoad*]` conditions and expand `[Family]` / `[Game]` placeholders
+    /// for one TOC load directive.
+    pub fn resolve_load(&self, raw: &str) -> (String, LoadStatus) {
+        self.target(raw)
+    }
+
     fn condition(&self, key: &str, value: &str) -> Option<bool> {
         match key.to_ascii_lowercase().as_str() {
             "allowload" => match value.trim().to_ascii_lowercase().as_str() {
@@ -155,6 +172,11 @@ impl LoadContext {
                 (matched || (!unknown && !tags.is_empty()))
                     .then_some(matched != key.eq_ignore_ascii_case("excludeloadgametype"))
             }
+            "allowloadtextlocale" => Some(true),
+            "allowloadenvironment" => match value.trim().to_ascii_lowercase().as_str() {
+                "global" | "all" => Some(true),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -164,9 +186,10 @@ impl LoadContext {
             "mainline" | "classic" if !self.family.is_empty() => {
                 Some(self.family.eq_ignore_ascii_case(tag))
             }
-            "standard" if !self.game.is_empty() => Some(!self.game.eq_ignore_ascii_case("camelot")),
-            "plunderstorm" | "wowhack" => Some(false),
-            "vanilla" | "tbc" | "wrath" | "cata" | "mists" | "camelot" if !self.game.is_empty() => {
+            "plunderstorm" | "wowhack" | "wowlabs" => Some(false),
+            "standard" | "vanilla" | "tbc" | "wrath" | "cata" | "mists" | "camelot"
+                if !self.game.is_empty() =>
+            {
                 Some(self.game.eq_ignore_ascii_case(tag))
             }
             _ => None,
@@ -180,7 +203,7 @@ impl LoadContext {
             .strip_suffix(']')
             .and_then(|value| value.rsplit_once('['))
         {
-            if !prefix.ends_with(char::is_whitespace) {
+            if !prefix.ends_with(char::is_whitespace) && !prefix.ends_with(']') {
                 break;
             }
             let (key, value) = tail
@@ -283,10 +306,13 @@ pub fn load_closure(
         .map(|path| (path.to_ascii_lowercase(), path.as_str()))
         .collect();
     let mut manifests = BTreeMap::<String, Vec<&str>>::new();
-    for path in documents
-        .keys()
-        .filter(|name| name.to_ascii_lowercase().ends_with(".toc"))
-    {
+    let depth = root.bytes().filter(|&b| b == b'/').count();
+    let parent = root.rsplitn(3, '/').nth(2);
+    for path in documents.keys().filter(|name| {
+        name.to_ascii_lowercase().ends_with(".toc")
+            && name.bytes().filter(|&b| b == b'/').count() == depth
+            && name.rsplitn(3, '/').nth(2) == parent
+    }) {
         let name = path.rsplit('/').nth(1).unwrap_or_else(|| {
             path.rsplit_once('.')
                 .map_or(path.as_str(), |(stem, _)| stem)
@@ -413,16 +439,52 @@ pub fn load_closure(
 }
 
 fn choose_manifest<'a>(paths: &[&'a str], addon: &str, context: &LoadContext) -> Option<&'a str> {
-    [&context.game, &context.family]
-        .into_iter()
-        .filter(|tag| !tag.is_empty())
-        .map(|tag| format!("{addon}_{tag}.toc"))
-        .chain(std::iter::once(format!("{addon}.toc")))
-        .find_map(|name| {
-            paths.iter().copied().find(|path| {
+    let mut tags: Vec<&str> = Vec::new();
+    match context.game.to_ascii_lowercase().as_str() {
+        "standard" => tags.extend(["Mainline", "Standard"]),
+        "mists" => tags.extend(["Mists", "MOP"]),
+        "vanilla" => tags.extend(["Vanilla", "Era", "Classic"]),
+        "tbc" => tags.extend(["Anniversary", "TBC", "BCC"]),
+        "wrath" => tags.extend(["Titan", "Wrath", "WOTLKC", "WOTLK"]),
+        "camelot" => tags.extend(["Forever", "Camelot"]),
+        _ => {
+            if !context.game.is_empty() {
+                tags.push(context.game.as_str());
+            }
+        }
+    }
+    for tag in &tags {
+        for sep in ['_', '-'] {
+            let candidate = format!("{addon}{sep}{tag}.toc");
+            if let Some(found) = paths.iter().copied().find(|path| {
                 path.rsplit('/')
                     .next()
-                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(&name))
-            })
-        })
+                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(&candidate))
+            }) {
+                return Some(found);
+            }
+        }
+    }
+    let base = format!("{addon}.toc");
+    if let Some(found) = paths.iter().copied().find(|path| {
+        path.rsplit('/')
+            .next()
+            .is_some_and(|leaf| leaf.eq_ignore_ascii_case(&base))
+    }) {
+        return Some(found);
+    }
+    for sep in ['_', '-'] {
+        let candidate = format!("{addon}{sep}{}.toc", context.family);
+        if let Some(found) = paths.iter().copied().find(|path| {
+            path.rsplit('/')
+                .next()
+                .is_some_and(|leaf| leaf.eq_ignore_ascii_case(&candidate))
+        }) {
+            return Some(found);
+        }
+    }
+    if let [only] = paths {
+        return Some(*only);
+    }
+    None
 }

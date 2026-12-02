@@ -14,6 +14,7 @@ use tokio::process::Command;
 use super::http::{self, PageCoverage, identifier, input, positive, protocol, required_id};
 use crate::engine::load_artifact;
 use crate::journal::SubmissionEvidence;
+use crate::metadata::{Fields, non_blank};
 use crate::platform::ReceiptConflict;
 use crate::{
     Action, Artifact, Operation, PlatformId, PublishError, PublishPlatform, PublishRequest,
@@ -138,7 +139,7 @@ impl NewBee {
                     "official ncc rejected the release".into(),
                 ));
             }
-            if value.get("error").is_some() || !status.success() {
+            if value.get("error").is_some_and(|v| !v.is_null()) || !status.success() {
                 return Err(PublishError::Pending(
                     "official ncc returned an unconfirmed outcome".into(),
                 ));
@@ -221,30 +222,49 @@ impl PublishPlatform for NewBee {
         let artifact = artifact
             .ok_or_else(|| input("NewBee requires a local add-on project or WeakAura file"))?;
         let metadata = release_options(request)?;
-        if !positive(&request.target.project)
-            || request.target.id.is_some()
-            || request.action != Action::Upload
-        {
-            return Err(input("NewBee upload requires a positive linked project ID"));
+        if request.action != Action::Upload {
+            return Err(input("NewBee supports only action upload"));
+        }
+        if !positive(&request.target.project) {
+            return Err(input(
+                "NewBee target.project must be the positive integer linked project ID",
+            ));
+        }
+        if request.target.id.is_some() {
+            return Err(input("NewBee upload must not set target.id"));
         }
         match request.target.resource {
             Resource::Plugin if artifact.path().is_dir() => {
                 validate_project(artifact.path(), &request.target.project)?
             }
-            Resource::WeakAura
-                if artifact.path().is_file()
-                    && metadata.game_versions.is_none()
-                    && metadata
-                        .changelog
-                        .as_ref()
-                        .is_some_and(|value| !value.is_empty()) =>
-            {
+            Resource::Plugin => {
+                return Err(input(
+                    "NewBee plugin upload requires artifact to be the add-on project directory \
+                     containing ncc.json",
+                ));
+            }
+            Resource::WeakAura if !artifact.path().is_file() => {
+                return Err(input(
+                    "NewBee WeakAura upload requires artifact to be a WeakAura import text file",
+                ));
+            }
+            Resource::WeakAura => {
+                if metadata.game_versions.is_some()
+                    || metadata.changelog.as_ref().is_none_or(String::is_empty)
+                {
+                    return Err(input(
+                        "NewBee WeakAura upload metadata requires changelog (non-empty string) \
+                         and does not accept game_versions",
+                    ));
+                }
                 if !std::str::from_utf8(artifact.bytes()).is_ok_and(|code| code.starts_with("!WA:"))
                 {
                     return Err(input("expected UTF-8 WeakAura import text"));
                 }
             }
-            _ => return Err(input("unsupported official ncc upload")),
+            _ => {
+                return Err(input("NewBee supports target.resource plugin or weak_aura"));
+            }
         }
         Ok(vec![
             "official ncc executable and authorized CLI login".into(),
@@ -427,25 +447,24 @@ fn version_name(row: &Value) -> Option<&str> {
 }
 
 fn release_options(request: &PublishRequest) -> Result<ReleaseOptions, PublishError> {
-    let metadata: ReleaseOptions = serde_json::from_value(request.metadata.clone())
-        .map_err(|_| input("invalid NewBee release options"))?;
-    let valid = |value: &str| {
-        !value.starts_with(['-', '@']) && !value.contains('\0') && value.len() <= 16_384
+    const ARGUMENT: &str = "string up to 16384 bytes, not starting with '-' or '@', without NUL";
+    let argument = |value: &Value| {
+        value.as_str().is_some_and(|text| {
+            !text.starts_with(['-', '@']) && !text.contains('\0') && text.len() <= 16_384
+        })
     };
-    if metadata.version.trim().is_empty()
-        || !valid(&metadata.version)
-        || metadata
-            .changelog
-            .as_deref()
-            .is_some_and(|value| !valid(value))
-        || metadata
-            .game_versions
-            .as_deref()
-            .is_some_and(|value| value.is_empty() || !valid(value))
-    {
-        return Err(input("invalid NewBee release argument"));
-    }
-    Ok(metadata)
+    Fields::new("NewBee release metadata", &request.metadata)
+        .required("version", &format!("non-blank {ARGUMENT}"), |value| {
+            argument(value) && non_blank(value)
+        })
+        .optional("changelog", ARGUMENT, argument)
+        .optional("game_versions", &format!("non-empty {ARGUMENT}"), |value| {
+            argument(value) && value.as_str().is_some_and(|text| !text.is_empty())
+        })
+        .deny_unknown()
+        .finish()?;
+    serde_json::from_value(request.metadata.clone())
+        .map_err(|error| input(&format!("invalid NewBee release metadata: {error}")))
 }
 
 fn validate_project(path: &Path, project: &str) -> Result<(), PublishError> {

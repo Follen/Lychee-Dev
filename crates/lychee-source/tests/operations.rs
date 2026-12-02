@@ -124,6 +124,18 @@ fn diff_ignores_location_and_reports_security_template_and_mixin_changes() {
             .iter()
             .any(|change| change.name == "DemoMixin" && change.category == "mixin")
     );
+    let template = changes
+        .iter()
+        .find(|c| c.category == "xml_template")
+        .unwrap();
+    assert_eq!(template.before.as_ref().unwrap()[0]["line"], 1);
+    assert_eq!(template.after.as_ref().unwrap()[0]["end_line"], 1);
+    let api = changes
+        .iter()
+        .find(|change| change.name == "C_Test.Entry")
+        .unwrap();
+    assert_eq!(api.before.as_ref().unwrap()["declarations"][0]["line"], 3);
+    assert_eq!(api.after.as_ref().unwrap()["declarations"][0]["line"], 4);
     let defs = export_defs(&after).unwrap();
     assert!(defs.contains("---@enum Mode\nEnum.Mode = {"));
 }

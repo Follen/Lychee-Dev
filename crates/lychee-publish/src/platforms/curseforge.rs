@@ -12,6 +12,7 @@ use super::http::{
     required_id, secret,
 };
 use super::{archive, http};
+use crate::metadata::{Fields, non_blank, non_empty_array, one_of, positive_integer};
 use crate::{
     Action, Artifact, Operation, PlatformId, PublishError, PublishPlatform, PublishRequest,
     Readback, Receipt, Resource, Submission,
@@ -19,20 +20,63 @@ use crate::{
 
 const CORE: &str = "https://api.curseforge.com";
 const UPLOAD: &str = "https://wow.curseforge.com";
+const RELATION_TYPES: &[&str] = &[
+    "embeddedLibrary",
+    "incompatible",
+    "optionalDependency",
+    "requiredDependency",
+    "tool",
+];
+const RELATIONS: &str = "{\"projects\": [{\"slug\": non-blank string, \"type\": \
+    embeddedLibrary|incompatible|optionalDependency|requiredDependency|tool, \
+    \"projectID\"?: positive integer}]}";
+
+fn relations_valid(value: &Value) -> bool {
+    let Some(relations) = value.as_object() else {
+        return false;
+    };
+    relations.keys().all(|key| key == "projects")
+        && relations
+            .get("projects")
+            .and_then(Value::as_array)
+            .is_some_and(|projects| {
+                projects.iter().all(|relation| {
+                    relation.as_object().is_some_and(|fields| {
+                        fields
+                            .keys()
+                            .all(|key| matches!(key.as_str(), "slug" | "type" | "projectID"))
+                            && fields.get("slug").is_some_and(non_blank)
+                            && fields.get("type").is_some_and(one_of(RELATION_TYPES))
+                            && fields
+                                .get("projectID")
+                                .is_none_or(|id| id.is_null() || positive_integer(id))
+                    })
+                })
+            })
+}
 
 /// Official Upload API metadata, using the platform's wire field names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UploadMetadata {
+    /// Release notes text (up to 1 MiB).
     pub changelog: String,
+    /// Markup format for `changelog`: `text`, `html`, or `markdown`.
     pub changelog_type: Option<String>,
+    /// Optional human-readable file display name.
     pub display_name: Option<String>,
+    /// Release channel: `alpha`, `beta`, or `release`.
     pub release_type: String,
+    /// CurseForge numeric game version IDs; mutually exclusive with `parentFileID`.
     pub game_versions: Option<Vec<u64>>,
+    /// CurseForge game version names (for example `"12.0.5"`); mutually exclusive with `parentFileID`.
     pub game_version_names: Option<Vec<String>>,
+    /// Existing parent file ID for an additional file; mutually exclusive with `gameVersions` and `gameVersionNames`.
     #[serde(rename = "parentFileID")]
     pub parent_file_id: Option<u64>,
+    /// When `true`, hold the file for manual release on CurseForge.
     pub is_marked_for_manual_release: Option<bool>,
+    /// Optional dependency declarations (`embeddedLibrary`, `incompatible`, `optionalDependency`, `requiredDependency`, `tool`).
     pub relations: Option<Relations>,
 }
 
@@ -188,54 +232,65 @@ impl PublishPlatform for CurseForge {
         request: &PublishRequest,
         artifact: Option<&Artifact>,
     ) -> Result<Vec<String>, PublishError> {
-        if request.action != Action::Upload
-            || request.target.resource != Resource::Plugin
-            || !positive(&request.target.project)
-            || request.target.id.is_some()
-        {
-            return Err(input("CurseForge upload requires a positive project ID"));
+        if request.action != Action::Upload || request.target.resource != Resource::Plugin {
+            return Err(input(
+                "CurseForge supports only action upload with target.resource plugin",
+            ));
+        }
+        if !positive(&request.target.project) {
+            return Err(input(
+                "CurseForge target.project must be the positive integer project ID",
+            ));
+        }
+        if request.target.id.is_some() {
+            return Err(input("CurseForge upload must not set target.id"));
         }
         archive::check(artifact.ok_or_else(|| input("CurseForge upload requires a ZIP"))?)?;
-        let metadata: UploadMetadata = serde_json::from_value(request.metadata.clone())
-            .map_err(|_| input("invalid CurseForge upload metadata"))?;
-        let relations_valid = metadata.relations.as_ref().is_none_or(|relations| {
-            relations.projects.iter().all(|relation| {
-                !relation.slug.trim().is_empty()
-                    && relation.project_id != Some(0)
-                    && matches!(
-                        relation.kind.as_str(),
-                        "embeddedLibrary"
-                            | "incompatible"
-                            | "optionalDependency"
-                            | "requiredDependency"
-                            | "tool"
-                    )
+        let fields = Fields::new("CurseForge upload metadata", &request.metadata)
+            .required("changelog", "string up to 1 MiB", |value| {
+                value.as_str().is_some_and(|text| text.len() <= 1 << 20)
             })
-        });
-        if !matches!(metadata.release_type.as_str(), "alpha" | "beta" | "release")
-            || metadata.changelog.len() > 1 << 20
-            || metadata
-                .changelog_type
-                .as_deref()
-                .is_some_and(|value| !matches!(value, "text" | "html" | "markdown"))
-            || metadata
-                .display_name
-                .as_deref()
-                .is_some_and(|value| value.trim().is_empty())
-            || metadata.parent_file_id == Some(0)
-            || (metadata.parent_file_id.is_some()
-                && (metadata.game_versions.is_some() || metadata.game_version_names.is_some()))
-            || metadata
-                .game_versions
-                .as_ref()
-                .is_some_and(|values| values.is_empty() || values.contains(&0))
-            || metadata.game_version_names.as_ref().is_some_and(|values| {
-                values.is_empty() || values.iter().any(|value| value.trim().is_empty())
-            })
-            || !relations_valid
-        {
-            return Err(input("invalid CurseForge release options"));
-        }
+            .required(
+                "releaseType",
+                "alpha|beta|release",
+                one_of(&["alpha", "beta", "release"]),
+            )
+            .optional(
+                "changelogType",
+                "text|html|markdown",
+                one_of(&["text", "html", "markdown"]),
+            )
+            .optional("displayName", "non-blank string", non_blank)
+            .optional(
+                "gameVersions",
+                "non-empty array of positive integers",
+                non_empty_array(positive_integer),
+            )
+            .optional(
+                "gameVersionNames",
+                "non-empty array of non-blank strings",
+                non_empty_array(non_blank),
+            )
+            .optional("parentFileID", "positive integer", positive_integer)
+            .optional("isMarkedForManualRelease", "boolean", Value::is_boolean)
+            .optional("relations", RELATIONS, relations_valid)
+            .requires("gameVersions or gameVersionNames unless parentFileID is set")
+            .deny_unknown();
+        let parent = fields.present("parentFileID");
+        let versions = fields.present("gameVersions") || fields.present("gameVersionNames");
+        fields
+            .rule(
+                !(parent && versions),
+                "parentFileID cannot be combined with gameVersions or gameVersionNames",
+            )
+            .rule(
+                parent || versions,
+                "set gameVersions (non-empty array of positive integers) or gameVersionNames \
+                 (non-empty array of non-blank strings), or parentFileID for an additional file",
+            )
+            .finish()?;
+        serde_json::from_value::<UploadMetadata>(request.metadata.clone())
+            .map_err(|error| input(&format!("invalid CurseForge upload metadata: {error}")))?;
         Ok(vec![
             "CurseForge upload token and Core API key".into(),
             "access to the selected project and game versions".into(),

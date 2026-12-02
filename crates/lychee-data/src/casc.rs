@@ -8,13 +8,140 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    fmt,
     fs::{self, File},
     future::Future,
     path::{Path, PathBuf},
+    str::FromStr,
 };
 
 /// A 128-bit CASC content key or encoding key.
 pub type Key = [u8; 16];
+
+/// Recognized World of Warcraft CASC root locale identifiers and bitmasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum Locale {
+    #[serde(rename = "enUS")]
+    EnUs,
+    #[serde(rename = "koKR")]
+    KoKr,
+    #[serde(rename = "frFR")]
+    FrFr,
+    #[serde(rename = "deDE")]
+    DeDe,
+    #[serde(rename = "zhCN")]
+    ZhCn,
+    #[serde(rename = "esES")]
+    EsEs,
+    #[serde(rename = "zhTW")]
+    ZhTw,
+    #[serde(rename = "enGB")]
+    EnGb,
+    #[serde(rename = "esMX")]
+    EsMx,
+    #[serde(rename = "ruRU")]
+    RuRu,
+    #[serde(rename = "ptBR")]
+    PtBr,
+    #[serde(rename = "itIT")]
+    ItIt,
+    #[serde(rename = "ptPT")]
+    PtPt,
+}
+
+impl Locale {
+    /// Locale-neutral bitmask matching all locales in CASC root blocks.
+    pub const ALL_MASK: u32 = 0xFFFF_FFFF;
+
+    /// Blizzard CASC root bitmask flag for this locale.
+    pub const fn mask(self) -> u32 {
+        match self {
+            Self::EnUs => 0x0000_0002,
+            Self::KoKr => 0x0000_0004,
+            Self::FrFr => 0x0000_0010,
+            Self::DeDe => 0x0000_0020,
+            Self::ZhCn => 0x0000_0040,
+            Self::EsEs => 0x0000_0080,
+            Self::ZhTw => 0x0000_0100,
+            Self::EnGb => 0x0000_0200,
+            Self::EsMx => 0x0000_1000,
+            Self::RuRu => 0x0000_2000,
+            Self::PtBr => 0x0000_4000,
+            Self::ItIt => 0x0000_8000,
+            Self::PtPt => 0x0001_0000,
+        }
+    }
+
+    /// Canonical WoW locale code such as `zhCN` or `enUS`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EnUs => "enUS",
+            Self::KoKr => "koKR",
+            Self::FrFr => "frFR",
+            Self::DeDe => "deDE",
+            Self::ZhCn => "zhCN",
+            Self::EsEs => "esES",
+            Self::ZhTw => "zhTW",
+            Self::EnGb => "enGB",
+            Self::EsMx => "esMX",
+            Self::RuRu => "ruRU",
+            Self::PtBr => "ptBR",
+            Self::ItIt => "itIT",
+            Self::PtPt => "ptPT",
+        }
+    }
+
+    /// Parse a locale code case-insensitively (e.g. `zhCN`, `enus`, `zh-CN`).
+    pub fn parse(text: &str) -> Result<Self> {
+        let normalized: String = text
+            .trim()
+            .chars()
+            .filter(|c| *c != '-' && *c != '_')
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match normalized.as_str() {
+            "enus" => Ok(Self::EnUs),
+            "kokr" => Ok(Self::KoKr),
+            "frfr" => Ok(Self::FrFr),
+            "dede" => Ok(Self::DeDe),
+            "zhcn" => Ok(Self::ZhCn),
+            "eses" => Ok(Self::EsEs),
+            "zhtw" => Ok(Self::ZhTw),
+            "engb" => Ok(Self::EnGb),
+            "esmx" => Ok(Self::EsMx),
+            "ruru" => Ok(Self::RuRu),
+            "ptbr" => Ok(Self::PtBr),
+            "itit" => Ok(Self::ItIt),
+            "ptpt" => Ok(Self::PtPt),
+            _ => Err(Error::Invalid("CASC locale")),
+        }
+    }
+
+    /// Canonical default locale for a Blizzard region code.
+    pub fn from_region(region: &str) -> Option<Self> {
+        match region.trim().to_ascii_lowercase().as_str() {
+            "cn" => Some(Self::ZhCn),
+            "us" | "eu" => Some(Self::EnUs),
+            "tw" => Some(Self::ZhTw),
+            "kr" => Some(Self::KoKr),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Locale {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Locale {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
+    }
+}
 
 /// Read immutable encoded BLTE objects by their full encoding key.
 pub trait ByteSource: Send + Sync {
@@ -23,6 +150,11 @@ pub trait ByteSource: Send + Sync {
         key: Key,
         max_bytes: usize,
     ) -> impl Future<Output = Result<Bytes>> + Send;
+
+    /// Default locale advertised by the underlying installation or CDN route.
+    fn default_locale(&self) -> Option<Locale> {
+        None
+    }
 }
 
 /// Active build and CDN identity, as observed in an installed or regional manifest.
@@ -31,10 +163,28 @@ pub struct BuildInfo {
     pub product: String,
     pub region: String,
     pub version: String,
+    #[serde(with = "crate::binary::hex_key")]
+    #[schemars(with = "String")]
     pub build_key: Key,
+    #[serde(with = "crate::binary::hex_key")]
+    #[schemars(with = "String")]
     pub cdn_key: Key,
     pub cdn_path: String,
     pub cdn_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_locale: Option<Locale>,
+}
+
+impl BuildInfo {
+    /// Lowercase 32-character hexadecimal representation of `build_key`.
+    pub fn build_key_hex(&self) -> String {
+        hex_string(&self.build_key)
+    }
+
+    /// Lowercase 32-character hexadecimal representation of `cdn_key`.
+    pub fn cdn_key_hex(&self) -> String {
+        hex_string(&self.cdn_key)
+    }
 }
 
 /// A build configuration pinned by its content digest.
@@ -208,6 +358,7 @@ impl Local {
         let entries = index.bytes.as_chunks::<18>().0;
         let start = entries.partition_point(|e| e[..9] < key[..9]);
         let mut last_error = None;
+        let mut unfetched = None;
         for entry in entries[start..].iter().take_while(|e| e[..9] == key[..9]) {
             let loc = u64::from_be_bytes([
                 0, 0, 0, entry[9], entry[10], entry[11], entry[12], entry[13],
@@ -223,11 +374,17 @@ impl Local {
             }
             match self.read_span(archive, offset, size, key) {
                 Ok(bytes) => return Ok(bytes),
+                Err(error @ Error::Missing(_)) => {
+                    if unfetched.is_none() {
+                        unfetched = Some(error);
+                    }
+                }
                 Err(error) => last_error = Some(error),
             }
         }
-        Err(last_error
-            .unwrap_or_else(|| Error::Missing(format!("local encoding key {}", hex_string(&key)))))
+        Err(unfetched.or(last_error).unwrap_or_else(|| {
+            Error::Missing(format!("local encoding key {}", hex_string(&key)))
+        }))
     }
 
     fn read_span(&self, archive: u64, offset: u64, size: usize, key: Key) -> Result<Bytes> {
@@ -245,6 +402,7 @@ impl Local {
         if blte::encoding_key(&bytes)? != key {
             return Err(Error::Invalid("local BLTE encoding key"));
         }
+        blte::check_complete(&bytes)?;
         Ok(Bytes::from(bytes))
     }
 }
@@ -252,6 +410,10 @@ impl Local {
 impl ByteSource for Local {
     async fn read_encoded(&self, key: Key, max_bytes: usize) -> Result<Bytes> {
         self.read_local(key, max_bytes)
+    }
+
+    fn default_locale(&self) -> Option<Locale> {
+        self.info.default_locale
     }
 }
 
@@ -307,9 +469,12 @@ fn parse_build_info(text: &str, product: &str) -> Result<BuildInfo> {
             continue;
         }
         let get = |name| at(idx(name)?);
+        let region = get("Branch")?.to_owned();
+        let tags = idx("Tags").ok().and_then(|i| at(i).ok()).unwrap_or("");
+        let default_locale = default_locale_from_build_info(&region, tags);
         return Ok(BuildInfo {
             product: product.to_owned(),
-            region: get("Branch")?.to_owned(),
+            region,
             version: get("Version")?.to_owned(),
             build_key: hex(get("Build Key")?)?,
             cdn_key: hex(get("CDN Key")?)?,
@@ -318,9 +483,37 @@ fn parse_build_info(text: &str, product: &str) -> Result<BuildInfo> {
                 .split_whitespace()
                 .map(str::to_owned)
                 .collect(),
+            default_locale,
         });
     }
     Err(Error::Missing(format!("active CASC product {product}")))
+}
+
+fn default_locale_from_build_info(region: &str, tags: &str) -> Option<Locale> {
+    let mut text_locales = Vec::new();
+    for segment in tags.split(':') {
+        let tokens: Vec<_> = segment.split_whitespace().collect();
+        let has_text = tokens
+            .iter()
+            .any(|token| token.eq_ignore_ascii_case("text?") || token.eq_ignore_ascii_case("text"));
+        if !has_text {
+            continue;
+        }
+        for token in tokens {
+            if let Ok(locale) = Locale::parse(token.trim_end_matches('?'))
+                && !text_locales.contains(&locale)
+            {
+                text_locales.push(locale);
+            }
+        }
+    }
+    let regional = Locale::from_region(region);
+    if let Some(preferred) = regional
+        && text_locales.contains(&preferred)
+    {
+        return Some(preferred);
+    }
+    text_locales.into_iter().next().or(regional)
 }
 
 impl Index {
@@ -428,6 +621,22 @@ pub enum ContentVariant {
 pub struct FileSelection {
     pub locale_mask: u32,
     pub variant: ContentVariant,
+}
+
+impl FileSelection {
+    /// Construct a file selector targeting one explicit locale.
+    pub const fn with_locale(locale: Locale) -> Self {
+        Self {
+            locale_mask: locale.mask(),
+            variant: ContentVariant::Standard,
+        }
+    }
+
+    /// Override the locale bitmask on this selector.
+    pub const fn locale(mut self, locale: Locale) -> Self {
+        self.locale_mask = locale.mask();
+        self
+    }
 }
 
 /// A file version advertised by the selected CASC root.
@@ -567,24 +776,65 @@ impl Encoding {
             return Err(Error::Invalid("CASC encoding page checksum"));
         }
         let mut cursor = Cursor::new(bytes);
-        while !cursor.rest().is_empty() {
-            let count = usize::from(cursor.byte()?);
-            if count == 0 {
-                break;
-            }
-            let size = cursor.take(5)?;
-            let size = u64::from_be_bytes([0, 0, 0, size[0], size[1], size[2], size[3], size[4]]);
-            let current: Key = array(cursor.take(16)?, 0)?;
-            let keys = cursor.take(count * 16)?.as_chunks::<16>().0;
-            if current == key {
-                return Ok((
-                    usize::try_from(size).map_err(|_| Error::Limit("CASC decoded size"))?,
-                    keys.to_vec(),
-                ));
+        while let Some(entry) = EncodingEntry::next(&mut cursor)? {
+            if entry.content == key {
+                return Ok((entry.size, entry.keys.to_vec()));
             }
         }
         Err(missing())
     }
+}
+
+struct EncodingEntry<'a> {
+    size: usize,
+    content: Key,
+    keys: &'a [Key],
+}
+
+impl<'a> EncodingEntry<'a> {
+    fn next(cursor: &mut Cursor<'a>) -> Result<Option<Self>> {
+        if cursor.rest().is_empty() {
+            return Ok(None);
+        }
+        let count = usize::from(cursor.byte()?);
+        if count == 0 {
+            return Ok(None);
+        }
+        let n = cursor.take(5)?;
+        let size = u64::from_be_bytes([0, 0, 0, n[0], n[1], n[2], n[3], n[4]]);
+        Ok(Some(Self {
+            size: usize::try_from(size).map_err(|_| Error::Limit("CASC decoded size"))?,
+            content: array(cursor.take(16)?, 0)?,
+            keys: cursor.take(count * 16)?.as_chunks::<16>().0,
+        }))
+    }
+}
+
+/// Enumerate all stored representations advertised by this authenticated build encoding.
+pub(crate) fn visit_build_keys(
+    build: &BuildConfig,
+    encoded: Bytes,
+    mut visit: impl FnMut(Key),
+) -> Result<()> {
+    let bytes = decode_checked(
+        encoded,
+        build.encoding_key,
+        build.encoding_content,
+        &Keyset::default(),
+        build.encoding_bytes,
+        512 << 20,
+    )?;
+    let enc = Encoding::parse(bytes)?;
+    for i in 0..enc.directory.len() / 32 {
+        let at = enc.start + i * enc.page_size;
+        let mut cursor = Cursor::new(&enc.bytes[at..at + enc.page_size]);
+        while let Some(entry) = EncodingEntry::next(&mut cursor)? {
+            for key in entry.keys {
+                visit(*key);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Content resolver backed by either local archives or a regional CDN.
@@ -595,6 +845,7 @@ pub struct Data<S> {
     root: Root,
     keys: Keyset,
     max_bytes: usize,
+    default_locale: Option<Locale>,
 }
 
 impl<S: ByteSource> Data<S> {
@@ -605,6 +856,7 @@ impl<S: ByteSource> Data<S> {
         keys: Keyset,
         max_bytes: usize,
     ) -> Result<Self> {
+        let default_locale = source.default_locale();
         let encoded = source.read_encoded(build.encoding_key, max_bytes).await?;
         let encoding = decode_checked(
             encoded,
@@ -622,7 +874,19 @@ impl<S: ByteSource> Data<S> {
             root: Root::parse(root)?,
             keys,
             max_bytes,
+            default_locale,
         })
+    }
+
+    /// Default locale used when `FileSelection::locale_mask` is `0`.
+    pub fn default_locale(&self) -> Option<Locale> {
+        self.default_locale
+    }
+
+    /// Override the fallback locale used when `FileSelection::locale_mask` is `0`.
+    pub fn with_default_locale(mut self, locale: Option<Locale>) -> Self {
+        self.default_locale = locale;
+        self
     }
 
     /// Discover all root variants for one file ID.
@@ -650,24 +914,7 @@ impl<S: ByteSource> Data<S> {
     }
 
     fn selected(&self, id: u32, selection: FileSelection) -> Vec<RootEntry> {
-        let low = selection.variant == ContentVariant::LowViolence;
-        let mut matches: Vec<_> = self
-            .variants(id)
-            .filter(|entry| (entry.content_flags & 0x80 != 0) == low)
-            .filter(|entry| {
-                selection.locale_mask == 0
-                    || entry.locale_mask == 0
-                    || entry.locale_mask & selection.locale_mask != 0
-            })
-            .collect();
-        matches.sort_by_key(|entry| {
-            if selection.locale_mask == 0 {
-                (false, 0)
-            } else {
-                (entry.locale_mask == 0, entry.locale_mask.count_ones())
-            }
-        });
-        matches
+        select_root_entries(self.variants(id), selection, self.default_locale)
     }
 
     /// Open a DB2 with coverage gaps if authenticated BLTE frames require unavailable keys.
@@ -768,4 +1015,174 @@ fn decode_checked(
         return Err(Error::Invalid("CASC content checksum or length"));
     }
     Ok(bytes)
+}
+
+fn select_root_entries(
+    variants: impl Iterator<Item = RootEntry>,
+    selection: FileSelection,
+    default_locale: Option<Locale>,
+) -> Vec<RootEntry> {
+    let low = selection.variant == ContentVariant::LowViolence;
+    let effective_mask = if selection.locale_mask != 0 {
+        selection.locale_mask
+    } else {
+        default_locale.map_or(0, Locale::mask)
+    };
+    let mut matches: Vec<_> = variants
+        .filter(|entry| (entry.content_flags & 0x80 != 0) == low)
+        .filter(|entry| {
+            effective_mask == 0
+                || entry.locale_mask == 0
+                || entry.locale_mask == Locale::ALL_MASK
+                || (entry.locale_mask & effective_mask) != 0
+        })
+        .collect();
+    matches.sort_by_key(|entry| {
+        if effective_mask != 0 {
+            let tier = if entry.locale_mask == effective_mask {
+                0_u8
+            } else if entry.locale_mask != 0
+                && entry.locale_mask != Locale::ALL_MASK
+                && (entry.locale_mask & effective_mask) != 0
+            {
+                1_u8
+            } else if entry.locale_mask == Locale::ALL_MASK {
+                2_u8
+            } else {
+                3_u8
+            };
+            (tier, entry.locale_mask.count_ones())
+        } else {
+            let tier = if entry.locale_mask == Locale::ALL_MASK || entry.locale_mask == 0 {
+                0_u8
+            } else if entry.locale_mask & Locale::EnUs.mask() != 0 {
+                1_u8
+            } else {
+                2_u8
+            };
+            (tier, entry.locale_mask.count_ones())
+        }
+    });
+    matches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locale_bitmasks_parsing_and_region_defaults() {
+        let cases = [
+            ("enUS", Locale::EnUs, 0x0000_0002),
+            ("koKR", Locale::KoKr, 0x0000_0004),
+            ("frFR", Locale::FrFr, 0x0000_0010),
+            ("deDE", Locale::DeDe, 0x0000_0020),
+            ("zhCN", Locale::ZhCn, 0x0000_0040),
+            ("esES", Locale::EsEs, 0x0000_0080),
+            ("zhTW", Locale::ZhTw, 0x0000_0100),
+            ("enGB", Locale::EnGb, 0x0000_0200),
+            ("esMX", Locale::EsMx, 0x0000_1000),
+            ("ruRU", Locale::RuRu, 0x0000_2000),
+            ("ptBR", Locale::PtBr, 0x0000_4000),
+            ("itIT", Locale::ItIt, 0x0000_8000),
+            ("ptPT", Locale::PtPt, 0x0001_0000),
+        ];
+        for (name, locale, mask) in cases {
+            assert_eq!(locale.mask(), mask, "{name}");
+            assert_eq!(locale.as_str(), name);
+            assert_eq!(Locale::parse(name).unwrap(), locale);
+            assert_eq!(Locale::parse(&name.to_ascii_lowercase()).unwrap(), locale);
+        }
+        assert_eq!(Locale::from_region("cn"), Some(Locale::ZhCn));
+        assert_eq!(Locale::from_region("us"), Some(Locale::EnUs));
+        assert_eq!(Locale::from_region("eu"), Some(Locale::EnUs));
+        assert_eq!(Locale::from_region("tw"), Some(Locale::ZhTw));
+        assert_eq!(Locale::from_region("kr"), Some(Locale::KoKr));
+    }
+
+    #[test]
+    fn build_info_derives_default_locale_and_serializes_hex_keys() {
+        let text = "\
+Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|CDN Key!HEX:16|CDN Path!STRING:0|CDN Hosts!STRING:0|Tags!STRING:0|Version!STRING:0|Product!STRING:0
+cn|1|505802ef9c3ac9cfbaea9006ce9e464c|b85eba039eae898d6aa4ab6199e87db8|tpr/wow|cdn.example|Windows enUS text?:Windows zhCN text?|12.1.5.70961|wow
+eu|1|505802ef9c3ac9cfbaea9006ce9e464c|b85eba039eae898d6aa4ab6199e87db8|tpr/wow|cdn.example|Windows deDE text?|12.1.5.70961|wow_de
+";
+        let cn = parse_build_info(text, "wow").unwrap();
+        assert_eq!(cn.default_locale, Some(Locale::ZhCn));
+        assert_eq!(cn.build_key_hex(), "505802ef9c3ac9cfbaea9006ce9e464c");
+        assert_eq!(cn.cdn_key_hex(), "b85eba039eae898d6aa4ab6199e87db8");
+        let encoded = serde_json::to_value(&cn).unwrap();
+        assert_eq!(encoded["build_key"], "505802ef9c3ac9cfbaea9006ce9e464c");
+        assert_eq!(encoded["cdn_key"], "b85eba039eae898d6aa4ab6199e87db8");
+        assert_eq!(encoded["default_locale"], "zhCN");
+        let roundtrip: BuildInfo = serde_json::from_value(encoded).unwrap();
+        assert_eq!(roundtrip, cn);
+
+        let de = parse_build_info(text, "wow_de").unwrap();
+        assert_eq!(de.default_locale, Some(Locale::DeDe));
+    }
+
+    #[test]
+    fn root_selection_prefers_requested_or_default_locale_and_matches_neutral() {
+        let entry = |tag: u8, locale_mask: u32| RootEntry {
+            content_key: [tag; 16],
+            locale_mask,
+            content_flags: 0,
+        };
+        let localized = [
+            entry(1, Locale::KoKr.mask()),
+            entry(2, Locale::ZhCn.mask()),
+            entry(3, Locale::EnUs.mask() | Locale::EnGb.mask()),
+            entry(4, Locale::ALL_MASK),
+        ];
+
+        // Default selection with zhCN default_locale chooses zhCN first, never koKR.
+        let cn = select_root_entries(
+            localized.iter().copied(),
+            FileSelection::default(),
+            Some(Locale::ZhCn),
+        );
+        assert_eq!(cn[0].content_key, [2; 16]);
+        assert!(cn.iter().all(|e| e.content_key != [1; 16]));
+        assert!(cn.iter().any(|e| e.content_key == [4; 16]));
+
+        // Default selection with enUS default_locale matches enUS|enGB (0x202) before All.
+        let us = select_root_entries(
+            localized.iter().copied(),
+            FileSelection::default(),
+            Some(Locale::EnUs),
+        );
+        assert_eq!(us[0].content_key, [3; 16]);
+        assert!(us.iter().all(|e| e.content_key != [1; 16]));
+
+        // Explicit FileSelection overrides default_locale.
+        let explicit = select_root_entries(
+            localized.iter().copied(),
+            FileSelection::with_locale(Locale::KoKr),
+            Some(Locale::ZhCn),
+        );
+        assert_eq!(explicit[0].content_key, [1; 16]);
+
+        // Locale-neutral assets (All or 0) still match any explicit locale.
+        let neutral = [entry(9, Locale::ALL_MASK), entry(10, 0)];
+        let picked = select_root_entries(
+            neutral.iter().copied(),
+            FileSelection::with_locale(Locale::ZhCn),
+            None,
+        );
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[0].content_key, [9; 16]);
+
+        // Even with no default_locale and locale_mask=0, enUS beats koKR.
+        let fallback = select_root_entries(
+            [
+                entry(1, Locale::KoKr.mask()),
+                entry(3, Locale::EnUs.mask() | Locale::EnGb.mask()),
+            ]
+            .into_iter(),
+            FileSelection::default(),
+            None,
+        );
+        assert_eq!(fallback[0].content_key, [3; 16]);
+    }
 }

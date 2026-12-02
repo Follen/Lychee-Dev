@@ -51,6 +51,33 @@ fn fixed(rows: &[&[u32]], copies: &[(u32, u32)]) -> Bytes {
     Bytes::from(data)
 }
 
+#[test]
+fn wdc5_copy_repeats_its_source_relationship() {
+    let mut bytes = fixed(&[&[101116]], &[(104768, 101116)]).to_vec();
+    bytes.splice(4..4, [0; 132]);
+    bytes[..4].copy_from_slice(b"WDC5");
+    // Fixed records, external ID list, one physical ordinal and its copy.
+    put(&mut bytes, 132 + 40, 4);
+    put(&mut bytes, 132 + 80, 132 + 140);
+    put(&mut bytes, 132 + 96, 4);
+    put(&mut bytes, 132 + 100, 28);
+    bytes.splice(132 + 144..132 + 144, 101116u32.to_le_bytes());
+    for value in [2u32, 4330, 4330, 4330, 0, 4330, 0] {
+        bytes.extend(value.to_le_bytes());
+    }
+    let definition = "COLUMNS\nuint ID\nuint Parent\n\nLAYOUT AABBCCDD\n$id$ID<u32>\n$noninline,relation$Parent<u32>\n";
+    let table = bind(bytes.clone().into(), definition);
+    for id in [101116, 104768] {
+        assert_eq!(table.row(id, false).unwrap().unwrap()["Parent"], 4330);
+    }
+    let second_parent = bytes.len() - 8;
+    put(&mut bytes, second_parent, 4411);
+    assert!(matches!(
+        db2::parse(bytes.into()),
+        Err(Error::Invalid("conflicting WDC relation"))
+    ));
+}
+
 fn bind(bytes: Bytes, dbd: &str) -> db2::Table {
     let table = db2::parse(bytes).unwrap();
     let doc = dbd::parse(dbd).unwrap();
@@ -91,8 +118,10 @@ fn graph_direction_copy_target_and_jsonl_end() {
     assert_eq!(actor.fields["Flags"], 11);
     let kind = &actor.links[0].entities[0];
     assert_eq!(kind.fields["Value"], 50);
-    assert_eq!(kind.available_hops[0].direction, graph::Direction::Incoming);
-    assert!(kind.links[0].entities.iter().any(|node| node.id == 9));
+    assert!(kind.available_hops.is_empty());
+    assert_eq!(kind.links[0].hop.direction, graph::Direction::Incoming);
+    assert!(!kind.links[0].entities.iter().any(|node| node.id == 9));
+    assert!(kind.links[0].entities.iter().any(|node| node.id == 1));
     let actor = catalog.table("actor").unwrap();
     assert_eq!(actor.row(9, false).unwrap().unwrap()["Flags"], 1);
     assert_eq!(actor.row(2, true).unwrap().unwrap()["Flags"], 1);
@@ -770,4 +799,785 @@ async fn meta_and_explain_keep_lazy_sources_unopened() {
             .unwrap();
     }
     assert_eq!(opened.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn empty_wdc5_with_zero_width_placements_parses_and_binds_cleanly() {
+    const EMPTY_MOUNT: &str = "COLUMNS\nuint ID\nuint MountTypeID\nuint Flags\nuint Extra\n\nLAYOUT 11223344\n$id$ID<u32>\nMountTypeID<u32>\nFlags<u32>\nExtra<u32>\n";
+    let mut bytes = vec![0_u8; 4 + 132 + 68 + 4 * 4];
+    bytes[..4].copy_from_slice(b"WDC5");
+    let h = 4 + 132;
+    for (off, val) in [
+        (0, 0_u32),        // rows = 0
+        (4, 4),            // field_count = 4
+        (8, 12),           // stride = 12
+        (20, 0x1122_3344), // layout_hash
+        (40, 4),           // total_fields = 4
+        (52, 0),           // storage_bytes = 0
+        (64, 0),           // section_count = 0
+    ] {
+        put(&mut bytes, h + off, val);
+    }
+    let placements = h + 68;
+    for (i, (delta, byte_off)) in [(0_i16, 0_u16), (0, 4), (0, 8), (32, 12)]
+        .into_iter()
+        .enumerate()
+    {
+        bytes[placements + i * 4..placements + i * 4 + 2].copy_from_slice(&delta.to_le_bytes());
+        bytes[placements + i * 4 + 2..placements + i * 4 + 4]
+            .copy_from_slice(&byte_off.to_le_bytes());
+    }
+    let db = db2::parse(Bytes::from(bytes.clone())).unwrap();
+    assert_eq!(db.metadata().row_count, 0);
+    assert_eq!(db.metadata().physical_row_count, 0);
+    let def = dbd::parse(EMPTY_MOUNT)
+        .unwrap()
+        .select(Some(0x1122_3344), None)
+        .unwrap()
+        .clone();
+    let table = db.bind(def).unwrap();
+    let (batch, stats) = table.scan(&db2::Scan::default(), false).unwrap();
+    assert_eq!(batch.num_rows(), 0);
+    assert_eq!((stats.rows, stats.cells, stats.truncated), (0, 0, false));
+
+    // Negative bit width (width_delta = 33 -> 32 - 33 = -1) must still be rejected.
+    bytes[placements + 3 * 4..placements + 3 * 4 + 2].copy_from_slice(&33_i16.to_le_bytes());
+    assert!(matches!(
+        db2::parse(Bytes::from(bytes)),
+        Err(Error::Invalid("WDC field placement"))
+    ));
+}
+
+#[tokio::test]
+async fn truncated_scan_counts_and_logical_row_count_match_sql() {
+    let catalog = catalog();
+    let actor = catalog.table("Actor").unwrap();
+    // 4 physical rows + 1 copy row (9 -> 2) = 5 logical rows.
+    assert_eq!(actor.metadata().physical_row_count, 4);
+    assert_eq!(actor.metadata().copy_row_count, 1);
+    assert_eq!(actor.metadata().row_count, 5);
+
+    let (batch, stats) = actor
+        .scan(
+            &db2::Scan {
+                projection: Some(vec![0, 2]),
+                ids: None,
+                limit: Some(2),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(batch.num_rows(), 2);
+    assert_eq!(stats.rows, 2);
+    assert_eq!(stats.cells, 4);
+    assert!(stats.truncated);
+
+    let (full, full_stats) = actor
+        .scan(
+            &db2::Scan {
+                projection: None,
+                ids: None,
+                limit: Some(5),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(full.num_rows(), 5);
+    assert_eq!(full_stats.rows, 5);
+    assert!(!full_stats.truncated);
+
+    let engine = sql::Engine::new(Arc::clone(&catalog));
+    let out = engine
+        .query(&sql::Query {
+            text: "SELECT ID FROM static.Actor".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.scans[0].rows, actor.metadata().row_count);
+}
+
+#[tokio::test]
+async fn compact_gap_summary_hex_keys_and_opt_in_details() {
+    let mut bytes = fixed(&[&[1, 4]], &[]).to_vec();
+    let mut header5 = vec![0; 132];
+    header5[0] = 5;
+    bytes[..4].copy_from_slice(b"WDC5");
+    bytes.splice(4..4, header5);
+    let start = 112 + 2 * 28 + 132 + 8;
+    put(&mut bytes, 80 + 132, start as u32);
+    bytes[72 + 132..80 + 132].copy_from_slice(&0x1020_3040_5060_7080_u64.to_le_bytes());
+    bytes.splice(
+        start - 8..start - 8,
+        [1_u32, 1].into_iter().flat_map(u32::to_le_bytes),
+    );
+    let missing = lychee_data::blte::Gap {
+        bytes: start..start + 8,
+        key: 0x1020_3040_5060_7080,
+    };
+    let db = db2::parse_available(bytes.into(), &[missing]).unwrap();
+    let gap_json = serde_json::to_value(&db.metadata().gaps[0]).unwrap();
+    assert_eq!(gap_json["key"], "1020304050607080");
+    let meta_json = serde_json::to_value(db.metadata()).unwrap();
+    assert!(meta_json.get("gaps").is_none());
+    assert_eq!(meta_json["gap_summary"]["encrypted_sections"], 1);
+    assert_eq!(meta_json["gap_summary"]["encrypted_rows"], 1);
+    assert_eq!(
+        meta_json["gap_summary"]["missing_keys"],
+        json!(["1020304050607080"])
+    );
+
+    let def = dbd::parse(KIND).unwrap().variants.remove(0).definition;
+    let table = db.bind(def).unwrap();
+    let (_, default_stats) = table.scan(&db2::Scan::default(), false).unwrap();
+    assert!(default_stats.gaps.is_empty());
+    assert_eq!(default_stats.gap_summary.encrypted_sections, 1);
+    let (_, full_stats) = table.scan_with_gaps(&db2::Scan::default(), false).unwrap();
+    assert_eq!(full_stats.gaps.len(), 1);
+    assert_eq!(full_stats.gaps[0].ids, [1]);
+
+    let mut cat = graph::Catalog::default();
+    cat.insert("Kind", table).unwrap();
+    cat.insert("Actor", bind(fixed(&[&[9, 1, 0]], &[]), ACTOR))
+        .unwrap();
+    let graph = cat
+        .expand_entity("Actor", &graph::EntityQuery::Id(9), 1, false)
+        .unwrap();
+    let link = &graph.entities[0].links[0];
+    assert!(link.entities.is_empty());
+    assert_eq!(link.gap_summary.encrypted_rows, 1);
+    let engine = sql::Engine::new(Arc::new(cat));
+    let compact = engine
+        .query(&sql::Query {
+            text: "SELECT ID FROM static.Kind".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(compact.scans[0].gaps.is_empty());
+    assert_eq!(compact.scans[0].gap_summary.encrypted_sections, 1);
+    let detailed = engine
+        .query_with_gaps(&sql::Query {
+            text: "SELECT ID FROM static.Kind".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(detailed.scans[0].gaps.len(), 1);
+}
+
+#[test]
+fn graph_avoids_cycles_deduplicates_supports_projection_filters_and_depth_three() {
+    const TIER: &str = "COLUMNS\nuint ID\nuint Label\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nLabel<u32>\n";
+    const GROUP: &str =
+        "COLUMNS\nuint ID\nint<Tier::ID> TierID\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nTierID<u32>\n";
+    const BOSS: &str = "COLUMNS\nuint ID\nint<Group::ID> GroupID\nuint Health\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nGroupID<u32>\nHealth<u32>\n";
+    const LOOT: &str = "COLUMNS\nuint ID\nint<Boss::ID> BossID\nuint ItemID\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nBossID<u32>\nItemID<u32>\n";
+
+    let mut cat = graph::Catalog::default();
+    cat.insert("Tier", bind(fixed(&[&[100, 7]], &[]), TIER))
+        .unwrap();
+    cat.insert("Group", bind(fixed(&[&[10, 100]], &[]), GROUP))
+        .unwrap();
+    cat.insert(
+        "Boss",
+        bind(fixed(&[&[1, 10, 500], &[2, 10, 600]], &[]), BOSS),
+    )
+    .unwrap();
+    cat.insert("Loot", bind(fixed(&[&[50, 1, 9001]], &[]), LOOT))
+        .unwrap();
+
+    // Depth 3: Loot#50 -> Boss#1 -> Group#10 -> Tier#100 (and sibling Boss#2), zero bounce-back!
+    let expanded = cat
+        .expand_entity("Loot", &graph::EntityQuery::Id(50), 3, false)
+        .unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    fn collect_ids(entity: &graph::Entity, seen: &mut std::collections::BTreeSet<(String, u64)>) {
+        assert!(
+            seen.insert((entity.table.clone(), entity.id)),
+            "duplicate entity emitted: {}#{}",
+            entity.table,
+            entity.id
+        );
+        for link in &entity.links {
+            for child in &link.entities {
+                collect_ids(child, seen);
+            }
+        }
+    }
+    for entity in &expanded.entities {
+        collect_ids(entity, &mut seen);
+    }
+    assert!(seen.contains(&("loot".into(), 50)));
+    assert!(seen.contains(&("boss".into(), 1)));
+    assert!(seen.contains(&("group".into(), 10)));
+    assert!(seen.contains(&("tier".into(), 100)));
+    assert!(seen.contains(&("boss".into(), 2)));
+
+    // Depth 4 is still rejected.
+    assert!(
+        cat.expand_entity("Loot", &graph::EntityQuery::Id(50), 4, false)
+            .is_err()
+    );
+
+    // Projection keeps requested columns while still traversing via unprojected FK column.
+    let projected = cat
+        .expand_entity_with_options(
+            "Boss",
+            &graph::EntityQuery::Id(1),
+            1,
+            false,
+            &graph::ExpandOptions {
+                columns: Some(vec!["ID".into(), "Health".into()]),
+                include_tables: Some(vec!["Group".into()]),
+                direction: Some(graph::Direction::Outgoing),
+                include_gaps: false,
+            },
+        )
+        .unwrap();
+    let boss = &projected.entities[0];
+    assert_eq!(boss.fields.len(), 2);
+    assert!(boss.fields.contains_key("ID"));
+    assert!(boss.fields.contains_key("Health"));
+    assert!(!boss.fields.contains_key("GroupID"));
+    assert_eq!(boss.links.len(), 1);
+    assert_eq!(boss.links[0].hop.table, "group");
+    assert_eq!(boss.links[0].entities[0].id, 10);
+}
+
+#[tokio::test]
+async fn sql_supports_uncorrelated_and_correlated_scalar_and_predicate_subqueries() {
+    let engine = sql::Engine::new(catalog());
+
+    let scalar = engine
+        .query(&sql::Query {
+            text: "SELECT (SELECT COUNT(*) FROM Kind) AS total".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let total = scalar.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(total, 2);
+
+    let with_outer = engine
+        .query(&sql::Query {
+            text: "SELECT ID, (SELECT COUNT(*) FROM Kind) AS total FROM Actor WHERE ID = 1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        with_outer.batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        2
+    );
+
+    let in_subquery = engine
+        .query(&sql::Query {
+            text: "SELECT ID FROM Actor WHERE KindID IN (SELECT ID FROM Kind WHERE Value = 60) ORDER BY ID".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ids: Vec<u64> = in_subquery.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    assert_eq!(ids, vec![2, 9]);
+
+    let exists_subquery = engine
+        .query(&sql::Query {
+            text: "SELECT a.ID FROM Actor a WHERE EXISTS (SELECT 1 FROM Kind k WHERE k.ID = a.KindID AND k.Value = 60) ORDER BY a.ID".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ids: Vec<u64> = exists_subquery.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap()
+        .values()
+        .to_vec();
+    assert_eq!(ids, vec![2, 9]);
+
+    let correlated = engine
+        .query(&sql::Query {
+            text: "SELECT a.ID, (SELECT COUNT(*) FROM Kind k WHERE k.ID = a.KindID) AS matches FROM Actor a WHERE a.ID = 1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        correlated.batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        1
+    );
+}
+
+#[tokio::test]
+async fn sql_default_effective_resolves_unqualified_tables_to_effective_while_keeping_static() {
+    let engine = sql::Engine::new(catalog()).with_default_effective(true);
+
+    let unqualified = engine
+        .query(&sql::Query {
+            text: "SELECT Flags FROM Actor WHERE ID = 9".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let eff_flags = unqualified.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(eff_flags, 11);
+    assert!(unqualified.scans.iter().all(|s| s.effective));
+
+    let diff = engine
+        .query(&sql::Query {
+            text: "SELECT s.Flags AS static_flags, e.Flags AS eff_flags FROM static.Actor s JOIN effective.Actor e ON s.ID = e.ID WHERE s.ID = 9".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let static_flags = diff.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0);
+    let explicit_eff = diff.batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(static_flags, 1);
+    assert_eq!(explicit_eff, 11);
+}
+
+#[test]
+fn graph_omits_node_available_hops_filters_top_level_and_collapses_unavailable() {
+    const AREA: &str = "COLUMNS\nuint ID\nint<Area::ID> ParentAreaID\nint<MissingA::ID> SoundA\nint<MissingA::ID> SoundA2\nint<MissingB::ID> SoundB\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nParentAreaID<u32>\nSoundA<u32>\nSoundA2<u32>\nSoundB<u32>\n";
+    let mut cat = graph::Catalog::default();
+    cat.insert(
+        "Area",
+        bind(fixed(&[&[2, 12, 1, 2, 3], &[12, 0, 4, 5, 6]], &[]), AREA),
+    )
+    .unwrap();
+
+    let expanded = cat
+        .expand_entity("Area", &graph::EntityQuery::Id(2), 2, false)
+        .unwrap();
+    let json = serde_json::to_value(&expanded).unwrap();
+
+    // Top-level Expansion carries available_hops, while Entity nodes omit them.
+    assert!(!expanded.available_hops.is_empty());
+    let root = &json["entities"][0];
+    assert!(
+        root.get("available_hops").is_none(),
+        "root entity should omit repeated available_hops: {root}"
+    );
+    let child_area = root["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["hop"]["table"] == "area")
+        .unwrap()["entities"][0]
+        .clone();
+    assert!(
+        child_area.get("available_hops").is_none(),
+        "linked entity should omit repeated available_hops: {child_area}"
+    );
+
+    // Repeated unavailable target tables are collapsed across columns and nodes.
+    fn count_unavailable(entity: &Value, target: &str) -> usize {
+        let mut count = 0;
+        if let Some(links) = entity.get("links").and_then(Value::as_array) {
+            for link in links {
+                if link["hop"]["table"] == target
+                    && link.get("unavailable").and_then(Value::as_str).is_some()
+                {
+                    count += 1;
+                }
+                if let Some(children) = link.get("entities").and_then(Value::as_array) {
+                    for child in children {
+                        count += count_unavailable(child, target);
+                    }
+                }
+            }
+        }
+        count
+    }
+    assert_eq!(count_unavailable(root, "missinga"), 1);
+    assert_eq!(count_unavailable(root, "missingb"), 1);
+
+    // Filtered options also filter top-level available_hops and omit excluded unavailable links.
+    let filtered = cat
+        .expand_entity_with_options(
+            "Area",
+            &graph::EntityQuery::Id(2),
+            1,
+            false,
+            &graph::ExpandOptions {
+                columns: None,
+                include_tables: Some(vec!["Area".into()]),
+                direction: Some(graph::Direction::Outgoing),
+                include_gaps: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(filtered.available_hops.len(), 1);
+    assert_eq!(filtered.available_hops[0].table, "area");
+    assert_eq!(
+        filtered.available_hops[0].direction,
+        graph::Direction::Outgoing
+    );
+    let filtered_json = serde_json::to_value(&filtered).unwrap();
+    assert_eq!(
+        count_unavailable(&filtered_json["entities"][0], "missinga"),
+        0
+    );
+}
+
+#[test]
+fn graph_deduplicates_sibling_branches_with_compact_ref_only_stubs() {
+    const ROOT: &str = "COLUMNS\nuint ID\nint<Branch::ID> LeftID\nint<Branch::ID> RightID\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nLeftID<u32>\nRightID<u32>\n";
+    const BRANCH: &str = "COLUMNS\nuint ID\nint<Shared::ID> SharedID\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nSharedID<u32>\n";
+    const SHARED: &str =
+        "COLUMNS\nuint ID\nuint Payload\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nPayload<u32>\n";
+
+    let mut cat = graph::Catalog::default();
+    cat.insert("Root", bind(fixed(&[&[1, 10, 20]], &[]), ROOT))
+        .unwrap();
+    cat.insert("Branch", bind(fixed(&[&[10, 99], &[20, 99]], &[]), BRANCH))
+        .unwrap();
+    cat.insert("Shared", bind(fixed(&[&[99, 777]], &[]), SHARED))
+        .unwrap();
+
+    let expanded = cat
+        .expand_entity_with_options(
+            "Root",
+            &graph::EntityQuery::Id(1),
+            2,
+            false,
+            &graph::ExpandOptions {
+                columns: None,
+                include_tables: None,
+                direction: Some(graph::Direction::Outgoing),
+                include_gaps: false,
+            },
+        )
+        .unwrap();
+    let json = serde_json::to_value(&expanded).unwrap();
+    let links = json["entities"][0]["links"].as_array().unwrap();
+    assert_eq!(links.len(), 2);
+
+    let first_shared = &links[0]["entities"][0]["links"][0]["entities"][0];
+    let second_shared = &links[1]["entities"][0]["links"][0]["entities"][0];
+
+    assert_eq!(first_shared["table"], "shared");
+    assert_eq!(first_shared["id"], 99);
+    assert_eq!(first_shared["fields"]["Payload"], 777);
+    assert!(first_shared.get("ref_only").is_none());
+
+    assert_eq!(second_shared["table"], "shared");
+    assert_eq!(second_shared["id"], 99);
+    assert_eq!(second_shared["ref_only"], true);
+    assert!(second_shared.get("fields").is_none());
+    assert!(second_shared.get("links").is_none());
+}
+
+#[test]
+fn graph_follows_zero_foreign_key_when_target_row_zero_exists() {
+    const MAP: &str =
+        "COLUMNS\nuint ID\nuint NameCode\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nNameCode<u32>\n";
+    const ZONE: &str = "COLUMNS\nuint ID\nint<Map::ID> ContinentID\nint<Kind::ID> UnusedKindID\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nContinentID<u32>\nUnusedKindID<u32>\n";
+
+    let mut cat = graph::Catalog::default();
+    cat.insert("Map", bind(fixed(&[&[0, 1000], &[1, 2000]], &[]), MAP))
+        .unwrap();
+    cat.insert("Kind", bind(fixed(&[&[5, 50]], &[]), KIND))
+        .unwrap();
+    cat.insert("Zone", bind(fixed(&[&[2, 0, 0]], &[]), ZONE))
+        .unwrap();
+
+    // Outgoing FK == 0 resolves Map#0 (exists), while Kind#0 (missing) is skipped cleanly.
+    let expanded = cat
+        .expand_entity("Zone", &graph::EntityQuery::Id(2), 1, false)
+        .unwrap();
+    let links = &expanded.entities[0].links;
+    assert_eq!(links.len(), 1, "expected only Map#0 link, got {links:?}");
+    assert_eq!(links[0].hop.table, "map");
+    assert_eq!(links[0].entities.len(), 1);
+    assert_eq!(links[0].entities[0].id, 0);
+    assert_eq!(links[0].entities[0].fields["NameCode"], 1000);
+
+    // Incoming FK == 0 from Map#0 resolves Zone#2.
+    let from_map = cat
+        .expand_entity("Map", &graph::EntityQuery::Id(0), 1, false)
+        .unwrap();
+    let map_links = &from_map.entities[0].links;
+    assert_eq!(map_links.len(), 1);
+    assert_eq!(map_links[0].hop.table, "zone");
+    assert_eq!(map_links[0].entities.len(), 1);
+    assert_eq!(map_links[0].entities[0].id, 2);
+}
+
+#[tokio::test]
+async fn graph_supports_table_qualified_columns_truncated_reason_and_meta_table_names() {
+    const MAP: &str =
+        "COLUMNS\nuint ID\nuint MapName_lang\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nMapName_lang<u32>\n";
+    const ZONE: &str = "COLUMNS\nuint ID\nint<Map::ID> ContinentID\nuint AreaName_lang\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nContinentID<u32>\nAreaName_lang<u32>\n";
+
+    let mut cat = graph::Catalog::default();
+    cat.insert("Map", bind(fixed(&[&[1, 100]], &[]), MAP))
+        .unwrap();
+    // Create 35 zones pointing at Map#1 to trigger MAX_MATCHES (32) truncation on incoming hop.
+    let zone_rows_owned: Vec<[u32; 3]> = (1..=35).map(|i| [i, 1, 1000 + i]).collect();
+    let zone_refs: Vec<&[u32]> = zone_rows_owned.iter().map(|r| r.as_slice()).collect();
+    cat.insert("AreaTable", bind(fixed(&zone_refs, &[]), ZONE))
+        .unwrap();
+    cat.register_table_name("SpellName");
+
+    let expanded = cat
+        .expand_entity_with_options(
+            "Map",
+            &graph::EntityQuery::Id(1),
+            1,
+            false,
+            &graph::ExpandOptions {
+                columns: Some(vec![
+                    "ID".into(),
+                    "NonExistentCol".into(),
+                    "AreaTable.NonExistentCol".into(),
+                    "Map.MapName_lang".into(),
+                    "AreaTable.AreaName_lang".into(),
+                ]),
+                include_tables: None,
+                direction: None,
+                include_gaps: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        expanded.unmatched_columns,
+        ["NonExistentCol", "AreaTable.NonExistentCol"]
+    );
+    assert!(expanded.truncated);
+    let reason = expanded
+        .truncated_reason
+        .as_deref()
+        .expect("truncated expansion must explain truncated_reason");
+    assert!(reason.contains("max links per hop"), "{reason}");
+
+    let root = &expanded.entities[0];
+    assert!(root.fields.contains_key("ID"));
+    assert!(root.fields.contains_key("MapName_lang"));
+    assert!(!root.fields.contains_key("AreaName_lang"));
+
+    let child = &root.links[0].entities[0];
+    assert!(child.fields.contains_key("ID"));
+    assert!(child.fields.contains_key("AreaName_lang"));
+    assert!(!child.fields.contains_key("ContinentID"));
+    assert!(!child.fields.contains_key("MapName_lang"));
+
+    // meta.tables includes registered table names without polluting meta.columns.
+    let engine = sql::Engine::new(Arc::new(cat));
+    let out = engine
+        .query(&sql::Query {
+            text: "SELECT table_name FROM meta.tables ORDER BY table_name".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let names = format!("{:?}", out.batches);
+    assert!(names.contains("spellname"), "{names}");
+    assert!(names.contains("map"), "{names}");
+}
+
+#[tokio::test]
+async fn sort_over_limit_returns_limit() {
+    let records: Vec<_> = (1..=1024).map(|id| [id, 1025 - id]).collect();
+    let rows: Vec<_> = records.iter().map(|row| row.as_slice()).collect();
+    let mut catalog = graph::Catalog::default();
+    catalog
+        .insert("Kind", bind(fixed(&rows, &[]), KIND))
+        .unwrap();
+    let engine = sql::Engine::new(Arc::new(catalog));
+    let query = sql::Query {
+        text: "SELECT Value FROM Kind ORDER BY Value".into(),
+        memory_bytes: 10_000,
+        ..Default::default()
+    };
+    let unsorted = sql::Query {
+        text: "SELECT Value FROM Kind".into(),
+        ..query.clone()
+    };
+    engine.query(&unsorted).await.unwrap();
+    let result = engine.query(&query).await;
+    assert!(matches!(result, Err(Error::Limit(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn sql_small_and_nullable_buffers() {
+    use arrow::array::Array;
+    const SCHEMA: &str = "COLUMNS\nuint ID\nstring Label\nuint Value\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nLabel\nValue<u32>\n";
+    let mut table = bind(fixed(&[&[1, 0, 0]], &[]), SCHEMA);
+    let mut patches = hotfix::Overlay::default();
+    for id in 1..=1024 {
+        let fields = if id % 2 == 1 {
+            json!({"Label":"x"})
+        } else {
+            json!({})
+        };
+        patches.apply(
+            id,
+            hotfix::Patch::Valid(fields.as_object().unwrap().clone()),
+        );
+    }
+    table.set_overlay(patches);
+    let mut cat = graph::Catalog::default();
+    cat.insert("Items", table).unwrap();
+    let engine = sql::Engine::new(Arc::new(cat));
+    for (column, limit, nulls) in [("Label", 1, 0), ("Label", 1024, 512), ("Value", 1, 1)] {
+        let out = engine
+            .query(&sql::Query {
+                text: format!("SELECT {column} FROM effective.Items LIMIT {limit}"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out.batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+            limit
+        );
+        assert_eq!(
+            out.batches
+                .iter()
+                .map(|b| b.column(0).null_count())
+                .sum::<usize>(),
+            nulls
+        );
+    }
+}
+
+#[test]
+fn unknown_pin_version_uses_layout_or_requests_build() {
+    let doc = dbd::parse(KIND).unwrap();
+    assert!(doc.select(Some(0xAABBCCDD), Some("")).is_ok());
+    for layout in [None, Some(0)] {
+        assert!(
+            matches!(doc.select(layout, Some("")), Err(Error::Missing(message)) if message.contains("a.b.c.d"))
+        );
+    }
+}
+
+#[test]
+fn wago_rejects_truncated_positional_row() {
+    let def = dbd::parse(KIND).unwrap().variants.remove(0).definition;
+    let raw = br#"{"props":{"hotfixes":{"data":[{"id":1,"push_id":1,"record_id":5,"status":1,"table_name":"Kind","data":[]}]}}}"#;
+    assert!(matches!(
+        hotfix::wago_json(raw, "Kind", &def),
+        Err(Error::Invalid("Wago positional row"))
+    ));
+    let external = KIND.replace("$id$ID", "$noninline,id$ID");
+    let def = dbd::parse(&external).unwrap().variants.remove(0).definition;
+    for values in [json!([42]), json!([5, 42])] {
+        let record = json!([{"id":1, "push_id":1, "record_id":5, "status":1, "table_name":"Kind", "data":values}]);
+        let result =
+            hotfix::wago_json(&serde_json::to_vec(&record).unwrap(), "Kind", &def).unwrap();
+        assert_eq!(result.get(5).unwrap().unwrap()["Value"], 42);
+    }
+}
+
+fn related_nodes() -> graph::Catalog {
+    const NODE: &str = "COLUMNS\nuint ID\nint<Node::ID> Child\nint<Node::ID> Shortcut\nstring Label\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nChild<u32>\nShortcut<u32>\nLabel\n";
+    let mut table = bind(fixed(&[&[1, 0, 0, 0]], &[]), NODE);
+    let mut overlay = hotfix::Overlay::default();
+    for (id, row) in [
+        (1, json!({"Child":2,"Shortcut":3,"Label":"match"})),
+        (2, json!({"Child":3,"Label":"match"})),
+        (3, json!({"Child":4})),
+        (4, json!({})),
+    ] {
+        overlay.apply(id, hotfix::Patch::Valid(row.as_object().unwrap().clone()));
+    }
+    table.set_overlay(overlay);
+    let mut catalog = graph::Catalog::default();
+    catalog.insert("Node", table).unwrap();
+    catalog
+}
+
+#[test]
+fn shorter_graph_path_expands_beyond_previous_leaf() {
+    let options = graph::ExpandOptions {
+        direction: Some(graph::Direction::Outgoing),
+        ..Default::default()
+    };
+    let graph = related_nodes()
+        .expand_entity_with_options("Node", &graph::EntityQuery::Id(1), 2, true, &options)
+        .unwrap();
+    let links = &graph.entities[0].links;
+    assert_eq!(links[0].entities[0].links[0].entities[0].id, 3);
+    let shortcut = &links[1].entities[0];
+    assert_eq!(shortcut.id, 3);
+    assert_eq!(shortcut.links[0].entities[0].id, 4);
+}
+
+#[test]
+fn graph_search_preserves_links_between_matching_roots() {
+    let graph = related_nodes()
+        .expand_entity("Node", &graph::EntityQuery::Search("match".into()), 1, true)
+        .unwrap();
+    assert_eq!(graph.entities.len(), 2);
+    for (root, other) in graph.entities.iter().zip([2, 1]) {
+        assert!(!root.ref_only);
+        assert!(
+            root.links
+                .iter()
+                .flat_map(|link| &link.entities)
+                .any(|child| child.id == other)
+        );
+    }
+}
+
+#[test]
+fn csv_export_preserves_existing_file_on_format_error() {
+    use arrow::array::{RecordBatch, TimestampSecondArray};
+    let bad = TimestampSecondArray::from(vec![0]).with_timezone("Unknown/Timezone");
+    let batch =
+        RecordBatch::try_from_iter([("time", Arc::new(bad) as arrow::array::ArrayRef)]).unwrap();
+    let output = sql::Output {
+        schema: batch.schema(),
+        batches: vec![batch],
+        scans: Vec::new(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("existing.csv");
+    std::fs::write(&path, b"original\r\n").unwrap();
+    assert!(matches!(
+        output.export_csv(&path, &[]),
+        Err(Error::Arrow(_))
+    ));
+    assert_eq!(std::fs::read(path).unwrap(), b"original\r\n");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

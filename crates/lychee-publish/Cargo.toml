@@ -10,11 +10,9 @@ base64 = "0.22"
 blake3 = "1"
 hex = "0.4"
 hmac = "0.12"
-libloading = "0.8"
 lychee-core = { path = "../lychee-core" }
 md-5 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "multipart", "json"] }
-rusqlite = { version = "0.37", features = ["bundled", "serialize"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -30,4 +28,5 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+rusqlite = { version = "0.37", features = ["bundled", "serialize"] }
 tempfile.workspace = true

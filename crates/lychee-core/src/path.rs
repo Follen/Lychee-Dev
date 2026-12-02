@@ -5,6 +5,125 @@ use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 
+fn env_path(name: &str) -> io::Result<Option<PathBuf>> {
+    env::var_os(name)
+        .as_deref()
+        .map(|value| value.to_str().map_or(value, |text| OsStr::new(text.trim())))
+        .filter(|value| !value.is_empty())
+        .map(std::path::absolute)
+        .transpose()
+}
+
+/// Root for per-user Lychee Dev data.
+pub fn lycheedev_home() -> io::Result<PathBuf> {
+    if let Some(path) = env_path("LYCHEEDEV_HOME")? {
+        return Ok(path);
+    }
+    #[cfg(windows)]
+    let (variable, suffix) = ("LOCALAPPDATA", "AppData/Local");
+    #[cfg(not(windows))]
+    let (variable, suffix) = ("XDG_DATA_HOME", ".local/share");
+    let data = match env_path(variable)? {
+        Some(data) => data,
+        None => env::home_dir()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "user home directory unavailable")
+            })?
+            .join(suffix),
+    };
+    Ok(data.join("lycheedev"))
+}
+
+/// Directory for rebuildable caches.
+pub fn lycheedev_cache_root() -> io::Result<PathBuf> {
+    match env_path("LYCHEEDEV_CACHE_DIR")? {
+        Some(path) => Ok(path),
+        None => Ok(lycheedev_home()?.join("cache")),
+    }
+}
+
+pub fn lycheedev_state_root() -> io::Result<PathBuf> {
+    Ok(lycheedev_home()?.join("state"))
+}
+
+fn canonical_root(path: &Path) -> io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "installation path is empty",
+        ));
+    }
+    let absolute = std::path::absolute(path)?;
+    let mut ancestor = absolute.as_path();
+    loop {
+        match fs::canonicalize(ancestor) {
+            Ok(existing) => {
+                let mut resolved = existing;
+                for part in absolute.components().skip(ancestor.components().count()) {
+                    match part {
+                        Component::ParentDir => {
+                            resolved.pop();
+                        }
+                        Component::Normal(name) => resolved.push(name),
+                        _ => {}
+                    }
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                ancestor = ancestor.parent().ok_or(e)?
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Stable 128-bit digest of an absolute installation path.
+pub fn canonical_install_hash(path: &Path) -> io::Result<String> {
+    Ok(install_hash(&canonical_root(path)?))
+}
+
+fn install_hash(resolved: &Path) -> String {
+    #[cfg(not(windows))]
+    let key = resolved.to_string_lossy();
+    #[cfg(windows)]
+    let key = {
+        let mut key = display_path(resolved).replace('\\', "/").to_lowercase();
+        if !key.ends_with(":/") {
+            key.truncate(key.trim_end_matches('/').len());
+        }
+        key
+    };
+    blake3::hash(key.as_bytes()).to_hex()[..32].to_owned()
+}
+
+/// Require independent cache and durable state directory trees.
+pub fn ensure_disjoint_roots(cache_root: &Path, state_root: &Path) -> io::Result<()> {
+    let cache = canonical_root(cache_root)?;
+    let state = canonical_root(state_root)?;
+    if cache
+        .components()
+        .zip(state.components())
+        .all(|(a, b)| same_component(a.as_os_str(), b.as_os_str()))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cache and state directories overlap",
+        ));
+    }
+    Ok(())
+}
+
+pub fn default_live_state_dir(installation: &Path) -> io::Result<PathBuf> {
+    Ok(lycheedev_state_root()?
+        .join("live")
+        .join(canonical_install_hash(installation)?))
+}
+
+pub fn default_publish_journal_dir() -> io::Result<PathBuf> {
+    Ok(lycheedev_state_root()?.join("publish"))
+}
+
 #[derive(Debug)]
 pub enum PathSafetyError {
     InvalidPath(PathBuf),
@@ -12,17 +131,35 @@ pub enum PathSafetyError {
     Resolve { path: PathBuf, source: io::Error },
 }
 
+/// Format a filesystem path for user/JSON output without Windows verbatim `\\?\` prefixes.
+pub fn display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    }
+}
+
 impl fmt::Display for PathSafetyError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidPath(path) => write!(formatter, "invalid output path {}", path.display()),
+            Self::InvalidPath(path) => {
+                write!(formatter, "invalid output path {}", display_path(path))
+            }
             Self::Forbidden(path) => write!(
                 formatter,
                 "output is inside a game root: {}",
-                path.display()
+                display_path(path)
             ),
             Self::Resolve { path, source } => {
-                write!(formatter, "could not resolve {}: {source}", path.display())
+                write!(
+                    formatter,
+                    "could not resolve {}: {source}",
+                    display_path(path)
+                )
             }
         }
     }
@@ -314,6 +451,124 @@ mod tests {
                     ));
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[test]
+    fn relative_and_blank_storage_overrides() {
+        const CHILD: &str = "LYCHEE_TEST_STORAGE_OVERRIDES";
+        if let Ok(case) = env::var(CHILD) {
+            let home = env::current_dir().unwrap().join("user");
+            let cache = if case == "blank" {
+                home.join("cache")
+            } else {
+                env::current_dir().unwrap().join("files")
+            };
+            assert_eq!(lycheedev_home().unwrap(), home);
+            assert_eq!(lycheedev_cache_root().unwrap(), cache);
+            return;
+        }
+        let cwd = tempfile::tempdir().unwrap();
+        for (case, value) in [("blank", "  "), ("relative", "  files  ")] {
+            let result = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "path::storage_tests::relative_and_blank_storage_overrides",
+                ])
+                .current_dir(cwd.path())
+                .env(CHILD, case)
+                .env("LYCHEEDEV_HOME", "  user  ")
+                .env("LYCHEEDEV_CACHE_DIR", value)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+        }
+    }
+
+    #[test]
+    fn equivalent_installations_share_live_state() {
+        let base = tempfile::tempdir().unwrap();
+        let paths = [
+            base.path().join("future"),
+            base.path().join("other/../future/."),
+        ];
+        assert_eq!(
+            default_live_state_dir(&paths[0]).unwrap(),
+            default_live_state_dir(&paths[1]).unwrap()
+        );
+        assert_ne!(
+            default_live_state_dir(base.path()).unwrap(),
+            default_live_state_dir(&paths[0]).unwrap()
+        );
+        assert_eq!(
+            default_publish_journal_dir().unwrap(),
+            lycheedev_home().unwrap().join("state/publish")
+        );
+    }
+
+    #[test]
+    fn missing_tail_and_storage_overlaps() {
+        let base = tempfile::tempdir().unwrap();
+        let child = base.path().join("future");
+        let hash = canonical_install_hash(&child).unwrap();
+        fs::create_dir(&child).unwrap();
+        assert_eq!(canonical_install_hash(&child).unwrap(), hash);
+        assert_eq!(
+            canonical_install_hash(Path::new("")).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        for (a, b) in [
+            (base.path(), base.path()),
+            (base.path(), child.as_path()),
+            (child.as_path(), base.path()),
+        ] {
+            assert_eq!(
+                ensure_disjoint_roots(a, b).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        ensure_disjoint_roots(&child, &base.path().join("future2")).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_unc_and_parent() {
+        let expected = blake3::hash(b"//server/share/wow").to_hex();
+        assert_eq!(
+            install_hash(Path::new(r"\\?\UNC\server\share\WoW")),
+            expected[..32]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let verbatim = dir.path().canonicalize().unwrap();
+        let path = format!(r"{}\missing\..\WoW", verbatim.display());
+        assert_eq!(
+            canonical_install_hash(Path::new(&path)).unwrap(),
+            canonical_install_hash(&dir.path().join("WoW")).unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_verbatim_case_and_slashes_hash_identically() {
+        let expected = blake3::hash(b"d:/game/world of warcraft/_retail_").to_hex();
+        for path in [
+            r"D:\Game\World of Warcraft\_retail_",
+            r"\\?\D:\Game\World of Warcraft\_retail_\",
+            "d:/game/world of warcraft/_retail_",
+        ] {
+            assert_eq!(
+                canonical_install_hash(Path::new(path)).unwrap(),
+                expected[..32]
+            );
         }
     }
 }

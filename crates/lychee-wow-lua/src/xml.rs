@@ -18,7 +18,15 @@ pub struct Frame {
     pub inherits: Vec<String>,
     pub mixins: Vec<String>,
     pub virtual_template: bool,
+    /// This widget belongs to a template but does not declare a template of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub template_child: bool,
+    #[serde(default)]
+    pub protected: bool,
     pub line: usize,
+    /// Line of the closing tag; equal to `line` for empty or unclosed elements.
+    #[serde(default)]
+    pub end_line: usize,
 }
 
 /// Reference to a Lua callback from an XML attribute.
@@ -51,6 +59,8 @@ pub enum XmlStep {
 /// Parsed XML facts, with evidence retained up to any syntax error.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct XmlDocument {
+    #[serde(skip)]
+    pub text_globals: Vec<String>,
     pub loads: Vec<Load>,
     pub frames: Vec<Frame>,
     pub handlers: Vec<Handler>,
@@ -67,9 +77,11 @@ pub struct XmlError {
 }
 
 struct Element {
+    in_virtual: bool,
     tag: String,
     owner: Option<String>,
     script: Option<InlineScript>,
+    frame: Option<usize>,
 }
 
 /// Walk XML without resolving external entities or accessing the filesystem.
@@ -91,17 +103,12 @@ pub fn parse_xml(document: &Document) -> XmlDocument {
             }
             Ok(Event::Start(tag)) => {
                 root_seen = true;
-                let parent = stack.last().and_then(|item| item.owner.as_deref());
-                stack.push(element(&tag, parent, line, &mut result));
+                let node = element(&tag, stack.last(), line, &mut result);
+                stack.push(node);
             }
             Ok(Event::Empty(tag)) => {
                 root_seen = true;
-                element(
-                    &tag,
-                    stack.last().and_then(|item| item.owner.as_deref()),
-                    line,
-                    &mut result,
-                );
+                element(&tag, stack.last(), line, &mut result);
             }
             Ok(Event::Text(text)) => {
                 if stack.is_empty()
@@ -163,7 +170,15 @@ pub fn parse_xml(document: &Document) -> XmlDocument {
                 break;
             }
             Ok(Event::End(_)) => {
-                if let Some(script) = stack.pop().and_then(|node| node.script)
+                let node = stack.pop();
+                if let Some(frame) = node
+                    .as_ref()
+                    .and_then(|node| node.frame)
+                    .and_then(|index| result.frames.get_mut(index))
+                {
+                    frame.end_line = line;
+                }
+                if let Some(script) = node.and_then(|node| node.script)
                     && !script.code.trim().is_empty()
                 {
                     result.order.push(XmlStep::Inline(result.scripts.len()));
@@ -199,10 +214,11 @@ pub fn parse_xml(document: &Document) -> XmlDocument {
 
 fn element(
     tag: &BytesStart<'_>,
-    parent: Option<&str>,
+    parent_node: Option<&Element>,
     line: usize,
     result: &mut XmlDocument,
 ) -> Element {
+    let parent = parent_node.and_then(|node| node.owner.as_deref());
     let tag_name = String::from_utf8_lossy(tag.local_name().as_ref()).into_owned();
     let mut attrs = std::collections::BTreeMap::new();
     for attr in tag.attributes() {
@@ -235,6 +251,12 @@ fn element(
             line,
         });
     }
+    if let Some(text) = attrs
+        .get("text")
+        .filter(|s| crate::analyzer::is_global_string(s))
+    {
+        result.text_globals.push(text.clone());
+    }
     let name = attrs.get("name").map(|name| match parent {
         Some(parent) => name.replace("$parent", parent),
         None => name.clone(),
@@ -248,17 +270,28 @@ fn element(
         });
     let inherits = list_attr(attrs.get("inherits"));
     let mixins = list_attr(attrs.get("mixin"));
+    let flag = |key| {
+        attrs
+            .get(key)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    };
+    let in_virtual = flag("virtual") || parent_node.is_some_and(|node| node.in_virtual);
+    let mut frame = None;
     if name.is_some() || parent_key.is_some() || !inherits.is_empty() || !mixins.is_empty() {
+        frame = Some(result.frames.len());
         result.frames.push(Frame {
             name,
             inherits,
             mixins,
             parent: parent.map(str::to_owned),
             parent_key,
-            virtual_template: attrs
-                .get("virtual")
-                .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1"),
+            virtual_template: in_virtual && !matches!(tag_name.as_str(), "Font" | "FontFamily"),
+            template_child: in_virtual
+                && !flag("virtual")
+                && !matches!(tag_name.as_str(), "Font" | "FontFamily"),
+            protected: flag("protected"),
             line,
+            end_line: line,
             tag: tag_name.clone(),
         });
     }
@@ -285,9 +318,11 @@ fn element(
         line_map: Vec::new(),
     });
     Element {
+        in_virtual,
         tag: tag_name,
         owner,
         script,
+        frame,
     }
 }
 

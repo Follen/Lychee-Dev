@@ -21,6 +21,26 @@ pub enum PlatformId {
     Modus,
 }
 
+impl PlatformId {
+    /// Wire `snake_case` name matching JSON serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Curseforge => "curseforge",
+            Self::Blackbox => "blackbox",
+            Self::Dd => "dd",
+            Self::Newbee => "newbee",
+            Self::Modus => "modus",
+        }
+    }
+}
+
+impl fmt::Display for PlatformId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Recorded mutation. Deletion is a separate transition on a verified operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +48,24 @@ pub enum Action {
     Upload,
     Create,
     Update,
+}
+
+impl Action {
+    /// Wire `snake_case` name matching JSON serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Create => "create",
+            Self::Update => "update",
+        }
+    }
+}
+
+impl fmt::Display for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Remote resource kind.
@@ -38,6 +76,25 @@ pub enum Resource {
     WeakAura,
     Backup,
     Project,
+}
+
+impl Resource {
+    /// Wire `snake_case` name matching JSON serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plugin => "plugin",
+            Self::WeakAura => "weak_aura",
+            Self::Backup => "backup",
+            Self::Project => "project",
+        }
+    }
+}
+
+impl fmt::Display for Resource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Project or game scope and optional preexisting resource identity.
@@ -52,13 +109,17 @@ pub struct Target {
 /// Local input for a single operation. Reuse its ID to recover the same operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = crate::metadata::request_schema)]
 pub struct PublishRequest {
     pub op_id: String,
     pub platform: PlatformId,
     pub action: Action,
     pub target: Target,
     pub artifact: Option<PathBuf>,
+    /// Reserved for backup downloads. Current publish actions reject a destination.
     pub backup_output: Option<PathBuf>,
+    /// Platform-specific fields. The `allOf` rules give the exact schema and an
+    /// example for each platform, resource and action.
     #[serde(default = "empty_metadata")]
     pub metadata: Value,
 }
@@ -123,10 +184,12 @@ pub struct Plan {
     pub remote_prerequisites: Vec<String>,
 }
 
-/// Durable lifecycle state.
+/// Lifecycle state. `Planned` is the result of a plan: validated locally and
+/// never written. Every journaled operation starts as `Persisted`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
+    Planned,
     Persisted,
     Submitted,
     Unknown,
@@ -204,7 +267,9 @@ impl Outcome {
         match self.operation.state {
             State::Rejected => ExitCode::ExternalOrBusinessFailure,
             State::Verified | State::Deleted => ExitCode::Complete,
-            State::Persisted | State::Submitted | State::Unknown => ExitCode::Pending,
+            State::Planned | State::Persisted | State::Submitted | State::Unknown => {
+                ExitCode::Pending
+            }
         }
         .as_u8()
     }
@@ -412,4 +477,42 @@ pub(crate) fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, PlatformId, Resource};
+
+    #[test]
+    fn enum_display_matches_serde_wire_names() {
+        for platform in [
+            PlatformId::Curseforge,
+            PlatformId::Blackbox,
+            PlatformId::Dd,
+            PlatformId::Newbee,
+            PlatformId::Modus,
+        ] {
+            assert_eq!(
+                platform.to_string(),
+                serde_json::to_value(platform).unwrap().as_str().unwrap()
+            );
+        }
+        for action in [Action::Upload, Action::Create, Action::Update] {
+            assert_eq!(
+                action.to_string(),
+                serde_json::to_value(action).unwrap().as_str().unwrap()
+            );
+        }
+        for resource in [
+            Resource::Plugin,
+            Resource::WeakAura,
+            Resource::Backup,
+            Resource::Project,
+        ] {
+            assert_eq!(
+                resource.to_string(),
+                serde_json::to_value(resource).unwrap().as_str().unwrap()
+            );
+        }
+    }
 }

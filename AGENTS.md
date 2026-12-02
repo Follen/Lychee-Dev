@@ -29,6 +29,19 @@
 - Honor combat, protected UI and secret-value boundaries.
 - Persist input intent before sending. Recover uncertain operations from their original record.
 
+## Automated Gates
+
+| Rule | Automated Gate |
+| --- | --- |
+| Three Markdown docs outside `.agents/skills/` | `contracts::minimal_md_gate` |
+| Product alias table matches `ProductCatalog::ALL` | `contracts::skill_product_table_matches_catalog` |
+| Command schemas, help text, examples, and dual features | `contracts::all_commands_have_valid_schemas` + `--no-default-features` |
+| Zero legacy `.lycheedev` directory paths | `contracts::legacy_directory_paths_are_absent` |
+| Release profile supports `sql.rs` `catch_unwind` | `contracts::release_profile_matches_unwind_requirement` |
+| Storage path helpers return `io::Result` (no `.expect`) | `contracts::core_storage_paths_avoid_expect` |
+| Source guard soundness & empty-TOC `--interface` error | `lychee-wow-lua` & `lychee-source` `audit_regressions` |
+| Live cleanup/dead-lock & Publish idempotency | `lychee-live` / `lychee-publish` tests + `scripts/verify-formal.ps1` (6 TLA+ models, 21 exit-12 mutations) |
+
 ## Handoff
 
 - Run `cargo build --workspace`, `cargo test --workspace` and
