@@ -156,6 +156,7 @@ impl Document {
                 if candidates.any(|v| v.definition != first.definition) {
                     return Err(Error::Invalid("ambiguous DBD layout"));
                 }
+                first.definition.validate()?;
                 return Ok(&first.definition);
             }
         }
@@ -176,6 +177,7 @@ impl Document {
                     if candidates.any(|v| v.definition != first.definition) {
                         return Err(Error::Invalid("ambiguous DBD build"));
                     }
+                    first.definition.validate()?;
                     return Ok(&first.definition);
                 }
             }
@@ -324,7 +326,6 @@ pub fn parse(text: &str) -> Result<Document> {
         {
             in_columns = false;
             if !variant.definition.fields.is_empty() {
-                variant.definition.validate()?;
                 variants.push(Variant {
                     layouts: std::mem::take(&mut variant.layouts),
                     builds: std::mem::take(&mut variant.builds),
@@ -366,7 +367,9 @@ pub fn parse(text: &str) -> Result<Document> {
     if in_columns {
         return Err(Error::Invalid("missing DBD layout"));
     }
-    variant.definition.validate()?;
+    if variant.definition.fields.is_empty() {
+        return Err(Error::Invalid("DBD definition"));
+    }
     variants.push(variant);
     Ok(Document { variants })
 }

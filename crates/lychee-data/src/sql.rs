@@ -61,7 +61,7 @@ use datafusion_sql::{
     planner::{ContextProvider, SqlToRel},
     sqlparser::ast::{self, SetExpr, Visit, Visitor, visit_expressions_mut},
 };
-use futures::{FutureExt, StreamExt, stream};
+use futures::{StreamExt, stream};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -70,25 +70,22 @@ use std::{
     fmt,
     io::Write,
     ops::ControlFlow,
-    panic::{AssertUnwindSafe, panic_any, resume_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 type DfResult<T> = datafusion_common::Result<T>;
 
-/// Bounded DataFusion reservations. A refused infallible reservation unwinds before charging.
+/// Tracks outstanding reservations and remembers if infallible growth exceeded the query budget.
 #[derive(Debug)]
 pub struct StrictMemoryPool {
     cap: usize,
     used: AtomicUsize,
+    exceeded: AtomicBool,
 }
-
-#[derive(Debug)]
-struct MemoryCapExceeded;
 
 impl StrictMemoryPool {
     /// Set the maximum number of outstanding reservation bytes.
@@ -96,7 +93,13 @@ impl StrictMemoryPool {
         Self {
             cap,
             used: AtomicUsize::new(0),
+            exceeded: AtomicBool::new(false),
         }
+    }
+
+    /// Whether any infallible reservation has crossed the cap during this query.
+    pub fn exceeded(&self) -> bool {
+        self.exceeded.load(Ordering::Acquire)
     }
 }
 
@@ -111,9 +114,14 @@ impl MemoryPool for StrictMemoryPool {
         "lychee-strict"
     }
 
-    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
-        if self.try_grow(reservation, additional).is_err() {
-            panic_any(MemoryCapExceeded);
+    fn grow(&self, _reservation: &MemoryReservation, additional: usize) {
+        let prior = self
+            .used
+            .update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.saturating_add(additional)
+            });
+        if additional > self.cap.saturating_sub(prior) {
+            self.exceeded.store(true, Ordering::Release);
         }
     }
 
@@ -128,6 +136,9 @@ impl MemoryPool for StrictMemoryPool {
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DfResult<()> {
         self.used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                if self.exceeded() {
+                    return None;
+                }
                 used.checked_add(additional)
                     .filter(|&size| size <= self.cap)
             })
@@ -341,16 +352,12 @@ impl Engine {
 
     /// Parse, validate, optimize and execute one SELECT or EXPLAIN.
     pub async fn query(&self, query: &Query) -> Result<Output> {
-        self.execute(query, None, false)
-            .await
-            .map(|(result, _)| result)
+        self.run(query, None, false).await.map(|(result, _)| result)
     }
 
     /// Execute one SELECT or EXPLAIN and include full per-section encrypted gap details in scan reports.
     pub async fn query_with_gaps(&self, query: &Query) -> Result<Output> {
-        self.execute(query, None, true)
-            .await
-            .map(|(result, _)| result)
+        self.run(query, None, true).await.map(|(result, _)| result)
     }
 
     /// Execute and write each batch as it arrives. JSONL ends only on success.
@@ -360,32 +367,11 @@ impl Engine {
         format: StreamFormat,
         mut writer: impl Write,
     ) -> Result<StreamSummary> {
-        let (result, rows) = self
-            .execute(query, Some((format, &mut writer)), false)
-            .await?;
+        let (result, rows) = self.run(query, Some((format, &mut writer)), false).await?;
         Ok(StreamSummary {
             rows,
             scans: result.scans,
         })
-    }
-
-    async fn execute(
-        &self,
-        query: &Query,
-        delivery: Option<(StreamFormat, &mut dyn Write)>,
-        include_gaps: bool,
-    ) -> Result<(Output, usize)> {
-        if query.text.len() > 256 << 10 || query.memory_bytes == 0 {
-            return Err(Error::Limit("SQL query"));
-        }
-        match AssertUnwindSafe(self.run(query, delivery, include_gaps))
-            .catch_unwind()
-            .await
-        {
-            Ok(result) => result,
-            Err(panic) if panic.is::<MemoryCapExceeded>() => Err(Error::Limit("SQL reservations")),
-            Err(panic) => resume_unwind(panic),
-        }
     }
 
     async fn run(
@@ -394,6 +380,9 @@ impl Engine {
         mut delivery: Option<(StreamFormat, &mut dyn Write)>,
         include_gaps: bool,
     ) -> Result<(Output, usize)> {
+        if query.text.len() > 256 << 10 || query.memory_bytes == 0 {
+            return Err(Error::Limit("SQL query"));
+        }
         let context = Planner {
             catalog: &self.catalog,
             default_effective: self.default_effective,
@@ -482,9 +471,10 @@ impl Engine {
         stores
             .deregister_store(ObjectStoreUrl::local_filesystem().as_ref())
             .map_err(sql_error)?;
+        let pool = Arc::new(StrictMemoryPool::new(query.memory_bytes));
         let runtime = RuntimeEnvBuilder::new()
             .with_object_store_registry(stores)
-            .with_memory_pool(Arc::new(StrictMemoryPool::new(query.memory_bytes)))
+            .with_memory_pool(pool.clone())
             .with_disk_manager_builder(
                 DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
             )
@@ -512,6 +502,9 @@ impl Engine {
             stream_begin(*writer, *format, &schema)?;
         }
         while let Some(batch) = output.next().await {
+            if pool.exceeded() {
+                return Err(Error::Limit("SQL reservations"));
+            }
             let batch = batch.map_err(sql_error)?;
             if batch.num_rows() > query.max_rows - rows {
                 return Err(Error::Limit("SQL result rows"));
@@ -547,6 +540,9 @@ impl Engine {
                     b.scan.limit,
                 ))
         });
+        if pool.exceeded() {
+            return Err(Error::Limit("SQL reservations"));
+        }
         if let Some((format, writer)) = delivery {
             stream_end(writer, format, rows, &scans)?;
         }

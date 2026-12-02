@@ -224,6 +224,23 @@ fn dbd_layout_overrides_build_and_keeps_array_and_relation_types() {
 }
 
 #[test]
+fn dbd_validates_only_the_selected_layout() {
+    let doc = dbd::parse(concat!(
+        "COLUMNS\nuint ID\nfloat Legacy\n",
+        "LAYOUT 11111111\nBUILD 7.3.2.25549\n$id$ID\n$noninline,relation$Legacy\n",
+        "LAYOUT 22222222\n$id$ID\n",
+    ))
+    .unwrap();
+    assert_eq!(doc.select(Some(0x22222222), None).unwrap().fields.len(), 1);
+    for (layout, build) in [(Some(0x11111111), None), (None, Some("7.3.2.25549"))] {
+        assert!(matches!(
+            doc.select(layout, build),
+            Err(Error::Invalid("DBD field definition"))
+        ));
+    }
+}
+
+#[test]
 fn avi_maps_vp9_track_after_audio_and_uses_stream_rate() {
     let mut video = [0; 56];
     video[..8].copy_from_slice(b"vidsVP90");

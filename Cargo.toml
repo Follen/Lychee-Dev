@@ -46,4 +46,4 @@ opt-level = "s"
 lto = true
 strip = "symbols"
 codegen-units = 1
-panic = "unwind"
+panic = "abort"

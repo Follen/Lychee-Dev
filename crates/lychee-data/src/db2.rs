@@ -1,6 +1,6 @@
 //! WDC3–WDC5 indexing and direct projected Arrow decoding.
 
-use crate::binary::{Cursor, cstr, product, range, u16, u32, u64};
+use crate::binary::{Cursor, cstr_lossy, product, range, u16, u32, u64};
 use crate::{
     Error, Result,
     dbd::{Definition, Field, Kind},
@@ -18,6 +18,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     io::Write,
     ops::Range,
@@ -229,13 +230,29 @@ struct Location {
     relation: Option<u32>,
 }
 
+#[derive(Debug)]
+enum Rows {
+    Keyed(BTreeMap<u32, Location>),
+    Unkeyed(Vec<Location>),
+}
+
+impl Rows {
+    fn len(&self) -> usize {
+        match self {
+            Self::Keyed(rows) => rows.len(),
+            Self::Unkeyed(rows) => rows.len(),
+        }
+    }
+}
+
 /// Indexed DB2 binary. Field values are decoded only when requested.
 #[derive(Debug)]
 pub struct Db2 {
     bytes: Bytes,
     meta: Metadata,
     fields: Vec<Storage>,
-    rows: BTreeMap<u32, Location>,
+    rows: Rows,
+    has_relations: bool,
     strings: Vec<Strings>,
     sparse: bool,
 }
@@ -388,7 +405,8 @@ pub fn parse_available(bytes: Bytes, unavailable: &[crate::blte::Gap]) -> Result
         bytes: bytes.clone(),
         meta,
         fields,
-        rows: BTreeMap::new(),
+        rows: Rows::Keyed(BTreeMap::new()),
+        has_relations: word(48)? > 0 || sections.iter().any(|s| s.relation_bytes > 0),
         strings: Vec::new(),
         sparse,
     };
@@ -465,6 +483,7 @@ impl Index<'_> {
         // Client-produced, already zeroed WDC data also identifies unavailable sections.
         let missing_key = missing_key.or_else(|| {
             (section.key != 0
+                && section.start < self.previous_end
                 && bytes[section.start..self.previous_end]
                     .iter()
                     .all(|&b| b == 0))
@@ -497,7 +516,24 @@ impl Index<'_> {
         if sparse && !id_data.is_empty() && words(id_data) != listed {
             return Err(Error::Invalid("WDC sparse ID list differs from offset map"));
         }
-        let mut ids = Vec::with_capacity(section.rows);
+        let section_base = self.db.rows.len();
+        let zero_list = !listed.is_empty() && listed.iter().all(|&id| id == 0);
+        if section.rows > 1
+            && zero_list
+            && !relations.is_empty()
+            && copy_data.is_empty()
+            && !self.relation_by_id
+            && matches!(&self.db.rows, Rows::Keyed(rows) if rows.is_empty())
+        {
+            self.db.rows = Rows::Unkeyed(Vec::with_capacity(section.rows));
+        }
+        if matches!(self.db.rows, Rows::Unkeyed(_)) && section.rows > 0 && !zero_list {
+            return Err(Error::Invalid("mixed keyed and unkeyed WDC rows"));
+        }
+        let mut ids = match &self.db.rows {
+            Rows::Keyed(_) => Vec::with_capacity(section.rows),
+            Rows::Unkeyed(_) => Vec::new(),
+        };
         let mut extents = Vec::new();
         for i in 0..section.rows {
             let span = if sparse {
@@ -533,10 +569,15 @@ impl Index<'_> {
                 ordinal: self.ordinal + i,
                 relation: None,
             };
-            if self.db.rows.insert(id, row).is_some() {
-                return Err(Error::Invalid("duplicate WDC ID"));
+            match &mut self.db.rows {
+                Rows::Keyed(rows) => {
+                    if rows.insert(id, row).is_some() {
+                        return Err(Error::Invalid("duplicate WDC ID"));
+                    }
+                    ids.push(id);
+                }
+                Rows::Unkeyed(rows) => rows.push(row),
             }
-            ids.push(id);
         }
         extents.sort_by_key(|span| span.start);
         if extents
@@ -552,18 +593,19 @@ impl Index<'_> {
             }
             for rel in relations[12..].as_chunks::<8>().0 {
                 let index = u32(rel, 4)?;
-                let id = if self.relation_by_id {
-                    index
-                } else {
-                    *ids.get(index as usize)
-                        .ok_or(Error::Invalid("WDC relation ordinal"))?
-                };
-                let row = self
-                    .db
-                    .rows
-                    .get_mut(&id)
-                    .filter(|row| row.ordinal >= self.ordinal)
-                    .ok_or(Error::Invalid("WDC relation row"))?;
+                let row = match &mut self.db.rows {
+                    Rows::Unkeyed(rows) => rows[section_base..].get_mut(index as usize),
+                    Rows::Keyed(rows) => {
+                        let id = if self.relation_by_id {
+                            index
+                        } else {
+                            *ids.get(index as usize)
+                                .ok_or(Error::Invalid("WDC relation ordinal"))?
+                        };
+                        rows.get_mut(&id).filter(|row| row.ordinal >= self.ordinal)
+                    }
+                }
+                .ok_or(Error::Invalid("WDC relation row"))?;
                 // Copy rows can repeat the source ordinal and its parent.
                 let parent = u32(rel, 0)?;
                 if row
@@ -594,11 +636,13 @@ fn words(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn resolve_copies(
-    rows: &mut BTreeMap<u32, Location>,
-    copies: BTreeMap<u32, u32>,
-    gaps: &[Gap],
-) -> Result<()> {
+fn resolve_copies(rows: &mut Rows, copies: BTreeMap<u32, u32>, gaps: &[Gap]) -> Result<()> {
+    if copies.is_empty() {
+        return Ok(());
+    }
+    let Rows::Keyed(rows) = rows else {
+        return Err(Error::Invalid("WDC copies require keyed rows"));
+    };
     if copies.keys().any(|key| rows.contains_key(key)) {
         return Err(Error::Invalid("duplicate WDC copy target"));
     }
@@ -634,13 +678,13 @@ fn resolve_copies(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Cell<'a> {
     Null,
     Int(i64),
     Uint(u64),
     Float(f64),
-    Text(&'a str),
+    Text(Cow<'a, str>),
 }
 
 impl Cell<'_> {
@@ -650,7 +694,7 @@ impl Cell<'_> {
             Self::Int(n) => value.as_i64() == Some(n),
             Self::Uint(n) => value.as_u64() == Some(n),
             Self::Float(n) => value.as_f64() == Some(n),
-            Self::Text(text) => value.as_str() == Some(text),
+            Self::Text(text) => value.as_str() == Some(text.as_ref()),
         }
     }
 
@@ -754,7 +798,19 @@ impl Db2 {
                 })
             })
             .collect();
-        if next != self.meta.field_count && next != self.fields.len() {
+        let noninline_relations = definition
+            .fields
+            .iter()
+            .filter(|f| !f.inline && f.relation)
+            .count();
+        let sectionless_zero_width_relations = self.strings.is_empty()
+            && self
+                .fields
+                .get(next..)
+                .is_some_and(|tail| tail.iter().all(|f| f.bits == 0));
+        let counts_relations = next + noninline_relations == self.meta.field_count
+            && (self.has_relations || sectionless_zero_width_relations);
+        if next != self.meta.field_count && next != self.fields.len() && !counts_relations {
             return Err(Error::Invalid("DBD and WDC field counts disagree"));
         }
         Ok(Table {
@@ -765,9 +821,9 @@ impl Db2 {
         })
     }
 
-    fn text(&self, row: &Location, offset: usize, pointer: u64) -> Result<&str> {
+    fn text(&self, row: &Location, offset: usize, pointer: u64) -> Result<Cow<'_, str>> {
         if pointer == 0 {
-            return Ok("");
+            return Ok(Cow::Borrowed(""));
         }
         let row_start =
             (row.ordinal as i64 - self.meta.physical_row_count as i64) * self.meta.stride as i64;
@@ -788,7 +844,7 @@ impl Db2 {
             ));
         }
         let start = strings.file.end - (strings.virtual_end - target);
-        cstr(&self.bytes[start..strings.file.end])
+        cstr_lossy(&self.bytes[start..strings.file.end])
     }
 }
 
@@ -945,7 +1001,29 @@ impl Table {
         ids: Option<&[u64]>,
         effective: bool,
     ) -> Box<dyn Iterator<Item = (u64, Row<'a>)> + 'a> {
-        let base = &self.db.rows;
+        let base = match &self.db.rows {
+            Rows::Keyed(base) => base,
+            Rows::Unkeyed(rows) => {
+                const UNKEYED_ROW_ID: u64 = 0;
+                let include_unkeyed_group = ids.is_none_or(|ids| ids.contains(&UNKEYED_ROW_ID));
+                let replaced_by_patch = effective && self.overlay.get(UNKEYED_ROW_ID).is_some();
+                let base = if include_unkeyed_group && !replaced_by_patch {
+                    rows.as_slice()
+                } else {
+                    &[]
+                };
+                let base = base.iter().map(|row| (UNKEYED_ROW_ID, Row::Base(row)));
+                if !effective {
+                    return Box::new(base);
+                }
+                let selected = ids.map(|ids| ids.iter().copied().collect::<BTreeSet<_>>());
+                let patches = self
+                    .overlay
+                    .merge_with(std::iter::empty(), Row::Patch)
+                    .filter(move |(id, _)| selected.as_ref().is_none_or(|ids| ids.contains(id)));
+                return Box::new(base.chain(patches));
+            }
+        };
         if let Some(ids) = ids {
             let ids: BTreeSet<_> = ids.iter().copied().collect();
             return Box::new(
@@ -966,7 +1044,12 @@ impl Table {
         if effective && let Some(patch) = self.overlay.get(id) {
             return patch.map(Row::Patch);
         }
-        self.db.rows.get(&u32::try_from(id).ok()?).map(Row::Base)
+        match &self.db.rows {
+            Rows::Keyed(rows) => rows.get(&u32::try_from(id).ok()?),
+            Rows::Unkeyed(rows) if id == 0 => rows.first(),
+            Rows::Unkeyed(_) => None,
+        }
+        .map(Row::Base)
     }
 
     fn cells(
@@ -1080,10 +1163,7 @@ impl Table {
                         .checked_add(product(len + 1, 8)?)
                         .ok_or(Error::Invalid("WDC sparse string size"))?;
                     if index == wanted {
-                        emit(Cell::Text(
-                            std::str::from_utf8(&rest[..len])
-                                .map_err(|_| Error::Invalid("WDC sparse UTF-8"))?,
-                        ))?;
+                        emit(Cell::Text(String::from_utf8_lossy(&rest[..len])))?;
                     }
                 }
             } else {
@@ -1303,10 +1383,11 @@ fn numeric(field: &Field, raw: u64, bits: usize) -> Result<Cell<'static>> {
         }
         Kind::Float => {
             let value = f64::from(f32::from_bits(raw as u32));
-            if !value.is_finite() {
-                return Err(Error::Invalid("nonfinite WDC float"));
+            if value.is_finite() {
+                Cell::Float(value)
+            } else {
+                Cell::Null
             }
-            Cell::Float(value)
         }
         Kind::String | Kind::Locstring => return Err(Error::Invalid("numeric WDC field kind")),
     })
@@ -1329,7 +1410,7 @@ fn json_cell(value: &Value, kind: Kind) -> Result<Cell<'_>> {
             .as_f64()
             .or_else(|| value.as_str()?.parse().ok())
             .map(Cell::Float),
-        Kind::String | Kind::Locstring => value.as_str().map(Cell::Text),
+        Kind::String | Kind::Locstring => value.as_str().map(|s| Cell::Text(Cow::Borrowed(s))),
     };
     cell.ok_or(Error::Invalid("hotfix cell type"))
 }

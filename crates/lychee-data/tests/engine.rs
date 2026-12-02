@@ -6,7 +6,6 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    panic::AssertUnwindSafe,
     sync::Arc,
 };
 
@@ -85,6 +84,191 @@ fn bind(bytes: Bytes, dbd: &str) -> db2::Table {
         .select(Some(table.metadata().layout_hash), None)
         .unwrap();
     table.bind(def.clone()).unwrap()
+}
+
+fn fixed_wdc5(rows: &[&[u32]]) -> Vec<u8> {
+    let mut bytes = fixed(rows, &[]).to_vec();
+    let start = bytes.len() - rows.len() * rows[0].len() * 4 + 132;
+    bytes.splice(4..4, [0; 132]);
+    bytes[..4].copy_from_slice(b"WDC5");
+    put(&mut bytes, 132 + 80, start as u32);
+    bytes
+}
+
+#[test]
+fn wdc5_all_zero_listed_ids_keep_rows_and_section_relations() {
+    let mut bytes = fixed_wdc5(&[&[10], &[11]]);
+    let h = 136;
+    let section = h + 68;
+    put(&mut bytes, h + 36, 4);
+    put(&mut bytes, h + 48, 1);
+    put(&mut bytes, h + 64, 2);
+    put(&mut bytes, section + 24, 8);
+    put(&mut bytes, section + 28, 28);
+    let start = bytes.len() - 8 + 40;
+    put(&mut bytes, section + 8, start as u32);
+    let header = bytes[section..section + 40].to_vec();
+    bytes.splice(section..section, header);
+    let id_list = bytes.len();
+    for word in [0_u32, 0, 2, 21, 22, 22, 1, 21, 0] {
+        bytes.extend(word.to_le_bytes());
+    }
+    let second_start = bytes.len() as u32;
+    put(&mut bytes, section + 40 + 8, second_start);
+    put(&mut bytes, h, 4);
+    for word in [12_u32, 13, 0, 0, 2, 23, 24, 24, 1, 23, 0] {
+        bytes.extend(word.to_le_bytes());
+    }
+    let definition =
+        "COLUMNS\nuint Value\nuint Parent\nLAYOUT AABBCCDD\nValue\n$noninline,relation$Parent";
+    let mut table = bind(bytes.clone().into(), definition);
+    assert_eq!(table.metadata().row_count, 4);
+    assert_eq!(table.row(0, false).unwrap().unwrap()["Parent"], 21);
+    let values = |table: &db2::Table, ids, effective| {
+        let (batch, _) = table
+            .scan(
+                &db2::Scan {
+                    ids,
+                    ..Default::default()
+                },
+                effective,
+            )
+            .unwrap();
+        (0..2)
+            .map(|i| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>()
+    };
+    for ids in [None, Some(vec![0, 0])] {
+        assert_eq!(
+            values(&table, ids, false),
+            [vec![10, 11, 12, 13], vec![21, 22, 23, 24]]
+        );
+    }
+    assert!(values(&table, Some(vec![1]), false)[0].is_empty());
+    let mut overlay = hotfix::Overlay::default();
+    overlay.apply(
+        7,
+        hotfix::Patch::Valid(json!({"Value":17,"Parent":27}).as_object().unwrap().clone()),
+    );
+    table.set_overlay(overlay.clone());
+    assert_eq!(values(&table, None, true)[0], [10, 11, 12, 13, 17]);
+    overlay.apply(0, hotfix::Patch::Removed);
+    table.set_overlay(overlay);
+    assert_eq!(values(&table, Some(vec![7, 0]), true)[0], [17]);
+    for offset in [id_list, id_list + 4] {
+        put(&mut bytes, offset, 42);
+    }
+    assert!(matches!(
+        db2::parse(bytes.into()),
+        Err(Error::Invalid("duplicate WDC ID"))
+    ));
+}
+
+#[test]
+fn wdc5_header_field_count_can_include_a_noninline_relation() {
+    let definition = "COLUMNS\nuint ID\nuint Value\nuint Parent\nLAYOUT AABBCCDD\n$id$ID\nValue\n$noninline,relation$Parent";
+    let mut bytes = fixed_wdc5(&[&[7, 12, 0]]);
+    put(&mut bytes, 136 + 48, 1);
+    put(&mut bytes, 132 + 100, 20);
+    for word in [1_u32, 9, 9, 9, 0] {
+        bytes.extend(word.to_le_bytes());
+    }
+    assert_eq!(
+        Value::Object(
+            bind(bytes.into(), definition)
+                .row(7, false)
+                .unwrap()
+                .unwrap()
+        ),
+        json!({"ID":7,"Value":12,"Parent":9})
+    );
+}
+
+#[test]
+fn sectionless_wdc5_can_count_a_zero_width_relation_without_lookup_data() {
+    let definition = "COLUMNS\nfloat Point\nuint ID\nuint Parent\nLAYOUT 2D47B58D\nPoint[3]\n$id$ID\n$noninline,relation$Parent";
+    let mut bytes = vec![0; 216];
+    bytes[..4].copy_from_slice(b"WDC5");
+    for (offset, value) in [(4, 3), (8, 12), (20, 0x2D47B58D), (40, 3)] {
+        put(&mut bytes, 136 + offset, value);
+    }
+    // The ID and relationship both have zero width at the end of the 12-byte stride.
+    for at in [208, 212] {
+        put(&mut bytes, at, (12 << 16) | 32);
+    }
+    let table = bind(bytes.clone().into(), definition);
+    assert_eq!(
+        table
+            .scan(&db2::Scan::default(), false)
+            .unwrap()
+            .0
+            .num_rows(),
+        0
+    );
+
+    put(&mut bytes, 212, 12 << 16);
+    let db = db2::parse(bytes.into()).unwrap();
+    assert!(matches!(
+        db.bind(table.definition().clone()),
+        Err(Error::Invalid("DBD and WDC field counts disagree"))
+    ));
+}
+
+#[test]
+fn wdc_fixed_string_replaces_invalid_utf8_and_requires_terminator() {
+    let def = "COLUMNS\nuint ID\nstring Script\nLAYOUT AABBCCDD\n$id$ID\nScript";
+    let mut bytes = fixed(&[&[7, 4]], &[]).to_vec();
+    let script = b"-- before\x97after\0";
+    put(&mut bytes, 88, script.len() as u32);
+    bytes.extend(script);
+    assert_eq!(
+        bind(bytes.clone().into(), def)
+            .row(7, false)
+            .unwrap()
+            .unwrap()["Script"],
+        "-- before\u{fffd}after"
+    );
+    *bytes.last_mut().unwrap() = b'!';
+    assert!(bind(bytes.into(), def).row(7, false).is_err());
+}
+
+#[test]
+fn wdc_nonfinite_floats_decode_as_null() {
+    let def = "COLUMNS\nuint ID\nfloat Value\nLAYOUT AABBCCDD\n$id$ID\nValue";
+    let rows = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5].map(f32::to_bits);
+    let table = bind(
+        fixed(
+            &[&[1, rows[0]], &[2, rows[1]], &[3, rows[2]], &[4, rows[3]]],
+            &[],
+        ),
+        def,
+    );
+    for id in 1..=3 {
+        assert_eq!(table.row(id, false).unwrap().unwrap()["Value"], Value::Null);
+    }
+    assert_eq!(table.row(4, false).unwrap().unwrap()["Value"], 0.5);
+}
+
+#[test]
+fn empty_keyed_section_has_no_encrypted_gap() {
+    let mut bytes = fixed_wdc5(&[&[1]]);
+    put(&mut bytes, 136, 0);
+    put(&mut bytes, 132 + 84, 0);
+    put(&mut bytes, 132 + 72, 1);
+    // The four trailing bytes now hold the encrypted ID count, followed by an empty section.
+    let end = bytes.len();
+    put(&mut bytes, end - 4, 0);
+    put(&mut bytes, 132 + 80, end as u32);
+    let db = db2::parse(bytes.into()).unwrap();
+    assert!(db.metadata().gaps.is_empty());
 }
 
 fn catalog() -> Arc<graph::Catalog> {
@@ -283,13 +467,18 @@ async fn read_only_and_fuzzy_hints() {
 
 #[test]
 fn strict_pool_rejects_both_growth_paths() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(sql::StrictMemoryPool::new(17));
-    let reserve = MemoryConsumer::new("probe").register(&pool);
+    let pool = Arc::new(sql::StrictMemoryPool::new(17));
+    let shared: Arc<dyn MemoryPool> = pool.clone();
+    let reserve = MemoryConsumer::new("probe").register(&shared);
     reserve.try_grow(17).unwrap();
     assert!(reserve.try_grow(1).is_err());
-    assert!(std::panic::catch_unwind(AssertUnwindSafe(|| pool.grow(&reserve, 1))).is_err());
-    assert_eq!(pool.reserved(), 17);
-    assert_eq!(reserve.size(), 17);
+    assert!(!pool.exceeded());
+    reserve.grow(1);
+    assert!(pool.exceeded());
+    assert_eq!(pool.reserved(), 18);
+    assert_eq!(reserve.size(), 18);
+    reserve.shrink(2);
+    assert!(reserve.try_grow(1).is_err());
     drop(reserve);
     assert_eq!(pool.reserved(), 0);
 }
@@ -612,10 +801,16 @@ fn wdc_sparse_relation_strings_and_version_five_gap() {
     for word in [45_u32, 1, 19, 19, 19, 45] {
         bytes.extend(word.to_le_bytes());
     }
-    let table = bind(bytes.into(), DEF);
+    let table = bind(bytes.clone().into(), DEF);
     assert_eq!(
         Value::Object(table.row(45, false).unwrap().unwrap()),
         json!({"ID":45,"Label":"Apple","Value":-12,"Parent":19})
+    );
+    bytes[start + 3] = 0x97;
+    let table = bind(bytes.into(), DEF);
+    assert_eq!(
+        Value::Object(table.row(45, false).unwrap().unwrap()),
+        json!({"ID":45,"Label":"App\u{fffd}e","Value":-12,"Parent":19})
     );
 
     let mut bytes = fixed(&[&[1, 4]], &[]).to_vec();
@@ -1414,8 +1609,7 @@ async fn graph_supports_table_qualified_columns_truncated_reason_and_meta_table_
     assert!(names.contains("map"), "{names}");
 }
 
-#[tokio::test]
-async fn sort_over_limit_returns_limit() {
+fn sort_with_tight_budget() -> (sql::Engine, sql::Query) {
     let records: Vec<_> = (1..=1024).map(|id| [id, 1025 - id]).collect();
     let rows: Vec<_> = records.iter().map(|row| row.as_slice()).collect();
     let mut catalog = graph::Catalog::default();
@@ -1428,6 +1622,12 @@ async fn sort_over_limit_returns_limit() {
         memory_bytes: 10_000,
         ..Default::default()
     };
+    (engine, query)
+}
+
+#[tokio::test]
+async fn sort_over_limit_returns_limit() {
+    let (engine, query) = sort_with_tight_budget();
     let unsorted = sql::Query {
         text: "SELECT Value FROM Kind".into(),
         ..query.clone()
@@ -1435,6 +1635,26 @@ async fn sort_over_limit_returns_limit() {
     engine.query(&unsorted).await.unwrap();
     let result = engine.query(&query).await;
     assert!(matches!(result, Err(Error::Limit(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn streaming_sort_reports_the_memory_limit_before_delivering_rows() {
+    let (engine, query) = sort_with_tight_budget();
+    let mut output = Vec::new();
+    let result = engine
+        .stream(&query, sql::StreamFormat::Jsonl, &mut output)
+        .await;
+    assert!(
+        matches!(result, Err(Error::Limit("SQL reservations"))),
+        "{result:?}"
+    );
+    let frames: Vec<Value> = output
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["type"], "begin");
 }
 
 #[tokio::test]
@@ -1580,4 +1800,60 @@ fn csv_export_preserves_existing_file_on_format_error() {
     ));
     assert_eq!(std::fs::read(path).unwrap(), b"original\r\n");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn wdc5_bind_rejects_dbd_with_more_inline_fields_than_header() {
+    let mut bytes = vec![0; 216];
+    bytes[..4].copy_from_slice(b"WDC5");
+    for (offset, value) in [(4, 3), (8, 12), (20, 0x2D47_B58Du32), (40, 3)] {
+        bytes[136 + offset..140 + offset].copy_from_slice(&value.to_le_bytes());
+    }
+    for at in [208, 212] {
+        bytes[at..at + 4].copy_from_slice(&((12u32 << 16) | 32).to_le_bytes());
+    }
+    let db = db2::parse(Bytes::from(bytes)).unwrap();
+    let doc = dbd::parse(
+        "COLUMNS\nuint ID\nuint A\nuint B\nuint C\nLAYOUT 2D47B58D\n$id$ID\nA\nB\nC\n",
+    )
+    .unwrap();
+    let definition = doc
+        .select(Some(db.metadata().layout_hash), None)
+        .unwrap()
+        .clone();
+    assert!(matches!(
+        db.bind(definition),
+        Err(Error::Invalid("DBD and WDC field counts disagree"))
+    ));
+}
+
+#[test]
+fn wdc3_rejects_duplicate_zero_ids_without_relations() {
+    let mut bytes = vec![0; 112 + 2 * 28];
+    bytes[..4].copy_from_slice(b"WDC3");
+    let start = bytes.len() as u32;
+    for (offset, value) in [
+        (4, 2u32),
+        (8, 2),
+        (12, 8),
+        (24, 0xAABB_CCDD),
+        (40, 4),
+        (44, 2),
+        (56, 48),
+        (68, 1),
+        (80, start),
+        (84, 2),
+        (96, 8),
+        (120, 32 << 16),
+        (144, (32 << 16) | 32),
+    ] {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for word in [11u32, 12, 13, 14, 0, 0] {
+        bytes.extend(word.to_le_bytes());
+    }
+    assert!(matches!(
+        db2::parse(Bytes::from(bytes)),
+        Err(Error::Invalid("duplicate WDC ID"))
+    ));
 }
