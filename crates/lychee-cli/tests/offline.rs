@@ -731,6 +731,30 @@ fn pinned_source_commands_execute_against_bare_repository() {
     );
     assert!(verbose["analysis"].is_object());
 
+    fs::write(
+        cwd.join("Example/Example.lua"),
+        "print(UNKNOWN_ADDON_GLOBAL)",
+    )
+    .unwrap();
+    let args = [
+        "source",
+        "validate",
+        "--addon",
+        "Example",
+        "--snapshot",
+        "new.index",
+        "--product",
+        "retail",
+    ];
+    for (extra, status, severity) in [(None, 0, 3), (Some("--strict-globals"), 5, 1)] {
+        let arguments: Vec<_> = args.into_iter().chain(extra).collect();
+        let result = cli(cwd, &arguments, status);
+        let diag = &result["data"]["diagnostics"][0];
+        assert_eq!(diag["code"], "undefined-global");
+        assert_eq!(diag["severity"], severity);
+        assert!(result["data"]["issues"].as_array().unwrap().is_empty());
+    }
+
     // Failing addon validation exits 5 while still returning the full Validation payload.
     fs::create_dir(cwd.join("Broken")).unwrap();
     fs::write(

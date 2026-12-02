@@ -111,6 +111,8 @@ fn parse_dependencies(mut value: &str, line: usize, entries: &mut Vec<Load>) {
 pub struct LoadContext {
     pub family: String,
     pub game: String,
+    #[serde(default)]
+    pub text_locale: String,
 }
 
 impl From<ProductId> for LoadContext {
@@ -126,6 +128,7 @@ impl From<ProductId> for LoadContext {
         Self {
             family: family.into(),
             game: game.into(),
+            text_locale: "enUS".into(),
         }
     }
 }
@@ -172,7 +175,12 @@ impl LoadContext {
                 (matched || (!unknown && !tags.is_empty()))
                     .then_some(matched != key.eq_ignore_ascii_case("excludeloadgametype"))
             }
-            "allowloadtextlocale" => Some(true),
+            "allowloadtextlocale" => Some(
+                self.text_locale.is_empty()
+                    || value
+                        .split(|c: char| c == ',' || c.is_whitespace())
+                        .any(|tag| tag.eq_ignore_ascii_case(&self.text_locale)),
+            ),
             "allowloadenvironment" => match value.trim().to_ascii_lowercase().as_str() {
                 "global" | "all" => Some(true),
                 _ => None,
@@ -217,7 +225,12 @@ impl LoadContext {
             path = prefix.trim_end();
         }
         let mut path = path.to_owned();
-        for (placeholder, value) in [("[Family]", &self.family), ("[Game]", &self.game)] {
+        for (placeholder, value) in [
+            ("[Family]", &self.family),
+            ("[Game]", &self.game),
+            ("[TextLocale]", &self.text_locale),
+            ("[AudioLocale]", &self.text_locale),
+        ] {
             if path.contains(placeholder) && !value.is_empty() {
                 path = path.replace(placeholder, value);
             }
@@ -289,8 +302,24 @@ pub fn relative_path(owner: &str, requested: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// Resolve a manifest entry, preferring the including XML's directory when nested.
+pub fn resolve_load_path(
+    owner: &str,
+    manifest: &str,
+    requested: &str,
+    exists: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let local = relative_path(owner, requested);
+    if owner == manifest || local.as_deref().is_some_and(&exists) {
+        return local;
+    }
+    relative_path(manifest, requested)
+        .filter(|path| exists(path))
+        .or(local)
+}
+
 enum Work {
-    Load(LoadTrace),
+    Load(LoadTrace, String),
     Finish(String),
     Inline { path: String, script: usize },
 }
@@ -324,15 +353,18 @@ pub fn load_closure(
     }
     let mut result = LoadClosure::default();
     let (mut active, mut seen) = (BTreeSet::new(), BTreeSet::new());
-    let mut work = vec![Work::Load(LoadTrace {
-        from: String::new(),
-        line: 1,
-        requested: root.into(),
-        target: root.into(),
-        status: LoadStatus::Loaded,
-    })];
+    let mut work = vec![Work::Load(
+        LoadTrace {
+            from: String::new(),
+            line: 1,
+            requested: root.into(),
+            target: root.into(),
+            status: LoadStatus::Loaded,
+        },
+        root.into(),
+    )];
     while let Some(item) = work.pop() {
-        let mut trace = match item {
+        let (mut trace, manifest) = match item {
             Work::Finish(path) => {
                 active.remove(&path);
                 continue;
@@ -341,7 +373,7 @@ pub fn load_closure(
                 result.steps.push(LoadStep::Inline { path, script });
                 continue;
             }
-            Work::Load(trace) => trace,
+            Work::Load(trace, manifest) => (trace, manifest),
         };
         let resolved = paths.get(&trace.target.to_ascii_lowercase()).copied();
         if trace.status == LoadStatus::Loaded {
@@ -368,21 +400,32 @@ pub fn load_closure(
         seen.insert(path.clone());
         result.files.push(path.clone());
         work.push(Work::Finish(path.clone()));
+        let manifest = if path.to_ascii_lowercase().ends_with(".toc") {
+            path.clone()
+        } else {
+            manifest
+        };
         let edge = |load: &Load| {
             let (target, mut status) = context.target(&load.path);
-            let target = relative_path(&path, &target).unwrap_or_else(|| {
+            let target = resolve_load_path(&path, &manifest, &target, |p| {
+                paths.contains_key(&p.to_ascii_lowercase())
+            })
+            .unwrap_or_else(|| {
                 if status == LoadStatus::Loaded {
                     status = LoadStatus::Unresolved;
                 }
                 target
             });
-            Work::Load(LoadTrace {
-                from: path.clone(),
-                line: load.line,
-                requested: load.path.clone(),
-                target,
-                status,
-            })
+            Work::Load(
+                LoadTrace {
+                    from: path.clone(),
+                    line: load.line,
+                    requested: load.path.clone(),
+                    target,
+                    status,
+                },
+                manifest.clone(),
+            )
         };
         match path
             .rsplit('.')
@@ -410,13 +453,16 @@ pub fn load_closure(
                                 None => status = missing,
                             }
                         };
-                        work.push(Work::Load(LoadTrace {
-                            from: path.clone(),
-                            line: dep.line,
-                            requested: dep.path.clone(),
-                            target: target.into(),
-                            status,
-                        }));
+                        work.push(Work::Load(
+                            LoadTrace {
+                                from: path.clone(),
+                                line: dep.line,
+                                requested: dep.path.clone(),
+                                target: target.into(),
+                                status,
+                            },
+                            target.into(),
+                        ));
                     }
                 }
             }

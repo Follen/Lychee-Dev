@@ -59,8 +59,6 @@ pub enum XmlStep {
 /// Parsed XML facts, with evidence retained up to any syntax error.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct XmlDocument {
-    #[serde(skip)]
-    pub text_globals: Vec<String>,
     pub loads: Vec<Load>,
     pub frames: Vec<Frame>,
     pub handlers: Vec<Handler>,
@@ -250,12 +248,6 @@ fn element(
             path: file.clone(),
             line,
         });
-    }
-    if let Some(text) = attrs
-        .get("text")
-        .filter(|s| crate::analyzer::is_global_string(s))
-    {
-        result.text_globals.push(text.clone());
     }
     let name = attrs.get("name").map(|name| match parent {
         Some(parent) => name.replace("$parent", parent),

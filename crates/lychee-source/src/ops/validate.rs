@@ -2,10 +2,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use lychee_wow_lua::{
-    analyzer::{Diagnostic, GlobalEnv, check_load_order},
+    analyzer::{Confidence, Diagnostic, GlobalEnv, GlobalsMode, check_load_order},
     builtins,
     flow::{FlowOptions, analyze_flow_with},
-    toc::relative_path,
+    toc::resolve_load_path,
     widgets,
 };
 
@@ -34,14 +34,19 @@ pub struct ValidateDetail {
     pub flow: bool,
     pub include_analysis: bool,
     pub include_unknown_flow: bool,
+    #[serde(default)]
+    pub globals_mode: GlobalsMode,
+    #[serde(skip)]
+    pub global_strings: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_locale: Option<String>,
 }
 
 impl From<&ValidateOptions> for ValidateDetail {
     fn from(options: &ValidateOptions) -> Self {
         Self {
             flow: options.flow,
-            include_analysis: false,
-            include_unknown_flow: false,
+            ..Self::default()
         }
     }
 }
@@ -277,39 +282,19 @@ fn choose_toc(
                 (path, declared)
             })
             .collect();
-        let exact: Vec<_> = parsed
-            .iter()
-            .filter(|(_, declared)| declared.iter().any(|v| interfaces.contains(v)))
-            .map(|(path, _)| *path)
-            .collect();
-        if let [only] = exact.as_slice() {
-            return Ok((*only).clone());
-        }
-        let minor_match: Vec<_> = parsed
-            .iter()
-            .filter(|(_, declared)| {
+        for matches in [
+            |v, t| v == t,
+            |v, t| v / 100 == t / 100,
+            interface_major_compatible,
+        ] {
+            let mut matching = parsed.iter().filter(|(_, declared)| {
                 declared
                     .iter()
-                    .any(|v| interfaces.iter().any(|t| (v / 100) == (t / 100)))
-            })
-            .map(|(path, _)| *path)
-            .collect();
-        if let [only] = minor_match.as_slice() {
-            return Ok((*only).clone());
-        }
-        let major_match: Vec<_> = parsed
-            .iter()
-            .filter(|(_, declared)| {
-                declared.iter().any(|v| {
-                    interfaces
-                        .iter()
-                        .any(|t| interface_major_compatible(*v, *t))
-                })
-            })
-            .map(|(path, _)| *path)
-            .collect();
-        if let [only] = major_match.as_slice() {
-            return Ok((*only).clone());
+                    .any(|v| interfaces.iter().any(|t| matches(*v, *t)))
+            });
+            if let (Some((path, _)), None) = (matching.next(), matching.next()) {
+                return Ok((*path).clone());
+            }
         }
     }
 
@@ -352,7 +337,10 @@ fn validate_prepared(
     options: &ValidateDetail,
     fixed_interfaces: &[u32],
 ) -> Result<Validation> {
-    let context = LoadContext::from(target.product);
+    let mut context = LoadContext::from(target.product);
+    if let Some(locale) = &options.text_locale {
+        context.text_locale = locale.clone();
+    }
     let pinned_interfaces;
     let interfaces = if let Some(version) = &target.interface {
         std::slice::from_ref(version)
@@ -379,12 +367,6 @@ fn validate_prepared(
     };
     let mut closure = load_closure(&manifest, docs, &context);
     let active = active_snapshot_files(index, target.product);
-    let active_paths: BTreeSet<&str> = index
-        .files()
-        .iter()
-        .zip(&active)
-        .filter_map(|(f, &on)| on.then_some(f.path.as_str()))
-        .collect();
     let api = index.api()?;
     let mut issues = Vec::new();
     let mut issue = |code: &str, path: &str, line, detail: String| {
@@ -538,18 +520,52 @@ fn validate_prepared(
         .filter(|record| record.kind == ApiKind::Function)
         .map(|record| record.name.clone())
         .collect();
+    let blizzard_c_calls: BTreeSet<String> = index
+        .edges()
+        .iter()
+        .filter_map(|edge| {
+            let file = edge.file.to_native() as usize;
+            let name = edge.to.as_str();
+            (edge.kind == 0
+                && edge.confidence == 0
+                && active[file]
+                && name.starts_with("C_")
+                && name.contains('.')
+                && !index.files()[file]
+                    .path
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .contains("blizzard_deprecated"))
+            .then(|| name.to_owned())
+        })
+        .collect();
     let documented_c_namespaces: BTreeSet<&str> = api
         .iter()
         .filter_map(|record| record.namespace.as_deref())
         .filter(|ns| ns.starts_with("C_"))
         .collect();
-    let mut env = snapshot_global_env(index, target.product, &documented_c_namespaces, &active);
+    let mut mixin_parents = BTreeMap::<String, BTreeSet<String>>::new();
+    for edge in index
+        .edges()
+        .iter()
+        .filter(|e| e.kind == 3 && active[e.file.to_native() as usize])
+    {
+        let (child, parent) = (edge.from.as_str(), edge.to.as_str());
+        if child != "<file>" && !parent.starts_with('<') {
+            mixin_parents
+                .entry(child.into())
+                .or_default()
+                .insert(parent.into());
+        }
+    }
+    let mut env = snapshot_global_env(index, &active, &mixin_parents);
     for path in &closure.files {
         if path.to_ascii_lowercase().ends_with(".lua")
             && let Some(doc) = docs.get(path)
         {
-            lychee_wow_lua::analyzer::collect_global_writes(doc.text(), &mut env);
-            if !is_primary(path) {
+            if is_primary(path) {
+                lychee_wow_lua::analyzer::collect_global_writes(doc.text(), &mut env);
+            } else {
                 let exports = lychee_wow_lua::analyzer::lua_environment(doc.text());
                 env.globals.extend(exports.globals);
                 for (owner, members) in exports.members {
@@ -559,9 +575,9 @@ fn validate_prepared(
         }
     }
     env.saved_variables = saved_variables;
-    let analyzer = WowLuaAnalyzer::with_available_api(api.clone(), frames.clone(), env, |r| {
-        active_paths.contains(r.path.as_str())
-    });
+    env.global_strings.clone_from(&options.global_strings);
+    let analyzer = WowLuaAnalyzer::with_environment(api.clone(), frames.clone(), env)
+        .with_globals_mode(options.globals_mode);
     let env = analyzer.environment();
     let mut analysis = analyzer.analyze(&units);
     let mut unresolved = std::mem::take(&mut analysis.unresolved);
@@ -583,38 +599,6 @@ fn validate_prepared(
         })
         .map(|symbol| (&symbol.location, symbol.name.as_str()))
         .collect();
-    let builtin_names: BTreeSet<_> = builtins::builtin_records()
-        .into_iter()
-        .map(|r| r.name)
-        .collect();
-    let known_api_or_global = |name: &str| -> bool {
-        calls.contains(name)
-            || documented_c_namespaces.contains(name)
-            || env.globals.contains(name)
-            || env.observed_calls.contains(name)
-            || env.observed_namespaces.contains(name)
-            || name
-                .split_once('.')
-                .is_some_and(|(ns, _)| env.observed_namespaces.contains(ns))
-            || name.split_once('.').is_some_and(|(owner, field)| {
-                env.members
-                    .get(owner)
-                    .is_some_and(|members| members.contains(field))
-            })
-            || env.members.contains_key(name)
-            || env.saved_variables.contains(name)
-            || builtins::BUILTIN_TYPED_GLOBALS
-                .iter()
-                .any(|(g, _)| *g == name)
-            || builtin_names.contains(name)
-            || {
-                let prefix = format!("{name}.");
-                env.observed_calls
-                    .range(prefix.clone()..)
-                    .next()
-                    .is_some_and(|candidate| candidate.starts_with(&prefix))
-            }
-    };
     let mut deprecated_reported: BTreeSet<(String, usize, String)> = BTreeSet::new();
     for facts in &analysis.facts {
         let guards = &facts.guards;
@@ -622,11 +606,12 @@ fn validate_prepared(
             if !is_primary(&edge.location.path) {
                 continue;
             }
-            let guarded = edge.parser_offset.is_some_and(|byte| {
-                guards.is_guarded(byte, &edge.to, &known_api_or_global)
-                    || guards.inactive_fallback(byte, env)
-            });
-            if guarded {
+            if edge.kind == RelationshipKind::Call
+                && (edge.confidence != Confidence::Exact
+                    || edge
+                        .parser_offset
+                        .is_some_and(|byte| guards.is_guarded(byte, &edge.to)))
+            {
                 continue;
             }
             if edge.kind == RelationshipKind::Call
@@ -634,7 +619,6 @@ fn validate_prepared(
                 && !addon_bindings.contains(&(&edge.location, edge.to.as_str()))
                 && !calls.contains(edge.to.as_str())
                 && !env.globals.contains(edge.to.as_str())
-                && !env.observed_calls.contains(edge.to.as_str())
                 && let Some(replacement) = builtins::removed_global_replacement(&edge.to)
             {
                 if deprecated_reported.insert((
@@ -662,11 +646,9 @@ fn validate_prepared(
                     if let Some((receiver, _)) = edge.to.split_once('.')
                         && !addon_bindings.contains(&(&edge.location, receiver))
                         && !addon_bindings.contains(&(&edge.location, edge.to.as_str()))
-                        && receiver.starts_with("C_")
-                        && !calls.is_empty()
+                        && documented_c_namespaces.contains(receiver)
                         && !calls.contains(edge.to.as_str())
-                        && !env.observed_calls.contains(edge.to.as_str())
-                        && !env.observed_namespaces.contains(receiver) =>
+                        && !blizzard_c_calls.contains(edge.to.as_str()) =>
                 {
                     Some("api-unavailable")
                 }
@@ -686,7 +668,7 @@ fn validate_prepared(
         &closure,
         &analysis,
         &frames,
-        index,
+        mixin_parents,
         env,
         &calls,
         &is_primary,
@@ -706,36 +688,6 @@ fn validate_prepared(
         .flat_map(|facts| facts.diagnostics.iter().cloned())
         .filter(|diag| is_primary(&diag.location.path))
         .collect();
-    for diag in &mut diagnostics {
-        if diag.code == "undefined-global"
-            && let Some((old, replacement)) =
-                builtins::REMOVED_GLOBAL_REPLACEMENTS
-                    .iter()
-                    .find(|(old, _)| {
-                        !calls.contains(*old)
-                            && !env.globals.contains(*old)
-                            && !env.observed_calls.contains(*old)
-                            && diag.message.contains(&format!("`{old}`"))
-                    })
-        {
-            diag.message = format!(
-                "{} (removed in modern clients; use `{replacement}`)",
-                diag.message
-            );
-            if deprecated_reported.insert((
-                diag.location.path.clone(),
-                diag.location.line,
-                (*old).to_owned(),
-            )) {
-                issue(
-                    "api-deprecated",
-                    &diag.location.path,
-                    diag.location.line,
-                    format!("{old} was removed; use {replacement}"),
-                );
-            }
-        }
-    }
     diagnostics.sort_by(|a, b| {
         (&a.location, &a.code, &a.message).cmp(&(&b.location, &b.code, &b.message))
     });
@@ -792,20 +744,12 @@ fn load_referenced_snapshot_frames(
         }
     }
     for unit in units {
-        let bytes = &unit.bytes;
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-                let start = i;
-                i += 1;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                if let Ok(token) = std::str::from_utf8(&bytes[start..i]) {
-                    push_name(token);
-                }
-            } else {
-                i += 1;
+        for word in unit
+            .bytes
+            .split(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        {
+            if let Ok(name) = std::str::from_utf8(word) {
+                push_name(name);
             }
         }
     }
@@ -988,7 +932,7 @@ fn active_snapshot_files(index: &SnapshotFile, product: ProductId) -> Vec<bool> 
         let file = &files[id];
         let toc = parse_toc(&Document::new(file.bytes.as_slice().to_vec()));
         if context.allows_toc(&toc) {
-            pending.push(id);
+            pending.push((id, id));
         }
     }
     let eligible = |path: &str| {
@@ -1008,7 +952,7 @@ fn active_snapshot_files(index: &SnapshotFile, product: ProductId) -> Vec<bool> 
                     .any(|(end, _)| manifests.contains_key(&path[..end]))
         })
         .collect();
-    while let Some(id) = pending.pop() {
+    while let Some((id, manifest)) = pending.pop() {
         let path = files[id].path.as_str();
         if active[id] || !eligible(path) {
             continue;
@@ -1017,193 +961,91 @@ fn active_snapshot_files(index: &SnapshotFile, product: ProductId) -> Vec<bool> 
         for &raw in children.get(&id).into_iter().flatten() {
             let (child, status) = context.resolve_load(raw);
             if status == LoadStatus::Loaded
-                && let Some(path) = relative_path(path, &child)
+                && let Some(path) =
+                    resolve_load_path(path, files[manifest].path.as_str(), &child, |p| {
+                        paths.contains_key(&p.to_ascii_lowercase())
+                    })
                 && let Some(id) = paths.get(&path.to_ascii_lowercase())
             {
-                pending.push(*id);
+                pending.push((*id, manifest));
             }
         }
     }
     active
 }
 
+fn mixin_ancestors<'a>(
+    start: impl Iterator<Item = &'a String>,
+    parents: &'a BTreeMap<String, BTreeSet<String>>,
+) -> BTreeSet<&'a String> {
+    let mut pending: Vec<_> = start.collect();
+    let mut seen = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if seen.insert(name)
+            && let Some(bases) = parents.get(name)
+        {
+            pending.extend(bases);
+        }
+    }
+    seen
+}
+
 fn snapshot_global_env(
     index: &SnapshotFile,
-    product: ProductId,
-    documented_c_namespaces: &BTreeSet<&str>,
     active: &[bool],
+    parents: &BTreeMap<String, BTreeSet<String>>,
 ) -> GlobalEnv {
-    let mut env = GlobalEnv::default();
     let files = index.files();
-    // Older archives index local declarations alongside globals. Read their original
-    // source to recover lexical scope and localized references.
-    let selected: Vec<_> = files
-        .iter()
-        .zip(active)
-        .filter_map(|(file, active)| {
-            (*active && matches!(Topic::from(&file.topic), Topic::Xml | Topic::Lua)).then_some(file)
-        })
-        .collect();
-    let on_demand: BTreeSet<&str> = blizzard_manifests(index, product)
-        .into_iter()
-        .filter_map(|(folder, id)| {
-            let toc = parse_toc(&Document::new(files[id?].bytes.as_slice().to_vec()));
-            toc.headers
-                .iter()
-                .any(|h| h.key.eq_ignore_ascii_case("LoadOnDemand") && h.value.trim() == "1")
-                .then_some(folder)
-        })
-        .collect();
-    let parts: Vec<_> = selected
+    let mut env = files
         .par_iter()
-        .map(|file| {
+        .zip(active)
+        .filter(|(_, active)| **active)
+        .filter_map(|(file, _)| {
+            let topic = Topic::from(&file.topic);
+            if !matches!(topic, Topic::Lua | Topic::Xml) {
+                return None;
+            }
             let doc = Document::new(file.bytes.as_slice().to_vec());
-            let mut part = if Topic::from(&file.topic) == Topic::Lua {
-                let mut part = lychee_wow_lua::analyzer::lua_environment(doc.text());
-                if file
-                    .path
-                    .as_str()
-                    .to_ascii_lowercase()
-                    .contains("blizzard_deprecated")
-                {
-                    part.api_objects.clear();
-                    part.members.clear();
-                    part.strings.clear();
-                }
-                part
-            } else {
-                let xml = parse_xml(&doc);
-                let mut part = GlobalEnv::default();
-                part.api_objects.extend(
-                    xml.frames
-                        .into_iter()
-                        .filter(|f| {
-                            matches!(f.tag.as_str(), "Font" | "FontFamily")
-                                || (!f.virtual_template
-                                    && lychee_wow_lua::widgets::canonical_widget(&f.tag).is_some())
-                        })
-                        .filter_map(|f| f.name)
-                        .filter(|name| is_lua_ident(name)),
-                );
-                part.strings.extend(xml.text_globals);
-                for script in xml.scripts {
-                    let inline = lychee_wow_lua::analyzer::lua_environment(&script.code);
-                    part.strings.extend(inline.strings);
-                    part.globals.extend(inline.globals);
-                }
-                part.globals.extend(part.api_objects.iter().cloned());
-                part
-            };
-            let path = file.path.as_str();
-            if path
-                .match_indices('/')
-                .any(|(end, _)| on_demand.contains(&path[..end]))
-                || path.to_ascii_lowercase().contains("blizzard_deprecated")
-            {
-                part.api_objects.clear();
+            if topic == Topic::Lua {
+                return Some(lychee_wow_lua::analyzer::lua_environment(doc.text()));
             }
-            part
+            let xml = parse_xml(&doc);
+            let mut part = GlobalEnv::default();
+            part.globals.extend(
+                xml.frames
+                    .into_iter()
+                    .filter(|f| {
+                        matches!(f.tag.as_str(), "Font" | "FontFamily")
+                            || (!f.virtual_template && !f.template_child)
+                    })
+                    .filter_map(|f| f.name)
+                    .filter(|n| is_lua_ident(n)),
+            );
+            for script in xml.scripts {
+                let inline = lychee_wow_lua::analyzer::lua_environment(&script.code);
+                part.globals.extend(inline.globals);
+                for (table, fields) in inline.members {
+                    part.members.entry(table).or_default().extend(fields);
+                }
+            }
+            Some(part)
         })
-        .collect();
-    for part in parts {
-        env.globals.extend(part.globals);
-        env.api_objects.extend(part.api_objects);
-        env.strings.extend(part.strings);
-        for (owner, fields) in part.members {
-            if !owner.starts_with("C_") {
-                env.members.entry(owner).or_default().extend(fields);
+        .reduce(GlobalEnv::default, |mut env, part| {
+            env.globals.extend(part.globals);
+            for (table, fields) in part.members {
+                env.members.entry(table).or_default().extend(fields);
             }
-        }
-    }
-    // Propagate transitive mixin inheritance (`CreateFromMixins` / `Mixin` edges) so snapshot
-    // mixins carry methods inherited from base mixins (e.g. `PortraitFrameMixin` -> `TitledPanelMixin.SetTitle`).
-    let mut mixin_parents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for edge in index.edges() {
-        let Some(file) = files.get(edge.file.to_native() as usize) else {
-            continue;
-        };
-        let topic = Topic::from(&file.topic);
-        if !matches!(topic, Topic::Lua | Topic::Xml)
-            || !active[edge.file.to_native() as usize]
-            || file
-                .path
-                .as_str()
-                .to_ascii_lowercase()
-                .contains("blizzard_deprecated")
-        {
-            continue;
-        }
-        match edge.kind {
-            // Exact non-local Call edges in Blizzard UI reveal undocumented C-globals and `C_*.*` APIs.
-            0 if edge.confidence == 0 => {
-                let target = edge.to.as_str();
-                if let Some((owner, member)) = target.split_once('.') {
-                    if owner.starts_with("C_")
-                        && !member.contains('.')
-                        && is_lua_ident(owner)
-                        && is_lua_ident(member)
-                        && member
-                            .as_bytes()
-                            .first()
-                            .is_some_and(u8::is_ascii_uppercase)
-                    {
-                        env.observed_calls.insert(target.to_owned());
-                        if !documented_c_namespaces.contains(owner) {
-                            env.observed_namespaces.insert(owner.to_owned());
-                        }
-                    }
-                } else if is_lua_ident(target)
-                    && !(matches!(product, ProductId::Retail | ProductId::Forever)
-                        && builtins::removed_global_replacement(target).is_some())
-                    && !target.starts_with("C_")
-                {
-                    env.observed_calls.insert(target.to_owned());
-                }
-            }
-            // Mixin inheritance edge (`from` mixes in `to`).
-            3 => {
-                let from = edge.from.as_str();
-                let to = edge.to.as_str();
-                if from != "<file>"
-                    && !to.starts_with('<')
-                    && !from.contains('.')
-                    && !to.contains('.')
-                    && from != to
-                {
-                    mixin_parents
-                        .entry(from.to_owned())
-                        .or_default()
-                        .insert(to.to_owned());
-                }
-            }
-            _ => {}
-        }
-    }
-    let direct_members = env.members.clone();
-    for (child, parents) in &mixin_parents {
-        let mut seen = BTreeSet::new();
-        let mut queue: VecDeque<String> = parents.iter().cloned().collect();
-        let mut inherited = BTreeSet::new();
-        while let Some(parent) = queue.pop_front() {
-            if !seen.insert(parent.clone()) || &parent == child {
-                continue;
-            }
-            if let Some(ms) = direct_members.get(&parent) {
-                inherited.extend(ms.iter().cloned());
-            }
-            if let Some(grandparents) = mixin_parents.get(&parent) {
-                for gp in grandparents {
-                    if !seen.contains(gp) {
-                        queue.push_back(gp.clone());
-                    }
-                }
-            }
-        }
-        if !inherited.is_empty() {
-            env.members
-                .entry(child.clone())
-                .or_default()
-                .extend(inherited);
+            env
+        });
+    for (child, bases) in parents {
+        let fields: BTreeSet<_> = mixin_ancestors(bases.iter(), parents)
+            .into_iter()
+            .filter_map(|name| env.members.get(name))
+            .flatten()
+            .cloned()
+            .collect();
+        if !fields.is_empty() {
+            env.members.entry(child.clone()).or_default().extend(fields);
         }
     }
     env
@@ -1214,7 +1056,7 @@ fn check_xml_mixins_and_handlers(
     closure: &LoadClosure,
     analysis: &Analysis,
     frames: &[Frame],
-    index: &SnapshotFile,
+    mut mixin_parents: BTreeMap<String, BTreeSet<String>>,
     env: &GlobalEnv,
     api_calls: &BTreeSet<String>,
     is_primary: &impl Fn(&str) -> bool,
@@ -1227,7 +1069,6 @@ fn check_xml_mixins_and_handlers(
         .cloned()
         .collect();
     let mut methods: BTreeMap<String, BTreeSet<String>> = env.members.clone();
-    let mut mixin_parents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for facts in &analysis.facts {
         for decl in &facts.declarations {
@@ -1252,15 +1093,6 @@ fn check_xml_mixins_and_handlers(
             }
         }
     }
-    for edge in index.edges().iter().filter(|e| e.kind == 3) {
-        if edge.from.as_str() != "<file>" && !edge.to.as_str().starts_with('<') {
-            mixin_parents
-                .entry(edge.from.as_str().to_owned())
-                .or_default()
-                .insert(edge.to.as_str().to_owned());
-        }
-    }
-
     let mut template_map: BTreeMap<&str, &Frame> = BTreeMap::new();
     for frame in frames {
         if let Some(name) = frame.name.as_deref() {
@@ -1270,22 +1102,12 @@ fn check_xml_mixins_and_handlers(
 
     let resolve_methods = |start_mixins: &[String]| -> (BTreeSet<String>, bool) {
         let mut out = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        let mut queue: VecDeque<String> = start_mixins.iter().cloned().collect();
         let mut has_opaque_snapshot_mixin = false;
-        while let Some(mixin) = queue.pop_front() {
-            if !seen.insert(mixin.clone()) {
-                continue;
-            }
-            if let Some(ms) = methods.get(&mixin) {
-                out.extend(ms.iter().cloned());
-            } else if env.globals.contains(&mixin) {
+        for name in mixin_ancestors(start_mixins.iter(), &mixin_parents) {
+            if let Some(fields) = methods.get(name) {
+                out.extend(fields.iter().cloned());
+            } else if env.globals.contains(name) {
                 has_opaque_snapshot_mixin = true;
-            }
-            if let Some(parents) = mixin_parents.get(&mixin) {
-                for parent in parents {
-                    queue.push_back(parent.clone());
-                }
             }
         }
         (out, has_opaque_snapshot_mixin)

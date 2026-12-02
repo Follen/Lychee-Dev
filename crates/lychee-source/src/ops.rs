@@ -447,7 +447,7 @@ pub fn query(index: &SnapshotFile, request: &Query) -> Result<Page<Hit>> {
 
     // Include undocumented client builtins (e.g. `CreateFrame`, `InCombatLockdown`, `strtrim`).
     if request.topic.is_none() || request.topic == Some(Topic::Api) {
-        for builtin in builtins::builtin_records() {
+        for builtin in builtins::builtin_records_for_api(&index.api()?) {
             let layer = if builtin.name == needle {
                 Some(MatchLayer::Exact)
             } else if builtin.name.starts_with(needle) {

@@ -179,7 +179,7 @@ fn retail_pinned_snapshot_and_multifile_addon() {
         &ValidateDetail {
             flow: true,
             include_analysis: true,
-            include_unknown_flow: false,
+            ..ValidateDetail::default()
         },
     )
     .unwrap();

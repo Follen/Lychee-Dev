@@ -13,7 +13,7 @@ use lychee_source::{
         Inspection, Page, ValidateDetail, ValidateTarget, Validation,
     },
 };
-use lychee_wow_lua::analyzer::{Relationship, RelationshipKind};
+use lychee_wow_lua::analyzer::{GlobalsMode, Relationship, RelationshipKind};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -636,6 +636,10 @@ struct ValidateInput {
     /// Override the expected numeric TOC Interface version (for example 120105).
     #[arg(long)]
     interface: Option<u32>,
+    /// Treat unresolved bare global variables as blocking errors instead of advisory diagnostics.
+    #[arg(long)]
+    #[serde(default)]
+    strict_globals: bool,
     /// Run path-sensitive secret-value and combat-restriction flow analysis.
     #[arg(long)]
     #[serde(default)]
@@ -725,6 +729,32 @@ fn validate(input: ValidateInput, session: &mut cache::CacheRead) -> Result<Vali
         .manifest
         .as_deref()
         .map(|raw| normalize_manifest_arg(&addon_dir, raw));
+    let client_root = input
+        .client
+        .as_deref()
+        .unwrap_or_else(|| Path::new(&input.addon))
+        .canonicalize()
+        .ok()
+        .and_then(|path| cache::find_build_info_root(&path));
+    let text_locale = spec.zip(client_root.as_deref()).and_then(|(channel, root)| {
+        lychee_data::casc::Local::open(root, channel.cdn)
+            .ok()
+            .and_then(|local| local.info().default_locale)
+            .map(|locale| locale.as_str().to_owned())
+    });
+    let global_strings = spec
+        .zip(client_root.as_deref())
+        .and_then(|(channel, root)| {
+            let cache_root = cache::cache_root().ok()?;
+            crate::run(async {
+                Ok(
+                    lychee_data::remote::load_local_global_strings(root, channel.cdn, &cache_root)
+                        .await?,
+                )
+            })
+            .ok()
+        })
+        .unwrap_or_default();
     Ok(ops::validate_with_interfaces(
         &addon_tree,
         &snap,
@@ -734,6 +764,13 @@ fn validate(input: ValidateInput, session: &mut cache::CacheRead) -> Result<Vali
             interface: input.interface,
         },
         &ValidateDetail {
+            global_strings,
+            text_locale,
+            globals_mode: if input.strict_globals {
+                GlobalsMode::Strict
+            } else {
+                GlobalsMode::Advisory
+            },
             flow: input.flow,
             include_analysis: input.include_analysis,
             include_unknown_flow: input.include_unknown,

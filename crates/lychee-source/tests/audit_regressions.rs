@@ -79,6 +79,9 @@ fn validate_fixture(lua: &str) -> lychee_source::ops::Validation {
     })
     APIDocumentation:AddDocumentationTable({
         Namespace = "C_Test", Functions = { { Name = "Available", Type = "Function" } },
+    })
+    APIDocumentation:AddDocumentationTable({
+        Namespace = "C_ClassColor", Functions = { { Name = "GetClassColor", Type = "Function" } },
     })"#;
     let index = snapshot(
         dir.path(),
@@ -141,11 +144,7 @@ fn validate_resolves_addon_owned_c_namespace_before_api_lookup() {
         .filter(|issue| issue.code == "api-unavailable")
         .map(|issue| issue.detail.as_str())
         .collect();
-    assert_eq!(
-        unavailable,
-        ["C_Test.Missing", "C_Unknown.Run"],
-        "{report:#?}"
-    );
+    assert_eq!(unavailable, ["C_Test.Missing"], "{report:#?}");
 }
 
 #[test]
@@ -336,6 +335,16 @@ fn query_deduplicates_namespaces_and_ranks_createframe_first() {
             ),
         ],
     );
+    let old_client = query(
+        &index,
+        &Query {
+            text: "secretwrap".into(),
+            topic: Some(Topic::Api),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(old_client.items.iter().all(|hit| hit.name != "secretwrap"));
     let timeline = query(
         &index,
         &Query {
@@ -934,7 +943,7 @@ fn verify_real_eval_snapshots() {
 }
 
 #[test]
-fn validate_discovers_snapshot_observed_c_globals_namespaces_and_transitive_mixins() {
+fn snapshot_calls_remain_advisory_and_transitive_mixins_resolve() {
     let dir = tempfile::tempdir().unwrap();
     let index = snapshot(
         dir.path(),
@@ -1001,15 +1010,16 @@ fn validate_discovers_snapshot_observed_c_globals_namespaces_and_transitive_mixi
         clean.issues
     );
     assert!(
-        clean.diagnostics.is_empty(),
-        "expected 0 diagnostics: {:#?}",
+        clean
+            .diagnostics
+            .iter()
+            .all(|d| d.code == "undefined-global" && d.severity == Some(3)),
+        "{:?}",
         clean.diagnostics
     );
-    assert!(
-        clean.unresolved.is_empty(),
-        "expected 0 unresolved: {:#?}",
-        clean.unresolved
-    );
+    for name in ["PlayerHasToy", "IsInRaid", "GetNumGroupMembers", "C_ToyBox"] {
+        assert!(clean.diagnostics.iter().any(|d| d.message.contains(name)));
+    }
 
     // Deprecated files and non-existent methods on documented C_* namespaces must STILL be flagged.
     let buggy = AddonTree {
@@ -1046,7 +1056,7 @@ fn validate_discovers_snapshot_observed_c_globals_namespaces_and_transitive_mixi
         bad.issues
     );
     assert!(
-        bad.issues
+        !bad.issues
             .iter()
             .any(|i| i.code == "api-unavailable" && i.detail == "C_Legacy.Dead"),
         "{:#?}",
@@ -1319,8 +1329,13 @@ fn undocumented_observed_c_namespace_allowed_while_documented_namespace_rejects_
         clean.issues
     );
     assert!(
-        clean.diagnostics.is_empty(),
-        "undocumented observed C_Heirloom namespace should not emit diagnostics: {:#?}",
+        clean
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "undefined-global"
+                && d.severity == Some(3)
+                && d.message.contains("C_Heirloom")),
+        "expected advisory for undocumented C_Heirloom: {:#?}",
         clean.diagnostics
     );
 
@@ -1357,6 +1372,70 @@ fn undocumented_observed_c_namespace_allowed_while_documented_namespace_rejects_
             .any(|i| i.code == "api-unavailable" && i.detail == "C_Calendar.GetDate"),
         "documented C_Calendar must still reject unknown C_Calendar.GetDate: {:#?}",
         bad.issues
+    );
+}
+
+#[test]
+fn partially_documented_namespace_recognizes_only_exact_active_blizzard_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = snapshot(
+        dir.path(),
+        "partial-pet-journal",
+        &[
+            (
+                "Blizzard_APIDocumentationGenerated/PetJournalInfoDocumentation.lua",
+                r#"APIDocumentation:AddDocumentationTable({Namespace="C_PetJournal",
+             Functions={{Name="GetNumPets",Type="Function"}}})"#,
+            ),
+            (
+                "Blizzard_Collections/Pets.lua",
+                "C_PetJournal.GetPetInfoBySpeciesID(1)\nlocal C_PetJournal = {}; C_PetJournal.OnlyLocal()",
+            ),
+            ("Blizzard_Deprecated/Pets.lua", "C_PetJournal.Old()"),
+            (
+                "Blizzard_Collections/Blizzard_Collections.toc",
+                "## Interface: 120105\nPets.lua",
+            ),
+            (
+                "Blizzard_Collections/Unloaded.lua",
+                "C_PetJournal.OnlyUnloaded()",
+            ),
+        ],
+    );
+    let addon = AddonTree {
+        manifests: vec!["Test/Test.toc".into()],
+        files: [
+            ("Test/Test.toc".into(), b"## Interface: 120105\nTest.lua".to_vec()),
+            ("Test/Test.lua".into(), b"C_PetJournal.GetPetInfoBySpeciesID(1)\nC_PetJournal.DoesNotExist()\nC_PetJournal.Old()\nC_PetJournal.OnlyLocal()\nC_PetJournal.OnlyUnloaded()".to_vec()),
+        ].into(),
+        ..AddonTree::default()
+    };
+    let report = validate(
+        &addon,
+        &index,
+        &ValidateTarget {
+            product: ProductId::Retail,
+            manifest: None,
+            interface: Some(120105),
+        },
+        &ValidateOptions { flow: false },
+    )
+    .unwrap();
+    let missing: std::collections::BTreeSet<_> = report
+        .issues
+        .iter()
+        .filter(|i| i.code == "api-unavailable")
+        .map(|i| i.detail.as_str())
+        .collect();
+    assert_eq!(
+        missing,
+        [
+            "C_PetJournal.DoesNotExist",
+            "C_PetJournal.Old",
+            "C_PetJournal.OnlyLocal",
+            "C_PetJournal.OnlyUnloaded"
+        ]
+        .into()
     );
 }
 
@@ -1841,7 +1920,7 @@ fn multi_flavor_choose_toc_and_classic_legacy_globals_work_across_all_six_produc
             ),
             (
                 "Interface/AddOns/Blizzard_Collections/Classic/MountCollection.lua",
-                "function UpdateClassicMount(id)\n  return GetSpellInfo(id)\nend\n",
+                "function GetSpellInfo(id) return id end\n",
             ),
             (
                 "Interface/AddOns/Blizzard_Deprecated/Blizzard_Deprecated.toc",
@@ -2122,7 +2201,23 @@ if not ConditionalTable then GetSpellInfo(133) end
     ] {
         assert!(globals.contains(&name), "{globals:?}");
     }
-    assert_eq!(globals.len(), 7, "{globals:?}");
+    for name in [
+        "COPIED_KEY",
+        "GENERATED_LABEL",
+        "LOCALIZED_LABEL",
+        "TOKEN_FROM_XML",
+        "MissingOptional",
+    ] {
+        assert!(globals.contains(&name), "{globals:?}");
+    }
+    for name in [
+        "SnapshotFont",
+        "SnapshotWidget",
+        "NamedWidget",
+        "supportedApi",
+    ] {
+        assert!(!globals.contains(&name), "{globals:?}");
+    }
     let removed_calls: Vec<_> = report
         .issues
         .iter()
@@ -2131,10 +2226,14 @@ if not ConditionalTable then GetSpellInfo(133) end
     assert_eq!(
         removed_calls,
         [
+            ("api-deprecated", 7),
             ("api-deprecated", 9),
+            ("api-deprecated", 12),
             ("api-deprecated", 13),
             ("api-deprecated", 14),
-            ("api-deprecated", 16)
+            ("api-deprecated", 15),
+            ("api-deprecated", 16),
+            ("api-deprecated", 1)
         ]
     );
     assert!(
@@ -2147,7 +2246,7 @@ if not ConditionalTable then GetSpellInfo(133) end
 }
 
 #[test]
-fn optional_blizzard_frames_virtual_children_and_global_prefixes() {
+fn optional_frames_do_not_publish_virtual_children_or_dynamic_prefixes() {
     let dir = tempfile::tempdir().unwrap();
     let index = snapshot(
         dir.path(),
@@ -2242,6 +2341,8 @@ if C_Spell.Inactive then print(1) else MissingInactiveFallback() end"#;
         "ShadowWidget",
         "TypoGlobal",
         "MissingAfterOverwrite",
+        "MYADDON_L_HELLO",
+        "CompatibilityName",
         "VisibleTypo",
         "MissingDeprecatedFallback",
         "MissingInactiveFallback",
@@ -2251,13 +2352,7 @@ if C_Spell.Inactive then print(1) else MissingInactiveFallback() end"#;
             "{name}: {undefined:?}"
         );
     }
-    for name in [
-        "AuctionHouseFrame",
-        "AuctionHelper",
-        "TemplateFont",
-        "MYADDON_L_HELLO",
-        "CompatibilityName",
-    ] {
+    for name in ["AuctionHouseFrame", "AuctionHelper", "TemplateFont"] {
         assert!(
             !undefined.iter().any(|message| message.contains(name)),
             "{undefined:?}"
@@ -2387,4 +2482,119 @@ fn diff_matches_security_to_the_declaration_signature() {
         .unwrap();
     assert!(change.security_changed);
     assert_eq!(change.before_location.as_ref().unwrap().path, "Z_API.lua");
+}
+
+#[test]
+fn compatibility_issues_require_an_exact_unguarded_call() {
+    let report = validate_fixture(
+        r#"
+        do local GetSpellInfo = function() end; GetSpellInfo() end
+        if GetSpellInfo then GetSpellInfo() end
+        GetSpellInfo()
+        if C_Test and C_Test.Optional then C_Test.Optional() end
+        C_Test.Missing()
+        C_Unlisted.Unknown()
+        C_ClassColor.GetClassColor(classFile):GenerateHexColor()
+        C_Test.Available():GenerateHexColor()
+    "#,
+    );
+    let issues: Vec<_> = report
+        .issues
+        .iter()
+        .map(|i| (i.code.as_str(), i.line))
+        .collect();
+    assert_eq!(issues, [("api-deprecated", 4), ("api-unavailable", 6)]);
+}
+
+#[test]
+fn inactive_snapshot_mixin_edges_do_not_supply_xml_handlers() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = snapshot(
+        dir.path(),
+        "active",
+        &[
+            (
+                "Interface/AddOns/Blizzard_Test/Blizzard_Test.toc",
+                "Test.lua",
+            ),
+            (
+                "Interface/AddOns/Blizzard_Test/Test.lua",
+                "Child = {}\nfunction Child:Present() end\nBase = {}\nfunction Base:Hidden() end",
+            ),
+            (
+                "Interface/AddOns/Blizzard_Test/Inactive.lua",
+                "Child = CreateFromMixins(Base)",
+            ),
+        ],
+    );
+    let tree = AddonTree {
+        manifests: vec!["Probe/Probe.toc".into()],
+        files: [
+            ("Probe/Probe.toc".into(), b"## Interface: 120105\nFrame.xml".to_vec()),
+            ("Probe/Frame.xml".into(), br#"<Ui><Frame name="ProbeFrame" mixin="Child"><Scripts><OnLoad method="Present"/><OnShow method="Hidden"/></Scripts></Frame></Ui>"#.to_vec()),
+        ].into(),
+        ..Default::default()
+    };
+    let target = ValidateTarget {
+        product: ProductId::Retail,
+        manifest: None,
+        interface: Some(120105),
+    };
+    let report = validate(&tree, &index, &target, &ValidateOptions::default()).unwrap();
+    let missing: Vec<_> = report
+        .issues
+        .iter()
+        .map(|issue| (issue.code.as_str(), issue.detail.as_str()))
+        .collect();
+    assert_eq!(
+        missing,
+        [("handler-method-unavailable", "ProbeFrame.Hidden")]
+    );
+}
+
+#[test]
+fn validate_detail_text_locale_loads_matching_allow_load_text_locale_files() {
+    use lychee_source::ops::{ValidateDetail, validate_with};
+    let dir = tempfile::tempdir().unwrap();
+    let index = snapshot(
+        dir.path(),
+        "locale",
+        &[(
+            "Interface/AddOns/Blizzard_Test/Blizzard_Test.toc",
+            "## Interface: 120105\n",
+        )],
+    );
+    let tree = AddonTree {
+        manifests: vec!["LocaleProbe/LocaleProbe.toc".into()],
+        files: [(
+            "LocaleProbe/LocaleProbe.toc".into(),
+            b"## Interface: 120105\nLocale/zhCN.lua [AllowLoadTextLocale zhCN]".to_vec(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let target = ValidateTarget {
+        product: ProductId::Retail,
+        manifest: None,
+        interface: Some(120105),
+    };
+    let default_en = validate_with(&tree, &index, &target, &ValidateDetail::default()).unwrap();
+    assert!(
+        default_en.issues.is_empty(),
+        "default enUS locale skips zhCN-only file: {default_en:#?}"
+    );
+    let zh = validate_with(
+        &tree,
+        &index,
+        &target,
+        &ValidateDetail {
+            text_locale: Some("zhCN".into()),
+            ..ValidateDetail::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        zh.issues.iter().any(|i| i.code == "missing-load"),
+        "zhCN locale must load and validate zhCN-only file: {zh:#?}"
+    );
 }

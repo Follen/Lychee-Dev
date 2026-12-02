@@ -20,33 +20,27 @@ struct Builtin {
     protected: bool,
 }
 
-const fn f(
-    name: &'static str,
-    args: &'static [(&'static str, &'static str, bool)],
-    returns: &'static [(&'static str, &'static str, bool)],
-    doc: &'static str,
-) -> Builtin {
-    Builtin {
-        name,
-        args,
-        returns,
-        doc,
-        protected: false,
-    }
+macro_rules! slot {
+    ($name:literal, $ty:expr) => {
+        ($name, $ty, false)
+    };
+    ($name:literal, $ty:expr, optional) => {
+        ($name, $ty, true)
+    };
 }
 
-const fn protected(
-    name: &'static str,
-    args: &'static [(&'static str, &'static str, bool)],
-    doc: &'static str,
-) -> Builtin {
-    Builtin {
-        name,
-        args,
-        returns: &[],
-        doc,
-        protected: true,
-    }
+macro_rules! catalog {
+    ($( $name:literal ( $( $arg:literal : $ty:expr $(=> $optional:ident)? ),* )
+        -> [ $( $ret:literal : $out:expr $(=> $nullable:ident)? ),* ]
+        $( @ $protected:ident )? $doc:literal ; )*) => { &[$(Builtin {
+            name: $name,
+            args: &[$(slot!($arg, $ty $(, $optional)?)),*],
+            returns: &[$(slot!($ret, $out $(, $nullable)?)),*],
+            protected: catalog!(@flag $($protected)?),
+            doc: $doc,
+        }),*] };
+    (@flag protected) => { true };
+    (@flag) => { false };
 }
 
 const S: &str = "string";
@@ -56,708 +50,229 @@ const T: &str = "table";
 const B: &str = "boolean";
 const FN: &str = "function";
 
-const BUILTINS: &[Builtin] = &[
-    f(
-        "CreateFrame",
-        &[
-            ("frameType", S, false),
-            ("name", S, true),
-            ("parent", A, true),
-            ("template", S, true),
-            ("id", N, true),
-        ],
-        &[("frame", "Frame", false)],
-        "Creates a widget of the given native type, optionally named, parented and inheriting comma-separated XML templates.",
-    ),
-    f(
-        "CreateFont",
-        &[("name", S, false)],
-        &[("font", "Font", false)],
-        "Creates a named Font object.",
-    ),
-    f(
-        "PlaySoundFile",
-        &[("sound", "FileAsset", false), ("channel", S, true)],
-        &[("willPlay", B, false), ("soundHandle", N, true)],
-        "Queues a sound file on the selected channel and returns a handle when it plays.",
-    ),
-    f(
-        "PlayMusic",
-        &[("sound", "FileAsset", false)],
-        &[("willPlay", B, false)],
-        "Plays a music file.",
-    ),
-    f("StopMusic", &[], &[], "Stops music playback."),
-    f(
-        "StopSound",
-        &[("soundHandle", N, false), ("fadeoutTime", N, true)],
-        &[],
-        "Stops a sound handle, optionally fading out in milliseconds.",
-    ),
-    f(
-        "MuteSoundFile",
-        &[("sound", "FileAsset", false)],
-        &[],
-        "Mutes playback of a sound file.",
-    ),
-    f(
-        "UnmuteSoundFile",
-        &[("sound", "FileAsset", false)],
-        &[],
-        "Restores playback of a muted sound file.",
-    ),
-    f(
-        "hooksecurefunc",
-        &[
-            ("tableOrName", A, false),
-            ("name", A, false),
-            ("hook", FN, true),
-        ],
-        &[],
-        "Runs a post-hook after a global or table function without tainting the original.",
-    ),
-    f(
-        "InCombatLockdown",
-        &[],
-        &[("inLockdown", B, false)],
-        "Returns true while protected frames and functions are locked because the player is in combat.",
-    ),
-    f(
-        "securecall",
-        &[("func", A, false)],
-        &[("result", A, true)],
-        "Calls a function securely, preserving taint isolation.",
-    ),
-    f(
-        "securecallfunction",
-        &[("func", FN, false)],
-        &[("result", A, true)],
-        "Calls a function securely.",
-    ),
-    f(
-        "secureexecuterange",
-        &[("tbl", T, false), ("func", FN, false)],
-        &[],
-        "Calls a function securely for each table entry.",
-    ),
-    f(
-        "issecure",
-        &[],
-        &[("secure", B, false)],
-        "Returns true if the current execution path is secure.",
-    ),
-    f(
-        "issecurevariable",
-        &[("tableOrName", A, false), ("name", S, true)],
-        &[("secure", B, false), ("taint", S, true)],
-        "Returns whether a variable is secure and which addon tainted it.",
-    ),
-    f(
-        "forceinsecure",
-        &[],
-        &[],
-        "Taints the current execution path.",
-    ),
-    f(
-        "geterrorhandler",
-        &[],
-        &[("handler", FN, false)],
-        "Returns the current error handler.",
-    ),
-    f(
-        "seterrorhandler",
-        &[("handler", FN, false)],
-        &[],
-        "Replaces the error handler.",
-    ),
-    f(
-        "issecretvalue",
-        &[("value", A, true)],
-        &[("isSecret", B, false)],
-        "Returns true if the value is a secret value.",
-    ),
-    f(
-        "issecrettable",
-        &[("value", A, true)],
-        &[("isSecret", B, false)],
-        "Returns true if the table is a secret table.",
-    ),
-    f(
-        "canaccessvalue",
-        &[("value", A, true)],
-        &[("canAccess", B, false)],
-        "Returns true if the caller can inspect the value.",
-    ),
-    f(
-        "canaccesstable",
-        &[("value", A, true)],
-        &[("canAccess", B, false)],
-        "Returns true if the caller can inspect the table.",
-    ),
-    f(
-        "canaccessallvalues",
-        &[],
-        &[("canAccess", B, false)],
-        "Returns true if the caller can inspect every argument.",
-    ),
-    f(
-        "hasanysecretvalues",
-        &[],
-        &[("hasSecret", B, false)],
-        "Returns true if any argument is a secret value.",
-    ),
-    f(
-        "scrubsecretvalues",
-        &[],
-        &[("scrubbed", A, true)],
-        "Replaces any secret arguments with nil.",
-    ),
-    f(
-        "secretwrap",
-        &[],
-        &[("wrapped", A, true)],
-        "Wraps values as secret values for testing.",
-    ),
-    f(
-        "CreateFromMixins",
-        &[],
-        &[("object", T, false)],
-        "Creates a new table copying fields from each mixin in order.",
-    ),
-    f(
-        "Mixin",
-        &[("object", T, false)],
-        &[("object", T, false)],
-        "Copies fields from each mixin into object and returns it.",
-    ),
-    f(
-        "CopyTable",
-        &[("settings", T, false), ("shallow", B, true)],
-        &[("copy", T, false)],
-        "Returns a deep or shallow copy of a table.",
-    ),
-    f(
-        "MergeTable",
-        &[("destination", T, false), ("source", T, false)],
-        &[],
-        "Appends entries from source into destination.",
-    ),
-    f(
-        "tContains",
-        &[("tbl", T, false), ("item", A, false)],
-        &[("contains", B, false)],
-        "Returns true if tbl contains item.",
-    ),
-    f(
-        "tIndexOf",
-        &[("tbl", T, false), ("item", A, false)],
-        &[("index", N, true)],
-        "Returns the array index of item in tbl, or nil.",
-    ),
-    f(
-        "tInvert",
-        &[("tbl", T, false)],
-        &[("inverted", T, false)],
-        "Returns a table mapping values of tbl to their keys.",
-    ),
-    f(
-        "tDeleteItem",
-        &[("tbl", T, false), ("item", A, false)],
-        &[],
-        "Removes occurrences of item from an array table.",
-    ),
-    f(
-        "tFilter",
-        &[
-            ("tbl", T, false),
-            ("pred", FN, false),
-            ("isIndexTable", B, true),
-        ],
-        &[("filtered", T, false)],
-        "Returns a new table containing entries matching pred.",
-    ),
-    f(
-        "tAppendAll",
-        &[("tbl", T, false), ("addedArray", T, false)],
-        &[],
-        "Appends all array elements of addedArray to tbl.",
-    ),
-    f(
-        "unpack",
-        &[("list", T, false), ("i", N, true), ("j", N, true)],
-        &[("value", A, true)],
-        "Returns elements from the given table (Lua 5.1).",
-    ),
-    f(
-        "loadstring",
-        &[("chunk", S, false), ("chunkname", S, true)],
-        &[("fn", FN, true), ("err", S, true)],
-        "Compiles a Lua chunk from a string (Lua 5.1).",
-    ),
-    f(
-        "getfenv",
-        &[("f", A, true)],
-        &[("env", T, false)],
-        "Returns the current environment table (Lua 5.1).",
-    ),
-    f(
-        "setfenv",
-        &[("f", A, false), ("table", T, false)],
-        &[("fn", FN, true)],
-        "Sets the environment table for a function (Lua 5.1).",
-    ),
-    f(
-        "newproxy",
-        &[("boolOrProxy", A, true)],
-        &[("proxy", A, false)],
-        "Creates a blank userdata proxy (Lua 5.1).",
-    ),
-    f(
-        "debugstack",
-        &[("start", N, true), ("top", N, true), ("bottom", N, true)],
-        &[("stack", S, false)],
-        "Returns the current call stack.",
-    ),
-    f(
-        "debuglocals",
-        &[("level", N, true)],
-        &[("locals", S, false)],
-        "Returns local variables of a stack level.",
-    ),
-    f(
-        "RunScript",
-        &[("script", S, false)],
-        &[],
-        "Runs a string of Lua code.",
-    ),
-    f(
-        "strtrim",
-        &[("str", S, false), ("chars", S, true)],
-        &[("trimmed", S, false)],
-        "Removes leading and trailing whitespace or the given characters.",
-    ),
-    f(
-        "strsplit",
-        &[
-            ("delimiter", S, false),
-            ("str", S, false),
-            ("pieces", N, true),
-        ],
-        &[("piece", S, false)],
-        "Splits a string on any of the delimiter characters.",
-    ),
-    f(
-        "strsplittable",
-        &[
-            ("delimiter", S, false),
-            ("str", S, false),
-            ("pieces", N, true),
-        ],
-        &[("pieces", T, false)],
-        "Splits a string into a table.",
-    ),
-    f(
-        "strjoin",
-        &[("delimiter", S, false)],
-        &[("joined", S, false)],
-        "Joins strings with a delimiter.",
-    ),
-    f(
-        "strconcat",
-        &[],
-        &[("joined", S, false)],
-        "Concatenates strings.",
-    ),
-    f(
-        "strlenutf8",
-        &[("str", S, false)],
-        &[("length", N, false)],
-        "Returns the number of UTF-8 characters.",
-    ),
-    f(
-        "strcmputf8i",
-        &[("a", S, false), ("b", S, false)],
-        &[("order", N, false)],
-        "Case-insensitive UTF-8 comparison.",
-    ),
-    f(
-        "tostringall",
-        &[],
-        &[("str", S, false)],
-        "Converts all arguments to strings.",
-    ),
-    f(
-        "strlower",
-        &[("str", S, false)],
-        &[("lower", S, false)],
-        "Alias of string.lower.",
-    ),
-    f(
-        "strupper",
-        &[("str", S, false)],
-        &[("upper", S, false)],
-        "Alias of string.upper.",
-    ),
-    f(
-        "strlen",
-        &[("str", S, false)],
-        &[("length", N, false)],
-        "Alias of string.len.",
-    ),
-    f(
-        "strsub",
-        &[("str", S, false), ("first", N, false), ("last", N, true)],
-        &[("sub", S, false)],
-        "Alias of string.sub.",
-    ),
-    f(
-        "strfind",
-        &[
-            ("str", S, false),
-            ("pattern", S, false),
-            ("init", N, true),
-            ("plain", B, true),
-        ],
-        &[("first", N, true), ("last", N, true)],
-        "Alias of string.find.",
-    ),
-    f(
-        "strmatch",
-        &[("str", S, false), ("pattern", S, false), ("init", N, true)],
-        &[("match", A, true)],
-        "Alias of string.match.",
-    ),
-    f(
-        "strrev",
-        &[("str", S, false)],
-        &[("reversed", S, false)],
-        "Alias of string.reverse.",
-    ),
-    f(
-        "strbyte",
-        &[("str", S, false), ("first", N, true), ("last", N, true)],
-        &[("byte", N, true)],
-        "Alias of string.byte.",
-    ),
-    f(
-        "strchar",
-        &[],
-        &[("str", S, false)],
-        "Alias of string.char.",
-    ),
-    f(
-        "strrep",
-        &[("str", S, false), ("count", N, false)],
-        &[("repeated", S, false)],
-        "Alias of string.rep.",
-    ),
-    f(
-        "format",
-        &[("format", S, false)],
-        &[("formatted", S, false)],
-        "Alias of string.format.",
-    ),
-    f(
-        "gsub",
-        &[
-            ("str", S, false),
-            ("pattern", S, false),
-            ("replacement", A, false),
-            ("count", N, true),
-        ],
-        &[("result", S, false), ("matches", N, false)],
-        "Alias of string.gsub.",
-    ),
-    f(
-        "gmatch",
-        &[("str", S, false), ("pattern", S, false)],
-        &[("iterator", FN, false)],
-        "Alias of string.gmatch.",
-    ),
-    f(
-        "wipe",
-        &[("tbl", T, false)],
-        &[("tbl", T, false)],
-        "Removes every key from a table and returns it.",
-    ),
-    f(
-        "tinsert",
-        &[
-            ("tbl", T, false),
-            ("posOrValue", A, false),
-            ("value", A, true),
-        ],
-        &[],
-        "Alias of table.insert.",
-    ),
-    f(
-        "tremove",
-        &[("tbl", T, false), ("pos", N, true)],
-        &[("removed", A, true)],
-        "Alias of table.remove.",
-    ),
-    f(
-        "sort",
-        &[("tbl", T, false), ("comparator", FN, true)],
-        &[],
-        "Alias of table.sort.",
-    ),
-    f(
-        "getn",
-        &[("tbl", T, false)],
-        &[("length", N, false)],
-        "Returns the length of a table.",
-    ),
-    f(
-        "foreach",
-        &[("tbl", T, false), ("func", FN, false)],
-        &[],
-        "Calls a function for each table entry.",
-    ),
-    f(
-        "foreachi",
-        &[("tbl", T, false), ("func", FN, false)],
-        &[],
-        "Calls a function for each array entry.",
-    ),
-    f(
-        "time",
-        &[("date", T, true)],
-        &[("time", N, false)],
-        "Returns the current Unix time or the time of a date table.",
-    ),
-    f(
-        "date",
-        &[("format", S, true), ("time", N, true)],
-        &[("date", A, false)],
-        "Formats a date.",
-    ),
-    f(
-        "difftime",
-        &[("a", N, false), ("b", N, false)],
-        &[("seconds", N, false)],
-        "Returns the difference between two times.",
-    ),
-    f(
-        "abs",
-        &[("x", N, false)],
-        &[("result", N, false)],
-        "Alias of math.abs.",
-    ),
-    f(
-        "ceil",
-        &[("x", N, false)],
-        &[("result", N, false)],
-        "Alias of math.ceil.",
-    ),
-    f(
-        "floor",
-        &[("x", N, false)],
-        &[("result", N, false)],
-        "Alias of math.floor.",
-    ),
-    f(
-        "max",
-        &[("x", N, false)],
-        &[("result", N, false)],
-        "Alias of math.max.",
-    ),
-    f(
-        "min",
-        &[("x", N, false)],
-        &[("result", N, false)],
-        "Alias of math.min.",
-    ),
-    f(
-        "mod",
-        &[("x", N, false), ("y", N, false)],
-        &[("result", N, false)],
-        "Alias of math.fmod.",
-    ),
-    f(
-        "sqrt",
-        &[("x", N, false)],
-        &[("result", N, false)],
-        "Alias of math.sqrt.",
-    ),
-    f(
-        "exp",
-        &[("x", N, false)],
-        &[("result", N, false)],
-        "Alias of math.exp.",
-    ),
-    f(
-        "log",
-        &[("x", N, false)],
-        &[("result", N, false)],
-        "Alias of math.log.",
-    ),
-    f(
-        "log10",
-        &[("x", N, false)],
-        &[("result", N, false)],
-        "Alias of math.log10.",
-    ),
-    f(
-        "frexp",
-        &[("x", N, false)],
-        &[("m", N, false), ("e", N, false)],
-        "Alias of math.frexp.",
-    ),
-    f(
-        "ldexp",
-        &[("m", N, false), ("e", N, false)],
-        &[("result", N, false)],
-        "Alias of math.ldexp.",
-    ),
-    f(
-        "random",
-        &[("m", N, true), ("n", N, true)],
-        &[("result", N, false)],
-        "Alias of math.random.",
-    ),
-    f(
-        "fastrandom",
-        &[("m", N, true), ("n", N, true)],
-        &[("result", N, false)],
-        "Fast pseudo-random number.",
-    ),
-    f(
-        "deg",
-        &[("x", N, false)],
-        &[("result", N, false)],
-        "Alias of math.deg.",
-    ),
-    f(
-        "rad",
-        &[("x", N, false)],
-        &[("result", N, false)],
-        "Alias of math.rad.",
-    ),
-    f(
-        "sin",
-        &[("degrees", N, false)],
-        &[("result", N, false)],
-        "Sine of an angle in degrees.",
-    ),
-    f(
-        "cos",
-        &[("degrees", N, false)],
-        &[("result", N, false)],
-        "Cosine of an angle in degrees.",
-    ),
-    f(
-        "tan",
-        &[("degrees", N, false)],
-        &[("result", N, false)],
-        "Tangent of an angle in degrees.",
-    ),
-    f(
-        "asin",
-        &[("x", N, false)],
-        &[("degrees", N, false)],
-        "Arcsine in degrees.",
-    ),
-    f(
-        "acos",
-        &[("x", N, false)],
-        &[("degrees", N, false)],
-        "Arccosine in degrees.",
-    ),
-    f(
-        "atan",
-        &[("x", N, false)],
-        &[("degrees", N, false)],
-        "Arctangent in degrees.",
-    ),
-    f(
-        "atan2",
-        &[("y", N, false), ("x", N, false)],
-        &[("degrees", N, false)],
-        "Arctangent of y/x in degrees.",
-    ),
-    protected(
-        "SetBinding",
-        &[("key", S, false), ("command", S, true)],
-        "Binds a key to a command; protected during combat.",
-    ),
-    protected(
-        "SetBindingClick",
-        &[("key", S, false), ("button", S, false)],
-        "Binds a key to a button click; protected during combat.",
-    ),
-    protected(
-        "SetBindingSpell",
-        &[("key", S, false), ("spell", S, false)],
-        "Binds a key to a spell; protected during combat.",
-    ),
-    protected(
-        "SetBindingItem",
-        &[("key", S, false), ("item", S, false)],
-        "Binds a key to an item; protected during combat.",
-    ),
-    protected(
-        "SetBindingMacro",
-        &[("key", S, false), ("macro", A, false)],
-        "Binds a key to a macro; protected during combat.",
-    ),
-    protected(
-        "SetOverrideBinding",
-        &[
-            ("owner", A, false),
-            ("isPriority", B, false),
-            ("key", S, false),
-            ("command", S, true),
-        ],
-        "Sets an override binding; protected during combat.",
-    ),
-    protected(
-        "SetOverrideBindingClick",
-        &[
-            ("owner", A, false),
-            ("isPriority", B, false),
-            ("key", S, false),
-            ("button", S, false),
-            ("mouseClick", S, true),
-        ],
-        "Sets an override click binding; protected during combat.",
-    ),
-    protected(
-        "SetOverrideBindingSpell",
-        &[
-            ("owner", A, false),
-            ("isPriority", B, false),
-            ("key", S, false),
-            ("spell", S, false),
-        ],
-        "Sets an override spell binding; protected during combat.",
-    ),
-    protected(
-        "SetOverrideBindingItem",
-        &[
-            ("owner", A, false),
-            ("isPriority", B, false),
-            ("key", S, false),
-            ("item", S, false),
-        ],
-        "Sets an override item binding; protected during combat.",
-    ),
-    protected(
-        "SetOverrideBindingMacro",
-        &[
-            ("owner", A, false),
-            ("isPriority", B, false),
-            ("key", S, false),
-            ("macro", A, false),
-        ],
-        "Sets an override macro binding; protected during combat.",
-    ),
-    protected(
-        "ClearOverrideBindings",
-        &[("owner", A, false)],
-        "Clears override bindings; protected during combat.",
-    ),
-];
+const BUILTINS: &[Builtin] = catalog! {
+    "CreateFrame"("frameType": S, "name": S => optional, "parent": A => optional, "template": S => optional, "id": N => optional) -> ["frame": "Frame"]
+        "Creates a widget of the given native type, optionally named, parented and inheriting comma-separated XML templates.";
+    "CreateFont"("name": S) -> ["font": "Font"]
+        "Creates a named Font object.";
+    "PlaySoundFile"("sound": "FileAsset", "channel": S => optional) -> ["willPlay": B, "soundHandle": N => optional]
+        "Queues a sound file on the selected channel and returns a handle when it plays.";
+    "PlayMusic"("sound": "FileAsset") -> ["willPlay": B]
+        "Plays a music file.";
+    "StopMusic"() -> []
+        "Stops music playback.";
+    "StopSound"("soundHandle": N, "fadeoutTime": N => optional) -> []
+        "Stops a sound handle, optionally fading out in milliseconds.";
+    "MuteSoundFile"("sound": "FileAsset") -> []
+        "Mutes playback of a sound file.";
+    "UnmuteSoundFile"("sound": "FileAsset") -> []
+        "Restores playback of a muted sound file.";
+    "hooksecurefunc"("tableOrName": A, "name": A, "hook": FN => optional) -> []
+        "Runs a post-hook after a global or table function without tainting the original.";
+    "InCombatLockdown"() -> ["inLockdown": B]
+        "Returns true while protected frames and functions are locked because the player is in combat.";
+    "securecall"("func": A) -> ["result": A => optional]
+        "Calls a function securely, preserving taint isolation.";
+    "securecallfunction"("func": FN) -> ["result": A => optional]
+        "Calls a function securely.";
+    "secureexecuterange"("tbl": T, "func": FN) -> []
+        "Calls a function securely for each table entry.";
+    "issecure"() -> ["secure": B]
+        "Returns true if the current execution path is secure.";
+    "issecurevariable"("tableOrName": A, "name": S => optional) -> ["secure": B, "taint": S => optional]
+        "Returns whether a variable is secure and which addon tainted it.";
+    "forceinsecure"() -> []
+        "Taints the current execution path.";
+    "geterrorhandler"() -> ["handler": FN]
+        "Returns the current error handler.";
+    "seterrorhandler"("handler": FN) -> []
+        "Replaces the error handler.";
+    "CreateFromMixins"() -> ["object": T]
+        "Creates a new table copying fields from each mixin in order.";
+    "Mixin"("object": T) -> ["object": T]
+        "Copies fields from each mixin into object and returns it.";
+    "CopyTable"("settings": T, "shallow": B => optional) -> ["copy": T]
+        "Returns a deep or shallow copy of a table.";
+    "MergeTable"("destination": T, "source": T) -> []
+        "Appends entries from source into destination.";
+    "tContains"("tbl": T, "item": A) -> ["contains": B]
+        "Returns true if tbl contains item.";
+    "tIndexOf"("tbl": T, "item": A) -> ["index": N => optional]
+        "Returns the array index of item in tbl, or nil.";
+    "tInvert"("tbl": T) -> ["inverted": T]
+        "Returns a table mapping values of tbl to their keys.";
+    "tDeleteItem"("tbl": T, "item": A) -> []
+        "Removes occurrences of item from an array table.";
+    "tFilter"("tbl": T, "pred": FN, "isIndexTable": B => optional) -> ["filtered": T]
+        "Returns a new table containing entries matching pred.";
+    "tAppendAll"("tbl": T, "addedArray": T) -> []
+        "Appends all array elements of addedArray to tbl.";
+    "unpack"("list": T, "i": N => optional, "j": N => optional) -> ["value": A => optional]
+        "Returns elements from the given table (Lua 5.1).";
+    "loadstring"("chunk": S, "chunkname": S => optional) -> ["fn": FN => optional, "err": S => optional]
+        "Compiles a Lua chunk from a string (Lua 5.1).";
+    "getfenv"("f": A => optional) -> ["env": T]
+        "Returns the current environment table (Lua 5.1).";
+    "setfenv"("f": A, "table": T) -> ["fn": FN => optional]
+        "Sets the environment table for a function (Lua 5.1).";
+    "newproxy"("boolOrProxy": A => optional) -> ["proxy": A]
+        "Creates a blank userdata proxy (Lua 5.1).";
+    "debugstack"("start": N => optional, "top": N => optional, "bottom": N => optional) -> ["stack": S]
+        "Returns the current call stack.";
+    "debuglocals"("level": N => optional) -> ["locals": S]
+        "Returns local variables of a stack level.";
+    "RunScript"("script": S) -> []
+        "Runs a string of Lua code.";
+    "strtrim"("str": S, "chars": S => optional) -> ["trimmed": S]
+        "Removes leading and trailing whitespace or the given characters.";
+    "strsplit"("delimiter": S, "str": S, "pieces": N => optional) -> ["piece": S]
+        "Splits a string on any of the delimiter characters.";
+    "strsplittable"("delimiter": S, "str": S, "pieces": N => optional) -> ["pieces": T]
+        "Splits a string into a table.";
+    "strjoin"("delimiter": S) -> ["joined": S]
+        "Joins strings with a delimiter.";
+    "strconcat"() -> ["joined": S]
+        "Concatenates strings.";
+    "strlenutf8"("str": S) -> ["length": N]
+        "Returns the number of UTF-8 characters.";
+    "strcmputf8i"("a": S, "b": S) -> ["order": N]
+        "Case-insensitive UTF-8 comparison.";
+    "tostringall"() -> ["str": S]
+        "Converts all arguments to strings.";
+    "strlower"("str": S) -> ["lower": S]
+        "Alias of string.lower.";
+    "strupper"("str": S) -> ["upper": S]
+        "Alias of string.upper.";
+    "strlen"("str": S) -> ["length": N]
+        "Alias of string.len.";
+    "strsub"("str": S, "first": N, "last": N => optional) -> ["sub": S]
+        "Alias of string.sub.";
+    "strfind"("str": S, "pattern": S, "init": N => optional, "plain": B => optional) -> ["first": N => optional, "last": N => optional]
+        "Alias of string.find.";
+    "strmatch"("str": S, "pattern": S, "init": N => optional) -> ["match": A => optional]
+        "Alias of string.match.";
+    "strrev"("str": S) -> ["reversed": S]
+        "Alias of string.reverse.";
+    "strbyte"("str": S, "first": N => optional, "last": N => optional) -> ["byte": N => optional]
+        "Alias of string.byte.";
+    "strchar"() -> ["str": S]
+        "Alias of string.char.";
+    "strrep"("str": S, "count": N) -> ["repeated": S]
+        "Alias of string.rep.";
+    "format"("format": S) -> ["formatted": S]
+        "Alias of string.format.";
+    "gsub"("str": S, "pattern": S, "replacement": A, "count": N => optional) -> ["result": S, "matches": N]
+        "Alias of string.gsub.";
+    "gmatch"("str": S, "pattern": S) -> ["iterator": FN]
+        "Alias of string.gmatch.";
+    "wipe"("tbl": T) -> ["tbl": T]
+        "Removes every key from a table and returns it.";
+    "tinsert"("tbl": T, "posOrValue": A, "value": A => optional) -> []
+        "Alias of table.insert.";
+    "tremove"("tbl": T, "pos": N => optional) -> ["removed": A => optional]
+        "Alias of table.remove.";
+    "sort"("tbl": T, "comparator": FN => optional) -> []
+        "Alias of table.sort.";
+    "getn"("tbl": T) -> ["length": N]
+        "Returns the length of a table.";
+    "foreach"("tbl": T, "func": FN) -> []
+        "Calls a function for each table entry.";
+    "foreachi"("tbl": T, "func": FN) -> []
+        "Calls a function for each array entry.";
+    "time"("date": T => optional) -> ["time": N]
+        "Returns the current Unix time or the time of a date table.";
+    "date"("format": S => optional, "time": N => optional) -> ["date": A]
+        "Formats a date.";
+    "difftime"("a": N, "b": N) -> ["seconds": N]
+        "Returns the difference between two times.";
+    "abs"("x": N) -> ["result": N]
+        "Alias of math.abs.";
+    "ceil"("x": N) -> ["result": N]
+        "Alias of math.ceil.";
+    "floor"("x": N) -> ["result": N]
+        "Alias of math.floor.";
+    "max"("x": N) -> ["result": N]
+        "Alias of math.max.";
+    "min"("x": N) -> ["result": N]
+        "Alias of math.min.";
+    "mod"("x": N, "y": N) -> ["result": N]
+        "Alias of math.fmod.";
+    "sqrt"("x": N) -> ["result": N]
+        "Alias of math.sqrt.";
+    "exp"("x": N) -> ["result": N]
+        "Alias of math.exp.";
+    "log"("x": N) -> ["result": N]
+        "Alias of math.log.";
+    "log10"("x": N) -> ["result": N]
+        "Alias of math.log10.";
+    "frexp"("x": N) -> ["m": N, "e": N]
+        "Alias of math.frexp.";
+    "ldexp"("m": N, "e": N) -> ["result": N]
+        "Alias of math.ldexp.";
+    "random"("m": N => optional, "n": N => optional) -> ["result": N]
+        "Alias of math.random.";
+    "fastrandom"("m": N => optional, "n": N => optional) -> ["result": N]
+        "Fast pseudo-random number.";
+    "deg"("x": N) -> ["result": N]
+        "Alias of math.deg.";
+    "rad"("x": N) -> ["result": N]
+        "Alias of math.rad.";
+    "sin"("degrees": N) -> ["result": N]
+        "Sine of an angle in degrees.";
+    "cos"("degrees": N) -> ["result": N]
+        "Cosine of an angle in degrees.";
+    "tan"("degrees": N) -> ["result": N]
+        "Tangent of an angle in degrees.";
+    "asin"("x": N) -> ["degrees": N]
+        "Arcsine in degrees.";
+    "acos"("x": N) -> ["degrees": N]
+        "Arccosine in degrees.";
+    "atan"("x": N) -> ["degrees": N]
+        "Arctangent in degrees.";
+    "atan2"("y": N, "x": N) -> ["degrees": N]
+        "Arctangent of y/x in degrees.";
+    "SetBinding"("key": S, "command": S => optional) -> [] @protected
+        "Binds a key to a command; protected during combat.";
+    "SetBindingClick"("key": S, "button": S) -> [] @protected
+        "Binds a key to a button click; protected during combat.";
+    "SetBindingSpell"("key": S, "spell": S) -> [] @protected
+        "Binds a key to a spell; protected during combat.";
+    "SetBindingItem"("key": S, "item": S) -> [] @protected
+        "Binds a key to an item; protected during combat.";
+    "SetBindingMacro"("key": S, "macro": A) -> [] @protected
+        "Binds a key to a macro; protected during combat.";
+    "SetOverrideBinding"("owner": A, "isPriority": B, "key": S, "command": S => optional) -> [] @protected
+        "Sets an override binding; protected during combat.";
+    "SetOverrideBindingClick"("owner": A, "isPriority": B, "key": S, "button": S, "mouseClick": S => optional) -> [] @protected
+        "Sets an override click binding; protected during combat.";
+    "SetOverrideBindingSpell"("owner": A, "isPriority": B, "key": S, "spell": S) -> [] @protected
+        "Sets an override spell binding; protected during combat.";
+    "SetOverrideBindingItem"("owner": A, "isPriority": B, "key": S, "item": S) -> [] @protected
+        "Sets an override item binding; protected during combat.";
+    "SetOverrideBindingMacro"("owner": A, "isPriority": B, "key": S, "macro": A) -> [] @protected
+        "Sets an override macro binding; protected during combat.";
+    "ClearOverrideBindings"("owner": A) -> [] @protected
+        "Clears override bindings; protected during combat.";
+};
+
+const SECRET_BUILTINS: &[Builtin] = catalog! {
+    "issecretvalue"("value": A => optional) -> ["isSecret": B]
+        "Returns true if the value is a secret value.";
+    "issecrettable"("value": A => optional) -> ["isSecret": B]
+        "Returns true if the table is a secret table.";
+    "canaccessvalue"("value": A => optional) -> ["canAccess": B]
+        "Returns true if the caller can inspect the value.";
+    "canaccesstable"("value": A => optional) -> ["canAccess": B]
+        "Returns true if the caller can inspect the table.";
+    "canaccessallvalues"() -> ["canAccess": B]
+        "Returns true if the caller can inspect every argument.";
+    "hasanysecretvalues"() -> ["hasSecret": B]
+        "Returns true if any argument is a secret value.";
+    "scrubsecretvalues"() -> ["scrubbed": A => optional]
+        "Replaces any secret arguments with nil.";
+    "secretwrap"() -> ["wrapped": A => optional]
+        "Wraps values as secret values for testing.";
+};
 
 /// Names of protected secure-environment functions defined in Blizzard Lua.
 pub const PROTECTED_LUA_FUNCTIONS: &[&str] = &[
@@ -804,7 +319,6 @@ pub const PROTECTED_FRAME_METHODS: &[&str] = &[
 /// Global tables and constants provided by the client outside any documentation.
 pub const BUILTIN_GLOBALS: &[&str] = &[
     "bit",
-    "PI",
     "_G",
     "Enum",
     "Constants",
@@ -893,88 +407,26 @@ pub fn removed_global_replacement(name: &str) -> Option<&'static str> {
 }
 
 /// Builtin C++ typedef descriptions referenced by generated API signatures.
+#[rustfmt::skip]
 const BUILTIN_TYPEDEFS: &[(&str, &str, &str)] = &[
-    (
-        "SpellIdentifier",
-        "number|string",
-        "Spell ID (number) or spell name (string); spell ID is preferred for locale independence.",
-    ),
-    (
-        "UnitToken",
-        "string",
-        "Unit identifier string such as 'player', 'target', 'focus', 'mouseover', 'party1', 'raid1', 'boss1', or 'nameplate1'.",
-    ),
-    (
-        "UnitTokenOptional",
-        "string?",
-        "Optional unit identifier string (UnitToken) or nil.",
-    ),
-    (
-        "UnitTokenVariant",
-        "string",
-        "Unit identifier string (UnitToken), including compound tokens such as 'targettarget'.",
-    ),
-    (
-        "UnitTokenRestrictedForAddOns",
-        "string",
-        "Unit identifier string (UnitToken) subject to addon access restrictions in combat or restricted instances.",
-    ),
-    (
-        "AuraData",
-        "table",
-        "Aura table returned by C_UnitAuras (fields include name, icon, applications, dispelName, duration, expirationTime, sourceUnit, isStealable, spellId, auraInstanceID, isHelpful, isHarmful). Individual fields may be secret values.",
-    ),
-    (
-        "WOWGUID",
-        "string",
-        "Globally unique entity identifier string (for example 'Player-0000-00000000' or 'Creature-...').",
-    ),
-    (
-        "FrameEvent",
-        "string",
-        "Client event name string registered via Frame:RegisterEvent or Frame:RegisterUnitEvent.",
-    ),
-    (
-        "FramePoint",
-        "string",
-        "Anchor point string: 'TOPLEFT', 'TOP', 'TOPRIGHT', 'LEFT', 'CENTER', 'RIGHT', 'BOTTOMLEFT', 'BOTTOM', or 'BOTTOMRIGHT'.",
-    ),
-    (
-        "DrawLayer",
-        "string",
-        "Region draw layer: 'BACKGROUND', 'BORDER', 'ARTWORK', 'OVERLAY', or 'HIGHLIGHT'.",
-    ),
-    (
-        "FrameStrata",
-        "string",
-        "Frame strata: 'WORLD', 'BACKGROUND', 'LOW', 'MEDIUM', 'HIGH', 'DIALOG', 'FULLSCREEN', 'FULLSCREEN_DIALOG', or 'TOOLTIP'.",
-    ),
-    (
-        "FileAsset",
-        "string|number",
-        "Texture/asset path string or numeric FileDataID.",
-    ),
-    (
-        "TextureAsset",
-        "string|number",
-        "Texture path string, atlas name, or numeric FileDataID.",
-    ),
-    (
-        "TextureAssetDisk",
-        "string|number",
-        "Texture file path string or numeric FileDataID.",
-    ),
-    (
-        "uiUnit",
-        "number",
-        "UI coordinate space scalar in virtual pixels.",
-    ),
+
+    ("SpellIdentifier", "number|string", "Spell ID (number) or spell name (string); spell ID is preferred for locale independence."),
+    ("UnitToken", "string", "Unit identifier string such as 'player', 'target', 'focus', 'mouseover', 'party1', 'raid1', 'boss1', or 'nameplate1'."),
+    ("UnitTokenOptional", "string?", "Optional unit identifier string (UnitToken) or nil."),
+    ("UnitTokenVariant", "string", "Unit identifier string (UnitToken), including compound tokens such as 'targettarget'."),
+    ("UnitTokenRestrictedForAddOns", "string", "Unit identifier string (UnitToken) subject to addon access restrictions in combat or restricted instances."),
+    ("AuraData", "table", "Aura table returned by C_UnitAuras (fields include name, icon, applications, dispelName, duration, expirationTime, sourceUnit, isStealable, spellId, auraInstanceID, isHelpful, isHarmful). Individual fields may be secret values."),
+    ("WOWGUID", "string", "Globally unique entity identifier string (for example 'Player-0000-00000000' or 'Creature-...')."),
+    ("FrameEvent", "string", "Client event name string registered via Frame:RegisterEvent or Frame:RegisterUnitEvent."),
+    ("FramePoint", "string", "Anchor point string: 'TOPLEFT', 'TOP', 'TOPRIGHT', 'LEFT', 'CENTER', 'RIGHT', 'BOTTOMLEFT', 'BOTTOM', or 'BOTTOMRIGHT'."),
+    ("DrawLayer", "string", "Region draw layer: 'BACKGROUND', 'BORDER', 'ARTWORK', 'OVERLAY', or 'HIGHLIGHT'."),
+    ("FrameStrata", "string", "Frame strata: 'WORLD', 'BACKGROUND', 'LOW', 'MEDIUM', 'HIGH', 'DIALOG', 'FULLSCREEN', 'FULLSCREEN_DIALOG', or 'TOOLTIP'."),
+    ("FileAsset", "string|number", "Texture/asset path string or numeric FileDataID."),
+    ("TextureAsset", "string|number", "Texture path string, atlas name, or numeric FileDataID."),
+    ("TextureAssetDisk", "string|number", "Texture file path string or numeric FileDataID."),
+    ("uiUnit", "number", "UI coordinate space scalar in virtual pixels."),
     ("luaIndex", "number", "One-based Lua array index."),
-    (
-        "normalizedValue",
-        "number",
-        "Scalar value normalized to the [0, 1] range.",
-    ),
+    ("normalizedValue", "number", "Scalar value normalized to the [0, 1] range."),
 ];
 
 /// Synthesize a documented typedef record for well-known C++ API type aliases.
@@ -999,10 +451,21 @@ pub fn builtin_typedef(name: &str) -> Option<ApiRecord> {
     })
 }
 
-/// Records for undocumented client functions.
+/// Records for undocumented client functions, including 12.x secret-value builtins.
 pub fn builtin_records() -> Vec<ApiRecord> {
+    build_builtin_records(true)
+}
+
+/// Return built-in client function records for `api`, including 12.x secret-value builtins
+/// only when `api` declares `ApiKind::Predicate` records.
+pub fn builtin_records_for_api(api: &[ApiRecord]) -> Vec<ApiRecord> {
+    build_builtin_records(api.iter().any(|r| r.kind == ApiKind::Predicate))
+}
+
+fn build_builtin_records(include_secret_builtins: bool) -> Vec<ApiRecord> {
     BUILTINS
         .iter()
+        .chain(SECRET_BUILTINS.iter().filter(|_| include_secret_builtins))
         .map(|builtin| {
             let slot = |(name, ty, nilable): &(&str, &str, bool)| ApiSlot {
                 name: (*name).into(),
@@ -1042,7 +505,7 @@ pub fn with_builtins(mut api: Vec<ApiRecord>) -> Vec<ApiRecord> {
     let documented: std::collections::BTreeSet<_> =
         api.iter().map(|record| record.name.clone()).collect();
     api.extend(
-        builtin_records()
+        builtin_records_for_api(&api)
             .into_iter()
             .filter(|record| !documented.contains(&record.name)),
     );

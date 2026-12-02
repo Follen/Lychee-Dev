@@ -9,6 +9,7 @@ use proptest::prelude::*;
 const API: &str = r#"
 local test = {
     Name = "Testing", Namespace = "C_Test",
+    Predicates = {{ Name="SecretWhenInCombat", Type="Secret" }},
     Functions = {
         { Type = "Function", Name = "Source", SecretReturns = true, Returns = {
             { Name = "public", Type = "number", NeverSecret = true },
@@ -27,7 +28,7 @@ APIDocumentation:AddDocumentationTable(test)
 fn api() -> Vec<lychee_wow_lua::api_doc::ApiRecord> {
     let result = extract_api("test.doc.lua", &Document::new(API.as_bytes().to_vec()));
     assert!(result.issues.is_empty(), "{:?}", result.issues);
-    assert_eq!(result.records.len(), 4);
+    assert_eq!(result.records.len(), 5);
     result.records
 }
 
@@ -81,7 +82,7 @@ fn events_namespace_calls_and_guarded_combat() {
         ),
         unit(
             "two.lua",
-            "local _, ns = ...\nlocal frame = CreateFrame('Frame')\nframe:RegisterEvent('TEST_EVENT')\nframe:SetScript('OnEvent', function(self, event, value)\nC_Test.Sink(ns.Forward(value))\nend)\nC_Test.Sink(ns.private)\nC_Test.Fight()\nif InCombatLockdown() then return end\nC_Test.Fight()",
+            "local _, ns = ...\nlocal frame = CreateFrame('Frame')\nframe:RegisterEvent('TEST_EVENT')\nframe:SetScript('OnEvent', function(self, event, value)\nC_Test.Sink(ns.Forward(value))\nend)\nC_Test.Sink(ns.private)\nC_Test.Fight()\nlocal function dead() C_Test.Fight() end\nframe:HookScript('OnShow', function()\nC_Test.Fight()\nif InCombatLockdown() then return end\nC_Test.Fight()\nend)",
         ),
     ];
     let report = analyze_flow(&units, &records);
@@ -105,8 +106,13 @@ fn events_namespace_calls_and_guarded_combat() {
             .iter()
             .any(|step| step.location.path == "one.lua")
     );
-    assert!(finding(8, FindingKind::Combat).is_some());
-    assert!(finding(10, FindingKind::Combat).is_none());
+    let combat: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::Combat)
+        .map(|f| f.location.line)
+        .collect();
+    assert_eq!(combat, [11]);
 }
 
 #[test]
@@ -132,17 +138,11 @@ fn analyzer_reports_errors_and_resolves_namespace_and_mixin_methods() {
     assert!(
         diags
             .iter()
-            .any(|d| d.location.line == 6 && (d.code.contains("type") || d.code.contains("param"))),
-        "{diags:#?}"
-    );
-    assert!(
-        diags
-            .iter()
             .any(|d| d.location.line == 7 && d.code == "undefined-global"),
         "{diags:#?}"
     );
     assert!(
-        diags.iter().all(|d| !matches!(d.location.line, 3..=5)),
+        diags.iter().all(|d| !matches!(d.location.line, 3..=6)),
         "{diags:#?}"
     );
     assert!(
@@ -168,7 +168,7 @@ fn analyzer_reports_errors_and_resolves_namespace_and_mixin_methods() {
 fn mutated_or_escaped_documentation_is_reported_as_ambiguous() {
     let input = Document::new(format!("{API}\nlocal alias = test\nalias.Functions = {{}}\nAPIDocumentation:AddDocumentationTable(test)").into_bytes());
     let result = extract_api("ambiguous.lua", &input);
-    assert_eq!(result.records.len(), 4);
+    assert_eq!(result.records.len(), 5);
     assert!(
         result
             .issues
@@ -324,4 +324,119 @@ fn analysis_inherits_through_qualified_and_derived_mixins() {
             report.symbols
         );
     }
+}
+
+#[test]
+fn bare_globals_policy_uses_supplied_db2_tags_and_literal_writes() {
+    use lychee_wow_lua::analyzer::{GlobalsMode, lua_environment};
+    let code = r#"print(QUALITY, ACCEPT, Explicit, Literal, Untyped, OPEN_MISSING, HIDDEN, PRIVATE, TYPO)"#;
+    let mut env = lua_environment(
+        r#"
+        _G.Explicit = 1
+        _G["Literal"] = 2
+        local k = "HIDDEN"
+        _G[k] = 3
+        _G["OPEN_" .. k] = 4
+        do local _G = {}; _G.PRIVATE = 5 end
+        Untyped = 1
+        print(TYPO)
+    "#,
+    );
+    env.global_strings
+        .extend(["QUALITY".into(), "ACCEPT".into()]);
+    for (mode, severity) in [(GlobalsMode::Advisory, 3), (GlobalsMode::Strict, 1)] {
+        let report = WowLuaAnalyzer::with_environment(vec![], vec![], env.clone())
+            .with_globals_mode(mode)
+            .analyze(&[unit("test.lua", code)]);
+        let diags = &report.facts[0].diagnostics;
+        assert_eq!(diags.len(), 4, "{diags:?}");
+        for missing in ["OPEN_MISSING", "HIDDEN", "PRIVATE", "TYPO"] {
+            assert!(
+                diags.iter().any(|d| d.code == "undefined-global"
+                    && d.severity == Some(severity)
+                    && d.message.contains(missing)),
+                "{diags:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn incomplete_api_signatures_do_not_hide_symbol_resolution_or_bare_global_typos() {
+    let code =
+        "C_Test.Sink('widget')\nlocal f=CreateFrame('Frame')\nf:Extension()\nMisspelledGlobal()";
+    let report = WowLuaAnalyzer::new(api(), vec![]).analyze(&[unit("test.lua", code)]);
+    let diagnostics: Vec<_> = report.facts[0]
+        .diagnostics
+        .iter()
+        .map(|d| (d.code.as_str(), d.location.line, d.severity))
+        .collect();
+    assert_eq!(diagnostics, [("undefined-global", 4, Some(3))]);
+    assert!(report.symbols.iter().any(|s| {
+        s.name == "C_Test.Sink"
+            && s.definition
+                .as_ref()
+                .is_some_and(|d| d.path == "test.doc.lua")
+    }));
+}
+
+#[test]
+fn secret_builtins_require_snapshot_predicates() {
+    use lychee_wow_lua::{
+        api_doc::ApiKind,
+        builtins::{builtin_records_for_api, with_builtins},
+    };
+    let mut records = api();
+    records.retain(|r| r.kind != ApiKind::Predicate);
+    assert!(!records.is_empty());
+    let mut with_predicate = records.clone();
+    with_predicate[0].kind = ApiKind::Predicate;
+    for (snapshot, expected) in [(records, false), (with_predicate, true), (vec![], false)] {
+        let probe = unit("wrap.lua", "local wrap = secretwrap\nlocal n = wrap(1) + 1");
+        assert_eq!(
+            analyze_flow(&[probe], &snapshot)
+                .findings
+                .iter()
+                .any(|f| f.state == ValueState::Secret),
+            expected
+        );
+        for catalog in [builtin_records_for_api(&snapshot), with_builtins(snapshot)] {
+            for name in [
+                "issecretvalue",
+                "issecrettable",
+                "canaccessvalue",
+                "canaccesstable",
+                "canaccessallvalues",
+                "hasanysecretvalues",
+                "scrubsecretvalues",
+                "secretwrap",
+            ] {
+                assert_eq!(catalog.iter().any(|r| r.name == name), expected, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn enum_comparisons_and_syntax_errors_remain_actionable() {
+    let units = [
+        unit(
+            "enum.lua",
+            "---@enum Status\nlocal Status = { Open = 'open' }\n---@type Status\nlocal status\nif status == 'typo' then end",
+        ),
+        unit("broken.lua", "local ="),
+    ];
+    let report = WowLuaAnalyzer::default().analyze(&units);
+    assert!(
+        report.facts[0]
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "enum-value-mismatch" && d.location.line == 5)
+    );
+    assert!(
+        report.facts[1]
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "syntax-error")
+    );
 }

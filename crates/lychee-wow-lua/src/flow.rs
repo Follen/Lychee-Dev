@@ -6,11 +6,14 @@
 //! stays secret). Boolean tests, comparisons, arithmetic, length and indexing on a
 //! secret, and secrets passed to `NotAllowed`/`AllowedWhenUntainted` functions are
 //! errors. Protected frames reject layout and attribute changes during combat.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use emmylua_parser::{
-    LuaAstNode, LuaAstToken, LuaBlock, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaIndexKey,
-    LuaLiteralToken, LuaStat,
+    LuaAstNode, LuaAstToken, LuaBlock, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaForRangeStat,
+    LuaForStat, LuaFuncStat, LuaIndexKey, LuaLiteralToken, LuaStat,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -18,7 +21,7 @@ use serde_json::Value;
 
 use crate::{
     analyzer::{Location, LuaUnit, source_location},
-    api_doc::{ApiKind, ApiRecord},
+    api_doc::{ApiKind, ApiRecord, ApiSlot},
     builtins,
     encoding::Document,
     syntax, widgets,
@@ -126,84 +129,6 @@ const ACCESS_WHEN_TRUE: &[&str] = &["canaccessvalue", "canaccesstable", "canacce
 /// Predicates whose false result proves the argument is accessible.
 const ACCESS_WHEN_FALSE: &[&str] = &["issecretvalue", "issecrettable", "hasanysecretvalues"];
 
-/// Lua and WoW helpers that accept secrets and return values derived from them.
-const PROPAGATING: &[&str] = &[
-    "tostring",
-    "tonumber",
-    "tostringall",
-    "string.format",
-    "format",
-    "string.lower",
-    "string.upper",
-    "string.sub",
-    "string.rep",
-    "string.reverse",
-    "string.len",
-    "string.byte",
-    "string.char",
-    "string.trim",
-    "string.join",
-    "string.split",
-    "string.find",
-    "string.match",
-    "string.gsub",
-    "string.gmatch",
-    "string.utf8len",
-    "strlower",
-    "strupper",
-    "strsub",
-    "strlen",
-    "strlenutf8",
-    "strtrim",
-    "strsplit",
-    "strjoin",
-    "strconcat",
-    "strrep",
-    "strrev",
-    "strbyte",
-    "strchar",
-    "strfind",
-    "strmatch",
-    "gsub",
-    "gmatch",
-    "math.floor",
-    "math.ceil",
-    "math.abs",
-    "math.max",
-    "math.min",
-    "math.sqrt",
-    "math.fmod",
-    "math.modf",
-    "floor",
-    "ceil",
-    "abs",
-    "max",
-    "min",
-    "sqrt",
-    "mod",
-];
-
-/// Helpers with no secret restriction and no effect on tracked tables.
-const NEUTRAL: &[&str] = &[
-    "print",
-    "error",
-    "type",
-    "tinsert",
-    "table.insert",
-    "tremove",
-    "table.remove",
-    "wipe",
-    "table.wipe",
-    "sort",
-    "table.sort",
-    "rawequal",
-    "collectgarbage",
-    "GetTime",
-    "debugprofilestop",
-    "hooksecurefunc",
-    "geterrorhandler",
-];
-
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Abstract {
     state: ValueState,
@@ -219,6 +144,12 @@ struct Abstract {
 }
 
 impl Abstract {
+    fn string(&self) -> Option<&str> {
+        self.literal
+            .as_deref()
+            .filter(|_| self.state == ValueState::Clean)
+    }
+
     fn step(mut self, location: &Location, detail: &str) -> Self {
         if self.state != ValueState::Clean {
             if self.chain.len() == MAX_CHAIN {
@@ -274,14 +205,7 @@ impl Abstract {
     fn derived(inputs: &[Self], location: &Location, detail: &str) -> Self {
         inputs
             .iter()
-            .filter(|value| value.state != ValueState::Clean)
-            .max_by_key(|value| value.state)
-            .map_or_else(Self::default, |origin| Self {
-                state: origin.state,
-                chain: origin.chain.clone(),
-                omitted_steps: origin.omitted_steps,
-                ..Self::default()
-            })
+            .fold(Self::default(), |value, input| value.join_state(input))
             .step(location, detail)
     }
 }
@@ -296,60 +220,40 @@ type Scope = BTreeMap<String, usize>;
 
 // Branches share unchanged pages of the Lua heap. Joining two branches only visits
 // pages written since their common ancestor.
-type Page<K> = std::rc::Rc<BTreeMap<K, Abstract>>;
+type Page<K> = Rc<BTreeMap<(usize, K), Abstract>>;
 
 #[derive(Debug, Clone, Default)]
-struct Heap<K>(std::rc::Rc<BTreeMap<usize, Page<K>>>);
+struct Heap<K>(Rc<BTreeMap<usize, Page<K>>>);
 
-trait HeapKey {
-    fn object(&self) -> usize;
-}
-impl HeapKey for usize {
-    fn object(&self) -> usize {
-        *self
+impl<K: Ord + Clone> Heap<K> {
+    fn get(&self, key: &(usize, K)) -> Option<&Abstract> {
+        self.0.get(&(key.0 / 32))?.get(key)
     }
-}
-impl HeapKey for (usize, String) {
-    fn object(&self) -> usize {
-        self.0
-    }
-}
-impl<K: HeapKey + Ord + Clone> Heap<K> {
-    fn page(&self, object: usize) -> Option<&BTreeMap<K, Abstract>> {
-        self.0.get(&(object / 32)).map(AsRef::as_ref)
-    }
-    fn page_mut(&mut self, object: usize) -> &mut BTreeMap<K, Abstract> {
-        let pages = std::rc::Rc::make_mut(&mut self.0);
-        std::rc::Rc::make_mut(pages.entry(object / 32).or_default())
-    }
-    fn get(&self, key: &K) -> Option<&Abstract> {
-        self.page(key.object())?.get(key)
-    }
-    fn insert(&mut self, key: K, value: Abstract) {
-        self.page_mut(key.object()).insert(key, value);
+    fn insert(&mut self, key: (usize, K), value: Abstract) {
+        let page = Rc::make_mut(&mut self.0).entry(key.0 / 32).or_default();
+        Rc::make_mut(page).insert(key, value);
     }
     fn merge(&mut self, other: Self) {
-        if std::rc::Rc::ptr_eq(&self.0, &other.0) {
+        if Rc::ptr_eq(&self.0, &other.0) {
             return;
         }
-        let pages = std::rc::Rc::make_mut(&mut self.0);
-        for (id, right) in std::rc::Rc::unwrap_or_clone(other.0) {
-            if let Some(left) = pages.get_mut(&id) {
-                if !std::rc::Rc::ptr_eq(left, &right) {
-                    merge_values_map(
-                        std::rc::Rc::make_mut(left),
-                        std::rc::Rc::unwrap_or_clone(right),
-                    );
+        let pages = Rc::make_mut(&mut self.0);
+        for (id, right) in Rc::unwrap_or_clone(other.0) {
+            match pages.get_mut(&id) {
+                Some(left) if !Rc::ptr_eq(left, &right) => {
+                    merge_values_map(Rc::make_mut(left), Rc::unwrap_or_clone(right));
                 }
-            } else {
-                pages.insert(id, right);
+                None => {
+                    pages.insert(id, right);
+                }
+                _ => {}
             }
         }
     }
 }
-impl Heap<(usize, String)> {
+impl Heap<String> {
     fn object_fields(&self, id: usize) -> impl Iterator<Item = (&(usize, String), &Abstract)> {
-        self.page(id).into_iter().flat_map(move |page| {
+        self.0.get(&(id / 32)).into_iter().flat_map(move |page| {
             page.range((id, String::new())..)
                 .take_while(move |((obj, _), _)| *obj == id)
         })
@@ -359,12 +263,11 @@ impl Heap<(usize, String)> {
 #[derive(Debug, Clone, Default)]
 struct State {
     scopes: Vec<Scope>,
-    locals: Heap<usize>,
+    locals: Heap<()>,
     globals: BTreeMap<String, Abstract>,
-    fields: Heap<(usize, String)>,
+    fields: Heap<String>,
     opaque_objects: BTreeMap<usize, Abstract>,
     varargs: Vec<Abstract>,
-    safe_combat: bool,
     combat_possible: bool,
 }
 
@@ -379,9 +282,35 @@ fn merge_values_map<K: Ord>(left: &mut BTreeMap<K, Abstract>, right: BTreeMap<K,
 }
 
 impl State {
+    fn lookup(&self, path: &str) -> Option<Abstract> {
+        self.lookup_in(&self.scopes, path)
+    }
+
+    fn lookup_in(&self, scopes: &[Scope], path: &str) -> Option<Abstract> {
+        let mut parts = path.split('.');
+        let root = parts.next()?;
+        let mut value = scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(root))
+            .copied()
+            .and_then(|id| self.locals.get(&(id, ())))
+            .or_else(|| self.globals.get(root))
+            .cloned()?;
+        for key in parts {
+            let id = value.object?;
+            value = self
+                .opaque_objects
+                .get(&id)
+                .or_else(|| self.fields.get(&(id, key.into())))?
+                .clone();
+        }
+        Some(value)
+    }
+
     fn read(&self, name: &str) -> Option<Abstract> {
         self.binding(name)
-            .and_then(|id| self.locals.get(&id))
+            .and_then(|id| self.locals.get(&(id, ())))
             .or_else(|| self.globals.get(name))
             .cloned()
     }
@@ -397,13 +326,13 @@ impl State {
     fn local(&mut self, id: usize, name: String, value: Abstract) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name, id);
-            self.locals.insert(id, value);
+            self.locals.insert((id, ()), value);
         }
     }
 
     fn assign(&mut self, name: String, value: Abstract) {
         if let Some(id) = self.binding(&name) {
-            self.locals.insert(id, value);
+            self.locals.insert((id, ()), value);
         } else {
             self.globals.insert(name, value);
         }
@@ -414,7 +343,6 @@ impl State {
         merge_values_map(&mut self.globals, other.globals);
         self.fields.merge(other.fields);
         merge_values_map(&mut self.opaque_objects, other.opaque_objects);
-        self.safe_combat &= other.safe_combat;
         self.combat_possible |= other.combat_possible;
         self
     }
@@ -434,57 +362,53 @@ impl State {
 #[derive(Clone)]
 struct Function {
     unit: usize,
-    closure: LuaClosureExpr,
+    body: Option<LuaBlock>,
+    location: Location,
+    params: Vec<String>,
+    variadic: bool,
     captured: Vec<Scope>,
-    implicit_self: bool,
 }
 
 #[derive(Default)]
 struct Control {
     continues: bool,
-    returns: Option<Vec<Abstract>>,
-    exit_state: Option<State>,
+    exit: Option<(State, Vec<Abstract>)>,
 }
 
 impl Control {
     fn next() -> Self {
         Self {
             continues: true,
-            returns: None,
-            exit_state: None,
-        }
-    }
-    fn returned(values: Vec<Abstract>, state: &State) -> Self {
-        Self {
-            continues: false,
-            returns: Some(values),
-            exit_state: Some(state.clone()),
+            exit: None,
         }
     }
 
     fn merge_exits(&mut self, other: Self) {
-        if let Some(other) = other.returns {
-            self.returns = Some(match self.returns.take() {
-                Some(left) => merge_values(left, other),
-                None => other,
-            });
-        }
-        if let Some(exited) = other.exit_state {
-            self.exit_state = Some(match self.exit_state.take() {
-                Some(previous) => previous.join(exited),
-                None => exited,
+        if let Some((state, values)) = other.exit {
+            self.exit = Some(match self.exit.take() {
+                Some((old, returned)) => (old.join(state), merge_values(returned, values)),
+                None => (state, values),
             });
         }
     }
 
-    fn finish(&mut self, state: &mut State) {
-        if let Some(exited) = self.exit_state.take() {
-            *state = if self.continues {
-                std::mem::take(state).join(exited)
-            } else {
-                exited
-            };
+    fn pop_scope(&mut self, state: &mut State) {
+        state.scopes.pop();
+        if let Some((exited, _)) = &mut self.exit {
+            exited.scopes.pop();
         }
+    }
+
+    fn finish(self, state: &mut State) -> Vec<Abstract> {
+        let Some((exited, values)) = self.exit else {
+            return Vec::new();
+        };
+        *state = if self.continues {
+            std::mem::take(state).join(exited)
+        } else {
+            exited
+        };
+        values
     }
 }
 
@@ -505,6 +429,12 @@ fn join_paths(left: Option<State>, right: Option<State>) -> Option<State> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ObjectInfo {
+    widget: Option<&'static str>,
+    protected: bool,
+}
+
 /// Analyze modeled function calls and event callbacks, reporting confirmed findings.
 pub fn analyze_flow(units: &[LuaUnit], api: &[ApiRecord]) -> FlowReport {
     analyze_flow_with(units, api, &FlowOptions::default())
@@ -516,7 +446,119 @@ pub fn analyze_flow_with(
     api: &[ApiRecord],
     options: &FlowOptions,
 ) -> FlowReport {
-    let report = analyze_all(units, api, &options.frames);
+    let docs: Vec<_> = units
+        .iter()
+        .map(|unit| Document::new(unit.bytes.clone()))
+        .collect();
+    let mut analysis = Interpreter {
+        units,
+        docs: &docs,
+        ..Interpreter::default()
+    };
+    let documented: BTreeSet<_> = api.iter().map(|r| r.name.as_str()).collect();
+    let extra = builtins::builtin_records_for_api(api);
+    for record in api.iter().chain(
+        extra
+            .iter()
+            .filter(|r| !documented.contains(r.name.as_str())),
+    ) {
+        let name = record.name.as_str();
+        let rules = match record.kind {
+            ApiKind::Function => &mut analysis.calls,
+            ApiKind::Event => &mut analysis.events,
+            ApiKind::Structure => {
+                analysis.structs.entry(name).or_insert(record);
+                continue;
+            }
+            ApiKind::ScriptObject => {
+                analysis.object_types.insert(name);
+                continue;
+            }
+            _ => continue,
+        };
+        rules
+            .entry(name)
+            .and_modify(|rule| *rule = None)
+            .or_insert(Some(record));
+    }
+    let mut state = State::default();
+    let mut namespaces = BTreeMap::new();
+    let mut xml_objects = analysis.frame_environment(&options.frames, &mut state);
+    for (index, unit) in units.iter().enumerate() {
+        analysis.steps = 0;
+        analysis.unit = index;
+        state.scopes = vec![Scope::new()];
+        state.combat_possible = false;
+        state.varargs.clear();
+        if let Some(name) = &unit.namespace {
+            let id = *namespaces.entry(name).or_insert_with(|| analysis.object());
+            state
+                .varargs
+                .extend([Abstract::default(), Abstract::object(id)]);
+        }
+        let Some(block) = analysis.parse_block(index) else {
+            continue;
+        };
+        if let Some(owner) = &unit.owner {
+            let receiver = if owner.is_empty() {
+                analysis.object()
+            } else {
+                *xml_objects.entry(owner.clone()).or_insert_with(|| {
+                    let id = state
+                        .lookup(owner)
+                        .and_then(|v| v.object)
+                        .unwrap_or_else(|| analysis.object());
+                    if !owner.contains('.') {
+                        state
+                            .globals
+                            .entry(owner.clone())
+                            .or_insert_with(|| Abstract::object(id));
+                    }
+                    id
+                })
+            };
+            let tag = unit
+                .handler
+                .as_deref()
+                .and_then(|handler| handler.rsplit('.').next())
+                .unwrap_or_default();
+            if !tag.is_empty() && !tag.eq_ignore_ascii_case("OnLoad") {
+                let event = tag.eq_ignore_ascii_case("OnEvent");
+                let id = analysis.functions.len();
+                let mut params = vec!["self".into()];
+                if event {
+                    params.push("event".into());
+                }
+                analysis.functions.push(Function {
+                    unit: index,
+                    body: Some(block),
+                    params,
+                    variadic: true,
+                    captured: Vec::new(),
+                    location: source_location(&unit.path, &docs[index], &unit.inline_lines, 0),
+                });
+                analysis.handlers.push(Handler {
+                    receiver: Some(receiver),
+                    id,
+                    event,
+                });
+                continue;
+            }
+            state.local(
+                analysis.object(),
+                "self".into(),
+                analysis.object_value(receiver),
+            );
+        }
+        analysis.block(&block, &mut state).finish(&mut state);
+    }
+    analysis.collect_deferred_registrations(&state);
+    analysis.dispatch(&state, 0);
+    let report = FlowReport {
+        findings: analysis.findings.into_values().collect(),
+        limited: analysis.limited,
+        unknown_count: 0,
+    };
     if options.include_unknown {
         report
     } else {
@@ -524,282 +566,15 @@ pub fn analyze_flow_with(
     }
 }
 
-/// Static facts about a native widget object.
-#[derive(Debug, Clone, Copy, Default)]
-struct ObjectInfo {
-    widget: Option<&'static str>,
-    protected: bool,
+struct Handler {
+    receiver: Option<usize>,
+    id: usize,
+    event: bool,
 }
 
-fn frame_environment(frames: &[Frame]) -> (BTreeMap<String, ObjectInfo>, BTreeSet<String>) {
-    let by_name: BTreeMap<&str, &Frame> = frames
-        .iter()
-        .filter_map(|frame| frame.name.as_deref().map(|name| (name, frame)))
-        .collect();
-    fn protected<'a>(
-        frame: &'a Frame,
-        by_name: &BTreeMap<&str, &'a Frame>,
-        seen: &mut BTreeSet<&'a str>,
-    ) -> bool {
-        frame.protected
-            || frame.inherits.iter().any(|base| {
-                widgets::is_protected_template(base)
-                    || (seen.insert(base.as_str())
-                        && by_name
-                            .get(base.as_str())
-                            .is_some_and(|parent| protected(parent, by_name, seen)))
-            })
-    }
-    let mut environment = BTreeMap::new();
-    let mut protected_templates = BTreeSet::new();
-    for frame in frames {
-        if frame.virtual_template {
-            if !frame.template_child
-                && let Some(name) = &frame.name
-                && protected(frame, &by_name, &mut BTreeSet::new())
-            {
-                protected_templates.insert(name.clone());
-            }
-            continue;
-        }
-        let owner = frame.name.clone().or_else(|| {
-            Some(format!(
-                "{}.{}",
-                frame.parent.as_ref()?,
-                frame.parent_key.as_ref()?
-            ))
-        });
-        if let Some(owner) = owner {
-            environment.entry(owner).or_insert_with(|| ObjectInfo {
-                widget: widgets::canonical_widget(&frame.tag),
-                protected: protected(frame, &by_name, &mut BTreeSet::new()),
-            });
-        }
-    }
-    (environment, protected_templates)
-}
+type FindingKey = (FindingKind, Location, String, ValueState);
 
-fn analyze_all(units: &[LuaUnit], api: &[ApiRecord], frames: &[Frame]) -> FlowReport {
-    let docs: Vec<_> = units
-        .iter()
-        .map(|unit| Document::new(unit.bytes.clone()))
-        .collect();
-    let documented: BTreeSet<_> = api.iter().map(|record| record.name.as_str()).collect();
-    let extra: Vec<_> = builtins::builtin_records()
-        .into_iter()
-        .filter(|record| !documented.contains(record.name.as_str()))
-        .collect();
-    let all: Vec<&ApiRecord> = api.iter().chain(&extra).collect();
-    let mut structs = BTreeMap::new();
-    for record in all.iter().filter(|r| r.kind == ApiKind::Structure) {
-        structs.entry(record.name.as_str()).or_insert(*record);
-    }
-    let virtual_names: BTreeSet<_> = frames
-        .iter()
-        .filter(|f| f.virtual_template)
-        .filter_map(|f| f.name.as_deref())
-        .collect();
-    let (frames, protected_templates) = frame_environment(frames);
-    let mut analysis = Interpreter {
-        units,
-        docs: &docs,
-        calls: rules(&all, ApiKind::Function),
-        events: rules(&all, ApiKind::Event),
-        structs,
-        object_types: all
-            .iter()
-            .filter(|record| record.kind == ApiKind::ScriptObject)
-            .map(|record| record.name.as_str())
-            .collect(),
-        frames,
-        protected_templates,
-        objects: BTreeMap::new(),
-        aspects: BTreeMap::new(),
-        functions: Vec::new(),
-        executed: BTreeSet::new(),
-        registrations: BTreeMap::new(),
-        handlers: Vec::new(),
-        script_handlers: Vec::new(),
-        findings: BTreeMap::new(),
-        unit: 0,
-        // Keep a bounded work allowance for each file in a multi-file addon.
-        step_limit: MAX_STEPS
-            .saturating_add(units.iter().map(|unit| unit.bytes.len() / 4).sum::<usize>()),
-        entry_start: 0,
-        steps: 0,
-        depth: 0,
-        next_object: 0,
-        limited: false,
-    };
-    let mut state = State::default();
-    let mut namespaces = BTreeMap::new();
-    let mut xml_objects = BTreeMap::new();
-    let mut xml_callbacks = Vec::new();
-    for (index, unit) in units.iter().enumerate() {
-        analysis.entry_start = analysis.steps;
-        analysis.unit = index;
-        state.scopes = vec![Scope::new()];
-        state.safe_combat = false;
-        state.combat_possible = false;
-        state.varargs = unit
-            .namespace
-            .as_ref()
-            .map(|name| {
-                let object = *namespaces.entry(name).or_insert_with(|| analysis.object());
-                vec![Abstract::default(), Abstract::object(object)]
-            })
-            .unwrap_or_default();
-        if let Some(owner) = &unit.owner {
-            let id = if owner.is_empty() {
-                analysis.object()
-            } else {
-                *xml_objects.entry(owner).or_insert_with(|| {
-                    let id = state
-                        .globals
-                        .get(owner)
-                        .and_then(|v| v.object)
-                        .unwrap_or_else(|| analysis.object());
-                    if let Some(info) = analysis.frames.get(owner).copied() {
-                        analysis.objects.insert(id, info);
-                    }
-                    id
-                })
-            };
-            let receiver = Receiver::Object(id);
-            if !owner.contains('.') && !owner.is_empty() && !virtual_names.contains(owner.as_str())
-            {
-                state
-                    .globals
-                    .entry(owner.clone())
-                    .or_insert_with(|| receiver.value());
-            }
-            state.local(analysis.object(), "self".into(), receiver.value());
-            let tag = unit
-                .handler
-                .as_deref()
-                .and_then(|handler| handler.rsplit('.').next())
-                .unwrap_or_default();
-            if tag.eq_ignore_ascii_case("OnEvent") {
-                xml_callbacks.push((index, receiver));
-                continue;
-            }
-            state.combat_possible = !tag.eq_ignore_ascii_case("OnLoad") && !tag.is_empty();
-        }
-        if let Some(block) = analysis.parse_block(index) {
-            analysis.block(&block, &mut state).finish(&mut state);
-        }
-    }
-    for (receiver, callback) in std::mem::take(&mut analysis.handlers) {
-        let location = analysis.function_location(callback);
-        for run in analysis.event_runs(&receiver) {
-            analysis.entry_start = analysis.steps;
-            let mut detached = state.clone();
-            detached.safe_combat = false;
-            detached.combat_possible = true;
-            let (event, payload) = analysis.event_arguments(&run, &location, &mut detached);
-            let mut args = vec![receiver.value(), event];
-            args.extend(payload);
-            analysis.run_function(callback, args, &location, &mut detached);
-        }
-    }
-    for (receiver, callback) in std::mem::take(&mut analysis.script_handlers) {
-        analysis.entry_start = analysis.steps;
-        let location = analysis.function_location(callback);
-        let mut detached = state.clone();
-        detached.safe_combat = false;
-        detached.combat_possible = true;
-        let params = analysis.functions[callback]
-            .closure
-            .get_params_list()
-            .map_or(0, |list| list.get_params().count());
-        let mut args = vec![receiver.value()];
-        if params > 1 {
-            args.extend(std::iter::repeat_with(Abstract::default).take(params - 1));
-        }
-        analysis.run_function(callback, args, &location, &mut detached);
-    }
-    for (index, receiver) in xml_callbacks {
-        analysis.entry_start = analysis.steps;
-        analysis.unit = index;
-        if let Some(block) = analysis.parse_block(index) {
-            let location = analysis.location(&block);
-            for run in analysis.event_runs(&receiver) {
-                analysis.entry_start = analysis.steps;
-                let mut detached = state.clone();
-                detached.safe_combat = false;
-                detached.combat_possible = true;
-                let (event, payload) = analysis.event_arguments(&run, &location, &mut detached);
-                detached.scopes = vec![Scope::new()];
-                detached.local(analysis.object(), "self".into(), receiver.value());
-                detached.local(analysis.object(), "event".into(), event);
-                detached.varargs = payload;
-                analysis.block(&block, &mut detached);
-            }
-        }
-    }
-    let mut callback = 0;
-    while callback < analysis.functions.len() && analysis.steps <= analysis.step_limit {
-        if !analysis.executed.contains(&callback) {
-            analysis.entry_start = analysis.steps;
-            let location = analysis.function_location(callback);
-            let mut detached = state.clone();
-            detached.safe_combat = false;
-            detached.combat_possible = true;
-            let params = analysis.functions[callback]
-                .closure
-                .get_params_list()
-                .map_or(0, |list| list.get_params().count());
-            let args = if params == 0 {
-                Vec::new()
-            } else {
-                vec![analysis.boundary(&location, "callback arguments are unknown"); params + 1]
-            };
-            analysis.run_function(callback, args, &location, &mut detached);
-        }
-        callback += 1;
-    }
-    FlowReport {
-        findings: analysis.findings.into_values().collect(),
-        limited: analysis.limited,
-        unknown_count: 0,
-    }
-}
-
-fn rules<'a>(api: &[&'a ApiRecord], kind: ApiKind) -> BTreeMap<&'a str, Option<&'a ApiRecord>> {
-    let mut rules = BTreeMap::new();
-    for record in api.iter().copied().filter(|record| record.kind == kind) {
-        rules
-            .entry(record.name.as_str())
-            .and_modify(|rule| *rule = None)
-            .or_insert(Some(record));
-    }
-    rules
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Receiver {
-    Object(usize),
-    Unresolved { unit: usize, name: String },
-}
-
-impl Receiver {
-    fn value(&self) -> Abstract {
-        match self {
-            Self::Object(id) => Abstract::object(*id),
-            Self::Unresolved { .. } => Abstract::default(),
-        }
-    }
-}
-
-type FindingKey = (
-    FindingKind,
-    String,
-    usize,
-    Option<usize>,
-    String,
-    ValueState,
-);
-
+#[derive(Default)]
 struct Interpreter<'a> {
     units: &'a [LuaUnit],
     docs: &'a [Document],
@@ -807,26 +582,299 @@ struct Interpreter<'a> {
     events: BTreeMap<&'a str, Option<&'a ApiRecord>>,
     structs: BTreeMap<&'a str, &'a ApiRecord>,
     object_types: BTreeSet<&'a str>,
-    frames: BTreeMap<String, ObjectInfo>,
     protected_templates: BTreeSet<String>,
     objects: BTreeMap<usize, ObjectInfo>,
     aspects: BTreeMap<usize, BTreeSet<String>>,
     functions: Vec<Function>,
-    executed: BTreeSet<usize>,
-    registrations: BTreeMap<Receiver, BTreeSet<String>>,
-    handlers: Vec<(Receiver, usize)>,
-    script_handlers: Vec<(Receiver, usize)>,
+    registrations: BTreeMap<usize, BTreeSet<String>>,
+    dynamic_registrations: BTreeSet<usize>,
+    handlers: Vec<Handler>,
+    unresolved_frames: BTreeMap<(usize, String), usize>,
     findings: BTreeMap<FindingKey, FlowFinding>,
     unit: usize,
-    step_limit: usize,
-    entry_start: usize,
     steps: usize,
     depth: usize,
     next_object: usize,
     limited: bool,
 }
 
+enum Test {
+    Truth(LuaExpr, bool),
+    Logical(LuaExpr, LuaExpr, bool),
+    Compare(LuaExpr, LuaExpr, bool),
+    Other,
+}
+
+impl Test {
+    fn parse(expr: &LuaExpr) -> Self {
+        match expr {
+            LuaExpr::ParenExpr(p) => p.get_expr().map_or(Self::Other, |e| Self::Truth(e, true)),
+            LuaExpr::UnaryExpr(u) if u.get_op_token().is_some_and(|t| t.get_text() == "not") => {
+                u.get_expr().map_or(Self::Other, |e| Self::Truth(e, false))
+            }
+            LuaExpr::BinaryExpr(b) => {
+                let Some((a, c)) = b.get_exprs() else {
+                    return Self::Other;
+                };
+                let Some(op) = b.get_op_token() else {
+                    return Self::Other;
+                };
+                match op.get_text() {
+                    "and" | "or" => Self::Logical(a, c, op.get_text() == "and"),
+                    "==" | "~=" => Self::Compare(a, c, op.get_text() == "=="),
+                    _ => Self::Other,
+                }
+            }
+            _ => Self::Other,
+        }
+    }
+}
+
 impl Interpreter<'_> {
+    fn frame_environment(
+        &mut self,
+        frames: &[Frame],
+        state: &mut State,
+    ) -> BTreeMap<String, usize> {
+        let by_name: BTreeMap<&str, &Frame> = frames
+            .iter()
+            .filter_map(|frame| frame.name.as_deref().map(|name| (name, frame)))
+            .collect();
+        fn protected<'a>(
+            frame: &'a Frame,
+            by_name: &BTreeMap<&str, &'a Frame>,
+            seen: &mut BTreeSet<&'a str>,
+        ) -> bool {
+            frame.protected
+                || frame.inherits.iter().any(|base| {
+                    widgets::is_protected_template(base)
+                        || (seen.insert(base.as_str())
+                            && by_name
+                                .get(base.as_str())
+                                .is_some_and(|parent| protected(parent, by_name, seen)))
+                })
+        }
+        let mut environment = BTreeMap::new();
+        for frame in frames {
+            let parent_key = frame.parent.as_ref().zip(frame.parent_key.as_ref());
+            let owner = frame
+                .name
+                .clone()
+                .or_else(|| parent_key.map(|(p, k)| format!("{p}.{k}")));
+            let Some(owner) = owner else { continue };
+            let id = *environment
+                .entry(owner.clone())
+                .or_insert_with(|| self.object());
+            let protected = protected(frame, &by_name, &mut BTreeSet::new());
+            if frame.virtual_template {
+                if protected && !frame.template_child && frame.name.is_some() {
+                    self.protected_templates.insert(owner);
+                }
+                continue;
+            }
+            let info = ObjectInfo {
+                widget: widgets::canonical_widget(&frame.tag),
+                protected,
+            };
+            self.objects.entry(id).or_insert(info);
+            let value = self.object_value(id);
+            if frame.name.is_some() {
+                state.globals.insert(owner, value.clone());
+            }
+            if let Some((parent, key)) = parent_key {
+                let parent = *environment
+                    .entry(parent.clone())
+                    .or_insert_with(|| self.object());
+                state.fields.insert((parent, key.clone()), value);
+            }
+        }
+        environment
+    }
+
+    fn collect_deferred_registrations(&mut self, state: &State) {
+        let count = self.functions.len();
+        for index in 0..count {
+            let Some(body) = self.functions[index].body.clone() else {
+                continue;
+            };
+            let params = self.functions[index].params.clone();
+            let captured = self.functions[index].captured.clone();
+            for call in body.descendants::<LuaCallExpr>() {
+                if !call.is_colon_call() {
+                    continue;
+                }
+                let Some(LuaExpr::IndexExpr(index_expr)) = call.get_prefix_expr() else {
+                    continue;
+                };
+                let Some(method) = index_expr.get_index_key().and_then(syntax::key_name) else {
+                    continue;
+                };
+                if !matches!(method.as_str(), "RegisterEvent" | "RegisterUnitEvent") {
+                    continue;
+                }
+                let Some(path) = index_expr.get_prefix_expr().and_then(|e| syntax::path(&e)) else {
+                    continue;
+                };
+                let Some(resolved) =
+                    resolve_captured_path(&call, &body, &params, &path)
+                else {
+                    continue;
+                };
+                let Some(receiver) = state
+                    .lookup_in(&captured, &resolved)
+                    .and_then(|v| v.object)
+                else {
+                    continue;
+                };
+                let event = syntax::args(&call).first().and_then(syntax::literal_string);
+                if let Some(event) = event {
+                    self.registrations.entry(receiver).or_default().insert(event);
+                } else {
+                    self.dynamic_registrations.insert(receiver);
+                }
+            }
+        }
+    }
+
+    fn dispatch(&mut self, inherited_state: &State, depth: usize) {
+        let share_step_budget = depth > 0;
+        for handler in std::mem::take(&mut self.handlers) {
+            if depth >= MAX_CALL_DEPTH || (share_step_budget && self.steps >= MAX_STEPS) {
+                self.limited = true;
+                break;
+            }
+            let location = self.functions[handler.id].location.clone();
+            let events: Vec<_> = handler
+                .receiver
+                .filter(|_| handler.event)
+                .and_then(|receiver| self.registrations.get(&receiver))
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            let dynamic = handler.event
+                && handler
+                    .receiver
+                    .is_some_and(|receiver| self.dynamic_registrations.contains(&receiver));
+            let runs = self.plan_event_runs(events, dynamic);
+            for run in runs {
+                if !share_step_budget {
+                    self.steps = 0;
+                }
+                let mut detached = inherited_state.clone();
+                detached.combat_possible =
+                    !matches!(run.as_slice(), [event] if event == "PLAYER_REGEN_ENABLED");
+                let mut args: Vec<Abstract> = handler
+                    .receiver
+                    .map(|receiver| self.object_value(receiver))
+                    .into_iter()
+                    .collect();
+                if handler.event {
+                    args.push(Abstract {
+                        event_parameter: true,
+                        truthy: Some(true),
+                        literal: match run.as_slice() {
+                            [event] => Some(event.clone()),
+                            _ => None,
+                        },
+                        ..Abstract::default()
+                    });
+                    let payload = run
+                        .iter()
+                        .map(|e| self.payload(e, &location, &mut detached))
+                        .reduce(merge_values)
+                        .unwrap_or_else(|| {
+                            vec![self.boundary(&location, "OnEvent payload cannot be resolved"); 4]
+                        });
+                    args.extend(payload);
+                }
+                self.run_function(handler.id, args, &location, &mut detached);
+                if !self.handlers.is_empty() {
+                    self.dispatch(&detached, depth + 1);
+                }
+            }
+        }
+    }
+
+    fn plan_event_runs(&mut self, events: Vec<String>, dynamic: bool) -> Vec<Vec<String>> {
+        if events.is_empty() {
+            return vec![Vec::new()];
+        }
+        let mut runs = Vec::new();
+        if events.len() <= MAX_EVENT_RUNS {
+            runs.extend(events.into_iter().map(|event| vec![event]));
+        } else {
+            let mut regen = false;
+            let mut secret_events = Vec::new();
+            let mut clean_events = Vec::new();
+            let mut unknown_events = Vec::new();
+            for event in events {
+                if event == "PLAYER_REGEN_ENABLED" {
+                    regen = true;
+                } else if self.event_has_secret_payload(&event) {
+                    secret_events.push(event);
+                } else if self.events.get(event.as_str()).copied().flatten().is_some() {
+                    clean_events.push(event);
+                } else {
+                    unknown_events.push(event);
+                }
+            }
+            if regen {
+                runs.push(vec!["PLAYER_REGEN_ENABLED".into()]);
+            }
+            if secret_events.len() <= MAX_EVENT_RUNS {
+                runs.extend(secret_events.into_iter().map(|event| vec![event]));
+            } else {
+                self.limited = true;
+                runs.push(secret_events);
+            }
+            if !clean_events.is_empty() {
+                runs.push(clean_events);
+            }
+            if !unknown_events.is_empty() {
+                runs.push(unknown_events);
+            }
+        }
+        if dynamic {
+            runs.push(Vec::new());
+        }
+        runs
+    }
+
+    fn event_has_secret_payload(&self, event: &str) -> bool {
+        let Some(record) = self.events.get(event).copied().flatten() else {
+            return false;
+        };
+        active(&record.security, "SecretPayloads")
+            || game_predicates(record).next().is_some()
+            || record.payload.iter().any(|slot| {
+                !active(&slot.security, "NeverSecret")
+                    && (active(&slot.security, "ConditionalSecret")
+                        || active(&slot.security, "SecretValue")
+                        || self.slot_has_secret_field(slot, 0))
+            })
+    }
+
+    fn slot_has_secret_field(&self, slot: &ApiSlot, depth: usize) -> bool {
+        if depth >= MAX_STRUCT_DEPTH {
+            return false;
+        }
+        let ty = slot
+            .inner_type
+            .as_deref()
+            .filter(|_| slot.lua_type == "table")
+            .unwrap_or(&slot.lua_type);
+        let Some(record) = self.structs.get(ty) else {
+            return false;
+        };
+        record.fields.iter().any(|field| {
+            !active(&field.security, "NeverSecret")
+                && (active(&field.security, "SecretValue")
+                    || active(&field.security, "ConditionalSecret")
+                    || self.slot_has_secret_field(field, depth + 1))
+        })
+    }
+
     fn parse_block(&mut self, index: usize) -> Option<LuaBlock> {
         match syntax::parse(self.docs[index].text()) {
             Ok(tree) => tree.get_chunk_node().get_block(),
@@ -842,10 +890,7 @@ impl Interpreter<'_> {
     }
 
     fn location(&self, node: &impl LuaAstNode) -> Location {
-        self.location_in(self.unit, node)
-    }
-
-    fn location_in(&self, unit: usize, node: &impl LuaAstNode) -> Location {
+        let unit = self.unit;
         let input = &self.units[unit];
         source_location(
             &input.path,
@@ -853,11 +898,6 @@ impl Interpreter<'_> {
             &input.inline_lines,
             syntax::start(node),
         )
-    }
-
-    fn function_location(&self, index: usize) -> Location {
-        let function = &self.functions[index];
-        self.location_in(function.unit, &function.closure)
     }
 
     fn object(&mut self) -> usize {
@@ -868,30 +908,27 @@ impl Interpreter<'_> {
     fn widget_object(&mut self, info: ObjectInfo) -> Abstract {
         let id = self.object();
         self.objects.insert(id, info);
+        self.object_value(id)
+    }
+
+    fn object_value(&self, id: usize) -> Abstract {
         Abstract {
-            protected: info.protected,
+            protected: self.objects.get(&id).is_some_and(|info| info.protected),
             ..Abstract::object(id)
         }
     }
 
     /// Record one finding per sink, keeping the shortest propagation chain.
     fn finding(&mut self, location: &Location, kind: FindingKind, subject: &str, value: &Abstract) {
+        let key = (kind, location.clone(), subject.to_owned(), value.state);
         let mut chain = value.chain.clone();
-        let last = FlowStep {
+        let sink = FlowStep {
             location: location.clone(),
             detail: subject.into(),
         };
-        if chain.last() != Some(&last) {
-            chain.push(last);
+        if chain.last() != Some(&sink) {
+            chain.push(sink);
         }
-        let key = (
-            kind,
-            location.path.clone(),
-            location.line,
-            location.byte,
-            subject.to_owned(),
-            value.state,
-        );
         let finding = FlowFinding {
             kind,
             location: location.clone(),
@@ -922,11 +959,10 @@ impl Interpreter<'_> {
 
     fn tick(&mut self, location: &Location) -> bool {
         self.steps += 1;
-        let entry_steps = self.steps - self.entry_start;
-        if entry_steps <= MAX_STEPS && self.steps <= self.step_limit {
+        if self.steps <= MAX_STEPS {
             return true;
         }
-        if entry_steps == MAX_STEPS + 1 || self.steps == self.step_limit + 1 {
+        if self.steps == MAX_STEPS + 1 {
             self.boundary(location, "flow step limit");
         }
         self.limited = true;
@@ -954,32 +990,26 @@ impl Interpreter<'_> {
     fn scoped(&mut self, block: Option<LuaBlock>, state: &mut State) -> Control {
         state.scopes.push(Scope::new());
         let mut result = block.map_or_else(Control::next, |block| self.block(&block, state));
-        state.scopes.pop();
-        if let Some(exited) = &mut result.exit_state {
-            exited.scopes.pop();
-        }
+        result.pop_scope(state);
         result
     }
 
     fn statement(&mut self, stat: LuaStat, state: &mut State, location: &Location) -> Control {
         match stat {
             LuaStat::LocalStat(local) => {
-                let values = self.values(local.get_value_exprs().collect(), state);
-                for (index, name) in local
+                let mut values = self
+                    .values(local.get_value_exprs().collect(), state)
+                    .into_iter();
+                for name in local
                     .get_local_name_list()
                     .filter_map(|n| n.get_name_token())
-                    .enumerate()
                 {
                     let name = name.get_text();
-                    state.local(
-                        self.object(),
-                        name.into(),
-                        values
-                            .get(index)
-                            .cloned()
-                            .unwrap_or_default()
-                            .step(location, &format!("assign {name}")),
-                    );
+                    let value = values
+                        .next()
+                        .unwrap_or_default()
+                        .step(location, &format!("assign {name}"));
+                    state.local(self.object(), name.into(), value);
                 }
             }
             LuaStat::AssignStat(assign) => {
@@ -991,15 +1021,10 @@ impl Interpreter<'_> {
                         (self.assignment_target(&expr, state), syntax::path(&expr))
                     })
                     .collect();
-                let values = self.values(exprs, state);
-                for (index, (target, label)) in targets.into_iter().enumerate().rev() {
-                    self.store(
-                        target,
-                        label.as_deref(),
-                        values.get(index).cloned().unwrap_or_default(),
-                        state,
-                        location,
-                    );
+                let mut values = self.values(exprs, state);
+                values.resize_with(targets.len(), Abstract::default);
+                for ((target, label), value) in targets.into_iter().zip(values).rev() {
+                    self.store(target, label.as_deref(), value, state, location);
                 }
             }
             LuaStat::LocalFuncStat(function) => {
@@ -1030,13 +1055,15 @@ impl Interpreter<'_> {
                 }
             }
             LuaStat::ReturnStat(stat) => {
-                return Control::returned(
-                    self.values(stat.get_expr_list().collect(), state)
-                        .into_iter()
-                        .map(|value| value.step(location, "return"))
-                        .collect(),
-                    state,
-                );
+                let values = self
+                    .values(stat.get_expr_list().collect(), state)
+                    .into_iter()
+                    .map(|v| v.step(location, "return"))
+                    .collect();
+                return Control {
+                    continues: false,
+                    exit: Some((state.clone(), values)),
+                };
             }
             LuaStat::IfStat(stat) => {
                 let mut branches = vec![(stat.get_condition_expr(), stat.get_block())];
@@ -1079,17 +1106,11 @@ impl Interpreter<'_> {
             LuaStat::ForRangeStat(stat) => {
                 let exprs: Vec<_> = stat.get_expr_list().collect();
                 let element = self.iteration_value(&exprs, state, location);
+                let values = std::iter::once(Abstract::default()).chain(std::iter::repeat(element));
                 let bindings = stat
                     .get_var_name_list()
-                    .enumerate()
-                    .map(|(index, name)| {
-                        let value = if index == 0 {
-                            Abstract::default()
-                        } else {
-                            element.clone()
-                        };
-                        (name.get_text().to_owned(), value)
-                    })
+                    .map(|n| n.get_text().to_owned())
+                    .zip(values)
                     .collect();
                 return self.loop_block(stat.get_block(), None, false, bindings, state);
             }
@@ -1202,10 +1223,7 @@ impl Interpreter<'_> {
                         .as_ref()
                         .and_then(|c| self.condition(c, &mut iteration))
                         == Some(true));
-            iteration.scopes.pop();
-            if let Some(exited) = &mut result.exit_state {
-                exited.scopes.pop();
-            }
+            result.pop_scope(&mut iteration);
             *state = if repeat && pass == 0 {
                 iteration
             } else {
@@ -1246,42 +1264,22 @@ impl Interpreter<'_> {
         expr: &LuaExpr,
         mut state: State,
     ) -> (Option<State>, Option<State>) {
-        match expr {
-            LuaExpr::ParenExpr(paren) => {
-                if let Some(inner) = paren.get_expr() {
-                    return self.branch_states(&inner, state);
-                }
+        match Test::parse(expr) {
+            Test::Truth(inner, positive) => {
+                let (yes, no) = self.branch_states(&inner, state);
+                return if positive { (yes, no) } else { (no, yes) };
             }
-            LuaExpr::UnaryExpr(unary)
-                if unary
-                    .get_op_token()
-                    .is_some_and(|token| token.get_text() == "not") =>
-            {
-                if let Some(inner) = unary.get_expr() {
-                    let (yes, no) = self.branch_states(&inner, state);
-                    return (no, yes);
-                }
-            }
-            LuaExpr::BinaryExpr(binary) => {
-                if let (Some(token), Some((left, right))) =
-                    (binary.get_op_token(), binary.get_exprs())
-                    && matches!(token.get_text(), "and" | "or")
-                {
-                    let and = token.get_text() == "and";
-                    if and && is_secret_predicate_existence(&left, &state) {
-                        return self.branch_states(&right, state);
-                    }
-                    let (yes, no) = self.branch_states(&left, state);
-                    let (continuing, skipped) = if and { (yes, no) } else { (no, yes) };
-                    let (yes, no) = continuing
-                        .map(|state| self.branch_states(&right, state))
-                        .unwrap_or_default();
-                    return if and {
-                        (yes, join_paths(skipped, no))
-                    } else {
-                        (join_paths(skipped, yes), no)
-                    };
-                }
+            Test::Logical(left, right, and) => {
+                let (yes, no) = self.branch_states(&left, state);
+                let (continuing, skipped) = if and { (yes, no) } else { (no, yes) };
+                let (yes, no) = continuing
+                    .map(|s| self.branch_states(&right, s))
+                    .unwrap_or_default();
+                return if and {
+                    (yes, join_paths(skipped, no))
+                } else {
+                    (join_paths(skipped, yes), no)
+                };
             }
             _ => {}
         }
@@ -1298,78 +1296,56 @@ impl Interpreter<'_> {
         (yes, no)
     }
 
+    fn predicate_exists(&self, expr: &LuaExpr, state: &State) -> bool {
+        match Test::parse(expr) {
+            Test::Truth(e, true) => self.predicate_exists(&e, state),
+            Test::Logical(a, b, true) => {
+                self.predicate_exists(&a, state) && self.predicate_exists(&b, state)
+            }
+            _ => syntax::path(expr).is_some_and(|name| {
+                self.calls.contains_key(name.as_str())
+                    && state.read(&name).is_none()
+                    && (ACCESS_WHEN_TRUE.contains(&name.as_str())
+                        || ACCESS_WHEN_FALSE.contains(&name.as_str()))
+            }),
+        }
+    }
+
     fn guard(&mut self, condition: &LuaExpr, state: &mut State, when_true: bool) {
-        match condition {
-            LuaExpr::ParenExpr(paren) => {
-                if let Some(expr) = paren.get_expr() {
-                    self.guard(&expr, state, when_true);
+        match Test::parse(condition) {
+            Test::Truth(inner, positive) => self.guard(&inner, state, positive == when_true),
+            Test::Logical(left, right, and) => {
+                if and == when_true {
+                    self.guard(&left, state, when_true);
+                    self.guard(&right, state, when_true);
+                } else if and && self.predicate_exists(&left, state) {
+                    self.guard(&right, state, when_true);
                 }
             }
-            LuaExpr::UnaryExpr(unary)
-                if unary
-                    .get_op_token()
-                    .is_some_and(|token| token.get_text() == "not") =>
-            {
-                if let Some(expr) = unary.get_expr() {
-                    self.guard(&expr, state, !when_true);
+            Test::Compare(left, right, equality) => {
+                let equal = equality == when_true;
+                for (literal, other) in [(&left, &right), (&right, &left)] {
+                    if let LuaExpr::LiteralExpr(lit) = literal
+                        && let Some(LuaLiteralToken::Bool(b)) = lit.get_literal()
+                    {
+                        self.guard(other, state, (b.get_text() == "true") == equal);
+                        return;
+                    }
+                    if equal
+                        && syntax::literal_string(literal).as_deref()
+                            == Some("PLAYER_REGEN_ENABLED")
+                        && syntax::path(other)
+                            .and_then(|p| state.lookup(&p))
+                            .is_some_and(|v| v.event_parameter)
+                    {
+                        state.combat_possible = false;
+                    }
                 }
             }
-            LuaExpr::BinaryExpr(binary) => {
-                let Some((left, right)) = binary.get_exprs() else {
+            Test::Other => {
+                let LuaExpr::CallExpr(call) = condition else {
                     return;
                 };
-                let operator = binary
-                    .get_op_token()
-                    .map(|token| token.get_text().to_owned());
-                match operator.as_deref() {
-                    Some("and") if is_secret_predicate_existence(&left, state) => {
-                        self.guard(&right, state, when_true);
-                        return;
-                    }
-                    Some("and") if when_true => {
-                        self.guard(&left, state, true);
-                        self.guard(&right, state, true);
-                        return;
-                    }
-                    Some("or") if !when_true => {
-                        self.guard(&left, state, false);
-                        self.guard(&right, state, false);
-                        return;
-                    }
-                    _ => {}
-                }
-                let equal = match operator.as_deref() {
-                    Some("==") => when_true,
-                    Some("~=") => !when_true,
-                    _ => return,
-                };
-                let bool_lit = |expr: &LuaExpr| match expr {
-                    LuaExpr::LiteralExpr(lit) => match lit.get_literal() {
-                        Some(LuaLiteralToken::Bool(tok)) => Some(tok.get_text() == "true"),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(flag) = bool_lit(&right) {
-                    self.guard(&left, state, equal == flag);
-                    return;
-                }
-                if let Some(flag) = bool_lit(&left) {
-                    self.guard(&right, state, equal == flag);
-                    return;
-                }
-                let regen = [(&left, &right), (&right, &left)]
-                    .iter()
-                    .any(|(literal, param)| {
-                        syntax::literal_string(literal).as_deref() == Some("PLAYER_REGEN_ENABLED")
-                            && Self::bound_target(Some(param), state)
-                                .is_some_and(|v| v.event_parameter)
-                    });
-                if equal && regen {
-                    state.safe_combat = true;
-                }
-            }
-            LuaExpr::CallExpr(call) => {
                 let Some(callee) = call.get_prefix_expr().and_then(|expr| syntax::path(&expr))
                 else {
                     return;
@@ -1378,12 +1354,12 @@ impl Interpreter<'_> {
                     return;
                 }
                 if callee == "InCombatLockdown" && !when_true {
-                    state.safe_combat = true;
+                    state.combat_possible = false;
                     return;
                 }
                 let accessible = (ACCESS_WHEN_TRUE.contains(&callee.as_str()) && when_true)
                     || (ACCESS_WHEN_FALSE.contains(&callee.as_str()) && !when_true);
-                if accessible {
+                if accessible && self.calls.contains_key(callee.as_str()) {
                     let args = syntax::args(call);
                     let variadic =
                         matches!(callee.as_str(), "hasanysecretvalues" | "canaccessallvalues");
@@ -1398,7 +1374,6 @@ impl Interpreter<'_> {
                     }
                 }
             }
-            _ => {}
         }
     }
 
@@ -1407,27 +1382,21 @@ impl Interpreter<'_> {
         let Some(path) = syntax::path(arg) else {
             return;
         };
-        let current = Self::bound_target(Some(arg), state);
-        if contents && let Some(id) = current.as_ref().and_then(|value| value.object) {
+        let Some(mut value) = state.lookup(&path) else {
+            return;
+        };
+        if contents && let Some(id) = value.object {
             state.declassify(id);
         }
-        let mut value = current.unwrap_or_default();
         value.state = ValueState::Clean;
         value.chain.clear();
         value.omitted_steps = 0;
-        match arg {
-            LuaExpr::NameExpr(_) => state.assign(path, value),
-            LuaExpr::IndexExpr(index) => {
-                let owner = index
-                    .get_prefix_expr()
-                    .and_then(|owner| Self::bound_target(Some(&owner), state))
-                    .and_then(|owner| owner.object);
-                let key = index.get_index_key().and_then(syntax::key_name);
-                if let (Some(owner), Some(key)) = (owner, key) {
-                    state.fields.insert((owner, key), value);
-                }
+        if let Some((parent, key)) = path.rsplit_once('.') {
+            if let Some(id) = state.lookup(parent).and_then(|v| v.object) {
+                state.fields.insert((id, key.into()), value);
             }
-            _ => {}
+        } else {
+            state.assign(path, value);
         }
     }
 
@@ -1447,6 +1416,18 @@ impl Interpreter<'_> {
             }
         }
         values
+    }
+
+    fn native_value(&self, path: Option<String>, state: &State) -> Abstract {
+        let native = path.filter(|p| {
+            let root = p.split('.').next().unwrap_or(p);
+            self.calls.contains_key(p.as_str()) && state.read(root).is_none()
+        });
+        Abstract {
+            truthy: native.as_ref().map(|_| true),
+            native,
+            ..Abstract::default()
+        }
     }
 
     fn value(&mut self, expr: &LuaExpr, state: &mut State) -> Abstract {
@@ -1470,28 +1451,14 @@ impl Interpreter<'_> {
                 literal: syntax::literal_string(expr),
                 ..Abstract::default()
             },
-            LuaExpr::NameExpr(name) => {
-                let Some(name) = name.get_name_text() else {
-                    return Abstract::default();
-                };
-                if let Some(mut value) = state.read(&name) {
-                    value.protected |= value
-                        .object
-                        .and_then(|id| self.objects.get(&id))
-                        .is_some_and(|info| info.protected);
-                    return value;
-                }
-                // An undefined global is client or Blizzard state, never a secret.
-                if let Some(info) = self.frames.get(&name).copied() {
-                    let value = self.widget_object(info);
-                    state.globals.insert(name, value.clone());
-                    return value;
-                }
-                Abstract {
-                    native: self.calls.contains_key(name.as_str()).then_some(name),
-                    ..Abstract::default()
-                }
-            }
+            LuaExpr::NameExpr(name) => name
+                .get_name_text()
+                .map(|name| {
+                    state
+                        .read(&name)
+                        .unwrap_or_else(|| self.native_value(Some(name), state))
+                })
+                .unwrap_or_default(),
             LuaExpr::IndexExpr(index) => {
                 let owner = index
                     .get_prefix_expr()
@@ -1501,75 +1468,37 @@ impl Interpreter<'_> {
                 if owner.state == ValueState::Secret {
                     self.finding(&location, FindingKind::SecretOperation, "index", &owner);
                 }
-                let element = owner
-                    .object
-                    .and_then(|id| state.fields.get(&(id, ARRAY_ELEMENT.into())));
-                let Some(key) = key else {
-                    if let Some(item) = element {
-                        return item.clone().join_state(&owner);
+                let Some(id) = owner.object else {
+                    if owner.state == ValueState::Clean {
+                        return self.native_value(syntax::path(expr), state);
                     }
-                    if owner.object.is_none() && owner.state == ValueState::Clean {
-                        return Abstract::default();
-                    }
-                    return self
-                        .boundary(&location, "dynamic table index")
-                        .join_state(&owner);
-                };
-                if let Some(id) = owner.object {
-                    let existing_field = state.fields.get(&(id, key.clone())).cloned();
-                    if key.parse::<usize>().is_ok()
-                        && let Some(item) = element
-                    {
-                        return existing_field
-                            .map_or_else(|| item.clone(), |v| v.join(item.clone()))
-                            .join_state(&owner);
-                    }
-                    let had_explicit = existing_field.is_some();
-                    let field = match existing_field {
-                        Some(field) => field,
-                        None => self
-                            .frames
-                            .get(&format!(
-                                "{}.{key}",
-                                self.object_name(id, state).unwrap_or_default()
-                            ))
-                            .copied()
-                            .map(|info| {
-                                let value = self.widget_object(info);
-                                state.fields.insert((id, key.clone()), value.clone());
-                                value
-                            })
-                            .unwrap_or_default(),
+                    let detail = match key {
+                        Some(k) => format!("read {k} on an unresolved object"),
+                        None => "dynamic table index".into(),
                     };
-                    let field = match state.opaque_objects.get(&id) {
-                        Some(opaque) if !had_explicit => field.join_state(opaque),
-                        _ => field,
-                    };
-                    return field
+                    self.boundary(&location, &detail);
+                    return Abstract::default()
                         .join_state(&owner)
-                        .step(&location, &format!("read field {key}"));
-                }
-                if owner.state == ValueState::Clean {
-                    let native = syntax::path(expr).filter(|path| {
-                        self.calls.contains_key(path.as_str())
-                            && path
-                                .split_once('.')
-                                .is_some_and(|(root, _)| state.read(root).is_none())
-                    });
-                    return Abstract {
-                        native,
-                        ..Abstract::default()
-                    };
-                }
-                let detail = format!("read {key} on an unresolved object");
-                self.boundary(&location, &detail);
-                Abstract {
-                    state: owner.state,
-                    chain: owner.chain,
-                    omitted_steps: owner.omitted_steps,
-                    ..Abstract::default()
-                }
-                .step(&location, &detail)
+                        .step(&location, &detail);
+                };
+                let element = state.fields.get(&(id, ARRAY_ELEMENT.into()));
+                let field = match key {
+                    None => element
+                        .cloned()
+                        .unwrap_or_else(|| self.boundary(&location, "dynamic table index")),
+                    Some(key) => {
+                        let field = state.fields.get(&(id, key.clone())).cloned();
+                        if let Some(item) = element.filter(|_| key.parse::<usize>().is_ok()) {
+                            field.map_or_else(|| item.clone(), |v| v.join(item.clone()))
+                        } else {
+                            field
+                                .or_else(|| state.opaque_objects.get(&id).cloned())
+                                .unwrap_or_default()
+                                .step(&location, &format!("read field {key}"))
+                        }
+                    }
+                };
+                field.join_state(&owner)
             }
             LuaExpr::ParenExpr(paren) => paren
                 .get_expr()
@@ -1623,12 +1552,13 @@ impl Interpreter<'_> {
                     .get_expr()
                     .map(|expr| self.value(&expr, state))
                     .unwrap_or_default();
+                let token = unary.get_op_token();
                 self.operation(
                     operand,
                     &location,
-                    unary
-                        .get_op_token()
-                        .map_or_else(|| "unary operator".into(), |token| token.get_text().into()),
+                    token
+                        .as_ref()
+                        .map_or("unary operator", LuaAstToken::get_text),
                 )
             }
             LuaExpr::BinaryExpr(binary) => {
@@ -1636,14 +1566,14 @@ impl Interpreter<'_> {
                     return self.boundary(&location, "incomplete binary expression");
                 };
                 let lhs = self.value(&left, state);
-                let operator = binary.get_op_token().map_or_else(
-                    || "binary operator".into(),
-                    |token| token.get_text().to_owned(),
-                );
-                if matches!(operator.as_str(), "and" | "or") {
+                let token = binary.get_op_token();
+                let operator = token
+                    .as_ref()
+                    .map_or("binary operator", LuaAstToken::get_text);
+                if matches!(operator, "and" | "or") {
                     let and = operator == "and";
                     if lhs.state != ValueState::Clean {
-                        self.finding(&location, FindingKind::SecretOperation, &operator, &lhs);
+                        self.finding(&location, FindingKind::SecretOperation, operator, &lhs);
                     }
                     if let Some(truthy) = lhs.truthy.filter(|_| lhs.state == ValueState::Clean) {
                         if truthy == and {
@@ -1669,10 +1599,9 @@ impl Interpreter<'_> {
                     }
                     return joined;
                 }
-                let both_clean = lhs.state == ValueState::Clean && rhs.state == ValueState::Clean;
-                let equality = match (operator.as_str(), &lhs.literal, &rhs.literal) {
-                    ("==", Some(a), Some(b)) if both_clean => Some(a == b),
-                    ("~=", Some(a), Some(b)) if both_clean => Some(a != b),
+                let equality = match (operator, lhs.string(), rhs.string()) {
+                    ("==", Some(a), Some(b)) => Some(a == b),
+                    ("~=", Some(a), Some(b)) => Some(a != b),
                     _ => None,
                 };
                 let mut result = self.operation(lhs.join(rhs), &location, operator);
@@ -1685,34 +1614,21 @@ impl Interpreter<'_> {
         }
     }
 
-    fn object_name(&self, id: usize, state: &State) -> Option<String> {
-        state
-            .globals
-            .iter()
-            .find(|(_, value)| value.object == Some(id))
-            .map(|(name, _)| name.clone())
-    }
-
-    fn operation(
-        &mut self,
-        mut value: Abstract,
-        location: &Location,
-        operator: String,
-    ) -> Abstract {
+    fn operation(&mut self, value: Abstract, location: &Location, operator: &str) -> Abstract {
         if value.state != ValueState::Clean {
-            self.finding(location, FindingKind::SecretOperation, &operator, &value);
+            self.finding(location, FindingKind::SecretOperation, operator, &value);
         }
-        value.truthy = match operator.as_str() {
-            "not" => value.truthy.map(|truthy| !truthy),
-            _ => None,
+        let truthy = if operator == "not" {
+            value.truthy.map(|t| !t)
+        } else {
+            None
         };
-        value.protected = false;
-        value.event_parameter = false;
-        value.native = None;
-        value.object = None;
-        value.callable = None;
-        value.literal = None;
-        value.step(location, &operator)
+        let value = Abstract {
+            truthy,
+            ..Abstract::default()
+        }
+        .join_state(&value);
+        value.step(location, operator)
     }
 
     fn write(&mut self, target: &LuaExpr, value: Abstract, state: &mut State, location: &Location) {
@@ -1787,12 +1703,27 @@ impl Interpreter<'_> {
         state: &State,
         implicit_self: bool,
     ) -> Abstract {
+        let mut params = Vec::new();
+        if implicit_self {
+            params.push("self".into());
+        }
+        let mut variadic = false;
+        if let Some(list) = closure.get_params_list() {
+            for param in list.get_params() {
+                if let Some(name) = param.get_name_token() {
+                    params.push(name.get_text().into());
+                }
+                variadic |= param.is_dots();
+            }
+        }
         let index = self.functions.len();
         self.functions.push(Function {
             unit: self.unit,
-            closure,
+            body: closure.get_block(),
+            location: self.location(&closure),
+            params,
+            variadic,
             captured: state.scopes.clone(),
-            implicit_self,
         });
         Abstract {
             callable: Some(index),
@@ -1814,45 +1745,31 @@ impl Interpreter<'_> {
             return vec![unknown];
         }
         let function = self.functions[index].clone();
-        self.executed.insert(index);
         self.depth += 1;
         let previous_unit = std::mem::replace(&mut self.unit, function.unit);
         let previous_scopes = std::mem::replace(&mut state.scopes, function.captured);
         let previous_varargs = std::mem::take(&mut state.varargs);
         state.scopes.push(Scope::new());
         let mut args = args.into_iter();
-        if function.implicit_self {
-            state.local(
-                self.object(),
-                "self".into(),
-                args.next().unwrap_or_default(),
-            );
+        for name in function.params {
+            let value = args
+                .next()
+                .unwrap_or_default()
+                .step(location, &format!("pass parameter {name}"));
+            state.local(self.object(), name, value);
         }
-        if let Some(params) = function.closure.get_params_list() {
-            for param in params.get_params() {
-                if param.is_dots() {
-                    state.varargs.extend(&mut args);
-                    break;
-                }
-                if let Some(name) = param.get_name_token() {
-                    let value = args
-                        .next()
-                        .unwrap_or_default()
-                        .step(location, &format!("pass parameter {}", name.get_text()));
-                    state.local(self.object(), name.get_text().into(), value);
-                }
-            }
+        if function.variadic {
+            state.varargs.extend(args);
         }
-        let mut result = function
-            .closure
-            .get_block()
-            .map_or_else(Control::next, |block| self.block(&block, state));
-        result.finish(state);
+        let result = function
+            .body
+            .map_or_else(Control::next, |body| self.block(&body, state));
+        let values = result.finish(state);
         state.scopes = previous_scopes;
         state.varargs = previous_varargs;
         self.unit = previous_unit;
         self.depth -= 1;
-        result.returns.unwrap_or_default()
+        values
     }
 
     fn call(&mut self, call: &LuaCallExpr, state: &mut State) -> Vec<Abstract> {
@@ -1861,101 +1778,84 @@ impl Interpreter<'_> {
             return vec![self.boundary(&location, "unvisited call")];
         }
         let prefix = call.get_prefix_expr();
-        let name = prefix.as_ref().and_then(syntax::path);
-        let expressions = syntax::args(call);
-        let mut args = self.values(expressions.clone(), state);
-        let Some(mut name) = name else {
-            if let Some(prefix) = &prefix {
-                self.value(prefix, state);
-            }
-            return self.dynamic_call(state, &location, "<dynamic call>", &args);
+        let path = prefix.as_ref().and_then(syntax::path);
+        let member = match &prefix {
+            Some(LuaExpr::IndexExpr(index)) if call.is_colon_call() => Some(index),
+            _ => None,
         };
-        let receiver_expr = call
-            .is_colon_call()
-            .then(|| match &prefix {
-                Some(LuaExpr::IndexExpr(member)) => member.get_prefix_expr(),
-                _ => None,
-            })
-            .flatten();
-        if let Some(target) = Self::bound_target(prefix.as_ref(), state) {
-            if let Some(index) = target.callable {
-                if let Some(owner) = &receiver_expr {
-                    args.insert(0, self.value(owner, state));
-                }
-                return self.run_function(index, args, &location, state);
-            }
-            if let Some(native) = target.native {
-                name = native;
-            } else if target.object.is_some() || target.state != ValueState::Clean {
-                args.insert(0, target);
-                return self.dynamic_call(state, &location, &name, &args);
-            }
-        }
-        let explicit_self = !call.is_colon_call()
-            && expressions
-                .first()
-                .and_then(syntax::path)
-                .is_some_and(|arg| name.rsplit_once('.').is_some_and(|(owner, _)| owner == arg));
-        let receiver_value = if explicit_self {
-            args.first().cloned()
-        } else {
-            receiver_expr.as_ref().map(|owner| self.value(owner, state))
+        let receiver = member
+            .and_then(|index| index.get_prefix_expr())
+            .map(|expr| self.value(&expr, state));
+        let method = member
+            .and_then(|index| index.get_index_key())
+            .and_then(syntax::key_name);
+        let target = match (&method, &receiver, &path, &prefix) {
+            (Some(method), Some(value), _, _) => value
+                .object
+                .and_then(|id| state.fields.get(&(id, method.clone())).cloned()),
+            (_, _, Some(path), _) => state.lookup(path),
+            (_, _, _, Some(expr)) => Some(self.value(expr, state)),
+            _ => None,
         }
         .unwrap_or_default();
-        let receiver = receiver_value.object;
-        let first_arg = usize::from(explicit_self);
-        if (call.is_colon_call() || explicit_self)
-            && let Some((receiver_name, method)) = name.rsplit_once('.')
-            && matches!(
-                method,
-                "RegisterEvent" | "RegisterUnitEvent" | "SetScript" | "HookScript"
-            )
-        {
-            let receiver = receiver.map_or_else(
-                || Receiver::Unresolved {
-                    unit: self.unit,
-                    name: receiver_name.into(),
-                },
-                Receiver::Object,
-            );
-            let args = &args[first_arg..];
-            let expressions = &expressions[first_arg..];
-            match method {
-                "RegisterEvent" | "RegisterUnitEvent" => {
-                    if let Some(event) = expressions.first().and_then(syntax::literal_string) {
-                        self.registrations
-                            .entry(receiver)
-                            .or_default()
-                            .insert(event);
-                    } else {
-                        self.boundary(&location, "dynamic event registration");
-                    }
-                }
-                "SetScript" | "HookScript" => {
-                    let script = expressions.first().and_then(syntax::literal_string);
-                    if script.as_deref() == Some("OnEvent") {
-                        if let Some(callback) = args.get(1).and_then(|value| value.callable) {
-                            self.handlers.push((receiver, callback));
-                        } else {
-                            self.boundary(&location, "unresolved OnEvent handler");
-                        }
-                    } else if script.is_some()
-                        && let Some(callback) = args.get(1).and_then(|value| value.callable)
-                    {
-                        self.script_handlers.push((receiver, callback));
-                    }
-                }
-                _ => {}
+        let name = target
+            .native
+            .as_deref()
+            .or(path.as_deref())
+            .unwrap_or("<dynamic call>");
+        let expressions = syntax::args(call);
+        let explicit = name.rsplit_once('.').filter(|(owner, _)| {
+            member.is_none()
+                && expressions.first().and_then(syntax::path).as_deref() == Some(owner)
+                && !self.calls.contains_key(name)
+        });
+        let mut args = self.values(expressions, state);
+        if let Some(id) = target.callable {
+            if let Some(receiver) = receiver {
+                args.insert(0, receiver);
             }
-            return Vec::new();
+            return self.run_function(id, args, &location, state);
         }
-        if let Some(results) = self.builtin_call(&name, &args, &expressions, state, &location) {
+        if target.object.is_some() || target.state != ValueState::Clean {
+            let label = name.to_owned();
+            args.insert(0, target);
+            return self.dynamic_call(state, &location, &label, &args);
+        }
+        if let (Some(method), Some(receiver)) = (method, receiver) {
+            let owner = name
+                .rsplit_once('.')
+                .map_or("<receiver>", |(owner, _)| owner);
+            return self.method_call(owner, &method, &receiver, &args, state, &location);
+        }
+        if let Some((owner, method)) = explicit
+            && let Some((receiver, rest)) = args.split_first()
+        {
+            return self.method_call(owner, method, receiver, rest, state, &location);
+        }
+        let root = name.split('.').next().unwrap_or(name);
+        if target.native.is_none()
+            && (state.binding(root).is_some() || state.globals.contains_key(root))
+        {
+            return self.dynamic_call(state, &location, name, &args);
+        }
+        if let Some(results) = self.builtin_call(name, &args, state, &location) {
             return results;
         }
-        if builtins::PROTECTED_LUA_FUNCTIONS.contains(&name.as_str()) {
-            self.combat_check(state, &location, &name);
+        if builtins::PROTECTED_LUA_FUNCTIONS.contains(&name) {
+            self.combat_check(state, &location, name);
         }
-        if let Some(rule) = self.calls.get(name.as_str()).copied() {
+        if matches!(
+            name,
+            "C_Timer.After" | "C_Timer.NewTimer" | "C_Timer.NewTicker"
+        ) && let Some(id) = args.get(1).and_then(|v| v.callable)
+        {
+            self.handlers.push(Handler {
+                receiver: None,
+                id,
+                event: false,
+            });
+        }
+        if let Some(rule) = self.calls.get(name).copied() {
             return match rule {
                 Some(rule) => self.api_call(rule, &args, state, &location, None),
                 None => {
@@ -1963,20 +1863,13 @@ impl Interpreter<'_> {
                 }
             };
         }
-        if (call.is_colon_call() || explicit_self)
-            && let Some((_, method)) = name.rsplit_once('.')
-        {
-            return self.method_call(
-                &receiver_value,
-                method,
-                &args[first_arg..],
-                &expressions[first_arg..],
-                state,
-                &location,
-                &name,
-            );
+        if matches!(
+            name,
+            "C_Timer.After" | "C_Timer.NewTimer" | "C_Timer.NewTicker"
+        ) {
+            return vec![Abstract::default()];
         }
-        self.dynamic_call(state, &location, &name, &args)
+        self.dynamic_call(state, &location, name, &args)
     }
 
     /// Modeled Lua and WoW functions that are not API records.
@@ -1984,24 +1877,25 @@ impl Interpreter<'_> {
         &mut self,
         name: &str,
         args: &[Abstract],
-        expressions: &[LuaExpr],
         state: &mut State,
         location: &Location,
     ) -> Option<Vec<Abstract>> {
-        if state.read(name.split('.').next().unwrap_or(name)).is_some() && !name.contains('.') {
-            return None;
-        }
+        let literal = |i: usize| args.get(i).and_then(Abstract::string);
         let results = match name {
-            _ if ACCESS_WHEN_TRUE.contains(&name) || ACCESS_WHEN_FALSE.contains(&name) => {
+            _ if self.calls.contains_key(name)
+                && (ACCESS_WHEN_TRUE.contains(&name) || ACCESS_WHEN_FALSE.contains(&name)) =>
+            {
                 vec![Abstract::default()]
             }
             "InCombatLockdown" => vec![Abstract::default()],
-            "scrubsecretvalues" => vec![Abstract::default(); args.len().max(1)],
-            "secretwrap" => args
+            "scrubsecretvalues" if self.calls.contains_key(name) => {
+                vec![Abstract::default(); args.len().max(1)]
+            }
+            "secretwrap" if self.calls.contains_key(name) => args
                 .iter()
                 .map(|_| secret(location, "secretwrap result"))
                 .collect(),
-            "table.insert" if (2..=3).contains(&args.len()) && state.binding("table").is_none() => {
+            "table.insert" | "tinsert" if (2..=3).contains(&args.len()) => {
                 if let (Some(id), Some(value)) = (args[0].object, args.last()) {
                     let key = (id, ARRAY_ELEMENT.into());
                     let element = state
@@ -2022,28 +1916,25 @@ impl Interpreter<'_> {
                 vec![unknown]
             }
             "CreateFrame" => {
-                let widget = expressions.first().and_then(syntax::literal_string);
-                let template = expressions.get(3).and_then(syntax::literal_string);
-                let protected = template.as_deref().is_some_and(|template| {
+                let widget = literal(0).and_then(widgets::canonical_widget);
+                let template = literal(3);
+                let protected = template.is_some_and(|template| {
                     template.split(',').map(str::trim).any(|base| {
                         widgets::is_protected_template(base)
                             || self.protected_templates.contains(base)
                     })
                 });
-                let info = ObjectInfo {
-                    widget: widget.as_deref().and_then(widgets::canonical_widget),
-                    protected,
-                };
+                let info = ObjectInfo { widget, protected };
                 let value = self.widget_object(info);
-                if let Some(global) = expressions.get(1).and_then(syntax::literal_string) {
-                    state.globals.insert(global, value.clone());
+                if let Some(global) = literal(1) {
+                    state.globals.insert(global.into(), value.clone());
                 }
                 vec![value]
             }
             "CreateFromMixins" | "Mixin" => self.mix(name, args, state, location),
             "loadstring" | "load" | "getmetatable" | "setfenv" | "getfenv" | "rawset"
             | "rawget" | "pcall" | "xpcall" => self.dynamic_call(state, location, name, args),
-            "select" => match expressions.first().and_then(syntax::literal_string) {
+            "select" => match literal(0) {
                 Some(_) => vec![Abstract::default()],
                 None => args.iter().skip(1).cloned().collect(),
             },
@@ -2071,113 +1962,117 @@ impl Interpreter<'_> {
                     vec![joined; fields.len().max(1)]
                 }
             }
-            _ if PROPAGATING.contains(&name) => {
-                let value = Abstract::derived(args, location, &format!("{name} result"));
-                let count = if name.contains("find")
-                    || name.contains("match")
-                    || name.contains("split")
-                    || name.contains("gsub")
-                {
-                    4
-                } else {
-                    1
-                };
-                vec![value; count]
+            "string.find" | "string.match" | "string.gsub" | "string.gmatch" | "string.split"
+            | "strfind" | "strmatch" | "gsub" | "gmatch" | "strsplit" => {
+                vec![Abstract::derived(args, location, &format!("{name} result")); 4]
             }
-            _ if NEUTRAL.contains(&name) => {
-                if matches!(
-                    name,
-                    "tremove" | "table.remove" | "GetTime" | "debugprofilestop" | "type"
-                ) {
-                    vec![Abstract::default()]
-                } else {
-                    Vec::new()
-                }
+            "tostring" | "tonumber" | "tostringall" | "string.format" | "format"
+            | "string.lower" | "string.upper" | "string.sub" | "string.rep" | "string.reverse"
+            | "string.len" | "string.byte" | "string.char" | "string.trim" | "string.join"
+            | "string.utf8len" | "strlower" | "strupper" | "strsub" | "strlen" | "strlenutf8"
+            | "strtrim" | "strjoin" | "strconcat" | "strrep" | "strrev" | "strbyte" | "strchar"
+            | "math.floor" | "math.ceil" | "math.abs" | "math.max" | "math.min" | "math.sqrt"
+            | "math.fmod" | "math.modf" | "floor" | "ceil" | "abs" | "max" | "min" | "sqrt"
+            | "mod" => {
+                vec![Abstract::derived(args, location, &format!("{name} result"))]
             }
+            "tremove" | "table.remove" | "GetTime" | "debugprofilestop" | "type" => {
+                vec![Abstract::default()]
+            }
+            "print" | "error" | "wipe" | "table.wipe" | "sort" | "table.sort" | "rawequal"
+            | "collectgarbage" | "hooksecurefunc" | "geterrorhandler" => Vec::new(),
             _ => return None,
         };
         Some(results)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn method_call(
         &mut self,
-        receiver_value: &Abstract,
+        owner: &str,
         method: &str,
+        receiver_value: &Abstract,
         args: &[Abstract],
-        expressions: &[LuaExpr],
         state: &mut State,
         location: &Location,
-        name: &str,
     ) -> Vec<Abstract> {
         let receiver = receiver_value.object;
+        if matches!(
+            method,
+            "RegisterEvent" | "RegisterUnitEvent" | "SetScript" | "HookScript"
+        ) {
+            let receiver = receiver.unwrap_or_else(|| {
+                if owner == "<receiver>" {
+                    return self.object();
+                }
+                let key = (self.unit, owner.to_owned());
+                if let Some(&id) = self.unresolved_frames.get(&key) {
+                    return id;
+                }
+                let id = self.object();
+                self.unresolved_frames.insert(key, id);
+                id
+            });
+            let first = args.first().and_then(Abstract::string);
+            match method {
+                "SetScript" | "HookScript" => {
+                    if let (Some(script), Some(id)) = (first, args.get(1).and_then(|v| v.callable))
+                    {
+                        self.handlers.push(Handler {
+                            receiver: Some(receiver),
+                            id,
+                            event: script == "OnEvent",
+                        });
+                    } else {
+                        self.boundary(location, "unresolved script handler");
+                    }
+                }
+                _ => {
+                    if let Some(event) = first {
+                        self.registrations
+                            .entry(receiver)
+                            .or_default()
+                            .insert(event.into());
+                    } else {
+                        self.dynamic_registrations.insert(receiver);
+                        self.boundary(location, "dynamic event registration");
+                    }
+                }
+            }
+            return Vec::new();
+        }
         let mut info = receiver
             .and_then(|id| self.objects.get(&id))
             .copied()
             .unwrap_or_default();
         info.protected |= receiver_value.protected;
-        let records: Vec<&ApiRecord> = match info.widget {
-            Some(widget) => widgets::resolve_method(widget, method, |qualified| {
-                self.calls.get(qualified).is_some_and(Option::is_some)
-            })
-            .and_then(|qualified| self.calls.get(qualified.as_str()).copied().flatten())
-            .into_iter()
-            .collect(),
-            None => {
-                let suffix = format!(".{method}");
-                self.calls
-                    .iter()
-                    .filter(|(qualified, _)| qualified.ends_with(&suffix))
-                    .filter_map(|(_, rule)| *rule)
-                    .filter(|record| {
-                        record
-                            .namespace
-                            .as_deref()
-                            .is_some_and(|ns| self.object_types.contains(ns))
-                    })
-                    .collect()
-            }
-        };
-        let checked_by_api_call = matches!(records.as_slice(), [record] if info.widget.is_some() && active(&record.security, "IsProtectedFunction"));
+        let record = info.widget.and_then(|widget| {
+            let qualified = widgets::resolve_method(widget, method, |q| {
+                self.calls.get(q).is_some_and(Option::is_some)
+            })?;
+            self.calls.get(qualified.as_str()).copied().flatten()
+        });
         if info.protected
-            && !checked_by_api_call
-            && (builtins::PROTECTED_FRAME_METHODS.contains(&method)
-                || records
-                    .iter()
-                    .any(|r| active(&r.security, "IsProtectedFunction")))
+            && builtins::PROTECTED_FRAME_METHODS.contains(&method)
+            && record.is_none_or(|r| !active(&r.security, "IsProtectedFunction"))
         {
-            self.combat_check(state, location, &format!("{name} on a protected frame"));
+            self.combat_check(
+                state,
+                location,
+                &format!("{owner}.{method} on a protected frame"),
+            );
         }
-        let mut results = match records.as_slice() {
-            [] => {
-                return self
-                    .creation_result(method, expressions, info.protected)
-                    .unwrap_or_else(|| self.dynamic_call(state, location, name, args));
-            }
-            [record] if info.widget.is_some() => {
-                self.api_call(record, args, state, location, receiver.map(|id| (id, info)))
-            }
-            candidates => {
-                let shared = SharedRule::new(candidates);
-                self.check_arguments(&shared.restricted, args, location, &shared.label);
-                candidates
-                    .iter()
-                    .map(|record| self.api_results(record, args, state, location, receiver))
-                    .reduce(merge_values)
-                    .unwrap_or_default()
-            }
-        };
-        if let Some(created) = self.creation_result(method, expressions, info.protected) {
-            results = created;
-        }
-        results
+        let result =
+            record.map(|r| self.api_call(r, args, state, location, receiver.map(|id| (id, info))));
+        self.creation_result(method, args, info.protected)
+            .or(result)
+            .unwrap_or_default()
     }
 
     /// Objects returned by widget factory methods.
     fn creation_result(
         &mut self,
         method: &str,
-        expressions: &[LuaExpr],
+        args: &[Abstract],
         protected: bool,
     ) -> Option<Vec<Abstract>> {
         let widget = match method {
@@ -2187,10 +2082,9 @@ impl Interpreter<'_> {
             "CreateLine" => "Line",
             "CreateAnimationGroup" => "AnimationGroup",
             "CreateControlPoint" => "ControlPoint",
-            "CreateAnimation" => expressions
+            "CreateAnimation" => args
                 .first()
-                .and_then(syntax::literal_string)
-                .as_deref()
+                .and_then(Abstract::string)
                 .and_then(widgets::canonical_widget)
                 .unwrap_or("Animation"),
             _ => return None,
@@ -2200,24 +2094,6 @@ impl Interpreter<'_> {
             protected: protected
                 && matches!(widget, "FontString" | "Texture" | "Line" | "MaskTexture"),
         })])
-    }
-
-    fn bound_target(prefix: Option<&LuaExpr>, state: &State) -> Option<Abstract> {
-        match prefix? {
-            LuaExpr::NameExpr(name) => state.read(&name.get_name_text()?),
-            LuaExpr::IndexExpr(index) => {
-                let owner = index.get_prefix_expr()?;
-                let value = Self::bound_target(Some(&owner), state)?;
-                let id = value.object?;
-                let key = index.get_index_key().and_then(syntax::key_name)?;
-                if let Some(unknown) = state.opaque_objects.get(&id) {
-                    return Some(unknown.clone());
-                }
-                state.fields.get(&(id, key)).cloned()
-            }
-            LuaExpr::ParenExpr(paren) => Self::bound_target(paren.get_expr().as_ref(), state),
-            _ => None,
-        }
     }
 
     fn mix(
@@ -2240,18 +2116,10 @@ impl Interpreter<'_> {
         };
         for source in sources {
             if let Some(source_id) = source.object {
-                let fields: Vec<_> = state
-                    .fields
-                    .object_fields(source_id)
-                    .map(|((_, field), value)| {
-                        (
-                            (object, field.clone()),
-                            value.clone().step(location, &format!("mix in {field}")),
-                        )
-                    })
-                    .collect();
-                for (key, value) in fields {
-                    state.fields.insert(key, value);
+                let snapshot = state.fields.clone();
+                for ((_, field), value) in snapshot.object_fields(source_id) {
+                    let value = value.clone().step(location, &format!("mix in {field}"));
+                    state.fields.insert((object, field.clone()), value);
                 }
                 if let Some(opaque) = state.opaque_objects.get(&source_id) {
                     state.opaque_objects.insert(object, opaque.clone());
@@ -2293,32 +2161,13 @@ impl Interpreter<'_> {
     }
 
     fn combat_check(&mut self, state: &State, location: &Location, subject: &str) {
-        if state.combat_possible && !state.safe_combat {
+        if state.combat_possible {
             self.finding(
                 location,
                 FindingKind::Combat,
                 &format!("{subject} without a combat guard"),
                 &Abstract::default(),
             );
-        }
-    }
-
-    fn check_arguments(
-        &mut self,
-        restricted: &[bool],
-        args: &[Abstract],
-        location: &Location,
-        label: &str,
-    ) {
-        for (index, arg) in args.iter().enumerate() {
-            if arg.state != ValueState::Clean && restricted.get(index).copied().unwrap_or(false) {
-                self.finding(
-                    location,
-                    FindingKind::SecretArgument,
-                    &format!("{label} argument {}", index + 1),
-                    arg,
-                );
-            }
         }
     }
 
@@ -2331,35 +2180,25 @@ impl Interpreter<'_> {
         receiver: Option<(usize, ObjectInfo)>,
     ) -> Vec<Abstract> {
         let restricted = restricted_arguments(record, args.len());
-        self.check_arguments(&restricted, args, location, &record.name);
+        for (i, (arg, restricted)) in args.iter().zip(restricted).enumerate() {
+            if restricted && arg.state != ValueState::Clean {
+                let label = format!("{} argument {}", record.name, i + 1);
+                self.finding(location, FindingKind::SecretArgument, &label, arg);
+            }
+        }
         if active(&record.security, "IsProtectedFunction") {
             let method = record
                 .namespace
                 .as_deref()
                 .is_some_and(|ns| self.object_types.contains(ns));
-            match receiver {
-                Some((_, info)) if method => {
-                    if info.protected {
-                        self.combat_check(
-                            state,
-                            location,
-                            &format!("{} on a protected frame", record.name),
-                        );
-                    }
-                }
-                _ if method => {}
-                _ if record.path == builtins::BUILTIN_PATH => {
-                    self.combat_check(state, location, &record.name);
-                }
-                _ if !state.safe_combat => {
-                    self.finding(
-                        location,
-                        FindingKind::Combat,
-                        &format!("{} without a combat guard", record.name),
-                        &Abstract::default(),
-                    );
-                }
-                _ => {}
+            if !method {
+                self.combat_check(state, location, &record.name);
+            } else if receiver.is_some_and(|(_, info)| info.protected) {
+                self.combat_check(
+                    state,
+                    location,
+                    &format!("{} on a protected frame", record.name),
+                );
             }
         }
         if let Some((id, _)) = receiver
@@ -2367,81 +2206,37 @@ impl Interpreter<'_> {
             && args.iter().any(|arg| arg.state == ValueState::Secret)
         {
             let aspects = self.aspects.entry(id).or_default();
-            aspects.extend(aspect_names(&record.security["SecretArgumentsAddAspect"]));
+            aspects.extend(
+                aspect_names(&record.security["SecretArgumentsAddAspect"]).map(str::to_owned),
+            );
         }
-        self.api_results(record, args, state, location, receiver.map(|(id, _)| id))
-    }
-
-    /// Return values of a documented function, honoring per-slot and aspect secrecy.
-    fn api_results(
-        &mut self,
-        record: &ApiRecord,
-        args: &[Abstract],
-        state: &mut State,
-        location: &Location,
-        receiver: Option<usize>,
-    ) -> Vec<Abstract> {
-        let secret_label = |slot: Option<usize>| match slot {
-            Some(i) => format!("{} return {}", record.name, i + 1),
-            None => format!("{} secret return", record.name),
-        };
-        let returns_secret = self.returns_secret(record, args, receiver);
-        let base = |slot: Option<usize>| -> Option<Abstract> {
-            match &returns_secret {
-                Secrecy::Clean => None,
-                Secrecy::Secret => Some(secret(location, &secret_label(slot))),
-                Secrecy::Derived(origin) => {
-                    Some(origin.clone().step(location, &secret_label(slot)))
-                }
-            }
-        };
+        let base = self.return_origin(record, args, receiver.map(|(id, _)| id));
         if record.returns.is_empty() {
-            return base(None).map(|value| vec![value]).unwrap_or_default();
+            return (base.state != ValueState::Clean)
+                .then(|| base.step(location, &format!("{} secret return", record.name)))
+                .into_iter()
+                .collect();
         }
         let never = active(&record.security, "ReturnsNeverSecret");
-        let mut results = Vec::with_capacity(record.returns.len());
-        for (i, slot) in record.returns.iter().enumerate() {
-            let explicit = active(&slot.security, "ConditionalSecretContents")
-                || active(&slot.security, "ConditionalSecret")
-                || active(&slot.security, "SecretValue");
-            let secrecy = if never || active(&slot.security, "NeverSecret") {
-                None
-            } else if explicit {
-                Some(secret(location, &secret_label(Some(i))))
-            } else {
-                base(Some(i))
-            };
-            let ty = slot
-                .inner_type
-                .as_deref()
-                .filter(|_| slot.lua_type == "table");
-            let value = if let Some(object) =
-                self.struct_value(&slot.lua_type, secrecy.as_ref(), state, location, 0)
-            {
-                object
-            } else if slot.lua_type == "AuraData" {
-                let id = self.object();
-                if let Some(sec) = secrecy {
-                    state.opaque_objects.insert(id, sec);
-                }
-                Abstract::object(id)
-            } else if let Some(inner) = ty {
-                let item = self
-                    .struct_value(inner, secrecy.as_ref(), state, location, 1)
-                    .unwrap_or_else(|| secrecy.clone().unwrap_or_default());
-                let arr = self.object();
-                state.fields.insert((arr, ARRAY_ELEMENT.into()), item);
-                Abstract::object(arr)
-            } else if ty.is_none() && self.is_object_type(&slot.lua_type) {
-                // Script object handles (duration, curve, formatter objects) are never
-                // secret themselves; their accessors carry their own secrecy.
-                Abstract::default()
-            } else {
-                secrecy.unwrap_or_default()
-            };
-            results.push(value);
-        }
-        results
+        let has_predicate = game_predicates(record).next().is_some();
+        record
+            .returns
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                let conditional = active(&slot.security, "ConditionalSecretContents")
+                    || active(&slot.security, "ConditionalSecret");
+                let label = format!("{} return {}", record.name, i + 1);
+                let value = if never || active(&slot.security, "NeverSecret") {
+                    Abstract::default()
+                } else if active(&slot.security, "SecretValue") || (conditional && !has_predicate) {
+                    secret(location, &label)
+                } else {
+                    base.clone().step(location, &label)
+                };
+                self.slot_value(slot, value, state, location, 0)
+            })
+            .collect()
     }
 
     fn is_object_type(&self, ty: &str) -> bool {
@@ -2452,127 +2247,107 @@ impl Interpreter<'_> {
             || ty.ends_with("ScriptObject")
     }
 
-    /// Build a documented structure as a clean table with per-field secrecy.
-    fn struct_value(
+    fn slot_value(
         &mut self,
-        ty: &str,
-        secrecy: Option<&Abstract>,
+        slot: &ApiSlot,
+        value: Abstract,
         state: &mut State,
         location: &Location,
         depth: usize,
-    ) -> Option<Abstract> {
-        let record = *self.structs.get(ty)?;
-        if depth >= MAX_STRUCT_DEPTH {
-            self.limited = true;
-            return None;
+    ) -> Abstract {
+        let inner = slot
+            .inner_type
+            .as_deref()
+            .filter(|_| slot.lua_type == "table");
+        let ty = inner.unwrap_or(&slot.lua_type);
+        let item = if let Some(&record) = self.structs.get(ty) {
+            if depth >= MAX_STRUCT_DEPTH {
+                self.limited = true;
+                return value;
+            }
+            let id = self.object();
+            for field in &record.fields {
+                let field_value = if active(&field.security, "NeverSecret") {
+                    Abstract::default()
+                } else if active(&field.security, "SecretValue")
+                    || active(&field.security, "ConditionalSecret")
+                {
+                    secret(location, &format!("{ty}.{} secret field", field.name))
+                } else {
+                    value
+                        .clone()
+                        .step(location, &format!("field {ty}.{}", field.name))
+                };
+                let field_value = self.slot_value(field, field_value, state, location, depth + 1);
+                state.fields.insert((id, field.name.clone()), field_value);
+            }
+            Abstract::object(id)
+        } else if self.is_object_type(ty) {
+            Abstract::default()
+        } else {
+            value
+        };
+        if inner.is_some() {
+            let id = self.object();
+            state.fields.insert((id, ARRAY_ELEMENT.into()), item);
+            Abstract::object(id)
+        } else {
+            item
         }
-        let id = self.object();
-        for field in &record.fields {
-            let never = active(&field.security, "NeverSecret");
-            let explicit = active(&field.security, "SecretValue")
-                || active(&field.security, "ConditionalSecret");
-            let field_secrecy = if never {
-                None
-            } else if explicit {
-                Some(secret(
-                    location,
-                    &format!("{ty}.{} secret field", field.name),
-                ))
-            } else {
-                secrecy
-                    .cloned()
-                    .map(|value| value.step(location, &format!("field {ty}.{}", field.name)))
-            };
-            let value = if let Some(nested) = self.struct_value(
-                &field.lua_type,
-                field_secrecy.as_ref(),
-                state,
-                location,
-                depth + 1,
-            ) {
-                nested
-            } else if field.lua_type == "table"
-                && let Some(inner) = field.inner_type.as_deref()
-                && let Some(item) =
-                    self.struct_value(inner, field_secrecy.as_ref(), state, location, depth + 1)
-            {
-                let arr = self.object();
-                state.fields.insert((arr, ARRAY_ELEMENT.into()), item);
-                Abstract::object(arr)
-            } else {
-                field_secrecy.unwrap_or_default()
-            };
-            state.fields.insert((id, field.name.clone()), value);
-        }
-        Some(Abstract {
-            truthy: None,
-            ..Abstract::object(id)
-        })
     }
 
-    fn returns_secret(
+    fn return_origin(
         &self,
         record: &ApiRecord,
         args: &[Abstract],
         receiver: Option<usize>,
-    ) -> Secrecy {
+    ) -> Abstract {
         let security = &record.security;
         if active(security, "ReturnsNeverSecret") {
-            return Secrecy::Clean;
+            return Abstract::default();
         }
-        let mut unit_indices = record
+        let unit_indices: Vec<usize> = record
             .arguments
             .iter()
             .enumerate()
             .filter(|(_, slot)| slot.lua_type.starts_with("UnitToken"))
             .map(|(i, _)| i)
-            .peekable();
-        let controlled = |i: usize| {
-            args.get(i).is_some_and(|arg| {
-                arg.state == ValueState::Clean
-                    && arg
-                        .literal
-                        .as_deref()
-                        .is_some_and(is_player_controlled_unit)
+            .collect();
+        let unit_literals: Option<Vec<&str>> = (!unit_indices.is_empty())
+            .then(|| {
+                unit_indices
+                    .iter()
+                    .map(|&i| args.get(i).and_then(Abstract::string))
+                    .collect()
             })
-        };
-        let unit_identity_clean = if unit_indices.peek().is_some() {
-            unit_indices.all(controlled)
-        } else {
-            let mut strings = record
-                .arguments
-                .iter()
-                .enumerate()
-                .filter(|(_, slot)| matches!(slot.lua_type.as_str(), "string" | "cstring"))
-                .map(|(i, _)| i)
-                .peekable();
-            if strings.peek().is_some() {
-                strings.all(controlled)
-            } else {
-                !args.is_empty() && (0..args.len()).all(controlled)
-            }
-        };
-        let game_state = active(security, "SecretReturns")
-            || security.iter().any(|(key, value)| {
-                value != &Value::Bool(false)
-                    && (key.starts_with("SecretWhen") || key.starts_with("SecretIn"))
-                    && !INPUT_DEPENDENT.contains(&key.as_str())
-                    && !(unit_identity_clean && UNIT_IDENTITY_PREDICATES.contains(&key.as_str()))
-            });
-        if game_state {
-            return Secrecy::Secret;
-        }
-        if let Some(wanted) = security.get("SecretReturnsForAspect") {
-            let held = receiver.and_then(|id| self.aspects.get(&id));
-            let wanted: Vec<_> = aspect_names(wanted).collect();
-            if held.is_some_and(|held| {
+            .flatten();
+        let predicate_state = game_predicates(record)
+            .map(|key| match unit_literals.as_deref() {
+                Some(units) => units
+                    .iter()
+                    .map(|unit| unit_predicate_secrecy(key, unit))
+                    .max()
+                    .unwrap_or(ValueState::Secret),
+                None => ValueState::Secret,
+            })
+            .max()
+            .unwrap_or(ValueState::Clean);
+        let held = receiver.and_then(|id| self.aspects.get(&id));
+        let secret_aspect = security
+            .get("SecretReturnsForAspect")
+            .zip(held)
+            .is_some_and(|(wanted, held)| {
                 held.contains("*")
-                    || wanted
-                        .iter()
-                        .any(|aspect| aspect == "*" || held.contains(aspect))
-            }) {
-                return Secrecy::Secret;
-            }
+                    || aspect_names(wanted).any(|aspect| aspect == "*" || held.contains(aspect))
+            });
+        if active(security, "SecretReturns")
+            || secret_aspect
+            || predicate_state == ValueState::Secret
+        {
+            return Abstract {
+                state: ValueState::Secret,
+                ..Abstract::default()
+            };
         }
         let input_dependent = active(security, "ConstSecretAccessor")
             || INPUT_DEPENDENT.iter().any(|key| active(security, key))
@@ -2587,17 +2362,25 @@ impl Interpreter<'_> {
                 .iter()
                 .filter(|arg| arg.state != ValueState::Clean)
                 .max_by_key(|arg| arg.state)
+            && origin.state >= predicate_state
         {
-            return Secrecy::Derived(origin.clone());
+            return origin.clone();
         }
-        Secrecy::Clean
+        if predicate_state == ValueState::Unknown {
+            return Abstract {
+                state: ValueState::Unknown,
+                ..Abstract::default()
+            };
+        }
+        Abstract::default()
     }
 
     fn payload(&mut self, event: &str, location: &Location, state: &mut State) -> Vec<Abstract> {
         let Some(record) = self.events.get(event).copied().flatten() else {
             return vec![self.boundary(location, &format!("unknown event payload {event}")); 4];
         };
-        let secret_event = record_secret(record);
+        let secret_event =
+            active(&record.security, "SecretPayloads") || game_predicates(record).next().is_some();
         if record.payload.is_empty() && secret_event {
             return vec![secret(location, &format!("{event} secret payload")); 4];
         }
@@ -2610,88 +2393,17 @@ impl Interpreter<'_> {
                 && (slot.lua_type.starts_with("UnitToken")
                     || slot.name.eq_ignore_ascii_case("unitTarget")
                     || slot.name.eq_ignore_ascii_case("unit"));
-            let secrecy = if active(&slot.security, "NeverSecret") || unit_token {
-                None
-            } else if flagged || secret_event {
-                Some(secret(location, &format!("{event} payload {}", i + 1)))
+            let secret_slot =
+                (flagged || secret_event) && !unit_token && !active(&slot.security, "NeverSecret");
+            let value = if secret_slot {
+                secret(location, &format!("{event} payload {}", i + 1))
             } else {
-                None
+                Abstract::default()
             };
-            let value =
-                match self.struct_value(&slot.lua_type, secrecy.as_ref(), state, location, 0) {
-                    Some(object) => object,
-                    None => secrecy.unwrap_or_default(),
-                };
-            values.push(value);
+            values.push(self.slot_value(slot, value, state, location, 0));
         }
         values
     }
-
-    /// One handler run per registered event, with `event` bound to its name. Many
-    /// registrations fall back to a single run with merged payloads.
-    fn event_runs(&self, receiver: &Receiver) -> Vec<EventRun> {
-        let registered = self
-            .registrations
-            .get(receiver)
-            .cloned()
-            .unwrap_or_default();
-        if registered.is_empty() {
-            return vec![EventRun::Unresolved];
-        }
-        if registered.len() > MAX_EVENT_RUNS {
-            return vec![EventRun::Merged(registered.into_iter().collect())];
-        }
-        registered.into_iter().map(EventRun::Single).collect()
-    }
-
-    /// The `event` argument, payload and combat safety of one handler run, with any
-    /// structure payload fields written into the run's state.
-    fn event_arguments(
-        &mut self,
-        run: &EventRun,
-        location: &Location,
-        state: &mut State,
-    ) -> (Abstract, Vec<Abstract>) {
-        let parameter = Abstract {
-            event_parameter: true,
-            ..Abstract::default()
-        };
-        match run {
-            EventRun::Unresolved => (
-                parameter,
-                vec![self.boundary(location, "OnEvent payload cannot be resolved"); 4],
-            ),
-            EventRun::Merged(events) => {
-                let payload = events
-                    .iter()
-                    .map(|event| self.payload(event, location, state))
-                    .reduce(merge_values)
-                    .unwrap_or_default();
-                (parameter, payload)
-            }
-            EventRun::Single(event) => {
-                let name = Abstract {
-                    literal: Some(event.clone()),
-                    truthy: Some(true),
-                    ..parameter
-                };
-                (name, self.payload(event, location, state))
-            }
-        }
-    }
-}
-
-enum EventRun {
-    Unresolved,
-    Single(String),
-    Merged(Vec<String>),
-}
-
-/// Secrecy of a function's return values before per-slot overrides.
-enum Secrecy {
-    Clean,
-    Secret,
-    Derived(Abstract),
 }
 
 /// Keys whose secrecy depends on the secrecy of the inputs rather than game state.
@@ -2702,131 +2414,179 @@ const INPUT_DEPENDENT: &[&str] = &[
     "SecretWhenLuaTableHasSecretKeys",
 ];
 
-/// Unit-identity secrecy predicates whose returns are non-secret for player-controlled units.
-const UNIT_IDENTITY_PREDICATES: &[&str] = &[
-    "SecretWhenUnitIdentityRestricted",
-    "SecretWhenUnitNameIdentityRestricted",
-];
-
-/// Whether a literal unit token always refers to a player-controlled unit.
-fn is_player_controlled_unit(token: &str) -> bool {
-    token.eq_ignore_ascii_case("player")
-        || token.eq_ignore_ascii_case("pet")
-        || token.eq_ignore_ascii_case("vehicle")
-}
-
-/// Whether `expr` is a bare existence check on one or more known secret-predicate globals
-/// (for example `issecretvalue and (...)`), which are always truthy whenever secret values exist.
-fn is_secret_predicate_existence(expr: &LuaExpr, state: &State) -> bool {
-    match expr {
-        LuaExpr::ParenExpr(paren) => paren
-            .get_expr()
-            .is_some_and(|inner| is_secret_predicate_existence(&inner, state)),
-        LuaExpr::NameExpr(name) => name.get_name_text().is_some_and(|text| {
-            state.read(&text).is_none()
-                && (ACCESS_WHEN_TRUE.contains(&text.as_str())
-                    || ACCESS_WHEN_FALSE.contains(&text.as_str()))
-        }),
-        LuaExpr::BinaryExpr(bin)
-            if bin
-                .get_op_token()
-                .is_some_and(|tok| tok.get_text() == "and") =>
+fn unit_predicate_secrecy(predicate: &str, token: &str) -> ValueState {
+    match predicate {
+        "SecretWhenUnitIdentityRestricted"
+        | "SecretWhenUnitNameIdentityRestricted"
+        | "SecretWhenUnitHealthMaxRestricted"
+        | "SecretWhenUnitPossessionRestricted"
+            if token.eq_ignore_ascii_case("player")
+                || token.eq_ignore_ascii_case("pet")
+                || token.eq_ignore_ascii_case("vehicle") =>
         {
-            bin.get_exprs().is_some_and(|(left, right)| {
-                is_secret_predicate_existence(&left, state)
-                    && is_secret_predicate_existence(&right, state)
-            })
+            ValueState::Clean
         }
-        _ => false,
+        "SecretWhenLossOfControlInfoRestricted" if token.eq_ignore_ascii_case("player") => {
+            ValueState::Clean
+        }
+        "SecretWhenUnitSpellCastRestricted"
+            if token.eq_ignore_ascii_case("player") || token.eq_ignore_ascii_case("pet") =>
+        {
+            ValueState::Unknown
+        }
+        "SecretWhenUnitPowerMaxRestricted"
+            if token.eq_ignore_ascii_case("player")
+                || token.eq_ignore_ascii_case("pet")
+                || token.eq_ignore_ascii_case("vehicle") =>
+        {
+            ValueState::Unknown
+        }
+        _ => ValueState::Secret,
     }
 }
 
-/// Arguments that reject secrets for tainted callers when the receiver is unknown
-/// and several widget classes document the same method: only restrictions shared by
-/// every candidate are certain.
-struct SharedRule {
-    restricted: Vec<bool>,
-    label: String,
-}
-
-impl SharedRule {
-    fn new(candidates: &[&ApiRecord]) -> Self {
-        let width = candidates
-            .iter()
-            .map(|record| record.arguments.len())
-            .max()
-            .unwrap_or(0);
-        let restricted = (0..width)
-            .map(|index| {
-                candidates.iter().all(|record| {
-                    restricted_arguments(record, width)
-                        .get(index)
-                        .copied()
-                        .unwrap_or(false)
-                })
-            })
-            .collect();
-        let label = candidates
-            .first()
-            .map(|record| {
-                if candidates.len() == 1 {
-                    record.name.clone()
-                } else {
-                    let method = record.name.rsplit('.').next().unwrap_or(&record.name);
-                    format!("*.{method}")
+fn resolve_captured_path(
+    call: &LuaCallExpr,
+    body: &LuaBlock,
+    params: &[String],
+    initial_path: &str,
+) -> Option<String> {
+    let mut current_path = initial_path.to_owned();
+    let mut search_before = syntax::start(call);
+    let body_syntax = body.syntax();
+    let ancestors: Vec<_> = call
+        .syntax()
+        .ancestors()
+        .take_while(|node| node != body_syntax)
+        .chain(std::iter::once(body_syntax.clone()))
+        .collect();
+    for _ in 0..8 {
+        let (root, suffix) = match current_path.split_once('.') {
+            Some((root, suffix)) => (root, Some(suffix)),
+            None => (current_path.as_str(), None),
+        };
+        let mut aliased = None;
+        for ancestor in &ancestors {
+            if let Some(block) = LuaBlock::cast(ancestor.clone()) {
+                for stat in block.get_stats().collect::<Vec<_>>().into_iter().rev() {
+                    match stat {
+                        LuaStat::LocalStat(local) if syntax::end(&local) <= search_before => {
+                            if let Some(position) = local
+                                .get_local_name_list()
+                                .enumerate()
+                                .find(|(_, n)| {
+                                    n.get_name_token()
+                                        .is_some_and(|token| token.get_text() == root)
+                                })
+                                .map(|(index, _)| index)
+                            {
+                                let target = local
+                                    .get_value_exprs()
+                                    .nth(position)
+                                    .and_then(|expr| syntax::path(&expr))?;
+                                aliased = Some((target, syntax::start(&local)));
+                                break;
+                            }
+                        }
+                        LuaStat::LocalFuncStat(func)
+                            if syntax::start(&func) <= search_before
+                                && func
+                                    .get_local_name()
+                                    .and_then(|n| n.get_name_token())
+                                    .is_some_and(|token| token.get_text() == root) =>
+                        {
+                            return None;
+                        }
+                        _ => {}
+                    }
                 }
-            })
-            .unwrap_or_default();
-        Self { restricted, label }
+            }
+            if aliased.is_some() {
+                break;
+            }
+            if ancestor == body_syntax {
+                break;
+            }
+            if let Some(closure) = LuaClosureExpr::cast(ancestor.clone())
+                && closure
+                    .get_params_list()
+                    .into_iter()
+                    .flat_map(|list| list.get_params())
+                    .filter_map(|param| param.get_name_token())
+                    .any(|token| token.get_text() == root)
+            {
+                return None;
+            }
+            if root == "self"
+                && let Some(func_stat) = LuaFuncStat::cast(ancestor.clone())
+                && func_stat.get_func_name().is_some_and(|name| {
+                    matches!(name.to_expr(), LuaExpr::IndexExpr(index) if index.get_index_token().is_some_and(|t| t.get_text() == ":"))
+                })
+            {
+                return None;
+            }
+            if let Some(for_stat) = LuaForStat::cast(ancestor.clone())
+                && for_stat
+                    .get_var_name()
+                    .is_some_and(|token| token.get_text() == root)
+            {
+                return None;
+            }
+            if let Some(for_range) = LuaForRangeStat::cast(ancestor.clone())
+                && for_range
+                    .get_var_name_list()
+                    .any(|token| token.get_text() == root)
+            {
+                return None;
+            }
+        }
+        if let Some((target, next_before)) = aliased {
+            current_path = match suffix {
+                Some(suffix) => format!("{target}.{suffix}"),
+                None => target,
+            };
+            search_before = next_before;
+            continue;
+        }
+        return (!params.iter().any(|param| param == root)).then_some(current_path);
     }
+    None
 }
 
 /// Which argument positions reject a secret from tainted addon code.
-fn restricted_arguments(record: &ApiRecord, count: usize) -> Vec<bool> {
+fn restricted_arguments(record: &ApiRecord, count: usize) -> impl Iterator<Item = bool> {
     let mode = record
         .security
         .get("SecretArguments")
         .and_then(Value::as_str);
     let all = matches!(mode, Some("NotAllowed" | "AllowedWhenUntainted"))
         || active(&record.security, "IsPreventingSecretValues");
-    let variadic = record
-        .arguments
-        .last()
-        .is_none_or(|slot| slot.security.contains_key("StrideIndex") || slot.name == "...");
-    let width = if variadic {
+    let slots = &record.arguments;
+    let repeats = |slot: &ApiSlot| slot.security.contains_key("StrideIndex") || slot.name == "...";
+    let stride = slots.iter().position(repeats);
+    let width = if slots.last().is_none_or(repeats) {
         count
     } else {
-        record.arguments.len().min(count)
+        count.min(slots.len())
     };
-    let stride_start = record
-        .arguments
-        .iter()
-        .position(|slot| slot.security.contains_key("StrideIndex") || slot.name == "...");
-    (0..width)
-        .map(|index| {
-            let index = stride_start
-                .filter(|&start| index >= start)
-                .map_or(index, |start| {
-                    start + (index - start) % (record.arguments.len() - start)
-                });
-            all || record
-                .arguments
-                .get(index)
-                .is_some_and(|slot| active(&slot.security, "NeverSecret"))
-        })
-        .collect()
+    (0..width).map(move |i| {
+        let index = match stride {
+            Some(start) if i >= start => start + (i - start) % (slots.len() - start),
+            _ => i,
+        };
+        all || slots
+            .get(index)
+            .is_some_and(|s| active(&s.security, "NeverSecret"))
+    })
 }
 
-fn aspect_names(value: &Value) -> impl Iterator<Item = String> + '_ {
+fn aspect_names(value: &Value) -> impl Iterator<Item = &str> {
     let items: Vec<&Value> = match value {
         Value::Array(items) => items.iter().collect(),
         Value::Object(map) => map.values().collect(),
         other => vec![other],
     };
-    items.into_iter().map(|item| match item {
-        Value::String(name) => name.clone(),
-        _ => "*".to_owned(),
-    })
+    items.into_iter().map(|item| item.as_str().unwrap_or("*"))
 }
 
 fn active(security: &BTreeMap<String, Value>, key: &str) -> bool {
@@ -2835,14 +2595,13 @@ fn active(security: &BTreeMap<String, Value>, key: &str) -> bool {
         .is_some_and(|value| value != &Value::Bool(false))
 }
 
-/// Whether an event's payload is documented as secret, now or under a game state.
-fn record_secret(record: &ApiRecord) -> bool {
-    active(&record.security, "SecretPayloads")
-        || record.security.iter().any(|(key, value)| {
-            value != &Value::Bool(false)
-                && (key.starts_with("SecretWhen") || key.starts_with("SecretIn"))
-                && !INPUT_DEPENDENT.contains(&key.as_str())
-        })
+fn game_predicates(record: &ApiRecord) -> impl Iterator<Item = &str> {
+    record.security.iter().filter_map(|(key, value)| {
+        (value != &Value::Bool(false)
+            && (key.starts_with("SecretWhen") || key.starts_with("SecretIn"))
+            && !INPUT_DEPENDENT.contains(&key.as_str()))
+        .then_some(key.as_str())
+    })
 }
 
 fn secret(location: &Location, label: &str) -> Abstract {

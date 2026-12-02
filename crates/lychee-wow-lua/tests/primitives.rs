@@ -44,6 +44,7 @@ fn load_closure_keeps_dependency_order_conditions_and_cycles() {
         &LoadContext {
             family: "Mainline".into(),
             game: "Standard".into(),
+            text_locale: "enUS".into(),
         },
     );
     assert_eq!(
@@ -86,7 +87,7 @@ fn xml_inline_and_encoding_keep_original_locations() {
 #[test]
 fn nested_calls_keep_decoded_offsets_when_display_locations_are_remapped() {
     use lychee_wow_lua::analyzer::{LuaUnit, RelationshipKind, WowLuaAnalyzer};
-    let text = "if UIParent then Outer(Inner()) else Legacy() end";
+    let text = "if Outer then Outer(Inner()) else Legacy() end";
     let mut bytes = vec![0xef, 0xbb, 0xbf];
     bytes.extend(text.as_bytes());
     let mut unit = LuaUnit::file("Example.xml".into(), bytes);
@@ -102,15 +103,58 @@ fn nested_calls_keep_decoded_offsets_when_display_locations_are_remapped() {
         .filter(|e| e.kind == RelationshipKind::Call)
     {
         let offset = edge.parser_offset.unwrap();
-        assert_eq!(Some(offset), text.find(&edge.to));
+        assert_eq!(Some(offset), text.rfind(&edge.to));
         assert_eq!((edge.location.line, edge.location.byte), (17, None));
         assert_eq!(
-            facts
-                .guards
-                .inactive_fallback(offset, analyzer.environment()),
-            edge.to == "Legacy"
+            facts.guards.is_guarded(offset, &edge.to),
+            edge.to == "Outer"
         );
         calls += 1;
     }
     assert_eq!(calls, 3);
+}
+
+#[test]
+fn locale_filters_and_xml_paths_follow_the_owning_manifest() {
+    use lychee_core::ProductId;
+    use lychee_wow_lua::toc::{LoadContext, LoadStatus, load_closure};
+    let context = LoadContext::from(ProductId::Retail);
+    let docs = [
+        ("Main/Main.toc", "## Dependencies: Dep"),
+        ("Dep/Dep.toc", "Libs/embeds.xml\n[TextLocale].lua [AllowLoadTextLocale ENus, zhCN]\nNotHere.lua [AllowLoadTextLocale deDE esES]"),
+        ("Dep/enUS.lua", ""),
+        ("Dep/Libs/embeds.xml", r#"<Ui><Include file="Core\View.xml"/><Script file="Shared.lua"/></Ui>"#),
+        ("Dep/Core/View.xml", r#"<Ui><Script file="Libs\LibStub.lua"/></Ui>"#),
+        ("Dep/Libs/LibStub.lua", ""),
+        ("Dep/Libs/Shared.lua", ""),
+        ("Dep/Shared.lua", ""),
+    ].into_iter().map(|(p, s)| (p.into(), Document::new(s.into()))).collect();
+    let result = load_closure("Main/Main.toc", &docs, &context);
+    assert_eq!(
+        result.files,
+        [
+            "Main/Main.toc",
+            "Dep/Dep.toc",
+            "Dep/Libs/embeds.xml",
+            "Dep/Core/View.xml",
+            "Dep/Libs/LibStub.lua",
+            "Dep/Libs/Shared.lua",
+            "Dep/enUS.lua"
+        ]
+    );
+    assert_eq!(result.trace.last().unwrap().status, LoadStatus::Excluded);
+    assert_eq!(
+        context.resolve_load("[AudioLocale].ogg"),
+        ("enUS.ogg".into(), LoadStatus::Loaded)
+    );
+}
+
+#[test]
+fn reading_a_namespace_field_to_check_absence_does_not_require_an_earlier_write() {
+    use lychee_wow_lua::analyzer::{LuaUnit, check_load_order};
+    let code =
+        "local _, ns = ...\nif not ns.FONT and type(font) == 'string' then ns.FONT = font end";
+    let mut unit = LuaUnit::file("Init.lua".into(), code.into());
+    unit.namespace = Some("Probe".into());
+    assert!(check_load_order(&[unit]).is_empty());
 }

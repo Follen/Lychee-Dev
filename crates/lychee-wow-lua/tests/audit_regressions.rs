@@ -21,6 +21,7 @@ fn xml(text: &str) -> lychee_wow_lua::xml::XmlDocument {
 fn flow(text: &str) -> lychee_wow_lua::flow::FlowReport {
     let metadata = document(
         r#"APIDocumentation:AddDocumentationTable({
+            Predicates = {{ Name="SecretWhenInCombat", Type="Secret" }},
             Functions = {
                 { Name = "Source", Type = "Function", SecretReturns = true,
                     Returns = { { Name = "value", Type = "number" } } },
@@ -168,13 +169,7 @@ fn xml_frame_mixes_in_methods_from_each_declared_mixin() {
                 Widget:Refresh()\nWidget:Reset()\nWidget:Missing()";
     let report = WowLuaAnalyzer::new(Vec::new(), layout.frames)
         .analyze(&[LuaUnit::file("widget.lua".into(), lua.to_vec())]);
-    let fields: Vec<_> = report.facts[0]
-        .diagnostics
-        .iter()
-        .filter(|diag| diag.code == "undefined-field")
-        .map(|diag| diag.location.line)
-        .collect();
-    assert_eq!(fields, [7], "{report:#?}");
+    assert!(report.facts[0].diagnostics.is_empty(), "{report:#?}");
     for (name, definition_line) in [("Widget.Refresh", 2), ("Widget.Reset", 4)] {
         assert!(
             report.symbols.iter().any(|symbol| {
@@ -370,6 +365,7 @@ fn secret_allowed_when_tainted_predicates_and_widget_receivers() {
             },
         })
         APIDocumentation:AddDocumentationTable({
+            Predicates = {{ Name="SecretWhenInCombat", Type="Secret" }},
             Namespace = "C_Demo",
             Functions = {
                 {
@@ -532,7 +528,7 @@ fn create_from_mixins_allows_adding_methods_and_fields() {
 }
 
 #[test]
-fn existence_guards_suppress_cross_version_diagnostics() {
+fn fallback_reads_remain_visible_in_advisory_diagnostics() {
     let doc = document(
         r#"
         APIDocumentation:AddDocumentationTable({
@@ -568,12 +564,13 @@ fn existence_guards_suppress_cross_version_diagnostics() {
     "#;
     let analysis = WowLuaAnalyzer::new(api, Vec::new())
         .analyze(&[LuaUnit::file("compat.lua".into(), lua.as_bytes().to_vec())]);
-    assert!(
-        analysis.facts[0].diagnostics.is_empty(),
-        "{:#?}",
-        analysis.facts[0].diagnostics
-    );
-    assert!(analysis.unresolved.is_empty(), "{:#?}", analysis.unresolved);
+    let diags = &analysis.facts[0].diagnostics;
+    for name in ["LegacyCursorSlot", "C_PetInfo", "UnitUsesAmmo"] {
+        assert!(diags.iter().any(|d| d.code == "undefined-global"
+            && d.severity == Some(3)
+            && d.message.contains(name)));
+    }
+    assert!(diags.iter().all(|d| d.code == "undefined-global"));
 }
 
 #[test]
@@ -898,6 +895,7 @@ fn existence_prefixed_compound_secret_guard_narrows_elseif_and_else() {
     let doc = document(
         r#"
         APIDocumentation:AddDocumentationTable({
+            Predicates = {{ Name="SecretWhenInCombat", Type="Secret" }},
             Functions = {
                 {
                     Name = "UnitAttackSpeed", Type = "Function",
@@ -940,7 +938,7 @@ fn existence_prefixed_compound_secret_guard_narrows_elseif_and_else() {
 }
 
 #[test]
-fn mixin_on_created_frame_preserves_widget_methods_and_catches_missing_methods() {
+fn mixin_on_created_frame_preserves_widget_methods() {
     let doc = document(
         r#"
         APIDocumentation:AddDocumentationTable({
@@ -966,7 +964,7 @@ fn mixin_on_created_frame_preserves_widget_methods_and_catches_missing_methods()
             f:MyMethod()
         end)
     "#;
-    let clean = WowLuaAnalyzer::new(api.clone(), Vec::new()).analyze(&[LuaUnit::file(
+    let clean = WowLuaAnalyzer::new(api, Vec::new()).analyze(&[LuaUnit::file(
         "clean.lua".into(),
         clean_lua.as_bytes().to_vec(),
     )]);
@@ -976,24 +974,11 @@ fn mixin_on_created_frame_preserves_widget_methods_and_catches_missing_methods()
         clean.facts[0].diagnostics
     );
 
-    let bad_lua = r#"
-        local PanelMixin = {}
-        function PanelMixin:MyMethod()
-            return 1
-        end
-        local f = CreateFrame("Frame")
-        Mixin(f, PanelMixin)
-        f:NonExistentMethod()
-    "#;
-    let bad = WowLuaAnalyzer::new(api, Vec::new())
-        .analyze(&[LuaUnit::file("bad.lua".into(), bad_lua.as_bytes().to_vec())]);
     assert!(
-        bad.facts[0]
-            .diagnostics
+        clean
+            .symbols
             .iter()
-            .any(|d| d.code == "undefined-field" && d.location.line == 8),
-        "Mixin(frame, PanelMixin) must still catch undefined methods: {:#?}",
-        bad.facts[0].diagnostics
+            .any(|symbol| symbol.name == "f.MyMethod")
     );
 }
 
@@ -1046,6 +1031,7 @@ repeat local value = Source() until value > 0"#,
 #[test]
 fn array_contents_unit_arguments_and_repeated_slots_keep_secrets() {
     let api = extract_api("test.lua", &document(r#"APIDocumentation:AddDocumentationTable({
+            Predicates = {{ Name="SecretWhenInCombat", Type="Secret" }},
         Functions={
             {Name="GetAuras",Type="Function", Returns={{Name="auras",Type="table",InnerType="Aura",ConditionalSecretContents=true}}},
             {Name="UnitIsUnit",Type="Function", SecretWhenUnitIdentityRestricted=true,Arguments={{Name="a",Type="UnitToken"},{Name="b",Type="UnitToken"}}},
@@ -1083,7 +1069,10 @@ b:SetScript("OnClick",function()
 end)
 b:SetScript("OnEvent",function(self,actual)
  if actual=="PLAYER_REGEN_ENABLED" then self:SetAttribute("a",1) end
-end)"#,
+end)
+local safe=CreateFrame("Button",nil,nil,"SecureActionButtonTemplate")
+safe:RegisterEvent("PLAYER_REGEN_ENABLED")
+safe:SetScript("OnEvent",function(self) self:SetAttribute("unit","player") end)"#,
     );
     let lines: std::collections::BTreeSet<_> = report
         .findings
@@ -1095,44 +1084,24 @@ end)"#,
 }
 
 #[test]
-fn existence_guards_require_valid_alternative_and_correct_type_polarity() {
-    use lychee_wow_lua::analyzer::scan_guards;
-    for (code, path, guarded) in [
-        ("local x=GetSpellInfo or nil", "GetSpellInfo", false),
-        (
-            "local x=MissingNamespace.Run or math.abs",
-            "MissingNamespace.Run",
-            false,
-        ),
-        (
-            "if TypoGlobal or InCombatLockdown() then end",
-            "TypoGlobal",
-            false,
-        ),
-        ("local x=Missing or math.abs", "Missing", true),
-        (
-            "if type(C_Spell.Missing)=='nil' then C_Spell.Missing() end",
-            "C_Spell.Missing",
-            false,
-        ),
-        (
-            "if type(C_Spell.Missing)~='nil' then C_Spell.Missing() end",
-            "C_Spell.Missing",
-            true,
-        ),
-        (
-            "if type(C_Spell.Missing)=='nil' then print(1) else C_Spell.Missing() end",
-            "C_Spell.Missing",
-            true,
-        ),
+fn guards_cover_direct_tests_only() {
+    for (condition, guarded) in [
+        ("if X then X() end", true),
+        ("if not X then return end X()", true),
+        ("if type(X) == 'function' then X() end", true),
+        ("local v = X and X()", true),
+        ("if Other or X then X() end", false),
+        ("if not X then X() end", false),
+        ("if Other then return end X()", false),
     ] {
+        let report = WowLuaAnalyzer::default()
+            .analyze(&[LuaUnit::file("test.lua".into(), condition.into())]);
         assert_eq!(
-            scan_guards(code).is_guarded(code.rfind(path).unwrap(), path, &|p| matches!(
-                p,
-                "math.abs" | "math" | "C_Spell"
-            )),
+            report.facts[0]
+                .guards
+                .is_guarded(condition.rfind("X()").unwrap(), "X"),
             guarded,
-            "{code}"
+            "{condition}"
         );
     }
 }
@@ -1203,5 +1172,377 @@ fn limited_reports_distinguish_completed_repeat_from_capped_exploration() {
             &api
         )
         .limited
+    );
+}
+
+#[test]
+fn conditional_secret_unit_class_uses_the_documented_unit_predicate() {
+    let api = extract_api(
+        "unit.lua",
+        &document(
+            r#"APIDocumentation:AddDocumentationTable({
+        Functions={{Name="UnitClass",Type="Function",SecretWhenUnitIdentityRestricted=true,
+            Arguments={{Name="unit",Type="UnitToken"}},
+            Returns={{Name="className",Type="cstring",ConditionalSecret=true}}}}
+    })"#,
+        ),
+    )
+    .records;
+    let unit = LuaUnit::file("unit.lua".into(), b"local player = UnitClass('player') == 'Mage'\nlocal target = UnitClass('target') == 'Mage'".to_vec());
+    let report = analyze_flow(&[unit], &api);
+    let findings: Vec<_> = report
+        .findings
+        .iter()
+        .map(|f| (f.location.line, f.kind, f.state))
+        .collect();
+    assert_eq!(
+        findings,
+        [(2, FindingKind::SecretOperation, ValueState::Secret)]
+    );
+}
+
+#[test]
+fn global_tinsert_taints_array_elements_and_respects_local_shadowing() {
+    let report = flow(
+        "local t={}\ntinsert(t,Source())\nSink(t[1])\nlocal u={}\nlocal function tinsert() end\ntinsert(u,Source())\nSink(u[1])",
+    );
+    let findings: Vec<_> = report
+        .findings
+        .iter()
+        .map(|f| (f.location.line, f.kind, f.state))
+        .collect();
+    assert_eq!(
+        findings,
+        [(3, FindingKind::SecretArgument, ValueState::Secret)]
+    );
+}
+
+#[test]
+fn nested_script_registration_reaches_xml_parent_key_after_global_reassignment() {
+    use lychee_wow_lua::flow::{FlowOptions, analyze_flow_with};
+    let frames = xml(r#"<Ui><Frame name="Panel"><Frames><Button name="$parentButton" parentKey="action" protected="true"/></Frames></Frame></Ui>"#).frames;
+    let mut handler = LuaUnit::file("Panel.xml".into(),
+        b"local button = self.action\nbutton:HookScript('OnClick',function() button:SetAttribute('unit','target') end)".to_vec());
+    handler.owner = Some("Panel".into());
+    handler.handler = Some("Panel.OnShow".into());
+    let reassign = LuaUnit::file("Panel.lua".into(), b"PanelButton = {}\nPanel = {}".to_vec());
+    let report = analyze_flow_with(
+        &[handler, reassign],
+        &[],
+        &FlowOptions {
+            frames,
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.findings.len(), 1, "{report:#?}");
+    assert_eq!(
+        (report.findings[0].kind, report.findings[0].location.line),
+        (FindingKind::Combat, 2)
+    );
+}
+
+#[test]
+fn unknown_method_receiver_does_not_borrow_blizzard_widget_rules() {
+    let api = extract_api(
+        "widget.lua",
+        &document(
+            r#"APIDocumentation:AddDocumentationTable({
+        Name="SimpleSliderAPI", Type="ScriptObject",
+        Functions={{Name="SetValue",Type="Function",SecretArguments="NotAllowed"}}
+    })"#,
+        ),
+    )
+    .records;
+    let code = "local value=secretwrap(5)\nThirdParty:SetValue(value)\nCreateFrame('Slider'):SetValue(value)";
+    let mut with_predicate = api;
+    with_predicate.extend(extract_api("pred.lua",&document(r#"APIDocumentation:AddDocumentationTable({Predicates={{Name="SecretWhenInCombat",Type="Secret"}}})"#)).records);
+    let report = analyze_flow(
+        &[LuaUnit::file("addon.lua".into(), code.as_bytes().to_vec())],
+        &with_predicate,
+    );
+    let findings: Vec<_> = report
+        .findings
+        .iter()
+        .map(|f| (f.location.line, f.kind))
+        .collect();
+    assert_eq!(findings, [(3, FindingKind::SecretArgument)]);
+}
+
+#[test]
+fn player_controlled_unit_predicates_match_documented_unit_scopes() {
+    let api = extract_api(
+        "predicates.lua",
+        &document(
+            r#"APIDocumentation:AddDocumentationTable({
+        Functions={
+            {
+                Name="UnitCastingInfo", Type="Function",
+                SecretWhenUnitSpellCastRestricted=true,
+                Arguments={{Name="unit", Type="UnitTokenPvPRestrictedForAddOns"}},
+                Returns={{Name="name", Type="cstring"}, {Name="spellID", Type="number"}}
+            },
+            {
+                Name="GetLossOfControl", Type="Function",
+                SecretWhenLossOfControlInfoRestricted=true,
+                Arguments={{Name="unitToken", Type="UnitToken"}},
+                Returns={{Name="duration", Type="number"}}
+            },
+            {
+                Name="UnitHealthMax", Type="Function",
+                SecretWhenUnitHealthMaxRestricted=true,
+                Arguments={{Name="unit", Type="UnitToken"}},
+                Returns={{Name="max", Type="number"}}
+            }
+        }
+    })"#,
+        ),
+    )
+    .records;
+
+    let clean = r#"
+        local _, pSpell = UnitCastingInfo("player")
+        local _, petSpell = UnitCastingInfo("pet")
+        local pLoc = GetLossOfControl("player")
+        local vHp = UnitHealthMax("vehicle")
+        if pSpell == 1 and petSpell == 2 and pLoc > 0 and vHp > 0 then
+            print("clean")
+        end
+    "#;
+    let clean_report = analyze_flow(
+        &[LuaUnit::file("clean.lua".into(), clean.as_bytes().to_vec())],
+        &api,
+    );
+    assert!(
+        clean_report.findings.is_empty(),
+        "documented player-controlled unit scopes must have no confirmed findings: {clean_report:#?}"
+    );
+    assert!(
+        clean_report.unknown_count > 0,
+        "spell cast predicate on player/pet should remain Unknown due to individual spell overrides: {clean_report:#?}"
+    );
+
+    let secret_code = r#"
+        local _, vSpell = UnitCastingInfo("vehicle")
+        local _ = vSpell == 1
+        local _, tSpell = UnitCastingInfo("target")
+        local _ = tSpell == 1
+        local petLoc = GetLossOfControl("pet")
+        local _ = petLoc > 0
+        local tHp = UnitHealthMax("target")
+        local _ = tHp > 0
+    "#;
+    let secret_report = analyze_flow(
+        &[LuaUnit::file(
+            "secret.lua".into(),
+            secret_code.as_bytes().to_vec(),
+        )],
+        &api,
+    );
+    let lines: Vec<usize> = secret_report
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::SecretOperation && f.state == ValueState::Secret)
+        .map(|f| f.location.line)
+        .collect();
+    assert_eq!(lines, [3, 5, 7, 9], "{secret_report:#?}");
+}
+
+#[test]
+fn deferred_player_regen_enabled_registration_clears_combat_unless_other_or_dynamic_event_exists() {
+    let deferred_only = r#"
+        local frame = CreateFrame("Button", "DeferredKeybindFrame")
+        local function UpdateWidgets()
+            if not InCombatLockdown() then
+                ClearOverrideBindings(frame)
+            else
+                frame:RegisterEvent("PLAYER_REGEN_ENABLED")
+            end
+        end
+        frame:SetScript("OnEvent", function(self, event)
+            self:UnregisterEvent(event)
+            ClearOverrideBindings(self)
+        end)
+    "#;
+    let clean = analyze_flow(
+        &[LuaUnit::file(
+            "clean.lua".into(),
+            deferred_only.as_bytes().to_vec(),
+        )],
+        &[],
+    );
+    assert!(
+        clean.findings.is_empty(),
+        "PLAYER_REGEN_ENABLED-only deferred registration must not flag Combat: {clean:#?}"
+    );
+
+    let with_other_event = r#"
+        local frame = CreateFrame("Button", "MixedKeybindFrame")
+        local function UpdateWidgets()
+            frame:RegisterEvent("PLAYER_REGEN_ENABLED")
+            frame:RegisterEvent("PLAYER_ENTERING_WORLD")
+        end
+        frame:SetScript("OnEvent", function(self)
+            ClearOverrideBindings(self)
+        end)
+    "#;
+    let mixed = analyze_flow(
+        &[LuaUnit::file(
+            "mixed.lua".into(),
+            with_other_event.as_bytes().to_vec(),
+        )],
+        &[],
+    );
+    assert!(
+        mixed
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::Combat && f.location.line == 8),
+        "mixed events must still flag Combat: {mixed:#?}"
+    );
+
+    let with_dynamic_event = r#"
+        local frame = CreateFrame("Button", "DynamicKeybindFrame")
+        frame:RegisterEvent("PLAYER_REGEN_ENABLED")
+        local function RegisterDynamic(ev)
+            frame:RegisterEvent(ev)
+        end
+        frame:SetScript("OnEvent", function(self)
+            ClearOverrideBindings(self)
+        end)
+    "#;
+    let dynamic = analyze_flow(
+        &[LuaUnit::file(
+            "dynamic.lua".into(),
+            with_dynamic_event.as_bytes().to_vec(),
+        )],
+        &[],
+    );
+    assert!(
+        dynamic
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::Combat && f.location.line == 8),
+        "dynamic event registration alongside PLAYER_REGEN_ENABLED must still flag Combat: {dynamic:#?}"
+    );
+}
+
+#[test]
+fn empty_api_snapshot_omits_secret_builtins() {
+    use lychee_wow_lua::builtins::{builtin_records, builtin_records_for_api};
+
+    assert!(
+        builtin_records().iter().any(|r| r.name == "secretwrap"),
+        "unscoped builtin_records() should include secret builtins"
+    );
+    assert!(
+        !builtin_records_for_api(&[])
+            .iter()
+            .any(|r| r.name == "secretwrap"),
+        "empty API snapshot must not enable 12.x secret builtins"
+    );
+    let report = analyze_flow(
+        &[LuaUnit::file(
+            "classic.lua".into(),
+            b"local v = secretwrap(1)\nlocal n = v + 1".to_vec(),
+        )],
+        &[],
+    );
+    assert!(
+        report.findings.is_empty(),
+        "empty API snapshot must not flag secretwrap on non-secret flavors: {report:#?}"
+    );
+}
+
+#[test]
+fn timer_callbacks_and_deferred_local_alias_registrations_are_analyzed() {
+    let report = flow(
+        r#"
+        C_Timer.After(0, function()
+            local v = Source()
+            local n = v + 1
+            local _ = n
+        end)
+        local frame = CreateFrame("Frame")
+        frame:RegisterEvent("PLAYER_REGEN_ENABLED")
+        local function RegisterDeferred(event)
+            local target = frame
+            target:RegisterUnitEvent(event, "player")
+        end
+        frame:SetScript("OnEvent", function(self)
+            ClearOverrideBindings(self)
+        end)
+        "#,
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::SecretOperation
+                && f.state == ValueState::Secret
+                && f.location.line == 4),
+        "C_Timer.After callback must propagate secrets: {report:#?}"
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::Combat && f.location.line == 14),
+        "deferred local alias registration must keep combat_possible true: {report:#?}"
+    );
+}
+
+#[test]
+fn large_event_registrations_isolate_secret_and_regen_events_from_clean_events() {
+    let mut docs = String::from(
+        "APIDocumentation:AddDocumentationTable({ Tables={{ Name='SecretPayload', Type='Structure', Fields={{ Name='amount', Type='number', SecretValue=true }} }}, Events={",
+    );
+    let mut reg = String::from("local frame = CreateFrame('Frame')\n");
+    for i in 1..=15 {
+        reg.push_str(&format!("frame:RegisterEvent('EVENT_{i}')\n"));
+        if i == 1 {
+            docs.push_str(
+                "{Name='EVENT_1', LiteralName='EVENT_1', Type='Event', SecretPayloads=true, Payload={{Name='value', Type='number'}}},",
+            );
+        } else if i == 2 {
+            docs.push_str(
+                "{Name='EVENT_2', LiteralName='EVENT_2', Type='Event', Payload={{Name='info', Type='SecretPayload'}}},",
+            );
+        } else {
+            docs.push_str(&format!(
+                "{{Name='EVENT_{i}', LiteralName='EVENT_{i}', Type='Event', Payload={{{{Name='value', Type='number'}}}}}},"
+            ));
+        }
+    }
+    docs.push_str("}})");
+    let api = extract_api("events.lua", &document(&docs)).records;
+
+    let guarded = format!(
+        "{reg}frame:SetScript('OnEvent', function(self, event, value)\n  if event == 'EVENT_1' or event == 'EVENT_2' then return end\n  local n = value + 1\n  local _ = n\nend)\n"
+    );
+    let clean_report = analyze_flow(
+        &[LuaUnit::file("guarded.lua".into(), guarded.into_bytes())],
+        &api,
+    );
+    assert!(
+        clean_report.findings.is_empty(),
+        "isolated secret events should let clean events pass without false positives: {clean_report:#?}"
+    );
+
+    let unguarded = format!(
+        "{reg}frame:SetScript('OnEvent', function(self, event, value)\n  if event == 'EVENT_2' then return end\n  local n = value + 1\n  local _ = n\nend)\n"
+    );
+    let bad_report = analyze_flow(
+        &[LuaUnit::file(
+            "unguarded.lua".into(),
+            unguarded.into_bytes(),
+        )],
+        &api,
+    );
+    assert!(
+        bad_report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::SecretOperation && f.state == ValueState::Secret),
+        "unguarded secret event among >12 registrations must still emit SecretOperation: {bad_report:#?}"
     );
 }
