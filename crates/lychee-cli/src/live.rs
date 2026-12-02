@@ -208,9 +208,11 @@ fn doctor(input: DoctorInput) -> Result<DoctorReport> {
     };
     #[cfg(windows)]
     if input.probe_processes || installation.is_none() {
+        let discovery = doctor::WindowsDiscovery {
+            roots: crate::cache::discover_wow_root().into_iter().collect(),
+        };
         return Ok(sanitize_doctor_report(doctor::doctor(
-            &doctor::WindowsDiscovery::default(),
-            &request,
+            &discovery, &request,
         )));
     }
     #[cfg(not(windows))]

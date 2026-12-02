@@ -154,6 +154,8 @@ pub struct MailboxState {
     pub inventory: u16,
     pub in_combat: bool,
     pub running: bool,
+    #[serde(default)]
+    pub reload_required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -226,6 +228,17 @@ impl Receipt {
             return Err(invalid("receipt connection, ticket or body mismatch"));
         }
         Ok(())
+    }
+
+    /// Whether a reported probe failed in-game resource cleanup and tainted its runtime.
+    pub fn cleanup_failed(&self) -> bool {
+        self.head.state == ReceiptState::Reported
+            && self
+                .report
+                .as_ref()
+                .and_then(|report| report.get("resourcesReleased"))
+                .and_then(Value::as_bool)
+                == Some(false)
     }
 }
 

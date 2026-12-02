@@ -14,7 +14,7 @@ ns.SlotProtocol={Count=LIMIT,Schema=SCHEMA,Create=function(adapter)
     local cursor,sequence,diagnosticSequence=1,0,0
     local receipts,bodies,bodyOrder={schema=SCHEMA},{schema=SCHEMA},{}
     local errors,events={},{}
-    local nextChallenge,inCombat
+    local nextChallenge,inCombat,reloadRequired=nil,false,false
     local api={}
     local function rotate()
         -- Random prefix plus the physical slot cursor keeps challenges unique
@@ -61,6 +61,7 @@ ns.SlotProtocol={Count=LIMIT,Schema=SCHEMA,Create=function(adapter)
         state.schema,state.release,state.product,state.slots,state.inventory=SCHEMA,adapter.release,adapter.product,LIMIT,adapter.inventory
         state.running=active~=nil
         state.inCombat=inCombat==true
+        state.reloadRequired=reloadRequired==true
         descriptor=record(adapter.runtime,1,sequence,state,4096)
         if mailbox then
             rawset(mailbox,"identity",descriptor)
@@ -100,7 +101,9 @@ ns.SlotProtocol={Count=LIMIT,Schema=SCHEMA,Create=function(adapter)
     local function finish(op,ok,value,metadata)
         if active~=op then return end
         active=nil
-        local report={ok=ok,resourcesReleased=not metadata or metadata.resourcesReleased~=false,logs=metadata and metadata.logs}
+        local clean=not metadata or metadata.resourcesReleased~=false
+        if not clean then reloadRequired=true end
+        local report={ok=ok,resourcesReleased=clean,logs=metadata and metadata.logs}
         if ok then report.result=value else report.error=value end
         local text=adapter.encode(report,524288)
         if not text then
@@ -156,15 +159,23 @@ ns.SlotProtocol={Count=LIMIT,Schema=SCHEMA,Create=function(adapter)
         sequence=sequence+1
         if adapter.refresh then adapter.refresh() end
         if e.ackTicket~=ZERO then removeBody(e.ackTicket) end
+        if e.action=="reload" then
+            api.Note("reload_accepted",nil,index)
+            return publish(e.ticket,"reload_accepted"),"reload"
+        end
+        if index==LIMIT then
+            api.Note("rejected","slot_reload_reserved",index)
+            return publish(e.ticket,"rejected",{reason="slot_reload_reserved"})
+        end
+        if reloadRequired then
+            api.Note("rejected","runtime_cleanup_reload_required",index)
+            return publish(e.ticket,"rejected",{reason="runtime_cleanup_reload_required"})
+        end
         if e.action=="bind" then
             owner,fence=e.owner,e.fence
             api.Describe()
             api.Note("bound",nil,index)
             return publish(e.ticket,"bound")
-        end
-        if e.action=="reload" then
-            api.Note("reload_accepted",nil,index)
-            return publish(e.ticket,"reload_accepted"),"reload"
         end
         local ticket=e.ticket
         if type(e.code)~="string" or #e.code<1 or #e.code>262144 or e.code:byte(1)==27

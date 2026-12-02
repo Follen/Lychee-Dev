@@ -105,6 +105,20 @@ impl<D: InputDriver> LiveChannel<'_, D> {
         if !install.addon_current()? {
             return Err(invalid("managed addon is missing or outdated"));
         }
+        if request.operation != Operation::Reload
+            && let Some(state) = self.mailbox.state()?
+        {
+            if state.reload_required {
+                return Err(pending(
+                    "previous probe failed resource cleanup; reload the UI before running another command",
+                ));
+            }
+            if state.next_slot >= SLOT_COUNT {
+                return Err(pending(
+                    "last slot is reserved for reload; run live reload before running another command",
+                ));
+            }
+        }
         journal.begin(request)?;
         let action = if request.operation == Operation::Reload {
             AllowedKeyAction::Reload
@@ -366,7 +380,12 @@ impl<D: InputDriver> LiveChannel<'_, D> {
         {
             return Err(invalid("INPUT connection identity or protocol changed"));
         }
-        if !(1..=SLOT_COUNT).contains(&sample.next_slot)
+        let slot_limit = if *operation == Operation::Reload {
+            SLOT_COUNT
+        } else {
+            SLOT_COUNT - 1
+        };
+        if !(1..=slot_limit).contains(&sample.next_slot)
             || sample.escape_limit != 0
             || sample.slot_reload_required
         {

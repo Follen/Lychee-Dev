@@ -188,3 +188,85 @@ fn read_only_diagnostics_remain_available_in_combat() {
     assert_eq!(read.errors[0].reason, "fixture_error");
     assert!(read.events.is_empty());
 }
+
+#[test]
+fn runtime_transformed_pe_header_fields_still_locate_mailbox() {
+    let mut fixture = Fixture::new();
+    fixture.mailbox(ROOT, &sample(), &state(false), None);
+    let mut header = pe_header(4096);
+    // Match live WoW runtime loader mutations observed in process memory.
+    header[68..70].copy_from_slice(&0x0200_u16.to_le_bytes());
+    header[144..148].copy_from_slice(&0xdead_beef_u32.to_le_bytes());
+    header[148..152].copy_from_slice(&0xda0d_8f69_u32.to_le_bytes());
+    fixture.memory.map(BASE, header);
+    let located = locate_mailbox(&fixture.memory, BASE, IMAGE_SIZE).unwrap();
+    assert!(located.evidence.scan_complete);
+    assert_eq!(located.evidence.validated_roots, [ROOT]);
+    assert_eq!(located.mailbox.unwrap().input().unwrap(), Some(sample()));
+}
+
+#[test]
+fn lua_teardown_reads_return_would_block_while_corrupt_frames_stay_invalid() {
+    use std::cell::RefCell;
+    use std::io;
+
+    struct SwitchingMemory {
+        base: RefCell<MockMemory>,
+        teardown: RefCell<Option<u64>>,
+    }
+    impl lychee_live::memory::MemoryReader for SwitchingMemory {
+        fn read(&self, address: u64, output: &mut [u8]) -> io::Result<usize> {
+            if let Some(null_state) = *self.teardown.borrow() {
+                if null_state == 0 && address == ROOT {
+                    let zeros = 0_u64.to_le_bytes();
+                    let n = output.len().min(zeros.len());
+                    output[..n].copy_from_slice(&zeros[..n]);
+                    return Ok(n);
+                }
+                if null_state == 1 && address >= 0x2_0000 {
+                    // Simulate unmapped Lua heap page mid-/reload.
+                    return Ok(0);
+                }
+            }
+            self.base.borrow().read(address, output)
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.mailbox(ROOT, &sample(), &state(false), None);
+    let mem = SwitchingMemory {
+        base: RefCell::new(fixture.memory),
+        teardown: RefCell::new(None),
+    };
+    let mailbox = locate_mailbox(&mem, BASE, IMAGE_SIZE)
+        .unwrap()
+        .mailbox
+        .unwrap();
+    assert!(mailbox.state().unwrap().is_some());
+
+    // During /reload, *root becomes null.
+    *mem.teardown.borrow_mut() = Some(0);
+    assert_eq!(
+        mailbox.state().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        mailbox.receipt(&token(1), &token(9)).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    // During /reload, Lua heap pages become temporarily unmapped.
+    *mem.teardown.borrow_mut() = Some(1);
+    assert_eq!(
+        mailbox.state().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        mailbox.input().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    // Once reload finishes, reads succeed again.
+    *mem.teardown.borrow_mut() = None;
+    assert!(mailbox.state().unwrap().is_some());
+}

@@ -194,3 +194,91 @@ local history=ns.AutomationHistory.List()
 local last=history[#history]
 assert(last.status=="cleanup_failed" and not last.pending and last.probeStatus=="completed")
 assert(last.reportBody:find('"resourcesReleased":false',1,true) and last.reportBody:find("73",1,true))
+assert(ns.Mailbox.state:find('"reloadRequired":true',1,true))
+
+-- Next run must be blocked without executing code until the UI reloads.
+_G.__should_not_run=nil
+pending=runtimeEnvelope("run")
+local blockedTicket=pending.ticket
+pending.code="_G.__should_not_run=true; return 99"
+assert(ns.SlotRuntime.Wake())
+assert(_G.__should_not_run==nil)
+assert(ns.Mailbox.receipts[blockedTicket]:find('"state":"rejected"',1,true))
+assert(ns.Mailbox.receipts[blockedTicket]:find('"runtime_cleanup_reload_required"',1,true))
+
+-- Explicit reload remains authorized so the tainted runtime can recover.
+local reloaded=false
+pending=runtimeEnvelope("reload")
+local reloadTicket=pending.ticket
+assert(ns.SlotRuntime.Reload(function() reloaded=true; return true end))
+assert(reloaded)
+assert(ns.Mailbox.receipts[reloadTicket]:find('"state":"reload_accepted"',1,true))
+
+-- Full 128-slot rotation: slots 1..=127 run normally with RING=16 eviction,
+-- slot 128 rejects run (reserved for reload) and authorizes reload.
+local rotExecs, rotEngine = 0, nil
+rotEngine = ns.SlotProtocol.Create({
+    runtime=runtime,release="fixture",build="42",product="fixture",inventory=128,
+    actor=function() return {guid="fixture",character="offline",realm="fixture"} end,
+    clock=function() return 1000 end, encode=ns.CaptureWriter.Encode, compile=loadstring,
+    execute=function(fn, _, done) rotExecs=rotExecs+1; done(true, fn()) end,
+})
+local rotMailbox = {schema=schema,release="fixture",runtime=runtime}
+rotEngine.AttachMailbox(rotMailbox)
+local function rotEnv(index, action)
+    local id = rotEngine.InputIdentity()
+    return {schema=schema,index=index,runtime=runtime,owner=owner,fence=1,
+        nextChallenge=id.nextChallenge,ticket=token(1000+index),ackTicket=zero,action=action,
+        guid="fixture",build="42",deadlineMillis=2000,budget=10,code="return "..tostring(index)}
+end
+assert(rotEngine.Receive(1, rotEnv(1, "bind")))
+for i=2,127 do
+    assert(rotEngine.Receive(i, rotEnv(i, "run")))
+end
+assert(rotExecs==126 and rotEngine.NextSlot()==128)
+-- RING=16 eviction kept only the latest 16 bodies (112..127).
+assert(not rotMailbox.bodies[token(1000+111)] and rotMailbox.bodies[token(1000+127)])
+-- Slot 128 must reject run without executing code, while still authorizing reload on a fresh 128-slot engine.
+local blocked128 = rotEnv(128, "run")
+local r128 = rotEngine.Receive(128, blocked128, "wake")
+assert(rotExecs==126 and r128 and r128:find('"slot_reload_reserved"',1,true))
+
+local rotReload = ns.SlotProtocol.Create({
+    runtime=runtime,release="fixture",build="42",product="fixture",inventory=128,
+    actor=function() return {guid="fixture",character="offline",realm="fixture"} end,
+    clock=function() return 1000 end, encode=ns.CaptureWriter.Encode, compile=loadstring,
+    execute=function(fn, _, done) done(true, fn()) end,
+})
+local rotReloadBox = {schema=schema,release="fixture",runtime=runtime}
+rotReload.AttachMailbox(rotReloadBox)
+local function rrEnv(index, action)
+    local id = rotReload.InputIdentity()
+    return {schema=schema,index=index,runtime=runtime,owner=owner,fence=1,
+        nextChallenge=id.nextChallenge,ticket=token(2000+index),ackTicket=zero,action=action,
+        guid="fixture",build="42",deadlineMillis=2000,budget=10,code="return 1"}
+end
+assert(rotReload.Receive(1, rrEnv(1, "bind")))
+for i=2,127 do assert(rotReload.Receive(i, rrEnv(i, "run"))) end
+local head128, route128 = rotReload.Receive(128, rrEnv(128, "reload"), "reload")
+assert(head128 and route128=="reload" and head128:find('"reload_accepted"',1,true))
+
+-- Mid-session disabled slot: CheckNextSlot re-enables the disabled nextSlot, saves, and sets SlotReloadRequired.
+local slotEnabled = {}
+for i=1,128 do slotEnabled[string.format("Lychee Dev Slot %02d", i)] = true end
+local saves = 0
+ns.Compat.EnsureInputSlotEnabled = function(name)
+    if not slotEnabled[name] then
+        slotEnabled[name] = true
+        return true
+    end
+    return false
+end
+ns.Compat.SaveInputSlots = function() saves = saves + 1; return true end
+loadAddon("Bridge/SlotRuntime")
+assert(ns.SlotRuntime.Start())
+assert(not ns.SlotRuntime.SlotReloadRequired() and saves == 0)
+-- Simulate player manually disabling the next slot mid-session.
+slotEnabled["Lychee Dev Slot 01"] = false
+assert(type(ns.SlotRuntime.CheckNextSlot) == "function")
+assert(not ns.SlotRuntime.CheckNextSlot())
+assert(slotEnabled["Lychee Dev Slot 01"] == true and saves == 1 and ns.SlotRuntime.SlotReloadRequired())

@@ -174,12 +174,24 @@ impl Journal {
         self.data.entries.values().any(JournalEntry::needs_cleanup)
     }
 
+    pub(crate) fn requires_reload(&self) -> bool {
+        self.data
+            .entries
+            .values()
+            .any(|entry| entry.receipt.as_ref().is_some_and(Receipt::cleanup_failed))
+    }
+
     pub(crate) fn begin(&mut self, request: &Request) -> io::Result<()> {
         if self.has_pending_cleanup() {
             return Err(pending("original ticket still needs slot cleanup"));
         }
         if self.has_in_flight() {
             return Err(pending("connection already has an in-flight operation"));
+        }
+        if self.requires_reload() && request.operation != Operation::Reload {
+            return Err(pending(
+                "previous probe failed resource cleanup; reload the UI before running another command",
+            ));
         }
         let digest = blake3::hash(&serde_json::to_vec(request)?)
             .to_hex()

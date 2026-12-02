@@ -36,6 +36,9 @@ local function sample()
     identity.inputBlocked=ready~=true
     identity.reason=reason or ""
     identity.escapeLimit=0
+    if ns.SlotRuntime and ns.SlotRuntime.CheckNextSlot then
+        ns.SlotRuntime.CheckNextSlot()
+    end
     if ns.SlotRuntime and ns.SlotRuntime.SlotReloadRequired then
         identity.slotReloadRequired=ns.SlotRuntime.SlotReloadRequired() or nil
     end

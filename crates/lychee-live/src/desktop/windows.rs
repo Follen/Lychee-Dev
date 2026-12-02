@@ -150,7 +150,13 @@ fn window_pid(hwnd: HWND) -> io::Result<u32> {
     Ok(pid)
 }
 
-pub(crate) const WOW_EXECUTABLES: &[&str] = &["Wow.exe", "WowClassic.exe", "WowB.exe"];
+pub(crate) const WOW_EXECUTABLES: &[&str] = &[
+    "Wow.exe",
+    "WowClassic.exe",
+    "WowB.exe",
+    "WowT.exe",
+    "WowClassicT.exe",
+];
 
 fn wow_executable(path: &Path) -> bool {
     path.file_name()

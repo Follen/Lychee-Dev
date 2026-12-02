@@ -650,6 +650,22 @@ fn inspect_window(
                 "protocol",
                 format!("{} active at slot {}", state.schema, state.next_slot),
             );
+            if state.reload_required {
+                checks.user(
+                    "runtime_cleanup",
+                    "reload_required",
+                    "previous probe failed in-game resource cleanup",
+                    "Run live reload or /reload once before running another command.",
+                );
+            }
+            if state.next_slot == SLOT_COUNT {
+                checks.user(
+                    "slot_pool_low",
+                    "reload_required",
+                    format!("last slot {SLOT_COUNT} is reserved for live reload"),
+                    "Run live reload to reset the slot pool to slot 1.",
+                );
+            }
             if state.inventory != SLOT_COUNT || state.next_slot > SLOT_COUNT {
                 checks.user(
                     "runtime_slots",
@@ -762,6 +778,7 @@ fn repair(
         }
         report.addon_repaired = install.install_if_missing()?;
         let lease = install.lease()?;
+        let mut preserve_slots = false;
         if let Some(lock) = lease.lock()? {
             if !probing {
                 checks.add(
@@ -776,9 +793,8 @@ fn repair(
                     "Rerun doctor --fix with --probe-processes so a dead connection can be cleared."
                         .into(),
                 );
-                return Ok(());
-            }
-            if live_lock(discovery, install, &lock)? {
+                preserve_slots = true;
+            } else if live_lock(discovery, install, &lock)? {
                 checks.add(
                     "repair",
                     Severity::Warn,
@@ -786,31 +802,34 @@ fn repair(
                     "active_connection_preserved",
                     "active connection and its pending operations preserved",
                 );
-                return Ok(());
+                preserve_slots = true;
+            } else {
+                let journal_path = lychee_core::safe_output_path(
+                    &lock.project_connection,
+                    std::slice::from_ref(&lock.connection.window.installation),
+                )
+                .map_err(io::Error::other)?;
+                for slot in owned_slots(&journal_path, &lock.connection)? {
+                    lease.retire(&slot)?;
+                }
+                lease.remove_lock(&lock)?;
+                report.zombie_lock_cleared = true;
+                checks.ok("repair_lock", "confirmed dead connection lock removed");
             }
-            let journal_path = lychee_core::safe_output_path(
-                &lock.project_connection,
-                std::slice::from_ref(&lock.connection.window.installation),
-            )
-            .map_err(io::Error::other)?;
-            for slot in owned_slots(&journal_path, &lock.connection)? {
-                lease.retire(&slot)?;
-            }
-            lease.remove_lock(&lock)?;
-            report.zombie_lock_cleared = true;
-            checks.ok("repair_lock", "confirmed dead connection lock removed");
         }
         match lease.repair_addon() {
             Ok(repaired) => report.addon_repaired |= repaired,
             Err(error) => checks.unavailable("repair_addon", error.to_string()),
         }
-        match lease.repair_slots() {
-            Ok(slots) => report.repaired_slots = slots,
-            Err(error) => checks.unavailable("repair_slots", error.to_string()),
-        }
-        match lease.retire_excess_slots() {
-            Ok(slots) => report.retired_slots = slots,
-            Err(error) => checks.unavailable("retire_slots", error.to_string()),
+        if !preserve_slots {
+            match lease.repair_slots() {
+                Ok(slots) => report.repaired_slots = slots,
+                Err(error) => checks.unavailable("repair_slots", error.to_string()),
+            }
+            match lease.retire_excess_slots() {
+                Ok(slots) => report.retired_slots = slots,
+                Err(error) => checks.unavailable("retire_slots", error.to_string()),
+            }
         }
         let mut done = Vec::new();
         if report.addon_repaired {
@@ -848,7 +867,7 @@ mod windows {
         memory::WindowsProcessMemory,
         protocol::WindowIdentity,
     };
-    use lychee_core::ProductCatalog;
+    use lychee_core::ChannelCatalog;
     use std::{collections::BTreeSet, io, path::PathBuf};
 
     /// Finds windows plus supported client directories under the supplied WoW roots.
@@ -870,10 +889,10 @@ mod windows {
                 .map(|path| PathBuf::from(path).join("World of Warcraft"));
             for root in self.roots.iter().cloned().chain(usual_roots) {
                 let candidates = std::iter::once(root.clone()).chain(
-                    ProductCatalog::ALL
-                        .products
+                    ChannelCatalog::ALL
+                        .channels
                         .iter()
-                        .map(|product| root.join(product.folder)),
+                        .map(|channel| root.join(channel.folder)),
                 );
                 for path in candidates {
                     if WOW_EXECUTABLES.iter().any(|name| path.join(name).is_file())

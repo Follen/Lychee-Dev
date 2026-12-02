@@ -350,3 +350,33 @@ fn probed_doctor_preserves_explicit_installation_without_os_error_zero() {
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_discovery_scans_channel_folders_and_test_executables() {
+    let root = tempfile::tempdir().unwrap();
+    for (folder, exe) in [
+        ("_forever_", "Wow.exe"),
+        ("_classic_beta_", "WowB.exe"),
+        ("_ptr_", "WowT.exe"),
+    ] {
+        let dir = root.path().join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(exe), b"").unwrap();
+    }
+    let discovery = lychee_live::doctor::WindowsDiscovery {
+        roots: vec![root.path().to_path_buf()],
+    };
+    let report = doctor(&discovery, &DoctorRequest::default());
+    for folder in ["_forever_", "_classic_beta_", "_ptr_"] {
+        let expected = PathBuf::from(lychee_core::display_path(
+            &root.path().join(folder).canonicalize().unwrap(),
+        ));
+        assert!(
+            report.inventory.installations.contains(&expected),
+            "expected {} in {:?}",
+            expected.display(),
+            report.inventory.installations
+        );
+    }
+}

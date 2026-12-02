@@ -1071,3 +1071,232 @@ fn interrupted_terminal_cleanup_retires_only_the_original_payload() {
         assert_eq!(env.input.events().len(), 6);
     }
 }
+
+#[test]
+fn cleanup_failure_preserves_report_blocks_next_run_and_unblocks_after_reload() {
+    let env = Environment::new();
+    env.install();
+    let mailbox = MailboxFixture::new(&env.input);
+    let channel = env.channel(&mailbox);
+
+    // 1. First probe completes with result=73, but in-game cleanup fails (resourcesReleased=false).
+    let first = run(9, 4000);
+    assert_eq!(
+        channel.submit(&first, &|| false).unwrap().state,
+        IntentState::Submitted
+    );
+    let failed_cleanup_report = json!({
+        "ok": true,
+        "result": 73,
+        "resourcesReleased": false,
+        "logs": ["listener leak simulated"],
+    });
+    let payload = serde_json::to_vec(&failed_cleanup_report).unwrap();
+    *mailbox.receipt.borrow_mut() = Some(Receipt {
+        head: ReceiptHead {
+            runtime: token(1),
+            ticket: first.ticket.clone(),
+            owner: token(2).as_str().into(),
+            fence: 1,
+            state: ReceiptState::Reported,
+            reason: None,
+            report_bytes: Some(payload.len()),
+            report_checksum: Some(support::checksum(&payload)),
+        },
+        report: Some(failed_cleanup_report.clone()),
+    });
+    let finished = channel.resume(&first.ticket).unwrap();
+    assert_eq!(finished.state, IntentState::Done);
+    assert_eq!(
+        finished.receipt.as_ref().and_then(|r| r.report.as_ref()),
+        Some(&failed_cleanup_report)
+    );
+    assert!(env.installation().slots().unwrap().occupied.is_empty());
+    let events_after_first = env.input.events().len();
+    assert_eq!(events_after_first, 6);
+
+    // 2. Next run is blocked BEFORE slot write or keypress; first probe's report stays intact.
+    let blocked = channel.submit(&run(10, 4000), &|| false).unwrap_err();
+    assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+    assert!(blocked.to_string().contains("reload"));
+    assert_eq!(env.input.events().len(), events_after_first);
+    assert!(env.installation().slots().unwrap().occupied.is_empty());
+    assert_eq!(
+        channel
+            .journal_entry(&first.ticket)
+            .unwrap()
+            .receipt
+            .unwrap()
+            .report,
+        Some(failed_cleanup_report.clone())
+    );
+
+    // 3. Reload remains allowed on the tainted connection and completes once a clean runtime appears.
+    mailbox.sample.borrow_mut().next_slot = 2;
+    mailbox.sample.borrow_mut().next_challenge = token(12);
+    let reload = Request {
+        ticket: token(11),
+        deadline_millis: 4000,
+        operation: Operation::Reload,
+    };
+    assert_eq!(
+        channel.submit(&reload, &|| false).unwrap().state,
+        IntentState::Submitted
+    );
+    *mailbox.receipt.borrow_mut() = Some(Receipt {
+        head: ReceiptHead {
+            runtime: token(1),
+            ticket: reload.ticket.clone(),
+            owner: token(2).as_str().into(),
+            fence: 1,
+            state: ReceiptState::ReloadAccepted,
+            reason: None,
+            report_bytes: None,
+            report_checksum: None,
+        },
+        report: None,
+    });
+    assert_eq!(
+        channel.resume(&reload.ticket).unwrap().state,
+        IntentState::Submitted
+    );
+    let replacement = token(5);
+    let fresh = InputSample {
+        runtime: replacement.clone(),
+        sample_millis: env.input.now_millis(),
+        owner: String::new(),
+        fence: 0,
+        next_slot: 1,
+        next_challenge: token(13),
+        ..sample()
+    };
+    let clean_state = MailboxState {
+        runtime: replacement.clone(),
+        owner: String::new(),
+        fence: 0,
+        reload_required: false,
+        ..state(false)
+    };
+    let mut reloaded_mem = Fixture::new();
+    reloaded_mem.mailbox(ROOT, &fresh, &clean_state, None);
+    let reloaded_mailbox = locate_mailbox(&reloaded_mem.memory, BASE, IMAGE_SIZE)
+        .unwrap()
+        .mailbox
+        .unwrap();
+    let reload_done = env.channel(&reloaded_mailbox).resume(&reload.ticket).unwrap();
+    assert_eq!(reload_done.state, IntentState::Done);
+    assert_eq!(
+        reload_done.recovery_evidence,
+        Some(lychee_live::journal::RecoveryEvidence::RuntimeReplaced {
+            runtime: replacement.clone(),
+        })
+    );
+
+    // 4. Release old runtime lock; old journal keeps probe 1's report and never re-runs it.
+    env.channel(&reloaded_mailbox)
+        .release_replaced_runtime()
+        .unwrap();
+    assert!(env.installation().connection_lock().unwrap().is_none());
+    assert_eq!(
+        channel
+            .journal_entry(&first.ticket)
+            .unwrap()
+            .receipt
+            .unwrap()
+            .report,
+        Some(failed_cleanup_report)
+    );
+
+    // 5. After reload, a new command on the clean replacement runtime runs normally.
+    let next_connection = Connection {
+        runtime: replacement.clone(),
+        owner: token(6),
+        fence: 1,
+        ..env.connection.clone()
+    };
+    let next_project = env.project.parent().unwrap().join("project-reloaded");
+    let next_mailbox = MailboxFixture::new(&env.input);
+    next_mailbox.sample.borrow_mut().runtime = replacement;
+    next_mailbox.sample.borrow_mut().owner = token(6).as_str().into();
+    next_mailbox.sample.borrow_mut().next_slot = 1;
+    next_mailbox.sample.borrow_mut().next_challenge = token(14);
+    let next_channel =
+        LiveChannel::new(&next_connection, &next_project, &next_mailbox, &env.input);
+    let after_reload = run(15, 4000);
+    assert_eq!(
+        next_channel.submit(&after_reload, &|| false).unwrap().state,
+        IntentState::Submitted
+    );
+}
+
+#[test]
+fn last_slot_is_reserved_for_reload_and_blocks_run_without_input() {
+    let env = Environment::new();
+    env.install();
+    let mut at_last = Fixture::new();
+    let last_sample = InputSample {
+        next_slot: 128,
+        sample_millis: env.input.now_millis(),
+        ..sample()
+    };
+    let last_state = MailboxState {
+        next_slot: 128,
+        ..state(false)
+    };
+    at_last.mailbox(ROOT, &last_sample, &last_state, None);
+    let mailbox = locate_mailbox(&at_last.memory, BASE, IMAGE_SIZE)
+        .unwrap()
+        .mailbox
+        .unwrap();
+    let channel = env.channel(&mailbox);
+
+    // Run on slot 128 must be fast-blocked with 0 slots written and 0 keypresses.
+    let blocked = channel.submit(&run(20, 4000), &|| false).unwrap_err();
+    assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+    assert!(blocked.to_string().contains("reload"));
+    assert!(env.input.events().is_empty());
+    assert!(env.installation().slots().unwrap().occupied.is_empty());
+
+    // Reload on slot 128 remains authorized and publishes into slot 128.
+    let reload = Request {
+        ticket: token(21),
+        deadline_millis: 4000,
+        operation: Operation::Reload,
+    };
+    assert_eq!(
+        channel.submit(&reload, &|| false).unwrap().state,
+        IntentState::Submitted
+    );
+    assert_eq!(env.installation().slots().unwrap().occupied, [128]);
+    assert_eq!(env.input.events().len(), 6);
+}
+
+#[test]
+fn doctor_fix_upgrades_outdated_addon_while_preserving_active_connection_and_slots() {
+    let env = Environment::new();
+    env.install();
+    let mailbox = MailboxFixture::new(&env.input);
+    let request = run(9, 4000);
+    let channel = env.channel(&mailbox);
+    channel.submit(&request, &|| false).unwrap();
+    // Simulate an outdated embedded addon + damaged unused slot while an active connection exists.
+    let marker = env
+        .installation()
+        .addons()
+        .join("Lychee Dev")
+        .join(".lycheedev-install.json");
+    fs::write(&marker, b"outdated-digest").unwrap();
+    fs::remove_file(env.payload(2).with_file_name("Loader.lua")).unwrap();
+    let expected_lock = env.installation().connection_lock().unwrap();
+    let expected_journal = fs::read(env.project.join("journal.json")).unwrap();
+    let expected_slot1 = fs::read(env.payload(1)).unwrap();
+
+    let report = doctor(&env.discovery, &env.request(true));
+    assert!(report.addon_repaired, "outdated addon must be upgraded in place");
+    assert!(report.repaired_slots.is_empty(), "active connection slots must stay untouched");
+    assert!(!report.zombie_lock_cleared);
+    assert!(env.installation().addon_current().unwrap());
+    assert_eq!(env.installation().connection_lock().unwrap(), expected_lock);
+    assert_eq!(fs::read(env.project.join("journal.json")).unwrap(), expected_journal);
+    assert_eq!(fs::read(env.payload(1)).unwrap(), expected_slot1);
+}

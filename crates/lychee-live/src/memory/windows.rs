@@ -1,15 +1,18 @@
 use super::MemoryReader;
 use crate::{desktop::WindowsProcess, invalid, protocol::WindowIdentity};
 use std::{ffi::c_void, io, mem::size_of, ptr};
-use windows_sys::Win32::System::{
-    Diagnostics::Debug::ReadProcessMemory,
-    Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
-        VirtualQueryEx,
+use windows_sys::Win32::{
+    Foundation::ERROR_PARTIAL_COPY,
+    System::{
+        Diagnostics::Debug::ReadProcessMemory,
+        Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+            PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+            VirtualQueryEx,
+        },
+        ProcessStatus::{K32EnumProcessModules, K32GetModuleInformation, MODULEINFO},
+        Threading::{PROCESS_QUERY_INFORMATION, PROCESS_VM_READ},
     },
-    ProcessStatus::{K32EnumProcessModules, K32GetModuleInformation, MODULEINFO},
-    Threading::{PROCESS_QUERY_INFORMATION, PROCESS_VM_READ},
 };
 
 /// Read-only handle to the original process identity. It exposes no write operation.
@@ -110,7 +113,11 @@ impl MemoryReader for WindowsProcessMemory {
                 return Err(invalid("invalid read length"));
             }
             if result == 0 && read == 0 {
-                return Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_PARTIAL_COPY as i32) {
+                    return Ok(0);
+                }
+                return Err(error);
             }
             Ok(read)
         }

@@ -134,23 +134,25 @@ fn sections(memory: &dyn MemoryReader, base: u64, image_size: u64) -> io::Result
     let mut dos = [0; 64];
     exact(memory, base, &mut dos)?;
     let nt = u64::from(le32(&dos[60..]));
-    if &dos[..2] != b"MZ" || !(64..HEADER_LIMIT).contains(&nt) || nt + 88 > image_size {
+    if &dos[..2] != b"MZ" || !(64..HEADER_LIMIT).contains(&nt) || nt + 26 > image_size {
         return Err(invalid("PE DOS header"));
     }
-    let mut header = [0; 88];
+    // Live WoW clients transform unrelated COFF/optional header fields (such as
+    // Machine and SizeOfHeaders) in memory. Validate only the fields that locate
+    // and bound the PE32+ section table against the OS-reported module size.
+    let mut header = [0; 26];
     exact(memory, add(base, nt)?, &mut header)?;
     let count = usize::from(le16(&header[6..]));
     let optional_size = u64::from(le16(&header[20..]));
-    let header_size = u64::from(le32(&header[84..]));
     let table = nt + 24 + optional_size;
+    let table_end = table
+        .checked_add(count as u64 * 40)
+        .ok_or_else(|| invalid("PE image layout"))?;
     if &header[..4] != b"PE\0\0"
-        || le16(&header[4..]) != 0x8664
         || !(1..=96).contains(&count)
         || optional_size < 112
         || le16(&header[24..]) != 0x20b
-        || u64::from(le32(&header[80..])) != image_size
-        || header_size > image_size
-        || table + count as u64 * 40 > header_size.min(HEADER_LIMIT)
+        || table_end > image_size.min(HEADER_LIMIT)
     {
         return Err(invalid("PE image layout"));
     }
@@ -160,7 +162,7 @@ fn sections(memory: &dyn MemoryReader, base: u64, image_size: u64) -> io::Result
     for bytes in table_bytes.as_chunks::<40>().0 {
         let offset = u64::from(le32(&bytes[12..]));
         let length = u64::from(le32(&bytes[8..]));
-        if offset < header_size || length == 0 || offset + length > image_size {
+        if offset < table_end || length == 0 || offset + length > image_size {
             return Err(invalid("PE section range"));
         }
         let addresses = base + offset..base + offset + length;
@@ -366,12 +368,12 @@ impl<'a> Walker<'a> {
 
     fn string(&mut self, value: TValue, limit: usize) -> io::Result<Vec<u8>> {
         if value.tag != 4 {
-            return Err(invalid("Lua value is not a string"));
+            return Err(crate::pending("Lua value is not a string"));
         }
         let header = self.read(value.pointer, 32)?;
         let length = le64(&header[24..]);
         if header[16] != 4 || length > limit as u64 {
-            return Err(invalid("Lua TString layout or size"));
+            return Err(crate::pending("Lua TString layout or size"));
         }
         if length == 0 {
             return Ok(Vec::new());
@@ -381,15 +383,15 @@ impl<'a> Walker<'a> {
 
     fn field(&mut self, table: TValue, name: &str) -> io::Result<Option<TValue>> {
         if table.tag != 5 {
-            return Err(invalid("Lua value is not a table"));
+            return Err(crate::pending("Lua value is not a table"));
         }
         let header = self.read(table.pointer, 72)?;
         if header[16] != 5 || header[19] > 20 {
-            return Err(invalid("Lua Table layout"));
+            return Err(crate::pending("Lua Table layout"));
         }
         let nodes = le64(&header[40..]);
         if nodes == 0 {
-            return Err(invalid("Lua Table has no node storage"));
+            return Err(crate::pending("Lua Table has no node storage"));
         }
         let count = 1_u64 << header[19];
         let end = add(nodes, count * 56)?;
@@ -400,7 +402,7 @@ impl<'a> Walker<'a> {
                 || !(address - nodes).is_multiple_of(56)
                 || !seen.insert(address)
             {
-                return Err(invalid("Lua collision chain invalid or cyclic"));
+                return Err(crate::pending("Lua collision chain invalid or cyclic"));
             }
             let node = self.read(address, 56)?;
             if node[32] == 4 {
@@ -426,17 +428,17 @@ impl<'a> Walker<'a> {
                 return Ok(None);
             }
         }
-        Err(invalid("Lua collision chain limit"))
+        Err(crate::pending("Lua collision chain limit"))
     }
 
     fn namespace(&mut self, root: u64) -> io::Result<Option<TValue>> {
         let state = le64(&self.read(root, 8)?);
         if state == 0 || self.read(add(state, 16)?, 1)?[0] != 8 {
-            return Err(invalid("Lua state unavailable or invalid"));
+            return Err(crate::pending("Lua state unavailable or invalid"));
         }
         let globals = self.read(add(state, 0x90)?, 10)?;
         if globals[8] != 5 || globals[9] != 0 {
-            return Err(invalid("Lua globals layout invalid"));
+            return Err(crate::pending("Lua globals layout invalid"));
         }
         self.field(
             TValue {
@@ -466,7 +468,7 @@ impl<'a> Walker<'a> {
         let mut text = |name| {
             let value = self
                 .field(table, name)?
-                .ok_or_else(|| invalid("mailbox identity field missing"))?;
+                .ok_or_else(|| crate::pending("mailbox identity field missing"))?;
             String::from_utf8(self.string(value, 128)?).map_err(io::Error::other)
         };
         let schema = text("schema")?;
@@ -493,7 +495,7 @@ fn lua_read(
         *reads += 1;
         let count = memory.read(address + done as u64, &mut output[done..])?;
         if count == 0 || count > output.len() - done {
-            return Err(invalid("short Lua memory read"));
+            return Err(crate::pending("short Lua memory read"));
         }
         done += count;
     }
@@ -566,7 +568,10 @@ impl MemoryMailbox<'_> {
         read: impl FnOnce(&mut Walker<'_>, TValue, &Token, bool) -> io::Result<Option<T>>,
     ) -> io::Result<Option<T>> {
         let mut reader = Walker::new(self.memory);
-        if reader.read(self.anchor.address, self.anchor.bytes.len())? != self.anchor.bytes {
+        let anchor_ok = reader
+            .read(self.anchor.address, self.anchor.bytes.len())
+            .is_ok_and(|bytes| bytes == self.anchor.bytes);
+        if !anchor_ok {
             return Err(invalid("Lua locator instruction changed"));
         }
         let value = match reader.publication(self.root, bootstrap)? {

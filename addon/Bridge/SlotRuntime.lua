@@ -1,6 +1,6 @@
 local _, ns = ...
 
-local engine,receiving,inputLease,expectedSlot,mailbox,runtimeToken
+local engine,receiving,inputLease,expectedSlot,mailbox,runtimeToken,actorGuid
 local slotReloadRequired,slotEnableSavePending=false,false
 local route,reloadAccepted
 local LIMIT=ns.SlotProtocol.Count
@@ -65,6 +65,7 @@ local function start()
     local state,reason=ns.Persistence.Bridge();if not state then return nil,reason end
     local build;build,reason=ns.Platform.ObserveBuild();if not build then return nil,reason end
     local actor;actor,reason=ns.Platform.ObserveActor();if not actor then return nil,reason end
+    actorGuid=actor.guid
     local epoch=state.memoryEpoch or 0
     if (issecretvalue and issecretvalue(epoch)) or type(epoch)~="number" or epoch<0 or epoch%1~=0 or epoch>=4294967295 then return nil,"slot_epoch_invalid" end
     local clock=ns.Compat.MonotonicSeconds();if not clock or clock>=4294967295 then return nil,"slot_clock_unavailable" end
@@ -108,6 +109,19 @@ local function start()
     end
     return true
 end
+local function ensureSlotEnabled(index)
+    if not actorGuid or type(index)~="number" or index<1 or index>LIMIT then return true end
+    local name=string.format("Lychee Dev Slot %02d",index)
+    local changed,failure=ns.Compat.EnsureInputSlotEnabled(name,actorGuid)
+    if changed==true then
+        slotEnableSavePending=true
+        local saved,saveFailure=ns.Compat.SaveInputSlots()
+        if saved then slotReloadRequired,slotEnableSavePending=true,false else return nil,saveFailure end
+    elseif changed==nil then
+        return nil,failure
+    end
+    return not slotReloadRequired
+end
 local function inventory()
     for i=1,LIMIT do
         local name=string.format("Lychee Dev Slot %02d",i)
@@ -134,7 +148,11 @@ local function wake()
     noteAttempt("loading",nil,index)
     local loaded,failure=ns.Compat.LoadInputSlot(string.format("Lychee Dev Slot %02d",index))
     expectedSlot=nil
-    if not loaded then noteAttempt("load_failed",failure=="slot_addon_disabled" and failure or "slot_load_failed",index);return nil,failure end
+    if not loaded then
+        if failure=="slot_addon_disabled" then ensureSlotEnabled(index) end
+        noteAttempt("load_failed",failure=="slot_addon_disabled" and failure or "slot_load_failed",index)
+        return nil,failure
+    end
     if not attemptReceived then noteAttempt("no_dispatch","slot_loader_no_dispatch",index);return nil,"slot_loader_no_dispatch" end
     releaseInput()
     engine.Describe()
@@ -174,6 +192,7 @@ ns.SlotRuntime={
     IsActive=function()return ns.InputProtection.IsActive()end,
     InputDiagnostic=attemptSnapshot,
     SlotReloadRequired=function()return slotReloadRequired end,
+    CheckNextSlot=function()return not engine or ensureSlotEnabled(engine.NextSlot()) end,
     Receive=function(index,envelope)
         if not engine or index~=expectedSlot then return nil,"slot_not_requested" end
         attemptReceived=true

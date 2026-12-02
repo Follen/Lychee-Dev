@@ -57,6 +57,7 @@ pub fn state(combat: bool) -> MailboxState {
         inventory: 128,
         in_combat: combat,
         running: false,
+        reload_required: false,
     }
 }
 
