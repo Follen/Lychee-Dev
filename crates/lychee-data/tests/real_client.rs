@@ -545,3 +545,31 @@ async fn us_pinned_transmog() {
         paths.len()
     );
 }
+
+#[tokio::test]
+#[ignore = "requires an installed retail CASC with GlobalStrings.db2"]
+async fn local_global_strings_cold_and_cached() {
+    let root = install();
+    let cache = tempfile::tempdir().unwrap();
+    let load = || lychee_data::remote::load_local_global_strings(&root, "wow", cache.path());
+    let names = load().await.unwrap();
+    assert!(names.contains("ACCEPT") && names.contains("CANCEL"));
+    let file = std::fs::read_dir(cache.path().join("globalstrings"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let stored = std::fs::read_to_string(&file).unwrap();
+    assert!(stored.lines().eq(names.iter().map(String::as_str)));
+    eprintln!(
+        "{} GlobalStrings identifiers, {}",
+        names.len(),
+        file.file_name().unwrap().to_string_lossy()
+    );
+    std::fs::write(file, "TEST_CACHE_HIT\n").unwrap();
+    assert_eq!(
+        load().await.unwrap().into_iter().collect::<Vec<_>>(),
+        ["TEST_CACHE_HIT"]
+    );
+}

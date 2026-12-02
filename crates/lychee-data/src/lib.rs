@@ -9,10 +9,12 @@ pub mod dbd;
 pub mod graph;
 pub mod hotfix;
 pub mod listfile;
+pub mod remote;
 pub mod sql;
 pub mod tact;
 
 mod binary;
 mod error;
+mod http;
 
 pub use error::{Error, Result};

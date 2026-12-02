@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs::{self, File},
-    io::Read,
+    fs,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -19,9 +18,11 @@ use lychee_data::{
     Error,
     asset::{self, AviFrame, AviOptions, Channel, ImageFormat, TextureOptions},
     casc::{BuildInfo, ByteSource, Data, FileSelection, Key, Local, Locale},
-    cdn::{Cdn, Region},
+    cdn::{Cdn, Region, parse_key},
     db2::{self, Db2, Metadata, Scan, ScanStats, Table},
-    dbd, graph, hotfix, listfile, sql,
+    dbd, graph, hotfix, listfile,
+    remote::{self, DbdRefresh},
+    sql,
     tact::Keyset,
 };
 use schemars::JsonSchema;
@@ -119,6 +120,19 @@ impl From<Error> for CliError {
     }
 }
 
+impl From<remote::TableLookupError> for CliError {
+    fn from(error: remote::TableLookupError) -> Self {
+        match error {
+            remote::TableLookupError::Listfile(e) => e.into(),
+            remote::TableLookupError::Unknown { name, suggestions: names } => Self {
+                code: ExitCode::InvalidArgs,
+                message: format!("unknown DB2 table {name:?} in listfile"),
+                hints: suggestions("DB2 table", &names),
+            }.with_hint("Use `--file-id <ID>` or `lycheedev data listfile --extension db2 --query <name>` to find table IDs."),
+        }
+    }
+}
+
 fn parse_locale(value: &str) -> std::result::Result<Locale, String> {
     Locale::parse(value).map_err(|_| {
         format!(
@@ -171,7 +185,9 @@ fn tact_product(value: &str) -> std::result::Result<String, String> {
     Ok(value.to_owned())
 }
 fn key_text(value: &str) -> std::result::Result<String, String> {
-    cache::parse_key(value).map(|_| value.to_ascii_lowercase())
+    parse_key(value)
+        .map(|_| value.to_ascii_lowercase())
+        .map_err(|_| "expected 32 hexadecimal digits".to_owned())
 }
 #[derive(Clone, Copy)]
 struct StorageProduct<'a> {
@@ -272,14 +288,14 @@ impl StorageInput {
                     product.tact,
                     self.build_key
                         .as_deref()
-                        .map(cache::parse_key)
+                        .map(parse_key)
                         .transpose()
-                        .map_err(CliError::args)?,
+                        .map_err(|e| CliError::args(e.to_string()))?,
                     self.cdn_key
                         .as_deref()
-                        .map(cache::parse_key)
+                        .map(parse_key)
                         .transpose()
-                        .map_err(CliError::args)?,
+                        .map_err(|e| CliError::args(e.to_string()))?,
                     cdn_cache,
                 )
                 .await?,
@@ -346,16 +362,17 @@ impl StorageInput {
             None => Keyset::default(),
         };
 
+        let cache_dir = cache::cache_root()?;
         // 2. Merge community wowdev/TACTKeys WoW.txt (best-effort, never overriding --keys).
-        if let Some(wow_txt) = cache::ensure_public_tact_keys_text().await {
-            cache::merge_wow_text_into(&mut keyset, &wow_txt);
+        if let Some(wow_txt) = remote::ensure_public_tact_keys_text(&cache_dir).await {
+            remote::merge_wow_text_into(&mut keyset, &wow_txt);
         }
 
         // 3. Merge previously extracted per-build TACTKey.db2 + TACTKeyLookup.db2 keys.
         let build_hex = info.build_key_hex();
         let had_cached_build_keys =
-            if let Some(cached_txt) = cache::read_cached_build_tact_keys(&build_hex) {
-                cache::merge_wow_text_into(&mut keyset, &cached_txt);
+            if let Some(cached_txt) = remote::read_cached_build_tact_keys(&cache_dir, &build_hex) {
+                remote::merge_wow_text_into(&mut keyset, &cached_txt);
                 true
             } else {
                 false
@@ -372,7 +389,7 @@ impl StorageInput {
             let (extracted_text, added) =
                 extract_builtin_tact_keys(&data, &info.version, hotfix_cache, &mut keyset).await;
             if hotfix_cache.is_none() && !extracted_text.is_empty() {
-                cache::write_cached_build_tact_keys(&build_hex, &extracted_text);
+                remote::write_cached_build_tact_keys(&cache_dir, &build_hex, &extracted_text);
             }
             if added > 0 {
                 data = Data::open(storage, &config, keyset, MAX_FILE_BYTES).await?;
@@ -380,6 +397,40 @@ impl StorageInput {
         }
 
         Ok((data, info, product, local_root))
+    }
+
+    async fn data_with_hotfix(
+        &self,
+        session: &mut cache::CacheRead,
+        hotfix_choice: HotfixChoice,
+    ) -> Result<(
+        Data<SharedStorage>,
+        BuildInfo,
+        Option<PathBuf>,
+        Option<hotfix::Cache>,
+    )> {
+        let product = self.resolved_product()?;
+        let pre_hotfix_path = match &hotfix_choice {
+            HotfixChoice::Explicit(path) => Some(path.clone()),
+            HotfixChoice::Auto => self.resolved_client().as_deref().and_then(|r| {
+                cache::discover_hotfix_cache(r, product.installed_channel()?, self.locale)
+            }),
+            HotfixChoice::None => None,
+        };
+        let pre_cache = read_hotfix(pre_hotfix_path.as_deref())?;
+        let (data, info, product, local_root) = self.data(session, pre_cache.as_ref()).await?;
+        let hotfix_path = resolve_hotfix_path(
+            hotfix_choice,
+            local_root.as_deref(),
+            product,
+            self.locale.or(info.default_locale),
+        )?;
+        let cache = if hotfix_path == pre_hotfix_path {
+            pre_cache
+        } else {
+            read_hotfix(hotfix_path.as_deref())?
+        };
+        Ok((data, info, hotfix_path, cache))
     }
 }
 
@@ -517,12 +568,10 @@ async fn bind_builtin_tact_table(
     {
         def.clone()
     } else {
-        let path = cache::ensure_dbd(name).await?;
-        let text = String::from_utf8(read_bounded(&path, 16 << 20, "--dbd")?).map_err(|_| {
-            CliError::protocol(format!("{} is not UTF-8 DBD text", display_path(&path)))
-        })?;
-        let doc = dbd::parse(&text)?;
-        doc.select(Some(layout), Some(build))?.clone()
+        SchemaPath::managed(name)
+            .await?
+            .select(layout, Some(build))
+            .await?
     };
     let mut table = db.bind(definition.clone())?;
     if let Some(cache) = hotfix_cache
@@ -717,14 +766,14 @@ fn listfile(mut input: ListInput, _session: &mut cache::CacheRead) -> Result<lis
     };
     let file_path = match input.file {
         Some(path) => path,
-        None => run(cache::ensure_listfile())?,
+        None => run(async { Ok(remote::ensure_listfile(&cache::cache_root()?).await?) })?,
     };
     let limits = listfile::Limits::default();
     let list = if input.format == listfile::Format::WowexportBinary {
         let mut remaining = limits.bytes;
         let mut components = BTreeMap::new();
         for name in listfile::Listfile::binary_components() {
-            let bytes = read_bounded(&file_path.join(name), remaining, "--file")?;
+            let bytes = read_flag_file(&file_path.join(name), remaining, "--file")?;
             remaining -= bytes.len();
             components.insert(name.to_owned(), bytes);
         }
@@ -734,7 +783,7 @@ fn listfile(mut input: ListInput, _session: &mut cache::CacheRead) -> Result<lis
             .collect();
         listfile::Listfile::parse_binary(&borrowed, &limits)?
     } else {
-        let bytes = read_bounded(&file_path, limits.bytes, "--file")?;
+        let bytes = read_flag_file(&file_path, limits.bytes, "--file")?;
         listfile::Listfile::parse_text(input.format, &bytes, &limits)?
     };
     Ok(list.search(&listfile::Query {
@@ -887,43 +936,6 @@ fn resolve_hotfix_path(
     }
 }
 
-fn resolve_dbd_path_sync_or_async(
-    explicit: Option<&Path>,
-    table_name: Option<&str>,
-) -> Result<PathBuf> {
-    if let Some(path) = explicit {
-        if path.is_file() {
-            return Ok(path.to_path_buf());
-        }
-        if path.is_dir() {
-            let name = table_name.ok_or_else(|| {
-                CliError::args("--dbd points to a directory; also pass a table name or --file")
-            })?;
-            let files = data_files(path, "dbd")?;
-            return files
-                .get(&name.to_ascii_lowercase())
-                .cloned()
-                .ok_or_else(|| {
-                    CliError::new(
-                        ExitCode::CapabilityOrEnv,
-                        format!("missing {name}.dbd in {}", display_path(path)),
-                    )
-                    .with_hint("Pass the exact .dbd file path or omit --dbd to use the managed WoWDBDefs cache.")
-                });
-        }
-        return Err(path_io_error(
-            "--dbd",
-            path,
-            std::io::Error::new(std::io::ErrorKind::NotFound, "DBD path not found"),
-            "Pass an existing .dbd file or directory, or omit --dbd to use the managed WoWDBDefs cache.",
-        ));
-    }
-    let name = table_name.ok_or_else(|| {
-        CliError::args("specify a table name (or --dbd <FILE>) so the DB2 schema can be resolved")
-    })?;
-    run(cache::ensure_dbd(name))
-}
-
 fn db2(mut input: Db2Input, session: &mut cache::CacheRead) -> Result<Db2Output> {
     // Disambiguate `--hotfix SpellName --id 16814` (bare --hotfix before positional TABLE).
     let mut table_name = input.table_pos.take().or(input.table.take());
@@ -945,127 +957,52 @@ fn db2(mut input: Db2Input, session: &mut cache::CacheRead) -> Result<Db2Output>
 
     let hotfix_choice = classify_hotfix(input.hotfix.as_deref());
 
-    if let Some(path) = &input.file {
-        let db = read_db2(path)?;
-        let inferred_name = table_name.clone().or_else(|| {
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .map(str::to_owned)
-        });
-        let dbd_path =
-            resolve_dbd_path_sync_or_async(input.dbd.as_deref(), inferred_name.as_deref())?;
-        let product = input.storage.resolved_product()?;
-        let hotfix_path = resolve_hotfix_path(
-            hotfix_choice,
-            input.storage.resolved_client().as_deref(),
-            product,
-            input.storage.locale,
-        )?;
-        let cache = read_hotfix(hotfix_path.as_deref())?;
-        return scan_db2_table(
-            db,
-            &dbd_path,
-            input.build.as_deref(),
-            cache.as_ref(),
-            hotfix_path.as_deref(),
-            &input.columns,
-            input.id,
-            input.limit,
-            input.show_gaps,
-        );
-    }
-
-    let (db, build, dbd_path, hotfix_path, cache) = run(async {
-        let product = input.storage.resolved_product()?;
-        let pre_hotfix_path = match &hotfix_choice {
-            HotfixChoice::Explicit(path) => Some(path.clone()),
-            HotfixChoice::Auto => {
-                let root = input.storage.resolved_client();
-                root.as_deref().and_then(|r| {
-                    cache::discover_hotfix_cache(
-                        r,
-                        product.installed_channel()?,
-                        input.storage.locale,
-                    )
-                })
-            }
-            HotfixChoice::None => None,
-        };
-        let pre_cache = read_hotfix(pre_hotfix_path.as_deref())?;
-        let (data, info, product, local_root) =
-            input.storage.data(session, pre_cache.as_ref()).await?;
-        let hotfix_path = resolve_hotfix_path(
-            hotfix_choice,
-            local_root.as_deref(),
-            product,
-            input.storage.locale.or(info.default_locale),
-        )?;
-        let cache = if hotfix_path == pre_hotfix_path {
-            pre_cache
+    let (table, hotfix_path) = run(async {
+        let (db, build, name, hotfix_path, cache) = if let Some(path) = &input.file {
+            let name = table_name.as_deref().or_else(|| path.file_stem()?.to_str());
+            let hotfix_path = resolve_hotfix_path(
+                hotfix_choice,
+                input.storage.resolved_client().as_deref(),
+                input.storage.resolved_product()?,
+                input.storage.locale,
+            )?;
+            let cache = read_hotfix(hotfix_path.as_deref())?;
+            (read_db2(path)?, input.build, name, hotfix_path, cache)
         } else {
-            read_hotfix(hotfix_path.as_deref())?
+            let (data, info, hotfix_path, cache) = input
+                .storage
+                .data_with_hotfix(session, hotfix_choice)
+                .await?;
+            let name = table_name.as_deref();
+            let fid = match input.file_id {
+                Some(id) => id,
+                None => {
+                    let name = name.ok_or_else(|| {
+                        CliError::args("specify a DB2 table name, --file, or --file-id")
+                    })?;
+                    remote::resolve_db2_file_id(&cache::cache_root()?, name).await?
+                }
+            };
+            let db = data.db2(fid, input.storage.selection()).await?;
+            (
+                db,
+                input.build.or(Some(info.version)),
+                name,
+                hotfix_path,
+                cache,
+            )
         };
-
-        let fid = match input.file_id {
-            Some(id) => id,
-            None => {
-                let name = table_name.as_deref().ok_or_else(|| {
-                    CliError::args("specify a DB2 table name, --file, or --file-id")
-                })?;
-                cache::resolve_db2_file_id(name).await?
-            }
-        };
-
-        let dbd_path = match input.dbd.as_deref() {
-            Some(path) if path.is_file() => path.to_path_buf(),
-            Some(path) if path.is_dir() => {
-                let name = table_name.as_deref().ok_or_else(|| {
-                    CliError::args("--dbd points to a directory; also pass the DB2 table name")
-                })?;
-                let files = data_files(path, "dbd")?;
-                files
-                    .get(&name.to_ascii_lowercase())
-                    .cloned()
-                    .ok_or_else(|| {
-                        CliError::new(
-                            ExitCode::CapabilityOrEnv,
-                            format!("missing {name}.dbd in {}", display_path(path)),
-                        )
-                    })?
-            }
-            Some(path) => {
-                return Err(path_io_error(
-                    "--dbd",
-                    path,
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "DBD path not found"),
-                    "Pass an existing .dbd file or directory, or omit --dbd to use the managed WoWDBDefs cache.",
-                ));
-            }
-            None => {
-                let name = table_name.as_deref().ok_or_else(|| {
-                    CliError::args(
-                        "pass a DB2 table name (or --dbd <FILE>) when querying by --file-id",
-                    )
-                })?;
-                cache::ensure_dbd(name).await?
-            }
-        };
-
-        let db = data.db2(fid, input.storage.selection()).await?;
+        let path = Definitions::new(input.dbd.as_deref(), 1)?
+            .resolve(name)
+            .await?;
         Ok((
-            db,
-            input.build.or(Some(info.version)),
-            dbd_path,
+            bind(db, &path, build.as_deref(), cache.as_ref()).await?,
             hotfix_path,
-            cache,
         ))
     })?;
 
     scan_db2_table(
-        db,
-        &dbd_path,
-        build.as_deref(),
-        cache.as_ref(),
+        table,
         hotfix_path.as_deref(),
         &input.columns,
         input.id,
@@ -1074,19 +1011,14 @@ fn db2(mut input: Db2Input, session: &mut cache::CacheRead) -> Result<Db2Output>
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn scan_db2_table(
-    db: Db2,
-    dbd_path: &Path,
-    build: Option<&str>,
-    cache: Option<&hotfix::Cache>,
+    table: Table,
     hotfix_path: Option<&Path>,
     columns: &[String],
     ids: Vec<u64>,
     limit: usize,
     show_gaps: bool,
 ) -> Result<Db2Output> {
-    let table = bind(db, dbd_path, build, cache)?;
     let projection = if columns.is_empty() {
         None
     } else {
@@ -1115,9 +1047,9 @@ fn scan_db2_table(
         limit: Some(limit),
     };
     let (batch, coverage) = if show_gaps {
-        table.scan_with_gaps(&scan, cache.is_some())?
+        table.scan_with_gaps(&scan, hotfix_path.is_some())?
     } else {
-        table.scan(&scan, cache.is_some())?
+        table.scan(&scan, hotfix_path.is_some())?
     };
     let truncated = coverage.truncated;
     Ok(Db2Output {
@@ -1125,54 +1057,92 @@ fn scan_db2_table(
         coverage,
         rows: rows(&[batch])?,
         truncated,
-        hotfix_applied: cache.is_some(),
+        hotfix_applied: hotfix_path.is_some(),
         hotfix_path: hotfix_path.map(clean_path),
     })
 }
 
-fn read_bounded(path: &Path, max_bytes: usize, flag: &str) -> Result<Vec<u8>> {
-    let file = File::open(path).map_err(|error| {
-        path_io_error(
-            flag,
-            path,
-            error,
-            format!("Verify the path passed to {flag} exists and is readable."),
-        )
-    })?;
-    let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(CliError::new(
-            ExitCode::CapabilityOrEnv,
-            format!("file exceeds {max_bytes} bytes: {}", display_path(path)),
-        ));
-    }
-    Ok(bytes)
+fn read_flag_file(path: &Path, max_bytes: usize, flag: &str) -> Result<Vec<u8>> {
+    lychee_core::read_bounded(path, max_bytes).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            CliError::new(ExitCode::CapabilityOrEnv, error.to_string())
+        } else {
+            path_io_error(
+                flag,
+                path,
+                error,
+                format!("Verify the path passed to {flag} exists and is readable."),
+            )
+        }
+    })
 }
 
 fn read_db2(path: &Path) -> Result<Db2> {
     Ok(db2::parse(
-        read_bounded(path, MAX_FILE_BYTES, "--file")?.into(),
+        read_flag_file(path, MAX_FILE_BYTES, "--file")?.into(),
     )?)
 }
 
 fn read_hotfix(path: Option<&Path>) -> Result<Option<hotfix::Cache>> {
     path.map(|path| {
         Ok(hotfix::parse_dbcache(
-            read_bounded(path, MAX_FILE_BYTES, "--hotfix")?.into(),
+            read_flag_file(path, MAX_FILE_BYTES, "--hotfix")?.into(),
         )?)
     })
     .transpose()
 }
 
-fn bind(db: Db2, path: &Path, build: Option<&str>, cache: Option<&hotfix::Cache>) -> Result<Table> {
-    let text = String::from_utf8(read_bounded(path, 16 << 20, "--dbd")?)
-        .map_err(|_| CliError::protocol(format!("{} is not UTF-8 DBD text", display_path(path))))?;
-    let doc = dbd::parse(&text)?;
-    let definition = doc.select(Some(db.metadata().layout_hash), build)?;
+enum SchemaPath {
+    Managed(PathBuf),
+    Explicit(PathBuf),
+}
+
+impl SchemaPath {
+    async fn managed(name: &str) -> Result<Self> {
+        Ok(Self::Managed(
+            remote::ensure_dbd(&cache::cache_root()?, name, DbdRefresh::Cached).await?,
+        ))
+    }
+
+    async fn select(&self, layout: u32, build: Option<&str>) -> Result<dbd::Definition> {
+        let path = match self {
+            Self::Managed(path) | Self::Explicit(path) => path,
+        };
+        let read_doc = |path: &Path| -> Result<dbd::Document> {
+            let text =
+                String::from_utf8(read_flag_file(path, 4 << 20, "--dbd")?).map_err(|_| {
+                    CliError::protocol(format!("{} is not UTF-8 DBD text", display_path(path)))
+                })?;
+            Ok(dbd::parse(&text)?)
+        };
+        let mut doc = read_doc(path)?;
+        if matches!(self, Self::Managed(_))
+            && !doc.variants.iter().any(|v| v.layouts.contains(&layout))
+            && !lychee_core::is_offline()
+            && std::env::var("LYCHEEDEV_DBD_DIR").map_or(true, |s| s.trim().is_empty())
+        {
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| CliError::protocol("invalid managed DBD filename"))?;
+            let fresh =
+                remote::ensure_dbd(&cache::cache_root()?, name, DbdRefresh::Refresh).await?;
+            doc = read_doc(&fresh)?;
+        }
+        Ok(doc.select(Some(layout), build)?.clone())
+    }
+}
+
+async fn bind(
+    db: Db2,
+    path: &SchemaPath,
+    build: Option<&str>,
+    cache: Option<&hotfix::Cache>,
+) -> Result<Table> {
+    let definition = path.select(db.metadata().layout_hash, build).await?;
     let mut table = db.bind(definition.clone())?;
     if let Some(cache) = cache {
-        table.set_overlay(cache.overlay(table.metadata().table_hash, definition)?);
+        table.set_overlay(cache.overlay(table.metadata().table_hash, &definition)?);
     }
     Ok(table)
 }
@@ -1239,37 +1209,47 @@ enum Definitions<'a> {
     Managed,
 }
 
+impl<'a> Definitions<'a> {
+    fn new(explicit: Option<&'a Path>, tables: usize) -> Result<Self> {
+        match explicit {
+            None => Ok(Self::Managed),
+            Some(path) if path.is_file() && tables == 1 => Ok(Self::Single(path)),
+            Some(path) if path.exists() => Ok(Self::Directory(data_files(path, "dbd")?)),
+            Some(path) => Err(path_io_error(
+                "--dbd",
+                path,
+                std::io::ErrorKind::NotFound.into(),
+                "Pass an existing .dbd file or directory, or omit --dbd to use the managed WoWDBDefs cache.",
+            )),
+        }
+    }
+
+    async fn resolve(&self, name: Option<&str>) -> Result<SchemaPath> {
+        if let Self::Single(path) = self {
+            return Ok(SchemaPath::Explicit((*path).to_owned()));
+        }
+        let name = name.ok_or_else(|| {
+            CliError::args("specify a DB2 table name or --dbd <FILE> so the schema can be resolved")
+        })?;
+        if let Self::Directory(paths) = self {
+            return paths.get(&name.to_ascii_lowercase()).cloned().map(SchemaPath::Explicit).ok_or_else(|| {
+                CliError::new(ExitCode::CapabilityOrEnv, format!("missing DBD for {name}"))
+                    .with_hint("Pass the exact .dbd file path or omit --dbd to use the managed WoWDBDefs cache.")
+            });
+        }
+        SchemaPath::managed(name).await
+    }
+}
+
 impl CatalogInput {
-    fn definitions(&self, tables: usize) -> Result<Definitions<'_>> {
-        match self.dbd.as_deref() {
-            None => Ok(Definitions::Managed),
-            Some(path) if path.is_file() && tables == 1 => Ok(Definitions::Single(path)),
-            Some(path) => Ok(Definitions::Directory(data_files(path, "dbd")?)),
-        }
-    }
-
-    async fn resolve_dbd_path(&self, definitions: &Definitions<'_>, name: &str) -> Result<PathBuf> {
-        match definitions {
-            Definitions::Single(path) => Ok((*path).to_path_buf()),
-            Definitions::Directory(paths) => paths
-                .get(&name.to_ascii_lowercase())
-                .cloned()
-                .ok_or_else(|| {
-                    CliError::new(ExitCode::CapabilityOrEnv, format!("missing DBD for {name}"))
-                }),
-            Definitions::Managed => cache::ensure_dbd(name).await,
-        }
-    }
-
     async fn load_explicit_or_tables(
         &self,
         session: &mut cache::CacheRead,
         auto_tables: &[String],
     ) -> Result<(graph::Catalog, bool)> {
         let hotfix_choice = classify_hotfix(self.hotfix.as_deref());
-        let product = self.storage.resolved_product()?;
-
         if let Some(path) = &self.db2 {
+            let product = self.storage.resolved_product()?;
             let hotfix_path = resolve_hotfix_path(
                 hotfix_choice,
                 self.storage.resolved_client().as_deref(),
@@ -1278,40 +1258,23 @@ impl CatalogInput {
             )?;
             let cache = read_hotfix(hotfix_path.as_deref())?;
             let files = data_files(path, "db2")?;
-            let definitions = self.definitions(files.len())?;
+            let definitions = Definitions::new(self.dbd.as_deref(), files.len())?;
             let mut catalog = graph::Catalog::default();
             for (name, db2_path) in files {
                 let db = read_db2(&db2_path)?;
-                let dbd_path = self.resolve_dbd_path(&definitions, &name).await?;
+                let dbd_path = definitions.resolve(Some(&name)).await?;
                 catalog.insert(
                     &name,
-                    bind(db, &dbd_path, self.build.as_deref(), cache.as_ref())?,
+                    bind(db, &dbd_path, self.build.as_deref(), cache.as_ref()).await?,
                 )?;
             }
             return Ok((catalog, cache.is_some()));
         }
 
-        let pre_hotfix_path = match &hotfix_choice {
-            HotfixChoice::Explicit(path) => Some(path.clone()),
-            HotfixChoice::Auto => self.storage.resolved_client().as_deref().and_then(|r| {
-                cache::discover_hotfix_cache(r, product.installed_channel()?, self.storage.locale)
-            }),
-            HotfixChoice::None => None,
-        };
-        let pre_cache = read_hotfix(pre_hotfix_path.as_deref())?;
-        let (data, info, product, local_root) =
-            self.storage.data(session, pre_cache.as_ref()).await?;
-        let hotfix_path = resolve_hotfix_path(
-            hotfix_choice,
-            local_root.as_deref(),
-            product,
-            self.storage.locale.or(info.default_locale),
-        )?;
-        let cache = if hotfix_path == pre_hotfix_path {
-            pre_cache
-        } else {
-            read_hotfix(hotfix_path.as_deref())?
-        };
+        let (data, info, _, cache) = self
+            .storage
+            .data_with_hotfix(session, hotfix_choice)
+            .await?;
         let build = self.build.as_deref().or(Some(info.version.as_str()));
         let selection = self.storage.selection();
 
@@ -1320,7 +1283,7 @@ impl CatalogInput {
         } else {
             let mut resolved = Vec::with_capacity(auto_tables.len());
             for name in auto_tables {
-                let fid = cache::resolve_db2_file_id(name).await?;
+                let fid = remote::resolve_db2_file_id(&cache::cache_root()?, name).await?;
                 resolved.push(TableId {
                     name: name.clone(),
                     file_id: fid,
@@ -1329,12 +1292,15 @@ impl CatalogInput {
             resolved
         };
 
-        let definitions = self.definitions(entries.len())?;
+        let definitions = Definitions::new(self.dbd.as_deref(), entries.len())?;
         let mut catalog = graph::Catalog::default();
         for entry in &entries {
-            let dbd_path = self.resolve_dbd_path(&definitions, &entry.name).await?;
+            let dbd_path = definitions.resolve(Some(&entry.name)).await?;
             let db = data.db2(entry.file_id, selection).await?;
-            catalog.insert(&entry.name, bind(db, &dbd_path, build, cache.as_ref())?)?;
+            catalog.insert(
+                &entry.name,
+                bind(db, &dbd_path, build, cache.as_ref()).await?,
+            )?;
         }
         Ok((catalog, cache.is_some()))
     }
@@ -1352,31 +1318,13 @@ impl CatalogInput {
         }
         // Auto-resolve root table plus its DBD outgoing foreign-key targets up to `depth`.
         let hotfix_choice = classify_hotfix(self.hotfix.as_deref());
-        let product = self.storage.resolved_product()?;
-        let pre_hotfix_path = match &hotfix_choice {
-            HotfixChoice::Explicit(path) => Some(path.clone()),
-            HotfixChoice::Auto => self.storage.resolved_client().as_deref().and_then(|r| {
-                cache::discover_hotfix_cache(r, product.installed_channel()?, self.storage.locale)
-            }),
-            HotfixChoice::None => None,
-        };
-        let pre_cache = read_hotfix(pre_hotfix_path.as_deref())?;
-        let (data, info, product, local_root) =
-            self.storage.data(session, pre_cache.as_ref()).await?;
-        let hotfix_path = resolve_hotfix_path(
-            hotfix_choice,
-            local_root.as_deref(),
-            product,
-            self.storage.locale.or(info.default_locale),
-        )?;
-        let cache = if hotfix_path == pre_hotfix_path {
-            pre_cache
-        } else {
-            read_hotfix(hotfix_path.as_deref())?
-        };
+        let (data, info, _, cache) = self
+            .storage
+            .data_with_hotfix(session, hotfix_choice)
+            .await?;
         let build = self.build.as_deref().or(Some(info.version.as_str()));
         let selection = self.storage.selection();
-        let definitions = self.definitions(2)?;
+        let definitions = Definitions::new(self.dbd.as_deref(), 2)?;
 
         let allow_filter: Option<BTreeSet<String>> = (!include_tables.is_empty()).then(|| {
             include_tables
@@ -1403,12 +1351,12 @@ impl CatalogInput {
         const MAX_AUTO_GRAPH_TABLES: usize = 32;
         while let Some((name, level)) = queue.pop_front() {
             let is_root = level == 0;
-            let fid = match cache::resolve_db2_file_id(&name).await {
+            let fid = match remote::resolve_db2_file_id(&cache::cache_root()?, &name).await {
                 Ok(fid) => fid,
-                Err(err) if is_root => return Err(err),
+                Err(err) if is_root => return Err(err.into()),
                 Err(_) => continue,
             };
-            let dbd_path = match self.resolve_dbd_path(&definitions, &name).await {
+            let dbd_path = match definitions.resolve(Some(&name)).await {
                 Ok(path) => path,
                 Err(err) if is_root => return Err(err),
                 Err(_) => continue,
@@ -1418,7 +1366,7 @@ impl CatalogInput {
                 Err(err) if is_root => return Err(err.into()),
                 Err(_) => continue,
             };
-            let table = match bind(db, &dbd_path, build, cache.as_ref()) {
+            let table = match bind(db, &dbd_path, build, cache.as_ref()).await {
                 Ok(table) => table,
                 Err(err) if is_root => return Err(err),
                 Err(_) => continue,
@@ -1649,7 +1597,7 @@ fn sql(mut input: SqlInput, session: &mut cache::CacheRead) -> Result<SqlOutput>
                 .await?
         };
         if wants_meta_tables {
-            for name in cache::known_db2_table_names().await {
+            for name in remote::known_db2_table_names(&cache::cache_root()?).await {
                 catalog.register_table_name(&name);
             }
         }
@@ -1842,7 +1790,7 @@ fn export(input: AssetInput, session: &mut cache::CacheRead) -> Result<AssetOutp
     let roots = game_roots(&input.output, roots)?;
     let output = lychee_core::safe_output_path(&input.output, &roots)?;
     let bytes: Bytes = if let Some(path) = &input.file {
-        read_bounded(path, MAX_FILE_BYTES, "--file")?.into()
+        read_flag_file(path, MAX_FILE_BYTES, "--file")?.into()
     } else {
         run(async {
             let id = match input.file_id {
@@ -1852,7 +1800,7 @@ fn export(input: AssetInput, session: &mut cache::CacheRead) -> Result<AssetOutp
                         .casc_path
                         .as_deref()
                         .ok_or_else(|| CliError::args("select --file, --file-id, or --path"))?;
-                    cache::resolve_casc_path_file_id(casc_path).await?
+                    remote::resolve_casc_path_file_id(&cache::cache_root()?, casc_path).await?
                 }
             };
             let (data, _, _, _) = input.storage.data(session, None).await?;

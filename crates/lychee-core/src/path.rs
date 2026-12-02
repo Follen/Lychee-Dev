@@ -2,8 +2,56 @@ use std::env;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+
+/// Whether network access is disabled by the process environment.
+pub fn is_offline() -> bool {
+    env::var("LYCHEEDEV_OFFLINE").is_ok_and(|value| offline_value(&value))
+}
+
+fn offline_value(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+}
+
+/// Read entry metadata without following links or Windows reparse points.
+pub fn reject_symlink_or_reparse(path: &Path) -> io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    let linked = metadata.file_type().is_symlink();
+    #[cfg(windows)]
+    let linked =
+        linked || std::os::windows::fs::MetadataExt::file_attributes(&metadata) & 0x400 != 0;
+    if linked {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("linked cache entry: {}", display_path(path)),
+        ));
+    }
+    Ok(metadata)
+}
+
+/// Read at most the specified number of bytes, including when the file grows during the read.
+pub fn read_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let size_error = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} bytes: {}", display_path(path)),
+        )
+    };
+    let len = file.metadata()?.len();
+    if len > max_bytes as u64 {
+        return Err(size_error());
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(size_error());
+    }
+    Ok(bytes)
+}
 
 fn env_path(name: &str) -> io::Result<Option<PathBuf>> {
     env::var_os(name)
@@ -421,6 +469,52 @@ pub fn replace_output<E: From<io::Error>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_values_are_trimmed_and_case_insensitive() {
+        for value in ["", "  ", " 0 ", " FaLsE "] {
+            assert!(!offline_value(value));
+        }
+        for value in ["1", " true ", "yes"] {
+            assert!(offline_value(value));
+        }
+        assert_eq!(
+            is_offline(),
+            env::var("LYCHEEDEV_OFFLINE").is_ok_and(|v| offline_value(&v))
+        );
+    }
+
+    #[test]
+    fn bounded_files_and_link_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        fs::write(&path, b"abc").unwrap();
+        assert!(reject_symlink_or_reparse(&path).unwrap().is_file());
+        assert_eq!(read_bounded(&path, 3).unwrap(), b"abc");
+        assert_eq!(
+            read_bounded(&path, 2).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::create_dir(dir.path().join("target")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("target"), dir.path().join("link")).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd.exe")
+                .args(["/D", "/C", "mklink", "/J", "link", "target"])
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(
+            reject_symlink_or_reparse(&dir.path().join("link"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn file_identity_matches_same_directory_under_alias() {

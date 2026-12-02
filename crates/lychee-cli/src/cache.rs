@@ -2,16 +2,19 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
-    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::Command,
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 use lychee_core::{
     ChannelCatalog, ChannelId, ChannelSpec, ExitCode, ProductId, display_path, replace_output,
 };
-use lychee_data::{casc::Locale, tact::Keyset};
+use lychee_data::{
+    casc::Locale,
+    cdn::{blob_path, parse_key},
+    tact::Keyset,
+};
 use lychee_source::{
     git_store::{GitSelection, GitStore, SourceTree},
     index::{Snapshot, SnapshotFile},
@@ -22,12 +25,6 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CliError, Result};
 
 const DEFAULT_SOURCE_REMOTE: &str = "https://github.com/Gethe/wow-ui-source.git";
-const LISTFILE_URL: &str =
-    "https://github.com/wowdev/wow-listfile/releases/latest/download/community-listfile.csv";
-const DBD_RAW_BASE: &str = "https://raw.githubusercontent.com/wowdev/WoWDBDefs/master/definitions";
-const DBD_TREE_API: &str =
-    "https://api.github.com/repos/wowdev/WoWDBDefs/git/trees/master?recursive=1";
-const TACT_KEYS_URL: &str = "https://raw.githubusercontent.com/wowdev/TACTKeys/master/WoW.txt";
 
 fn environment_error(error: std::io::Error) -> CliError {
     CliError::new(ExitCode::CapabilityOrEnv, error.to_string())
@@ -121,22 +118,11 @@ fn invalid(message: impl Into<String>) -> CliError {
 
 // Check each component before descending, including the scope directory itself.
 fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
-    let m = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    #[cfg(windows)]
-    let link = std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 != 0;
-    #[cfg(not(windows))]
-    let link = m.file_type().is_symlink();
-    if link {
-        return Err(invalid(format!(
-            "linked cache entry: {}",
-            display_path(path)
-        )));
+    match lychee_core::reject_symlink_or_reparse(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
     }
-    Ok(Some(m))
 }
 
 fn check_roots(root: &Path) -> Result<Option<fs::Metadata>> {
@@ -191,7 +177,7 @@ impl Roots {
 
 enum Pending {
     Snapshot(String, SnapshotRoot),
-    Cdn(String, CdnBuildRoot, String),
+    Cdn(String, CdnBuildRoot, [u8; 16]),
 }
 pub(crate) struct CacheRead {
     pending: Vec<Pending>,
@@ -218,9 +204,12 @@ pub(crate) fn with_reader<T>(read: impl FnOnce(&mut CacheRead) -> Result<T>) -> 
                     }
                 }
                 Pending::Cdn(selector, build, encoding) => {
-                    if checked_file(&root, &blob("config", &build.build_key))?
-                        && checked_file(&root, &blob("config", &build.cdn_key))?
-                        && checked_file(&root, &blob("data", &encoding))?
+                    let exists = |kind, key| {
+                        checked_file(&root, &Path::new("cdn").join(blob_path(kind, key, "")))
+                    };
+                    if exists("config", parse_key(&build.build_key)?)?
+                        && exists("config", parse_key(&build.cdn_key)?)?
+                        && exists("data", encoding)?
                     {
                         roots.cdn_builds.insert(selector, build);
                         registered = true;
@@ -237,25 +226,17 @@ pub(crate) fn with_reader<T>(read: impl FnOnce(&mut CacheRead) -> Result<T>) -> 
 
 impl CacheRead {
     pub(crate) fn cdn_build(&mut self, info: &lychee_data::casc::BuildInfo, encoding: &[u8; 16]) {
-        let encoding: String = encoding.iter().map(|b| format!("{b:02x}")).collect();
         self.pending.push(Pending::Cdn(
             format!("{}:{}", info.product, info.region),
             CdnBuildRoot {
                 build_key: info.build_key_hex(),
                 cdn_key: info.cdn_key_hex(),
             },
-            encoding,
+            *encoding,
         ));
     }
 }
 
-fn blob(class: &str, hash: &str) -> PathBuf {
-    Path::new("cdn")
-        .join(class)
-        .join(&hash[..2])
-        .join(&hash[2..4])
-        .join(hash)
-}
 fn checked_file(root: &Path, relative: &Path) -> Result<bool> {
     let mut path = root.to_owned();
     for component in relative.components() {
@@ -425,19 +406,12 @@ fn clean(input: CleanInput) -> Result<Changes> {
             scopes.push(name);
         }
     }
+    if input.scope == Scope::All {
+        scopes.push("globalstrings");
+    }
     let targets = entries(&root, &scopes, false)?;
     roots.save(&root)?;
     delete(&root, targets, &roots)
-}
-pub(crate) fn parse_key(value: &str) -> std::result::Result<[u8; 16], String> {
-    if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("expected 32 hexadecimal digits".into());
-    }
-    let mut bytes = [0; 16];
-    for (i, b) in bytes.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&value[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())?;
-    }
-    Ok(bytes)
 }
 fn prune(_: Empty) -> Result<Changes> {
     let root = cache_root()?;
@@ -483,8 +457,8 @@ fn prune(_: Empty) -> Result<Changes> {
     for build in roots.cdn_builds.values() {
         let keys = lychee_data::cdn::collect_cached_build_keys(
             &cdn,
-            parse_key(&build.build_key).map_err(invalid)?,
-            parse_key(&build.cdn_key).map_err(invalid)?,
+            parse_key(&build.build_key)?,
+            parse_key(&build.cdn_key)?,
         )
         .map_err(|e| invalid(format!("invalid CDN build root: {e}")))?;
         // Registered builds always have a durable encoding blob. The generic
@@ -519,81 +493,6 @@ pub(crate) fn load_keyset_file(path: &Path) -> Result<Keyset> {
         Ok(Keyset::from_json(&text)?)
     } else {
         Ok(Keyset::from_wow_text(&text)?)
-    }
-}
-
-/// Merge `WoW.txt`-formatted lines into `keyset` without overriding existing entries.
-///
-/// Returns how many new keys were added.
-pub(crate) fn merge_wow_text_into(keyset: &mut Keyset, text: &str) -> usize {
-    let mut added = 0usize;
-    for line in text.trim_start_matches('\u{feff}').lines() {
-        let mut fields = line
-            .split('#')
-            .next()
-            .unwrap_or_default()
-            .split_whitespace();
-        let (Some(name), Some(key)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        let Ok(id) = u64::from_str_radix(name, 16) else {
-            continue;
-        };
-        if !keyset.contains(id) && keyset.add(name, key).is_ok() {
-            added += 1;
-        }
-    }
-    added
-}
-
-/// Best-effort fetch/read of managed community `wowdev/TACTKeys` (`WoW.txt`).
-///
-/// Honors `LYCHEEDEV_TACT_KEYS` (empty string `""` disables managed key loading) and
-/// `LYCHEEDEV_OFFLINE` (uses only local cache without network requests).
-pub(crate) async fn ensure_public_tact_keys_text() -> Option<String> {
-    if let Ok(override_path) = env::var("LYCHEEDEV_TACT_KEYS") {
-        let trimmed = override_path.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        return fs::read_to_string(trimmed).ok();
-    }
-    let dir = cache_root().ok()?.join("tact");
-    let path = dir.join("WoW.txt");
-    if let Ok(text) = fs::read_to_string(&path)
-        && !text.is_empty()
-    {
-        return Some(text);
-    }
-    if non_empty_env("LYCHEEDEV_OFFLINE").is_some() {
-        return None;
-    }
-    let bytes = download_bytes(TACT_KEYS_URL, 8 << 20).await.ok()?;
-    let text = String::from_utf8(bytes).ok()?;
-    if Keyset::from_wow_text(&text).is_err() {
-        return None;
-    }
-    let _ = fs::create_dir_all(&dir);
-    let _ = replace_output(&path, |writer| writer.write_all(text.as_bytes()));
-    Some(text)
-}
-
-/// Read cached public keys previously extracted from `TACTKey.db2` + `TACTKeyLookup.db2` for `build_key_hex`.
-pub(crate) fn read_cached_build_tact_keys(build_key_hex: &str) -> Option<String> {
-    let path = cache_root()
-        .ok()?
-        .join("tact")
-        .join(format!("build-{build_key_hex}.txt"));
-    fs::read_to_string(path).ok()
-}
-
-/// Persist extracted `TACTKey.db2` + `TACTKeyLookup.db2` pairs for `build_key_hex`.
-pub(crate) fn write_cached_build_tact_keys(build_key_hex: &str, text: &str) {
-    let Ok(root) = cache_root() else { return };
-    let dir = root.join("tact");
-    if fs::create_dir_all(&dir).is_ok() {
-        let path = dir.join(format!("build-{build_key_hex}.txt"));
-        let _ = replace_output(&path, |writer| writer.write_all(text.as_bytes()));
     }
 }
 
@@ -999,7 +898,7 @@ pub(crate) fn resolve_product_snapshot(
     let mirror = mirror_path()?;
     let commit = match exact_commit(&mirror, &full) {
         Ok(oid) => oid,
-        Err(e) if non_empty_env("LYCHEEDEV_OFFLINE").is_some() => {
+        Err(e) if lychee_core::is_offline() => {
             return Err(e.with_hint("Supply --snapshot or sync the mirror online."));
         }
         Err(_) => {
@@ -1172,369 +1071,6 @@ pub(crate) fn resolve_dir_snapshot(session: &mut CacheRead, dir: &Path) -> Resul
     Ok(cached)
 }
 
-fn http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .user_agent(concat!("lycheedev/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|error| CliError::new(ExitCode::Internal, format!("HTTP client error: {error}")))
-}
-
-async fn download_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
-    if non_empty_env("LYCHEEDEV_OFFLINE").is_some() {
-        return Err(CliError::new(
-            ExitCode::CapabilityOrEnv,
-            format!("network download disabled (LYCHEEDEV_OFFLINE): {url}"),
-        ));
-    }
-    let mut response = http_client()?.get(url).send().await.map_err(|error| {
-        let code = if error.is_timeout() {
-            ExitCode::Pending
-        } else {
-            ExitCode::ExternalOrBusinessFailure
-        };
-        CliError::new(code, format!("download failed for {url}: {error}"))
-    })?;
-    if !response.status().is_success() {
-        return Err(CliError::new(
-            ExitCode::ExternalOrBusinessFailure,
-            format!("HTTP {} downloading {url}", response.status()),
-        ));
-    }
-    let too_large = || {
-        CliError::new(
-            ExitCode::CapabilityOrEnv,
-            format!("download from {url} exceeds {max_bytes} bytes"),
-        )
-    };
-    let length = response.content_length().unwrap_or(0);
-    if length > max_bytes as u64 {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::with_capacity(length as usize);
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        let code = if error.is_timeout() {
-            ExitCode::Pending
-        } else {
-            ExitCode::ExternalOrBusinessFailure
-        };
-        CliError::new(
-            code,
-            format!("failed reading response body from {url}: {error}"),
-        )
-    })? {
-        if chunk.len() > max_bytes - bytes.len() {
-            return Err(too_large());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
-
-/// Ensure a local community-listfile CSV is available (env override, cache, or on-demand download).
-pub(crate) async fn ensure_listfile() -> Result<PathBuf> {
-    if let Some(override_path) = non_empty_env("LYCHEEDEV_LISTFILE") {
-        let path = PathBuf::from(override_path);
-        if path.is_file() {
-            return Ok(path);
-        }
-        return Err(CliError::new(
-            ExitCode::CapabilityOrEnv,
-            format!("LYCHEEDEV_LISTFILE does not exist: {}", display_path(&path)),
-        ));
-    }
-    let dir = cache_root()?.join("listfile");
-    let path = dir.join("community-listfile.csv");
-    if path.is_file() {
-        return Ok(path);
-    }
-    fs::create_dir_all(&dir)?;
-    let bytes = download_bytes(LISTFILE_URL, 256 << 20)
-        .await
-        .map_err(|mut err| {
-            err.hints.push(
-                "Pass `--file <listfile.csv>` or set `LYCHEEDEV_LISTFILE` to use a local listfile."
-                    .into(),
-            );
-            err
-        })?;
-    replace_output(&path, |writer| writer.write_all(&bytes))?;
-    Ok(path)
-}
-
-#[derive(Serialize, Deserialize)]
-struct Db2IdCache {
-    source_path: String,
-    source_len: u64,
-    entries: BTreeMap<String, u32>,
-}
-
-/// Return a fast cached map from lowercased DB2 table name -> FileDataID.
-pub(crate) async fn db2_file_id_map() -> Result<BTreeMap<String, u32>> {
-    let csv_path = ensure_listfile().await?;
-    let meta = fs::metadata(&csv_path)?;
-    let source_path = display_path(&csv_path);
-    let source_len = meta.len();
-
-    let index_dir = cache_root()?.join("listfile");
-    let index_path = index_dir.join("db2-ids.json");
-    if let Ok(bytes) = fs::read(&index_path)
-        && let Ok(cached) = serde_json::from_slice::<Db2IdCache>(&bytes)
-        && cached.source_path == source_path
-        && cached.source_len == source_len
-        && !cached.entries.is_empty()
-    {
-        return Ok(cached.entries);
-    }
-
-    let file = File::open(&csv_path)?;
-    let reader = BufReader::new(file);
-    let mut entries = BTreeMap::new();
-    for line in reader.lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        let Some((id_str, raw_path)) = trimmed.split_once(';') else {
-            continue;
-        };
-        let normalized = raw_path.trim().replace('\\', "/");
-        let lower = normalized.to_ascii_lowercase();
-        let Some(rest) = lower.strip_prefix("dbfilesclient/") else {
-            continue;
-        };
-        let Some(stem) = rest.strip_suffix(".db2") else {
-            continue;
-        };
-        if stem.contains('/') || stem.is_empty() {
-            continue;
-        }
-        if let Ok(id) = id_str.trim().parse::<u32>() {
-            entries.insert(stem.to_owned(), id);
-        }
-    }
-
-    fs::create_dir_all(&index_dir)?;
-    let payload = Db2IdCache {
-        source_path,
-        source_len,
-        entries: entries.clone(),
-    };
-    let encoded = serde_json::to_vec(&payload)
-        .map_err(|error| CliError::new(ExitCode::Internal, error.to_string()))?;
-    let _ = replace_output(&index_path, |writer| writer.write_all(&encoded));
-    Ok(entries)
-}
-
-/// Resolve a DB2 table name to its FileDataID via the cached listfile index.
-pub(crate) async fn resolve_db2_file_id(table_name: &str) -> Result<u32> {
-    let key = table_name
-        .trim()
-        .trim_end_matches(".db2")
-        .trim_end_matches(".DB2")
-        .to_ascii_lowercase();
-    let map = db2_file_id_map().await?;
-    if let Some(&id) = map.get(&key) {
-        return Ok(id);
-    }
-    let candidates: Vec<&str> = map.keys().map(String::as_str).collect();
-    let suggested = lychee_core::fuzzy_suggest(&key, &candidates, 3);
-    let mut err = CliError::new(
-        ExitCode::InvalidArgs,
-        format!("unknown DB2 table {table_name:?} in listfile"),
-    );
-    for name in suggested {
-        err.hints.push(format!("Did you mean DB2 table {name:?}?"));
-    }
-    err.hints.push(
-        "Use `--file-id <ID>` or `lycheedev data listfile --extension db2 --query <name>` to find table IDs."
-            .into(),
-    );
-    Err(err)
-}
-
-/// Resolve any CASC path (e.g. `interface/icons/inv_misc_questionmark.blp`) to its FileDataID.
-pub(crate) async fn resolve_casc_path_file_id(casc_path: &str) -> Result<u32> {
-    let target = casc_path
-        .trim()
-        .replace('\\', "/")
-        .trim_start_matches('/')
-        .to_ascii_lowercase();
-    if target.is_empty() {
-        return Err(CliError::args("CASC --path cannot be empty"));
-    }
-    if let Some(stem) = target
-        .strip_prefix("dbfilesclient/")
-        .and_then(|rest| rest.strip_suffix(".db2"))
-        && !stem.contains('/')
-        && let Ok(map) = db2_file_id_map().await
-        && let Some(&id) = map.get(stem)
-    {
-        return Ok(id);
-    }
-    let csv_path = ensure_listfile().await?;
-    let file = File::open(&csv_path)?;
-    let reader = BufReader::new(file);
-    for line in reader.lines() {
-        let line = line?;
-        let Some((id_str, raw_path)) = line.trim().split_once(';') else {
-            continue;
-        };
-        let candidate = raw_path
-            .trim()
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .to_ascii_lowercase();
-        if candidate == target
-            && let Ok(id) = id_str.trim().parse::<u32>()
-        {
-            return Ok(id);
-        }
-    }
-    let mut err = CliError::new(
-        ExitCode::CapabilityOrEnv,
-        format!("CASC path not found in listfile: {casc_path:?}"),
-    );
-    err.hints.push(
-        "Run `lycheedev data listfile --query <substring>` to inspect matching CASC paths and FileDataIDs."
-            .into(),
-    );
-    Err(err)
-}
-
-#[derive(Deserialize)]
-struct GitHubTree {
-    tree: Vec<GitHubTreeEntry>,
-}
-
-#[derive(Deserialize)]
-struct GitHubTreeEntry {
-    path: String,
-}
-
-/// Resolve (or download & cache) a WoWDBDefs `.dbd` file for `table_name`.
-pub(crate) async fn ensure_dbd(table_name: &str) -> Result<PathBuf> {
-    let stem = table_name
-        .trim()
-        .trim_end_matches(".dbd")
-        .trim_end_matches(".DBD")
-        .trim_end_matches(".db2")
-        .trim_end_matches(".DB2");
-    if stem.is_empty() {
-        return Err(CliError::args("DB2 table name cannot be empty"));
-    }
-    let key = stem.to_ascii_lowercase();
-
-    // 1. Check optional local WoWDBDefs override directory.
-    if let Some(local_dir) = non_empty_env("LYCHEEDEV_DBD_DIR")
-        && let Some(found) = find_dbd_in_dir(Path::new(&local_dir), &key)
-    {
-        return Ok(found);
-    }
-
-    // 2. Check cached `<cache_dir>/dbd/` first (zero network I/O).
-    let dir = cache_root()?.join("dbd");
-    if let Some(found) = find_dbd_in_dir(&dir, &key) {
-        return Ok(found);
-    }
-
-    fs::create_dir_all(&dir)?;
-
-    // 3. Look up exact case-sensitive filename in `<cache_dir>/dbd/index.json` (or fetch once).
-    let exact_filename = match dbd_index(&dir).await {
-        Ok(index) => index.get(&key).cloned(),
-        Err(_) => None,
-    };
-
-    let candidates: Vec<String> = match exact_filename {
-        Some(name) => vec![name],
-        None => {
-            // Fallback when GitHub tree API is unavailable/rate-limited: probe supplied casing.
-            let mut list = vec![format!("{stem}.dbd")];
-            let mut chars = stem.chars();
-            if let Some(first) = chars.next() {
-                let cap = format!("{}{}.dbd", first.to_ascii_uppercase(), chars.as_str());
-                if cap != list[0] {
-                    list.push(cap);
-                }
-            }
-            list
-        }
-    };
-
-    let mut last_err = None;
-    for filename in candidates {
-        let url = format!("{DBD_RAW_BASE}/{filename}");
-        match download_bytes(&url, 16 << 20).await {
-            Ok(bytes) => {
-                let target = dir.join(&filename);
-                replace_output(&target, |writer| writer.write_all(&bytes))?;
-                return Ok(target);
-            }
-            Err(err) => last_err = Some(err),
-        }
-    }
-
-    let mut err = last_err.unwrap_or_else(|| {
-        CliError::new(
-            ExitCode::CapabilityOrEnv,
-            format!("could not locate WoWDBDefs definition for {table_name:?}"),
-        )
-    });
-    err.hints.push(
-        "Pass `--dbd <path-or-dir>` or set `LYCHEEDEV_DBD_DIR` to use local WoWDBDefs files."
-            .into(),
-    );
-    Err(err)
-}
-
-fn find_dbd_in_dir(dir: &Path, lower_stem: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("dbd"))
-            && path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case(lower_stem))
-        {
-            return Some(path);
-        }
-    }
-    None
-}
-
-async fn dbd_index(dir: &Path) -> Result<BTreeMap<String, String>> {
-    let index_path = dir.join("index.json");
-    if let Ok(bytes) = fs::read(&index_path)
-        && let Ok(map) = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)
-        && !map.is_empty()
-    {
-        return Ok(map);
-    }
-    let bytes = download_bytes(DBD_TREE_API, 32 << 20).await?;
-    let tree: GitHubTree = serde_json::from_slice(&bytes)
-        .map_err(|error| CliError::protocol(format!("invalid WoWDBDefs tree JSON: {error}")))?;
-    let mut map = BTreeMap::new();
-    for entry in tree.tree {
-        if let Some(filename) = entry.path.strip_prefix("definitions/")
-            && !filename.contains('/')
-            && let Some(stem) = filename
-                .strip_suffix(".dbd")
-                .or_else(|| filename.strip_suffix(".DBD"))
-        {
-            map.insert(stem.to_ascii_lowercase(), filename.to_owned());
-        }
-    }
-    if !map.is_empty()
-        && let Ok(encoded) = serde_json::to_vec(&map)
-    {
-        let _ = replace_output(&index_path, |writer| writer.write_all(&encoded));
-    }
-    Ok(map)
-}
-
 /// Extract referenced DB2 table names from a read-only SQL query.
 ///
 /// Strips `static.` / `effective.` schema prefixes, skips `meta.*` virtual metadata tables,
@@ -1689,36 +1225,6 @@ pub(crate) fn sql_references_meta_tables(sql: &str) -> bool {
         }
     }
     false
-}
-
-/// Return known DB2 table names from the managed listfile index (or local DBD cache fallback).
-pub(crate) async fn known_db2_table_names() -> Vec<String> {
-    if let Ok(map) = db2_file_id_map().await
-        && !map.is_empty()
-    {
-        return map.into_keys().collect();
-    }
-    let mut names = BTreeSet::new();
-    for dir in non_empty_env("LYCHEEDEV_DBD_DIR")
-        .map(PathBuf::from)
-        .into_iter()
-        .chain(cache_root().ok().map(|p| p.join("dbd")))
-    {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dbd"))
-                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                {
-                    names.insert(stem.to_ascii_lowercase());
-                }
-            }
-        }
-    }
-    names.into_iter().collect()
 }
 
 fn parse_table_ref(tokens: &[SqlToken], index: usize) -> Option<(Option<String>, String, usize)> {
@@ -1968,7 +1474,7 @@ mod tests {
         keyset
             .add("0123456789ABCDEF", "11111111111111111111111111111111")
             .unwrap();
-        let added = merge_wow_text_into(
+        let added = lychee_data::remote::merge_wow_text_into(
             &mut keyset,
             "# comment\n0123456789ABCDEF 22222222222222222222222222222222\nFEDCBA9876543210 33333333333333333333333333333333\n",
         );

@@ -1,14 +1,16 @@
 //! Regional Blizzard version discovery and authenticated CDN range reads.
 
 use crate::binary::{array, hex, hex_string, product, u32};
+use crate::http::{HostPool, HttpClient, read_body_bounded, remember_host_error, require_network};
 use crate::{
     Error, Result, blte,
     casc::{BuildConfig, BuildInfo, ByteSource, Key, Locale, checked_config, config_fields},
 };
 use bytes::Bytes;
 use futures::{StreamExt, stream};
+use lychee_core::{read_bounded, reject_symlink_or_reparse};
 use md5::{Digest, Md5};
-use reqwest::{Client, StatusCode, header};
+use reqwest::{StatusCode, header};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -29,10 +31,6 @@ const FULL_INDEX_MAX: usize = 1 << 20;
 const INDEX_MAX: usize = 1 << 30;
 const LOOSE_CHUNK_BYTES: usize = 4 << 20;
 const LOOSE_CONCURRENCY: usize = 8;
-const PENALTY_TRANSIENT: u32 = 10;
-const PENALTY_TRANSIENT_CAP: u32 = 50;
-const PENALTY_FORBIDDEN: u32 = 100;
-
 /// Regional identity for version and distribution manifests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -72,15 +70,12 @@ struct CachedIndex {
     full: Option<Bytes>,
 }
 
-static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Exact configured product and regional CDN route.
 #[derive(Debug)]
 pub struct Cdn {
-    client: Client,
+    client: HttpClient,
     info: BuildInfo,
-    bases: Vec<String>,
-    host_penalties: Vec<AtomicU32>,
+    hosts: HostPool,
     archives: Vec<Key>,
     archive_group: Option<Key>,
     archive_group_unavailable: AtomicBool,
@@ -121,22 +116,22 @@ impl Cdn {
             return Err(Error::Invalid("CDN product"));
         }
         let client = client()?;
-        let route_file = cache_dir
-            .as_ref()
-            .map(|dir| dir.join("routes").join(region.code()).join(product));
+        let route_file = Path::new("routes").join(region.code()).join(product);
         let route_doc = async {
             match manifest_document(&client, region, product, "cdns").await {
                 Ok(bytes) => Ok((bytes, true)),
                 Err(error) if build_key.is_some() && cdn_key.is_some() => {
-                    let path = route_file.as_ref().ok_or(error)?;
-                    let bytes = read_bounded(path, 1 << 20).map_err(|e| {
-                        if matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
-                        {
-                            Error::Missing(format!("cached {} {product} CDN route", region.code()))
-                        } else {
-                            e
-                        }
-                    })?;
+                    let dir = cache_dir.as_deref().ok_or(error)?;
+                    let bytes =
+                        read_cache_blob(dir, &route_file, 1 << 20).map_err(|e| match e {
+                            Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                Error::Missing(format!(
+                                    "cached {} {product} CDN route",
+                                    region.code()
+                                ))
+                            }
+                            other => other,
+                        })?;
                     Ok((bytes, false))
                 }
                 Err(error) => Err(error),
@@ -171,11 +166,12 @@ impl Cdn {
                 .collect(),
             default_locale: Locale::from_region(region.code()),
         };
-        let source = Self::open_with_cache(info, cache_dir).await?;
+        let source = Self::open_with_client(info, cache_dir, client).await?;
         if build_key.is_some() || cdn_key.is_some() {
             source.build_config().await?;
         }
-        if fresh && let Some(path) = route_file {
+        if fresh && let Some(dir) = source.cache_dir() {
+            let path = checked_cache_path(dir, &route_file)?;
             fs::create_dir_all(path.parent().expect("regional route directory"))?;
             lychee_core::replace_output(&path, |w| w.write_all(&document))?;
         }
@@ -189,6 +185,14 @@ impl Cdn {
 
     /// Open a route with fixed build and CDN digest references and an optional disk cache directory.
     pub async fn open_with_cache(info: BuildInfo, cache_dir: Option<PathBuf>) -> Result<Self> {
+        Self::open_with_client(info, cache_dir, client()?).await
+    }
+
+    async fn open_with_client(
+        info: BuildInfo,
+        cache_dir: Option<PathBuf>,
+        client: HttpClient,
+    ) -> Result<Self> {
         if info.cdn_path.split('/').any(|part| {
             part.is_empty()
                 || !part
@@ -211,12 +215,10 @@ impl Cdn {
         if bases.is_empty() {
             return Err(Error::Missing("CDN hosts".into()));
         }
-        let host_penalties = (0..bases.len()).map(|_| AtomicU32::new(0)).collect();
         let mut out = Self {
-            client: client()?,
+            client,
             info,
-            bases,
-            host_penalties,
+            hosts: HostPool::new(bases),
             archives: Vec::new(),
             archive_group: None,
             archive_group_unavailable: AtomicBool::new(false),
@@ -261,109 +263,44 @@ impl Cdn {
         BuildConfig::parse(&self.config(self.info.build_key).await?)
     }
 
-    fn cache_path(&self, class: &str, key: Key, suffix: &str) -> Option<PathBuf> {
-        let dir = self.cache_dir.as_ref()?;
-        Some(dir.join(blob_path(class, key, suffix)))
-    }
-
     fn cache_read(&self, class: &str, key: Key, suffix: &str, max: usize) -> Result<Option<Bytes>> {
-        let Some(path) = self.cache_path(class, key, suffix) else {
+        let Some(root) = &self.cache_dir else {
             return Ok(None);
         };
-        match read_bounded(&path, max as u64) {
+        match read_cache_blob(root, &blob_path(class, key, suffix), max) {
             Ok(bytes) => Ok(Some(bytes)),
-            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
     fn cache_remove(&self, class: &str, key: Key, suffix: &str) {
-        if let Some(path) = self.cache_path(class, key, suffix) {
-            let _ = fs::remove_file(path);
+        if let Some(root) = &self.cache_dir {
+            let relative = blob_path(class, key, suffix);
+            if let Ok(path) = checked_cache_path(root, &relative) {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 
     fn cache_write(&self, class: &str, key: Key, suffix: &str, bytes: &[u8]) {
-        let Some(path) = self.cache_path(class, key, suffix) else {
+        let Some(root) = &self.cache_dir else { return };
+        let Ok(path) = checked_cache_path(root, &blob_path(class, key, suffix)) else {
             return;
         };
-        let Some(parent) = path.parent() else {
-            return;
-        };
-        if fs::create_dir_all(parent).is_err() {
-            return;
-        }
-        let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(
-            "{}.{}.{}.tmp",
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("blob"),
-            std::process::id(),
-            seq
-        ));
-        if fs::write(&tmp, bytes).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return;
-        }
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
+        if let Some(parent) = path.parent()
+            && fs::create_dir_all(parent).is_ok()
+        {
+            let _ = lychee_core::replace_output(&path, |w| w.write_all(bytes));
         }
     }
 
-    fn ordered_bases(&self) -> Vec<(usize, &str)> {
-        let mut order: Vec<(usize, u32)> = self
-            .host_penalties
-            .iter()
-            .enumerate()
-            .map(|(idx, penalty)| (idx, penalty.load(Ordering::Relaxed)))
-            .collect();
-        order.sort_by_key(|&(idx, penalty)| (penalty, idx));
-        order
-            .into_iter()
-            .map(|(idx, _)| (idx, self.bases[idx].as_str()))
-            .collect()
-    }
-
-    fn is_forbidden_host(&self, idx: usize) -> bool {
-        self.host_penalties
-            .get(idx)
-            .is_some_and(|penalty| penalty.load(Ordering::Relaxed) >= PENALTY_FORBIDDEN)
-    }
-
-    fn demote_transient(&self, idx: usize) {
-        if let Some(penalty) = self.host_penalties.get(idx) {
-            let _ = penalty.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                if current >= PENALTY_FORBIDDEN {
-                    Some(current)
-                } else {
-                    Some(
-                        current
-                            .saturating_add(PENALTY_TRANSIENT)
-                            .min(PENALTY_TRANSIENT_CAP),
-                    )
-                }
-            });
-        }
-    }
-
-    fn demote_forbidden(&self, idx: usize) {
-        if let Some(penalty) = self.host_penalties.get(idx) {
-            penalty.fetch_max(PENALTY_FORBIDDEN, Ordering::Relaxed);
-        }
-    }
-
-    fn record_host_error(&self, idx: usize, error: &Error) {
-        match error {
-            Error::Http(err)
-                if matches!(
-                    err.status(),
-                    Some(StatusCode::FORBIDDEN | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS)
-                ) =>
-            {
-                self.demote_forbidden(idx);
+    async fn fetch_cdn_object(&self, url: &str, max: usize) -> Result<Bytes> {
+        match self.client.get_bytes(url, max).await {
+            Err(Error::Http(e)) if e.status() == Some(StatusCode::NOT_FOUND) => {
+                Err(Error::Missing(url.into()))
             }
-            _ => self.demote_transient(idx),
+            result => result,
         }
     }
 
@@ -371,49 +308,27 @@ impl Cdn {
         if let Some(cached) = self.cache_read("config", key, "", CONFIG_MAX)? {
             match checked_config(&cached, key) {
                 Ok(()) => return Ok(cached),
-                Err(error) if offline() => return Err(error),
+                Err(error) if lychee_core::is_offline() => return Err(error),
                 Err(_) => {}
             }
             self.cache_remove("config", key, "");
         }
-        require_network()?;
-        let mut last = Error::Missing("CDN config".into());
-        let mut saw_not_found = false;
-        for (idx, base) in self.ordered_bases() {
-            if saw_not_found && self.is_forbidden_host(idx) {
-                continue;
-            }
-            match get(
-                &self.client,
-                &object_url(base, "config", key, ""),
-                CONFIG_MAX,
-            )
-            .await
-            {
-                Ok(bytes) => match checked_config(&bytes, key) {
-                    Ok(()) => {
-                        self.cache_write("config", key, "", &bytes);
-                        return Ok(bytes);
-                    }
-                    Err(error) => {
-                        self.demote_transient(idx);
-                        remember_host_error(&mut last, error);
-                    }
+        let bytes = self
+            .hosts
+            .try_hosts(
+                "CDN config".into(),
+                |_| false,
+                |base| async move {
+                    let bytes = self
+                        .fetch_cdn_object(&object_url(base, "config", key, ""), CONFIG_MAX)
+                        .await?;
+                    checked_config(&bytes, key)?;
+                    Ok(bytes)
                 },
-                Err(Error::Missing(_)) => {
-                    saw_not_found = true;
-                }
-                Err(error) => {
-                    self.record_host_error(idx, &error);
-                    remember_host_error(&mut last, error);
-                }
-            }
-        }
-        if saw_not_found && is_forbidden(&last) {
-            Err(Error::Missing("CDN config".into()))
-        } else {
-            Err(last)
-        }
+            )
+            .await?;
+        self.cache_write("config", key, "", &bytes);
+        Ok(bytes)
     }
 
     async fn loose(&self, key: Key, max: usize) -> Result<Option<Bytes>> {
@@ -488,116 +403,71 @@ impl Cdn {
             .and_then(|end| end.checked_sub(1))
             .filter(|&end| end >= offset)
             .ok_or(Error::Invalid("CDN range extent"))?;
-        let mut last = Error::Missing(format!("CDN object {}", hex_string(&key)));
-        let mut saw_not_found = false;
-        for (idx, base) in self.ordered_bases() {
-            if saw_not_found && self.is_forbidden_host(idx) {
-                continue;
-            }
-            let response = self
-                .client
-                .get(object_url(base, "data", key, suffix))
-                .header(header::RANGE, format!("bytes={offset}-{end}"))
-                .send()
-                .await;
-            let response = match response.and_then(reqwest::Response::error_for_status) {
-                Ok(response) => response,
-                Err(error) => {
-                    if error.status() == Some(StatusCode::NOT_FOUND) {
-                        saw_not_found = true;
-                    } else {
-                        let wrapped = Error::from(error);
-                        self.record_host_error(idx, &wrapped);
-                        remember_host_error(&mut last, wrapped);
+        self.hosts
+            .try_hosts(
+                format!("CDN object {}", hex_string(&key)),
+                |e| matches!(e, Error::Invalid("CDN Content-Range mismatch")),
+                |base| async move {
+                    let url = object_url(base, "data", key, suffix);
+                    let response = self
+                        .client
+                        .request(&url)?
+                        .header(header::RANGE, format!("bytes={offset}-{end}"))
+                        .send()
+                        .await?;
+                    if response.status() == StatusCode::NOT_FOUND {
+                        return Err(Error::Missing(url));
                     }
-                    continue;
-                }
-            };
-            if response.status() != StatusCode::PARTIAL_CONTENT {
-                self.demote_transient(idx);
-                last = Error::Invalid("CDN range status");
-                continue;
-            }
-            let Some(range) = response
-                .headers()
-                .get(header::CONTENT_RANGE)
-                .and_then(|s| s.to_str().ok())
-                .and_then(|s| s.strip_prefix("bytes "))
-                .and_then(|s| s.split_once('/'))
-            else {
-                self.demote_transient(idx);
-                last = Error::Invalid("CDN Content-Range");
-                continue;
-            };
-            let Some((start, stop)) = range.0.split_once('-') else {
-                self.demote_transient(idx);
-                last = Error::Invalid("CDN Content-Range");
-                continue;
-            };
-            let Ok(length) = range.1.parse::<usize>() else {
-                self.demote_transient(idx);
-                last = Error::Invalid("CDN Content-Range length");
-                continue;
-            };
-            if start.parse() != Ok(offset)
-                || stop.parse() != Ok(end)
-                || length <= end
-                || total.is_some_and(|declared| declared != length)
-            {
-                return Err(Error::Invalid("CDN Content-Range mismatch"));
-            }
-            let bytes = match body(response, size).await {
-                Ok(bytes) if bytes.len() == size => bytes,
-                Ok(_) => {
-                    self.demote_transient(idx);
-                    last = Error::Invalid("CDN range body length");
-                    continue;
-                }
-                Err(error) => {
-                    self.record_host_error(idx, &error);
-                    remember_host_error(&mut last, error);
-                    continue;
-                }
-            };
-            return Ok((bytes, length));
-        }
-        if saw_not_found && is_forbidden(&last) {
-            Err(Error::Missing(format!("CDN object {}", hex_string(&key))))
-        } else {
-            Err(last)
-        }
+                    let response = response.error_for_status()?;
+                    if response.status() != StatusCode::PARTIAL_CONTENT {
+                        return Err(Error::Invalid("CDN range status"));
+                    }
+                    let range = response
+                        .headers()
+                        .get(header::CONTENT_RANGE)
+                        .and_then(|s| s.to_str().ok())
+                        .and_then(|s| s.strip_prefix("bytes "))
+                        .and_then(|s| s.split_once('/'))
+                        .ok_or(Error::Invalid("CDN Content-Range"))?;
+                    let (start, stop) = range
+                        .0
+                        .split_once('-')
+                        .ok_or(Error::Invalid("CDN Content-Range"))?;
+                    let length = range
+                        .1
+                        .parse::<usize>()
+                        .map_err(|_| Error::Invalid("CDN Content-Range length"))?;
+                    if start.parse() != Ok(offset)
+                        || stop.parse() != Ok(end)
+                        || length <= end
+                        || total.is_some_and(|declared| declared != length)
+                    {
+                        return Err(Error::Invalid("CDN Content-Range mismatch"));
+                    }
+                    let bytes = read_body_bounded(response, size).await?;
+                    if bytes.len() != size {
+                        return Err(Error::Invalid("CDN range body length"));
+                    }
+                    Ok((bytes, length))
+                },
+            )
+            .await
     }
 
     async fn fetch_full_index(&self, index: Key) -> Result<Bytes> {
-        let mut last = Error::Missing(format!("CDN index {}", hex_string(&index)));
-        let mut saw_not_found = false;
-        for (idx, base) in self.ordered_bases() {
-            if saw_not_found && self.is_forbidden_host(idx) {
-                continue;
-            }
-            match get(
-                &self.client,
-                &object_url(base, "data", index, ".index"),
-                FULL_INDEX_MAX,
+        self.hosts
+            .try_hosts(
+                format!("CDN index {}", hex_string(&index)),
+                |e| matches!(e, Error::Limit(_)),
+                |base| async move {
+                    self.fetch_cdn_object(
+                        &object_url(base, "data", index, ".index"),
+                        FULL_INDEX_MAX,
+                    )
+                    .await
+                },
             )
             .await
-            {
-                Ok(bytes) => return Ok(bytes),
-                Err(Error::Limit(what)) => return Err(Error::Limit(what)),
-                Err(Error::Missing(_)) => {
-                    saw_not_found = true;
-                }
-                Err(error) => {
-                    self.record_host_error(idx, &error);
-                    remember_host_error(&mut last, error);
-                }
-            }
-        }
-        if saw_not_found && is_forbidden(&last) {
-            Err(Error::Missing(format!("CDN index {}", hex_string(&index))))
-        } else {
-            Err(last)
-        }
     }
 
     async fn index_meta(
@@ -997,30 +867,16 @@ fn resolve_version(
     Ok((build, cdn, label.to_owned()))
 }
 
-fn is_forbidden(error: &Error) -> bool {
-    matches!(error, Error::Http(e) if matches!(e.status(), Some(StatusCode::FORBIDDEN | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS)))
-}
-
-fn remember_host_error(last: &mut Error, error: Error) {
-    if matches!(last, Error::Missing(_))
-        || (!matches!(last, Error::Invalid(_)) && !is_forbidden(&error))
-    {
-        *last = error;
+/// Parse the canonical 32 hexadecimal digits of a CASC key.
+pub fn parse_key(text: &str) -> Result<Key> {
+    if !text.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(Error::Invalid("hexadecimal digit"));
     }
+    hex(text)
 }
 
-fn read_bounded(path: &Path, limit: u64) -> Result<Bytes> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(Error::Limit("CDN cache object size"));
-    }
-    Ok(bytes.into())
-}
-
-fn blob_path(class: &str, key: Key, suffix: &str) -> PathBuf {
+/// Relative sharded cache path, including any index part suffix.
+pub fn blob_path(class: &str, key: Key, suffix: &str) -> PathBuf {
     let hash = hex_string(&key);
     Path::new(class)
         .join(&hash[..2])
@@ -1038,16 +894,16 @@ pub fn collect_cached_build_keys(
     cdn_key: Key,
 ) -> Result<BTreeSet<PathBuf>> {
     for class in ["config", "index", "data"] {
-        match fs::symlink_metadata(dir.join(class)) {
-            Ok(metadata) => reject_cache_link(&metadata)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        match cache_metadata(&dir.join(class)) {
+            Ok(_) => (),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     let mut keep = BTreeSet::new();
     let mut config = |key| -> Result<Bytes> {
         let path = blob_path("config", key, "");
-        let bytes = read_cache_blob(dir, &path, CONFIG_MAX as u64)?;
+        let bytes = read_cache_blob(dir, &path, CONFIG_MAX)?;
         checked_config(&bytes, key)?;
         keep.insert(path);
         Ok(bytes)
@@ -1106,28 +962,36 @@ pub fn collect_cached_build_keys(
     Ok(keep)
 }
 
-fn reject_cache_link(metadata: &fs::Metadata) -> Result<()> {
-    #[cfg(windows)]
-    let linked = {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
-    };
-    #[cfg(not(windows))]
-    let linked = metadata.file_type().is_symlink();
-    if linked {
-        Err(Error::Invalid("linked CDN cache entry"))
-    } else {
-        Ok(())
-    }
+fn cache_metadata(path: &Path) -> Result<fs::Metadata> {
+    reject_symlink_or_reparse(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidData => Error::Invalid("linked CDN cache entry"),
+        _ => e.into(),
+    })
 }
 
-fn read_cache_blob(dir: &Path, relative: &Path, limit: u64) -> Result<Bytes> {
+fn checked_cache_path(dir: &Path, relative: &Path) -> Result<PathBuf> {
     let mut path = dir.to_owned();
-    for component in relative.components() {
-        path.push(component);
-        reject_cache_link(&fs::symlink_metadata(&path)?)?;
+    for component in std::iter::once(None).chain(relative.components().map(Some)) {
+        if let Some(component) = component {
+            path.push(component);
+        }
+        match cache_metadata(&path) {
+            Ok(_) => (),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
     }
+    Ok(path)
+}
+
+fn read_cache_blob(dir: &Path, relative: &Path, limit: usize) -> Result<Bytes> {
+    let path = checked_cache_path(dir, relative)?;
     read_bounded(&path, limit)
+        .map(Bytes::from)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidData => Error::Limit("CDN cache object size"),
+            _ => e.into(),
+        })
 }
 
 fn visit_cached_blobs(
@@ -1145,8 +1009,7 @@ fn visit_cached_blobs(
         for entry in entries {
             let entry = entry?;
             nonempty = true;
-            let metadata = entry.metadata()?;
-            reject_cache_link(&metadata)?;
+            let metadata = cache_metadata(&entry.path())?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             let ty = metadata.file_type();
@@ -1165,19 +1028,8 @@ fn visit_cached_blobs(
     Ok(nonempty)
 }
 
-fn offline() -> bool {
-    std::env::var_os("LYCHEEDEV_OFFLINE").as_deref() == Some(std::ffi::OsStr::new("1"))
-}
-
-fn require_network() -> Result<()> {
-    if offline() {
-        return Err(Error::Missing("CDN offline cache entry".into()));
-    }
-    Ok(())
-}
-
 async fn manifest_document(
-    client: &Client,
+    client: &HttpClient,
     region: Region,
     product: &str,
     doc: &'static str,
@@ -1188,7 +1040,10 @@ async fn manifest_document(
         format!("https://{host}"),
         format!("https://{host}/v2/products"),
     ] {
-        if let Ok(bytes) = get(client, &format!("{base}/{product}/{doc}"), 1 << 20).await {
+        if let Ok(bytes) = client
+            .get_bytes(&format!("{base}/{product}/{doc}"), 1 << 20)
+            .await
+        {
             return Ok(bytes);
         }
     }
@@ -1198,11 +1053,8 @@ async fn manifest_document(
         .map_err(|_| Error::Invalid("Ribbit task"))?
 }
 
-fn client() -> Result<Client> {
-    Ok(Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(15))
-        .build()?)
+fn client() -> Result<HttpClient> {
+    HttpClient::new(Duration::from_secs(10), Duration::from_secs(15))
 }
 
 fn object_url(base: &str, class: &str, key: Key, suffix: &str) -> String {
@@ -1212,44 +1064,6 @@ fn object_url(base: &str, class: &str, key: Key, suffix: &str) -> String {
         &hash[..2],
         &hash[2..4]
     )
-}
-
-async fn get(client: &Client, url: &str, max: usize) -> Result<Bytes> {
-    let response = client.get(url).send().await?;
-    if response.status() == StatusCode::NOT_FOUND {
-        return Err(Error::Missing(url.into()));
-    }
-    body(response.error_for_status()?, max).await
-}
-
-async fn body(mut response: reqwest::Response, max: usize) -> Result<Bytes> {
-    let content_length = response.content_length();
-    if content_length.is_some_and(|len| len > max as u64) {
-        return Err(Error::Limit("CDN response bytes"));
-    }
-    let Some(first) = response.chunk().await? else {
-        return Ok(Bytes::new());
-    };
-    if first.len() > max {
-        return Err(Error::Limit("CDN response bytes"));
-    }
-    let Some(second) = response.chunk().await? else {
-        return Ok(first);
-    };
-    if second.len() > max - first.len() {
-        return Err(Error::Limit("CDN response bytes"));
-    }
-    let hint = content_length.unwrap_or_default() as usize;
-    let mut bytes = Vec::with_capacity(hint.max(first.len() + second.len()));
-    bytes.extend_from_slice(&first);
-    bytes.extend_from_slice(&second);
-    while let Some(chunk) = response.chunk().await? {
-        if chunk.len() > max - bytes.len() {
-            return Err(Error::Limit("CDN response bytes"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(Bytes::from(bytes))
 }
 
 fn manifest<'a>(
@@ -1717,8 +1531,7 @@ mod tests {
                 cdn_hosts: vec!["level3.blizzard.com".into(), "us.cdn.blizzard.com".into()],
                 default_locale: Some(Locale::EnUs),
             },
-            bases: vec![bad_base, good_base],
-            host_penalties: vec![AtomicU32::new(0), AtomicU32::new(0)],
+            hosts: HostPool::new(vec![bad_base, good_base.clone()]),
             archives: vec![archive_key],
             archive_group: Some(archive_group_key),
             archive_group_unavailable: AtomicBool::new(false),
@@ -1761,8 +1574,7 @@ mod tests {
                 http_response("200 OK", b"corrupt config", None)
             }
         });
-        cdn.bases.insert(0, corrupt_base);
-        cdn.host_penalties.insert(0, AtomicU32::new(0));
+        cdn.hosts = HostPool::new(vec![corrupt_base, good_base]);
         assert!(matches!(
             cdn.config([9; 16]).await,
             Err(Error::Invalid("CASC config content checksum"))
@@ -1827,8 +1639,7 @@ mod tests {
                 cdn_hosts: vec!["level3.blizzard.com".into(), "us.cdn.blizzard.com".into()],
                 default_locale: Some(Locale::EnUs),
             },
-            bases: vec![flaky_base, good_base],
-            host_penalties: vec![AtomicU32::new(0), AtomicU32::new(0)],
+            hosts: HostPool::new(vec![flaky_base, good_base]),
             archives: Vec::new(),
             archive_group: None,
             archive_group_unavailable: AtomicBool::new(false),
@@ -1875,8 +1686,7 @@ mod tests {
                 cdn_hosts: vec!["us.cdn.blizzard.com".into()],
                 default_locale: Some(Locale::EnUs),
             },
-            bases: vec![base],
-            host_penalties: vec![AtomicU32::new(0)],
+            hosts: HostPool::new(vec![base]),
             archives: Vec::new(),
             archive_group: None,
             archive_group_unavailable: AtomicBool::new(false),
