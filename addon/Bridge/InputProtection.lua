@@ -5,12 +5,15 @@ local _, ns = ...
 local frame, active, unavailable, activeBindings
 local function release(token, reason)
     if not active or active ~= token then return false end
-    local prior=active;active=nil;activeBindings=nil
-    if prior.timer then pcall(prior.timer.Cancel,prior.timer) end
-    frame:Hide();frame:UnregisterAllEvents();frame:SetScript("OnEvent",nil)
+    local prior=active
+    frame:Hide()
+    active=nil;activeBindings=nil
+    local timerCancelled=true
+    if prior.timer then timerCancelled=pcall(prior.timer.Cancel,prior.timer) end
+    frame:UnregisterAllEvents();frame:SetScript("OnEvent",nil)
     if ns.ActivityView then pcall(ns.ActivityView.Receiving,false) end
     if reason and prior.interrupted then prior.interrupted(reason) end
-    return true
+    return timerCancelled
 end
 ns.InputProtection={
     Acquire=function(seconds, interrupted, transport)

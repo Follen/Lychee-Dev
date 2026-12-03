@@ -196,6 +196,7 @@ ns.L = {
     RELOAD_LATER = "稍后",
     EXPORT_EMPTY = "没有可落盘的内容。",
     EXPORT_TOO_LARGE = "内容超过 16MB，无法写入落盘队列。",
+    EXPORT_QUEUE_FULL = "受保护的记录已占满队列，请先保存记录。",
     EXPORT_DATABASE_UNAVAILABLE = "数据库尚未初始化。",
     EXPORT_DATABASE_NEWER = "已保存的落盘数据来自更新版本，已停用新的落盘写入。",
     EXPORT_FAILED = "内容落盘失败。",

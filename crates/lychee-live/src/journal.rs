@@ -46,6 +46,9 @@ pub struct JournalEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_sent_code: Option<NotSentCode>,
     pub cleanup_error: Option<String>,
+    /// False when desktop key release failed after all cleanup attempts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources_released: Option<bool>,
     request_digest: String,
     pub(crate) slot: Option<PublishedSlot>,
     #[serde(default)]
@@ -212,6 +215,7 @@ impl Journal {
                 reason: None,
                 not_sent_code: None,
                 cleanup_error: None,
+                resources_released: None,
                 request_digest: digest,
                 slot: None,
                 reload: request.operation == Operation::Reload,
@@ -280,6 +284,42 @@ impl Journal {
         self.save()
     }
 
+    pub(crate) fn record_send(&mut self, ticket: &Token, result: io::Result<()>) -> io::Result<()> {
+        match result {
+            Ok(()) => self.transition(ticket, IntentState::Submitted, None),
+            Err(error) => {
+                if crate::desktop::key_release_failed(&error) {
+                    self.entry_mut(ticket)?.resources_released = Some(false);
+                }
+                self.transition(ticket, IntentState::Uncertain, Some(error.to_string()))
+            }
+        }
+    }
+
+    pub(crate) fn settle_dead_runtime(
+        &mut self,
+        retire: impl Fn(&PublishedSlot) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut changed = false;
+        for entry in self.data.entries.values_mut() {
+            if entry.state.in_flight() {
+                entry.state = IntentState::Expired;
+                entry.reason = Some("original client exited; execution outcome unknown".into());
+                changed = true;
+            }
+            if let Some(slot) = &entry.slot {
+                retire(slot)?;
+                entry.slot = None;
+                entry.cleanup_error = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish_reload(&mut self, ticket: &Token, runtime: Token) -> io::Result<()> {
         self.entry_mut(ticket)?.receipt = None;
         self.entry_mut(ticket)?.recovery_evidence =
@@ -318,22 +358,6 @@ impl Journal {
     fn save(&self) -> io::Result<()> {
         atomic_write(&self.path, &serde_json::to_vec(&self.data)?)
     }
-}
-
-/// Read slot ownership from the original journal without changing its state.
-pub(crate) fn owned_slots(path: &Path, connection: &Connection) -> io::Result<Vec<PublishedSlot>> {
-    let Some(snapshot) = read_json::<Snapshot>(&path.join("journal.json"), 128 * 1024 * 1024)?
-    else {
-        return Ok(Vec::new());
-    };
-    if &snapshot.connection != connection {
-        return Err(invalid("journal connection identity mismatch"));
-    }
-    Ok(snapshot
-        .entries
-        .into_values()
-        .filter_map(|entry| entry.slot)
-        .collect())
 }
 
 pub(crate) fn exclusive(path: &Path) -> io::Result<File> {

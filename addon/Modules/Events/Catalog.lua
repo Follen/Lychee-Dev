@@ -8,7 +8,7 @@ local ADDON_NAME, ns = ...
 -- (EventCatalogData_<product>); the runtime client gate's product selects the
 -- table here at load time. An unknown client has no catalog, which surfaces as
 -- an empty catalog rather than wrong data.
-local data = type(ns.Client) == "string" and ns["EventCatalogData_" .. ns.Client] or nil
+local data = type(ns.Client) == "string" and ns["EventCatalogData_" .. ns.Client] or {}
 local L = ns.L
 local ALL_INDEX = 0
 local catalog = {}

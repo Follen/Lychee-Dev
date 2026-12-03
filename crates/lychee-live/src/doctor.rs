@@ -3,7 +3,7 @@
 use crate::{
     delivery::{ConnectionLock, ManagedInstallation, VERSION},
     invalid,
-    journal::{IntentState, JournalEntry, owned_slots, read_json},
+    journal::{IntentState, Journal, JournalEntry, read_json},
     memory::{MemoryReader, ScanEvidence, locate_mailbox},
     protocol::{
         AllowedKeyAction, Connection, Diagnostic, SCHEMA, SLOT_COUNT, Token, WindowIdentity,
@@ -809,8 +809,11 @@ fn repair(
                     std::slice::from_ref(&lock.connection.window.installation),
                 )
                 .map_err(io::Error::other)?;
-                for slot in owned_slots(&journal_path, &lock.connection)? {
-                    lease.retire(&slot)?;
+                if journal_path.join("journal.json").try_exists()? {
+                    Journal::open(&journal_path, &lock.connection, true)?
+                        .settle_dead_runtime(|slot| lease.retire(slot))?;
+                } else {
+                    lease.retire_orphans(&lock.connection)?;
                 }
                 lease.remove_lock(&lock)?;
                 report.zombie_lock_cleared = true;

@@ -148,6 +148,7 @@ struct MailboxFixture<'a> {
     sample: RefCell<InputSample>,
     receipt: RefCell<Option<Receipt>>,
     stale: Cell<bool>,
+    receipt_error: Cell<bool>,
     input_reads: Cell<usize>,
 }
 
@@ -158,6 +159,7 @@ impl<'a> MailboxFixture<'a> {
             sample: RefCell::new(sample()),
             receipt: RefCell::new(None),
             stale: Cell::new(false),
+            receipt_error: Cell::new(false),
             input_reads: Cell::new(0),
         }
     }
@@ -198,6 +200,9 @@ impl Mailbox for MailboxFixture<'_> {
         Ok(Some(sample))
     }
     fn receipt(&self, _runtime: &Token, _ticket: &Token) -> io::Result<Option<Receipt>> {
+        if self.receipt_error.get() {
+            return Err(io::Error::other("mailbox unavailable"));
+        }
         Ok(self.receipt.borrow().clone())
     }
     fn bootstrap(&self) -> io::Result<Option<Bootstrap>> {
@@ -725,9 +730,18 @@ fn doctor_checks_disk_and_memory_and_preserves_active_connection_and_report() {
 
 #[test]
 fn bridge_lua_51_exercises_challenge_rotation_and_rings() {
+    run_lua_suite("bridge.lua");
+}
+
+#[test]
+fn bridge_and_workbench_counterexamples_lua_51() {
+    run_lua_suite("counterexamples.lua");
+}
+
+fn run_lua_suite(script: &str) {
     let crate_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let output = Command::new("lua")
-        .arg(crate_path.join("tests/bridge.lua"))
+        .arg(crate_path.join("tests").join(script))
         .arg(crate_path.join("../../addon/Bridge"))
         .output()
         .expect("Lua 5.1 required for offline Bridge tests");
@@ -937,30 +951,103 @@ fn automatic_dead_connection_release_requires_settled_matching_journal() {
 }
 
 #[test]
-fn clearing_a_dead_lock_retires_only_its_published_bytes() {
+fn doctor_settles_dead_runtime_tickets_and_retires_their_slots() {
+    for state in ["sending", "submitted", "uncertain"] {
+        let env = Environment::new();
+        env.install();
+        let mailbox = MailboxFixture::new(&env.input);
+        let request = run(9, 4000);
+        env.channel(&mailbox).submit(&request, &|| false).unwrap();
+        let path = env.project.join("journal.json");
+        let mut snapshot: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        snapshot["entries"][request.ticket.as_str()]["state"] = json!(state);
+        fs::write(&path, snapshot.to_string()).unwrap();
+        assert_eq!(env.installation().slots().unwrap().occupied, [1]);
+        env.discovery.alive.set(false);
+        let repaired = doctor(&env.discovery, &env.request(true));
+        assert!(repaired.zombie_lock_cleared);
+        assert!(env.installation().slots().unwrap().occupied.is_empty());
+        let entry = env
+            .channel(&mailbox)
+            .journal_entry(&request.ticket)
+            .unwrap();
+        assert_eq!(entry.state, IntentState::Expired);
+        assert!(!entry.needs_cleanup() && entry.cleanup_error.is_none());
+        assert_eq!(env.input.events().len(), 6);
+    }
+}
+
+#[test]
+fn doctor_without_journal_retires_only_slots_matching_the_dead_owner() {
     let env = Environment::new();
     env.install();
     let mailbox = MailboxFixture::new(&env.input);
-    let request = run(9, 4000);
-    env.channel(&mailbox).submit(&request, &|| false).unwrap();
-    let original = fs::read(env.project.join("journal.json")).unwrap();
-    assert_eq!(env.installation().slots().unwrap().occupied, [1]);
+    env.channel(&mailbox)
+        .submit(&run(9, 4000), &|| false)
+        .unwrap();
+    let payload = fs::read_to_string(env.payload(1)).unwrap();
+    let foreign = payload
+        .replace("index=1,", "index=2,")
+        .replace(env.connection.owner.as_str(), token(55).as_str());
+    fs::write(env.payload(2), &foreign).unwrap();
+    fs::remove_file(env.project.join("journal.json")).unwrap();
     env.discovery.alive.set(false);
-    let repaired = doctor(&env.discovery, &env.request(true));
-    assert!(repaired.zombie_lock_cleared);
-    assert!(env.installation().slots().unwrap().occupied.is_empty());
+    assert!(doctor(&env.discovery, &env.request(true)).zombie_lock_cleared);
+    assert_eq!(env.installation().slots().unwrap().occupied, [2]);
+    assert_eq!(fs::read_to_string(env.payload(2)).unwrap(), foreign);
+}
+
+#[test]
+fn expired_initial_bind_with_unreadable_receipts_allows_a_new_bind() {
+    let env = Environment::new();
+    env.install();
+    let mailbox = MailboxFixture::new(&env.input);
+    mailbox.sample.borrow_mut().owner.clear();
+    mailbox.sample.borrow_mut().fence = 0;
+    let channel = env.channel(&mailbox);
+    let request = Request {
+        operation: Operation::Bind,
+        ..run(9, 2000)
+    };
+    channel.submit(&request, &|| false).unwrap();
+    mailbox.receipt_error.set(true);
+    assert!(channel.resume(&request.ticket).is_err());
+    env.input.wait(Duration::from_secs(2));
+    let expired = channel.resume(&request.ticket).unwrap();
+    assert_eq!(expired.state, IntentState::Expired);
+    assert!(!expired.needs_cleanup());
+    assert!(expired.reason.unwrap().contains("mailbox unavailable"));
+    let retry = Request {
+        operation: Operation::Bind,
+        ..run(10, 5000)
+    };
     assert_eq!(
-        fs::read(env.project.join("journal.json")).unwrap(),
-        original
-    );
-    assert_eq!(
-        env.channel(&mailbox)
-            .journal_entry(&request.ticket)
-            .unwrap()
-            .state,
+        channel.submit(&retry, &|| false).unwrap().state,
         IntentState::Submitted
     );
-    assert_eq!(env.input.events().len(), 6);
+    assert_eq!(
+        channel.journal_entry(&request.ticket).unwrap().state,
+        IntentState::Expired
+    );
+}
+
+#[test]
+fn desktop_release_failure_survives_successful_addon_readback() {
+    let env = Environment::new();
+    env.install();
+    let mailbox = MailboxFixture::new(&env.input);
+    let channel = env.channel(&mailbox);
+    let request = run(9, 4000);
+    env.input.fail_key_releases(true);
+    let uncertain = channel.submit(&request, &|| false).unwrap();
+    assert_eq!(uncertain.state, IntentState::Uncertain);
+    assert_eq!(uncertain.resources_released, Some(false));
+    mailbox.complete(&request.ticket);
+    let entry = channel.resume(&request.ticket).unwrap();
+    assert_eq!(entry.state, IntentState::Done);
+    assert_eq!(entry.resources_released, Some(false));
+    assert_eq!(channel.journal_entry(&request.ticket).unwrap(), entry);
 }
 
 #[test]
@@ -1010,6 +1097,7 @@ fn replacement_runtime_releases_original_owner_only_after_recovery() {
     let mut fixture = Fixture::new();
     let state = MailboxState {
         runtime: token(5),
+        guid: "Player-2".into(),
         ..state(false)
     };
     fixture.mailbox(ROOT, &sample(), &state, None);
@@ -1183,7 +1271,10 @@ fn cleanup_failure_preserves_report_blocks_next_run_and_unblocks_after_reload() 
         .unwrap()
         .mailbox
         .unwrap();
-    let reload_done = env.channel(&reloaded_mailbox).resume(&reload.ticket).unwrap();
+    let reload_done = env
+        .channel(&reloaded_mailbox)
+        .resume(&reload.ticket)
+        .unwrap();
     assert_eq!(reload_done.state, IntentState::Done);
     assert_eq!(
         reload_done.recovery_evidence,
@@ -1220,8 +1311,7 @@ fn cleanup_failure_preserves_report_blocks_next_run_and_unblocks_after_reload() 
     next_mailbox.sample.borrow_mut().owner = token(6).as_str().into();
     next_mailbox.sample.borrow_mut().next_slot = 1;
     next_mailbox.sample.borrow_mut().next_challenge = token(14);
-    let next_channel =
-        LiveChannel::new(&next_connection, &next_project, &next_mailbox, &env.input);
+    let next_channel = LiveChannel::new(&next_connection, &next_project, &next_mailbox, &env.input);
     let after_reload = run(15, 4000);
     assert_eq!(
         next_channel.submit(&after_reload, &|| false).unwrap().state,
@@ -1292,11 +1382,20 @@ fn doctor_fix_upgrades_outdated_addon_while_preserving_active_connection_and_slo
     let expected_slot1 = fs::read(env.payload(1)).unwrap();
 
     let report = doctor(&env.discovery, &env.request(true));
-    assert!(report.addon_repaired, "outdated addon must be upgraded in place");
-    assert!(report.repaired_slots.is_empty(), "active connection slots must stay untouched");
+    assert!(
+        report.addon_repaired,
+        "outdated addon must be upgraded in place"
+    );
+    assert!(
+        report.repaired_slots.is_empty(),
+        "active connection slots must stay untouched"
+    );
     assert!(!report.zombie_lock_cleared);
     assert!(env.installation().addon_current().unwrap());
     assert_eq!(env.installation().connection_lock().unwrap(), expected_lock);
-    assert_eq!(fs::read(env.project.join("journal.json")).unwrap(), expected_journal);
+    assert_eq!(
+        fs::read(env.project.join("journal.json")).unwrap(),
+        expected_journal
+    );
     assert_eq!(fs::read(env.payload(1)).unwrap(), expected_slot1);
 }

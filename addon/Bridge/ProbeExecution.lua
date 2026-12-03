@@ -15,11 +15,12 @@ ns.ProbeExecution={Run=function(fn,budget,done)
         if not live or not pending or depth>0 then return end
         live=false
         local outcome=pending;pending=nil
-        if timer then pcall(timer.Cancel,timer);timer=nil end
         local clean=true
+        if timer then clean=pcall(timer.Cancel,timer);timer=nil end
         -- Release our lease before user cleanup, even if that cleanup throws.
         if protection then
-            if not pcall(ns.InputProtection.Release,protection) then clean=false end
+            local ok,released=pcall(ns.InputProtection.Release,protection)
+            if not ok or released==false then clean=false end
             protection=nil
         end
         if guardFrame then
@@ -35,6 +36,9 @@ ns.ProbeExecution={Run=function(fn,budget,done)
         finish();return true
     end
     local function checkGuards()
+        if ns.Safety.IsCombatBlocked() then
+            settle(false,"input_combat_lockdown");return nil,"input_combat_lockdown"
+        end
         for _,guard in ipairs(guards) do
             local ok,value=pcall(guard.check)
             if not ok or (issecretvalue and issecretvalue(value)) or value~=true then
@@ -87,12 +91,14 @@ ns.ProbeExecution={Run=function(fn,budget,done)
     end
     function api:ReleaseInput()
         if not protection then return false end
-        local token=protection;protection=nil
-        return ns.InputProtection.Release(token)
+        local released=ns.InputProtection.Release(protection)
+        if released then protection=nil end
+        return released
     end
     function api:IsInputProtected()return protection~=nil end
     function api:Async(seconds)
-        if not live or async or not started or type(seconds)~="number" or seconds<1 or seconds>budget then return nil,"probe_invalid_async_budget" end
+        if not live or async or not started or (issecretvalue and issecretvalue(seconds))
+            or type(seconds)~="number" or seconds~=seconds or seconds<1 or seconds>budget then return nil,"probe_invalid_async_budget" end
         if type(C_Timer)~="table" or type(C_Timer.NewTimer)~="function" then return nil,"probe_async_unavailable" end
         local remaining=seconds-(ns.Compat.MonotonicSeconds()-started)
         if remaining<=0 then return nil,"probe_budget_exhausted" end
@@ -133,7 +139,7 @@ ns.ProbeExecution={Run=function(fn,budget,done)
             elseif type(value)=="string" or type(value)=="number" or type(value)=="boolean" then parts[i]=tostring(value)
             else parts[i]="<unsupported>" end
         end
-        local line=table.concat(parts,"  "):sub(1,32768-logBytes)
+        local line=ns.CaptureWriter.UTF8Prefix(table.concat(parts,"  "),32768-logBytes)
         logs[#logs+1]=line;logBytes=logBytes+#line;return true
     end
     function api:IsCancelled()return not live end

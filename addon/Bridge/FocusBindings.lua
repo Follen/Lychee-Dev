@@ -26,7 +26,7 @@ local function detach()
         if not eligible(attached) then return false end
         if attached:GetScript("OnKeyDown") == wrapper then
             attached:SetScript("OnKeyDown", original)
-            attached:SetPropagateKeyboardInput(propagation)
+            if propagation ~= nil then attached:SetPropagateKeyboardInput(propagation) end
         end
     end
     attached, original, wrapper, propagation = nil, nil, nil, nil
@@ -41,24 +41,28 @@ local function refresh()
     if ownsHandler(editBox) then return true end
     if not detach() or not eligible(editBox) then return false end
     local prior = editBox:GetScript("OnKeyDown")
-    local propagate = editBox:GetPropagateKeyboardInput()
-    if restricted(prior) or restricted(propagate) then return false end
+    if restricted(prior) or restricted(editBox:GetPropagateKeyboardInput()) then return false end
     local function onKeyDown(self, key, ...)
-        if enabled and eligible(self) then
-            self:SetPropagateKeyboardInput(propagate)
+        if enabled and ownsHandler(self) and propagation ~= nil then
+            self:SetPropagateKeyboardInput(propagation)
+            propagation = nil
         end
         if prior then prior(self, key, ...) end
         -- The original handler may change state, so check again before
         -- forwarding our shortcut.
-        if not enabled or not eligible(self) or restricted(key) then return end
+        if not enabled or self ~= focus() or not ownsHandler(self) or restricted(key) then return end
         local chord = ns.Compat.ReceiverChord(key)
         if not chord then return end
         local profile = ns.ReceiverBindings.Current()
         if profile and (chord == profile.wake or chord == profile.reload) then
-            self:SetPropagateKeyboardInput(true)
+            local value = self:GetPropagateKeyboardInput()
+            if not restricted(value) and value == false then
+                propagation = value
+                self:SetPropagateKeyboardInput(true)
+            end
         end
     end
-    attached, original, wrapper, propagation = editBox, prior, onKeyDown, propagate
+    attached, original, wrapper = editBox, prior, onKeyDown
     editBox:SetScript("OnKeyDown", onKeyDown)
     return true
 end

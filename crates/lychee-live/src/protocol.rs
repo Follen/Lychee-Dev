@@ -328,9 +328,8 @@ impl SlotEnvelope {
             return Err(invalid("invalid slot index, deadline or fence"));
         }
         let out = format!(
-            "LycheeDevSlotEnvelope = {{schema={schema},index={index},runtime={runtime},owner={owner},fence={fence},nextChallenge={challenge},ticket={ticket},ackTicket={ack},deadlineMillis={deadline},action={action},guid={guid},build={build},budget={budget},code={code}}}\n",
-            schema = LuaString(SCHEMA), index = self.index,
-            runtime = LuaString(self.connection.runtime.as_str()), owner = LuaString(self.connection.owner.as_str()), fence = self.connection.fence,
+            "{prefix}nextChallenge={challenge},ticket={ticket},ackTicket={ack},deadlineMillis={deadline},action={action},guid={guid},build={build},budget={budget},code={code}}}\n",
+            prefix = slot_owner_prefix(&self.connection, self.index),
             challenge = LuaString(self.next_challenge.as_str()), ticket = LuaString(self.ticket.as_str()),
             ack = LuaString(self.ack_ticket.as_ref().map_or(ZERO, Token::as_str)),
             deadline = self.deadline_millis, action = LuaString(action),
@@ -341,6 +340,16 @@ impl SlotEnvelope {
 }
 
 struct LuaString<'a>(&'a str);
+
+pub(crate) fn slot_owner_prefix(connection: &Connection, index: u16) -> String {
+    format!(
+        "LycheeDevSlotEnvelope = {{schema={},index={index},runtime={},owner={},fence={},",
+        LuaString(SCHEMA),
+        LuaString(connection.runtime.as_str()),
+        LuaString(connection.owner.as_str()),
+        connection.fence
+    )
+}
 
 impl fmt::Display for LuaString<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

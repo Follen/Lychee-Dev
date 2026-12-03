@@ -269,8 +269,8 @@ function inspector.SearchValue(value, query, limit, maxDepth)
         return false, nil, ns.L.SEARCH_REQUIRES_TABLE
     end
 
-    limit = math.max(1, math.floor(tonumber(limit) or MAX_SEARCH_RESULTS))
-    maxDepth = math.max(0, math.floor(tonumber(maxDepth) or MAX_SEARCH_DEPTH))
+    limit = math.min(MAX_SEARCH_RESULTS, math.max(1, math.floor(tonumber(limit) or MAX_SEARCH_RESULTS)))
+    maxDepth = math.min(MAX_SEARCH_DEPTH, math.max(0, math.floor(tonumber(maxDepth) or MAX_SEARCH_DEPTH)))
     local exact, prefixes, contains = {}, {}, {}
     local matchCount = 0
     local scanned = 0

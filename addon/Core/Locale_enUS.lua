@@ -201,6 +201,7 @@ local english = {
     RELOAD_LATER = "Later",
     EXPORT_EMPTY = "There is no content to save.",
     EXPORT_TOO_LARGE = "The content exceeds 16 MB and cannot be added to the save queue.",
+    EXPORT_QUEUE_FULL = "Protected records fill the queue. Save them before adding another record.",
     EXPORT_DATABASE_UNAVAILABLE = "The database is not initialized yet.",
     EXPORT_DATABASE_NEWER = "The saved export data uses a newer version; new export writes are disabled.",
     EXPORT_FAILED = "The content could not be saved.",

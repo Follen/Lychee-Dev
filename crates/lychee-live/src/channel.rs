@@ -201,11 +201,7 @@ impl<D: InputDriver> LiveChannel<'_, D> {
             intent.send(self.input, self.connection, is_cancelled)
         });
         drop(guard);
-        let (state, reason) = match result {
-            Ok(()) => (IntentState::Submitted, None),
-            Err(error) => (IntentState::Uncertain, Some(error.to_string())),
-        };
-        journal.transition(&request.ticket, state, reason)?;
+        journal.record_send(&request.ticket, result)?;
         Ok(journal.entry(&request.ticket)?.clone())
     }
 
@@ -226,27 +222,33 @@ impl<D: InputDriver> LiveChannel<'_, D> {
         if !matches!(entry.state, IntentState::Submitted | IntentState::Uncertain) {
             return Ok(entry);
         }
-        let reason = match readback(self.connection, &entry, self.mailbox, self.input)? {
-            Some(Readback::Receipt(receipt))
+        let readback_error;
+        let reason = match readback(self.connection, &entry, self.mailbox, self.input) {
+            Err(error) if self.input.now_millis() >= entry.deadline_millis => {
+                readback_error = format!("original deadline elapsed; receipt unavailable: {error}");
+                &readback_error
+            }
+            Err(error) => return Err(error),
+            Ok(Some(Readback::Receipt(receipt)))
                 if receipt.head.state == ReceiptState::ReloadAccepted =>
             {
                 journal.record_acceptance(ticket, receipt)?;
                 "reload accepted but replacement runtime was not verified before the deadline"
             }
-            Some(Readback::Receipt(receipt)) if receipt.head.state != ReceiptState::Running => {
+            Ok(Some(Readback::Receipt(receipt))) if receipt.head.state != ReceiptState::Running => {
                 journal.finish(ticket, receipt)?;
                 complete_cleanup(&lease, &mut journal, &entry)?;
                 return Ok(journal.entry(ticket)?.clone());
             }
-            Some(Readback::RuntimeReplaced(runtime)) => {
+            Ok(Some(Readback::RuntimeReplaced(runtime))) => {
                 journal.finish_reload(ticket, runtime)?;
                 complete_cleanup(&lease, &mut journal, &entry)?;
                 return Ok(journal.entry(ticket)?.clone());
             }
-            Some(Readback::Receipt(_)) => {
+            Ok(Some(Readback::Receipt(_))) => {
                 "original deadline elapsed with a running receipt; execution outcome unknown"
             }
-            None => "original deadline elapsed without a receipt; execution outcome unknown",
+            Ok(None) => "original deadline elapsed without a receipt; execution outcome unknown",
         };
         if self.input.now_millis() >= entry.deadline_millis {
             journal.transition(ticket, IntentState::Expired, Some(reason.into()))?;
@@ -277,7 +279,6 @@ impl<D: InputDriver> LiveChannel<'_, D> {
             .ok_or_else(|| pending("replacement runtime unavailable"))?;
         if current.schema != SCHEMA
             || current.runtime == self.connection.runtime
-            || current.guid != self.connection.guid
             || current.build != self.connection.build
         {
             return Err(pending("runtime replacement not verified"));
