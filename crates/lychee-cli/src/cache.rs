@@ -127,8 +127,30 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
 
 fn check_roots(root: &Path) -> Result<Option<fs::Metadata>> {
     crate::checked_output(root, Vec::new())?;
+    if let Some(game) = discover_wow_root() {
+        lychee_core::safe_output_path(&game, &[root.to_owned()]).map_err(|e| match e {
+            lychee_core::PathSafetyError::Forbidden(_) => {
+                CliError::args(format!("cache contains game root {}", display_path(&game)))
+            }
+            other => other.into(),
+        })?;
+    }
     lychee_core::ensure_disjoint_roots(root, &state_root()?).map_err(environment_error)?;
     metadata(root)
+}
+
+pub(crate) fn state_outside_cache(path: &Path) -> Result<PathBuf> {
+    let cache = cache_root()?;
+    let state =
+        lychee_core::safe_output_path(path, std::slice::from_ref(&cache)).map_err(|e| match e {
+            lychee_core::PathSafetyError::Forbidden(_) => CliError::args(format!(
+                "state directory is inside the cache: {}",
+                display_path(path)
+            )),
+            other => other.into(),
+        })?;
+    lychee_core::ensure_disjoint_roots(&state, &cache)?;
+    Ok(state)
 }
 
 fn lock_cache(root: &Path, exclusive: bool) -> Result<File> {
@@ -157,7 +179,7 @@ impl Roots {
         if metadata(&path)?.is_none() {
             return Ok(None);
         }
-        let registry: Self = serde_json::from_reader(File::open(path)?)
+        let mut registry: Self = serde_json::from_reader(File::open(path)?)
             .map_err(|e| invalid(format!("invalid gc-roots.json: {e}")))?;
         if registry.version != 1 {
             return Err(invalid(format!(
@@ -165,6 +187,20 @@ impl Roots {
                 registry.version
             )));
         }
+        // Earlier v1 registries shortened branch keys but recorded the full source ref.
+        let mut snapshots = BTreeMap::new();
+        for (key, snap) in registry.snapshots {
+            let key = match key.strip_prefix("ref:") {
+                Some(branch) if snap.source_ref.strip_prefix("refs/heads/") == Some(branch) => {
+                    format!("ref:{}", snap.source_ref)
+                }
+                _ => key,
+            };
+            if snapshots.insert(key, snap).is_some() {
+                return Err(invalid("duplicate snapshot ref in gc-roots.json"));
+            }
+        }
+        registry.snapshots = snapshots;
         Ok(Some(registry))
     }
     fn save(&self, root: &Path) -> Result<()> {
@@ -354,7 +390,19 @@ fn entries(root: &Path, scopes: &[&str], prune: bool) -> Result<Vec<Entry>> {
             }
         }
         if dir == root.join(scope) && dir.try_exists()? {
+            crate::checked_output(&dir, Vec::new())?;
             walk(&dir, !prune || *scope != "snapshots", &mut entries)?;
+        }
+    }
+    // Resolve possible game markers while the entire tree still exists, before
+    // retiring any registry entries or deleting the first file.
+    for entry in &entries {
+        if !entry.dir
+            && entry.path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("info")
+            })
+        {
+            crate::checked_output(&entry.path, Vec::new())?;
         }
     }
     Ok(entries)
@@ -386,7 +434,9 @@ fn delete(root: &Path, entries: Vec<Entry>, roots: &Roots) -> Result<Changes> {
 fn clean(input: CleanInput) -> Result<Changes> {
     let root = cache_root()?;
     let _lock = lock_cache(&root, true)?;
-    let mut roots = Roots::load(&root)?.unwrap_or_default();
+    let existing = Roots::load(&root)?;
+    let had_registry = existing.is_some();
+    let mut roots = existing.unwrap_or_default();
     let mut scopes = Vec::new();
     if matches!(input.scope, Scope::All | Scope::Cdn) {
         roots.cdn_builds.clear();
@@ -410,9 +460,20 @@ fn clean(input: CleanInput) -> Result<Changes> {
         scopes.push("globalstrings");
     }
     let targets = entries(&root, &scopes, false)?;
-    roots.save(&root)?;
-    delete(&root, targets, &roots)
+    if had_registry {
+        roots.save(&root)?;
+    }
+    let changes = delete(&root, targets, &roots)?;
+    if !had_registry && input.scope == Scope::All {
+        roots.save(&root)?;
+    }
+    Ok(changes)
 }
+fn snapshot_filename(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "lycsrc" || (cfg!(windows) && ext.eq_ignore_ascii_case("lycsrc")))
+}
+
 fn prune(_: Empty) -> Result<Changes> {
     let root = cache_root()?;
     let _lock = lock_cache(&root, true)?;
@@ -420,9 +481,7 @@ fn prune(_: Empty) -> Result<Changes> {
     scopes.push("snapshots");
     let mut targets = entries(&root, &scopes, true)?;
     targets.retain(|e| {
-        !e.dir
-            && (!e.path.starts_with(root.join("snapshots"))
-                || e.path.extension().is_some_and(|v| v == "lycsrc"))
+        !e.dir && (!e.path.starts_with(root.join("snapshots")) || snapshot_filename(&e.path))
     });
     let roots = match Roots::load(&root)? {
         Some(roots) => roots,
@@ -436,9 +495,7 @@ fn prune(_: Empty) -> Result<Changes> {
     let mut keep = BTreeSet::new();
     for snap in roots.snapshots.values() {
         let file = Path::new(&snap.file);
-        if file.file_name() != Some(file.as_os_str())
-            || file.extension().is_none_or(|s| s != "lycsrc")
-        {
+        if file.file_name() != Some(file.as_os_str()) || !snapshot_filename(file) {
             return Err(invalid("invalid snapshot root filename"));
         }
         let rel = Path::new("snapshots").join(file);
@@ -470,6 +527,17 @@ fn prune(_: Empty) -> Result<Changes> {
             )));
         }
         keep.extend(keys.into_iter().map(|p| cdn.join(p)));
+    }
+    #[cfg(windows)]
+    {
+        // Both spellings resolve to the on-disk name, including after a case-only rename.
+        keep = keep
+            .into_iter()
+            .map(fs::canonicalize)
+            .collect::<std::io::Result<_>>()?;
+        for entry in &mut targets {
+            entry.path = entry.path.canonicalize()?;
+        }
     }
     targets.retain(|e| !keep.contains(&e.path));
     delete(&root, targets, &roots)
@@ -798,6 +866,7 @@ pub(crate) fn sync_source_mirror(
         Some(path) => path.to_path_buf(),
         None => mirror_path()?,
     };
+    check_roots(&mirror)?;
     if !mirror.exists() {
         if let Some(parent) = mirror.parent() {
             fs::create_dir_all(parent)?;
@@ -829,6 +898,13 @@ pub(crate) fn sync_source_mirror(
     } else {
         configured_origin_url(&git_dir).unwrap_or_else(|| DEFAULT_SOURCE_REMOTE.to_owned())
     };
+    let offline = lychee_core::is_offline();
+    if offline && !url.starts_with("file://") && !Path::new(&url).exists() {
+        return Err(CliError::new(
+            ExitCode::CapabilityOrEnv,
+            "source sync requires a local repository while LYCHEEDEV_OFFLINE is set",
+        ));
+    }
     let targets = match (product, reference) {
         (_, Some(reference)) => vec![(None, reference)],
         (Some(channel), None) => vec![(Some(channel), channel.source_ref)],
@@ -843,7 +919,18 @@ pub(crate) fn sync_source_mirror(
     for (channel, branch) in targets {
         let full = normalize_ref(branch).map_err(CliError::args)?;
         let refspec = format!("{full}:{full}");
-        let output = Command::new("git")
+        let mut git = Command::new("git");
+        if offline {
+            // Git can rewrite even a local URL through url.*.insteadOf.
+            let file_allowed = env::var_os("GIT_ALLOW_PROTOCOL").is_none_or(|allowed| {
+                allowed
+                    .as_encoded_bytes()
+                    .split(|&b| b == b':')
+                    .any(|p| p == b"file")
+            });
+            git.env("GIT_ALLOW_PROTOCOL", if file_allowed { "file" } else { "" });
+        }
+        let output = git
             .arg("--git-dir")
             .arg(&git_dir)
             .args(["fetch", "--depth=1", "--force", "--", &url, &refspec])
@@ -907,14 +994,11 @@ pub(crate) fn resolve_product_snapshot(
         }
     };
     let file = format!("{commit}.lycsrc");
-    let cached = cache_root()?.join("snapshots").join(&file);
-    if !cached.is_file() || SnapshotFile::open(&cached).is_err() {
-        fs::create_dir_all(cache_root()?.join("snapshots"))?;
-        let tree = GitStore::new(mirror).read(&GitSelection::Commit(commit.clone()))?;
-        Snapshot::from_tree(tree)?.publish(&cached)?;
-    }
+    let cached = cached_snapshot(&file, &commit, || {
+        Ok(GitStore::new(mirror).read(&GitSelection::Commit(commit.clone()))?)
+    })?;
     let selector = channel.map_or_else(
-        || format!("ref:{}", full.strip_prefix("refs/heads/").unwrap_or(&full)),
+        || format!("ref:{full}"),
         |c| format!("channel:{}", c.id.as_str()),
     );
     session.pending.push(Pending::Snapshot(
@@ -1050,14 +1134,9 @@ pub(crate) fn resolve_dir_snapshot(session: &mut CacheRead, dir: &Path) -> Resul
             "Verify the directory exists and contains .lua, .xml, or .toc files.",
         )
     })?;
-    let cache_dir = cache_root()?.join("snapshots");
     let commit = tree.commit.clone();
     let file = format!("dir-{commit}.lycsrc");
-    let cached = cache_dir.join(&file);
-    if !cached.is_file() || SnapshotFile::open(&cached).is_err() {
-        fs::create_dir_all(&cache_dir)?;
-        Snapshot::from_tree(tree)?.publish(&cached)?;
-    }
+    let cached = cached_snapshot(&file, &commit, || Ok(tree))?;
     let path = display_path(&dir.canonicalize()?);
     let selector = format!("dir:{}", lychee_core::canonical_install_hash(dir)?);
     session.pending.push(Pending::Snapshot(
@@ -1068,6 +1147,38 @@ pub(crate) fn resolve_dir_snapshot(session: &mut CacheRead, dir: &Path) -> Resul
             source_ref: path,
         },
     ));
+    Ok(cached)
+}
+
+fn cached_snapshot(
+    file: &str,
+    commit: &str,
+    tree: impl FnOnce() -> Result<SourceTree>,
+) -> Result<PathBuf> {
+    let root = cache_root()?;
+    let relative = Path::new("snapshots").join(file);
+    let cached = root.join(&relative);
+    let exists = checked_file(&root, &relative)?;
+    let matches = || SnapshotFile::open(&cached).is_ok_and(|archive| archive.commit() == commit);
+    if exists && matches() {
+        return Ok(cached);
+    }
+    let snapshot = Snapshot::from_tree(tree()?)?;
+    if exists {
+        // Explicit snapshot outputs are immutable. Only replace a damaged managed cache entry,
+        // and keep the old entry in place until a verified replacement is ready.
+        let nonce = lychee_live::protocol::Token::random()?;
+        let replacement = cached.with_extension(format!("{}.repair", nonce.as_str()));
+        snapshot.publish(&replacement)?;
+        if let Err(error) = fs::rename(&replacement, &cached) {
+            fs::remove_file(replacement)?;
+            if !matches() {
+                return Err(error.into());
+            }
+        }
+    } else {
+        snapshot.publish(&cached)?;
+    }
     Ok(cached)
 }
 
@@ -1138,7 +1249,7 @@ pub(crate) fn extract_sql_tables(sql: &str) -> Vec<String> {
                         .is_some_and(|s| s.eq_ignore_ascii_case("meta"));
                     let lower = table.to_ascii_lowercase();
                     if !skip_meta
-                        && !ctes.contains(&lower)
+                        && (schema.is_some() || !ctes.contains(&lower))
                         && !is_sql_clause_keyword(&lower)
                         && seen.insert(lower)
                     {
@@ -1361,25 +1472,26 @@ fn tokenize_sql(sql: &str) -> Vec<SqlToken> {
         if b == b'"' || b == b'`' {
             let quote = b;
             i += 1;
-            let start = i;
+            let mut start = i;
             let mut text = String::new();
             while i < bytes.len() {
                 if bytes[i] == quote {
+                    text.push_str(&sql[start..i]);
                     if bytes.get(i + 1) == Some(&quote) {
                         text.push(quote as char);
                         i += 2;
+                        start = i;
                     } else {
                         i += 1;
+                        start = i;
                         break;
                     }
                 } else {
-                    text.push(bytes[i] as char);
                     i += 1;
                 }
             }
-            if !text.is_empty() || start < i {
-                out.push(SqlToken::Quoted(text));
-            }
+            text.push_str(&sql[start..i]);
+            out.push(SqlToken::Quoted(text));
             continue;
         }
         match b {
@@ -1439,6 +1551,12 @@ mod tests {
 
     #[test]
     fn extracts_sql_table_references_cleanly() {
+        assert_eq!(
+            extract_sql_tables(
+                r#"WITH Actor AS (SELECT * FROM static.Actor) SELECT * FROM Actor JOIN "资料""表" ON true JOIN `数``据` ON true"#
+            ),
+            vec!["Actor", "资料\"表", "数`据"]
+        );
         assert_eq!(
             extract_sql_tables("SELECT ID, Name_lang FROM ChrClasses LIMIT 5"),
             vec!["ChrClasses"]

@@ -159,6 +159,27 @@ fn validate_installation(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn match_installation(installation: &Path, journal: &JournalSnapshot) -> Result<()> {
+    if lychee_core::canonical_install_hash(installation)?
+        != lychee_core::canonical_install_hash(&journal.connection.window.installation)?
+    {
+        return Err(CliError::args(
+            "--project-connection belongs to a different --installation",
+        ));
+    }
+    Ok(())
+}
+
+fn explicit_project(project: &Path, installation: Option<&Path>) -> Result<PathBuf> {
+    let project = crate::cache::state_outside_cache(project)?;
+    if let Some(installation) = installation
+        && project.join("journal.json").try_exists()?
+    {
+        match_installation(installation, &read_journal(&project)?)?;
+    }
+    Ok(project)
+}
+
 // Both layout generations can own the installation lock.
 fn default_project(root: &Path, project: &Path) -> bool {
     project == root || project.parent() == Some(root.join("connections").as_path())
@@ -196,7 +217,8 @@ fn doctor(input: DoctorInput) -> Result<DoctorReport> {
                     .map_or(root, |lock| lock.project_connection),
             )
         }
-        (explicit, _) => explicit,
+        (Some(project), installation) => Some(explicit_project(&project, installation)?),
+        (None, None) => None,
     };
     let request = DoctorRequest {
         target: installation.as_ref().map(|path| DoctorTarget {
@@ -211,9 +233,7 @@ fn doctor(input: DoctorInput) -> Result<DoctorReport> {
         let discovery = doctor::WindowsDiscovery {
             roots: crate::cache::discover_wow_root().into_iter().collect(),
         };
-        return Ok(sanitize_doctor_report(doctor::doctor(
-            &discovery, &request,
-        )));
+        return Ok(sanitize_doctor_report(doctor::doctor(&discovery, &request)));
     }
     #[cfg(not(windows))]
     if input.probe_processes {
@@ -248,6 +268,15 @@ struct TransactionInput {
     #[serde(default = "timeout_ms")]
     #[schemars(range(min = 1, max = 120000))]
     timeout_ms: u64,
+}
+
+impl TransactionInput {
+    fn validate_project(&self) -> Result<()> {
+        if let Some(project) = &self.project_connection {
+            explicit_project(project, Some(&self.window.installation))?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Args, Deserialize, JsonSchema)]
@@ -371,18 +400,22 @@ fn recover_with(
 ) -> Result<Recovery> {
     let ticket =
         Token::try_from(input.ticket).map_err(|error| CliError::args(error.to_string()))?;
-    let (project, journal) = match (input.project_connection, input.installation) {
+    let (project, journal) = match (input.project_connection, input.installation.as_deref()) {
         (Some(project), _) => {
+            let project = crate::cache::state_outside_cache(&project)?;
             let journal = read_journal(&project)?;
             (project, journal)
         }
-        (None, Some(installation)) => find_ticket(&default_state_root(&installation)?, &ticket)?,
+        (None, Some(installation)) => find_ticket(&default_state_root(installation)?, &ticket)?,
         (None, None) => {
             return Err(CliError::args(
                 "provide --installation <PATH> or --project-connection <PATH>",
             ));
         }
     };
+    if let Some(installation) = input.installation.as_deref() {
+        match_installation(installation, &journal)?;
+    }
     safe_output_path(
         &project,
         std::slice::from_ref(&journal.connection.window.installation),
@@ -439,10 +472,10 @@ fn recovery_status(output: &Recovery) -> Option<CliError> {
     if let Some(receipt) = &output.observed
         && receipt.head.state != ReceiptState::Running
     {
-        return receipt_status(receipt);
+        return receipt_status(receipt).or_else(|| desktop_release_status(&output.entry));
     }
     if output.observed_recovery_evidence.is_some() {
-        return None;
+        return desktop_release_status(&output.entry);
     }
     journal_status(&output.entry)
 }
@@ -486,6 +519,15 @@ fn receipt_status(receipt: &Receipt) -> Option<CliError> {
     }
 }
 
+fn desktop_release_status(entry: &JournalEntry) -> Option<CliError> {
+    (entry.resources_released == Some(false)).then(|| {
+        CliError::new(
+            ExitCode::Pending,
+            "desktop key release failed; check modifier keys",
+        )
+    })
+}
+
 fn journal_status(entry: &JournalEntry) -> Option<CliError> {
     if entry.state == IntentState::Done {
         let failure = match (&entry.receipt, &entry.recovery_evidence) {
@@ -495,17 +537,19 @@ fn journal_status(entry: &JournalEntry) -> Option<CliError> {
                 "completed operation requires a receipt or verified reload evidence",
             )),
         };
-        return failure.or_else(|| {
-            (entry.needs_cleanup() || entry.cleanup_error.is_some()).then(|| {
-                CliError::new(
-                    ExitCode::Pending,
-                    entry
-                        .cleanup_error
-                        .as_deref()
-                        .unwrap_or("completion verified, slot cleanup pending"),
-                )
-            })
-        });
+        return failure
+            .or_else(|| desktop_release_status(entry))
+            .or_else(|| {
+                (entry.needs_cleanup() || entry.cleanup_error.is_some()).then(|| {
+                    CliError::new(
+                        ExitCode::Pending,
+                        entry
+                            .cleanup_error
+                            .as_deref()
+                            .unwrap_or("completion verified, slot cleanup pending"),
+                    )
+                })
+            });
     }
     let code = match (entry.state, entry.not_sent_code) {
         (IntentState::NotSent, Some(NotSentCode::InvalidArgs)) => ExitCode::InvalidArgs,
@@ -616,11 +660,13 @@ fn status(_: WindowInput) -> Result<Observation> {
     Err(windows_required())
 }
 #[cfg(not(windows))]
-fn reload(_: TransactionInput) -> Result<Transaction> {
+fn reload(input: TransactionInput) -> Result<Transaction> {
+    input.validate_project()?;
     Err(windows_required())
 }
 #[cfg(not(windows))]
-fn exec(_: ExecInput) -> Result<Transaction> {
+fn exec(input: ExecInput) -> Result<Transaction> {
+    input.transaction.validate_project()?;
     Err(windows_required())
 }
 
@@ -790,6 +836,7 @@ mod native {
         operation: Operation,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Transaction> {
+        input.validate_project()?;
         let window = select(&input.window)?;
         mailbox(&window, |mailbox| {
             perform_connected(
@@ -818,9 +865,13 @@ mod native {
             Some(path) => path,
             None => super::default_state_root(&window.installation)?,
         };
-        let root = safe_output_path(&directory, std::slice::from_ref(&window.installation))?;
+        let root = crate::cache::state_outside_cache(&safe_output_path(
+            &directory,
+            std::slice::from_ref(&window.installation),
+        )?)?;
         let install = ManagedInstallation::new(&window.installation)?;
         let mut active = None;
+        let mut needs_bind = false;
         if let Some(lock) = install.connection_lock()? {
             let project = &lock.project_connection;
             if (explicit && project != &root)
@@ -856,6 +907,17 @@ mod native {
                     .state()?
                     .ok_or_else(|| pending("mailbox state unavailable"))?;
                 if current.runtime == lock.connection.runtime {
+                    if let Some(sample) = mailbox.input()?
+                        && sample.schema == SCHEMA
+                        && sample.fresh_at(driver.now_millis())
+                        && sample.runtime == lock.connection.runtime
+                        && sample.guid == lock.connection.guid
+                        && sample.build == lock.connection.build
+                        && sample.owner.is_empty()
+                        && sample.fence == 0
+                    {
+                        needs_bind = true;
+                    }
                     active = Some((lock.connection, lock.project_connection));
                 } else {
                     channel.release_replaced_runtime()?;
@@ -867,7 +929,7 @@ mod native {
                 }
             }
         }
-        let binding = active.is_none();
+        let binding = active.is_none() || needs_bind;
         let (connection, project) = match active {
             Some(active) => active,
             None => {
@@ -1445,5 +1507,203 @@ mod tests {
         assert!(
             matches!(recovery_status(&output), Some(error) if error.code == ExitCode::ExternalOrBusinessFailure)
         );
+    }
+
+    #[test]
+    fn observed_reload_with_unreleased_desktop_keys_is_pending() {
+        let mut entry = entry("submitted");
+        entry.resources_released = Some(false);
+        let result = Recovery {
+            entry,
+            observed: None,
+            observed_recovery_evidence: Some(RecoveryEvidence::RuntimeReplaced {
+                runtime: token("4"),
+            }),
+            readback_error: None,
+        };
+        let error = recovery_status(&result).unwrap();
+        assert_eq!(error.code, ExitCode::Pending);
+        assert_eq!(
+            error.message,
+            "desktop key release failed; check modifier keys"
+        );
+    }
+
+    #[test]
+    fn done_entry_with_unreleased_desktop_keys_is_pending() {
+        let mut raw = serde_json::to_value(entry("done")).unwrap();
+        raw["resources_released"] = json!(false);
+        raw["receipt"] = json!({
+            "head": {"runtime": token("1"), "ticket": token("3"), "owner": token("2"),
+            "fence": 1, "state": "reported"},
+            "report": {"ok": true, "result": 42}
+        });
+        let entry: JournalEntry = serde_json::from_value(raw).unwrap();
+        let error = journal_status(&entry).expect("unreleased keys must stay pending");
+        assert_eq!(error.code, ExitCode::Pending);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn perform_connected_rebinds_existing_lock_when_same_runtime_is_unbound() {
+        use lychee_live::{
+            delivery::{ConnectionLock, ManagedInstallation},
+            desktop::InputDriver,
+            protocol::Operation,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct UnboundUntilBind<'a> {
+            runtime: Token,
+            owner: Token,
+            driver: &'a MockInputDriver,
+            bound: AtomicBool,
+            expired_ticket: Token,
+        }
+
+        impl Mailbox for UnboundUntilBind<'_> {
+            fn input(&self) -> io::Result<Option<InputSample>> {
+                let mut sample = Reloaded.input()?.unwrap();
+                sample.runtime = self.runtime.clone();
+                sample.sample_millis = self.driver.now_millis();
+                if self.bound.load(Ordering::Relaxed) {
+                    sample.owner = self.owner.as_str().to_owned();
+                    sample.fence = 1;
+                }
+                Ok(Some(sample))
+            }
+            fn receipt(&self, runtime: &Token, ticket: &Token) -> io::Result<Option<Receipt>> {
+                if ticket == &self.expired_ticket {
+                    return Ok(None);
+                }
+                let is_bind = !self.bound.swap(true, Ordering::Relaxed);
+                Ok(Some(serde_json::from_value(json!({
+                    "head":{"runtime":runtime, "ticket":ticket, "owner":self.owner,
+                        "fence":1, "state":if is_bind {"bound"} else {"reported"}},
+                    "report": if is_bind { json!(null) } else { json!({"ok":true,"result":7}) }
+                }))?))
+            }
+            fn state(&self) -> io::Result<Option<MailboxState>> {
+                let mut state = Reloaded.state()?.unwrap();
+                state.runtime = self.runtime.clone();
+                Ok(Some(state))
+            }
+            fn bootstrap(&self) -> io::Result<Option<Bootstrap>> {
+                Ok(None)
+            }
+            fn errors(&self) -> io::Result<Vec<Diagnostic>> {
+                Ok(Vec::new())
+            }
+            fn events(&self) -> io::Result<Vec<Diagnostic>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let installation = temp.path().join("_retail_");
+        std::fs::create_dir(&installation).unwrap();
+        assert!(
+            doctor(DoctorInput {
+                installation: Some(installation.clone()),
+                project_connection: None,
+                fix: true,
+                probe_processes: false,
+            })
+            .unwrap()
+            .addon_repaired
+        );
+        let project = temp.path().join("explicit-rebind");
+        std::fs::create_dir(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let mut conn = connection();
+        conn.window.installation = installation.canonicalize().unwrap();
+        conn.runtime = token("9");
+        conn.owner = token("a");
+        conn.guid = "fixture".into();
+        conn.build = "12345".into();
+        let expired = entry("expired");
+        let expired_ticket = expired.ticket.clone();
+        std::fs::write(
+            project.join("journal.json"),
+            json!({
+                "connection": conn,
+                "entries": { (expired_ticket.as_str()): expired }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let lock = ConnectionLock {
+            connection: conn.clone(),
+            project_connection: project.clone(),
+        };
+        std::fs::write(
+            conn.window
+                .installation
+                .join("Interface/AddOns/Lychee Dev/.lychee-live.connection.json"),
+            serde_json::to_string(&lock).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ManagedInstallation::new(&conn.window.installation)
+                .unwrap()
+                .connection_lock()
+                .unwrap()
+                .as_ref(),
+            Some(&lock)
+        );
+        let driver = MockInputDriver::new(conn.window.clone(), 1000);
+        let client = UnboundUntilBind {
+            runtime: conn.runtime.clone(),
+            owner: conn.owner.clone(),
+            driver: &driver,
+            bound: AtomicBool::new(false),
+            expired_ticket: expired_ticket.clone(),
+        };
+        struct DummyDiscovery;
+        impl Discovery for DummyDiscovery {
+            fn process_alive(&self, _: &WindowIdentity) -> io::Result<bool> {
+                Ok(true)
+            }
+            fn inventory(&self) -> io::Result<Inventory> {
+                unreachable!()
+            }
+            fn verify(&self, _: &WindowIdentity) -> io::Result<()> {
+                unreachable!()
+            }
+            fn image(&self, _: &WindowIdentity) -> io::Result<ProcessImage> {
+                unreachable!()
+            }
+            fn now_millis(&self) -> u64 {
+                1000
+            }
+        }
+        let transaction = native::perform_connected(
+            TransactionInput {
+                window: WindowInput {
+                    installation: installation.clone(),
+                    pid: Some(conn.window.pid),
+                },
+                project_connection: Some(project.clone()),
+                timeout_ms: 5_000,
+            },
+            &conn.window,
+            &client,
+            &DummyDiscovery,
+            &driver,
+            Operation::Run {
+                code: "return 7".into(),
+                budget: 30,
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert!(
+            transaction_status(&transaction).is_none(),
+            "{:?}",
+            transaction_status(&transaction)
+        );
+        let saved = read_journal(&project).unwrap();
+        assert_eq!(saved.entries[&expired_ticket].state, IntentState::Expired);
+        assert_eq!(saved.entries.len(), 3);
     }
 }

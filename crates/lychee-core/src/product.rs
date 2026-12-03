@@ -268,12 +268,12 @@ pub fn fuzzy_suggest(query: &str, candidates: &[&str], max: usize) -> Vec<String
 
 /// Resolve an exact code or a case-insensitive alias. Suggestions always use canonical IDs.
 pub fn resolve_product(input: &str) -> Result<ProductSpec, ProductResolveError> {
-    let query = input.trim().to_lowercase();
+    let query = input.trim();
     for product in ProductCatalog::ALL.products {
         if product
             .aliases
             .iter()
-            .any(|alias| query == alias.to_lowercase())
+            .any(|alias| alias.eq_ignore_ascii_case(query))
         {
             return Ok(*product);
         }
@@ -282,7 +282,7 @@ pub fn resolve_product(input: &str) -> Result<ProductSpec, ProductResolveError> 
     Err(ProductResolveError {
         input: input.to_owned(),
         suggestions: alias_suggestions(
-            &query,
+            &query.to_lowercase(),
             ProductCatalog::ALL
                 .products
                 .iter()

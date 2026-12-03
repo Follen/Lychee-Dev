@@ -210,6 +210,13 @@ fn prune_validates_every_root_before_removing_objects() {
     let orphan = snaps.join("orphan.lycsrc");
     fs::write(&orphan, b"orphan").unwrap();
     let registry = cache.join("gc-roots.json");
+    fs::create_dir_all(cache.join("dbd")).unwrap();
+    fs::write(cache.join("dbd/example.dbd"), b"old").unwrap();
+    assert_eq!(
+        data(root, &["cache", "clean", "--scope", "dbd"])["deleted_files"],
+        1
+    );
+    assert!(!registry.exists());
     let missing = cli(root, &["cache", "prune"], 4);
     assert!(
         missing["error"]["message"]
@@ -320,6 +327,23 @@ fn prune_validates_every_root_before_removing_objects() {
     assert!(orphan.exists());
     seed("config", second, format!("{build}\n").as_bytes());
     let stale = seed("data", "11111111111111111111111111111111", b"old");
+    fs::write(&root_blob, b"BLTE\0\0\0\0Nrot!").unwrap();
+    let corrupt = cli(root, &["cache", "prune"], 4);
+    assert!(
+        corrupt["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("BLTE")
+    );
+    assert_eq!(fs::read(&stale).unwrap(), b"old");
+    assert_eq!(fs::read(&orphan).unwrap(), b"orphan");
+    fs::write(&root_blob, b"BLTE\0\0\0\0Nroot").unwrap();
+    #[cfg(windows)]
+    let root_blob = {
+        let renamed = root_blob.with_file_name(root_encoding.to_ascii_uppercase());
+        fs::rename(&root_blob, &renamed).unwrap();
+        renamed
+    };
     let result = data(root, &["cache", "prune"]);
     assert_eq!(result["deleted_files"], 2);
     assert_eq!(result["freed_bytes"], 9);
@@ -520,11 +544,264 @@ fn synced_channels_and_raw_refs_keep_distinct_snapshot_roots() {
         );
     }
     let roots = &data(root, &["cache", "status"])["roots"]["snapshots"];
-    assert_eq!(roots["channel:ptr"]["file"], roots["ref:ptr"]["file"]);
-    assert!(roots["ref:ptr"]["commit"].is_string());
+    assert_eq!(
+        roots["channel:ptr"]["file"],
+        roots["ref:refs/heads/ptr"]["file"]
+    );
+    assert!(roots["ref:refs/heads/ptr"]["commit"].is_string());
     let changes = data(root, &["cache", "prune"]);
     assert_eq!(changes["retained_snapshots"], 2);
     assert_eq!(changes["deleted_files"], 0);
+}
+
+#[test]
+fn nested_game_installation_survives_cache_cleanup() {
+    let fixture = fixture();
+    let root = fixture.path();
+    let cache = root.join(".test-cache");
+    let game = cache.join("cdn/data/nested/Game");
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join(".build.info"), "game").unwrap();
+    fs::write(cache.join("cdn/data/unrelated"), "cache").unwrap();
+    let mirror = game.join("mirror.git");
+    let error = cli(
+        root,
+        &[
+            "source",
+            "sync",
+            "--mirror",
+            mirror.to_str().unwrap(),
+            "--ref",
+            "live",
+            "--url",
+            "ui.git",
+        ],
+        2,
+    );
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("game root")
+    );
+    assert!(!mirror.exists());
+    for args in [
+        &["cache", "clean", "--scope", "cdn"][..],
+        &["cache", "prune"],
+    ] {
+        let error = cli(root, args, 2);
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("game root")
+        );
+        assert!(game.join(".build.info").is_file());
+        assert!(cache.join("cdn/data/unrelated").is_file());
+        assert!(!cache.join("gc-roots.json").exists());
+    }
+    assert_eq!(
+        common::command(root)
+            .env("LYCHEEDEV_WOW_ROOT", &game)
+            .args(["cache", "status"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn offline_sync_refuses_https_before_git_fetch() {
+    let fixture = fixture();
+    let trace = fixture.path().join("git-trace");
+    let output = common::command(fixture.path())
+        .env("GIT_TRACE", &trace)
+        .args([
+            "source",
+            "sync",
+            "--ref",
+            "live",
+            "--url",
+            "https://127.0.0.1:1/repo",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("LYCHEEDEV_OFFLINE"));
+    assert!(
+        !fs::read_to_string(trace)
+            .unwrap_or_default()
+            .contains("git fetch")
+    );
+}
+
+#[test]
+fn custom_state_directories_are_checked_before_use() {
+    let dir = fixture();
+    let root = dir.path();
+    fs::create_dir(root.join("game")).unwrap();
+    let state = ".test-cache/snapshots/journal";
+    let error = cli(
+        root,
+        &[
+            "live",
+            "doctor",
+            "--installation",
+            "game",
+            "--project-connection",
+            state,
+            "--fix",
+        ],
+        2,
+    );
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("inside the cache")
+    );
+    let error = cli(
+        root,
+        &[
+            "live",
+            "recover",
+            "--ticket",
+            RECOVERY_TICKET,
+            "--project-connection",
+            state,
+            "--journal-only",
+        ],
+        2,
+    );
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("inside the cache")
+    );
+    #[cfg(feature = "publish")]
+    {
+        let error = cli(
+            root,
+            &[
+                "publish",
+                "auth-status",
+                "--platform",
+                "dd",
+                "--account",
+                "fixture",
+                "--journal",
+                state,
+            ],
+            2,
+        );
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("inside the cache")
+        );
+    }
+    assert!(!root.join(state).exists());
+    assert_eq!(fs::read_dir(root.join("game")).unwrap().count(), 0);
+}
+
+#[test]
+fn custom_state_cannot_contain_the_cache() {
+    let dir = fixture();
+    let mut commands = vec![vec![
+        "live",
+        "recover",
+        "--ticket",
+        RECOVERY_TICKET,
+        "--project-connection",
+        ".",
+        "--journal-only",
+    ]];
+    if cfg!(feature = "publish") {
+        commands.push(vec![
+            "publish",
+            "auth-status",
+            "--platform",
+            "dd",
+            "--account",
+            "fixture",
+            "--journal",
+            ".",
+        ]);
+    }
+    for args in commands {
+        let reply = cli(dir.path(), &args, 2);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("overlap"),
+            "{reply}"
+        );
+    }
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn tag_and_similarly_named_branch_survive_prune_and_archive_repair() {
+    let dir = fixture();
+    let root = dir.path();
+    let first = source_repo(root);
+    let head = git(root, &["--git-dir", "ui.git", "rev-parse", "live"]);
+    let tag = "refs/tags/historical";
+    let branch = "refs/heads/refs/tags/historical";
+    for (reference, commit) in [(tag, &first), (branch, &head)] {
+        git(
+            root,
+            &["--git-dir", "ui.git", "update-ref", reference, commit],
+        );
+        data(
+            root,
+            &["source", "sync", "--ref", reference, "--url", "ui.git"],
+        );
+        data(root, &["source", "query", "--ref", reference, "C_Test"]);
+    }
+    let snaps = root.join(".test-cache/snapshots");
+    let current = snaps.join(format!("{head}.lycsrc"));
+    let historical = snaps.join(format!("{first}.lycsrc"));
+    for damaged in [fs::read(&historical).unwrap(), b"truncated".to_vec()] {
+        fs::write(&current, damaged).unwrap();
+        let query = data(root, &["source", "query", "--ref", branch, "C_Test.Pong"]);
+        assert_eq!(query["items"][0]["name"], "C_Test.Pong");
+        assert_eq!(
+            lychee_source::index::SnapshotFile::open(&current)
+                .unwrap()
+                .commit(),
+            head
+        );
+    }
+    // Simulate an existing v1 registry written before full branch keys were used.
+    let registry = root.join(".test-cache/gc-roots.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    let roots = saved["snapshots"].as_object_mut().unwrap();
+    let old_branch = roots.remove(&format!("ref:{branch}")).unwrap();
+    // Prior to the fix these two keys collided, so only the branch survived.
+    roots.insert(format!("ref:{tag}"), old_branch);
+    fs::write(&registry, saved.to_string()).unwrap();
+    data(root, &["source", "query", "--ref", tag, "C_Test.Ping"]);
+    let roots = &data(root, &["cache", "status"])["roots"]["snapshots"];
+    assert_eq!(roots[format!("ref:{tag}")]["commit"], first);
+    assert_eq!(roots[format!("ref:{branch}")]["commit"], head);
+    #[cfg(windows)]
+    fs::rename(
+        &historical,
+        snaps.join(format!("{}.lycsrc", first.to_ascii_uppercase())),
+    )
+    .unwrap();
+    fs::write(snaps.join("orphan.lycsrc"), "orphan").unwrap();
+    let changes = data(root, &["cache", "prune"]);
+    assert_eq!(changes["retained_snapshots"], 2);
+    assert_eq!(changes["deleted_files"], 1);
+    assert!(historical.is_file() && current.is_file());
 }
 
 fn git(root: &Path, args: &[&str]) -> String {
@@ -588,12 +865,50 @@ fn pinned_source_commands_execute_against_bare_repository() {
             "--repo",
             "ui.git",
             "--commit",
-            &first,
+            &first.to_ascii_uppercase(),
             "--output",
             "old.index",
         ],
     );
     assert_eq!(old["commit"], first);
+    git(
+        cwd,
+        &[
+            "--git-dir",
+            "ui.git",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "tag",
+            "-a",
+            "annotated",
+            "-m",
+            "fixture",
+            &first,
+        ],
+    );
+    let tag_oid = git(
+        cwd,
+        &["--git-dir", "ui.git", "rev-parse", "refs/tags/annotated"],
+    );
+    assert_ne!(tag_oid, first);
+    let tagged = data(
+        cwd,
+        &[
+            "source",
+            "build",
+            "--repo",
+            "ui.git",
+            "--commit",
+            &tag_oid,
+            "--output",
+            "tagged.index",
+        ],
+    );
+    let archive = lychee_source::index::SnapshotFile::open(&cwd.join("tagged.index")).unwrap();
+    assert_eq!(tagged["commit"], archive.commit());
+    assert_eq!(tagged["commit"], first);
     let current = data(
         cwd,
         &[
@@ -949,6 +1264,19 @@ fn data_commands_project_filter_join_and_bound_queries() {
     fs::write(cwd.join("dbd/Actor.dbd"), ACTOR).unwrap();
     fs::write(cwd.join("dbd/Kind.dbd"), KIND).unwrap();
     fs::write(cwd.join("DBCache.bin"), hotfix()).unwrap();
+    let shadow = data(
+        cwd,
+        &[
+            "data",
+            "sql",
+            "--db2",
+            "db2",
+            "--dbd",
+            "dbd",
+            "WITH Actor AS (SELECT ID FROM static.Actor) SELECT ID FROM Actor ORDER BY ID",
+        ],
+    );
+    assert_eq!(shadow["rows"], json!([{"id":1},{"id":2}]));
 
     let rows = data(
         cwd,
@@ -1375,6 +1703,46 @@ fn journal_only_recovery_keeps_original_ticket_and_deadline_without_writes() {
     }).to_string();
     let path = cwd.join("project/journal.json");
     fs::write(&path, &journal).unwrap();
+    fs::create_dir(cwd.join("other")).unwrap();
+    let arguments = [
+        "live",
+        "recover",
+        "--project-connection",
+        "project",
+        "--ticket",
+        ticket,
+        "--journal-only",
+        "--installation",
+    ];
+    let wrong = cli(cwd, &[&arguments[..], &["other"]].concat(), 2);
+    assert!(
+        wrong["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("different --installation")
+    );
+    let matching = cli(cwd, &[&arguments[..], &["./fake"]].concat(), 6);
+    assert_eq!(matching["data"]["entry"]["ticket"], ticket);
+    for action in ["doctor", "reload"] {
+        let wrong = cli(
+            cwd,
+            &[
+                "live",
+                action,
+                "--installation",
+                "other",
+                "--project-connection",
+                "project",
+            ],
+            2,
+        );
+        assert!(
+            wrong["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("different --installation")
+        );
+    }
     let report = cli(
         cwd,
         &[
@@ -1493,14 +1861,16 @@ fn check_journal_entry(overrides: serde_json::Value, code: i32) {
         },
         "entries": {(RECOVERY_TICKET): entry}
     });
-    fs::write(dir.path().join("journal.json"), journal.to_string()).unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("journal.json"), journal.to_string()).unwrap();
     let result = cli(
         dir.path(),
         &[
             "live",
             "recover",
             "--project-connection",
-            ".",
+            "project",
             "--ticket",
             RECOVERY_TICKET,
             "--journal-only",
@@ -1542,6 +1912,38 @@ fn source_dir_build_addon_query_listfile_positional_and_graph_hint_work_offline(
     assert_eq!(built["commit"].as_str().unwrap().len(), 64);
     assert_eq!(built["coverage"]["lua_files"], 1);
     assert_eq!(built["coverage"]["toc_files"], 1);
+
+    // A different valid archive and a truncated one must both be repaired on the next query.
+    let commit = built["commit"].as_str().unwrap();
+    let cache = cwd.join(".test-cache/snapshots");
+    fs::create_dir_all(&cache).unwrap();
+    let cached = cache.join(format!("dir-{commit}.lycsrc"));
+    fs::create_dir(cwd.join("other-addon")).unwrap();
+    fs::write(cwd.join("other-addon/file.lua"), "Other = 1").unwrap();
+    data(
+        cwd,
+        &[
+            "source",
+            "build",
+            "--dir",
+            "other-addon",
+            "--output",
+            "other.lycsrc",
+        ],
+    );
+    for damaged in [fs::read(cwd.join("other.lycsrc")).unwrap(), vec![0; 4]] {
+        fs::write(&cached, damaged).unwrap();
+        data(
+            cwd,
+            &["source", "query", "--addon", "SampleAddon", "SampleAddon"],
+        );
+        assert_eq!(
+            lychee_source::index::SnapshotFile::open(&cached)
+                .unwrap()
+                .commit(),
+            commit
+        );
+    }
 
     // 2. source query & context --addon <local_dir> work directly.
     let queried = data(
