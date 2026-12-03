@@ -82,22 +82,19 @@ impl NewBee {
             command.arg(path);
         }
         if let Some(profile) = &self.options.profile {
-            // An explicit profile can be used without inheriting a token or gateway override.
-            command.env_clear();
-            if let Some(system) = std::env::var_os("SystemRoot") {
-                command.env("SystemRoot", system);
+            for (key, _) in std::env::vars_os() {
+                if key
+                    .to_string_lossy()
+                    .get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("NCC_"))
+                {
+                    command.env_remove(key);
+                }
             }
-            for key in [
-                "HOME",
-                "USERPROFILE",
-                "APPDATA",
-                "LOCALAPPDATA",
-                "TEMP",
-                "TMP",
-            ] {
-                command.env(key, profile);
-            }
-            command.current_dir(profile);
+            command
+                .env("HOME", profile)
+                .env("USERPROFILE", profile)
+                .current_dir(profile);
         }
         let mut child = command
             .args(args)
@@ -107,7 +104,9 @@ impl NewBee {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| PublishError::Pending("official ncc did not start".into()))?;
+            .map_err(|error| {
+                PublishError::Capability(format!("cannot start official ncc ({})", error.kind()))
+            })?;
         let stdout = child
             .stdout
             .take()
@@ -126,25 +125,7 @@ impl NewBee {
                 .wait()
                 .await
                 .map_err(|_| PublishError::Pending("official ncc did not exit cleanly".into()))?;
-            let value: Value = serde_json::from_slice(&output)
-                .map_err(|_| protocol("official ncc returned invalid JSON"))?;
-            if matches!(
-                value["error"].as_str(),
-                Some("version_conflict" | "version_exists" | "invalid_game_version")
-            ) && value["message"]
-                .as_str()
-                .is_some_and(|message| !message.trim().is_empty())
-            {
-                return Err(PublishError::Rejected(
-                    "official ncc rejected the release".into(),
-                ));
-            }
-            if value.get("error").is_some_and(|v| !v.is_null()) || !status.success() {
-                return Err(PublishError::Pending(
-                    "official ncc returned an unconfirmed outcome".into(),
-                ));
-            }
-            Ok(value)
+            ncc_output(status.code(), &output)
         })
         .await
         .map_err(|_| PublishError::Pending("official ncc timed out".into()))?
@@ -152,7 +133,7 @@ impl NewBee {
 
     async fn check_account(&self) -> Result<(), PublishError> {
         let reply = self.run(&["whoami".into()]).await?;
-        let id = ["author_id", "user_id", "id"]
+        let id = ["uid", "author_id", "user_id", "id"]
             .iter()
             .find_map(|key| identifier(&reply[*key]));
         if id.as_deref() != Some(&self.account) {
@@ -417,8 +398,21 @@ impl PublishPlatform for NewBee {
             return Ok(Readback::Pending);
         };
         self.check_account().await?;
-        let readback = self.run(&args(["wow", "wa", "info", project])).await?;
+        // pull returns wa_str as JSON and also saves a copy. Discard the file.
+        let discard = if cfg!(windows) {
+            r"\\.\NUL"
+        } else {
+            "/dev/null"
+        };
+        let readback = self
+            .run(&args(["wow", "wa", "pull", project, "--out", discard]))
+            .await?;
         let original = identifier(&readback["wa_id"]).as_ref() == Some(project)
+            && operation.evidence.as_ref().is_none_or(|expected| {
+                readback
+                    .get("version")
+                    .is_none_or(|version| http::fingerprint(version) == *expected)
+            })
             && readback["wa_str"].as_str().is_some_and(|code| {
                 operation.artifact.as_ref().is_some_and(|digest| {
                     blake3::hash(code.as_bytes()).to_hex().as_str() == digest.blake3
@@ -430,6 +424,110 @@ impl PublishPlatform for NewBee {
             Readback::Pending
         })
     }
+}
+
+fn ncc_output(exit: Option<i32>, output: &[u8]) -> Result<Value, PublishError> {
+    let parsed = serde_json::from_slice::<Value>(output);
+    let payload = parsed.as_ref().ok();
+    if exit == Some(0) && payload.is_none_or(|v| v["error"].is_null()) {
+        return parsed.map_err(|_| protocol("official ncc returned invalid JSON"));
+    }
+
+    let code = payload.and_then(|v| v["error"].as_str()).unwrap_or("");
+    let kind = match (exit, code) {
+        (Some(2), _) => PublishError::Capability,
+        (Some(3) | None, _) => PublishError::Pending,
+        (_, "auth_failed" | "missing_token" | "invalid_token") => PublishError::Capability,
+        (_, "network_error" | "download_failed" | "upload_failed") => PublishError::Pending,
+        (
+            _,
+            "cli_version_outdated"
+            | "cli_disabled"
+            | "cli_not_authorized"
+            | "nbbcore_missing"
+            | "write_failed"
+            | "unsupported",
+        ) => PublishError::Capability,
+        (
+            _,
+            "missing_version"
+            | "missing_game_versions"
+            | "toc_not_found"
+            | "manifest_missing"
+            | "manifest_invalid"
+            | "file_too_large"
+            | "file_not_found"
+            | "empty_dir"
+            | "invalid_param"
+            | "invalid_usage"
+            | "invalid_output"
+            | "need_confirm"
+            | "already_initialized",
+        ) => PublishError::Input,
+        (
+            _,
+            "version_conflict"
+            | "version_exists"
+            | "invalid_game_version"
+            | "quota_exceeded"
+            | "mod_not_found"
+            | "not_found"
+            | "api_error",
+        ) => PublishError::Rejected,
+        _ => PublishError::Pending,
+    };
+    let mut message = match exit {
+        Some(status) => format!("official ncc exited with {status}"),
+        None => "official ncc was interrupted".into(),
+    };
+    if !code.is_empty()
+        && code.len() <= 64
+        && !code.starts_with("ncc_")
+        && !payload.is_some_and(|v| http::echoes_credential(v, code))
+        && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    {
+        message.push_str(&format!(" ({code})"));
+    }
+    for field in ["message", "hint"] {
+        if let Some(detail) = payload
+            .and_then(|v| v[field].as_str())
+            .and_then(public_detail)
+            .filter(|message| !payload.is_some_and(|v| http::echoes_credential(v, message)))
+        {
+            message.push_str(&format!("; {field}: {detail}"));
+        }
+    }
+    Err(kind(message))
+}
+
+// Only the human-facing fields from the CLI are diagnostic. Omit any field
+// carrying a credential or a signed URL, independently of the other field.
+fn public_detail(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let lower = value.to_ascii_lowercase();
+    if value.is_empty()
+        || value.len() > 4096
+        || value
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        || value.contains("ncc_")
+        || [
+            "bearer ",
+            "authorization:",
+            "cookie:",
+            "token=",
+            "password=",
+            "secret=",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+        || value
+            .split_whitespace()
+            .any(|word| word.contains("://") && word.contains(['?', '@']))
+    {
+        return None;
+    }
+    Some(value)
 }
 
 fn version_id(row: &Value) -> Result<String, PublishError> {
@@ -468,6 +566,15 @@ fn release_options(request: &PublishRequest) -> Result<ReleaseOptions, PublishEr
 }
 
 fn validate_project(path: &Path, project: &str) -> Result<(), PublishError> {
+    let (id, _) = bundle_members(path)?;
+    if id != project {
+        return Err(input("ncc.json is linked to another NewBee project"));
+    }
+    Ok(())
+}
+
+/// Read the linked ID and the sibling modules that ncc includes in the archive.
+pub(crate) fn bundle_members(path: &Path) -> Result<(String, Vec<PathBuf>), PublishError> {
     use std::fs::File;
     use std::io::Read as _;
 
@@ -483,14 +590,6 @@ fn validate_project(path: &Path, project: &str) -> Result<(), PublishError> {
     let data: Value =
         serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
             .map_err(|_| input("invalid ncc.json"))?;
-    if required_id(&data["id"])? != project {
-        return Err(input("ncc.json is linked to another NewBee project"));
-    }
-    if data.get("bundle").is_some_and(|bundle| {
-        !bundle.is_null() && bundle.as_array().is_none_or(|items| !items.is_empty())
-    }) {
-        return Err(input("select a self-contained ncc project directory"));
-    }
     if let Some(path) = data["changelog_file"].as_str() {
         let path = Path::new(path);
         if path
@@ -500,7 +599,52 @@ fn validate_project(path: &Path, project: &str) -> Result<(), PublishError> {
             return Err(input("ncc changelog must be inside the project"));
         }
     }
-    Ok(())
+    let mut members = Vec::new();
+    if let Some(bundle) = data["bundle"].as_array() {
+        for item in bundle {
+            let name = item
+                .as_str()
+                .ok_or_else(|| input("ncc bundle entries must be sibling directory names"))?
+                .trim();
+            if name.is_empty() || path.file_name().is_some_and(|root| root == name) {
+                continue;
+            }
+            if name.contains(['/', '\\'])
+                || !matches!(
+                    Path::new(name).components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+            {
+                return Err(input("ncc bundle entries must be sibling directory names"));
+            }
+            let module = path.with_file_name(name);
+            if !members.contains(&module) {
+                let missing_toc = || {
+                    input(&format!(
+                        "NewBee bundle sibling {name} requires a top-level .toc file"
+                    ))
+                };
+                let mut has_toc = false;
+                for entry in module.read_dir().map_err(|_| missing_toc())? {
+                    let entry = entry.map_err(|_| missing_toc())?;
+                    if entry
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("toc"))
+                        && entry.file_type().map_err(|_| missing_toc())?.is_file()
+                    {
+                        has_toc = true;
+                        break;
+                    }
+                }
+                if !has_toc {
+                    return Err(missing_toc());
+                }
+                members.push(module);
+            }
+        }
+    }
+    Ok((required_id(&data["id"])?, members))
 }
 
 fn ensure_same(artifact: &Artifact) -> Result<(), PublishError> {
@@ -522,41 +666,104 @@ fn args<const N: usize>(items: [&str; N]) -> Vec<OsString> {
 }
 
 fn discover(explicit: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>), PublishError> {
-    let path = if let Some(path) = explicit {
-        path.is_file().then(|| path.to_owned())
-    } else {
-        search_path("ncc.exe")
-            .or_else(|| {
-                let path = PathBuf::from(std::env::var_os("APPDATA")?)
-                    .join("npm/node_modules/@newbeebox/newbeebox-creator-center-cli/dist/ncc.cjs");
-                path.is_file().then_some(path)
-            })
-            .or_else(|| search_path("ncc"))
-    }
-    .ok_or_else(|| {
-        PublishError::Capability("install the official ncc CLI or select its executable".into())
-    })?;
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match extension.as_str() {
-        "js" | "cjs" => {
-            let node = search_path(if cfg!(windows) { "node.exe" } else { "node" })
-                .ok_or_else(|| PublishError::Capability("official ncc requires Node.js".into()))?;
-            Ok((node, Some(path)))
-        }
-        "cmd" | "bat" | "ps1" => Err(input("select the ncc executable or ncc.cjs entrypoint")),
-        _ => Ok((path, None)),
-    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::env::split_paths(&path).filter(|entry| entry.is_absolute());
+    #[cfg(windows)]
+    let dirs = dirs.chain(
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("npm")),
+    );
+    discover_in(explicit, &dirs.collect::<Vec<_>>())
 }
 
-fn search_path(name: &str) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .filter(|entry| entry.is_absolute())
-        .map(|directory| directory.join(name))
-        .find(|path| path.is_file())
+#[cfg(windows)]
+const NCC_PACKAGE_BIN: &str = "@newbeebox/newbeebox-creator-center-cli/dist/ncc.cjs";
+
+fn discover_in(
+    explicit: Option<&Path>,
+    dirs: &[PathBuf],
+) -> Result<(PathBuf, Option<PathBuf>), PublishError> {
+    let missing = || {
+        PublishError::Capability(
+            "install the official ncc CLI and its runtime, or select its executable".into(),
+        )
+    };
+    if let Some(path) = explicit {
+        return ncc_command(path, dirs).ok_or_else(missing);
+    }
+    for dir in dirs {
+        #[cfg(windows)]
+        let candidates = [
+            dir.join("ncc.exe"),
+            dir.join("ncc.cmd"),
+            dir.join("ncc.bat"),
+            dir.join("node_modules").join(NCC_PACKAGE_BIN),
+        ];
+        #[cfg(not(windows))]
+        let candidates = [dir.join("ncc")];
+        if let Some(command) = candidates.iter().find_map(|path| ncc_command(path, dirs)) {
+            return Ok(command);
+        }
+    }
+    Err(missing())
+}
+
+fn ncc_command(path: &Path, dirs: &[PathBuf]) -> Option<(PathBuf, Option<PathBuf>)> {
+    if !path.is_file() {
+        return None;
+    }
+    let directory = path.parent()?;
+    let extension = path
+        .extension()
+        .unwrap_or_default()
+        .to_str()?
+        .to_ascii_lowercase();
+    let script = match extension.as_str() {
+        "js" | "cjs" => path.to_owned(),
+        #[cfg(windows)]
+        "cmd" | "bat" => {
+            // npm shims forward arbitrary arguments through cmd.exe. Invoke the
+            // package bin directly for both global and node_modules/.bin shims.
+            if !path.file_stem()?.eq_ignore_ascii_case("ncc") {
+                return None;
+            }
+            let modules = if directory.ends_with(".bin") {
+                directory.parent()?.to_owned()
+            } else {
+                directory.join("node_modules")
+            };
+            let bin = modules.join(NCC_PACKAGE_BIN);
+            if !bin.is_file() {
+                return None;
+            }
+            bin
+        }
+        #[cfg(windows)]
+        "exe" => return Some((path.to_owned(), None)),
+        #[cfg(windows)]
+        _ => return None,
+        #[cfg(not(windows))]
+        _ => return executable_file(path).then(|| (path.to_owned(), None)),
+    };
+    let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+    let node = std::iter::once(directory)
+        .chain(dirs.iter().map(PathBuf::as_path))
+        .map(|dir| dir.join(node_name))
+        .find(|node| executable_file(node))?;
+    Some((node, Some(script)))
+}
+
+fn executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
 }
 
 fn command_path(path: &Path) -> PathBuf {
@@ -568,4 +775,261 @@ fn command_path(path: &Path) -> PathBuf {
         return PathBuf::from(path);
     }
     path.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PlanMode, PublishEngine, Run};
+    use serde_json::json;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn missing_ncc_or_missing_explicit_file_is_a_capability_error() {
+        let dir = tempdir().unwrap();
+        let dirs = [dir.path().to_owned()];
+        for explicit in [
+            None,
+            Some(dir.path()),
+            Some(dir.path().join("missing").as_path()),
+        ] {
+            let error = discover_in(explicit, &dirs).unwrap_err();
+            assert!(matches!(error, PublishError::Capability(_)));
+            assert_eq!(error.exit_code(), 3);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_skips_posix_shims_and_resolves_npm_cmd_without_a_shell() {
+        let dir = tempdir().unwrap();
+        let dirs = [dir.path().to_owned()];
+        let posix = dir.path().join("ncc");
+        fs::write(&posix, "#!/bin/sh").unwrap();
+        assert_eq!(discover_in(None, &dirs).unwrap_err().exit_code(), 3);
+        assert_eq!(discover_in(Some(&posix), &dirs).unwrap_err().exit_code(), 3);
+
+        let shim = dir.path().join("ncc.cmd");
+        fs::write(&shim, "@exit /b 99").unwrap();
+        let bin = dir.path().join("node_modules").join(NCC_PACKAGE_BIN);
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, "// package bin").unwrap();
+        assert_eq!(discover_in(Some(&shim), &dirs).unwrap_err().exit_code(), 3);
+        let node = dir.path().join("node.exe");
+        fs::write(&node, []).unwrap();
+        assert_eq!(
+            discover_in(None, &dirs).unwrap(),
+            (node.clone(), Some(bin.clone()))
+        );
+        let exe = dir.path().join("ncc.exe");
+        fs::write(&exe, []).unwrap();
+        assert_eq!(discover_in(None, &dirs).unwrap(), (exe, None));
+        assert_eq!(discover_in(Some(&shim), &dirs).unwrap(), (node, Some(bin)));
+        assert_eq!(
+            discover_in(Some(&dir.path().join("missing.exe")), &dirs)
+                .unwrap_err()
+                .exit_code(),
+            3
+        );
+    }
+
+    #[test]
+    fn ncc_exit_and_json_errors_keep_public_diagnostics() {
+        for (status, code, expected) in [
+            (2, "auth_failed", 3),
+            (1, "auth_failed", 3),
+            (3, "network_error", 6),
+            (1, "network_error", 6),
+            (3, "api_error", 6),
+            (1, "api_error", 5),
+            (1, "quota_exceeded", 5),
+            (1, "cli_disabled", 3),
+            (1, "missing_version", 4),
+            (1, "manifest_invalid", 4),
+            (1, "toc_not_found", 4),
+            (1, "file_too_large", 4),
+        ] {
+            let body = json!({"error":code,"message":"每天限额","hint":"请明天再试","token":"private-extra"});
+            let error = ncc_output(Some(status), &serde_json::to_vec(&body).unwrap()).unwrap_err();
+            assert_eq!(error.exit_code(), expected, "{code}");
+            let message = error.to_string();
+            for public in [code, "每天限额", "请明天再试"] {
+                assert!(message.contains(public), "{message}");
+            }
+            assert!(!message.contains("private-extra"));
+        }
+        let echoed = br#"{"error":"auth_failed","message":"failed for opaque-value","hint":"Run ncc login","result":{"cookies":[{"value":"opaque-value"}]}}"#;
+        let message = ncc_output(Some(2), echoed).unwrap_err().to_string();
+        assert!(!message.contains("opaque-value"));
+        assert!(message.contains("Run ncc login"));
+        assert_eq!(ncc_output(Some(2), b"").unwrap_err().exit_code(), 3);
+        assert_eq!(
+            ncc_output(Some(3), b"connection reset")
+                .unwrap_err()
+                .exit_code(),
+            6
+        );
+        let body =
+            br#"{"error":"auth_failed","message":"Bearer fictional-token","hint":"Run ncc login"}"#;
+        let message = ncc_output(Some(2), body).unwrap_err().to_string();
+        assert!(!message.contains("fictional-token"));
+        assert!(message.contains("Run ncc login"));
+    }
+
+    #[test]
+    fn linked_project_accepts_bundle_and_resolves_unique_siblings() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("Example");
+        let sibling = dir.path().join("Example_Options");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        fs::write(project.join("Example.toc"), "## Interface: 120000").unwrap();
+        fs::write(sibling.join("Example_Options.toc"), "## Interface: 120000").unwrap();
+        let manifest = project.join("ncc.json");
+        fs::write(
+            &manifest,
+            br#"{"id":23,"bundle":["Example","Example_Options"," Example_Options "]}"#,
+        )
+        .unwrap();
+        validate_project(&project, "23").unwrap();
+        assert_eq!(
+            bundle_members(&project).unwrap(),
+            ("23".into(), vec![sibling.clone()])
+        );
+        let nested = sibling.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::rename(
+            sibling.join("Example_Options.toc"),
+            nested.join("Example_Options.toc"),
+        )
+        .unwrap();
+        fs::create_dir(sibling.join("directory.toc")).unwrap();
+        assert!(
+            matches!(validate_project(&project, "23"), Err(PublishError::Input(message))
+            if message.contains("Example_Options") && message.contains(".toc"))
+        );
+        fs::write(manifest, br#"{"id":23,"bundle":["../escape"]}"#).unwrap();
+        assert!(matches!(
+            validate_project(&project, "23"),
+            Err(PublishError::Input(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn wa_readback_pulls_string_for_the_original_project_and_version() {
+        let dir = tempdir().unwrap();
+        let cli = dir.path().join("ncc.cjs");
+        fs::write(
+            &cli,
+            r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+assert.ok(process.env.PATH);
+assert.equal(process.env.USERPROFILE, process.cwd());
+assert.equal(process.env.HOME, process.cwd());
+assert.equal(Object.keys(process.env).some(k => k.toUpperCase().startsWith('NCC_')), false);
+if (process.platform === 'win32') assert.ok(process.env.SystemRoot);
+if (args[0] === 'whoami') {
+  console.log(JSON.stringify({id:15}));
+} else {
+  assert.deepEqual(args.slice(0,5), ['wow','wa','pull','23','--out']);
+  assert.deepEqual(args.slice(6), ['-o','json']);
+  const reply = JSON.parse(fs.readFileSync('remote.json', 'utf8'));
+  fs.writeFileSync(path.resolve(args[5]), reply.wa_str);
+  console.log(JSON.stringify({saved:true, file:args[5], ...reply}));
+}
+"#,
+        )
+        .unwrap();
+        let platform = NewBee::new(
+            "15",
+            Options {
+                cli_path: Some(cli),
+                profile: Some(dir.path().to_owned()),
+            },
+        )
+        .unwrap();
+        let path = dir.path().join("release.txt");
+        fs::write(&path, "!WA:original").unwrap();
+        let request = serde_json::from_value(json!({
+            "op_id":"wa", "platform":"newbee", "action":"upload",
+            "target":{"project":"23","resource":"weak_aura"}, "artifact":path,
+            "metadata":{"version":"1.0.1", "changelog":"notes"}
+        }))
+        .unwrap();
+        let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+        let Run::Plan(plan) = engine.run(PlanMode::Plan, &request).await.unwrap() else {
+            panic!("expected plan")
+        };
+        let receipt = Receipt {
+            remote_id: "23".into(),
+        };
+        for (id, version, code, expected) in [
+            (
+                23,
+                "1.0.1",
+                "!WA:original",
+                Readback::Verified(receipt.clone()),
+            ),
+            (23, "1.0.1", "!WA:changed", Readback::Pending),
+            (24, "1.0.1", "!WA:original", Readback::Pending),
+            (23, "1.0.0", "!WA:original", Readback::Pending),
+        ] {
+            fs::write(
+                dir.path().join("remote.json"),
+                json!({"wa_id":id,"version":version,"wa_str":code}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                platform
+                    .readback(&plan.operation, Some(&receipt))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[tokio::test]
+    async fn check_account_accepts_live_ncc_uid_field() {
+        let dir = tempdir().unwrap();
+        let cli = dir.path().join("ncc.cjs");
+        fs::write(
+            &cli,
+            r#"
+const args = process.argv.slice(2);
+if (args[0] === 'whoami') {
+  console.log(JSON.stringify({uid: 424242, username: 'author', module_access: {wow_mod: true}}));
+} else {
+  process.exit(1);
+}
+"#,
+        )
+        .unwrap();
+        let platform = NewBee::new(
+            "424242",
+            Options {
+                cli_path: Some(cli),
+                profile: Some(dir.path().to_owned()),
+            },
+        )
+        .unwrap();
+        platform.check_account().await.unwrap();
+        let wrong = NewBee::new(
+            "999999",
+            Options {
+                cli_path: Some(dir.path().join("ncc.cjs")),
+                profile: Some(dir.path().to_owned()),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            wrong.check_account().await,
+            Err(PublishError::Capability(_))
+        ));
+    }
 }

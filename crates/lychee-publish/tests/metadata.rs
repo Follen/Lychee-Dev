@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{Cursor, Write};
 use std::path::Path;
 
-use lychee_publish::platforms::blackbox::{Authorization, Blackbox};
+use lychee_publish::platforms::blackbox::Blackbox;
 use lychee_publish::platforms::curseforge::CurseForge;
 use lychee_publish::platforms::dd::{Dd, DdSigner, SignedRequest};
 use lychee_publish::platforms::modus::Modus;
@@ -64,11 +64,9 @@ impl Planner {
         Self {
             curseforge: CurseForge::with_endpoints("fixture", LOOPBACK, LOOPBACK, never, never)
                 .unwrap(),
-            blackbox: Blackbox::with_endpoint(
-                "fixture",
-                LOOPBACK,
-                |_| -> Result<Authorization, PublishError> { panic!("plan must not authorize") },
-            )
+            blackbox: Blackbox::from_session_provider("fixture", LOOPBACK, || {
+                panic!("plan must not authorize")
+            })
             .unwrap(),
             modus: Modus::with_endpoint("fixture", None, LOOPBACK, never).unwrap(),
             newbee: NewBee::new(
@@ -97,15 +95,22 @@ impl Planner {
         metadata: Value,
     ) -> PublishRequest {
         let (project, id) = match (platform, resource) {
-            (PlatformId::Modus, Resource::Backup) => ("1", "5"),
+            (PlatformId::Modus, Resource::Backup | Resource::WeakAura | Resource::Share) => {
+                ("1", "5")
+            }
             (PlatformId::Modus, _) => ("200000023", "200000081"),
-            (PlatformId::Blackbox, Resource::Backup) => ("wowretail", "backup"),
+            (PlatformId::Blackbox, Resource::Backup | Resource::WeakAura | Resource::Share) => {
+                ("wowretail", "backup")
+            }
+            (PlatformId::Blackbox, Resource::Project) => ("23", "23"),
             (PlatformId::Dd, _) => ("1", "81"),
             _ => ("23", "81"),
         };
         let artifact = match (platform, resource) {
             (PlatformId::Newbee, Resource::Plugin) => Some(self.root().join("project")),
-            (_, Resource::WeakAura) => Some(self.root().join("wa.txt")),
+            (PlatformId::Newbee | PlatformId::Dd, Resource::WeakAura) => {
+                Some(self.root().join("wa.txt"))
+            }
             (_, Resource::Plugin) => Some(self.root().join("Fixture.zip")),
             _ => None,
         };
@@ -401,10 +406,7 @@ async fn unsupported_combination_errors_use_wire_snake_case_enum_names() {
     );
     modus_missing_artifact.artifact = None;
     let modus_msg = planner.error(&modus_missing_artifact).await;
-    contains_all(
-        &modus_msg,
-        &["got resource plugin, action upload, no artifact"],
-    );
+    contains_all(&modus_msg, &["resource plugin, action upload, no artifact"]);
     for leaked in ["Plugin", "Upload", "WeakAura", "Backup"] {
         assert!(
             !modus_msg.contains(leaked),
@@ -422,7 +424,7 @@ async fn unsupported_combination_errors_use_wire_snake_case_enum_names() {
     let blackbox_msg = planner.error(&blackbox_missing_artifact).await;
     contains_all(
         &blackbox_msg,
-        &["got resource plugin, action upload, no artifact"],
+        &["resource plugin, action upload, no artifact"],
     );
     for leaked in ["Plugin", "Upload", "WeakAura", "Backup"] {
         assert!(
@@ -431,12 +433,13 @@ async fn unsupported_combination_errors_use_wire_snake_case_enum_names() {
         );
     }
 
-    let blackbox_wa = planner.request(
+    let mut blackbox_wa = planner.request(
         PlatformId::Blackbox,
         Resource::WeakAura,
         Action::Create,
         json!({}),
     );
+    blackbox_wa.artifact = Some(planner.root().join("wa.txt"));
     let wa_msg = planner.error(&blackbox_wa).await;
     contains_all(
         &wa_msg,
@@ -493,10 +496,7 @@ fn metadata_schemas_document_enum_codes_and_curseforge_any_of() {
     let modus_type_desc = modus["properties"]["type"]["description"]
         .as_str()
         .expect("ModUs type must have description");
-    contains_all(
-        modus_type_desc,
-        &["1", "release", "2", "beta", "3", "alpha"],
-    );
+    contains_all(modus_type_desc, &["Release", "Beta", "Alpha"]);
     let modus_gv_desc = modus["properties"]["supportedGameVersionsReqs"]["description"]
         .as_str()
         .expect("ModUs supportedGameVersionsReqs must have description");

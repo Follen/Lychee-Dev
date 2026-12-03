@@ -102,6 +102,17 @@ impl Journal {
         }
     }
 
+    pub(crate) fn remember_backup_rename_failure(
+        &self,
+        id: &str,
+        groups_hash: &str,
+    ) -> Result<(), PublishError> {
+        if !self.write(id, "backup-rename-unconfirmed", &groups_hash)? {
+            return Err(invalid_record());
+        }
+        Ok(())
+    }
+
     pub(crate) fn remember_conflict(
         &self,
         id: &str,
@@ -192,7 +203,7 @@ impl Journal {
             return Err(invalid_record());
         }
         fs::create_dir_all(&directory).map_err(journal_io)?;
-        let (path, mut file) = stage_file(&directory)?;
+        let (path, mut file) = stage_file(&directory).map_err(journal_io)?;
         let result = (|| {
             file.write_all(&bytes)?;
             file.sync_all()?;
@@ -222,8 +233,17 @@ fn install(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 fn install(from: &Path, to: &Path) -> io::Result<()> {
+    move_file(
+        from,
+        to,
+        windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
+    )
+}
+
+#[cfg(windows)]
+pub(super) fn move_file(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let wide = |path: &Path| {
         path.as_os_str()
             .encode_wide()
@@ -233,21 +253,21 @@ fn install(from: &Path, to: &Path) -> io::Result<()> {
     let from = wide(from);
     let to = wide(to);
     // SAFETY: Both buffers are NUL-terminated and live throughout the Win32 call.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
     }
 }
 
-fn stage_file(directory: &Path) -> Result<(PathBuf, File), PublishError> {
+pub(super) fn stage_file(directory: &Path) -> io::Result<(PathBuf, File)> {
     loop {
         let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
         let path = directory.join(format!(".stage-{}-{sequence}", std::process::id()));
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(journal_io(error)),
+            Err(error) => return Err(error),
         }
     }
 }

@@ -5,20 +5,18 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-aes-gcm = "0.10"
 base64 = "0.22"
 blake3 = "1"
 hex = "0.4"
 hmac = "0.12"
 lychee-core = { path = "../lychee-core" }
 md-5 = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "multipart", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "multipart", "json", "system-proxy"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1 = "0.10"
 sha2 = "0.10"
-snap = "1"
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "process", "net"] }
 url = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
@@ -28,5 +26,4 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-rusqlite = { version = "0.37", features = ["bundled", "serialize"] }
 tempfile.workspace = true

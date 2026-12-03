@@ -10,9 +10,12 @@ path = "src/main.rs"
 
 [features]
 default = ["publish"]
-publish = ["dep:lychee-publish", "dep:url"]
+publish = ["dep:lychee-publish", "dep:url", "dep:base64", "dep:qrcode", "dep:tempfile"]
 
 [dependencies]
+base64 = { version = "0.22", optional = true }
+qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
+tempfile = { workspace = true, optional = true }
 clap.workspace = true
 schemars.workspace = true
 serde.workspace = true

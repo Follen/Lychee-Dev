@@ -1,29 +1,33 @@
-use std::{
-    collections::BTreeMap,
-    env,
-    io::{Read, Write},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::mpsc::{self, RecvTimeoutError},
-    thread,
-    time::{Duration, Instant},
+mod auth;
+use auth::{
+    AuthLoginInput, AuthLogoutInput, AuthStatusInput, auth_login, auth_logout, auth_status,
 };
-
 use clap::Args;
 use lychee_core::ExitCode;
 use lychee_publish::{
     Outcome, Plan, PlanMode, PlatformId, PublishEngine, PublishError, PublishPlatform,
     PublishRequest, Run,
     platforms::{
-        blackbox::{Authorization, Blackbox},
+        blackbox::{self, Blackbox, BlackboxAuthClient},
         curseforge::CurseForge,
-        dd::{Dd, DdSigner, SignedRequest},
+        dd::{
+            self, Dd, DdAuthClient, DdSigner, SignedRequest,
+            nep::{DdSessionSigner, NepDllSigner},
+        },
         modus::Modus,
         newbee::{NewBee, Options},
     },
+    session::{SessionStatus, SessionStore, StoredSession},
 };
 use schemars::{JsonSchema, schema_for};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
+use std::{
+    collections::BTreeMap,
+    env,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use url::Url;
 
 use crate::{
@@ -55,6 +59,15 @@ commands! {
         "--op-id release-1 --config auth.json",
         "--op-id release-1",
         config_schemas;
+    /// Sign in by scanning a platform QR code and save the verified account locally.
+    "auth-login" AuthLogin(AuthLoginInput) -> SessionStatus, true, auth_login,
+        "--platform blackbox", "--platform modus --account 123 --qr-out login.png";
+    /// Inspect the selected account's local session and expiration.
+    "auth-status" AuthStatus(AuthStatusInput) -> SessionStatus, false, auth_status,
+        "--platform dd --account 123", "--platform modus --account 123 --journal journal";
+    /// Remove the selected account's local session and optionally log out of Blackbox.
+    "auth-logout" AuthLogout(AuthLogoutInput) -> SessionStatus, true, auth_logout,
+        "--platform modus --account 123", "--platform blackbox --account 123 --remote";
 }
 
 impl From<PublishError> for CliError {
@@ -168,7 +181,8 @@ enum Config {
     Blackbox {
         account: String,
         endpoint: Option<String>,
-        auth: Option<Credential<BlackboxAuth>>,
+        api_endpoint: Option<String>,
+        session: Option<Credential<StoredSession>>,
     },
     Curseforge {
         account: String,
@@ -180,11 +194,8 @@ enum Config {
     Dd {
         author: String,
         endpoint: Option<String>,
-        signer: Option<Signer>,
-        /// Deadline for one DD signer subprocess exchange, in milliseconds.
-        #[serde(default = "signer_timeout_ms")]
-        #[schemars(range(min = 1, max = 120000))]
-        signer_timeout_ms: u64,
+        dd_root: Option<PathBuf>,
+        cookie: Option<Credential<String>>,
     },
     Modus {
         account: String,
@@ -204,14 +215,6 @@ enum Config {
 enum Credential<T> {
     Value(T),
     Env(String),
-}
-
-#[derive(Clone, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct BlackboxAuth {
-    cookie: String,
-    #[serde(default)]
-    query_by_route: BTreeMap<String, Vec<(String, String)>>,
 }
 
 impl<T: DeserializeOwned> Credential<T> {
@@ -244,156 +247,20 @@ fn credential<T: Clone + DeserializeOwned>(
     value.as_ref().ok_or_else(missing_auth)?.get()
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum Signer {
-    /// An explicit program reading {"url", "body"} from stdin and returning {"url", "headers"}.
-    Executable(PathBuf),
-}
+struct PlanSigner;
 
-#[derive(Serialize)]
-struct SignerInput<'a> {
-    url: &'a str,
-    body: Option<&'a [u8]>,
-}
-
-#[derive(Deserialize)]
-struct SignerOutput {
-    url: String,
-    headers: Vec<(String, String)>,
-}
-
-fn signer_timeout_ms() -> u64 {
-    30_000
-}
-
-const SIGNER_OUTPUT_LIMIT: u64 = 64 * 1024;
-
-struct DdAuthorization {
-    signer: Option<Signer>,
-    timeout: Duration,
-}
-
-impl DdSigner for DdAuthorization {
-    fn sign(
-        &self,
-        url: &Url,
-        body: Option<&[u8]>,
-    ) -> std::result::Result<SignedRequest, PublishError> {
-        let Some(Signer::Executable(program)) = &self.signer else {
-            return Err(missing_auth());
-        };
-        if !program.is_absolute() || !program.is_file() {
-            return Err(PublishError::Capability(
-                "DD signer requires an existing absolute executable path".into(),
-            ));
-        }
-        let request = serde_json::to_vec(&SignerInput {
-            url: url.as_str(),
-            body,
-        })
-        .map_err(|_| signer_error())?;
-        let response = sign_with(Command::new(program), request, self.timeout)?;
-        Ok(SignedRequest {
-            url: response.url,
-            headers: response.headers,
-        })
+impl DdSigner for PlanSigner {
+    fn sign(&self, _: &Url, _: Option<&[u8]>) -> std::result::Result<SignedRequest, PublishError> {
+        Err(missing_auth())
     }
 }
 
-fn sign_with(
-    mut command: Command,
-    request: Vec<u8>,
-    timeout: Duration,
-) -> std::result::Result<SignerOutput, PublishError> {
-    let deadline = Instant::now() + timeout;
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| PublishError::Capability("DD signer could not start".into()))?;
-    let result = exchange(&mut child, request, deadline);
-    // Close the signer's pipes if either side exceeded the deadline or failed.
-    if result.is_err() && child.kill().is_ok() {
-        let _ = child.wait();
-    }
-    result
-}
-
-fn exchange(
-    child: &mut Child,
-    request: Vec<u8>,
-    deadline: Instant,
-) -> std::result::Result<SignerOutput, PublishError> {
-    let mut stdin = child.stdin.take().ok_or_else(signer_error)?;
-    let stdout = child.stdout.take().ok_or_else(signer_error)?;
-    let (send, receive) = mpsc::channel();
-    let sent = send.clone();
-    // Both pipes must progress independently, including when the signer stops reading.
-    thread::Builder::new()
-        .spawn(move || {
-            let result = stdin
-                .write_all(&request)
-                .map(|()| None)
-                .map_err(|_| signer_error());
-            drop(stdin);
-            let _ = sent.send(result);
-        })
-        .map_err(|_| signer_error())?;
-    thread::Builder::new()
-        .spawn(move || {
-            let mut bytes = Vec::new();
-            let result = stdout
-                .take(SIGNER_OUTPUT_LIMIT + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| signer_error())
-                .and_then(|size| {
-                    if size as u64 > SIGNER_OUTPUT_LIMIT {
-                        return Err(signer_error());
-                    }
-                    serde_json::from_slice(&bytes)
-                        .map(Some)
-                        .map_err(|_| signer_error())
-                });
-            let _ = send.send(result);
-        })
-        .map_err(|_| signer_error())?;
-
-    let mut response = None;
-    for _ in 0..2 {
-        let message = receive
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|error| match error {
-                RecvTimeoutError::Timeout => signer_timeout(),
-                RecvTimeoutError::Disconnected => signer_error(),
-            })??;
-        if message.is_some() {
-            response = message;
-        }
-    }
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(signer_timeout());
-        }
-        if let Some(status) = child.try_wait().map_err(|_| signer_error())? {
-            return if status.success() {
-                response.ok_or_else(signer_error)
-            } else {
-                Err(signer_error())
-            };
-        }
-        thread::sleep(remaining.min(Duration::from_millis(10)));
-    }
-}
-
-fn signer_timeout() -> PublishError {
-    PublishError::Pending("DD signer timed out".into())
-}
-
-fn signer_error() -> PublishError {
-    PublishError::Protocol("DD signer did not produce a valid response".into())
+fn stored(
+    store: &SessionStore,
+    platform: PlatformId,
+    account: &str,
+) -> std::result::Result<StoredSession, PublishError> {
+    store.load(platform, account)?.ok_or_else(missing_auth)
 }
 
 impl Config {
@@ -403,7 +270,8 @@ impl Config {
             PlatformId::Blackbox => Self::Blackbox {
                 account,
                 endpoint: None,
-                auth: None,
+                api_endpoint: None,
+                session: None,
             },
             PlatformId::Curseforge => Self::Curseforge {
                 account,
@@ -415,8 +283,8 @@ impl Config {
             PlatformId::Dd => Self::Dd {
                 author: account,
                 endpoint: None,
-                signer: None,
-                signer_timeout_ms: signer_timeout_ms(),
+                dd_root: None,
+                cookie: None,
             },
             PlatformId::Modus => Self::Modus {
                 account,
@@ -457,13 +325,57 @@ fn read_config(path: &Path) -> Result<Config> {
     read_json_detailed(path, "--config", true, Some(CONFIG_SCHEMA_HINT))
 }
 
+/// Deserialize only account and routing data for a plan. Credential slots retain their
+/// names for config validation, while serde skips their contents.
+struct PlanConfig(Config);
+
+impl<'de> Deserialize<'de> for PlanConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+        struct LocalFields;
+        impl<'de> Visitor<'de> for LocalFields {
+            type Value = PlanConfig;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a publishing configuration object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<PlanConfig, A::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = match key.as_str() {
+                        "cookie" | "token" | "session" | "key" => {
+                            map.next_value::<IgnoredAny>()?;
+                            serde_json::Value::Null
+                        }
+                        _ => map.next_value()?,
+                    };
+                    if fields.insert(key, value).is_some() {
+                        return Err(A::Error::custom("duplicate configuration field"));
+                    }
+                }
+                Config::deserialize(serde_json::Value::Object(fields))
+                    .map(PlanConfig)
+                    .map_err(A::Error::custom)
+            }
+        }
+        deserializer.deserialize_map(LocalFields)
+    }
+}
+
 fn plan(input: PlanInput) -> Result<Plan> {
     let request = read_request(&input.request)?;
     let config = input
         .config
         .as_deref()
-        .map(read_config)
+        .map(|path| {
+            read_json_detailed::<PlanConfig>(path, "--config", true, Some(CONFIG_SCHEMA_HINT))
+        })
         .transpose()?
+        .map(|local| local.0)
         .unwrap_or_else(|| Config::for_plan(request.platform));
     match perform(config, input.journal, input.game_root, Job::Plan(request))? {
         JobOutput::Plan(mut plan) => {
@@ -504,46 +416,74 @@ fn invalid_mode() -> CliError {
     CliError::new(ExitCode::Internal, "publish engine returned the wrong mode")
 }
 
+fn journal_path(journal: Option<PathBuf>, roots: Vec<PathBuf>) -> Result<PathBuf> {
+    let path = match journal {
+        Some(path) => path,
+        None => lychee_core::default_publish_journal_dir()?,
+    };
+    checked_output(&path, roots)
+}
+
 fn perform(
     config: Config,
     journal: Option<PathBuf>,
     roots: Vec<PathBuf>,
     job: Job,
 ) -> Result<JobOutput> {
-    let journal = match journal {
-        Some(path) => path,
-        None => lychee_core::default_publish_journal_dir()
-            .map_err(|error| CliError::new(ExitCode::CapabilityOrEnv, error.to_string()))?,
-    };
+    let journal = journal_path(journal, roots.clone())?;
     let journal = journal.as_path();
-    checked_output(journal, roots.clone())?;
     if let Job::Plan(request) | Job::Execute(request) = &job
         && let Some(path) = &request.backup_output
     {
         checked_output(path, roots.clone())?;
     }
-    let execute = matches!(&job, Job::Execute(_));
+    let planning = matches!(&job, Job::Plan(_));
     block_on(async {
         match config {
             Config::Blackbox {
                 account,
                 endpoint,
-                auth,
+                api_endpoint,
+                session,
             } => {
-                if execute {
-                    credential(&auth)?;
-                }
-                let authorize = move |route: &str| {
-                    let mut auth = credential(&auth)?;
-                    Ok(Authorization {
-                        cookie: auth.cookie,
-                        query: auth.query_by_route.remove(route).unwrap_or_default(),
-                    })
+                let origin = endpoint.as_deref().unwrap_or(blackbox::ORIGIN);
+                let session = if planning {
+                    None
+                } else {
+                    let (current, store) = match session {
+                        Some(credential) => (credential.get()?, None),
+                        None => {
+                            let store = SessionStore::new(journal);
+                            (stored(&store, PlatformId::Blackbox, &account)?, Some(store))
+                        }
+                    };
+                    if current.account_id() != account || current.platform() != PlatformId::Blackbox
+                    {
+                        return Err(CliError::args(
+                            "Blackbox session differs from selected account",
+                        ));
+                    }
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| PublishError::Capability("invalid session clock".into()))?
+                        .as_secs();
+                    if matches!(current, StoredSession::Blackbox { expire_at: Some(end), .. } if end <= now.saturating_add(300))
+                    {
+                        let client = BlackboxAuthClient::with_endpoint(
+                            api_endpoint.as_deref().unwrap_or(blackbox::ACCOUNT),
+                        )?;
+                        let renewed = client.restore_session(&current).await?;
+                        if let Some(store) = store {
+                            store.renew(&account, &current, &renewed)?;
+                        }
+                        Some(renewed)
+                    } else {
+                        Some(current)
+                    }
                 };
-                let platform = match endpoint {
-                    Some(endpoint) => Blackbox::with_endpoint(&account, &endpoint, authorize)?,
-                    None => Blackbox::new(&account, authorize)?,
-                };
+                let platform = Blackbox::from_session_provider(&account, origin, move || {
+                    session.clone().ok_or_else(missing_auth)
+                })?;
                 run_job(&platform, journal, &roots, job).await
             }
             Config::Curseforge {
@@ -571,25 +511,41 @@ fn perform(
             Config::Dd {
                 author,
                 endpoint,
-                signer,
-                signer_timeout_ms,
+                dd_root,
+                cookie,
             } => {
-                if execute && signer.is_none() {
-                    return Err(missing_auth().into());
+                let origin = endpoint.as_deref().unwrap_or(dd::ORIGIN);
+                if planning {
+                    let platform = Dd::with_endpoint(&author, origin, PlanSigner)?;
+                    return run_job(&platform, journal, &roots, job).await;
                 }
-                if !(1..=120_000).contains(&signer_timeout_ms) {
-                    return Err(CliError::protocol(
-                        "DD signer_timeout_ms must be in 1..=120000",
-                    ));
-                }
-                let signer = DdAuthorization {
-                    signer,
-                    timeout: Duration::from_millis(signer_timeout_ms),
+                let (session, store) = match cookie {
+                    Some(cookie) => (
+                        StoredSession::Dd {
+                            uid: author.clone(),
+                            ntes_yd_sess: cookie.get()?,
+                            token: None,
+                            token_updated_at: None,
+                            dd_root: dd_root.clone(),
+                        },
+                        None,
+                    ),
+                    None => {
+                        let store = Arc::new(SessionStore::new(journal));
+                        (stored(&store, PlatformId::Dd, &author)?, Some(store))
+                    }
                 };
-                let platform = match endpoint {
-                    Some(endpoint) => Dd::with_endpoint(&author, &endpoint, signer)?,
-                    None => Dd::new(&author, signer)?,
+                let StoredSession::Dd {
+                    dd_root: saved_root,
+                    ..
+                } = &session
+                else {
+                    return Err(CliError::protocol("expected DD session"));
                 };
+                let native = NepDllSigner::open(dd_root.as_deref().or(saved_root.as_deref()))?;
+                let auth = DdAuthClient::with_endpoints(dd::QR_ORIGIN, origin)?;
+                let signer = DdSessionSigner::open(auth, native, session, store).await?;
+                let platform = Dd::with_endpoint(&author, origin, signer)?;
                 run_job(&platform, journal, &roots, job).await
             }
             Config::Modus {
@@ -598,6 +554,19 @@ fn perform(
                 device,
                 token,
             } => {
+                let (device, token) = match token {
+                    Some(token) => (device, Some(token)),
+                    None if planning => (device, None),
+                    None => {
+                        let StoredSession::Modus {
+                            token, device_id, ..
+                        } = stored(&SessionStore::new(journal), PlatformId::Modus, &account)?
+                        else {
+                            return Err(CliError::protocol("expected ModUs session"));
+                        };
+                        (device.or(device_id), Some(Credential::Value(token)))
+                    }
+                };
                 let token = move || credential(&token);
                 let platform = match endpoint {
                     Some(endpoint) => {
@@ -637,30 +606,5 @@ async fn run_job(
         },
         Job::Status(id) => Ok(JobOutput::Outcome(engine.status(&id).await?)),
         Job::Delete(id) => Ok(JobOutput::Outcome(engine.delete(&id).await?)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn signer_that_holds_stdout_open_times_out() {
-        let mut command = if cfg!(windows) {
-            let mut command = Command::new("pwsh");
-            command.args([
-                "-NoProfile",
-                "-Command",
-                "Start-Sleep -Seconds 2; Write-Output '{}'",
-            ]);
-            command
-        } else {
-            let mut command = Command::new("sh");
-            command.args(["-c", "exec sleep 2"]);
-            command
-        };
-        command.current_dir(env!("CARGO_MANIFEST_DIR"));
-        let result = sign_with(command, b"{}".to_vec(), Duration::from_millis(100));
-        assert!(matches!(result, Err(error) if error.exit_code() == 6));
     }
 }

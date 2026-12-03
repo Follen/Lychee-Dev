@@ -175,6 +175,8 @@ pub fn archive() -> Vec<u8> {
     writer
         .start_file("Fixture/Fixture.toc", SimpleFileOptions::default())
         .unwrap();
-    writer.write_all(b"## Interface: 120105\n").unwrap();
+    writer
+        .write_all(b"## Interface: 120105\n## Version: fixture-1\n")
+        .unwrap();
     writer.finish().unwrap().into_inner()
 }

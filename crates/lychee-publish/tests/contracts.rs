@@ -173,3 +173,43 @@ fn modus_rejects_control_characters_in_an_explicit_device_id() {
         assert!(matches!(result, Err(PublishError::Input(_))));
     }
 }
+
+#[test]
+fn published_metadata_covers_authoring_actions_and_exact_release_channels() {
+    use lychee_publish::metadata::platform_metadata_schemas;
+    let entries = platform_metadata_schemas();
+    let schema = |platform, resource, action| {
+        &entries
+            .iter()
+            .find(|s| {
+                s.platform == platform && s.resource == resource && s.actions.contains(&action)
+            })
+            .unwrap_or_else(|| panic!("missing schema for {platform} {resource} {action}"))
+            .schema
+    };
+    for platform in [PlatformId::Dd, PlatformId::Blackbox, PlatformId::Modus] {
+        for action in [Action::Create, Action::Update] {
+            schema(platform, Resource::Share, action);
+            schema(platform, Resource::WeakAura, action);
+        }
+    }
+    for platform in [PlatformId::Blackbox, PlatformId::Modus] {
+        for action in [Action::Create, Action::Upload] {
+            schema(platform, Resource::Backup, action);
+        }
+    }
+    schema(PlatformId::Blackbox, Resource::Plugin, Action::Create);
+    schema(PlatformId::Blackbox, Resource::Project, Action::Update);
+    let modus = schema(PlatformId::Modus, Resource::Plugin, Action::Upload);
+    assert_eq!(
+        modus["properties"]["type"]["enum"],
+        serde_json::json!(["Release", "Beta", "Alpha"])
+    );
+    assert_eq!(modus["examples"][0]["type"], "Release");
+    let blackbox =
+        &schema(PlatformId::Blackbox, Resource::Plugin, Action::Upload)["properties"]["type"];
+    assert_eq!(
+        (blackbox["minimum"].as_f64(), blackbox["maximum"].as_f64()),
+        (Some(1.0), Some(3.0))
+    );
+}

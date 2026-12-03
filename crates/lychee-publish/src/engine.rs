@@ -164,7 +164,7 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
         self.status(id).await
     }
 
-    /// Delete the remote identity from a verified original operation.
+    /// Delete a verified publication, or a separately verified DD backup whose rename failed.
     ///
     /// # Errors
     ///
@@ -176,6 +176,7 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
         }
         match current.operation.state {
             State::Verified => {}
+            State::Unknown if current.operation.backup_rename_unconfirmed.is_some() => {}
             State::Rejected => {
                 return Err(PublishError::Rejected(
                     "original operation was rejected".into(),
@@ -278,6 +279,7 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
             baseline: None,
             finalizing: false,
             backup_components: None,
+            backup_rename_unconfirmed: None,
             receipt_conflict: None,
         };
         Ok((
@@ -327,6 +329,13 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
         let claim = self.journal.submission(id)?;
         let submitted = claim.is_some();
 
+        operation.backup_rename_unconfirmed = if operation.platform == PlatformId::Dd
+            && operation.target.resource == crate::Resource::Backup
+        {
+            self.journal.read(id, "backup-rename-unconfirmed")?
+        } else {
+            None
+        };
         operation.state = match settled {
             Some(Readback::Verified(verified))
                 if submitted && receipt.as_ref() == Some(&verified) =>
@@ -341,14 +350,17 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
         };
         let mut delete_rejected = false;
         if delete_submitted {
-            if operation.state != State::Verified {
+            if !(operation.state == State::Verified
+                || (operation.state == State::Unknown
+                    && operation.backup_rename_unconfirmed.is_some()))
+            {
                 return Err(invalid_record());
             }
             operation.state = match deletion {
                 Some(Readback::Deleted) => State::Deleted,
                 Some(Readback::Rejected) => {
                     delete_rejected = true;
-                    State::Verified
+                    operation.state
                 }
                 None => State::Unknown,
                 Some(_) => return Err(invalid_record()),
@@ -441,38 +453,60 @@ fn read_artifact(path: &Path, limit: u64) -> Result<Vec<u8>, PublishError> {
 }
 
 fn directory_snapshot(root: &Path) -> Result<Vec<u8>, PublishError> {
-    let mut pending = vec![root.to_owned()];
-    let mut paths = Vec::new();
-    while let Some(directory) = pending.pop() {
-        for item in fs::read_dir(directory).map_err(|_| artifact_error())? {
-            let path = item.map_err(|_| artifact_error())?.path();
-            let info = fs::symlink_metadata(&path).map_err(|_| artifact_error())?;
-            if is_link(&info) {
+    let mut roots = vec![(String::new(), root.to_owned())];
+    if let Ok((_, siblings)) = crate::platforms::newbee::bundle_members(root) {
+        for sibling in siblings {
+            let info = fs::symlink_metadata(&sibling).map_err(|_| artifact_error())?;
+            if !info.is_dir() || is_link(&info) {
                 return Err(artifact_error());
             }
-            if info.is_dir() {
-                pending.push(path);
-            } else if info.is_file() {
-                paths.push(path);
-            } else {
-                return Err(artifact_error());
-            }
+            let label = sibling
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(artifact_error)?
+                .to_owned();
+            roots.push((format!("../{label}/"), sibling));
         }
     }
-    paths.sort_unstable();
     let mut snapshot = Vec::new();
     let mut remaining = MAX_ARTIFACT_BYTES;
-    for path in paths {
-        let name = path
-            .strip_prefix(root)
-            .ok()
-            .and_then(Path::to_str)
-            .ok_or_else(artifact_error)?;
-        let bytes = read_artifact(&path, remaining)?;
-        remaining -= bytes.len() as u64;
-        snapshot.extend_from_slice(&(name.len() as u64).to_le_bytes());
-        snapshot.extend_from_slice(name.as_bytes());
-        snapshot.extend_from_slice(blake3::hash(&bytes).as_bytes());
+    for (prefix, dir_root) in roots {
+        let mut pending = vec![dir_root.clone()];
+        let mut paths = Vec::new();
+        while let Some(directory) = pending.pop() {
+            for item in fs::read_dir(directory).map_err(|_| artifact_error())? {
+                let path = item.map_err(|_| artifact_error())?.path();
+                let info = fs::symlink_metadata(&path).map_err(|_| artifact_error())?;
+                if is_link(&info) {
+                    return Err(artifact_error());
+                }
+                if info.is_dir() {
+                    pending.push(path);
+                } else if info.is_file() {
+                    paths.push(path);
+                } else {
+                    return Err(artifact_error());
+                }
+            }
+        }
+        paths.sort_unstable();
+        for path in paths {
+            let rel = path
+                .strip_prefix(&dir_root)
+                .ok()
+                .and_then(Path::to_str)
+                .ok_or_else(artifact_error)?;
+            let name = if prefix.is_empty() {
+                rel.to_owned()
+            } else {
+                format!("{prefix}{rel}")
+            };
+            let bytes = read_artifact(&path, remaining)?;
+            remaining -= bytes.len() as u64;
+            snapshot.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            snapshot.extend_from_slice(name.as_bytes());
+            snapshot.extend_from_slice(blake3::hash(&bytes).as_bytes());
+        }
     }
     Ok(snapshot)
 }

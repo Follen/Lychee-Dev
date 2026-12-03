@@ -242,6 +242,9 @@ fn all_commands_have_valid_schemas() {
     if cfg!(feature = "publish") {
         expected.extend([
             "publish",
+            "publish auth-login",
+            "publish auth-logout",
+            "publish auth-status",
             "publish delete",
             "publish plan",
             "publish run",
@@ -293,6 +296,8 @@ fn all_commands_have_valid_schemas() {
                     | "source build"
                     | "source export-defs"
                     | "source sync"
+                    | "publish auth-login"
+                    | "publish auth-logout"
                     | "publish delete"
                     | "publish run"
                     | "publish status"

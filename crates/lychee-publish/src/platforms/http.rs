@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use reqwest::header::HeaderValue;
+use reqwest::header::{CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::Value;
 use url::{Host, Url};
@@ -29,8 +29,11 @@ impl Http {
         {
             return Err(protocol("unexpected publishing endpoint"));
         }
-        let client = Client::builder()
-            .no_proxy()
+        let mut builder = Client::builder();
+        if is_loopback(&origin) {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(10))
@@ -58,7 +61,16 @@ impl Http {
     }
 
     pub fn storage_url(&self, raw: &str, hosts: &[&str]) -> Result<Url, PublishError> {
-        let url = Url::parse(raw).map_err(|_| protocol("invalid storage endpoint"))?;
+        self.storage_url_with_upgrade(raw, hosts, &[])
+    }
+
+    pub(super) fn storage_url_with_upgrade(
+        &self,
+        raw: &str,
+        hosts: &[&str],
+        http_upgrade_hosts: &[&str],
+    ) -> Result<Url, PublishError> {
+        let mut url = Url::parse(raw).map_err(|_| protocol("invalid storage endpoint"))?;
         if !clean_url(&url) {
             return Err(protocol(
                 "storage endpoint contains forbidden URL components",
@@ -68,7 +80,23 @@ impl Http {
             if is_loopback(&url) && url.origin() == self.origin.origin() {
                 return Ok(url);
             }
-        } else if url.scheme() == "https"
+            return Err(protocol("unrecognized storage origin"));
+        }
+        if let Some(host) = url.host_str()
+            && url.scheme() == "http"
+            && http_upgrade_hosts.contains(&host)
+        {
+            // URL parsing normalizes away explicit default ports and empty userinfo.
+            let authority = raw
+                .split_once("://")
+                .and_then(|(_, rest)| rest.split(['/', '?', '#']).next());
+            if !authority.is_some_and(|value| value.eq_ignore_ascii_case(host)) {
+                return Err(protocol("invalid storage upgrade authority"));
+            }
+            url.set_scheme("https")
+                .map_err(|_| protocol("invalid storage scheme"))?;
+        }
+        if url.scheme() == "https"
             && url.port().is_none()
             && url.host_str().is_some_and(|host| {
                 hosts.iter().any(|allowed| {
@@ -119,50 +147,102 @@ pub(super) async fn response(request: RequestBuilder) -> Result<Response, Publis
 }
 
 pub(super) fn require_success(reply: Response) -> Result<Response, PublishError> {
-    let status = reply.status();
-    if status.is_success() {
-        return Ok(reply);
+    check_status(reply.status().as_u16())?;
+    Ok(reply)
+}
+
+pub(super) fn check_status(status: u16) -> Result<(), PublishError> {
+    if (200..300).contains(&status) {
+        return Ok(());
     }
-    if status.is_client_error() && !matches!(status.as_u16(), 408 | 409 | 425 | 429 | 499) {
+    if (400..500).contains(&status) && !matches!(status, 408 | 409 | 425 | 429 | 499) {
         return Err(PublishError::Rejected(format!(
-            "platform returned HTTP {}",
-            status.as_u16()
+            "platform returned HTTP {status}"
         )));
     }
     Err(PublishError::Pending(format!(
-        "unconfirmed platform HTTP {}",
-        status.as_u16()
+        "unconfirmed platform HTTP {status}"
     )))
 }
 
 pub(super) async fn bytes(mut reply: Response, maximum: usize) -> Result<Vec<u8>, PublishError> {
+    let status = reply.status().as_u16();
+    let too_large = || {
+        PublishError::Protocol(format!(
+            "platform HTTP {status} response exceeds size limit"
+        ))
+    };
     if reply
         .content_length()
         .is_some_and(|len| len > maximum as u64)
     {
-        return Err(protocol("platform response exceeds size limit"));
+        return Err(too_large());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = reply
-        .chunk()
-        .await
-        .map_err(|_| PublishError::Pending("interrupted platform response".into()))?
-    {
+    while let Some(chunk) = reply.chunk().await.map_err(|_| {
+        PublishError::Pending(format!("interrupted platform HTTP {status} response"))
+    })? {
         if chunk.len() > maximum - body.len() {
-            return Err(protocol("platform response exceeds size limit"));
+            return Err(too_large());
         }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
 }
 
-pub(super) async fn json(request: RequestBuilder) -> Result<Value, PublishError> {
-    json_body(send(request).await?).await
+pub(super) struct RawResponse {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
 }
 
-pub(super) async fn json_body(reply: Response) -> Result<Value, PublishError> {
-    let bytes = bytes(reply, MAX_RESPONSE_BYTES).await?;
-    serde_json::from_slice(&bytes).map_err(|_| protocol("invalid platform response JSON"))
+impl RawResponse {
+    async fn read(reply: Response) -> Result<Self, PublishError> {
+        let status = reply.status().as_u16();
+        let content_type = reply
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|header| header.to_str().ok())
+            .map(str::to_owned);
+        let body = bytes(reply, MAX_RESPONSE_BYTES).await.map_err(|error| {
+            // A broken error body must preserve a definitive platform rejection.
+            check_status(status).err().unwrap_or(error)
+        })?;
+        Ok(Self {
+            status,
+            content_type,
+            body,
+        })
+    }
+
+    pub(super) fn json(&self) -> Result<Value, PublishError> {
+        serde_json::from_slice(&self.body).map_err(|_| {
+            let html = self
+                .content_type
+                .as_deref()
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/html"));
+            let detail = if html {
+                "returned HTML instead of JSON"
+            } else {
+                "returned invalid JSON"
+            };
+            PublishError::Protocol(format!("platform HTTP {} {detail}", self.status))
+        })
+    }
+
+    pub(super) fn success_json(&self) -> Result<Value, PublishError> {
+        check_status(self.status)?;
+        self.json()
+    }
+}
+
+pub(super) async fn raw(request: RequestBuilder) -> Result<RawResponse, PublishError> {
+    RawResponse::read(response(request).await?).await
+}
+
+pub(super) async fn json(request: RequestBuilder) -> Result<Value, PublishError> {
+    raw(request).await?.success_json()
 }
 
 pub(super) fn positive(s: &str) -> bool {
@@ -193,6 +273,36 @@ pub(super) fn protocol(message: &str) -> PublishError {
 
 pub(super) fn input(message: &str) -> PublishError {
     PublishError::Input(message.into())
+}
+
+/// Some platform diagnostics interpolate a private value from elsewhere in the response.
+pub(super) fn echoes_credential(payload: &Value, message: &str) -> bool {
+    fn contains(value: &Value, message: &str, private: bool) -> bool {
+        match value {
+            Value::Object(fields) => fields.iter().any(|(key, value)| {
+                let key = key.to_ascii_lowercase();
+                let sensitive = key.contains("token")
+                    || key.contains("cookie")
+                    || key.contains("secret")
+                    || matches!(
+                        key.as_str(),
+                        "authorization"
+                            | "password"
+                            | "pkey"
+                            | "user_pkey"
+                            | "user_ip"
+                            | "user_account"
+                            | "ntes_yd_sess"
+                    );
+                contains(value, message, private || sensitive)
+            }),
+            Value::Array(rows) => rows.iter().any(|v| contains(v, message, private)),
+            Value::String(text) => private && !text.is_empty() && message.contains(text),
+            Value::Number(n) => private && message.contains(&n.to_string()),
+            _ => false,
+        }
+    }
+    contains(payload, message, false)
 }
 
 pub(super) fn fingerprint(value: &Value) -> String {
@@ -258,5 +368,96 @@ impl PageCoverage {
             return Err(invalid());
         }
         Ok(count == total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrades_only_exact_clean_allowlisted_storage_hosts() {
+        let http = Http::new("https://api.test", "api.test").unwrap();
+        let hosts = [".cdn.test", "files.test"];
+        let upgrade = ["images.cdn.test"];
+        let valid = "http://images.cdn.test/a%20b?signature=fixture";
+        assert_eq!(
+            http.storage_url_with_upgrade(valid, &hosts, &upgrade)
+                .unwrap()
+                .as_str(),
+            "https://images.cdn.test/a%20b?signature=fixture"
+        );
+        assert!(http.storage_url(valid, &hosts).is_err());
+        for raw in [
+            "http://other.cdn.test/a",
+            "http://sub.images.cdn.test/a",
+            "http://images.cdn.test.evil/a",
+            "http://images.cdn.test:80/a",
+            "http://images.cdn.test:443/a",
+            "http://user@images.cdn.test/a",
+            "http://@images.cdn.test/a",
+            "http://images.cdn.test/a#fragment",
+        ] {
+            assert!(
+                http.storage_url_with_upgrade(raw, &hosts, &upgrade)
+                    .is_err(),
+                "{raw}"
+            );
+        }
+        assert!(
+            http.storage_url_with_upgrade(valid, &["files.test"], &upgrade)
+                .is_err()
+        );
+        let local = Http::new("http://127.0.0.1:8123", "api.test").unwrap();
+        assert!(
+            local
+                .storage_url_with_upgrade(valid, &hosts, &upgrade)
+                .is_err()
+        );
+        assert!(local.storage_url("http://127.0.0.1:8123/a", &hosts).is_ok());
+        assert!(
+            local
+                .storage_url("http://127.0.0.1:8124/a", &hosts)
+                .is_err()
+        );
+    }
+
+    async fn fixture(response: &[u8]) -> Result<RawResponse, PublishError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let http = Http::new(&url, "api.test").unwrap();
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket.write_all(response).await.unwrap();
+        };
+        let (_, result) = tokio::join!(serve, raw(http.client.get(url)));
+        result
+    }
+
+    #[tokio::test]
+    async fn raw_preserves_status_media_type_and_bytes_including_errors() {
+        let reply = fixture(b"HTTP/1.1 401 Unauthorized\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: 7\r\n\r\nprivate").await.unwrap();
+        assert_eq!(reply.status, 401);
+        assert_eq!(
+            reply.content_type.as_deref(),
+            Some("text/html; charset=UTF-8")
+        );
+        assert_eq!(reply.body, b"private");
+        let diagnostic = reply.json().unwrap_err().to_string();
+        assert!(diagnostic.contains("401") && !diagnostic.contains("private"));
+        let err = fixture(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                MAX_RESPONSE_BYTES + 1
+            )
+            .as_bytes(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(err, PublishError::Protocol(_)));
     }
 }

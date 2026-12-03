@@ -119,6 +119,26 @@ fn handle(mut stream: TcpStream, remote: &Remote) {
     remote.calls.fetch_add(1, Ordering::SeqCst);
     let path = url.split('?').next().unwrap();
     let (status, payload) = match (method.as_str(), path) {
+        ("POST", "/api/system/user/wechat/qrcode/generate") => success(json!({
+            "scene":"private-challenge","qrCodeImage":"data:image/png;base64,iVBORw0KGgo="
+        })),
+        ("GET", "/api/system/user/wechat/qrcode/status/private-challenge") => success(json!({
+            "status":"CONFIRMED","token":"private-login-token"
+        })),
+        ("GET", "/api/system/user/getInfo") => {
+            success(json!({"user":{"userId":42,"isAddonAuthor":true}}))
+        }
+        ("GET", "/account/restore_login") => {
+            remote.writes.fetch_add(1, Ordering::SeqCst);
+            (
+                "200 OK",
+                json!({"status":"ok","result":{"profile":{"heybox_id":42},"pkey":"private-renewed","expire_at":4102444800_u64}}),
+            )
+        }
+        ("GET", "/account/logout") => {
+            remote.writes.fetch_add(1, Ordering::SeqCst);
+            ("200 OK", json!({"status":"ok","result":{}}))
+        }
         ("GET", READBACK) if remote.delete_verified.load(Ordering::SeqCst) => {
             ("404 Not Found", json!({}))
         }
@@ -528,4 +548,320 @@ fn journal_corruption_and_io_failures_have_distinct_exit_codes() {
     fs::remove_dir(&stage).unwrap();
     fs::write(&stage, b"{broken").unwrap();
     cli(root, &status, 4);
+}
+
+#[test]
+fn plan_ignores_session_storage_native_signer_and_credentials() {
+    let dir = fixture();
+    let root = dir.path();
+    let server = Server::start();
+    // Opening sessions/<platform> must fail if the CLI touches session storage.
+    fs::create_dir(root.join("journal")).unwrap();
+    fs::write(root.join("journal/sessions"), "sentinel").unwrap();
+    let credential = json!({"env":"LYCHEEDEV_NONEXISTENT_FIXTURE_CREDENTIAL"});
+    for (platform, project, metadata, config) in [
+        (
+            "dd",
+            "1",
+            json!({"title":"Raid UI"}),
+            json!({"author":"fixture","dd_root":"missing-dd"}),
+        ),
+        (
+            "blackbox",
+            "wowretail",
+            json!({"name":"New name"}),
+            json!({"account":"fixture","api_endpoint":server.endpoint}),
+        ),
+        (
+            "modus",
+            "5",
+            json!({"backupName":"New name"}),
+            json!({"account":"fixture"}),
+        ),
+    ] {
+        let resource = if platform == "dd" { "share" } else { "backup" };
+        fs::write(root.join("request.json"),json!({"op_id":"plan","platform":platform,"action":"update","target":{"resource":resource,"project":project,"id":"81"},"metadata":metadata}).to_string()).unwrap();
+        let mut config = config;
+        config["platform"] = json!(platform);
+        config["endpoint"] = json!(server.endpoint);
+        for source in [
+            None,
+            Some(credential.clone()),
+            Some(json!({"value":{"invalid":"inline-credential-marker"}})),
+        ] {
+            if let Some(source) = source {
+                config[match platform {
+                    "dd" => "cookie",
+                    "blackbox" => "session",
+                    _ => "token",
+                }] = source;
+            }
+            fs::write(root.join("config.json"), config.to_string()).unwrap();
+            let result = cli(
+                root,
+                &[
+                    "publish",
+                    "plan",
+                    "--config",
+                    "config.json",
+                    "--request",
+                    "request.json",
+                    "--journal",
+                    "journal",
+                ],
+                0,
+            );
+            assert_eq!(result["data"]["operation"]["state"], "planned");
+            assert!(!result.to_string().contains("LYCHEEDEV_NONEXISTENT"));
+            assert!(!result.to_string().contains("inline-credential-marker"));
+        }
+    }
+    assert_eq!(server.remote.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read_dir(root.join("journal")).unwrap().count(), 1);
+    assert_eq!(
+        fs::read(root.join("journal/sessions")).unwrap(),
+        b"sentinel"
+    );
+}
+
+#[test]
+fn auth_status_and_local_logout_are_idempotent_for_missing_accounts() {
+    let dir = fixture();
+    for platform in ["dd", "blackbox", "modus"] {
+        for action in ["auth-status", "auth-logout", "auth-logout"] {
+            let response = data(
+                dir.path(),
+                &[
+                    "publish",
+                    action,
+                    "--platform",
+                    platform,
+                    "--account",
+                    "42",
+                    "--journal",
+                    "journal",
+                ],
+            );
+            assert_eq!(response["platform"], platform);
+            assert_eq!(response["account"], "42");
+            assert_eq!(response["authenticated"], false);
+        }
+    }
+    assert!(!dir.path().join("journal").exists());
+}
+
+#[test]
+#[cfg(windows)]
+fn qr_login_persists_only_the_confirmed_account_and_logout_removes_it() {
+    let dir = fixture();
+    let root = dir.path();
+    let server = Server::start();
+    for (account, code, path) in [("43", 2, "wrong.png"), ("42", 0, "login.png")] {
+        let result = common::command(root)
+            .args([
+                "publish",
+                "auth-login",
+                "--platform",
+                "modus",
+                "--endpoint",
+                &server.endpoint,
+                "--account",
+                account,
+                "--journal",
+                "journal",
+                "--qr-out",
+                path,
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(code), "{stdout} {stderr}");
+        for private in ["private-login-token", "private-challenge", "iVBORw0KGgo="] {
+            assert!(!stdout.contains(private) && !stderr.contains(private));
+        }
+        assert_eq!(fs::read(root.join(path)).unwrap(), b"\x89PNG\r\n\x1a\n");
+        if code != 0 {
+            assert!(!root.join("journal").exists());
+        } else {
+            assert_eq!(
+                serde_json::from_str::<Value>(&stdout).unwrap()["data"]["authenticated"],
+                true
+            );
+        }
+    }
+    let args = |action| {
+        data(
+            root,
+            &[
+                "publish",
+                action,
+                "--platform",
+                "modus",
+                "--account",
+                "42",
+                "--journal",
+                "journal",
+            ],
+        )
+    };
+    assert_eq!(args("auth-status")["authenticated"], true);
+    fs::write(
+        root.join("config.json"),
+        json!({"platform":"modus","account":"42","endpoint":server.endpoint}).to_string(),
+    )
+    .unwrap();
+    request(root, "stored-login", "same", None);
+    let outcome = cli(
+        root,
+        &[
+            "publish",
+            "run",
+            "--request",
+            "request.json",
+            "--config",
+            "config.json",
+            "--journal",
+            "journal",
+        ],
+        0,
+    );
+    assert_eq!(outcome["data"]["operation"]["state"], "verified");
+    assert!(!outcome.to_string().contains("private-login-token"));
+    assert_eq!(args("auth-logout")["authenticated"], false);
+    assert_eq!(args("auth-status")["authenticated"], false);
+}
+
+#[test]
+#[cfg(windows)]
+fn blackbox_renews_the_bound_account_before_a_job_and_can_revoke_it_remotely() {
+    use lychee_publish::PlatformId;
+    use lychee_publish::session::{SessionStore, StoredSession};
+    let dir = fixture();
+    let root = dir.path();
+    let server = Server::start();
+    let store = SessionStore::new(root.join("journal"));
+    let session = StoredSession::Blackbox {
+        heybox_id: "42".into(),
+        pkey: "private-expiring".into(),
+        device_id: "device".into(),
+        web_version: "1".into(),
+        expire_at: Some(1),
+        cookies: vec![],
+    };
+    store.save("42", &session).unwrap();
+    fs::write(root.join("config.json"),json!({"platform":"blackbox","account":"42","endpoint":server.endpoint,"api_endpoint":server.endpoint}).to_string()).unwrap();
+    let result = cli(
+        root,
+        &[
+            "publish",
+            "status",
+            "--op-id",
+            "absent",
+            "--config",
+            "config.json",
+            "--journal",
+            "journal",
+        ],
+        2,
+    );
+    assert!(!result.to_string().contains("private-"));
+    let Some(StoredSession::Blackbox { pkey, .. }) =
+        store.load(PlatformId::Blackbox, "42").unwrap()
+    else {
+        panic!("missing session")
+    };
+    assert_eq!(pkey, "private-renewed");
+    let revoked = data(
+        root,
+        &[
+            "publish",
+            "auth-logout",
+            "--platform",
+            "blackbox",
+            "--account",
+            "42",
+            "--remote",
+            "--api-endpoint",
+            &server.endpoint,
+            "--journal",
+            "journal",
+        ],
+    );
+    assert_eq!(revoked["authenticated"], false);
+    assert_eq!(server.remote.writes.load(Ordering::SeqCst), 2);
+    assert!(store.load(PlatformId::Blackbox, "42").unwrap().is_none());
+}
+
+#[test]
+fn dd_metadata_only_updates_match_the_described_request_schema() {
+    let dir = fixture();
+    let contract = cli(dir.path(), &["describe", "--full", "publish", "plan"], 0);
+    let validator =
+        jsonschema::validator_for(&contract["data"]["file_schemas"]["request"]).unwrap();
+    for (resource, fields) in [
+        ("plugin", json!({"name":"Renamed"})),
+        ("weak_aura", json!({"version":"2"})),
+    ] {
+        let mut req = json!({"op_id":"edit","platform":"dd","action":"update",
+            "target":{"project":"10001","resource":resource,"id":"81"},"metadata":fields});
+        assert!(validator.is_valid(&req), "{req}");
+        fs::write(dir.path().join("edit.json"), req.to_string()).unwrap();
+        assert_eq!(
+            data(dir.path(), &["publish", "plan", "--request", "edit.json"])["operation"]["state"],
+            "planned"
+        );
+        req["metadata"]["sn"] = json!("other");
+        assert!(!validator.is_valid(&req));
+        req["metadata"] = fields;
+        for action in ["create", "upload"] {
+            req["action"] = json!(action);
+            assert!(!validator.is_valid(&req));
+        }
+    }
+}
+
+#[test]
+fn inline_blackbox_renewal_is_ephemeral_and_invalid_auth_never_persists_an_operation() {
+    let dir = fixture();
+    let root = dir.path();
+    let server = Server::start();
+    let mut config = json!({"platform":"blackbox","account":"42","endpoint":server.endpoint,
+        "api_endpoint":server.endpoint,"session":{"value":{"platform":"blackbox","heybox_id":"42",
+        "pkey":"private-inline","device_id":"device","web_version":"1","expire_at":1,"cookies":[]}}});
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+    let args = ["--config", "config.json", "--journal", "journal"];
+    let cmd = |command: &[&str], code| cli(root, &[command, &args].concat(), code);
+    cmd(&["publish", "status", "--op-id", "missing"], 2);
+    assert_eq!(server.remote.calls.load(Ordering::SeqCst), 1);
+    assert!(!root.join("journal/sessions").exists());
+    config["session"]["value"]["expire_at"] = Value::Null;
+    config["session"]["value"]["pkey"] = json!("");
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+    fs::write(root.join("request.json"), json!({"op_id":"no-auth","platform":"blackbox","action":"update",
+        "target":{"resource":"backup","project":"wowretail","id":"81"},"metadata":{"name":"Renamed"}}).to_string()).unwrap();
+    cmd(&["publish", "run", "--request", "request.json"], 3);
+    cmd(&["publish", "status", "--op-id", "no-auth"], 2);
+    assert_eq!(server.remote.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn invalid_credential_tags_are_redacted_from_cli_errors() {
+    let dir = fixture();
+    let root = dir.path();
+    fs::write(root.join("config.json"),r#"{"platform":"blackbox","account":"42","session":{"value":{"platform":"sensitive-enum-value"}}}"#).unwrap();
+    let error = cli(
+        root,
+        &[
+            "publish",
+            "status",
+            "--op-id",
+            "any",
+            "--config",
+            "config.json",
+        ],
+        4,
+    );
+    assert!(!error.to_string().contains("sensitive-enum-value"));
+    assert!(error["error"]["message"].as_str().unwrap().contains("line"));
 }

@@ -76,6 +76,7 @@ pub enum Resource {
     WeakAura,
     Backup,
     Project,
+    Share,
 }
 
 impl Resource {
@@ -87,6 +88,7 @@ impl Resource {
             Self::WeakAura => "weak_aura",
             Self::Backup => "backup",
             Self::Project => "project",
+            Self::Share => "share",
         }
     }
 }
@@ -215,6 +217,9 @@ pub struct Operation {
     pub(crate) finalizing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) backup_components: Option<BTreeMap<String, BackupComponentDigest>>,
+    /// Fingerprint of the uploaded groups when DD confirmed creation but did not acknowledge the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) backup_rename_unconfirmed: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) receipt_conflict: Option<ReceiptConflict>,
 }
@@ -360,6 +365,14 @@ impl Submission<'_> {
             return Err(crate::journal::invalid_record());
         }
         Ok(())
+    }
+
+    pub(crate) fn remember_backup_rename_failure(
+        &self,
+        groups_hash: &str,
+    ) -> Result<(), PublishError> {
+        self.journal
+            .remember_backup_rename_failure(&self.operation.op_id, groups_hash)
     }
 
     pub(crate) fn remember_receipt_conflict(
@@ -508,6 +521,7 @@ mod tests {
             Resource::WeakAura,
             Resource::Backup,
             Resource::Project,
+            Resource::Share,
         ] {
             assert_eq!(
                 resource.to_string(),

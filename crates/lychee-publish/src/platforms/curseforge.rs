@@ -20,6 +20,8 @@ use crate::{
 
 const CORE: &str = "https://api.curseforge.com";
 const UPLOAD: &str = "https://wow.curseforge.com";
+const MAX_FILE_INDEX_PLUS_SIZE: usize = 10_000;
+const MAX_PAGE_SIZE: usize = 50;
 const RELATION_TYPES: &[&str] = &[
     "embeddedLibrary",
     "incompatible",
@@ -62,21 +64,27 @@ pub struct UploadMetadata {
     /// Release notes text (up to 1 MiB).
     pub changelog: String,
     /// Markup format for `changelog`: `text`, `html`, or `markdown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub changelog_type: Option<String>,
     /// Optional human-readable file display name.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     /// Release channel: `alpha`, `beta`, or `release`.
     pub release_type: String,
     /// CurseForge numeric game version IDs; mutually exclusive with `parentFileID`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub game_versions: Option<Vec<u64>>,
     /// CurseForge game version names (for example `"12.0.5"`); mutually exclusive with `parentFileID`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub game_version_names: Option<Vec<String>>,
     /// Existing parent file ID for an additional file; mutually exclusive with `gameVersions` and `gameVersionNames`.
-    #[serde(rename = "parentFileID")]
+    #[serde(rename = "parentFileID", skip_serializing_if = "Option::is_none")]
     pub parent_file_id: Option<u64>,
     /// When `true`, hold the file for manual release on CurseForge.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_marked_for_manual_release: Option<bool>,
     /// Optional dependency declarations (`embeddedLibrary`, `incompatible`, `optionalDependency`, `requiredDependency`, `tool`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub relations: Option<Relations>,
 }
 
@@ -94,7 +102,7 @@ pub struct Relation {
     pub slug: String,
     #[serde(rename = "type")]
     pub kind: String,
-    #[serde(rename = "projectID")]
+    #[serde(rename = "projectID", skip_serializing_if = "Option::is_none")]
     pub project_id: Option<u64>,
 }
 
@@ -159,21 +167,29 @@ impl CurseForge {
     async fn files(&self, project: &str) -> Result<Vec<Value>, PublishError> {
         let mut files = Vec::new();
         let mut coverage = PageCoverage::default();
-        for _ in 0..1000 {
+        while files.len() < MAX_FILE_INDEX_PLUS_SIZE {
             let endpoint = self.core.route(&format!("/v1/mods/{project}/files"));
             let offset = files.len();
+            let page_size = MAX_PAGE_SIZE.min(MAX_FILE_INDEX_PLUS_SIZE - offset);
             let value = json(
                 self.core
                     .client
                     .get(endpoint)
                     .header("x-api-key", secret(&self.key)?)
-                    .query(&[("index", offset), ("pageSize", 50)]),
+                    .query(&[("index", offset), ("pageSize", page_size)]),
             )
             .await?;
             let rows = value["data"]
                 .as_array()
                 .ok_or_else(|| protocol("CurseForge file list is missing"))?;
             let pagination = &value["pagination"];
+            if number(&pagination["totalCount"])
+                .is_some_and(|n| n > MAX_FILE_INDEX_PLUS_SIZE as u64)
+            {
+                return Err(PublishError::Capability(
+                    "CurseForge file history exceeds the Core API limit of 10,000; a complete baseline is unavailable".into(),
+                ));
+            }
             if number(&pagination["index"]) != Some(offset as u64)
                 || number(&pagination["resultCount"]) != Some(rows.len() as u64)
                 || rows
@@ -187,7 +203,7 @@ impl CurseForge {
             let done = coverage.include(
                 &pagination["totalCount"],
                 rows.len(),
-                50,
+                page_size,
                 rows.iter().map(|row| required_id(&row["id"])),
             )?;
             files.extend(rows.iter().cloned());
@@ -289,8 +305,7 @@ impl PublishPlatform for CurseForge {
                  (non-empty array of non-blank strings), or parentFileID for an additional file",
             )
             .finish()?;
-        serde_json::from_value::<UploadMetadata>(request.metadata.clone())
-            .map_err(|error| input(&format!("invalid CurseForge upload metadata: {error}")))?;
+        upload_metadata(request)?;
         Ok(vec![
             "CurseForge upload token and Core API key".into(),
             "access to the selected project and game versions".into(),
@@ -315,7 +330,7 @@ impl PublishPlatform for CurseForge {
             .iter()
             .map(|row| required_id(&row["id"]))
             .collect::<Result<Vec<_>, _>>()?;
-        let metadata = serde_json::to_string(&request.metadata)
+        let metadata = serde_json::to_string(&upload_metadata(request)?)
             .map_err(|_| input("invalid CurseForge upload metadata"))?;
         let file = Part::bytes(artifact.bytes().to_vec())
             .file_name(artifact.name().to_owned())
@@ -353,13 +368,17 @@ impl PublishPlatform for CurseForge {
         if let Some(receipt) = receipt {
             let id = &receipt.remote_id;
             let endpoint = self.core.route(&format!("/v1/mods/{project}/files/{id}"));
-            let response = json(
+            let reply = http::raw(
                 self.core
                     .client
                     .get(endpoint)
                     .header("x-api-key", secret(&self.key)?),
             )
             .await?;
+            if reply.status == 404 {
+                return Ok(Readback::Pending);
+            }
+            let response = reply.success_json()?;
             let file = &response["data"];
             if identifier(&file["id"]).as_ref() != Some(id)
                 || identifier(&file["modId"]).as_deref() != Some(project)
@@ -396,6 +415,11 @@ impl PublishPlatform for CurseForge {
     }
 }
 
+fn upload_metadata(request: &PublishRequest) -> Result<UploadMetadata, PublishError> {
+    serde_json::from_value(request.metadata.clone())
+        .map_err(|error| input(&format!("invalid CurseForge upload metadata: {error}")))
+}
+
 fn matches_file(file: &Value, project: &str, artifact: &crate::ArtifactDigest) -> bool {
     identifier(&file["modId"]).as_deref() == Some(project)
         && number(&file["fileLength"]) == Some(artifact.bytes)
@@ -410,6 +434,131 @@ fn matches_file(file: &Value, project: &str, artifact: &crate::ArtifactDigest) -
 }
 
 fn rejected_file(file: &Value) -> bool {
-    // Core API FileStatus defines 5 as Rejected and 6 as MalwareDetected.
-    matches!(number(&file["fileStatus"]), Some(5 | 6))
+    // Rejected, MalwareDetected, Deleted, or FailedPublishing.
+    matches!(number(&file["fileStatus"]), Some(5 | 6 | 7 | 15))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::{Response, Server, archive};
+    use crate::{PlanMode, PublishEngine, Run, State};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn adapter(server: &Server) -> CurseForge {
+        CurseForge::with_endpoints(
+            "test",
+            &server.url,
+            &server.url,
+            || Ok("read-key".into()),
+            || Ok("upload-token".into()),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn complete_baseline_fits_the_core_api_window_after_a_short_page() {
+        let server = Server::start(|request, base| {
+            let url = url::Url::parse(&format!("{base}{}", request.path)).unwrap();
+            let params = url.query_pairs().collect::<std::collections::HashMap<_, _>>();
+            let index: usize = params["index"].parse().unwrap();
+            let size: usize = params["pageSize"].parse().unwrap();
+            assert!((1..=50).contains(&size) && index + size <= 10_000);
+            let count = if index == 0 { 1 } else { size };
+            let rows: Vec<_> = (index..index + count).map(|i| json!({"id": i+1, "modId": 23})).collect();
+            Response::json(200, json!({"data":rows,"pagination":{"index":index,"resultCount":count,"totalCount":10_000}}))
+        }).await;
+        let files = adapter(&server).files("23").await.unwrap();
+        assert_eq!(files.len(), 10_000);
+        assert_eq!(files.last().unwrap()["id"], 10_000);
+    }
+
+    #[tokio::test]
+    async fn oversized_history_reports_the_limit_on_the_first_page() {
+        let server = Server::start(|_, _| {
+            Response::json(200, json!({"data":[{"id":1,"modId":23}],"pagination":{"index":0,"resultCount":1,"totalCount":10_001}}))
+        }).await;
+        let error = adapter(&server).files("23").await.unwrap_err();
+        assert!(
+            matches!(error, PublishError::Capability(ref message) if message.contains("10,000"))
+        );
+        assert_eq!(server.calls().len(), 1);
+    }
+
+    #[test]
+    fn every_absent_upload_option_is_omitted() {
+        let metadata: UploadMetadata = serde_json::from_value(json!({
+            "changelog":"notes", "releaseType":"release", "parentFileID":12,
+            "gameVersions":null, "gameVersionNames":null, "displayName":null,
+            "changelogType":null, "isMarkedForManualRelease":null, "relations":null
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(metadata).unwrap(),
+            json!({"changelog":"notes", "releaseType":"release", "parentFileID":12})
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_omits_nulls_and_readback_handles_propagation_then_rejection() {
+        for status in [7, 15] {
+            let reads = AtomicUsize::new(0);
+            let server = Server::start(move |request, _| {
+                match (request.method.as_str(), request.path.split('?').next().unwrap()) {
+                    ("POST", "/api/projects/23/upload-file") => {
+                        let payload = String::from_utf8_lossy(&request.body);
+                        let line = payload.lines().find(|s| s.starts_with('{')).unwrap();
+                        assert_eq!(serde_json::from_str::<Value>(line).unwrap(), json!({
+                            "changelog":"notes", "releaseType":"release", "gameVersions":[12],
+                            "isMarkedForManualRelease":false,
+                            "relations":{"projects":[{"slug":"dep", "type":"requiredDependency"}]}
+                        }));
+                        Response::json(200, json!({"id":81}))
+                    }
+                    ("GET", "/v1/mods/23/files") => Response::json(200, json!({"data":[],
+                        "pagination":{"index":0,"resultCount":0,"totalCount":0}})),
+                    ("GET", "/v1/mods/23/files/81") if reads.fetch_add(1, Ordering::Relaxed) < 2 =>
+                        Response::bytes(404, b"not propagated".to_vec()),
+                    ("GET", "/v1/mods/23/files/81") => Response::json(200,
+                        json!({"data":{"id":81, "modId":23, "fileStatus":status}})),
+                    _ => panic!("unexpected CurseForge request: {}", request.path),
+                }
+            }).await;
+            let platform = adapter(&server);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("release.zip");
+            std::fs::write(&path, archive()).unwrap();
+            let request: PublishRequest = serde_json::from_value(json!({
+                "op_id":"upload", "platform":"curseforge", "action":"upload",
+                "target":{"project":"23","resource":"plugin"}, "artifact":path,
+                "metadata":{"changelog":"notes", "releaseType":"release","gameVersions":[12],
+                    "parentFileID":null, "displayName":null, "isMarkedForManualRelease":false,
+                    "relations":{"projects":[{"slug":"dep", "type":"requiredDependency", "projectID":null}]}}
+            })).unwrap();
+            let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+            let Run::Execute(outcome) = engine.run(PlanMode::Execute, &request).await.unwrap()
+            else {
+                panic!("expected execution")
+            };
+            assert_eq!(
+                outcome.receipt,
+                Some(Receipt {
+                    remote_id: "81".into()
+                })
+            );
+            assert_eq!(
+                platform
+                    .readback(&outcome.operation, outcome.receipt.as_ref())
+                    .await
+                    .unwrap(),
+                Readback::Pending
+            );
+            assert_eq!(
+                engine.resume("upload").await.unwrap().operation.state,
+                State::Rejected
+            );
+            assert_eq!(server.count("POST", "/api/projects/23/upload-file"), 1);
+        }
+    }
 }

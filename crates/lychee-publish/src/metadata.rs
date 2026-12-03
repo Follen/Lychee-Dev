@@ -6,7 +6,11 @@ use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::platforms::{curseforge::UploadMetadata, modus::GameVersion, newbee::ReleaseOptions};
+use crate::platforms::{
+    curseforge::UploadMetadata,
+    modus::{GameVersion, ReleaseChannel},
+    newbee::ReleaseOptions,
+};
 use crate::{Action, PlatformId, PublishError, Resource};
 
 /// Blackbox module version metadata for a `plugin` upload or update.
@@ -15,7 +19,8 @@ use crate::{Action, PlatformId, PublishError, Resource};
 pub struct BlackboxModuleMetadata {
     /// Version name shown on the module page.
     pub name: String,
-    /// Blackbox module version release-channel code (common codes: 1 = release, 2 = beta, 3 = alpha; accepts any non-negative integer).
+    /// Blackbox release channel (1 = release, 2 = beta, 3 = alpha).
+    #[schemars(range(min = 1, max = 3))]
     #[serde(rename = "type")]
     pub kind: u64,
     /// Non-empty list of Heybox Workshop game version IDs from one branch (for example `23` or `"23"`; each item is a non-negative integer or a 1-128 char ASCII ID using letters, digits, `-` or `_`).
@@ -43,9 +48,9 @@ pub struct BlackboxBackupRename {
 pub struct ModusReleaseMetadata {
     /// Release version label.
     pub version: String,
-    /// ModUs release channel type code (common codes: 1 = release, 2 = beta, 3 = alpha; accepts any non-negative integer).
+    /// ModUs release channel (Release, Beta or Alpha).
     #[serde(rename = "type")]
-    pub kind: u64,
+    pub kind: ReleaseChannel,
     /// Release notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changelog: Option<String>,
@@ -115,6 +120,10 @@ pub struct ModusBackupRename {
 /// DD add-on or WeakAura metadata. Other fields are forwarded to DD unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DdResourceMetadata {
+    /// DD release_type (1 = release, 2 = beta, 3 = alpha).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 3))]
+    pub release_type: Option<u64>,
     /// Resource name.
     pub name: String,
     /// Release version; alternatively `latest_version.version`.
@@ -129,6 +138,10 @@ pub struct DdResourceMetadata {
 /// DD nested release version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DdLatestVersion {
+    /// Release channel (1 = release, 2 = beta, 3 = alpha).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 3))]
+    pub release_type: Option<u64>,
     pub version: String,
 }
 
@@ -234,7 +247,7 @@ const VARIANTS: &[Variant] = &[
                     "items": {
                         "anyOf": [
                             {"type": "integer", "minimum": 0},
-                            {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$"}
+                            {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._-]+$"}
                         ]
                     }
                 }),
@@ -285,7 +298,7 @@ const VARIANTS: &[Variant] = &[
             schema
         },
         example: || {
-            json!({"version": "1.2.0", "type": 1, "changelog": "Fixed tooltip errors.",
+            json!({"version": "1.2.0", "type": "Release", "changelog": "Fixed tooltip errors.",
                 "supportedGameVersionsReqs": [{"gameVersion": "12.0.5", "server": "wow_retail"}]})
         },
     },
@@ -327,7 +340,7 @@ const VARIANTS: &[Variant] = &[
         resource: Resource::Backup,
         actions: &[Action::Update],
         artifact: "none",
-        description: "ModUs backup rename. target.project is the build number (0-4) and \
+        description: "ModUs backup rename. target.project is the build number (0-5, including wow_forever) and \
             target.id the backup ID.",
         schema: || {
             let mut schema = inline::<ModusBackupRename>();
@@ -371,20 +384,47 @@ const VARIANTS: &[Variant] = &[
     Variant {
         platform: PlatformId::Dd,
         resource: Resource::Plugin,
-        actions: &[Action::Upload, Action::Create, Action::Update],
+        actions: &[Action::Upload, Action::Create],
         artifact: "ZIP archive",
-        description: "DD add-on metadata. Do not set sn; update uses target.id.",
-        schema: dd_resource_schema,
-        example: || json!({"name": "My Addon", "version": "1.2.0"}),
+        description: "Create a DD add-on with its first release.",
+        schema: || dd_resource_schema(false),
+        example: || json!({"name":"My Addon","version":"1.2.0"}),
+    },
+    Variant {
+        platform: PlatformId::Dd,
+        resource: Resource::Plugin,
+        actions: &[Action::Update],
+        artifact: "optional ZIP archive",
+        description: "Edit the DD add-on selected by target.id.",
+        schema: || dd_resource_schema(true),
+        example: || json!({"name":"Renamed Addon"}),
     },
     Variant {
         platform: PlatformId::Dd,
         resource: Resource::WeakAura,
-        actions: &[Action::Upload, Action::Create, Action::Update],
-        artifact: "WeakAura import text file (!WA:...)",
-        description: "DD WeakAura metadata. Do not set sn; update uses target.id.",
-        schema: dd_resource_schema,
-        example: || json!({"name": "My Aura", "version": "1.2.0"}),
+        actions: &[Action::Create],
+        artifact: "WeakAura import text file",
+        description: "Create a DD string with a name and a decimal version.",
+        schema: || dd_string_schema(Action::Create),
+        example: || json!({"name":"My Aura","version":"1"}),
+    },
+    Variant {
+        platform: PlatformId::Dd,
+        resource: Resource::WeakAura,
+        actions: &[Action::Upload],
+        artifact: "WeakAura import text file",
+        description: "Create a DD string with a name and a decimal version.",
+        schema: || dd_string_schema(Action::Upload),
+        example: || json!({"name":"My Aura","version":"1"}),
+    },
+    Variant {
+        platform: PlatformId::Dd,
+        resource: Resource::WeakAura,
+        actions: &[Action::Update],
+        artifact: "optional WeakAura import text file",
+        description: "Edit the DD string selected by target.id with an increased version.",
+        schema: || dd_string_schema(Action::Update),
+        example: || json!({"version":"2"}),
     },
     Variant {
         platform: PlatformId::Dd,
@@ -396,13 +436,238 @@ const VARIANTS: &[Variant] = &[
         schema: || json!({"type": "object"}),
         example: || json!({}),
     },
+    Variant {
+        platform: PlatformId::Dd,
+        resource: Resource::Share,
+        actions: &[Action::Create],
+        artifact: "none",
+        description: "Publish a share linked to a backup in target.project (game type).",
+        schema: || {
+            json!({"type":"object","required":["backup_sn","title","brief_desc","desc","display_imgs"],
+            "properties":{"backup_sn":{"type":"string","pattern":NON_BLANK},"title":{"type":"string","pattern":NON_BLANK},
+            "brief_desc":{"type":"string","pattern":NON_BLANK},"desc":{"type":"string","pattern":NON_BLANK},
+            "display_imgs":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","pattern":NON_BLANK}}}})
+        },
+        example: || json!({"backup_sn":"81","title":"Raid UI","brief_desc":"Raid layout","desc":"My raid frames","display_imgs":["https://example.org/raid.png"]}),
+    },
+    Variant {
+        platform: PlatformId::Dd,
+        resource: Resource::Share,
+        actions: &[Action::Update],
+        artifact: "none",
+        description: "Edit fields on the existing share selected by target.id.",
+        schema: || json!({"type":"object","minProperties":1,"not":{"anyOf":[{"required":["sn"]},{"required":["share_sn"]}]}}),
+        example: || json!({"title":"Updated raid UI"}),
+    },
+    Variant {
+        platform: PlatformId::Blackbox,
+        resource: Resource::WeakAura,
+        actions: &[Action::Create, Action::Update],
+        artifact: "none",
+        description: "WeakAura editor configuration for the selected branch, including one to ten HTTPS previews.",
+        schema: || {
+            let fields = json!({"type":"object","required":["name","encoded","categories"],
+               "properties":{"name":{"type":"string","pattern":NON_BLANK},"encoded":{"type":"string","pattern":NON_BLANK},
+               "categories":{"type":"array","minItems":1,"items":{"type":"string","pattern":NON_BLANK}},
+               "thumbList":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"string","format":"uri"}},
+               "screens":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"object","required":["src","thumb"]}}},
+               "anyOf":[{"required":["screens"]},{"required":["thumbList"]}]});
+            blackbox_configuration(fields)
+        },
+        example: || json!({"name":"Raid aura","encoded":"!WA:2!example","categories":["raid"],"thumbList":["https://example.org/aura.png"]}),
+    },
+    Variant {
+        platform: PlatformId::Blackbox,
+        resource: Resource::Share,
+        actions: &[Action::Create, Action::Update],
+        artifact: "none",
+        description: "Share selected items from a backup in target.project. A public share requires preview images.",
+        schema: || {
+            let config = json!({"type":"object","required":["Title","Open"],"properties":{"Title":{"type":"string","pattern":NON_BLANK},"Open":{"type":"boolean"},
+                "ThumbList":{"type":"array","maxItems":10},"KnownAddons":{"type":"array"},"WTFList":{"type":"array"}}});
+            let mut schema = blackbox_configuration(config);
+            schema["anyOf"] = json!([{"required":["ID"]},{"required":["backup_id"]},{"required":["configuration"],"properties":{"configuration":{"required":["ID"]}}}]);
+            schema
+        },
+        example: || json!({"ID":"81","Title":"Raid UI","Open":false,"KnownAddons":[{"ID":"23"}]}),
+    },
+    Variant {
+        platform: PlatformId::Blackbox,
+        resource: Resource::Backup,
+        actions: &[Action::Create, Action::Upload],
+        artifact: "ZIP archive or a KnownAddons selection",
+        description: "Create a configuration backup for target.project (branch).",
+        schema: || {
+            json!({"type":"object","properties":{"name":{"type":"string"},"file_type":{"enum":["unknownModules","materials","fonts","wtf"]},
+             "KnownAddons":{"type":"array","items":{"type":"object"}},"Strategies":{"type":"array","items":{"type":"object"}}}})
+        },
+        example: || json!({"name":"Raid UI","KnownAddons":[{"ID":"23"}]}),
+    },
+    Variant {
+        platform: PlatformId::Blackbox,
+        resource: Resource::Plugin,
+        actions: &[Action::Create],
+        artifact: "ZIP archive or metadata.packageUrl",
+        description: "Submit a new plugin. Modified plugins require HTTPS proofUrls.",
+        schema: || {
+            json!({"type":"object","required":["mode","pluginName","pluginSummary","iconUrl","type","versionName","categoryIds","gameVersionIds"],
+            "properties":{"mode":{"enum":["ORIGINAL","MODIFIED"]},"pluginName":{"type":"string","maxLength":24},"pluginSummary":{"type":"string","maxLength":80},
+            "iconUrl":{"type":"string","format":"uri"},"packageUrl":{"type":"string","format":"uri"},"type":{"type":"integer","minimum":1,"maximum":3},
+            "versionName":{"type":"string","pattern":NON_BLANK},"categoryIds":{"type":"array","minItems":1},"gameVersionIds":{"type":"array","minItems":1},
+            "proofUrls":{"type":"array","items":{"type":"string","format":"uri"}}},
+            "if":{"properties":{"mode":{"const":"MODIFIED"}}},"then":{"required":["proofUrls"],"properties":{"proofUrls":{"minItems":1}}}})
+        },
+        example: || {
+            json!({"mode":"ORIGINAL","pluginName":"Raid frames","pluginSummary":"Shows raid frames","iconUrl":"https://example.org/icon.png","type":1,
+            "versionName":"1.0","categoryIds":[1],"gameVersionIds":[23],"packageUrl":"https://example.org/plugin.zip"})
+        },
+    },
+    Variant {
+        platform: PlatformId::Blackbox,
+        resource: Resource::Project,
+        actions: &[Action::Update],
+        artifact: "none",
+        description: "Update the module whose ID matches both target.project and target.id.",
+        schema: || {
+            json!({"type":"object","required":["name"],"properties":{"name":{"type":"string","pattern":NON_BLANK},"type":{"enum":[1,9]},
+            "desc":{"type":"string"},"official":{"type":"string"},"officialUrl":{"type":"string"},"logoUrl":{"type":"string"},"categoryIds":{"type":"array"}}})
+        },
+        example: || json!({"name":"Raid frames"}),
+    },
+    Variant {
+        platform: PlatformId::Modus,
+        resource: Resource::WeakAura,
+        actions: &[Action::Create],
+        artifact: "optional UTF-8 import text instead of codeText",
+        description: "Create an import for the selected build with a title, version and code.",
+        schema: || modus_content_schema(&["title", "version"], Resource::WeakAura),
+        example: || json!({"title":"Raid aura","version":"1.0","codeText":"!WA:2!example"}),
+    },
+    Variant {
+        platform: PlatformId::Modus,
+        resource: Resource::WeakAura,
+        actions: &[Action::Update],
+        artifact: "optional UTF-8 import text instead of codeText",
+        description: "Edit an import or publish a new version for target.id.",
+        schema: || modus_content_schema(&[], Resource::WeakAura),
+        example: || json!({"title":"Updated aura"}),
+    },
+    Variant {
+        platform: PlatformId::Modus,
+        resource: Resource::Share,
+        actions: &[Action::Create],
+        artifact: "none",
+        description: "Create a share linked to a backup in the selected build.",
+        schema: || modus_content_schema(&["title", "backupId"], Resource::Share),
+        example: || json!({"title":"Raid UI","backupId":81}),
+    },
+    Variant {
+        platform: PlatformId::Modus,
+        resource: Resource::Share,
+        actions: &[Action::Update],
+        artifact: "none",
+        description: "Edit fields on the selected share.",
+        schema: || modus_content_schema(&[], Resource::Share),
+        example: || json!({"title":"Updated raid UI"}),
+    },
+    Variant {
+        platform: PlatformId::Modus,
+        resource: Resource::Backup,
+        actions: &[Action::Create, Action::Upload],
+        artifact: "JSON manifest or metadata.manifestPath",
+        description: "Create a configuration backup for build 0-5 (including wow_forever).",
+        schema: || {
+            let mut properties = json!({"backupName":{"type":"string","pattern":NON_BLANK},"serverType":{"type":"integer","minimum":0,"maximum":5},
+                "manifestPath":{"type":"string","pattern":NON_BLANK}});
+            for field in [
+                "knownAddonsNum",
+                "fontNum",
+                "materialNum",
+                "modifiedNum",
+                "unknownAddonsNum",
+                "wtfNum",
+                "fileSize",
+            ] {
+                properties[field] = json!({"type":"integer","minimum":0});
+            }
+            for field in [
+                "knownAddons",
+                "modifiedCosInfo",
+                "unknownAddons",
+                "materialCosInfo",
+                "wtfAccounts",
+                "fonts",
+            ] {
+                properties[field] = json!({"type":"string","description":"JSON-encoded value"});
+            }
+            json!({"type":"object","required":["backupName"],"properties":properties,"additionalProperties":false})
+        },
+        example: || json!({"backupName":"Raid UI","manifestPath":"backups/layout.json"}),
+    },
 ];
 
-fn dd_resource_schema() -> Value {
+fn blackbox_configuration(fields: Value) -> Value {
+    json!({"type":"object","if":{"required":["configuration"]},"then":{"properties":{"configuration":fields}},"else":fields})
+}
+
+fn modus_content_schema(required: &[&str], resource: Resource) -> Value {
+    let mut properties = json!({});
+    for field in ["title", "content", "contentText", "imageUrl", "tags"] {
+        properties[field] = json!({"type":"string"});
+    }
+    for field in [
+        "isPaid",
+        "isPublic",
+        "price",
+        "shareType",
+        "synchronizationType",
+        "platform",
+        "subType",
+    ] {
+        properties[field] = json!({"type":"integer","minimum":0});
+    }
+    properties["addonsId"] = json!({"type":["integer","string"]});
+    properties["requiredTierId"] = json!({"type":["integer","string","null"]});
+    if resource == Resource::WeakAura {
+        for field in ["codeText", "version", "supportAddon", "changelog"] {
+            properties[field] = json!({"type":"string"});
+        }
+        properties["filePath"] = json!({"const":""});
+    } else {
+        properties["backupId"] = json!({"anyOf":[{"type":"integer","minimum":1},{"type":"string","pattern":"^[1-9][0-9]*$"}]});
+        properties["excludeWtf"] = json!({"enum":[true,false,0,1,"0","1"]});
+        properties["accountName"] = json!({"type":"string"});
+        properties["roleName"] = json!({"type":"string"});
+    }
+    json!({"type":"object","required":required,"properties":properties,"additionalProperties":false})
+}
+
+fn dd_string_schema(action: Action) -> Value {
+    let required = if action == Action::Update {
+        vec!["version"]
+    } else {
+        vec!["name", "version"]
+    };
+    let version = if action == Action::Upload {
+        r"^[0-9]{1,80}(\.0)?$"
+    } else {
+        "^[0-9]{1,80}$"
+    };
+    json!({"type":"object","required":required,"properties":{
+        "name":{"type":"string","pattern":NON_BLANK},
+        "version":{"type":"string","pattern":version}
+    }, "not":{"anyOf":[{"required":["sn"]},{"required":["share_sn"]}]}})
+}
+
+fn dd_resource_schema(update: bool) -> Value {
     let mut schema = inline::<DdResourceMetadata>();
     refine(&mut schema, "name", json!({"pattern": NON_BLANK}));
-    schema["anyOf"] = json!([{"required": ["version"]}, {"required": ["latest_version"]}]);
-    schema["not"] = json!({"required": ["sn"]});
+    if update {
+        schema["required"] = json!([]);
+    } else {
+        schema["anyOf"] = json!([{"required": ["version"]}, {"required": ["latest_version"]}]);
+    }
+    schema["not"] = json!({"anyOf":[{"required":["sn"]},{"required":["share_sn"]}]});
     schema
 }
 

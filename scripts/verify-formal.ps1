@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Runs TLC model checking across all TLA+ specifications in formal/ plus exit-12
+    Runs TLC model checking across all TLA+ specifications in formal/ plus
     negative mutation proofs to prove every invariant catches real broken variants.
 #>
 [CmdletBinding()]
@@ -50,7 +50,7 @@ try {
     }
 
     if (-not $SkipMutations) {
-        Write-Host "`n=== Running Negative Mutation Proofs (each MUST fail with exit 12) ==="
+        Write-Host "`n=== Running Negative Mutation Proofs (each must report its expected violation) ==="
         $mutations = @(
             @{
                 Name = "LiveV2Protocol"
@@ -208,6 +208,87 @@ try {
                 Find = 'LET valid == \A o \in Closure(s) : disk[o] = 1 IN'
                 Repl = 'LET valid == TRUE IN'
                 Expect = "ScanChecksDisk"
+            },
+            @{
+                Name = "PublishAuthSession"
+                Desc = "commit DPAPI session without verifying account matches slot"
+                Find = '    /\ qrVerifiedOwner[s] = "same"'
+                Repl = '    /\ qrVerifiedOwner[s] \in {"same", "other"}'
+                Expect = "SessionIdentityNeverCrossesAccount"
+            },
+            @{
+                Name = "PublishAuthSession"
+                Desc = "commit DPAPI session while QR is still scanned or challenged"
+                Find = "CommitSession(s) ==`n    /\ qrPhase[s] = `"confirmed`"`n    /\ qrVerifiedOwner[s] = `"same`""
+                Repl = "CommitSession(s) ==`n    /\ qrPhase[s] \in {`"confirmed`", `"scanned`", `"challenge`"}"
+                Expect = "NoUnconfirmedSessionCommit"
+            },
+            @{
+                Name = "PublishAuthSession"
+                Desc = "session renewal resets unknown op state allowing duplicate remote write"
+                Find = "RenewSession(s) ==`n    /\ storedOwner[s] = `"same`"`n    /\ tokenFresh[s] = FALSE`n    /\ tokenFresh' = [tokenFresh EXCEPT ![s] = TRUE]`n    /\ storedOwner' = [storedOwner EXCEPT ![s] = `"same`"]`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedFromPhase, opState, remoteWrites, planTouchedAuth, planRuns>>"
+                Repl = "RenewSession(s) ==`n    /\ storedOwner[s] = `"same`"`n    /\ tokenFresh[s] = FALSE`n    /\ tokenFresh' = [tokenFresh EXCEPT ![s] = TRUE]`n    /\ storedOwner' = [storedOwner EXCEPT ![s] = `"same`"]`n    /\ opState' = [opState EXCEPT ![s] = IF @ = `"unknown`" THEN `"none`" ELSE @]`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedFromPhase, remoteWrites, planTouchedAuth, planRuns>>"
+                Expect = "RenewalNeverReplaysWrite"
+            },
+            @{
+                Name = "PublishAuthSession"
+                Desc = "publish plan reads or mutates persisted auth state"
+                Find = "PlanRun ==`n    /\ planTouchedAuth' = FALSE"
+                Repl = "PlanRun ==`n    /\ planTouchedAuth' = TRUE"
+                Expect = "PlanNeverTouchesAuth"
+            },
+            @{
+                Name = "PublishIdempotency"
+                Desc = "resume a rejected operation during readback"
+                Find = "ReadbackVerified(o) ==`n    /\ opState[o] \in {`"submitted`", `"unknown`"}"
+                Repl = "ReadbackVerified(o) ==`n    /\ opState[o] \in {`"submitted`", `"unknown`", `"rejected`"}"
+                Expect = "RejectionIsTerminal"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "PublishAuthSession"
+                Desc = "plan clears a fresh token without setting its auth flag"
+                Find = "planRuns' = planRuns + 1`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedOwner, storedFromPhase, tokenFresh, opState, remoteWrites>>"
+                Repl = "planRuns' = planRuns + 1`n    /\ tokenFresh' = [s \in Slots |-> FALSE]`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedOwner, storedFromPhase, opState, remoteWrites>>"
+                Expect = "PlanPreservesAuth"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "PublishAuthSession"
+                Desc = "renew credentials into an empty session slot"
+                Find = "RenewSession(s) ==`n    /\ storedOwner[s] = `"same`""
+                Repl = "RenewSession(s) ==`n    /\ storedOwner[s] \in {`"same`", `"none`"}"
+                Expect = "NoUnconfirmedSessionCommit"
+            },
+            @{
+                Name = "PublishDeleteLifecycle"
+                Desc = "delete backup while referencing share is still active"
+                Find = "CheckBackupRefsClear ==`n    /\ backupState = `"verified`"`n    /\ shareState \in {`"none`", `"deleted`"}"
+                Repl = "CheckBackupRefsClear ==`n    /\ backupState = `"verified`""
+                ExtraFind = "SubmitBackupDelete ==`n    /\ backupState = `"verified`"`n    /\ backupRefCheckClear = TRUE`n    /\ shareState \in {`"none`", `"deleted`"}"
+                ExtraRepl = "SubmitBackupDelete ==`n    /\ backupState = `"verified`"`n    /\ backupRefCheckClear = TRUE"
+                Expect = "NoDeleteWhileShareActive"
+            },
+            @{
+                Name = "PublishDeleteLifecycle"
+                Desc = "settle backup Deleted on list absence without detail confirmation"
+                Find = "SettleBackupDeleted ==`n    /\ backupState = `"delete_submitted`"`n    /\ backupDeleteListAbsent = TRUE`n    /\ backupDeleteDetailAbsent = TRUE"
+                Repl = "SettleBackupDeleted ==`n    /\ backupState = `"delete_submitted`"`n    /\ backupDeleteListAbsent = TRUE"
+                Expect = "DeleteRequiresListAndDetailProof"
+            },
+            @{
+                Name = "PublishDeleteLifecycle"
+                Desc = "replay remote backup delete after delete_submitted"
+                Find = "SubmitBackupDelete ==`n    /\ backupState = `"verified`"`n    /\ backupRefCheckClear = TRUE`n    /\ shareState \in {`"none`", `"deleted`"}`n    /\ backupDeleteCalls = 0"
+                Repl = "SubmitBackupDelete ==`n    /\ backupState \in {`"verified`", `"delete_submitted`"}`n    /\ backupRefCheckClear = TRUE`n    /\ shareState \in {`"none`", `"deleted`"}`n    /\ backupDeleteCalls < 2"
+                Expect = "NoDuplicateDeleteCall"
+            },
+            @{
+                Name = "PublishDeleteLifecycle"
+                Desc = "create share before backup is verified"
+                Find = "CreateShareFromBackup ==`n    /\ backupState = `"verified`""
+                Repl = "CreateShareFromBackup ==`n    /\ backupState \in {`"none`", `"verified`"}"
+                Expect = "ShareOnlyFromLiveBackup"
             }
         )
 
@@ -244,13 +325,15 @@ try {
             $out = & java -XX:+UseParallelGC -cp $TlaJar tlc2.TLC -workers auto -metadir $meta -config $mutCfg $mutTla 2>&1
             $code = $LASTEXITCODE
             $joined = $out -join "`n"
-            if ($code -ne 12) {
+            $expectedExit = $m.ExpectedExit ?? 12
+            $kind = if ($expectedExit -eq 13) { "Action property" } else { "Invariant" }
+            if ($code -ne $expectedExit) {
                 Write-Host $joined
-                throw "Mutation #$mutIndex ($($m.Name) - $($m.Desc)) expected TLC exit 12 (invariant violation), got exit $code!"
+                throw "Mutation #$mutIndex ($($m.Name) - $($m.Desc)) expected TLC exit $expectedExit, got exit $code!"
             }
-            if ($joined -notmatch ("(?m)^Error: Invariant {0} is violated\.?\r?$" -f [regex]::Escape($m.Expect))) {
+            if ($joined -notmatch ("(?m)^Error: $kind {0} is violated\.?\r?$" -f [regex]::Escape($m.Expect))) {
                 Write-Host $joined
-                throw "Mutation #$mutIndex ($($m.Name)) failed with exit 12, but did not report expected invariant $($m.Expect)!"
+                throw "Mutation #$mutIndex ($($m.Name)) failed with exit $code, but did not report expected $kind $($m.Expect)!"
             }
             Write-Host ("[MUT-RED OK] #{0,-2} {1,-20} | caught {2} ({3})" -f $mutIndex, $m.Name, $m.Expect, $m.Desc)
         }

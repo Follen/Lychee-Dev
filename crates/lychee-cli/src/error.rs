@@ -143,9 +143,7 @@ impl From<PathSafetyError> for CliError {
 
 /// Read JSON from `path` with actionable `serde_json` diagnostics.
 ///
-/// When `redact_values` is true (e.g. credential config files), string literal values are
-/// stripped from `invalid type: string "..."` messages while preserving unknown-field,
-/// unknown-variant, missing-field, and line/column details.
+/// Credential configs expose only the location of a decoding error.
 pub(crate) fn read_json_detailed<T: DeserializeOwned>(
     path: &Path,
     flag: &str,
@@ -186,22 +184,10 @@ pub(crate) fn read_json_detailed<T: DeserializeOwned>(
 }
 
 fn sanitize_json_error(error: &serde_json::Error) -> String {
-    let raw = error.to_string();
-    // Redact raw quoted string values in `invalid type: string "<secret>", expected ...`
-    if let Some(start) = raw.find("invalid type: string \"") {
-        let prefix = &raw[..start];
-        let rest = &raw[start + "invalid type: string \"".len()..];
-        if let Some(end) = rest.find("\",") {
-            return format!(
-                "{prefix}invalid type: string \"<redacted>\"{}",
-                &rest[end + 1..]
-            );
-        }
-        return format!(
-            "{prefix}invalid type: string \"<redacted>\" at line {} column {}",
-            error.line(),
-            error.column()
-        );
-    }
-    raw
+    // Serde diagnostics can include arbitrary input, including enum tags and object keys.
+    format!(
+        "configuration does not match its schema at line {} column {}",
+        error.line(),
+        error.column()
+    )
 }

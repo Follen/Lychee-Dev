@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{Response, Server, archive};
-use lychee_publish::platforms::blackbox::{Authorization, Blackbox};
+use lychee_publish::platforms::blackbox::Blackbox;
 use lychee_publish::platforms::curseforge::CurseForge;
 use lychee_publish::platforms::dd::{Dd, DdSigner, SignedRequest};
 use lychee_publish::platforms::modus::Modus;
@@ -298,10 +298,14 @@ async fn curseforge_reads_official_game_versions() {
 }
 
 fn blackbox(server: &Server) -> Blackbox {
-    Blackbox::with_endpoint("fixture", &server.url, |_| {
-        Ok(Authorization {
-            cookie: "fixture=only".into(),
-            query: vec![],
+    Blackbox::from_session_provider("fixture", &server.url, || {
+        Ok(lychee_publish::session::StoredSession::Blackbox {
+            heybox_id: "fixture".into(),
+            pkey: "key-fixture".into(),
+            device_id: "fixture-device".into(),
+            web_version: "1".into(),
+            expire_at: None,
+            cookies: vec![],
         })
     })
     .unwrap()
@@ -537,14 +541,16 @@ async fn dd_weakaura_author_submission_and_content_readback() {
     let code = "!WA:2!not-real-fixture";
     let server = Server::start(move |request, _| {
         assert_eq!(request.headers["x-w163-token"], "fixture");
-        let result = if request.path == "/wa/create" {
+        let result = if request.path.starts_with("/wa/list?") {
+            json!({"wa_list":[]})
+        } else if request.path == "/wa/create" {
             assert_eq!(serde_json::from_slice::<Value>(&request.body).unwrap()["content"], code);
             json!({"sn": "fixture"})
         } else {
             assert_eq!(request.path, "/wa/detail?sn=fixture");
             json!({"sn": "fixture", "game_type": 1, "name": "Fixture", "version": "1.0", "content": code})
         };
-        Response::json(200, json!({"code": 200, "result": result}))
+        Response::json(200, json!({"code": 0, "result": result}))
     }).await;
     let platform = Dd::with_endpoint("fixture", &server.url, MockDdSigner).unwrap();
     let dir = tempdir().unwrap();
@@ -569,8 +575,9 @@ async fn modus_release_uses_reserved_identity_and_verified_archive() {
             "/api/game/data/author/project/fileId/200000023" => json!({"fileId": 81}),
             "/api/game/data/author/project/upload" => {
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
-                assert_eq!(body["fileId"], 81);
-                assert_eq!(body["tocVersion"], "120105");
+                assert!(body.get("fileId").is_none());
+                assert_eq!(body["tocVersion"], "fixture-1");
+                assert_eq!(body["type"], "Release");
                 json!({})
             }
             "/api/game/data/author/project/file/upload/signature/200000023/81" => {
@@ -583,7 +590,7 @@ async fn modus_release_uses_reserved_identity_and_verified_archive() {
             }
             "/api/game/data/author/project/file/detail/81" => json!({
                 "fileId": 81, "projectId": 200000023, "path": format!("{base}/object"),
-                "version": "v1", "type": 1, "supportedGameVersions": games
+                "version": "v1", "type": "Release", "supportedGameVersions": games
             }),
             "/object" => return Response::bytes(200, published.clone()),
             _ => panic!("unexpected fixture request {:?}", request.path),
@@ -598,7 +605,7 @@ async fn modus_release_uses_reserved_identity_and_verified_archive() {
     let file = dir.path().join("Fixture.zip");
     fs::write(&file, &bytes).unwrap();
     request.artifact = Some(file);
-    request.metadata = json!({"version": "v1", "type": 1, "supportedGameVersionsReqs": [{"gameVersion": "12.1.5", "server": "wow_retail"}]});
+    request.metadata = json!({"version": "v1", "type": "Release", "supportedGameVersionsReqs": [{"gameVersion": "12.1.5", "server": "wow_retail"}]});
     assert_eq!(execute(&engine, &request).await.exit_code(), 0);
     assert_eq!(server.count("PUT", "/object"), 1);
     assert_eq!(
@@ -707,8 +714,10 @@ if (args[0] === "whoami") {
   if (reply === null) process.exit(exit);
   value = reply;
   process.exitCode = exit;
-} else if (args[2] === "info") {
-  value = {wa_id: 23, wa_str: "!WA:fixture"};
+} else if (args[0] === "wow" && args[1] === "wa" && args[2] === "pull") {
+  if (args[3] !== "23" || args[4] !== "--out" || !args[5]) process.exit(11);
+  value = {wa_id: 23, version: "1.0.1", wa_str: "!WA:fixture"};
+  fs.writeFileSync(args[5], value.wa_str);
 } else if (args[2] === "versions") {
   const list = fs.existsSync(pushed) || fs.existsSync("existing-version") ? [{file_id: 81, version_name: "1.0.1"}] : [];
   value = {total: list.length, list};
@@ -884,7 +893,8 @@ async fn blackbox_cos_upload_and_final_module_readback() {
         if path == "/wow/open_platform/module_version/list/" && uploaded.load(Ordering::SeqCst) {
             return blackbox_reply(json!({"total": 1, "versionList": [{
                 "id": 81, "moduleId": 23, "name": "fixture", "type": 1, "gameVersions": "23",
-                "fileUrl": format!("{base}/wow/wow_module_file/wowretail/fixture.zip"),
+                "fileUrlHeybox": format!("{base}/wow/wow_module_file/wowretail/fixture.zip"),
+                "fileUrl": format!("{base}/obsolete.zip"),
             }]}));
         }
         match path {
@@ -902,6 +912,7 @@ async fn blackbox_cos_upload_and_final_module_readback() {
                 assert!(request.headers["authorization"].starts_with("q-sign-algorithm=sha1&"));
                 Response::bytes(200, vec![]).header("ETag", format!("\"{}\"", hex::encode(md5::Md5::digest(&data))))
             }
+            "/wow/open_platform/plugin/package/inspect/" => blackbox_reply(json!({"isValid":true})),
             "/wow/open_platform/module_version/upsert/" => {
                 assert!(String::from_utf8_lossy(&request.body).contains("moduleId=23"));
                 uploaded.store(true, Ordering::SeqCst);
@@ -1071,7 +1082,7 @@ async fn dd_backup_replay(
             }
             _ => panic!("unexpected route {path}"),
         };
-        Response::json(200, json!({"code": 200, "result": result}))
+        Response::json(200, json!({"code": 0, "result": result}))
     })
     .await;
     let platform = Dd::with_endpoint("fixture", &mock.url, MockDdSigner).unwrap();
@@ -1381,7 +1392,7 @@ async fn newbee_preclaim_conflict_stays_rejected_when_version_disappears() {
 }
 
 #[tokio::test]
-async fn modus_metadata_committed_before_storage_rejection_requires_readback() {
+async fn modus_grant_or_storage_rejection_prevents_registration_and_replay() {
     for reject_grant in [true, false] {
         let server = Server::start(move |request, base| {
             let data = match request.path.as_str() {
@@ -1404,17 +1415,17 @@ async fn modus_metadata_committed_before_storage_rejection_requires_readback() {
         let file = dir.path().join("Fixture.zip");
         fs::write(&file, archive()).unwrap();
         request.artifact = Some(file);
-        request.metadata = json!({"version":"v1","type":1,"supportedGameVersionsReqs":[{"gameVersion":"12.1.5","server":"wow_retail"}]});
+        request.metadata = json!({"version":"v1","type":"Release","supportedGameVersionsReqs":[{"gameVersion":"12.1.5","server":"wow_retail"}]});
         let partial = execute(&engine, &request).await;
         assert_eq!(
             (partial.operation.state, partial.exit_code()),
-            (State::Unknown, 6)
+            (State::Rejected, 5)
         );
         assert_eq!(partial.receipt.as_ref().unwrap().remote_id, "81");
         assert_eq!(execute(&engine, &request).await, partial);
         assert_eq!(
             server.count("POST", "/api/game/data/author/project/upload"),
-            1
+            0
         );
         assert_eq!(server.count("PUT", "/object"), usize::from(!reject_grant));
     }

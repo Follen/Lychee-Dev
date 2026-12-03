@@ -134,4 +134,7 @@ NoUnverifiedDelete ==
 PlanHasZeroSideEffects ==
     ~planTouchedIO
 
+RejectionIsTerminal ==
+    [][\A o \in Ops : opState[o] = "rejected" => opState'[o] = "rejected"]_vars
+
 =============================================================================
