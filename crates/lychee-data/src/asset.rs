@@ -4,6 +4,7 @@ use crate::binary::{array, product, range, u32};
 use crate::{Error, Result};
 use bytes::Bytes;
 use image::{ExtendedColorType, ImageEncoder};
+use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -131,6 +132,16 @@ pub fn decode_blp2(raw: &[u8], options: &TextureOptions) -> Result<Texture> {
         return Err(Error::Invalid("BLP2 mip length"));
     }
     let mut rgba = vec![0; pixels * 4];
+    let select = |pixel: [u8; 4]| {
+        let channel = match options.channel {
+            Channel::Rgba => return pixel,
+            Channel::Red => pixel[0],
+            Channel::Green => pixel[1],
+            Channel::Blue => pixel[2],
+            Channel::Alpha => pixel[3],
+        };
+        [channel, channel, channel, 255]
+    };
     match storage {
         Storage::Palette => {
             let (indices, alpha_data) = data.split_at(pixels);
@@ -150,45 +161,63 @@ pub fn decode_blp2(raw: &[u8], options: &TextureOptions) -> Result<Texture> {
                     let value = u16::from(alpha_data[bit / 8] >> (bit % 8)) & max;
                     (value * 255 / max) as u8
                 };
-                dst.copy_from_slice(&[raw[palette + 2], raw[palette + 1], raw[palette], a]);
+                *dst = select([raw[palette + 2], raw[palette + 1], raw[palette], a]);
             }
         }
         Storage::Bgra => {
-            for (dst, src) in rgba
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(data.as_chunks::<4>().0)
-            {
-                dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
+            let convert = |dst: &mut [u8], src: &[u8]| {
+                for (dst, src) in dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<4>().0)
+                {
+                    *dst = select([src[2], src[1], src[0], src[3]]);
+                }
+            };
+            if pixels >= 256 << 10 {
+                rgba.par_chunks_mut(64 << 10)
+                    .zip(data.par_chunks(64 << 10))
+                    .for_each(|(dst, src)| convert(dst, src));
+            } else {
+                convert(&mut rgba, data);
             }
         }
         _ => {
             let stride = if storage == Storage::Dxt1 { 8 } else { 16 };
             let cols = width.div_ceil(4) as usize;
-            for (i, src) in data.chunks_exact(stride).enumerate() {
-                let block = dxt(src, storage, alpha)?;
-                let (left, top) = (i % cols * 4, i / cols * 4);
-                for (j, pixel) in block.iter().enumerate() {
-                    let (x, y) = (left + j % 4, top + j / 4);
-                    if x < width as usize && y < height as usize {
-                        let start = (y * width as usize + x) * 4;
-                        rgba[start..start + 4].copy_from_slice(pixel);
+            let row_bytes = width as usize * 4;
+            let band = |dst: &mut [u8], src: &[u8]| -> Result<()> {
+                for (col, src) in src.chunks_exact(stride).enumerate() {
+                    let block = dxt(src, storage, alpha)?;
+                    for (row, pixels) in dst
+                        .chunks_exact_mut(row_bytes)
+                        .zip(block.as_chunks::<4>().0)
+                    {
+                        for (dst, &pixel) in row[col * 16..]
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(pixels)
+                        {
+                            *dst = select(pixel);
+                        }
                     }
                 }
+                Ok(())
+            };
+            if pixels >= 256 << 10 {
+                rgba.par_chunks_mut(row_bytes * 4)
+                    .zip(data.par_chunks(cols * stride))
+                    .try_for_each(|(dst, src)| band(dst, src))?;
+            } else {
+                for (dst, src) in rgba
+                    .chunks_mut(row_bytes * 4)
+                    .zip(data.chunks(cols * stride))
+                {
+                    band(dst, src)?;
+                }
             }
-        }
-    }
-    if let Some(component) = match options.channel {
-        Channel::Rgba => None,
-        Channel::Red => Some(0),
-        Channel::Green => Some(1),
-        Channel::Blue => Some(2),
-        Channel::Alpha => Some(3),
-    } {
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            let value = pixel[component];
-            pixel.copy_from_slice(&[value, value, value, 255]);
         }
     }
     Ok(Texture {

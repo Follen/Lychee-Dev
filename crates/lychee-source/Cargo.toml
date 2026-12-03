@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 aho-corasick = "1"
-blake3 = "1"
+blake3 = { version = "1", features = ["rayon"] }
 fst = "0.4"
 lychee-core = { path = "../lychee-core" }
 lychee-wow-lua = { path = "../lychee-wow-lua" }

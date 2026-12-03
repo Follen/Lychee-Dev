@@ -1,7 +1,7 @@
 //! Read-only diagnosis and targeted repair of managed disk state.
 
 use crate::{
-    delivery::{ConnectionLock, ManagedInstallation, VERSION},
+    delivery::{ConnectionLock, ManagedInstallation, SlotIntegrity, VERSION},
     invalid,
     journal::{IntentState, Journal, JournalEntry, read_json},
     memory::{MemoryReader, ScanEvidence, locate_mailbox},
@@ -274,9 +274,9 @@ pub fn doctor(discovery: &dyn Discovery, request: &DoctorRequest) -> DoctorRepor
     };
     let install = ManagedInstallation::new(&target.installation);
     // Repair first so the disk checks below describe the state actually left on disk.
-    let repaired = match &install {
+    let verified = match &install {
         Ok(install) if request.fix => repair(install, discovery, probing, &mut report),
-        _ => false,
+        _ => VerifiedDisk::default(),
     };
     let mut checks = Checks {
         out: &mut report.checks,
@@ -290,6 +290,7 @@ pub fn doctor(discovery: &dyn Discovery, request: &DoctorRequest) -> DoctorRepor
             request,
             &fix_command(&target.installation, probing),
             probing,
+            verified,
         ),
         Err(error) => {
             for name in ["addon", "slots", "connection_lock"] {
@@ -313,7 +314,10 @@ pub fn doctor(discovery: &dyn Discovery, request: &DoctorRequest) -> DoctorRepor
             checks.unavailable(name, "no window selected");
         }
     }
-    if repaired {
+    if report.addon_repaired
+        || !report.repaired_slots.is_empty()
+        || !report.retired_slots.is_empty()
+    {
         if !probing {
             checks
                 .add(
@@ -369,6 +373,12 @@ fn same_path(a: &Path, b: &Path) -> bool {
             .is_some_and(|(a, b)| a == b)
 }
 
+#[derive(Default)]
+struct VerifiedDisk {
+    addon_current: bool,
+    slots: Option<io::Result<SlotIntegrity>>,
+}
+
 fn inspect_disk(
     checks: &mut Checks<'_>,
     install: &ManagedInstallation,
@@ -376,15 +386,20 @@ fn inspect_disk(
     request: &DoctorRequest,
     fix: &str,
     probing: bool,
+    verified: VerifiedDisk,
 ) {
-    match install.unmanaged_addon() {
+    let mut inspect_addon = || match install.unmanaged_addon() {
         Ok(Some(path)) => checks.user(
             "addon",
             "unmanaged_addon_conflict",
             format!("unmanaged addon at {}", display_path(&path)),
             "Move the existing Lychee Dev directory out of AddOns, then run doctor --fix.",
         ),
-        Ok(None) => match install.addon_current() {
+        Ok(None) => match if verified.addon_current {
+            Ok(true)
+        } else {
+            install.addon_current()
+        } {
             Ok(true) => checks.ok("addon", format!("embedded addon {VERSION} verified")),
             Ok(false) => checks.fixable(
                 "addon",
@@ -395,8 +410,19 @@ fn inspect_disk(
             Err(error) => checks.unavailable("addon", error.to_string()),
         },
         Err(error) => checks.unavailable("addon", error.to_string()),
-    }
-    match install.slots() {
+    };
+    let slots = match verified.slots {
+        Some(slots) => {
+            inspect_addon();
+            slots
+        }
+        None => std::thread::scope(|scope| {
+            let pool = scope.spawn(|| install.slots());
+            inspect_addon();
+            pool.join().expect("slot inspection worker stopped")
+        }),
+    };
+    match slots {
         Ok(slots) => {
             if slots.damaged.is_empty() {
                 checks.ok("slots", format!("{} slot templates verified", slots.valid));
@@ -767,7 +793,8 @@ fn repair(
     discovery: &dyn Discovery,
     probing: bool,
     report: &mut DoctorReport,
-) -> bool {
+) -> VerifiedDisk {
+    let mut verified = VerifiedDisk::default();
     let mut checks = Checks {
         out: &mut report.checks,
         window: None,
@@ -821,18 +848,29 @@ fn repair(
             }
         }
         match lease.repair_addon() {
-            Ok(repaired) => report.addon_repaired |= repaired,
+            Ok(repaired) => {
+                report.addon_repaired |= repaired;
+                verified.addon_current = !repaired;
+            }
             Err(error) => checks.unavailable("repair_addon", error.to_string()),
         }
         if !preserve_slots {
-            match lease.repair_slots() {
-                Ok(slots) => report.repaired_slots = slots,
-                Err(error) => checks.unavailable("repair_slots", error.to_string()),
-            }
+            let before = match lease.repair_slots() {
+                Ok(mut slots) => {
+                    report.repaired_slots = std::mem::take(&mut slots.damaged);
+                    Some(slots)
+                }
+                Err(error) => {
+                    checks.unavailable("repair_slots", error.to_string());
+                    None
+                }
+            };
             match lease.retire_excess_slots() {
                 Ok(slots) => report.retired_slots = slots,
                 Err(error) => checks.unavailable("retire_slots", error.to_string()),
             }
+            verified.slots =
+                before.map(|slots| install.verify_slots(slots, &report.repaired_slots));
         }
         let mut done = Vec::new();
         if report.addon_repaired {
@@ -856,7 +894,7 @@ fn repair(
     if let Err(error) = outcome {
         checks.unavailable("repair", error.to_string());
     }
-    report.addon_repaired || !report.repaired_slots.is_empty() || !report.retired_slots.is_empty()
+    verified
 }
 
 #[cfg(windows)]

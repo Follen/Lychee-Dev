@@ -8,6 +8,10 @@ license.workspace = true
 name = "lycheedev"
 path = "src/main.rs"
 
+[[bench]]
+name = "perf_suite"
+harness = false
+
 [features]
 default = ["publish"]
 publish = ["dep:lychee-publish", "dep:url", "dep:base64", "dep:qrcode", "dep:tempfile"]
@@ -22,6 +26,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 bytes = "1"
+rayon = "1"
 arrow = { version = "=60.1.0", default-features = false, features = ["json"] }
 lychee-core = { path = "../lychee-core" }
 lychee-source = { path = "../lychee-source" }

@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use fst::{Map, MapBuilder};
+use fst::Map;
 use lychee_wow_lua::{
     analyzer::{
         Confidence, Declaration, DeclarationKind, Location, LuaFacts, Relationship,
@@ -211,19 +211,19 @@ impl Snapshot {
                     .map_err(|_| invalid("too many API records"))?;
                 let kind = kebab(record.kind);
                 content.symbols.push(SymbolRow {
-                    name: record.name.clone(),
+                    name: record.name,
                     file,
                     topic: Topic::Api,
                     line: line32(record.line),
                     end_line: line32(record.line),
-                    kind: kind.clone(),
+                    kind,
                     api: Some(index),
                 });
                 if record.kind == ApiKind::Function
-                    && let Some(namespace) = &record.namespace
+                    && let Some(namespace) = record.namespace
                 {
                     content.symbols.push(SymbolRow {
-                        name: namespace.clone(),
+                        name: namespace,
                         file,
                         topic: Topic::Api,
                         line: line32(record.line),
@@ -232,9 +232,7 @@ impl Snapshot {
                         api: Some(index),
                     });
                 }
-                content.api.push(ApiRow {
-                    json: serde_json::to_vec(&record)?,
-                });
+                content.api.push(record.row);
             }
             content.edges.extend(edges.into_iter().map(|edge| EdgeRow {
                 from: edge.from,
@@ -247,14 +245,47 @@ impl Snapshot {
             }));
             content.files.push(indexed);
         }
-        content
-            .symbols
-            .sort_by(|a, b| (&a.name, a.file, a.line).cmp(&(&b.name, b.file, b.line)));
-        content
-            .edges
-            .sort_by(|a, b| (&a.to, a.file, a.line).cmp(&(&b.to, b.file, b.line)));
-        content.fst = symbol_map(content.symbols.iter().map(|row| row.name.as_str()))?;
+        let (fst, ()) = rayon::join(
+            || {
+                content
+                    .symbols
+                    .par_sort_by(|a, b| (&a.name, a.file, a.line).cmp(&(&b.name, b.file, b.line)));
+                symbol_map(content.symbols.iter().map(|row| row.name.as_str()))
+            },
+            || {
+                content
+                    .edges
+                    .par_sort_by(|a, b| (&a.to, a.file, a.line).cmp(&(&b.to, b.file, b.line)))
+            },
+        );
+        content.fst = fst?;
         Ok(Self { content })
+    }
+
+    /// The fixed commit or local content identity of the built snapshot.
+    pub fn commit(&self) -> &str {
+        &self.content.commit
+    }
+
+    /// File counts and parser gaps in the built snapshot.
+    pub fn coverage(&self) -> Coverage {
+        let mut coverage = Coverage {
+            files: self.content.files.len(),
+            api_records: self.content.api.len(),
+            ..Coverage::default()
+        };
+        for file in &self.content.files {
+            match file.topic {
+                Topic::Lua | Topic::Api => coverage.lua_files += 1,
+                Topic::Xml => coverage.xml_files += 1,
+                Topic::Toc => coverage.toc_files += 1,
+                Topic::Asset => {}
+            }
+            coverage.syntax_issues += file.syntax_issues as usize;
+            coverage.metadata_issues += file.metadata_issues as usize;
+            coverage.encoding_issues += usize::from(file.encoding_warning);
+        }
+        coverage
     }
 
     /// Write a verified temporary artifact and publish it without replacing an existing revision.
@@ -262,9 +293,40 @@ impl Snapshot {
     /// # Errors
     /// Returns an error if the archive is invalid, I/O fails or the destination differs.
     pub fn publish(&self, path: &Path) -> Result<()> {
-        let payload = rkyv::to_bytes::<ArchiveError>(&self.content)
+        // Include the strings even when rkyv inlines them, so the writer can
+        // serialize in one allocation without depending on its string layout.
+        let content = &self.content;
+        let capacity = size_of::<ArchivedContent>()
+            + 64
+            + content.commit.len()
+            + content.fst.len()
+            + content
+                .files
+                .iter()
+                .map(|f| size_of::<ArchivedIndexedFile>() + f.path.len() + f.bytes.len())
+                .sum::<usize>()
+            + content
+                .symbols
+                .iter()
+                .map(|s| size_of::<ArchivedSymbolRow>() + s.name.len() + s.kind.len())
+                .sum::<usize>()
+            + content
+                .edges
+                .iter()
+                .map(|e| size_of::<ArchivedEdgeRow>() + e.from.len() + e.to.len())
+                .sum::<usize>()
+            + content
+                .api
+                .iter()
+                .map(|a| size_of::<ArchivedApiRow>() + a.json.len())
+                .sum::<usize>();
+        let mut buffer = Vec::new();
+        // The estimate may exceed the actual archive when strings are inline.
+        // If it cannot be reserved, let the serializer grow its writer normally.
+        let _ = buffer.try_reserve_exact(capacity);
+        let payload = rkyv::api::high::to_bytes_in::<_, ArchiveError>(content, buffer)
             .map_err(|error| invalid(error.to_string()))?;
-        let digest = blake3::hash(&payload);
+        let digest = payload_digest(&payload);
         let parent = path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -296,7 +358,7 @@ impl Snapshot {
                 ) && path.is_file() =>
             {
                 let existing = SnapshotFile::open(path)?;
-                if existing.digest == digest {
+                if existing.digest() == digest {
                     Ok(())
                 } else {
                     Err(io::Error::new(
@@ -310,22 +372,38 @@ impl Snapshot {
     }
 }
 
+fn payload_digest(bytes: &[u8]) -> blake3::Hash {
+    if bytes.len() < 128 * 1024 {
+        blake3::hash(bytes)
+    } else {
+        blake3::Hasher::new().update_rayon(bytes).finalize()
+    }
+}
+
 fn line32(line: usize) -> u32 {
     u32::try_from(line).unwrap_or(u32::MAX)
 }
 
 fn kebab(value: impl Serialize) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default()
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => String::new(),
+    }
+}
+
+struct ParsedApi {
+    kind: ApiKind,
+    name: String,
+    namespace: Option<String>,
+    line: usize,
+    row: ApiRow,
 }
 
 type Parsed = (
     IndexedFile,
     Vec<Declaration>,
     Vec<Relationship>,
-    Vec<ApiRecord>,
+    Vec<ParsedApi>,
 );
 
 fn parse_file(path: String, bytes: Vec<u8>) -> Result<Parsed> {
@@ -351,7 +429,7 @@ fn parse_file(path: String, bytes: Vec<u8>) -> Result<Parsed> {
             name: leaf.into(),
             kind: DeclarationKind::Assignment,
             location: Location {
-                path: file.path.clone(),
+                path: String::new(),
                 line: 1,
                 byte: None,
             },
@@ -363,23 +441,33 @@ fn parse_file(path: String, bytes: Vec<u8>) -> Result<Parsed> {
     file.encoding_warning = doc.warning().is_some();
     let mut api = Vec::new();
     let mut facts = LuaFacts::default();
+    // The archive stores one path per file. Locations only contribute line and byte.
     let at = |line| Location {
-        path: file.path.clone(),
+        path: String::new(),
         line,
         byte: None,
     };
     match topic {
         Topic::Lua | Topic::Api => {
-            facts = scan_lua(&file.path, &doc);
+            facts = scan_lua("", &doc);
             let extraction = extract_api(&file.path, &doc);
             file.metadata_issues = line32(extraction.issues.len());
-            api = extraction.records;
+            for record in extraction.records {
+                let json = serde_json::to_vec(&record)?;
+                api.push(ParsedApi {
+                    kind: record.kind,
+                    name: record.name,
+                    namespace: record.namespace,
+                    line: record.line,
+                    row: ApiRow { json },
+                });
+            }
         }
         Topic::Xml => {
             let xml = parse_xml(&doc);
             file.syntax_issues = line32(xml.errors.len());
             for frame in xml.frames {
-                let owner = frame.name.clone().or_else(|| {
+                let owner = frame.name.or_else(|| {
                     Some(format!(
                         "{}.{}",
                         frame.parent.as_ref()?,
@@ -437,7 +525,7 @@ fn parse_file(path: String, bytes: Vec<u8>) -> Result<Parsed> {
             }
             for script in xml.scripts {
                 let inline = Document::new(script.code.into_bytes());
-                let found = scan_lua(&file.path, &inline);
+                let found = scan_lua("", &inline);
                 for mut edge in found.relationships {
                     edge.location = at(script
                         .line_map
@@ -529,20 +617,269 @@ fn classify(path: &str) -> Topic {
 }
 
 fn symbol_map<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<u8>> {
-    let mut builder = MapBuilder::memory();
-    let mut previous = None;
-    for (index, name) in names.enumerate() {
-        if previous == Some(name) {
+    let mut bytes = Vec::new();
+    write_symbol_map(names, |chunk| {
+        bytes.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    bytes.extend_from_slice(&map_checksum(&bytes).to_le_bytes());
+    Ok(bytes)
+}
+
+// fst v3 uses the Snappy-masked Castagnoli CRC32C as its four-byte trailer.
+fn map_checksum(body: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut crc = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = (crc >> 1) ^ (0x82f6_3b78 & (crc & 1).wrapping_neg());
+                bit += 1;
+            }
+            table[i] = crc;
+            i += 1;
+        }
+        table
+    };
+    let crc = body.iter().fold(u32::MAX, |crc, &b| {
+        (crc >> 8) ^ TABLE[(crc as u8 ^ b) as usize]
+    });
+    (!crc).rotate_right(15).wrapping_add(0xa282_ead8)
+}
+
+// The v1 archive stores fst 0.4's canonical map from symbol name to first row.
+// Row numbers increase with the keys. Every prefix therefore keeps the output
+// of its first key, and a new branch only needs their difference. Keep one
+// reusable node per prefix depth and emit each finished node in postorder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Transition {
+    byte: u8,
+    output: usize,
+    address: usize,
+}
+
+#[derive(Default, Clone, PartialEq, Eq)]
+struct SymbolNode {
+    terminal: bool,
+    transitions: Vec<Transition>,
+}
+
+impl SymbolNode {
+    fn bucket(&self) -> usize {
+        // fst 0.4's two-entry MRU registry is part of the v1 byte format.
+        const PRIME: u64 = 1_099_511_628_211;
+        let mut hash = (14_695_981_039_346_656_037 ^ u64::from(self.terminal))
+            .wrapping_mul(PRIME)
+            .wrapping_mul(PRIME); // The final output is always zero.
+        for t in &self.transitions {
+            hash = (hash ^ u64::from(t.byte)).wrapping_mul(PRIME);
+            hash = (hash ^ t.output as u64).wrapping_mul(PRIME);
+            hash = (hash ^ t.address as u64).wrapping_mul(PRIME);
+        }
+        hash as usize % 10_000
+    }
+
+    fn encode(&self, start: usize, last: usize, bytes: &mut Vec<u8>) {
+        fn width(value: usize) -> usize {
+            ((usize::BITS - value.leading_zeros()).div_ceil(8) as usize).max(1)
+        }
+        fn pack(bytes: &mut Vec<u8>, value: usize, width: usize) {
+            bytes.extend_from_slice(&value.to_le_bytes()[..width]);
+        }
+        let delta = |target| if target == 0 { 0 } else { start - target };
+        if let [t] = self.transitions.as_slice()
+            && !self.terminal
+        {
+            const COMMON: [u8; 256] = {
+                let order = b"te/oasripcnw.hlm-du012g=:bf3y5&_4v9678k%?xCDASFIBEjPTzRNM+LOqHG";
+                let mut codes = [0; 256];
+                let mut i = 0;
+                while i < order.len() {
+                    codes[order[i] as usize] = i as u8 + 1;
+                    i += 1;
+                }
+                codes
+            };
+            let tag = if t.address == last && t.output == 0 {
+                0xc0
+            } else {
+                let output_width = if t.output == 0 { 0 } else { width(t.output) };
+                let offset = delta(t.address);
+                let address_width = width(offset);
+                pack(bytes, t.output, output_width);
+                pack(bytes, offset, address_width);
+                bytes.push((address_width << 4 | output_width) as u8);
+                0x80
+            };
+            let code = COMMON[t.byte as usize];
+            if code == 0 {
+                bytes.push(t.byte);
+            }
+            bytes.push(tag | code);
+            return;
+        }
+
+        let ts = &self.transitions;
+        let address_width = ts
+            .iter()
+            .map(|t| width(delta(t.address)))
+            .max()
+            .unwrap_or(0);
+        // Siblings were inserted in rank order, relative to the same prefix.
+        let max_output = ts.last().map_or(0, |t| t.output);
+        let output_width = if max_output == 0 {
+            0
+        } else {
+            width(max_output)
+        };
+        if self.terminal {
+            pack(bytes, 0, output_width);
+        }
+        for t in ts.iter().rev() {
+            pack(bytes, t.output, output_width);
+        }
+        for t in ts.iter().rev() {
+            pack(bytes, delta(t.address), address_width);
+        }
+        bytes.extend(ts.iter().rev().map(|t| t.byte));
+        if ts.len() > 32 {
+            let mut positions = [255; 256];
+            for (i, t) in ts.iter().enumerate() {
+                positions[t.byte as usize] = i as u8;
+            }
+            bytes.extend_from_slice(&positions);
+        }
+        bytes.push((address_width << 4 | output_width) as u8);
+        let count = match ts.len() {
+            1..=63 => ts.len() as u8,
+            n => {
+                bytes.push(if n == 256 { 1 } else { n as u8 });
+                0
+            }
+        };
+        bytes.push((u8::from(self.terminal) << 6) | count);
+    }
+}
+
+#[derive(Clone, Default)]
+struct CachedNode {
+    address: usize,
+    node: SymbolNode,
+}
+
+#[derive(Default)]
+struct PrefixNode {
+    first_row: usize,
+    node: SymbolNode,
+}
+
+fn write_symbol_map<'a>(
+    names: impl Iterator<Item = &'a str>,
+    mut emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    const PREFIX: [u8; 16] = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    emit(&PREFIX)?;
+    let mut registry = vec![[CachedNode::default(), CachedNode::default()]; 10_000];
+    let mut position = PREFIX.len();
+    let mut last_address = 1;
+    let mut encoded = Vec::new();
+    let mut finish = |node: &SymbolNode| -> Result<usize> {
+        if node.terminal && node.transitions.is_empty() {
+            return Ok(0);
+        }
+        let bucket = &mut registry[node.bucket()];
+        if bucket[0].address != 0 && bucket[0].node == *node {
+            return Ok(bucket[0].address);
+        }
+        if bucket[1].address != 0 && bucket[1].node == *node {
+            bucket.swap(0, 1);
+            return Ok(bucket[0].address);
+        }
+        encoded.clear();
+        node.encode(position, last_address, &mut encoded);
+        emit(&encoded)?;
+        position += encoded.len();
+        last_address = position - 1;
+        bucket.swap(0, 1);
+        bucket[0].address = last_address;
+        bucket[0].node.terminal = node.terminal;
+        bucket[0].node.transitions.clone_from(&node.transitions);
+        Ok(last_address)
+    };
+
+    let mut stack = vec![PrefixNode::default()];
+    let mut previous: Option<&[u8]> = None;
+    let mut count = 0u64;
+    // The final sentinel closes the last key's pending suffix and the root.
+    for (index, next) in names.map(|s| Some(s.as_bytes())).chain([None]).enumerate() {
+        if previous.is_some() && next == previous {
             continue;
         }
-        builder
-            .insert(name, index as u64)
-            .map_err(|error| invalid(error.to_string()))?;
-        previous = Some(name);
+        if let (Some(old), Some(key)) = (previous, next)
+            && key < old
+        {
+            return Err(invalid("unsorted index symbols"));
+        }
+        let old = previous.unwrap_or_default();
+        let key = next.unwrap_or_default();
+        let shared = old.iter().zip(key).take_while(|(a, b)| a == b).count();
+        for depth in (shared + 1..=old.len()).rev() {
+            let address = finish(&stack[depth].node)?;
+            // A non-root node was opened by the parent's last transition.
+            stack[depth - 1]
+                .node
+                .transitions
+                .last_mut()
+                .expect("a non-root prefix has an incoming transition")
+                .address = address;
+        }
+        if next.is_none() {
+            let root = finish(&stack[0].node)?;
+            emit(&count.to_le_bytes())?;
+            emit(&(root as u64).to_le_bytes())?;
+            break;
+        }
+        stack.resize_with(stack.len().max(key.len() + 1), Default::default);
+        for (i, &byte) in key.iter().enumerate().skip(shared) {
+            let parent = &mut stack[i];
+            parent.node.transitions.push(Transition {
+                byte,
+                output: index - parent.first_row,
+                address: 0,
+            });
+            let child = &mut stack[i + 1];
+            child.first_row = index;
+            child.node.terminal = false;
+            child.node.transitions.clear();
+        }
+        stack[key.len()].node.terminal = true;
+        previous = next;
+        count += 1;
     }
-    builder
-        .into_inner()
-        .map_err(|error| invalid(error.to_string()))
+    Ok(())
+}
+
+fn verify_symbol_map(content: &ArchivedContent) -> Result<()> {
+    let bytes = content.fst.as_slice();
+    let mut remaining = bytes;
+    let mismatch = || invalid("invalid index symbol map");
+    write_symbol_map(
+        content.symbols.iter().map(|row| row.name.as_str()),
+        |chunk| {
+            remaining = remaining.strip_prefix(chunk).ok_or_else(mismatch)?;
+            Ok(())
+        },
+    )?;
+    if remaining.len() != 4 {
+        return Err(mismatch());
+    }
+    // All offsets, lengths, the root and every transition matched before fst
+    // sees the bytes. Its trailing CRC32C must match the canonical body too.
+    fst::raw::Fst::new(bytes)
+        .and_then(|map| map.verify())
+        .map_err(|_| mismatch())
 }
 
 struct Temporary(PathBuf);
@@ -648,32 +985,35 @@ impl SnapshotFile {
         if length != payload.len() as u64 {
             return Err(invalid("index length mismatch"));
         }
-        let digest = blake3::hash(payload);
+        let digest = payload_digest(payload);
         if header[16..48] != digest.as_bytes()[..] {
             return Err(invalid("index digest mismatch"));
         }
         let content = rkyv::access::<ArchivedContent, ArchiveError>(payload)
             .map_err(|error| invalid(error.to_string()))?;
-        if content.symbols.iter().any(|row| {
+        let bad_symbol = |row: &ArchivedSymbolRow| {
             row.file.to_native() as usize >= content.files.len()
                 || row
                     .api
                     .as_ref()
                     .is_some_and(|id| id.to_native() as usize >= content.api.len())
-        }) || content
-            .edges
-            .iter()
-            .any(|edge| edge.file.to_native() as usize >= content.files.len())
-        {
+        };
+        let bad_edge =
+            |edge: &ArchivedEdgeRow| edge.file.to_native() as usize >= content.files.len();
+        let invalid_rows = if content.symbols.len().saturating_add(content.edges.len()) > 8192 {
+            content
+                .symbols
+                .par_iter()
+                .with_min_len(4096)
+                .any(bad_symbol)
+                || content.edges.par_iter().with_min_len(4096).any(bad_edge)
+        } else {
+            content.symbols.iter().any(bad_symbol) || content.edges.iter().any(bad_edge)
+        };
+        if invalid_rows {
             return Err(invalid("index row refers outside archive"));
         }
-        // fst::Map::new checks version and root but trusts internal transition offsets.
-        // Check that the archived map is exactly the one produced from the validated rows.
-        if content.fst.as_slice()
-            != symbol_map(content.symbols.iter().map(|row| row.name.as_str()))?
-        {
-            return Err(invalid("invalid index symbol map"));
-        }
+        verify_symbol_map(content)?;
         Ok(Self {
             map,
             digest,
@@ -690,6 +1030,10 @@ impl SnapshotFile {
     /// The archived fixed commit or local content identity.
     pub fn commit(&self) -> &str {
         self.content().commit.as_str()
+    }
+
+    pub(crate) fn digest(&self) -> blake3::Hash {
+        self.digest
     }
 
     /// Retrieve the original bytes of one file by normalized path.
@@ -735,12 +1079,15 @@ impl SnapshotFile {
         Map::new(self.content().fst.as_slice()).map_err(|error| invalid(error.to_string()))
     }
     pub(crate) fn api_at(&self, index: usize) -> Result<ApiRecord> {
-        let row = self
-            .content()
-            .api
-            .get(index)
+        let id = u32::try_from(index)
+            .ok()
+            .filter(|_| index < self.content().api.len())
             .ok_or_else(|| invalid("API record missing from archive"))?;
-        Ok(serde_json::from_slice(row.json.as_slice())?)
+        Ok(serde_json::from_slice(self.api_bytes(id))?)
+    }
+    pub(crate) fn api_bytes(&self, index: u32) -> &[u8] {
+        // SnapshotFile::open validates every symbol's API index.
+        self.content().api[index as usize].json.as_slice()
     }
     /// Reconstruct all API declarations from the archive.
     ///
@@ -855,6 +1202,83 @@ impl From<&ArchivedTopic> for Topic {
 #[cfg(test)]
 mod index_validation {
     use super::*;
+    use fst::MapBuilder;
+
+    fn reference_map<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<u8>> {
+        let mut builder = MapBuilder::memory();
+        let mut previous = None;
+        for (index, name) in names.enumerate() {
+            if previous == Some(name) {
+                continue;
+            }
+            builder
+                .insert(name, index as u64)
+                .map_err(|error| invalid(error.to_string()))?;
+            previous = Some(name);
+        }
+        builder
+            .into_inner()
+            .map_err(|error| invalid(error.to_string()))
+    }
+
+    #[test]
+    fn ordinal_map_matches_fst_builder_bytes() {
+        let mut names = vec![String::new(), String::new(), "x".repeat(4096)];
+        for byte in 0..=127u8 {
+            names.push(format!("prefix{}", char::from(byte)));
+        }
+        // Exercise registry collisions and eviction, Unicode, duplicate rows,
+        // shared suffixes and outputs spanning more than one byte.
+        for key in ["a", "ab", "abc", "abd", "abcd", "ax", "b", "ba"] {
+            names.push(key.to_owned());
+        }
+        names.extend(std::iter::repeat_n("a".to_owned(), 65_536));
+        for n in 0..25_000u32 {
+            let key = format!("{:08x}/♥/中/{:02x}", n.wrapping_mul(2_654_435_761), n % 37);
+            names.push(key.clone());
+            names.push(key);
+        }
+        names.sort();
+        for keys in [&names[..0], &names[..1], names.as_slice()] {
+            let reference = reference_map(keys.iter().map(String::as_str)).unwrap();
+            let actual = symbol_map(keys.iter().map(String::as_str)).unwrap();
+            assert_eq!(actual, reference);
+        }
+        assert!(write_symbol_map(["b", "a"].into_iter(), |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn matching_payload_digest_does_not_excuse_a_different_fst() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("changed.lychee");
+        let mut snapshot = Snapshot::build(
+            "revision",
+            vec![("x.lua".into(), b"function Known() end".to_vec())],
+        )
+        .unwrap();
+        let mut other = MapBuilder::memory();
+        other.insert("Known", 1).unwrap();
+        snapshot.content.fst = other.into_inner().unwrap();
+        assert_eq!(
+            snapshot.publish(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut equivalent = fst::raw::Builder::new_type(Vec::new(), 42).unwrap();
+        equivalent.insert("Known", 0).unwrap();
+        snapshot.content.fst = equivalent.into_inner().unwrap();
+        assert_eq!(
+            snapshot.publish(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        snapshot.content.fst =
+            symbol_map(snapshot.content.symbols.iter().map(|row| row.name.as_str())).unwrap();
+        *snapshot.content.fst.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            snapshot.publish(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
     #[test]
     fn out_of_range_symbol_links_fail_verification() {
         let dir = tempfile::tempdir().unwrap();

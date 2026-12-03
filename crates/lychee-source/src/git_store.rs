@@ -10,6 +10,7 @@ use std::{
 
 use lychee_core::{ProductId, resolve_product};
 use lychee_wow_lua::{encoding::Document, toc::parse_toc};
+use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -71,7 +72,7 @@ impl SourceTree {
         }
         let root = root.canonicalize()?;
         let mut pending = vec![root.clone()];
-        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut paths = Vec::new();
         while let Some(dir) = pending.pop() {
             for entry in fs::read_dir(dir)? {
                 let entry = entry?;
@@ -91,16 +92,20 @@ impl SourceTree {
                     if entry.metadata()?.len() > MAX_BLOB_BYTES as u64 {
                         return Err(invalid(format!("oversized source file {relative}")));
                     }
-                    files.push((relative, fs::read(path)?));
+                    paths.push((relative, path));
                 }
             }
         }
-        if files.is_empty() {
+        if paths.is_empty() {
             return Err(invalid(
                 "source directory contains no .lua, .xml, or .toc files",
             ));
         }
-        files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let files: Vec<_> = paths
+            .into_par_iter()
+            .map(|(relative, path)| Ok((relative, fs::read(path)?)))
+            .collect::<Result<_>>()?;
         let mut hasher = blake3::Hasher::new();
         for (path, bytes) in &files {
             hasher.update(path.as_bytes());

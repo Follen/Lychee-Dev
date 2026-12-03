@@ -1,13 +1,17 @@
 //! DBCache parsing, provider adapters, and ordered effective-row overlays.
 
 use crate::binary::{Cursor, cstr, sign_extend, u32};
-use crate::dbd::{Definition, Kind};
+use crate::dbd::{Definition, Kind, signed_id};
 use crate::{Error, Result};
 use bytes::Bytes;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::{Deref, DerefMut},
+    sync::{Arc, OnceLock},
+};
 
 /// Modern XFTH status byte, retaining unknown statuses for inspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -50,7 +54,68 @@ pub struct Cache {
     pub version: u32,
     pub layout: u32,
     pub build: u32,
-    pub entries: Vec<Entry>,
+    #[schemars(with = "Vec<Entry>")]
+    pub entries: Entries,
+}
+
+/// Physical capture order, with the table index rebuilt after mutable access.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct Entries {
+    records: Vec<Entry>,
+    #[serde(skip)]
+    tables: OnceLock<HashMap<u32, TableIndex>>,
+}
+
+impl From<Vec<Entry>> for Entries {
+    fn from(records: Vec<Entry>) -> Self {
+        Self {
+            records,
+            tables: OnceLock::new(),
+        }
+    }
+}
+
+impl Deref for Entries {
+    type Target = Vec<Entry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.records
+    }
+}
+
+impl DerefMut for Entries {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.tables.take();
+        &mut self.records
+    }
+}
+
+impl<'a> IntoIterator for &'a Entries {
+    type Item = &'a Entry;
+    type IntoIter = std::slice::Iter<'a, Entry>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Entries {
+    type Item = &'a mut Entry;
+    type IntoIter = std::slice::IterMut<'a, Entry>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl IntoIterator for Entries {
+    type Item = Entry;
+    type IntoIter = std::vec::IntoIter<Entry>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.records.into_iter()
+    }
 }
 
 fn walk(raw: &Bytes, layout: u32, mut visit: impl FnMut(Entry)) -> Result<()> {
@@ -113,7 +178,7 @@ pub fn parse_dbcache(raw: Bytes) -> Result<Cache> {
         version,
         layout,
         build,
-        entries,
+        entries: entries.into(),
     })
 }
 
@@ -128,36 +193,86 @@ pub enum Patch<T> {
 
 /// Ordered updates keyed by logical target ID. Missing entries preserve the base value.
 #[derive(Debug, Clone)]
-pub struct Overlay<T>(BTreeMap<u64, Option<T>>);
+pub struct Overlay<T> {
+    patches: BTreeMap<u64, Option<T>>,
+    captured: Option<CapturedRows<T>>,
+}
+
+#[derive(Debug, Clone)]
+struct CapturedRows<T> {
+    records: Arc<[(u32, Option<Bytes>)]>,
+    values: Vec<OnceLock<T>>,
+    layout: Arc<RowLayout>,
+    decode: fn(&RowLayout, &[u8], u32) -> T,
+}
+
+impl<T> CapturedRows<T> {
+    fn value(&self, index: usize) -> Option<&T> {
+        let (id, payload) = &self.records[index];
+        payload
+            .as_ref()
+            .map(|bytes| self.values[index].get_or_init(|| (self.decode)(&self.layout, bytes, *id)))
+    }
+}
+
+// Merge two strictly ordered streams. The second stream wins ties.
+fn merge_ordered<V>(
+    earlier: impl Iterator<Item = (u64, V)>,
+    later: impl Iterator<Item = (u64, V)>,
+) -> impl Iterator<Item = (u64, V)> {
+    let mut earlier = earlier.peekable();
+    let mut later = later.peekable();
+    std::iter::from_fn(move || match (earlier.peek(), later.peek()) {
+        (_, None) => earlier.next(),
+        (Some((left, _)), Some((right, _))) if left < right => earlier.next(),
+        (Some((left, _)), Some((right, _))) if left == right => {
+            earlier.next();
+            later.next()
+        }
+        _ => later.next(),
+    })
+}
 
 impl<T> Default for Overlay<T> {
     fn default() -> Self {
-        Self(BTreeMap::new())
+        Self {
+            patches: BTreeMap::new(),
+            captured: None,
+        }
     }
 }
 
 impl<T> Overlay<T> {
     /// Apply the next patch in capture order.
     pub fn apply(&mut self, target: u64, patch: Patch<T>) {
-        match patch {
-            Patch::Valid(value) => {
-                self.0.insert(target, Some(value));
-            }
-            Patch::Removed => {
-                self.0.insert(target, None);
-            }
-            Patch::NotPublic => {}
-        }
+        let value = match patch {
+            Patch::Valid(value) => Some(value),
+            Patch::Removed => None,
+            Patch::NotPublic => return,
+        };
+        self.patches.insert(target, value);
     }
 
     /// Look up the patch for a single logical ID. A present empty slot is a tombstone.
     pub fn get(&self, id: u64) -> Option<Option<&T>> {
-        self.0.get(&id).map(Option::as_ref)
+        if let Some(patch) = self.patches.get(&id) {
+            return Some(patch.as_ref());
+        }
+        let rows = self.captured.as_ref()?;
+        let index = rows
+            .records
+            .binary_search_by_key(&u32::try_from(id).ok()?, |r| r.0)
+            .ok()?;
+        Some(rows.value(index))
     }
 
     /// Iterate over patch IDs in ascending order, including tombstones.
     pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.0.keys().copied()
+        let captured = self
+            .captured
+            .iter()
+            .flat_map(|rows| rows.records.iter().map(|r| (u64::from(r.0), ())));
+        merge_ordered(captured, self.patches.keys().map(|&id| (id, ()))).map(|(id, ())| id)
     }
 
     /// Merge strictly ascending unique base rows with the resolved updates using one pass.
@@ -174,26 +289,17 @@ impl<T> Overlay<T> {
         base: impl IntoIterator<Item = (u64, R)> + 'a,
         mut patch_value: impl FnMut(&'a T) -> R + 'a,
     ) -> impl Iterator<Item = (u64, R)> + 'a {
-        let mut base = base.into_iter().peekable();
-        let mut patches = self.0.iter().peekable();
-        std::iter::from_fn(move || {
-            loop {
-                let Some((&id, _)) = patches.peek().copied() else {
-                    return base.next();
-                };
-                if let Some(&(base_id, _)) = base.peek() {
-                    if base_id < id {
-                        return base.next();
-                    }
-                    if base_id == id {
-                        base.next();
-                    }
-                }
-                if let Some((_, Some(value))) = patches.next() {
-                    return Some((id, patch_value(value)));
-                }
-            }
-        })
+        let captured = self.captured.iter().flat_map(|rows| {
+            rows.records
+                .iter()
+                .enumerate()
+                .map(move |(i, r)| (u64::from(r.0), rows.value(i)))
+        });
+        let patches = self.patches.iter().map(|(&id, value)| (id, value.as_ref()));
+        let effective = merge_ordered(captured, patches)
+            .map(move |(id, value)| (id, value.map(&mut patch_value)));
+        merge_ordered(base.into_iter().map(|(id, row)| (id, Some(row))), effective)
+            .filter_map(|(id, row)| Some((id, row?)))
     }
 }
 
@@ -203,82 +309,308 @@ pub type Fields = Map<String, Value>;
 // A valid push -1 entry disables deletions for these cached-key tables.
 const CACHED_KEY_TABLES: [u32; 2] = [3744420815, 35137211];
 
-impl Cache {
-    /// Resolve a table's entries by ascending push ID, using capture order to break ties.
-    pub fn overlay(&self, table_hash: u32, schema: &Definition) -> Result<Overlay<Fields>> {
-        schema.validate()?;
-        let mut rows: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|e| e.table_hash == table_hash)
-            .collect();
-        let preserve_cached_keys = CACHED_KEY_TABLES.contains(&table_hash)
-            && rows.iter().any(|entry| {
-                entry.push == -1 && entry.status == Status::Valid && !entry.payload.is_empty()
+#[derive(Debug, Clone)]
+struct TableIndex {
+    // All valid payloads before the first invalid status, in push and capture order.
+    payloads: Vec<usize>,
+    invalid_status: bool,
+    winners: Arc<[(u32, Option<Bytes>)]>,
+}
+
+impl TableIndex {
+    fn new(records: &[Entry], table_hash: u32, mut indices: Vec<usize>) -> Self {
+        let preserve_keys = CACHED_KEY_TABLES.contains(&table_hash)
+            && indices.iter().any(|&i| {
+                let row = &records[i];
+                row.push == -1 && row.status == Status::Valid && !row.payload.is_empty()
             });
-        rows.sort_by_key(|entry| entry.push);
-        let mut overlay = Overlay::default();
-        for row in rows {
-            let patch = match row.status {
+        // Stable sorting keeps the capture order for tied pushes.
+        indices.sort_by_key(|&i| records[i].push);
+        let mut winners = HashMap::new();
+        let mut invalid_status = false;
+        indices.retain(|&i| {
+            if invalid_status {
+                return false;
+            }
+            let row = &records[i];
+            match row.status {
                 Status::Valid if !row.payload.is_empty() => {
-                    Patch::Valid(decode_fields(&row.payload, row.record_id, schema)?)
+                    winners.insert(row.record_id, Some(i));
+                    return true;
                 }
-                Status::NotPublic => continue,
-                Status::Other(5..) => return Err(Error::Invalid("XFTH status")),
-                _ if preserve_cached_keys => continue,
-                _ => Patch::Removed,
-            };
-            overlay.apply(u64::from(row.record_id), patch);
+                Status::NotPublic => {}
+                Status::Other(5..) => invalid_status = true,
+                _ if preserve_keys => {}
+                _ => {
+                    winners.insert(row.record_id, None);
+                }
+            }
+            false
+        });
+        let mut winners: Vec<_> = winners
+            .into_iter()
+            .map(|(id, i)| (id, i.map(|i| records[i].payload.clone())))
+            .collect();
+        winners.sort_unstable_by_key(|r| r.0);
+        Self {
+            payloads: indices,
+            invalid_status,
+            winners: winners.into(),
         }
-        Ok(overlay)
+    }
+}
+
+impl Entries {
+    fn table(&self, hash: u32) -> Option<&TableIndex> {
+        self.tables
+            .get_or_init(|| {
+                let mut tables = HashMap::<_, Vec<usize>>::new();
+                for (i, entry) in self.records.iter().enumerate() {
+                    tables.entry(entry.table_hash).or_default().push(i);
+                }
+                tables
+                    .into_iter()
+                    .map(|(hash, indices)| (hash, TableIndex::new(&self.records, hash, indices)))
+                    .collect()
+            })
+            .get(&hash)
+    }
+}
+
+impl Cache {
+    /// Validate every payload in push order. Decode winning fields on first access.
+    pub fn overlay(&self, table_hash: u32, schema: &Definition) -> Result<Overlay<Fields>> {
+        let layout = RowLayout::new(schema)?;
+        let Some(table) = self.entries.table(table_hash) else {
+            return Ok(Overlay::default());
+        };
+        for &i in &table.payloads {
+            let row = &self.entries[i];
+            layout.check(&row.payload, row.record_id)?;
+        }
+        if table.invalid_status {
+            return Err(Error::Invalid("XFTH status"));
+        }
+        Ok(Overlay {
+            patches: BTreeMap::new(),
+            captured: Some(CapturedRows {
+                records: table.winners.clone(),
+                values: (0..table.winners.len()).map(|_| OnceLock::new()).collect(),
+                layout: Arc::new(layout),
+                decode: |layout, bytes, id| {
+                    layout
+                        .decode(bytes, id)
+                        .expect("immutable XFTH row was validated with this layout")
+                },
+            }),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Scalar {
+    Identity { inline: bool, signed: bool },
+    Signed,
+    Unsigned,
+    Float,
+    Text,
+}
+
+#[derive(Debug)]
+struct Column {
+    name: String,
+    scalar: Scalar,
+    width: usize,
+    elements: Option<usize>,
+}
+
+fn integer(cursor: &mut Cursor<'_>, width: usize) -> Result<u64> {
+    let mut buf = [0; 8];
+    buf[..width].copy_from_slice(cursor.take(width)?);
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn inline_id(cursor: &mut Cursor<'_>, width: usize, id: u32) -> Result<()> {
+    if integer(cursor, width)? != u64::from(id) {
+        return Err(Error::Invalid("XFTH inline ID"));
+    }
+    Ok(())
+}
+
+fn float(cursor: &mut Cursor<'_>) -> Result<f32> {
+    let value = f32::from_bits(integer(cursor, 4)? as u32);
+    if !value.is_finite() {
+        return Err(Error::Invalid("nonfinite XFTH float"));
+    }
+    Ok(value)
+}
+
+fn text<'a>(cursor: &mut Cursor<'a>) -> Result<&'a str> {
+    let value = cstr(cursor.rest())?;
+    cursor.take(value.len() + 1)?;
+    Ok(value)
+}
+
+impl Column {
+    fn read(&self, cursor: &mut Cursor<'_>, id: u32) -> Result<Value> {
+        Ok(match self.scalar {
+            Scalar::Identity { inline, signed } => {
+                if inline {
+                    inline_id(cursor, self.width, id)?;
+                }
+                if signed {
+                    Value::from(signed_id(u64::from(id), (self.width * 8) as u8)?)
+                } else {
+                    Value::from(id)
+                }
+            }
+            Scalar::Signed => {
+                Value::from(sign_extend(integer(cursor, self.width)?, self.width * 8))
+            }
+            Scalar::Unsigned => Value::from(integer(cursor, self.width)?),
+            Scalar::Float => Value::from(f64::from(float(cursor)?)),
+            Scalar::Text => Value::from(text(cursor)?),
+        })
+    }
+
+    fn check(&self, cursor: &mut Cursor<'_>, id: u32) -> Result<()> {
+        let count = self.elements.unwrap_or(1);
+        match self.scalar {
+            Scalar::Identity { inline: true, .. } => inline_id(cursor, self.width, id)?,
+            Scalar::Identity { .. } => {}
+            Scalar::Signed | Scalar::Unsigned => {
+                cursor.take(self.width * count)?;
+            }
+            Scalar::Float => {
+                for _ in 0..count {
+                    float(cursor)?;
+                }
+            }
+            Scalar::Text => {
+                for _ in 0..count {
+                    text(cursor)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct RowLayout {
+    columns: Vec<Column>,
+    integer_row: Option<IntegerRow>,
+}
+
+#[derive(Debug, Default)]
+struct IntegerRow {
+    size: usize,
+    inline_id: Option<std::ops::Range<usize>>,
+}
+
+impl IntegerRow {
+    fn compile(columns: &[Column]) -> Option<Self> {
+        let mut row = Self::default();
+        for col in columns {
+            match col.scalar {
+                Scalar::Text | Scalar::Float => return None,
+                Scalar::Identity { inline: false, .. } => continue,
+                Scalar::Identity { inline: true, .. } => {
+                    row.inline_id = Some(row.size..row.size + col.width);
+                }
+                _ => {}
+            }
+            row.size += col.width * col.elements.unwrap_or(1);
+        }
+        Some(row)
+    }
+
+    fn matches(&self, bytes: &[u8], id: u32) -> bool {
+        bytes.len() == self.size
+            && self
+                .inline_id
+                .as_ref()
+                .is_none_or(|span| match &bytes[span.clone()] {
+                    [a] => u32::from(*a) == id,
+                    [a, b] => u32::from(u16::from_le_bytes([*a, *b])) == id,
+                    [a, b, c, d] => u32::from_le_bytes([*a, *b, *c, *d]) == id,
+                    raw => raw == u64::from(id).to_le_bytes(),
+                })
+    }
+}
+
+impl RowLayout {
+    fn new(schema: &Definition) -> Result<Self> {
+        schema.validate()?;
+        let columns: Vec<_> = schema
+            .fields
+            .iter()
+            .map(|field| Column {
+                name: field.name.clone(),
+                scalar: match field.kind {
+                    _ if field.identity => Scalar::Identity {
+                        inline: field.inline,
+                        signed: field.kind == Kind::Int,
+                    },
+                    Kind::Int => Scalar::Signed,
+                    Kind::Uint => Scalar::Unsigned,
+                    Kind::Float => Scalar::Float,
+                    Kind::String | Kind::Locstring => Scalar::Text,
+                },
+                width: usize::from(field.bits) / 8,
+                elements: field.elements,
+            })
+            .collect();
+        Ok(Self {
+            integer_row: IntegerRow::compile(&columns),
+            columns,
+        })
+    }
+
+    fn decode(&self, bytes: &[u8], id: u32) -> Result<Fields> {
+        let mut cursor = Cursor::new(bytes);
+        let mut row = Fields::new();
+        for col in &self.columns {
+            let value = match col.elements {
+                Some(n) => Value::Array(
+                    (0..n)
+                        .map(|_| col.read(&mut cursor, id))
+                        .collect::<Result<_>>()?,
+                ),
+                None => col.read(&mut cursor, id)?,
+            };
+            row.insert(col.name.to_owned(), value);
+        }
+        Self::finish(cursor)?;
+        Ok(row)
+    }
+
+    fn check(&self, bytes: &[u8], id: u32) -> Result<()> {
+        if self
+            .integer_row
+            .as_ref()
+            .is_some_and(|row| row.matches(bytes, id))
+        {
+            return Ok(());
+        }
+        let mut cursor = Cursor::new(bytes);
+        for col in &self.columns {
+            col.check(&mut cursor, id)?;
+        }
+        Self::finish(cursor)
+    }
+
+    fn finish(cursor: Cursor<'_>) -> Result<()> {
+        if !cursor.rest().is_empty() {
+            return Err(Error::Invalid("XFTH trailing payload"));
+        }
+        Ok(())
     }
 }
 
 /// Decode an XFTH payload using sequential DBD field order, including relation fields.
 pub fn decode_fields(bytes: &[u8], id: u32, schema: &Definition) -> Result<Fields> {
-    schema.validate()?;
-    let mut cursor = Cursor::new(bytes);
-    let mut row = Fields::new();
-    for field in &schema.fields {
-        let read = |cursor: &mut Cursor<'_>| -> Result<Value> {
-            if matches!(field.kind, Kind::String | Kind::Locstring) {
-                let text = cstr(cursor.rest())?.to_owned();
-                cursor.take(text.len() + 1)?;
-                return Ok(Value::from(text));
-            }
-            let bits = usize::from(field.bits);
-            let raw = if field.identity && !field.inline {
-                u64::from(id)
-            } else {
-                let mut buf = [0; 8];
-                buf[..bits / 8].copy_from_slice(cursor.take(bits / 8)?);
-                u64::from_le_bytes(buf)
-            };
-            if field.identity && raw != u64::from(id) {
-                return Err(Error::Invalid("XFTH inline ID"));
-            }
-            let value = match field.kind {
-                Kind::Int if field.identity => Value::from(field.signed_id(raw)?),
-                Kind::Int => Value::from(sign_extend(raw, bits)),
-                Kind::Uint => Value::from(raw),
-                Kind::Float => Value::from(f64::from(f32::from_bits(raw as u32))),
-                Kind::String | Kind::Locstring => return Err(Error::Invalid("XFTH type")),
-            };
-            if value.is_null() {
-                return Err(Error::Invalid("nonfinite XFTH float"));
-            }
-            Ok(value)
-        };
-        let value = match field.elements {
-            Some(n) => Value::Array((0..n).map(|_| read(&mut cursor)).collect::<Result<_>>()?),
-            None => read(&mut cursor)?,
-        };
-        row.insert(field.name.clone(), value);
-    }
-    if !cursor.rest().is_empty() {
-        return Err(Error::Invalid("XFTH trailing payload"));
-    }
-    Ok(row)
+    RowLayout::new(schema)?.decode(bytes, id)
 }
 
 /// Import an Inertia JSON hotfix page or its records array for one DBD table.

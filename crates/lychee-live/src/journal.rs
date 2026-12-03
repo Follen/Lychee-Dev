@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -277,10 +277,11 @@ impl Journal {
     }
 
     pub(crate) fn record_acceptance(&mut self, ticket: &Token, receipt: Receipt) -> io::Result<()> {
-        if self.entry(ticket)?.receipt.as_ref() == Some(&receipt) {
+        let entry = self.entry_mut(ticket)?;
+        if entry.receipt.as_ref() == Some(&receipt) {
             return Ok(());
         }
-        self.entry_mut(ticket)?.receipt = Some(receipt);
+        entry.receipt = Some(receipt);
         self.save()
     }
 
@@ -321,9 +322,9 @@ impl Journal {
     }
 
     pub(crate) fn finish_reload(&mut self, ticket: &Token, runtime: Token) -> io::Result<()> {
-        self.entry_mut(ticket)?.receipt = None;
-        self.entry_mut(ticket)?.recovery_evidence =
-            Some(RecoveryEvidence::RuntimeReplaced { runtime });
+        let entry = self.entry_mut(ticket)?;
+        entry.receipt = None;
+        entry.recovery_evidence = Some(RecoveryEvidence::RuntimeReplaced { runtime });
         self.transition(ticket, IntentState::Done, None)
     }
 
@@ -356,7 +357,11 @@ impl Journal {
     }
 
     fn save(&self) -> io::Result<()> {
-        atomic_write(&self.path, &serde_json::to_vec(&self.data)?)
+        write_replacement(&self.path, |file| {
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer(&mut writer, &self.data)?;
+            writer.flush()
+        })
     }
 }
 
@@ -390,12 +395,19 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned>(
 
 /// A closed, synced sibling file is renamed over the old file in one operation.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_replacement(path, |file| file.write_all(bytes))
+}
+
+fn write_replacement(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("missing output parent"))?;
     let tmp = parent.join(format!(".live-{}.tmp", Token::random()?.as_str()));
     let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let written = write(&mut file).and_then(|()| file.sync_all());
     drop(file);
     let result = written.and_then(|()| replace_file(&tmp, path));
     if result.is_err() {

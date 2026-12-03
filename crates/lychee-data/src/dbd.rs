@@ -43,12 +43,7 @@ pub struct Field {
 
 impl Field {
     pub(crate) fn signed_id(&self, raw: u64) -> Result<i64> {
-        if u128::from(raw) < 1_u128 << self.bits {
-            Ok(crate::binary::sign_extend(raw, self.bits.into()))
-        } else {
-            // External record IDs can exceed a narrow field's storage width.
-            i64::try_from(raw).map_err(|_| Error::Invalid("signed DB2 ID"))
-        }
+        signed_id(raw, self.bits)
     }
 
     pub(crate) fn record_id(&self, value: i128) -> Option<u64> {
@@ -80,6 +75,15 @@ impl Field {
             Some(_) => DataType::List(Arc::new(ArrowField::new("item", scalar, true))),
         };
         ArrowField::new(&self.name, data_type, !self.identity)
+    }
+}
+
+pub(crate) fn signed_id(raw: u64, bits: u8) -> Result<i64> {
+    if u128::from(raw) < 1_u128 << bits {
+        Ok(crate::binary::sign_extend(raw, bits.into()))
+    } else {
+        // External record IDs can exceed a narrow field's storage width.
+        i64::try_from(raw).map_err(|_| Error::Invalid("signed DB2 ID"))
     }
 }
 

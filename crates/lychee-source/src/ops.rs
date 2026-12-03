@@ -1,8 +1,11 @@
 //! Agent-facing queries, version comparison, and addon validation.
 use std::{
-    collections::BTreeSet,
-    fs, io,
+    collections::{BTreeSet, VecDeque},
+    fs,
+    hash::{BuildHasher, RandomState},
+    io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use fst::{IntoStreamer, Streamer};
@@ -24,13 +27,248 @@ use serde_json::Value;
 use crate::{
     Result,
     git_store::AddonTree,
-    index::{Coverage, SnapshotFile, Topic, decode_edge},
+    index::{ArchivedEdgeRow, ArchivedSymbolRow, Coverage, SnapshotFile, Topic, decode_edge},
     invalid,
 };
 
 const MAX_PAGE: usize = 500;
 const MAX_OFFSET: usize = 100_000;
 const MAX_LINES: usize = 500;
+
+// Entries contain only owned metadata and row numbers, so reopening the same verified
+// archive can reuse them without extending an mmap's lifetime.
+#[derive(Default)]
+struct Lookups {
+    files: OnceLock<FileOrder>,
+    predicates: OnceLock<bool>,
+    builtins: OnceLock<Vec<ApiRecord>>,
+    names: OnceLock<FoldedNames>,
+    outgoing: OnceLock<EdgeBuckets>,
+    methods: OnceLock<EdgeBuckets>,
+    registrations: OnceLock<Vec<Vec<usize>>>,
+    events: OnceLock<Vec<context::DocumentedEvent>>,
+    flow_api: OnceLock<Vec<ApiRecord>>,
+}
+
+fn lookups(index: &SnapshotFile) -> Arc<Lookups> {
+    type Entry = (blake3::Hash, Arc<Lookups>);
+    static RECENT: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let digest = index.digest();
+    if let Some((_, lookup)) = recent.iter().find(|(key, _)| *key == digest) {
+        return Arc::clone(lookup);
+    }
+    let result = Arc::new(Lookups::default());
+    recent.truncate(1);
+    recent.push_front((digest, Arc::clone(&result)));
+    result
+}
+
+impl Lookups {
+    fn has_predicates(&self, index: &SnapshotFile) -> bool {
+        *self.predicates.get_or_init(|| {
+            index
+                .symbols()
+                .iter()
+                .any(|r| r.api.is_some() && r.kind == "predicate")
+        })
+    }
+
+    fn builtin_records(&self, index: &SnapshotFile) -> &[ApiRecord] {
+        self.builtins.get_or_init(|| {
+            if self.has_predicates(index) {
+                builtins::builtin_records()
+            } else {
+                builtins::builtin_records_for_api(&[])
+            }
+        })
+    }
+
+    fn files(&self, index: &SnapshotFile) -> &FileOrder {
+        self.files.get_or_init(|| {
+            let penalties: Vec<_> = index
+                .files()
+                .iter()
+                .map(|f| path_penalty(f.path.as_str()))
+                .collect();
+            let mut order: Vec<_> = (0..penalties.len()).collect();
+            order.sort_by_key(|&i| penalties[i]);
+            FileOrder {
+                penalties,
+                order,
+                grams: Mutex::default(),
+            }
+        })
+    }
+
+    fn outgoing<'a>(
+        &'a self,
+        index: &'a SnapshotFile,
+        name: &'a str,
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.outgoing
+            .get_or_init(|| EdgeBuckets::new(index, |e| Some(e.from.as_str())))
+            .bucket(name)
+            .filter(move |&id| index.edges()[id].from == name)
+    }
+
+    fn method_calls<'a>(
+        &'a self,
+        index: &'a SnapshotFile,
+        method: &'a str,
+    ) -> impl Iterator<Item = usize> + 'a {
+        fn method_name(e: &ArchivedEdgeRow) -> Option<&str> {
+            if e.kind != 0 {
+                return None;
+            }
+            e.to.as_str().rsplit_once('.').map(|(_, method)| method)
+        }
+        self.methods
+            .get_or_init(|| EdgeBuckets::new(index, method_name))
+            .bucket(method)
+            .filter(move |&id| method_name(&index.edges()[id]) == Some(method))
+    }
+
+    fn registrations(&self, index: &SnapshotFile) -> &[Vec<usize>] {
+        self.registrations.get_or_init(|| {
+            let mut files = vec![Vec::new(); index.files().len()];
+            for (id, edge) in index
+                .edges()
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.kind == 1)
+            {
+                files[edge.file.to_native() as usize].push(id);
+            }
+            files
+        })
+    }
+}
+
+type CandidateBlocks = Arc<[OnceLock<Vec<usize>>]>;
+
+struct FileOrder {
+    penalties: Vec<usize>,
+    order: Vec<usize>,
+    grams: Mutex<VecDeque<([u8; 8], CandidateBlocks)>>,
+}
+
+impl FileOrder {
+    // A shared suffix only identifies candidate files. Each result is still matched
+    // against the full literal and the live page's topic and line exclusions.
+    fn candidate_blocks(&self, gram: &[u8; 8]) -> CandidateBlocks {
+        let mut grams = self.grams.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, blocks)) = grams.iter().find(|(g, _)| g == gram) {
+            return Arc::clone(blocks);
+        }
+        let blocks: CandidateBlocks = (0..self.order.len().div_ceil(64))
+            .map(|_| OnceLock::new())
+            .collect();
+        grams.truncate(31);
+        grams.push_front((*gram, Arc::clone(&blocks)));
+        blocks
+    }
+}
+
+// Store links in archive order. The full name is compared in the mmap on lookup,
+// so neither names nor per-symbol vectors need to be copied into the index.
+struct EdgeBuckets {
+    hash: RandomState,
+    heads: Vec<usize>,
+    next: Vec<usize>,
+}
+
+impl EdgeBuckets {
+    const END: usize = usize::MAX;
+
+    fn new(index: &SnapshotFile, key: fn(&ArchivedEdgeRow) -> Option<&str>) -> Self {
+        let edges = index.edges();
+        let size = edges.len().div_ceil(4).next_power_of_two();
+        let mut buckets = Self {
+            hash: RandomState::new(),
+            heads: vec![Self::END; size],
+            next: vec![Self::END; edges.len()],
+        };
+        for (id, edge) in edges.iter().enumerate().rev() {
+            if let Some(name) = key(edge) {
+                let bucket = buckets.slot(name);
+                buckets.next[id] = std::mem::replace(&mut buckets.heads[bucket], id);
+            }
+        }
+        buckets
+    }
+
+    fn slot(&self, name: &str) -> usize {
+        self.hash.hash_one(name) as usize & (self.heads.len() - 1)
+    }
+
+    fn bucket(&self, name: &str) -> impl Iterator<Item = usize> + '_ {
+        let mut id = self.heads[self.slot(name)];
+        std::iter::from_fn(move || {
+            if id == Self::END {
+                return None;
+            }
+            let current = id;
+            id = self.next[id];
+            Some(current)
+        })
+    }
+}
+
+fn named_rows<'a>(
+    index: &'a SnapshotFile,
+    map: &fst::Map<&[u8]>,
+    name: &str,
+) -> &'a [ArchivedSymbolRow] {
+    map.get(name)
+        .map_or(&[], |start| rows_at(index, start as usize, name.as_bytes()))
+}
+
+fn rows_at<'a>(index: &'a SnapshotFile, start: usize, name: &[u8]) -> &'a [ArchivedSymbolRow] {
+    let rows = &index.symbols()[start..];
+    &rows[..rows.partition_point(|row| row.name.as_bytes() == name)]
+}
+
+// Store each distinct spelling once in a contiguous search buffer. Row numbers
+// still refer to the original, case-sensitive order.
+struct FoldedNames {
+    text: Vec<u8>,
+    starts: Vec<(usize, usize)>,
+}
+
+impl FoldedNames {
+    fn new(index: &SnapshotFile) -> Self {
+        let mut text = Vec::new();
+        let mut starts = Vec::new();
+        let mut row = 0;
+        for group in index.symbols().chunk_by(|a, b| a.name == b.name) {
+            starts.push((text.len(), row));
+            text.extend(group[0].name.as_bytes().iter().map(u8::to_ascii_lowercase));
+            text.push(0);
+            row += group.len();
+        }
+        Self { text, starts }
+    }
+
+    fn matching(&self, folded: &str, mut visit: impl FnMut(usize)) {
+        let finder = memchr::memmem::Finder::new(folded.as_bytes());
+        let mut offset = 0;
+        while let Some(pos) = finder.find(&self.text[offset..]) {
+            let next = self
+                .starts
+                .partition_point(|&(start, _)| start <= offset + pos);
+            let end = self
+                .starts
+                .get(next)
+                .map_or(self.text.len(), |&(start, _)| start);
+            // A literal NUL in a query can also match a separator.
+            if offset + pos + folded.len() < end {
+                visit(self.starts[next - 1].1);
+            }
+            offset = end;
+        }
+    }
+}
 
 /// Default maximum size per emitted `.d.lua` file (below LuaLS's 500 KB preload limit).
 pub const DEFAULT_DEF_CHUNK_BYTES: usize = 400 * 1024;
@@ -399,193 +637,177 @@ pub fn query(index: &SnapshotFile, request: &Query) -> Result<Page<Hit>> {
     };
     let mut page = PageBuilder::new(request.offset, request.limit)?;
     let map = index.map()?;
-    let mut keys = map.range().ge(needle).into_stream();
+    let lookup = lookups(index);
+    let files = lookup.files(index);
     let mut matched_lines = BTreeSet::new();
     let mut exact_matched_names = BTreeSet::new();
     let mut seen_namespaces = BTreeSet::new();
-    type RankedHit = ((MatchLayer, usize, usize, usize, usize), Hit);
-    let mut symbol_hits: Vec<RankedHit> = Vec::new();
     let folded = needle.to_ascii_lowercase();
     let prefix_dot = format!("{needle}.");
-
-    // Include normalized alias target (`Frame:SetPoint`, `Enum.InventoryType`, `Constants.*`).
-    if !request.regex
-        && let Some(alias) = resolve_symbol_alias(index, needle)?
-        && alias != needle
-        && let Some(start) = map.get(alias.as_str())
-    {
-        for row in index
-            .symbols()
-            .iter()
-            .skip(start as usize)
-            .take_while(|row| row.name.as_str() == alias.as_str())
-        {
-            if let Some(h) = hit(index, row, request.topic, MatchLayer::Exact) {
-                if h.path == builtins::BUILTIN_PATH {
+    let alias = if request.regex {
+        None
+    } else {
+        resolve_symbol_alias(index, needle)?
+    };
+    let builtins = if request.topic.is_none_or(|t| t == Topic::Api) {
+        lookup.builtin_records(index)
+    } else {
+        &[]
+    };
+    let documented = |name: &str| {
+        request.topic.is_none_or(|t| t == Topic::Api)
+            && named_rows(index, &map, name).iter().any(|r| {
+                Topic::from(&r.topic) == Topic::Api
+                    && index.files()[r.file.to_native() as usize].path != builtins::BUILTIN_PATH
+            })
+    };
+    for layer in [
+        MatchLayer::Exact,
+        MatchLayer::Prefix,
+        MatchLayer::Declaration,
+    ] {
+        let mut hits = Vec::new();
+        let mut add_rows = |rows: &[ArchivedSymbolRow]| {
+            for row in rows {
+                let Some(h) = hit(index, row, request.topic, layer) else {
+                    continue;
+                };
+                if layer != MatchLayer::Declaration && h.path == builtins::BUILTIN_PATH {
                     continue;
                 }
-                exact_matched_names.insert(h.name.clone());
-                matched_lines.insert((row.file.to_native(), h.line));
-                let penalty = path_penalty(&h.path);
-                let upvalue = usize::from(
-                    h.kind == "assignment"
-                        && is_upvalue_cache(index, row.file.to_native() as usize, h.line, &h.name),
-                );
-                symbol_hits.push((
-                    (
-                        MatchLayer::Exact,
-                        penalty,
-                        upvalue,
-                        kind_rank(&h.kind),
-                        h.name.len(),
-                    ),
-                    h,
-                ));
-            }
-        }
-    }
-
-    // Include undocumented client builtins (e.g. `CreateFrame`, `InCombatLockdown`, `strtrim`).
-    if request.topic.is_none() || request.topic == Some(Topic::Api) {
-        for builtin in builtins::builtin_records_for_api(&index.api()?) {
-            let layer = if builtin.name == needle {
-                Some(MatchLayer::Exact)
-            } else if builtin.name.starts_with(needle) {
-                Some(MatchLayer::Prefix)
-            } else if builtin.name.to_ascii_lowercase().contains(&folded) {
-                Some(MatchLayer::Declaration)
-            } else {
-                None
-            };
-            if let Some(layer) = layer {
-                if layer == MatchLayer::Exact {
-                    exact_matched_names.insert(builtin.name.clone());
-                }
-                let word_rank = if layer == MatchLayer::Declaration {
-                    declaration_match_rank(&builtin.name, needle, &folded)
-                } else {
-                    0
-                };
-                symbol_hits.push((
-                    (layer, 0, word_rank, 0, builtin.name.len()),
-                    Hit {
-                        name: builtin.name,
-                        path: builtin.path,
-                        line: 0,
-                        end_line: 0,
-                        kind: "function".into(),
-                        topic: Topic::Api,
-                        layer,
-                    },
-                ));
-            }
-        }
-    }
-
-    while let Some((key, start)) = keys.next() {
-        if !key.starts_with(needle.as_bytes()) {
-            break;
-        }
-        let layer = if key == needle.as_bytes() {
-            MatchLayer::Exact
-        } else {
-            MatchLayer::Prefix
-        };
-        for row in index
-            .symbols()
-            .iter()
-            .skip(start as usize)
-            .take_while(|row| row.name.as_bytes() == key)
-        {
-            if let Some(h) = hit(index, row, request.topic, layer) {
-                if h.path == builtins::BUILTIN_PATH {
+                let file = row.file.to_native();
+                matched_lines.insert((file, h.line));
+                if h.path == builtins::BUILTIN_PATH && documented(&h.name) {
                     continue;
                 }
                 if layer == MatchLayer::Exact {
                     exact_matched_names.insert(h.name.clone());
                 }
-                matched_lines.insert((row.file.to_native(), h.line));
-                let penalty = path_penalty(&h.path);
-                let upvalue = usize::from(
-                    h.kind == "assignment"
-                        && is_upvalue_cache(index, row.file.to_native() as usize, h.line, &h.name),
-                );
-                let sub_rank = if layer == MatchLayer::Prefix {
-                    usize::from(!h.name.starts_with(&prefix_dot))
-                } else {
-                    upvalue
+                let sub = match layer {
+                    MatchLayer::Exact => usize::from(
+                        h.kind == "assignment"
+                            && is_upvalue_cache(index, file as usize, h.line, &h.name),
+                    ),
+                    MatchLayer::Prefix => usize::from(!h.name.starts_with(&prefix_dot)),
+                    _ => declaration_match_rank(&h.name, needle, &folded),
                 };
-                symbol_hits.push((
-                    (layer, penalty, sub_rank, kind_rank(&h.kind), h.name.len()),
-                    h,
-                ));
-            }
-        }
-    }
-
-    for row in index.symbols() {
-        let name = row.name.as_str();
-        if name.starts_with(needle) || !name.to_ascii_lowercase().contains(&folded) {
-            continue;
-        }
-        if let Some(h) = hit(index, row, request.topic, MatchLayer::Declaration) {
-            matched_lines.insert((row.file.to_native(), h.line));
-            let penalty = path_penalty(&h.path);
-            let word_rank = declaration_match_rank(&h.name, needle, &folded);
-            symbol_hits.push((
-                (
-                    MatchLayer::Declaration,
-                    penalty,
-                    word_rank,
+                let rank = (
+                    files.penalties[file as usize],
+                    sub,
                     kind_rank(&h.kind),
                     h.name.len(),
-                ),
-                h,
+                );
+                hits.push((rank, h));
+            }
+        };
+        match layer {
+            MatchLayer::Exact => {
+                if let Some(alias) = alias.as_deref().filter(|a| *a != needle) {
+                    add_rows(named_rows(index, &map, alias));
+                }
+                add_rows(named_rows(index, &map, needle));
+            }
+            MatchLayer::Prefix => {
+                let mut keys = map.range().gt(needle).into_stream();
+                while let Some((key, start)) = keys.next() {
+                    if !key.starts_with(needle.as_bytes()) {
+                        break;
+                    }
+                    add_rows(rows_at(index, start as usize, key));
+                }
+            }
+            MatchLayer::Declaration => {
+                let names = lookup.names.get_or_init(|| FoldedNames::new(index));
+                names.matching(&folded, |start| {
+                    let name = index.symbols()[start].name.as_str();
+                    if !name.starts_with(needle) {
+                        add_rows(rows_at(index, start, name.as_bytes()));
+                    }
+                });
+            }
+            MatchLayer::Body => unreachable!(),
+        }
+        for record in builtins {
+            let name = &record.name;
+            let sub = match layer {
+                MatchLayer::Exact if name == needle => 0,
+                MatchLayer::Prefix if name != needle && name.starts_with(needle) => 0,
+                MatchLayer::Declaration
+                    if !name.starts_with(needle) && name.to_ascii_lowercase().contains(&folded) =>
+                {
+                    declaration_match_rank(name, needle, &folded)
+                }
+                _ => continue,
+            };
+            if documented(name) {
+                continue;
+            }
+            if layer == MatchLayer::Exact {
+                exact_matched_names.insert(name.clone());
+            }
+            hits.push((
+                (0, sub, 0, name.len()),
+                Hit {
+                    name: name.clone(),
+                    path: record.path.clone(),
+                    line: 0,
+                    end_line: 0,
+                    kind: "function".into(),
+                    topic: Topic::Api,
+                    layer,
+                },
             ));
         }
-    }
-
-    // Drop synthesized builtin hit if the snapshot already documented that exact API function.
-    let documented_exact: BTreeSet<String> = symbol_hits
-        .iter()
-        .filter(|(_, h)| h.path != builtins::BUILTIN_PATH && h.topic == Topic::Api)
-        .map(|(_, h)| h.name.clone())
-        .collect();
-    symbol_hits
-        .retain(|(_, h)| h.path != builtins::BUILTIN_PATH || !documented_exact.contains(&h.name));
-
-    symbol_hits.sort_by(|(ka, a), (kb, b)| {
-        (ka, &a.name, &a.path, a.line).cmp(&(kb, &b.name, &b.path, b.line))
-    });
-    for (_, h) in symbol_hits {
-        if h.kind == "namespace" && !seen_namespaces.insert(h.name.clone()) {
-            continue;
-        }
-        if !page.add(h) {
-            return Ok(page.finish(index));
+        hits.sort_by(|(ka, a), (kb, b)| {
+            (ka, &a.name, &a.path, a.line).cmp(&(kb, &b.name, &b.path, b.line))
+        });
+        for (_, h) in hits {
+            if h.kind == "namespace" && !seen_namespaces.insert(h.name.clone()) {
+                continue;
+            }
+            if !page.add(h) {
+                return Ok(page.finish(index));
+            }
         }
     }
 
     // Body search ordered by canonical paths first.
     let finder = memchr::memmem::Finder::new(needle.as_bytes());
-    let mut file_order: Vec<(usize, usize)> = index
-        .files()
-        .iter()
-        .enumerate()
-        .filter_map(|(file_id, file)| {
-            let topic = Topic::from(&file.topic);
-            if topic == Topic::Asset || request.topic.is_some_and(|wanted| wanted != topic) {
-                return None;
-            }
-            Some((path_penalty(file.path.as_str()), file_id))
-        })
-        .collect();
-    file_order.sort();
-
     let api_name_boilerplate = format!("Name = \"{needle}\"");
-    'files: for (_, file_id) in file_order {
+    let suffix = needle
+        .as_bytes()
+        .last_chunk::<8>()
+        .filter(|_| regex.is_none())
+        .map(|gram| {
+            (
+                memchr::memmem::Finder::new(gram),
+                files.candidate_blocks(gram),
+            )
+        });
+    let candidates = files.order.chunks(64).enumerate().flat_map(|(i, block)| {
+        let Some((finder, blocks)) = &suffix else {
+            return block;
+        };
+        blocks[i]
+            .get_or_init(|| {
+                block
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        let f = &index.files()[id];
+                        Topic::from(&f.topic) != Topic::Asset
+                            && finder.find(f.bytes.as_slice()).is_some()
+                    })
+                    .collect()
+            })
+            .as_slice()
+    });
+    'files: for &file_id in candidates {
         let file = &index.files()[file_id];
         let topic = Topic::from(&file.topic);
+        if topic == Topic::Asset || request.topic.is_some_and(|wanted| wanted != topic) {
+            continue;
+        }
         let bytes = file.bytes.as_slice();
         let matches = |bytes: &[u8]| {
             regex.as_ref().map_or_else(
@@ -755,29 +977,23 @@ pub fn refs(index: &SnapshotFile, request: &RefQuery) -> Result<Page<Relationshi
         }
         Ok(())
     };
-    if targets.len() == 1 && request.direction == Direction::Incoming {
-        let target = targets.iter().next().expect("non-empty target set");
-        let begin = edges.partition_point(|edge| edge.to.as_str() < target.as_str());
-        for edge in &edges[begin..] {
-            if edge.to.as_str() != target.as_str() {
-                break;
-            }
-            push_edge(edge, &mut collected)?;
+    let lookup = lookups(index);
+    let mut ids = Vec::new();
+    for target in &targets {
+        if request.direction != Direction::Outgoing {
+            let start = edges.partition_point(|edge| edge.to.as_str() < target.as_str());
+            let count = edges[start..].partition_point(|edge| edge.to == target.as_str());
+            ids.extend(start..start + count);
         }
-    } else {
-        for edge in edges {
-            let incoming = targets.contains(edge.to.as_str());
-            let outgoing = targets.contains(edge.from.as_str());
-            let include = match request.direction {
-                Direction::Incoming => incoming,
-                Direction::Outgoing => outgoing,
-                Direction::Both => incoming || outgoing,
-            };
-            if !include {
-                continue;
-            }
-            push_edge(edge, &mut collected)?;
+        if request.direction != Direction::Incoming {
+            ids.extend(lookup.outgoing(index, target));
         }
+    }
+    // The on-disk order breaks equal-penalty ties. A self-edge may match both directions.
+    ids.sort_unstable();
+    ids.dedup();
+    for id in ids {
+        push_edge(&edges[id], &mut collected)?;
     }
     // Widget method aliases (`Frame:SetPoint`, `StatusBar:SetValue`, `SimpleScriptRegionResizingAPI.SetPoint`)
     // are invoked as `<instance>:SetPoint(...)` in Lua; fall back to matching `*.<method>` call edges
@@ -789,12 +1005,8 @@ pub fn refs(index: &SnapshotFile, request: &RefQuery) -> Result<Page<Relationshi
         && !method.contains('.')
         && (widgets::canonical_widget(owner).is_some() || widgets::class_widget(owner).is_some())
     {
-        let suffix = format!(".{method}");
-        for edge in edges {
-            if edge.kind != 0 || !edge.to.as_str().ends_with(&suffix) {
-                continue;
-            }
-            push_edge(edge, &mut collected)?;
+        for id in lookup.method_calls(index, method) {
+            push_edge(&edges[id], &mut collected)?;
         }
     }
     if request.product.is_none() {

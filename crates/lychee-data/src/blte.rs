@@ -5,6 +5,7 @@ use crate::tact::Keyset;
 use crate::{Error, Result};
 use bytes::Bytes;
 use md5::{Digest, Md5};
+use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -135,53 +136,105 @@ fn container(
     if count == 0 || 12 + product(count as usize, FRAME_HEADER)? != header {
         return Err(Error::Invalid("BLTE frame table"));
     }
-    let mut output = Vec::new();
+    let entries = encoded[12..header].as_chunks::<FRAME_HEADER>().0;
     let mut offset = header;
-    for (index, entry) in (0..count).zip(encoded[12..header].as_chunks::<FRAME_HEADER>().0) {
+    let mut produced = 0;
+    let mut spans = entries.iter().enumerate().map(|(index, entry)| {
         let compressed = u32::from_be_bytes(array(entry, 0)?) as usize;
-        let decoded_len = u32::from_be_bytes(array(entry, 4)?) as usize;
-        if decoded_len > max_bytes - output.len() {
+        let len = u32::from_be_bytes(array(entry, 4)?) as usize;
+        if len > max_bytes - produced {
             return Err(Error::Limit("BLTE output"));
         }
         let span = range(offset, compressed, encoded.len())?;
         offset = span.end;
-        let payload = encoded.slice(span);
-        let digest = &entry[8..24];
-        if digest != [0; 16] && Md5::digest(&payload)[..] != *digest {
-            if is_all_zero_chunk(&payload) {
-                return Err(Error::Missing(format!(
-                    "local BLTE chunk {index}/{count} is unfetched (sparse all-zero payload)"
-                )));
+        let output = produced..produced + len;
+        produced = output.end;
+        Ok((index as u32, entry, span, output))
+    });
+    let base = missing.as_ref().map(|(_, base)| *base);
+    let decode =
+        |(index, entry, span, output): (u32, &[u8; FRAME_HEADER], Range<usize>, Range<usize>)| {
+            let payload = encoded.slice(span);
+            let digest = &entry[8..24];
+            if digest != [0; 16] && Md5::digest(&payload)[..] != *digest {
+                if is_all_zero_chunk(&payload) {
+                    return Err(Error::Missing(format!(
+                        "local BLTE chunk {index}/{count} is unfetched (sparse all-zero payload)"
+                    )));
+                }
+                return Err(Error::Invalid("BLTE frame checksum"));
             }
-            return Err(Error::Invalid("BLTE frame checksum"));
-        }
-        let previous_gaps = missing.as_ref().map_or(0, |(gaps, _)| gaps.len());
-        let frame_gaps = missing
-            .as_mut()
-            .map(|(gaps, base)| (&mut **gaps, *base + output.len()));
-        let decoded = match frame(payload, keys, decoded_len, depth, index, frame_gaps) {
-            Ok(decoded) => decoded,
-            Err(Error::MissingKey(key)) if missing.is_some() && decoded_len > 0 => {
-                let start = output.len();
-                output.resize(start + decoded_len, 0);
-                if let Some((gaps, base)) = &mut missing {
-                    gaps.truncate(previous_gaps);
+            let mut gaps = Vec::new();
+            let len = output.len();
+            let gap_start = base.unwrap_or(0) + output.start;
+            let frame_gaps = base.map(|_| (&mut gaps, gap_start));
+            let decoded = match frame(payload, keys, len, depth, index, frame_gaps) {
+                Ok(bytes) if bytes.len() == len => bytes,
+                Ok(_) => return Err(Error::Invalid("BLTE decoded size")),
+                Err(Error::MissingKey(key)) if base.is_some() && len > 0 => {
+                    gaps.clear();
                     gaps.push(Gap {
-                        bytes: *base + start..*base + output.len(),
+                        bytes: gap_start..gap_start + len,
                         key,
                     });
+                    Bytes::from(vec![0; len])
                 }
-                continue;
-            }
-            Err(error) => return Err(error),
+                Err(error) => return Err(error),
+            };
+            Ok((decoded, gaps))
         };
-        if decoded.len() != decoded_len {
-            return Err(Error::Invalid("BLTE decoded size"));
+
+    let mut output = Vec::new();
+    let mut append = |(bytes, gaps): (Bytes, Vec<Gap>)| {
+        if let Some((missing, _)) = &mut missing {
+            missing.extend(gaps);
         }
-        if count == 1 && offset == encoded.len() {
-            return Ok(decoded);
+        output.extend_from_slice(&bytes);
+    };
+    if count == 1 {
+        let (bytes, gaps) = decode(spans.next().expect("validated nonempty frame table")?)?;
+        if offset != encoded.len() {
+            return Err(Error::Invalid("BLTE trailing bytes"));
         }
-        output.extend_from_slice(&decoded);
+        if let Some((missing, _)) = missing {
+            missing.extend(gaps);
+        }
+        return Ok(bytes);
+    }
+    // Bound the parallel plan and avoid scheduling small containers or deeply nested work.
+    if depth == 0
+        && count <= 65536
+        && entries
+            .iter()
+            .map(|e| u32::from_be_bytes([e[4], e[5], e[6], e[7]]) as u64)
+            .sum::<u64>()
+            >= 256 << 10
+    {
+        let mut plan = Vec::new();
+        let mut bad_span = None;
+        for span in spans {
+            match span {
+                Ok(span) => plan.push(span),
+                Err(error) => {
+                    bad_span = Some(error);
+                    break;
+                }
+            }
+        }
+        // Only hold one group of decoded chunks alongside the assembled bytes.
+        for group in plan.chunks(16) {
+            let decoded: Vec<_> = group.par_iter().cloned().map(decode).collect();
+            for part in decoded {
+                append(part?);
+            }
+        }
+        if let Some(error) = bad_span {
+            return Err(error);
+        }
+    } else {
+        for span in spans {
+            append(decode(span?)?);
+        }
     }
     if offset != encoded.len() {
         return Err(Error::Invalid("BLTE trailing bytes"));

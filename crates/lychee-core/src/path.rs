@@ -252,6 +252,42 @@ pub fn safe_output_path(
     Ok(destination)
 }
 
+const GAME_ROOT_MARKERS: [&str; 6] = [
+    ".build.info",
+    "Wow.exe",
+    "WowClassic.exe",
+    "WowClassicT.exe",
+    "WowT.exe",
+    "WowB.exe",
+];
+
+/// Return resolved ancestors of `candidate` that carry a WoW installation marker.
+pub fn detected_game_roots(candidate: &Path) -> Result<Vec<PathBuf>, PathSafetyError> {
+    let resolved = safe_output_path(candidate, &[])?;
+    Ok(resolved
+        .ancestors()
+        .filter(|ancestor| {
+            GAME_ROOT_MARKERS
+                .iter()
+                .any(|marker| ancestor.join(marker).is_file())
+        })
+        .map(Path::to_path_buf)
+        .collect())
+}
+
+/// Resolve a cache destination outside every detected game root and the state root.
+pub fn safe_cache_output_path(candidate: &Path) -> Result<PathBuf, PathSafetyError> {
+    let roots = detected_game_roots(candidate)?;
+    let resolved = safe_output_path(candidate, &roots)?;
+    let state = lycheedev_state_root().map_err(|source| PathSafetyError::Resolve {
+        path: candidate.to_owned(),
+        source,
+    })?;
+    ensure_disjoint_roots(&resolved, &state)
+        .map_err(|_| PathSafetyError::Forbidden(resolved.clone()))?;
+    Ok(resolved)
+}
+
 fn resolve(path: &Path) -> Result<PathBuf, PathSafetyError> {
     if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(PathSafetyError::InvalidPath(path.to_owned()));

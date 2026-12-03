@@ -1,9 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -69,7 +70,7 @@ commands! {
         "--product 正式服",
         "--client \"D:/Game/World of Warcraft/_classic_\"";
     /// Search the managed or local community/wow.export listfile.
-    "listfile" Listfile(ListInput) -> listfile::Matches, false, listfile[cache],
+    "listfile" Listfile(ListInput) -> listfile::Matches, false, listfile,
         "--extension db2 --query SpellName",
         "--file listfile.csv --extension blp --limit 20";
     /// Decode DB2 records with managed or explicit DBD schemas and optional hotfixes.
@@ -248,12 +249,15 @@ impl StorageInput {
             .unwrap_or_default()
     }
 
-    fn local(&self) -> Result<(Option<Local>, StorageProduct<'_>)> {
+    fn local<T>(
+        &self,
+        read: impl FnOnce(&Path, &str) -> lychee_data::Result<T>,
+    ) -> Result<(Option<T>, StorageProduct<'_>)> {
         let product = self.resolved_product()?;
         let local = self
             .resolved_client()
             .map(|path| {
-                Local::open(&path, product.tact).map_err(|error| match error {
+                read(&path, product.tact).map_err(|error| match error {
                     Error::Io(io_err) => path_io_error(
                         "--client",
                         &path,
@@ -276,7 +280,7 @@ impl StorageInput {
     }
 
     async fn open(&self) -> Result<(SharedStorage, BuildInfo, StorageProduct<'_>)> {
-        let (local, product) = self.local()?;
+        let (local, product) = self.local(Local::open)?;
         let cdn_cache = Some(cache::cache_root()?.join("cdn"));
         let cdn = match (local.as_ref(), self.cdn) {
             (Some(local), Some(_)) => {
@@ -393,7 +397,7 @@ impl StorageInput {
                 remote::write_cached_build_tact_keys(&cache_dir, &build_hex, &extracted_text);
             }
             if added > 0 {
-                data = Data::open(storage, &config, keyset, MAX_FILE_BYTES).await?;
+                data.set_keys(keyset);
             }
         }
 
@@ -704,13 +708,9 @@ fn build_info_output(
 }
 
 fn build_info(input: BuildInput, _session: &mut cache::CacheRead) -> Result<BuildInfoOutput> {
-    let (local, product) = input.storage.local()?;
-    if let Some(local) = local {
-        return Ok(build_info_output(
-            local.info(),
-            product.channel,
-            Some(local.root()),
-        ));
+    let (local, product) = input.storage.local(Local::read_build_info)?;
+    if let Some((root, info)) = local {
+        return Ok(build_info_output(&info, product.channel, Some(&root)));
     }
     run(async {
         let (storage, info, product) = input.storage.open().await?;
@@ -756,7 +756,7 @@ fn list_limit() -> usize {
     listfile::Query::default().limit
 }
 
-fn listfile(mut input: ListInput, _session: &mut cache::CacheRead) -> Result<listfile::Matches> {
+fn listfile(mut input: ListInput) -> Result<listfile::Matches> {
     let query = match (input.query_pos.take(), input.query.take()) {
         (Some(_), Some(_)) => {
             return Err(CliError::args(
@@ -766,12 +766,48 @@ fn listfile(mut input: ListInput, _session: &mut cache::CacheRead) -> Result<lis
         (Some(q), None) | (None, Some(q)) => Some(q),
         (None, None) => None,
     };
-    let file_path = match input.file {
-        Some(path) => path,
-        None => run(async { Ok(remote::ensure_listfile(&cache::cache_root()?).await?) })?,
+    let query = listfile::Query {
+        query,
+        extension: input.extension,
+        path: input.path,
+        file_id: input.file_id,
+        limit: input.limit,
     };
+    let dir = cache::cache_root()?;
+    let mut acquired = false;
+    let result = cache::with_reader(|_| {
+        acquired = true;
+        let source = match &input.file {
+            Some(path) => path.clone(),
+            None => run(async { Ok(remote::ensure_listfile(&dir).await?) })?,
+        };
+        search_listfile_file(&source, Some(&dir), input.format, &query)
+    });
+    if !acquired
+        && let Err(error) = &result
+        && error.code == ExitCode::CapabilityOrEnv
+    {
+        // A read-only cache cannot open the writer-capable cache lock. Existing
+        // sources can still be searched without touching the cache.
+        let source = match input.file {
+            Some(path) => Some(path),
+            None => remote::cached_listfile(&dir)?,
+        };
+        if let Some(path) = source {
+            return search_listfile_file(&path, None, input.format, &query);
+        }
+    }
+    result
+}
+
+fn search_listfile_file(
+    file_path: &Path,
+    cache_dir: Option<&Path>,
+    format: listfile::Format,
+    query: &listfile::Query,
+) -> Result<listfile::Matches> {
     let limits = listfile::Limits::default();
-    let list = if input.format == listfile::Format::WowexportBinary {
+    if format == listfile::Format::WowexportBinary {
         let mut remaining = limits.bytes;
         let mut components = BTreeMap::new();
         for name in listfile::Listfile::binary_components() {
@@ -783,18 +819,13 @@ fn listfile(mut input: ListInput, _session: &mut cache::CacheRead) -> Result<lis
             .iter()
             .map(|(name, bytes)| (name.clone(), bytes.as_slice()))
             .collect();
-        listfile::Listfile::parse_binary(&borrowed, &limits)?
+        Ok(listfile::Listfile::parse_binary(&borrowed, &limits)?.search(query))
     } else {
-        let bytes = read_flag_file(&file_path, limits.bytes, "--file")?;
-        listfile::Listfile::parse_text(input.format, &bytes, &limits)?
-    };
-    Ok(list.search(&listfile::Query {
-        query,
-        extension: input.extension,
-        path: input.path,
-        file_id: input.file_id,
-        limit: input.limit,
-    }))
+        remote::search_listfile(cache_dir, file_path, format, query).map_err(|e| match e {
+            Error::Io(error) => flag_file_error(file_path, "--file", error),
+            other => other.into(),
+        })
+    }
 }
 
 #[derive(Args, Deserialize, JsonSchema)]
@@ -1065,18 +1096,20 @@ fn scan_db2_table(
 }
 
 fn read_flag_file(path: &Path, max_bytes: usize, flag: &str) -> Result<Vec<u8>> {
-    lychee_core::read_bounded(path, max_bytes).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::InvalidData {
-            CliError::new(ExitCode::CapabilityOrEnv, error.to_string())
-        } else {
-            path_io_error(
-                flag,
-                path,
-                error,
-                format!("Verify the path passed to {flag} exists and is readable."),
-            )
-        }
-    })
+    lychee_core::read_bounded(path, max_bytes).map_err(|error| flag_file_error(path, flag, error))
+}
+
+fn flag_file_error(path: &Path, flag: &str, error: std::io::Error) -> CliError {
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        CliError::new(ExitCode::CapabilityOrEnv, error.to_string())
+    } else {
+        path_io_error(
+            flag,
+            path,
+            error,
+            format!("Verify the path passed to {flag} exists and is readable."),
+        )
+    }
 }
 
 fn read_db2(path: &Path) -> Result<Db2> {
@@ -1092,6 +1125,12 @@ fn read_hotfix(path: Option<&Path>) -> Result<Option<hotfix::Cache>> {
         )?)
     })
     .transpose()
+}
+
+fn read_dbd(path: &Path) -> Result<dbd::Document> {
+    let text = String::from_utf8(read_flag_file(path, 4 << 20, "--dbd")?)
+        .map_err(|_| CliError::protocol(format!("{} is not UTF-8 DBD text", display_path(path))))?;
+    Ok(dbd::parse(&text)?)
 }
 
 enum SchemaPath {
@@ -1110,14 +1149,7 @@ impl SchemaPath {
         let path = match self {
             Self::Managed(path) | Self::Explicit(path) => path,
         };
-        let read_doc = |path: &Path| -> Result<dbd::Document> {
-            let text =
-                String::from_utf8(read_flag_file(path, 4 << 20, "--dbd")?).map_err(|_| {
-                    CliError::protocol(format!("{} is not UTF-8 DBD text", display_path(path)))
-                })?;
-            Ok(dbd::parse(&text)?)
-        };
-        let mut doc = read_doc(path)?;
+        let mut doc = read_dbd(path)?;
         if matches!(self, Self::Managed(_))
             && !doc.variants.iter().any(|v| v.layouts.contains(&layout))
             && !lychee_core::is_offline()
@@ -1129,7 +1161,7 @@ impl SchemaPath {
                 .ok_or_else(|| CliError::protocol("invalid managed DBD filename"))?;
             let fresh =
                 remote::ensure_dbd(&cache::cache_root()?, name, DbdRefresh::Refresh).await?;
-            doc = read_doc(&fresh)?;
+            doc = read_dbd(&fresh)?;
         }
         Ok(doc.select(Some(layout), build)?.clone())
     }
@@ -1165,6 +1197,14 @@ async fn bind(
 ) -> Result<Table> {
     validate_hotfix_build(cache, build)?;
     let definition = path.select(db.metadata().layout_hash, build).await?;
+    Ok(bind_definition(db, definition, cache)?)
+}
+
+fn bind_definition(
+    db: Db2,
+    definition: dbd::Definition,
+    cache: Option<&hotfix::Cache>,
+) -> lychee_data::Result<Table> {
     let mut table = db.bind(definition.clone())?;
     if let Some(cache) = cache {
         table.set_overlay(cache.overlay(table.metadata().table_hash, &definition)?);
@@ -1173,15 +1213,102 @@ async fn bind(
 }
 
 fn rows(batches: &[RecordBatch]) -> Result<Vec<hotfix::Fields>> {
-    let mut writer = arrow::json::WriterBuilder::new()
-        .with_explicit_nulls(true)
-        .build::<_, arrow::json::writer::JsonArray>(Vec::new());
+    let mut rows = Vec::with_capacity(batches.iter().map(RecordBatch::num_rows).sum());
     for batch in batches {
-        writer.write(batch).map_err(Error::from)?;
+        let start = rows.len();
+        rows.resize_with(start + batch.num_rows(), hotfix::Fields::new);
+        for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
+            let mut index = start;
+            column_values(field, array.as_ref(), &mut |value| {
+                rows[index].insert(field.name().clone(), value);
+                index += 1;
+            })?;
+        }
     }
-    writer.finish().map_err(Error::from)?;
-    serde_json::from_slice(&writer.into_inner())
-        .map_err(|error| CliError::new(ExitCode::Internal, error.to_string()))
+    Ok(rows)
+}
+
+fn column_values(
+    field: &arrow::datatypes::FieldRef,
+    array: &dyn Array,
+    push: &mut dyn FnMut(Value),
+) -> Result<()> {
+    use arrow::array::AsArray;
+    use arrow::datatypes::{
+        DataType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
+        UInt64Type,
+    };
+
+    macro_rules! primitive {
+        ($ty:ty) => {
+            array
+                .as_primitive::<$ty>()
+                .iter()
+                .for_each(|v| push(Value::from(v)))
+        };
+    }
+    match array.data_type() {
+        DataType::Int8 => primitive!(Int8Type),
+        DataType::Int16 => primitive!(Int16Type),
+        DataType::Int32 => primitive!(Int32Type),
+        DataType::Int64 => primitive!(Int64Type),
+        DataType::UInt8 => primitive!(UInt8Type),
+        DataType::UInt16 => primitive!(UInt16Type),
+        DataType::UInt32 => primitive!(UInt32Type),
+        DataType::UInt64 => primitive!(UInt64Type),
+        DataType::Boolean => array.as_boolean().iter().for_each(|v| push(Value::from(v))),
+        DataType::Utf8 => array
+            .as_string::<i32>()
+            .iter()
+            .for_each(|v| push(Value::from(v))),
+        DataType::LargeUtf8 => array
+            .as_string::<i64>()
+            .iter()
+            .for_each(|v| push(Value::from(v))),
+        DataType::Utf8View => array
+            .as_string_view()
+            .iter()
+            .for_each(|v| push(Value::from(v))),
+        DataType::List(child) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let start = offsets[0] as usize;
+            let len = offsets[list.len()] as usize - start;
+            let values = list.values().slice(start, len);
+            let mut elements = Vec::with_capacity(len);
+            column_values(child, values.as_ref(), &mut |value| elements.push(value))?;
+            let mut elements = elements.into_iter();
+            for (i, span) in offsets.windows(2).enumerate() {
+                let values = elements.by_ref().take((span[1] - span[0]) as usize);
+                if list.is_null(i) {
+                    values.for_each(drop);
+                    push(Value::Null);
+                } else {
+                    push(Value::Array(values.collect()));
+                }
+            }
+        }
+        _ => {
+            // Arrow defines the wire spelling of floating point, decimal and temporal values.
+            let options = arrow::json::writer::EncoderOptions::default().with_explicit_nulls(true);
+            let mut encoder =
+                arrow::json::writer::make_encoder(field, array, &options).map_err(Error::from)?;
+            let mut bytes = Vec::new();
+            for row in 0..array.len() {
+                if encoder.is_null(row) {
+                    push(Value::Null);
+                } else {
+                    bytes.clear();
+                    encoder.encode(row, &mut bytes);
+                    push(
+                        serde_json::from_slice(&bytes)
+                            .map_err(|e| CliError::new(ExitCode::Internal, e.to_string()))?,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Args, Deserialize, JsonSchema)]
@@ -1266,11 +1393,82 @@ impl<'a> Definitions<'a> {
     }
 }
 
+// Catalog loaders return data errors. Keep CLI path hints and the original exit code
+// across DataFusion's error wrapping and the graph's handling of unavailable neighbors.
+#[derive(Clone, Default)]
+struct LocalLoadErrors(Arc<Mutex<BTreeMap<String, CliError>>>);
+
+impl LocalLoadErrors {
+    fn finish<T>(&self, result: lychee_data::Result<T>) -> Result<T> {
+        if let Some((_, error)) = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop_first() {
+            return Err(error);
+        }
+        Ok(result?)
+    }
+}
+
+async fn register_local_table(
+    catalog: &mut graph::Catalog,
+    name: &str,
+    path: PathBuf,
+    schema: SchemaPath,
+    build: Option<&str>,
+    cache: Option<Arc<hotfix::Cache>>,
+    errors: LocalLoadErrors,
+) -> Result<()> {
+    // A single explicit definition supplies catalog metadata without opening the DB2.
+    // Multi-layout DBDs need only the layout hash from the WDC header for selection.
+    let doc = match &schema {
+        SchemaPath::Explicit(path) => Some(read_dbd(path)?),
+        SchemaPath::Managed(_) => None,
+    };
+    let definition = if let Some([variant]) = doc.as_ref().map(|d| d.variants.as_slice()) {
+        variant.definition.clone()
+    } else {
+        let mut header = Vec::with_capacity(160);
+        fs::File::open(&path)?.take(160).read_to_end(&mut header)?;
+        let offset = if header.starts_with(b"WDC5") { 156 } else { 24 };
+        let layout = match header.get(offset..).and_then(|s| s.first_chunk::<4>()) {
+            Some(bytes) if matches!(header.get(..4), Some(b"WDC3" | b"WDC4" | b"WDC5")) => {
+                u32::from_le_bytes(*bytes)
+            }
+            _ => read_db2(&path)?.metadata().layout_hash,
+        };
+        match &doc {
+            Some(doc) => doc.select(Some(layout), build)?.clone(),
+            None => schema.select(layout, build).await?,
+        }
+    };
+    let build = build.map(str::to_owned);
+    let table_name = name.to_owned();
+    let registered = definition.clone();
+    Ok(catalog.register(name, definition, move || {
+        let load = || -> Result<Table> {
+            let db = read_db2(&path)?;
+            let selected = match &doc {
+                Some(doc) => doc.select(Some(db.metadata().layout_hash), build.as_deref())?,
+                None => &registered,
+            };
+            Ok(bind_definition(db, selected.clone(), cache.as_deref())?)
+        };
+        load().map_err(|error| {
+            errors
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(table_name.clone(), error);
+            Error::Invalid("local DB2 table")
+        })
+    })?)
+}
+
 impl CatalogInput {
     async fn load_explicit_or_tables(
         &self,
         session: &mut cache::CacheRead,
         auto_tables: &[String],
+        include_all_names: bool,
+        errors: &LocalLoadErrors,
     ) -> Result<(graph::Catalog, bool)> {
         let hotfix_choice = classify_hotfix(self.hotfix.as_deref());
         if let Some(path) = &self.db2 {
@@ -1285,13 +1483,31 @@ impl CatalogInput {
             let files = data_files(path, "db2")?;
             let definitions = Definitions::new(self.dbd.as_deref(), files.len())?;
             let mut catalog = graph::Catalog::default();
+            if !path.is_dir() {
+                for (name, path) in files {
+                    let db = read_db2(&path)?;
+                    let schema = definitions.resolve(Some(&name)).await?;
+                    catalog.insert(
+                        &name,
+                        bind(db, &schema, self.build.as_deref(), cache.as_ref()).await?,
+                    )?;
+                }
+                return Ok((catalog, cache.is_some()));
+            }
+            validate_hotfix_build(cache.as_ref(), self.build.as_deref())?;
+            let cache = cache.map(Arc::new);
             for (name, db2_path) in files {
-                let db = read_db2(&db2_path)?;
-                let dbd_path = definitions.resolve(Some(&name)).await?;
-                catalog.insert(
+                let schema = definitions.resolve(Some(&name)).await?;
+                register_local_table(
+                    &mut catalog,
                     &name,
-                    bind(db, &dbd_path, self.build.as_deref(), cache.as_ref()).await?,
-                )?;
+                    db2_path,
+                    schema,
+                    self.build.as_deref(),
+                    cache.clone(),
+                    errors.clone(),
+                )
+                .await?;
             }
             return Ok((catalog, cache.is_some()));
         }
@@ -1303,12 +1519,21 @@ impl CatalogInput {
         let build = self.build.as_deref().or(Some(info.version.as_str()));
         let selection = self.storage.selection();
 
+        let mut catalog = graph::Catalog::default();
         let entries: Vec<TableId> = if !self.table_file_id.is_empty() {
             self.table_file_id.clone()
+        } else if auto_tables.is_empty() {
+            Vec::new()
         } else {
+            let map = remote::db2_file_id_map(&cache::cache_root()?).await?;
+            if include_all_names {
+                for name in map.keys() {
+                    catalog.register_table_name(name);
+                }
+            }
             let mut resolved = Vec::with_capacity(auto_tables.len());
             for name in auto_tables {
-                let fid = remote::resolve_db2_file_id(&cache::cache_root()?, name).await?;
+                let fid = remote::lookup_db2_file_id(&map, name)?;
                 resolved.push(TableId {
                     name: name.clone(),
                     file_id: fid,
@@ -1318,7 +1543,6 @@ impl CatalogInput {
         };
 
         let definitions = Definitions::new(self.dbd.as_deref(), entries.len())?;
-        let mut catalog = graph::Catalog::default();
         for entry in &entries {
             let dbd_path = definitions.resolve(Some(&entry.name)).await?;
             let db = data.db2(entry.file_id, selection).await?;
@@ -1337,9 +1561,12 @@ impl CatalogInput {
         depth: u8,
         include_tables: &[String],
         direction: Option<&graph::Direction>,
+        errors: &LocalLoadErrors,
     ) -> Result<(graph::Catalog, bool)> {
         if self.db2.is_some() || !self.table_file_id.is_empty() {
-            return self.load_explicit_or_tables(session, &[]).await;
+            return self
+                .load_explicit_or_tables(session, &[], false, errors)
+                .await;
         }
         // Auto-resolve root table plus its DBD outgoing foreign-key targets up to `depth`.
         let hotfix_choice = classify_hotfix(self.hotfix.as_deref());
@@ -1374,9 +1601,10 @@ impl CatalogInput {
         }
 
         const MAX_AUTO_GRAPH_TABLES: usize = 32;
+        let map = remote::db2_file_id_map(&cache::cache_root()?).await?;
         while let Some((name, level)) = queue.pop_front() {
             let is_root = level == 0;
-            let fid = match remote::resolve_db2_file_id(&cache::cache_root()?, &name).await {
+            let fid = match remote::lookup_db2_file_id(&map, &name) {
                 Ok(fid) => fid,
                 Err(err) if is_root => return Err(err.into()),
                 Err(_) => continue,
@@ -1525,6 +1753,7 @@ fn graph(input: GraphInput, session: &mut cache::CacheRead) -> Result<graph::Exp
         include_gaps: input.show_gaps,
     };
     run(async {
+        let errors = LocalLoadErrors::default();
         let (catalog, effective) = input
             .catalog
             .load_for_graph(
@@ -1533,15 +1762,16 @@ fn graph(input: GraphInput, session: &mut cache::CacheRead) -> Result<graph::Exp
                 input.depth,
                 &input.include_tables,
                 input.direction.as_ref(),
+                &errors,
             )
             .await?;
-        Ok(catalog.expand_entity_with_options(
+        errors.finish(catalog.expand_entity_with_options(
             &input.table,
             &query,
             input.depth,
             effective,
             &options,
-        )?)
+        ))
     })
 }
 
@@ -1613,15 +1843,16 @@ fn sql(mut input: SqlInput, session: &mut cache::CacheRead) -> Result<SqlOutput>
     let wants_meta_tables = auto_mode && cache::sql_references_meta_tables(&text);
 
     run(async {
+        let errors = LocalLoadErrors::default();
         let (mut catalog, effective) = if wants_meta_tables && auto_tables.is_empty() {
             (graph::Catalog::default(), false)
         } else {
             input
                 .catalog
-                .load_explicit_or_tables(session, &auto_tables)
+                .load_explicit_or_tables(session, &auto_tables, wants_meta_tables, &errors)
                 .await?
         };
-        if wants_meta_tables {
+        if wants_meta_tables && auto_tables.is_empty() {
             for name in remote::known_db2_table_names(&cache::cache_root()?).await {
                 catalog.register_table_name(&name);
             }
@@ -1633,11 +1864,11 @@ fn sql(mut input: SqlInput, session: &mut cache::CacheRead) -> Result<SqlOutput>
             memory_bytes: input.memory_bytes,
             max_rows: input.limit,
         };
-        let output = if input.show_gaps {
-            engine.query_with_gaps(&query).await?
+        let output = errors.finish(if input.show_gaps {
+            engine.query_with_gaps(&query).await
         } else {
-            engine.query(&query).await?
-        };
+            engine.query(&query).await
+        })?;
         let mut names = std::collections::HashSet::new();
         for field in output.schema.fields() {
             if !names.insert(field.name()) {
@@ -1879,7 +2110,7 @@ mod tests {
             build: 71238,
             version: 9,
             layout: 9,
-            entries: Vec::new(),
+            entries: Default::default(),
         };
         for version in [
             None,

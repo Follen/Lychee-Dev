@@ -188,6 +188,51 @@ fn listfile_accepts_semicolons_in_csv_paths_and_normalizes_deserialized_entries(
 }
 
 #[test]
+fn listfile_preserves_unicode_aliases_and_limits_across_text_blocks() {
+    use listfile::{Format, Limits, Listfile, Query};
+    let mut input = "\u{feff}+0000000000000042,\"  İ\\ΟΣ\\A\"\"B.BLP  \"\r\n4294967295;LAST\n#"
+        .as_bytes()
+        .to_vec();
+    input.extend(std::iter::repeat_n(b'x', 1024 * 1024));
+    input.extend_from_slice(b"\n#\xff\n4294967296;overflow\n0;zero\n3;bad\0path\n");
+    input.extend_from_slice("42,other\n\u{feff}42;i\u{307}/ος/a\"b.blp\n1;FIRST".as_bytes());
+
+    let list = Listfile::parse_text(Format::CommunityCsv, &input, &Limits::default()).unwrap();
+    let expected = serde_json::json!({
+        "format": "community-csv", "rejected": 4,
+        "entries": [
+            {"id": 1, "path": "first"},
+            {"id": 42, "path": "i\u{307}/ος/a\"b.blp"},
+            {"id": 42, "path": "other"},
+            {"id": u32::MAX, "path": "last"},
+        ]
+    });
+    assert_eq!(serde_json::to_value(&list).unwrap(), expected);
+    let query = Query {
+        file_id: Some(42),
+        path: Some(" İ\\ΟΣ\\A\"B.BLP ".into()),
+        query: Some("ΟΣ".into()),
+        extension: Some("..BLP".into()),
+        limit: 0,
+    };
+    assert!(list.search(&query).truncated);
+    let found = list.search(&Query { limit: 1, ..query });
+    assert_eq!(found.entries[0].path, "i\u{307}/ος/a\"b.blp");
+    assert!(!found.truncated);
+    assert!(matches!(
+        Listfile::parse_text(
+            Format::CommunityCsv,
+            &input,
+            &Limits {
+                entries: 4,
+                ..Limits::default()
+            }
+        ),
+        Err(Error::Limit("listfile entries"))
+    ));
+}
+
+#[test]
 fn both_text_listfiles_and_binary_listfile_find_the_same_bounded_paths() {
     let raw = b"\xef\xbb\xbf12;Interface\\Icons\\Lychee.BLP\r\n22,\"other/lychee.blp\"\n22,other/lychee.blp\n";
     let opts = listfile::Query {

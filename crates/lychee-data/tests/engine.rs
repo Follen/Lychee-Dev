@@ -152,6 +152,161 @@ fn graph_shares_one_fanout_limit_across_array_elements() {
 }
 
 #[test]
+fn reverse_links_match_bounded_table_reads_in_both_views() {
+    // The file has logical record IDs, but the DBD has no identity column.
+    let schema =
+        "COLUMNS\nuint Code\nuint<Parent::ID> Owners\nLAYOUT AABBCCDD\nCode\nOwners<u16>[2]";
+    let mut child = bind(
+        fixed(
+            &[&[8, 1 | (1 << 16)], &[2, 2 << 16], &[5, 1 | (2 << 16)]],
+            &[],
+        ),
+        schema,
+    );
+    let mut overlay = hotfix::Overlay::default();
+    overlay.apply(5, hotfix::Patch::Removed);
+    for (id, fields) in [
+        (2, json!({"Owners":[2, 2]})),
+        (11, json!({"Owners":[1, null]})),
+        (13, json!({})),
+    ] {
+        overlay.apply(
+            id,
+            hotfix::Patch::Valid(fields.as_object().unwrap().clone()),
+        );
+    }
+    child.set_overlay(overlay);
+    let mut catalog = graph::Catalog::default();
+    catalog.insert("Child", child).unwrap();
+    catalog
+        .insert(
+            "Parent",
+            bind(fixed(&[&[0, 0], &[1, 0], &[2, 0]], &[]), KIND),
+        )
+        .unwrap();
+    let child = catalog.table("child").unwrap();
+    for effective in [true, false, true] {
+        for parent in 0..3 {
+            let expected = child
+                .foreign_key("Owners", &json!(parent), 33, effective)
+                .unwrap();
+            let expansion = catalog
+                .expand_entity("Parent", &graph::EntityQuery::Id(parent), 1, effective)
+                .unwrap();
+            let actual: Vec<_> = expansion.entities[0]
+                .links
+                .iter()
+                .flat_map(|l| &l.entities)
+                .map(|row| (row.id, row.fields.clone()))
+                .collect();
+            assert_eq!(actual, expected);
+            assert!(!expansion.truncated);
+        }
+    }
+}
+
+#[test]
+fn reverse_links_compare_float_cells_to_integers_and_preserve_raw_signed_ids() {
+    let schema = "COLUMNS\nint ID\nfloat<Parent::Value> Score\nLAYOUT AABBCCDD\n$id$ID<8>\nScore";
+    let five = 5_f32.to_bits();
+    let child = bind(
+        fixed(
+            &[
+                &[255, five],
+                &[130, five],
+                &[300, five],
+                &[7, f32::NAN.to_bits()],
+            ],
+            &[],
+        ),
+        schema,
+    );
+    let mut catalog = graph::Catalog::default();
+    catalog.insert("Child", child).unwrap();
+    catalog
+        .insert("Parent", bind(fixed(&[&[1, 5]], &[]), KIND))
+        .unwrap();
+    let expansion = catalog
+        .expand_entity("Parent", &graph::EntityQuery::Id(1), 1, false)
+        .unwrap();
+    let rows: Vec<_> = expansion.entities[0].links[0]
+        .entities
+        .iter()
+        .map(|row| (row.id, row.fields["ID"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(rows, [(130, -126), (255, -1), (300, 300)]);
+}
+
+#[test]
+fn reverse_links_stop_before_a_bad_cell_after_the_fanout_limit() {
+    let mut rows: Vec<_> = (1..=34).map(|id| [id, 1, 3]).collect();
+    rows[33][1] = 2;
+    let refs: Vec<_> = rows.iter().map(|row| row.as_slice()).collect();
+    let mut actor = bind(fixed(&refs, &[]), ACTOR);
+    let mut overlay = hotfix::Overlay::default();
+    overlay.apply(
+        34,
+        hotfix::Patch::Valid(json!({"KindID":"bad"}).as_object().unwrap().clone()),
+    );
+    actor.set_overlay(overlay);
+    let mut catalog = graph::Catalog::default();
+    catalog.insert("Actor", actor).unwrap();
+    catalog
+        .insert("Kind", bind(fixed(&[&[1, 0], &[2, 0]], &[]), KIND))
+        .unwrap();
+    let expand =
+        |id, effective| catalog.expand_entity("Kind", &graph::EntityQuery::Id(id), 1, effective);
+    let first = expand(1, true).unwrap();
+    assert!(first.truncated);
+    assert_eq!(first.entities[0].links[0].entities.len(), 32);
+    assert!(matches!(
+        expand(2, true),
+        Err(Error::Invalid("hotfix cell type"))
+    ));
+    assert_eq!(
+        expand(2, false).unwrap().entities[0].links[0].entities[0].id,
+        34
+    );
+}
+
+#[test]
+fn catalog_hops_keep_source_and_field_order_across_late_registrations() {
+    let definition = |schema| dbd::parse(schema).unwrap().variants.remove(0).definition;
+    let source = definition("COLUMNS\nuint<T::id> Owner\nLAYOUT AABBCCDD\nOwner");
+    let mut catalog = graph::Catalog::default();
+    catalog.register_definition("Z", source.clone()).unwrap();
+    assert_eq!(catalog.hops("T")[0].field, "id");
+    let target = definition(
+        "COLUMNS\nuint ID\nuint<T::id> SelfID\nuint<X::ID> Other\nLAYOUT AABBCCDD\n$id$ID\nSelfID\nOther",
+    );
+    catalog.register_definition("T", target).unwrap();
+    catalog.register_definition("A", source).unwrap();
+    let hops = catalog.hops("t");
+    use graph::Direction::{Incoming, Outgoing};
+    let order: Vec<_> = hops
+        .iter()
+        .map(|h| {
+            (
+                &h.direction,
+                h.table.as_str(),
+                h.field.as_str(),
+                h.remote_field.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (&Incoming, "a", "ID", "Owner"),
+            (&Outgoing, "t", "SelfID", "id"),
+            (&Incoming, "t", "ID", "SelfID"),
+            (&Outgoing, "x", "Other", "ID"),
+            (&Incoming, "z", "ID", "Owner"),
+        ]
+    );
+}
+
+#[test]
 fn wdc5_all_zero_listed_ids_keep_rows_and_section_relations() {
     let mut bytes = fixed_wdc5(&[&[10], &[11]]);
     let h = 136;
@@ -363,6 +518,179 @@ async fn signed_ids_agree_across_xfth_lookup_scan_and_sql_filter() {
         .unwrap();
     assert_eq!(ids.values().as_ref(), &[-1]);
     assert_eq!(result.scans[0].scan.ids, Some(vec![u64::from(u32::MAX)]));
+}
+
+#[tokio::test]
+async fn sql_id_ranges_seek_base_and_hotfix_rows_in_record_order() {
+    let mut table = bind(
+        fixed(&[&[1, 10], &[3, 30], &[5, 50], &[7, 70]], &[(6, 1)]),
+        KIND,
+    );
+    let mut patches = hotfix::Overlay::default();
+    patches.apply(3, hotfix::Patch::Removed);
+    patches.apply(
+        4,
+        hotfix::Patch::Valid(json!({"Value": 40}).as_object().unwrap().clone()),
+    );
+    patches.apply(
+        5,
+        hotfix::Patch::Valid(json!({"Value": 55}).as_object().unwrap().clone()),
+    );
+    patches.apply(u64::MAX, hotfix::Patch::Valid(Default::default()));
+    table.set_overlay(patches);
+    let mut catalog = graph::Catalog::default();
+    catalog.insert("T", table).unwrap();
+    let engine = sql::Engine::new(Arc::new(catalog));
+    for (predicate, expected) in [
+        ("4 <= ID AND ID < 7", vec![4, 5, 6]),
+        (
+            "(ID BETWEEN 2 AND 5 OR ID IN (1,5,7,NULL)) AND ID > 1",
+            vec![4, 5, 7],
+        ),
+        (
+            "(ID BETWEEN 2 AND 6 OR ID BETWEEN 4 AND 7) AND ID <> 0",
+            vec![4, 5, 6, 7],
+        ),
+        ("ID BETWEEN 7 AND 2", vec![]),
+        ("ID < -1", vec![]),
+        ("ID > 18446744073709551614", vec![u64::MAX]),
+        ("ID < 0 OR ID > 18446744073709551615", vec![]),
+        ("ID < NULL OR ID = 6", vec![6]),
+        (
+            "ID = 3 OR ID >= 5 ORDER BY ID DESC LIMIT 2",
+            vec![u64::MAX, 7],
+        ),
+    ] {
+        let out = engine
+            .query(&sql::Query {
+                text: format!("SELECT ID FROM effective.T WHERE {predicate}"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ids: Vec<_> = out
+            .batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, expected, "{predicate}");
+        if !predicate.contains("LIMIT") {
+            assert_eq!(
+                out.scans.iter().map(|s| s.rows).sum::<usize>(),
+                ids.len(),
+                "{predicate}"
+            );
+        }
+    }
+    for (space, expected) in [
+        ("static", vec![30, 50, 10]),
+        ("effective", vec![40, 55, 10]),
+    ] {
+        let out = engine
+            .query(&sql::Query {
+                text: format!("SELECT Value FROM {space}.T WHERE ID BETWEEN 2 AND 6"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let values = out.batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(values.values().as_ref(), expected, "{space}");
+        assert_eq!((out.scans[0].rows, out.scans[0].cells), (3, 3));
+    }
+    let out = engine
+        .query(&sql::Query {
+            text: "SELECT ID FROM static.T WHERE CAST(ID AS BIGINT) BETWEEN 2 AND 3".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.scans[0].rows, 1);
+    let out = engine
+        .query(&sql::Query {
+            text: "SELECT ID FROM effective.T WHERE TRY_CAST(ID AS BIGINT) BETWEEN 2 AND 6".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        out.batches
+            .iter()
+            .map(|batch| batch.num_rows())
+            .sum::<usize>(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn signed_id_ranges_cover_external_keys_and_preserve_raw_order() {
+    let schema = "COLUMNS\nint ID\nuint Value\nLAYOUT AABBCCDD\n$id$ID<8>\nValue<u32>";
+    let table = bind(
+        fixed(
+            &[
+                &[0, 0],
+                &[127, 0],
+                &[128, 0],
+                &[254, 0],
+                &[255, 0],
+                &[256, 0],
+                &[300, 0],
+            ],
+            &[],
+        ),
+        schema,
+    );
+    let mut catalog = graph::Catalog::default();
+    catalog.insert("T", table).unwrap();
+    let engine = sql::Engine::new(Arc::new(catalog));
+    for (predicate, expected) in [
+        ("ID BETWEEN -2 AND 127", vec![0, 127, -2, -1]),
+        ("ID >= 128", vec![256, 300]),
+        ("ID <= -127", vec![-128]),
+        (
+            "ID > -999 AND ID < 999",
+            vec![0, 127, -128, -2, -1, 256, 300],
+        ),
+        ("ID BETWEEN 128 AND 255", vec![]),
+    ] {
+        let out = engine
+            .query(&sql::Query {
+                text: format!("SELECT ID FROM T WHERE {predicate}"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ids: Vec<_> = out
+            .batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, expected, "{predicate}");
+        assert_eq!(
+            out.scans.iter().map(|s| s.rows).sum::<usize>(),
+            ids.len(),
+            "{predicate}"
+        );
+    }
 }
 
 #[test]
@@ -774,6 +1102,50 @@ fn modern_hotfix_rejects_unknown_effective_status() {
 }
 
 #[test]
+fn superseded_xfth_payloads_report_the_first_error_in_push_order() {
+    let doc = dbd::parse(
+        "COLUMNS\nuint ID\nint Pair\nfloat F\nstring S\nLAYOUT AABBCCDD\n$id$ID<u8>\nPair<16>[2]\nF\nS[2]",
+    )
+    .unwrap();
+    let schema = &doc.variants[0].definition;
+    let good = [5, 0, 0, 0, 0, 0, 0, 128, 63, b'a', 0, b'b', 0];
+    let mut cache =
+        hotfix::parse_dbcache(cache_fixture(9, 9, &[(6, 5, 0), (5, 1, 0), (5, 1, 0)])).unwrap();
+    cache.entries[0].push = 3;
+    cache.entries[2].payload = Bytes::copy_from_slice(&good);
+    let mut bad_id = good;
+    bad_id[0] = 6;
+    let mut nan = good;
+    nan[5..9].copy_from_slice(&f32::NAN.to_le_bytes());
+    let mut invalid_utf8 = good;
+    invalid_utf8[11] = 0xff;
+    for (payload, expected) in [
+        (bad_id.to_vec(), "XFTH inline ID"),
+        (good[..4].to_vec(), "binary extent"),
+        (nan.to_vec(), "nonfinite XFTH float"),
+        (invalid_utf8.to_vec(), "UTF-8 string"),
+        (good[..12].to_vec(), "unterminated string"),
+        ([&good[..], &[0]].concat(), "XFTH trailing payload"),
+    ] {
+        cache.entries[1].payload = payload.into();
+        assert!(matches!(cache.overlay(17, schema), Err(Error::Invalid(s)) if s == expected));
+    }
+    cache.entries[0].push = 1;
+    assert!(matches!(
+        cache.overlay(17, schema),
+        Err(Error::Invalid("XFTH status"))
+    ));
+    cache.entries[0].table_hash = 18;
+    cache.entries[1].payload = Bytes::copy_from_slice(&good);
+    cache.entries[2].push = 1;
+    let mut second = good;
+    second[11] = b'c';
+    cache.entries[2].payload = Bytes::copy_from_slice(&second);
+    let overlay = cache.overlay(17, schema).unwrap();
+    assert_eq!(overlay.get(5).flatten().unwrap()["S"], json!(["a", "c"]));
+}
+
+#[test]
 fn cached_key_tables_preserve_valid_negative_push_through_removal() {
     let definition = dbd::parse(KIND).unwrap();
     let schema = definition.select(Some(0xAABBCCDD), None).unwrap();
@@ -959,6 +1331,70 @@ fn wdc_sparse_relation_strings_and_version_five_gap() {
     let def = dbd::parse(KIND).unwrap().variants.remove(0).definition;
     let table = result.bind(def).unwrap();
     assert!(table.row(1, false).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn count_uses_logical_rows_and_preserves_scan_evidence() {
+    let mut table = bind(fixed(&[&[1, 10], &[2, 20]], &[(3, 2)]), KIND);
+    let mut patches = hotfix::Overlay::default();
+    patches.apply(1, hotfix::Patch::Removed);
+    patches.apply(2, hotfix::Patch::Removed);
+    patches.apply(4, hotfix::Patch::Valid(Default::default()));
+    table.set_overlay(patches);
+    let mut catalog = graph::Catalog::default();
+    catalog.insert("T", table).unwrap();
+    let engine = sql::Engine::new(Arc::new(catalog));
+    for (sql, count, scanned, cells) in [
+        ("SELECT COUNT(*) AS n FROM static.T", 3, 3, 0),
+        ("SELECT COUNT(1) AS n FROM effective.T", 2, 2, 0),
+        ("SELECT COUNT(Value) AS n FROM effective.T", 1, 2, 2),
+        (
+            "SELECT COUNT(*) AS n FROM static.T WHERE ID BETWEEN 2 AND 3",
+            2,
+            2,
+            0,
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM effective.T WHERE ID < 3",
+            0,
+            0,
+            0,
+        ),
+    ] {
+        let out = engine
+            .query(&sql::Query {
+                text: sql.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.schema.field(0).name(), "n");
+        let values = out.batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(values.values().as_ref(), &[count], "{sql}");
+        assert_eq!(
+            (out.scans[0].rows, out.scans[0].cells),
+            (scanned, cells),
+            "{sql}"
+        );
+    }
+    let explain = engine
+        .query(&sql::Query {
+            text: "EXPLAIN SELECT COUNT(*) FROM static.T".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let plans = explain.batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<arrow::array::StringArray>()
+        .unwrap();
+    assert!(plans.value(1).contains("count_rows"), "{}", plans.value(1));
+    assert!(explain.scans.is_empty());
 }
 
 #[tokio::test]
@@ -1376,6 +1812,21 @@ async fn compact_gap_summary_hex_keys_and_opt_in_details() {
         .await
         .unwrap();
     assert_eq!(detailed.scans[0].gaps.len(), 1);
+    let counted = engine
+        .query_with_gaps(&sql::Query {
+            text: "SELECT COUNT(*) FROM static.Kind".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let total = counted.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(total.values().as_ref(), &[0]);
+    assert_eq!((counted.scans[0].rows, counted.scans[0].cells), (0, 0));
+    assert_eq!(counted.scans[0].gaps, detailed.scans[0].gaps);
 }
 
 #[test]

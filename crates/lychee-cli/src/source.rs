@@ -195,12 +195,12 @@ fn build(input: BuildInput, _session: &mut cache::CacheRead) -> Result<BuildOutp
                 "Pass a readable directory containing .lua, .xml, or .toc files.",
             )
         })?;
-        let commit = tree.commit.clone();
-        Snapshot::from_tree(tree)?.publish(&output)?;
+        let snapshot = Snapshot::from_tree(tree)?;
+        snapshot.publish(&output)?;
         return Ok(BuildOutput {
-            coverage: SnapshotFile::open(&output)?.coverage(),
+            coverage: snapshot.coverage(),
             output: clean_path(&output),
-            commit,
+            commit: snapshot.commit().to_owned(),
             product: None,
         });
     }
@@ -224,12 +224,12 @@ fn build(input: BuildInput, _session: &mut cache::CacheRead) -> Result<BuildOutp
     let mut tree = store.read(&GitSelection::Commit(commit))?;
     let product = resolved_product.and_then(|c| c.product);
     tree.product = product;
-    Snapshot::from_tree(tree)?.publish(&output)?;
-    let archive = SnapshotFile::open(&output)?;
+    let snapshot = Snapshot::from_tree(tree)?;
+    snapshot.publish(&output)?;
     Ok(BuildOutput {
-        coverage: archive.coverage(),
+        coverage: snapshot.coverage(),
         output: clean_path(&output),
-        commit: archive.commit().to_owned(),
+        commit: snapshot.commit().to_owned(),
         product,
     })
 }
@@ -256,15 +256,10 @@ fn open_snapshot(
     } else {
         Some(resolve_channel(product.unwrap_or("retail"))?)
     };
-    let cached = cache::resolve_product_snapshot(session, spec, reference)?;
-    SnapshotFile::open(&cached).map_err(|error| {
-        path_io_error(
-            flag,
-            &cached,
-            error,
-            "Run `lycheedev source sync` or rebuild the cached snapshot.",
-        )
-    })
+    cache::resolve_product_snapshot(session, spec, reference)?.open(
+        flag,
+        "Run `lycheedev source sync` or rebuild the cached snapshot.",
+    )
 }
 
 fn open_source_or_addon(
@@ -279,15 +274,10 @@ fn open_source_or_addon(
     if let Some(addon_ref) = addon {
         let spec = resolve_channel(product.unwrap_or("retail"))?;
         let dir = cache::resolve_addon_dir(addon_ref, Some(spec), client)?;
-        let cached = cache::resolve_dir_snapshot(session, &dir)?;
-        return SnapshotFile::open(&cached).map_err(|error| {
-            path_io_error(
-                "--addon",
-                &cached,
-                error,
-                "Rebuild the cached directory snapshot or inspect the addon folder.",
-            )
-        });
+        return cache::resolve_dir_snapshot(session, &dir)?.open(
+            "--addon",
+            "Rebuild the cached directory snapshot or inspect the addon folder.",
+        );
     }
     open_snapshot(session, snapshot, product, reference, flag)
 }
@@ -740,9 +730,9 @@ fn validate(input: ValidateInput, session: &mut cache::CacheRead) -> Result<Vali
     let text_locale = spec
         .zip(client_root.as_deref())
         .and_then(|(channel, root)| {
-            lychee_data::casc::Local::open(root, channel.cdn)
+            lychee_data::casc::Local::read_build_info(root, channel.cdn)
                 .ok()
-                .and_then(|local| local.info().default_locale)
+                .and_then(|(_, info)| info.default_locale)
                 .map(|locale| locale.as_str().to_owned())
         });
     let global_strings = spec

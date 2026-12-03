@@ -8,6 +8,7 @@
 //! errors. Protected frames reject layout and attribute changes during combat.
 use std::{
     collections::{BTreeMap, BTreeSet},
+    hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
 };
 
@@ -122,7 +123,7 @@ const MAX_CHAIN: usize = 32;
 const MAX_EVENT_RUNS: usize = 12;
 const GLOBAL_TABLE: usize = 0;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum FieldKey {
     #[default]
     Any,
@@ -258,36 +259,185 @@ enum AssignmentTarget {
     Unsupported,
 }
 
-type Scope = BTreeMap<String, usize>;
+type Scope = Rc<BTreeMap<String, usize>>;
 
-// Branches share unchanged pages of the Lua heap. Joining two branches only visits
-// pages written since their common ancestor.
-type Page<K> = Rc<BTreeMap<(usize, K), Abstract>>;
+// Keep object ranges together for table iteration. Wide ranges split into shared
+// hash buckets so a branch copies and rejoins just the path to the field it wrote.
+const OBJECTS_PER_PAGE: usize = 32;
+const MAX_LEAF_ENTRIES: usize = 32;
+const BUCKET_BITS: u32 = 4;
+const BUCKETS: usize = 1 << BUCKET_BITS;
+
+type Entries<K> = BTreeMap<(usize, K), Abstract>;
+
+#[derive(Debug, Clone)]
+enum Page<K> {
+    Leaf(Entries<K>),
+    Branch(Box<[Rc<Self>; BUCKETS]>),
+}
+
+impl<K> Default for Page<K> {
+    fn default() -> Self {
+        Self::Leaf(BTreeMap::new())
+    }
+}
+
+fn key_hash(key: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn bucket(hash: u64, shift: u32) -> usize {
+    (hash >> shift) as usize & (BUCKETS - 1)
+}
+
+impl<K: Clone + Ord + Hash> Page<K> {
+    fn split(&mut self, shift: u32) {
+        let Self::Leaf(entries) = self else { return };
+        let empty = Rc::<Self>::default();
+        let mut children = Box::new(std::array::from_fn(|_| Rc::clone(&empty)));
+        for (key, value) in std::mem::take(entries) {
+            let hash = key_hash(&key);
+            Rc::make_mut(&mut children[bucket(hash, shift)]).insert(
+                key,
+                value,
+                hash,
+                shift + BUCKET_BITS,
+            );
+        }
+        *self = Self::Branch(children);
+    }
+
+    fn insert(&mut self, key: (usize, K), value: Abstract, hash: u64, shift: u32) {
+        match self {
+            Self::Leaf(entries) => {
+                entries.insert(key, value);
+                if entries.len() > MAX_LEAF_ENTRIES && shift < u64::BITS {
+                    self.split(shift);
+                }
+            }
+            Self::Branch(children) => {
+                Rc::make_mut(&mut children[bucket(hash, shift)]).insert(
+                    key,
+                    value,
+                    hash,
+                    shift + BUCKET_BITS,
+                );
+            }
+        }
+    }
+
+    fn get(&self, key: &(usize, K)) -> Option<&Abstract> {
+        if let Self::Leaf(entries) = self {
+            return entries.get(key);
+        }
+        let mut hash = key_hash(key);
+        let mut page = self;
+        loop {
+            match page {
+                Self::Leaf(entries) => return entries.get(key),
+                Self::Branch(children) => page = &children[bucket(hash, 0)],
+            }
+            hash >>= BUCKET_BITS;
+        }
+    }
+
+    fn remove(&mut self, key: &(usize, K), hash: u64) -> Option<Abstract> {
+        match self {
+            Self::Leaf(entries) => entries.remove(key),
+            Self::Branch(children) => {
+                Rc::make_mut(&mut children[bucket(hash, 0)]).remove(key, hash >> BUCKET_BITS)
+            }
+        }
+    }
+
+    fn changed_leaves<'a>(
+        page: &'a Rc<Self>,
+        before: Option<&Rc<Self>>,
+        visit: &mut impl FnMut(&'a Entries<K>) -> bool,
+    ) -> bool {
+        if before.is_some_and(|old| Rc::ptr_eq(old, page)) {
+            return true;
+        }
+        match &**page {
+            Self::Leaf(entries) => visit(entries),
+            Self::Branch(children) => {
+                let previous = before.and_then(|old| match &**old {
+                    Self::Branch(children) => Some(children),
+                    Self::Leaf(_) => None,
+                });
+                children
+                    .iter()
+                    .enumerate()
+                    .all(|(i, child)| Self::changed_leaves(child, previous.map(|p| &p[i]), visit))
+            }
+        }
+    }
+
+    fn merge(left: &mut Rc<Self>, right: Rc<Self>, shift: u32) {
+        if Rc::ptr_eq(left, &right) {
+            return;
+        }
+        let left = Rc::make_mut(left);
+        let mut right = Rc::unwrap_or_clone(right);
+        if matches!(right, Self::Branch(_)) {
+            left.split(shift);
+        } else if matches!(left, Self::Branch(_)) {
+            right.split(shift);
+        }
+        match (&mut *left, right) {
+            (Self::Leaf(a), Self::Leaf(b)) => {
+                merge_values_map(a, b);
+                if a.len() > MAX_LEAF_ENTRIES && shift < u64::BITS {
+                    left.split(shift);
+                }
+            }
+            (Self::Branch(a), Self::Branch(b)) => {
+                for (a, b) in a.iter_mut().zip(*b) {
+                    Self::merge(a, b, shift + BUCKET_BITS);
+                }
+            }
+            _ => unreachable!("both pages have the same partition"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
-struct Heap<K>(Rc<BTreeMap<usize, Page<K>>>);
+struct Heap<K>(Rc<BTreeMap<usize, Rc<Page<K>>>>);
 
-impl<K: Ord + Clone> Heap<K> {
+impl<K: Ord + Clone + Hash> Heap<K> {
     fn get(&self, key: &(usize, K)) -> Option<&Abstract> {
-        self.0.get(&(key.0 / 32))?.get(key)
+        self.0.get(&(key.0 / OBJECTS_PER_PAGE))?.get(key)
     }
     fn insert(&mut self, key: (usize, K), value: Abstract) {
-        let page = Rc::make_mut(&mut self.0).entry(key.0 / 32).or_default();
-        Rc::make_mut(page).insert(key, value);
+        let page = Rc::make_mut(&mut self.0)
+            .entry(key.0 / OBJECTS_PER_PAGE)
+            .or_default();
+        let hash = if matches!(**page, Page::Branch(_)) {
+            key_hash(&key)
+        } else {
+            0
+        };
+        Rc::make_mut(page).insert(key, value, hash, 0);
     }
     fn remove(&mut self, key: &(usize, K)) -> Option<Abstract> {
-        let page = Rc::make_mut(&mut self.0).get_mut(&(key.0 / 32))?;
-        Rc::make_mut(page).remove(key)
+        let page = Rc::make_mut(&mut self.0).get_mut(&(key.0 / OBJECTS_PER_PAGE))?;
+        Rc::make_mut(page).remove(key, key_hash(key))
     }
     fn same_through(&self, other: &Self, max_id: usize) -> bool {
         // The joined heap contains every old entry. Ignore callback-private allocations.
-        other.0.range(..=max_id / 32).all(|(id, page)| {
-            self.0.get(id).is_some_and(|old| Rc::ptr_eq(old, page))
-                || page
-                    .iter()
-                    .filter(|((object, _), _)| *object <= max_id)
-                    .all(|(key, value)| self.get(key) == Some(value))
-        })
+        other
+            .0
+            .range(..=max_id / OBJECTS_PER_PAGE)
+            .all(|(id, page)| {
+                Page::changed_leaves(page, self.0.get(id), &mut |entries| {
+                    entries
+                        .iter()
+                        .take_while(|((object, _), _)| *object <= max_id)
+                        .all(|(key, value)| self.get(key) == Some(value))
+                })
+            })
     }
 
     fn merge(&mut self, other: Self) {
@@ -297,34 +447,32 @@ impl<K: Ord + Clone> Heap<K> {
         let pages = Rc::make_mut(&mut self.0);
         for (id, left) in pages.iter_mut() {
             if !other.0.contains_key(id) {
-                for value in Rc::make_mut(left).values_mut() {
-                    *value = value.clone().join(Abstract::nil());
-                }
+                Page::merge(left, Rc::default(), 0);
             }
         }
         for (id, right) in Rc::unwrap_or_clone(other.0) {
-            match pages.get_mut(&id) {
-                Some(left) if !Rc::ptr_eq(left, &right) => {
-                    merge_values_map(Rc::make_mut(left), Rc::unwrap_or_clone(right));
-                }
-                None => {
-                    let mut right = right;
-                    for value in Rc::make_mut(&mut right).values_mut() {
-                        *value = value.clone().join(Abstract::nil());
-                    }
-                    pages.insert(id, right);
-                }
-                _ => {}
-            }
+            Page::merge(pages.entry(id).or_default(), right, 0);
         }
     }
 }
 impl Heap<FieldKey> {
     fn object_fields(&self, id: usize) -> impl Iterator<Item = (&(usize, FieldKey), &Abstract)> {
-        self.0.get(&(id / 32)).into_iter().flat_map(move |page| {
-            page.range((id, FieldKey::Any)..)
-                .take_while(move |((obj, _), _)| *obj == id)
-        })
+        let mut fields = Vec::new();
+        if let Some(page) = self.0.get(&(id / OBJECTS_PER_PAGE)) {
+            Page::changed_leaves(page, None, &mut |entries| {
+                fields.extend(
+                    entries
+                        .range((id, FieldKey::Any)..)
+                        .take_while(|((object, _), _)| *object == id),
+                );
+                true
+            });
+            if matches!(**page, Page::Branch(_)) {
+                // Abstract::join keeps the first evidence chain when states tie.
+                fields.sort_unstable_by_key(|&(key, _)| key);
+            }
+        }
+        fields.into_iter()
     }
 }
 
@@ -341,12 +489,12 @@ struct State {
 fn merge_values_map<K: Ord>(left: &mut BTreeMap<K, Abstract>, right: BTreeMap<K, Abstract>) {
     for (key, value) in left.iter_mut() {
         if !right.contains_key(key) {
-            *value = value.clone().join(Abstract::nil());
+            *value = std::mem::take(value).join(Abstract::nil());
         }
     }
     for (key, value) in right {
         if let Some(existing) = left.get_mut(&key) {
-            *existing = existing.clone().join(value);
+            *existing = std::mem::take(existing).join(value);
         } else {
             left.insert(key, value.join(Abstract::nil()));
         }
@@ -492,7 +640,7 @@ impl State {
 
     fn local(&mut self, id: usize, name: String, value: Abstract) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, id);
+            Rc::make_mut(scope).insert(name, id);
             self.locals.insert((id, ()), value);
         }
     }
@@ -690,7 +838,7 @@ pub fn analyze_flow_with(
     for (index, unit) in units.iter().enumerate() {
         analysis.steps = 0;
         analysis.unit = index;
-        state.scopes = vec![Scope::new()];
+        state.scopes = vec![Scope::default()];
         state.combat_possible = false;
         state.varargs.clear();
         if let Some(name) = &unit.namespace {
@@ -892,13 +1040,11 @@ impl Interpreter<'_> {
     }
 
     fn collect_deferred_registrations(&mut self, state: &State) {
-        let count = self.functions.len();
-        for index in 0..count {
-            let Some(body) = self.functions[index].body.clone() else {
+        let mut declarations = BTreeMap::new();
+        for function in &self.functions {
+            let Some(body) = &function.body else {
                 continue;
             };
-            let params = self.functions[index].params.clone();
-            let captured = self.functions[index].captured.clone();
             for call in body.descendants::<LuaCallExpr>() {
                 if !call.is_colon_call() {
                     continue;
@@ -915,16 +1061,21 @@ impl Interpreter<'_> {
                 let Some(path) = index_expr.get_prefix_expr().and_then(|e| syntax::path(&e)) else {
                     continue;
                 };
-                let Some(resolved) = resolve_captured_path(&call, &body, &params, &path) else {
+                let Some(resolved) =
+                    resolve_captured_path(&call, body, function, path, &mut declarations)
+                else {
                     continue;
                 };
                 let Some(receiver) = state
-                    .lookup_in(&captured, &resolved)
+                    .lookup_in(&function.captured, &resolved)
                     .and_then(|v| v.sole_object())
                 else {
                     continue;
                 };
-                let event = syntax::args(&call).first().and_then(syntax::literal_string);
+                let event = call
+                    .get_args_list()
+                    .and_then(|list| list.get_args().next())
+                    .and_then(|expr| syntax::literal_string(&expr));
                 if let Some(event) = event {
                     self.registrations
                         .entry(receiver)
@@ -1191,13 +1342,13 @@ impl Interpreter<'_> {
         value
     }
 
-    fn tick(&mut self, location: &Location) -> bool {
+    fn tick(&mut self, node: &impl LuaAstNode) -> bool {
         self.steps += 1;
         if self.steps <= MAX_STEPS {
             return true;
         }
         if self.steps == MAX_STEPS + 1 {
-            self.boundary(location, "flow step limit");
+            self.boundary(&self.location(node), "flow step limit");
         }
         self.limited = true;
         false
@@ -1209,11 +1360,12 @@ impl Interpreter<'_> {
             if !result.continues {
                 break;
             }
-            let location = self.location(&stat);
-            if !self.tick(&location) {
+            if !self.tick(&stat) {
+                let location = self.location(&stat);
                 self.boundary(&location, "remaining statements are unknown");
                 break;
             }
+            let location = self.location(&stat);
             let next = self.statement(stat, state, &location);
             result.continues = next.continues;
             result.merge_exits(next);
@@ -1222,7 +1374,7 @@ impl Interpreter<'_> {
     }
 
     fn scoped(&mut self, block: Option<LuaBlock>, state: &mut State) -> Control {
-        state.scopes.push(Scope::new());
+        state.scopes.push(Scope::default());
         let mut result = block.map_or_else(Control::next, |block| self.block(&block, state));
         result.pop_scope(state);
         result
@@ -1249,13 +1401,13 @@ impl Interpreter<'_> {
                     .into_iter()
                     .map(|var| {
                         let expr = var.to_expr();
-                        (self.assignment_target(&expr, state), syntax::path(&expr))
+                        (self.assignment_target(&expr, state), expr)
                     })
                     .collect();
                 let mut values = self.values(exprs, state);
                 adjust_values(&mut values, targets.len());
-                for ((target, label), value) in targets.into_iter().zip(values).rev() {
-                    self.store(target, label.as_deref(), value, state, location);
+                for ((target, expr), value) in targets.into_iter().zip(values).rev() {
+                    self.store(target, &expr, value, state, location);
                 }
             }
             LuaStat::LocalFuncStat(function) => {
@@ -1435,7 +1587,7 @@ impl Interpreter<'_> {
         let mut after_loop = None;
         let mut iteration = state.clone();
         for pass in 0..2 {
-            iteration.scopes.push(Scope::new());
+            iteration.scopes.push(Scope::default());
             for (name, value) in &bindings {
                 iteration.local(self.object(), name.clone(), value.clone());
             }
@@ -1712,37 +1864,36 @@ impl Interpreter<'_> {
     }
 
     fn value(&mut self, expr: &LuaExpr, state: &mut State) -> Abstract {
-        let location = self.location(expr);
-        if !self.tick(&location) {
-            return self.boundary(&location, "unvisited expression");
+        if !self.tick(expr) {
+            return self.boundary(&self.location(expr), "unvisited expression");
         }
         match expr {
-            LuaExpr::LiteralExpr(lit)
-                if matches!(lit.get_literal(), Some(LuaLiteralToken::Dots(_))) =>
-            {
-                state
+            LuaExpr::LiteralExpr(lit) => match lit.get_literal() {
+                Some(LuaLiteralToken::Dots(_)) => state
                     .varargs
                     .first()
                     .cloned()
                     .map(Abstract::scalar)
-                    .unwrap_or_else(Abstract::nil)
-            }
-            LuaExpr::LiteralExpr(lit) => Abstract {
-                truthy: match lit.get_literal() {
-                    Some(LuaLiteralToken::Nil(_)) => Some(false),
-                    Some(LuaLiteralToken::Bool(token)) => Some(token.get_text() == "true"),
-                    Some(LuaLiteralToken::Number(_) | LuaLiteralToken::String(_)) => Some(true),
-                    _ => None,
+                    .unwrap_or_else(Abstract::nil),
+                Some(LuaLiteralToken::Nil(_)) => Abstract::nil(),
+                Some(LuaLiteralToken::Bool(token)) => Abstract {
+                    truthy: Some(token.get_text() == "true"),
+                    ..Abstract::default()
                 },
-                integer: match lit.get_literal() {
-                    Some(LuaLiteralToken::Number(token)) => match token.get_number_value() {
+                Some(LuaLiteralToken::Number(token)) => Abstract {
+                    truthy: Some(true),
+                    integer: match token.get_number_value() {
                         emmylua_parser::NumberResult::Int(n) => Some(n),
                         _ => None,
                     },
-                    _ => None,
+                    ..Abstract::default()
                 },
-                literal: syntax::literal_string(expr),
-                ..Abstract::default()
+                Some(LuaLiteralToken::String(token)) => Abstract {
+                    truthy: Some(true),
+                    literal: Some(token.get_value()),
+                    ..Abstract::default()
+                },
+                _ => Abstract::default(),
             },
             LuaExpr::NameExpr(name) => name
                 .get_name_text()
@@ -1753,6 +1904,7 @@ impl Interpreter<'_> {
                 })
                 .unwrap_or_default(),
             LuaExpr::IndexExpr(index) => {
+                let location = self.location(expr);
                 let (owner, key) = self.index_operands(index, state);
                 let field = state.field(&owner, &key);
                 if key == FieldKey::Any {
@@ -1794,6 +1946,7 @@ impl Interpreter<'_> {
                 .unwrap_or_else(Abstract::nil),
             LuaExpr::ClosureExpr(closure) => self.function(closure.clone(), state, false),
             LuaExpr::TableExpr(table) => {
+                let location = self.location(expr);
                 let id = self.object();
                 let mut sequence = 0;
                 let mut fields = table.get_fields().peekable();
@@ -1832,6 +1985,7 @@ impl Interpreter<'_> {
                 Abstract::object(id)
             }
             LuaExpr::UnaryExpr(unary) => {
+                let location = self.location(expr);
                 let operand = unary
                     .get_expr()
                     .map(|expr| self.value(&expr, state))
@@ -1851,6 +2005,7 @@ impl Interpreter<'_> {
                 result
             }
             LuaExpr::BinaryExpr(binary) => {
+                let location = self.location(expr);
                 let Some((left, right)) = binary.get_exprs() else {
                     return self.boundary(&location, "incomplete binary expression");
                 };
@@ -1899,7 +2054,7 @@ impl Interpreter<'_> {
                 }
                 result
             }
-            _ => self.boundary(&location, "unsupported expression"),
+            _ => self.boundary(&self.location(expr), "unsupported expression"),
         }
     }
 
@@ -1925,9 +2080,8 @@ impl Interpreter<'_> {
     }
 
     fn write(&mut self, target: &LuaExpr, value: Abstract, state: &mut State, location: &Location) {
-        let label = syntax::path(target);
-        let target = self.assignment_target(target, state);
-        self.store(target, label.as_deref(), value, state, location);
+        let destination = self.assignment_target(target, state);
+        self.store(destination, target, value, state, location);
     }
 
     fn assignment_target(&mut self, target: &LuaExpr, state: &mut State) -> AssignmentTarget {
@@ -1982,13 +2136,18 @@ impl Interpreter<'_> {
     fn store(
         &mut self,
         target: AssignmentTarget,
-        label: Option<&str>,
+        expr: &LuaExpr,
         value: Abstract,
         state: &mut State,
         location: &Location,
     ) {
-        let label = label.unwrap_or("dynamic target");
-        let value = value.step(location, &format!("assign {label}"));
+        let value = if value.state == ValueState::Clean {
+            value
+        } else {
+            let path = syntax::path(expr);
+            let label = path.as_deref().unwrap_or("dynamic target");
+            value.step(location, &format!("assign {label}"))
+        };
         match target {
             AssignmentTarget::Name(name) => state.assign(name, value),
             AssignmentTarget::Field(objects, key) => {
@@ -2058,7 +2217,7 @@ impl Interpreter<'_> {
         let previous_unit = std::mem::replace(&mut self.unit, function.unit);
         let previous_scopes = std::mem::replace(&mut state.scopes, function.captured);
         let previous_varargs = std::mem::take(&mut state.varargs);
-        state.scopes.push(Scope::new());
+        state.scopes.push(Scope::default());
         let mut args = args;
         let count = function.params.len();
         let rest = if args.len() > count {
@@ -2090,10 +2249,13 @@ impl Interpreter<'_> {
     }
 
     fn call(&mut self, call: &LuaCallExpr, state: &mut State) -> Vec<Abstract> {
-        let location = self.location(call);
-        if !self.tick(&location) {
-            return vec![self.boundary(&location, "unvisited call").repeated()];
+        if !self.tick(call) {
+            return vec![
+                self.boundary(&self.location(call), "unvisited call")
+                    .repeated(),
+            ];
         }
+        let location = self.location(call);
         let prefix = call.get_prefix_expr();
         let path = prefix.as_ref().and_then(syntax::path);
         let member = match &prefix {
@@ -2964,13 +3126,67 @@ fn unit_predicate_secrecy(predicate: &str, token: &str) -> ValueState {
     }
 }
 
+struct Declaration {
+    start: usize,
+    visible_from: usize,
+    target: Option<String>,
+}
+
+type BlockDeclarations = BTreeMap<String, Vec<Declaration>>;
+
+fn block_declarations(block: &LuaBlock) -> BlockDeclarations {
+    let mut declarations = BlockDeclarations::new();
+    for stat in block.get_stats() {
+        match stat {
+            LuaStat::LocalStat(local) => {
+                let start = syntax::start(&local);
+                let visible_from = syntax::end(&local);
+                let mut values = local.get_value_exprs();
+                for name in local.get_local_name_list() {
+                    let value = values.next();
+                    let Some(token) = name.get_name_token() else {
+                        continue;
+                    };
+                    let entries = declarations.entry(token.get_text().to_owned()).or_default();
+                    let declaration = Declaration {
+                        start,
+                        visible_from,
+                        target: value.and_then(|expr| syntax::path(&expr)),
+                    };
+                    // In Lua, a repeated name in one `local` declaration binds its last initializer.
+                    if let Some(last) = entries.last_mut().filter(|entry| entry.start == start) {
+                        *last = declaration;
+                    } else {
+                        entries.push(declaration);
+                    }
+                }
+            }
+            LuaStat::LocalFuncStat(func) => {
+                if let Some(token) = func.get_local_name().and_then(|name| name.get_name_token()) {
+                    let start = syntax::start(&func);
+                    declarations
+                        .entry(token.get_text().to_owned())
+                        .or_default()
+                        .push(Declaration {
+                            start,
+                            visible_from: start,
+                            target: None,
+                        });
+                }
+            }
+            _ => {}
+        }
+    }
+    declarations
+}
+
 fn resolve_captured_path(
     call: &LuaCallExpr,
     body: &LuaBlock,
-    params: &[String],
-    initial_path: &str,
+    function: &Function,
+    mut current_path: String,
+    declarations: &mut BTreeMap<(usize, usize, usize), BlockDeclarations>,
 ) -> Option<String> {
-    let mut current_path = initial_path.to_owned();
     let mut search_before = syntax::start(call);
     let body_syntax = body.syntax();
     let ancestors: Vec<_> = call
@@ -2987,36 +3203,14 @@ fn resolve_captured_path(
         let mut aliased = None;
         for ancestor in &ancestors {
             if let Some(block) = LuaBlock::cast(ancestor.clone()) {
-                for stat in block.get_stats().collect::<Vec<_>>().into_iter().rev() {
-                    match stat {
-                        LuaStat::LocalStat(local) if syntax::end(&local) <= search_before => {
-                            if let Some(position) = local
-                                .get_local_name_list()
-                                .enumerate()
-                                .find(|(_, n)| {
-                                    n.get_name_token()
-                                        .is_some_and(|token| token.get_text() == root)
-                                })
-                                .map(|(index, _)| index)
-                            {
-                                let target = local
-                                    .get_value_exprs()
-                                    .nth(position)
-                                    .and_then(|expr| syntax::path(&expr))?;
-                                aliased = Some((target, syntax::start(&local)));
-                                break;
-                            }
-                        }
-                        LuaStat::LocalFuncStat(func)
-                            if syntax::start(&func) <= search_before
-                                && func
-                                    .get_local_name()
-                                    .and_then(|n| n.get_name_token())
-                                    .is_some_and(|token| token.get_text() == root) =>
-                        {
-                            return None;
-                        }
-                        _ => {}
+                let scope = declarations
+                    .entry((function.unit, syntax::start(&block), syntax::end(&block)))
+                    .or_insert_with(|| block_declarations(&block));
+                if let Some(entries) = scope.get(root) {
+                    let visible =
+                        entries.partition_point(|entry| entry.visible_from <= search_before);
+                    if let Some(entry) = entries[..visible].last() {
+                        aliased = Some((entry.target.clone()?, entry.start));
                     }
                 }
             }
@@ -3067,7 +3261,7 @@ fn resolve_captured_path(
             search_before = next_before;
             continue;
         }
-        return (!params.iter().any(|param| param == root)).then_some(current_path);
+        return (!function.params.iter().any(|param| param == root)).then_some(current_path);
     }
     None
 }
@@ -3129,4 +3323,101 @@ fn secret(location: &Location, label: &str) -> Abstract {
         ..Abstract::default()
     }
     .step(location, label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joining_wide_tables_preserves_field_order_and_one_sided_nil() {
+        let mut narrow = Heap::default();
+        narrow.insert((1, FieldKey::Integer(0)), Abstract::object(1));
+        let mut wide = narrow.clone();
+        for i in 0..1024 {
+            wide.insert((1, FieldKey::Integer(i)), Abstract::object(2));
+        }
+        narrow.remove(&(1, FieldKey::Integer(0)));
+        narrow.insert((1, FieldKey::Integer(7)), Abstract::object(3));
+
+        for (mut left, right) in [(wide.clone(), narrow.clone()), (narrow, wide)] {
+            left.merge(right);
+            let mut fields = left.object_fields(1);
+            for i in 0..1024 {
+                let ((_, key), value) = fields.next().unwrap();
+                assert_eq!(key, &FieldKey::Integer(i));
+                if i == 7 {
+                    assert_eq!(value.objects, [2, 3].into());
+                    assert_eq!(value.truthy, Some(true));
+                } else {
+                    assert_eq!(value.objects, [2].into());
+                    assert_eq!(value.truthy, None);
+                }
+            }
+            assert!(fields.next().is_none());
+
+            let mut after = left.clone();
+            after.insert((2, FieldKey::Any), Abstract::object(4));
+            assert!(left.same_through(&after, 1));
+            assert!(!left.same_through(&after, 2));
+        }
+    }
+
+    #[test]
+    fn deferred_registration_with_repeated_local_name_binds_last_initializer() {
+        use crate::{analyzer::LuaUnit, api_doc::extract_api, encoding::Document};
+        let doc = r#"
+            APIDocumentation:AddDocumentationTable({
+                Name = "Testing",
+                Namespace = "C_Test",
+                Functions = {
+                    {
+                        Type = "Function",
+                        Name = "Sink",
+                        SecretArguments = "AllowedWhenUntainted",
+                        Arguments = { { Name = "value", Type = "string" } },
+                    },
+                },
+                Events = {
+                    {
+                        Type = "Event",
+                        Name = "PrivateEvent",
+                        LiteralName = "PRIVATE_EVENT",
+                        SecretPayloads = true,
+                        Payload = { { Name = "secretValue", Type = "string" } },
+                    },
+                    {
+                        Type = "Event",
+                        Name = "SafeEvent",
+                        LiteralName = "SAFE_EVENT",
+                        Payload = { { Name = "plainValue", Type = "string" } },
+                    },
+                },
+            })
+        "#;
+        let api = extract_api("Api.lua", &Document::new(doc.as_bytes().to_vec()));
+        assert!(api.issues.is_empty(), "{:?}", api.issues);
+        let source = r#"
+            local A = CreateFrame("Frame")
+            local B = CreateFrame("Frame")
+            B:RegisterEvent("SAFE_EVENT")
+            B:SetScript("OnEvent", function(_, _, payload)
+                C_Test.Sink(payload)
+            end)
+            function RegisterLater()
+                local receiver, receiver = A, B
+                receiver:RegisterEvent("PRIVATE_EVENT")
+            end
+        "#;
+        let units = vec![LuaUnit::file("Demo.lua".into(), source.as_bytes().to_vec())];
+        let report = analyze_flow(&units, &api.records);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::SecretArgument && f.state == ValueState::Secret),
+            "expected secret finding on frame B, got {:?}",
+            report.findings
+        );
+    }
 }

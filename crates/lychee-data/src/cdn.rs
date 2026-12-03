@@ -10,6 +10,7 @@ use bytes::Bytes;
 use futures::{StreamExt, stream};
 use lychee_core::{read_bounded, reject_symlink_or_reparse};
 use md5::{Digest, Md5};
+use rayon::prelude::*;
 use reqwest::{StatusCode, header};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,7 @@ use std::{
 const CONFIG_MAX: usize = 4 << 20;
 const FULL_INDEX_MAX: usize = 1 << 20;
 const INDEX_MAX: usize = 1 << 30;
+const CACHED_DATA_MAX: usize = 512 << 20;
 const LOOSE_CHUNK_BYTES: usize = 4 << 20;
 const LOOSE_CONCURRENCY: usize = 8;
 /// Regional identity for version and distribution manifests.
@@ -65,7 +67,7 @@ impl Region {
 #[derive(Debug, Clone)]
 struct CachedIndex {
     size: usize,
-    footer: Bytes,
+    layout: Index,
     toc: Bytes,
     full: Option<Bytes>,
 }
@@ -480,17 +482,25 @@ impl Cdn {
             .await
     }
 
-    async fn index_meta(
-        &self,
-        index: Key,
-        prefer_full: bool,
-    ) -> Result<(usize, Index, Bytes, Option<Bytes>)> {
+    async fn index_meta(&self, index: Key, prefer_full: bool) -> Result<CachedIndex> {
         if let Ok(guard) = self.index_cache.lock()
             && let Some(cached) = guard.get(&index)
-            && let Ok(layout) = Index::parse(&cached.footer, index, cached.size)
         {
-            return Ok((cached.size, layout, cached.toc.clone(), cached.full.clone()));
+            return Ok(cached.clone());
         }
+        let cached = self.load_index_meta(index, prefer_full).await?;
+        let ends = cached.toc[..cached.layout.pages * 16].as_chunks::<16>().0;
+        if ends.windows(2).any(|pair| pair[0] >= pair[1]) {
+            self.evict_index(index);
+            return Err(Error::Invalid("CDN index directory order"));
+        }
+        if let Ok(mut guard) = self.index_cache.lock() {
+            guard.insert(index, cached.clone());
+        }
+        Ok(cached)
+    }
+
+    async fn load_index_meta(&self, index: Key, prefer_full: bool) -> Result<CachedIndex> {
         if let Some(full) = self.cached_index_part(index, ".index", FULL_INDEX_MAX)? {
             let size = full.len();
             let footer = full.slice(size.saturating_sub(28)..);
@@ -500,18 +510,12 @@ impl Cdn {
                 let toc_start = layout.pages * layout.page_size;
                 let toc = full.slice(toc_start..toc_start + layout.pages * 24);
                 if Md5::digest(&toc)[..8] == footer[..8] {
-                    if let Ok(mut guard) = self.index_cache.lock() {
-                        guard.insert(
-                            index,
-                            CachedIndex {
-                                size,
-                                footer,
-                                toc: toc.clone(),
-                                full: Some(full.clone()),
-                            },
-                        );
-                    }
-                    return Ok((size, layout, toc, Some(full)));
+                    return Ok(CachedIndex {
+                        size,
+                        layout,
+                        toc,
+                        full: Some(full),
+                    });
                 }
             }
             self.cache_remove("index", index, ".index");
@@ -529,18 +533,12 @@ impl Cdn {
                 && toc.len() == layout.pages * 24
                 && Md5::digest(&toc)[..8] == footer[..8]
             {
-                if let Ok(mut guard) = self.index_cache.lock() {
-                    guard.insert(
-                        index,
-                        CachedIndex {
-                            size,
-                            footer: footer.clone(),
-                            toc: toc.clone(),
-                            full: None,
-                        },
-                    );
-                }
-                return Ok((size, layout, toc, None));
+                return Ok(CachedIndex {
+                    size,
+                    layout,
+                    toc,
+                    full: None,
+                });
             }
             self.cache_remove("index", index, ".meta");
             self.cache_remove("index", index, ".toc");
@@ -555,7 +553,12 @@ impl Cdn {
                     let footer = full.slice(size - 28..size);
                     let layout = Index::parse(&footer, index, size)?;
                     if layout.pages == 0 {
-                        return Ok((size, layout, Bytes::new(), None));
+                        return Ok(CachedIndex {
+                            size,
+                            layout,
+                            toc: Bytes::new(),
+                            full: None,
+                        });
                     }
                     let toc_start = layout.pages * layout.page_size;
                     let toc = full.slice(toc_start..toc_start + layout.pages * 24);
@@ -563,18 +566,12 @@ impl Cdn {
                         return Err(Error::Invalid("CDN index directory checksum"));
                     }
                     self.cache_write("index", index, ".index", &full);
-                    if let Ok(mut guard) = self.index_cache.lock() {
-                        guard.insert(
-                            index,
-                            CachedIndex {
-                                size,
-                                footer,
-                                toc: toc.clone(),
-                                full: Some(full.clone()),
-                            },
-                        );
-                    }
-                    return Ok((size, layout, toc, Some(full)));
+                    return Ok(CachedIndex {
+                        size,
+                        layout,
+                        toc,
+                        full: Some(full),
+                    });
                 }
                 Err(Error::Limit(_)) => {}
                 Err(error) => return Err(error),
@@ -588,7 +585,12 @@ impl Cdn {
         let (footer, _) = self.range(index, suffix, size - 28, 28, Some(size)).await?;
         let layout = Index::parse(&footer, index, size)?;
         if layout.pages == 0 {
-            return Ok((size, layout, Bytes::new(), None));
+            return Ok(CachedIndex {
+                size,
+                layout,
+                toc: Bytes::new(),
+                full: None,
+            });
         }
         let (toc, _) = self
             .range(
@@ -607,29 +609,24 @@ impl Cdn {
         meta.extend_from_slice(&footer);
         self.cache_write("index", index, ".meta", &meta);
         self.cache_write("index", index, ".toc", &toc);
-        if let Ok(mut guard) = self.index_cache.lock() {
-            guard.insert(
-                index,
-                CachedIndex {
-                    size,
-                    footer,
-                    toc: toc.clone(),
-                    full: None,
-                },
-            );
-        }
-        Ok((size, layout, toc, None))
+        Ok(CachedIndex {
+            size,
+            layout,
+            toc,
+            full: None,
+        })
     }
 
     async fn locate(&self, key: Key, index: Key, object: Option<Key>) -> Result<Option<Span>> {
         let suffix = ".index";
-        let (size, layout, toc, full) = self.index_meta(index, object.is_some()).await?;
+        let CachedIndex {
+            size,
+            layout,
+            toc,
+            full,
+        } = self.index_meta(index, object.is_some()).await?;
         let (ends, hashes) = toc.split_at(layout.pages * 16);
         let ends = ends.as_chunks::<16>().0;
-        if ends.windows(2).any(|pair| pair[0] >= pair[1]) {
-            self.evict_index(index);
-            return Err(Error::Invalid("CDN index directory order"));
-        }
         let page_idx = ends.partition_point(|end| end < &key);
         if page_idx == layout.pages {
             return Ok(None);
@@ -816,6 +813,7 @@ struct Span {
     offset: usize,
     size: usize,
 }
+#[derive(Debug, Clone, Copy)]
 struct Index {
     pages: usize,
     page_size: usize,
@@ -920,6 +918,7 @@ pub fn collect_cached_build_keys(
     build_key: Key,
     cdn_key: Key,
 ) -> Result<BTreeSet<PathBuf>> {
+    cache_metadata(dir)?;
     for class in ["config", "index", "data"] {
         match cache_metadata(&dir.join(class)) {
             Ok(_) => (),
@@ -927,100 +926,248 @@ pub fn collect_cached_build_keys(
             Err(e) => return Err(e),
         }
     }
-    let mut keep = BTreeSet::new();
-    let mut config = |key| -> Result<Bytes> {
-        let path = blob_path("config", key, "");
-        let bytes = read_cache_blob(dir, &path, CONFIG_MAX)?;
-        checked_config(&bytes, key)?;
-        keep.insert(path);
-        Ok(bytes)
-    };
-    let build_bytes = config(build_key)?;
-    let cdn_bytes = config(cdn_key)?;
-    let build = BuildConfig::parse(&build_bytes)?;
-    let mut indexes = BTreeSet::new();
-    for (field, value) in config_fields(&cdn_bytes)? {
-        if matches!(
-            field.trim_start_matches("patch-"),
-            "archives" | "archive-group" | "file-index"
-        ) {
-            for word in value.split_whitespace() {
-                indexes.insert(hex::<16>(word)?);
+    let mut inventory = CachedBuildInventory::default();
+    for class in ["index", "data"] {
+        let mut dirs = vec![PathBuf::from(class)];
+        while let Some(path) = dirs.pop() {
+            let entries = match fs::read_dir(dir.join(&path)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            for entry in entries {
+                let entry = entry?;
+                let metadata = cache_metadata(&entry.path())?;
+                let name = entry.file_name();
+                let relative = path.join(&name);
+                inventory.record(&relative, metadata.is_file().then_some(metadata.len()));
+                if metadata.is_dir()
+                    && path.components().count() < 3
+                    && name.to_str().is_some_and(|n| hex::<1>(n).is_ok())
+                {
+                    dirs.push(relative);
+                }
             }
         }
     }
-
-    let mut index_parts = BTreeMap::<Key, BTreeMap<String, PathBuf>>::new();
-    visit_cached_blobs(dir, "index", |key, suffix, path| {
-        let page = suffix
-            .strip_prefix(".p")
-            .is_some_and(|n| n.parse::<usize>().is_ok());
-        if indexes.contains(&key) && (page || matches!(suffix, ".index" | ".meta" | ".toc")) {
-            index_parts
-                .entry(key)
-                .or_default()
-                .insert(suffix.to_owned(), path);
-        }
-    })?;
-    for (key, parts) in index_parts {
-        verify_cached_index(dir, key, &parts)?;
-        keep.extend(parts.into_values());
-    }
-    let mut data = BTreeMap::new();
-    let has_data = visit_cached_blobs(dir, "data", |key, suffix, path| {
-        if suffix.is_empty() {
-            data.insert(key, path);
-        }
-    })?;
-    let mut retained = BTreeMap::new();
-    let mut retain = |key| {
-        if let Some(path) = data.remove(&key) {
-            retained.insert(key, path);
-        }
-    };
-    for key in indexes {
-        retain(key);
-    }
-    for field in config_fields(&build_bytes)?.values() {
-        for word in field.split_whitespace() {
-            if let Ok(key) = hex::<16>(word) {
-                retain(key);
-            }
-        }
-    }
-    if has_data {
-        let encoded = read_cache_blob(dir, &blob_path("data", build.encoding_key, ""), 512 << 20)?;
-        crate::casc::visit_build_keys(&build, encoded, retain)?;
-    }
-    for (key, path) in retained {
-        if key != build.encoding_key {
-            let bytes = read_cache_blob(dir, &path, 512 << 20)?;
-            verify_cached_data(key, &bytes)?;
-            // A chunked object's key covers only its header. A zero frame digest
-            // permits decoding, but cannot authenticate the payload before deletion.
-            let header = u32::from_be_bytes(array(&bytes, 4)?) as usize;
-            if header != 0
-                && bytes[12..header]
-                    .as_chunks::<24>()
-                    .0
-                    .iter()
-                    .any(|frame| frame[8..] == [0; 16])
-            {
-                return Err(Error::Unsupported(
-                    "pruning cached BLTE frames without checksums",
-                ));
-            }
-        }
-        keep.insert(path);
-    }
-    Ok(keep)
+    inventory.verify_build(build_key, cdn_key, |rel| checked_cache_path(dir, rel))?;
+    Ok(inventory.into_retained())
 }
 
-fn verify_cached_index(dir: &Path, key: Key, parts: &BTreeMap<String, PathBuf>) -> Result<()> {
+/// Reachability and verification shared by pinned builds within one locked cache scan.
+#[derive(Default)]
+pub struct CachedBuildInventory {
+    data: BTreeMap<Key, (PathBuf, u64)>,
+    index_parts: BTreeMap<Key, BTreeMap<String, PathBuf>>,
+    configs: BTreeMap<Key, Bytes>,
+    encodings: BTreeSet<(Key, Key, usize)>,
+    retained: BTreeSet<PathBuf>,
+    has_data: bool,
+}
+
+impl CachedBuildInventory {
+    /// Record an entry relative to the CDN cache, including directories in the data class.
+    pub fn record(&mut self, relative: &Path, file_bytes: Option<u64>) {
+        let mut parts = relative.iter();
+        let Some(class) = parts.next().and_then(|s| s.to_str()) else {
+            return;
+        };
+        self.has_data |= class == "data" && parts.clone().next().is_some();
+        let Some(bytes) = file_bytes else { return };
+        if !matches!(class, "data" | "index") {
+            return;
+        }
+        let (Some(first), Some(second), Some(name), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return;
+        };
+        let Some((digest, suffix)) = name.to_str().and_then(|name| name.split_at_checked(32))
+        else {
+            return;
+        };
+        let Ok(key) = hex::<16>(digest) else { return };
+        #[cfg(windows)]
+        let matches = first.eq_ignore_ascii_case(std::ffi::OsStr::new(&digest[..2]))
+            && second.eq_ignore_ascii_case(std::ffi::OsStr::new(&digest[2..4]));
+        #[cfg(not(windows))]
+        let matches = first == &digest[..2]
+            && second == &digest[2..4]
+            && !digest.bytes().any(|c| c.is_ascii_uppercase());
+        if !matches {
+            return;
+        }
+        #[cfg(windows)]
+        let suffix = &*suffix.to_ascii_lowercase();
+        match class {
+            "data" if suffix.is_empty() => {
+                self.data.insert(key, (relative.to_owned(), bytes));
+            }
+            "index"
+                if matches!(suffix, ".index" | ".meta" | ".toc")
+                    || suffix
+                        .strip_prefix(".p")
+                        .is_some_and(|n| n.parse::<usize>().is_ok()) =>
+            {
+                self.index_parts
+                    .entry(key)
+                    .or_default()
+                    .insert(suffix.to_owned(), relative.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    fn config(&mut self, key: Key, read: &impl Fn(&Path, usize) -> Result<Bytes>) -> Result<Bytes> {
+        if let Some(bytes) = self.configs.get(&key) {
+            return Ok(bytes.clone());
+        }
+        let path = blob_path("config", key, "");
+        let bytes = read(&path, CONFIG_MAX)?;
+        checked_config(&bytes, key)?;
+        self.retained.insert(path);
+        self.configs.insert(key, bytes.clone());
+        Ok(bytes)
+    }
+
+    /// Authenticate one build's configs and reachable local objects before any deletion.
+    /// Resolve relative paths against the same link-checked inventory for every build.
+    /// Returns whether this build's encoding was required and verified. Discard the
+    /// inventory on error.
+    pub fn verify_build(
+        &mut self,
+        build_key: Key,
+        cdn_key: Key,
+        resolve: impl Fn(&Path) -> Result<PathBuf> + Sync,
+    ) -> Result<bool> {
+        let read = |relative: &Path, limit| read_cache_file(&resolve(relative)?, limit);
+        let build_bytes = self.config(build_key, &read)?;
+        let cdn_bytes = self.config(cdn_key, &read)?;
+        let build = BuildConfig::parse(&build_bytes)?;
+        let mut indexes = BTreeSet::new();
+        for (field, value) in config_fields(&cdn_bytes)? {
+            if matches!(
+                field.trim_start_matches("patch-"),
+                "archives" | "archive-group" | "file-index"
+            ) {
+                for word in value.split_whitespace() {
+                    indexes.insert(hex::<16>(word)?);
+                }
+            }
+        }
+        for key in &indexes {
+            if let Some(parts) = self.index_parts.remove(key) {
+                verify_cached_index(*key, &parts, &read)?;
+                self.retained.extend(parts.into_values());
+            }
+        }
+        let encoding_path = self.data.get(&build.encoding_key).map(|(p, _)| p.clone());
+        let mut pending = BTreeMap::new();
+        let mut retain = |key| {
+            if key != build.encoding_key
+                && let Some(path) = self.data.remove(&key)
+            {
+                pending.insert(key, path);
+            }
+        };
+        for key in indexes {
+            retain(key);
+        }
+        for field in config_fields(&build_bytes)?.values() {
+            for word in field.split_whitespace() {
+                if let Ok(key) = hex::<16>(word) {
+                    retain(key);
+                }
+            }
+        }
+        // All three declarations participate in authentication. A different claimed
+        // content digest or decoded size must still fail even if the encoding key was seen.
+        if self.has_data
+            && self.encodings.insert((
+                build.encoding_key,
+                build.encoding_content,
+                build.encoding_bytes,
+            ))
+        {
+            let Some(path) = encoding_path else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "missing cached encoding object {}",
+                        blob_path("data", build.encoding_key, "").display()
+                    ),
+                )
+                .into());
+            };
+            let encoded = read(&path, CACHED_DATA_MAX)?;
+            crate::casc::visit_build_keys(&build, encoded, retain)?;
+            self.retained.insert(path);
+        }
+        let pending: Vec<_> = pending.into_iter().collect();
+        let mut remaining = pending.as_slice();
+        // Bound concurrent file buffers by the same byte budget as a single cache object.
+        while !remaining.is_empty() {
+            let mut budget = CACHED_DATA_MAX as u64;
+            let count = remaining
+                .iter()
+                .take_while(|(_, (_, bytes))| {
+                    if let Some(left) = budget.checked_sub(*bytes) {
+                        budget = left;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .count()
+                .max(1);
+            let (batch, rest) = remaining.split_at(count);
+            if let Some(error) = batch.par_iter().find_map_first(|(key, (path, _))| {
+                read(path, CACHED_DATA_MAX)
+                    .and_then(|bytes| verify_prunable_data(*key, &bytes))
+                    .err()
+            }) {
+                return Err(error);
+            }
+            remaining = rest;
+        }
+        self.retained
+            .extend(pending.into_iter().map(|(_, (path, _))| path));
+        Ok(self.has_data)
+    }
+
+    /// Return the reachable relative paths after every registered build has verified.
+    pub fn into_retained(self) -> BTreeSet<PathBuf> {
+        self.retained
+    }
+}
+
+fn verify_prunable_data(key: Key, bytes: &[u8]) -> Result<()> {
+    verify_cached_data(key, bytes)?;
+    // A chunked object's key covers only its header. A zero frame digest
+    // permits decoding, but cannot authenticate the payload before deletion.
+    let header = u32::from_be_bytes(array(bytes, 4)?) as usize;
+    if header != 0
+        && bytes[12..header]
+            .as_chunks::<24>()
+            .0
+            .iter()
+            .any(|frame| frame[8..] == [0; 16])
+    {
+        return Err(Error::Unsupported(
+            "pruning cached BLTE frames without checksums",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_cached_index(
+    key: Key,
+    parts: &BTreeMap<String, PathBuf>,
+    read_blob: &impl Fn(&Path, usize) -> Result<Bytes>,
+) -> Result<()> {
     let read = |suffix: &str, limit| {
         parts
             .get(suffix)
-            .map(|path| read_cache_blob(dir, path, limit))
+            .map(|path| read_blob(path, limit))
             .transpose()
     };
     let full = read(".index", FULL_INDEX_MAX)?;
@@ -1067,7 +1214,7 @@ fn verify_cached_index(dir: &Path, key: Key, parts: &BTreeMap<String, PathBuf>) 
     }
     for (suffix, path) in parts {
         if let Some(page) = suffix.strip_prefix(".p").and_then(|n| n.parse().ok()) {
-            check_page(page, &read_cache_blob(dir, path, layout.page_size)?)?;
+            check_page(page, &read_blob(path, layout.page_size)?)?;
         }
     }
     Ok(())
@@ -1096,57 +1243,16 @@ fn checked_cache_path(dir: &Path, relative: &Path) -> Result<PathBuf> {
 }
 
 fn read_cache_blob(dir: &Path, relative: &Path, limit: usize) -> Result<Bytes> {
-    let path = checked_cache_path(dir, relative)?;
-    read_bounded(&path, limit)
+    read_cache_file(&checked_cache_path(dir, relative)?, limit)
+}
+
+fn read_cache_file(path: &Path, limit: usize) -> Result<Bytes> {
+    read_bounded(path, limit)
         .map(Bytes::from)
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::InvalidData => Error::Limit("CDN cache object size"),
             _ => e.into(),
         })
-}
-
-fn visit_cached_blobs(
-    dir: &Path,
-    class: &str,
-    mut visit: impl FnMut(Key, &str, PathBuf),
-) -> Result<bool> {
-    let mut nonempty = false;
-    let mut dirs = vec![PathBuf::from(class)];
-    while let Some(path) = dirs.pop() {
-        let entries = match fs::read_dir(dir.join(&path)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            result => result?,
-        };
-        for entry in entries {
-            let entry = entry?;
-            nonempty = true;
-            let metadata = cache_metadata(&entry.path())?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let ty = metadata.file_type();
-            let relative = path.join(name);
-            if ty.is_dir() && path.components().count() < 3 && hex::<1>(name).is_ok() {
-                dirs.push(relative);
-            } else if ty.is_file()
-                && let Some((digest, suffix)) = name.split_at_checked(32)
-                && let Ok(key) = hex::<16>(digest)
-            {
-                let expected = blob_path(class, key, suffix);
-                #[cfg(windows)]
-                let matches = relative
-                    .as_os_str()
-                    .eq_ignore_ascii_case(expected.as_os_str());
-                #[cfg(not(windows))]
-                let matches = relative == expected;
-                if matches {
-                    #[cfg(windows)]
-                    let suffix = &suffix.to_ascii_lowercase();
-                    visit(key, suffix, relative);
-                }
-            }
-        }
-    }
-    Ok(nonempty)
 }
 
 async fn manifest_document(
@@ -1346,6 +1452,45 @@ mod tests {
         assert_eq!(fetched, encoded);
     }
 
+    #[tokio::test]
+    async fn unordered_index_directory_is_rejected_and_evicted_on_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = b"archives =\n";
+        let cdn_key = Md5::digest(config).into();
+        seed(dir.path(), "config", cdn_key, "", config);
+        let info = BuildInfo {
+            product: "wow".into(),
+            region: "us".into(),
+            version: String::new(),
+            build_key: [0; 16],
+            cdn_key,
+            cdn_path: "tpr/wow".into(),
+            cdn_hosts: vec!["127.0.0.1".into()],
+            default_locale: None,
+        };
+        let cdn = Cdn::open_with_cache(info, Some(dir.path().to_owned()))
+            .await
+            .unwrap();
+        let mut index = vec![0u8; 2 * 4096 + 48 + 28];
+        let (payload, footer) = index.split_at_mut(2 * 4096 + 48);
+        let toc = &mut payload[2 * 4096..];
+        toc[..16].fill(2);
+        toc[16..32].fill(1);
+        footer[..8].copy_from_slice(&Md5::digest(toc)[..8]);
+        footer[8..16].copy_from_slice(&[1, 0, 0, 4, 4, 4, 16, 8]);
+        footer[16..20].copy_from_slice(&171u32.to_le_bytes());
+        let mut guard = [0; 20];
+        guard[..12].copy_from_slice(&footer[8..20]);
+        footer[20..].copy_from_slice(&Md5::digest(guard)[..8]);
+        let key = Md5::digest(footer).into();
+        let path = seed(dir.path(), "index", key, ".index", &index);
+        assert!(matches!(
+            cdn.locate([1; 16], key, Some(key)).await,
+            Err(Error::Invalid("CDN index directory order"))
+        ));
+        assert!(!dir.path().join(path).exists());
+    }
+
     fn seed(dir: &Path, class: &str, key: Key, suffix: &str, bytes: &[u8]) -> PathBuf {
         let path = blob_path(class, key, suffix);
         let file = dir.join(&path);
@@ -1478,6 +1623,30 @@ mod tests {
             collect_cached_build_keys(dir, build_key, cdn_key).unwrap(),
             expected
         );
+        for conflicting in [
+            build.replace(&hex_string(&Md5::digest(&enc)), &hex_string(&[0; 16])),
+            build.replace(
+                &format!("encoding-size = {}", enc.len()),
+                "encoding-size = 1",
+            ),
+        ] {
+            let mut inventory = CachedBuildInventory::default();
+            for path in &expected {
+                inventory.record(path, Some(dir.join(path).metadata().unwrap().len()));
+            }
+            assert!(
+                inventory
+                    .verify_build(build_key, cdn_key, |rel| checked_cache_path(dir, rel))
+                    .unwrap()
+            );
+            let other = Md5::digest(&conflicting).into();
+            seed(dir, "config", other, "", conflicting.as_bytes());
+            assert!(
+                inventory
+                    .verify_build(other, cdn_key, |rel| checked_cache_path(dir, rel))
+                    .is_err()
+            );
+        }
         for (key, suffix, bytes) in [
             (index, ".meta", meta.as_slice()),
             (index, ".toc", toc),

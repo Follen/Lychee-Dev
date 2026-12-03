@@ -4,7 +4,7 @@ use std::{
     fmt::Write,
     ops::Range,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use emmylua_code_analysis::{
@@ -13,13 +13,13 @@ use emmylua_code_analysis::{
 };
 use emmylua_parser::{
     LuaAstNode, LuaAstToken, LuaBlock, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaFuncStat,
-    LuaLocalFuncStat, LuaLocalName, LuaStat,
+    LuaLocalFuncStat, LuaLocalName, LuaStat, LuaSyntaxTree,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    api_doc::{ApiRecord, export_api_definitions, is_lua_name},
+    api_doc::{ApiRecord, ApiUses, analysis_definitions, export_api_definitions, is_lua_name},
     encoding::{Document, EncodingWarning},
     syntax,
     xml::Frame,
@@ -169,7 +169,14 @@ impl Analysis {
 
 /// Scan Lua declarations, calls, events, hooks, mixins and parser errors.
 pub fn scan_lua(path: &str, doc: &Document) -> LuaFacts {
-    scan(path, doc, &[], None, false)
+    scan(
+        path,
+        doc,
+        &[],
+        None,
+        false,
+        syntax::parse(doc.text()).as_ref(),
+    )
 }
 
 fn bindings(
@@ -280,17 +287,18 @@ fn scan(
     lines: &[usize],
     handler: Option<&str>,
     collect_guards: bool,
+    tree: Result<&LuaSyntaxTree, &usize>,
 ) -> LuaFacts {
     let location = |offset| source_location(path, doc, lines, offset);
     let mut output = LuaFacts {
         encoding: doc.warning(),
         ..LuaFacts::default()
     };
-    let tree = match syntax::parse(doc.text()) {
+    let tree = match tree {
         Ok(tree) => tree,
         Err(offset) => {
             output.diagnostics.push(Diagnostic {
-                location: location(offset),
+                location: location(*offset),
                 code: "syntax-limit".into(),
                 message: syntax::COMPLEXITY_LIMIT.into(),
                 severity: Some(1),
@@ -618,10 +626,84 @@ pub enum GlobalsMode {
     Strict,
 }
 
+/// Decoded addon units and their original (pre-rewrite) syntax trees in load order.
+pub struct ParsedLua<'a> {
+    units: &'a [LuaUnit],
+    docs: Vec<Document>,
+    trees: Vec<Result<LuaSyntaxTree, usize>>,
+}
+
+impl<'a> ParsedLua<'a> {
+    pub fn new(units: &'a [LuaUnit]) -> Self {
+        let docs: Vec<_> = units
+            .iter()
+            .map(|unit| Document::new(unit.bytes.clone()))
+            .collect();
+        let trees = docs.iter().map(|doc| syntax::parse(doc.text())).collect();
+        Self { units, docs, trees }
+    }
+
+    pub fn referenced_names(&self, frames: &[Frame]) -> BTreeSet<String> {
+        collect_referenced_idents(&self.trees, frames)
+    }
+
+    fn unit_facts(&self, index: usize) -> LuaFacts {
+        let unit = &self.units[index];
+        scan(
+            &unit.path,
+            &self.docs[index],
+            &unit.inline_lines,
+            unit.handler.as_deref(),
+            true,
+            self.trees[index].as_ref(),
+        )
+    }
+
+    pub fn check_load_order(&self, include: impl Fn(&LuaUnit) -> bool) -> Vec<LoadOrderIssue> {
+        check_parsed_load_order(self, include)
+    }
+}
+
+/// Original declarations, relationships and guards for a standalone or inline load unit.
+pub fn scan_unit_facts(unit: &LuaUnit) -> LuaFacts {
+    let doc = Document::new(unit.bytes.clone());
+    scan(
+        &unit.path,
+        &doc,
+        &unit.inline_lines,
+        unit.handler.as_deref(),
+        true,
+        syntax::parse(doc.text()).as_ref(),
+    )
+}
+
+/// Immutable API records and the complete EmmyLua definitions generated from them.
+#[derive(Debug, Default)]
+pub struct PreparedApi {
+    records: Vec<ApiRecord>,
+    definitions: OnceLock<String>,
+}
+
+impl PreparedApi {
+    pub fn new(records: Vec<ApiRecord>) -> Self {
+        Self {
+            records,
+            definitions: OnceLock::new(),
+        }
+    }
+
+    pub fn records(&self) -> &[ApiRecord] {
+        &self.records
+    }
+}
+
+/// Original source uses whose declarations belong to this addon's load closure.
+pub type AddonBindings = BTreeMap<Location, BTreeSet<String>>;
+
 /// Analyze addon units against a snapshot in an in-memory workspace.
 #[derive(Debug, Default)]
 pub struct WowLuaAnalyzer {
-    api: Vec<ApiRecord>,
+    api: Arc<PreparedApi>,
     frames: Vec<Frame>,
     env: GlobalEnv,
     globals_mode: GlobalsMode,
@@ -635,6 +717,11 @@ impl WowLuaAnalyzer {
 
     /// Prepare an analyzer with additional snapshot and addon globals.
     pub fn with_environment(api: Vec<ApiRecord>, frames: Vec<Frame>, env: GlobalEnv) -> Self {
+        Self::with_prepared_api(Arc::new(PreparedApi::new(api)), frames, env)
+    }
+
+    /// Share an immutable API across independent semantic workspaces.
+    pub fn with_prepared_api(api: Arc<PreparedApi>, frames: Vec<Frame>, env: GlobalEnv) -> Self {
         Self {
             api,
             frames,
@@ -658,17 +745,37 @@ impl WowLuaAnalyzer {
         &self.env
     }
 
+    /// Recover ownership of the environment after compiling the addon.
+    pub fn into_environment(self) -> GlobalEnv {
+        self.env
+    }
+
     /// Run the parser and EmmyLua in virtual files without writing a workspace.
     pub fn analyze(&self, units: &[LuaUnit]) -> Analysis {
-        let docs: Vec<_> = units
-            .iter()
-            .map(|unit| Document::new(unit.bytes.clone()))
-            .collect();
+        let parsed = ParsedLua::new(units);
+        let referenced = parsed.referenced_names(&self.frames);
+        self.analyze_parsed(&parsed, &referenced, None).0
+    }
+
+    /// Full analysis renders hover records. A binding filter requests only the matching
+    /// addon-defined uses needed to check API shadowing, alongside the same facts and diagnostics.
+    pub fn analyze_parsed(
+        &self,
+        parsed: &ParsedLua<'_>,
+        referenced: &BTreeSet<String>,
+        binding_filter: Option<&dyn Fn(&str) -> bool>,
+    ) -> (Analysis, AddonBindings) {
+        let mut bindings = AddonBindings::new();
+        let units = parsed.units;
+        if units.is_empty() {
+            return (Analysis::default(), bindings);
+        }
+        let addon_paths: BTreeSet<_> = units.iter().map(|u| u.path.as_str()).collect();
+        let docs = &parsed.docs;
         let mut output = Analysis::default();
         let mut engine = EmmyLuaAnalysis::new();
         let mut config = Emmyrc::default();
         config.runtime.version = EmmyrcLuaVersion::Lua51;
-        let referenced = collect_referenced_idents(&docs, &self.frames);
         config
             .diagnostics
             .globals
@@ -681,60 +788,46 @@ impl WowLuaAnalyzer {
             },
         );
         use DiagnosticCode as D;
-        config.diagnostics.disable = vec![
-            D::NeedCheckNil,
-            D::CallNonCallable,
-            D::UnnecessaryIf,
-            D::UnnecessaryAssert,
-            D::RedefinedLocal,
-            D::PreferredLocalAlias,
-            D::AccessInvisible,
-            D::AssignTypeMismatch,
-            D::ReturnTypeMismatch,
-            D::MissingReturn,
-            D::MissingReturnValue,
-            D::RedundantReturnValue,
-            D::UnreachableCode,
-            D::Unused,
-            D::DiscardReturns,
-            D::InjectField,
-            D::GlobalInNonModule,
-            D::UndefinedField,
-            D::ParamTypeMismatch,
-            D::MissingParameter,
-            D::RedundantParameter,
-            D::CastTypeMismatch,
-            D::DuplicateSetField,
-            D::DuplicateIndex,
-            D::UnbalancedAssignments,
-            D::InvertIf,
-            D::ReadOnly,
-            D::DocSyntaxError,
-            D::AnnotationUsageError,
-            D::UndefinedDocParam,
-            D::DuplicateDocField,
-            D::CircleDocClass,
-            D::DuplicateType,
-            D::TypeNotFound,
-            D::MissingFields,
-            D::MissingTypeArgument,
-            D::GenericConstraintMismatch,
-            D::InconsistentTypeAccessModifier,
-            D::UnresolvedRequire,
-            D::RequireModuleNotVisible,
-            D::DuplicateRequire,
-            D::AttributeParamTypeMismatch,
-            D::AttributeMissingParameter,
-            D::AttributeRedundantParameter,
-        ];
+        config.diagnostics.disable = D::all()
+            .iter()
+            .copied()
+            .filter(|code| {
+                !matches!(
+                    code,
+                    D::UndefinedGlobal | D::SyntaxError | D::EnumValueMismatch
+                )
+            })
+            .collect();
         engine.update_config(Arc::new(config));
         engine.init_std_lib(None);
         let root = std::env::temp_dir().join("lycheedev-virtual");
         engine.add_main_workspace(root.clone());
-        let mut defs = export_api_definitions(&self.api);
+        let api = self.api.records();
+        let mut extra_defs = String::new();
         self.env
-            .append_definitions(&self.api, &referenced, &mut defs);
-        let sources = semantic_sources(units, &docs, &self.frames, &self.api, &self.env, &mut defs);
+            .append_definitions(api, referenced, &mut extra_defs);
+        let mut sources = semantic_sources(parsed, &self.frames, api, &self.env, &mut extra_defs);
+        let mut defs = if binding_filter.is_some() {
+            let uses = ApiUses::new(
+                docs.iter()
+                    .map(Document::text)
+                    .chain(
+                        units
+                            .iter()
+                            .flat_map(|unit| unit.owner.iter().chain(&unit.handler))
+                            .map(String::as_str),
+                    )
+                    .chain([extra_defs.as_str()]),
+                referenced,
+            );
+            analysis_definitions(api, &uses)
+        } else {
+            self.api
+                .definitions
+                .get_or_init(|| export_api_definitions(api))
+                .clone()
+        };
+        defs.push_str(&extra_defs);
         let mut ids = HashMap::new();
         let api_id = engine.update_file_by_path(&root.join("api.d.lua"), Some(defs));
         let paths: Vec<PathBuf> = (0..units.len())
@@ -742,7 +835,7 @@ impl WowLuaAnalyzer {
             .collect();
         let ordered_ids = paths
             .iter()
-            .zip(&sources)
+            .zip(&mut sources)
             .enumerate()
             .filter_map(|(index, (path, source))| {
                 let uri = file_path_to_uri(path)?;
@@ -750,34 +843,16 @@ impl WowLuaAnalyzer {
                     .compilation
                     .get_db_mut()
                     .get_vfs_mut()
-                    .set_file_content(&uri, Some(source.text.clone()));
+                    .set_file_content(&uri, Some(std::mem::take(&mut source.text)));
                 ids.insert(id, index);
                 Some(id)
             })
             .collect();
         engine.compilation.update_index(ordered_ids);
-        let api_locations: BTreeMap<_, _> = self
-            .api
-            .iter()
-            .map(|api| {
-                (
-                    api.name.as_str(),
-                    Location {
-                        path: api.path.clone(),
-                        line: api.line,
-                        byte: None,
-                    },
-                )
-            })
-            .collect();
-        for (index, (unit, doc)) in units.iter().zip(&docs).enumerate() {
-            let mut facts = scan(
-                &unit.path,
-                doc,
-                &unit.inline_lines,
-                unit.handler.as_deref(),
-                true,
-            );
+        let api_locations: BTreeMap<_, _> =
+            api.iter().map(|api| (api.name.as_str(), api)).collect();
+        for (index, (unit, doc)) in units.iter().zip(docs).enumerate() {
+            let mut facts = parsed.unit_facts(index);
 
             let Some(id) = file_path_to_uri(&paths[index]).and_then(|uri| engine.get_file_id(&uri))
             else {
@@ -843,6 +918,12 @@ impl WowLuaAnalyzer {
                     }),
                 });
             }
+            let undefined_lines: BTreeSet<_> = facts
+                .diagnostics
+                .iter()
+                .filter(|diag| diag.code == "undefined-global")
+                .map(|diag| diag.location.line)
+                .collect();
             let mut resolved_calls = BTreeSet::new();
             for expr in model.get_root().descendants::<LuaExpr>() {
                 let Some(name) = (match &expr {
@@ -855,15 +936,32 @@ impl WowLuaAnalyzer {
                 if sources[index].generated(offset) {
                     continue;
                 }
+                let location = location_at(offset);
+                let want_binding = binding_filter.is_some_and(|filter| filter(&name));
+                if binding_filter.is_some()
+                    && !want_binding
+                    && !undefined_lines.contains(&location.line)
+                {
+                    continue;
+                }
                 let Some(info) = model.get_semantic_info(expr.syntax().clone().into()) else {
                     continue;
                 };
-                let resolved = info.semantic_decl.is_some();
-                let location = location_at(offset);
+                if info.semantic_decl.is_some() && undefined_lines.contains(&location.line) {
+                    resolved_calls.insert((location.line, name.clone()));
+                }
+                if binding_filter.is_some() && !want_binding {
+                    continue;
+                }
                 let definition = info.semantic_decl.and_then(|decl| {
                     let (fid, offset) = declaration_offset(decl)?;
                     if Some(fid) == api_id {
-                        return api_locations.get(name.as_str()).cloned();
+                        let api = api_locations.get(name.as_str())?;
+                        return Some(Location {
+                            path: api.path.clone(),
+                            line: api.line,
+                            byte: None,
+                        });
                     }
                     let target = *ids.get(&fid)?;
                     let target_unit = &units[target];
@@ -874,29 +972,44 @@ impl WowLuaAnalyzer {
                         sources[target].original(offset),
                     ))
                 });
-                if resolved {
-                    resolved_calls.insert((location.line, name.clone()));
+                if binding_filter.is_some() {
+                    if definition.is_some_and(|loc| addon_paths.contains(loc.path.as_str())) {
+                        bindings.entry(location).or_default().insert(name);
+                    }
+                } else {
+                    output.symbols.push(SymbolInfo {
+                        name,
+                        location,
+                        definition,
+                        type_display: humanize_type(model.get_db(), &info.typ, RenderLevel::Brief),
+                    });
                 }
-                output.symbols.push(SymbolInfo {
-                    name,
-                    location,
-                    definition,
-                    type_display: humanize_type(model.get_db(), &info.typ, RenderLevel::Brief),
-                });
             }
             for decl in model.get_root().descendants::<LuaLocalName>() {
                 if let Some(token) = decl.get_name_token()
+                    && binding_filter.is_none_or(|filter| filter(token.get_text()))
                     && let Some(info) = model.get_semantic_info(token.syntax().clone().into())
                     && !sources[index].generated(syntax::start(&decl))
                 {
                     let location =
                         location_at(u32::from(token.syntax().text_range().start()) as usize);
-                    output.symbols.push(SymbolInfo {
-                        name: token.get_text().into(),
-                        definition: Some(location.clone()),
-                        location,
-                        type_display: humanize_type(model.get_db(), &info.typ, RenderLevel::Brief),
-                    });
+                    if binding_filter.is_some() {
+                        bindings
+                            .entry(location)
+                            .or_default()
+                            .insert(token.get_text().into());
+                    } else {
+                        output.symbols.push(SymbolInfo {
+                            name: token.get_text().into(),
+                            definition: Some(location.clone()),
+                            location,
+                            type_display: humanize_type(
+                                model.get_db(),
+                                &info.typ,
+                                RenderLevel::Brief,
+                            ),
+                        });
+                    }
                 }
             }
             output.unresolved.extend(
@@ -907,20 +1020,20 @@ impl WowLuaAnalyzer {
                         edge.confidence == Confidence::Ambiguous
                             || (edge.kind == RelationshipKind::Call
                                 && !resolved_calls.contains(&(edge.location.line, edge.to.clone()))
-                                && facts.diagnostics.iter().any(|diag| {
-                                    diag.location.line == edge.location.line
-                                        && diag.code == "undefined-global"
-                                }))
+                                && undefined_lines.contains(&edge.location.line))
                     })
                     .cloned(),
             );
             output.facts.push(facts);
         }
-        output
+        (output, bindings)
     }
 }
 
-fn collect_referenced_idents(docs: &[Document], frames: &[Frame]) -> BTreeSet<String> {
+fn collect_referenced_idents(
+    trees: &[Result<LuaSyntaxTree, usize>],
+    frames: &[Frame],
+) -> BTreeSet<String> {
     let mut idents = BTreeSet::new();
     for frame in frames {
         if let Some(name) = &frame.name {
@@ -932,10 +1045,7 @@ fn collect_referenced_idents(docs: &[Document], frames: &[Frame]) -> BTreeSet<St
         idents.extend(frame.inherits.iter().cloned());
         idents.extend(frame.mixins.iter().cloned());
     }
-    for doc in docs {
-        let Ok(tree) = syntax::parse(doc.text()) else {
-            continue;
-        };
+    for tree in trees.iter().flatten() {
         for expr in tree.get_chunk_node().descendants::<LuaExpr>() {
             match &expr {
                 LuaExpr::NameExpr(name) => {
@@ -960,7 +1070,7 @@ fn collect_referenced_idents(docs: &[Document], frames: &[Frame]) -> BTreeSet<St
 }
 
 /// A top-level read or call that runs before the target is assigned in TOC load order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadOrderIssue {
     pub path: String,
     pub line: usize,
@@ -970,11 +1080,24 @@ pub struct LoadOrderIssue {
 /// Check top-level execution across Lua units in TOC order for reads of `ns` fields
 /// or calls to addon globals before they are defined.
 pub fn check_load_order(units: &[LuaUnit]) -> Vec<LoadOrderIssue> {
+    ParsedLua::new(units).check_load_order(|_| true)
+}
+
+fn check_parsed_load_order(
+    parsed: &ParsedLua<'_>,
+    include: impl Fn(&LuaUnit) -> bool,
+) -> Vec<LoadOrderIssue> {
     let mut accesses = Vec::new();
     let mut definitions = vec![BTreeMap::new()];
-    for (index, unit) in units.iter().enumerate() {
-        let doc = Document::new(unit.bytes.clone());
-        let Ok(tree) = syntax::parse(doc.text()) else {
+    for (index, ((unit, doc), tree)) in parsed
+        .units
+        .iter()
+        .zip(&parsed.docs)
+        .zip(&parsed.trees)
+        .enumerate()
+        .filter(|(_, ((unit, _), _))| include(unit))
+    {
+        let Ok(tree) = tree else {
             continue;
         };
         let chunk = tree.get_chunk_node();
@@ -984,7 +1107,7 @@ pub fn check_load_order(units: &[LuaUnit]) -> Vec<LoadOrderIssue> {
         let mut ctx = LoadOrderCtx {
             unit,
             index,
-            doc: &doc,
+            doc,
             accesses: &mut accesses,
             definitions: &mut definitions,
             ns_var: find_ns_var(&block),
@@ -1006,7 +1129,7 @@ pub fn check_load_order(units: &[LuaUnit]) -> Vec<LoadOrderIssue> {
         let Some(write) = first_write.get(&read.name) else {
             continue;
         };
-        let path = &units[read.unit].path;
+        let path = &parsed.units[read.unit].path;
         if !reported.insert((path, read.line, &read.name)) {
             continue;
         }
@@ -1019,7 +1142,7 @@ pub fn check_load_order(units: &[LuaUnit]) -> Vec<LoadOrderIssue> {
             line: read.line,
             detail: format!(
                 "{problem} (defined in {}:{})",
-                units[write.unit].path, write.line
+                parsed.units[write.unit].path, write.line
             ),
         });
     }
@@ -1467,18 +1590,14 @@ impl SemanticSource {
 }
 
 fn semantic_sources(
-    units: &[LuaUnit],
-    docs: &[Document],
+    parsed: &ParsedLua<'_>,
     frames: &[Frame],
     api: &[ApiRecord],
     env: &GlobalEnv,
     defs: &mut String,
 ) -> Vec<SemanticSource> {
     let mut namespaces = BTreeMap::new();
-    let trees: Vec<_> = docs
-        .iter()
-        .map(|doc| syntax::parse(doc.text()).ok())
-        .collect();
+    let trees = &parsed.trees;
     // Collect names that are actually bound inside the addon's own Lua units so snapshot
     // mixins (e.g. `ItemMixin`, `BackdropTemplateMixin`) keep their real snapshot class,
     // and collect methods/fields defined on addon tables/mixins so `CreateFromMixins`
@@ -1539,12 +1658,12 @@ fn semantic_sources(
     let mut mixin_id = 0;
     let mut frame_id = 0;
     let mut global_widget_bases: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    units
+    parsed.units
         .iter()
-        .zip(docs)
+        .zip(&parsed.docs)
         .zip(trees)
         .map(|((unit, doc), tree)| {
-            let Some(tree) = tree else {
+            let Ok(tree) = tree else {
                 return SemanticSource {
                     text: String::new(),
                     edits: Vec::new(),

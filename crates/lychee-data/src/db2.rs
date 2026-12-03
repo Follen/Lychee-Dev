@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     io::Write,
     ops::Range,
     sync::{Arc, OnceLock},
@@ -121,63 +121,127 @@ struct Storage {
 }
 
 impl Storage {
-    fn number(&self, row: &[u8], id: u32, index: usize, count: usize) -> Result<(u64, usize)> {
-        self.number_at(row, id, index, count, self.offset)
+    fn sparse_next(&self, offset: usize, field: &Field) -> Result<usize> {
+        let advance = match self.codec {
+            0 => field.elements.unwrap_or(1) * usize::from(field.bits),
+            2 => 0,
+            _ => self.params[1] as usize,
+        };
+        offset
+            .checked_add(advance)
+            .ok_or(Error::Invalid("WDC sparse field offset"))
     }
 
-    fn number_at(
+    fn sparse_strings<'a>(
         &self,
-        row: &[u8],
-        id: u32,
-        index: usize,
-        count: usize,
+        tail: &mut &'a [u8],
         offset: usize,
-    ) -> Result<(u64, usize)> {
+        count: usize,
+        mut emit: impl FnMut(&'a [u8]) -> Result<()>,
+    ) -> Result<()> {
+        if self.codec != 0 || !offset.is_multiple_of(8) {
+            return Err(Error::Invalid("WDC sparse string storage"));
+        }
+        let mut bytes = tail
+            .get(offset / 8..)
+            .ok_or(Error::Invalid("WDC sparse string offset"))?;
+        for _ in 0..count {
+            let text = std::ffi::CStr::from_bytes_until_nul(bytes)
+                .map_err(|_| Error::Invalid("WDC sparse string"))?;
+            emit(text.to_bytes())?;
+            bytes = &bytes[text.to_bytes_with_nul().len()..];
+        }
+        *tail = bytes;
+        Ok(())
+    }
+
+    fn reader(&self, count: usize, sparse_width: Option<usize>) -> Result<NumberReader<'_>> {
         if self.codec == 0 {
-            let width = self.bits / count;
-            if !self.bits.is_multiple_of(count) || width == 0 {
-                return Err(Error::Invalid("WDC uncompressed field width"));
-            }
-            return Ok((bit_unpack(row, offset + index * width, width)?, width));
+            let width = match sparse_width {
+                Some(bits) => bits,
+                None if self.bits.is_multiple_of(count) && self.bits >= count => self.bits / count,
+                None => return Err(Error::Invalid("WDC uncompressed field width")),
+            };
+            return Ok(NumberReader::Bits(width));
         }
         if self.codec != 4 && count != 1 {
             return Err(Error::Invalid("WDC compressed array"));
         }
-        if self.codec == 2 {
-            let values = self.overrides.get_or_init(|| {
-                self.extra
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|p| {
-                        (
-                            u32::from_le_bytes([p[0], p[1], p[2], p[3]]),
-                            u32::from_le_bytes([p[4], p[5], p[6], p[7]]),
-                        )
-                    })
-                    .collect()
-            });
-            return Ok((
-                u64::from(values.get(&id).copied().unwrap_or(self.params[0])),
-                32,
-            ));
-        }
-        let width = self.params[1] as usize;
-        let n = bit_unpack(row, offset, width)?;
+        let bits = self.params[1] as usize;
         match self.codec {
-            1 | 5 => Ok((n, width)),
+            1 | 5 => Ok(NumberReader::Bits(bits)),
+            2 => {
+                let values = self.overrides.get_or_init(|| {
+                    self.extra
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|p| {
+                            (
+                                u32::from_le_bytes([p[0], p[1], p[2], p[3]]),
+                                u32::from_le_bytes([p[4], p[5], p[6], p[7]]),
+                            )
+                        })
+                        .collect()
+                });
+                Ok(NumberReader::Common {
+                    values,
+                    default: self.params[0],
+                })
+            }
             3 | 4 => {
                 if self.codec == 4 && count != self.params[2] as usize {
                     return Err(Error::Invalid("WDC palette array count"));
                 }
+                Ok(NumberReader::Palette {
+                    bits,
+                    count,
+                    values: &self.extra,
+                })
+            }
+            _ => Err(Error::Unsupported("WDC field compression")),
+        }
+    }
+}
+
+enum NumberReader<'a> {
+    Bits(usize),
+    Common {
+        values: &'a HashMap<u32, u32>,
+        default: u32,
+    },
+    Palette {
+        bits: usize,
+        count: usize,
+        values: &'a [u8],
+    },
+}
+
+impl NumberReader<'_> {
+    fn width(&self) -> usize {
+        match self {
+            Self::Bits(bits) => *bits,
+            Self::Common { .. } | Self::Palette { .. } => 32,
+        }
+    }
+
+    fn get(&self, row: &[u8], offset: usize, id: u32, index: usize) -> Result<u64> {
+        match *self {
+            Self::Bits(bits) => bit_unpack(row, offset + index * bits, bits),
+            Self::Common { values, default } => Ok(u64::from(*values.get(&id).unwrap_or(&default))),
+            Self::Palette {
+                bits,
+                count,
+                values,
+            } => {
+                let n = bit_unpack(row, offset, bits)?;
                 let item = usize::try_from(n)
                     .ok()
                     .and_then(|n| n.checked_mul(count))
                     .and_then(|n| n.checked_add(index))
                     .ok_or(Error::Invalid("WDC palette index"))?;
-                Ok((u64::from(u32(&self.extra, product(item, 4)?)?), 32))
+                Ok(u64::from(u32(values, product(item, 4)?)?))
             }
-            _ => Err(Error::Unsupported("WDC field compression")),
         }
     }
 }
@@ -217,22 +281,25 @@ struct Section {
 }
 
 #[derive(Debug)]
-struct Strings {
-    file: Range<usize>,
-    virtual_end: usize,
+struct SectionData {
+    strings: Range<usize>,
+    string_end: usize,
     unavailable: bool,
+    first_ordinal: usize,
+    start: usize,
+    sparse_records: Vec<Range<usize>>,
+    parents: Vec<Option<u32>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Location {
-    bytes: Range<usize>,
-    ordinal: usize,
-    relation: Option<u32>,
+    section: u32,
+    ordinal: u32,
 }
 
 #[derive(Debug)]
 enum Rows {
-    Keyed(BTreeMap<u32, Location>),
+    Keyed(Vec<(u32, Location)>),
     Unkeyed(Vec<Location>),
 }
 
@@ -253,7 +320,7 @@ pub struct Db2 {
     fields: Vec<Storage>,
     rows: Rows,
     has_relations: bool,
-    strings: Vec<Strings>,
+    sections: Vec<SectionData>,
     sparse: bool,
 }
 
@@ -401,26 +468,45 @@ pub fn parse_available(bytes: Bytes, unavailable: &[crate::blte::Gap]) -> Result
         gap_summary: GapSummary::default(),
         gaps: Vec::new(),
     };
+    // Bound the initial reservation by the available payload, even for truncated files.
+    // Encrypted sections reserve space only after their records are readable.
+    let readable_entries = sections
+        .iter()
+        .filter(|s| s.key == 0 && unavailable.is_empty())
+        .map(|s| s.rows + s.copies)
+        .sum::<usize>();
+    let min_entry_size = if sparse { 8 } else { stride.clamp(1, 8) };
+    let capacity = readable_entries.min((bytes.len() - input.pos) / min_entry_size);
     let mut db = Db2 {
         bytes: bytes.clone(),
         meta,
         fields,
-        rows: Rows::Keyed(BTreeMap::new()),
+        rows: Rows::Keyed(Vec::new()),
         has_relations: word(48)? > 0 || sections.iter().any(|s| s.relation_bytes > 0),
-        strings: Vec::new(),
+        sections: Vec::with_capacity(section_count),
         sparse,
     };
     let mut index = Index {
         db: &mut db,
         previous_end: input.pos,
         ordinal: 0,
-        copies: BTreeMap::new(),
+        copies: Vec::new(),
+        capacity,
+        sections_ordered: true,
         identity,
         unavailable,
         relation_by_id: version >= 4 && flags & 2 != 0,
     };
-    for (number, section) in sections.into_iter().enumerate() {
-        index.add(number, section)?;
+    for (number, section) in sections.iter_mut().enumerate() {
+        if let Err(error) = index.add(number, section) {
+            return Err(index.first_error(&sections, error));
+        }
+    }
+    if !index.sections_ordered
+        && let Rows::Keyed(rows) = &mut index.db.rows
+        && let Err(error) = sort_unique(rows, "duplicate WDC ID")
+    {
+        return Err(index.first_error(&sections, error));
     }
     let physical_available = index.db.rows.len();
     resolve_copies(&mut index.db.rows, index.copies, &index.db.meta.gaps)?;
@@ -434,14 +520,45 @@ struct Index<'a> {
     db: &'a mut Db2,
     previous_end: usize,
     ordinal: usize,
-    copies: BTreeMap<u32, u32>,
+    copies: Vec<(u32, CopySource)>,
+    capacity: usize,
+    sections_ordered: bool,
     identity: usize,
     relation_by_id: bool,
     unavailable: &'a [crate::blte::Gap],
 }
 
 impl Index<'_> {
-    fn add(&mut self, number: usize, section: Section) -> Result<()> {
+    // Sorting defers cross-section duplicates. On malformed input, report the first
+    // failure in file order: physical IDs precede the copy table in each section.
+    fn first_error(&mut self, sections: &[Section], error: Error) -> Error {
+        let mut physical = None;
+        if let Rows::Keyed(rows) = &mut self.db.rows {
+            rows.sort_unstable_by_key(|(id, row)| (*id, row.section));
+            physical = rows
+                .windows(2)
+                .filter(|w| w[0].0 == w[1].0)
+                .map(|w| w[1].1.section as usize)
+                .min();
+        }
+        let copies = physical.map_or(self.copies.len(), |section| {
+            sections[..section]
+                .iter()
+                .zip(&self.db.sections)
+                .filter(|(_, data)| !data.unavailable)
+                .map(|(s, _)| s.copies)
+                .sum()
+        });
+        if let Err(duplicate) = sort_unique(&mut self.copies[..copies], "duplicate WDC copy ID") {
+            duplicate
+        } else if physical.is_some() {
+            Error::Invalid("duplicate WDC ID")
+        } else {
+            error
+        }
+    }
+
+    fn add(&mut self, number: usize, section: &mut Section) -> Result<()> {
         let bytes = &self.db.bytes;
         let sparse = self.db.sparse;
         let stride = self.db.meta.stride;
@@ -489,14 +606,18 @@ impl Index<'_> {
                     .all(|&b| b == 0))
             .then_some(section.key)
         });
-        let prev = self.db.strings.last().map_or(0, |s| s.virtual_end);
-        let virtual_end = prev
+        let prev = self.db.sections.last().map_or(0, |s| s.string_end);
+        let string_end = prev
             .checked_add(strings.len())
             .ok_or(Error::Invalid("WDC string size"))?;
-        self.db.strings.push(Strings {
-            file: strings,
-            virtual_end,
+        self.db.sections.push(SectionData {
+            strings,
+            string_end,
             unavailable: missing_key.is_some(),
+            first_ordinal: self.ordinal,
+            start: section.start,
+            sparse_records: Vec::new(),
+            parents: Vec::new(),
         });
         if let Some(key) = missing_key {
             self.db.meta.gaps.push(Gap {
@@ -504,7 +625,7 @@ impl Index<'_> {
                 key,
                 rows: section.rows,
                 copies: section.copies,
-                ids: section.encrypted_ids,
+                ids: std::mem::take(&mut section.encrypted_ids),
             });
             self.ordinal += section.rows;
             return Ok(());
@@ -512,12 +633,14 @@ impl Index<'_> {
         if !id_data.is_empty() && id_data.len() != product(section.rows, 4)? {
             return Err(Error::Invalid("WDC ID list"));
         }
-        let listed = words(if sparse { sparse_ids } else { id_data });
-        if sparse && !id_data.is_empty() && words(id_data) != listed {
+        if sparse && !id_data.is_empty() && id_data != sparse_ids {
             return Err(Error::Invalid("WDC sparse ID list differs from offset map"));
         }
+        let listed = (if sparse { sparse_ids } else { id_data })
+            .as_chunks::<4>()
+            .0;
         let section_base = self.db.rows.len();
-        let zero_list = !listed.is_empty() && listed.iter().all(|&id| id == 0);
+        let zero_list = !listed.is_empty() && listed.iter().all(|id| *id == [0; 4]);
         if section.rows > 1
             && zero_list
             && !relations.is_empty()
@@ -525,61 +648,96 @@ impl Index<'_> {
             && !self.relation_by_id
             && matches!(&self.db.rows, Rows::Keyed(rows) if rows.is_empty())
         {
-            self.db.rows = Rows::Unkeyed(Vec::with_capacity(section.rows));
+            self.db.rows = Rows::Unkeyed(Vec::with_capacity(self.capacity.max(section.rows)));
         }
         if matches!(self.db.rows, Rows::Unkeyed(_)) && section.rows > 0 && !zero_list {
             return Err(Error::Invalid("mixed keyed and unkeyed WDC rows"));
         }
-        let mut ids = match &self.db.rows {
-            Rows::Keyed(_) => Vec::with_capacity(section.rows),
-            Rows::Unkeyed(_) => Vec::new(),
+        let data = &mut self.db.sections[number];
+        let offsets = offset_map.as_chunks::<6>().0;
+        data.sparse_records.reserve_exact(offsets.len());
+        let mut add_extent = |entry: &[u8; 6]| -> Result<()> {
+            let start = u32(entry, 0)? as usize;
+            let len = usize::from(u16(entry, 4)?);
+            if start < section.start || len == 0 {
+                return Err(Error::Invalid("WDC sparse record"));
+            }
+            data.sparse_records.push(range(start, len, record_end)?);
+            Ok(())
         };
-        let mut extents = Vec::new();
-        for i in 0..section.rows {
-            let span = if sparse {
-                let entry = &offset_map[i * 6..][..6];
-                let start = u32(entry, 0)? as usize;
-                let len = usize::from(u16(entry, 4)?);
-                if start < section.start || len == 0 {
-                    return Err(Error::Invalid("WDC sparse record"));
+
+        let location = |i: usize| Location {
+            section: number as u32,
+            ordinal: (self.ordinal + i) as u32,
+        };
+        match &mut self.db.rows {
+            Rows::Unkeyed(rows) => {
+                for entry in offsets {
+                    add_extent(entry)?;
                 }
-                let span = range(start, len, record_end)?;
-                extents.push(span.clone());
-                span
-            } else {
-                let start = section.start + i * stride;
-                start..start + stride
-            };
-            let id = if let Some(&id) = listed.get(i) {
-                id
-            } else {
-                let store = self
-                    .db
-                    .fields
-                    .get(self.identity)
-                    .ok_or(Error::Invalid("WDC inline ID column"))?;
-                if store.codec == 2 {
-                    return Err(Error::Invalid("WDC inline ID compression"));
+                rows.extend((0..section.rows).map(location));
+            }
+            Rows::Keyed(rows) => {
+                if rows.capacity() == 0 && section.rows > 0 {
+                    rows.reserve_exact(self.capacity.max(section.rows));
+                } else {
+                    rows.reserve(section.rows);
                 }
-                u32::try_from(store.number(&bytes[span.clone()], 0, 0, 1)?.0)
-                    .map_err(|_| Error::Invalid("WDC inline ID value"))?
-            };
-            let row = Location {
-                bytes: span,
-                ordinal: self.ordinal + i,
-                relation: None,
-            };
-            match &mut self.db.rows {
-                Rows::Keyed(rows) => {
-                    if rows.insert(id, row).is_some() {
-                        return Err(Error::Invalid("duplicate WDC ID"));
+                let mut ordered = true;
+                let mut last_id = 0;
+                let mut push = |i, id| {
+                    ordered &= i == 0 || last_id < id;
+                    last_id = id;
+                    rows.push((id, location(i)));
+                };
+                if !listed.is_empty() {
+                    for (i, id) in listed.iter().enumerate() {
+                        if sparse {
+                            add_extent(&offsets[i])?;
+                        }
+                        push(i, u32::from_le_bytes(*id));
                     }
-                    ids.push(id);
+                } else if section.rows != 0 {
+                    let store = self
+                        .db
+                        .fields
+                        .get(self.identity)
+                        .ok_or(Error::Invalid("WDC inline ID column"))?;
+                    if store.codec == 2 {
+                        return Err(Error::Invalid("WDC inline ID compression"));
+                    }
+                    let reader = store.reader(1, None)?;
+                    let records = bytes[section.start..record_end].chunks_exact(stride);
+                    if matches!(reader, NumberReader::Bits(32)) && store.offset.is_multiple_of(8) {
+                        let at = store.offset / 8;
+                        if at + 4 > stride {
+                            return Err(Error::Invalid("WDC packed field extent"));
+                        }
+                        for (i, record) in records.enumerate() {
+                            push(i, u32(record, at)?);
+                        }
+                    } else {
+                        for (i, record) in records.enumerate() {
+                            let id = u32::try_from(reader.get(record, store.offset, 0, 0)?)
+                                .map_err(|_| Error::Invalid("WDC inline ID value"))?;
+                            push(i, id);
+                        }
+                    }
                 }
-                Rows::Unkeyed(rows) => rows.push(row),
+                let (prior, current) = rows.split_at_mut(section_base);
+                if !ordered {
+                    sort_unique(current, "duplicate WDC ID")?;
+                }
+                if let (Some(last), Some(first)) = (prior.last(), current.first()) {
+                    self.sections_ordered &= last.0 < first.0;
+                }
             }
         }
-        extents.sort_by_key(|span| span.start);
+        // Sparse records may share an identical extent. The ordinal order is needed for reads.
+        let mut extents = Cow::Borrowed(data.sparse_records.as_slice());
+        if !extents.is_sorted_by_key(|span| span.start) {
+            extents.to_mut().sort_by_key(|span| span.start);
+        }
         if extents
             .windows(2)
             .any(|w| w[0].end > w[1].start && w[0] != w[1])
@@ -591,36 +749,38 @@ impl Index<'_> {
             if product(count, 8)?.checked_add(12) != Some(relations.len()) {
                 return Err(Error::Invalid("WDC relation count"));
             }
+            if count != 0 {
+                data.parents.resize(section.rows, None);
+            }
             for rel in relations[12..].as_chunks::<8>().0 {
                 let index = u32(rel, 4)?;
-                let row = match &mut self.db.rows {
-                    Rows::Unkeyed(rows) => rows[section_base..].get_mut(index as usize),
-                    Rows::Keyed(rows) => {
-                        let id = if self.relation_by_id {
-                            index
-                        } else {
-                            *ids.get(index as usize)
-                                .ok_or(Error::Invalid("WDC relation ordinal"))?
-                        };
-                        rows.get_mut(&id).filter(|row| row.ordinal >= self.ordinal)
+                let ordinal = match &self.db.rows {
+                    Rows::Keyed(rows) if self.relation_by_id => {
+                        let current = &rows[section_base..];
+                        let found = current
+                            .binary_search_by_key(&index, |r| r.0)
+                            .map_err(|_| Error::Invalid("WDC relation row"))?;
+                        current[found].1.ordinal as usize - self.ordinal
                     }
-                }
-                .ok_or(Error::Invalid("WDC relation row"))?;
-                // Copy rows can repeat the source ordinal and its parent.
+                    Rows::Keyed(_) if index as usize >= section.rows => {
+                        return Err(Error::Invalid("WDC relation ordinal"));
+                    }
+                    _ => index as usize,
+                };
+                let slot = data
+                    .parents
+                    .get_mut(ordinal)
+                    .ok_or(Error::Invalid("WDC relation row"))?;
                 let parent = u32(rel, 0)?;
-                if row
-                    .relation
-                    .replace(parent)
-                    .is_some_and(|prior| prior != parent)
-                {
+                if slot.replace(parent).is_some_and(|prior| prior != parent) {
                     return Err(Error::Invalid("conflicting WDC relation"));
                 }
             }
         }
+        self.copies.reserve(section.copies);
         for entry in copy_data.as_chunks::<8>().0 {
-            if self.copies.insert(u32(entry, 0)?, u32(entry, 4)?).is_some() {
-                return Err(Error::Invalid("duplicate WDC copy ID"));
-            }
+            self.copies
+                .push((u32(entry, 0)?, CopySource::Id(u32(entry, 4)?)));
         }
         self.ordinal += section.rows;
         Ok(())
@@ -636,44 +796,88 @@ fn words(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn resolve_copies(rows: &mut Rows, copies: BTreeMap<u32, u32>, gaps: &[Gap]) -> Result<()> {
+fn sort_unique<T>(pairs: &mut [(u32, T)], duplicate: &'static str) -> Result<()> {
+    pairs.sort_unstable_by_key(|r| r.0);
+    if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err(Error::Invalid(duplicate));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum CopySource {
+    Id(u32),
+    Visiting,
+    Resolved(Option<Location>),
+}
+
+fn resolve_copies(rows: &mut Rows, mut copies: Vec<(u32, CopySource)>, gaps: &[Gap]) -> Result<()> {
     if copies.is_empty() {
         return Ok(());
+    }
+    if !copies.is_sorted_by(|a, b| a.0 < b.0) {
+        sort_unique(&mut copies, "duplicate WDC copy ID")?;
     }
     let Rows::Keyed(rows) = rows else {
         return Err(Error::Invalid("WDC copies require keyed rows"));
     };
-    if copies.keys().any(|key| rows.contains_key(key)) {
+    if copies
+        .iter()
+        .any(|(id, _)| rows.binary_search_by_key(id, |r| r.0).is_ok())
+    {
         return Err(Error::Invalid("duplicate WDC copy target"));
     }
-    let mut unavailable: BTreeSet<_> = gaps
+    let mut unavailable: Vec<_> = gaps
         .iter()
         .flat_map(|gap| gap.ids.iter().copied())
         .collect();
-    for &destination in copies.keys() {
-        if rows.contains_key(&destination) || unavailable.contains(&destination) {
+    unavailable.sort_unstable();
+    let unknown_ids = gaps.iter().any(|gap| gap.ids.is_empty());
+    let mut path = Vec::new();
+    for i in 0..copies.len() {
+        if matches!(copies[i].1, CopySource::Resolved(_)) {
             continue;
         }
-        let (mut path, mut seen, mut id) = (Vec::new(), BTreeSet::new(), destination);
-        loop {
-            if let Some(record) = rows.get(&id).cloned() {
-                rows.extend(path.into_iter().map(|alias| (alias, record.clone())));
-                break;
+        let mut id = copies[i].0;
+        let source = loop {
+            if let Ok(index) = rows.binary_search_by_key(&id, |r| r.0) {
+                break Some(rows[index].1);
             }
-            if unavailable.contains(&id)
-                || (!copies.contains_key(&id) && gaps.iter().any(|gap| gap.ids.is_empty()))
-            {
-                unavailable.extend(path);
-                break;
+            if unavailable.binary_search(&id).is_ok() {
+                break None;
             }
-            if !seen.insert(id) {
-                return Err(Error::Invalid("cyclic WDC copy records"));
+            let Ok(index) = copies.binary_search_by_key(&id, |r| r.0) else {
+                if unknown_ids {
+                    break None;
+                }
+                return Err(Error::Invalid("WDC missing copy source"));
+            };
+            match copies[index].1 {
+                CopySource::Resolved(row) => break row,
+                CopySource::Visiting => return Err(Error::Invalid("cyclic WDC copy records")),
+                CopySource::Id(next) => {
+                    copies[index].1 = CopySource::Visiting;
+                    path.push(index);
+                    id = next;
+                }
             }
-            path.push(id);
-            id = *copies
-                .get(&id)
-                .ok_or(Error::Invalid("WDC missing copy source"))?;
+        };
+        copies[i].1 = CopySource::Resolved(source);
+        for index in path.drain(..) {
+            copies[index].1 = CopySource::Resolved(source);
         }
+    }
+    let physical = rows.len();
+    rows.extend(copies.into_iter().filter_map(|(id, source)| match source {
+        CopySource::Resolved(Some(location)) => Some((id, location)),
+        _ => None,
+    }));
+    if physical > 0
+        && rows
+            .get(physical)
+            .is_some_and(|first| first.0 < rows[physical - 1].0)
+    {
+        rows.sort_unstable_by_key(|r| r.0);
     }
     Ok(())
 }
@@ -798,6 +1002,8 @@ pub struct Table {
     definition: Definition,
     inline: Vec<Option<usize>>,
     overlay: Overlay<Fields>,
+    // Overlay owns the payloads. Its ordered keys let range scans seek to the first patch.
+    overlay_ids: Box<[u64]>,
 }
 
 impl Db2 {
@@ -826,7 +1032,7 @@ impl Db2 {
             .iter()
             .filter(|f| !f.inline && f.relation)
             .count();
-        let sectionless_zero_width_relations = self.strings.is_empty()
+        let sectionless_zero_width_relations = self.sections.is_empty()
             && self
                 .fields
                 .get(next..)
@@ -841,7 +1047,21 @@ impl Db2 {
             definition,
             inline,
             overlay: Overlay::default(),
+            overlay_ids: Box::default(),
         })
+    }
+
+    fn record(&self, row: &Location) -> &[u8] {
+        let section = &self.sections[row.section as usize];
+        let i = row.ordinal as usize - section.first_ordinal;
+        let span = if self.sparse {
+            section.sparse_records[i].clone()
+        } else {
+            let stride = self.meta.stride;
+            let start = section.start + i * stride;
+            start..start + stride
+        };
+        &self.bytes[span]
     }
 
     fn text(&self, row: &Location, offset: usize, pointer: u64) -> Result<Cow<'_, str>> {
@@ -852,12 +1072,12 @@ impl Db2 {
             (row.ordinal as i64 - self.meta.physical_row_count as i64) * self.meta.stride as i64;
         let target = row_start + offset as i64 + i64::from(pointer as i32);
         let target = usize::try_from(target).map_err(|_| Error::Invalid("WDC string pointer"))?;
-        let index = self.strings.partition_point(|s| s.virtual_end <= target);
-        let strings = self
-            .strings
+        let index = self.sections.partition_point(|s| s.string_end <= target);
+        let section = self
+            .sections
             .get(index)
             .ok_or(Error::Invalid("WDC string pointer"))?;
-        if strings.unavailable {
+        if section.unavailable {
             return Err(Error::MissingKey(
                 self.meta
                     .gaps
@@ -866,14 +1086,15 @@ impl Db2 {
                     .map_or(0, |gap| gap.key),
             ));
         }
-        let start = strings.file.end - (strings.virtual_end - target);
-        cstr_lossy(&self.bytes[start..strings.file.end])
+        let start = section.strings.end - (section.string_end - target);
+        cstr_lossy(&self.bytes[start..section.strings.end])
     }
 }
 
 impl Table {
     /// Install a resolved hotfix index for effective reads.
     pub fn set_overlay(&mut self, patches: Overlay<Fields>) {
+        self.overlay_ids = patches.ids().collect();
         self.overlay = patches;
     }
 
@@ -885,6 +1106,11 @@ impl Table {
     /// Source metadata, including unreadable sections.
     pub fn metadata(&self) -> &Metadata {
         &self.db.meta
+    }
+
+    /// Exact readable row count for an unfiltered view with no active patches.
+    pub(crate) fn unfiltered_row_count(&self, effective: bool) -> Option<usize> {
+        (!effective || self.overlay_ids.is_empty()).then_some(self.db.rows.len())
     }
 
     /// Materialize only the projected columns for the selected logical IDs and limit.
@@ -929,6 +1155,7 @@ impl Table {
     pub(crate) fn batches(
         &self,
         scan: &Scan,
+        ranges: &[(u64, u64)],
         effective: bool,
         batch_size: usize,
         budget: &MemoryReservation,
@@ -936,9 +1163,16 @@ impl Table {
     ) -> Result<()> {
         let projection = scan.projection.as_deref();
         let schema = Arc::new(self.definition.arrow_schema(projection)?);
-        let mut rows = self
-            .selected(scan.ids.as_deref(), effective)
-            .take(scan.limit.unwrap_or(usize::MAX));
+        let rows = if ranges.is_empty() {
+            self.selected(scan.ids.as_deref(), effective)
+        } else {
+            Box::new(
+                ranges
+                    .iter()
+                    .flat_map(|&(lo, hi)| self.range_rows(lo, hi, effective)),
+            )
+        };
+        let mut rows = rows.take(scan.limit.unwrap_or(usize::MAX));
         let mut batch = Vec::with_capacity(batch_size);
         loop {
             batch.extend(rows.by_ref().take(batch_size));
@@ -961,60 +1195,65 @@ impl Table {
         schema: Arc<Schema>,
         budget: Option<&MemoryReservation>,
     ) -> Result<RecordBatch> {
-        let mut arrays = Vec::new();
-        for (i, f) in self.definition.project(projection)?.enumerate() {
-            let column = projection.map_or(i, |p| p[i]);
-            let elements = product(rows.len(), f.elements.unwrap_or(1))?;
-            if f.elements.is_some() && elements > i32::MAX as usize {
-                return Err(Error::Limit("Arrow list elements"));
-            }
-            let bytes = if matches!(f.kind, Kind::String | Kind::Locstring) {
-                product(elements + 1, 4)?
+        // Decode in physical order. Each row's slice starts just after its last
+        // inline string; intervening numeric offsets are shared across the batch.
+        let mut order: Vec<_> = (0..schema.fields.len())
+            .map(|output| (projection.map_or(output, |p| p[output]), output))
+            .collect();
+        order.sort_unstable();
+        let mut remaining = order.as_slice();
+        let mut arrays = Vec::with_capacity(order.len());
+        let last_inline = remaining.iter().rev().find_map(|&(index, _)| {
+            let f = &self.definition.fields[index];
+            (f.inline && !f.identity).then_some(index)
+        });
+        let mut records = BatchRows::new(self, rows, budget, last_inline.is_some());
+        let sparse_end = if self.db.sparse && records.base_count != 0 {
+            last_inline.map_or(0, |last| last + 1)
+        } else {
+            0
+        };
+        let mut prefix = 0..sparse_end;
+        let mut sparse_offset = 0_usize;
+        while let Some(&(selected, _)) = remaining.first() {
+            let index = prefix.next().unwrap_or(selected);
+            let field = &self.definition.fields[index];
+            let n = remaining.partition_point(|&(i, _)| i == index);
+            let (outputs, rest) = remaining.split_at(n);
+            remaining = rest;
+            let store = self.inline[index].map(|i| &self.db.fields[i]);
+            let sparse = store.filter(|_| index < sparse_end);
+            let mut columns = outputs
+                .iter()
+                .map(|_| BatchColumn::new(field, rows.len(), budget))
+                .collect::<Result<Vec<_>>>()?;
+            if let Some(store) = sparse
+                && matches!(field.kind, Kind::String | Kind::Locstring)
+            {
+                records.sparse_strings(index, store, sparse_offset, &mut columns)?;
+                sparse_offset = 0;
             } else {
-                product(elements, 8)?
-            };
-            charge(budget, bytes.next_multiple_of(64))?;
-            charge(budget, validity_bytes(elements))?;
-            if f.elements.is_some() {
-                charge(
-                    budget,
-                    product(rows.len() + 1, 4)?.next_multiple_of(64) + validity_bytes(rows.len()),
-                )?;
+                if !columns.is_empty() {
+                    let reader = store
+                        .filter(|_| !field.identity && records.base_count != 0)
+                        .map(|store| InlineColumn::new(field, store, sparse.map(|_| sparse_offset)))
+                        .transpose()?;
+                    for column in &mut columns {
+                        records.fill_column(index, reader.as_ref(), column)?;
+                    }
+                }
+                if let Some(store) = sparse {
+                    sparse_offset = store.sparse_next(sparse_offset, field)?;
+                }
             }
-            let mut scalar = Scalar::new(f.kind, elements);
-            if let Some(count) = f.elements {
-                let mut offsets = Vec::with_capacity(rows.len() + 1);
-                offsets.push(0_i32);
-                let mut valid = NullBufferBuilder::new(rows.len());
-                let mut offset = 0_i32;
-                for (id, row) in rows {
-                    let present = self.cells(*id, row, column, |c| scalar.push(c, budget))?;
-                    if present {
-                        offset = offset
-                            .checked_add(count as i32)
-                            .ok_or(Error::Limit("Arrow list elements"))?;
-                    }
-                    offsets.push(offset);
-                    valid.append(present);
-                }
-                arrays.push(Arc::new(ListArray::try_new(
-                    Arc::new(ArrowField::new("item", f.scalar_type(), true)),
-                    OffsetBuffer::new(offsets.into()),
-                    scalar.finish(),
-                    valid.finish(),
-                )?) as ArrayRef);
-            } else {
-                for (id, row) in rows {
-                    if !self.cells(*id, row, column, |c| scalar.push(c, budget))? {
-                        scalar.push(Cell::Null, budget)?;
-                    }
-                }
-                arrays.push(scalar.finish());
+            for ((_, output), column) in outputs.iter().zip(columns) {
+                arrays.push((*output, column.finish(field)?));
             }
         }
+        arrays.sort_unstable_by_key(|&(output, _)| output);
         Ok(RecordBatch::try_new_with_options(
             schema,
-            arrays,
+            arrays.into_iter().map(|(_, array)| array).collect(),
             &RecordBatchOptions::new().with_row_count(Some(rows.len())),
         )?)
     }
@@ -1028,22 +1267,24 @@ impl Table {
             Rows::Keyed(base) => base,
             Rows::Unkeyed(rows) => {
                 const UNKEYED_ROW_ID: u64 = 0;
-                let include_unkeyed_group = ids.is_none_or(|ids| ids.contains(&UNKEYED_ROW_ID));
+                if let Some(ids) = ids {
+                    let ids: BTreeSet<_> = ids.iter().copied().collect();
+                    return Box::new(
+                        ids.into_iter()
+                            .flat_map(move |id| self.range_rows(id, id, effective)),
+                    );
+                }
                 let replaced_by_patch = effective && self.overlay.get(UNKEYED_ROW_ID).is_some();
-                let base = if include_unkeyed_group && !replaced_by_patch {
-                    rows.as_slice()
-                } else {
+                let base = if replaced_by_patch {
                     &[]
+                } else {
+                    rows.as_slice()
                 };
                 let base = base.iter().map(|row| (UNKEYED_ROW_ID, Row::Base(row)));
                 if !effective {
                     return Box::new(base);
                 }
-                let selected = ids.map(|ids| ids.iter().copied().collect::<BTreeSet<_>>());
-                let patches = self
-                    .overlay
-                    .merge_with(std::iter::empty(), Row::Patch)
-                    .filter(move |(id, _)| selected.as_ref().is_none_or(|ids| ids.contains(id)));
+                let patches = self.overlay.merge_with(std::iter::empty(), Row::Patch);
                 return Box::new(base.chain(patches));
             }
         };
@@ -1056,7 +1297,7 @@ impl Table {
         }
         let base = base
             .iter()
-            .map(|(&id, row)| (u64::from(id), Row::Base(row)));
+            .map(|(id, row)| (u64::from(*id), Row::Base(row)));
         if !effective {
             return Box::new(base);
         }
@@ -1068,11 +1309,70 @@ impl Table {
             return patch.map(Row::Patch);
         }
         match &self.db.rows {
-            Rows::Keyed(rows) => rows.get(&u32::try_from(id).ok()?),
+            Rows::Keyed(rows) => {
+                let i = rows
+                    .binary_search_by_key(&u32::try_from(id).ok()?, |r| r.0)
+                    .ok()?;
+                Some(&rows[i].1)
+            }
             Rows::Unkeyed(rows) if id == 0 => rows.first(),
             Rows::Unkeyed(_) => None,
         }
         .map(Row::Base)
+    }
+
+    fn range_rows(
+        &self,
+        lo: u64,
+        hi: u64,
+        effective: bool,
+    ) -> Box<dyn Iterator<Item = (u64, Row<'_>)> + '_> {
+        let base: Box<dyn Iterator<Item = _>> = match &self.db.rows {
+            Rows::Keyed(rows) => {
+                let first = rows.partition_point(|r| u64::from(r.0) < lo);
+                let tail = &rows[first..];
+                let end = tail.partition_point(|r| u64::from(r.0) <= hi);
+                Box::new(
+                    tail[..end]
+                        .iter()
+                        .map(|(id, row)| (u64::from(*id), Row::Base(row))),
+                )
+            }
+            Rows::Unkeyed(rows) if lo == 0 && (!effective || self.overlay.get(0).is_none()) => {
+                Box::new(rows.iter().map(|row| (0, Row::Base(row))))
+            }
+            Rows::Unkeyed(_) => Box::new(std::iter::empty()),
+        };
+        if !effective || self.overlay_ids.is_empty() {
+            return base;
+        }
+        let first = self.overlay_ids.partition_point(|&id| id < lo);
+        let patches = &self.overlay_ids[first..];
+        let mut patches = patches[..patches.partition_point(|&id| id <= hi)]
+            .iter()
+            .copied()
+            .peekable();
+        let mut base = base.peekable();
+        Box::new(std::iter::from_fn(move || {
+            loop {
+                let Some(&patch) = patches.peek() else {
+                    return base.next();
+                };
+                if let Some(&(id, _)) = base.peek() {
+                    if id < patch {
+                        return base.next();
+                    }
+                    if id == patch {
+                        base.next();
+                        continue;
+                    }
+                }
+                patches.next();
+                if let Some(Some(row)) = self.overlay.get(patch) {
+                    return Some((patch, Row::Patch(row)));
+                }
+            }
+        }))
     }
 
     fn cells(
@@ -1113,107 +1413,44 @@ impl Table {
             return Ok(false);
         };
         let Some(index) = self.inline[field_idx] else {
-            if let Some(value) = row.relation {
+            let section = &self.db.sections[row.section as usize];
+            if let Some(&Some(value)) = section
+                .parents
+                .get(row.ordinal as usize - section.first_ordinal)
+            {
                 emit(numeric(field, u64::from(value), 32)?)?;
                 return Ok(true);
             }
             return Ok(false);
         };
-        let bytes = &self.db.bytes[row.bytes.clone()];
+        let mut bytes = self.db.record(row);
         let record_id = u32::try_from(id).map_err(|_| Error::Invalid("WDC logical ID"))?;
+        let mut offset = 0;
         if self.db.sparse {
-            return self.sparse_cells(bytes, record_id, field_idx, emit);
-        }
-        let store = self
-            .db
-            .fields
-            .get(index)
-            .ok_or(Error::Invalid("WDC field index"))?;
-        for i in 0..count {
-            let (raw, bits) = store.number(bytes, record_id, i, count)?;
-            let value = if matches!(field.kind, Kind::Locstring | Kind::String) {
-                if store.codec != 0 || bits != 32 || !store.offset.is_multiple_of(8) {
-                    return Err(Error::Unsupported("WDC string field storage"));
+            for (prior, inline) in self.definition.fields[..field_idx].iter().zip(&self.inline) {
+                let Some(i) = *inline else { continue };
+                let store = &self.db.fields[i];
+                if matches!(prior.kind, Kind::String | Kind::Locstring) {
+                    store.sparse_strings(
+                        &mut bytes,
+                        offset,
+                        prior.elements.unwrap_or(1),
+                        |_| Ok(()),
+                    )?;
+                    offset = 0;
+                } else {
+                    offset = store.sparse_next(offset, prior)?;
                 }
-                Cell::Text(self.db.text(row, store.offset / 8 + i * 4, raw)?)
-            } else {
-                numeric(
-                    field,
-                    raw,
-                    if store.codec == 1 {
-                        usize::from(field.bits)
-                    } else {
-                        bits
-                    },
-                )?
-            };
-            emit(value)?;
-        }
-        Ok(true)
-    }
-
-    fn sparse_cells(
-        &self,
-        bytes: &[u8],
-        id: u32,
-        wanted: usize,
-        mut emit: impl FnMut(Cell<'_>) -> Result<()>,
-    ) -> Result<bool> {
-        let mut offset = 0_usize;
-        for (index, field) in self.definition.fields[..=wanted].iter().enumerate() {
-            let Some(i) = self.inline[index] else {
-                continue;
-            };
-            let storage = self
-                .db
-                .fields
-                .get(i)
-                .ok_or(Error::Invalid("WDC sparse field index"))?;
-            let count = field.elements.unwrap_or(1);
-            if matches!(field.kind, Kind::String | Kind::Locstring) {
-                if !offset.is_multiple_of(8) || storage.codec != 0 {
-                    return Err(Error::Invalid("WDC sparse string storage"));
-                }
-                for _ in 0..count {
-                    let rest = bytes
-                        .get(offset / 8..)
-                        .ok_or(Error::Invalid("WDC sparse string offset"))?;
-                    let len = rest
-                        .iter()
-                        .position(|&b| b == 0)
-                        .ok_or(Error::Invalid("WDC sparse string"))?;
-                    offset = offset
-                        .checked_add(product(len + 1, 8)?)
-                        .ok_or(Error::Invalid("WDC sparse string size"))?;
-                    if index == wanted {
-                        emit(Cell::Text(String::from_utf8_lossy(&rest[..len])))?;
-                    }
-                }
-            } else {
-                let bits = usize::from(field.bits);
-                if index == wanted {
-                    for element in 0..count {
-                        let (raw, width) = if storage.codec == 0 {
-                            (bit_unpack(bytes, offset + element * bits, bits)?, bits)
-                        } else {
-                            storage.number_at(bytes, id, element, count, offset)?
-                        };
-                        emit(numeric(
-                            field,
-                            raw,
-                            if storage.codec == 1 { bits } else { width },
-                        )?)?;
-                    }
-                }
-                let advance = match storage.codec {
-                    0 => count * bits,
-                    2 => 0,
-                    _ => storage.params[1] as usize,
-                };
-                offset = offset
-                    .checked_add(advance)
-                    .ok_or(Error::Invalid("WDC sparse field offset"))?;
             }
+        }
+        let store = &self.db.fields[index];
+        if self.db.sparse && matches!(field.kind, Kind::String | Kind::Locstring) {
+            store.sparse_strings(&mut bytes, offset, count, |s| {
+                emit(Cell::Text(String::from_utf8_lossy(s)))
+            })?;
+        } else {
+            let reader = InlineColumn::new(field, store, self.db.sparse.then_some(offset))?;
+            reader.cells(&self.db, row, bytes, record_id, emit)?;
         }
         Ok(true)
     }
@@ -1251,7 +1488,7 @@ impl Table {
 
     fn row_key(&self, id: u64, row: &Row<'_>) -> RowKey {
         match (&self.db.rows, row) {
-            (Rows::Unkeyed(_), Row::Base(location)) => RowKey::Unkeyed(location.ordinal),
+            (Rows::Unkeyed(_), Row::Base(location)) => RowKey::Unkeyed(location.ordinal as usize),
             _ => RowKey::Id(id),
         }
     }
@@ -1415,6 +1652,289 @@ impl Table {
     }
 }
 
+struct BatchRows<'a> {
+    table: &'a Table,
+    rows: &'a [(u64, Row<'a>)],
+    budget: Option<&'a MemoryReservation>,
+    tails: Vec<&'a [u8]>,
+    base_count: usize,
+}
+
+impl<'a> BatchRows<'a> {
+    fn new(
+        table: &'a Table,
+        rows: &'a [(u64, Row<'a>)],
+        budget: Option<&'a MemoryReservation>,
+        inline: bool,
+    ) -> Self {
+        let mut base_count = 0;
+        let tails = if inline {
+            rows.iter()
+                .map(|(_, row)| match row {
+                    Row::Base(row) => {
+                        base_count += 1;
+                        table.db.record(row)
+                    }
+                    Row::Patch(_) => &[],
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            table,
+            rows,
+            budget,
+            tails,
+            base_count,
+        }
+    }
+
+    fn sparse_strings(
+        &mut self,
+        index: usize,
+        store: &Storage,
+        offset: usize,
+        columns: &mut [BatchColumn],
+    ) -> Result<()> {
+        let count = self.table.definition.fields[index].elements.unwrap_or(1);
+        for ((id, row), tail) in self.rows.iter().zip(&mut self.tails) {
+            match row {
+                Row::Base(_) => {
+                    store.sparse_strings(tail, offset, count, |raw| {
+                        if !columns.is_empty() {
+                            let text = String::from_utf8_lossy(raw);
+                            for col in &mut *columns {
+                                col.scalar
+                                    .push(Cell::Text(Cow::Borrowed(&text)), self.budget)?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    for col in &mut *columns {
+                        col.end(true, self.budget)?;
+                    }
+                }
+                Row::Patch(_) => {
+                    for col in &mut *columns {
+                        let present = self
+                            .table
+                            .cells(*id, row, index, |c| col.scalar.push(c, self.budget))?;
+                        col.end(present, self.budget)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fill_column(
+        &self,
+        index: usize,
+        reader: Option<&InlineColumn<'_>>,
+        column: &mut BatchColumn,
+    ) -> Result<()> {
+        if let Some(reader) = reader
+            && reader.fill_primitive(column, self)?
+        {
+            return Ok(());
+        }
+        for (i, (id, row)) in self.rows.iter().enumerate() {
+            let present = match (reader, row) {
+                (Some(reader), Row::Base(location)) => {
+                    // Physical rows have u32 keys, including logical copies.
+                    reader.cells(&self.table.db, location, self.tails[i], *id as u32, |c| {
+                        column.scalar.push(c, self.budget)
+                    })?;
+                    true
+                }
+                _ => self
+                    .table
+                    .cells(*id, row, index, |c| column.scalar.push(c, self.budget))?,
+            };
+            column.end(present, self.budget)?;
+        }
+        Ok(())
+    }
+}
+
+struct BatchColumn {
+    scalar: Scalar,
+    list: Option<(Vec<i32>, NullBufferBuilder, i32)>,
+}
+
+impl BatchColumn {
+    fn new(field: &Field, rows: usize, budget: Option<&MemoryReservation>) -> Result<Self> {
+        let elements = product(rows, field.elements.unwrap_or(1))?;
+        if field.elements.is_some() && elements > i32::MAX as usize {
+            return Err(Error::Limit("Arrow list elements"));
+        }
+        let bytes = if matches!(field.kind, Kind::String | Kind::Locstring) {
+            product(elements + 1, 4)?
+        } else {
+            product(elements, 8)?
+        };
+        charge(budget, bytes.next_multiple_of(64))?;
+        charge(budget, validity_bytes(elements))?;
+        let list = if let Some(count) = field.elements {
+            charge(
+                budget,
+                product(rows + 1, 4)?.next_multiple_of(64) + validity_bytes(rows),
+            )?;
+            let mut offsets = Vec::with_capacity(rows + 1);
+            offsets.push(0);
+            Some((offsets, NullBufferBuilder::new(rows), count as i32))
+        } else {
+            None
+        };
+        Ok(Self {
+            scalar: Scalar::new(field.kind, elements),
+            list,
+        })
+    }
+
+    fn end(&mut self, present: bool, budget: Option<&MemoryReservation>) -> Result<()> {
+        if let Some((offsets, valid, count)) = &mut self.list {
+            let previous = offsets.last().copied().unwrap_or(0);
+            offsets.push(if present { previous + *count } else { previous });
+            valid.append(present);
+        } else if !present {
+            self.scalar.push(Cell::Null, budget)?;
+        }
+        Ok(())
+    }
+
+    fn finish(self, field: &Field) -> Result<ArrayRef> {
+        let values = self.scalar.finish();
+        if let Some((offsets, mut valid, _)) = self.list {
+            Ok(Arc::new(ListArray::try_new(
+                Arc::new(ArrowField::new("item", field.scalar_type(), true)),
+                OffsetBuffer::new(offsets.into()),
+                values,
+                valid.finish(),
+            )?))
+        } else {
+            Ok(values)
+        }
+    }
+}
+
+struct InlineColumn<'a> {
+    field: &'a Field,
+    numbers: NumberReader<'a>,
+    offset: usize,
+    value_bits: usize,
+}
+
+impl<'a> InlineColumn<'a> {
+    fn new(field: &'a Field, store: &'a Storage, sparse_offset: Option<usize>) -> Result<Self> {
+        let offset = sparse_offset.unwrap_or(store.offset);
+        let numbers = store.reader(
+            field.elements.unwrap_or(1),
+            sparse_offset.map(|_| usize::from(field.bits)),
+        )?;
+        if matches!(field.kind, Kind::Locstring | Kind::String)
+            && (store.codec != 0 || numbers.width() != 32 || !offset.is_multiple_of(8))
+        {
+            return Err(Error::Unsupported("WDC string field storage"));
+        }
+        let value_bits = if store.codec == 1 {
+            usize::from(field.bits)
+        } else {
+            numbers.width()
+        };
+        Ok(Self {
+            field,
+            numbers,
+            offset,
+            value_bits,
+        })
+    }
+
+    fn cells(
+        &self,
+        db: &Db2,
+        location: &Location,
+        bytes: &[u8],
+        id: u32,
+        mut emit: impl FnMut(Cell<'_>) -> Result<()>,
+    ) -> Result<()> {
+        for element in 0..self.field.elements.unwrap_or(1) {
+            let raw = self.numbers.get(bytes, self.offset, id, element)?;
+            let value = if matches!(self.field.kind, Kind::String | Kind::Locstring) {
+                Cell::Text(db.text(location, self.offset / 8 + element * 4, raw)?)
+            } else {
+                numeric(self.field, raw, self.value_bits)?
+            };
+            emit(value)?;
+        }
+        Ok(())
+    }
+
+    fn fill_primitive(&self, column: &mut BatchColumn, rows: &BatchRows<'_>) -> Result<bool> {
+        let NumberReader::Bits(width @ (8 | 16 | 32 | 64)) = self.numbers else {
+            return Ok(false);
+        };
+        if column.list.is_some()
+            || rows.base_count != rows.tails.len()
+            || !self.offset.is_multiple_of(8)
+        {
+            return Ok(false);
+        }
+        let at = self.offset / 8;
+        let bits = usize::from(self.field.bits);
+        match &mut column.scalar {
+            Scalar::Uint(b) => {
+                let mask = u64::MAX >> (64 - bits);
+                aligned_values(&rows.tails, at, width, |raw| b.append_value(raw & mask))?;
+            }
+            Scalar::Int(b) => {
+                let sign_bits = self.value_bits.min(bits).max(1);
+                aligned_values(&rows.tails, at, width, |raw| {
+                    b.append_value(sign_extend(raw, sign_bits))
+                })?;
+            }
+            Scalar::Float(b) => {
+                aligned_values(&rows.tails, at, width, |raw| {
+                    let value = f64::from(f32::from_bits(raw as u32));
+                    b.append_option(value.is_finite().then_some(value));
+                })?;
+            }
+            Scalar::Text(_) => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+fn aligned_values(
+    rows: &[&[u8]],
+    at: usize,
+    width: usize,
+    mut append: impl FnMut(u64),
+) -> Result<()> {
+    fn words<const N: usize>(
+        rows: &[&[u8]],
+        at: usize,
+        mut append: impl FnMut([u8; N]),
+    ) -> Result<()> {
+        for row in rows {
+            let bytes = row
+                .get(at..)
+                .and_then(|tail| tail.first_chunk::<N>())
+                .ok_or(Error::Invalid("WDC packed field extent"))?;
+            append(*bytes);
+        }
+        Ok(())
+    }
+    match width {
+        8 => words(rows, at, |v: [u8; 1]| append(u64::from(v[0]))),
+        16 => words(rows, at, |v| append(u64::from(u16::from_le_bytes(v)))),
+        32 => words(rows, at, |v| append(u64::from(u32::from_le_bytes(v)))),
+        64 => words(rows, at, |v| append(u64::from_le_bytes(v))),
+        _ => unreachable!("aligned scalar width"),
+    }
+}
+
 fn charge(budget: Option<&MemoryReservation>, bytes: usize) -> Result<()> {
     if let Some(reservation) = budget {
         reservation
@@ -1478,4 +1998,220 @@ pub struct Inspection {
     pub definition: Definition,
     pub metadata: Metadata,
     pub sample: Vec<Fields>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hotfix::Patch;
+    use arrow::array::{Array, Float64Array, StringArray, UInt64Array};
+
+    // Two fixed WDC4 sections with inline IDs and a relationship for each physical row.
+    fn sectioned(ids: [u32; 4], copies: &[(u32, u32)], relation_by_id: bool) -> Bytes {
+        fn put(raw: &mut [u8], at: usize, n: u32) {
+            raw[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        let mut raw = vec![0; 72 + 2 * 40 + 4];
+        raw[..4].copy_from_slice(b"WDC4");
+        for (at, n) in [(4, 4), (8, 1), (12, 4), (44, 1), (68, 2)] {
+            put(&mut raw, at, n);
+        }
+        put(&mut raw, 40, if relation_by_id { 2 } else { 0 });
+        for (section, pair) in ids.as_chunks::<2>().0.iter().enumerate() {
+            let header = 72 + section * 40;
+            let start = raw.len() as u32;
+            put(&mut raw, header + 8, start);
+            put(&mut raw, header + 12, 2);
+            put(&mut raw, header + 28, 28);
+            raw.extend(pair.iter().flat_map(|id| id.to_le_bytes()));
+            if section == 0 {
+                put(&mut raw, header + 36, copies.len() as u32);
+                for &(dst, src) in copies {
+                    raw.extend(dst.to_le_bytes());
+                    raw.extend(src.to_le_bytes());
+                }
+            }
+            raw.extend([2u32, 0, 0].into_iter().flat_map(u32::to_le_bytes));
+            for (i, &id) in pair.iter().enumerate() {
+                raw.extend((10 + section as u32 * 2 + i as u32).to_le_bytes());
+                raw.extend((if relation_by_id { id } else { i as u32 }).to_le_bytes());
+            }
+        }
+        raw.into()
+    }
+
+    #[test]
+    fn interleaved_sections_and_copy_chains_keep_physical_parents() {
+        for by_id in [false, true] {
+            let db = parse(sectioned([9, 1, 7, 3], &[(8, 2), (2, 3), (0, 8)], by_id)).unwrap();
+            assert_eq!(
+                (db.metadata().row_count, db.metadata().copy_row_count),
+                (7, 3)
+            );
+            let def = crate::dbd::parse("COLUMNS\nuint ID\nuint Parent\nLAYOUT 00000000\n$id$ID<u32>\n$noninline,relation$Parent<u32>")
+                .unwrap().variants.remove(0).definition;
+            let table = db.bind(def).unwrap();
+            let result: Vec<_> = table
+                .range_rows(0, u64::MAX, false)
+                .map(|(id, _)| {
+                    (
+                        id,
+                        table.row(id, false).unwrap().unwrap()["Parent"]
+                            .as_u64()
+                            .unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                result,
+                [
+                    (0, 13),
+                    (1, 11),
+                    (2, 13),
+                    (3, 13),
+                    (7, 12),
+                    (8, 13),
+                    (9, 10)
+                ]
+            );
+            assert_eq!(
+                table
+                    .range_rows(4, 7, false)
+                    .map(|r| r.0)
+                    .collect::<Vec<_>>(),
+                [7]
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_ids_and_broken_copy_chains() {
+        for (ids, copies, reason) in [
+            ([9, 1, 3, 9], &[][..], "duplicate WDC ID"),
+            ([9, 1, 3, 3], &[(2, 9), (2, 1)], "duplicate WDC copy ID"),
+            ([9, 9, 3, 3], &[(2, 9), (2, 1)], "duplicate WDC ID"),
+            (
+                [9, 1, 7, 3],
+                &[(2, 3), (8, 9), (2, 7)],
+                "duplicate WDC copy ID",
+            ),
+            ([9, 1, 7, 3], &[(3, 1)], "duplicate WDC copy target"),
+            ([9, 1, 7, 3], &[(8, 2), (2, 8)], "cyclic WDC copy records"),
+            ([9, 1, 7, 3], &[(8, 2), (2, 0)], "WDC missing copy source"),
+        ] {
+            assert!(
+                matches!(parse(sectioned(ids, copies, false)), Err(Error::Invalid(message)) if message == reason)
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_projection_skips_corrupt_tail_and_reorders_duplicate_lists() {
+        let definition = crate::dbd::parse(
+            "COLUMNS\nuint ID\nstring Prefix\nstring Names\nfloat Value\nstring Tail\nLAYOUT AABBCCDD\n$noninline,id$ID<u32>\nPrefix\nNames[2]\nValue\nTail",
+        ).unwrap().variants.remove(0).definition;
+        let start = 112 + 4 * 4;
+        let mut raw = vec![0; start];
+        raw[..4].copy_from_slice(b"WDC4");
+        let mut offsets = Vec::new();
+        for (name, value) in [(b"one".as_slice(), 1.5f32), (b"two", f32::NAN)] {
+            let pos = raw.len();
+            raw.extend_from_slice(b"skip\0");
+            raw.extend_from_slice(name);
+            raw.extend_from_slice(b"\0\xff\0");
+            raw.extend(value.to_le_bytes());
+            raw.extend_from_slice(b"unterminated");
+            offsets.extend((pos as u32).to_le_bytes());
+            offsets.extend(((raw.len() - pos) as u16).to_le_bytes());
+        }
+        let end = raw.len();
+        for (at, n) in [
+            (4, 2),
+            (8, 4),
+            (24, 0xAABBCCDD),
+            (40, 1),
+            (44, 4),
+            (68, 1),
+            (80, start as u32),
+            (84, 2),
+            (92, end as u32),
+            (104, 2),
+        ] {
+            raw[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        raw.extend(offsets);
+        raw.extend([1u32, 2].into_iter().flat_map(u32::to_le_bytes));
+        let mut table = parse(raw.into()).unwrap().bind(definition).unwrap();
+        let mut overlay = Overlay::default();
+        overlay.apply(3, Patch::Valid(Fields::new()));
+        overlay.apply(
+            4,
+            Patch::Valid(
+                serde_json::json!({"Names":["patched",null],"Value":7})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        );
+        table.set_overlay(overlay);
+        let scan = Scan {
+            projection: Some(vec![3, 2, 0, 2, 3]),
+            ..Default::default()
+        };
+        let (batch, stats) = table.scan(&scan, true).unwrap();
+        assert_eq!((stats.rows, stats.cells), (4, 20));
+        assert_eq!(batch.column(0), batch.column(4));
+        assert_eq!(batch.column(1), batch.column(3));
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(
+            values.iter().collect::<Vec<_>>(),
+            [Some(1.5), None, None, Some(7.0)]
+        );
+        let ids = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(ids.values().as_ref(), [1, 2, 3, 4]);
+        let names = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        assert_eq!(names.value_offsets(), [0, 2, 4, 4, 6]);
+        assert!(names.is_null(2));
+        let names = names
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(
+            names.iter().collect::<Vec<_>>(),
+            [
+                Some("one"),
+                Some("�"),
+                Some("two"),
+                Some("�"),
+                Some("patched"),
+                None
+            ]
+        );
+        let corrupt = Scan {
+            projection: Some(vec![4]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            table.scan(&corrupt, true),
+            Err(Error::Invalid("WDC sparse string"))
+        ));
+        let patch_only = Scan {
+            ids: Some(vec![3, 4]),
+            ..corrupt
+        };
+        assert!(table.scan(&patch_only, true).is_ok());
+    }
 }

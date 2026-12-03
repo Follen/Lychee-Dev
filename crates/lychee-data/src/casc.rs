@@ -4,6 +4,7 @@ use crate::binary::{Cursor, array, hex, hex_string, product, range, u16, u32};
 use crate::{Error, Result, blte, tact::Keyset};
 use bytes::Bytes;
 use md5::{Digest, Md5};
+use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -259,14 +260,24 @@ struct Index {
 }
 
 impl Local {
-    /// Find .build.info above the given installation path and load its active product.
-    pub fn open(path: &Path, product: &str) -> Result<Self> {
+    /// Read the active product identity and installation root from the manifest.
+    pub fn read_build_info(path: &Path, product: &str) -> Result<(PathBuf, BuildInfo)> {
         let root = path
             .ancestors()
             .find(|path| path.join(".build.info").is_file())
             .ok_or_else(|| Error::Missing("installation .build.info".into()))?
             .canonicalize()?;
         let info = parse_build_info(&fs::read_to_string(root.join(".build.info"))?, product)?;
+        Ok((root, info))
+    }
+
+    /// Open the latest local index generation for each installed bucket.
+    pub fn open(path: &Path, product: &str) -> Result<Self> {
+        let (root, info) = Self::read_build_info(path, product)?;
+        Self::from_build_info(root, info)
+    }
+
+    pub(crate) fn from_build_info(root: PathBuf, info: BuildInfo) -> Result<Self> {
         let dir = root.join("Data/data");
         let mut files = BTreeMap::<u8, (u32, PathBuf)>::new();
         for entry in fs::read_dir(dir)? {
@@ -296,13 +307,15 @@ impl Local {
             return Err(Error::Missing("local CASC index files".into()));
         }
         let indices = files
-            .into_iter()
+            .into_par_iter()
             .map(|(bucket, (_, path))| {
                 if fs::metadata(&path)?.len() > 64 << 20 {
                     return Err(Error::Limit("local CASC index"));
                 }
                 Ok((bucket, Index::parse(fs::read(path)?, bucket)?))
             })
+            .collect::<Vec<Result<_>>>()
+            .into_iter()
             .collect::<Result<_>>()?;
         Ok(Self {
             root,
@@ -567,20 +580,18 @@ fn lookup3(mut bytes: &[u8], primary: u32, secondary: u32) -> Result<(u32, u32)>
         a += W(u32(bytes, 0)?);
         b += W(u32(bytes, 4)?);
         c += W(u32(bytes, 8)?);
-        for (x, y, z, r) in [
-            (0, 2, 1, 4),
-            (1, 0, 2, 6),
-            (2, 1, 0, 8),
-            (0, 2, 1, 16),
-            (1, 0, 2, 19),
-            (2, 1, 0, 4),
-        ] {
-            let mut state = [a, b, c];
-            state[x] = (state[x] - state[y]) ^ W(state[y].0.rotate_left(r));
-            let addend = state[z];
-            state[y] += addend;
-            [a, b, c] = state;
+        macro_rules! mix {
+            ($x:ident, $y:ident, $z:ident, $rotation:literal) => {{
+                $x = ($x - $y) ^ W($y.0.rotate_left($rotation));
+                $y += $z;
+            }};
         }
+        mix!(a, c, b, 4);
+        mix!(b, a, c, 6);
+        mix!(c, b, a, 8);
+        mix!(a, c, b, 16);
+        mix!(b, a, c, 19);
+        mix!(c, b, a, 4);
         bytes = &bytes[12..];
     }
     if bytes.is_empty() {
@@ -588,23 +599,22 @@ fn lookup3(mut bytes: &[u8], primary: u32, secondary: u32) -> Result<(u32, u32)>
     }
     let mut tail = [0; 12];
     tail[..bytes.len()].copy_from_slice(bytes);
-    let mut state = [
-        a + W(u32(&tail, 0)?),
-        b + W(u32(&tail, 4)?),
-        c + W(u32(&tail, 8)?),
-    ];
-    for (x, y, r) in [
-        (2, 1, 14),
-        (0, 2, 11),
-        (1, 0, 25),
-        (2, 1, 16),
-        (0, 2, 4),
-        (1, 0, 14),
-        (2, 1, 24),
-    ] {
-        state[x] = (state[x] ^ state[y]) - W(state[y].0.rotate_left(r));
+    a += W(u32(&tail, 0)?);
+    b += W(u32(&tail, 4)?);
+    c += W(u32(&tail, 8)?);
+    macro_rules! finish {
+        ($x:ident, $y:ident, $rotation:literal) => {
+            $x = ($x ^ $y) - W($y.0.rotate_left($rotation));
+        };
     }
-    Ok((state[2].0, state[1].0))
+    finish!(c, b, 14);
+    finish!(a, c, 11);
+    finish!(b, a, 25);
+    finish!(c, b, 16);
+    finish!(a, c, 4);
+    finish!(b, a, 14);
+    finish!(c, b, 24);
+    Ok((c.0, b.0))
 }
 
 /// Match original data or specifically the low-violence version of a file.
@@ -885,6 +895,11 @@ impl<S: ByteSource> Data<S> {
             max_bytes,
             default_locale,
         })
+    }
+
+    /// Use additional TACT keys for subsequent content reads.
+    pub fn set_keys(&mut self, keys: Keyset) {
+        self.keys = keys;
     }
 
     /// Default locale used when `FileSelection::locale_mask` is `0`.
