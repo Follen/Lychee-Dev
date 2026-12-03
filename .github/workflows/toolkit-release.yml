@@ -5,6 +5,7 @@ name: toolkit release (windows)
 # - Manual workflow_dispatch runs as a dry-run rehearsal only (never publishes).
 # - Consumes the single-file target/release/lycheedev.exe artifact built in CI
 #   without rebuilding it.
+# - Enforces npm >= 11.5.1 for tokenless OIDC Trusted Publishing.
 
 on:
   push:
@@ -76,6 +77,8 @@ jobs:
     name: toolkit CI gate
     needs: [identity]
     uses: ./.github/workflows/toolkit-ci.yml
+    with:
+      full_lto: ${{ needs.identity.outputs.mode == 'release' }}
 
   package:
     name: seal single-file npm & zip bundle (windows)
@@ -92,6 +95,20 @@ jobs:
         with:
           name: lycheedev-windows-amd64
           path: ${{ runner.temp }}/bin
+      - name: Ensure npm >= 11.5.1 (OIDC Trusted Publishing requirement)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $current = (npm --version).Trim()
+          Write-Host "Preinstalled npm version: $current"
+          if ([version]$current -lt [version]'11.5.1') {
+            npm install --global npm@11.18.0 --ignore-scripts --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install npm@11.18.0" }
+            $current = (npm --version).Trim()
+          }
+          if ([version]$current -lt [version]'11.5.1') {
+            throw "npm $current does not meet OIDC Trusted Publishing minimum 11.5.1"
+          }
+          Write-Host "[OK] Verified npm $current (>= 11.5.1)"
       - name: Assemble npm package and standalone ZIP
         run: |
           $ErrorActionPreference = 'Stop'
@@ -138,10 +155,29 @@ jobs:
           $prefix = Join-Path $env:RUNNER_TEMP 'smoke prefix 中文'
           npm install --global --prefix $prefix $tgzPath --ignore-scripts --no-audit --no-fund
           if ($LASTEXITCODE -ne 0) { throw "isolated npm install failed" }
-          $launcher = Join-Path $prefix 'node_modules\lycheedev\bin\lycheedev.mjs'
+          $installed = Join-Path $prefix 'node_modules\lycheedev'
+          foreach ($rel in @(
+            'README.md',
+            'LICENSE',
+            'THIRD_PARTY_NOTICES',
+            'release.json',
+            'bin\lycheedev.mjs',
+            'native\windows-amd64\lycheedev.exe',
+            'payload\skill\SKILL.md',
+            'payload\addon\Lychee Dev.toc'
+          )) {
+            if (-not (Test-Path (Join-Path $installed $rel))) {
+              throw "Installed npm package missing required file: $rel"
+            }
+          }
+          $launcher = Join-Path $installed 'bin\lycheedev.mjs'
+          $prods = & node $launcher products
+          if ($LASTEXITCODE -ne 0) { throw "installed launcher 'products' smoke failed" }
+          if (($prods | ConvertFrom-Json).schema -ne 'lycheedev.result.v2') { throw "unexpected products envelope schema" }
           $desc = & node $launcher describe publish plan
-          if ($LASTEXITCODE -ne 0) { throw "installed launcher smoke failed" }
-          if (($desc | ConvertFrom-Json).schema -ne 'lycheedev.result.v2') { throw "unexpected envelope schema" }
+          if ($LASTEXITCODE -ne 0) { throw "installed launcher 'describe' smoke failed" }
+          if (($desc | ConvertFrom-Json).schema -ne 'lycheedev.result.v2') { throw "unexpected describe envelope schema" }
+          Write-Host "[OK] Isolated Chinese/space prefix npm install + launcher smoke passed."
 
           # Standalone Windows zip
           $zipPath = Join-Path $out "lycheedev-$ver-windows-amd64.zip"
@@ -180,6 +216,19 @@ jobs:
         with:
           name: sealed-release-bundle
           path: ${{ runner.temp }}/dist
+      - name: Ensure npm >= 11.5.1 (OIDC Trusted Publishing requirement)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $current = (npm --version).Trim()
+          if ([version]$current -lt [version]'11.5.1') {
+            npm install --global npm@11.18.0 --ignore-scripts --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install npm@11.18.0" }
+            $current = (npm --version).Trim()
+          }
+          if ([version]$current -lt [version]'11.5.1') {
+            throw "npm $current does not meet OIDC Trusted Publishing minimum 11.5.1"
+          }
+          Write-Host "[OK] Publishing with npm $current"
       - name: Publish sealed tarball to npm
         run: |
           $ErrorActionPreference = 'Stop'

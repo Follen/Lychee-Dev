@@ -2,12 +2,14 @@ name: toolkit ci (windows)
 
 # Ultra-fast, Windows-only pure-Rust CI for Lychee Dev Toolkit.
 # - All jobs run natively on windows-2025 (the sole shipped platform).
-# - Zero serial change-detection VM: lint, test-workspace, test-minimal, and
-#   formal all launch in parallel at T=0.
-# - Uses pre-installed Windows Rust toolchain (saves ~45s/job), LLVM lld-link
-#   when present, CARGO_PROFILE_DEV_DEBUG=0 / CARGO_PROFILE_TEST_DEBUG=0 (no
-#   PDB bloat), Windows Defender exclusions, cargo-nextest, and isolated
-#   Swatinem/rust-cache prefixes per job.
+# - Zero serial change-detection VM: lint, test-live, test-workspace,
+#   test-minimal, and formal all launch in parallel at T=0.
+# - Splits lychee-live (which compiles fast without DataFusion/emmylua and runs
+#   128-slot FlushFileBuffers tests + Lua 5.1) into its own parallel job so the
+#   main workspace test suite finishes execution in ~15s.
+# - Uses pre-installed Windows Rust toolchain, LLVM lld-link,
+#   CARGO_PROFILE_DEV_DEBUG=0 / CARGO_PROFILE_TEST_DEBUG=0, Windows Defender
+#   exclusions, cargo-nextest, and cache-workspace-crates=true per job.
 # - Reusable via workflow_call for toolkit-release.yml.
 
 on:
@@ -17,6 +19,12 @@ on:
   merge_group:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      full_lto:
+        description: 'Use full single-unit LTO for final release binaries'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -52,7 +60,8 @@ jobs:
           fetch-depth: 1
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: win-clippy-v2
+          prefix-key: win-clippy-v3
+          cache-workspace-crates: true
           cache-on-failure: true
       - name: Version authority & npm launcher contract
         run: |
@@ -71,8 +80,8 @@ jobs:
       - name: Clippy CLI (--no-default-features)
         run: cargo clippy -p lychee-cli --no-default-features --all-targets -- -D warnings
 
-  test-workspace:
-    name: test workspace & lua 5.1 (windows)
+  test-live:
+    name: test lychee-live & lua 5.1 (windows)
     runs-on: windows-2025
     defaults:
       run:
@@ -129,12 +138,44 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: win-nextest-ws-v2
+          prefix-key: win-nextest-live-v3
+          cache-workspace-crates: true
           cache-on-failure: true
-      - name: Run workspace tests (cargo-nextest)
-        run: cargo nextest run --workspace --no-fail-fast
-      - name: Run workspace doc-tests
-        run: cargo test --workspace --doc
+      - name: Run lychee-live tests (cargo-nextest)
+        run: cargo nextest run -p lychee-live --no-fail-fast
+      - name: Run lychee-live doc-tests
+        run: cargo test -p lychee-live --doc
+
+  test-workspace:
+    name: test workspace crates (windows)
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure fast Windows build environment
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+          } catch {}
+          if (Test-Path 'C:\Program Files\LLVM\bin\lld-link.exe') {
+            'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=C:\Program Files\LLVM\bin\lld-link.exe' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "[FAST] Using lld-link.exe"
+          }
+          rustc --version
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: win-nextest-ws-v3
+          cache-workspace-crates: true
+          cache-on-failure: true
+      - name: Run workspace tests excluding lychee-live (cargo-nextest)
+        run: cargo nextest run --workspace --exclude lychee-live --no-fail-fast
+      - name: Run workspace doc-tests excluding lychee-live
+        run: cargo test --workspace --exclude lychee-live --doc
 
   test-minimal:
     name: test CLI --no-default-features (windows)
@@ -159,7 +200,8 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: win-nextest-min-v2
+          prefix-key: win-nextest-min-v3
+          cache-workspace-crates: true
           cache-on-failure: true
       - name: Run CLI --no-default-features tests (cargo-nextest)
         run: cargo nextest run -p lychee-cli --no-default-features --no-fail-fast
@@ -217,12 +259,13 @@ jobs:
           fetch-depth: 1
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: win-release-${{ github.event_name == 'workflow_call' && 'fat' || 'thin' }}-v2
+          prefix-key: win-release-${{ inputs.full_lto && 'fat' || 'thin' }}-v3
+          cache-workspace-crates: true
           cache-on-failure: true
       - name: Build single-file release binary
         env:
-          CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'workflow_call' && 'true' || 'thin' }}
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'workflow_call' && '1' || '16' }}
+          CARGO_PROFILE_RELEASE_LTO: ${{ inputs.full_lto && 'true' || 'thin' }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ inputs.full_lto && '1' || '16' }}
         run: cargo build --release -p lychee-cli
       - name: Run verify-lycheedev release smoke
         run: |
@@ -248,7 +291,7 @@ jobs:
 
   ci-required:
     name: ci-required
-    needs: [lint, test-workspace, test-minimal, formal, release-smoke]
+    needs: [lint, test-live, test-workspace, test-minimal, formal, release-smoke]
     if: always()
     runs-on: windows-2025
     defaults:
@@ -260,6 +303,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $results = @{
             lint             = '${{ needs.lint.result }}'
+            'test-live'      = '${{ needs.test-live.result }}'
             'test-workspace' = '${{ needs.test-workspace.result }}'
             'test-minimal'   = '${{ needs.test-minimal.result }}'
             formal           = '${{ needs.formal.result }}'
