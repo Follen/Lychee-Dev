@@ -860,7 +860,7 @@ if (args[0] === "whoami") {
   if (fs.existsSync("remote-wa.json")) {
     value = JSON.parse(fs.readFileSync("remote-wa.json"));
   } else if (fs.existsSync(pushed)) {
-    value = {wa_id: 23, version: "1.0.1", wa_str: "!WA:fixture"};
+    value = {wa_id: 23, version: "1.0.1", wa_str: "!WA:fixture", wa_log: "Fixture"};
     if (fs.existsSync("pull.json")) value = JSON.parse(fs.readFileSync("pull.json"));
   } else {
     value = {wa_id: 23, version: "1.0.0", wa_str: "!WA:old"};
@@ -1050,6 +1050,48 @@ async fn newbee_recovers_transport_and_crash_responses_by_pulling_the_original_w
             engine.resume(&request.op_id).await.unwrap().operation.state,
             State::Verified
         );
+    }
+}
+
+#[tokio::test]
+async fn newbee_receiptless_wa_requires_matching_changelog_even_when_version_and_content_changed() {
+    let dir = tempdir().unwrap();
+    let platform = newbee_push_fixture(dir.path(), &Value::Null, 3);
+    let mut request = newbee_push_request(dir.path(), Resource::WeakAura);
+    request.metadata["changelog"] = json!("Requested change");
+    let journal = dir.path().join("journal");
+    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let initial = execute(&engine, &request).await;
+    assert_eq!(
+        (initial.operation.state, initial.exit_code()),
+        (State::Unknown, 6)
+    );
+    assert!(initial.receipt.is_none());
+
+    let pull = dir.path().join("pull.json");
+    let reopened = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    for (row, expected) in [
+        (
+            json!({"wa_id": 23, "version": "1.0.1", "wa_str": "!WA:fixture", "wa_log": "Other change"}),
+            State::Unknown,
+        ),
+        (
+            json!({"wa_id": 23, "version": "1.0.1", "wa_str": "!WA:fixture"}),
+            State::Unknown,
+        ),
+        (
+            json!({"wa_id": 23, "version": "1.0.1", "wa_str": "!WA:fixture", "wa_log": "Requested change"}),
+            State::Verified,
+        ),
+    ] {
+        fs::write(&pull, row.to_string()).unwrap();
+        let status = reopened.status(&request.op_id).await.unwrap();
+        assert_eq!(status.operation.state, expected, "{row}");
+        if expected == State::Unknown {
+            assert!(status.receipt.is_none(), "{row}");
+        } else {
+            assert_eq!(status.receipt.unwrap().remote_id, "23");
+        }
     }
 }
 

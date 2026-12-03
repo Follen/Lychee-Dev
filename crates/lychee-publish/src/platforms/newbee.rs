@@ -417,7 +417,7 @@ impl PublishPlatform for NewBee {
                 {
                     continue;
                 }
-                if release_matches(&row, operation)
+                if release_matches(&row, operation, false)
                     && operation
                         .newbee_file
                         .as_ref()
@@ -439,7 +439,7 @@ impl PublishPlatform for NewBee {
         let Some(readback) = self.pull_wa(project).await? else {
             return Ok(Readback::Pending);
         };
-        let matches = release_matches(&readback, operation)
+        let matches = release_matches(&readback, operation, receipt.is_none())
             && readback["wa_str"].as_str().is_some_and(|code| {
                 operation.artifact.as_ref().is_some_and(|digest| {
                     blake3::hash(code.as_bytes()).to_hex().as_str() == digest.blake3
@@ -488,7 +488,7 @@ fn game_versions_hash<'a>(versions: impl Iterator<Item = &'a str>) -> String {
     http::fingerprint(&json!(set))
 }
 
-fn release_matches(row: &Value, operation: &Operation) -> bool {
+fn release_matches(row: &Value, operation: &Operation, require_changelog: bool) -> bool {
     let (version, changelog) = if operation.target.resource == Resource::WeakAura {
         (row["version"].as_str(), wa_changelog(row))
     } else {
@@ -504,12 +504,15 @@ fn release_matches(row: &Value, operation: &Operation) -> bool {
     let Ok(fields) = serde_json::from_str::<Value>(expected) else {
         return false;
     };
+    let changelog_ok = match fields["changelog"].as_str() {
+        Some(hash) if require_changelog => {
+            changelog.is_some_and(|log| http::fingerprint(log) == hash)
+        }
+        Some(hash) => changelog.is_none_or(|log| http::fingerprint(log) == hash),
+        None => true,
+    };
     fields["version"] == version
-        && changelog.is_none_or(|log| {
-            fields["changelog"]
-                .as_str()
-                .is_none_or(|hash| http::fingerprint(log) == hash)
-        })
+        && changelog_ok
         && row
             .get("game_versions")
             .or_else(|| row.get("versions"))
