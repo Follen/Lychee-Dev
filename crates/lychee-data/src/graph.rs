@@ -2,7 +2,7 @@
 
 use crate::{
     Error, Result,
-    db2::{Gap, GapSummary, Table},
+    db2::{Gap, GapSummary, RowKey, Table},
     dbd::Definition,
     hotfix::Fields,
 };
@@ -179,12 +179,8 @@ impl Catalog {
         let name = table.to_ascii_lowercase();
         let table = self.table(&name)?;
         let matches = match query {
-            EntityQuery::Id(id) => table
-                .row(*id, effective)?
-                .into_iter()
-                .map(|row| (*id, row))
-                .collect(),
-            EntityQuery::Search(text) => table.search(text, MAX_MATCHES + 1, effective)?,
+            EntityQuery::Id(id) => table.rows_by_id(*id, MAX_MATCHES + 1, effective)?,
+            EntityQuery::Search(text) => table.search_rows(text, MAX_MATCHES + 1, effective)?,
         };
         let mut truncated = matches.len() > MAX_MATCHES;
         let mut truncated_reasons = BTreeSet::new();
@@ -375,8 +371,8 @@ struct Traversal<'a> {
     catalog: &'a Catalog,
     effective: bool,
     budget: &'a mut usize,
-    ancestors: &'a mut BTreeSet<(String, u64)>,
-    expanded_depth: &'a mut BTreeMap<(String, u64), u8>,
+    ancestors: &'a mut BTreeSet<(String, RowKey)>,
+    expanded_depth: &'a mut BTreeMap<(String, RowKey), u8>,
     reported_unavailable: &'a mut BTreeSet<(String, String)>,
     truncated: &'a mut bool,
     truncated_reasons: &'a mut BTreeSet<String>,
@@ -442,30 +438,34 @@ impl Traversal<'_> {
     fn node(
         &mut self,
         name: &str,
-        id: u64,
+        key: RowKey,
         fields: Fields,
         remaining: u8,
         gaps: &[Gap],
     ) -> Result<Entity> {
         *self.budget -= 1;
-        let node_key = (name.to_owned(), id);
-        if self
-            .expanded_depth
-            .get(&node_key)
-            .is_some_and(|&depth| depth >= remaining)
-        {
-            return Ok(Entity {
-                table: name.into(),
-                id,
-                fields: Fields::new(),
-                available_hops: Vec::new(),
-                links: Vec::new(),
-                ref_only: true,
-                gap_summary: GapSummary::default(),
-                gaps: Vec::new(),
-            });
+        let id = u64::from(key);
+        let node_key = (name.to_owned(), key);
+        // A ref-only entity carries only the public ID, which cannot identify an unkeyed row.
+        if let RowKey::Id(_) = key {
+            if self
+                .expanded_depth
+                .get(&node_key)
+                .is_some_and(|&depth| depth >= remaining)
+            {
+                return Ok(Entity {
+                    table: name.into(),
+                    id,
+                    fields: Fields::new(),
+                    available_hops: Vec::new(),
+                    links: Vec::new(),
+                    ref_only: true,
+                    gap_summary: GapSummary::default(),
+                    gaps: Vec::new(),
+                });
+            }
+            self.expanded_depth.insert(node_key.clone(), remaining);
         }
-        self.expanded_depth.insert(node_key.clone(), remaining);
         let mut links = Vec::new();
         if remaining > 0 {
             let hops = self.hops(name);
@@ -523,21 +523,21 @@ impl Traversal<'_> {
                         };
                         let source_is_identity = source_definition
                             .is_some_and(|def| def.column(&hop.field) == def.identity());
-                        let point = Some(remote_index) == target.definition().identity();
+                        let remote = &target.definition().fields[remote_index];
                         let mut link_seen = BTreeSet::new();
                         if values.len() > MAX_MATCHES {
                             self.mark_truncated(format!(
                                 "max links per hop ({MAX_MATCHES}) reached"
                             ));
                         }
-                        for value in values.into_iter().take(MAX_MATCHES) {
-                            let rows = if point {
-                                if let Some(target_id) = value.as_u64() {
-                                    target
-                                        .row(target_id, self.effective)?
-                                        .into_iter()
-                                        .map(|row| (target_id, row))
-                                        .collect()
+                        'values: for value in values.into_iter().take(MAX_MATCHES) {
+                            let rows = if remote.identity {
+                                let number = value
+                                    .as_u64()
+                                    .map(i128::from)
+                                    .or_else(|| value.as_i64().map(i128::from));
+                                if let Some(target_id) = number.and_then(|n| remote.record_id(n)) {
+                                    target.rows_by_id(target_id, MAX_MATCHES + 1, self.effective)?
                                 } else {
                                     Vec::new()
                                 }
@@ -547,7 +547,7 @@ impl Traversal<'_> {
                                 {
                                     continue;
                                 }
-                                target.foreign_key(
+                                target.foreign_key_rows(
                                     &hop.remote_field,
                                     value,
                                     MAX_MATCHES + 1,
@@ -559,18 +559,24 @@ impl Traversal<'_> {
                                     "max links per hop ({MAX_MATCHES}) reached"
                                 ));
                             }
-                            for (child_id, row) in rows.into_iter().take(MAX_MATCHES) {
+                            for (child_id, row) in rows {
                                 if *self.budget == 0 {
                                     self.mark_truncated(format!(
                                         "node budget limit {MAX_NODES} reached"
                                     ));
-                                    break;
+                                    break 'values;
                                 }
                                 let child_key = (hop.table.clone(), child_id);
                                 if self.ancestors.contains(&child_key)
                                     || !link_seen.insert(child_id)
                                 {
                                     continue;
+                                }
+                                if linked.entities.len() == MAX_MATCHES {
+                                    self.mark_truncated(format!(
+                                        "max links per hop ({MAX_MATCHES}) reached"
+                                    ));
+                                    break 'values;
                                 }
                                 linked.entities.push(self.node(
                                     &hop.table,

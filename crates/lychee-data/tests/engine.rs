@@ -96,6 +96,62 @@ fn fixed_wdc5(rows: &[&[u32]]) -> Vec<u8> {
 }
 
 #[test]
+fn graph_keeps_each_unkeyed_row_even_when_the_fields_are_identical() {
+    let mut bytes = fixed(&[&[7], &[7], &[8]], &[]).to_vec();
+    put(&mut bytes, 40, 4);
+    put(&mut bytes, 96, 12);
+    put(&mut bytes, 100, 36);
+    for word in [0_u32, 0, 0, 3, 1, 1, 1, 0, 1, 1, 1, 2] {
+        bytes.extend(word.to_le_bytes());
+    }
+    let schema = "COLUMNS\nuint Value\nuint<Kind::ID> Parent\nLAYOUT AABBCCDD\nValue\n$noninline,relation$Parent";
+    let mut catalog = graph::Catalog::default();
+    catalog.insert("Child", bind(bytes.into(), schema)).unwrap();
+    catalog
+        .insert("Kind", bind(fixed(&[&[1, 0]], &[]), KIND))
+        .unwrap();
+    let expanded = catalog
+        .expand_entity("Kind", &graph::EntityQuery::Id(1), 2, false)
+        .unwrap();
+    let children = &expanded.entities[0].links[0].entities;
+    assert_eq!(
+        children
+            .iter()
+            .map(|c| (c.id, c.fields["Value"].as_u64().unwrap()))
+            .collect::<Vec<_>>(),
+        [(0, 7), (0, 7), (0, 8)]
+    );
+    assert!(!expanded.truncated);
+    let direct = catalog
+        .expand_entity("Child", &graph::EntityQuery::Id(0), 1, false)
+        .unwrap();
+    assert_eq!(direct.entities.len(), 3);
+    assert!(direct.entities.iter().all(|e| !e.ref_only));
+}
+
+#[test]
+fn graph_shares_one_fanout_limit_across_array_elements() {
+    let schema =
+        "COLUMNS\nuint ID\nuint<Kind::Value> Groups\nLAYOUT AABBCCDD\n$id$ID<u32>\nGroups<u16>[2]";
+    for count in [32, 34] {
+        let rows: Vec<_> = (1..=count).map(|i| [i, 1 + i % 2]).collect();
+        let refs: Vec<_> = rows.iter().map(|row| row.as_slice()).collect();
+        let mut catalog = graph::Catalog::default();
+        catalog
+            .insert("Parent", bind(fixed(&[&[1, 1 | (2 << 16)]], &[]), schema))
+            .unwrap();
+        catalog
+            .insert("Kind", bind(fixed(&refs, &[]), KIND))
+            .unwrap();
+        let result = catalog
+            .expand_entity("Parent", &graph::EntityQuery::Id(1), 1, false)
+            .unwrap();
+        assert_eq!(result.entities[0].links[0].entities.len(), 32);
+        assert_eq!(result.truncated, count > 32);
+    }
+}
+
+#[test]
 fn wdc5_all_zero_listed_ids_keep_rows_and_section_relations() {
     let mut bytes = fixed_wdc5(&[&[10], &[11]]);
     let h = 136;
@@ -238,6 +294,75 @@ fn wdc_fixed_string_replaces_invalid_utf8_and_requires_terminator() {
     );
     *bytes.last_mut().unwrap() = b'!';
     assert!(bind(bytes.into(), def).row(7, false).is_err());
+}
+
+#[test]
+fn wago_nonfinite_floats_are_null_in_lookup_and_scan() {
+    use arrow::array::{Array, Float64Array};
+    let def = "COLUMNS\nuint ID\nfloat Value\nLAYOUT AABBCCDD\n$id$ID\nValue";
+    let mut table = bind(fixed(&[&[1, 0]], &[]), def);
+    let records: Vec<_> = ["NaN", "Infinity", "-Infinity", "0.5"].into_iter().enumerate().map(|(i, value)| {
+        json!({"table_name":"T", "push_id":1, "record_id":i+1, "status":1, "data":{"Value":value}})
+    }).collect();
+    table.set_overlay(
+        hotfix::wago_json(
+            &serde_json::to_vec(&records).unwrap(),
+            "T",
+            table.definition(),
+        )
+        .unwrap(),
+    );
+    let (batch, _) = table.scan(&db2::Scan::default(), true).unwrap();
+    let values = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    for i in 0..3 {
+        assert!(values.is_null(i));
+        assert_eq!(
+            table.row(i as u64 + 1, true).unwrap().unwrap()["Value"],
+            Value::Null
+        );
+    }
+    assert_eq!(values.value(3), 0.5);
+}
+
+#[tokio::test]
+async fn signed_ids_agree_across_xfth_lookup_scan_and_sql_filter() {
+    let schema = "COLUMNS\nint ID\nuint Value\nLAYOUT AABBCCDD\n$id$ID<32>\nValue<u32>";
+    let mut table = bind(fixed(&[&[u32::MAX, 7]], &[]), schema);
+    let fields = hotfix::decode_fields(
+        &[u32::MAX.to_le_bytes(), 8_u32.to_le_bytes()].concat(),
+        u32::MAX,
+        table.definition(),
+    )
+    .unwrap();
+    assert_eq!(fields["ID"], -1);
+    let mut patches = hotfix::Overlay::default();
+    patches.apply(u32::MAX.into(), hotfix::Patch::Valid(fields));
+    table.set_overlay(patches);
+    for effective in [false, true] {
+        let row = table.row(u32::MAX.into(), effective).unwrap().unwrap();
+        assert_eq!(row["ID"], -1);
+        assert_eq!(row["Value"], if effective { 8 } else { 7 });
+    }
+    let mut catalog = graph::Catalog::default();
+    catalog.insert("T", table).unwrap();
+    let result = sql::Engine::new(Arc::new(catalog))
+        .query(&sql::Query {
+            text: "SELECT ID FROM effective.T WHERE ID=-1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ids = result.batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(ids.values().as_ref(), &[-1]);
+    assert_eq!(result.scans[0].scan.ids, Some(vec![u64::from(u32::MAX)]));
 }
 
 #[test]
@@ -834,6 +959,98 @@ fn wdc_sparse_relation_strings_and_version_five_gap() {
     let def = dbd::parse(KIND).unwrap().variants.remove(0).definition;
     let table = result.bind(def).unwrap();
     assert!(table.row(1, false).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn count_ignores_untyped_null_literals_and_columns() {
+    let rows: Vec<_> = (1..=34).map(|id| [id, id]).collect();
+    let refs: Vec<_> = rows.iter().map(|r| r.as_slice()).collect();
+    let mut catalog = graph::Catalog::default();
+    catalog.insert("T", bind(fixed(&refs, &[]), KIND)).unwrap();
+    let engine = sql::Engine::new(Arc::new(catalog));
+    for (text, expected) in [
+        ("SELECT COUNT(NULL)", 0),
+        ("SELECT COUNT(v) FROM (SELECT NULL AS v FROM T) AS s", 0),
+        ("SELECT COUNT(*) FROM T", 34),
+    ] {
+        let out = engine
+            .query(&sql::Query {
+                text: text.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out.batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            expected,
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn jsonl_requires_aliases_for_duplicate_join_columns() {
+    let engine = sql::Engine::new(catalog());
+    let mut query = sql::Query {
+        text: "SELECT a.id, b.id FROM Actor a LEFT JOIN Kind b ON a.id=b.id WHERE a.id=1".into(),
+        ..Default::default()
+    };
+    let mut bytes = Vec::new();
+    let err = engine
+        .stream(&query, sql::StreamFormat::Jsonl, &mut bytes)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate SQL output column"),
+        "{err}"
+    );
+    assert!(bytes.is_empty());
+    query.text = query.text.replace(", b.id FROM", ", b.id AS kind_id FROM");
+    engine
+        .stream(&query, sql::StreamFormat::Jsonl, &mut bytes)
+        .await
+        .unwrap();
+    let records: Vec<Value> = serde_json::Deserializer::from_slice(&bytes)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(records[1]["result"], json!({"id":1,"kind_id":null}));
+}
+
+#[tokio::test]
+async fn meta_columns_reports_the_array_type_used_by_the_table() {
+    let mut catalog = graph::Catalog::default();
+    let schema = KIND.replace("Value<u32>", "Value<u16>[2]");
+    let table = bind(fixed(&[&[1, 2]], &[]), &schema);
+    let expected = table
+        .definition()
+        .arrow_schema(None)
+        .unwrap()
+        .field(1)
+        .data_type()
+        .to_string();
+    catalog.insert("Kind", table).unwrap();
+    let out = sql::Engine::new(Arc::new(catalog))
+        .query(&sql::Query {
+            text: "SELECT data_type FROM meta.columns WHERE column_name='Value'".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        out.batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .unwrap()
+            .value(0),
+        expected
+    );
 }
 
 #[tokio::test]
@@ -1813,10 +2030,9 @@ fn wdc5_bind_rejects_dbd_with_more_inline_fields_than_header() {
         bytes[at..at + 4].copy_from_slice(&((12u32 << 16) | 32).to_le_bytes());
     }
     let db = db2::parse(Bytes::from(bytes)).unwrap();
-    let doc = dbd::parse(
-        "COLUMNS\nuint ID\nuint A\nuint B\nuint C\nLAYOUT 2D47B58D\n$id$ID\nA\nB\nC\n",
-    )
-    .unwrap();
+    let doc =
+        dbd::parse("COLUMNS\nuint ID\nuint A\nuint B\nuint C\nLAYOUT 2D47B58D\n$id$ID\nA\nB\nC\n")
+            .unwrap();
     let definition = doc
         .select(Some(db.metadata().layout_hash), None)
         .unwrap()

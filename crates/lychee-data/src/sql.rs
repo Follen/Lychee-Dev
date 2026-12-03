@@ -580,6 +580,15 @@ fn stream_begin(writer: &mut dyn Write, format: StreamFormat, schema: &Schema) -
         StreamFormat::Csv => csv_row(writer, schema.fields().iter().map(|f| f.name().as_str())),
         StreamFormat::Jsonl => {
             let columns: Vec<_> = schema.fields().iter().map(|f| f.name()).collect();
+            let mut seen = BTreeSet::new();
+            if let Some(name) = columns.iter().find(|name| !seen.insert(**name)) {
+                return Err(Error::Sql {
+                    message: format!(
+                        "duplicate SQL output column {name:?}. Assign distinct aliases with AS."
+                    ),
+                    hints: Vec::new(),
+                });
+            }
             json_frame(
                 writer,
                 &serde_json::json!({"type":"begin","schema":"lycheedev.result.v2","columns":columns}),
@@ -801,7 +810,7 @@ struct Source {
     table: String,
     space: Namespace,
     schema: SchemaRef,
-    identity: Option<String>,
+    identity: Option<crate::dbd::Field>,
 }
 
 impl TableSource for Source {
@@ -818,8 +827,8 @@ impl TableSource for Source {
             .map(|filter| {
                 if self
                     .identity
-                    .as_deref()
-                    .and_then(|name| id_filter(filter, name))
+                    .as_ref()
+                    .and_then(|field| id_filter(filter, field))
                     .is_some()
                 {
                     TableProviderFilterPushDown::Exact
@@ -881,9 +890,7 @@ impl ContextProvider for Planner<'_> {
             );
             (
                 schema,
-                definition
-                    .identity()
-                    .map(|i| definition.fields[i].name.to_ascii_lowercase()),
+                definition.identity().map(|i| definition.fields[i].clone()),
             )
         };
         Ok(Arc::new(Source {
@@ -926,37 +933,39 @@ impl ContextProvider for Planner<'_> {
     }
 }
 
-fn id_filter(expr: &Expr, id: &str) -> Option<BTreeSet<u64>> {
-    fn is_id(expr: &Expr, id: &str) -> bool {
+fn id_filter(expr: &Expr, id: &crate::dbd::Field) -> Option<BTreeSet<u64>> {
+    fn is_id(expr: &Expr, id: &crate::dbd::Field) -> bool {
         match expr {
-            Expr::Column(col) => col.name.eq_ignore_ascii_case(id),
+            Expr::Column(col) => col.name.eq_ignore_ascii_case(&id.name),
             Expr::Cast(cast)
                 if matches!(
                     cast.field.data_type(),
                     DataType::Int64 | DataType::UInt64 | DataType::Decimal128(20..=38, 0)
-                ) =>
+                ) && !(cast.field.data_type() == &DataType::UInt64
+                    && id.kind == crate::dbd::Kind::Int) =>
             {
-                matches!(cast.expr.as_ref(), Expr::Column(col) if col.name.eq_ignore_ascii_case(id))
+                matches!(cast.expr.as_ref(), Expr::Column(col) if col.name.eq_ignore_ascii_case(&id.name))
             }
             _ => false,
         }
     }
-    fn id_value(expr: &Expr) -> Option<Option<u64>> {
+    let id_value = |expr: &Expr| -> Option<Option<u64>> {
         let Expr::Literal(value, _) = expr else {
             return None;
         };
         if value.is_null() {
             return Some(None);
         }
-        match value {
-            ScalarValue::UInt64(n) => Some(*n),
-            ScalarValue::UInt32(n) => Some(n.map(u64::from)),
-            ScalarValue::Int64(n) => Some(n.and_then(|n| u64::try_from(n).ok())),
-            ScalarValue::Int32(n) => Some(n.and_then(|n| u64::try_from(n).ok())),
-            ScalarValue::Decimal128(n, _, 0) => Some(n.and_then(|n| u64::try_from(n).ok())),
-            _ => None,
-        }
-    }
+        let number = match value {
+            ScalarValue::UInt64(n) => n.map(i128::from),
+            ScalarValue::UInt32(n) => n.map(i128::from),
+            ScalarValue::Int64(n) => n.map(i128::from),
+            ScalarValue::Int32(n) => n.map(i128::from),
+            ScalarValue::Decimal128(n, _, 0) => *n,
+            _ => return None,
+        };
+        Some(number.and_then(|n| id.record_id(n)))
+    };
     match expr {
         Expr::BinaryExpr(e) if e.op == Operator::Eq => {
             let val = if is_id(&e.left, id) {
@@ -1036,7 +1045,7 @@ fn meta_batch(catalog: &Catalog, name: &str) -> Result<RecordBatch> {
                 for field in &def.fields {
                     tables.push(table);
                     names.push(field.name.as_str());
-                    kinds.push(field.scalar_type().to_string());
+                    kinds.push(field.arrow().data_type().to_string());
                     foreign_tables.push(field.foreign_key.as_ref().map(|f| f.table.as_str()));
                     foreign_columns.push(field.foreign_key.as_ref().map(|f| f.column.as_str()));
                 }
@@ -1109,8 +1118,8 @@ impl Physical {
                 for expr in &scan.filters {
                     let set = source
                         .identity
-                        .as_deref()
-                        .and_then(|name| id_filter(expr, name))
+                        .as_ref()
+                        .and_then(|field| id_filter(expr, field))
                         .ok_or_else(|| {
                             DataFusionError::Internal("unrecognized pushed filter".into())
                         })?;
@@ -1513,7 +1522,7 @@ struct Count(i64);
 impl Accumulator for Count {
     fn update_batch(&mut self, args: &[arrow::array::ArrayRef]) -> DfResult<()> {
         let array = &args[0];
-        self.add((array.len() - array.null_count()) as i64)
+        self.add((array.len() - array.logical_null_count()) as i64)
     }
 
     fn evaluate(&mut self) -> DfResult<ScalarValue> {

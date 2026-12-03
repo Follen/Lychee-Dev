@@ -338,6 +338,7 @@ impl StorageInput {
         Option<PathBuf>,
     )> {
         let (storage, info, product) = self.open().await?;
+        validate_hotfix_build(hotfix_cache, Some(&info.version))?;
         let local_root = storage
             .0
             .local
@@ -430,6 +431,7 @@ impl StorageInput {
         } else {
             read_hotfix(hotfix_path.as_deref())?
         };
+        validate_hotfix_build(cache.as_ref(), Some(&info.version))?;
         Ok((data, info, hotfix_path, cache))
     }
 }
@@ -1133,12 +1135,35 @@ impl SchemaPath {
     }
 }
 
+fn validate_hotfix_build(cache: Option<&hotfix::Cache>, version: Option<&str>) -> Result<()> {
+    let Some(cache) = cache.filter(|cache| cache.build != 0) else {
+        return Ok(());
+    };
+    let build = version.and_then(|value| {
+        let value = value.trim();
+        let number = match value.split('.').count() {
+            1 => value,
+            4 => value.rsplit('.').next()?,
+            _ => return None,
+        };
+        number.parse::<u32>().ok()
+    });
+    if let Some(build) = build.filter(|&build| build != 0 && build != cache.build) {
+        return Err(CliError::args(format!(
+            "DBCache build {} differs from DB2 build {build}",
+            cache.build
+        )));
+    }
+    Ok(())
+}
+
 async fn bind(
     db: Db2,
     path: &SchemaPath,
     build: Option<&str>,
     cache: Option<&hotfix::Cache>,
 ) -> Result<Table> {
+    validate_hotfix_build(cache, build)?;
     let definition = path.select(db.metadata().layout_hash, build).await?;
     let mut table = db.bind(definition.clone())?;
     if let Some(cache) = cache {
@@ -1842,4 +1867,35 @@ fn export(input: AssetInput, session: &mut cache::CacheRead) -> Result<AssetOutp
         width: texture.width,
         height: texture.height,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotfix_accepts_matching_or_unknown_builds_and_rejects_conflicts() {
+        let mut cache = hotfix::Cache {
+            build: 71238,
+            version: 9,
+            layout: 9,
+            entries: Vec::new(),
+        };
+        for version in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("12.1.7.0"),
+            Some("12.1.7.71238"),
+            Some("71238"),
+        ] {
+            validate_hotfix_build(Some(&cache), version).unwrap();
+        }
+        for version in ["12.1.7.71239", "71239"] {
+            let error = validate_hotfix_build(Some(&cache), Some(version)).unwrap_err();
+            assert!(error.message.contains("71238") && error.message.contains("71239"));
+        }
+        cache.build = 0;
+        validate_hotfix_build(Some(&cache), Some("12.1.7.71239")).unwrap();
+    }
 }

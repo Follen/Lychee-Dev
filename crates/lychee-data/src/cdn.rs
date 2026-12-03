@@ -283,6 +283,16 @@ impl Cdn {
         }
     }
 
+    fn cached_index_part(&self, index: Key, suffix: &str, max: usize) -> Result<Option<Bytes>> {
+        match self.cache_read("index", index, suffix, max) {
+            Err(Error::Limit("CDN cache object size")) => {
+                self.cache_remove("index", index, suffix);
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
     fn cache_write(&self, class: &str, key: Key, suffix: &str, bytes: &[u8]) {
         let Some(root) = &self.cache_dir else { return };
         let Ok(path) = checked_cache_path(root, &blob_path(class, key, suffix)) else {
@@ -481,11 +491,9 @@ impl Cdn {
         {
             return Ok((cached.size, layout, cached.toc.clone(), cached.full.clone()));
         }
-        if let Some(full) = self.cache_read("index", index, ".index", FULL_INDEX_MAX)?
-            && full.len() >= 28
-        {
+        if let Some(full) = self.cached_index_part(index, ".index", FULL_INDEX_MAX)? {
             let size = full.len();
-            let footer = full.slice(size - 28..size);
+            let footer = full.slice(size.saturating_sub(28)..);
             if let Ok(layout) = Index::parse(&footer, index, size)
                 && layout.pages > 0
             {
@@ -508,15 +516,16 @@ impl Cdn {
             }
             self.cache_remove("index", index, ".index");
         }
-        if let Some(meta) = self.cache_read("index", index, ".meta", 36)?
-            && meta.len() == 36
-        {
-            let size = u64::from_le_bytes(array(&meta, 0)?) as usize;
-            let footer = meta.slice(8..36);
-            if let Ok(layout) = Index::parse(&footer, index, size)
+        if let Some(meta) = self.cached_index_part(index, ".meta", 36)? {
+            let size = meta
+                .first_chunk::<8>()
+                .map(|bytes| u64::from_le_bytes(*bytes) as usize);
+            let footer = meta.slice(meta.len().min(8)..);
+            if let Some(size) = size
+                && let Ok(layout) = Index::parse(&footer, index, size)
                 && layout.pages > 0
                 && let Some(toc) =
-                    self.cache_read("index", index, ".toc", layout.pages.saturating_mul(24))?
+                    self.cached_index_part(index, ".toc", layout.pages.saturating_mul(24))?
                 && toc.len() == layout.pages * 24
                 && Md5::digest(&toc)[..8] == footer[..8]
             {
@@ -618,6 +627,7 @@ impl Cdn {
         let (ends, hashes) = toc.split_at(layout.pages * 16);
         let ends = ends.as_chunks::<16>().0;
         if ends.windows(2).any(|pair| pair[0] >= pair[1]) {
+            self.evict_index(index);
             return Err(Error::Invalid("CDN index directory order"));
         }
         let page_idx = ends.partition_point(|end| end < &key);
@@ -629,12 +639,13 @@ impl Cdn {
             let start = page_idx * layout.page_size;
             let page = full.slice(start..start + layout.page_size);
             if Md5::digest(&page)[..8] != *expected_hash {
+                self.evict_index(index);
                 return Err(Error::Invalid("CDN index page checksum"));
             }
             page
         } else {
             let page_suffix = format!(".p{page_idx}");
-            if let Some(cached) = self.cache_read("index", index, &page_suffix, layout.page_size)?
+            if let Some(cached) = self.cached_index_part(index, &page_suffix, layout.page_size)?
                 && cached.len() == layout.page_size
                 && Md5::digest(&cached)[..8] == *expected_hash
             {
@@ -696,6 +707,15 @@ impl Cdn {
             }));
         }
         Ok(None)
+    }
+
+    fn evict_index(&self, index: Key) {
+        if let Ok(mut cache) = self.index_cache.lock() {
+            cache.remove(&index);
+        }
+        for suffix in [".index", ".meta", ".toc"] {
+            self.cache_remove("index", index, suffix);
+        }
     }
 
     async fn read_span(&self, key: Key, span: Span, max: usize) -> Result<Bytes> {
@@ -761,7 +781,7 @@ impl Cdn {
 impl ByteSource for Cdn {
     async fn read_encoded(&self, key: Key, max_bytes: usize) -> Result<Bytes> {
         if let Some(cached) = self.cache_read("data", key, "", max_bytes)? {
-            if blte::encoding_key(&cached).ok() == Some(key) {
+            if verify_cached_data(key, &cached).is_ok() {
                 return Ok(cached);
             }
             self.cache_remove("data", key, "");
@@ -772,13 +792,23 @@ impl ByteSource for Cdn {
             Some(_) => return Err(Error::Invalid("CDN loose BLTE encoding key")),
             None => self.read_archived(key, max_bytes).await?,
         };
-        self.cache_write("data", key, "", &bytes);
+        if self.cache_dir.is_some() {
+            blte::verify_chunks(&bytes)?;
+            self.cache_write("data", key, "", &bytes);
+        }
         Ok(bytes)
     }
 
     fn default_locale(&self) -> Option<Locale> {
         self.info.default_locale
     }
+}
+
+fn verify_cached_data(key: Key, bytes: &[u8]) -> Result<()> {
+    if blte::encoding_key(bytes)? != key {
+        return Err(Error::Invalid("cached BLTE encoding key"));
+    }
+    blte::verify_chunks(bytes)
 }
 
 struct Span {
@@ -869,9 +899,6 @@ fn resolve_version(
 
 /// Parse the canonical 32 hexadecimal digits of a CASC key.
 pub fn parse_key(text: &str) -> Result<Key> {
-    if !text.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err(Error::Invalid("hexadecimal digit"));
-    }
     hex(text)
 }
 
@@ -923,43 +950,127 @@ pub fn collect_cached_build_keys(
         }
     }
 
+    let mut index_parts = BTreeMap::<Key, BTreeMap<String, PathBuf>>::new();
     visit_cached_blobs(dir, "index", |key, suffix, path| {
         let page = suffix
             .strip_prefix(".p")
             .is_some_and(|n| n.parse::<usize>().is_ok());
         if indexes.contains(&key) && (page || matches!(suffix, ".index" | ".meta" | ".toc")) {
-            keep.insert(path);
+            index_parts
+                .entry(key)
+                .or_default()
+                .insert(suffix.to_owned(), path);
         }
     })?;
+    for (key, parts) in index_parts {
+        verify_cached_index(dir, key, &parts)?;
+        keep.extend(parts.into_values());
+    }
     let mut data = BTreeMap::new();
     let has_data = visit_cached_blobs(dir, "data", |key, suffix, path| {
         if suffix.is_empty() {
             data.insert(key, path);
         }
     })?;
-    for key in indexes {
+    let mut retained = BTreeMap::new();
+    let mut retain = |key| {
         if let Some(path) = data.remove(&key) {
-            keep.insert(path);
+            retained.insert(key, path);
         }
+    };
+    for key in indexes {
+        retain(key);
     }
     for field in config_fields(&build_bytes)?.values() {
         for word in field.split_whitespace() {
-            if let Ok(key) = hex::<16>(word)
-                && let Some(path) = data.remove(&key)
-            {
-                keep.insert(path);
+            if let Ok(key) = hex::<16>(word) {
+                retain(key);
             }
         }
     }
     if has_data {
         let encoded = read_cache_blob(dir, &blob_path("data", build.encoding_key, ""), 512 << 20)?;
-        crate::casc::visit_build_keys(&build, encoded, |key| {
-            if let Some(path) = data.remove(&key) {
-                keep.insert(path);
+        crate::casc::visit_build_keys(&build, encoded, retain)?;
+    }
+    for (key, path) in retained {
+        if key != build.encoding_key {
+            let bytes = read_cache_blob(dir, &path, 512 << 20)?;
+            verify_cached_data(key, &bytes)?;
+            // A chunked object's key covers only its header. A zero frame digest
+            // permits decoding, but cannot authenticate the payload before deletion.
+            let header = u32::from_be_bytes(array(&bytes, 4)?) as usize;
+            if header != 0
+                && bytes[12..header]
+                    .as_chunks::<24>()
+                    .0
+                    .iter()
+                    .any(|frame| frame[8..] == [0; 16])
+            {
+                return Err(Error::Unsupported(
+                    "pruning cached BLTE frames without checksums",
+                ));
             }
-        })?;
+        }
+        keep.insert(path);
     }
     Ok(keep)
+}
+
+fn verify_cached_index(dir: &Path, key: Key, parts: &BTreeMap<String, PathBuf>) -> Result<()> {
+    let read = |suffix: &str, limit| {
+        parts
+            .get(suffix)
+            .map(|path| read_cache_blob(dir, path, limit))
+            .transpose()
+    };
+    let full = read(".index", FULL_INDEX_MAX)?;
+    let meta = read(".meta", 36)?;
+    let (size, footer) = if let Some(full) = &full {
+        (full.len(), &full[full.len().saturating_sub(28)..])
+    } else if let Some(meta) = &meta {
+        let size = usize::try_from(u64::from_le_bytes(array(meta, 0)?))
+            .map_err(|_| Error::Limit("CDN index size"))?;
+        (size, &meta[8..])
+    } else {
+        return Err(Error::Invalid("missing cached CDN index footer"));
+    };
+    let layout = Index::parse(footer, key, size)?;
+    if let Some(meta) = &meta
+        && (meta.get(..8) != Some(&(size as u64).to_le_bytes()) || meta.get(8..) != Some(footer))
+    {
+        return Err(Error::Invalid("cached CDN index metadata"));
+    }
+    let toc_size = layout.pages * 24;
+    let page_bytes = layout.pages * layout.page_size;
+    let full_toc = full.as_ref().map(|f| &f[page_bytes..page_bytes + toc_size]);
+    let toc = read(".toc", toc_size)?;
+    for bytes in [toc.as_deref(), full_toc].into_iter().flatten() {
+        if bytes.len() != toc_size || Md5::digest(bytes)[..8] != footer[..8] {
+            return Err(Error::Invalid("CDN index directory checksum"));
+        }
+    }
+    let toc = toc.as_deref().or(full_toc);
+    let check_page = |number: usize, bytes: &[u8]| {
+        let hash = toc.and_then(|t| t[layout.pages * 16..].as_chunks::<8>().0.get(number));
+        if bytes.len() != layout.page_size || !hash.is_some_and(|h| Md5::digest(bytes)[..8] == *h) {
+            return Err(Error::Invalid("CDN index page checksum"));
+        }
+        Ok(())
+    };
+    if let Some(full) = &full {
+        for (n, bytes) in full[..page_bytes]
+            .chunks_exact(layout.page_size)
+            .enumerate()
+        {
+            check_page(n, bytes)?;
+        }
+    }
+    for (suffix, path) in parts {
+        if let Some(page) = suffix.strip_prefix(".p").and_then(|n| n.parse().ok()) {
+            check_page(page, &read_cache_blob(dir, path, layout.page_size)?)?;
+        }
+    }
+    Ok(())
 }
 
 fn cache_metadata(path: &Path) -> Result<fs::Metadata> {
@@ -1019,9 +1130,19 @@ fn visit_cached_blobs(
             } else if ty.is_file()
                 && let Some((digest, suffix)) = name.split_at_checked(32)
                 && let Ok(key) = hex::<16>(digest)
-                && relative == blob_path(class, key, suffix)
             {
-                visit(key, suffix, relative);
+                let expected = blob_path(class, key, suffix);
+                #[cfg(windows)]
+                let matches = relative
+                    .as_os_str()
+                    .eq_ignore_ascii_case(expected.as_os_str());
+                #[cfg(not(windows))]
+                let matches = relative == expected;
+                if matches {
+                    #[cfg(windows)]
+                    let suffix = &suffix.to_ascii_lowercase();
+                    visit(key, suffix, relative);
+                }
             }
         }
     }
@@ -1323,12 +1444,20 @@ mod tests {
             enc_blob.len(),
             hex_string(&root_ckey)
         );
-        let index = [42; 16];
+        let (index, index_bytes) = build_archive_index(&[(root_ekey, root_blob.len() as u32, 0)]);
+        let page = &index_bytes[..4096];
+        let toc = &index_bytes[4096..4096 + 24];
+        let mut meta = (index_bytes.len() as u64).to_le_bytes().to_vec();
+        meta.extend_from_slice(&index_bytes[4096 + 24..]);
+        let archive_blob = raw_blte(b"archive");
+        let archive_key = blte::encoding_key(&archive_blob).unwrap();
+        let (file_index, file_index_bytes) =
+            build_archive_index(&[(ekey, enc_blob.len() as u32, 0)]);
         let cdn = format!(
             "archive-group = {}\narchives = {}\nfile-index = {}\n",
             hex_string(&index),
-            hex_string(&[18; 16]),
-            hex_string(&[19; 16])
+            hex_string(&archive_key),
+            hex_string(&file_index)
         );
         let build_key = Md5::digest(&build).into();
         let cdn_key = Md5::digest(&cdn).into();
@@ -1337,12 +1466,11 @@ mod tests {
             seed(dir, "config", cdn_key, "", cdn.as_bytes()),
             seed(dir, "data", ekey, "", &enc_blob),
             seed(dir, "data", root_ekey, "", &root_blob),
-            seed(dir, "index", index, ".meta", b""),
-            seed(dir, "index", index, ".toc", b""),
-            seed(dir, "index", index, ".p0", b""),
-            seed(dir, "data", [18; 16], "", b"archive"),
-            seed(dir, "index", [18; 16], ".index", b""),
-            seed(dir, "index", [19; 16], ".index", b""),
+            seed(dir, "index", index, ".meta", &meta),
+            seed(dir, "index", index, ".toc", toc),
+            seed(dir, "index", index, ".p0", page),
+            seed(dir, "data", archive_key, "", &archive_blob),
+            seed(dir, "index", file_index, ".index", &file_index_bytes),
         ]);
         seed(dir, "index", [41; 16], ".index", b"");
         seed(dir, "data", [41; 16], "", b"");
@@ -1350,6 +1478,37 @@ mod tests {
             collect_cached_build_keys(dir, build_key, cdn_key).unwrap(),
             expected
         );
+        for (key, suffix, bytes) in [
+            (index, ".meta", meta.as_slice()),
+            (index, ".toc", toc),
+            (index, ".p0", page),
+            (file_index, ".index", &file_index_bytes[..]),
+        ] {
+            let mut damaged = bytes.to_vec();
+            damaged[0] ^= 1;
+            seed(dir, "index", key, suffix, &damaged);
+            assert!(
+                collect_cached_build_keys(dir, build_key, cdn_key).is_err(),
+                "{suffix}"
+            );
+            seed(dir, "index", key, suffix, bytes);
+        }
+        let mut unchecked = b"BLTE\0\0\0\x24\x0f\0\0\x01".to_vec();
+        unchecked.extend(5_u32.to_be_bytes());
+        unchecked.extend(4_u32.to_be_bytes());
+        unchecked.extend([0; 16]);
+        unchecked.extend(b"Nroot");
+        let unchecked_key = blte::encoding_key(&unchecked).unwrap();
+        let config = format!("archives = {}\n", hex_string(&unchecked_key));
+        let config_key = Md5::digest(&config).into();
+        seed(dir, "config", config_key, "", config.as_bytes());
+        seed(dir, "data", unchecked_key, "", &unchecked);
+        assert!(matches!(
+            collect_cached_build_keys(dir, build_key, config_key),
+            Err(Error::Unsupported(
+                "pruning cached BLTE frames without checksums"
+            ))
+        ));
         for (class, key, contents) in [
             ("config", build_key, build.as_bytes()),
             ("config", cdn_key, cdn.as_bytes()),
@@ -1472,7 +1631,13 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         };
 
-        let payload1 = raw_blte(b"first archived record");
+        let chunk = b"Nfirst archived record";
+        let mut payload1 = b"BLTE\0\0\0\x24\x0f\0\0\x01".to_vec();
+        payload1.extend((chunk.len() as u32).to_be_bytes());
+        payload1.extend((chunk.len() as u32 - 1).to_be_bytes());
+        payload1.extend(Md5::digest(chunk));
+        payload1.extend(chunk);
+        let payload1 = Bytes::from(payload1);
         let payload2 = raw_blte(b"second archived record");
         let key1 = blte::encoding_key(&payload1).unwrap();
         let key2 = blte::encoding_key(&payload2).unwrap();
@@ -1509,6 +1674,8 @@ mod tests {
             &hex_string(&archive_key)[2..4],
             hex_string(&archive_key)
         );
+        let mut corrupt_index = index_bytes.to_vec();
+        corrupt_index[0] ^= 1;
         let good_base = spawn_mock_http(move |path, range| {
             if path == index_path {
                 http_response("200 OK", &index_bytes, range)
@@ -1540,8 +1707,29 @@ mod tests {
             index_cache: Mutex::new(BTreeMap::new()),
         };
 
+        let dir = tempfile::tempdir().unwrap();
+        cdn.cache_dir = Some(dir.path().to_owned());
+        let index_path = dir.path().join(seed(
+            dir.path(),
+            "index",
+            archive_key,
+            ".index",
+            &corrupt_index,
+        ));
+        assert!(matches!(
+            cdn.locate(key1, archive_key, Some(archive_key)).await,
+            Err(Error::Invalid("CDN index page checksum"))
+        ));
+        assert!(!index_path.exists());
+        let mut corrupt_payload = payload1.to_vec();
+        *corrupt_payload.last_mut().unwrap() ^= 1;
+        let path = dir
+            .path()
+            .join(seed(dir.path(), "data", key1, "", &corrupt_payload));
         let got1 = cdn.read_encoded(key1, 4096).await.unwrap();
         assert_eq!(got1, payload1);
+        assert_eq!(fs::read(path).unwrap(), &payload1[..]);
+        assert!(index_path.is_file());
         let hits_after_first = bad_hits.load(Ordering::Relaxed);
         assert!(
             hits_after_first <= 1,

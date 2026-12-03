@@ -75,8 +75,11 @@ impl<'a> Cursor<'a> {
 }
 
 pub(crate) fn hex<const N: usize>(text: &str) -> Result<[u8; N]> {
-    if text.len() != N * 2 || !text.is_ascii() {
+    if text.len() != N * 2 {
         return Err(Error::Invalid("hexadecimal length"));
+    }
+    if !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Error::Invalid("hexadecimal digit"));
     }
     let mut bytes = [0; N];
     for (i, out) in bytes.iter_mut().enumerate() {
@@ -95,12 +98,19 @@ pub(crate) fn hex_string(bytes: &[u8]) -> String {
     text
 }
 
+pub(crate) fn sign_extend(raw: u64, bits: usize) -> i64 {
+    ((raw << (64 - bits)) as i64) >> (64 - bits)
+}
+
 pub(crate) mod hex_key {
     use super::{hex, hex_string};
     use serde::{Deserializer, Serializer, de};
     use std::fmt;
 
-    pub(crate) fn serialize<S: Serializer>(key: &[u8; 16], serializer: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(
+        key: &[u8; 16],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&hex_string(key))
     }
 
@@ -146,9 +156,7 @@ pub(crate) mod hex_u64 {
         serializer.serialize_str(&format!("{value:016x}"))
     }
 
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<u64, D::Error> {
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
         struct HexU64Visitor;
 
         impl<'de> de::Visitor<'de> for HexU64Visitor {
@@ -167,11 +175,13 @@ pub(crate) mod hex_u64 {
                     .strip_prefix("0x")
                     .or_else(|| value.strip_prefix("0X"))
                     .unwrap_or(value);
-                if text.is_empty() || text.len() > 16 {
+                if text.is_empty()
+                    || text.len() > 16
+                    || !text.bytes().all(|b| b.is_ascii_hexdigit())
+                {
                     return Err(E::custom("expected 1..=16 hexadecimal characters"));
                 }
-                u64::from_str_radix(text, 16)
-                    .map_err(|_| E::custom("invalid hexadecimal u64 key"))
+                u64::from_str_radix(text, 16).map_err(|_| E::custom("invalid hexadecimal u64 key"))
             }
         }
 

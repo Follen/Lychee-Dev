@@ -1,6 +1,6 @@
 //! WDC3–WDC5 indexing and direct projected Arrow decoding.
 
-use crate::binary::{Cursor, cstr_lossy, product, range, u16, u32, u64};
+use crate::binary::{Cursor, cstr_lossy, product, range, sign_extend, u16, u32, u64};
 use crate::{
     Error, Result,
     dbd::{Definition, Field, Kind},
@@ -688,6 +688,14 @@ enum Cell<'a> {
 }
 
 impl Cell<'_> {
+    fn float(value: f64) -> Self {
+        if value.is_finite() {
+            Self::Float(value)
+        } else {
+            Self::Null
+        }
+    }
+
     fn matches(self, value: &Value) -> bool {
         match self {
             Self::Null => false,
@@ -766,6 +774,21 @@ impl Scalar {
 enum Row<'a> {
     Base(&'a Location),
     Patch(&'a Fields),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RowKey {
+    Id(u64),
+    Unkeyed(usize),
+}
+
+impl From<RowKey> for u64 {
+    fn from(key: RowKey) -> Self {
+        match key {
+            RowKey::Id(id) => id,
+            RowKey::Unkeyed(_) => 0,
+        }
+    }
 }
 
 /// DB2 data with a selected DBD definition and an optional effective overlay.
@@ -1063,7 +1086,7 @@ impl Table {
         let count = field.elements.unwrap_or(1);
         if field.identity {
             emit(if field.kind == Kind::Int {
-                Cell::Int(i64::try_from(id).map_err(|_| Error::Invalid("signed DB2 ID"))?)
+                Cell::Int(field.signed_id(id)?)
             } else {
                 Cell::Uint(id)
             })?;
@@ -1226,6 +1249,25 @@ impl Table {
             .transpose()
     }
 
+    fn row_key(&self, id: u64, row: &Row<'_>) -> RowKey {
+        match (&self.db.rows, row) {
+            (Rows::Unkeyed(_), Row::Base(location)) => RowKey::Unkeyed(location.ordinal),
+            _ => RowKey::Id(id),
+        }
+    }
+
+    pub(crate) fn rows_by_id(
+        &self,
+        id: u64,
+        limit: usize,
+        effective: bool,
+    ) -> Result<Vec<(RowKey, Fields)>> {
+        self.selected(Some(&[id]), effective)
+            .take(limit)
+            .map(|(id, row)| Ok((self.row_key(id, &row), self.json_row(id, &row, None)?)))
+            .collect()
+    }
+
     /// Return schema metadata and at most two decoded rows.
     pub fn inspect(&self, effective: bool) -> Result<Inspection> {
         let sample = self
@@ -1248,6 +1290,16 @@ impl Table {
         limit: usize,
         effective: bool,
     ) -> Result<Vec<(u64, Fields)>> {
+        self.foreign_key_rows(column, value, limit, effective)
+    }
+
+    pub(crate) fn foreign_key_rows<K: From<RowKey>>(
+        &self,
+        column: &str,
+        value: &Value,
+        limit: usize,
+        effective: bool,
+    ) -> Result<Vec<(K, Fields)>> {
         let index = self
             .definition
             .column(column)
@@ -1257,6 +1309,15 @@ impl Table {
 
     /// Search the string fields in physical order for a case-insensitive substring.
     pub fn search(&self, query: &str, limit: usize, effective: bool) -> Result<Vec<(u64, Fields)>> {
+        self.search_rows(query, limit, effective)
+    }
+
+    pub(crate) fn search_rows<K: From<RowKey>>(
+        &self,
+        query: &str,
+        limit: usize,
+        effective: bool,
+    ) -> Result<Vec<(K, Fields)>> {
         let q = query.to_lowercase();
         let text: Vec<_> = self
             .definition
@@ -1273,13 +1334,13 @@ impl Table {
         )
     }
 
-    fn find(
+    fn find<K: From<RowKey>>(
         &self,
         columns: &[usize],
         limit: usize,
         effective: bool,
         mut test: impl FnMut(Cell<'_>) -> bool,
-    ) -> Result<Vec<(u64, Fields)>> {
+    ) -> Result<Vec<(K, Fields)>> {
         let mut output = Vec::new();
         for (id, row) in self.selected(None, effective) {
             if output.len() == limit {
@@ -1292,7 +1353,10 @@ impl Table {
                     Ok(())
                 })?;
                 if found {
-                    output.push((id, self.json_row(id, &row, None)?));
+                    output.push((
+                        self.row_key(id, &row).into(),
+                        self.json_row(id, &row, None)?,
+                    ));
                     break;
                 }
             }
@@ -1375,20 +1439,13 @@ fn numeric(field: &Field, raw: u64, bits: usize) -> Result<Cell<'static>> {
     Ok(match field.kind {
         Kind::Int => {
             let width = bits.min(usize::from(field.bits)).max(1);
-            Cell::Int(((raw << (64 - width)) as i64) >> (64 - width))
+            Cell::Int(sign_extend(raw, width))
         }
         Kind::Uint => {
             let bits = usize::from(field.bits);
             Cell::Uint(raw & (u64::MAX >> (64 - bits)))
         }
-        Kind::Float => {
-            let value = f64::from(f32::from_bits(raw as u32));
-            if value.is_finite() {
-                Cell::Float(value)
-            } else {
-                Cell::Null
-            }
-        }
+        Kind::Float => Cell::float(f64::from(f32::from_bits(raw as u32))),
         Kind::String | Kind::Locstring => return Err(Error::Invalid("numeric WDC field kind")),
     })
 }
@@ -1409,7 +1466,7 @@ fn json_cell(value: &Value, kind: Kind) -> Result<Cell<'_>> {
         Kind::Float => value
             .as_f64()
             .or_else(|| value.as_str()?.parse().ok())
-            .map(Cell::Float),
+            .map(Cell::float),
         Kind::String | Kind::Locstring => value.as_str().map(|s| Cell::Text(Cow::Borrowed(s))),
     };
     cell.ok_or(Error::Invalid("hotfix cell type"))

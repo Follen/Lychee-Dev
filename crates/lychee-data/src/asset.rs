@@ -167,7 +167,7 @@ pub fn decode_blp2(raw: &[u8], options: &TextureOptions) -> Result<Texture> {
             let stride = if storage == Storage::Dxt1 { 8 } else { 16 };
             let cols = width.div_ceil(4) as usize;
             for (i, src) in data.chunks_exact(stride).enumerate() {
-                let block = dxt(src, storage)?;
+                let block = dxt(src, storage, alpha)?;
                 let (left, top) = (i % cols * 4, i / cols * 4);
                 for (j, pixel) in block.iter().enumerate() {
                     let (x, y) = (left + j % 4, top + j / 4);
@@ -210,7 +210,7 @@ fn rgb565(color: u16) -> [u8; 4] {
     ]
 }
 
-fn dxt(data: &[u8], storage: Storage) -> Result<[[u8; 4]; 16]> {
+fn dxt(data: &[u8], storage: Storage, alpha_depth: u8) -> Result<[[u8; 4]; 16]> {
     let color = &data[data.len() - 8..];
     let a = u16::from_le_bytes(array(color, 0)?);
     let b = u16::from_le_bytes(array(color, 2)?);
@@ -223,6 +223,8 @@ fn dxt(data: &[u8], storage: Storage) -> Result<[[u8; 4]; 16]> {
     *third = std::array::from_fn(|i| mix(first[i], second[i], 1, if three_colors { 2 } else { 3 }));
     if !three_colors {
         *fourth = std::array::from_fn(|i| mix(first[i], second[i], 2, 3));
+    } else if alpha_depth == 0 {
+        fourth[3] = 255;
     }
     let indices = u32(color, 4)?;
     let mut result = std::array::from_fn(|i| palette[((indices >> (i * 2)) & 3) as usize]);
@@ -378,6 +380,21 @@ struct AviState {
     tracks: u8,
     vp9: Option<u8>,
     standalone_vp9_format: bool,
+    timebase: Option<AviTimebase>,
+}
+
+struct AviTimebase {
+    start: u32,
+    scale: u32,
+    rate: u32,
+}
+
+impl AviTimebase {
+    fn timestamp(&self, frame: usize) -> Result<u64> {
+        let ticks = u128::from(self.start) + frame as u128;
+        u64::try_from(ticks * u128::from(self.scale) * 1_000_000 / u128::from(self.rate))
+            .map_err(|_| Error::Invalid("AVI frame timestamp"))
+    }
 }
 
 impl AviState {
@@ -444,11 +461,16 @@ fn read_avi_track(
         if let Some(format) = format {
             set_video_size(out, format)?;
         }
-        let scale = u64::from(u32(header, 20)?);
-        let rate = u64::from(u32(header, 24)?);
-        if let Some(duration) = (scale * 1_000_000).checked_div(rate).filter(|&n| n > 0) {
-            out.frame_duration_us =
-                u32::try_from(duration).map_err(|_| Error::Invalid("AVI frame duration"))?;
+        let scale = u32(header, 20)?;
+        let rate = u32(header, 24)?;
+        if scale != 0 && rate != 0 {
+            out.frame_duration_us = u32::try_from(u64::from(scale) * 1_000_000 / u64::from(rate))
+                .map_err(|_| Error::Invalid("AVI frame duration"))?;
+            state.timebase = Some(AviTimebase {
+                start: u32(header, 28)?,
+                scale,
+                rate,
+            });
         }
     }
     Ok(())
@@ -497,7 +519,7 @@ fn walk_avi(
             walk_avi(raw, span.clone(), out, state, options, true, depth + 1)?;
         } else if id == b"avih" && !video {
             let duration = u32(data, 0)?;
-            if duration > 0 {
+            if duration > 0 && state.timebase.is_none() {
                 out.frame_duration_us = duration;
             }
         } else if id == b"strf" && !video && data.len() >= 40 {
@@ -530,8 +552,11 @@ fn walk_avi(
                     chunk: String::from_utf8_lossy(id).into_owned(),
                     offset: span.start,
                     size: data.len(),
-                    timestamp_us: (out.frames.len() as u64)
-                        .saturating_mul(u64::from(out.frame_duration_us)),
+                    timestamp_us: match &state.timebase {
+                        Some(clock) => clock.timestamp(out.frames.len())?,
+                        None => (out.frames.len() as u64)
+                            .saturating_mul(u64::from(out.frame_duration_us)),
+                    },
                 });
                 out.retained_bytes += data.len();
             }

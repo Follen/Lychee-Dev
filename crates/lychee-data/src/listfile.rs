@@ -4,7 +4,7 @@ use crate::binary::{array, cstr};
 use crate::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 /// Supported public listfile publishing formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -75,6 +75,7 @@ pub struct Matches {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Listfile {
     pub format: Format,
+    #[serde(deserialize_with = "deserialize_entries")]
     entries: Vec<Entry>,
     pub rejected: usize,
 }
@@ -92,6 +93,36 @@ const POOLS: [&str; 7] = [
 
 fn normalize(path: &str) -> String {
     path.trim().replace('\\', "/").to_lowercase()
+}
+
+fn sort_entries(entries: &mut Vec<Entry>) {
+    entries.sort_unstable();
+    entries.dedup();
+}
+
+fn deserialize_entries<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Vec<Entry>, D::Error> {
+    let mut entries = Vec::<Entry>::deserialize(de)?;
+    for entry in &mut entries {
+        entry.path = normalize(&entry.path);
+        if entry.id == 0 || entry.path.is_empty() || entry.path.contains('\0') {
+            return Err(serde::de::Error::custom("invalid listfile entry"));
+        }
+    }
+    sort_entries(&mut entries);
+    Ok(entries)
+}
+
+pub(crate) fn text_entry(line: &str) -> Option<(u32, Cow<'_, str>)> {
+    let (id, path) = line.trim_start_matches('\u{feff}').split_once([';', ','])?;
+    let path = path.trim();
+    let path = match path.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        Some(s) if s.contains("\"\"") => Cow::Owned(s.replace("\"\"", "\"")),
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Borrowed(path),
+    };
+    Some((id.trim().parse().ok()?, path))
 }
 
 impl Listfile {
@@ -118,18 +149,11 @@ impl Listfile {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let pair = line.split_once(';').or_else(|| line.split_once(','));
-            let Some((id, path)) =
-                pair.and_then(|(id, path)| Some((id.trim().parse().ok()?, path.trim())))
-            else {
+            let Some((id, path)) = text_entry(line) else {
                 result.rejected += 1;
                 continue;
             };
-            let unquoted = path
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .map(|s| s.replace("\"\"", "\""));
-            result.add(id, unquoted.as_deref().unwrap_or(path), limits)?;
+            result.add(id, &path, limits)?;
         }
         result.finish()
     }
@@ -181,7 +205,11 @@ impl Listfile {
     }
 
     fn add(&mut self, id: u32, path: &str, limits: &Limits) -> Result<()> {
-        if id == 0 || path.is_empty() || path.len() > limits.path_bytes || path.contains('\0') {
+        if id == 0
+            || path.trim().is_empty()
+            || path.len() > limits.path_bytes
+            || path.contains('\0')
+        {
             self.rejected += 1;
         } else {
             if self.entries.len() >= limits.entries {
@@ -199,8 +227,7 @@ impl Listfile {
         if self.entries.is_empty() {
             return Err(Error::Invalid("empty listfile"));
         }
-        self.entries.sort_unstable();
-        self.entries.dedup();
+        sort_entries(&mut self.entries);
         Ok(self)
     }
 
