@@ -1,6 +1,6 @@
 local ADDON_NAME, ns = ...
 
-ns.Release = "3.2.10"
+ns.Release = "4.0.0"
 ns.Startup = { ready = false, reason = "addon_not_loaded" }
 _G.LycheeDevInternal = ns
 
