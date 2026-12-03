@@ -128,8 +128,8 @@ try {
             @{
                 Name = "AtomicIndexPublish"
                 Desc = "write directly to target path before verification (torn read bug)"
-                Find = "StartWriteTmp(w) ==`n    /\ writerPhase[w] = `"idle`"`n    /\ writerPhase' = [writerPhase EXCEPT ![w] = `"writing_tmp`"]`n    /\ tmpExists' = [tmpExists EXCEPT ![w] = TRUE]`n    /\ tmpComplete' = [tmpComplete EXCEPT ![w] = FALSE]`n    /\ UNCHANGED <<published, readerView>>"
-                Repl = "StartWriteTmp(w) ==`n    /\ writerPhase[w] = `"idle`"`n    /\ writerPhase' = [writerPhase EXCEPT ![w] = `"writing_tmp`"]`n    /\ tmpExists' = [tmpExists EXCEPT ![w] = TRUE]`n    /\ tmpComplete' = [tmpComplete EXCEPT ![w] = FALSE]`n    /\ published' = `"torn`"`n    /\ UNCHANGED <<readerView>>"
+                Find = "    /\ UNCHANGED <<published, publishedValid, readerView>>"
+                Repl = "    /\ published' = d`n    /\ publishedValid' = FALSE`n    /\ UNCHANGED <<readerView>>"
                 Expect = "PublishedNeverTorn"
             },
             @{
@@ -140,46 +140,95 @@ try {
                 Expect = "NoTempLeakWhenFinished"
             },
             @{
+                Name = "AtomicIndexPublish"
+                Desc = "ignore streaming FST body mismatch during verification"
+                Find = "fstPass == tmpFstOk[w]"
+                Repl = "fstPass == TRUE"
+                Expect = "PublishedNeverTorn"
+            },
+            @{
+                Name = "AtomicIndexPublish"
+                Desc = "ignore FST trailer CRC mismatch during verification"
+                Find = "crcPass == tmpCrcOk[w]"
+                Repl = "crcPass == TRUE"
+                Expect = "PublishedNeverTorn"
+            },
+            @{
+                Name = "AtomicIndexPublish"
+                Desc = "accept AlreadyExists winner with a different archive digest"
+                Find = "sameWinner == (published = writerDigest[w])"
+                Repl = "sameWinner == TRUE"
+                Expect = "DoneMatchesPublishedDigest"
+            },
+            @{
                 Name = "HotfixMerge"
                 Desc = "NotPublic erases prior row instead of preserving it (v7/v8/v9 bug)"
-                Find = "ELSE IF patch2[id] = `"removed`" THEN 0`n               ELSE after1"
-                Repl = "ELSE IF patch2[id] \in {`"removed`", `"not_public`"} THEN 0`n               ELSE after1"
+                Find = "ELSE IF patch2[id] = `"removed`" /\ ~preserveKeys THEN 0`n               ELSE after1"
+                Repl = "ELSE IF (patch2[id] = `"removed`" /\ ~preserveKeys) \/ patch2[id] = `"not_public`" THEN 0`n               ELSE after1"
                 Expect = "NotPublicPreservesPrior"
             },
             @{
                 Name = "HotfixMerge"
                 Desc = "NotPublic falls back to static baseVal instead of prior Valid push"
-                Find = "ELSE IF patch2[id] = `"removed`" THEN 0`n               ELSE after1"
-                Repl = "ELSE IF patch2[id] = `"removed`" THEN 0`n               ELSE IF patch2[id] = `"not_public`" THEN baseVal[id]`n               ELSE after1"
+                Find = "ELSE IF patch2[id] = `"removed`" /\ ~preserveKeys THEN 0`n               ELSE after1"
+                Repl = "ELSE IF patch2[id] = `"removed`" /\ ~preserveKeys THEN 0`n               ELSE IF patch2[id] = `"not_public`" THEN baseVal[id]`n               ELSE after1"
                 Expect = "NotPublicPreservesPrior"
             },
             @{
                 Name = "HotfixMerge"
                 Desc = "emit duplicate IDs during streaming merge"
-                Find = "outIds' = IF resolved > 0 THEN Append(outIds, id) ELSE outIds"
-                Repl = "outIds' = IF resolved > 0 THEN Append(Append(outIds, id), id) ELSE outIds"
+                Find = "outIds' = IF inRange /\ resolved > 0 THEN Append(outIds, id) ELSE outIds"
+                Repl = "outIds' = IF inRange /\ resolved > 0 THEN Append(Append(outIds, id), id) ELSE outIds"
                 Expect = "StrictlyMonotonicIDs"
             },
             @{
                 Name = "HotfixMerge"
                 Desc = "suppress emitted output IDs while internal outVals still matches"
-                Find = "outIds' = IF resolved > 0 THEN Append(outIds, id) ELSE outIds"
+                Find = "outIds' = IF inRange /\ resolved > 0 THEN Append(outIds, id) ELSE outIds"
                 Repl = "outIds' = outIds"
+                Expect = "MatchesReferenceOracle"
+            },
+            @{
+                Name = "HotfixMerge"
+                Desc = "ignore table-wide preserveKeys on cached-key table during Removed patch"
+                Find = "ELSE IF patch2[id] = `"removed`" /\ ~preserveKeys THEN 0`n               ELSE after1"
+                Repl = "ELSE IF patch2[id] = `"removed`" THEN 0`n               ELSE after1"
+                Expect = "MatchesReferenceOracle"
+            },
+            @{
+                Name = "HotfixMerge"
+                Desc = "range scan excludes inclusive upper endpoint rangeHi"
+                Find = "inRange == (id >= rangeLo /\ id <= rangeHi)"
+                Repl = "inRange == (id >= rangeLo /\ id < rangeHi)"
                 Expect = "MatchesReferenceOracle"
             },
             @{
                 Name = "SecretFlowSoundness"
                 Desc = "silently treat dynamic call result as clean (false negative bug)"
-                Find = 'valState'' = IF valState = "secret" THEN "secret" ELSE "unknown"'
-                Repl = 'valState'' = "clean"'
+                Find = 'valState'' = [valState EXCEPT ![r] = "unknown"]'
+                Repl = 'valState'' = [valState EXCEPT ![r] = "clean"]'
                 Expect = "NoSilentSecretDrop"
             },
             @{
                 Name = "SecretFlowSoundness"
                 Desc = "do not raise finding when unknown value reaches restricted sink"
-                Find = 'findingRaised'' = (findingRaised \/ valState \in {"secret", "unknown"})'
-                Repl = 'findingRaised'' = (findingRaised \/ valState = "secret")'
+                Find = 'LET raisesFinding == valState[r] \in {"secret", "unknown"} IN'
+                Repl = 'LET raisesFinding == valState[r] = "secret" IN'
                 Expect = "NoFalseNegativeAtSink"
+            },
+            @{
+                Name = "SecretFlowSoundness"
+                Desc = "mark dynamic call unknown without logging boundary"
+                Find = "HitDynamicBoundary(r) ==`n    /\ actualSecret' = [actualSecret EXCEPT ![r] = TRUE]`n    /\ valState' = [valState EXCEPT ![r] = `"unknown`"]`n    /\ guardedChecked' = [guardedChecked EXCEPT ![r] = FALSE]`n    /\ boundaryLogged' = TRUE"
+                Repl = "HitDynamicBoundary(r) ==`n    /\ actualSecret' = [actualSecret EXCEPT ![r] = TRUE]`n    /\ valState' = [valState EXCEPT ![r] = `"unknown`"]`n    /\ guardedChecked' = [guardedChecked EXCEPT ![r] = FALSE]`n    /\ boundaryLogged' = boundaryLogged"
+                Expect = "UnknownImpliesBoundary"
+            },
+            @{
+                Name = "SecretFlowSoundness"
+                Desc = "deferred duplicate-local registration resolves to first initializer A instead of B"
+                Find = "DeferredDupLocalRegister ==`n    /\ actualSecret' = [actualSecret EXCEPT ![`"B`"] = TRUE]`n    /\ valState' = [valState EXCEPT ![`"B`"] = `"secret`"]"
+                Repl = "DeferredDupLocalRegister ==`n    /\ actualSecret' = [actualSecret EXCEPT ![`"B`"] = TRUE]`n    /\ valState' = [valState EXCEPT ![`"A`"] = `"secret`"]"
+                Expect = "NoSilentSecretDrop"
             },
             @{
                 Name = "CacheLifecycleGC"
@@ -191,8 +240,8 @@ try {
             @{
                 Name = "CacheLifecycleGC"
                 Desc = "prune sweeps marked objects as well as garbage"
-                Find = 'p \in Present \ marked'
-                Repl = 'p \in Present'
+                Find = 'p \in (Present \cap (Snapshots \cup Builds \cup Blobs)) \ marked'
+                Repl = 'p \in (Present \cap (Snapshots \cup Builds \cup Blobs))'
                 Expect = "NoLiveRootDeleted"
             },
             @{
@@ -230,6 +279,13 @@ try {
                 Repl = 'registryKnown'' = TRUE'
                 Expect = "UnrelatedCleanNeverFabricatesRegistry"
                 ExpectedExit = 13
+            },
+            @{
+                Name = "CacheLifecycleGC"
+                Desc = "clean all omits validation-exports managed cache directory"
+                Find = '[] OTHER -> Cache'
+                Repl = '[] OTHER -> Snapshots \cup Builds \cup Blobs \cup AuxCache'
+                Expect = "CleanAllClearsManagedCache"
             },
             @{
                 Name = "PublishAuthSession"
@@ -313,6 +369,14 @@ try {
                 Expect = "ShareOnlyFromLiveBackup"
             },
             @{
+                Name = "PublishDeleteLifecycle"
+                Desc = "resurrect a deleted backup back to verified"
+                Find = "VerifyBackup ==`n    /\ backupState = `"none`""
+                Repl = "VerifyBackup ==`n    /\ backupState \in {`"none`", `"deleted`"}"
+                Expect = "DeletedIsTerminal"
+                ExpectedExit = 13
+            },
+            @{
                 Name = "LiveV2Protocol"
                 Desc = "execute stale challenge instead of rejecting it"
                 Find = "LuaRejectStaleChallenge ==`n    /\ slotPending \in Ops`n    /\ slotChallenge # nextChallenge`n    /\ slotPending' = 0`n    /\ slotChallenge' = 0`n    /\ UNCHANGED <<cliPhase, keysDown, hookInstalled, sentKey, intentState,`n                   sendCount, activeOp, connActive, nextChallenge,`n                   execByChal, bodiesCount, receiptReady, doctorRan>>"
@@ -329,15 +393,29 @@ try {
             @{
                 Name = "PathContainment"
                 Desc = "validator accepts symlink escaping into protected game root"
-                Find = "ValidatorAllows(p) == p = `"outside`""
-                Repl = "ValidatorAllows(p) == p \in {`"outside`", `"symlink_to_game`"}"
+                Find = 'CASE caller = "cli_output" -> p = "outside"'
+                Repl = 'CASE caller = "cli_output" -> p \in {"outside", "symlink_to_game"}'
+                Expect = "NeverWritesInsideGameRoot"
+            },
+            @{
+                Name = "PathContainment"
+                Desc = "validate_exports only checks .build.info and allows exe_only_game_root"
+                Find = '[] caller = "validate_exports" -> p = "outside"'
+                Repl = '[] caller = "validate_exports" -> p \in {"outside", "exe_only_game_root"}'
+                Expect = "NeverWritesInsideGameRoot"
+            },
+            @{
+                Name = "PathContainment"
+                Desc = "listfile_cache skips game-root markers and writes into game_root"
+                Find = '[] caller = "listfile_cache" -> p = "outside"'
+                Repl = '[] caller = "listfile_cache" -> p \in {"outside", "game_root"}'
                 Expect = "NeverWritesInsideGameRoot"
             },
             @{
                 Name = "PathContainment"
                 Desc = "write partial bytes directly to target path before atomic replace"
-                Find = "BeginWriteTmp ==`n    /\ phase = `"validated`"`n    /\ tmpExists' = TRUE`n    /\ phase' = `"writing_tmp`"`n    /\ UNCHANGED <<selectedPath, targetContent, gameRootTouched>>"
-                Repl = "BeginWriteTmp ==`n    /\ phase = `"validated`"`n    /\ tmpExists' = TRUE`n    /\ targetContent' = `"torn`"`n    /\ phase' = `"writing_tmp`"`n    /\ UNCHANGED <<selectedPath, gameRootTouched>>"
+                Find = "BeginWriteTmp ==`n    /\ phase = `"validated`"`n    /\ tmpExists' = TRUE`n    /\ gameRootTouched' = (gameRootTouched \/ ~IsSafeOnDisk(selectedPath))`n    /\ phase' = `"writing_tmp`"`n    /\ UNCHANGED <<selectedCaller, selectedPath, targetContent>>"
+                Repl = "BeginWriteTmp ==`n    /\ phase = `"validated`"`n    /\ tmpExists' = TRUE`n    /\ targetContent' = `"torn`"`n    /\ gameRootTouched' = (gameRootTouched \/ ~IsSafeOnDisk(selectedPath))`n    /\ phase' = `"writing_tmp`"`n    /\ UNCHANGED <<selectedCaller, selectedPath>>"
                 Expect = "AtomicReplaceNoTornOutput"
             },
             @{
