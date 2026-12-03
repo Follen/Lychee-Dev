@@ -219,23 +219,7 @@ fn enum_value<T: DeserializeOwned>(value: &str) -> std::result::Result<T, serde_
 }
 
 fn game_roots(path: &Path, mut roots: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    let resolved = safe_output_path(path, &[])?;
-    roots.extend(
-        resolved
-            .ancestors()
-            .filter(|ancestor| {
-                [
-                    ".build.info",
-                    "Wow.exe",
-                    "WowClassic.exe",
-                    "WowClassicT.exe",
-                    "WowT.exe",
-                ]
-                .iter()
-                .any(|marker| ancestor.join(marker).is_file())
-            })
-            .map(Path::to_path_buf),
-    );
+    roots.extend(lychee_core::detected_game_roots(path)?);
     Ok(roots)
 }
 

@@ -478,6 +478,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.1",
+ "rayon-core",
 ]
 
 [[package]]
@@ -2585,6 +2586,7 @@ dependencies = [
  "lychee-source",
  "lychee-wow-lua",
  "qrcode",
+ "rayon",
  "schemars 1.2.3",
  "serde",
  "serde_json",

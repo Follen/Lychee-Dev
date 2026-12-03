@@ -1,11 +1,12 @@
-use crate::{Error, Result, http::HttpClient, tact::Keyset};
+use crate::{Error, Result, http::HttpClient, listfile, tact::Keyset};
 use lychee_core::{display_path, replace_output};
 use serde::{Deserialize, Serialize};
+use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::OnceLock,
     time::{Duration, UNIX_EPOCH},
@@ -115,23 +116,29 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Ensure a local community-listfile CSV is available (env override, cache, or on-demand download).
-pub async fn ensure_listfile(cache_dir: &Path) -> Result<PathBuf> {
+/// Find an existing source without creating cache directories or downloading data.
+pub fn cached_listfile(cache_dir: &Path) -> Result<Option<PathBuf>> {
     if let Some(override_path) = non_empty_env("LYCHEEDEV_LISTFILE") {
         let path = PathBuf::from(override_path);
         if path.is_file() {
-            return Ok(path);
+            return Ok(Some(path));
         }
         return Err(Error::Missing(format!(
             "LYCHEEDEV_LISTFILE {}",
             display_path(&path)
         )));
     }
-    let dir = cache_dir.join("listfile");
-    let path = dir.join("community-listfile.csv");
-    if path.is_file() {
+    let path = cache_dir.join("listfile/community-listfile.csv");
+    Ok(path.is_file().then_some(path))
+}
+
+/// Ensure a local community-listfile CSV is available (env override, cache, or on-demand download).
+pub async fn ensure_listfile(cache_dir: &Path) -> Result<PathBuf> {
+    if let Some(path) = cached_listfile(cache_dir)? {
         return Ok(path);
     }
+    let dir = cache_dir.join("listfile");
+    let path = dir.join("community-listfile.csv");
     fs::create_dir_all(&dir)?;
     let bytes = download_bytes(LISTFILE_URL, 256 << 20).await?;
     replace_output(&path, |writer| writer.write_all(&bytes))?;
@@ -189,7 +196,7 @@ pub async fn db2_file_id_map(cache_dir: &Path) -> Result<BTreeMap<String, u32>> 
         entries.insert(stem.to_owned(), id);
     }
 
-    fs::create_dir_all(&index_dir)?;
+    let _ = fs::create_dir_all(&index_dir);
     let payload = Db2IdCache {
         source_path,
         source_len,
@@ -199,6 +206,433 @@ pub async fn db2_file_id_map(cache_dir: &Path) -> Result<BTreeMap<String, u32>> 
     let encoded = serde_json::to_vec(&payload)?;
     let _ = replace_output(&index_path, |writer| writer.write_all(&encoded));
     Ok(payload.entries)
+}
+
+// Both indexes are disposable snapshots. The full source fingerprint also detects
+// replacements that preserve the file length and modification timestamp.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    let mut hasher = datafusion_common::hash_utils::QualityRandomState::with_seed(0).build_hasher();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+fn index_path(dir: &Path, source: &Path, kind: &str) -> Option<PathBuf> {
+    let mut hasher = DefaultHasher::new();
+    source.canonicalize().ok()?.hash(&mut hasher);
+    Some(
+        dir.join("listfile")
+            .join(format!("{kind}-{:016x}.bin", hasher.finish())),
+    )
+}
+
+fn cache_index(path: &Path, bytes: &[u8]) {
+    let Ok(safe_path) = lychee_core::safe_cache_output_path(path) else {
+        return;
+    };
+    if let Some(dir) = safe_path.parent()
+        && fs::create_dir_all(dir).is_ok()
+        && lychee_core::reject_symlink_or_reparse(dir).is_ok()
+    {
+        let _ = replace_output(&safe_path, |writer| writer.write_all(bytes));
+    }
+}
+
+#[cfg(windows)]
+fn open_index(path: &Path, max: usize) -> Option<bytes::Bytes> {
+    struct Snapshot {
+        map: memmap2::Mmap,
+        _file: File,
+    }
+    impl AsRef<[u8]> for Snapshot {
+        fn as_ref(&self) -> &[u8] {
+            &self.map
+        }
+    }
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = File::options()
+        .read(true)
+        .share_mode(1 | 4)
+        .open(path)
+        .ok()?;
+    if file.metadata().ok()?.len() > max as u64 {
+        return None;
+    }
+    // SAFETY: Windows denies concurrent write handles for the lifetime of this
+    // read-only mapping. Atomic replacements leave the mapped file intact.
+    let map = unsafe { memmap2::MmapOptions::new().map(&file).ok()? };
+    Some(bytes::Bytes::from_owner(Snapshot { map, _file: file }))
+}
+
+#[cfg(not(windows))]
+fn open_index(path: &Path, max: usize) -> Option<bytes::Bytes> {
+    lychee_core::read_bounded(path, max).ok().map(Into::into)
+}
+
+// Fixed block boundaries make a streamed fingerprint identical to the fingerprint
+// of the bytes used to build an index. Reuse a small buffer on cache hits.
+const SOURCE_BLOCK: usize = 256 << 10;
+
+fn source_hash(bytes: &[u8]) -> u64 {
+    let mut hash = datafusion_common::hash_utils::QualityRandomState::with_seed(0).build_hasher();
+    hash.write_u64(bytes.len() as u64);
+    for block in bytes.chunks(SOURCE_BLOCK) {
+        hash.write(block);
+    }
+    hash.finish()
+}
+
+#[cfg(windows)]
+fn verified_source(path: &Path, max: usize) -> Option<(File, u64)> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut file = File::options()
+        .read(true)
+        .share_mode(1 | 4)
+        .open(path)
+        .ok()?;
+    let mut remaining = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if remaining > max {
+        return None;
+    }
+    let mut hash = datafusion_common::hash_utils::QualityRandomState::with_seed(0).build_hasher();
+    hash.write_u64(remaining as u64);
+    let mut buffer = vec![0; remaining.min(SOURCE_BLOCK)];
+    while remaining > 0 {
+        let block = &mut buffer[..remaining.min(SOURCE_BLOCK)];
+        file.read_exact(block).ok()?;
+        hash.write(block);
+        remaining -= block.len();
+    }
+    Some((file, hash.finish()))
+}
+
+#[cfg(not(windows))]
+fn verified_source(path: &Path, max: usize) -> Option<(io::Cursor<Vec<u8>>, u64)> {
+    // Without mandatory sharing, hold a snapshot so collision checks see the same bytes.
+    let bytes = lychee_core::read_bounded(path, max).ok()?;
+    let hash = source_hash(&bytes);
+    Some((io::Cursor::new(bytes), hash))
+}
+
+fn word(row: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(*row.get(at..)?.first_chunk()?))
+}
+
+fn posting_hash(row: &[u8; 12]) -> u64 {
+    u64::from_le_bytes(*row.first_chunk().expect("12-byte posting"))
+}
+
+fn postings(rows: &[[u8; 12]], hash: u64) -> &[[u8; 12]] {
+    let start = rows.partition_point(|row| posting_hash(row) < hash);
+    let tail = &rows[start..];
+    &tail[..tail.partition_point(|row| posting_hash(row) == hash)]
+}
+
+fn write_postings(out: &mut Vec<u8>, postings: &mut [(u64, u32)]) {
+    postings.sort_unstable();
+    for &(hash, row) in postings.iter() {
+        out.extend_from_slice(&hash.to_le_bytes());
+        out.extend_from_slice(&row.to_le_bytes());
+    }
+}
+
+fn suffix(path: &str) -> Option<&str> {
+    path.rsplit('/')
+        .next()?
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+}
+
+// Each group records which four-byte sequences occur in its paths. Hash collisions
+// merely make the exact substring check visit an extra group.
+const GROUP_ROWS: usize = 256;
+const FILTER_BYTES: usize = 1024;
+
+fn gram_bit(gram: &[u8; 4]) -> (usize, u8) {
+    let bit = (u32::from_le_bytes(*gram).wrapping_mul(0x9e37_79b9) >> 19) as usize;
+    (bit / 8, 1 << (bit % 8))
+}
+
+// ID-ordered (id, path offset) rows, two (hash, row) posting lists, then
+// NUL-terminated canonical paths in row order for contiguous substring search.
+struct SearchIndex<'a> {
+    rows: &'a [[u8; 8]],
+    paths: &'a [[u8; 12]],
+    extensions: &'a [[u8; 12]],
+    filters: &'a [[u8; FILTER_BYTES]],
+    strings: &'a [u8],
+}
+
+impl<'a> SearchIndex<'a> {
+    fn open(bytes: &'a [u8], source: u64) -> Option<Self> {
+        let bytes = bytes
+            .strip_prefix(b"LYCLST03")?
+            .strip_prefix(source.to_le_bytes().as_slice())?;
+        let count = word(bytes, 0)? as usize;
+        let extensions = word(bytes, 4)? as usize;
+        let pool_len = word(bytes, 8)? as usize;
+        let mut body = bytes.get(12..)?;
+        let rows = body.split_off(..count.checked_mul(8)?)?.as_chunks().0;
+        let paths = body.split_off(..count.checked_mul(12)?)?.as_chunks().0;
+        let extensions = body.split_off(..extensions.checked_mul(12)?)?.as_chunks().0;
+        let filters = body
+            .split_off(..count.div_ceil(GROUP_ROWS).checked_mul(FILTER_BYTES)?)?
+            .as_chunks()
+            .0;
+        (body.len() == pool_len).then_some(Self {
+            rows,
+            paths,
+            extensions,
+            filters,
+            strings: body,
+        })
+    }
+
+    fn search(&self, query: &listfile::Query) -> Option<listfile::Matches> {
+        let normalize = |s: &str| s.trim().replace('\\', "/").to_lowercase();
+        let needle = query.query.as_deref().map(normalize).unwrap_or_default();
+        let path = query.path.as_deref().map(normalize);
+        let ext = query
+            .extension
+            .as_deref()
+            .map(|s| s.trim_start_matches('.').to_lowercase());
+        let mut matches = listfile::Matches {
+            entries: Vec::new(),
+            truncated: false,
+        };
+        let offset = |row: &[u8; 8]| u32::from_le_bytes([row[4], row[5], row[6], row[7]]) as usize;
+        let mut visit = |i: usize| {
+            let row = self.rows.get(i)?;
+            let start = offset(row);
+            let end = self.rows.get(i + 1).map_or(self.strings.len(), offset);
+            let name =
+                std::str::from_utf8(self.strings.get(start..end)?.strip_suffix(&[0])?).ok()?;
+            let id = word(row, 0)?;
+            if query.file_id.is_none_or(|wanted| wanted == id)
+                && path.as_deref().is_none_or(|p| name == p)
+                && ext.as_deref().is_none_or(|e| suffix(name) == Some(e))
+                && name.contains(&needle)
+            {
+                if matches.entries.len() == query.limit {
+                    matches.truncated = true;
+                    return Some(false);
+                }
+                matches.entries.push(listfile::Entry {
+                    id,
+                    path: name.to_owned(),
+                });
+            }
+            Some(true)
+        };
+        if let Some(id) = query.file_id {
+            let start = self.rows.partition_point(|row| word(row, 0) < Some(id));
+            for (i, row) in self.rows.iter().enumerate().skip(start) {
+                if word(row, 0) != Some(id) || !visit(i)? {
+                    break;
+                }
+            }
+        } else if let Some((key, index)) = path.as_ref().map(|s| (s, self.paths)).or_else(|| {
+            ext.as_ref()
+                .filter(|_| needle.is_empty())
+                .map(|s| (s, self.extensions))
+        }) {
+            for posting in postings(index, fingerprint(key.as_bytes())) {
+                if !visit(word(posting, 8)? as usize)? {
+                    break;
+                }
+            }
+        } else if needle.is_empty() {
+            for i in 0..self.rows.len() {
+                if !visit(i)? {
+                    break;
+                }
+            }
+        } else if !needle.contains('\0') {
+            let mut bits: Vec<_> = needle
+                .as_bytes()
+                .array_windows::<4>()
+                .step_by(needle.len().div_ceil(32).max(1))
+                .map(gram_bit)
+                .collect();
+            bits.sort_unstable();
+            bits.dedup();
+            for (group, filter) in self.filters.iter().enumerate() {
+                if bits.iter().any(|&(at, mask)| filter[at] & mask == 0) {
+                    continue;
+                }
+                let first = group * GROUP_ROWS;
+                let end_row = (first + GROUP_ROWS).min(self.rows.len());
+                let rows = &self.rows[first..end_row];
+                let start = offset(rows.first()?);
+                let end = self.rows.get(end_row).map_or(self.strings.len(), offset);
+                let block = std::str::from_utf8(self.strings.get(start..end)?).ok()?;
+                let mut pos = 0;
+                while let Some(found) = block.get(pos..)?.find(&needle) {
+                    let i = rows
+                        .partition_point(|row| offset(row) <= start + pos + found)
+                        .checked_sub(1)?;
+                    if !visit(first + i)? {
+                        return Some(matches);
+                    }
+                    let next = rows.get(i + 1).map_or(end, offset);
+                    if next <= start + pos + found {
+                        return None;
+                    }
+                    pos = next - start;
+                }
+            }
+        }
+        Some(matches)
+    }
+}
+
+struct SearchIndexBuilder {
+    rows: Vec<u8>,
+    strings: Vec<u8>,
+    filters: Vec<[u8; FILTER_BYTES]>,
+    paths: Vec<(u64, u32)>,
+    extensions: Vec<(u64, u32)>,
+}
+
+impl SearchIndexBuilder {
+    fn new(source: u64) -> Self {
+        let mut rows = b"LYCLST03".to_vec();
+        rows.extend_from_slice(&source.to_le_bytes());
+        rows.extend_from_slice(&[0; 12]);
+        Self {
+            rows,
+            strings: Vec::new(),
+            filters: Vec::new(),
+            paths: Vec::new(),
+            extensions: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, id: u32, path: &str) -> Option<()> {
+        let i = u32::try_from(self.paths.len()).ok()?;
+        let start = self.strings.len();
+        self.rows.extend_from_slice(&id.to_le_bytes());
+        self.rows
+            .extend_from_slice(&u32::try_from(start).ok()?.to_le_bytes());
+        if path.is_ascii() && !path.contains('\\') {
+            self.strings.extend_from_slice(path.as_bytes());
+            self.strings[start..].make_ascii_lowercase();
+        } else {
+            self.strings
+                .extend_from_slice(path.replace('\\', "/").to_lowercase().as_bytes());
+        }
+        let name = &self.strings[start..];
+        if self.paths.len().is_multiple_of(GROUP_ROWS) {
+            self.filters.push([0; FILTER_BYTES]);
+        }
+        let filter = self.filters.last_mut()?;
+        for gram in name.array_windows::<4>() {
+            let (at, mask) = gram_bit(gram);
+            filter[at] |= mask;
+        }
+        self.paths.push((fingerprint(name), i));
+        if let Some(dot) = name.iter().rposition(|b| matches!(b, b'.' | b'/'))
+            && name[dot] == b'.'
+        {
+            self.extensions.push((fingerprint(&name[dot + 1..]), i));
+        }
+        self.strings.push(0);
+        Some(())
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.rows[16..20].copy_from_slice(&(self.paths.len() as u32).to_le_bytes());
+        self.rows[20..24].copy_from_slice(&(self.extensions.len() as u32).to_le_bytes());
+        self.rows[24..28].copy_from_slice(&(self.strings.len() as u32).to_le_bytes());
+        self.rows
+            .reserve(self.paths.len() * 12 + self.extensions.len() * 12 + self.strings.len());
+        write_postings(&mut self.rows, &mut self.paths);
+        write_postings(&mut self.rows, &mut self.extensions);
+        self.rows.extend_from_slice(self.filters.as_flattened());
+        self.rows.extend_from_slice(&self.strings);
+        self.rows
+    }
+
+    // Community releases are normally in strictly increasing ID order. Stream
+    // that case into the string pool; the importer handles rejected or unordered rows.
+    fn sorted_text(bytes: &[u8], limits: &listfile::Limits, source: u64) -> Option<Vec<u8>> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let mut builder = Self::new(source);
+        let mut previous = 0;
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (id, path) = listfile::text_entry(line)?;
+            let name = path.trim();
+            if id <= previous
+                || name.is_empty()
+                || path.len() > limits.path_bytes
+                || name.contains('\0')
+                || builder.paths.len() >= limits.entries
+            {
+                return None;
+            }
+            builder.push(id, name)?;
+            previous = id;
+        }
+        (previous != 0).then(|| builder.finish())
+    }
+}
+
+/// Search a text listfile, using a content-validated index when its cache is available.
+pub fn search_listfile(
+    cache_dir: Option<&Path>,
+    source: &Path,
+    format: listfile::Format,
+    query: &listfile::Query,
+) -> Result<listfile::Matches> {
+    let limits = listfile::Limits::default();
+    let cache = cache_dir.and_then(|dir| index_path(dir, source, "search"));
+    if let Some(path) = &cache
+        && format != listfile::Format::WowexportBinary
+        && let Ok(size) =
+            fs::metadata(source).and_then(|m| usize::try_from(m.len()).map_err(io::Error::other))
+        && let Some(map) = open_index(
+            path,
+            size.min(limits.bytes)
+                .saturating_mul(16)
+                .saturating_add(28 + FILTER_BYTES),
+        )
+        && let Some((_source, digest)) = verified_source(source, limits.bytes)
+        && let Some(index) = SearchIndex::open(&map, digest)
+        && let Some(matches) = index.search(query)
+    {
+        return Ok(matches);
+    }
+    let bytes = lychee_core::read_bounded(source, limits.bytes)?;
+    let Some(path) = cache.filter(|_| format != listfile::Format::WowexportBinary) else {
+        return Ok(listfile::Listfile::parse_text(format, &bytes, &limits)?.search(query));
+    };
+    let digest = source_hash(&bytes);
+    if let Some(encoded) = SearchIndexBuilder::sorted_text(&bytes, &limits, digest)
+        && let Some(matches) =
+            SearchIndex::open(&encoded, digest).and_then(|index| index.search(query))
+    {
+        cache_index(&path, &encoded);
+        return Ok(matches);
+    }
+    let list = listfile::Listfile::parse_text(format, &bytes, &limits)?;
+    let matches = list.search(query);
+    let rows = list.search(&listfile::Query {
+        limit: usize::MAX,
+        ..Default::default()
+    });
+    drop(list);
+    let mut builder = SearchIndexBuilder::new(digest);
+    for row in rows.entries {
+        if builder.push(row.id, &row.path).is_none() {
+            return Ok(matches);
+        }
+    }
+    cache_index(&path, &builder.finish());
+    Ok(matches)
 }
 
 fn normalize_casc_path(raw: &str) -> String {
@@ -247,14 +681,22 @@ pub async fn resolve_db2_file_id(
     cache_dir: &Path,
     table_name: &str,
 ) -> std::result::Result<u32, TableLookupError> {
+    let map = db2_file_id_map(cache_dir)
+        .await
+        .map_err(TableLookupError::Listfile)?;
+    lookup_db2_file_id(&map, table_name)
+}
+
+/// Resolve a table using the listfile snapshot shared by one command.
+pub fn lookup_db2_file_id(
+    map: &BTreeMap<String, u32>,
+    table_name: &str,
+) -> std::result::Result<u32, TableLookupError> {
     let key = table_name
         .trim()
         .trim_end_matches(".db2")
         .trim_end_matches(".DB2")
         .to_ascii_lowercase();
-    let map = db2_file_id_map(cache_dir)
-        .await
-        .map_err(TableLookupError::Listfile)?;
     if let Some(&id) = map.get(&key) {
         return Ok(id);
     }
@@ -264,6 +706,57 @@ pub async fn resolve_db2_file_id(
         name: table_name.to_owned(),
         suggestions: suggested,
     })
+}
+
+// For assets, offsets point into the original CSV: a hash collision is checked
+// against the actual path and duplicate paths keep their first source occurrence.
+fn indexed_casc_id(cache_dir: &Path, source: &Path, target: &str) -> Option<Option<u32>> {
+    let path = index_path(cache_dir, source, "casc-path")?;
+    let limit = listfile::Limits::default().bytes;
+    let size = usize::try_from(fs::metadata(source).ok()?.len()).ok()?;
+    let key = fingerprint(target.as_bytes());
+    if let Some(map) = open_index(&path, size.min(limit).saturating_mul(4).saturating_add(16))
+        && let Some((file, digest)) = verified_source(source, limit)
+        && let Some(body) = map
+            .strip_prefix(b"LYCPTH03")
+            .and_then(|b| b.strip_prefix(digest.to_le_bytes().as_slice()))
+        && let (rows, []) = body.as_chunks::<12>()
+    {
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        for posting in postings(rows, key) {
+            reader
+                .seek(SeekFrom::Start(u64::from(word(posting, 8)?)))
+                .ok()?;
+            line.clear();
+            reader.read_line(&mut line).ok()?;
+            let (id, name) = listfile_entry(&line)?;
+            if name == target {
+                return Some(Some(id));
+            }
+        }
+        return Some(None);
+    }
+    let bytes = lychee_core::read_bounded(source, limit).ok()?;
+    let digest = source_hash(&bytes);
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut entries = Vec::new();
+    let mut found = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if let Some((id, name)) = listfile_entry(line) {
+            if found.is_none() && name == target {
+                found = Some(id);
+            }
+            entries.push((fingerprint(name.as_bytes()), u32::try_from(offset).ok()?));
+        }
+        offset += line.len();
+    }
+    let mut index = b"LYCPTH03".to_vec();
+    index.extend_from_slice(&digest.to_le_bytes());
+    write_postings(&mut index, &mut entries);
+    cache_index(&path, &index);
+    Some(found)
 }
 
 /// Resolve any CASC path (e.g. `interface/icons/inv_misc_questionmark.blp`) to its FileDataID.
@@ -283,6 +776,9 @@ pub async fn resolve_casc_path_file_id(cache_dir: &Path, casc_path: &str) -> Res
         return Ok(id);
     }
     let csv_path = ensure_listfile(cache_dir).await?;
+    if let Some(id) = indexed_casc_id(cache_dir, &csv_path, &target) {
+        return id.ok_or_else(|| Error::Missing(format!("CASC path in listfile: {casc_path:?}")));
+    }
     let file = File::open(&csv_path)?;
     let reader = BufReader::new(file);
     for line in reader.lines() {
@@ -530,15 +1026,16 @@ pub async fn load_local_global_strings(
     };
     use arrow::array::StringArray;
 
-    let local = Local::open(client_root, product)?;
+    let (root, info) = Local::read_build_info(client_root, product)?;
     let dir = cache_dir.join("globalstrings");
-    let path = dir.join(format!("{}.txt", local.info().build_key_hex()));
+    let path = dir.join(format!("{}.txt", info.build_key_hex()));
     if let Ok(text) = fs::read_to_string(&path)
         && !text.is_empty()
         && text.lines().all(lua_identifier)
     {
         return Ok(text.lines().map(str::to_owned).collect());
     }
+    let local = Local::from_build_info(root, info)?;
     let game_roots = [local.root().to_owned()];
     let path = lychee_core::safe_output_path(&path, &game_roots)?;
     let build = local.info().version.clone();
@@ -605,6 +1102,114 @@ mod tests {
                 .column("BaseTag")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn cached_listfile_preserves_search_and_source_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("custom.csv");
+        let bytes =
+            "8;Ä/ICON.BLP\n4;ä\\icon.blp\n5;B/icon.blp\n4;Ä/icon.blp\n0;bad\ninvalid\n".as_bytes();
+        fs::write(&source, bytes).unwrap();
+        let format = listfile::Format::CommunityCsv;
+        let reference = listfile::Listfile::parse_text(format, bytes, &Default::default()).unwrap();
+        for query in [
+            listfile::Query::default(),
+            listfile::Query {
+                file_id: Some(4),
+                ..Default::default()
+            },
+            listfile::Query {
+                query: Some("/Ic".into()),
+                extension: Some(".BLP".into()),
+                limit: 2,
+                ..Default::default()
+            },
+            listfile::Query {
+                path: Some(" Ä\\iCON.bLP ".into()),
+                limit: 0,
+                ..Default::default()
+            },
+            listfile::Query {
+                extension: Some("blp".into()),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                search_listfile(Some(dir.path()), &source, format, &query).unwrap(),
+                reference.search(&query)
+            );
+        }
+        assert_eq!(
+            indexed_casc_id(dir.path(), &source, "Ä/icon.blp"),
+            Some(Some(8))
+        );
+        assert_eq!(
+            indexed_casc_id(dir.path(), &source, "Ä/icon.blp"),
+            Some(Some(8))
+        );
+        let modified = fs::metadata(&source).unwrap().modified().unwrap();
+        let changed = String::from_utf8(bytes.to_vec())
+            .unwrap()
+            .replace("8;", "9;");
+        fs::write(&source, &changed).unwrap();
+        File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(
+            indexed_casc_id(dir.path(), &source, "Ä/icon.blp"),
+            Some(Some(9))
+        );
+        let query = listfile::Query {
+            file_id: Some(9),
+            ..Default::default()
+        };
+        assert_eq!(
+            search_listfile(Some(dir.path()), &source, format, &query)
+                .unwrap()
+                .entries[0]
+                .id,
+            9
+        );
+    }
+
+    #[test]
+    fn substring_groups_match_the_importer_across_boundaries() {
+        use std::fmt::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("groups.csv");
+        let mut csv = String::new();
+        for id in 1..=800 {
+            let stem = if id % 256 <= 1 { "界Élan" } else { "Spell" };
+            writeln!(csv, "{id};Icons\\{stem}_{id:06}.blp").unwrap();
+        }
+        fs::write(&source, &csv).unwrap();
+        let format = listfile::Format::CommunityCsv;
+        let reference =
+            listfile::Listfile::parse_text(format, csv.as_bytes(), &Default::default()).unwrap();
+        for needle in [
+            "界é",
+            "éLAN_00025",
+            "s/",
+            "spell_000799",
+            "no match",
+            "P\0icons",
+        ] {
+            for limit in [0, 1, 12] {
+                let q = listfile::Query {
+                    query: Some(needle.to_owned()),
+                    limit,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    search_listfile(Some(dir.path()), &source, format, &q).unwrap(),
+                    reference.search(&q)
+                );
+            }
+        }
     }
 
     #[tokio::test]

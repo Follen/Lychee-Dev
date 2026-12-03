@@ -159,9 +159,9 @@ fn validate_installation(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn match_installation(installation: &Path, journal: &JournalSnapshot) -> Result<()> {
+fn match_installation(installation: &Path, connection: &Connection) -> Result<()> {
     if lychee_core::canonical_install_hash(installation)?
-        != lychee_core::canonical_install_hash(&journal.connection.window.installation)?
+        != lychee_core::canonical_install_hash(&connection.window.installation)?
     {
         return Err(CliError::args(
             "--project-connection belongs to a different --installation",
@@ -175,7 +175,7 @@ fn explicit_project(project: &Path, installation: Option<&Path>) -> Result<PathB
     if let Some(installation) = installation
         && project.join("journal.json").try_exists()?
     {
-        match_installation(installation, &read_journal(&project)?)?;
+        match_installation(installation, &read_journal(&project)?.connection)?;
     }
     Ok(project)
 }
@@ -374,12 +374,15 @@ fn journal_directories(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-fn find_ticket(root: &Path, ticket: &Token) -> Result<(PathBuf, JournalSnapshot)> {
+fn find_ticket(root: &Path, ticket: &Token) -> Result<(PathBuf, Connection, JournalEntry)> {
     let mut unreadable = None;
     for project in journal_directories(root)? {
         match read_journal(&project) {
-            Ok(journal) if journal.entries.contains_key(ticket) => return Ok((project, journal)),
-            Ok(_) => {}
+            Ok(mut journal) => {
+                if let Some(entry) = journal.entries.remove(ticket) {
+                    return Ok((project, journal.connection, entry));
+                }
+            }
             Err(error) => unreadable = Some(error),
         }
     }
@@ -400,41 +403,42 @@ fn recover_with(
 ) -> Result<Recovery> {
     let ticket =
         Token::try_from(input.ticket).map_err(|error| CliError::args(error.to_string()))?;
-    let (project, journal) = match (input.project_connection, input.installation.as_deref()) {
-        (Some(project), _) => {
-            let project = crate::cache::state_outside_cache(&project)?;
-            let journal = read_journal(&project)?;
-            (project, journal)
-        }
-        (None, Some(installation)) => find_ticket(&default_state_root(installation)?, &ticket)?,
-        (None, None) => {
-            return Err(CliError::args(
-                "provide --installation <PATH> or --project-connection <PATH>",
-            ));
-        }
-    };
+    let (project, connection, entry) =
+        match (input.project_connection, input.installation.as_deref()) {
+            (Some(project), _) => {
+                let project = crate::cache::state_outside_cache(&project)?;
+                let mut journal = read_journal(&project)?;
+                (project, journal.connection, journal.entries.remove(&ticket))
+            }
+            (None, Some(installation)) => {
+                let (project, connection, entry) =
+                    find_ticket(&default_state_root(installation)?, &ticket)?;
+                (project, connection, Some(entry))
+            }
+            (None, None) => {
+                return Err(CliError::args(
+                    "provide --installation <PATH> or --project-connection <PATH>",
+                ));
+            }
+        };
     if let Some(installation) = input.installation.as_deref() {
-        match_installation(installation, &journal)?;
+        match_installation(installation, &connection)?;
     }
     safe_output_path(
         &project,
-        std::slice::from_ref(&journal.connection.window.installation),
+        std::slice::from_ref(&connection.window.installation),
     )?;
-    let entry = journal
-        .entries
-        .get(&ticket)
-        .cloned()
-        .ok_or_else(|| CliError::args("unknown journal ticket"))?;
+    let entry = entry.ok_or_else(|| CliError::args("unknown journal ticket"))?;
     if entry.ticket != ticket {
         return Err(CliError::protocol(
             "journal ticket does not match its entry",
         ));
     }
     if let Some(receipt) = &entry.receipt {
-        receipt.validate_for(&journal.connection, &ticket)?;
+        receipt.validate_for(&connection, &ticket)?;
     }
     if let Some(RecoveryEvidence::RuntimeReplaced { runtime }) = &entry.recovery_evidence
-        && runtime == &journal.connection.runtime
+        && runtime == &connection.runtime
     {
         return Err(CliError::protocol(
             "reload evidence refers to the original runtime",
@@ -452,7 +456,7 @@ fn recover_with(
             IntentState::Sending | IntentState::Submitted | IntentState::Uncertain
         )
     {
-        match observe(&journal.connection, &output.entry) {
+        match observe(&connection, &output.entry) {
             Ok(Some(Readback::Receipt(receipt))) => output.observed = Some(receipt),
             Ok(Some(Readback::RuntimeReplaced(runtime))) => {
                 output.observed_recovery_evidence =

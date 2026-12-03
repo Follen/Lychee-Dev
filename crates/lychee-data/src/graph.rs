@@ -2,23 +2,228 @@
 
 use crate::{
     Error, Result,
-    db2::{Gap, GapSummary, RowKey, Table},
-    dbd::Definition,
+    db2::{Gap, GapSummary, RowKey, Scan, Table},
+    dbd::{Definition, Kind},
     hotfix::Fields,
 };
+use arrow::{
+    array::{ArrayRef, AsArray},
+    datatypes::{Float64Type, Int64Type, UInt64Type},
+};
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, UnboundedMemoryPool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
 
+enum ReverseIndexState {
+    SeenOnce,
+    Built(Option<Arc<ReverseIndex>>),
+}
+
 type Load = dyn Fn() -> Result<Table> + Send + Sync;
+type ReverseIndexes = HashMap<(usize, bool), ReverseIndexState>;
 
 struct Slot {
     definition: Definition,
     load: Option<Box<Load>>,
     opened: Mutex<Option<Arc<Table>>>,
+    reverse_indexes: Mutex<ReverseIndexes>,
+}
+
+#[derive(Clone)]
+enum IndexedRow {
+    Id(u64),
+    Unkeyed(usize, Arc<Fields>),
+}
+
+impl IndexedRow {
+    fn key(&self) -> RowKey {
+        match self {
+            Self::Id(id) => RowKey::Id(*id),
+            Self::Unkeyed(ordinal, _) => RowKey::Unkeyed(*ordinal),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReverseIndex {
+    matches: HashMap<Value, Vec<IndexedRow>>,
+}
+
+impl ReverseIndex {
+    fn build(table: &Table, column: usize, effective: bool) -> Result<Self> {
+        let definition = table.definition();
+        let identity = definition.identity();
+        let field = &definition.fields[column];
+        let scan = Scan {
+            projection: Some(std::iter::once(column).chain(identity).collect()),
+            ..Default::default()
+        };
+        // The zero group comes first. Its unkeyed rows are addressable only by physical ordinal.
+        let mut zero_rows =
+            table
+                .rows_by_id(0, usize::MAX, effective)?
+                .into_iter()
+                .map(|(key, row)| match key {
+                    RowKey::Id(id) => IndexedRow::Id(id),
+                    RowKey::Unkeyed(ordinal) => IndexedRow::Unkeyed(ordinal, Arc::new(row)),
+                });
+        let mut implicit_ids = None;
+        let mut index = Self::default();
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let budget = MemoryConsumer::new("graph foreign keys").register(&pool);
+        // Bound temporary Arrow buffers even for wide array columns.
+        let batch_size = (8192 / field.elements.unwrap_or(1)).max(1);
+        table.batches(&scan, &[], effective, batch_size, &budget, |batch, _| {
+            let mut rows: Vec<_> = zero_rows.by_ref().take(batch.num_rows()).collect();
+            let start = rows.len();
+            if start < batch.num_rows() {
+                match identity.map(|i| &definition.fields[i]) {
+                    Some(id) if id.kind == Kind::Uint => {
+                        let ids = batch.column(1).as_primitive::<UInt64Type>().values();
+                        rows.extend(ids[start..].iter().copied().map(IndexedRow::Id));
+                    }
+                    Some(id) => {
+                        let ids = batch.column(1).as_primitive::<Int64Type>().values();
+                        for &value in &ids[start..] {
+                            let raw = id
+                                .record_id(i128::from(value))
+                                .ok_or(Error::Invalid("signed DB2 ID"))?;
+                            rows.push(IndexedRow::Id(raw));
+                        }
+                    }
+                    None => {
+                        let ids = match &mut implicit_ids {
+                            Some(ids) => ids,
+                            None => implicit_ids
+                                .insert(nonzero_record_ids(table, effective)?.into_iter()),
+                        };
+                        rows.extend(
+                            ids.by_ref()
+                                .take(batch.num_rows() - start)
+                                .map(IndexedRow::Id),
+                        );
+                    }
+                }
+            }
+            let values = batch.column(0);
+            if field.elements.is_some() {
+                let lists = values.as_list::<i32>();
+                let elements =
+                    rows.iter()
+                        .zip(lists.value_offsets().windows(2))
+                        .flat_map(|(row, offsets)| {
+                            std::iter::repeat_n(row, (offsets[1] - offsets[0]) as usize)
+                        });
+                index.add_values(elements, lists.values(), field.kind);
+            } else {
+                index.add_values(rows.iter(), values, field.kind);
+            }
+            Ok(())
+        })?;
+        Ok(index)
+    }
+
+    fn add_values<'a>(
+        &mut self,
+        rows: impl Iterator<Item = &'a IndexedRow>,
+        values: &ArrayRef,
+        kind: Kind,
+    ) {
+        let values: Box<dyn Iterator<Item = Option<Value>> + '_> = match kind {
+            Kind::Int => Box::new(
+                values
+                    .as_primitive::<Int64Type>()
+                    .iter()
+                    .map(|v| v.map(Value::from)),
+            ),
+            Kind::Uint => Box::new(
+                values
+                    .as_primitive::<UInt64Type>()
+                    .iter()
+                    .map(|v| v.map(Value::from)),
+            ),
+            Kind::Float => Box::new(
+                values
+                    .as_primitive::<Float64Type>()
+                    .iter()
+                    .map(|v| v.map(Value::from)),
+            ),
+            Kind::String | Kind::Locstring => {
+                Box::new(values.as_string::<i32>().iter().map(|v| v.map(Value::from)))
+            }
+        };
+        for (row, value) in rows.zip(values) {
+            if let Some(value) = value {
+                let matches = self.matches.entry(value).or_default();
+                if matches.len() <= MAX_MATCHES
+                    && matches.last().is_none_or(|last| last.key() != row.key())
+                {
+                    matches.push(row.clone());
+                }
+            }
+        }
+    }
+
+    fn rows(
+        &self,
+        table: &Table,
+        kind: Kind,
+        value: &Value,
+        effective: bool,
+    ) -> Result<Vec<(RowKey, Fields)>> {
+        // Float cells also compare equal to integer queries after conversion to f64.
+        let float;
+        let value = if kind == Kind::Float {
+            let Some(number) = value.as_f64() else {
+                return Ok(Vec::new());
+            };
+            float = Value::from(number);
+            &float
+        } else {
+            value
+        };
+        self.matches
+            .get(value)
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                let fields = match row {
+                    IndexedRow::Id(id) => table
+                        .row(*id, effective)?
+                        .ok_or(Error::Invalid("indexed DB2 row"))?,
+                    IndexedRow::Unkeyed(_, fields) => fields.as_ref().clone(),
+                };
+                Ok((row.key(), fields))
+            })
+            .collect()
+    }
+}
+
+// A DBD without an identity column can still describe keyed WDC rows or keyed hotfixes.
+// Their record envelopes expose IDs even when the projection contains no columns.
+fn nonzero_record_ids(table: &Table, effective: bool) -> Result<Vec<u64>> {
+    #[derive(Deserialize)]
+    struct Frame {
+        id: Option<u64>,
+    }
+    let mut frames = Vec::new();
+    let scan = Scan {
+        projection: Some(Vec::new()),
+        ..Default::default()
+    };
+    table.write_jsonl(&mut frames, &scan, effective)?;
+    let mut ids = Vec::new();
+    for frame in serde_json::Deserializer::from_slice(&frames).into_iter::<Frame>() {
+        if let Some(id) = frame?.id.filter(|&id| id != 0) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
 }
 
 impl std::fmt::Debug for Slot {
@@ -34,6 +239,8 @@ impl std::fmt::Debug for Slot {
 pub struct Catalog {
     slots: BTreeMap<String, Slot>,
     table_names: BTreeSet<String>,
+    // Group by originating definition to preserve catalog order across registrations.
+    hops_by_source: HashMap<String, BTreeMap<String, Vec<Hop>>>,
 }
 
 impl Catalog {
@@ -90,13 +297,55 @@ impl Catalog {
             return Err(Error::Invalid("duplicate or empty catalog table"));
         }
         self.slots.insert(
-            name,
+            name.clone(),
             Slot {
                 definition,
                 load,
                 opened: Mutex::new(opened),
+                reverse_indexes: Mutex::default(),
             },
         );
+        let definition = &self.slots[&name].definition;
+        // Incoming edges can be registered before their destination's column spelling is known.
+        if let Some(sources) = self.hops_by_source.get_mut(&name) {
+            for hop in sources.values_mut().flatten() {
+                if let Some(i) = definition.column(&hop.field) {
+                    hop.field.clone_from(&definition.fields[i].name);
+                }
+            }
+        }
+        for field in &definition.fields {
+            let Some(key) = &field.foreign_key else {
+                continue;
+            };
+            let target = key.table.to_ascii_lowercase();
+            self.hops_by_source
+                .entry(name.clone())
+                .or_default()
+                .entry(name.clone())
+                .or_default()
+                .push(Hop {
+                    direction: Direction::Outgoing,
+                    table: target.clone(),
+                    field: field.name.clone(),
+                    remote_field: key.column.clone(),
+                });
+            let target_field = self.slots.get(&target).and_then(|slot| {
+                let def = &slot.definition;
+                def.column(&key.column).map(|i| &def.fields[i].name)
+            });
+            self.hops_by_source
+                .entry(target)
+                .or_default()
+                .entry(name.clone())
+                .or_default()
+                .push(Hop {
+                    direction: Direction::Incoming,
+                    table: name.clone(),
+                    field: target_field.unwrap_or(&key.column).clone(),
+                    remote_field: field.name.clone(),
+                });
+        }
         Ok(())
     }
 
@@ -138,6 +387,45 @@ impl Catalog {
         self.slots
             .get(&name.to_ascii_lowercase())
             .map(|slot| &slot.definition)
+    }
+
+    fn foreign_key_rows(
+        &self,
+        name: &str,
+        table: &Table,
+        column: usize,
+        value: &Value,
+        effective: bool,
+    ) -> Result<Vec<(RowKey, Fields)>> {
+        // Defer building a full-table inverted index until a second lookup targets the same
+        // (column, effective) pair, so single-parent bounded lookups stop at MAX_MATCHES + 1
+        // without scanning the entire target table.
+        let field = &table.definition().fields[column];
+        let index = {
+            let mut indexes = self.slots[name]
+                .reverse_indexes
+                .lock()
+                .map_err(|_| Error::Invalid("catalog index lock"))?;
+            match indexes.get_mut(&(column, effective)) {
+                None => {
+                    indexes.insert((column, effective), ReverseIndexState::SeenOnce);
+                    None
+                }
+                Some(state @ ReverseIndexState::SeenOnce) => {
+                    let built = ReverseIndex::build(table, column, effective)
+                        .ok()
+                        .map(Arc::new);
+                    *state = ReverseIndexState::Built(built.clone());
+                    built
+                }
+                Some(ReverseIndexState::Built(built)) => built.clone(),
+            }
+        };
+        match index {
+            Some(index) => index.rows(table, field.kind, value, effective),
+            // A projected scan can encounter a bad cell beyond the bounded lookup's last match.
+            None => table.foreign_key_rows(&field.name, value, MAX_MATCHES + 1, effective),
+        }
     }
 
     /// Expand matching rows over named DBD edges, with a hard depth and fanout bound.
@@ -257,35 +545,11 @@ impl Catalog {
 
     /// All outgoing and incoming relations known for one table.
     pub fn hops(&self, table: &str) -> Vec<Hop> {
-        let mut hops = Vec::new();
-        let target_definition = self.definition(table);
-        for (source, definition) in self.definitions() {
-            for field in &definition.fields {
-                let Some(key) = &field.foreign_key else {
-                    continue;
-                };
-                if source.eq_ignore_ascii_case(table) {
-                    hops.push(Hop {
-                        direction: Direction::Outgoing,
-                        table: key.table.to_ascii_lowercase(),
-                        field: field.name.clone(),
-                        remote_field: key.column.clone(),
-                    });
-                }
-                if key.table.eq_ignore_ascii_case(table) {
-                    let field_name = target_definition
-                        .and_then(|def| def.column(&key.column).map(|i| &def.fields[i].name))
-                        .unwrap_or(&key.column);
-                    hops.push(Hop {
-                        direction: Direction::Incoming,
-                        table: source.to_owned(),
-                        field: field_name.clone(),
-                        remote_field: field.name.clone(),
-                    });
-                }
-            }
-        }
-        hops
+        self.hops_by_source
+            .get(&table.to_ascii_lowercase())
+            .into_iter()
+            .flat_map(|sources| sources.values().flatten().cloned())
+            .collect()
     }
 
     /// Expand a common WoW entity using the same DBD graph.
@@ -547,10 +811,11 @@ impl Traversal<'_> {
                                 {
                                     continue;
                                 }
-                                target.foreign_key_rows(
-                                    &hop.remote_field,
+                                self.catalog.foreign_key_rows(
+                                    &hop.table,
+                                    &target,
+                                    remote_index,
                                     value,
-                                    MAX_MATCHES + 1,
                                     self.effective,
                                 )?
                             };

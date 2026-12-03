@@ -22,6 +22,8 @@ const GUARD: &str = ".lychee-live.guard";
 const INERT: &[u8] = b"LycheeDevSlotEnvelope = nil\n";
 const TOC: &[u8] = include_bytes!("slot.toc.in");
 const LOADER: &[u8] = include_bytes!("slot.lua.in");
+const READ_WORKERS: usize = 16;
+const STAGING_WORKERS: usize = 48;
 pub const EMBEDDED_DIGEST: &str = include_str!("addon.blake3");
 include!(concat!(env!("OUT_DIR"), "/addon.rs"));
 
@@ -32,12 +34,60 @@ pub struct ConnectionLock {
     pub project_connection: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SlotIntegrity {
     pub valid: u16,
     pub damaged: Vec<u16>,
     pub occupied: Vec<u16>,
     pub excess_managed: Vec<u16>,
+}
+
+impl SlotIntegrity {
+    fn record(&mut self, index: u16, state: SlotState) {
+        match state {
+            SlotState::Inert => self.valid += 1,
+            SlotState::Occupied => {
+                self.valid += 1;
+                self.occupied.push(index);
+            }
+            SlotState::Damaged => self.damaged.push(index),
+        }
+    }
+}
+
+/// Feed results to the caller in input order while later files are still being prepared.
+fn ordered_io<T: Sync, R: Send, O>(
+    items: &[T],
+    limit: usize,
+    prepare: impl Fn(&T) -> R + Sync,
+    consume: impl FnOnce(&mut dyn Iterator<Item = R>) -> O,
+) -> O {
+    if items.len() < 2 {
+        return consume(&mut items.iter().map(prepare));
+    }
+    std::thread::scope(|scope| {
+        let prepare = &prepare;
+        let workers = items.len().min(limit);
+        let mut receivers = Vec::with_capacity(workers);
+        for lane in 0..workers {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                for item in items[lane..].iter().step_by(workers) {
+                    if sender.send(prepare(item)).is_err() {
+                        break;
+                    }
+                }
+            });
+            receivers.push(receiver);
+        }
+        consume(
+            &mut receivers
+                .iter()
+                .cycle()
+                .take(items.len())
+                .map(|rx| rx.recv().expect("managed I/O worker stopped")),
+        )
+    })
 }
 
 #[derive(Debug)]
@@ -80,40 +130,59 @@ impl ManagedInstallation {
 
     pub fn addon_current(&self) -> io::Result<bool> {
         let addon = self.addons.join(ADDON);
-        check_directory(&addon)?;
-        if !addon.is_dir() || !same_file(&addon.join(MARKER), EMBEDDED_DIGEST.trim().as_bytes())? {
+        if !check_directory(&addon)?
+            || !same_file(&addon.join(MARKER), EMBEDDED_DIGEST.trim().as_bytes())?
+        {
             return Ok(false);
         }
+        let mut files = Vec::with_capacity(ADDON_FILES.len());
         let mut seen = 0;
-        if !verify_addon_tree(&addon, &addon, &mut seen)? {
-            return Ok(false);
-        }
-        Ok(seen == ADDON_FILES.len() + 1)
+        let tree = collect_addon_files(&addon, &addon, &mut files, &mut seen);
+        ordered_io(
+            &files,
+            READ_WORKERS,
+            |(path, bytes)| same_file(path, bytes),
+            |results| {
+                for matches in results {
+                    if !matches? {
+                        return Ok(false);
+                    }
+                }
+                Ok(tree? && seen == ADDON_FILES.len() + 1)
+            },
+        )
     }
 
     pub(crate) fn unmanaged_addon(&self) -> io::Result<Option<PathBuf>> {
         let addon = self.addons.join(ADDON);
-        check_directory(&addon)?;
-        Ok((addon.is_dir() && !is_managed(&addon, ADDON)?).then_some(addon))
+        Ok((check_directory(&addon)? && !is_managed(&addon, ADDON)?).then_some(addon))
     }
 
     pub fn slots(&self) -> io::Result<SlotIntegrity> {
-        let mut result = SlotIntegrity {
-            valid: 0,
-            damaged: Vec::new(),
-            occupied: Vec::new(),
-            excess_managed: self.excess_slots()?,
-        };
-        for index in 1..=SLOT_COUNT {
-            match self.slot_state(index)? {
-                SlotState::Inert => result.valid += 1,
-                SlotState::Occupied => {
-                    result.valid += 1;
-                    result.occupied.push(index);
+        self.verify_slots(
+            SlotIntegrity::default(),
+            &(1..=SLOT_COUNT).collect::<Vec<_>>(),
+        )
+    }
+
+    pub(crate) fn verify_slots(
+        &self,
+        mut result: SlotIntegrity,
+        indices: &[u16],
+    ) -> io::Result<SlotIntegrity> {
+        result.excess_managed = self.excess_slots()?;
+        ordered_io(
+            indices,
+            READ_WORKERS,
+            |&index| self.slot_state(index),
+            |states| {
+                for (&index, state) in indices.iter().zip(states) {
+                    result.record(index, state?);
                 }
-                SlotState::Damaged => result.damaged.push(index),
-            }
-        }
+                Ok::<_, io::Error>(())
+            },
+        )?;
+        result.occupied.sort_unstable();
         Ok(result)
     }
 
@@ -137,11 +206,16 @@ impl ManagedInstallation {
             if ManagedInstallation::embedded_digest() != digest {
                 return Err(invalid("embedded addon digest mismatch"));
             }
-            for &(name, bytes) in ADDON_FILES {
-                let target = stage.join(name);
-                fs::create_dir_all(target.parent().expect("embedded file parent"))?;
-                write_synced(&target, bytes)?;
-            }
+            ordered_io(
+                ADDON_FILES,
+                STAGING_WORKERS,
+                |&(name, bytes)| {
+                    let target = stage.join(name);
+                    fs::create_dir_all(target.parent().expect("embedded file parent"))?;
+                    write_synced(&target, bytes)
+                },
+                |writes| writes.collect::<io::Result<()>>(),
+            )?;
             write_synced(&stage.join(MARKER), digest.as_bytes())
         })
     }
@@ -206,7 +280,9 @@ impl ManagedInstallation {
 
     fn slot_state(&self, index: u16) -> io::Result<SlotState> {
         let root = self.slot_root(index);
-        check_directory(&root)?;
+        if !check_directory(&root)? {
+            return Ok(SlotState::Damaged);
+        }
         let toc = slot_toc(index)?;
         if !same_file(
             &root.join(format!("{}.toc", slot_name(index))),
@@ -299,35 +375,63 @@ impl InstallationLease<'_> {
         // The leased guard must keep the same filesystem identity throughout repair.
         let addon = self.install.addons.join(ADDON);
         prune_addon(&addon, &addon)?;
-        for &(name, bytes) in ADDON_FILES {
-            let target = addon.join(name);
-            if !same_file(&target, bytes)? {
-                fs::create_dir_all(target.parent().expect("embedded file parent"))?;
-                atomic_write(&target, bytes)?;
-            }
-        }
+        ordered_io(
+            ADDON_FILES,
+            READ_WORKERS,
+            |&(name, bytes)| {
+                let path = addon.join(name);
+                let matches = same_file(&path, bytes)?;
+                Ok::<_, io::Error>((path, bytes, matches))
+            },
+            |files| {
+                for file in files {
+                    let (target, bytes, matches) = file?;
+                    if !matches {
+                        fs::create_dir_all(target.parent().expect("embedded file parent"))?;
+                        atomic_write(&target, bytes)?;
+                    }
+                }
+                Ok::<_, io::Error>(())
+            },
+        )?;
         atomic_write(&addon.join(MARKER), digest.as_bytes())?;
         Ok(true)
     }
 
-    pub(crate) fn repair_slots(&self) -> io::Result<Vec<u16>> {
-        let mut fixed = Vec::new();
-        for index in 1..=SLOT_COUNT {
-            if self.install.slot_state(index)? != SlotState::Damaged {
-                continue;
-            }
-            let name = slot_name(index);
-            self.replace_directory(&name, |path| {
-                write_synced(
-                    &path.join(format!("{name}.toc")),
-                    slot_toc(index)?.as_bytes(),
-                )?;
-                write_synced(&path.join("Loader.lua"), slot_loader(index)?.as_bytes())?;
-                write_synced(&path.join("Payload.lua"), INERT)
-            })?;
-            fixed.push(index);
-        }
-        Ok(fixed)
+    pub(crate) fn repair_slots(&self) -> io::Result<SlotIntegrity> {
+        let indices: Vec<_> = (1..=SLOT_COUNT).collect();
+        let stage_root = std::sync::OnceLock::new();
+        let outcome = ordered_io(
+            &indices,
+            STAGING_WORKERS,
+            |&index| {
+                let state = self.install.slot_state(index)?;
+                let stage = if state == SlotState::Damaged {
+                    let root = stage_root
+                        .get_or_init(|| SlotStageRoot::open(&self.install.addons))
+                        .as_ref()
+                        .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+                    Some(StagedSlot::new(&root.path, &self.install.addons, index))
+                } else {
+                    None
+                };
+                Ok::<_, io::Error>((state, stage))
+            },
+            |prepared| {
+                // Publish in order: a conflict at slot N must leave all later slots untouched.
+                let mut result = SlotIntegrity::default();
+                for (&index, ready) in indices.iter().zip(prepared) {
+                    let (state, stage) = ready?;
+                    if let Some(stage) = stage {
+                        self.replace_directory(&slot_name(index), stage)?;
+                    }
+                    result.record(index, state);
+                }
+                Ok(result)
+            },
+        );
+        drop(stage_root);
+        outcome
     }
 
     pub(crate) fn retire_excess_slots(&self) -> io::Result<Vec<u16>> {
@@ -382,54 +486,139 @@ impl InstallationLease<'_> {
         Ok(())
     }
 
-    fn replace_directory(
-        &self,
-        name: &str,
-        populate: impl FnOnce(&Path) -> io::Result<()>,
-    ) -> io::Result<()> {
+    fn replace_directory(&self, name: &str, mut stage: io::Result<StagedSlot>) -> io::Result<()> {
         let root = &self.install.addons;
         let destination = root.join(name);
         let backup = root.join(format!(".lychee-live-old-{name}"));
-        check_directory(&destination)?;
-        check_directory(&backup)?;
-        if destination.exists() && !is_managed(&destination, name)? {
+        // No backup was present under the lease. A no-replace rename can publish a
+        // fresh slot without opening the destination. Existing slots take the guarded path.
+        if let Ok(stage) = &mut stage
+            && stage.no_backup
+            && rename_new_directory(&stage.path, &destination).is_ok()
+        {
+            stage.published = true;
+            return Ok(());
+        }
+        let mut backed_up = check_directory(&destination)?;
+        let backup_exists = check_directory(&backup)?;
+        if backed_up && !is_managed(&destination, name)? {
             return Err(unmanaged_directory(&destination));
         }
         // Restore a complete old directory if the process stopped between renames.
-        if backup.exists() {
+        if backup_exists {
             if fs::read_dir(&backup)?.next().is_none() || !is_managed(&backup, name)? {
                 return Err(unmanaged_directory(&backup));
             }
-            if destination.exists() {
+            if backed_up {
                 fs::remove_dir_all(&backup)?;
             } else {
                 fs::rename(&backup, &destination)?;
+                backed_up = true;
             }
         }
-        // Exclusive creation transfers ownership of this staging directory to this attempt.
-        let stage = root.join(format!(".lychee-live-next-{}", Token::random()?.as_str()));
-        fs::create_dir(&stage)?;
-        let result = (|| {
-            populate(&stage)?;
-            let backed_up = destination.exists();
+        let mut stage = stage?;
+        if backed_up {
+            fs::rename(&destination, &backup)?;
+        }
+        if let Err(error) = fs::rename(&stage.path, &destination) {
             if backed_up {
-                fs::rename(&destination, &backup)?;
+                fs::rename(&backup, &destination)?;
             }
-            if let Err(error) = fs::rename(&stage, &destination) {
-                if backed_up {
-                    fs::rename(&backup, &destination)?;
+            return Err(error);
+        }
+        stage.published = true;
+        if backed_up {
+            fs::remove_dir_all(&backup)?;
+        }
+        Ok(())
+    }
+}
+
+const STAGE_CONTAINER: &str = ".lychee-live-stage";
+const STAGE_MARKER: &str = ".lychee-live-stage-marker";
+const STAGE_MARKER_VALUE: &[u8] = b"lychee-live-stage-v1\n";
+
+struct SlotStageRoot {
+    path: PathBuf,
+}
+
+impl SlotStageRoot {
+    fn open(addons: &Path) -> io::Result<Self> {
+        let preferred = addons.join(STAGE_CONTAINER);
+        let path = match check_directory(&preferred) {
+            Ok(true) => {
+                if read_bounded(&preferred.join(STAGE_MARKER), 64)?.as_deref()
+                    == Some(STAGE_MARKER_VALUE)
+                {
+                    fs::remove_dir_all(&preferred)?;
+                    fs::create_dir(&preferred)?;
+                    preferred
+                } else {
+                    // Never touch an unrelated directory at the preferred staging name.
+                    let fallback =
+                        addons.join(format!("{STAGE_CONTAINER}-{}", Token::random()?.as_str()));
+                    fs::create_dir(&fallback)?;
+                    fallback
                 }
-                return Err(error);
             }
-            if backed_up {
-                fs::remove_dir_all(&backup)?;
+            Ok(false) => {
+                fs::create_dir(&preferred)?;
+                preferred
             }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&stage);
+            Err(_) => {
+                let fallback =
+                    addons.join(format!("{STAGE_CONTAINER}-{}", Token::random()?.as_str()));
+                fs::create_dir(&fallback)?;
+                fallback
+            }
+        };
+        write_synced(&path.join(STAGE_MARKER), STAGE_MARKER_VALUE)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for SlotStageRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct StagedSlot {
+    path: PathBuf,
+    no_backup: bool,
+    published: bool,
+}
+
+impl StagedSlot {
+    fn new(stage_root: &Path, addons: &Path, index: u16) -> io::Result<Self> {
+        let path = stage_root.join(format!("slot-{index}-{}", Token::random()?.as_str()));
+        fs::create_dir(&path)?;
+        let stage = Self {
+            path,
+            no_backup: matches!(
+                fs::symlink_metadata(addons.join(format!(".lychee-live-old-{}", slot_name(index)))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound
+            ),
+            published: false,
+        };
+        write_synced(
+            &stage.path.join(format!("{}.toc", slot_name(index))),
+            slot_toc(index)?.as_bytes(),
+        )?;
+        write_synced(
+            &stage.path.join("Loader.lua"),
+            slot_loader(index)?.as_bytes(),
+        )?;
+        write_synced(&stage.path.join("Payload.lua"), INERT)?;
+        Ok(stage)
+    }
+}
+
+impl Drop for StagedSlot {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_dir_all(&self.path);
         }
-        result
     }
 }
 
@@ -560,16 +749,16 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-fn check_directory(path: &Path) -> io::Result<()> {
+fn check_directory(path: &Path) -> io::Result<bool> {
     check_kind(path, true)
 }
-fn check_file(path: &Path) -> io::Result<()> {
+fn check_file(path: &Path) -> io::Result<bool> {
     check_kind(path, false)
 }
-fn check_kind(path: &Path, directory: bool) -> io::Result<()> {
+fn check_kind(path: &Path, directory: bool) -> io::Result<bool> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
     #[cfg(windows)]
@@ -580,14 +769,16 @@ fn check_kind(path: &Path, directory: bool) -> io::Result<()> {
         }
     }
     if (directory && meta.is_dir()) || (!directory && meta.is_file()) {
-        Ok(())
+        Ok(true)
     } else {
         Err(invalid("unexpected managed filesystem object"))
     }
 }
 
 fn read_bounded(path: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
-    check_file(path)?;
+    if !check_file(path)? {
+        return Ok(None);
+    }
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -638,7 +829,12 @@ fn prune_addon(root: &Path, directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn verify_addon_tree(root: &Path, directory: &Path, seen: &mut usize) -> io::Result<bool> {
+fn collect_addon_files(
+    root: &Path,
+    directory: &Path,
+    files: &mut Vec<(PathBuf, &'static [u8])>,
+    seen: &mut usize,
+) -> io::Result<bool> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
@@ -649,7 +845,7 @@ fn verify_addon_tree(root: &Path, directory: &Path, seen: &mut usize) -> io::Res
             .replace(std::path::MAIN_SEPARATOR, "/");
         if entry.file_type()?.is_dir() {
             check_directory(&path)?;
-            if !addon_directory(&name) || !verify_addon_tree(root, &path, seen)? {
+            if !addon_directory(&name) || !collect_addon_files(root, &path, files, seen)? {
                 return Ok(false);
             }
         } else {
@@ -663,9 +859,7 @@ fn verify_addon_tree(root: &Path, directory: &Path, seen: &mut usize) -> io::Res
                 else {
                     return Ok(false);
                 };
-                if !same_file(&path, ADDON_FILES[index].1)? {
-                    return Ok(false);
-                }
+                files.push((path, ADDON_FILES[index].1));
             }
         }
     }
@@ -674,9 +868,7 @@ fn verify_addon_tree(root: &Path, directory: &Path, seen: &mut usize) -> io::Res
 
 fn is_managed(directory: &Path, name: &str) -> io::Result<bool> {
     if name == ADDON {
-        let marker = directory.join(MARKER);
-        check_file(&marker)?;
-        return Ok(marker.is_file());
+        return check_file(&directory.join(MARKER));
     }
     if fs::read_dir(directory)?.next().is_none() {
         return Ok(true);
@@ -726,6 +918,27 @@ mod tests {
             .unwrap()
         );
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn slot_conflict_publishes_only_the_earlier_slots() {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let install = ManagedInstallation::new(tmp.path()).unwrap();
+        install.install_if_missing().unwrap();
+        let conflict = install.slot_root(3);
+        fs::create_dir(&conflict).unwrap();
+        fs::write(conflict.join("user.lua"), b"owned by user").unwrap();
+        let error = install.lease().unwrap().repair_slots().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        let slots = install.slots().unwrap();
+        assert_eq!(slots.valid, 2);
+        assert_eq!(slots.damaged, (3..=SLOT_COUNT).collect::<Vec<_>>());
+        assert_eq!(
+            fs::read(conflict.join("user.lua")).unwrap(),
+            b"owned by user"
+        );
+        assert_eq!(fs::read_dir(install.addons()).unwrap().count(), 4);
     }
 
     #[test]

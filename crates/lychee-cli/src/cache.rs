@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
     time::SystemTime,
@@ -12,13 +13,14 @@ use lychee_core::{
 };
 use lychee_data::{
     casc::Locale,
-    cdn::{blob_path, parse_key},
+    cdn::{CachedBuildInventory, blob_path, parse_key},
     tact::Keyset,
 };
 use lychee_source::{
     git_store::{GitSelection, GitStore, SourceTree},
     index::{Snapshot, SnapshotFile},
 };
+use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -175,11 +177,16 @@ fn lock_cache(root: &Path, exclusive: bool) -> Result<File> {
 
 impl Roots {
     fn load(root: &Path) -> Result<Option<Self>> {
+        Ok(Self::load_with_bytes(root)?.map(|(roots, _)| roots))
+    }
+
+    fn load_with_bytes(root: &Path) -> Result<Option<(Self, Vec<u8>)>> {
         let path = root.join("gc-roots.json");
         if metadata(&path)?.is_none() {
             return Ok(None);
         }
-        let mut registry: Self = serde_json::from_reader(File::open(path)?)
+        let bytes = fs::read(path)?;
+        let mut registry: Self = serde_json::from_slice(&bytes)
             .map_err(|e| invalid(format!("invalid gc-roots.json: {e}")))?;
         if registry.version != 1 {
             return Err(invalid(format!(
@@ -201,7 +208,7 @@ impl Roots {
             }
         }
         registry.snapshots = snapshots;
-        Ok(Some(registry))
+        Ok(Some((registry, bytes)))
     }
     fn save(&self, root: &Path) -> Result<()> {
         replace_output(&root.join("gc-roots.json"), |w| {
@@ -229,7 +236,7 @@ pub(crate) fn with_reader<T>(read: impl FnOnce(&mut CacheRead) -> Result<T>) -> 
     drop(lock);
     if !session.pending.is_empty() {
         let _lock = lock_cache(&root, true)?;
-        let mut roots = Roots::load(&root)?.unwrap_or_default();
+        let (mut roots, previous) = Roots::load_with_bytes(&root)?.unwrap_or_default();
         let mut registered = false;
         for entry in session.pending {
             match entry {
@@ -254,7 +261,10 @@ pub(crate) fn with_reader<T>(read: impl FnOnce(&mut CacheRead) -> Result<T>) -> 
             }
         }
         if registered {
-            roots.save(&root)?;
+            let bytes = serde_json::to_vec(&roots).map_err(std::io::Error::from)?;
+            if bytes != previous {
+                replace_output(&root.join("gc-roots.json"), |w| w.write_all(&bytes))?;
+            }
         }
     }
     result
@@ -290,22 +300,58 @@ fn checked_file(root: &Path, relative: &Path) -> Result<bool> {
 struct Entry {
     path: PathBuf,
     bytes: u64,
-    dir: bool,
+    kind: fs::FileType,
 }
-fn walk(path: &Path, recursive: bool, out: &mut Vec<Entry>) -> Result<()> {
-    for item in fs::read_dir(path)? {
-        let child = item?.path();
-        let Some(m) = metadata(&child)? else { continue };
-        if m.is_dir() && recursive {
-            walk(&child, true, out)?;
-        }
-        out.push(Entry {
-            path: child,
-            bytes: m.len(),
-            dir: m.is_dir(),
-        });
+
+// DirEntry::metadata does not follow links. On Windows it reuses the attributes
+// and size returned by directory enumeration instead of opening every file.
+fn entry_metadata(entry: &fs::DirEntry) -> Result<Option<fs::Metadata>> {
+    let m = match entry.metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let linked = m.file_type().is_symlink();
+    #[cfg(windows)]
+    let linked = linked || std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 != 0;
+    if linked {
+        return Err(invalid(format!(
+            "linked cache entry: {}",
+            display_path(&entry.path())
+        )));
     }
-    Ok(())
+    Ok(Some(m))
+}
+
+fn walk<T: Default + Send>(
+    dir: &Path,
+    recursive: bool,
+    visit: &(impl Fn(&mut T, &Path, &fs::DirEntry, &fs::Metadata) -> Result<()> + Sync),
+    merge: &(impl Fn(&mut T, T) + Sync),
+) -> Result<T> {
+    let mut output = T::default();
+    let mut children = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Some(m) = entry_metadata(&entry)? else {
+            continue;
+        };
+        visit(&mut output, dir, &entry, &m)?;
+        if recursive && m.is_dir() {
+            children.push(entry.path());
+        }
+    }
+    if children.is_empty() {
+        return Ok(output);
+    }
+    let descend = |child: PathBuf| {
+        metadata(&child)?;
+        walk(&child, true, visit, merge)
+    };
+    for branch in children.into_par_iter().map(descend).collect::<Vec<_>>() {
+        merge(&mut output, branch?);
+    }
+    Ok(output)
 }
 
 // A missing leaf can hide a file higher up the path, especially on Windows.
@@ -358,30 +404,45 @@ fn status(_: Empty) -> Result<Status> {
         };
         let scan = (|| -> Result<_> {
             let roots = Roots::load(&cache)?.unwrap_or_default();
-            let mut entries = Vec::new();
-            walk(&cache, true, &mut entries)?;
-            Ok((entries, roots))
+            let counts = walk(
+                &cache,
+                true,
+                &|counts: &mut (u64, u64), dir, entry, m| {
+                    if !m.is_dir() {
+                        if dir == cache {
+                            let name = entry.file_name();
+                            if name == ".cache.lock" || name == "gc-roots.json" {
+                                return Ok(());
+                            }
+                        }
+                        counts.0 += 1;
+                        counts.1 += m.len();
+                    }
+                    Ok(())
+                },
+                &|counts, child| {
+                    counts.0 += child.0;
+                    counts.1 += child.1;
+                },
+            )?;
+            Ok((counts, roots))
         })();
         if lock.is_none() && path.try_exists()? {
             continue;
         }
-        let (entries, roots) = scan?;
+        let ((files, bytes), roots) = scan?;
         status.roots = roots;
-        for entry in entries
-            .into_iter()
-            .filter(|e| !e.dir && e.path != path && e.path != cache.join("gc-roots.json"))
-        {
-            status.files += 1;
-            status.bytes += entry.bytes;
-        }
+        status.files = files;
+        status.bytes = bytes;
         return Ok(status);
     }
 }
 
 const CDN_SCOPES: &[&str] = &["cdn/config", "cdn/index", "cdn/data"];
-fn entries(root: &Path, scopes: &[&str], prune: bool) -> Result<Vec<Entry>> {
+fn entries<S: AsRef<str>>(root: &Path, scopes: &[S], prune: bool) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for scope in scopes {
+        let scope = scope.as_ref();
         let mut dir = root.to_owned();
         for part in scope.split('/') {
             dir.push(part);
@@ -391,13 +452,25 @@ fn entries(root: &Path, scopes: &[&str], prune: bool) -> Result<Vec<Entry>> {
         }
         if dir == root.join(scope) && dir.try_exists()? {
             crate::checked_output(&dir, Vec::new())?;
-            walk(&dir, !prune || *scope != "snapshots", &mut entries)?;
+            let branch = walk(
+                &dir,
+                !prune || scope != "snapshots",
+                &|out: &mut Vec<Entry>, _, entry, m| {
+                    out.push(Entry {
+                        path: entry.path(),
+                        bytes: m.len(),
+                        kind: m.file_type(),
+                    });
+                    Ok(())
+                },
+                &Vec::extend,
+            )?;
+            entries.extend(branch);
         }
     }
-    // Resolve possible game markers while the entire tree still exists, before
-    // retiring any registry entries or deleting the first file.
+    // Resolve possible game markers before retiring roots or deleting the first file.
     for entry in &entries {
-        if !entry.dir
+        if !entry.kind.is_dir()
             && entry.path.extension().is_some_and(|ext| {
                 ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("info")
             })
@@ -407,6 +480,13 @@ fn entries(root: &Path, scopes: &[&str], prune: bool) -> Result<Vec<Entry>> {
     }
     Ok(entries)
 }
+
+#[derive(Default)]
+struct DirectoryRemoval<'a> {
+    files: Vec<&'a std::ffi::OsStr>,
+    remove_dir: bool,
+}
+
 fn delete(root: &Path, entries: Vec<Entry>, roots: &Roots) -> Result<Changes> {
     let canonical = root.canonicalize()?;
     let state = state_root()?;
@@ -415,36 +495,61 @@ fn delete(root: &Path, entries: Vec<Entry>, roots: &Roots) -> Result<Changes> {
         retained_cdn_builds: roots.cdn_builds.len(),
         ..Changes::default()
     };
-    for entry in entries {
-        let path = entry.path.canonicalize()?;
-        if path == canonical || !path.starts_with(&canonical) {
-            return Err(invalid("deletion outside cache scope"));
-        }
-        lychee_core::ensure_disjoint_roots(&path, &state).map_err(environment_error)?;
-        if entry.dir {
-            fs::remove_dir(path)?;
+    let mut groups = BTreeMap::<&Path, DirectoryRemoval>::new();
+    for entry in &entries {
+        if entry.kind.is_dir() {
+            groups.entry(&entry.path).or_default().remove_dir = true;
         } else {
-            fs::remove_file(path)?;
+            let (Some(parent), Some(name)) = (entry.path.parent(), entry.path.file_name()) else {
+                return Err(invalid("deletion outside cache scope"));
+            };
+            groups.entry(parent).or_default().files.push(name);
             result.deleted_files += 1;
             result.freed_bytes += entry.bytes;
         }
     }
+    let batches: Vec<_> = groups.into_iter().collect();
+    let directories = batches
+        .into_par_iter()
+        .map(|(directory, batch)| -> Result<_> {
+            metadata(directory)?;
+            let path = directory.canonicalize()?;
+            if path == canonical || !path.starts_with(&canonical) {
+                return Err(invalid("deletion outside cache scope"));
+            }
+            lychee_core::ensure_disjoint_roots(&path, &state).map_err(environment_error)?;
+            Ok((path, batch))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    directories.par_iter().try_for_each(|(path, batch)| {
+        batch
+            .files
+            .iter()
+            .try_for_each(|name| fs::remove_file(path.join(name)))
+    })?;
+    // Path ordering places a parent before its descendants.
+    for (directory, batch) in directories.into_iter().rev() {
+        if batch.remove_dir {
+            fs::remove_dir(directory)?;
+        }
+    }
     Ok(result)
 }
+
 fn clean(input: CleanInput) -> Result<Changes> {
     let root = cache_root()?;
     let _lock = lock_cache(&root, true)?;
     let existing = Roots::load(&root)?;
     let had_registry = existing.is_some();
     let mut roots = existing.unwrap_or_default();
-    let mut scopes = Vec::new();
+    let mut scopes: Vec<String> = Vec::new();
     if matches!(input.scope, Scope::All | Scope::Cdn) {
         roots.cdn_builds.clear();
-        scopes.extend_from_slice(CDN_SCOPES);
+        scopes.extend(CDN_SCOPES.iter().map(|s| (*s).to_owned()));
     }
     if matches!(input.scope, Scope::All | Scope::Snapshots) {
         roots.snapshots.clear();
-        scopes.push("snapshots");
+        scopes.push("snapshots".to_owned());
     }
     for (selected, name) in [
         (Scope::Mirrors, "mirrors"),
@@ -453,11 +558,23 @@ fn clean(input: CleanInput) -> Result<Changes> {
         (Scope::Tact, "tact"),
     ] {
         if matches!(input.scope, Scope::All) || input.scope == selected {
-            scopes.push(name);
+            scopes.push(name.to_owned());
         }
     }
     if input.scope == Scope::All {
-        scopes.push("globalstrings");
+        scopes.push("globalstrings".to_owned());
+        scopes.push("validation-exports".to_owned());
+        if let Ok(read_dir) = fs::read_dir(&root) {
+            for entry in read_dir {
+                let entry = entry?;
+                let name = entry.file_name();
+                if let Some(text) = name.to_str()
+                    && text.starts_with("validation-exports-")
+                {
+                    scopes.push(text.to_owned());
+                }
+            }
+        }
     }
     let targets = entries(&root, &scopes, false)?;
     if had_registry {
@@ -480,8 +597,16 @@ fn prune(_: Empty) -> Result<Changes> {
     let mut scopes = CDN_SCOPES.to_vec();
     scopes.push("snapshots");
     let mut targets = entries(&root, &scopes, true)?;
+    let cdn = root.join("cdn");
+    let snapshots = root.join("snapshots");
+    let mut inventory = CachedBuildInventory::default();
+    for entry in &targets {
+        if let Ok(relative) = entry.path.strip_prefix(&cdn) {
+            inventory.record(relative, entry.kind.is_file().then_some(entry.bytes));
+        }
+    }
     targets.retain(|e| {
-        !e.dir && (!e.path.starts_with(root.join("snapshots")) || snapshot_filename(&e.path))
+        !e.kind.is_dir() && (!e.path.starts_with(&snapshots) || snapshot_filename(&e.path))
     });
     let roots = match Roots::load(&root)? {
         Some(roots) => roots,
@@ -492,55 +617,80 @@ fn prune(_: Empty) -> Result<Changes> {
             ));
         }
     };
-    let mut keep = BTreeSet::new();
+    let mut commits = BTreeMap::new();
     for snap in roots.snapshots.values() {
         let file = Path::new(&snap.file);
         if file.file_name() != Some(file.as_os_str()) || !snapshot_filename(file) {
             return Err(invalid("invalid snapshot root filename"));
         }
         let rel = Path::new("snapshots").join(file);
-        let path = root.join(&rel);
-        if !checked_file(&root, &rel)?
-            || SnapshotFile::open(&path)
-                .map_err(|e| invalid(format!("invalid snapshot root: {e}")))?
-                .commit()
-                != snap.commit
-        {
+        if !checked_file(&root, &rel)? {
             return Err(invalid(format!("invalid snapshot root {}", snap.file)));
         }
-        keep.insert(path);
+        let path = snapshots.join(file);
+        #[cfg(windows)]
+        let path = path.canonicalize()?;
+        let commit = match commits.entry(path) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let archive = SnapshotFile::open(entry.key())
+                    .map_err(|e| invalid(format!("invalid snapshot root: {e}")))?;
+                entry.insert(archive.commit().to_owned())
+            }
+        };
+        if commit != &snap.commit {
+            return Err(invalid(format!("invalid snapshot root {}", snap.file)));
+        }
     }
-    let cdn = root.join("cdn");
     for build in roots.cdn_builds.values() {
-        let keys = lychee_data::cdn::collect_cached_build_keys(
-            &cdn,
-            parse_key(&build.build_key)?,
-            parse_key(&build.cdn_key)?,
-        )
-        .map_err(|e| invalid(format!("invalid CDN build root: {e}")))?;
-        // Registered builds always have a durable encoding blob. The generic
-        // reachability API also supports config-only caches, which have none.
-        if !keys.iter().any(|path| path.starts_with("data")) {
+        let has_encoding = inventory
+            .verify_build(
+                parse_key(&build.build_key)?,
+                parse_key(&build.cdn_key)?,
+                |relative| Ok(cdn.join(relative)),
+            )
+            .map_err(|e| invalid(format!("invalid CDN build root: {e}")))?;
+        if !has_encoding {
             return Err(invalid(format!(
                 "missing encoding data for build {}",
                 build.build_key
             )));
         }
-        keep.extend(keys.into_iter().map(|p| cdn.join(p)));
     }
+    let retained = inventory.into_retained();
+    // Config references and snapshot roots use registry spellings. Data and index
+    // paths already carry the exact directory entry names from this scan.
     #[cfg(windows)]
-    {
-        // Both spellings resolve to the on-disk name, including after a case-only rename.
-        keep = keep
-            .into_iter()
-            .map(fs::canonicalize)
-            .collect::<std::io::Result<_>>()?;
-        for entry in &mut targets {
-            entry.path = entry.path.canonicalize()?;
+    let config_root = cdn.join("config");
+    #[cfg(windows)]
+    let configs = retained
+        .iter()
+        .filter(|p| p.starts_with("config"))
+        .map(|p| cdn.join(p).canonicalize())
+        .collect::<std::io::Result<BTreeSet<_>>>()?;
+    let mut remove = Vec::new();
+    for entry in targets {
+        #[cfg(windows)]
+        if entry.path.starts_with(&config_root) && !configs.is_empty() {
+            if !configs.contains(&entry.path.canonicalize()?) {
+                remove.push(entry);
+            }
+            continue;
+        }
+        let keep = if let Ok(relative) = entry.path.strip_prefix(&cdn) {
+            retained.contains(relative)
+        } else {
+            #[cfg(windows)]
+            let path = entry.path.canonicalize()?;
+            #[cfg(not(windows))]
+            let path = &entry.path;
+            commits.contains_key(path.as_path())
+        };
+        if !keep {
+            remove.push(entry);
         }
     }
-    targets.retain(|e| !keep.contains(&e.path));
-    delete(&root, targets, &roots)
+    delete(&root, remove, &roots)
 }
 
 /// Load a user-supplied TACT key file (`WoW.txt` or JSON format) strictly.
@@ -809,16 +959,74 @@ pub(crate) fn normalize_ref(value: &str) -> std::result::Result<String, String> 
     } else {
         format!("refs/heads/{value}")
     };
-    if !Command::new("git")
-        .args(["check-ref-format", &full])
-        .output()
-        .map_err(|e| e.to_string())?
-        .status
-        .success()
-    {
+    if !is_valid_git_ref_format(&full) {
         return Err(format!("invalid Git ref {value:?}"));
     }
     Ok(full)
+}
+
+fn is_valid_git_ref_format(full: &str) -> bool {
+    // Matches `git check-ref-format <full>` rules for fully-qualified refs (`refs/...`).
+    if full.is_empty()
+        || full.starts_with('/')
+        || full.ends_with('/')
+        || full.ends_with('.')
+        || full == "@"
+        || full.contains("//")
+        || full.contains("..")
+        || full.contains("@{")
+    {
+        return false;
+    }
+    let mut components = 0usize;
+    for part in full.split('/') {
+        components += 1;
+        if part.is_empty() || part.starts_with('.') || part.ends_with(".lock") {
+            return false;
+        }
+        if part.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        }) {
+            return false;
+        }
+    }
+    components >= 2
+}
+
+fn read_fast_branch_commit(dir: &Path, full_ref: &str) -> Option<String> {
+    // Fast-path only for branch refs (`refs/heads/...`), where loose/packed OIDs are commit hashes.
+    // Annotated tags (`refs/tags/...`) and symrefs fall back to `git rev-parse --verify`.
+    if !full_ref.starts_with("refs/heads/") {
+        return None;
+    }
+    let is_hex_oid = |s: &str| {
+        (s.len() == 40 || s.len() == 64)
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let loose = dir.join(full_ref);
+    match fs::read_to_string(&loose) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            return is_hex_oid(trimmed).then(|| trimmed.to_owned());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    if let Ok(packed) = fs::read_to_string(dir.join("packed-refs")) {
+        for line in packed.lines() {
+            if line.starts_with('#') || line.starts_with('^') {
+                continue;
+            }
+            if let Some((oid, name)) = line.split_once(' ')
+                && name.trim() == full_ref
+                && is_hex_oid(oid)
+            {
+                return Some(oid.to_owned());
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn exact_commit(dir: &Path, reference: &str) -> Result<String> {
@@ -977,12 +1185,37 @@ pub(crate) fn resolve_product_snapshot(
     session: &mut CacheRead,
     channel: Option<ChannelSpec>,
     reference: Option<&str>,
-) -> Result<PathBuf> {
+) -> Result<CachedSnapshot> {
     let branch = reference
         .or_else(|| channel.map(|c| c.source_ref))
         .ok_or_else(|| CliError::args("missing source selector"))?;
     let full = normalize_ref(branch).map_err(CliError::args)?;
     let mirror = mirror_path()?;
+    // Fast path: if a loose/packed branch ref already points to a commit whose verified
+    // snapshot archive is cached locally, skip spawning `git rev-parse`.
+    if let Some(fast_commit) = read_fast_branch_commit(&mirror, &full) {
+        let root = cache_root()?;
+        let file = format!("{fast_commit}.lycsrc");
+        let relative = Path::new("snapshots").join(&file);
+        if checked_file(&root, &relative)?
+            && let Ok(archive) = SnapshotFile::open(&root.join(&relative))
+            && archive.commit() == fast_commit
+        {
+            let selector = channel.map_or_else(
+                || format!("ref:{full}"),
+                |c| format!("channel:{}", c.id.as_str()),
+            );
+            session.pending.push(Pending::Snapshot(
+                selector,
+                SnapshotRoot {
+                    file,
+                    commit: fast_commit,
+                    source_ref: full,
+                },
+            ));
+            return Ok(CachedSnapshot::Verified(archive));
+        }
+    }
     let commit = match exact_commit(&mirror, &full) {
         Ok(oid) => oid,
         Err(e) if lychee_core::is_offline() => {
@@ -1125,7 +1358,7 @@ pub(crate) fn resolve_addon_dir(
 }
 
 /// Build or reuse a content-addressed `.lycsrc` snapshot for any local source/addon directory.
-pub(crate) fn resolve_dir_snapshot(session: &mut CacheRead, dir: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_dir_snapshot(session: &mut CacheRead, dir: &Path) -> Result<CachedSnapshot> {
     let tree = SourceTree::from_directory(dir).map_err(|error| {
         crate::error::path_io_error(
             "--addon",
@@ -1150,18 +1383,37 @@ pub(crate) fn resolve_dir_snapshot(session: &mut CacheRead, dir: &Path) -> Resul
     Ok(cached)
 }
 
+pub(crate) enum CachedSnapshot {
+    Verified(SnapshotFile),
+    Published(PathBuf),
+}
+
+impl CachedSnapshot {
+    pub(crate) fn open(self, flag: &str, hint: &str) -> Result<SnapshotFile> {
+        match self {
+            Self::Verified(archive) => Ok(archive),
+            Self::Published(path) => SnapshotFile::open(&path)
+                .map_err(|error| crate::error::path_io_error(flag, &path, error, hint)),
+        }
+    }
+}
+
 fn cached_snapshot(
     file: &str,
     commit: &str,
     tree: impl FnOnce() -> Result<SourceTree>,
-) -> Result<PathBuf> {
+) -> Result<CachedSnapshot> {
     let root = cache_root()?;
     let relative = Path::new("snapshots").join(file);
     let cached = root.join(&relative);
     let exists = checked_file(&root, &relative)?;
-    let matches = || SnapshotFile::open(&cached).is_ok_and(|archive| archive.commit() == commit);
-    if exists && matches() {
-        return Ok(cached);
+    let verified = || {
+        SnapshotFile::open(&cached)
+            .ok()
+            .filter(|archive| archive.commit() == commit)
+    };
+    if exists && let Some(archive) = verified() {
+        return Ok(CachedSnapshot::Verified(archive));
     }
     let snapshot = Snapshot::from_tree(tree()?)?;
     if exists {
@@ -1172,14 +1424,14 @@ fn cached_snapshot(
         snapshot.publish(&replacement)?;
         if let Err(error) = fs::rename(&replacement, &cached) {
             fs::remove_file(replacement)?;
-            if !matches() {
-                return Err(error.into());
-            }
+            return verified()
+                .map(CachedSnapshot::Verified)
+                .ok_or_else(|| error.into());
         }
     } else {
         snapshot.publish(&cached)?;
     }
-    Ok(cached)
+    Ok(CachedSnapshot::Published(cached))
 }
 
 /// Extract referenced DB2 table names from a read-only SQL query.

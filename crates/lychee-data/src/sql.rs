@@ -29,11 +29,12 @@ use datafusion_expr::{
     Accumulator, AggregateUDF, ColumnarValue, Expr, HigherOrderUDF, LogicalPlan, Operator,
     ScalarUDF, Signature, TableProviderFilterPushDown, TableSource, TypeSignature, Volatility,
     WindowUDF,
-    expr::Alias,
     expr_fn::{SimpleAggregateUDF, SimpleScalarUDF},
     logical_plan::{FetchType, SkipType},
 };
-use datafusion_optimizer::{Analyzer, Optimizer, OptimizerContext};
+use datafusion_optimizer::{
+    Analyzer, Optimizer, OptimizerContext, OptimizerRule, optimize_projections::OptimizeProjections,
+};
 use datafusion_physical_expr::{
     EquivalenceProperties, LexOrdering, PhysicalExpr, aggregate::AggregateExprBuilder,
     create_physical_expr, create_physical_sort_exprs,
@@ -295,6 +296,10 @@ pub struct ScanReport {
     pub table: String,
     pub effective: bool,
     pub scan: Scan,
+    /// Inclusive raw record-ID bounds when a range predicate reached the index.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub id_ranges: Vec<(u64, u64)>,
     pub rows: usize,
     pub cells: usize,
     #[serde(default, skip_serializing_if = "GapSummary::is_empty")]
@@ -420,9 +425,23 @@ impl Engine {
             .enable_physical_uncorrelated_scalar_subquery = false;
         let optimizer_context =
             OptimizerContext::new_with_config_options(Arc::new(optimizer_options));
-        let plan = Optimizer::new()
-            .optimize(plan, &optimizer_context, |_, _| {})
-            .map_err(sql_error)?;
+        // The analyzed SELECT [alias of] COUNT(literal) FROM table needs only
+        // column pruning. Keep the full optimizer for expressions and subqueries.
+        let plan = if let LogicalPlan::Projection(select) = &plan
+            && let [column] = select.expr.as_slice()
+            && matches!(without_alias(column), Expr::Column(_))
+            && let LogicalPlan::Aggregate(aggregate) = select.input.as_ref()
+            && table_count_literal(aggregate).is_some()
+        {
+            OptimizeProjections::new()
+                .rewrite(plan, &optimizer_context)
+                .map_err(sql_error)?
+                .data
+        } else {
+            Optimizer::new()
+                .optimize(plan, &optimizer_context, |_, _| {})
+                .map_err(sql_error)?
+        };
         let reports: Reports = Arc::default();
         let builder = Physical {
             catalog: Arc::clone(&self.catalog),
@@ -529,6 +548,7 @@ impl Engine {
                 &a.table,
                 a.effective,
                 &a.scan.ids,
+                &a.id_ranges,
                 &a.scan.projection,
                 a.scan.limit,
             )
@@ -536,6 +556,7 @@ impl Engine {
                     &b.table,
                     b.effective,
                     &b.scan.ids,
+                    &b.id_ranges,
                     &b.scan.projection,
                     b.scan.limit,
                 ))
@@ -828,7 +849,7 @@ impl TableSource for Source {
                 if self
                     .identity
                     .as_ref()
-                    .and_then(|field| id_filter(filter, field))
+                    .and_then(|field| id_filter(filter, field, self.space))
                     .is_some()
                 {
                     TableProviderFilterPushDown::Exact
@@ -933,62 +954,144 @@ impl ContextProvider for Planner<'_> {
     }
 }
 
-fn id_filter(expr: &Expr, id: &crate::dbd::Field) -> Option<BTreeSet<u64>> {
-    fn is_id(expr: &Expr, id: &crate::dbd::Field) -> bool {
-        match expr {
-            Expr::Column(col) => col.name.eq_ignore_ascii_case(&id.name),
-            Expr::Cast(cast)
-                if matches!(
-                    cast.field.data_type(),
-                    DataType::Int64 | DataType::UInt64 | DataType::Decimal128(20..=38, 0)
-                ) && !(cast.field.data_type() == &DataType::UInt64
-                    && id.kind == crate::dbd::Kind::Int) =>
-            {
-                matches!(cast.expr.as_ref(), Expr::Column(col) if col.name.eq_ignore_ascii_case(&id.name))
+/// Sorted, disjoint, inclusive ranges in the raw record index's order.
+#[derive(Default)]
+struct IdRanges(Vec<(u64, u64)>);
+
+impl IdRanges {
+    fn union(mut self, other: Self) -> Self {
+        self.0.extend(other.0);
+        self.0.sort_unstable();
+        self.0.dedup_by(|next, previous| {
+            if next.0 <= previous.1 {
+                previous.1 = previous.1.max(next.1);
+                true
+            } else {
+                false
             }
-            _ => false,
-        }
+        });
+        self
     }
-    let id_value = |expr: &Expr| -> Option<Option<u64>> {
+
+    fn intersect(&self, other: &Self) -> Self {
+        let mut result = Vec::new();
+        let mut right = other.0.iter().copied().peekable();
+        for &(lo, hi) in &self.0 {
+            while let Some(&(start, end)) = right.peek() {
+                if start > hi {
+                    break;
+                }
+                if end >= lo {
+                    result.push((start.max(lo), end.min(hi)));
+                }
+                if end > hi {
+                    break;
+                }
+                right.next();
+            }
+        }
+        Self(result)
+    }
+
+    fn between(id: &crate::dbd::Field, lo: i128, hi: i128) -> Self {
+        let mut ranges = Vec::new();
+        let mut segment = |min: i128, max: i128, offset: i128| {
+            let start = lo.max(min);
+            let end = hi.min(max);
+            if start <= end {
+                ranges.push(((start + offset) as u64, (end + offset) as u64));
+            }
+        };
+        if id.kind == crate::dbd::Kind::Int {
+            // Within the DBD width the upper half encodes negative IDs. External
+            // IDs above that width keep their positive value (Field::signed_id).
+            let width = 1_i128 << id.bits;
+            segment(0, width / 2 - 1, 0);
+            segment(-width / 2, -1, width);
+            segment(width, i128::from(i64::MAX), 0);
+        } else {
+            segment(0, i128::from(u64::MAX), 0);
+        }
+        Self(ranges)
+    }
+}
+
+fn id_filter(expr: &Expr, id: &crate::dbd::Field, space: Namespace) -> Option<IdRanges> {
+    let is_id = |expr: &Expr| {
+        let inner = match expr {
+            Expr::Cast(cast)
+                if cast.field.data_type() == &id.scalar_type()
+                    || (space == Namespace::Static
+                        && cast.field.data_type() == &DataType::Int64)
+                    || matches!(cast.field.data_type(), DataType::Decimal128(20..=38, 0)) =>
+            {
+                cast.expr.as_ref()
+            }
+            expr => expr,
+        };
+        matches!(inner, Expr::Column(col) if col.name.eq_ignore_ascii_case(&id.name))
+    };
+    let literal = |expr: &Expr| {
         let Expr::Literal(value, _) = expr else {
             return None;
         };
-        if value.is_null() {
-            return Some(None);
-        }
-        let number = match value {
-            ScalarValue::UInt64(n) => n.map(i128::from),
+        Some(match value {
+            value if value.is_null() => None,
+            ScalarValue::UInt8(n) => n.map(i128::from),
+            ScalarValue::UInt16(n) => n.map(i128::from),
             ScalarValue::UInt32(n) => n.map(i128::from),
-            ScalarValue::Int64(n) => n.map(i128::from),
+            ScalarValue::UInt64(n) => n.map(i128::from),
+            ScalarValue::Int8(n) => n.map(i128::from),
+            ScalarValue::Int16(n) => n.map(i128::from),
             ScalarValue::Int32(n) => n.map(i128::from),
+            ScalarValue::Int64(n) => n.map(i128::from),
             ScalarValue::Decimal128(n, _, 0) => *n,
             _ => return None,
-        };
-        Some(number.and_then(|n| id.record_id(n)))
+        })
     };
     match expr {
-        Expr::BinaryExpr(e) if e.op == Operator::Eq => {
-            let val = if is_id(&e.left, id) {
-                &e.right
-            } else if is_id(&e.right, id) {
-                &e.left
+        Expr::BinaryExpr(e) if matches!(e.op, Operator::And | Operator::Or) => {
+            let left = id_filter(&e.left, id, space)?;
+            let right = id_filter(&e.right, id, space)?;
+            Some(if e.op == Operator::And {
+                left.intersect(&right)
+            } else {
+                left.union(right)
+            })
+        }
+        Expr::BinaryExpr(e) => {
+            let (op, value) = if is_id(&e.left) {
+                (e.op, &e.right)
+            } else if is_id(&e.right) {
+                (e.op.swap()?, &e.left)
             } else {
                 return None;
             };
-            Some(id_value(val)?.into_iter().collect())
+            let value = literal(value)?;
+            let bounds = match op {
+                Operator::Eq => value.map(|n| (n, n)),
+                Operator::Lt => value.map(|n| (i128::MIN, n.saturating_sub(1))),
+                Operator::LtEq => value.map(|n| (i128::MIN, n)),
+                Operator::Gt => value.map(|n| (n.saturating_add(1), i128::MAX)),
+                Operator::GtEq => value.map(|n| (n, i128::MAX)),
+                _ => return None,
+            };
+            Some(bounds.map_or_else(IdRanges::default, |(lo, hi)| IdRanges::between(id, lo, hi)))
         }
-        Expr::BinaryExpr(e) if matches!(e.op, Operator::And | Operator::Or) => {
-            let left = id_filter(&e.left, id)?;
-            let right = id_filter(&e.right, id)?;
-            Some(if e.op == Operator::And {
-                left.intersection(&right).copied().collect()
-            } else {
-                left.union(&right).copied().collect()
+        Expr::Between(e) if !e.negated && is_id(&e.expr) => {
+            Some(match (literal(&e.low)?, literal(&e.high)?) {
+                (Some(lo), Some(hi)) => IdRanges::between(id, lo, hi),
+                _ => IdRanges::default(),
             })
         }
-        Expr::InList(e) if !e.negated && is_id(&e.expr, id) => {
-            let values = e.list.iter().map(id_value).collect::<Option<Vec<_>>>()?;
-            Some(values.into_iter().flatten().collect())
+        Expr::InList(e) if !e.negated && is_id(&e.expr) => {
+            let mut points = BTreeSet::new();
+            for item in &e.list {
+                if let Some(raw) = literal(item)?.and_then(|n| id.record_id(n)) {
+                    points.insert((raw, raw));
+                }
+            }
+            Some(IdRanges(points.into_iter().collect()))
         }
         _ => None,
     }
@@ -1099,11 +1202,46 @@ struct Physical {
     include_gaps: bool,
 }
 
-fn phys(expr: &Expr, input: &DFSchema) -> DfResult<Arc<dyn PhysicalExpr>> {
-    if let Expr::Alias(Alias { expr, .. }) = expr {
-        return phys(expr, input);
+fn without_alias(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(alias) = expr {
+        expr = &alias.expr;
     }
-    create_physical_expr(expr, input, &Default::default(), &Default::default())
+    expr
+}
+
+fn table_count_literal(plan: &datafusion_expr::logical_plan::Aggregate) -> Option<&ScalarValue> {
+    let LogicalPlan::TableScan(scan) = plan.input.as_ref() else {
+        return None;
+    };
+    let [expr] = plan.aggr_expr.as_slice() else {
+        return None;
+    };
+    let Expr::AggregateFunction(function) = without_alias(expr) else {
+        return None;
+    };
+    let params = &function.params;
+    let [Expr::Literal(value, _)] = params.args.as_slice() else {
+        return None;
+    };
+    (plan.group_expr.is_empty()
+        && scan.filters.is_empty()
+        && scan.source.downcast_ref::<Source>()?.space != Namespace::Meta
+        && function.func.name() == "count"
+        && !params.distinct
+        && params.order_by.is_empty()
+        && params.filter.is_none()
+        && params.null_treatment.is_none()
+        && !value.is_null())
+    .then_some(value)
+}
+
+fn phys(expr: &Expr, input: &DFSchema) -> DfResult<Arc<dyn PhysicalExpr>> {
+    create_physical_expr(
+        without_alias(expr),
+        input,
+        &Default::default(),
+        &Default::default(),
+    )
 }
 
 impl Physical {
@@ -1114,20 +1252,27 @@ impl Physical {
                     .source
                     .downcast_ref::<Source>()
                     .ok_or_else(|| DataFusionError::Internal("unexpected SQL source".into()))?;
-                let mut ids: Option<BTreeSet<u64>> = None;
+                let mut ranges: Option<IdRanges> = None;
                 for expr in &scan.filters {
                     let set = source
                         .identity
                         .as_ref()
-                        .and_then(|field| id_filter(expr, field))
+                        .and_then(|field| id_filter(expr, field, source.space))
                         .ok_or_else(|| {
                             DataFusionError::Internal("unrecognized pushed filter".into())
                         })?;
-                    ids = Some(ids.map_or_else(
-                        || set.clone(),
-                        |ids| ids.intersection(&set).copied().collect(),
-                    ));
+                    ranges = Some(match ranges {
+                        None => set,
+                        Some(previous) => previous.intersect(&set),
+                    });
                 }
+                let (ids, id_ranges) = match ranges {
+                    Some(IdRanges(ranges)) if ranges.iter().all(|(lo, hi)| lo == hi) => {
+                        (Some(ranges.into_iter().map(|(lo, _)| lo).collect()), vec![])
+                    }
+                    Some(IdRanges(ranges)) => (None, ranges),
+                    None => (None, vec![]),
+                };
                 let schema = Arc::new(scan.projected_schema.as_arrow().clone());
                 let plan = ScanExec {
                     catalog: Arc::clone(&self.catalog),
@@ -1136,9 +1281,11 @@ impl Physical {
                     space: source.space,
                     scan: Scan {
                         projection: scan.projection.clone(),
-                        ids: ids.map(|s| s.into_iter().collect()),
+                        ids,
                         limit: scan.fetch,
                     },
+                    id_ranges,
+                    count_rows: false,
                     include_gaps: self.include_gaps,
                     properties: Arc::new(PlanProperties::new(
                         EquivalenceProperties::new(schema),
@@ -1213,7 +1360,7 @@ impl Physical {
                     .collect::<DfResult<_>>()?,
             )?,
             LogicalPlan::Aggregate(plan) => {
-                let input = single_partition(self.build(&plan.input)?);
+                let mut input = single_partition(self.build(&plan.input)?);
                 let logical_schema = plan.input.schema();
                 let group = plan
                     .group_expr
@@ -1228,12 +1375,7 @@ impl Physical {
                     .iter()
                     .zip(plan.schema.fields().iter().skip(group.len()))
                 {
-                    let expr = if let Expr::Alias(alias) = expr {
-                        alias.expr.as_ref()
-                    } else {
-                        expr
-                    };
-                    let Expr::AggregateFunction(function) = expr else {
+                    let Expr::AggregateFunction(function) = without_alias(expr) else {
                         return Err(unsupported_plan("aggregate expression"));
                     };
                     if function.params.distinct
@@ -1242,12 +1384,30 @@ impl Physical {
                     {
                         return Err(unsupported_plan("aggregate modifier"));
                     }
-                    let args = function
+                    let mut args = function
                         .params
                         .args
                         .iter()
                         .map(|e| phys(e, logical_schema))
                         .collect::<DfResult<Vec<_>>>()?;
+                    if let Some(value) = table_count_literal(plan)
+                        && let Some(scan) = input.downcast_ref::<ScanExec>()
+                        && scan.scan.projection.as_deref() == Some(&[])
+                    {
+                        // AggregateExec expands literal arguments to the batch length. One
+                        // Arrow run represents all the non-null values without that allocation.
+                        args = vec![datafusion_physical_expr::expressions::lit(
+                            ScalarValue::RunEndEncoded(
+                                Arc::new(Field::new("run_ends", DataType::Int64, false)),
+                                Arc::new(Field::new("values", value.data_type(), false)),
+                                Box::new(value.clone()),
+                            ),
+                        )];
+                        input = Arc::new(ScanExec {
+                            count_rows: true,
+                            ..scan.clone()
+                        });
+                    }
                     let compiled = AggregateExprBuilder::new(Arc::clone(&function.func), args)
                         .alias(field.name())
                         .schema(input.schema())
@@ -1332,20 +1492,29 @@ fn unsupported_plan(name: &str) -> DataFusionError {
     DataFusionError::NotImplemented(format!("read-only SQL plan {name}"))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ScanExec {
     catalog: Arc<Catalog>,
     report: Reports,
     table: String,
     space: Namespace,
     scan: Scan,
+    id_ranges: Vec<(u64, u64)>,
+    count_rows: bool,
     include_gaps: bool,
     properties: Arc<PlanProperties>,
 }
 
 impl DisplayAs for ScanExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Db2Scan {:?}.{} {:?}", self.space, self.table, self.scan)
+        write!(f, "Db2Scan {:?}.{} {:?}", self.space, self.table, self.scan)?;
+        if !self.id_ranges.is_empty() {
+            write!(f, " id_ranges={:?}", self.id_ranges)?;
+        }
+        if self.count_rows {
+            write!(f, " count_rows")?;
+        }
+        Ok(())
     }
 }
 
@@ -1409,6 +1578,8 @@ impl ExecutionPlan for ScanExec {
             )));
         }
         let scan = self.scan.clone();
+        let id_ranges = self.id_ranges.clone();
+        let count_rows = self.count_rows;
         let table = self.table.clone();
         let catalog = Arc::clone(&self.catalog);
         let report = Arc::clone(&self.report);
@@ -1428,6 +1599,7 @@ impl ExecutionPlan for ScanExec {
                 table,
                 effective,
                 scan: scan.clone(),
+                id_ranges: id_ranges.clone(),
                 rows: 0,
                 cells: 0,
                 gap_summary: db.metadata().gap_summary.clone(),
@@ -1446,7 +1618,7 @@ impl ExecutionPlan for ScanExec {
                 index
             };
             let mut receiver_closed = false;
-            let result = db.batches(&scan, effective, batches, &budget, |batch, reservation| {
+            let mut emit = |batch: RecordBatch, reservation: MemoryReservation| {
                 let (_, columns, rows) = batch.into_parts();
                 let columns = columns
                     .into_iter()
@@ -1475,7 +1647,22 @@ impl ExecutionPlan for ScanExec {
                     return Err(Error::Invalid("closed SQL stream"));
                 }
                 Ok(())
-            });
+            };
+            let result = if count_rows && let Some(rows) = db.unfiltered_row_count(effective) {
+                let rows = rows.min(scan.limit.unwrap_or(usize::MAX));
+                if rows == 0 {
+                    Ok(())
+                } else {
+                    let batch = RecordBatch::try_new_with_options(
+                        Arc::clone(&schema),
+                        vec![],
+                        &RecordBatchOptions::new().with_row_count(Some(rows)),
+                    )?;
+                    emit(batch, budget.new_empty())
+                }
+            } else {
+                db.batches(&scan, &id_ranges, effective, batches, &budget, emit)
+            };
             if receiver_closed {
                 Ok(())
             } else {

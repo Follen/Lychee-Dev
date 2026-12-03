@@ -1,6 +1,7 @@
 //! Static extraction and IDE representation of Blizzard API metadata.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt::Write,
 };
 
@@ -168,7 +169,8 @@ pub fn extract_api(path: &str, document: &Document) -> ApiExtraction {
                     }
                     match syntax::args(&call)
                         .first()
-                        .map(|expr| StaticValue::parse(expr, &bindings, 0))
+                        .map(|expr| StaticValue::registration_value(expr, &bindings))
+                        .as_deref()
                     {
                         Some(StaticValue::Table {
                             line_offset, keyed, ..
@@ -181,7 +183,7 @@ pub fn extract_api(path: &str, document: &Document) -> ApiExtraction {
                                             .into(),
                                 });
                             }
-                            collect_records(path, document, line_offset, &keyed, &mut output);
+                            collect_records(path, document, *line_offset, keyed, &mut output);
                         }
                         _ => output.issues.push(ApiIssue {
                             line,
@@ -262,6 +264,18 @@ enum StaticValue {
 }
 
 impl StaticValue {
+    fn registration_value<'a>(
+        expr: &LuaExpr,
+        bindings: &'a BTreeMap<String, Self>,
+    ) -> Cow<'a, Self> {
+        if let LuaExpr::NameExpr(name) = expr
+            && let Some(value) = name.get_name_text().and_then(|key| bindings.get(&key))
+        {
+            return Cow::Borrowed(value);
+        }
+        Cow::Owned(Self::parse(expr, bindings, 0))
+    }
+
     fn parse(expr: &LuaExpr, bindings: &BTreeMap<String, Self>, depth: usize) -> Self {
         if depth >= 48 {
             return Self::Unresolved;
@@ -675,17 +689,189 @@ pub fn export_api_definition_chunks_for_limit(
     records: &[ApiRecord],
     body_limit: usize,
 ) -> Vec<String> {
+    definition_chunks(records, body_limit, None)
+}
+
+/// Sources and generated frame declarations that can observe the snapshot API.
+pub(crate) struct ApiUses<'a> {
+    names: HashSet<&'a str>,
+    all_enums: bool,
+    all_constants: bool,
+    dynamic_globals: bool,
+}
+
+impl<'a> ApiUses<'a> {
+    pub(crate) fn new(
+        texts: impl Iterator<Item = &'a str>,
+        referenced: &'a BTreeSet<String>,
+    ) -> Self {
+        let mut uses = Self {
+            names: referenced.iter().map(String::as_str).collect(),
+            all_enums: false,
+            all_constants: false,
+            dynamic_globals: false,
+        };
+        // Include annotations, literal keys, XML-generated types and all identifiers,
+        // including member names. Extra matches in prose only enlarge the projection.
+        let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        for mut text in texts.chain(referenced.iter().map(String::as_str)) {
+            while let Some(start) = text.find(ident) {
+                let token = &text[start..];
+                let end = token.find(|c| !ident(c)).unwrap_or(token.len());
+                let word = &token[..end];
+                text = &token[end..];
+                uses.names.insert(word);
+                if matches!(word, "Enum" | "Constants") && !text.trim_start().starts_with('.') {
+                    if word == "Enum" {
+                        uses.all_enums = true;
+                    } else {
+                        uses.all_constants = true;
+                    }
+                }
+            }
+        }
+        uses.dynamic_globals = [
+            "_G",
+            "_ENV",
+            "getfenv",
+            "setfenv",
+            "setmetatable",
+            "getmetatable",
+            "loadstring",
+            "load",
+            "loadfile",
+            "dofile",
+            "global",
+        ]
+        .iter()
+        .any(|name| uses.names.contains(name));
+        uses
+    }
+}
+
+pub(crate) fn analysis_definitions(records: &[ApiRecord], uses: &ApiUses<'_>) -> String {
+    // EmmyLua treats "--- @alias" as an annotation, even with the space.
+    // Preserve the complete file when documentation can declare additional names.
+    let multiline = |s: &str| s.contains(['\r', '\n']);
+    if records.iter().any(|r| {
+        r.documentation
+            .iter()
+            .flat_map(|d| d.lines())
+            .any(|line| line.trim_start().starts_with(['@', '|']))
+            || r.security
+                .iter()
+                .any(|(key, value)| multiline(key) || value.as_str().is_some_and(multiline))
+            || r.arguments
+                .iter()
+                .chain(&r.returns)
+                .chain(&r.fields)
+                .any(|slot| slot.security.keys().any(|key| multiline(key)))
+    }) {
+        return export_api_definitions(records);
+    }
+    definition_chunks(records, usize::MAX, Some(uses)).concat()
+}
+
+fn reachable_records<'a>(records: &[&'a ApiRecord], uses: &ApiUses<'a>) -> Vec<bool> {
+    if uses.dynamic_globals {
+        return vec![true; records.len()];
+    }
+    let mut names = uses.names.clone();
+    names.extend([
+        "Frame",
+        "Object",
+        "Region",
+        "ScriptRegion",
+        "FramePoint",
+        "CreateFrame",
+        "UIParent",
+        "string",
+        "table",
+        "math",
+        "io",
+        "os",
+        "coroutine",
+        "debug",
+        "package",
+    ]);
+    names.extend(
+        crate::builtins::BUILTIN_TYPED_GLOBALS
+            .iter()
+            .map(|(_, ty)| *ty),
+    );
+    let mut keep = vec![false; records.len()];
+    let mut systems = HashSet::new();
+    loop {
+        let mut expanded = false;
+        for (i, &record) in records.iter().enumerate() {
+            let namespace_used = record
+                .namespace
+                .as_deref()
+                .is_some_and(|ns| names.contains(ns));
+            if namespace_used && let Some(system) = record.system.as_deref() {
+                expanded |= systems.insert(system);
+            }
+            if keep[i] {
+                continue;
+            }
+            if record.kind == ApiKind::ScriptObject
+                || (record.kind == ApiKind::Enumeration && uses.all_enums)
+                || (record.kind == ApiKind::Constants && uses.all_constants)
+                || names.contains(record.name.as_str())
+                || namespace_used
+                || record
+                    .system
+                    .as_deref()
+                    .is_some_and(|system| systems.contains(system))
+                || record
+                    .name
+                    .split_once('.')
+                    .is_some_and(|(ns, _)| names.contains(ns))
+            {
+                keep[i] = true;
+                expanded |= names.insert(&record.name);
+                for slot in record
+                    .arguments
+                    .iter()
+                    .chain(&record.returns)
+                    .chain(&record.fields)
+                    .chain(&record.payload)
+                {
+                    expanded |= names.insert(&slot.lua_type);
+                    if let Some(inner) = &slot.inner_type {
+                        expanded |= names.insert(inner);
+                    }
+                }
+            }
+        }
+        if !expanded {
+            return keep;
+        }
+    }
+}
+
+fn definition_chunks(
+    records: &[ApiRecord],
+    body_limit: usize,
+    uses: Option<&ApiUses<'_>>,
+) -> Vec<String> {
     let mut callables = BTreeSet::new();
-    let duplicates: BTreeSet<(ApiKind, String)> = records
+    let duplicates: BTreeSet<_> = records
         .iter()
         .filter(|record| record.kind.is_callable())
-        .map(|record| (record.kind, record.name.clone()))
-        .filter(|key| !callables.insert(key.clone()))
+        .map(|record| (record.kind, record.name.as_str()))
+        .filter(|key| !callables.insert(*key))
         .collect();
-    let combined = crate::builtins::with_builtins(records.to_vec());
+    let documented: BTreeSet<_> = records.iter().map(|r| r.name.as_str()).collect();
+    let builtins = crate::builtins::builtin_records_for_api(records);
+    let combined = records.iter().chain(
+        builtins
+            .iter()
+            .filter(|r| !documented.contains(r.name.as_str())),
+    );
     let mut out = String::from("---@meta\n");
     let scripts: BTreeSet<&str> = combined
-        .iter()
+        .clone()
         .filter(|r| r.kind == ApiKind::ScriptObject)
         .map(|r| r.name.as_str())
         .collect();
@@ -720,7 +906,7 @@ pub fn export_api_definition_chunks_for_limit(
         ("CScriptObject", "Object"),
     ];
     let mut declared: BTreeSet<&str> = combined
-        .iter()
+        .clone()
         .filter(|r| {
             matches!(
                 r.kind,
@@ -739,7 +925,7 @@ pub fn export_api_definition_chunks_for_limit(
     let mut types = BTreeSet::new();
     let mut namespaces = BTreeSet::new();
     let mut emitted = BTreeSet::new();
-    for record in &combined {
+    for record in combined.clone() {
         for slot in record
             .arguments
             .iter()
@@ -789,13 +975,13 @@ pub fn export_api_definition_chunks_for_limit(
         let _ = writeln!(out, "{ns} = {{}}");
     }
     if combined
-        .iter()
+        .clone()
         .any(|record| record.kind == ApiKind::Enumeration)
     {
         out.push_str("Enum = Enum or {}\n");
     }
     if combined
-        .iter()
+        .clone()
         .any(|record| record.kind == ApiKind::Constants)
     {
         out.push_str("Constants = Constants or {}\n");
@@ -816,10 +1002,22 @@ pub fn export_api_definition_chunks_for_limit(
          bit = bit or {}\n",
     );
     let mut chunks = vec![out];
-    let mut sorted: Vec<&ApiRecord> = combined.iter().collect();
+    let documentation = |slot: &ApiSlot| {
+        if uses.is_none() {
+            slot_comment(slot)
+        } else {
+            String::new()
+        }
+    };
+    let mut sorted: Vec<&ApiRecord> = combined.collect();
+    if let Some(uses) = uses {
+        let keep = reachable_records(&sorted, uses);
+        let mut keep = keep.into_iter();
+        sorted.retain(|_| keep.next() == Some(true));
+    }
     sorted.sort_by_key(|record| (record.kind == ApiKind::Function, &record.name));
     for record in sorted {
-        let key = (record.kind, record.name.clone());
+        let key = (record.kind, record.name.as_str());
         if duplicates.contains(&key)
             || !emitted.insert(key)
             || !record.name.split('.').all(is_lua_name)
@@ -827,10 +1025,12 @@ pub fn export_api_definition_chunks_for_limit(
             continue;
         }
         let mut out = String::new();
-        for line in record.documentation.iter().flat_map(|text| text.lines()) {
-            let _ = writeln!(out, "--- {}", line.replace('\r', ""));
+        if uses.is_none() {
+            for line in record.documentation.iter().flat_map(|text| text.lines()) {
+                let _ = writeln!(out, "--- {}", line.replace('\r', ""));
+            }
+            emit_security_comments(&mut out, &record.security);
         }
-        emit_security_comments(&mut out, &record.security);
         match record.kind {
             ApiKind::Function => {
                 if record.name.ends_with(".SetPoint") {
@@ -891,7 +1091,7 @@ pub fn export_api_definition_chunks_for_limit(
                     })
                     .collect();
                 for (idx, (slot, name)) in record.arguments.iter().zip(&params).enumerate() {
-                    let comment = slot_comment(slot);
+                    let comment = documentation(slot);
                     let optional = slot.nilable
                         || slot.default.is_some()
                         || (record.name.ends_with(".SetPoint") && idx > 0);
@@ -912,7 +1112,7 @@ pub fn export_api_definition_chunks_for_limit(
                     record.attributes.get("MayReturnNothing") == Some(&Value::Bool(true));
                 for slot in &record.returns {
                     let ty = slot_type(slot);
-                    let comment = slot_comment(slot);
+                    let comment = documentation(slot);
                     let _ = writeln!(
                         out,
                         "---@return {ty}{} {}{comment}",
@@ -944,7 +1144,7 @@ pub fn export_api_definition_chunks_for_limit(
                     .iter()
                     .filter(|field| is_lua_name(&field.name))
                 {
-                    let comment = slot_comment(field);
+                    let comment = documentation(field);
                     let _ = writeln!(
                         out,
                         "---@field {} {}{comment}",
@@ -1190,4 +1390,53 @@ pub(crate) fn is_lua_name(name: &str) -> bool {
                 | "until"
                 | "while"
         )
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    fn projected_calls_retain_transitive_types_and_dynamic_globals() {
+        let doc = Document::new(br#"
+            APIDocumentation:AddDocumentationTable({Name="First", Namespace="C_First",
+                Functions={{Type="Function", Name="Read", Returns={{Name="value", Type="Payload"}}}}})
+            APIDocumentation:AddDocumentationTable({Name="Types", Tables={
+                {Type="Structure", Name="Payload", Fields={{Name="items", Type="table", InnerType="ItemState"}}},
+                {Type="Enumeration", Name="ItemState", Fields={{Name="Active", Type="number", EnumValue=1}}},
+                {Type="Enumeration", Name="Unrelated", Fields={{Name="Other", Type="number", EnumValue=2}}}}})
+            APIDocumentation:AddDocumentationTable({Name="Second", Namespace="C_Second",
+                Functions={{Type="Function", Name="Unused"}}})
+        "#.to_vec());
+        let api = extract_api("Api.lua", &doc);
+        assert!(api.issues.is_empty(), "{:?}", api.issues);
+        let emit = |source: &str| {
+            analysis_definitions(
+                &api.records,
+                &ApiUses::new([source].into_iter(), &BTreeSet::new()),
+            )
+        };
+        let direct = emit("local result = C_First.Read()");
+        assert!(direct.contains("function C_First.Read("));
+        assert!(direct.contains("---@class Payload"));
+        assert!(direct.contains("Enum.ItemState = {"));
+        assert!(!direct.contains("Enum.Unrelated = {"));
+        assert!(!direct.contains("function C_Second.Unused("));
+        assert!(emit("local e = Enum; print(e[k])").contains("Enum.Unrelated = {"));
+        assert!(emit("local e = _G; return e[k]").contains("function C_Second.Unused("));
+        let mut tagged = api.records;
+        tagged
+            .last_mut()
+            .unwrap()
+            .documentation
+            .push("@alias Embedded number".into());
+        let names = BTreeSet::new();
+        assert_eq!(
+            analysis_definitions(
+                &tagged,
+                &ApiUses::new(["C_First.Read()"].into_iter(), &names)
+            ),
+            export_api_definitions(&tagged)
+        );
+    }
 }

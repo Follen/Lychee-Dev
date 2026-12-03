@@ -38,14 +38,14 @@ pwsh -NoProfile -File .agents/skills/verify-lycheedev/scripts/verify-lycheedev.p
 ```
 
 Doctor checks:
-- Binary path exists and responds to `describe publish plan` with `lycheedev.result.v2`.
+- Binary path exists and responds to `describe` with `lycheedev.result.v2`, recording `command_count` and `publish_enabled`.
 - Current repository root and `git rev-parse --short HEAD` revision.
-- Optional tool readiness (`ncc`, `java`, `tla2tools.jar`).
+- Optional tool readiness (`java`, `ncc`, and `tla2tools.jar` via `-TlaJar` or `%LOCALAPPDATA%\lycheedev\tools` / `%LOCALAPPDATA%\wewe\tools`).
 - Writes `$ProofDir/doctor.json`.
 
 ## Drive
 
-Drive mapped features through the helper script or direct `lycheedev.exe` commands listed in each feature file.
+Drive mapped features through the helper script or direct `lycheedev.exe` commands listed in each feature file. Other CLI families (`products`, `data`, `asset`, `cache`, `source`, `live`) are discoverable via `lycheedev.exe describe` and verified alongside the mapped workflows.
 
 - **CLI contracts and local zero-IO publish plan** ([features/cli-contracts.md](./features/cli-contracts.md)):
   ```powershell
@@ -62,6 +62,7 @@ Drive mapped features through the helper script or direct `lycheedev.exe` comman
     -Account <account-id> `
     -ProofDir $ProofDir
   ```
+  Pass `-Journal <dir>` when checking a non-default session store.
 - **Publishing lifecycle (offline plan + live authenticated E2E)** ([features/publish-lifecycle.md](./features/publish-lifecycle.md)):
   Follow the feature recipe. Always test offline `publish plan` first. For live remote tests, create private disposable resources, verify readback via `publish status`, test backup reference guards before share delete, and delete every test item afterwards.
 - **TLA+ formal verification and negative mutation proofs** ([features/formal-verification.md](./features/formal-verification.md)):
@@ -69,6 +70,7 @@ Drive mapped features through the helper script or direct `lycheedev.exe` comman
   pwsh -NoProfile -File .agents/skills/verify-lycheedev/scripts/verify-lycheedev.ps1 drive-formal `
     -ProofDir $ProofDir
   ```
+  Pass `-TlaJar <path>` if `tla2tools.jar` is outside the default `%LOCALAPPDATA%` tool folders.
 
 ## Evidence
 

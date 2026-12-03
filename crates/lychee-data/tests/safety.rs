@@ -151,6 +151,32 @@ fn recursive_blte_preserves_readable_bytes_and_rebases_inner_gaps() {
 }
 
 #[test]
+fn large_blte_frames_keep_order_gap_offsets_and_first_error() {
+    let raw = [b"N".as_slice(), &vec![19; 256 << 10]].concat();
+    let key = 0x1234567890abcdef_u64;
+    let encrypted = [b"E\x08", key.to_le_bytes().as_slice(), b"\x04\0\0\0\0Sx"].concat();
+    let input = framed(&[(&raw, 256 << 10), (&encrypted, 32), (b"Nend", 3)]);
+    let (bytes, gaps) = blte::decode_available(input, &Keyset::default(), 300 << 10).unwrap();
+    let end = raw.len() - 1;
+    assert_eq!(&bytes[..end], &raw[1..]);
+    assert_eq!(&bytes[end..end + 32], [0; 32]);
+    assert_eq!(&bytes[end + 32..], b"end");
+    assert_eq!(
+        gaps,
+        [blte::Gap {
+            bytes: end..end + 32,
+            key
+        }]
+    );
+
+    let bad = framed(&[(b"?", 1), (&raw, 256 << 10)]);
+    assert!(matches!(
+        blte::decode(bad, &Keyset::default(), 256 << 10),
+        Err(Error::Unsupported("BLTE frame mode"))
+    ));
+}
+
+#[test]
 fn unsupported_tact_cipher_precedes_key_lookup() {
     let key = 0x1234567890abcdef_u64;
     let encrypted = [b"E\x08", key.to_le_bytes().as_slice(), b"\x04\0\0\0\0?x"].concat();

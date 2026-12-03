@@ -3,7 +3,7 @@ use bytes::Bytes;
 use flate2::{Compression, write::ZlibEncoder};
 use lychee_data::{
     Error, blte, db2, dbd, graph,
-    hotfix::{Cache, Entry, Status},
+    hotfix::{Cache, Entry, Patch, Status},
     listfile::{Format, Limits, Listfile, Query},
     sql,
     tact::Keyset,
@@ -93,7 +93,7 @@ fn two_push_histories_match_reference_rows_and_order() {
                         version: 9,
                         layout: 9,
                         build: 1,
-                        entries: vec![entry(id, 2, second, 22), entry(id, 1, first, 21)],
+                        entries: vec![entry(id, 2, second, 22), entry(id, 1, first, 21)].into(),
                     };
                     let mut expected = base.clone();
                     for (status, value) in [(first, 21), (second, 22)] {
@@ -136,6 +136,39 @@ fn two_push_histories_match_reference_rows_and_order() {
             }
         }
     }
+}
+
+#[test]
+fn subsequent_patches_override_the_captured_snapshot() {
+    let schema = definition();
+    let mut capture = Cache {
+        version: 9,
+        layout: 9,
+        build: 1,
+        entries: vec![
+            entry(3, 1, Status::Valid, 30),
+            entry(1, 1, Status::Removed, 0),
+            entry(2, 1, Status::Valid, 20),
+        ]
+        .into(),
+    };
+    let mut overlay = capture.overlay(0, &schema).unwrap();
+    capture.entries.clear();
+    assert_eq!(capture.overlay(0, &schema).unwrap().ids().count(), 0);
+    let original = overlay.clone();
+    let replacement = original.get(2).flatten().unwrap().clone();
+    overlay.apply(1, Patch::Valid(replacement.clone()));
+    overlay.apply(2, Patch::Removed);
+    overlay.apply(3, Patch::NotPublic);
+    overlay.apply(u64::MAX, Patch::Valid(replacement));
+    assert!(overlay.ids().eq([1, 2, 3, u64::MAX]));
+    assert_eq!(overlay.get(2), Some(None));
+    assert_eq!(original.get(1), Some(None));
+    let merged: Vec<_> = overlay
+        .merge([])
+        .map(|(id, row)| (id, row["Value"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(merged, [(1, 20), (3, 30), (u64::MAX, 20)]);
 }
 
 fn blte_chunk(data: &[u8], mode: u8) -> Vec<u8> {

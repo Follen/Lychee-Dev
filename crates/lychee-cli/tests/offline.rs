@@ -1480,6 +1480,38 @@ fn data_commands_project_filter_join_and_bound_queries() {
     assert_eq!(empty["rows"], json!([]));
 }
 
+#[test]
+fn local_catalog_opens_only_tables_used_by_the_query() {
+    let dir = fixture();
+    let cwd = dir.path();
+    fs::write(cwd.join("Actor.db2"), wdc(&[&[1, 5, 3]], 17)).unwrap();
+    fs::write(cwd.join("Actor.dbd"), ACTOR).unwrap();
+    fs::write(cwd.join("Kind.db2"), b"WDC3").unwrap();
+    fs::write(cwd.join("Kind.dbd"), KIND).unwrap();
+    let query = |sql, code| cli(cwd, &["data", "sql", "--db2", ".", "--dbd", ".", sql], code);
+    assert_eq!(
+        query("SELECT ID FROM Actor", 0)["data"]["rows"],
+        json!([{"id":1}])
+    );
+    assert_eq!(
+        query("SELECT * FROM meta.tables", 0)["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let direct = cli(
+        cwd,
+        &["data", "db2", "--file", "Kind.db2", "--dbd", "Kind.dbd"],
+        4,
+    );
+    assert_eq!(query("SELECT * FROM Kind", 4)["error"], direct["error"]);
+    assert_eq!(
+        query("SELECT * FROM meta.gaps", 4)["error"],
+        direct["error"]
+    );
+}
+
 fn chunk(tag: &[u8; 4], bytes: &[u8]) -> Vec<u8> {
     let mut result = tag.to_vec();
     result.extend((bytes.len() as u32).to_le_bytes());
