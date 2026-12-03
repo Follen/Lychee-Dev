@@ -752,6 +752,11 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                 if let Some(v) = fields.get_mut("release_type") {
                     *v = json!(release_type(v).ok()?);
                 }
+                if let Some(v) = fields.get_mut("vip_levels")
+                    && v.is_null()
+                {
+                    *v = json!([]);
+                }
                 fields.remove("detail_url");
                 if (request.action != Action::Update || artifact.is_some())
                     && let Some(identity) = metadata_projection(&json!(fields))
@@ -849,6 +854,11 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         match resource {
             Resource::Plugin => {
                 project_latest(&mut fields);
+                if sn.is_none() {
+                    fields
+                        .entry("second_category_ids")
+                        .or_insert_with(|| json!([]));
+                }
                 let channel = fields
                     .get("release_type")
                     .filter(|v| !v.is_null())
@@ -1270,15 +1280,25 @@ fn evidence_matches(op: &Operation, fields: &Value) -> bool {
         let Some(key) = key.as_str() else {
             return false;
         };
-        let Some(v) = fields.get(key) else {
-            return false;
-        };
         let normalized = match (op.target.resource, key) {
-            (Resource::WeakAura, "version") => wa_version(v, op.action).ok().map(Value::String),
-            (Resource::Share, "need_buy") => share_price_flag(v).ok().map(Value::from),
-            (Resource::Share, k) if SHARE_GROUPS.contains(&k) => normalize_share_group(v),
-            (Resource::Share, "wtf") => normalize_share_wtf(v),
-            _ => Some(v.clone()),
+            (Resource::Plugin, "vip_levels") => match fields.get(key) {
+                None | Some(Value::Null) => Some(json!([])),
+                Some(v) => Some(v.clone()),
+            },
+            _ => {
+                let Some(v) = fields.get(key) else {
+                    return false;
+                };
+                match (op.target.resource, key) {
+                    (Resource::WeakAura, "version") => {
+                        wa_version(v, op.action).ok().map(Value::String)
+                    }
+                    (Resource::Share, "need_buy") => share_price_flag(v).ok().map(Value::from),
+                    (Resource::Share, k) if SHARE_GROUPS.contains(&k) => normalize_share_group(v),
+                    (Resource::Share, "wtf") => normalize_share_wtf(v),
+                    _ => Some(v.clone()),
+                }
+            }
         };
         let Some(v) = normalized else { return false };
         projection.insert(key.into(), v);
@@ -2720,6 +2740,83 @@ mod tests {
         assert_eq!(
             dd.readback(&wa_op, Some(&wa_receipt)).await.unwrap(),
             Readback::Verified(wa_receipt)
+        );
+    }
+
+    #[tokio::test]
+    async fn dd_plugin_create_defaults_second_category_ids_and_omitted_vip_levels_verifies() {
+        let bytes = crate::fixture::archive();
+        let archive_bytes = bytes.clone();
+        let seen_second_cats = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let cats_ref = seen_second_cats.clone();
+        let server = Server::start(move |req, base| match req.path.split('?').next().unwrap() {
+            "/file/upload" => result(json!({
+                "url": format!("{base}/upload.zip"),
+                "d_url": format!("{base}/files/addon.zip")
+            })),
+            "/upload.zip" => Response::bytes(200, vec![]),
+            "/files/addon.zip" => Response::bytes(200, archive_bytes.clone()),
+            "/addon/addon_list" => result(json!([])),
+            "/addon/create" => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                cats_ref
+                    .lock()
+                    .unwrap()
+                    .push(body["second_category_ids"].clone());
+                result(json!({"sn": "p-cat"}))
+            }
+            "/addon/detail_v2" => result(json!({
+                "sn": "p-cat",
+                "name": "Demo",
+                "game_type": 10001,
+                "is_owner": true,
+                "detail_imgs": ["https://uires.w.163.com/img1.png"],
+                "latest_version": {
+                    "version": "0.0.1",
+                    "release_type": 1,
+                    "file_path": format!("{base}/files/addon.zip")
+                }
+            })),
+            route => panic!("unexpected route {route}"),
+        })
+        .await;
+        let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("demo.zip");
+        std::fs::write(&zip, &bytes).unwrap();
+        let engine = PublishEngine::new(&dd, &dir.path().join("journal"), &[]).unwrap();
+
+        let mut create_req = request(
+            Resource::Plugin,
+            Action::Create,
+            None,
+            json!({"name": "Demo", "version": "0.0.1", "release_type": "release"}),
+        );
+        create_req.artifact = Some(zip);
+        let Run::Execute(out) = engine.run(PlanMode::Execute, &create_req).await.unwrap() else {
+            panic!("expected execute")
+        };
+        assert_eq!(out.operation.state, State::Verified);
+        assert_eq!(*seen_second_cats.lock().unwrap(), vec![json!([])]);
+
+        let mut edit_req = request(
+            Resource::Plugin,
+            Action::Update,
+            Some("p-cat"),
+            json!({"vip_levels": [], "detail_imgs": ["https://uires.w.163.com/img1.png"]}),
+        );
+        edit_req.op_id = "edit-vip".into();
+        let Run::Plan(edit_plan) = engine.run(PlanMode::Plan, &edit_req).await.unwrap() else {
+            panic!("expected plan")
+        };
+        let receipt = Receipt {
+            remote_id: "p-cat".into(),
+        };
+        assert_eq!(
+            dd.readback(&edit_plan.operation, Some(&receipt))
+                .await
+                .unwrap(),
+            Readback::Verified(receipt)
         );
     }
 }
