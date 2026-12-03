@@ -183,9 +183,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: win-release-v1
+          prefix-key: win-release-${{ github.event_name == 'workflow_call' && 'fat' || 'thin' }}-v1
           cache-on-failure: true
       - name: Build single-file release binary
+        env:
+          CARGO_PROFILE_RELEASE_LTO: ${{ github.event_name == 'workflow_call' && 'true' || 'thin' }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'workflow_call' && '1' || '16' }}
         run: cargo build --release -p lychee-cli
       - name: Run verify-lycheedev release smoke
         run: |
