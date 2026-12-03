@@ -429,26 +429,38 @@ const BUILTIN_TYPEDEFS: &[(&str, &str, &str)] = &[
     ("normalizedValue", "number", "Scalar value normalized to the [0, 1] range."),
 ];
 
-/// Synthesize a documented typedef record for well-known C++ API type aliases.
-pub fn builtin_typedef(name: &str) -> Option<ApiRecord> {
-    let (ty_name, lua_type, doc) = BUILTIN_TYPEDEFS.iter().find(|(n, _, _)| *n == name)?;
+fn make_builtin_typedef(ty_name: &str, lua_type: &str, doc: &str) -> ApiRecord {
     let mut attributes = BTreeMap::new();
-    attributes.insert("AliasOf".into(), Value::String((*lua_type).into()));
-    Some(ApiRecord {
+    attributes.insert("AliasOf".into(), Value::String(lua_type.into()));
+    ApiRecord {
         kind: ApiKind::Structure,
-        name: (*ty_name).into(),
+        name: ty_name.into(),
         namespace: None,
         system: Some("Builtin".into()),
         path: BUILTIN_PATH.into(),
         line: 0,
-        documentation: vec![(*doc).into()],
+        documentation: vec![doc.into()],
         arguments: Vec::new(),
         returns: Vec::new(),
         payload: Vec::new(),
         fields: Vec::new(),
         security: BTreeMap::new(),
         attributes,
-    })
+    }
+}
+
+/// Synthesize a documented typedef record for well-known C++ API type aliases.
+pub fn builtin_typedef(name: &str) -> Option<ApiRecord> {
+    let (ty_name, lua_type, doc) = BUILTIN_TYPEDEFS.iter().find(|(n, _, _)| *n == name)?;
+    Some(make_builtin_typedef(ty_name, lua_type, doc))
+}
+
+/// All documented C++ API typedef records synthesized from [`BUILTIN_TYPEDEFS`].
+pub fn builtin_typedefs() -> Vec<ApiRecord> {
+    BUILTIN_TYPEDEFS
+        .iter()
+        .map(|(ty_name, lua_type, doc)| make_builtin_typedef(ty_name, lua_type, doc))
+        .collect()
 }
 
 /// Records for undocumented client functions, including 12.x secret-value builtins.

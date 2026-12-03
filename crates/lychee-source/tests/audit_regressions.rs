@@ -2854,3 +2854,493 @@ fn annotated_tag_oid_resolves_to_the_commit_in_the_published_archive() {
         .unwrap();
     assert_eq!(SnapshotFile::open(&archive).unwrap().commit(), commit);
 }
+
+#[test]
+fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
+    use lychee_source::ops::{ContextResolution, MatchLayer, inspect};
+    use lychee_wow_lua::builtins;
+
+    let dir = tempfile::tempdir().unwrap();
+    let index = snapshot(
+        dir.path(),
+        "aci-retail",
+        &[
+            (
+                "Interface/AddOns/Blizzard_APIDocumentationGenerated/UnitAuraDocumentation.lua",
+                r#"local UnitAura = {
+                    Name = "UnitAuras",
+                    Type = "System",
+                    Namespace = "C_UnitAuras",
+                    Functions = {
+                        {
+                            Name = "GetAuraDataByIndex",
+                            Type = "Function",
+                            Arguments = {
+                                { Name = "unit", Type = "UnitTokenRestrictedForAddOns", Nilable = false },
+                                { Name = "index", Type = "luaIndex", Nilable = false },
+                                { Name = "filter", Type = "AuraFilters", Nilable = true },
+                            },
+                            Returns = {
+                                { Name = "aura", Type = "AuraData", Nilable = true },
+                            },
+                        },
+                    },
+                    Events = {
+                        {
+                            Name = "UnitAura",
+                            Type = "Event",
+                            LiteralName = "UNIT_AURA",
+                            Payload = {
+                                { Name = "unitTarget", Type = "UnitTokenVariant", Nilable = false },
+                                { Name = "updateInfo", Type = "UnitAuraUpdateInfo", Nilable = false },
+                            },
+                        },
+                    },
+                }
+                APIDocumentation:AddDocumentationTable(UnitAura)"#,
+            ),
+            (
+                "Interface/AddOns/Blizzard_APIDocumentationGenerated/UnitConstantsDocumentation.lua",
+                r#"APIDocumentation:AddDocumentationTable({
+                    Tables = {
+                        {
+                            Name = "UnitAuraUpdateInfo",
+                            Type = "Structure",
+                            Fields = {
+                                { Name = "isFullUpdate", Type = "bool", Nilable = false },
+                                { Name = "addedAuras", Type = "table", InnerType = "AuraData", Nilable = true },
+                            },
+                        },
+                    },
+                })"#,
+            ),
+            (
+                "Interface/AddOns/Blizzard_APIDocumentationGenerated/BagIndexConstantsDocumentation.lua",
+                r#"APIDocumentation:AddDocumentationTable({
+                    Tables = {
+                        {
+                            Name = "BagIndex",
+                            Type = "Enumeration",
+                            Fields = {
+                                { Name = "Backpack", Type = "BagIndex", EnumValue = 0 },
+                            },
+                        },
+                        {
+                            Name = "InventoryConstants",
+                            Type = "Constants",
+                            Fields = {
+                                { Name = "NumBagSlots", Type = "number", Value = 4 },
+                            },
+                        },
+                    },
+                })"#,
+            ),
+            (
+                "Interface/AddOns/Blizzard_APIDocumentationGenerated/SimpleStatusBarAPIDocumentation.lua",
+                r#"APIDocumentation:AddDocumentationTable({
+                    Name = "SimpleStatusBarAPI",
+                    Type = "ScriptObject",
+                    Functions = {
+                        { Name = "SetValue", Type = "Function", Arguments = { { Name = "value", Type = "number" } } },
+                    },
+                })"#,
+            ),
+            (
+                "Interface/AddOns/Blizzard_APIDocumentationGenerated/SimpleFrameAPIDocumentation.lua",
+                r#"APIDocumentation:AddDocumentationTable({
+                    Name = "SimpleFrameAPI",
+                    Type = "ScriptObject",
+                    Functions = {
+                        { Name = "Show", Type = "Function" },
+                    },
+                })"#,
+            ),
+            (
+                "Interface/AddOns/Blizzard_FrameXMLUtil/EditModeAuraDataProvider.lua",
+                "local editModeAuraDataProvider = {\n  GetAuraDataBySlot = function() return nil end,\n}\n",
+            ),
+            (
+                "Interface/AddOns/Blizzard_AuraContainer/Blizzard_AuraContainerShared.lua",
+                "AuraContainerAuraDataType = {\n  Aura = 0,\n}\n",
+            ),
+            (
+                "Interface/AddOns/Blizzard_FrameXMLUtil/AuraUtil.lua",
+                "AuraUtil = {}\nAuraUtil.AuraFilters = {\n  Helpful = 'HELPFUL',\n}\n",
+            ),
+            (
+                "Interface/AddOns/Blizzard_Menu/MenuTemplates.lua",
+                "MenuTemplates = {}\nfunction MenuTemplates.CreateCheckbox() end\n",
+            ),
+            (
+                "Interface/AddOns/Blizzard_Menu/MenuUtil.lua",
+                "MenuUtil = {}\nfunction MenuUtil.CreateCheckbox() end\n",
+            ),
+            (
+                "Interface/AddOns/Blizzard_GarrisonTemplates/Mission.lua",
+                "GarrisonMission = {}\nfunction GarrisonMission:SetEnemies(enemies)\n  local Frame = enemies[1]\n  return Frame\nend\n",
+            ),
+            (
+                "Interface/AddOns/Blizzard_Deprecated/Classic/Deprecated_1_15_8.lua",
+                "function UnitBuff() end\nfunction UnitAura() end\n",
+            ),
+        ],
+    );
+
+    // 1. Primary repro + MR1: every type emitted by `context(F)` resolves identically as Exact.
+    for entry in [
+        "C_UnitAuras.GetAuraDataByIndex",
+        "UNIT_AURA",
+        "UnitAuraUpdateInfo",
+    ] {
+        let parent = context(
+            &index,
+            &ContextQuery {
+                name: entry.into(),
+                product: Some(ProductId::Retail),
+                examples: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(parent.resolution, ContextResolution::Exact, "{entry}");
+        for ty in &parent.types {
+            let child = context(
+                &index,
+                &ContextQuery {
+                    name: ty.name.clone(),
+                    product: Some(ProductId::Retail),
+                    examples: Some(0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                child.resolution,
+                ContextResolution::Exact,
+                "type {} from {entry} fell into {:?}",
+                ty.name,
+                child.resolution
+            );
+            assert_eq!(child.name, ty.name);
+            assert!(child.candidates.is_empty());
+            assert!(
+                child.signatures.iter().any(|sig| sig == ty),
+                "type {} from {entry} did not return identical ApiRecord: {child:#?}",
+                ty.name
+            );
+        }
+    }
+
+    // 2. Shared builtin typedef lookup in `source query` + MR2 (Exact query hit -> Exact context).
+    for needle in [
+        "AuraData",
+        "UnitTokenRestrictedForAddOns",
+        "UnitAuraUpdateInfo",
+    ] {
+        let page = query(
+            &index,
+            &Query {
+                text: needle.into(),
+                topic: Some(Topic::Api),
+                limit: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page.items[0].name, needle, "{page:#?}");
+        assert_eq!(page.items[0].layer, MatchLayer::Exact, "{page:#?}");
+        let ctx = context(
+            &index,
+            &ContextQuery {
+                name: page.items[0].name.clone(),
+                product: Some(ProductId::Retail),
+                examples: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ctx.resolution, ContextResolution::Exact, "{needle}");
+    }
+
+    // 3. Valid vs invalid aliases (Enum, Constants, Widget class/method, indented local noise).
+    let enum_ok = context(
+        &index,
+        &ContextQuery {
+            name: "Enum.BagIndex.Backpack".into(),
+            product: Some(ProductId::Retail),
+            examples: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(enum_ok.resolution, ContextResolution::Alias);
+    assert_eq!(enum_ok.name, "BagIndex");
+    assert_eq!(enum_ok.signatures.len(), 1);
+
+    let enum_missing_field = context(
+        &index,
+        &ContextQuery {
+            name: "Enum.BagIndex.NoSuchField".into(),
+            product: Some(ProductId::Retail),
+            examples: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(enum_missing_field.resolution, ContextResolution::NotFound);
+    assert_eq!(enum_missing_field.name, "Enum.BagIndex.NoSuchField");
+    assert!(enum_missing_field.signatures.is_empty());
+
+    for invalid_alias in [
+        "Enum.UnitAuraUpdateInfo",
+        "Constants.UnitAuraUpdateInfo",
+        "Enum.NonExistent999",
+    ] {
+        let bad = context(
+            &index,
+            &ContextQuery {
+                name: invalid_alias.into(),
+                product: Some(ProductId::Retail),
+                examples: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            bad.resolution,
+            ContextResolution::NotFound,
+            "{invalid_alias}"
+        );
+        assert_eq!(bad.name, invalid_alias);
+        assert!(bad.signatures.is_empty() && bad.declarations.is_empty());
+        let q = query(
+            &index,
+            &Query {
+                text: invalid_alias.into(),
+                topic: Some(Topic::Api),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            q.items.iter().all(|h| h.layer != MatchLayer::Exact),
+            "invalid alias {invalid_alias} must not yield exact query hit: {q:#?}"
+        );
+    }
+
+    // Indented `local Frame = ...` must not hijack `Frame` -> `SimpleFrameAPI`.
+    let frame_ctx = context(
+        &index,
+        &ContextQuery {
+            name: "Frame".into(),
+            product: Some(ProductId::Retail),
+            examples: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(frame_ctx.resolution, ContextResolution::Alias);
+    assert_eq!(frame_ctx.name, "SimpleFrameAPI");
+
+    let sb_ctx = context(
+        &index,
+        &ContextQuery {
+            name: "StatusBar".into(),
+            product: Some(ProductId::Retail),
+            examples: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sb_ctx.resolution, ContextResolution::Alias);
+    assert_eq!(sb_ctx.name, "SimpleStatusBarAPI");
+
+    // 4. Flavor filtering + API doc wrapper suppression for removed Retail globals.
+    for removed in ["UnitBuff", "UnitAura"] {
+        let retail_ctx = context(
+            &index,
+            &ContextQuery {
+                name: removed.into(),
+                product: Some(ProductId::Retail),
+                examples: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            retail_ctx.resolution,
+            ContextResolution::NotFound,
+            "{removed}"
+        );
+        assert!(
+            retail_ctx
+                .notes
+                .iter()
+                .any(|n| n.contains("was removed in modern clients")),
+            "{retail_ctx:#?}"
+        );
+    }
+    let classic_buff = context(
+        &index,
+        &ContextQuery {
+            name: "UnitBuff".into(),
+            product: Some(ProductId::ClassicEra),
+            examples: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(classic_buff.resolution, ContextResolution::Exact);
+
+    // 5. MR4: Ambiguous and fuzzy fallbacks never masquerade as exact hits.
+    let amb = context(
+        &index,
+        &ContextQuery {
+            name: "CreateCheckbox".into(),
+            product: Some(ProductId::Retail),
+            examples: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(amb.resolution, ContextResolution::Ambiguous);
+    assert_eq!(amb.name, "CreateCheckbox");
+    assert_eq!(amb.candidates.len(), 2);
+    assert!(
+        amb.declarations
+            .iter()
+            .all(|d| d.layer == MatchLayer::Declaration)
+    );
+
+    let single_member = context(
+        &index,
+        &ContextQuery {
+            name: "AuraFilters".into(),
+            product: Some(ProductId::Retail),
+            examples: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(single_member.resolution, ContextResolution::Fuzzy);
+    assert_eq!(single_member.name, "AuraFilters");
+    assert_eq!(single_member.candidates, ["AuraUtil.AuraFilters"]);
+    assert!(
+        single_member
+            .declarations
+            .iter()
+            .all(|d| d.layer == MatchLayer::Declaration)
+    );
+
+    let fuzzy = context(
+        &index,
+        &ContextQuery {
+            name: "Aura".into(),
+            product: Some(ProductId::Retail),
+            examples: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fuzzy.resolution, ContextResolution::Fuzzy);
+    assert_eq!(fuzzy.name, "Aura");
+    assert!(!fuzzy.candidates.is_empty());
+    assert!(
+        fuzzy
+            .declarations
+            .iter()
+            .all(|d| d.layer == MatchLayer::Declaration)
+    );
+
+    // 6. MR3: Virtual `<builtin>` inspect rejects cleanly; real paths round-trip into `inspect`.
+    let builtin_err = inspect(&index, builtins::BUILTIN_PATH, 1, 1).unwrap_err();
+    assert_eq!(builtin_err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(builtin_err.to_string().contains("source context"));
+    for decl in &fuzzy.declarations {
+        let view = inspect(&index, &decl.path, decl.line, decl.line).unwrap();
+        assert_eq!(view.first_line, decl.line);
+        assert_eq!(view.lines.len(), 1);
+    }
+
+    // 7. MR6: Open-world coverage notes on empty `refs`.
+    let aura_refs = refs(
+        &index,
+        &RefQuery {
+            name: "AuraData".into(),
+            product: Some(ProductId::Retail),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(aura_refs.items.is_empty());
+    assert!(
+        aura_refs
+            .notes
+            .iter()
+            .any(|n| n.contains("builtin structure") && n.contains("source query")),
+        "{aura_refs:#?}"
+    );
+    let enum_refs = refs(
+        &index,
+        &RefQuery {
+            name: "Enum.BagIndex".into(),
+            product: Some(ProductId::Retail),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(enum_refs.items.is_empty());
+    assert!(
+        enum_refs
+            .notes
+            .iter()
+            .any(|n| n.contains("enumeration") && n.contains("source query")),
+        "{enum_refs:#?}"
+    );
+    let missing_refs = refs(
+        &index,
+        &RefQuery {
+            name: "CompletelyMissing999".into(),
+            product: Some(ProductId::Retail),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(missing_refs.items.is_empty());
+    assert!(
+        missing_refs.notes.iter().any(|n| n.contains("No symbol")),
+        "{missing_refs:#?}"
+    );
+
+    // 8. Snapshot API declaration always takes precedence over builtin typedef of the same name.
+    let override_index = snapshot(
+        dir.path(),
+        "override-auradata",
+        &[(
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/UnitAuraDocumentation.lua",
+            r#"APIDocumentation:AddDocumentationTable({
+                Tables = {
+                    {
+                        Name = "AuraData",
+                        Type = "Structure",
+                        Fields = { { Name = "spellId", Type = "number", Nilable = false } },
+                    },
+                },
+            })"#,
+        )],
+    );
+    let overridden = context(
+        &override_index,
+        &ContextQuery {
+            name: "AuraData".into(),
+            examples: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(overridden.resolution, ContextResolution::Exact);
+    assert_eq!(overridden.signatures.len(), 1);
+    assert_ne!(overridden.signatures[0].path, builtins::BUILTIN_PATH);
+    assert_eq!(overridden.signatures[0].fields.len(), 1);
+    assert_eq!(overridden.signatures[0].fields[0].name, "spellId");
+}

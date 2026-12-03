@@ -2034,3 +2034,266 @@ fn source_dir_build_addon_query_listfile_positional_and_graph_hint_work_offline(
     assert!(hints.contains("--id"), "{missing}");
     assert!(hints.contains("--search"), "{missing}");
 }
+
+#[test]
+fn source_context_builtin_typedefs_and_chained_aci_contracts() {
+    let dir = fixture();
+    let cwd = dir.path();
+    let src = cwd.join("wow-src");
+    fs::create_dir_all(src.join("Interface/AddOns/Blizzard_APIDocumentationGenerated")).unwrap();
+    fs::create_dir_all(src.join("Interface/AddOns/Blizzard_FrameXMLUtil")).unwrap();
+    fs::create_dir_all(src.join("Interface/AddOns/Blizzard_Menu")).unwrap();
+    fs::write(
+        src.join("Interface/AddOns/Blizzard_APIDocumentationGenerated/UnitAuraDocumentation.lua"),
+        r#"APIDocumentation:AddDocumentationTable({
+            Namespace = "C_UnitAuras",
+            Functions = {
+                {
+                    Name = "GetAuraDataByIndex",
+                    Type = "Function",
+                    Arguments = {
+                        { Name = "unit", Type = "UnitTokenRestrictedForAddOns", Nilable = false },
+                        { Name = "index", Type = "luaIndex", Nilable = false },
+                    },
+                    Returns = {
+                        { Name = "aura", Type = "AuraData", Nilable = true },
+                    },
+                },
+            },
+            Tables = {
+                {
+                    Name = "UnitAuraUpdateInfo",
+                    Type = "Structure",
+                    Fields = {
+                        { Name = "addedAuras", Type = "table", InnerType = "AuraData", Nilable = true },
+                    },
+                },
+                {
+                    Name = "BagIndex",
+                    Type = "Enumeration",
+                    Fields = {
+                        { Name = "Backpack", Type = "BagIndex", EnumValue = 0 },
+                    },
+                },
+            },
+        })"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join("Interface/AddOns/Blizzard_FrameXMLUtil/EditModeAuraDataProvider.lua"),
+        "local editModeAuraDataProvider = {\n  GetAuraDataBySlot = function() return nil end,\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("Interface/AddOns/Blizzard_Menu/Menu.lua"),
+        "MenuTemplates = {}\nfunction MenuTemplates.CreateCheckbox() end\nMenuUtil = {}\nfunction MenuUtil.CreateCheckbox() end\n",
+    )
+    .unwrap();
+
+    let snap = cwd.join("fixture.lycsrc");
+    let snap_str = snap.to_str().unwrap();
+    data(
+        cwd,
+        &[
+            "source",
+            "build",
+            "--dir",
+            src.to_str().unwrap(),
+            "--output",
+            snap_str,
+        ],
+    );
+
+    // 1. Chained query: GetAuraDataByIndex -> AuraData builtin typedef exact match.
+    let fn_ctx = data(
+        cwd,
+        &[
+            "source",
+            "context",
+            "C_UnitAuras.GetAuraDataByIndex",
+            "--snapshot",
+            snap_str,
+            "--examples",
+            "0",
+        ],
+    );
+    assert_eq!(fn_ctx["resolution"], "exact");
+    let aura_from_fn = fn_ctx["types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "AuraData")
+        .expect("AuraData in types")
+        .clone();
+
+    let aura_ctx = data(
+        cwd,
+        &[
+            "source",
+            "context",
+            "AuraData",
+            "--snapshot",
+            snap_str,
+            "--examples",
+            "0",
+        ],
+    );
+    assert_eq!(aura_ctx["resolution"], "exact");
+    assert_eq!(aura_ctx["name"], "AuraData");
+    assert!(aura_ctx.get("candidates").is_none());
+    assert_eq!(aura_ctx["signatures"][0], aura_from_fn);
+
+    // 2. `source query AuraData --topic api` returns exact builtin typedef hit first.
+    let queried = data(
+        cwd,
+        &[
+            "source",
+            "query",
+            "AuraData",
+            "--topic",
+            "api",
+            "--snapshot",
+            snap_str,
+            "--limit",
+            "5",
+        ],
+    );
+    assert_eq!(queried["items"][0]["name"], "AuraData");
+    assert_eq!(queried["items"][0]["layer"], "exact");
+    assert_eq!(queried["items"][0]["kind"], "structure");
+    assert_eq!(queried["items"][0]["path"], "<builtin>");
+
+    // 3. Valid alias vs invalid alias.
+    let enum_ok = data(
+        cwd,
+        &[
+            "source",
+            "context",
+            "Enum.BagIndex.Backpack",
+            "--snapshot",
+            snap_str,
+            "--examples",
+            "0",
+        ],
+    );
+    assert_eq!(enum_ok["resolution"], "alias");
+    assert_eq!(enum_ok["name"], "BagIndex");
+
+    let enum_bad = data(
+        cwd,
+        &[
+            "source",
+            "context",
+            "Enum.UnitAuraUpdateInfo",
+            "--snapshot",
+            snap_str,
+            "--examples",
+            "0",
+        ],
+    );
+    assert_eq!(enum_bad["resolution"], "not_found");
+    assert_eq!(enum_bad["name"], "Enum.UnitAuraUpdateInfo");
+    assert!(enum_bad["signatures"].as_array().unwrap().is_empty());
+
+    // 4. Ambiguous and fuzzy candidates never masquerade as exact hits.
+    let amb = data(
+        cwd,
+        &[
+            "source",
+            "context",
+            "CreateCheckbox",
+            "--snapshot",
+            snap_str,
+            "--examples",
+            "0",
+        ],
+    );
+    assert_eq!(amb["resolution"], "ambiguous");
+    assert_eq!(amb["name"], "CreateCheckbox");
+    assert_eq!(amb["candidates"].as_array().unwrap().len(), 2);
+    assert!(
+        amb["declarations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["layer"] == "declaration")
+    );
+
+    let fuzzy = data(
+        cwd,
+        &[
+            "source",
+            "context",
+            "Aura",
+            "--snapshot",
+            snap_str,
+            "--examples",
+            "0",
+        ],
+    );
+    assert_eq!(fuzzy["resolution"], "fuzzy");
+    assert_eq!(fuzzy["name"], "Aura");
+    assert!(!fuzzy["candidates"].as_array().unwrap().is_empty());
+    assert!(
+        fuzzy["declarations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["layer"] == "declaration")
+    );
+
+    // 5. Truly missing symbol.
+    let missing = data(
+        cwd,
+        &[
+            "source",
+            "context",
+            "CompletelyMissing999",
+            "--snapshot",
+            snap_str,
+            "--examples",
+            "0",
+        ],
+    );
+    assert_eq!(missing["resolution"], "not_found");
+    assert_eq!(missing["name"], "CompletelyMissing999");
+    assert!(missing["signatures"].as_array().unwrap().is_empty());
+    assert!(missing["declarations"].as_array().unwrap().is_empty());
+    assert!(missing.get("candidates").is_none());
+
+    // 6. Virtual `<builtin>` inspect returns exit 2 with actionable hint; real file inspect works.
+    let virtual_err = cli(
+        cwd,
+        &["source", "inspect", "<builtin>", "--snapshot", snap_str],
+        2,
+    );
+    assert!(
+        virtual_err["hints"].to_string().contains("source context"),
+        "{virtual_err}"
+    );
+    let real_path = fn_ctx["declarations"][0]["path"].as_str().unwrap();
+    let inspected = data(
+        cwd,
+        &[
+            "source",
+            "inspect",
+            real_path,
+            "--snapshot",
+            snap_str,
+            "--first",
+            "1",
+            "--last",
+            "5",
+        ],
+    );
+    assert_eq!(inspected["first_line"], 1);
+    assert!(!inspected["lines"].as_array().unwrap().is_empty());
+
+    // 7. Empty `source refs` explains open-world coverage boundary.
+    let aura_refs = data(cwd, &["source", "refs", "AuraData", "--snapshot", snap_str]);
+    assert!(aura_refs["items"].as_array().unwrap().is_empty());
+    assert!(
+        aura_refs["notes"].to_string().contains("builtin structure"),
+        "{aura_refs}"
+    );
+}

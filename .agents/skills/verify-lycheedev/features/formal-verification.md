@@ -4,8 +4,8 @@ Formal verification runs the TLC model checker over every TLA+ specification in 
 
 ## Sub-features
 
-- `formal-specs` verifies all 11 TLA+ models (`AtomicIndexPublish`, `CacheLifecycleGC`, `HotfixMerge`, `LiveV2Protocol`, `MemoryIpcSnapshot`, `PathContainment`, `PublishAuthSession`, `PublishDeleteLifecycle`, `PublishIdempotency`, `PublishUploadStages`, `SecretFlowSoundness`) with zero invariant or action-property violations.
-- `formal-mutations` injects 59 targeted model-level defects into temporary copies of `formal/*.tla` and confirms TLC fails with the expected invariant (53 checks, exit `12`) or action property (6 checks, exit `13`) name. `TypeOK` boilerplate invariants are checked during clean runs and do not have dedicated negative mutations.
+- `formal-specs` verifies all 12 TLA+ models (`AtomicIndexPublish`, `CacheLifecycleGC`, `HotfixMerge`, `LiveV2Protocol`, `MemoryIpcSnapshot`, `PathContainment`, `PublishAuthSession`, `PublishDeleteLifecycle`, `PublishIdempotency`, `PublishUploadStages`, `SecretFlowSoundness`, `SourceContextLookup`) with zero invariant or action-property violations.
+- `formal-mutations` injects 65 targeted model-level defects into temporary copies of `formal/*.tla` and confirms TLC fails with the expected invariant (59 checks, exit `12`) or action property (6 checks, exit `13`) name. `TypeOK` boilerplate invariants are checked during clean runs and do not have dedicated negative mutations.
 
 ## How to get to it (user POV)
 
@@ -19,8 +19,8 @@ Preconditions:
 - `tla2tools.jar` exists at `%LOCALAPPDATA%\lycheedev\tools\tla2tools.jar` or `%LOCALAPPDATA%\wewe\tools\tla2tools.jar` (or is passed via `-TlaJar`), and `doctor` reports `tla_jar: true`.
 - Sync baseline audited at `72e888c045` plus working-tree changes on branch `t3/boost-repository-performance`.
 
-- **Run all TLA+ specs and negative mutations.** Execute `pwsh -NoProfile -File .agents/skills/verify-lycheedev/scripts/verify-lycheedev.ps1 drive-formal -ProofDir $ProofDir` (add `-TlaJar <path>` if needed). On a clean codebase, exit code is `0` and stdout prints `[PASS] formal-verification | specs=11 mutations=59`.
-- **Inspect proof.** Read `$ProofDir/formal-verification.json`. Confirm `exit_code: 0`, `specs_passed: 11`, `mutations_caught: 59`, distinct state counts in `spec_lines`, and every mutation line in `mutation_lines`.
+- **Run all TLA+ specs and negative mutations.** Execute `pwsh -NoProfile -File .agents/skills/verify-lycheedev/scripts/verify-lycheedev.ps1 drive-formal -ProofDir $ProofDir` (add `-TlaJar <path>` if needed). On a clean codebase, exit code is `0` and stdout prints `[PASS] formal-verification | specs=12 mutations=65`.
+- **Inspect proof.** Read `$ProofDir/formal-verification.json`. Confirm `exit_code: 0`, `specs_passed: 12`, `mutations_caught: 65`, distinct state counts in `spec_lines`, and every mutation line in `mutation_lines`.
 
 ## Gotchas
 

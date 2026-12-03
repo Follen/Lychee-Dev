@@ -42,6 +42,7 @@ struct Lookups {
     files: OnceLock<FileOrder>,
     predicates: OnceLock<bool>,
     builtins: OnceLock<Vec<ApiRecord>>,
+    builtin_typedefs: OnceLock<Vec<ApiRecord>>,
     names: OnceLock<FoldedNames>,
     outgoing: OnceLock<EdgeBuckets>,
     methods: OnceLock<EdgeBuckets>,
@@ -82,6 +83,21 @@ impl Lookups {
                 builtins::builtin_records_for_api(&[])
             }
         })
+    }
+
+    fn builtin_typedefs(&self) -> &[ApiRecord] {
+        self.builtin_typedefs
+            .get_or_init(builtins::builtin_typedefs)
+    }
+
+    fn builtin_api(&self, index: &SnapshotFile) -> impl Iterator<Item = &ApiRecord> {
+        self.builtin_records(index)
+            .iter()
+            .chain(self.builtin_typedefs().iter())
+    }
+
+    fn has_builtin_api(&self, index: &SnapshotFile, name: &str) -> bool {
+        self.builtin_api(index).any(|r| r.name == name)
     }
 
     fn files(&self, index: &SnapshotFile) -> &FileOrder {
@@ -315,6 +331,8 @@ pub struct Page<T> {
     pub items: Vec<T>,
     pub truncated: bool,
     pub next_offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     pub coverage: Coverage,
 }
 
@@ -359,6 +377,7 @@ impl<T> PageBuilder<T> {
             next_offset: (self.truncated && next <= MAX_OFFSET).then_some(next),
             truncated: self.truncated,
             items: self.items,
+            notes: Vec::new(),
             coverage: index.coverage(),
         }
     }
@@ -384,12 +403,15 @@ pub(crate) fn is_non_gameplay_path(lower: &str) -> bool {
         || lower.contains("blizzard_wowlabs")
 }
 
-/// Whether a Blizzard source path belongs to the live in-game UI for `product`.
-pub(crate) fn path_matches_product(path: &str, product: ProductId) -> bool {
+/// Whether a Blizzard source path belongs to `product`'s client flavor directories
+/// (excluding other WoW flavors such as `/classic/` under Retail, while still allowing
+/// GlueXML and same-flavor files).
+pub(crate) fn path_matches_flavor(path: &str, product: ProductId) -> bool {
     let lower = path.to_ascii_lowercase();
-    if is_non_gameplay_path(&lower) {
-        return false;
-    }
+    path_matches_flavor_lower(&lower, product)
+}
+
+fn path_matches_flavor_lower(lower: &str, product: ProductId) -> bool {
     match product {
         // Retail (`live`, 12.x): Mainline + Standard.
         ProductId::Retail => {
@@ -452,6 +474,12 @@ pub(crate) fn path_matches_product(path: &str, product: ProductId) -> bool {
     }
 }
 
+/// Whether a Blizzard source path belongs to the live in-game UI for `product`.
+pub(crate) fn path_matches_product(path: &str, product: ProductId) -> bool {
+    let lower = path.to_ascii_lowercase();
+    !is_non_gameplay_path(&lower) && path_matches_flavor_lower(&lower, product)
+}
+
 /// Filter path for `refs` and `context` queries: enforces product flavor matching when `product`
 /// is known, and excludes deprecated shims and GlueXML screens by default.
 pub(crate) fn path_allowed_for_query(path: &str, product: Option<ProductId>) -> bool {
@@ -503,8 +531,9 @@ pub(crate) fn kind_rank(kind: &str) -> usize {
     }
 }
 
-/// Detect `local X = X` or `local X = SomeTable.X` upvalue caches in Lua files.
-pub(crate) fn is_upvalue_cache(
+/// Detect `local X = X` / `local X = SomeTable.X` upvalue caches or function-indented
+/// `local X = ...` temporary variable/table declarations in Lua files.
+pub(crate) fn is_local_noise_declaration(
     index: &SnapshotFile,
     file_id: usize,
     line: usize,
@@ -520,6 +549,7 @@ pub(crate) fn is_upvalue_cache(
     let Some(text) = doc.lines().nth(line.saturating_sub(1)) else {
         return false;
     };
+    let indented = text.starts_with([' ', '\t']);
     let trimmed = text.trim();
     let Some(rest) = trimmed.strip_prefix("local ") else {
         return false;
@@ -529,7 +559,43 @@ pub(crate) fn is_upvalue_cache(
     };
     let lhs = lhs.trim();
     let rhs = rhs.trim().trim_end_matches(';').trim();
+    if indented {
+        return lhs.split(',').map(str::trim).any(|var| var == name);
+    }
     lhs == name && (rhs == name || rhs.ends_with(&format!(".{name}")))
+}
+
+/// Whether a symbol row is internal boilerplate (an API doc registration wrapper table,
+/// an upvalue cache, or a function-scoped local variable) rather than a real symbol declaration.
+pub(crate) fn is_noise_declaration(
+    index: &SnapshotFile,
+    row: &ArchivedSymbolRow,
+    name: &str,
+) -> bool {
+    if Topic::from(&row.topic) == Topic::Api && row.api.is_none() && row.kind == "table" {
+        return true;
+    }
+    matches!(row.kind.as_str(), "assignment" | "table")
+        && is_local_noise_declaration(
+            index,
+            row.file.to_native() as usize,
+            row.line.to_native() as usize,
+            name,
+        )
+}
+
+pub(crate) fn row_matches_product_flavor(
+    index: &SnapshotFile,
+    row: &ArchivedSymbolRow,
+    product: Option<ProductId>,
+) -> bool {
+    let Some(product) = product else {
+        return true;
+    };
+    index
+        .files()
+        .get(row.file.to_native() as usize)
+        .is_some_and(|file| path_matches_flavor(file.path.as_str(), product))
 }
 
 fn declaration_match_rank(name: &str, needle: &str, folded_needle: &str) -> usize {
@@ -576,46 +642,261 @@ fn is_word_boundary_match(haystack: &str, needle: &str) -> bool {
     false
 }
 
-/// Normalize user-facing aliases (`Frame:SetPoint` -> `SimpleScriptRegionResizingAPI.SetPoint`,
-/// `Enum.InventoryType` -> `InventoryType`, `Constants.X` -> `X`, `Mixin:Method` -> `Mixin.Method`)
-/// against the snapshot's FST symbol map.
-fn resolve_symbol_alias(index: &SnapshotFile, raw: &str) -> Result<Option<String>> {
+pub(crate) fn api_kind_str(kind: ApiKind) -> &'static str {
+    match kind {
+        ApiKind::Function => "function",
+        ApiKind::Event => "event",
+        ApiKind::Structure => "structure",
+        ApiKind::Enumeration => "enumeration",
+        ApiKind::Callback => "callback",
+        ApiKind::ScriptObject => "script_object",
+        ApiKind::Constants => "constants",
+        ApiKind::Predicate => "predicate",
+    }
+}
+
+pub(crate) fn has_snapshot_api(index: &SnapshotFile, map: &fst::Map<&[u8]>, name: &str) -> bool {
+    named_rows(index, map, name)
+        .iter()
+        .any(|row| row.api.is_some() && row.kind != "namespace")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AliasOutcome {
+    Resolved(ResolvedAlias),
+    MissingMember {
+        prefix: &'static str,
+        container: String,
+        member: String,
+    },
+    None {
+        truncated: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedAlias {
+    pub(crate) target: String,
+    pub(crate) required_api_kind: Option<&'static str>,
+    pub(crate) note: String,
+    pub(crate) truncated: bool,
+}
+
+fn has_exact_declaration(
+    index: &SnapshotFile,
+    map: &fst::Map<&[u8]>,
+    name: &str,
+    product: Option<ProductId>,
+) -> bool {
+    named_rows(index, map, name).iter().any(|row| {
+        row_matches_product_flavor(index, row, product) && !is_noise_declaration(index, row, name)
+    })
+}
+
+fn resolve_prefixed_table_alias(
+    index: &SnapshotFile,
+    map: &fst::Map<&[u8]>,
+    normalized: &str,
+    prefix: &'static str,
+    kind: &'static str,
+) -> Result<Option<AliasOutcome>> {
+    let Some(rest) = normalized
+        .strip_prefix(prefix)
+        .and_then(|s| s.strip_prefix('.'))
+    else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Ok(Some(AliasOutcome::None { truncated: false }));
+    }
+    let (container, member) = match rest.split_once('.') {
+        Some((container, member))
+            if !container.is_empty() && !member.is_empty() && !member.contains('.') =>
+        {
+            (container, Some(member))
+        }
+        Some(_) => return Ok(Some(AliasOutcome::None { truncated: false })),
+        None => (rest, None),
+    };
+    let matching_ids: Vec<u32> = named_rows(index, map, container)
+        .iter()
+        .filter(|row| row.kind == kind)
+        .filter_map(|row| row.api.as_ref().map(|id| id.to_native()))
+        .collect();
+    if matching_ids.is_empty() {
+        return Ok(Some(AliasOutcome::None { truncated: false }));
+    }
+    if let Some(member) = member {
+        let mut found_member = false;
+        for id in &matching_ids {
+            let record = index.api_at(*id as usize)?;
+            if record.fields.iter().any(|field| field.name == member) {
+                found_member = true;
+                break;
+            }
+        }
+        if !found_member {
+            return Ok(Some(AliasOutcome::MissingMember {
+                prefix,
+                container: container.to_owned(),
+                member: member.to_owned(),
+            }));
+        }
+    }
+    Ok(Some(AliasOutcome::Resolved(ResolvedAlias {
+        target: container.to_owned(),
+        required_api_kind: Some(kind),
+        note: format!(
+            "Resolved {} alias {normalized} -> {container}",
+            prefix.to_ascii_lowercase()
+        ),
+        truncated: false,
+    })))
+}
+
+/// Resolve deterministic user-facing aliases (`Enum.*`, `Constants.*`, widget methods/classes,
+/// `Mixin:Method`, and inherited mixin methods) against the snapshot and builtin catalog.
+fn resolve_alias(
+    index: &SnapshotFile,
+    lookup: &Lookups,
+    map: &fst::Map<&[u8]>,
+    raw: &str,
+    product: Option<ProductId>,
+) -> Result<AliasOutcome> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Ok(AliasOutcome::None { truncated: false });
     }
     let normalized = trimmed.replace(':', ".");
-    let map = index.map()?;
-    if let Some(enum_name) = normalized
-        .strip_prefix("Enum.")
-        .and_then(|rest| rest.split('.').next())
-        && !enum_name.is_empty()
-        && map.get(enum_name).is_some()
+    if let Some(outcome) =
+        resolve_prefixed_table_alias(index, map, &normalized, "Enum", "enumeration")?
     {
-        return Ok(Some(enum_name.to_owned()));
+        return Ok(outcome);
     }
-    if let Some(const_name) = normalized
-        .strip_prefix("Constants.")
-        .and_then(|rest| rest.split('.').next())
-        && !const_name.is_empty()
-        && map.get(const_name).is_some()
+    if let Some(outcome) =
+        resolve_prefixed_table_alias(index, map, &normalized, "Constants", "constants")?
     {
-        return Ok(Some(const_name.to_owned()));
+        return Ok(outcome);
     }
-    if let Some((owner, method)) = normalized.split_once('.')
-        && !method.contains('.')
-    {
-        if let Some(widget) = widgets::canonical_widget(owner)
-            && let Some(qualified) =
-                widgets::resolve_method(widget, method, |q| map.get(q).is_some())
-        {
-            return Ok(Some(qualified));
+
+    let callable = |name: &str| {
+        let rows = named_rows(index, map, name);
+        rows.iter().any(|r| r.api.is_some() && r.kind == "function")
+            || (lookup.builtin_records(index).iter().any(|r| r.name == name)
+                && !has_snapshot_api(index, map, name))
+    };
+    let has_any_exact = |name: &str| {
+        named_rows(index, map, name).iter().any(|r| r.api.is_some())
+            || lookup.has_builtin_api(index, name)
+            || has_exact_declaration(index, map, name, product)
+    };
+
+    if let Some((owner, method)) = normalized.split_once('.') {
+        if !method.contains('.') {
+            if let Some(widget) = widgets::canonical_widget(owner)
+                && let Some(qualified) = widgets::resolve_method(widget, method, callable)
+            {
+                return Ok(AliasOutcome::Resolved(ResolvedAlias {
+                    note: format!("Resolved widget alias {normalized} -> {qualified}"),
+                    target: qualified,
+                    required_api_kind: None,
+                    truncated: false,
+                }));
+            }
+            if trimmed.contains(':') && has_any_exact(&normalized) {
+                return Ok(AliasOutcome::Resolved(ResolvedAlias {
+                    note: format!("Resolved member alias {trimmed} -> {normalized}"),
+                    target: normalized,
+                    required_api_kind: None,
+                    truncated: false,
+                }));
+            }
         }
-        if trimmed.contains(':') && map.get(normalized.as_str()).is_some() {
-            return Ok(Some(normalized));
+        // Mixin inheritance lookup: e.g. `EventRegistry.RegisterCallback` -> `CallbackRegistryMixin.RegisterCallback`.
+        let mut seen = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        let mut truncated = false;
+        queue.push_back(owner.to_owned());
+        while let Some(current) = queue.pop_front() {
+            if seen.len() >= 16 && !seen.contains(&current) {
+                truncated = true;
+                break;
+            }
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            for id in lookup.outgoing(index, &current) {
+                let edge = &index.edges()[id];
+                if edge.kind != 3 {
+                    continue;
+                }
+                let base = edge.to.as_str();
+                let candidate = format!("{base}.{method}");
+                if has_any_exact(&candidate) {
+                    return Ok(AliasOutcome::Resolved(ResolvedAlias {
+                        note: format!("Resolved inherited method {normalized} -> {candidate}"),
+                        target: candidate,
+                        required_api_kind: None,
+                        truncated,
+                    }));
+                }
+                queue.push_back(base.to_owned());
+            }
         }
+        return Ok(AliasOutcome::None { truncated });
     }
-    Ok(None)
+
+    // Bare native widget aliases (`StatusBar` -> `SimpleStatusBarAPI`) and Blizzard doc names (`SimpleStatusBar` -> `SimpleStatusBarAPI`).
+    if let Some(widget) = widgets::canonical_widget(&normalized)
+        && let Some(&class) = widgets::api_classes(widget).first()
+        && named_rows(index, map, class)
+            .iter()
+            .any(|row| row.api.is_some() && row.kind == "script_object")
+    {
+        return Ok(AliasOutcome::Resolved(ResolvedAlias {
+            note: format!("Resolved widget alias {normalized} -> {class}"),
+            target: class.to_owned(),
+            required_api_kind: None,
+            truncated: false,
+        }));
+    }
+    let api_class = format!("{normalized}API");
+    if widgets::class_widget(&api_class).is_some()
+        && named_rows(index, map, &api_class)
+            .iter()
+            .any(|row| row.api.is_some() && row.kind == "script_object")
+    {
+        return Ok(AliasOutcome::Resolved(ResolvedAlias {
+            note: format!("Resolved widget alias {normalized} -> {api_class}"),
+            target: api_class,
+            required_api_kind: None,
+            truncated: false,
+        }));
+    }
+
+    Ok(AliasOutcome::None { truncated: false })
+}
+
+fn resolve_symbol_alias(
+    index: &SnapshotFile,
+    lookup: &Lookups,
+    map: &fst::Map<&[u8]>,
+    raw: &str,
+    product: Option<ProductId>,
+) -> Result<Option<ResolvedAlias>> {
+    let trimmed = raw.trim();
+    if named_rows(index, map, trimmed)
+        .iter()
+        .any(|r| r.api.is_some())
+        || lookup.has_builtin_api(index, trimmed)
+        || has_exact_declaration(index, map, trimmed, product)
+    {
+        return Ok(None);
+    }
+    match resolve_alias(index, lookup, map, trimmed, product)? {
+        AliasOutcome::Resolved(resolved) => Ok(Some(resolved)),
+        AliasOutcome::MissingMember { .. } | AliasOutcome::None { .. } => Ok(None),
+    }
 }
 
 /// Search exact and prefix FST keys, ranked declaration names, then original text bodies.
@@ -647,20 +928,10 @@ pub fn query(index: &SnapshotFile, request: &Query) -> Result<Page<Hit>> {
     let alias = if request.regex {
         None
     } else {
-        resolve_symbol_alias(index, needle)?
+        resolve_symbol_alias(index, &lookup, &map, needle, None)?
     };
-    let builtins = if request.topic.is_none_or(|t| t == Topic::Api) {
-        lookup.builtin_records(index)
-    } else {
-        &[]
-    };
-    let documented = |name: &str| {
-        request.topic.is_none_or(|t| t == Topic::Api)
-            && named_rows(index, &map, name).iter().any(|r| {
-                Topic::from(&r.topic) == Topic::Api
-                    && index.files()[r.file.to_native() as usize].path != builtins::BUILTIN_PATH
-            })
-    };
+    let include_builtins = request.topic.is_none_or(|t| t == Topic::Api);
+    let documented = |name: &str| include_builtins && has_snapshot_api(index, &map, name);
     for layer in [
         MatchLayer::Exact,
         MatchLayer::Prefix,
@@ -684,10 +955,7 @@ pub fn query(index: &SnapshotFile, request: &Query) -> Result<Page<Hit>> {
                     exact_matched_names.insert(h.name.clone());
                 }
                 let sub = match layer {
-                    MatchLayer::Exact => usize::from(
-                        h.kind == "assignment"
-                            && is_upvalue_cache(index, file as usize, h.line, &h.name),
-                    ),
+                    MatchLayer::Exact => usize::from(is_noise_declaration(index, row, &h.name)),
                     MatchLayer::Prefix => usize::from(!h.name.starts_with(&prefix_dot)),
                     _ => declaration_match_rank(&h.name, needle, &folded),
                 };
@@ -702,8 +970,15 @@ pub fn query(index: &SnapshotFile, request: &Query) -> Result<Page<Hit>> {
         };
         match layer {
             MatchLayer::Exact => {
-                if let Some(alias) = alias.as_deref().filter(|a| *a != needle) {
-                    add_rows(named_rows(index, &map, alias));
+                if let Some(alias) = alias.as_ref().filter(|a| a.target != needle) {
+                    let rows = named_rows(index, &map, &alias.target);
+                    if let Some(kind) = alias.required_api_kind {
+                        for row in rows.iter().filter(|r| r.api.is_some() && r.kind == kind) {
+                            add_rows(std::slice::from_ref(row));
+                        }
+                    } else {
+                        add_rows(rows);
+                    }
                 }
                 add_rows(named_rows(index, &map, needle));
             }
@@ -727,36 +1002,40 @@ pub fn query(index: &SnapshotFile, request: &Query) -> Result<Page<Hit>> {
             }
             MatchLayer::Body => unreachable!(),
         }
-        for record in builtins {
-            let name = &record.name;
-            let sub = match layer {
-                MatchLayer::Exact if name == needle => 0,
-                MatchLayer::Prefix if name != needle && name.starts_with(needle) => 0,
-                MatchLayer::Declaration
-                    if !name.starts_with(needle) && name.to_ascii_lowercase().contains(&folded) =>
-                {
-                    declaration_match_rank(name, needle, &folded)
+        if include_builtins {
+            for record in lookup.builtin_api(index) {
+                let name = &record.name;
+                let sub = match layer {
+                    MatchLayer::Exact if name == needle => 0,
+                    MatchLayer::Prefix if name != needle && name.starts_with(needle) => 0,
+                    MatchLayer::Declaration
+                        if !name.starts_with(needle)
+                            && name.to_ascii_lowercase().contains(&folded) =>
+                    {
+                        declaration_match_rank(name, needle, &folded)
+                    }
+                    _ => continue,
+                };
+                if documented(name) {
+                    continue;
                 }
-                _ => continue,
-            };
-            if documented(name) {
-                continue;
+                if layer == MatchLayer::Exact {
+                    exact_matched_names.insert(name.clone());
+                }
+                let kind = api_kind_str(record.kind);
+                hits.push((
+                    (0, sub, kind_rank(kind), name.len()),
+                    Hit {
+                        name: name.clone(),
+                        path: record.path.clone(),
+                        line: 0,
+                        end_line: 0,
+                        kind: kind.into(),
+                        topic: Topic::Api,
+                        layer,
+                    },
+                ));
             }
-            if layer == MatchLayer::Exact {
-                exact_matched_names.insert(name.clone());
-            }
-            hits.push((
-                (0, sub, 0, name.len()),
-                Hit {
-                    name: name.clone(),
-                    path: record.path.clone(),
-                    line: 0,
-                    end_line: 0,
-                    kind: "function".into(),
-                    topic: Topic::Api,
-                    layer,
-                },
-            ));
         }
         hits.sort_by(|(ka, a), (kb, b)| {
             (ka, &a.name, &a.path, a.line).cmp(&(kb, &b.name, &b.path, b.line))
@@ -894,6 +1173,11 @@ pub fn inspect(index: &SnapshotFile, path: &str, first: usize, last: usize) -> R
     if first == 0 || last < first {
         return Err(input_error("expected a one-based inclusive line range"));
     }
+    if path.trim() == builtins::BUILTIN_PATH {
+        return Err(input_error(
+            "`<builtin>` is a synthetic client catalog, not a source file in the snapshot; query symbols with `source context <Symbol>`",
+        ));
+    }
     let bytes = index
         .file(path)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no source file {path}")))?;
@@ -950,12 +1234,14 @@ pub fn refs(index: &SnapshotFile, request: &RefQuery) -> Result<Page<Relationshi
     }
     let mut page = PageBuilder::new(request.offset, request.limit)?;
     let normalized = raw.replace(':', ".");
-    let alias = resolve_symbol_alias(index, raw)?;
+    let lookup = lookups(index);
+    let map = index.map()?;
+    let alias = resolve_symbol_alias(index, &lookup, &map, raw, request.product)?;
     let mut targets = BTreeSet::new();
     targets.insert(raw.to_owned());
     targets.insert(normalized.clone());
     if let Some(ref resolved) = alias {
-        targets.insert(resolved.clone());
+        targets.insert(resolved.target.clone());
     }
     let edges = index.edges();
     let mut collected: Vec<(usize, Relationship)> = Vec::new();
@@ -977,7 +1263,6 @@ pub fn refs(index: &SnapshotFile, request: &RefQuery) -> Result<Page<Relationshi
         }
         Ok(())
     };
-    let lookup = lookups(index);
     let mut ids = Vec::new();
     for target in &targets {
         if request.direction != Direction::Outgoing {
@@ -1017,7 +1302,61 @@ pub fn refs(index: &SnapshotFile, request: &RefQuery) -> Result<Page<Relationshi
             break;
         }
     }
-    Ok(page.finish(index))
+    let mut finished = page.finish(index);
+    if finished.items.is_empty() && request.offset == 0 {
+        let resolved_name = alias
+            .as_ref()
+            .map_or(normalized.as_str(), |resolved| resolved.target.as_str());
+        let rows: Vec<_> = named_rows(index, &map, resolved_name)
+            .iter()
+            .filter(|r| row_matches_product_flavor(index, r, request.product))
+            .collect();
+        let non_edge_kind = rows
+            .iter()
+            .filter(|r| {
+                r.api.is_some()
+                    && matches!(
+                        r.kind.as_str(),
+                        "structure" | "enumeration" | "constants" | "callback" | "predicate"
+                    )
+            })
+            .map(|r| r.kind.as_str())
+            .next()
+            .or_else(|| {
+                lookup
+                    .builtin_typedefs()
+                    .iter()
+                    .any(|r| r.name == resolved_name)
+                    .then_some("builtin structure")
+            });
+        let has_graph_symbol = rows.iter().any(|r| {
+            !matches!(
+                r.kind.as_str(),
+                "structure" | "enumeration" | "constants" | "callback" | "predicate"
+            ) && !is_noise_declaration(index, r, resolved_name)
+        }) || lookup
+            .builtin_records(index)
+            .iter()
+            .any(|r| r.name == resolved_name);
+        if let Some(kind) = non_edge_kind
+            && !has_graph_symbol
+        {
+            finished.notes.push(format!(
+                "`{resolved_name}` is a documented {kind}; `source refs` tracks calls, event registrations, hooks, and mixin/template inheritance, not type or enum value reads. Use `lycheedev source query {raw}` for text references."
+            ));
+        } else if !has_graph_symbol && non_edge_kind.is_none() {
+            if let Some(replacement) = builtins::removed_global_replacement(&normalized) {
+                finished.notes.push(format!(
+                    "{normalized} was removed in modern clients; use {replacement}"
+                ));
+            } else {
+                finished.notes.push(format!(
+                    "No symbol `{raw}` found in this snapshot or builtin catalog."
+                ));
+            }
+        }
+    }
+    Ok(finished)
 }
 
 /// Emit virtual Blizzard declarations as a standalone IDE file.
