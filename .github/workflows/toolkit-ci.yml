@@ -2,9 +2,12 @@ name: toolkit ci (windows)
 
 # Ultra-fast, Windows-only pure-Rust CI for Lychee Dev Toolkit.
 # - All jobs run natively on windows-2025 (the sole shipped platform).
-# - Zero serial change-detection VM: lint, test, and formal launch in parallel at T=0.
-# - Windows Defender exclusions, CARGO_INCREMENTAL=0, -C debuginfo=0, cargo-nextest,
-#   and per-job Swatinem/rust-cache maximize throughput and cache hit speed.
+# - Zero serial change-detection VM: lint, test-workspace, test-minimal, and
+#   formal all launch in parallel at T=0.
+# - Uses pre-installed Windows Rust toolchain (saves ~45s/job), LLVM lld-link
+#   when present, CARGO_PROFILE_DEV_DEBUG=0 / CARGO_PROFILE_TEST_DEBUG=0 (no
+#   PDB bloat), Windows Defender exclusions, cargo-nextest, and isolated
+#   Swatinem/rust-cache prefixes per job.
 # - Reusable via workflow_call for toolkit-release.yml.
 
 on:
@@ -26,6 +29,8 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
   CARGO_NET_RETRY: 5
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   lint:
@@ -34,23 +39,20 @@ jobs:
     defaults:
       run:
         shell: pwsh
-    env:
-      RUSTFLAGS: -C debuginfo=0
     steps:
-      - name: Exclude build paths from Windows Defender
+      - name: Configure fast Windows build environment
         run: |
           try {
             Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
           } catch {}
+          rustc --version
+          cargo clippy --version
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: win-clippy-v1
+          prefix-key: win-clippy-v2
           cache-on-failure: true
       - name: Version authority & npm launcher contract
         run: |
@@ -69,24 +71,26 @@ jobs:
       - name: Clippy CLI (--no-default-features)
         run: cargo clippy -p lychee-cli --no-default-features --all-targets -- -D warnings
 
-  test:
+  test-workspace:
     name: test workspace & lua 5.1 (windows)
     runs-on: windows-2025
     defaults:
       run:
         shell: pwsh
-    env:
-      RUSTFLAGS: -C debuginfo=0
     steps:
-      - name: Exclude build paths from Windows Defender
+      - name: Configure fast Windows build environment
         run: |
           try {
             Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo", 'C:\lua51' -ErrorAction SilentlyContinue
           } catch {}
+          if (Test-Path 'C:\Program Files\LLVM\bin\lld-link.exe') {
+            'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=C:\Program Files\LLVM\bin\lld-link.exe' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "[FAST] Using lld-link.exe"
+          }
+          rustc --version
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
-      - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@nextest
       - name: Cache Lua 5.1.5 Windows binary
         id: cache-lua
@@ -125,14 +129,40 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: win-nextest-v1
+          prefix-key: win-nextest-ws-v2
           cache-on-failure: true
       - name: Run workspace tests (cargo-nextest)
         run: cargo nextest run --workspace --no-fail-fast
-      - name: Run CLI --no-default-features tests (cargo-nextest)
-        run: cargo nextest run -p lychee-cli --no-default-features --no-fail-fast
       - name: Run workspace doc-tests
         run: cargo test --workspace --doc
+
+  test-minimal:
+    name: test CLI --no-default-features (windows)
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure fast Windows build environment
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+          } catch {}
+          if (Test-Path 'C:\Program Files\LLVM\bin\lld-link.exe') {
+            'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=C:\Program Files\LLVM\bin\lld-link.exe' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "[FAST] Using lld-link.exe"
+          }
+          rustc --version
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: win-nextest-min-v2
+          cache-on-failure: true
+      - name: Run CLI --no-default-features tests (cargo-nextest)
+        run: cargo nextest run -p lychee-cli --no-default-features --no-fail-fast
 
   formal:
     name: TLA+ formal proofs (windows)
@@ -172,18 +202,22 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Exclude build paths from Windows Defender
+      - name: Configure fast Windows build environment
         run: |
           try {
             Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
           } catch {}
+          if (Test-Path 'C:\Program Files\LLVM\bin\lld-link.exe') {
+            'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=C:\Program Files\LLVM\bin\lld-link.exe' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "[FAST] Using lld-link.exe"
+          }
+          rustc --version
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
-      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: win-release-${{ github.event_name == 'workflow_call' && 'fat' || 'thin' }}-v1
+          prefix-key: win-release-${{ github.event_name == 'workflow_call' && 'fat' || 'thin' }}-v2
           cache-on-failure: true
       - name: Build single-file release binary
         env:
@@ -214,7 +248,7 @@ jobs:
 
   ci-required:
     name: ci-required
-    needs: [lint, test, formal, release-smoke]
+    needs: [lint, test-workspace, test-minimal, formal, release-smoke]
     if: always()
     runs-on: windows-2025
     defaults:
@@ -225,9 +259,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $results = @{
-            lint   = '${{ needs.lint.result }}'
-            test   = '${{ needs.test.result }}'
-            formal = '${{ needs.formal.result }}'
+            lint             = '${{ needs.lint.result }}'
+            'test-workspace' = '${{ needs.test-workspace.result }}'
+            'test-minimal'   = '${{ needs.test-minimal.result }}'
+            formal           = '${{ needs.formal.result }}'
           }
           foreach ($k in $results.Keys) {
             if ($results[$k] -ne 'success') {
