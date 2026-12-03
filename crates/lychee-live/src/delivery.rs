@@ -347,6 +347,19 @@ impl InstallationLease<'_> {
         Ok(())
     }
 
+    pub(crate) fn retire_orphans(&self, connection: &Connection) -> io::Result<()> {
+        for index in self.install.slots()?.occupied {
+            let path = self.install.slot_root(index).join("Payload.lua");
+            let prefix = crate::protocol::slot_owner_prefix(connection, index);
+            if let Some(bytes) = read_bounded(&path, 4 * crate::protocol::MAX_CODE + 4096)?
+                && bytes.starts_with(prefix.as_bytes())
+            {
+                atomic_write(&path, INERT)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn publish(&self, envelope: &SlotEnvelope, bytes: &[u8]) -> io::Result<()> {
         atomic_write(
             &self.install.slot_root(envelope.index).join("Payload.lua"),

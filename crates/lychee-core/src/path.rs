@@ -133,7 +133,7 @@ pub fn canonical_install_hash(path: &Path) -> io::Result<String> {
 
 fn install_hash(resolved: &Path) -> String {
     #[cfg(not(windows))]
-    let key = resolved.to_string_lossy();
+    let bytes = resolved.as_os_str().as_encoded_bytes();
     #[cfg(windows)]
     let key = {
         let mut key = display_path(resolved).replace('\\', "/").to_lowercase();
@@ -142,7 +142,9 @@ fn install_hash(resolved: &Path) -> String {
         }
         key
     };
-    blake3::hash(key.as_bytes()).to_hex()[..32].to_owned()
+    #[cfg(windows)]
+    let bytes = key.as_bytes();
+    blake3::hash(bytes).to_hex()[..32].to_owned()
 }
 
 /// Require independent cache and durable state directory trees.
@@ -349,7 +351,18 @@ fn validate_windows_path(path: &Path) -> Result<(), PathSafetyError> {
 #[cfg(windows)]
 fn valid_windows_name(name: &OsStr) -> bool {
     let bytes = name.as_encoded_bytes();
+    let stem = bytes.split(|&b| b == b'.').next().unwrap_or_default();
+    let stem = stem.trim_ascii_end();
+    let device = [b"CON", b"PRN", b"AUX", b"NUL"]
+        .iter()
+        .any(|name| stem.eq_ignore_ascii_case(*name))
+        || stem.split_at_checked(3).is_some_and(|(prefix, suffix)| {
+            (prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
+                && (matches!(suffix, [b'1'..=b'9'])
+                    || matches!(std::str::from_utf8(suffix), Ok("¹" | "²" | "³")))
+        });
     !bytes.is_empty()
+        && !device
         && !matches!(bytes.last(), Some(b'.' | b' '))
         && !bytes
             .iter()

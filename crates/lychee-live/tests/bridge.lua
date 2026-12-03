@@ -273,12 +273,55 @@ ns.Compat.EnsureInputSlotEnabled = function(name)
     end
     return false
 end
-ns.Compat.SaveInputSlots = function() saves = saves + 1; return true end
+ns.Compat.SaveInputSlots = function()
+    saves = saves + 1
+    if saves == 1 then return nil,"slot_enable_save_failed" end
+    return true
+end
 loadAddon("Bridge/SlotRuntime")
 assert(ns.SlotRuntime.Start())
 assert(not ns.SlotRuntime.SlotReloadRequired() and saves == 0)
 -- Simulate player manually disabling the next slot mid-session.
 slotEnabled["Lychee Dev Slot 01"] = false
-assert(type(ns.SlotRuntime.CheckNextSlot) == "function")
-assert(not ns.SlotRuntime.CheckNextSlot())
-assert(slotEnabled["Lychee Dev Slot 01"] == true and saves == 1 and ns.SlotRuntime.SlotReloadRequired())
+local getMetadata = ns.Compat.GetAddOnMetadata
+ns.Compat.GetAddOnMetadata = function() return nil end
+local ready, reason = ns.SlotRuntime.CheckNextSlot()
+assert(not ready and reason == "slot_inventory_incomplete")
+assert(not slotEnabled["Lychee Dev Slot 01"] and saves == 0)
+ns.Compat.GetAddOnMetadata = getMetadata
+
+-- Drive two real sampler ticks. The failed save must block INPUT even though
+-- the game already considers the slot enabled on the second tick.
+local scripts = {}
+_G.CreateFrame = function()
+    return setmetatable({
+        SetScript=function(_, name, callback) scripts[name]=callback end,
+        GetScript=function(_, name) return scripts[name] end,
+    }, {__index=function() return function() end end})
+end
+ns.FocusBindings=nil
+ns.Compat.InWorld=function() return true end
+ns.ReceiverBindings.Current=function()return {wake="ALT-CTRL-F12",reload="ALT-CTRL-F11"}end
+loadAddon("Bridge/InputState")
+ns.InputState.Start(provider, ns.Mailbox)
+assert(slotEnabled["Lychee Dev Slot 01"] and saves==1)
+assert(ns.Mailbox.input:find('"inputBlocked":true',1,true))
+assert(ns.Mailbox.input:find('"reason":"slot_enable_save_failed"',1,true))
+scripts.OnUpdate(nil,0.2)
+assert(saves==2 and ns.SlotRuntime.SlotReloadRequired())
+assert(ns.Mailbox.input:find('"slotReloadRequired":true',1,true))
+
+-- A save failure during startup must still install the sampler that retries it.
+ns.InputState.Stop()
+loadAddon("Bridge/SlotRuntime")
+slotEnabled["Lychee Dev Slot 02"]=false
+local canSave=false
+ns.Compat.SaveInputSlots=function()
+    if canSave then return true end
+    return nil,"slot_enable_save_failed"
+end
+assert(ns.SlotRuntime.Start())
+assert(ns.Mailbox.input:find('"reason":"slot_enable_save_failed"',1,true))
+canSave=true
+scripts.OnUpdate(nil,0.2)
+assert(ns.Mailbox.input:find('"slotReloadRequired":true',1,true))

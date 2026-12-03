@@ -97,21 +97,17 @@ local function EnsureDriver()
 
     driver = CreateFrame("Frame")
     driver:SetScript("OnEvent", function(_, event, ...)
-        AddRecord(event, ...)
+        if running and not ns.IsCombatBlocked() then AddRecord(event, ...) end
     end)
     return driver
 end
 
--- Registered once on the first Start so a session that never monitors never
--- creates the combat shutdown driver frame.
 local function EnsureCombatShutdown()
     if combatShutdownRegistered then
         return
     end
+    ns.Safety.RegisterCombatShutdown(monitor.Stop)
     combatShutdownRegistered = true
-    if type(ns.RegisterCombatShutdown) == "function" then
-        ns.RegisterCombatShutdown(monitor.Stop)
-    end
 end
 
 function monitor.Start(eventNames, callback)
@@ -136,11 +132,7 @@ function monitor.Start(eventNames, callback)
     end
 
     local eventDriver = EnsureDriver()
-    eventDriver:UnregisterAllEvents()
-    running = false
-    activeEventCount = 0
-    monitoringAllEvents = false
-    changedCallback = nil
+    monitor.Stop()
 
     if uniqueNames.ALL then
         local succeeded = pcall(eventDriver.RegisterAllEvents, eventDriver)
@@ -177,6 +169,10 @@ function monitor.Start(eventNames, callback)
 end
 
 function monitor.Stop()
+    if combatShutdownRegistered then
+        ns.Safety.UnregisterCombatShutdown(monitor.Stop)
+        combatShutdownRegistered = false
+    end
     if driver then
         driver:UnregisterAllEvents()
     end

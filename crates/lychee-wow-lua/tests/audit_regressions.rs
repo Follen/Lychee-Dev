@@ -5,7 +5,7 @@ use lychee_wow_lua::{
     analyzer::{Confidence, LuaUnit, RelationshipKind, WowLuaAnalyzer, scan_lua},
     api_doc::{export_api_definitions, extract_api},
     encoding::Document,
-    flow::{FindingKind, ValueState, analyze_flow},
+    flow::{FindingKind, FlowOptions, FlowReport, ValueState, analyze_flow, analyze_flow_with},
     toc::{LoadContext, LoadStatus, load_closure, parse_toc},
     xml::parse_xml,
 };
@@ -18,7 +18,11 @@ fn xml(text: &str) -> lychee_wow_lua::xml::XmlDocument {
     parse_xml(&document(text))
 }
 
-fn flow(text: &str) -> lychee_wow_lua::flow::FlowReport {
+fn flow(text: &str) -> FlowReport {
+    flow_with(text, &FlowOptions::default())
+}
+
+fn flow_with(text: &str, options: &FlowOptions) -> FlowReport {
     let metadata = document(
         r#"APIDocumentation:AddDocumentationTable({
             Predicates = {{ Name="SecretWhenInCombat", Type="Secret" }},
@@ -30,10 +34,170 @@ fn flow(text: &str) -> lychee_wow_lua::flow::FlowReport {
             },
         })"#,
     );
-    analyze_flow(
+    analyze_flow_with(
         &[LuaUnit::file("addon.lua".into(), text.as_bytes().to_vec())],
         &extract_api("api.lua", &metadata).records,
+        options,
     )
+}
+
+fn finding_lines(report: &FlowReport, kind: FindingKind, state: ValueState) -> Vec<usize> {
+    report
+        .findings
+        .iter()
+        .filter(|finding| finding.kind == kind && finding.state == state)
+        .map(|finding| finding.location.line)
+        .collect()
+}
+
+#[test]
+fn positional_insert_shifts_integer_slots() {
+    let report = flow(
+        "local t = {0, Source(), 0}
+table.insert(t, 1, 7)
+Sink(t[1])
+Sink(t[2])
+Sink(t[3])
+Sink(t[4])",
+    );
+    assert_eq!(
+        finding_lines(&report, FindingKind::SecretArgument, ValueState::Secret),
+        [5],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn positional_insert_at_parameter_preserves_a_shifted_secret() {
+    let report = flow(
+        "local t = {0, Source()}
+local function insert(pos) tinsert(t, pos, 7) end
+insert(index)
+Sink(t[2])
+Sink(t[3])
+Sink(t.label)",
+    );
+    assert_eq!(
+        finding_lines(&report, FindingKind::SecretArgument, ValueState::Secret),
+        [4, 5],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn sort_checks_default_comparisons_and_permutes_elements_with_either_comparator() {
+    let report = flow_with(
+        "local t = {0, Source(), label=0}
+table.sort(t)
+Sink(t[1])
+Sink(t.label)
+local u = {Source(), 0}
+sort(u, function(a, b) return false end)
+Sink(u[2])
+local v = {0, 1, label=Source()}
+sort(v)
+local w = {0, (External())}
+table.sort(w)
+Sink(w[1])
+local x = {0}
+tinsert(x, Source())
+sort(x)",
+        &FlowOptions {
+            include_unknown: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        finding_lines(&report, FindingKind::SecretOperation, ValueState::Secret),
+        [2, 15],
+        "{report:#?}"
+    );
+    assert_eq!(
+        finding_lines(&report, FindingKind::SecretOperation, ValueState::Unknown),
+        [11],
+        "{report:#?}"
+    );
+    assert_eq!(
+        finding_lines(&report, FindingKind::SecretArgument, ValueState::Secret),
+        [3, 7],
+        "{report:#?}"
+    );
+    assert_eq!(
+        finding_lines(&report, FindingKind::SecretArgument, ValueState::Unknown),
+        [12],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn aliased_metatable_marks_each_possible_table_opaque() {
+    let report = flow_with(
+        "local a, b, other = {}, {}, {}
+local t = cond and a or b
+setmetatable(t, {})
+Sink(a.field)
+Sink(b.field)
+Sink(other.field)",
+        &FlowOptions {
+            include_unknown: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        finding_lines(&report, FindingKind::SecretArgument, ValueState::Unknown),
+        [4, 5],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn dynamic_global_index_reports_boundary_and_propagates_unknown() {
+    let report = flow_with(
+        "local globals = _G
+Sink(globals[k])
+Sink(globals.known)
+globals.hidden = Source()
+Sink(globals[k])",
+        &FlowOptions {
+            include_unknown: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        finding_lines(&report, FindingKind::Boundary, ValueState::Unknown),
+        [2, 5],
+        "{report:#?}"
+    );
+    assert_eq!(
+        finding_lines(&report, FindingKind::SecretArgument, ValueState::Unknown),
+        [2],
+        "{report:#?}"
+    );
+    assert_eq!(
+        finding_lines(&report, FindingKind::SecretArgument, ValueState::Secret),
+        [5],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn secret_index_operands_and_numeric_for_bounds_are_restricted() {
+    let report = flow(
+        "local t, secret = {}, secretwrap({})
+secret[1] = 'clean'
+local v = t[Source()]
+t[Source()] = 'clean'
+for i = 1, Source() do end
+for i = Source(), 10 do end
+for i = 1, 10, Source() do end
+t[1] = Source()
+for i = 1, 10, 2 do end",
+    );
+    assert_eq!(
+        finding_lines(&report, FindingKind::SecretOperation, ValueState::Secret),
+        [2, 3, 4, 5, 6, 7],
+        "{report:#?}"
+    );
 }
 
 #[test]
@@ -1545,4 +1709,298 @@ fn large_event_registrations_isolate_secret_and_regen_events_from_clean_events()
             .any(|f| f.kind == FindingKind::SecretOperation && f.state == ValueState::Secret),
         "unguarded secret event among >12 registrations must still emit SecretOperation: {bad_report:#?}"
     );
+}
+
+#[test]
+fn alternative_tables_and_key_types_preserve_secrets() {
+    for lua in [
+        "local t; if flag then t={v=Source()} else t={v=0} end; Sink(t.v)",
+        "local t={}; if flag then t.ready=true end; if not t.ready then Sink(Source()) end",
+        "if flag then ready=true end; if not ready then Sink(Source()) end",
+        "local function f() if flag then return true end end; if not f() then Sink(Source()) end",
+        "local t={ [1]=Source(), ['1']=0 }; Sink(t[1])",
+        "local x; local function key() x=Source(); return 'v' end; local t={[key()]=0}; Sink(x)",
+        "local t={v=0}; t[unknown]=Source(); Sink(t.v)",
+        "local t={v=Source()}; Sink(t[unknown])",
+        "local t={}; t.v=Source(); Sink(scrubsecretvalues(t).v)",
+        "_G.x=Source(); Sink(x)",
+        "x=Source(); local x=0; Sink(_G.x)",
+        "local Source=function() return 0 end; local f=_G.Source; Sink(f())",
+        "local t={['1']=Source(),[1]=0}; if not issecretvalue(t[1]) then Sink(t['1']) end",
+        "local x; repeat x=Source(); do break end; x=0 until true; Sink(x)",
+        "local x; repeat if flag then x=Source(); break end; x=0 until true; Sink(x)",
+        "local x=0; local function change() x=Source(); return true end; if canaccessallvalues(x, change()) then Sink(x) end",
+        "local x=0; local function change() x=Source(); return true end; local y=(not issecretvalue(x) and change()) and Sink(x)",
+    ] {
+        let report = flow(lua);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::SecretArgument && f.state == ValueState::Secret),
+            "{lua}: {report:#?}"
+        );
+    }
+}
+
+#[test]
+fn unrelated_fields_slots_and_unreachable_sinks_remain_clean() {
+    for code in [
+        "local t={['1']=Source(),[1]=0}; Sink(t[1])",
+        "local t={a=Source(), b=0}; t[unknown]=0; Sink(t.b)",
+        "local x=Source(); while true do x=0; do break end; Sink(Source()) end; Sink(x)",
+        "local t={Source(), 0}; Sink(table.remove(t))",
+        "local x,y=tostringall(0,Source()); Sink(x)",
+        "local x,y=unpack({0,Source()}); Sink(x)",
+        "local t={Source()}; local key=next(t); Sink(key)",
+        "local _G={}; _G.x=Source(); Sink(x)",
+    ] {
+        let report = flow(code);
+        assert!(report.findings.is_empty(), "{code}: {report:#?}");
+    }
+}
+
+#[test]
+fn builtin_results_keep_lua_slot_positions() {
+    for lua in [
+        "local x=select(2,0,Source()); Sink(x)",
+        "local x=select(-1,0,Source()); Sink(x)",
+        "local x=select(k,0,Source()); Sink(x)",
+        "local t={Source()}; Sink(table.remove(t))",
+        "local t={Source(), 0}; table.remove(t); Sink(table.remove(t))",
+        "local t; if flag then t={Source()} else t={0,0} end; Sink(table.remove(t))",
+        "local t={v=Source()}; local _,x=next(t); Sink(x)",
+        "local t={}; table.insert(t,Source()); local _,_,_,_,x=unpack(t); Sink(x)",
+        "local _,x=tostringall(0,Source()); Sink(x)",
+    ] {
+        let report = flow(lua);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::SecretArgument && f.state == ValueState::Secret),
+            "{lua}: {report:#?}"
+        );
+    }
+}
+
+#[test]
+fn deferred_callbacks_share_captures_globals_and_namespace_in_either_order() {
+    let metadata = extract_api(
+        "api.lua",
+        &document(
+            r#"APIDocumentation:AddDocumentationTable({Functions={{Name="Sink",Type="Function",SecretArguments="NotAllowed"},{Name="Source",Type="Function",SecretReturns=true}}})"#,
+        ),
+    );
+    for root in ["x", "Global", "ns.x"] {
+        for read_first in [false, true] {
+            let write = format!("C_Timer.After(1,function() {root}=Source() end)");
+            let read = format!("C_Timer.After(1,function() Sink({root}) end)");
+            let pair = if read_first {
+                [read, write]
+            } else {
+                [write, read]
+            };
+            let mut unit = LuaUnit::file(
+                "Addon.lua".into(),
+                format!("local _,ns=...; local x; {}", pair.join(";")).into_bytes(),
+            );
+            unit.namespace = Some("Addon".into());
+            let report = analyze_flow(&[unit], &metadata.records);
+            assert!(report.findings.iter().any(|f| f.kind==FindingKind::SecretArgument && f.state==ValueState::Secret), "{root}, read_first={read_first}: {report:#?}");
+        }
+    }
+}
+
+#[test]
+fn opaque_calls_fill_every_requested_slot_and_record_the_boundary() {
+    use lychee_wow_lua::flow::{FlowOptions, analyze_flow_with};
+    let metadata = extract_api(
+        "api.lua",
+        &document(
+            r#"APIDocumentation:AddDocumentationTable({Functions={{Name="Check",Type="Function",SecretArguments="NotAllowed"},{Name="Cast",Type="Function",SecretWhenUnitSpellCastRestricted=true,Arguments={{Name="unit",Type="UnitToken"}}}}})"#,
+        ),
+    );
+    for call in ["external:Read()", "pcall(S)"] {
+        let unit = LuaUnit::file(
+            "probe.lua".into(),
+            format!("local a,b,c,d,e={call}; Check(a,b,c,d,e)").into_bytes(),
+        );
+        let r = analyze_flow_with(
+            &[unit],
+            &metadata.records,
+            &FlowOptions {
+                include_unknown: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            r.findings.iter().any(|f| f.kind == FindingKind::Boundary),
+            "{call}: {r:#?}"
+        );
+        assert_eq!(
+            r.findings
+                .iter()
+                .filter(|f| f.kind == FindingKind::SecretArgument && f.state == ValueState::Unknown)
+                .count(),
+            5,
+            "{call}: {r:#?}"
+        );
+    }
+    let r = analyze_flow_with(
+        &[LuaUnit::file(
+            "probe.lua".into(),
+            b"Cast('player')".to_vec(),
+        )],
+        &metadata.records,
+        &FlowOptions {
+            include_unknown: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        r.findings.iter().any(|f| f.kind == FindingKind::Boundary
+            && f.subject.contains("SecretWhenUnitSpellCastRestricted")),
+        "{r:#?}"
+    );
+    assert!(flow("local =").limited);
+}
+
+#[test]
+fn game_loads_skip_glue_manifests_at_every_depth() {
+    let docs = BTreeMap::from([
+        (
+            "Glue/Glue.toc".into(),
+            document("## AllowLoad: Glue\ncode.lua"),
+        ),
+        ("Glue/code.lua".into(), document("error()")),
+        ("Game/Game.toc".into(), document("## Dependencies: Glue")),
+    ]);
+    let ctx = LoadContext::from(ProductId::Retail);
+    for root in ["Glue/Glue.toc", "Game/Game.toc"] {
+        let closure = load_closure(root, &docs, &ctx);
+        assert!(closure.steps.is_empty());
+        assert!(!closure.files.iter().any(|f| f.starts_with("Glue/")));
+        assert!(
+            closure
+                .trace
+                .iter()
+                .any(|e| e.target == "Glue/Glue.toc" && e.status == LoadStatus::Excluded)
+        );
+    }
+}
+
+#[test]
+fn inline_script_order_and_decoded_carriage_returns_preserve_source_lines() {
+    let parsed = xml(
+        "<Ui>\n<Script file='a.lua'/><Script>x()&#13;y()&#13;&#10;z()\nq()</Script><Script file='b.lua'/>\n</Ui>",
+    );
+    use lychee_wow_lua::xml::XmlStep;
+    assert!(parsed.errors.is_empty());
+    assert_eq!(
+        parsed.order,
+        [XmlStep::Load(0), XmlStep::Inline(0), XmlStep::Load(1)]
+    );
+    assert_eq!(parsed.scripts[0].code, "x()\ry()\r\nz()\nq()");
+    assert_eq!(parsed.scripts[0].line_map, [2, 2, 2, 3]);
+    assert!(
+        xml("<?xml version='1.0'?>\n<?xml version='1.0'?>\n<Ui/>")
+            .errors
+            .iter()
+            .any(|err| err.line == 2)
+    );
+}
+
+#[test]
+fn explicit_sequence_indices_keep_record_and_variadic_parameter_order() {
+    let api = extract_api(
+        "Api.lua",
+        &document(
+            r#"APIDocumentation:AddDocumentationTable({Functions={
+        [2]={Name="Last",Type="Function"},[1]={Name="Variadic",Type="Function",
+            Arguments={[2]={Name="...",Type="string"}, {Name="first",Type="number"}},
+            Documentation={[1]="description"}}
+    }})"#,
+        ),
+    );
+    assert!(api.issues.is_empty(), "{api:?}");
+    assert_eq!(
+        api.records
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Variadic", "Last"]
+    );
+    assert_eq!(api.records[0].documentation, ["description"]);
+    let defs = export_api_definitions(&api.records);
+    assert!(
+        defs.contains("function Variadic(first, ...) end") && defs.contains("---@param ... string"),
+        "{defs}"
+    );
+}
+
+#[test]
+fn load_order_tracks_same_line_and_both_for_loop_forms() {
+    use lychee_wow_lua::analyzer::check_load_order;
+    for code in [
+        "F(); function F() end",
+        "F=F()",
+        "for i=1,F() do end; function F() end",
+        "for i=1,2 do F() end; function F() end",
+        "for k in F() do end; function F() end",
+        "for k in pairs({}) do F() end; function F() end",
+    ] {
+        let issues =
+            check_load_order(&[LuaUnit::file("test.lua".into(), code.as_bytes().to_vec())]);
+        assert_eq!(issues.len(), 1, "{code}: {issues:?}");
+        assert!(issues[0].detail.contains("F called before definition"));
+    }
+    assert!(
+        check_load_order(&[LuaUnit::file(
+            "test.lua".into(),
+            b"function F() end; F()".to_vec()
+        )])
+        .is_empty()
+    );
+}
+
+#[test]
+fn load_order_checks_loop_bodies_and_only_keeps_definite_writes() {
+    use lychee_wow_lua::analyzer::check_load_order;
+    for (code, expected) in [
+        (
+            "for i = 1, 0 do\n use(ns.x)\n ns.x = 1\n use(ns.x)\nend\nuse(ns.x)",
+            vec![3, 7],
+        ),
+        (
+            "for k in pairs({}) do\n ns.x = k\n use(ns.x)\nend\nuse(ns.x)",
+            vec![6],
+        ),
+        (
+            "while ns.x do\n use(ns.x)\n ns.x = 1\n use(ns.x)\nend\nuse(ns.x)",
+            vec![2, 3, 7],
+        ),
+        ("while true do\n use(ns.x)\n break\nend\nns.x = 1", vec![3]),
+        (
+            "repeat\n use(ns.x)\n ns.x = 1\nuntil ns.x\nuse(ns.x)",
+            vec![3],
+        ),
+        ("ns.x = 1\nwhile flag do use(ns.x) end\nuse(ns.x)", vec![]),
+        (
+            "repeat\n for k in pairs({}) do ns.x = k end\nuntil ns.x\nns.x = 1",
+            vec![4],
+        ),
+    ] {
+        let mut unit = LuaUnit::file(
+            "main.lua".into(),
+            format!("local _, ns = ...\n{code}").into_bytes(),
+        );
+        unit.namespace = Some("Addon".into());
+        let issues = check_load_order(&[unit]);
+        assert_eq!(
+            issues.iter().map(|issue| issue.line).collect::<Vec<_>>(),
+            expected,
+            "{code}: {issues:?}"
+        );
+    }
 }

@@ -452,14 +452,24 @@ function Exports.Add(kind, title, content, metadata, options)
         return nil, ns.L.EXPORT_EMPTY
     end
 
-    local timestamp = time()
-    local id = AllocateTicket(root, timestamp)
-    local entry = CreateExportRecord(id, kind, title, content, timestamp, metadata, options)
-    local entryBytes = GetExportEntryBytes(entry)
+    local entryBytes = #content
     if entryBytes > MAX_EXPORT_BYTES then
         return nil, ns.L.EXPORT_TOO_LARGE
     end
+    if protectedExportCount >= MAX_EXPORT_RECORDS then
+        return nil, ns.L.EXPORT_QUEUE_FULL
+    end
+    if exportBytes + entryBytes > MAX_EXPORT_BYTES then
+        local required = entryBytes
+        for protectedId in pairs(protectedExports) do
+            required = required + GetExportEntryBytes(root.exports.records[protectedId])
+        end
+        if required > MAX_EXPORT_BYTES then return nil, ns.L.EXPORT_QUEUE_FULL end
+    end
 
+    local timestamp = time()
+    local id = AllocateTicket(root, timestamp)
+    local entry = CreateExportRecord(id, kind, title, content, timestamp, metadata, options)
     root.exports.records[id] = entry
     table.insert(root.exports.order, 1, id)
     exportBytes = exportBytes + entryBytes

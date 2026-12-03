@@ -221,14 +221,15 @@ fn build(input: BuildInput, _session: &mut cache::CacheRead) -> Result<BuildOutp
             .commit
             .ok_or_else(|| CliError::args("select --product, --ref or --commit"))?
     };
-    let mut tree = store.read(&GitSelection::Commit(commit.clone()))?;
+    let mut tree = store.read(&GitSelection::Commit(commit))?;
     let product = resolved_product.and_then(|c| c.product);
     tree.product = product;
     Snapshot::from_tree(tree)?.publish(&output)?;
+    let archive = SnapshotFile::open(&output)?;
     Ok(BuildOutput {
-        coverage: SnapshotFile::open(&output)?.coverage(),
+        coverage: archive.coverage(),
         output: clean_path(&output),
-        commit,
+        commit: archive.commit().to_owned(),
         product,
     })
 }
@@ -736,12 +737,14 @@ fn validate(input: ValidateInput, session: &mut cache::CacheRead) -> Result<Vali
         .canonicalize()
         .ok()
         .and_then(|path| cache::find_build_info_root(&path));
-    let text_locale = spec.zip(client_root.as_deref()).and_then(|(channel, root)| {
-        lychee_data::casc::Local::open(root, channel.cdn)
-            .ok()
-            .and_then(|local| local.info().default_locale)
-            .map(|locale| locale.as_str().to_owned())
-    });
+    let text_locale = spec
+        .zip(client_root.as_deref())
+        .and_then(|(channel, root)| {
+            lychee_data::casc::Local::open(root, channel.cdn)
+                .ok()
+                .and_then(|local| local.info().default_locale)
+                .map(|locale| locale.as_str().to_owned())
+        });
     let global_strings = spec
         .zip(client_root.as_deref())
         .and_then(|(channel, root)| {

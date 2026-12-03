@@ -107,7 +107,7 @@ ns.SlotProtocol={Count=LIMIT,Schema=SCHEMA,Create=function(adapter)
         if ok then report.result=value else report.error=value end
         local text=adapter.encode(report,524288)
         if not text then
-            ok=false;text=assert(adapter.encode({ok=false,error="report_encoding_failed"},4096))
+            ok=false;text=assert(adapter.encode({ok=false,error="report_encoding_failed",resourcesReleased=clean},4096))
         end
         local ticket=op.envelope.ticket
         if #bodyOrder==RING then removeBody(bodyOrder[1]) end
@@ -123,7 +123,7 @@ ns.SlotProtocol={Count=LIMIT,Schema=SCHEMA,Create=function(adapter)
             op.state=report.resourcesReleased and "released" or "cleanup_failed"
             pcall(adapter.observe,op)
         end
-        if adapter.activity then adapter.activity("idle",ticket) end
+        if adapter.activity then pcall(adapter.activity,"idle",ticket) end
         api.Describe()
     end
     local function reject(reason,index)
@@ -186,10 +186,18 @@ ns.SlotProtocol={Count=LIMIT,Schema=SCHEMA,Create=function(adapter)
         local op={envelope={ticket=ticket,nonce=ticket,index=index,codeBytes=#e.code,
             codeChecksum=wire.Checksum(e.code)},state="running"}
         active=op
-        if adapter.releaseInput then adapter.releaseInput() end
-        publish(ticket,"running")
-        api.Describe()
-        if adapter.activity then adapter.activity("running",ticket) end
+        local inputReleased=false
+        local ready=pcall(function()
+            if adapter.releaseInput then adapter.releaseInput() end
+            inputReleased=true
+            publish(ticket,"running")
+            api.Describe()
+            if adapter.activity then adapter.activity("running",ticket) end
+        end)
+        if not ready then
+            finish(op,false,"probe_setup_failed",{resourcesReleased=inputReleased})
+            return receipts[ticket]
+        end
         if not fn then finish(op,false,reason);return receipts[ticket] end
         local called,execution=pcall(adapter.execute,fn,e.budget,function(ok,value,metadata)finish(op,ok,value,metadata)end)
         if not called then finish(op,false,"probe_execute_failed")

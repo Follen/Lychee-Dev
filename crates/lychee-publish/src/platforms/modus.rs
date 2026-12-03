@@ -72,6 +72,7 @@ pub fn pack_zip(members: &[ZipMember]) -> Result<Vec<u8>, PublishError> {
         zip.write_all(artifact.bytes())
             .map_err(|_| input("cannot write ModUs ZIP member"))?;
     }
+    archive::check_prefixes(&names, &names)?;
     zip.finish()
         .map(Cursor::into_inner)
         .map_err(|_| input("cannot finish ModUs ZIP"))
@@ -177,6 +178,11 @@ fn envelope(reply: &http::RawResponse, project_write: bool) -> Result<Value, Pub
         serde_json::from_slice(&reply.body).map_err(|_| protocol("ModUs returned invalid JSON"))?;
     let code = number(&value["code"])
         .ok_or_else(|| protocol("ModUs response omitted its business code"))?;
+    if let (Some(outer), Some(inner)) = (value.get("total"), value["data"].get("total"))
+        && (number(outer).is_none() || number(outer) != number(inner))
+    {
+        return Err(protocol("ModUs pagination totals disagree"));
+    }
     match code {
         401 => Err(login()),
         200 if value["success"] != false => Ok(value),
@@ -476,8 +482,8 @@ impl Community {
                 Value::Object(body),
             ));
         }
-        let platform = body.entry("platform").or_insert(json!(1)).clone();
         if self == Self::Import || !update {
+            let platform = body.entry("platform").or_insert(json!(1)).clone();
             body.entry("synchronizationType")
                 .or_insert(json!(if number(&platform) == Some(3) { 3 } else { 1 }));
         }
@@ -492,7 +498,9 @@ impl Community {
             let exclude = body
                 .get("excludeWtf")
                 .is_some_and(|v| v == true || number(v) == Some(1));
-            body.insert("excludeWtf".into(), json!(u8::from(exclude)));
+            if !update || body.contains_key("excludeWtf") {
+                body.insert("excludeWtf".into(), json!(u8::from(exclude)));
+            }
             if exclude {
                 body.insert("roleName".into(), json!(""));
                 body.insert("accountName".into(), json!(""));
@@ -845,7 +853,7 @@ impl Modus {
             before.iter().cloned().collect(),
         ))?;
         if let Some((file, url, key)) = upload {
-            let reply = http::send(
+            http::send(
                 self.http
                     .client
                     .put(url)
@@ -854,16 +862,14 @@ impl Modus {
                     .body(file.bytes().to_vec()),
             )
             .await?;
-            let etag = reply
-                .headers()
-                .get(reqwest::header::ETAG)
-                .and_then(|header| header.to_str().ok())
-                .map(|v| v.trim().trim_matches('"'))
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| protocol("ModUs backup storage omitted ETag"))?;
+            let digest = submission
+                .operation()
+                .artifact
+                .as_ref()
+                .ok_or_else(|| protocol("ModUs backup has no artifact digest"))?;
             self.call(Method::POST, "game/data/file/upload/data/storage", Some(&json!({
                 "fileType": 2, "cosStoreUrl": key, "originalFileName": file.name(), "fileName": file.name(),
-                "fileSize": file.bytes().len(), "md5": etag
+                "fileSize": file.bytes().len(), "md5": digest.md5
             })), None).await?;
             body["manifestPath"] = json!(key);
         }
@@ -877,7 +883,7 @@ impl Modus {
             )
             .await?;
         if let Ok(id) = record_id(&reply, &["backupId", "id"]) {
-            return Ok(Receipt { remote_id: id });
+            return created_receipt(id, &before);
         }
         self.recover_created(submission.operation(), before).await
     }
@@ -908,12 +914,12 @@ impl Modus {
         ))?;
         let reply = self.call(method, &path, Some(&body), Some(server)).await?;
         if let Ok(id) = kind.id(&reply) {
-            return Ok(Receipt { remote_id: id });
+            return created_receipt(id, &before);
         }
         if kind == Community::Import
             && let Some(id) = identifier(&reply).filter(|id| positive(id))
         {
-            return Ok(Receipt { remote_id: id });
+            return created_receipt(id, &before);
         }
         self.recover_created(submission.operation(), before).await
     }
@@ -1436,6 +1442,14 @@ impl PublishPlatform for Modus {
             return Ok(Readback::Pending);
         };
         let id = &receipt.remote_id;
+        if operation.action != Action::Update
+            && operation
+                .baseline
+                .as_ref()
+                .is_some_and(|ids| ids.contains(id))
+        {
+            return Ok(Readback::Pending);
+        }
         let fields: BTreeMap<String, String> =
             serde_json::from_str(operation.evidence.as_deref().unwrap_or("{}"))
                 .map_err(|_| protocol("invalid original ModUs readback fields"))?;
@@ -1543,7 +1557,7 @@ impl PublishPlatform for Modus {
                     && detail["versionList"].as_array().is_some_and(|versions| {
                         versions
                             .iter()
-                            .any(|v| matches_fields(resource, &fields, v))
+                            .any(|v| matches_fields(resource, operation.action, &fields, v))
                     })
                 {
                     return Ok(Readback::Verified(receipt.clone()));
@@ -1551,7 +1565,7 @@ impl PublishPlatform for Modus {
                 detail
             }
         };
-        let matches = matches_fields(operation.target.resource, &fields, &value);
+        let matches = matches_fields(operation.target.resource, operation.action, &fields, &value);
         Ok(if matches {
             Readback::Verified(receipt.clone())
         } else {
@@ -1708,38 +1722,11 @@ impl PublishPlatform for Modus {
                 format!("game/data/author/project/detail/{}", receipt.remote_id)
             };
             let raw = http::raw(self.request(Method::GET, &route, None, None)?).await?;
-            if raw.status == 404 {
-                return Ok(Readback::Deleted);
-            }
-            if (200..300).contains(&raw.status)
-                && serde_json::from_slice::<Value>(&raw.body)
-                    .ok()
-                    .is_some_and(|value| {
-                        let code = number(&value["code"]);
-                        let msg = value["msg"].as_str().unwrap_or("");
-                        code == Some(404)
-                            || (code == Some(500)
-                                && value["data"].is_null()
-                                && (msg.contains("不存在")
-                                    || msg.to_ascii_lowercase().contains("not found")))
-                    })
-            {
-                return Ok(Readback::Deleted);
-            }
-            return match envelope(&raw, false) {
-                Ok(value) => {
-                    let data = payload(value);
-                    if data.is_null()
-                        || data.as_object().is_some_and(serde_json::Map::is_empty)
-                    {
-                        Ok(Readback::Deleted)
-                    } else {
-                        Ok(Readback::Pending)
-                    }
-                }
-                Err(PublishError::Rejected(_)) => Ok(Readback::Deleted),
-                Err(error) => Err(error),
-            };
+            return Ok(deleted_detail(
+                &raw,
+                operation.target.resource,
+                &receipt.remote_id,
+            ));
         }
         let build = build(&operation.target.project)?;
         if let Some(kind) = Community::for_resource(operation.target.resource) {
@@ -1765,28 +1752,37 @@ impl PublishPlatform for Modus {
             Some(build),
         )?)
         .await?;
-        if raw.status == 404 {
-            return Ok(Readback::Deleted);
-        }
-        if (200..300).contains(&raw.status)
-            && serde_json::from_slice::<Value>(&raw.body)
-                .ok()
-                .is_some_and(|value| {
-                    let code = number(&value["code"]);
-                    let msg = value["msg"].as_str().unwrap_or("");
-                    code == Some(404)
-                        || (code == Some(500)
-                            && value["data"].is_null()
-                            && (msg.contains("没有备份信息")
-                                || msg.contains("不存在")
-                                || msg.to_ascii_lowercase().contains("not found")))
-                })
-        {
-            return Ok(Readback::Deleted);
-        }
-        envelope(&raw, false)?;
-        Ok(Readback::Pending)
+        Ok(deleted_detail(&raw, Resource::Backup, &receipt.remote_id))
     }
+}
+
+fn deleted_detail(raw: &http::RawResponse, resource: Resource, id: &str) -> Readback {
+    if raw.status == 404 {
+        return Readback::Deleted;
+    }
+    if (200..300).contains(&raw.status)
+        && let Ok(value) = raw.json()
+        && value["data"].is_null()
+    {
+        let msg = value["msg"].as_str().unwrap_or("").trim();
+        let missing = match resource {
+            Resource::Backup => {
+                matches!(msg, "没有备份信息" | "备份不存在")
+                    || msg.eq_ignore_ascii_case("backup not found")
+            }
+            Resource::Plugin => msg == "文件不存在" || msg.eq_ignore_ascii_case("file not found"),
+            Resource::Project => {
+                msg == "项目不存在"
+                    || msg == format!("项目不存在，ID: {id}")
+                    || msg.eq_ignore_ascii_case("project not found")
+            }
+            _ => false,
+        };
+        if number(&value["code"]) == Some(404) || (number(&value["code"]) == Some(500) && missing) {
+            return Readback::Deleted;
+        }
+    }
+    Readback::Pending
 }
 
 fn field_hash(resource: Resource, key: &str, value: &Value) -> String {
@@ -1800,9 +1796,11 @@ fn field_hash(resource: Resource, key: &str, value: &Value) -> String {
             let text = value.as_str().unwrap_or("").trim();
             Some(json!(if text == "<null>" { "" } else { text }))
         }
-        (Resource::Share, "excludeWtf") => {
-            Some(json!(u8::from(value == true || number(value) == Some(1))))
-        }
+        (Resource::Share, "excludeWtf") => value
+            .as_bool()
+            .map(u64::from)
+            .or_else(|| number(value).filter(|n| *n <= 1))
+            .map(|n| json!(n)),
         (Resource::Share, "backupId") => number(value).map(|n| json!(n)),
         (Resource::WeakAura | Resource::Share, "price") => value.as_f64().and_then(|n| {
             if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u64::MAX as f64 {
@@ -1852,26 +1850,45 @@ fn version_pairs(value: &Value) -> Option<BTreeSet<(&str, &str)>> {
     Some(pairs)
 }
 
-fn matches_fields(resource: Resource, fields: &BTreeMap<String, String>, value: &Value) -> bool {
-    fields.iter().all(|(key, expected)| {
+fn matches_fields(
+    resource: Resource,
+    action: Action,
+    fields: &BTreeMap<String, String>,
+    value: &Value,
+) -> bool {
+    let mut observed = false;
+    let matches = fields.iter().all(|(key, expected)| {
         let alias = match key.as_str() {
             "supportedGameVersionsReqs" => "supportedGameVersions",
             "backupName" => "name",
             _ => key,
         };
-        let field = value.get(key).or_else(|| value.get(alias)).or_else(|| {
-            (resource == Resource::Plugin && key == "changelog").then_some(&Value::Null)
-        });
-        if field.is_none()
+        let field = value.get(key).or_else(|| value.get(alias));
+        observed |= field.is_some();
+        if action != Action::Update
+            && field.is_none()
             && matches!(resource, Resource::WeakAura | Resource::Share)
             && matches!(key.as_str(), "contentText" | "platform")
         {
             return true;
         }
+        let field = field.or_else(|| {
+            (resource == Resource::Plugin && key == "changelog").then_some(&Value::Null)
+        });
         field.is_some_and(|field| {
             field_hash(resource, key, field) == *expected || http::fingerprint(field) == *expected
         })
-    })
+    });
+    matches && observed
+}
+
+fn created_receipt(id: String, before: &BTreeSet<String>) -> Result<Receipt, PublishError> {
+    if before.contains(&id) {
+        return Err(PublishError::Pending(
+            "ModUs returned a pre-existing record ID".into(),
+        ));
+    }
+    Ok(Receipt { remote_id: id })
 }
 
 fn new_owner_id(
@@ -2612,7 +2629,9 @@ mod tests {
                         if resource == Resource::Share {
                             assert_eq!(r.method, "PUT");
                             assert_eq!(body["id"], "item-81");
-                            assert_eq!(body["excludeWtf"], 0);
+                            assert!(body.get("excludeWtf").is_none());
+                            assert!(body.get("platform").is_none());
+                            assert_eq!(record.as_ref().unwrap()["excludeWtf"], 1);
                         } else {
                             assert_eq!(r.method, "POST");
                             assert_eq!(body["importId"], "item-81");
@@ -2693,7 +2712,7 @@ mod tests {
                 "/api/game/data/file/upload/data/storage" => {
                     let body: Value = serde_json::from_slice(&req.body).unwrap();
                     assert_eq!(body["cosStoreUrl"],"manifest-key");
-                    assert_eq!(body["md5"],"object-etag");
+                    assert_eq!(body["md5"],"99914b932bd37a50b983c5e7c90ae93b");
                     assert_eq!(body["fileType"],2);
                     assert_eq!(body["fileSize"],2);
                     ok(Value::Null)
@@ -2741,6 +2760,98 @@ mod tests {
                 "/manifest-key"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn conflicting_share_totals_cannot_prove_zero_references() {
+        let server = Server::start(|r, _| {
+            assert_eq!(r.path, "/api/system/user/share/list");
+            Response::json(
+                200,
+                json!({"code":200,"total":1,"data":{"rows":[],"total":0}}),
+            )
+        })
+        .await;
+        assert!(matches!(
+            client(&server).backup_references("81").await,
+            Err(PublishError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn stale_create_receipt_and_unobserved_share_update_stay_pending() {
+        let server = Server::start(|r, _| match r.path.as_str() {
+            "/api/system/user/share/detail" => {
+                ok(json!([{"id":"81","backupId":19,"title":"same"}]))
+            }
+            "/api/system/user/share/list" => ok(json!({"rows":[{"id":"81"}],"total":1})),
+            "/api/system/user/share/create" => ok(json!({"id":"81"})),
+            route => panic!("unexpected request {route}"),
+        })
+        .await;
+        let c = client(&server);
+        let dir = tempdir().unwrap();
+        let engine = PublishEngine::new(&c, &dir.path().join("journal"), &[]).unwrap();
+        let receipt = Receipt {
+            remote_id: "81".into(),
+        };
+        let req = request(
+            Resource::Share,
+            Action::Create,
+            json!({"title":"same","backupId":19}),
+        );
+        let Run::Plan(mut plan) = engine.run(PlanMode::Plan, &req).await.unwrap() else {
+            panic!("expected plan")
+        };
+        let Run::Execute(outcome) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
+            panic!("expected execute")
+        };
+        assert_eq!(outcome.operation.state, State::Unknown);
+        assert!(outcome.receipt.is_none());
+        assert_eq!(
+            engine.resume(&req.op_id).await.unwrap().operation.state,
+            State::Unknown
+        );
+        plan.operation.baseline = Some(vec!["81".into()]);
+        assert_eq!(
+            c.readback(&plan.operation, Some(&receipt)).await.unwrap(),
+            Readback::Pending
+        );
+        let mut req = request(
+            Resource::Share,
+            Action::Update,
+            json!({"contentText":"changed"}),
+        );
+        req.target.id = Some("81".into());
+        let Run::Plan(plan) = engine.run(PlanMode::Plan, &req).await.unwrap() else {
+            panic!("expected plan")
+        };
+        assert_eq!(
+            c.readback(&plan.operation, Some(&receipt)).await.unwrap(),
+            Readback::Pending
+        );
+    }
+
+    #[test]
+    fn forbidden_or_unrelated_detail_failures_cannot_settle_deletion() {
+        for resource in [Resource::Project, Resource::Plugin, Resource::Backup] {
+            for (status, code, msg) in [
+                (403, 404, ""),
+                (200, 403, ""),
+                (200, 500, "index not found"),
+                (200, 500, "配置不存在"),
+            ] {
+                let raw = http::RawResponse {
+                    status,
+                    rotated_cookies: vec![],
+                    content_type: None,
+                    body: json!({"code":code,"msg":msg,"data":null})
+                        .to_string()
+                        .into_bytes(),
+                };
+                assert_eq!(deleted_detail(&raw, resource, "81"), Readback::Pending);
+            }
+        }
     }
 
     #[tokio::test]
@@ -2872,45 +2983,44 @@ mod tests {
         let pdel = proj_deleted.clone();
         let file_deleted = Arc::new(AtomicBool::new(false));
         let fdel = file_deleted.clone();
-        let server = Server::start(move |req, _| match (req.method.as_str(), req.path.as_str()) {
-            ("POST", "/api/game/data/author/project/delete/project/200000078") => {
-                pdel.store(true, Ordering::SeqCst);
-                ok(Value::Null)
-            }
-            ("GET", "/api/game/data/author/project/detail/200000078") => {
-                if pdel.load(Ordering::SeqCst) {
-                    Response::json(
-                        200,
-                        json!({"code": 500, "msg": "项目不存在，ID: 200000078", "data": null}),
-                    )
-                } else {
-                    ok(json!({"projectId": 200000078, "name": "Demo"}))
+        let server = Server::start(
+            move |req, _| match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/api/game/data/author/project/delete/project/200000078") => {
+                    pdel.store(true, Ordering::SeqCst);
+                    ok(Value::Null)
                 }
-            }
-            ("POST", "/api/game/data/author/project/delete") => {
-                fdel.store(true, Ordering::SeqCst);
-                ok(Value::Null)
-            }
-            ("GET", "/api/game/data/author/project/file/detail/200000420") => {
-                if fdel.load(Ordering::SeqCst) {
-                    Response::json(
-                        200,
-                        json!({"code": 500, "msg": "文件不存在", "data": null}),
-                    )
-                } else {
-                    ok(json!({"fileId": 200000420, "version": "0.0.1"}))
+                ("GET", "/api/game/data/author/project/detail/200000078") => {
+                    if pdel.load(Ordering::SeqCst) {
+                        Response::json(
+                            200,
+                            json!({"code": 500, "msg": "项目不存在，ID: 200000078", "data": null}),
+                        )
+                    } else {
+                        ok(json!({"projectId": 200000078, "name": "Demo"}))
+                    }
                 }
-            }
-            ("POST", "/api/system/user/import/detail") => ok(json!([{
-                "id": "0126962713226583",
-                "title": "LiveWA",
-                "price": 0.0,
-                "isPublic": 0,
-                "version": "1.0.0",
-                "codeText": "!WA:2!demo"
-            }])),
-            route => panic!("unexpected route {route:?}"),
-        })
+                ("POST", "/api/game/data/author/project/delete") => {
+                    fdel.store(true, Ordering::SeqCst);
+                    ok(Value::Null)
+                }
+                ("GET", "/api/game/data/author/project/file/detail/200000420") => {
+                    if fdel.load(Ordering::SeqCst) {
+                        Response::json(200, json!({"code": 500, "msg": "文件不存在", "data": null}))
+                    } else {
+                        ok(json!({"fileId": 200000420, "version": "0.0.1"}))
+                    }
+                }
+                ("POST", "/api/system/user/import/detail") => ok(json!([{
+                    "id": "0126962713226583",
+                    "title": "LiveWA",
+                    "price": 0.0,
+                    "isPublic": 0,
+                    "version": "1.0.0",
+                    "codeText": "!WA:2!demo"
+                }])),
+                route => panic!("unexpected route {route:?}"),
+            },
+        )
         .await;
         let c = client(&server);
         let dir = tempdir().unwrap();

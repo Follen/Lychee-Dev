@@ -127,6 +127,30 @@ impl<S: DdSigner> Dd<S> {
         query: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<Value, PublishError> {
+        let (raw, signed) = self.raw_call(path, query, body).await?;
+        let write = body.is_some() && path != "/addon/addon_list";
+        envelope(&raw, write).map_err(|error| {
+            error.redact_if("DD request failed", |msg| {
+                signed.headers.iter().any(|(key, value)| {
+                    if key.eq_ignore_ascii_case("cookie") {
+                        http::cookie_echo(value, msg)
+                    } else {
+                        (!value.is_empty() && msg.contains(value))
+                            || (key.eq_ignore_ascii_case("authorization")
+                                || key.to_ascii_lowercase().starts_with("x-"))
+                                && value.split_whitespace().any(|part| msg.contains(part))
+                    }
+                })
+            })
+        })
+    }
+
+    async fn raw_call(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<(http::RawResponse, SignedRequest), PublishError> {
         let mut url = self.http.route(path);
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
@@ -152,31 +176,7 @@ impl<S: DdSigner> Dd<S> {
                 .header("Content-Type", "application/json;charset=UTF-8")
                 .body(bytes);
         }
-        let write = body.is_some() && path != "/addon/addon_list";
-        envelope(http::raw(req).await?, write).map_err(|error| {
-            if let PublishError::Rejected(message) = &error {
-                for (name, value) in &signed.headers {
-                    let echoed = if name.eq_ignore_ascii_case("cookie") {
-                        value
-                            .split(';')
-                            .filter_map(|pair| pair.split_once('='))
-                            .any(|(_, secret)| !secret.is_empty() && message.contains(secret))
-                    } else if name.eq_ignore_ascii_case("authorization")
-                        || name.eq_ignore_ascii_case("x-w163-token")
-                    {
-                        value
-                            .split_whitespace()
-                            .any(|secret| message.contains(secret))
-                    } else {
-                        false
-                    };
-                    if echoed {
-                        return PublishError::Rejected("DD rejected the request".into());
-                    }
-                }
-            }
-            error
-        })
+        Ok((http::raw(req).await?, signed))
     }
 
     async fn put(&self, url: Url, bytes: Vec<u8>) -> Result<(), PublishError> {
@@ -255,9 +255,15 @@ impl<S: DdSigner> Dd<S> {
     ) -> Result<(), PublishError> {
         let games = self.call("/game_type/list", &[], None).await?;
         let mut game_types = BTreeSet::new();
-        for row in items(&games["result"])? {
+        let catalog = items(&games["result"])?;
+        if total(&games)?.is_some_and(|n| n != catalog.len() as u64) {
+            return Err(protocol("DD game catalog is incomplete"));
+        }
+        for row in catalog {
             let game = game_type(row).ok_or_else(|| protocol("DD game type is missing"))?;
-            game_types.insert(game);
+            if !game_types.insert(game) {
+                return Err(protocol("DD game catalog repeats identities"));
+            }
         }
         if game_types.is_empty() {
             return Err(protocol("DD returned no game types"));
@@ -477,29 +483,33 @@ impl<S: DdSigner> Dd<S> {
         };
         match resource {
             Resource::Plugin => {
-                let path = if let Some(path) = fields["detail_url"].as_str().filter(|s| !s.is_empty()) {
-                    Some(path.to_owned())
-                } else {
-                    let versions = self
-                        .call(
-                            "/addon/addon_versions",
-                            &[("sn", sn), ("game_type", game), ("page", "1")],
-                            None,
-                        )
-                        .await?;
-                    let want_sn = detail["latest_version"]["sn"].as_str().filter(|s| !s.is_empty());
-                    let want_version = fields["version"].as_str().filter(|s| !s.is_empty());
-                    items(&versions["result"])?
-                        .iter()
-                        .find(|row| {
-                            want_sn.is_some_and(|id| row["sn"].as_str() == Some(id))
-                                || want_sn.is_none()
-                                    && want_version.is_some_and(|v| row["version"].as_str() == Some(v))
-                        })
-                        .and_then(|row| row["file_path"].as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                };
+                let path =
+                    if let Some(path) = fields["detail_url"].as_str().filter(|s| !s.is_empty()) {
+                        Some(path.to_owned())
+                    } else {
+                        let versions = self
+                            .call(
+                                "/addon/addon_versions",
+                                &[("sn", sn), ("game_type", game), ("page", "1")],
+                                None,
+                            )
+                            .await?;
+                        let want_sn = detail["latest_version"]["sn"]
+                            .as_str()
+                            .filter(|s| !s.is_empty());
+                        let want_version = fields["version"].as_str().filter(|s| !s.is_empty());
+                        items(&versions["result"])?
+                            .iter()
+                            .find(|row| {
+                                want_sn.is_some_and(|id| row["sn"].as_str() == Some(id))
+                                    || want_sn.is_none()
+                                        && want_version
+                                            .is_some_and(|v| row["version"].as_str() == Some(v))
+                            })
+                            .and_then(|row| row["file_path"].as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    };
                 let Some(path) = path else {
                     return Ok(false);
                 };
@@ -660,40 +670,53 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                 }
                 let fields = Fields::new("DD add-on metadata", metadata);
                 let fields = if update {
-                    fields.optional("name", "non-blank string", non_blank)
+                    fields.field(
+                        "name",
+                        metadata.get("name"),
+                        None,
+                        "non-blank string",
+                        non_blank,
+                    )
                 } else {
                     fields.required("name", "non-blank string", non_blank)
                 };
-                let fields = if !update
-                    || metadata.get("version").is_some()
-                    || metadata.get("latest_version").is_some()
-                {
-                    match metadata["latest_version"].get("version") {
-                        Some(version) => fields.field(
-                            "latest_version.version",
-                            Some(version),
-                            Some("non-blank string"),
-                            "non-blank string",
-                            non_blank,
-                        ),
-                        None => fields.required(
-                            "version",
-                            "non-blank string, or latest_version.version",
-                            non_blank,
-                        ),
-                    }
-                } else {
-                    fields
-                };
+                let nested = &metadata["latest_version"];
                 fields
+                    .field(
+                        "version",
+                        metadata.get("version"),
+                        None,
+                        "non-blank string",
+                        non_blank,
+                    )
+                    .field(
+                        "latest_version",
+                        metadata.get("latest_version"),
+                        None,
+                        "object",
+                        Value::is_object,
+                    )
+                    .field(
+                        "latest_version.version",
+                        nested.get("version"),
+                        None,
+                        "non-blank string",
+                        non_blank,
+                    )
+                    .rule(
+                        update
+                            || metadata.get("version").is_some()
+                            || nested.get("version").is_some(),
+                        "set version or latest_version.version",
+                    )
                     .rule(
                         metadata.get("sn").is_none(),
                         "sn must not be set in metadata; use target.id with action update",
                     )
                     .finish()?;
-                if let Some(v) = metadata
-                    .get("release_type")
-                    .or_else(|| metadata["latest_version"].get("release_type"))
+                for v in [metadata.get("release_type"), nested.get("release_type")]
+                    .into_iter()
+                    .flatten()
                 {
                     release_type(v)?;
                 }
@@ -714,9 +737,11 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                 if artifact.is_some() || request.action == Action::Upload {
                     return Err(input("DD shares use backup_sn with create or update"));
                 }
-                if !update {
-                    let mut fields = object(metadata)?.clone();
-                    share_form(&mut fields)?;
+                let mut fields = object(metadata)?.clone();
+                validate_share_fields(&fields, !update)?;
+                share_selections(&mut fields)?;
+                if let Some(paid) = fields.get("need_buy") {
+                    share_price_flag(paid)?;
                 }
             }
             Resource::Project => return Err(input("unsupported DD resource")),
@@ -1083,12 +1108,43 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         let present = rows
             .iter()
             .any(|r| resource_id(r).ok().as_deref() == Some(&receipt.remote_id));
-        Ok(if present {
-            Readback::Pending
-        } else {
-            Readback::Deleted
-        })
+        if present {
+            return Ok(Readback::Pending);
+        }
+        if operation.target.resource == Resource::Backup {
+            let (raw, _) = self
+                .raw_call("/backup/detail", &[("sn", &receipt.remote_id)], None)
+                .await?;
+            if !backup_detail_absent(&raw, &receipt.remote_id) {
+                return Ok(Readback::Pending);
+            }
+        }
+        Ok(Readback::Deleted)
     }
+}
+
+fn backup_detail_absent(raw: &http::RawResponse, id: &str) -> bool {
+    let value = raw.json().unwrap_or(Value::Null);
+    let detail = &value["result"];
+    if raw.status == 404 {
+        return detail.is_null();
+    }
+    if !(200..300).contains(&raw.status) {
+        return false;
+    }
+    if detail.is_null() {
+        let message = value["msg"].as_str().unwrap_or("").trim();
+        let code = value["code"]
+            .as_i64()
+            .or_else(|| value["code"].as_str()?.parse().ok());
+        return code == Some(404)
+            || (code.is_some_and(|code| !matches!(code, 0 | 401 | 403 | 409))
+                && (message.eq_ignore_ascii_case("backup not found")
+                    || matches!(message, "备份不存在" | "备份已删除")));
+    }
+    number(&value["code"]) == Some(0)
+        && identifier(&detail["sn"]).as_deref() == Some(id)
+        && detail["deleted"] == true
 }
 
 fn wa_code(artifact: &Artifact) -> Result<&str, PublishError> {
@@ -1148,10 +1204,11 @@ fn project_latest(fields: &mut Map<String, Value>) {
 
 fn release_type(v: &Value) -> Result<u64, PublishError> {
     match v.as_str() {
-        Some("release" | "stable") => Ok(1),
-        Some("beta") => Ok(2),
-        Some("alpha") => Ok(3),
-        _ => number(v)
+        Some("release" | "stable" | "1") => Ok(1),
+        Some("beta" | "2") => Ok(2),
+        Some("alpha" | "3") => Ok(3),
+        _ => v
+            .as_u64()
             .filter(|n| (1..=3).contains(n))
             .ok_or_else(|| input("DD release_type must be 1, 2, 3, release, beta or alpha")),
     }
@@ -1160,23 +1217,34 @@ fn release_type(v: &Value) -> Result<u64, PublishError> {
 fn share_price_flag(v: &Value) -> Result<u64, PublishError> {
     v.as_bool()
         .map(u64::from)
-        .or_else(|| number(v).filter(|n| *n <= 1))
+        .or_else(|| v.as_u64().filter(|n| *n <= 1))
+        .or_else(|| match v.as_str() {
+            Some("0") => Some(0),
+            Some("1") => Some(1),
+            _ => None,
+        })
         .ok_or_else(|| input("DD share need_buy requires 0 or 1"))
 }
 
-fn share_form(fields: &mut Map<String, Value>) -> Result<(), PublishError> {
+fn validate_share_fields(fields: &Map<String, Value>, required: bool) -> Result<(), PublishError> {
     for key in ["backup_sn", "title", "brief_desc", "desc"] {
-        if !fields.get(key).is_some_and(non_blank) {
+        if (required || fields.contains_key(key)) && !fields.get(key).is_some_and(non_blank) {
             return Err(input(&format!("DD share requires {key}")));
         }
     }
-    if !fields
-        .get("display_imgs")
-        .and_then(Value::as_array)
-        .is_some_and(|v| (1..=8).contains(&v.len()) && v.iter().all(non_blank))
+    if (required || fields.contains_key("display_imgs"))
+        && !fields
+            .get("display_imgs")
+            .and_then(Value::as_array)
+            .is_some_and(|v| (1..=8).contains(&v.len()) && v.iter().all(non_blank))
     {
         return Err(input("DD share requires one to eight display_imgs"));
     }
+    Ok(())
+}
+
+fn share_form(fields: &mut Map<String, Value>) -> Result<(), PublishError> {
+    validate_share_fields(fields, true)?;
     let paid = fields
         .get("need_buy")
         .map(share_price_flag)
@@ -1579,16 +1647,21 @@ fn signed_request(
     Ok(http.client.request(method, endpoint).headers(headers))
 }
 
-fn envelope(raw: http::RawResponse, write: bool) -> Result<Value, PublishError> {
+fn envelope(raw: &http::RawResponse, write: bool) -> Result<Value, PublishError> {
     let media = raw
         .content_type
         .as_deref()
         .and_then(|v| v.split(';').next())
         .map(str::trim)
-        .filter(|s| {
-            s.len() <= 80
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"/.+-_".contains(&b))
+        .and_then(|media| {
+            [
+                "text/html",
+                "application/json",
+                "text/plain",
+                "application/octet-stream",
+            ]
+            .into_iter()
+            .find(|known| media.eq_ignore_ascii_case(known))
         })
         .unwrap_or("unknown");
     let parsed = serde_json::from_slice::<Value>(&raw.body).ok();
@@ -1636,7 +1709,13 @@ fn envelope(raw: http::RawResponse, write: bool) -> Result<Value, PublishError> 
             } else {
                 "request rejected"
             };
-            let msg = safe_message(&reply).unwrap_or(fallback);
+            let msg = safe_message(&reply)
+                .filter(|msg| {
+                    !raw.rotated_cookies
+                        .iter()
+                        .any(|secret| msg.contains(secret))
+                })
+                .unwrap_or(fallback);
             Err(PublishError::Rejected(format!("DD code {c}: {msg}")))
         }
         _ if !(200..300).contains(&raw.status) => Err(PublishError::Rejected(diagnostic())),
@@ -1817,7 +1896,7 @@ impl DdAuthClient {
 
     pub(super) async fn server_time(&self) -> Result<u64, PublishError> {
         let raw = http::raw(self.api.client.get(self.api.route("/server/ts"))).await?;
-        let data = envelope(raw, false)?;
+        let data = envelope(&raw, false)?;
         number(&data["result"]["ts"])
             .filter(|t| *t > 0)
             .ok_or_else(|| protocol("DD server clock omitted its timestamp"))
@@ -1856,7 +1935,7 @@ impl DdAuthClient {
                 ("x-timestamp", &time),
             ],
         )?;
-        let data = envelope(http::raw(req).await?, false).map_err(|error| match error {
+        let data = envelope(&http::raw(req).await?, false).map_err(|error| match error {
             PublishError::Rejected(_) => PublishError::Rejected("DD rejected the login".into()),
             other => other,
         })?;
@@ -1959,6 +2038,8 @@ mod tests {
             "/invalid"=>Response::json(200,json!({"code":-9,"msg":"Invalid field"})),
             "/html"=>Response::bytes(502,b"<html>internal details</html>".to_vec()).header("Content-Type","text/html; charset=utf-8".into()),
             "/empty"=>Response::bytes(200,vec![]),
+            "/reflected-media"=>Response::bytes(503,vec![]).header("Content-Type","application/opaque-header-value".into()),
+            "/rotated"=>Response::json(200,json!({"code":4,"msg":"error for new-session-value"})).header("Set-Cookie","sid=new-session-value; Path=/".into()),
             _=>panic!("unexpected request"),
         }).await;
         let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
@@ -1967,6 +2048,17 @@ mod tests {
             Err(PublishError::Rejected(_))
         ));
         assert!(dd.call("/ok", &[], Some(&json!({}))).await.is_ok());
+        let error = dd.call("/reflected-media", &[], None).await.unwrap_err();
+        assert!(
+            !dd.call("/rotated", &[], None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("new-session-value")
+        );
+        assert!(
+            matches!(error, PublishError::Pending(ref s) if !s.contains("opaque-header-value"))
+        );
         assert!(
             matches!(dd.call("/moderation",&[],None).await,Err(PublishError::Rejected(ref s)) if s=="DD code 4: Content needs review")
         );
@@ -1993,6 +2085,21 @@ mod tests {
                     && r.headers["referer"] == "https://dev.cc.163.com/"
                     && r.headers["user-agent"] == "DD fixture")
         );
+    }
+
+    #[tokio::test]
+    async fn incomplete_game_catalog_blocks_backup_reference_check() {
+        let server = Server::start(|req, _| {
+            assert_eq!(req.path, "/game_type/list");
+            result(json!({"list":[{"game_type":1}],"total":2}))
+        })
+        .await;
+        let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
+        assert!(matches!(
+            dd.backup_references("81", &[]).await,
+            Err(PublishError::Protocol(_))
+        ));
+        assert_eq!(server.calls().len(), 1);
     }
 
     #[tokio::test]
@@ -2546,6 +2653,12 @@ mod tests {
                         deleted.store(true, Ordering::SeqCst);
                         result(Value::Null)
                     }
+                    "/backup/detail"
+                        if deleted.load(Ordering::SeqCst)
+                            && !remote_matches.load(Ordering::SeqCst) =>
+                    {
+                        Response::bytes(404, vec![])
+                    }
                     "/backup/detail" => {
                         let mut detail = manifest.clone();
                         detail["sn"] = json!("backup");
@@ -2596,8 +2709,14 @@ mod tests {
                 );
                 assert_eq!(
                     engine.delete(&req.op_id).await.unwrap().operation.state,
+                    State::Unknown
+                );
+                content_matches.store(false, Ordering::SeqCst);
+                assert_eq!(
+                    engine.resume(&req.op_id).await.unwrap().operation.state,
                     State::Deleted
                 );
+                assert_eq!(server.count("POST", "/backup/delete"), 1);
             } else {
                 assert_eq!(out.operation.state, State::Verified);
             }

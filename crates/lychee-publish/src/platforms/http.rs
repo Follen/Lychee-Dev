@@ -194,11 +194,13 @@ pub(super) struct RawResponse {
     pub status: u16,
     pub content_type: Option<String>,
     pub body: Vec<u8>,
+    pub(super) rotated_cookies: Vec<String>,
 }
 
 impl RawResponse {
     async fn read(reply: Response) -> Result<Self, PublishError> {
         let status = reply.status().as_u16();
+        let rotated_cookies = set_cookie_values(&reply);
         let content_type = reply
             .headers()
             .get(CONTENT_TYPE)
@@ -212,6 +214,7 @@ impl RawResponse {
             status,
             content_type,
             body,
+            rotated_cookies,
         })
     }
 
@@ -275,7 +278,25 @@ pub(super) fn input(message: &str) -> PublishError {
     PublishError::Input(message.into())
 }
 
-/// Some platform diagnostics interpolate a private value from elsewhere in the response.
+pub(super) fn set_cookie_values(reply: &Response) -> Vec<String> {
+    reply
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|h| {
+            let (_, value) = h.to_str().ok()?.split(';').next()?.split_once('=')?;
+            (!value.is_empty()).then(|| value.to_owned())
+        })
+        .collect()
+}
+
+pub(super) fn cookie_echo(cookie: &str, message: &str) -> bool {
+    cookie
+        .split(';')
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(_, value)| !value.is_empty() && message.contains(value))
+}
+
 pub(super) fn echoes_credential(payload: &Value, message: &str) -> bool {
     fn contains(value: &Value, message: &str, private: bool) -> bool {
         match value {
@@ -287,6 +308,10 @@ pub(super) fn echoes_credential(payload: &Value, message: &str) -> bool {
                     || matches!(
                         key.as_str(),
                         "authorization"
+                            | "qr"
+                            | "qr_url"
+                            | "uuid"
+                            | "headers"
                             | "password"
                             | "pkey"
                             | "user_pkey"
@@ -297,7 +322,15 @@ pub(super) fn echoes_credential(payload: &Value, message: &str) -> bool {
                 contains(value, message, private || sensitive)
             }),
             Value::Array(rows) => rows.iter().any(|v| contains(v, message, private)),
-            Value::String(text) => private && !text.is_empty() && message.contains(text),
+            Value::String(text) => {
+                private
+                    && !text.is_empty()
+                    && (message.contains(text)
+                        || cookie_echo(text, message)
+                        || text
+                            .strip_prefix("Bearer ")
+                            .is_some_and(|secret| !secret.is_empty() && message.contains(secret)))
+            }
             Value::Number(n) => private && message.contains(&n.to_string()),
             _ => false,
         }

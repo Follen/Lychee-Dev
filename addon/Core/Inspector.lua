@@ -301,12 +301,21 @@ local function CreateLiveTree(values)
     }
 end
 
-local function TrimStoredText(value)
+local function TrimStoredText(value, context)
     value = tostring(value or "")
     if #value <= STORED_MAX_VALUE_BYTES then
         return value
     end
-    return value:sub(1, STORED_MAX_VALUE_BYTES) .. "..."
+    context.truncated = true
+    return ns.CaptureWriter.UTF8Prefix(value, STORED_MAX_VALUE_BYTES - 3) .. "..."
+end
+
+local function AddTruncationMarker(node, context)
+    context.truncated = true
+    if context.count < STORED_MAX_NODES then
+        context.count = context.count + 1
+        node.children[#node.children + 1] = MarkerNode("...", ns.L.TREE_STORED_TRUNCATED)
+    end
 end
 
 local function BuildStoredNode(label, value, context, depth)
@@ -315,6 +324,7 @@ local function BuildStoredNode(label, value, context, depth)
         return nil
     end
     context.count = context.count + 1
+    label = TrimStoredText(label, context)
 
     if IsSecret(value) then
         return MarkerNode(label, ns.L.TREE_SECRET)
@@ -325,7 +335,7 @@ local function BuildStoredNode(label, value, context, depth)
         return {
             label = label,
             kind = type(value),
-            value = TrimStoredText(SafeToString(value)),
+            value = TrimStoredText(SafeToString(value), context),
         }
     elseif context.ancestors[value] then
         return MarkerNode(label, ns.L.TREE_CYCLE)
@@ -341,14 +351,14 @@ local function BuildStoredNode(label, value, context, depth)
         hasMore = false,
     }
     if depth >= STORED_MAX_DEPTH then
-        context.truncated = true
-        node.children[1] = MarkerNode("...", ns.L.TREE_STORED_TRUNCATED)
+        AddTruncationMarker(node, context)
         node.value = string.format(ns.L.TREE_TABLE_COUNT, 0)
         return node
     end
 
     context.ancestors[value] = true
     local entries = {}
+    local omitted = false
     if isUIObject then
         entries[1] = { key = ns.L.FRAME_OVERVIEW, value = BuildUIObjectOverview(value) }
     end
@@ -364,11 +374,9 @@ local function BuildStoredNode(label, value, context, depth)
                 entries[#entries + 1] = { key = key, value = childValue }
             end
         end
-        if cursor ~= nil then
+        if #entries >= STORED_MAX_ENTRIES or context.count + #entries >= STORED_MAX_NODES then
             local succeeded, nextKey = pcall(next, value, cursor)
-            if succeeded and nextKey ~= nil then
-                context.truncated = true
-            end
+            omitted = succeeded and (IsSecret(nextKey) or nextKey ~= nil)
         end
     end
 
@@ -379,16 +387,16 @@ local function BuildStoredNode(label, value, context, depth)
         local entry = entries[index]
         local child = BuildStoredNode(FormatKey(entry.key), entry.value, context, depth + 1)
         if not child then
-            context.truncated = true
+            omitted = true
             break
         end
         node.children[#node.children + 1] = child
     end
     context.ancestors[value] = nil
 
-    if context.truncated and #node.children < STORED_MAX_ENTRIES
-        and context.count < STORED_MAX_NODES then
-        node.children[#node.children + 1] = MarkerNode("...", ns.L.TREE_STORED_TRUNCATED)
+    if omitted then
+        context.truncated = true
+        if #node.children < STORED_MAX_ENTRIES then AddTruncationMarker(node, context) end
     end
     node.value = string.format(ns.L.TREE_TABLE_COUNT, #node.children)
     return node
@@ -414,9 +422,6 @@ local function CreateStoredTree(values)
             break
         end
         roots[#roots + 1] = node
-    end
-    if context.truncated and #roots == 0 then
-        roots[1] = MarkerNode("...", ns.L.TREE_STORED_TRUNCATED)
     end
     return {
         roots = roots,

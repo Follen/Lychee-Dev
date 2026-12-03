@@ -52,11 +52,15 @@ mod tests {
     #[test]
     fn audit_persistent_key_up_failure_reports_unconfirmed_keys() {
         let mut down = BTreeSet::new();
+        let mut alt_releases = 0;
         let error = KeyPressGuard::send(
             |key, pressed, _alt| {
                 if pressed {
                     down.insert(key);
                 } else if key == 0x12 || key == 0x7b {
+                    if key == 0x12 {
+                        alt_releases += 1;
+                    }
                     return Err(io::Error::other("queue failure"));
                 } else {
                     down.remove(&key);
@@ -68,6 +72,8 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(down, BTreeSet::from([0x12, 0x7b]));
+        assert_eq!(alt_releases, 3);
+        assert!(key_release_failed(&error));
         let reason = error.to_string();
         assert!(reason.contains("key-up cleanup failed"), "{reason}");
         assert!(
@@ -112,6 +118,12 @@ impl fmt::Display for KeyReleaseError {
 }
 
 impl std::error::Error for KeyReleaseError {}
+
+pub(crate) fn key_release_failed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<KeyReleaseError>())
+}
 
 impl<F: FnMut(u16, bool, bool) -> io::Result<()>> KeyPressGuard<F> {
     fn send(post: F, binding: Binding, is_cancelled: &dyn Fn() -> bool) -> io::Result<()> {
@@ -189,6 +201,7 @@ pub struct MockInputDriver {
     physical_held: Cell<bool>,
     hook_installed: Cell<bool>,
     fail_after: Cell<Option<usize>>,
+    fail_key_up: Cell<bool>,
     down: RefCell<BTreeSet<u16>>,
     events: RefCell<Vec<KeyEvent>>,
 }
@@ -202,6 +215,7 @@ impl MockInputDriver {
             physical_held: Cell::new(false),
             hook_installed: Cell::new(false),
             fail_after: Cell::new(None),
+            fail_key_up: Cell::new(false),
             down: RefCell::default(),
             events: RefCell::default(),
         }
@@ -212,6 +226,9 @@ impl MockInputDriver {
     }
     pub fn fail_next_send_after(&self, messages: usize) {
         self.fail_after.set(Some(messages));
+    }
+    pub fn fail_key_releases(&self, fail: bool) {
+        self.fail_key_up.set(fail);
     }
     pub fn keys_down(&self) -> usize {
         self.down.borrow().len()
@@ -279,6 +296,9 @@ impl InputDriver for MockInputDriver {
         let mut posted = 0;
         KeyPressGuard::send(
             |key, down, _alt| {
+                if !down && self.fail_key_up.get() {
+                    return Err(io::Error::other("injected key release failure"));
+                }
                 if self.fail_after.get() == Some(posted) {
                     self.fail_after.set(None);
                     return Err(io::Error::other("injected key message failure"));

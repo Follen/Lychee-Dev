@@ -421,7 +421,7 @@ fn journal_path(journal: Option<PathBuf>, roots: Vec<PathBuf>) -> Result<PathBuf
         Some(path) => path,
         None => lychee_core::default_publish_journal_dir()?,
     };
-    checked_output(&path, roots)
+    crate::cache::state_outside_cache(&checked_output(&path, roots)?)
 }
 
 fn perform(

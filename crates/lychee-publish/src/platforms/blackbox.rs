@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use md5::{Digest as _, Md5};
 use reqwest::Method;
-use reqwest::header::{COOKIE, HeaderName, HeaderValue, ORIGIN as ORIGIN_HEADER, REFERER, SET_COOKIE};
+use reqwest::header::{
+    COOKIE, HeaderName, HeaderValue, ORIGIN as ORIGIN_HEADER, REFERER, SET_COOKIE,
+};
 use serde_json::{Value, json};
 
 use super::archive;
@@ -518,6 +520,7 @@ impl BlackboxAuthClient {
         }
         let reply = http::response(builder).await?;
         let status = reply.status().as_u16();
+        let rotated = http::set_cookie_values(&reply);
         let stamp = now()? as i64;
         for c in reply.headers().get_all(SET_COOKIE) {
             if let Ok(raw) = c.to_str() {
@@ -525,16 +528,12 @@ impl BlackboxAuthClient {
             }
         }
         let bytes = http::bytes(reply, http::MAX_RESPONSE_BYTES).await?;
-        envelope(status, &bytes, polling).map_err(|error| match error {
-            PublishError::Rejected(message)
-                if context
-                    .cookies
-                    .iter()
-                    .any(|c| !c.value.is_empty() && message.contains(&c.value)) =>
-            {
-                PublishError::Rejected("Blackbox rejected the account request".into())
-            }
-            other => other,
+        envelope(status, &bytes, polling).map_err(|error| {
+            error.redact_if("Blackbox account request failed", |message| {
+                http::cookie_echo(&cookie, message)
+                    || qr.is_some_and(|s| !s.is_empty() && message.contains(s))
+                    || rotated.iter().any(|s| message.contains(s))
+            })
         })
     }
 
@@ -627,13 +626,9 @@ impl BlackboxAuthClient {
                     };
                     return Ok((QrPollState::Confirmed, Some(session)));
                 }
+                Some("cancel") => QrPollState::Cancelled,
                 _ => QrPollState::Expired {
-                    reason: if result["error"] == "cancel" {
-                        "cancelled by user"
-                    } else {
-                        "App QR expired"
-                    }
-                    .into(),
+                    reason: "App QR expired".into(),
                 },
             }
         };
@@ -721,13 +716,12 @@ impl Blackbox {
         LoginContext::from_session(&session)
     }
 
-    async fn call(
+    fn workshop_request(
         &self,
         method: Method,
         route: &str,
         query: &[(&str, &str)],
-        form: Option<&Value>,
-    ) -> Result<Value, PublishError> {
+    ) -> Result<(reqwest::RequestBuilder, LoginContext), PublishError> {
         let context = self.login_context()?;
         let cookie = sensitive_cookie(&cookie_header(&context.cookies, WORKSHOP_HOST, route)?)?;
         let signature = signed_query(
@@ -746,6 +740,17 @@ impl Blackbox {
             .header(COOKIE, cookie)
             .query(&signature)
             .query(query);
+        Ok((builder, context))
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        route: &str,
+        query: &[(&str, &str)],
+        form: Option<&Value>,
+    ) -> Result<Value, PublishError> {
+        let (builder, context) = self.workshop_request(method, route, query)?;
         let builder = if let Some(form) = form {
             let mut pairs = Vec::new();
             for (key, value) in form
@@ -770,16 +775,14 @@ impl Blackbox {
             builder
         };
         let raw = http::raw(builder).await?;
-        let public_error = |error| match error {
-            PublishError::Rejected(message)
-                if context
+        let public_error = |error: PublishError| {
+            error.redact_if("Blackbox request failed", |message| {
+                context
                     .cookies
                     .iter()
-                    .any(|c| !c.value.is_empty() && message.contains(&c.value)) =>
-            {
-                PublishError::Rejected("Blackbox rejected the request".into())
-            }
-            other => other,
+                    .any(|c| !c.value.is_empty() && message.contains(&c.value))
+                    || raw.rotated_cookies.iter().any(|s| message.contains(s))
+            })
         };
         let mut value = envelope(raw.status, &raw.body, false).map_err(public_error)?;
         if route == "/wow/open_platform/plugin/package/inspect/"
@@ -1975,10 +1978,38 @@ impl PublishPlatform for Blackbox {
                 .iter()
                 .any(|r| identifier(&r["ShareID"]).as_ref() == Some(&receipt.remote_id))
         } else if operation.target.resource == Resource::Backup {
-            self.backups()
+            let listed = self
+                .backups()
                 .await?
                 .iter()
-                .any(|row| identifier(&row["ID"]).as_ref() == Some(&receipt.remote_id))
+                .any(|row| identifier(&row["ID"]).as_ref() == Some(&receipt.remote_id));
+            if listed {
+                return Ok(Readback::Pending);
+            }
+            let (req, _) = self.workshop_request(
+                Method::POST,
+                "/wow/download_user_configuration/",
+                &[("backup_id", &receipt.remote_id), ("file_type", "known")],
+            )?;
+            let raw = http::raw(req).await?;
+            // This lookup selects a component. Only a backup-level tombstone proves
+            // the backup is gone; a missing component can belong to a live backup.
+            let gone = (raw.status == 404 || (200..300).contains(&raw.status))
+                && raw.json().is_ok_and(|v| {
+                    let backup = &v["result"];
+                    let message = v["msg"].as_str().unwrap_or("").trim();
+                    (matches!(v["status"].as_str(), Some("failed" | "not_found"))
+                        && (message.eq_ignore_ascii_case("backup not found")
+                            || matches!(message, "备份不存在" | "备份已删除")))
+                        || (v["status"] == "ok"
+                            && identifier(&backup["ID"]).as_ref() == Some(&receipt.remote_id)
+                            && backup["Deleted"] == true)
+                });
+            return Ok(if gone {
+                Readback::Deleted
+            } else {
+                Readback::Pending
+            });
         } else {
             return Err(input("unsupported Blackbox deletion readback"));
         };
@@ -2163,7 +2194,11 @@ fn csv_game_versions(metadata: &Value, field: &str) -> Result<String, PublishErr
     metadata[field]
         .as_array()
         .filter(|v| !v.is_empty())
-        .and_then(|rows| rows.iter().map(game_version_token).collect::<Option<Vec<_>>>())
+        .and_then(|rows| {
+            rows.iter()
+                .map(game_version_token)
+                .collect::<Option<Vec<_>>>()
+        })
         .map(|v| v.join(","))
         .ok_or_else(|| {
             input(&format!(
@@ -2637,7 +2672,9 @@ fn module_metadata(value: &Value) -> Option<Value> {
     let mut games = match &value["gameVersions"] {
         Value::Array(rows) => rows
             .iter()
-            .map(|row| game_version_token(row.get("id").or_else(|| row.get("value")).unwrap_or(row)))
+            .map(|row| {
+                game_version_token(row.get("id").or_else(|| row.get("value")).unwrap_or(row))
+            })
             .collect::<Option<Vec<_>>>()?,
         Value::String(list) => list
             .split(',')
@@ -2880,12 +2917,7 @@ mod tests {
             auth.poll_app_qr(&mut auth.start_app_qr().await.unwrap())
                 .await
                 .unwrap(),
-            (
-                QrPollState::Expired {
-                    reason: "cancelled by user".into()
-                },
-                None
-            )
+            (QrPollState::Cancelled, None)
         );
         assert!(
             matches!(auth.restore_session(&session()).await,Err(PublishError::Capability(s)) if s.contains("relogin"))
@@ -2929,6 +2961,27 @@ mod tests {
             envelope(200, b"<html>", false),
             Err(PublishError::Protocol(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn qr_errors_redact_sent_rotated_and_challenge_values() {
+        for echoed in ["old-private", "new-private", "qr-private"] {
+            let server = Server::start(move |r, _| match path(r) {
+                "/account/get_qrcode_url/" => ok(json!({"qr_url":"heybox://scan?qr=qr-private"}))
+                    .header("Set-Cookie", "sid=old-private; Path=/".into()),
+                "/account/qr_state/" => Response::json(
+                    200,
+                    json!({"status":"failed","msg":format!("error {echoed}")}),
+                )
+                .header("Set-Cookie", "sid=new-private; Path=/".into()),
+                _ => panic!("unexpected route"),
+            })
+            .await;
+            let auth = BlackboxAuthClient::with_endpoint(&server.url).unwrap();
+            let mut challenge = auth.start_app_qr().await.unwrap();
+            let err = auth.poll_app_qr(&mut challenge).await.unwrap_err();
+            assert!(matches!(err, PublishError::Rejected(s) if !s.contains(echoed)));
+        }
     }
 
     #[test]

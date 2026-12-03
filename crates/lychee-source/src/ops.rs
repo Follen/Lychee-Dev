@@ -902,17 +902,18 @@ pub fn export_defs_to_dir(
 }
 
 pub(crate) fn inline_unit(path: &str, script: &InlineScript) -> LuaUnit {
-    LuaUnit {
-        path: path.into(),
-        bytes: script.code.as_bytes().to_vec(),
-        namespace: None,
-        inline_lines: script.line_map.clone(),
-        handler: Some(script.owner.as_ref().map_or_else(
+    let mut unit = LuaUnit::file(path.into(), script.code.as_bytes().to_vec());
+    unit.inline_lines.clone_from(&script.line_map);
+    if script.tag.eq_ignore_ascii_case("Script") {
+        unit.namespace = path.split('/').next().map(str::to_owned);
+    } else {
+        unit.handler = Some(script.owner.as_ref().map_or_else(
             || script.tag.clone(),
             |owner| format!("{owner}.{}", script.tag),
-        )),
-        owner: Some(script.owner.clone().unwrap_or_default()),
+        ));
+        unit.owner = Some(script.owner.clone().unwrap_or_default());
     }
+    unit
 }
 
 mod context;

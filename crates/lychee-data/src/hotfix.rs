@@ -1,6 +1,6 @@
 //! DBCache parsing, provider adapters, and ordered effective-row overlays.
 
-use crate::binary::{Cursor, cstr, u32};
+use crate::binary::{Cursor, cstr, sign_extend, u32};
 use crate::dbd::{Definition, Kind};
 use crate::{Error, Result};
 use bytes::Bytes;
@@ -258,7 +258,8 @@ pub fn decode_fields(bytes: &[u8], id: u32, schema: &Definition) -> Result<Field
                 return Err(Error::Invalid("XFTH inline ID"));
             }
             let value = match field.kind {
-                Kind::Int => Value::from(((raw << (64 - bits)) as i64) >> (64 - bits)),
+                Kind::Int if field.identity => Value::from(field.signed_id(raw)?),
+                Kind::Int => Value::from(sign_extend(raw, bits)),
                 Kind::Uint => Value::from(raw),
                 Kind::Float => Value::from(f64::from(f32::from_bits(raw as u32))),
                 Kind::String | Kind::Locstring => return Err(Error::Invalid("XFTH type")),
@@ -344,7 +345,13 @@ pub fn wago_json(json: &[u8], table: &str, schema: &Definition) -> Result<Overla
                         .collect()
                 };
                 if let Some(idx) = schema.identity() {
-                    fields.insert(schema.fields[idx].name.clone(), Value::from(id));
+                    let field = &schema.fields[idx];
+                    let identity = if field.kind == Kind::Int {
+                        Value::from(field.signed_id(id)?)
+                    } else {
+                        Value::from(id)
+                    };
+                    fields.insert(field.name.clone(), identity);
                 }
                 Patch::Valid(fields)
             }

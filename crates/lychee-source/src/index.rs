@@ -270,15 +270,18 @@ impl Snapshot {
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
-        let (temporary, mut file) = Temporary::new(parent)?;
+        let (temporary, file) = Temporary::new(parent, path)?;
         let mut header = [0; HEADER];
         header[..8].copy_from_slice(MAGIC);
         header[8..16].copy_from_slice(&(payload.len() as u64).to_le_bytes());
         header[16..48].copy_from_slice(digest.as_bytes());
-        file.write_all(&header)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        drop(file);
+        {
+            // Close the writer before scratch cleanup, including on early return.
+            let mut writer = file;
+            writer.write_all(&header)?;
+            writer.write_all(&payload)?;
+            writer.sync_all()?;
+        }
         let verified = SnapshotFile::open(&temporary.0)?;
         if verified.commit() != self.content.commit {
             return Err(invalid("snapshot revision failed verification"));
@@ -545,13 +548,20 @@ fn symbol_map<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<u8>> {
 struct Temporary(PathBuf);
 
 impl Temporary {
-    fn new(parent: &Path) -> Result<(Self, File)> {
+    fn new(parent: &Path, destination: &Path) -> Result<(Self, File)> {
         loop {
             let counter = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!(
                 ".lychee-source-{}-{counter}.tmp",
                 std::process::id()
             ));
+            if path
+                .file_name()
+                .zip(destination.file_name())
+                .is_some_and(|(scratch, target)| scratch.eq_ignore_ascii_case(target))
+            {
+                continue;
+            }
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => return Ok((Self(path), file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -870,5 +880,6 @@ mod index_validation {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

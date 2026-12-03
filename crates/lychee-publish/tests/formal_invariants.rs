@@ -1,0 +1,500 @@
+use std::fs;
+use std::future::pending;
+use std::io::Cursor;
+use std::sync::Mutex;
+
+use lychee_publish::platforms::cos::{CosSigningInput, sign_v5};
+use lychee_publish::platforms::curseforge::CurseForge;
+use lychee_publish::session::{SessionCipher, SessionStore, StoredSession};
+use lychee_publish::{
+    Action, Artifact, Deletion, Operation, Outcome, PlanMode, PlatformId, PublishEngine,
+    PublishError, PublishPlatform, PublishRequest, Readback, Receipt, Resource, Run, State,
+    Submission, Target,
+};
+use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
+use serde_json::json;
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+fn signing_input(secret: &str) -> CosSigningInput {
+    CosSigningInput {
+        method: "PUT".into(),
+        path: "/archive.zip".into(),
+        headers: vec![],
+        query: vec![],
+        secret_id: "fixture-id".into(),
+        secret_key: secret.into(),
+        start: 1,
+        end: 2,
+    }
+}
+
+const PERMUTATIONS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+// The store owns slot selection and stale-write detection. Bind fixture bytes to the
+// supplied entropy so a read with the wrong slot identity also fails on non-Windows hosts.
+struct FixtureCipher;
+
+impl SessionCipher for FixtureCipher {
+    fn encrypt(&self, plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, PublishError> {
+        Ok([entropy, &[0], plaintext].concat())
+    }
+    fn decrypt(&self, ciphertext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, PublishError> {
+        ciphertext
+            .strip_prefix(entropy)
+            .and_then(|bytes| bytes.strip_prefix(&[0]))
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| PublishError::Protocol("wrong slot".into()))
+    }
+}
+
+fn session(platform: PlatformId, account: &str, credential: &str) -> StoredSession {
+    match platform {
+        PlatformId::Dd => StoredSession::Dd {
+            uid: account.into(),
+            ntes_yd_sess: credential.into(),
+            token: None,
+            token_updated_at: None,
+            dd_root: None,
+        },
+        PlatformId::Blackbox => StoredSession::Blackbox {
+            heybox_id: account.into(),
+            pkey: credential.into(),
+            device_id: "test".into(),
+            web_version: "1".into(),
+            expire_at: None,
+            cookies: vec![],
+        },
+        PlatformId::Modus => StoredSession::Modus {
+            user_id: account.into(),
+            token: credential.into(),
+            device_id: None,
+            expire_at: None,
+            author_name: None,
+        },
+        _ => unreachable!("only session-enabled platforms are generated"),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        rng_seed: RngSeed::Fixed(0x1c4e_0002),
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(64)
+    })]
+
+    #[test]
+    fn cos_signatures_are_invariant_under_header_and_query_permutations(
+        value in "[a-zA-Z0-9 +/~%]{1,16}", query in any::<String>(), start in 0..=u32::MAX,
+        duration in 1..=u32::MAX,
+    ) {
+        let mut input = signing_input("fixture-secret");
+        input.start = u64::from(start);
+        input.end = input.start + u64::from(duration);
+        let headers = [
+            ("Host".into(), "example.test".into()), ("X-Meta".into(), value.clone()),
+            ("x-meta".into(), format!("second-{value}")),
+        ];
+        let queries = [
+            ("name".into(), query.clone()), ("list".into(), value), ("NAME".into(), format!("!{query}")),
+        ];
+        input.headers = headers.to_vec();
+        input.query = queries.to_vec();
+        let signed = sign_v5(&input).unwrap();
+        let lifetime = format!("{};{}", input.start, input.end);
+        for field in [format!("q-sign-time={lifetime}"), format!("q-key-time={lifetime}")] {
+            prop_assert!(signed.split('&').any(|pair| pair == field));
+        }
+        for h in PERMUTATIONS {
+            input.headers = h.map(|i| headers[i].clone()).to_vec();
+            for q in PERMUTATIONS {
+                input.query = q.map(|i| queries[i].clone()).to_vec();
+                prop_assert_eq!(sign_v5(&input).unwrap(), &*signed);
+            }
+        }
+        input.headers[0].1.push('x');
+        prop_assert_ne!(sign_v5(&input).unwrap(), &*signed);
+        input.headers = headers.to_vec();
+        input.query[0].1.push('x');
+        prop_assert_ne!(sign_v5(&input).unwrap(), signed);
+    }
+
+    #[test]
+    fn invalid_signing_windows_and_fields_do_not_disclose_secrets(
+        id in any::<u64>(), start in any::<u64>(), end in any::<u64>(),
+    ) {
+        let secret = format!("fixture-private-{id}");
+        let token = format!("fixture-token-{id}");
+        let base = CosSigningInput {
+            headers: vec![("x-cos-security-token".into(), token.clone())],
+            ..signing_input(&secret)
+        };
+        for invalid in [
+            CosSigningInput { start, end: start, ..base.clone() },
+            CosSigningInput { start: start.max(end), end: start.min(end), ..base.clone() },
+            CosSigningInput { headers: vec![("invalid header".into(), token.clone())], ..base.clone() },
+            CosSigningInput { path: format!("/{secret}\n"), ..base.clone() },
+            CosSigningInput { secret_id: format!("{token}!"), ..base.clone() },
+            CosSigningInput { query: vec![(String::new(), secret.clone())], ..base.clone() },
+        ] {
+            let error = sign_v5(&invalid).unwrap_err();
+            prop_assert!(matches!(error, PublishError::Input(_)));
+            let diagnostic = format!("{error} {error:?} {}", serde_json::to_string(&error).unwrap());
+            prop_assert!(!diagnostic.contains(&secret));
+            prop_assert!(!diagnostic.contains(&token));
+        }
+    }
+
+    #[test]
+    fn session_renewal_is_bound_to_the_current_account_platform_and_login(
+        suffix in "[a-z0-9]{1,10}", index in 0..3usize, step in 1..=2usize, nonce in any::<u64>(),
+        logout in any::<bool>(),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::with_cipher(dir.path(), FixtureCipher);
+        let platforms = [PlatformId::Dd, PlatformId::Blackbox, PlatformId::Modus];
+        let primary = platforms[index];
+        let neighbor = platforms[(index + step) % platforms.len()];
+        let account = format!("A{suffix}");
+        let other_account = format!("a{suffix}");
+        let login = session(primary, &account, &format!("issued-{nonce}"));
+        let updated = session(primary, &account, &format!("renewed-{nonce}"));
+        let replaced = session(primary, &account, &format!("new-login-{nonce}"));
+        let other = session(primary, &other_account, "other-account");
+        let other_platform = session(neighbor, &account, "other-platform");
+
+        store.save(&account, &login).unwrap();
+        prop_assert_eq!(store.load(primary, &other_account).unwrap(), None);
+        prop_assert_eq!(store.load(neighbor, &account).unwrap(), None);
+        store.save(&other_account, &other).unwrap();
+        store.save(&account, &other_platform).unwrap();
+        for result in [
+            store.renew(&other_account, &login, &updated),
+            store.renew(&account, &login, &other),
+            store.renew(&account, &login, &other_platform),
+        ] {
+            prop_assert!(matches!(result, Err(PublishError::Protocol(_))));
+        }
+        prop_assert_eq!(store.load(primary, &account).unwrap(), Some(login.clone()));
+        let expected = if logout {
+            store.delete(primary, &account).unwrap();
+            None
+        } else {
+            store.save(&account, &replaced).unwrap();
+            Some(replaced)
+        };
+        prop_assert!(matches!(store.renew(&account, &login, &updated), Err(PublishError::Capability(_))));
+        prop_assert_eq!(store.load(primary, &account).unwrap(), expected);
+        prop_assert_eq!(store.load(primary, &other_account).unwrap(), Some(other));
+        // The current login in a neighboring slot can still renew.
+        let valid_renewal = session(neighbor, &account, "renewed-neighbor");
+        store.renew(&account, &other_platform, &valid_renewal).unwrap();
+        prop_assert_eq!(store.load(neighbor, &account).unwrap(), Some(valid_renewal));
+    }
+
+    #[test]
+    fn archive_member_names_cannot_escape_the_archive_root(
+        folder in "[a-z]{1,12}", file in "[a-z]{1,12}\\.lua", drive in b'A'..=b'Z',
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("fixture.zip");
+        let local_state = dir.path().join("publish");
+        let no_auth = || panic!("planning requested a credential");
+        let endpoint = "http://127.0.0.1:1";
+        let adapter = CurseForge::with_endpoints("test", endpoint, endpoint, no_auth, no_auth).unwrap();
+        let engine = PublishEngine::new(&adapter, &local_state.join("journal"), &[]).unwrap();
+        let req = PublishRequest {
+            platform: PlatformId::Curseforge,
+            target: Target { project: "12".into(), resource: Resource::Plugin, id: None },
+            artifact: Some(archive_path.clone()),
+            metadata: json!({"releaseType":"release", "changelog":"test", "gameVersions":[1]}),
+            ..request(Action::Upload)
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let plan = |name: &str| {
+            // Each ZIP contains just one empty entry and is only opened for validation.
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            fs::write(&archive_path, zip.finish().unwrap().into_inner()).unwrap();
+            rt.block_on(engine.run(PlanMode::Plan, &req))
+        };
+        let safe = format!("{folder}/{file}");
+        prop_assert!(matches!(plan(&safe), Ok(Run::Plan(_))));
+        let drive = char::from(drive);
+        for name in [
+            format!("../{file}"), format!("{folder}/../{file}"), format!("/{folder}/{file}"),
+            format!("{drive}:/{folder}/{file}"), format!("{drive}:{file}"),
+            format!(r"{drive}:\{folder}\{file}"), format!(r"\\{folder}\{file}"),
+        ] {
+            let result = plan(&name);
+            prop_assert!(matches!(&result, Err(PublishError::Input(reason)) if reason.contains("unsafe ZIP member path")),
+                "unexpected validation result for {}: {:?}", name, result);
+        }
+        prop_assert!(!local_state.try_exists().unwrap());
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstSubmit {
+    RejectBeforeClaim,
+    RejectAfterClaim,
+    PauseAfterClaim,
+    LoseReply,
+    Verify,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Preflight,
+    Submit,
+    Readback,
+    CheckDelete,
+    Delete,
+    ReadbackDelete,
+}
+
+struct OfflinePlatform {
+    first: FirstSubmit,
+    calls: Mutex<Vec<Call>>,
+}
+
+impl OfflinePlatform {
+    fn new(first: FirstSubmit) -> Self {
+        Self {
+            first,
+            calls: Mutex::default(),
+        }
+    }
+    fn record(&self, call: Call) {
+        self.calls.lock().unwrap().push(call);
+    }
+    fn calls(&self) -> Vec<Call> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl PublishPlatform for OfflinePlatform {
+    fn id(&self) -> PlatformId {
+        PlatformId::Modus
+    }
+    fn binding(&self) -> &str {
+        "offline"
+    }
+    fn validate(
+        &self,
+        _: &PublishRequest,
+        _: Option<&Artifact>,
+    ) -> Result<Vec<String>, PublishError> {
+        Ok(vec![])
+    }
+    fn preflight(&self, _: &PublishRequest) -> Result<(), PublishError> {
+        self.record(Call::Preflight);
+        Ok(())
+    }
+    async fn submit(
+        &self,
+        submission: &Submission<'_>,
+        _: &PublishRequest,
+        _: Option<&Artifact>,
+    ) -> Result<Receipt, PublishError> {
+        self.record(Call::Submit);
+        if self.first == FirstSubmit::RejectBeforeClaim {
+            return Err(PublishError::Rejected("before claim".into()));
+        }
+        submission.claim()?;
+        match self.first {
+            FirstSubmit::RejectAfterClaim => Err(PublishError::Rejected("after claim".into())),
+            FirstSubmit::PauseAfterClaim => pending().await,
+            FirstSubmit::LoseReply => Err(PublishError::Pending("reply lost".into())),
+            FirstSubmit::Verify => Ok(Receipt {
+                remote_id: "original".into(),
+            }),
+            FirstSubmit::RejectBeforeClaim => unreachable!(),
+        }
+    }
+    async fn readback(
+        &self,
+        _: &Operation,
+        receipt: Option<&Receipt>,
+    ) -> Result<Readback, PublishError> {
+        self.record(Call::Readback);
+        Ok(receipt
+            .cloned()
+            .map_or(Readback::Pending, Readback::Verified))
+    }
+    async fn check_delete(&self, _: &Operation, _: &Receipt) -> Result<(), PublishError> {
+        self.record(Call::CheckDelete);
+        Ok(())
+    }
+    async fn delete(&self, _: &Deletion<'_>) -> Result<(), PublishError> {
+        self.record(Call::Delete);
+        Ok(())
+    }
+    async fn readback_delete(&self, _: &Operation, _: &Receipt) -> Result<Readback, PublishError> {
+        self.record(Call::ReadbackDelete);
+        Ok(Readback::Deleted)
+    }
+}
+
+fn request(action: Action) -> PublishRequest {
+    PublishRequest {
+        op_id: "original-ticket".into(),
+        platform: PlatformId::Modus,
+        action,
+        target: Target {
+            project: "test".into(),
+            resource: Resource::Project,
+            id: (action == Action::Update).then(|| "original".into()),
+        },
+        artifact: None,
+        backup_output: None,
+        metadata: json!({}),
+    }
+}
+
+async fn execute(engine: &PublishEngine<'_, OfflinePlatform>, request: &PublishRequest) -> Outcome {
+    match engine.run(PlanMode::Execute, request).await.unwrap() {
+        Run::Execute(outcome) => outcome,
+        Run::Plan(_) => panic!("execute returned a plan"),
+    }
+}
+
+#[tokio::test]
+async fn planning_leaves_the_filesystem_and_remote_platform_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let platform = OfflinePlatform::new(FirstSubmit::Verify);
+    let engine = PublishEngine::new(&platform, &dir.path().join("publish/journal"), &[]).unwrap();
+    for action in [Action::Create, Action::Update, Action::Upload] {
+        let req = request(action);
+        let Run::Plan(plan) = engine.run(PlanMode::Plan, &req).await.unwrap() else {
+            panic!("plan executed a mutation");
+        };
+        assert_eq!(plan.operation.state, State::Planned);
+        assert_eq!(plan.operation.op_id, req.op_id);
+        let mut invalid = req;
+        invalid.op_id.clear();
+        assert!(matches!(
+            engine.run(PlanMode::Plan, &invalid).await,
+            Err(PublishError::Selection(_))
+        ));
+        assert!(platform.calls().is_empty());
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+}
+
+#[tokio::test]
+async fn journal_recovery_preserves_terminal_states_and_never_calls_submit_again() {
+    use FirstSubmit::*;
+    for first in [
+        RejectBeforeClaim,
+        RejectAfterClaim,
+        PauseAfterClaim,
+        LoseReply,
+        Verify,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = OfflinePlatform::new(first);
+        let root = dir.path().join("journal");
+        let reopen = || PublishEngine::new(&platform, &root, &[]).unwrap();
+        let req = request(Action::Create);
+        let id = &req.op_id;
+        let engine = reopen();
+        let expected = match first {
+            PauseAfterClaim => {
+                // Poll the submitter up to its durable claim, observe it while the lease is
+                // held, then drop its future to model an interrupted submitter.
+                tokio::select! {
+                    biased;
+                    result = engine.run(PlanMode::Execute, &req) => panic!("unexpected completion {result:?}"),
+                    () = async {
+                        assert_eq!(reopen().status(id).await.unwrap().operation.state, State::Submitted);
+                        assert_eq!(execute(&reopen(), &req).await.operation.state, State::Submitted);
+                    } => {}
+                }
+                State::Unknown
+            }
+            RejectBeforeClaim | RejectAfterClaim => {
+                assert_eq!(
+                    execute(&engine, &req).await.operation.state,
+                    State::Rejected
+                );
+                State::Rejected
+            }
+            LoseReply => {
+                assert_eq!(execute(&engine, &req).await.operation.state, State::Unknown);
+                State::Unknown
+            }
+            Verify => {
+                assert_eq!(
+                    execute(&engine, &req).await.operation.state,
+                    State::Verified
+                );
+                assert_eq!(
+                    engine.delete(id).await.unwrap().operation.state,
+                    State::Deleted
+                );
+                State::Deleted
+            }
+        };
+        let prior = platform.calls();
+        for _ in 0..2 {
+            let engine = reopen();
+            assert_eq!(
+                execute(&engine, &req).await.operation.state,
+                expected,
+                "{first:?}"
+            );
+            assert_eq!(engine.resume(id).await.unwrap().operation.state, expected);
+            assert_eq!(engine.status(id).await.unwrap().operation.state, expected);
+            match expected {
+                State::Deleted => {
+                    assert_eq!(engine.delete(id).await.unwrap().operation.state, expected)
+                }
+                State::Rejected => assert!(matches!(
+                    engine.delete(id).await,
+                    Err(PublishError::Rejected(_))
+                )),
+                State::Unknown => assert!(matches!(
+                    engine.delete(id).await,
+                    Err(PublishError::Pending(_))
+                )),
+                _ => unreachable!(),
+            }
+            let changed = PublishRequest {
+                metadata: json!({"changed": true}),
+                ..req.clone()
+            };
+            assert!(matches!(
+                engine.run(PlanMode::Execute, &changed).await,
+                Err(PublishError::Selection(_))
+            ));
+        }
+        let calls = platform.calls();
+        assert_eq!(
+            calls.iter().filter(|&&call| call == Call::Submit).count(),
+            1,
+            "{first:?}"
+        );
+        assert_eq!(
+            calls.iter().filter(|&&call| call == Call::Delete).count(),
+            usize::from(expected == State::Deleted)
+        );
+        if expected == State::Unknown {
+            assert!(!calls[prior.len()..].is_empty());
+            assert!(
+                calls[prior.len()..]
+                    .iter()
+                    .all(|&call| call == Call::Readback)
+            );
+        } else {
+            assert_eq!(calls, prior);
+        }
+    }
+}

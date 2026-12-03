@@ -42,6 +42,28 @@ pub struct Field {
 }
 
 impl Field {
+    pub(crate) fn signed_id(&self, raw: u64) -> Result<i64> {
+        if u128::from(raw) < 1_u128 << self.bits {
+            Ok(crate::binary::sign_extend(raw, self.bits.into()))
+        } else {
+            // External record IDs can exceed a narrow field's storage width.
+            i64::try_from(raw).map_err(|_| Error::Invalid("signed DB2 ID"))
+        }
+    }
+
+    pub(crate) fn record_id(&self, value: i128) -> Option<u64> {
+        if self.kind == Kind::Uint {
+            return u64::try_from(value).ok();
+        }
+        let raw = u64::try_from(if value < 0 {
+            (1_i128 << self.bits) + value
+        } else {
+            value
+        })
+        .ok()?;
+        (i128::from(self.signed_id(raw).ok()?) == value).then_some(raw)
+    }
+
     pub(crate) fn scalar_type(&self) -> DataType {
         match self.kind {
             Kind::Int => DataType::Int64,

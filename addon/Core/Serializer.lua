@@ -43,9 +43,14 @@ local function Append(state, text)
 
     if state.length + #text > state.maxOutputBytes then
         local marker = "\n... <output truncated>"
+        local keep = state.maxOutputBytes - #marker
         local captured = table.concat(state.parts)
-        state.parts = { captured:sub(1, math.max(0, state.maxOutputBytes - #marker))
-            .. marker:sub(1, state.maxOutputBytes) }
+        if state.length >= keep then
+            captured = ns.CaptureWriter.UTF8Prefix(captured, keep)
+        else
+            captured = captured .. ns.CaptureWriter.UTF8Prefix(text, keep - state.length)
+        end
+        state.parts = { captured .. marker }
         state.length = #state.parts[1]
         state.truncated = true
         state.incomplete = true
@@ -101,6 +106,7 @@ local function SerializeValue(value, state, depth, indent)
             Append(state, "{")
             local count = math.min(#keys, state.maxEntries)
             for index = 1, count do
+                if state.truncated then break end
                 local key = keys[index]
                 Append(state, "\n" .. indent .. "  [")
                 SerializeValue(key, state, depth + 1, indent .. "  ")
@@ -122,31 +128,33 @@ local function SerializeValue(value, state, depth, indent)
     end
 end
 
-local function SerializeWithLimits(value, maxDepth, maxEntries, maxOutputBytes)
-    local state = {
+local function NewState()
+    return {
         parts = {},
         length = 0,
         seen = {},
         truncated = false,
         incomplete = false,
-        maxDepth = maxDepth,
-        maxEntries = maxEntries,
-        maxOutputBytes = maxOutputBytes,
+        maxDepth = DEFAULT_MAX_DEPTH,
+        maxEntries = DEFAULT_MAX_ENTRIES,
+        maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
     }
+end
+
+local function Serialize(value)
+    local state = NewState()
     SerializeValue(value, state, 0, "")
     return table.concat(state.parts), state.incomplete
 end
 
-local function Serialize(value)
-    return SerializeWithLimits(value, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_OUTPUT_BYTES)
-end
-
 local function SerializeValues(values)
-    local lines = {}
+    local state = NewState()
     for index = 1, values.n do
-        lines[index] = "[" .. index .. "] = " .. Serialize(values[index])
+        if state.truncated then break end
+        Append(state, (index == 1 and "" or "\n") .. "[" .. index .. "] = ")
+        SerializeValue(values[index], state, 0, "")
     end
-    return table.concat(lines, "\n")
+    return table.concat(state.parts)
 end
 
 local function CreateStreamCoroutine(value, streamState)
@@ -168,34 +176,33 @@ local function CreateStreamCoroutine(value, streamState)
             coroutine.yield(text)
         end
 
+        local marker = "\n... <output limit reached>"
         local function Emit(text)
             if stopped then
                 return false
             end
 
             local remaining = STREAM_MAX_OUTPUT_BYTES - emitted - length
-            if #text > remaining then
-                local marker = "\n... <output limit reached>"
-                local available = math.max(0, remaining - #marker)
-                if available > 0 then
-                    parts[#parts + 1] = text:sub(1, available)
-                    length = length + available
+            local overflow = #text > remaining
+            local take = overflow and math.max(0, remaining - #marker) or #text
+            local offset = 1
+            while offset <= take do
+                local count = math.min(STREAM_YIELD_BYTES - length, take - offset + 1)
+                parts[#parts + 1] = text:sub(offset, offset + count - 1)
+                length = length + count
+                offset = offset + count
+                -- Keep the last block until the following value is known to fit.
+                if length == STREAM_YIELD_BYTES and emitted + length <= STREAM_MAX_OUTPUT_BYTES - #marker then
+                    Flush()
                 end
-                if remaining >= #marker then
-                    parts[#parts + 1] = marker
-                    length = length + #marker
-                end
-                streamState.limited = true
-                stopped = true
-                return false
             end
-
-            parts[#parts + 1] = text
-            length = length + #text
-            if length >= STREAM_YIELD_BYTES then
-                Flush()
+            if overflow then
+                local tail = table.concat(parts):sub(1, STREAM_MAX_OUTPUT_BYTES - emitted - #marker)
+                parts = { tail, marker }
+                length = #tail + #marker
+                stopped, streamState.limited = true, true
             end
-            return true
+            return not stopped
         end
 
         local SerializeStreamValue
@@ -285,7 +292,7 @@ local function CreateStream(value)
     }
 
     function stream:ReadChunk(maxBytes)
-        maxBytes = math.max(1, math.floor(tonumber(maxBytes) or STREAM_CHUNK_BYTES))
+        maxBytes = math.min(STREAM_CHUNK_BYTES, math.max(1, math.floor(tonumber(maxBytes) or STREAM_CHUNK_BYTES)))
         local output = {}
         local outputLength = 0
 

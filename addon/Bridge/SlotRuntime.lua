@@ -51,6 +51,18 @@ local function publishMailbox(runtime)
     ns.Mailbox=mailbox
     return mailbox
 end
+local function managedSlot(name,index)
+    return ns.Compat.GetAddOnMetadata(name,"X-Lychee-Slot")==tostring(index)
+        and ns.Compat.GetAddOnMetadata(name,"Version")==ns.Release
+        and ns.Compat.GetAddOnMetadata(name,"X-Lychee-Transport")==ns.SlotProtocol.Schema
+end
+local function saveEnabledSlots()
+    if not slotEnableSavePending then return true end
+    local saved,failure=ns.Compat.SaveInputSlots()
+    if not saved then return nil,failure end
+    slotReloadRequired,slotEnableSavePending=true,false
+    return true
+end
 local function start()
     local current=ns.Persistence.Current()
     if not current or current.options.bridgeEnabled==false then return true end
@@ -78,18 +90,15 @@ local function start()
     local available,enableFailure=0,nil
     for i=1,LIMIT do
         local name=string.format("Lychee Dev Slot %02d",i)
-        if ns.Compat.GetAddOnMetadata(name,"X-Lychee-Slot")==tostring(i)
-            and ns.Compat.GetAddOnMetadata(name,"Version")==ns.Release
-            and ns.Compat.GetAddOnMetadata(name,"X-Lychee-Transport")==ns.SlotProtocol.Schema then
+        if managedSlot(name,i) then
             available=available+1
             local changed,failure=ns.Compat.EnsureInputSlotEnabled(name,actor.guid)
             if changed then slotEnableSavePending=true elseif changed==nil then enableFailure=enableFailure or failure end
         end
     end
-    if slotEnableSavePending then
-        local saved,failure=ns.Compat.SaveInputSlots()
-        if saved then slotReloadRequired,slotEnableSavePending=true,false else enableFailure=failure end
-    end
+    -- Keep a failed batch pending. The INPUT sampler retries it and blocks
+    -- readiness until saving succeeds.
+    saveEnabledSlots()
     if enableFailure then return nil,enableFailure end
     ns.AutomationHistory.Begin(runtime,{character=actor.character,realm=actor.realm,guid=actor.guid,build=build.build,product=build.product})
     engine=ns.SlotProtocol.Create({runtime=runtime,build=build.build,product=build.product,release=ns.Release,inventory=available,
@@ -112,22 +121,18 @@ end
 local function ensureSlotEnabled(index)
     if not actorGuid or type(index)~="number" or index<1 or index>LIMIT then return true end
     local name=string.format("Lychee Dev Slot %02d",index)
+    if not managedSlot(name,index) then return nil,"slot_inventory_incomplete" end
     local changed,failure=ns.Compat.EnsureInputSlotEnabled(name,actorGuid)
-    if changed==true then
-        slotEnableSavePending=true
-        local saved,saveFailure=ns.Compat.SaveInputSlots()
-        if saved then slotReloadRequired,slotEnableSavePending=true,false else return nil,saveFailure end
-    elseif changed==nil then
-        return nil,failure
-    end
-    return not slotReloadRequired
+    if changed==nil then return nil,failure end
+    if changed then slotEnableSavePending=true end
+    local saved,saveFailure=saveEnabledSlots()
+    if not saved then return nil,saveFailure end
+    return not slotReloadRequired,slotReloadRequired and "slot_reload_required" or nil
 end
 local function inventory()
     for i=1,LIMIT do
         local name=string.format("Lychee Dev Slot %02d",i)
-        if ns.Compat.GetAddOnMetadata(name,"X-Lychee-Slot")~=tostring(i)
-            or ns.Compat.GetAddOnMetadata(name,"Version")~=ns.Release
-            or ns.Compat.GetAddOnMetadata(name,"X-Lychee-Transport")~=ns.SlotProtocol.Schema then return nil,"slot_inventory_incomplete:"..i end
+        if not managedSlot(name,i) then return nil,"slot_inventory_incomplete:"..i end
     end
     return true
 end
@@ -140,6 +145,7 @@ local function wake()
     noteAttempt("entered")
     if ns.Platform.ObserveInputState(ns.FocusBindings and ns.FocusBindings.Ready())~=true then return nil,"slot_input_not_ready" end
     ok,reason=inventory();if not ok then return nil,reason end
+    if slotEnableSavePending then return nil,"slot_enable_save_failed" end
     state.options.bridgeEnabled=true -- Explicit wake opts in; explicit off stays off.
     ok,reason=protectInput();if not ok then releaseInput();return nil,reason end
     local index=engine.NextSlot()
@@ -192,7 +198,10 @@ ns.SlotRuntime={
     IsActive=function()return ns.InputProtection.IsActive()end,
     InputDiagnostic=attemptSnapshot,
     SlotReloadRequired=function()return slotReloadRequired end,
-    CheckNextSlot=function()return not engine or ensureSlotEnabled(engine.NextSlot()) end,
+    CheckNextSlot=function()
+        if not engine then return true end
+        return ensureSlotEnabled(engine.NextSlot())
+    end,
     Receive=function(index,envelope)
         if not engine or index~=expectedSlot then return nil,"slot_not_requested" end
         attemptReceived=true

@@ -141,9 +141,16 @@ try {
             },
             @{
                 Name = "HotfixMerge"
-                Desc = "NotPublic erases base row instead of preserving prior (v7/v8/v9 bug)"
-                Find = "ELSE IF patchKind[id] = `"removed`" THEN 0`n               ELSE baseVal[id]"
-                Repl = "ELSE IF patchKind[id] \in {`"removed`", `"not_public`"} THEN 0`n               ELSE baseVal[id]"
+                Desc = "NotPublic erases prior row instead of preserving it (v7/v8/v9 bug)"
+                Find = "ELSE IF patch2[id] = `"removed`" THEN 0`n               ELSE after1"
+                Repl = "ELSE IF patch2[id] \in {`"removed`", `"not_public`"} THEN 0`n               ELSE after1"
+                Expect = "NotPublicPreservesPrior"
+            },
+            @{
+                Name = "HotfixMerge"
+                Desc = "NotPublic falls back to static baseVal instead of prior Valid push"
+                Find = "ELSE IF patch2[id] = `"removed`" THEN 0`n               ELSE after1"
+                Repl = "ELSE IF patch2[id] = `"removed`" THEN 0`n               ELSE IF patch2[id] = `"not_public`" THEN baseVal[id]`n               ELSE after1"
                 Expect = "NotPublicPreservesPrior"
             },
             @{
@@ -152,6 +159,13 @@ try {
                 Find = "outIds' = IF resolved > 0 THEN Append(outIds, id) ELSE outIds"
                 Repl = "outIds' = IF resolved > 0 THEN Append(Append(outIds, id), id) ELSE outIds"
                 Expect = "StrictlyMonotonicIDs"
+            },
+            @{
+                Name = "HotfixMerge"
+                Desc = "suppress emitted output IDs while internal outVals still matches"
+                Find = "outIds' = IF resolved > 0 THEN Append(outIds, id) ELSE outIds"
+                Repl = "outIds' = outIds"
+                Expect = "MatchesReferenceOracle"
             },
             @{
                 Name = "SecretFlowSoundness"
@@ -208,6 +222,14 @@ try {
                 Find = 'LET valid == \A o \in Closure(s) : disk[o] = 1 IN'
                 Repl = 'LET valid == TRUE IN'
                 Expect = "ScanChecksDisk"
+            },
+            @{
+                Name = "CacheLifecycleGC"
+                Desc = "unrelated dbd clean fabricates an empty registry on pre-cutover cache"
+                Find = 'registryKnown'' = IF kind = "delete_all" THEN TRUE ELSE registryKnown'
+                Repl = 'registryKnown'' = TRUE'
+                Expect = "UnrelatedCleanNeverFabricatesRegistry"
+                ExpectedExit = 13
             },
             @{
                 Name = "PublishAuthSession"
@@ -289,6 +311,99 @@ try {
                 Find = "CreateShareFromBackup ==`n    /\ backupState = `"verified`""
                 Repl = "CreateShareFromBackup ==`n    /\ backupState \in {`"none`", `"verified`"}"
                 Expect = "ShareOnlyFromLiveBackup"
+            },
+            @{
+                Name = "LiveV2Protocol"
+                Desc = "execute stale challenge instead of rejecting it"
+                Find = "LuaRejectStaleChallenge ==`n    /\ slotPending \in Ops`n    /\ slotChallenge # nextChallenge`n    /\ slotPending' = 0`n    /\ slotChallenge' = 0`n    /\ UNCHANGED <<cliPhase, keysDown, hookInstalled, sentKey, intentState,`n                   sendCount, activeOp, connActive, nextChallenge,`n                   execByChal, bodiesCount, receiptReady, doctorRan>>"
+                Repl = "LuaRejectStaleChallenge ==`n    /\ slotPending \in Ops`n    /\ slotChallenge # nextChallenge`n    /\ execByChal' = [execByChal EXCEPT ![slotChallenge] = @ + 1]`n    /\ slotPending' = 0`n    /\ slotChallenge' = 0`n    /\ UNCHANGED <<cliPhase, keysDown, hookInstalled, sentKey, intentState,`n                   sendCount, activeOp, connActive, nextChallenge,`n                   bodiesCount, receiptReady, doctorRan>>"
+                Expect = "SingleUseChallenge"
+            },
+            @{
+                Name = "LiveV2Protocol"
+                Desc = "ring buffer grows past MaxBodies without evicting oldest"
+                Find = "bodiesCount' = IF bodiesCount < MaxBodies THEN bodiesCount + 1 ELSE MaxBodies"
+                Repl = "bodiesCount' = bodiesCount + 1"
+                Expect = "RingBufferBounded"
+            },
+            @{
+                Name = "PathContainment"
+                Desc = "validator accepts symlink escaping into protected game root"
+                Find = "ValidatorAllows(p) == p = `"outside`""
+                Repl = "ValidatorAllows(p) == p \in {`"outside`", `"symlink_to_game`"}"
+                Expect = "NeverWritesInsideGameRoot"
+            },
+            @{
+                Name = "PathContainment"
+                Desc = "write partial bytes directly to target path before atomic replace"
+                Find = "BeginWriteTmp ==`n    /\ phase = `"validated`"`n    /\ tmpExists' = TRUE`n    /\ phase' = `"writing_tmp`"`n    /\ UNCHANGED <<selectedPath, targetContent, gameRootTouched>>"
+                Repl = "BeginWriteTmp ==`n    /\ phase = `"validated`"`n    /\ tmpExists' = TRUE`n    /\ targetContent' = `"torn`"`n    /\ phase' = `"writing_tmp`"`n    /\ UNCHANGED <<selectedPath, gameRootTouched>>"
+                Expect = "AtomicReplaceNoTornOutput"
+            },
+            @{
+                Name = "PathContainment"
+                Desc = "abort atomic write without removing scratch temp file"
+                Find = "AbortWrite ==`n    /\ phase = `"writing_tmp`"`n    /\ tmpExists = TRUE`n    /\ tmpExists' = FALSE"
+                Repl = "AbortWrite ==`n    /\ phase = `"writing_tmp`"`n    /\ tmpExists = TRUE`n    /\ tmpExists' = TRUE"
+                Expect = "NoTempLeakAfterFinish"
+            },
+            @{
+                Name = "MemoryIpcSnapshot"
+                Desc = "accept memory frame without checking head/body sequence match"
+                Find = "    /\ headSeq = bodySeq`n    /\ luaSeq = headSeq"
+                Repl = "    /\ TRUE"
+                Expect = "NoTornFrameAccepted"
+            },
+            @{
+                Name = "MemoryIpcSnapshot"
+                Desc = "accept receipt belonging to another ticket"
+                Find = "    /\ headTicket = queryTicket"
+                Repl = "    /\ TRUE"
+                Expect = "AcceptedMatchesQuery"
+            },
+            @{
+                Name = "MemoryIpcSnapshot"
+                Desc = "publish past u32 sequence ceiling without halting"
+                Find = "    /\ luaSeq < MaxSeq"
+                Repl = "    /\ luaSeq <= MaxSeq"
+                Expect = "SequenceNeverWraps"
+            },
+            @{
+                Name = "MemoryIpcSnapshot"
+                Desc = "wrap sequence counter back to zero at ceiling"
+                Find = "LuaHaltAtCeiling ==`n    /\ ~captureStopped`n    /\ luaSeq = MaxSeq`n    /\ captureStopped' = TRUE`n    /\ UNCHANGED <<luaSeq, luaRuntime, luaTicket, readerPhase, queryRuntime, queryTicket,`n                   headSeq, headRuntime, headTicket, bodySeq, bodyChecksumOk, recheckSeq>>"
+                Repl = "LuaHaltAtCeiling ==`n    /\ ~captureStopped`n    /\ luaSeq = MaxSeq`n    /\ luaSeq' = 0`n    /\ UNCHANGED <<captureStopped, luaRuntime, luaTicket, readerPhase, queryRuntime, queryTicket,`n                   headSeq, headRuntime, headTicket, bodySeq, bodyChecksumOk, recheckSeq>>"
+                Expect = "SequenceMonotone"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "PublishUploadStages"
+                Desc = "replay ClaimSubmit on unknown operation after crash"
+                Find = "    /\ stage[o] = `"none`""
+                Repl = "    /\ stage[o] \in {`"none`", `"unknown`"}"
+                Expect = "NoDuplicateSubmitAfterClaim"
+            },
+            @{
+                Name = "PublishUploadStages"
+                Desc = "proceed to release registration after failed object PUT"
+                Find = "RegisterRelease(o) ==`n    /\ tokenFresh = TRUE`n    /\ stage[o] = `"put_ok`""
+                Repl = "RegisterRelease(o) ==`n    /\ tokenFresh = TRUE`n    /\ stage[o] \in {`"put_ok`", `"put_failed`"}"
+                Expect = "FailedPutBlocksRegister"
+            },
+            @{
+                Name = "PublishUploadStages"
+                Desc = "reopen durably rejected upload during readback"
+                Find = "ReadbackVerify(o) ==`n    /\ tokenFresh = TRUE`n    /\ stage[o] \in {`"registered`", `"unknown`"}"
+                Repl = "ReadbackVerify(o) ==`n    /\ tokenFresh = TRUE`n    /\ stage[o] \in {`"registered`", `"unknown`", `"rejected`"}"
+                Expect = "DurableRejectionTerminal"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "PublishUploadStages"
+                Desc = "verify unknown upload without remote registration landing"
+                Find = "    /\ remoteLanded[o] = TRUE"
+                Repl = "    /\ TRUE"
+                Expect = "VerifiedRequiresRemoteLanding"
             }
         )
 

@@ -2598,3 +2598,259 @@ fn validate_detail_text_locale_loads_matching_allow_load_text_locale_files() {
         "zhCN locale must load and validate zhCN-only file: {zh:#?}"
     );
 }
+
+#[test]
+fn snapshot_locale_and_product_select_the_available_api_and_events() {
+    use lychee_source::ops::{ValidateDetail, validate_with};
+    let dir = tempfile::tempdir().unwrap();
+    let index = snapshot(
+        dir.path(),
+        "languages",
+        &[
+            (
+                "Blizzard_APIDocumentationGenerated/Blizzard_APIDocumentationGenerated_Mainline.toc",
+                "[TextLocale].lua",
+            ),
+            (
+                "Blizzard_APIDocumentationGenerated/Blizzard_APIDocumentationGenerated_Vanilla.toc",
+                "Era.lua",
+            ),
+            (
+                "Blizzard_APIDocumentationGenerated/frFR.lua",
+                r#"APIDocumentation:AddDocumentationTable({ Namespace="C_Probe", Functions={{Name="French"}}, Events={{Name="FR_EVENT"}} })"#,
+            ),
+            (
+                "Blizzard_APIDocumentationGenerated/enUS.lua",
+                r#"APIDocumentation:AddDocumentationTable({ Namespace="C_Probe", Functions={{Name="English"}}, Events={{Name="EN_EVENT"}} })"#,
+            ),
+            (
+                "Blizzard_APIDocumentationGenerated/Era.lua",
+                r#"APIDocumentation:AddDocumentationTable({ Namespace="C_Era", Functions={{Name="Era"}} })"#,
+            ),
+        ],
+    );
+    let addon=AddonTree{
+        manifests:vec!["Addon/Addon.toc".into()],
+        files:[("Addon/Addon.toc".into(),b"Main.lua".to_vec()),("Addon/Main.lua".into(),b"C_Probe.French(); C_Probe.English(); C_Era.Era(); f:RegisterEvent('FR_EVENT'); f:RegisterEvent('EN_EVENT')".to_vec())].into(),
+        ..Default::default()
+    };
+    let target = ValidateTarget {
+        product: ProductId::Retail,
+        manifest: None,
+        interface: Some(120105),
+    };
+    let r = validate_with(
+        &addon,
+        &index,
+        &target,
+        &ValidateDetail {
+            text_locale: Some("frFR".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let missing: std::collections::BTreeSet<_> = r
+        .issues
+        .iter()
+        .filter(|i| matches!(i.code.as_str(), "event-unavailable" | "api-unavailable"))
+        .map(|i| i.detail.as_str())
+        .collect();
+    assert_eq!(
+        missing,
+        ["C_Era.Era", "C_Probe.English", "EN_EVENT"].into(),
+        "{r:#?}"
+    );
+}
+
+#[test]
+fn event_availability_requires_active_event_docs() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = snapshot(
+        dir.path(),
+        "flavors",
+        &[
+            ("Blizzard_Docs/Blizzard_Docs_Mainline.toc", "Retail.lua"),
+            ("Blizzard_Docs/Blizzard_Docs_Vanilla.toc", "Era.lua"),
+            ("Blizzard_Docs/Retail.lua", ""),
+            (
+                "Blizzard_Docs/Era.lua",
+                r#"APIDocumentation:AddDocumentationTable({Events={{Name="ERA_EVENT"}}})"#,
+            ),
+        ],
+    );
+    let tree = AddonTree {
+        manifests: vec!["Addon/Addon.toc".into()],
+        files: [
+            ("Addon/Addon.toc".into(), b"Main.lua".to_vec()),
+            (
+                "Addon/Main.lua".into(),
+                b"f:RegisterEvent('PLAYER_LOGIN')".to_vec(),
+            ),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    for (product, expected) in [
+        (ProductId::Retail, vec![]),
+        (ProductId::ClassicEra, vec!["PLAYER_LOGIN"]),
+    ] {
+        let target = ValidateTarget {
+            product,
+            interface: Some(120105),
+            manifest: None,
+        };
+        let report = validate(&tree, &index, &target, &ValidateOptions::default()).unwrap();
+        let missing: Vec<_> = report
+            .issues
+            .iter()
+            .filter(|i| i.code == "event-unavailable")
+            .map(|i| i.detail.as_str())
+            .collect();
+        assert_eq!(missing, expected, "{product:?}: {report:#?}");
+    }
+}
+
+#[test]
+fn per_file_example_limit_reports_omitted_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = snapshot(
+        dir.path(),
+        "sample",
+        &[(
+            "Addon/A.lua",
+            "function Example() end\nExample()\nExample()\nExample()",
+        )],
+    );
+    let r = context(
+        &index,
+        &ContextQuery {
+            name: "Example".into(),
+            examples: Some(10),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.examples.len(), 2);
+    assert!(
+        r.truncated && r.truncated_sections.iter().any(|s| s == "examples"),
+        "{r:#?}"
+    );
+}
+
+#[test]
+fn changing_only_slot_documentation_has_no_semantic_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = r#"APIDocumentation:AddDocumentationTable({Functions={{Name="Fn",Arguments={{Name="x",Documentation={"old"}}},Returns={{Name="r",Documentation={"old"}}}}},Events={{Name="Ev",Payload={{Name="p",Documentation={"old"}}}}},Tables={{Name="Struct",Type="Structure",Fields={{Name="f",Documentation={"old"}}}}}})"#;
+    let before = snapshot(dir.path(), "before", &[("Api.lua", base)]);
+    let after = snapshot(
+        dir.path(),
+        "after",
+        &[("Api.lua", &base.replace("old", "new"))],
+    );
+    assert_eq!(before.api().unwrap().len(), 3);
+    assert!(
+        diff(&before, &after, 0, None)
+            .unwrap()
+            .changes
+            .items
+            .is_empty()
+    );
+}
+
+#[test]
+fn top_level_xml_script_shares_namespace_before_the_next_lua_file() {
+    use lychee_source::ops::{ValidateDetail, validate_with};
+    let dir = tempfile::tempdir().unwrap();
+    let index = snapshot(
+        dir.path(),
+        "inline",
+        &[(
+            "Api.lua",
+            r#"APIDocumentation:AddDocumentationTable({Functions={{Name="Source",SecretReturns=true},{Name="Sink",SecretArguments="NotAllowed"}}})"#,
+        )],
+    );
+    let tree = AddonTree {
+        manifests: vec!["Probe/Probe.toc".into()],
+        files: [
+            ("Probe/Probe.toc".into(), b"Ui.xml\nAfter.lua".to_vec()),
+            (
+                "Probe/Ui.xml".into(),
+                b"<Ui><Script>local _, ns=...; ns.value=Source()</Script></Ui>".to_vec(),
+            ),
+            (
+                "Probe/After.lua".into(),
+                b"local _, ns=...; Sink(ns.value)".to_vec(),
+            ),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let r = validate_with(
+        &tree,
+        &index,
+        &ValidateTarget {
+            product: ProductId::Retail,
+            manifest: None,
+            interface: Some(120105),
+        },
+        &ValidateDetail {
+            flow: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let report = r.flow.unwrap();
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.subject == "Sink argument 1" && f.location.path == "Probe/After.lua"),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn annotated_tag_oid_resolves_to_the_commit_in_the_published_archive() {
+    use lychee_source::git_store::{GitSelection, GitStore};
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "tag.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    fs::write(dir.path().join("Test.lua"), "return 1").unwrap();
+    git(&["add", "Test.lua"]);
+    git(&["commit", "-qm", "fixture"]);
+    git(&["tag", "-am", "fixture", "v1"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let tag = git(&["rev-parse", "v1"]);
+    assert_ne!(tag, commit);
+    let store = GitStore::new(dir.path().join(".git"));
+    let selection = GitSelection::Commit(tag);
+    assert_eq!(store.resolve(&selection).unwrap().0, commit);
+    let archive = dir.path().join("tag.index");
+    Snapshot::from_tree(store.read(&selection).unwrap())
+        .unwrap()
+        .publish(&archive)
+        .unwrap();
+    assert_eq!(SnapshotFile::open(&archive).unwrap().commit(), commit);
+}

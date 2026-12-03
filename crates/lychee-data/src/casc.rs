@@ -382,9 +382,9 @@ impl Local {
                 Err(error) => last_error = Some(error),
             }
         }
-        Err(unfetched.or(last_error).unwrap_or_else(|| {
-            Error::Missing(format!("local encoding key {}", hex_string(&key)))
-        }))
+        Err(unfetched
+            .or(last_error)
+            .unwrap_or_else(|| Error::Missing(format!("local encoding key {}", hex_string(&key)))))
     }
 
     fn read_span(&self, archive: u64, offset: u64, size: usize, key: Key) -> Result<Bytes> {
@@ -663,8 +663,10 @@ impl Root {
     fn parse(bytes: Bytes) -> Result<Self> {
         let mut cursor = Cursor::new(&bytes);
         let classic = !bytes.starts_with(b"TSFM");
-        let (mut version, mut nameless) = (0, false);
-        if !classic {
+        let mut version = 0;
+        let counts = if classic {
+            None
+        } else {
             let header = cursor.take(12)?;
             let (second, third) = (u32(header, 4)?, u32(header, 8)?);
             let (total, named) = if matches!(second, 20 | 24) && matches!(third, 1 | 2) {
@@ -677,8 +679,10 @@ impl Root {
             if named > total {
                 return Err(Error::Invalid("CASC root counts"));
             }
-            nameless = total != named;
-        }
+            Some((total as usize, named as usize))
+        };
+        let nameless = counts.is_some_and(|(total, named)| total != named);
+        let (mut parsed, mut parsed_named) = (0, 0);
         let mut groups = Vec::new();
         while !cursor.rest().is_empty() {
             if groups.len() >= 65_536 {
@@ -699,8 +703,10 @@ impl Root {
             let start = cursor.pos;
             cursor.take(product(count, stride)?)?;
             let keys = bytes.slice(start..cursor.pos);
+            parsed += count;
             if !classic && !(nameless && flags & 0x1000_0000 != 0) {
                 cursor.take(product(count, 8)?)?;
+                parsed_named += count;
             }
             let mut next = 0_u64;
             let mut ids = Vec::with_capacity(count);
@@ -716,6 +722,9 @@ impl Root {
                 locale,
                 flags,
             });
+        }
+        if counts.is_some_and(|counts| counts != (parsed, parsed_named)) {
+            return Err(Error::Invalid("CASC root counts"));
         }
         Ok(Self(groups))
     }
@@ -1069,6 +1078,46 @@ fn select_root_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modern_root_checks_declared_total_and_named_record_counts() {
+        for version in [0, 1, 2] {
+            let mut root = b"TSFM".to_vec();
+            if version != 0 {
+                root.extend(20_u32.to_le_bytes());
+                root.extend((version as u32).to_le_bytes());
+            }
+            let counts = root.len();
+            root.extend(2_u32.to_le_bytes());
+            root.extend(1_u32.to_le_bytes());
+            assert!(matches!(
+                Root::parse(root.clone().into()),
+                Err(Error::Invalid("CASC root counts"))
+            ));
+            for (id, flags) in [(3_u32, 0_u32), (4, 0x1000_0000)] {
+                root.extend(1_u32.to_le_bytes());
+                if version == 2 {
+                    root.extend(0_u32.to_le_bytes());
+                    root.extend(flags.to_le_bytes());
+                    root.extend([0; 5]);
+                } else {
+                    root.extend(flags.to_le_bytes());
+                    root.extend(0_u32.to_le_bytes());
+                }
+                root.extend(id.to_le_bytes());
+                root.extend([0; 16]);
+                if flags == 0 {
+                    root.extend([0; 8]);
+                }
+            }
+            assert!(Root::parse(root.clone().into()).is_ok());
+            root[counts + 4..counts + 8].copy_from_slice(&0_u32.to_le_bytes());
+            assert!(matches!(
+                Root::parse(root.into()),
+                Err(Error::Invalid("CASC root counts"))
+            ));
+        }
+    }
 
     #[test]
     fn locale_bitmasks_parsing_and_region_defaults() {

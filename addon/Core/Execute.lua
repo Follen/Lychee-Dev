@@ -42,6 +42,11 @@ local function NormalizeCode(code)
     return code
 end
 
+local function RedactedString(value)
+    if issecretvalue and issecretvalue(value) then return "<secret>" end
+    return tostring(value)
+end
+
 local function BuildEnvironment(output)
     local environment = {}
 
@@ -49,11 +54,7 @@ local function BuildEnvironment(output)
         local values = { n = select("#", ...), ... }
         local parts = {}
         for index = 1, values.n do
-            if issecretvalue and issecretvalue(values[index]) then
-                parts[index] = "<secret>"
-            else
-                parts[index] = tostring(values[index])
-            end
+            parts[index] = RedactedString(values[index])
         end
         AddOutput(output, table.concat(parts, "  "))
     end
@@ -90,7 +91,7 @@ function ns.Execute(code)
     }
     local chunk, compileError = loadstring(code, "LycheeDevInput")
     if not chunk then
-        return false, L.COMPILE_ERROR .. tostring(compileError), code
+        return false, L.COMPILE_ERROR .. RedactedString(compileError), code
     end
 
     setfenv(chunk, BuildEnvironment(output))
@@ -100,7 +101,7 @@ function ns.Execute(code)
 
     local formatted, liveTree, storedTree = pcall(function()
         if not succeeded then
-            local diagnostic = L.RUNTIME_ERROR .. tostring(packed[2])
+            local diagnostic = L.RUNTIME_ERROR .. RedactedString(packed[2])
             if #diagnostic >= MAX_CAPTURE_BYTES then
                 local marker = "\n... <output truncated>"
                 diagnostic = diagnostic:sub(1, MAX_CAPTURE_BYTES - 1 - #marker) .. marker

@@ -142,7 +142,7 @@ pub async fn ensure_listfile(cache_dir: &Path) -> Result<PathBuf> {
 struct Db2IdCache {
     source_path: String,
     source_len: u64,
-    modified_unix_secs: u64,
+    modified_unix_nanos: u128,
     entries: BTreeMap<String, u32>,
 }
 
@@ -151,11 +151,11 @@ pub async fn db2_file_id_map(cache_dir: &Path) -> Result<BTreeMap<String, u32>> 
     let csv_path = ensure_listfile(cache_dir).await?;
     let meta = fs::metadata(&csv_path)?;
     let source_path = display_path(&csv_path.canonicalize()?);
-    let modified_unix_secs = meta
+    let modified_unix_nanos = meta
         .modified()?
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
-        .as_secs();
+        .as_nanos();
     let source_len = meta.len();
 
     let index_dir = cache_dir.join("listfile");
@@ -164,7 +164,7 @@ pub async fn db2_file_id_map(cache_dir: &Path) -> Result<BTreeMap<String, u32>> 
         && let Ok(cached) = serde_json::from_slice::<Db2IdCache>(&bytes)
         && cached.source_path == source_path
         && cached.source_len == source_len
-        && cached.modified_unix_secs == modified_unix_secs
+        && cached.modified_unix_nanos == modified_unix_nanos
     {
         return Ok(cached.entries);
     }
@@ -193,7 +193,7 @@ pub async fn db2_file_id_map(cache_dir: &Path) -> Result<BTreeMap<String, u32>> 
     let payload = Db2IdCache {
         source_path,
         source_len,
-        modified_unix_secs,
+        modified_unix_nanos,
         entries,
     };
     let encoded = serde_json::to_vec(&payload)?;
@@ -209,8 +209,9 @@ fn normalize_casc_path(raw: &str) -> String {
 }
 
 fn listfile_entry(line: &str) -> Option<(u32, String)> {
-    let (id, path) = line.split_once(';')?;
-    Some((id.trim().parse().ok()?, normalize_casc_path(path)))
+    let (id, path) = crate::listfile::text_entry(line)?;
+    let path = normalize_casc_path(&path);
+    (id != 0 && !path.is_empty()).then_some((id, path))
 }
 
 /// Lookup failures distinguish an unknown table from a listfile download or I/O error.
@@ -615,14 +616,14 @@ mod tests {
         for id in [41, 42] {
             fs::write(
                 &path,
-                format!("{id}; DBFilesClient\\Test.db2\n77;Interface/Icons/Test.blp\n"),
+                format!("\u{feff}{id},\"DBFilesClient\\Test.db2\"\n77;Interface/Icons/Test.blp\n"),
             )
             .unwrap();
             File::options()
                 .write(true)
                 .open(&path)
                 .unwrap()
-                .set_modified(UNIX_EPOCH + Duration::from_secs(id.into()))
+                .set_modified(UNIX_EPOCH + Duration::new(1_700_000_000, id * 1_000))
                 .unwrap();
             assert_eq!(resolve_db2_file_id(cache.path(), "Test").await.unwrap(), id);
             assert_eq!(

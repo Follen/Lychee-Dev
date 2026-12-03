@@ -83,7 +83,7 @@ local function encodeDocument(value, limit)
                 append(string.format("%.17g", child))
             end
         elseif kind == "table" then
-            if getmetatable(child) then error("report_metatable", 0) end
+            if getmetatable(child) ~= nil then error("report_metatable", 0) end
             if seen[child] then error("report_cycle", 0) end
             seen[child] = true
             local keys, count, highest, array = {}, 0, 0, true
@@ -143,6 +143,16 @@ local function digestBytes(text)
 end
 
 ns.CaptureWriter = {
+    -- For valid UTF-8, the first excluded byte must start a scalar.
+    UTF8Prefix = function(text, limit)
+        if #text <= limit then return text end
+        while limit > 0 do
+            local byte = text:byte(limit + 1)
+            if byte < 128 or byte >= 192 then break end
+            limit = limit - 1
+        end
+        return text:sub(1, limit)
+    end,
     Encode = function(value, limit)
         if issecretvalue and issecretvalue(limit) then return nil,"report_invalid_budget" end
         limit=limit or MAX_REPORT_BYTES

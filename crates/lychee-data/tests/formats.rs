@@ -35,6 +35,8 @@ fn textures_decode_all_formats_and_write_safe_png_webp() {
         (blp(1, 4, 0, &[1, 0x0a]), [191, 80, 7, 170]),
         (blp(3, 8, 0, &[1, 2, 3, 4]), [3, 2, 1, 4]),
         (blp(2, 0, 0, &bc1), [255, 0, 0, 255]),
+        (blp(2, 0, 0, &[0, 0, 1, 0, 3, 0, 0, 0]), [0, 0, 0, 255]),
+        (blp(2, 1, 0, &[0, 0, 1, 0, 3, 0, 0, 0]), [0, 0, 0, 0]),
         (blp(2, 4, 1, &bc2), [255, 0, 0, 170]),
         (blp(2, 8, 7, &bc3), [255, 0, 0, 222]),
     ];
@@ -163,6 +165,29 @@ fn avi_frames_are_borrowed_and_bounded() {
 }
 
 #[test]
+fn listfile_accepts_semicolons_in_csv_paths_and_normalizes_deserialized_entries() {
+    let raw = b"\xef\xbb\xbf2,\"Folder\\A;B.blp\"\n3,\"  \"\n1;other\n";
+    let list =
+        listfile::Listfile::parse_text(listfile::Format::CommunityCsv, raw, &Default::default())
+            .unwrap();
+    assert_eq!(list.rejected, 1);
+    let query = listfile::Query {
+        file_id: Some(2),
+        ..Default::default()
+    };
+    assert_eq!(list.search(&query).entries[0].path, "folder/a;b.blp");
+    let restored: listfile::Listfile = serde_json::from_value(serde_json::json!({
+        "format":"community-csv", "rejected":0,
+        "entries":[{"id":2,"path":" Folder\\A;B.blp "},{"id":1,"path":"Other"},{"id":2,"path":"folder/a;b.blp"}]
+    })).unwrap();
+    assert_eq!(restored.search(&query), list.search(&query));
+    assert_eq!(
+        restored.search(&Default::default()),
+        list.search(&Default::default())
+    );
+}
+
+#[test]
 fn both_text_listfiles_and_binary_listfile_find_the_same_bounded_paths() {
     let raw = b"\xef\xbb\xbf12;Interface\\Icons\\Lychee.BLP\r\n22,\"other/lychee.blp\"\n22,other/lychee.blp\n";
     let opts = listfile::Query {
@@ -244,8 +269,9 @@ fn dbd_validates_only_the_selected_layout() {
 fn avi_maps_vp9_track_after_audio_and_uses_stream_rate() {
     let mut video = [0; 56];
     video[..8].copy_from_slice(b"vidsVP90");
-    set32(&mut video, 20, 1);
-    set32(&mut video, 24, 25);
+    set32(&mut video, 20, 1001);
+    set32(&mut video, 24, 30000);
+    set32(&mut video, 28, 2);
     let mut audio = [0; 56];
     audio[..4].copy_from_slice(b"auds");
     let audio = chunk(
@@ -271,6 +297,7 @@ fn avi_maps_vp9_track_after_audio_and_uses_stream_rate() {
             b"movi",
             chunk(b"00wb", b"audio").as_slice(),
             chunk(b"01dc", b"vp9").as_slice(),
+            chunk(b"01dc", b"next").as_slice(),
         ]
         .concat(),
     );
@@ -279,7 +306,9 @@ fn avi_maps_vp9_track_after_audio_and_uses_stream_rate() {
         &[b"AVI ", tracks.as_slice(), movi.as_slice()].concat(),
     ));
     let result = asset::demux_avi(raw.clone(), &Default::default()).unwrap();
-    assert_eq!(result.frame_duration_us, 40_000);
-    assert_eq!(result.frames.len(), 1);
+    assert_eq!(result.frame_duration_us, 33_366);
+    assert_eq!(result.frames.len(), 2);
+    assert_eq!(result.frames[0].timestamp_us, 66_733);
+    assert_eq!(result.frames[1].timestamp_us, 100_100);
     assert_eq!(&result.frames[0].payload(&raw).unwrap()[..], b"vp9");
 }

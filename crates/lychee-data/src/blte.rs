@@ -50,13 +50,39 @@ pub(crate) fn encoding_key(encoded: &[u8]) -> Result<[u8; 16]> {
 /// Valid BLTE chunks always start with a non-zero ASCII mode byte, so complete
 /// files check only one byte per chunk without hashing.
 pub(crate) fn check_complete(encoded: &[u8]) -> Result<()> {
+    check_chunks(encoded, |index, count, payload, _| {
+        if is_all_zero_chunk(payload) {
+            return Err(Error::Missing(format!(
+                "local BLTE chunk {index}/{count} is unfetched (sparse all-zero payload)"
+            )));
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn verify_chunks(encoded: &[u8]) -> Result<()> {
+    check_chunks(encoded, |_, _, payload, digest| {
+        if Md5::digest(payload)[..] != *digest {
+            return Err(Error::Invalid("BLTE frame checksum"));
+        }
+        Ok(())
+    })
+}
+
+fn check_chunks(
+    encoded: &[u8],
+    check: impl Fn(u32, u32, &[u8], &[u8]) -> Result<()>,
+) -> Result<()> {
     let header = header_size(encoded)?;
-    if header == 0 || encoded.get(8) != Some(&0x0f) {
+    if header == 0 {
         return Ok(());
+    }
+    if encoded[8] != 0x0f {
+        return Err(Error::Invalid("BLTE header flags"));
     }
     let count = u32::from_be_bytes([0, encoded[9], encoded[10], encoded[11]]);
     if count == 0 || 12 + product(count as usize, FRAME_HEADER)? != header {
-        return Ok(());
+        return Err(Error::Invalid("BLTE frame table"));
     }
     let mut offset = header;
     for (index, entry) in (0..count).zip(encoded[12..header].as_chunks::<FRAME_HEADER>().0) {
@@ -66,10 +92,8 @@ pub(crate) fn check_complete(encoded: &[u8]) -> Result<()> {
         offset = span.end;
         let payload = &encoded[span];
         let digest = &entry[8..24];
-        if digest != [0; 16] && is_all_zero_chunk(payload) {
-            return Err(Error::Missing(format!(
-                "local BLTE chunk {index}/{count} is unfetched (sparse all-zero payload)"
-            )));
+        if digest != [0; 16] {
+            check(index, count, payload, digest)?;
         }
     }
     if offset != encoded.len() {

@@ -33,12 +33,13 @@ local function sample()
     identity.schema=ns.SlotProtocol.Schema
     identity.bindings=bindings or {wake="",reload=""}
     identity.sampleMillis=math.floor(tick*1000)
-    identity.inputBlocked=ready~=true
-    identity.reason=reason or ""
     identity.escapeLimit=0
     if ns.SlotRuntime and ns.SlotRuntime.CheckNextSlot then
-        ns.SlotRuntime.CheckNextSlot()
+        local slotReady,slotReason=ns.SlotRuntime.CheckNextSlot()
+        if ready==true and not slotReady then ready,reason=false,slotReason end
     end
+    identity.inputBlocked=ready~=true
+    identity.reason=reason or ""
     if ns.SlotRuntime and ns.SlotRuntime.SlotReloadRequired then
         identity.slotReloadRequired=ns.SlotRuntime.SlotReloadRequired() or nil
     end
