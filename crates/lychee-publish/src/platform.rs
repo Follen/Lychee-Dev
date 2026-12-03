@@ -222,6 +222,8 @@ pub struct Operation {
     pub(crate) backup_rename_unconfirmed: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) receipt_conflict: Option<ReceiptConflict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) newbee_file: Option<crate::platforms::newbee::PluginFileEvidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -302,6 +304,26 @@ pub enum PublishError {
 }
 
 impl PublishError {
+    pub(crate) fn redact_if(
+        mut self,
+        fallback: &str,
+        contains_secret: impl FnOnce(&str) -> bool,
+    ) -> Self {
+        let message = match &mut self {
+            Self::Selection(s)
+            | Self::Input(s)
+            | Self::Capability(s)
+            | Self::Protocol(s)
+            | Self::Rejected(s)
+            | Self::Pending(s)
+            | Self::Journal(s) => s,
+        };
+        if contains_secret(message) {
+            fallback.clone_into(message);
+        }
+        self
+    }
+
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Selection(_) => ExitCode::InvalidArgs,

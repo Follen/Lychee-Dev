@@ -200,9 +200,7 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
         self.platform
             .check_delete(&current.operation, receipt)
             .await?;
-        if !self.journal.mark(id, "delete-submitted")? {
-            return Err(invalid_record());
-        }
+        self.journal.claim_delete(&current.operation, receipt)?;
         let deletion = Deletion {
             operation: &current.operation,
             receipt,
@@ -281,6 +279,7 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
             backup_components: None,
             backup_rename_unconfirmed: None,
             receipt_conflict: None,
+            newbee_file: None,
         };
         Ok((
             Plan {
@@ -293,10 +292,13 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
     }
 
     fn require_original_input(&self, expected: &Operation) -> Result<(), PublishError> {
-        let original = self
+        let mut original = self
             .journal
             .operation(&expected.op_id)?
             .ok_or_else(invalid_record)?;
+        // The request and artifact hashes bind the input even when a newer adapter
+        // collects additional readback fields for new operations.
+        original.evidence.clone_from(&expected.evidence);
         if original != *expected {
             return Err(PublishError::Selection(
                 "operation ID is bound to different original input".into(),
@@ -384,6 +386,11 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
         }
         operation.finalizing = self.journal.marked(id, "finalizing")?;
         operation.receipt_conflict = self.journal.read(id, "receipt-conflict")?;
+        if operation.platform == PlatformId::Newbee
+            && operation.target.resource == crate::Resource::Plugin
+        {
+            operation.newbee_file = self.journal.read(id, "newbee-file")?;
+        }
         Ok(Outcome {
             operation,
             receipt,

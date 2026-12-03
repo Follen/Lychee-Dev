@@ -504,6 +504,72 @@ fn metadata_schemas_document_enum_codes_and_curseforge_any_of() {
 }
 
 #[tokio::test]
+async fn published_dd_and_blackbox_field_limits_match_plan() {
+    let planner = Planner::new();
+    let schemas = lychee_publish::metadata::platform_metadata_schemas();
+    let schema = |platform, resource, action| {
+        &schemas
+            .iter()
+            .find(|s| {
+                s.platform == platform && s.resource == resource && s.actions.contains(&action)
+            })
+            .unwrap()
+            .schema
+    };
+    let dd = schema(PlatformId::Dd, Resource::Plugin, Action::Upload);
+    let top = &dd["properties"];
+    let nested = &top["latest_version"]["properties"];
+    assert_eq!(top["version"]["type"], "string");
+    assert_eq!(top["version"], nested["version"]);
+    assert_eq!(top["release_type"], nested["release_type"]);
+    for channel in top["release_type"]["enum"].as_array().unwrap() {
+        let req = planner.request(
+            PlatformId::Dd,
+            Resource::Plugin,
+            Action::Upload,
+            json!({"name":"Test","latest_version":{"version":"1","release_type":channel}}),
+        );
+        assert!(planner.plan(&req).await.is_ok(), "{channel}");
+    }
+    for patch in [
+        json!({"version":null}),
+        json!({"version":"1","release_type":1,"latest_version":{"release_type":9}}),
+        json!({"latest_version":{"version":null}}),
+        json!({"latest_version":null}),
+    ] {
+        let mut req = planner.request(PlatformId::Dd, Resource::Plugin, Action::Upload, patch);
+        req.metadata["name"] = json!("Test");
+        assert!(planner.plan(&req).await.is_err());
+    }
+    let share = schema(PlatformId::Dd, Resource::Share, Action::Update);
+    assert_eq!(share["properties"]["display_imgs"]["minItems"], 1);
+    let req = planner.request(
+        PlatformId::Dd,
+        Resource::Share,
+        Action::Update,
+        json!({"display_imgs":[]}),
+    );
+    assert!(planner.plan(&req).await.is_err());
+    let bb = schema(PlatformId::Blackbox, Resource::Plugin, Action::Upload);
+    let tokens = &bb["properties"]["gameVersions"]["items"]["anyOf"];
+    assert_eq!(tokens[0]["maximum"], u64::MAX);
+    assert_eq!(tokens[1]["not"]["pattern"], r"\.\.");
+    for (token, valid) in [
+        (json!("1.2.3"), true),
+        (json!("1..2"), false),
+        (json!("v".repeat(129)), false),
+    ] {
+        let req = planner.request(
+            PlatformId::Blackbox,
+            Resource::Plugin,
+            Action::Upload,
+            json!({"name":"Test","type":1,"gameVersions":[token]}),
+        );
+        assert_eq!(planner.plan(&req).await.is_ok(), valid);
+    }
+}
+
+#[tokio::test]
 async fn modus_upload_reports_bad_zip_and_missing_metadata_together_in_one_hop() {
     let planner = Planner::new();
     let bad_zip = planner.dir.path().join("no_toc.zip");

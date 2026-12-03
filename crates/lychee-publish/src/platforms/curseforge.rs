@@ -312,6 +312,14 @@ impl PublishPlatform for CurseForge {
         ])
     }
 
+    fn evidence(&self, request: &PublishRequest, _: Option<&Artifact>) -> Option<String> {
+        request
+            .metadata
+            .get("displayName")
+            .filter(|v| v.is_string())
+            .map(http::fingerprint)
+    }
+
     fn preflight(&self, _request: &PublishRequest) -> Result<(), PublishError> {
         secret(&self.token)?;
         secret(&self.key)?;
@@ -353,6 +361,14 @@ impl PublishPlatform for CurseForge {
         if !positive(&remote_id) {
             return Err(protocol("invalid CurseForge file ID"));
         }
+        if previous
+            .iter()
+            .any(|row| identifier(&row["id"]).as_ref() == Some(&remote_id))
+        {
+            return Err(PublishError::Pending(
+                "CurseForge returned a pre-existing file ID".into(),
+            ));
+        }
         Ok(Receipt { remote_id })
     }
 
@@ -365,8 +381,14 @@ impl PublishPlatform for CurseForge {
             return Ok(Readback::Pending);
         };
         let project = &operation.target.project;
+        let Some(baseline) = &operation.baseline else {
+            return Ok(Readback::Pending);
+        };
         if let Some(receipt) = receipt {
             let id = &receipt.remote_id;
+            if baseline.contains(id) {
+                return Ok(Readback::Pending);
+            }
             let endpoint = self.core.route(&format!("/v1/mods/{project}/files/{id}"));
             let reply = http::raw(
                 self.core
@@ -388,19 +410,20 @@ impl PublishPlatform for CurseForge {
             if rejected_file(file) {
                 return Ok(Readback::Rejected);
             }
-            return Ok(if matches_file(file, project, artifact) {
-                Readback::Verified(receipt.clone())
-            } else {
-                Readback::Pending
-            });
+            return Ok(
+                if matches_file(file, project, artifact, operation.evidence.as_deref()) {
+                    Readback::Verified(receipt.clone())
+                } else {
+                    Readback::Pending
+                },
+            );
         }
-        let Some(baseline) = &operation.baseline else {
-            return Ok(Readback::Pending);
-        };
         let mut found = None;
         for file in self.files(project).await? {
             let id = required_id(&file["id"])?;
-            if !baseline.contains(&id) && matches_file(&file, project, artifact) {
+            if !baseline.contains(&id)
+                && matches_file(&file, project, artifact, operation.evidence.as_deref())
+            {
                 if found.is_some() {
                     return Ok(Readback::Pending);
                 }
@@ -420,8 +443,14 @@ fn upload_metadata(request: &PublishRequest) -> Result<UploadMetadata, PublishEr
         .map_err(|error| input(&format!("invalid CurseForge upload metadata: {error}")))
 }
 
-fn matches_file(file: &Value, project: &str, artifact: &crate::ArtifactDigest) -> bool {
+fn matches_file(
+    file: &Value,
+    project: &str,
+    artifact: &crate::ArtifactDigest,
+    display_name: Option<&str>,
+) -> bool {
     identifier(&file["modId"]).as_deref() == Some(project)
+        && display_name.is_none_or(|expected| http::fingerprint(&file["displayName"]) == expected)
         && number(&file["fileLength"]) == Some(artifact.bytes)
         && file["hashes"].as_array().is_some_and(|hashes| {
             hashes.iter().any(|hash| {

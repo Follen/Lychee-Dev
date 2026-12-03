@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
@@ -144,6 +144,22 @@ impl NewBee {
         Ok(())
     }
 
+    async fn pull_wa(&self, project: &str) -> Result<Option<Value>, PublishError> {
+        // pull returns the import string in JSON and requires a file destination too.
+        let discard = if cfg!(windows) {
+            r"\\.\NUL"
+        } else {
+            "/dev/null"
+        };
+        let row = self
+            .run(&args(["wow", "wa", "pull", project, "--out", discard]))
+            .await?;
+        Ok(
+            (identifier(&row["wa_id"]).as_deref() == Some(project) && row["wa_str"].is_string())
+                .then_some(row),
+        )
+    }
+
     async fn versions(&self, project: &str) -> Result<Vec<Value>, PublishError> {
         let mut rows = Vec::new();
         let mut coverage = PageCoverage::default();
@@ -254,7 +270,14 @@ impl PublishPlatform for NewBee {
     }
 
     fn evidence(&self, request: &PublishRequest, _artifact: Option<&Artifact>) -> Option<String> {
-        Some(http::fingerprint(&request.metadata["version"]))
+        let version = http::fingerprint(&request.metadata["version"]);
+        let metadata = &request.metadata;
+        let versions = metadata["game_versions"]
+            .as_str()
+            .filter(|v| !v.eq_ignore_ascii_case("auto"))
+            .map(|v| game_versions_hash(v.split(',')));
+        Some(json!({"version":version, "changelog":metadata.get("changelog").filter(|v| v.is_string()).map(http::fingerprint),
+            "game_versions":versions}).to_string())
     }
 
     fn preflight(&self, _request: &PublishRequest) -> Result<(), PublishError> {
@@ -301,12 +324,17 @@ impl PublishPlatform for NewBee {
             submission.claim_with_evidence(SubmissionEvidence::Baseline(baseline))?;
             self.run(&command).await?
         } else {
+            let previous = self
+                .pull_wa(project)
+                .await?
+                .ok_or_else(|| protocol("official ncc pull omitted the original WeakAura"))?;
             let mut command = args(["wow", "wa", "push", project, "--file"]);
             command.push(path.as_os_str().into());
             append(&mut command, "--log", metadata.changelog.as_deref());
             append(&mut command, "--version", Some(&metadata.version));
             ensure_same(artifact)?;
-            submission.claim()?;
+            submission
+                .claim_with_evidence(SubmissionEvidence::Baseline(wa_fingerprints(&previous)))?;
             self.run(&command).await?
         };
 
@@ -342,14 +370,22 @@ impl PublishPlatform for NewBee {
                 ));
             }
             let remote_id = version_id(&response["server_result"])?;
+            let file = &response["server_result"];
+            let facts = PluginFileEvidence {
+                id: remote_id.clone(),
+                size: http::number(&response["zip_bytes"]),
+                md5: digest_field(file, "md5", 32),
+                sha1: digest_field(file, "sha1", 40),
+            };
+            if facts.size.is_some() || facts.md5.is_some() || facts.sha1.is_some() {
+                submission
+                    .journal
+                    .remember_newbee_file(&submission.operation().op_id, &facts)?;
+            }
             Ok(Receipt { remote_id })
         } else {
-            let updated = if response.get("pushed").is_some() {
-                response["pushed"] == true && version_matches
-            } else {
-                response["updated"] == true
-            };
-            if !updated {
+            let updated = response.get("pushed").unwrap_or(&response["updated"]);
+            if updated != true || !version_matches {
                 return Err(protocol(
                     "official ncc receipt does not identify the updated WeakAura",
                 ));
@@ -381,10 +417,12 @@ impl PublishPlatform for NewBee {
                 {
                     continue;
                 }
-                if version_name(&row).is_some_and(|name| {
-                    operation.evidence.as_ref()
-                        == Some(&http::fingerprint(&Value::String(name.into())))
-                }) {
+                if release_matches(&row, operation)
+                    && operation
+                        .newbee_file
+                        .as_ref()
+                        .is_none_or(|file| file.matches(&id, &row))
+                {
                     if matched.is_some() {
                         return Ok(Readback::Pending);
                     }
@@ -394,36 +432,130 @@ impl PublishPlatform for NewBee {
             return Ok(matched.map_or(Readback::Pending, Readback::Verified));
         }
 
-        let Some(receipt) = receipt.filter(|receipt| &receipt.remote_id == project) else {
+        if receipt.is_some_and(|receipt| &receipt.remote_id != project) {
+            return Ok(Readback::Pending);
+        }
+        self.check_account().await?;
+        let Some(readback) = self.pull_wa(project).await? else {
             return Ok(Readback::Pending);
         };
-        self.check_account().await?;
-        // pull returns wa_str as JSON and also saves a copy. Discard the file.
-        let discard = if cfg!(windows) {
-            r"\\.\NUL"
-        } else {
-            "/dev/null"
-        };
-        let readback = self
-            .run(&args(["wow", "wa", "pull", project, "--out", discard]))
-            .await?;
-        let original = identifier(&readback["wa_id"]).as_ref() == Some(project)
-            && operation.evidence.as_ref().is_none_or(|expected| {
-                readback
-                    .get("version")
-                    .is_none_or(|version| http::fingerprint(version) == *expected)
-            })
+        let matches = release_matches(&readback, operation)
             && readback["wa_str"].as_str().is_some_and(|code| {
                 operation.artifact.as_ref().is_some_and(|digest| {
                     blake3::hash(code.as_bytes()).to_hex().as_str() == digest.blake3
                 })
             });
-        Ok(if original {
-            Readback::Verified(receipt.clone())
+        let confirmed = receipt.is_some()
+            || operation.baseline.as_deref().is_some_and(|before| {
+                let after = wa_fingerprints(&readback);
+                before.iter().zip(&after).any(|(old, new)| {
+                    old != WA_FIELD_UNAVAILABLE && new != WA_FIELD_UNAVAILABLE && old != new
+                })
+            });
+        Ok(if matches && confirmed {
+            Readback::Verified(Receipt {
+                remote_id: project.clone(),
+            })
         } else {
             Readback::Pending
         })
     }
+}
+
+fn wa_changelog(row: &Value) -> Option<&Value> {
+    row.get("wa_log")
+        .or_else(|| row.get("changelog"))
+        .or_else(|| row.get("log"))
+}
+
+const WA_FIELD_UNAVAILABLE: &str = "unavailable";
+
+fn wa_fingerprints(row: &Value) -> Vec<String> {
+    // Preserve field positions so a field appearing or disappearing cannot prove a push.
+    [row.get("version"), row.get("wa_str"), wa_changelog(row)]
+        .map(|field| {
+            field
+                .filter(|v| v.is_string())
+                .map_or_else(|| WA_FIELD_UNAVAILABLE.to_owned(), http::fingerprint)
+        })
+        .into()
+}
+
+fn game_versions_hash<'a>(versions: impl Iterator<Item = &'a str>) -> String {
+    let set = versions
+        .map(str::trim)
+        .collect::<std::collections::BTreeSet<_>>();
+    http::fingerprint(&json!(set))
+}
+
+fn release_matches(row: &Value, operation: &Operation) -> bool {
+    let (version, changelog) = if operation.target.resource == Resource::WeakAura {
+        (row["version"].as_str(), wa_changelog(row))
+    } else {
+        (version_name(row), row.get("changelog"))
+    };
+    let (Some(version), Some(expected)) = (version, operation.evidence.as_deref()) else {
+        return false;
+    };
+    let version = http::fingerprint(&json!(version));
+    if !expected.starts_with('{') {
+        return expected == version; // Original journals stored only the version hash.
+    }
+    let Ok(fields) = serde_json::from_str::<Value>(expected) else {
+        return false;
+    };
+    fields["version"] == version
+        && changelog.is_none_or(|log| {
+            fields["changelog"]
+                .as_str()
+                .is_none_or(|hash| http::fingerprint(log) == hash)
+        })
+        && row
+            .get("game_versions")
+            .or_else(|| row.get("versions"))
+            .is_none_or(|values| {
+                fields["game_versions"].as_str().is_none_or(|hash| {
+                    values.as_array().is_some_and(|rows| {
+                        rows.iter().all(Value::is_string)
+                            && game_versions_hash(rows.iter().filter_map(Value::as_str)) == hash
+                    })
+                })
+            })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct PluginFileEvidence {
+    id: String,
+    size: Option<u64>,
+    md5: Option<String>,
+    sha1: Option<String>,
+}
+
+impl PluginFileEvidence {
+    fn matches(&self, id: &str, row: &Value) -> bool {
+        self.id == id
+            && self.size.is_none_or(|size| {
+                ["file_size", "t_file_length"]
+                    .into_iter()
+                    .all(|key| row.get(key).is_none_or(|v| http::number(v) == Some(size)))
+            })
+            && [("md5", &self.md5), ("sha1", &self.sha1)]
+                .into_iter()
+                .all(|(key, expected)| {
+                    expected.as_deref().is_none_or(|expected| {
+                        row.get(key).is_none_or(|v| {
+                            v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(expected))
+                        })
+                    })
+                })
+    }
+}
+
+fn digest_field(file: &Value, key: &str, length: usize) -> Option<String> {
+    file[key]
+        .as_str()
+        .filter(|s| s.len() == length && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_owned)
 }
 
 fn ncc_output(exit: Option<i32>, output: &[u8]) -> Result<Value, PublishError> {
@@ -434,58 +566,51 @@ fn ncc_output(exit: Option<i32>, output: &[u8]) -> Result<Value, PublishError> {
     }
 
     let code = payload.and_then(|v| v["error"].as_str()).unwrap_or("");
-    let kind = match (exit, code) {
-        (Some(2), _) => PublishError::Capability,
-        (Some(3) | None, _) => PublishError::Pending,
-        (_, "auth_failed" | "missing_token" | "invalid_token") => PublishError::Capability,
-        (_, "network_error" | "download_failed" | "upload_failed") => PublishError::Pending,
-        (
-            _,
-            "cli_version_outdated"
-            | "cli_disabled"
-            | "cli_not_authorized"
-            | "nbbcore_missing"
-            | "write_failed"
-            | "unsupported",
-        ) => PublishError::Capability,
-        (
-            _,
-            "missing_version"
-            | "missing_game_versions"
-            | "toc_not_found"
-            | "manifest_missing"
-            | "manifest_invalid"
-            | "file_too_large"
-            | "file_not_found"
-            | "empty_dir"
-            | "invalid_param"
-            | "invalid_usage"
-            | "invalid_output"
-            | "need_confirm"
-            | "already_initialized",
-        ) => PublishError::Input,
-        (
-            _,
-            "version_conflict"
-            | "version_exists"
-            | "invalid_game_version"
-            | "quota_exceeded"
-            | "mod_not_found"
-            | "not_found"
-            | "api_error",
-        ) => PublishError::Rejected,
-        _ => PublishError::Pending,
+    let mut known = true;
+    let code_kind = match code {
+        "auth_failed" | "missing_token" | "invalid_token" => PublishError::Capability,
+        "network_error" | "download_failed" | "upload_failed" => PublishError::Pending,
+        "cli_version_outdated"
+        | "cli_disabled"
+        | "cli_not_authorized"
+        | "nbbcore_missing"
+        | "write_failed"
+        | "unsupported" => PublishError::Capability,
+        "missing_version"
+        | "missing_game_versions"
+        | "toc_not_found"
+        | "manifest_missing"
+        | "manifest_invalid"
+        | "file_too_large"
+        | "file_not_found"
+        | "empty_dir"
+        | "invalid_param"
+        | "invalid_usage"
+        | "invalid_output"
+        | "need_confirm"
+        | "already_initialized" => PublishError::Input,
+        "version_conflict"
+        | "version_exists"
+        | "invalid_game_version"
+        | "quota_exceeded"
+        | "mod_not_found"
+        | "not_found"
+        | "api_error" => PublishError::Rejected,
+        _ => {
+            known = false;
+            PublishError::Pending
+        }
+    };
+    let kind = match exit {
+        Some(2) => PublishError::Capability,
+        Some(3) | None => PublishError::Pending,
+        _ => code_kind,
     };
     let mut message = match exit {
         Some(status) => format!("official ncc exited with {status}"),
         None => "official ncc was interrupted".into(),
     };
-    if !code.is_empty()
-        && code.len() <= 64
-        && !code.starts_with("ncc_")
-        && !payload.is_some_and(|v| http::echoes_credential(v, code))
-        && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-    {
+    if known && !payload.is_some_and(|v| http::echoes_credential(v, code)) {
         message.push_str(&format!(" ({code})"));
     }
     for field in ["message", "hint"] {
@@ -510,7 +635,7 @@ fn public_detail(value: &str) -> Option<&str> {
         || value
             .chars()
             .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
-        || value.contains("ncc_")
+        || lower.contains("ncc_")
         || [
             "bearer ",
             "authorization:",
@@ -518,6 +643,11 @@ fn public_detail(value: &str) -> Option<&str> {
             "token=",
             "password=",
             "secret=",
+            "qr=",
+            "set-cookie:",
+            "x-api-key:",
+            "x-w163-token:",
+            "content-type:",
         ]
         .iter()
         .any(|s| lower.contains(s))
@@ -863,6 +993,9 @@ mod tests {
         let message = ncc_output(Some(2), echoed).unwrap_err().to_string();
         assert!(!message.contains("opaque-value"));
         assert!(message.contains("Run ncc login"));
+        let echoed = br#"{"error":"unknown_private_value","message":"failed for reflected","headers":{"Authorization":"Bearer reflected"}}"#;
+        let message = ncc_output(Some(3), echoed).unwrap_err().to_string();
+        assert!(!message.contains("unknown_private_value") && !message.contains("reflected"));
         assert_eq!(ncc_output(Some(2), b"").unwrap_err().exit_code(), 3);
         assert_eq!(
             ncc_output(Some(3), b"connection reset")

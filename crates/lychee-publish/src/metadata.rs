@@ -23,7 +23,7 @@ pub struct BlackboxModuleMetadata {
     #[schemars(range(min = 1, max = 3))]
     #[serde(rename = "type")]
     pub kind: u64,
-    /// Non-empty list of Heybox Workshop game version IDs from one branch (for example `23` or `"23"`; each item is a non-negative integer or a 1-128 char ASCII ID using letters, digits, `-` or `_`).
+    /// Non-empty list of game version IDs from one branch. Each ID is an unsigned integer or 1–128 ASCII letters, digits, dots, underscores or hyphens. Consecutive dots are invalid.
     pub game_versions: Vec<GameVersionId>,
 }
 
@@ -244,12 +244,7 @@ const VARIANTS: &[Variant] = &[
                 "gameVersions",
                 json!({
                     "minItems": 1,
-                    "items": {
-                        "anyOf": [
-                            {"type": "integer", "minimum": 0},
-                            {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._-]+$"}
-                        ]
-                    }
+                    "items": blackbox_game_version_schema()
                 }),
             );
             schema
@@ -442,12 +437,7 @@ const VARIANTS: &[Variant] = &[
         actions: &[Action::Create],
         artifact: "none",
         description: "Publish a share linked to a backup in target.project (game type).",
-        schema: || {
-            json!({"type":"object","required":["backup_sn","title","brief_desc","desc","display_imgs"],
-            "properties":{"backup_sn":{"type":"string","pattern":NON_BLANK},"title":{"type":"string","pattern":NON_BLANK},
-            "brief_desc":{"type":"string","pattern":NON_BLANK},"desc":{"type":"string","pattern":NON_BLANK},
-            "display_imgs":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","pattern":NON_BLANK}}}})
-        },
+        schema: || dd_share_schema(false),
         example: || json!({"backup_sn":"81","title":"Raid UI","brief_desc":"Raid layout","desc":"My raid frames","display_imgs":["https://example.org/raid.png"]}),
     },
     Variant {
@@ -456,7 +446,7 @@ const VARIANTS: &[Variant] = &[
         actions: &[Action::Update],
         artifact: "none",
         description: "Edit fields on the existing share selected by target.id.",
-        schema: || json!({"type":"object","minProperties":1,"not":{"anyOf":[{"required":["sn"]},{"required":["share_sn"]}]}}),
+        schema: || dd_share_schema(true),
         example: || json!({"title":"Updated raid UI"}),
     },
     Variant {
@@ -513,7 +503,7 @@ const VARIANTS: &[Variant] = &[
             json!({"type":"object","required":["mode","pluginName","pluginSummary","iconUrl","type","versionName","categoryIds","gameVersionIds"],
             "properties":{"mode":{"enum":["ORIGINAL","MODIFIED"]},"pluginName":{"type":"string","maxLength":24},"pluginSummary":{"type":"string","maxLength":80},
             "iconUrl":{"type":"string","format":"uri"},"packageUrl":{"type":"string","format":"uri"},"type":{"type":"integer","minimum":1,"maximum":3},
-            "versionName":{"type":"string","pattern":NON_BLANK},"categoryIds":{"type":"array","minItems":1},"gameVersionIds":{"type":"array","minItems":1},
+            "versionName":{"type":"string","pattern":NON_BLANK},"categoryIds":{"type":"array","minItems":1},"gameVersionIds":{"type":"array","minItems":1,"items":blackbox_game_version_schema()},
             "proofUrls":{"type":"array","items":{"type":"string","format":"uri"}}},
             "if":{"properties":{"mode":{"const":"MODIFIED"}}},"then":{"required":["proofUrls"],"properties":{"proofUrls":{"minItems":1}}}})
         },
@@ -662,12 +652,37 @@ fn dd_string_schema(action: Action) -> Value {
 fn dd_resource_schema(update: bool) -> Value {
     let mut schema = inline::<DdResourceMetadata>();
     refine(&mut schema, "name", json!({"pattern": NON_BLANK}));
+    let version = json!({"type":"string","pattern":NON_BLANK});
+    let channel = json!({"enum":[1,2,3,"1","2","3","release","stable","beta","alpha"]});
+    schema["properties"]["version"] = version.clone();
+    schema["properties"]["release_type"] = channel.clone();
+    schema["properties"]["latest_version"] =
+        json!({"type":"object","properties":{"version":version,"release_type":channel}});
     if update {
         schema["required"] = json!([]);
     } else {
-        schema["anyOf"] = json!([{"required": ["version"]}, {"required": ["latest_version"]}]);
+        schema["anyOf"] = json!([{"required": ["version"]}, {"required": ["latest_version"],"properties":{"latest_version":{"required":["version"]}}}]);
     }
     schema["not"] = json!({"anyOf":[{"required":["sn"]},{"required":["share_sn"]}]});
+    schema
+}
+
+fn blackbox_game_version_schema() -> Value {
+    json!({"anyOf":[{"type":"integer","minimum":0,"maximum":u64::MAX},
+        {"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._-]+$","not":{"pattern":r"\.\."}}]})
+}
+
+fn dd_share_schema(update: bool) -> Value {
+    let mut schema = json!({"type":"object","minProperties":1,
+        "not":{"anyOf":[{"required":["sn"]},{"required":["share_sn"]}]},
+        "properties":{"display_imgs":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","pattern":NON_BLANK}},
+            "need_buy":{"enum":[0,1,"0","1",true,false]}}});
+    for key in ["backup_sn", "title", "brief_desc", "desc"] {
+        schema["properties"][key] = json!({"type":"string","pattern":NON_BLANK});
+    }
+    if !update {
+        schema["required"] = json!(["backup_sn", "title", "brief_desc", "desc", "display_imgs"]);
+    }
     schema
 }
 

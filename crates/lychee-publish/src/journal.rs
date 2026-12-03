@@ -66,6 +66,58 @@ impl Journal {
         self.write(&operation.op_id, "persisted", operation)
     }
 
+    pub(crate) fn claim_delete(
+        &self,
+        operation: &Operation,
+        receipt: &Receipt,
+    ) -> Result<(), PublishError> {
+        // Serialize only the local scan and marker installation. Older journals already
+        // have these per-operation markers, including after an interrupted remote call.
+        let lease = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join("delete.lock"))
+            .map_err(journal_io)?;
+        lease.lock().map_err(journal_io)?;
+        for entry in fs::read_dir(&self.root).map_err(journal_io)? {
+            let entry = entry.map_err(journal_io)?;
+            if !entry.file_type().map_err(journal_io)?.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            if !path
+                .join("delete-submitted.json")
+                .try_exists()
+                .map_err(journal_io)?
+            {
+                continue;
+            }
+            let other: Operation =
+                Self::read_path(&path.join("persisted.json"))?.ok_or_else(invalid_record)?;
+            if self.directory(&other.op_id)? != path || other.state != State::Persisted {
+                return Err(invalid_record());
+            }
+            if other.platform == operation.platform
+                && other.binding == operation.binding
+                && other.target.resource == operation.target.resource
+                && self.receipt(&other.op_id)?.ok_or_else(invalid_record)? == *receipt
+                && self.read::<Readback>(&other.op_id, "delete-outcome")?
+                    != Some(Readback::Rejected)
+            {
+                return Err(PublishError::Pending(format!(
+                    "resource deletion is recorded by operation {}",
+                    other.op_id
+                )));
+            }
+        }
+        if !self.mark(&operation.op_id, "delete-submitted")? {
+            return Err(invalid_record());
+        }
+        Ok(())
+    }
+
     pub(crate) fn mark(&self, id: &str, stage: &str) -> Result<bool, PublishError> {
         self.write(id, stage, &true)
     }
@@ -124,6 +176,17 @@ impl Journal {
         Ok(())
     }
 
+    pub(crate) fn remember_newbee_file(
+        &self,
+        id: &str,
+        file: &crate::platforms::newbee::PluginFileEvidence,
+    ) -> Result<(), PublishError> {
+        if !self.write(id, "newbee-file", file)? {
+            return Err(invalid_record());
+        }
+        Ok(())
+    }
+
     pub(crate) fn remember(&self, id: &str, receipt: &Receipt) -> Result<(), PublishError> {
         if !valid_id(&receipt.remote_id) {
             return Err(PublishError::Protocol(
@@ -169,6 +232,10 @@ impl Journal {
     ) -> Result<Option<T>, PublishError> {
         let directory = self.directory(id)?;
         let path = directory.join(format!("{stage}.json"));
+        Self::read_path(&path)
+    }
+
+    fn read_path<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, PublishError> {
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
