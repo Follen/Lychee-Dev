@@ -40,7 +40,7 @@
 | Release profile supports `sql.rs` `catch_unwind` | `contracts::release_profile_matches_unwind_requirement` |
 | Storage path helpers return `io::Result` (no `.expect`) | `contracts::core_storage_paths_avoid_expect` |
 | Source guard soundness & empty-TOC `--interface` error | `lychee-wow-lua` & `lychee-source` `audit_regressions` |
-| Live cleanup/dead-lock & Publish idempotency | `lychee-live` / `lychee-publish` tests + `scripts/verify-formal.ps1` (11 TLA+ models, 48 negative mutations) + crate `formal_invariants` proptests |
+| Live cleanup/dead-lock & Publish idempotency | `lychee-live` / `lychee-publish` tests + `scripts/verify-formal.ps1` (12 TLA+ models, 65 negative mutations) + crate `formal_invariants` proptests |
 
 ## Handoff
 

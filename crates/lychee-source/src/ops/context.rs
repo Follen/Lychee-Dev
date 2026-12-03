@@ -31,11 +31,30 @@ pub struct Usage {
     pub snippet: Inspection,
 }
 
+/// How a `source context` symbol query was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextResolution {
+    /// Matched the requested symbol name directly in snapshot API, builtin API, or snapshot declarations.
+    Exact,
+    /// Resolved a deterministic alias (`Enum.*`, `Constants.*`, widget class/method, or inherited mixin method).
+    Alias,
+    /// No exact symbol; matched multiple qualified members (`*.<name>`).
+    Ambiguous,
+    /// No exact symbol; matched fallback candidate(s) (single qualified member or related templates/tables/frames).
+    Fuzzy,
+    /// No exact match, legal alias, or fallback candidate existed.
+    NotFound,
+}
+
 /// API signature, related types, predicates, inline definitions, and real UI usages for one concept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Context {
     pub commit: String,
     pub name: String,
+    pub resolution: ContextResolution,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<String>,
     pub signatures: Vec<ApiRecord>,
     pub types: Vec<ApiRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -68,22 +87,28 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
     let normalized = raw_name.replace(':', ".");
     let lookup = lookups(index);
     let map = index.map()?;
-    let builtin_records = lookup.builtin_records(index);
     let mut notes = Vec::new();
     let mut truncated_sections = BTreeSet::new();
-    let targets = resolve_context_targets(
+    let resolved = resolve_context(
         index,
         &lookup,
         &map,
         &normalized,
+        request,
         &mut notes,
         &mut truncated_sections,
-    );
+    )?;
+    let targets = resolved.targets;
     let target_set: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
     let mut ids = BTreeSet::new();
     let mut is_namespace_query = false;
     for name in &targets {
         for row in named_rows(index, &map, name) {
+            if let Some(required_kind) = resolved.required_api_kind
+                && row.kind != required_kind
+            {
+                continue;
+            }
             if let Some(id) = row.api.as_ref() {
                 ids.insert(id.to_native());
                 is_namespace_query |= row.kind == "namespace";
@@ -96,33 +121,17 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
         .map(|id| index.api_at(id as usize))
         .collect::<Result<Vec<_>>>()?;
     signatures.extend(
-        builtin_records
-            .iter()
+        lookup
+            .builtin_api(index)
             .filter(|r| {
                 target_set.contains(r.name.as_str())
-                    && !named_rows(index, &map, &r.name)
-                        .iter()
-                        .any(|row| row.api.is_some() && row.kind != "namespace")
+                    && resolved
+                        .required_api_kind
+                        .is_none_or(|kind| api_kind_str(r.kind) == kind)
+                    && !has_snapshot_api(index, &map, &r.name)
             })
             .cloned(),
     );
-    // Enum/Constants selectors also accept a table with an empty documented name.
-    if let Some((prefix, member)) = normalized.split_once('.')
-        && let Some(kind) = match prefix {
-            "Enum" => Some("enumeration"),
-            "Constants" => Some("constants"),
-            _ => None,
-        }
-        && let Some(name) = member.split('.').next()
-        && !target_set.contains(name)
-        && let Some(id) = named_rows(index, &map, name)
-            .iter()
-            .filter(|row| row.kind == kind)
-            .filter_map(|row| row.api.as_ref().map(|id| id.to_native()))
-            .min()
-    {
-        signatures.push(index.api_at(id as usize)?);
-    }
     let mut truncated = !truncated_sections.is_empty();
 
     let mut namespace_truncated = false;
@@ -209,19 +218,30 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
     let predicates =
         collect_referenced_predicates(index, &lookup, &map, &signatures, &types, &target_set)?;
 
-    // Collect declarations for all resolved targets, filtering out `local X = X` upvalue caches.
+    let decl_layer = match resolved.resolution {
+        ContextResolution::Exact | ContextResolution::Alias => MatchLayer::Exact,
+        ContextResolution::Ambiguous | ContextResolution::Fuzzy | ContextResolution::NotFound => {
+            MatchLayer::Declaration
+        }
+    };
     let mut declarations = Vec::new();
     let mut seen_decl = BTreeSet::new();
     let mut seen_namespaces = BTreeSet::new();
     for target in &targets {
         for row in named_rows(index, &map, target) {
-            if let Some(mut h) = hit(index, row, None, MatchLayer::Exact) {
+            if let Some(required_kind) = resolved.required_api_kind
+                && row.kind != required_kind
+            {
+                continue;
+            }
+            if !row_matches_product_flavor(index, row, request.product) {
+                continue;
+            }
+            if is_noise_declaration(index, row, target) {
+                continue;
+            }
+            if let Some(mut h) = hit(index, row, None, decl_layer) {
                 if h.kind == "namespace" && !seen_namespaces.insert(h.name.clone()) {
-                    continue;
-                }
-                if h.kind == "assignment"
-                    && is_upvalue_cache(index, row.file.to_native() as usize, h.line, &h.name)
-                {
                     continue;
                 }
                 if h.topic == Topic::Xml
@@ -288,10 +308,16 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
 
     // Collect, rank, and diversify usage examples.
     let mut candidates = Vec::new();
-    for target in &targets {
+    let mut edge_targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+    if resolved.resolution == ContextResolution::Alias
+        && !edge_targets.contains(&normalized.as_str())
+    {
+        edge_targets.push(normalized.as_str());
+    }
+    for &target in &edge_targets {
         let edges = index.edges();
-        let start = edges.partition_point(|e| e.to.as_str() < target.as_str());
-        let exact_end = start + edges[start..].partition_point(|e| e.to == target.as_str());
+        let start = edges.partition_point(|e| e.to.as_str() < target);
+        let exact_end = start + edges[start..].partition_point(|e| e.to == target);
         let namespace_prefix = format!("{target}.");
         let mut members = &edges[exact_end..];
         if signatures
@@ -333,6 +359,10 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
     // fall back to `*.<method>` call edges when no direct qualified edges exist.
     if candidates.is_empty()
         && max > 0
+        && matches!(
+            resolved.resolution,
+            ContextResolution::Exact | ContextResolution::Alias
+        )
         && let Some(method) = std::iter::once(normalized.as_str())
             .chain(targets.iter().map(String::as_str))
             .find_map(|sym| {
@@ -415,10 +445,10 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
         truncated = true;
     }
 
-    if signatures.is_empty()
-        && declarations.is_empty()
-        && examples.is_empty()
-        && let Some(replacement) = builtins::removed_global_replacement(&normalized)
+    if !matches!(
+        resolved.resolution,
+        ContextResolution::Exact | ContextResolution::Alias
+    ) && let Some(replacement) = builtins::removed_global_replacement(&normalized)
     {
         notes.push(format!(
             "{normalized} was removed in modern clients; use {replacement}"
@@ -482,10 +512,11 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
         truncated_sections.insert("flow");
     }
 
-    let canonical_name = targets.first().cloned().unwrap_or(normalized);
     Ok(Context {
         commit: index.commit().into(),
-        name: canonical_name,
+        name: resolved.name,
+        resolution: resolved.resolution,
+        candidates: resolved.candidates,
         signatures,
         types,
         predicates,
@@ -502,102 +533,77 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
     })
 }
 
-fn resolve_context_targets(
+struct ResolvedContext {
+    resolution: ContextResolution,
+    name: String,
+    targets: Vec<String>,
+    candidates: Vec<String>,
+    required_api_kind: Option<&'static str>,
+}
+
+fn resolve_context(
     index: &SnapshotFile,
     lookup: &Lookups,
     map: &fst::Map<&[u8]>,
     normalized: &str,
+    request: &ContextQuery,
     notes: &mut Vec<String>,
     truncated_sections: &mut BTreeSet<&'static str>,
-) -> Vec<String> {
-    let builtin = |name: &str| lookup.builtin_records(index).iter().any(|r| r.name == name);
-    let has_api =
-        |name: &str| named_rows(index, map, name).iter().any(|r| r.api.is_some()) || builtin(name);
-    let callable = |name: &str| {
-        let rows = named_rows(index, map, name);
-        rows.iter().any(|r| r.api.is_some() && r.kind == "function")
-            || (builtin(name)
-                && !rows
-                    .iter()
-                    .any(|r| r.api.is_some() && r.kind != "namespace"))
+) -> Result<ResolvedContext> {
+    let raw_name = request.name.trim();
+    let product = request.product;
+    let has_api = |name: &str| {
+        named_rows(index, map, name).iter().any(|r| r.api.is_some())
+            || lookup.has_builtin_api(index, name)
     };
-    let has_decl = |name: &str| {
-        named_rows(index, map, name).iter().any(|row| {
-            row.kind != "assignment"
-                || !is_upvalue_cache(
-                    index,
-                    row.file.to_native() as usize,
-                    row.line.to_native() as usize,
-                    name,
-                )
-        })
-    };
-
-    let mut targets = Vec::new();
-    if let Some(enum_name) = normalized
-        .strip_prefix("Enum.")
-        .and_then(|rest| rest.split('.').next())
-        && !enum_name.is_empty()
-    {
-        targets.push(enum_name.to_owned());
-        targets.push(normalized.to_owned());
-        return targets;
-    }
-    if let Some(const_name) = normalized
-        .strip_prefix("Constants.")
-        .and_then(|rest| rest.split('.').next())
-        && !const_name.is_empty()
-    {
-        targets.push(const_name.to_owned());
-        targets.push(normalized.to_owned());
-        return targets;
-    }
+    let has_decl = |name: &str| has_exact_declaration(index, map, name, product);
 
     if has_api(normalized) || has_decl(normalized) {
-        targets.push(normalized.to_owned());
-        return targets;
+        return Ok(ResolvedContext {
+            resolution: ContextResolution::Exact,
+            name: normalized.to_owned(),
+            targets: vec![normalized.to_owned()],
+            candidates: Vec::new(),
+            required_api_kind: None,
+        });
     }
 
-    // Widget alias resolution: `StatusBar:SetValue` -> `SimpleStatusBarAPI.SetValue`, etc.
-    if let Some((owner, method)) = normalized.split_once('.') {
-        if let Some(widget) = widgets::canonical_widget(owner)
-            && let Some(qualified) = widgets::resolve_method(widget, method, callable)
-        {
-            notes.push(format!("Resolved widget alias {normalized} -> {qualified}"));
-            targets.push(qualified);
-            return targets;
-        }
-        // Mixin inheritance lookup: e.g. `EventRegistry.RegisterCallback` -> `CallbackRegistryMixin.RegisterCallback`.
-        let mut seen = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        queue.push_back(owner.to_owned());
-        while let Some(current) = queue.pop_front() {
-            if seen.len() >= 16 && !seen.contains(&current) {
+    match resolve_alias(index, lookup, map, raw_name, product)? {
+        AliasOutcome::Resolved(alias) => {
+            if alias.truncated {
                 truncated_sections.insert("targets");
-                break;
             }
-            if !seen.insert(current.clone()) {
-                continue;
-            }
-            for id in lookup.outgoing(index, &current) {
-                let edge = &index.edges()[id];
-                if edge.kind != 3 {
-                    continue;
-                }
-                let base = edge.to.as_str();
-                let candidate = format!("{base}.{method}");
-                if has_api(&candidate) || has_decl(&candidate) {
-                    notes.push(format!(
-                        "Resolved inherited method {normalized} -> {candidate}"
-                    ));
-                    targets.push(candidate);
-                    return targets;
-                }
-                queue.push_back(base.to_owned());
+            notes.push(alias.note);
+            return Ok(ResolvedContext {
+                resolution: ContextResolution::Alias,
+                name: alias.target.clone(),
+                targets: vec![alias.target],
+                candidates: Vec::new(),
+                required_api_kind: alias.required_api_kind,
+            });
+        }
+        AliasOutcome::MissingMember {
+            prefix,
+            container,
+            member,
+        } => {
+            notes.push(format!("{prefix}.{container} has no member `{member}`"));
+            return Ok(ResolvedContext {
+                resolution: ContextResolution::NotFound,
+                name: normalized.to_owned(),
+                targets: Vec::new(),
+                candidates: Vec::new(),
+                required_api_kind: None,
+            });
+        }
+        AliasOutcome::None { truncated } => {
+            if truncated {
+                truncated_sections.insert("targets");
             }
         }
-    } else {
-        // Bare method fallback: `CreateCheckbox`, `CreateDivider`, `ContinueOnSpellLoad`, etc.
+    }
+
+    if !normalized.contains('.') {
         let suffix = format!(".{normalized}");
         let mut found: Vec<(usize, String)> = Vec::new();
         let mut seen_names = BTreeSet::new();
@@ -605,12 +611,21 @@ fn resolve_context_targets(
         for rows in index.symbols().chunk_by(|a, b| a.name == b.name) {
             let name = rows[0].name.as_str();
             if name.ends_with(&suffix) {
-                // The first API declaration took precedence over source declarations.
-                let row = rows
+                let Some(row) = rows
                     .iter()
-                    .filter(|r| r.api.is_some() && r.kind != "namespace")
-                    .min_by_key(|r| r.api.as_ref().map(|id| id.to_native()))
-                    .unwrap_or(&rows[0]);
+                    .filter(|r| {
+                        row_matches_product_flavor(index, r, product)
+                            && !is_noise_declaration(index, r, name)
+                    })
+                    .min_by_key(|r| {
+                        (
+                            usize::from(!(r.api.is_some() && r.kind != "namespace")),
+                            r.api.as_ref().map_or(u32::MAX, |id| id.to_native()),
+                        )
+                    })
+                else {
+                    continue;
+                };
                 seen_names.insert(name.to_owned());
                 found.push((
                     path_penalty(files[row.file.to_native() as usize].path.as_str()),
@@ -618,7 +633,7 @@ fn resolve_context_targets(
                 ));
             }
         }
-        for record in lookup.builtin_records(index) {
+        for record in lookup.builtin_api(index) {
             if record.name.ends_with(&suffix) && seen_names.insert(record.name.clone()) {
                 found.push((path_penalty(&record.path), record.name.clone()));
             }
@@ -629,21 +644,36 @@ fn resolve_context_targets(
                 truncated_sections.insert("targets");
                 found.truncate(8);
             }
+            let candidates: Vec<String> = found.into_iter().map(|(_, name)| name).collect();
+            let resolution = if candidates.len() > 1 {
+                ContextResolution::Ambiguous
+            } else {
+                ContextResolution::Fuzzy
+            };
             notes.push(format!(
-                "Resolved bare method {normalized} to {} matching member(s)",
-                found.len()
+                "No exact symbol `{normalized}`; matched {} qualified member(s)",
+                candidates.len()
             ));
-            targets.extend(found.into_iter().map(|(_, name)| name));
-            return targets;
+            return Ok(ResolvedContext {
+                resolution,
+                name: normalized.to_owned(),
+                targets: candidates.clone(),
+                candidates,
+                required_api_kind: None,
+            });
         }
-        // Prefix family fallback (e.g. `ScrollBox` -> `WowScrollBoxList`, `ScrollBoxListMixin`, `ScrollUtil`).
+
         let folded = normalized.to_ascii_lowercase();
         let mut family: Vec<(usize, usize, String)> = Vec::new();
         let files = index.files();
         let mut seen_family = BTreeSet::new();
         for row in index.symbols() {
             let name = row.name.as_str();
-            if name.contains('.') || !matches!(row.kind.as_str(), "template" | "table" | "frame") {
+            if name.contains('.')
+                || !matches!(row.kind.as_str(), "template" | "table" | "frame")
+                || !row_matches_product_flavor(index, row, product)
+                || is_noise_declaration(index, row, name)
+            {
                 continue;
             }
             if name.to_ascii_lowercase().contains(&folded) && seen_family.insert(name.to_owned()) {
@@ -659,16 +689,27 @@ fn resolve_context_targets(
                 truncated_sections.insert("targets");
                 family.truncate(6);
             }
+            let candidates: Vec<String> = family.into_iter().map(|(_, _, name)| name).collect();
             notes.push(format!(
                 "No exact symbol `{normalized}`; showing related templates/mixins"
             ));
-            targets.extend(family.into_iter().map(|(_, _, name)| name));
-            return targets;
+            return Ok(ResolvedContext {
+                resolution: ContextResolution::Fuzzy,
+                name: normalized.to_owned(),
+                targets: candidates.clone(),
+                candidates,
+                required_api_kind: None,
+            });
         }
     }
 
-    targets.push(normalized.to_owned());
-    targets
+    Ok(ResolvedContext {
+        resolution: ContextResolution::NotFound,
+        name: normalized.to_owned(),
+        targets: Vec::new(),
+        candidates: Vec::new(),
+        required_api_kind: None,
+    })
 }
 
 fn collect_referenced_predicates(

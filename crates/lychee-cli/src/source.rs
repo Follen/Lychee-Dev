@@ -377,6 +377,14 @@ fn last_line() -> usize {
 }
 
 fn inspect(input: InspectInput, session: &mut cache::CacheRead) -> Result<Inspection> {
+    if input.path.trim() == lychee_wow_lua::builtins::BUILTIN_PATH {
+        return Err(CliError::args(
+            "`<builtin>` is a synthetic client catalog, not a source file in the snapshot",
+        )
+        .with_hint(
+            "Query a builtin symbol directly with `lycheedev source context <Symbol>` or `lycheedev source query --topic api <Symbol>`.",
+        ));
+    }
     let snap = open_source_or_addon(
         session,
         input.snapshot.as_deref(),

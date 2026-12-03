@@ -482,6 +482,48 @@ try {
                 Find = "    /\ remoteLanded[o] = TRUE"
                 Repl = "    /\ TRUE"
                 Expect = "VerifiedRequiresRemoteLanding"
+            },
+            @{
+                Name = "SourceContextLookup"
+                Desc = "skip builtin typedef table during exact lookup (AuraData 4.0.0 bug)"
+                Find = "       ELSE IF hasBuiltinType THEN"
+                Repl = "       ELSE IF FALSE THEN"
+                Expect = "ExactTypeNeverFallsIntoFuzzy"
+            },
+            @{
+                Name = "SourceContextLookup"
+                Desc = "check builtin typedef before snapshot API (violates snapshot precedence)"
+                Find = "    /\ IF hasSnapshotApi THEN`n          /\ phase' = `"done`"`n          /\ resolution' = `"exact`"`n          /\ resultSource' = `"snapshot_api`"`n          /\ declLayer' = `"exact`"`n          /\ candidatesPresent' = FALSE`n          /\ nameOverwrittenByCandidate' = FALSE`n          /\ enteredFuzzy' = FALSE`n       ELSE IF hasBuiltinFn THEN`n          /\ phase' = `"done`"`n          /\ resolution' = `"exact`"`n          /\ resultSource' = `"builtin_fn`"`n          /\ declLayer' = IF hasSnapshotDecl THEN `"exact`" ELSE `"none`"`n          /\ candidatesPresent' = FALSE`n          /\ nameOverwrittenByCandidate' = FALSE`n          /\ enteredFuzzy' = FALSE`n       ELSE IF hasBuiltinType THEN"
+                Repl = "    /\ IF hasBuiltinType THEN`n          /\ phase' = `"done`"`n          /\ resolution' = `"exact`"`n          /\ resultSource' = `"builtin_type`"`n          /\ declLayer' = IF hasSnapshotDecl THEN `"exact`" ELSE `"none`"`n          /\ candidatesPresent' = FALSE`n          /\ nameOverwrittenByCandidate' = FALSE`n          /\ enteredFuzzy' = FALSE`n       ELSE IF hasSnapshotApi THEN`n          /\ phase' = `"done`"`n          /\ resolution' = `"exact`"`n          /\ resultSource' = `"snapshot_api`"`n          /\ declLayer' = `"exact`"`n          /\ candidatesPresent' = FALSE`n          /\ nameOverwrittenByCandidate' = FALSE`n          /\ enteredFuzzy' = FALSE`n       ELSE IF hasBuiltinFn THEN"
+                Expect = "SnapshotApiPrecedesBuiltin"
+            },
+            @{
+                Name = "SourceContextLookup"
+                Desc = "tag fuzzy family declarations with MatchLayer::Exact (old context.rs:218 bug)"
+                Find = "          /\ resultSource' = `"fuzzy_family`"`n          /\ declLayer' = `"declaration`""
+                Repl = "          /\ resultSource' = `"fuzzy_family`"`n          /\ declLayer' = `"exact`""
+                Expect = "FuzzyNeverReportedAsExact"
+            },
+            @{
+                Name = "SourceContextLookup"
+                Desc = "overwrite data.name with first fuzzy candidate (editModeAuraDataProvider bug)"
+                Find = "          /\ resultSource' = `"fuzzy_family`"`n          /\ declLayer' = `"declaration`"`n          /\ candidatesPresent' = TRUE`n          /\ nameOverwrittenByCandidate' = FALSE"
+                Repl = "          /\ resultSource' = `"fuzzy_family`"`n          /\ declLayer' = `"declaration`"`n          /\ candidatesPresent' = TRUE`n          /\ nameOverwrittenByCandidate' = TRUE"
+                Expect = "FuzzyNeverReportedAsExact"
+            },
+            @{
+                Name = "SourceContextLookup"
+                Desc = "resolve wrong-kind Enum/Constants alias without kind validation"
+                Find = "    /\ IF hasValidAlias THEN"
+                Repl = "    /\ IF hasValidAlias \/ hasInvalidAliasTarget THEN"
+                Expect = "InvalidAliasNeverResolvesAsAlias"
+            },
+            @{
+                Name = "SourceContextLookup"
+                Desc = "label single bare-member fallback as ambiguous instead of fuzzy"
+                Find = "          /\ resolution' = IF bareMembers > 1 THEN `"ambiguous`" ELSE `"fuzzy`""
+                Repl = "          /\ resolution' = `"ambiguous`""
+                Expect = "OutcomeDistinguishableInJson"
             }
         )
 
