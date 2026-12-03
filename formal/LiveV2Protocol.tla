@@ -9,10 +9,12 @@ EXTENDS Integers, FiniteSets
 \*      submitted / uncertain); Lua verifies and IMMEDIATELY rotates nextChallenge
 \*      before executing payload.
 \*   3. Operations on one connection are strictly serialized with per-ticket receipts.
+\*   4. Stale/replayed challenge envelopes are rejected with 0 execution, and ring-buffer
+\*      eviction keeps stored report bodies bounded at MaxBodies even when MaxOps > MaxBodies.
 
 CONSTANTS
-    MaxOps,         \* Bounded number of CLI operations (e.g. 2)
-    MaxChallenges,  \* Bounded challenge rotation counter (e.g. 4)
+    MaxOps,         \* Bounded number of CLI operations (e.g. 3 > MaxBodies to exercise eviction)
+    MaxChallenges,  \* Bounded challenge rotation counter (e.g. 5)
     MaxBodies       \* Bounded ring buffer capacity for Mailbox.bodies (e.g. 2)
 
 VARIABLES
@@ -31,7 +33,7 @@ VARIABLES
     execByChal,     \* [1..MaxChallenges -> 0..2]: executions authorized per challenge
     slotPending,    \* 0..MaxOps: op envelope written into next single slot
     slotChallenge,  \* 0..MaxChallenges: challenge written inside slot envelope
-    bodiesCount,    \* 0..MaxBodies: ring buffer occupancy (auto-evicts oldest)
+    bodiesCount,    \* 0..MaxOps: ring buffer occupancy (auto-evicts oldest to stay <= MaxBodies)
     receiptReady,   \* [1..MaxOps -> BOOLEAN]: exact ticket receipt written by Lua
 
     \* Doctor state
@@ -58,7 +60,7 @@ TypeOK ==
     /\ execByChal \in [Chals -> 0..2]
     /\ slotPending \in 0..MaxOps
     /\ slotChallenge \in 0..MaxChallenges
-    /\ bodiesCount \in 0..MaxBodies
+    /\ bodiesCount \in 0..MaxOps
     /\ receiptReady \in [Ops -> BOOLEAN]
     /\ doctorRan \in BOOLEAN
 
@@ -167,6 +169,18 @@ LuaExecuteSingleSlot ==
     /\ UNCHANGED <<cliPhase, keysDown, hookInstalled, sentKey, intentState,
                    sendCount, activeOp, connActive, doctorRan>>
 
+\* A delayed or replayed envelope carrying an already-consumed challenge arrives in the slot.
+StaleEnvelopeObserved(o) ==
+    /\ cliPhase = "idle"
+    /\ slotPending = 0
+    /\ nextChallenge > 1
+    /\ intentState[o] \in TerminalStates
+    /\ slotPending' = o
+    /\ slotChallenge' = nextChallenge - 1
+    /\ UNCHANGED <<cliPhase, keysDown, hookInstalled, sentKey, intentState,
+                   sendCount, activeOp, connActive, nextChallenge,
+                   execByChal, bodiesCount, receiptReady, doctorRan>>
+
 \* Stale or replayed wake trigger after challenge already rotated -> rejected by Lua, 0 execution.
 LuaRejectStaleChallenge ==
     /\ slotPending \in Ops
@@ -238,6 +252,7 @@ Next ==
     \/ FinishSendSubmitted
     \/ CancelMidSendUncertain
     \/ LuaExecuteSingleSlot
+    \/ \E o \in Ops : StaleEnvelopeObserved(o)
     \/ LuaRejectStaleChallenge
     \/ \E o \in Ops : ObserveReceiptDone(o)
     \/ \E o \in Ops : DeadlineExpireNoReplay(o)

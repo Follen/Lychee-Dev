@@ -1,28 +1,38 @@
 -------------------------- MODULE CacheLifecycleGC --------------------------
 EXTENDS Naturals
 
+\* Formal model of Lychee CLI cache lifecycle, mark-and-sweep GC, and pre-cutover
+\* registry safety (crates/lychee-cli/src/cache.rs and crates/lychee-data/src/cdn.rs).
+\* Models real storage topology:
+\*   - Each source snapshot (.lycsrc) is a self-contained archive.
+\*   - Multiple CDN builds share CAS objects ("shared") alongside private blobs.
+\*   - Unrelated scoped cleans (e.g. dbd) never fabricate an empty registry over a
+\*     pre-cutover cache whose roots are not yet registered.
+
 CONSTANT MaxReaders
 Readers == 1..MaxReaders
-Snapshots == {"snapA", "snapB"}
+Snapshots == {"snap"}
+Builds == {"buildA", "buildB"}
 Blobs == {"shared", "onlyA", "onlyB"}
-Builds == {"build"}
-Cache == Snapshots \cup Blobs \cup Builds
+AuxCache == {"dbd"}
+Cache == Snapshots \cup Builds \cup Blobs \cup AuxCache
 StatePaths == {"state/live/hash", "state/publish"}
 Lock == "cache/lockFile"
 Paths == Cache \cup StatePaths \cup {Lock}
 
-\* Two channel snapshots reference the same CAS blob and one private blob each.
-Closure(s) == IF s \in Builds THEN {s} ELSE {s, "shared", IF s = "snapA" THEN "onlyA" ELSE "onlyB"}
+\* Real storage topology: snapshots are self-contained; CDN builds share CAS blobs.
+Closure(s) == IF s \in Snapshots THEN {s} ELSE {s, "shared", IF s = "buildA" THEN "onlyA" ELSE "onlyB"}
 Reachable(roots) == UNION {Closure(s) : s \in roots}
 
-VARIABLES disk, stateImage, readers, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune
-vars == <<disk, stateImage, readers, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
+VARIABLES disk, stateImage, readers, registryKnown, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune
+vars == <<disk, stateImage, readers, registryKnown, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
 roots == sourceRoots \cup cdnRoots
 Present == {p \in Cache : disk[p] # 0}
 lockFilePresent == disk[Lock] # 0
-CleanPhases == {"delete_snapshots", "delete_cdn", "delete_all"}
-Scope(kind) == CASE kind = "delete_snapshots" -> Snapshots \cup Blobs
-                 [] kind = "delete_cdn" -> Builds
+CleanPhases == {"delete_snapshots", "delete_cdn", "delete_dbd", "delete_all"}
+Scope(kind) == CASE kind = "delete_snapshots" -> Snapshots
+                 [] kind = "delete_cdn" -> Builds \cup Blobs
+                 [] kind = "delete_dbd" -> AuxCache
                  [] OTHER -> Cache
 PrunePhases == {"scan", "sweep", "error"}
 
@@ -30,6 +40,7 @@ TypeOK ==
     /\ disk \in [Paths -> 0..2]
     /\ stateImage \in [StatePaths -> 1..2]
     /\ readers \subseteq Readers
+    /\ registryKnown \in BOOLEAN
     /\ sourceRoots \subseteq Snapshots
     /\ cdnRoots \subseteq Builds
     /\ registration \subseteq Snapshots \cup Builds
@@ -42,6 +53,7 @@ Init ==
     /\ disk = [p \in Paths |-> 1]
     /\ stateImage = [p \in StatePaths |-> 1]
     /\ readers = {}
+    /\ registryKnown = FALSE
     /\ sourceRoots = {} /\ cdnRoots = {} /\ registration = {}
     /\ phase = "idle"
     /\ todo = {}
@@ -51,7 +63,7 @@ Init ==
 ReadLock(r) ==
     /\ phase = "idle" /\ lockFilePresent /\ r \notin readers
     /\ readers' = readers \cup {r}
-    /\ UNCHANGED <<disk, stateImage, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
+    /\ UNCHANGED <<disk, stateImage, registryKnown, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
 
 \* Registration reads the registry under the exclusive lock, then writes it back.
 BeginRegister(s) ==
@@ -59,10 +71,11 @@ BeginRegister(s) ==
     /\ \A o \in Closure(s) : disk[o] = 1
     /\ registration' = roots \cup {s}
     /\ phase' = "register"
-    /\ UNCHANGED <<disk, stateImage, readers, sourceRoots, cdnRoots, todo, marked, beforePrune>>
+    /\ UNCHANGED <<disk, stateImage, readers, registryKnown, sourceRoots, cdnRoots, todo, marked, beforePrune>>
 
 CommitRegister ==
     /\ phase = "register"
+    /\ registryKnown' = TRUE
     /\ sourceRoots' = registration \cap Snapshots
     /\ cdnRoots' = registration \cap Builds
     /\ registration' = {}
@@ -72,7 +85,7 @@ CommitRegister ==
 ReadUnlock(r) ==
     /\ r \in readers
     /\ readers' = readers \ {r}
-    /\ UNCHANGED <<disk, stateImage, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
+    /\ UNCHANGED <<disk, stateImage, registryKnown, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
 
 \* The independent writer records its last committed payload (1 or 2).
 \* disk[p] = 0 represents an unlinked file.
@@ -80,21 +93,23 @@ StateWrite(p) ==
     LET v == 3 - stateImage[p] IN
     /\ disk' = [disk EXCEPT ![p] = v]
     /\ stateImage' = [stateImage EXCEPT ![p] = v]
-    /\ UNCHANGED <<readers, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
+    /\ UNCHANGED <<readers, registryKnown, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
 
 BeginClean ==
     /\ phase = "idle" /\ lockFilePresent
     /\ readers = {}
     /\ phase' = "clean"
-    /\ UNCHANGED <<disk, stateImage, readers, sourceRoots, cdnRoots, registration, todo, marked, beforePrune>>
+    /\ UNCHANGED <<disk, stateImage, readers, registryKnown, sourceRoots, cdnRoots, registration, todo, marked, beforePrune>>
 
 DeleteFiles(victims) == [p \in Paths |-> IF p \in victims THEN 0 ELSE disk[p]]
 
+\* Unrelated scoped clean (delete_dbd) never fabricates a registry over a pre-cutover cache.
 RetireForClean(kind) ==
     /\ phase = "clean"
     /\ LET scope == Scope(kind) IN
         /\ sourceRoots' = IF Snapshots \subseteq scope THEN {} ELSE sourceRoots
         /\ cdnRoots' = IF Builds \subseteq scope THEN {} ELSE cdnRoots
+        /\ registryKnown' = IF kind = "delete_all" THEN TRUE ELSE registryKnown
     /\ phase' = kind
     /\ UNCHANGED <<disk, stateImage, readers, registration, todo, marked, beforePrune>>
 
@@ -102,14 +117,16 @@ Clean(scope) ==
     /\ phase \in CleanPhases /\ scope = Scope(phase)
     /\ disk' = DeleteFiles(scope)
     /\ phase' = "idle"
-    /\ UNCHANGED <<stateImage, readers, sourceRoots, cdnRoots, registration, todo, marked, beforePrune>>
+    /\ UNCHANGED <<stateImage, readers, registryKnown, sourceRoots, cdnRoots, registration, todo, marked, beforePrune>>
 
+\* Prune requires an established root registry; pre-cutover caches refuse sweep.
 BeginPrune ==
     /\ phase = "idle" /\ lockFilePresent /\ readers = {}
+    /\ registryKnown = TRUE
     /\ phase' = "scan"
     /\ todo' = roots
     /\ beforePrune' = Present
-    /\ UNCHANGED <<disk, stateImage, readers, sourceRoots, cdnRoots, registration, marked>>
+    /\ UNCHANGED <<disk, stateImage, readers, registryKnown, sourceRoots, cdnRoots, registration, marked>>
 
 ScanRoot(s) ==
     /\ phase = "scan" /\ s \in todo
@@ -117,19 +134,19 @@ ScanRoot(s) ==
         /\ phase' = IF valid THEN "scan" ELSE "error"
         /\ marked' = IF valid THEN marked \cup Closure(s) ELSE marked
     /\ todo' = todo \ {s}
-    /\ UNCHANGED <<disk, stateImage, readers, sourceRoots, cdnRoots, registration, beforePrune>>
+    /\ UNCHANGED <<disk, stateImage, readers, registryKnown, sourceRoots, cdnRoots, registration, beforePrune>>
 
 EndScan(result) ==
     /\ phase = "scan"
     /\ result = "error" \/ todo = {}
     /\ phase' = result
-    /\ UNCHANGED <<disk, stateImage, readers, sourceRoots, cdnRoots, registration, todo, marked, beforePrune>>
+    /\ UNCHANGED <<disk, stateImage, readers, registryKnown, sourceRoots, cdnRoots, registration, todo, marked, beforePrune>>
 
 Sweep(p) ==
     /\ phase = "sweep"
     /\ p \in Present \ marked
     /\ disk' = DeleteFiles({p})
-    /\ UNCHANGED <<stateImage, readers, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
+    /\ UNCHANGED <<stateImage, readers, registryKnown, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
 
 ReleaseWriter ==
     /\ phase \in {"sweep", "error"}
@@ -138,17 +155,17 @@ ReleaseWriter ==
     /\ todo' = {}
     /\ marked' = {}
     /\ beforePrune' = {}
-    /\ UNCHANGED <<disk, stateImage, readers, sourceRoots, cdnRoots, registration>>
+    /\ UNCHANGED <<disk, stateImage, readers, registryKnown, sourceRoots, cdnRoots, registration>>
 
 Next ==
     \/ \E r \in Readers : ReadLock(r) \/ ReadUnlock(r)
     \/ \E s \in Snapshots \cup Builds : BeginRegister(s)
     \/ CommitRegister
-    \* A target can be damaged after its registry entry was committed.
+    \* A shared CDN CAS blob can be damaged after its build entry was committed.
     \/ \E damage \in {0, 2} :
        /\ phase = "idle" /\ disk["shared"] = 1
        /\ disk' = [disk EXCEPT !["shared"] = damage]
-       /\ UNCHANGED <<stateImage, readers, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
+       /\ UNCHANGED <<stateImage, readers, registryKnown, sourceRoots, cdnRoots, registration, phase, todo, marked, beforePrune>>
     \/ \E p \in StatePaths : StateWrite(p)
     \/ BeginClean
     \/ \E kind \in CleanPhases : RetireForClean(kind) \/ Clean(Scope(kind))
@@ -176,5 +193,12 @@ NoConcurrentDeleteWhileReading ==
 
 GcErrorAbortsDelete ==
     phase \in {"scan", "error"} => Present = beforePrune
+
+\* Pre-cutover cache without an established root registry never enters prune.
+PreCutoverNeverSweeps ==
+    (~registryKnown) => (phase \notin PrunePhases)
+
+UnrelatedCleanNeverFabricatesRegistry ==
+    [][(~registryKnown /\ phase = "clean" /\ phase' = "delete_dbd") => ~registryKnown']_vars
 
 =============================================================================
