@@ -261,6 +261,7 @@ jobs:
           gh release create "v$ver" `
             (Join-Path $dist "lycheedev-$ver-windows-amd64.zip") `
             (Join-Path $dist 'SHA256SUMS.txt') `
+            --repo '${{ github.repository }}' `
             --title "Lychee Dev v$ver" `
             --generate-notes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
