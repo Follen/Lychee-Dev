@@ -88,6 +88,7 @@ pub fn parse_xml(document: &Document) -> XmlDocument {
     let mut result = XmlDocument::default();
     let mut stack: Vec<Element> = Vec::new();
     let mut root_seen = false;
+    let mut declaration_seen = false;
     loop {
         let offset = reader.buffer_position() as usize;
         let line = document.line(offset);
@@ -166,6 +167,16 @@ pub fn parse_xml(document: &Document) -> XmlDocument {
                     message: "XML declaration or doctype after the root element begins".into(),
                 });
                 break;
+            }
+            Ok(Event::Decl(_)) => {
+                if declaration_seen {
+                    result.errors.push(XmlError {
+                        line,
+                        message: "duplicate XML declaration".into(),
+                    });
+                    break;
+                }
+                declaration_seen = true;
             }
             Ok(Event::End(_)) => {
                 let node = stack.pop();
@@ -298,10 +309,11 @@ fn element(
             });
         }
     }
-    let script = (tag_name.len() > 2
-        && tag_name
-            .get(..2)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("on")))
+    let script = ((tag_name.eq_ignore_ascii_case("Script") && !attrs.contains_key("file"))
+        || tag_name.len() > 2
+            && tag_name
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("on")))
     .then(|| InlineScript {
         tag: tag_name.clone(),
         owner: owner.clone(),
@@ -346,6 +358,7 @@ fn append_script(
     }
     let mut original = line;
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut previous_cr = script.code.ends_with('\r');
     for part in normalized.split_inclusive('\n') {
         if script.code.ends_with('\n')
             && let Some(current) = script.line_map.last_mut()
@@ -366,17 +379,21 @@ fn append_script(
             },
             EntityMode::Literal => source.into(),
         };
-        script.line_map.extend(
-            decoded
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .map(|_| original),
-        );
+        for byte in decoded.bytes() {
+            if byte == b'\r' || (byte == b'\n' && !previous_cr) {
+                script.line_map.push(original);
+            }
+            previous_cr = byte == b'\r';
+        }
         script.code.push_str(&decoded);
         if part.ends_with('\n') {
             original += 1;
             script.code.push('\n');
+            if previous_cr {
+                script.line_map.pop();
+            }
             script.line_map.push(original);
+            previous_cr = false;
         }
     }
 }

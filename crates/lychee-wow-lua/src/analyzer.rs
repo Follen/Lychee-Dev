@@ -971,6 +971,7 @@ pub struct LoadOrderIssue {
 /// or calls to addon globals before they are defined.
 pub fn check_load_order(units: &[LuaUnit]) -> Vec<LoadOrderIssue> {
     let mut accesses = Vec::new();
+    let mut definitions = vec![BTreeMap::new()];
     for (index, unit) in units.iter().enumerate() {
         let doc = Document::new(unit.bytes.clone());
         let Ok(tree) = syntax::parse(doc.text()) else {
@@ -985,6 +986,7 @@ pub fn check_load_order(units: &[LuaUnit]) -> Vec<LoadOrderIssue> {
             index,
             doc: &doc,
             accesses: &mut accesses,
+            definitions: &mut definitions,
             ns_var: find_ns_var(&block),
             guards: ExistenceGuards::collect(&chunk),
             locals: bindings(&chunk, |_, _, _| {}),
@@ -992,7 +994,10 @@ pub fn check_load_order(units: &[LuaUnit]) -> Vec<LoadOrderIssue> {
         ctx.walk_block(&block);
     }
     let mut first_write = BTreeMap::new();
-    for access in accesses.iter().filter(|a| a.kind == AccessKind::Write) {
+    for access in accesses
+        .iter()
+        .filter(|a| matches!(a.kind, AccessKind::Write(_)))
+    {
         first_write.entry(&access.name).or_insert(access);
     }
     let mut reported = BTreeSet::new();
@@ -1001,9 +1006,6 @@ pub fn check_load_order(units: &[LuaUnit]) -> Vec<LoadOrderIssue> {
         let Some(write) = first_write.get(&read.name) else {
             continue;
         };
-        if (read.unit, read.line) >= (write.unit, write.line) {
-            continue;
-        }
         let path = &units[read.unit].path;
         if !reported.insert((path, read.line, &read.name)) {
             continue;
@@ -1041,7 +1043,7 @@ fn find_ns_var(block: &LuaBlock) -> Option<(String, usize)> {
     None
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum LoadName {
     Global(String),
     Field(String, String),
@@ -1050,7 +1052,7 @@ enum LoadName {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AccessKind {
     Read,
-    Write,
+    Write(usize),
 }
 
 struct LoadAccess {
@@ -1068,6 +1070,7 @@ struct LoadOrderCtx<'a> {
     guards: ExistenceGuards,
     locals: BTreeMap<String, Vec<Range<usize>>>,
     accesses: &'a mut Vec<LoadAccess>,
+    definitions: &'a mut Vec<BTreeMap<LoadName, (usize, usize)>>,
 }
 
 impl LoadOrderCtx<'_> {
@@ -1102,7 +1105,11 @@ impl LoadOrderCtx<'_> {
                             self.walk_expr(&prefix, None);
                         }
                         if let Some(path) = syntax::path(&expr) {
-                            self.access(&path, syntax::start(&expr), AccessKind::Write);
+                            self.access(
+                                &path,
+                                syntax::start(&expr),
+                                AccessKind::Write(syntax::end(&assign)),
+                            );
                         }
                     }
                 }
@@ -1111,7 +1118,11 @@ impl LoadOrderCtx<'_> {
                         .get_func_name()
                         .and_then(|var| syntax::path(&var.to_expr()))
                     {
-                        self.access(&path, syntax::start(&fun), AccessKind::Write);
+                        self.access(
+                            &path,
+                            syntax::start(&fun),
+                            AccessKind::Write(syntax::end(&fun)),
+                        );
                     }
                 }
                 LuaStat::CallExprStat(stat) => {
@@ -1135,6 +1146,32 @@ impl LoadOrderCtx<'_> {
                         }
                     }
                 }
+                LuaStat::ForStat(stat) => {
+                    for expr in stat.get_iter_expr() {
+                        self.walk_expr(&expr, None);
+                    }
+                    self.walk_optional_loop(stat.get_block());
+                }
+                LuaStat::ForRangeStat(stat) => {
+                    for expr in stat.get_expr_list() {
+                        self.walk_expr(&expr, None);
+                    }
+                    self.walk_optional_loop(stat.get_block());
+                }
+                LuaStat::WhileStat(stat) => {
+                    if let Some(cond) = stat.get_condition_expr() {
+                        self.walk_expr(&cond, None);
+                    }
+                    self.walk_optional_loop(stat.get_block());
+                }
+                LuaStat::RepeatStat(stat) => {
+                    if let Some(body) = stat.get_block() {
+                        self.walk_block(&body);
+                    }
+                    if let Some(cond) = stat.get_condition_expr() {
+                        self.walk_expr(&cond, None);
+                    }
+                }
                 LuaStat::DoStat(do_stat) => {
                     if let Some(b) = do_stat.get_block() {
                         self.walk_block(&b);
@@ -1147,6 +1184,14 @@ impl LoadOrderCtx<'_> {
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn walk_optional_loop(&mut self, body: Option<LuaBlock>) {
+        if let Some(body) = body {
+            self.definitions.push(BTreeMap::new());
+            self.walk_block(&body);
+            self.definitions.pop();
         }
     }
 
@@ -1174,6 +1219,27 @@ impl LoadOrderCtx<'_> {
         } else {
             return;
         };
+        // A write takes effect after its whole assignment. Writes in an optional
+        // loop can satisfy later reads in that iteration, even in a nested loop.
+        match kind {
+            AccessKind::Read
+                if self.definitions.iter().rev().any(|scope| {
+                    scope
+                        .get(&name)
+                        .is_some_and(|&at| at <= (self.index, offset))
+                }) =>
+            {
+                return;
+            }
+            AccessKind::Write(after) => {
+                self.definitions
+                    .last_mut()
+                    .expect("root load scope")
+                    .entry(name.clone())
+                    .or_insert((self.index, after));
+            }
+            _ => {}
+        }
         let line = source_location(&self.unit.path, self.doc, &self.unit.inline_lines, offset).line;
         self.accesses.push(LoadAccess {
             unit: self.index,
@@ -1188,9 +1254,12 @@ impl LoadOrderCtx<'_> {
         unary: &emmylua_parser::LuaUnaryExpr,
         inner: &LuaExpr,
     ) -> bool {
-        unary.get_op_token().is_some_and(|op| op.get_text() == "not")
-            && syntax::path(inner)
-                .is_some_and(|path| self.ns_field(&path).is_some() && path.matches('.').count() == 1)
+        unary
+            .get_op_token()
+            .is_some_and(|op| op.get_text() == "not")
+            && syntax::path(inner).is_some_and(|path| {
+                self.ns_field(&path).is_some() && path.matches('.').count() == 1
+            })
     }
 
     fn walk_expr(&mut self, expr: &LuaExpr, self_init_field: Option<&str>) {

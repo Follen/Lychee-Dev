@@ -408,12 +408,13 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
     candidates.dedup_by(|(_, _, a), (_, _, b)| {
         a.location.path == b.location.path && a.location.line == b.location.line
     });
-    if candidates.len() > max {
+    let available = candidates.len();
+    let selected = diversify_examples(candidates, max);
+    if selected.len() < available {
         truncated = true;
         truncated_sections.insert("examples");
     }
 
-    let selected = diversify_examples(candidates, max);
     let mut examples = Vec::new();
     let mut example_scopes: Vec<(u32, String, usize)> = Vec::new();
     let mut paths = BTreeSet::new();

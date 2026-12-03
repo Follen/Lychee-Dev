@@ -13,7 +13,7 @@ use std::{
 
 use emmylua_parser::{
     LuaAstNode, LuaAstToken, LuaBlock, LuaCallExpr, LuaClosureExpr, LuaExpr, LuaForRangeStat,
-    LuaForStat, LuaFuncStat, LuaIndexKey, LuaLiteralToken, LuaStat,
+    LuaForStat, LuaFuncStat, LuaIndexExpr, LuaIndexKey, LuaLiteralToken, LuaStat,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -120,8 +120,22 @@ const MAX_STEPS: usize = 60_000;
 const MAX_CALL_DEPTH: usize = 24;
 const MAX_CHAIN: usize = 32;
 const MAX_EVENT_RUNS: usize = 12;
-// Heap key for an arbitrary array element in a documented or growing sequence.
-const ARRAY_ELEMENT: &str = "\0array-element";
+const GLOBAL_TABLE: usize = 0;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum FieldKey {
+    #[default]
+    Any,
+    ArrayElement,
+    Integer(i64),
+    Name(String),
+}
+
+impl From<&str> for FieldKey {
+    fn from(name: &str) -> Self {
+        Self::Name(name.to_owned())
+    }
+}
 const MAX_STRUCT_DEPTH: usize = 3;
 
 /// Predicates whose true result proves the argument is accessible.
@@ -133,7 +147,9 @@ const ACCESS_WHEN_FALSE: &[&str] = &["issecretvalue", "issecrettable", "hasanyse
 struct Abstract {
     state: ValueState,
     truthy: Option<bool>,
-    object: Option<usize>,
+    objects: BTreeSet<usize>,
+    integer: Option<i64>,
+    open_tail: bool,
     callable: Option<usize>,
     literal: Option<String>,
     native: Option<String>,
@@ -173,8 +189,9 @@ impl Abstract {
         if self.truthy != other.truthy {
             self.truthy = None;
         }
-        if self.object != other.object {
-            self.object = None;
+        self.objects.extend(&other.objects);
+        if self.integer != other.integer {
+            self.integer = None;
         }
         if self.callable != other.callable {
             self.callable = None;
@@ -196,9 +213,34 @@ impl Abstract {
 
     fn object(id: usize) -> Self {
         Self {
-            object: Some(id),
+            objects: [id].into(),
+            truthy: Some(true),
             ..Self::default()
         }
+    }
+
+    fn sole_object(&self) -> Option<usize> {
+        self.objects
+            .first()
+            .copied()
+            .filter(|_| self.objects.len() == 1)
+    }
+
+    fn nil() -> Self {
+        Self {
+            truthy: Some(false),
+            ..Self::default()
+        }
+    }
+
+    fn scalar(mut self) -> Self {
+        self.open_tail = false;
+        self
+    }
+
+    fn repeated(mut self) -> Self {
+        self.open_tail = true;
+        self
     }
 
     /// A value derived from inputs: clean unless one of them is not.
@@ -212,7 +254,7 @@ impl Abstract {
 
 enum AssignmentTarget {
     Name(String),
-    Field(Option<usize>, Option<String>),
+    Field(BTreeSet<usize>, FieldKey),
     Unsupported,
 }
 
@@ -233,17 +275,43 @@ impl<K: Ord + Clone> Heap<K> {
         let page = Rc::make_mut(&mut self.0).entry(key.0 / 32).or_default();
         Rc::make_mut(page).insert(key, value);
     }
+    fn remove(&mut self, key: &(usize, K)) -> Option<Abstract> {
+        let page = Rc::make_mut(&mut self.0).get_mut(&(key.0 / 32))?;
+        Rc::make_mut(page).remove(key)
+    }
+    fn same_through(&self, other: &Self, max_id: usize) -> bool {
+        // The joined heap contains every old entry. Ignore callback-private allocations.
+        other.0.range(..=max_id / 32).all(|(id, page)| {
+            self.0.get(id).is_some_and(|old| Rc::ptr_eq(old, page))
+                || page
+                    .iter()
+                    .filter(|((object, _), _)| *object <= max_id)
+                    .all(|(key, value)| self.get(key) == Some(value))
+        })
+    }
+
     fn merge(&mut self, other: Self) {
         if Rc::ptr_eq(&self.0, &other.0) {
             return;
         }
         let pages = Rc::make_mut(&mut self.0);
+        for (id, left) in pages.iter_mut() {
+            if !other.0.contains_key(id) {
+                for value in Rc::make_mut(left).values_mut() {
+                    *value = value.clone().join(Abstract::nil());
+                }
+            }
+        }
         for (id, right) in Rc::unwrap_or_clone(other.0) {
             match pages.get_mut(&id) {
                 Some(left) if !Rc::ptr_eq(left, &right) => {
                     merge_values_map(Rc::make_mut(left), Rc::unwrap_or_clone(right));
                 }
                 None => {
+                    let mut right = right;
+                    for value in Rc::make_mut(&mut right).values_mut() {
+                        *value = value.clone().join(Abstract::nil());
+                    }
                     pages.insert(id, right);
                 }
                 _ => {}
@@ -251,10 +319,10 @@ impl<K: Ord + Clone> Heap<K> {
         }
     }
 }
-impl Heap<String> {
-    fn object_fields(&self, id: usize) -> impl Iterator<Item = (&(usize, String), &Abstract)> {
+impl Heap<FieldKey> {
+    fn object_fields(&self, id: usize) -> impl Iterator<Item = (&(usize, FieldKey), &Abstract)> {
         self.0.get(&(id / 32)).into_iter().flat_map(move |page| {
-            page.range((id, String::new())..)
+            page.range((id, FieldKey::Any)..)
                 .take_while(move |((obj, _), _)| *obj == id)
         })
     }
@@ -264,19 +332,23 @@ impl Heap<String> {
 struct State {
     scopes: Vec<Scope>,
     locals: Heap<()>,
-    globals: BTreeMap<String, Abstract>,
-    fields: Heap<String>,
+    fields: Heap<FieldKey>,
     opaque_objects: BTreeMap<usize, Abstract>,
     varargs: Vec<Abstract>,
     combat_possible: bool,
 }
 
 fn merge_values_map<K: Ord>(left: &mut BTreeMap<K, Abstract>, right: BTreeMap<K, Abstract>) {
+    for (key, value) in left.iter_mut() {
+        if !right.contains_key(key) {
+            *value = value.clone().join(Abstract::nil());
+        }
+    }
     for (key, value) in right {
         if let Some(existing) = left.get_mut(&key) {
             *existing = existing.clone().join(value);
         } else {
-            left.insert(key, value);
+            left.insert(key, value.join(Abstract::nil()));
         }
     }
 }
@@ -293,26 +365,121 @@ impl State {
             .iter()
             .rev()
             .find_map(|scope| scope.get(root))
-            .copied()
-            .and_then(|id| self.locals.get(&(id, ())))
-            .or_else(|| self.globals.get(root))
-            .cloned()?;
+            .and_then(|id| self.locals.get(&(*id, ())))
+            .cloned()
+            .or_else(|| self.global(root))?;
         for key in parts {
-            let id = value.object?;
-            value = self
-                .opaque_objects
-                .get(&id)
-                .or_else(|| self.fields.get(&(id, key.into())))?
-                .clone();
+            value = self.field(&value, &key.into())?;
         }
         Some(value)
+    }
+
+    fn global(&self, name: &str) -> Option<Abstract> {
+        self.object_field(GLOBAL_TABLE, &name.into())
+    }
+
+    fn set_global(&mut self, name: String, value: Abstract) {
+        self.fields
+            .insert((GLOBAL_TABLE, FieldKey::Name(name)), value);
     }
 
     fn read(&self, name: &str) -> Option<Abstract> {
         self.binding(name)
             .and_then(|id| self.locals.get(&(id, ())))
-            .or_else(|| self.globals.get(name))
             .cloned()
+            .or_else(|| self.global(name))
+    }
+
+    fn object_field(&self, id: usize, key: &FieldKey) -> Option<Abstract> {
+        let read = |key| self.fields.get(&(id, key)).cloned();
+        let values = match key {
+            FieldKey::Any => self
+                .fields
+                .object_fields(id)
+                .map(|(_, v)| v.clone())
+                .reduce(Abstract::join),
+            _ => read(key.clone())
+                .into_iter()
+                .chain(read(FieldKey::Any))
+                .chain(
+                    matches!(key, FieldKey::Integer(_))
+                        .then(|| read(FieldKey::ArrayElement))
+                        .flatten(),
+                )
+                .reduce(Abstract::join),
+        };
+        values
+            .into_iter()
+            .chain(self.opaque_objects.get(&id).cloned())
+            .reduce(Abstract::join)
+    }
+
+    fn field(&self, owner: &Abstract, key: &FieldKey) -> Option<Abstract> {
+        let mut found = false;
+        let joined = owner
+            .objects
+            .iter()
+            .map(|id| {
+                let value = self.object_field(*id, key);
+                found |= value.is_some();
+                value.unwrap_or_else(Abstract::nil)
+            })
+            .reduce(Abstract::join);
+        joined.filter(|_| found)
+    }
+
+    fn write_field(&mut self, id: usize, key: FieldKey, value: Abstract, weak: bool) {
+        let value = if weak || matches!(key, FieldKey::Any | FieldKey::ArrayElement) {
+            self.fields
+                .get(&(id, key.clone()))
+                .cloned()
+                .unwrap_or_else(Abstract::nil)
+                .join(value)
+        } else {
+            value
+        };
+        self.fields.insert((id, key), value);
+    }
+
+    fn insert_at(&mut self, id: usize, position: i64, value: &Abstract, weak: bool) {
+        let indices: Vec<_> = self
+            .fields
+            .object_fields(id)
+            .filter_map(|((_, key), _)| match key {
+                FieldKey::Integer(i) if *i >= position => Some(*i),
+                _ => None,
+            })
+            .collect();
+        for i in indices.into_iter().rev() {
+            let key = (id, FieldKey::Integer(i));
+            let previous = if weak {
+                self.fields.get(&key).cloned()
+            } else {
+                self.fields.remove(&key)
+            };
+            if let Some(previous) = previous {
+                let next = i
+                    .checked_add(1)
+                    .map_or(FieldKey::ArrayElement, FieldKey::Integer);
+                self.write_field(id, next, previous, weak);
+            }
+        }
+        self.write_field(id, FieldKey::Integer(position), value.clone(), weak);
+    }
+
+    fn permute_array(&mut self, id: usize) -> Option<Abstract> {
+        let element = self
+            .fields
+            .object_fields(id)
+            .filter(|((_, key), _)| !matches!(key, FieldKey::Name(_)))
+            .map(|(_, value)| value)
+            .chain(self.opaque_objects.get(&id))
+            .cloned()
+            .reduce(Abstract::join)?;
+        // Each integer lookup joins its slot with ArrayElement, including new indices.
+        self.fields
+            .insert((id, FieldKey::ArrayElement), element.clone());
+        Some(element)
     }
 
     fn binding(&self, name: &str) -> Option<usize> {
@@ -334,13 +501,12 @@ impl State {
         if let Some(id) = self.binding(&name) {
             self.locals.insert((id, ()), value);
         } else {
-            self.globals.insert(name, value);
+            self.set_global(name, value);
         }
     }
 
     fn join(mut self, other: Self) -> Self {
         self.locals.merge(other.locals);
-        merge_values_map(&mut self.globals, other.globals);
         self.fields.merge(other.fields);
         merge_values_map(&mut self.opaque_objects, other.opaque_objects);
         self.combat_possible |= other.combat_possible;
@@ -373,17 +539,19 @@ struct Function {
 struct Control {
     continues: bool,
     exit: Option<(State, Vec<Abstract>)>,
+    breaks: Option<State>,
 }
 
 impl Control {
     fn next() -> Self {
         Self {
             continues: true,
-            exit: None,
+            ..Self::default()
         }
     }
 
     fn merge_exits(&mut self, other: Self) {
+        self.breaks = join_paths(self.breaks.take(), other.breaks);
         if let Some((state, values)) = other.exit {
             self.exit = Some(match self.exit.take() {
                 Some((old, returned)) => (old.join(state), merge_values(returned, values)),
@@ -394,6 +562,9 @@ impl Control {
 
     fn pop_scope(&mut self, state: &mut State) {
         state.scopes.pop();
+        if let Some(broken) = &mut self.breaks {
+            broken.scopes.pop();
+        }
         if let Some((exited, _)) = &mut self.exit {
             exited.scopes.pop();
         }
@@ -403,23 +574,54 @@ impl Control {
         let Some((exited, values)) = self.exit else {
             return Vec::new();
         };
-        *state = if self.continues {
-            std::mem::take(state).join(exited)
+        if self.continues {
+            *state = std::mem::take(state).join(exited);
+            merge_values(values, Vec::new())
         } else {
-            exited
-        };
-        values
+            *state = exited;
+            values
+        }
     }
 }
 
 fn merge_values(mut left: Vec<Abstract>, mut right: Vec<Abstract>) -> Vec<Abstract> {
-    let length = left.len().max(right.len());
-    left.resize(length, Abstract::default());
-    right.resize(length, Abstract::default());
-    left.into_iter()
+    let open_tail = |values: &[Abstract]| values.last().is_some_and(|v| v.open_tail);
+    let length = (left.len() - usize::from(open_tail(&left)))
+        .max(right.len() - usize::from(open_tail(&right)));
+    let tail = (open_tail(&left) || open_tail(&right)).then(|| {
+        let fill = |values: &[Abstract]| {
+            values
+                .last()
+                .filter(|v| v.open_tail)
+                .cloned()
+                .unwrap_or_else(Abstract::nil)
+        };
+        fill(&left).join(fill(&right)).repeated()
+    });
+    adjust_values(&mut left, length);
+    adjust_values(&mut right, length);
+    let mut values: Vec<_> = left
+        .into_iter()
         .zip(right)
         .map(|(a, b)| a.join(b))
-        .collect()
+        .collect();
+    if let Some(tail) = tail {
+        values.push(tail);
+    }
+    values
+}
+
+fn adjust_values(values: &mut Vec<Abstract>, length: usize) {
+    let fill = values
+        .last()
+        .filter(|v| v.open_tail)
+        .cloned()
+        .map(Abstract::scalar)
+        .unwrap_or_else(Abstract::nil);
+    if let Some(last) = values.last_mut() {
+        last.open_tail = false;
+    }
+    values.resize(length, fill);
 }
 
 fn join_paths(left: Option<State>, right: Option<State>) -> Option<State> {
@@ -482,6 +684,7 @@ pub fn analyze_flow_with(
             .or_insert(Some(record));
     }
     let mut state = State::default();
+    state.set_global("_G".into(), Abstract::object(GLOBAL_TABLE));
     let mut namespaces = BTreeMap::new();
     let mut xml_objects = analysis.frame_environment(&options.frames, &mut state);
     for (index, unit) in units.iter().enumerate() {
@@ -506,13 +709,10 @@ pub fn analyze_flow_with(
                 *xml_objects.entry(owner.clone()).or_insert_with(|| {
                     let id = state
                         .lookup(owner)
-                        .and_then(|v| v.object)
+                        .and_then(|v| v.sole_object())
                         .unwrap_or_else(|| analysis.object());
-                    if !owner.contains('.') {
-                        state
-                            .globals
-                            .entry(owner.clone())
-                            .or_insert_with(|| Abstract::object(id));
+                    if !owner.contains('.') && state.global(owner).is_none() {
+                        state.set_global(owner.clone(), Abstract::object(id));
                     }
                     id
                 })
@@ -553,7 +753,7 @@ pub fn analyze_flow_with(
         analysis.block(&block, &mut state).finish(&mut state);
     }
     analysis.collect_deferred_registrations(&state);
-    analysis.dispatch(&state, 0);
+    analysis.dispatch(&mut state, 0);
     let report = FlowReport {
         findings: analysis.findings.into_values().collect(),
         limited: analysis.limited,
@@ -679,13 +879,13 @@ impl Interpreter<'_> {
             self.objects.entry(id).or_insert(info);
             let value = self.object_value(id);
             if frame.name.is_some() {
-                state.globals.insert(owner, value.clone());
+                state.set_global(owner, value.clone());
             }
             if let Some((parent, key)) = parent_key {
                 let parent = *environment
                     .entry(parent.clone())
                     .or_insert_with(|| self.object());
-                state.fields.insert((parent, key.clone()), value);
+                state.fields.insert((parent, key.as_str().into()), value);
             }
         }
         environment
@@ -715,20 +915,21 @@ impl Interpreter<'_> {
                 let Some(path) = index_expr.get_prefix_expr().and_then(|e| syntax::path(&e)) else {
                     continue;
                 };
-                let Some(resolved) =
-                    resolve_captured_path(&call, &body, &params, &path)
-                else {
+                let Some(resolved) = resolve_captured_path(&call, &body, &params, &path) else {
                     continue;
                 };
                 let Some(receiver) = state
                     .lookup_in(&captured, &resolved)
-                    .and_then(|v| v.object)
+                    .and_then(|v| v.sole_object())
                 else {
                     continue;
                 };
                 let event = syntax::args(&call).first().and_then(syntax::literal_string);
                 if let Some(event) = event {
-                    self.registrations.entry(receiver).or_default().insert(event);
+                    self.registrations
+                        .entry(receiver)
+                        .or_default()
+                        .insert(event);
                 } else {
                     self.dynamic_registrations.insert(receiver);
                 }
@@ -736,62 +937,82 @@ impl Interpreter<'_> {
         }
     }
 
-    fn dispatch(&mut self, inherited_state: &State, depth: usize) {
+    fn dispatch(&mut self, shared: &mut State, depth: usize) {
         let share_step_budget = depth > 0;
-        for handler in std::mem::take(&mut self.handlers) {
-            if depth >= MAX_CALL_DEPTH || (share_step_budget && self.steps >= MAX_STEPS) {
-                self.limited = true;
+        let handlers = std::mem::take(&mut self.handlers);
+        let captured_cells = self.next_object;
+        for pass in 0..MAX_EVENT_RUNS {
+            let before = shared.clone();
+            let existing_objects = self.next_object;
+            for handler in &handlers {
+                if depth >= MAX_CALL_DEPTH || (share_step_budget && self.steps >= MAX_STEPS) {
+                    self.limited = true;
+                    break;
+                }
+                let location = self.functions[handler.id].location.clone();
+                let events: Vec<_> = handler
+                    .receiver
+                    .filter(|_| handler.event)
+                    .and_then(|receiver| self.registrations.get(&receiver))
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect();
+                let dynamic = handler.event
+                    && handler
+                        .receiver
+                        .is_some_and(|receiver| self.dynamic_registrations.contains(&receiver));
+                let runs = self.plan_event_runs(events, dynamic);
+                for run in runs {
+                    if !share_step_budget {
+                        self.steps = 0;
+                    }
+                    let mut detached = shared.clone();
+                    detached.combat_possible =
+                        !matches!(run.as_slice(), [event] if event == "PLAYER_REGEN_ENABLED");
+                    let mut args: Vec<Abstract> = handler
+                        .receiver
+                        .map(|receiver| self.object_value(receiver))
+                        .into_iter()
+                        .collect();
+                    if handler.event {
+                        args.push(Abstract {
+                            event_parameter: true,
+                            truthy: Some(true),
+                            literal: match run.as_slice() {
+                                [event] => Some(event.clone()),
+                                _ => None,
+                            },
+                            ..Abstract::default()
+                        });
+                        let payload = run
+                            .iter()
+                            .map(|e| self.payload(e, &location, &mut detached))
+                            .reduce(merge_values)
+                            .unwrap_or_else(|| {
+                                vec![
+                                    self.boundary(&location, "OnEvent payload cannot be resolved");
+                                    4
+                                ]
+                            });
+                        args.extend(payload);
+                    }
+                    self.run_function(handler.id, args, &location, &mut detached);
+                    if !self.handlers.is_empty() {
+                        self.dispatch(&mut detached, depth + 1);
+                    }
+                    *shared = std::mem::take(shared).join(detached);
+                }
+            }
+            if before.opaque_objects == shared.opaque_objects
+                && before.locals.same_through(&shared.locals, captured_cells)
+                && before.fields.same_through(&shared.fields, existing_objects)
+            {
                 break;
             }
-            let location = self.functions[handler.id].location.clone();
-            let events: Vec<_> = handler
-                .receiver
-                .filter(|_| handler.event)
-                .and_then(|receiver| self.registrations.get(&receiver))
-                .into_iter()
-                .flatten()
-                .cloned()
-                .collect();
-            let dynamic = handler.event
-                && handler
-                    .receiver
-                    .is_some_and(|receiver| self.dynamic_registrations.contains(&receiver));
-            let runs = self.plan_event_runs(events, dynamic);
-            for run in runs {
-                if !share_step_budget {
-                    self.steps = 0;
-                }
-                let mut detached = inherited_state.clone();
-                detached.combat_possible =
-                    !matches!(run.as_slice(), [event] if event == "PLAYER_REGEN_ENABLED");
-                let mut args: Vec<Abstract> = handler
-                    .receiver
-                    .map(|receiver| self.object_value(receiver))
-                    .into_iter()
-                    .collect();
-                if handler.event {
-                    args.push(Abstract {
-                        event_parameter: true,
-                        truthy: Some(true),
-                        literal: match run.as_slice() {
-                            [event] => Some(event.clone()),
-                            _ => None,
-                        },
-                        ..Abstract::default()
-                    });
-                    let payload = run
-                        .iter()
-                        .map(|e| self.payload(e, &location, &mut detached))
-                        .reduce(merge_values)
-                        .unwrap_or_else(|| {
-                            vec![self.boundary(&location, "OnEvent payload cannot be resolved"); 4]
-                        });
-                    args.extend(payload);
-                }
-                self.run_function(handler.id, args, &location, &mut detached);
-                if !self.handlers.is_empty() {
-                    self.dispatch(&detached, depth + 1);
-                }
+            if pass + 1 == MAX_EVENT_RUNS || (share_step_budget && self.steps >= MAX_STEPS) {
+                self.limited = true;
+                break;
             }
         }
     }
@@ -877,7 +1098,20 @@ impl Interpreter<'_> {
 
     fn parse_block(&mut self, index: usize) -> Option<LuaBlock> {
         match syntax::parse(self.docs[index].text()) {
-            Ok(tree) => tree.get_chunk_node().get_block(),
+            Ok(tree) => {
+                if let Some(error) = tree.get_errors().first() {
+                    self.limited = true;
+                    let unit = &self.units[index];
+                    let location = source_location(
+                        &unit.path,
+                        &self.docs[index],
+                        &unit.inline_lines,
+                        u32::from(error.range.start()) as usize,
+                    );
+                    self.boundary(&location, &format!("Lua syntax error: {}", error.message));
+                }
+                tree.get_chunk_node().get_block()
+            }
             Err(offset) => {
                 self.limited = true;
                 let unit = &self.units[index];
@@ -997,18 +1231,15 @@ impl Interpreter<'_> {
     fn statement(&mut self, stat: LuaStat, state: &mut State, location: &Location) -> Control {
         match stat {
             LuaStat::LocalStat(local) => {
-                let mut values = self
-                    .values(local.get_value_exprs().collect(), state)
-                    .into_iter();
-                for name in local
+                let names: Vec<_> = local
                     .get_local_name_list()
                     .filter_map(|n| n.get_name_token())
-                {
+                    .collect();
+                let mut values = self.values(local.get_value_exprs().collect(), state);
+                adjust_values(&mut values, names.len());
+                for (name, value) in names.into_iter().zip(values) {
                     let name = name.get_text();
-                    let value = values
-                        .next()
-                        .unwrap_or_default()
-                        .step(location, &format!("assign {name}"));
+                    let value = value.step(location, &format!("assign {name}"));
                     state.local(self.object(), name.into(), value);
                 }
             }
@@ -1022,7 +1253,7 @@ impl Interpreter<'_> {
                     })
                     .collect();
                 let mut values = self.values(exprs, state);
-                values.resize_with(targets.len(), Abstract::default);
+                adjust_values(&mut values, targets.len());
                 for ((target, label), value) in targets.into_iter().zip(values).rev() {
                     self.store(target, label.as_deref(), value, state, location);
                 }
@@ -1063,6 +1294,7 @@ impl Interpreter<'_> {
                 return Control {
                     continues: false,
                     exit: Some((state.clone(), values)),
+                    breaks: None,
                 };
             }
             LuaStat::IfStat(stat) => {
@@ -1074,6 +1306,12 @@ impl Interpreter<'_> {
                 return self.branches(branches, state);
             }
             LuaStat::DoStat(stat) => return self.scoped(stat.get_block(), state),
+            LuaStat::BreakStat(_) => {
+                return Control {
+                    breaks: Some(state.clone()),
+                    ..Control::default()
+                };
+            }
             LuaStat::WhileStat(stat) => {
                 return self.loop_block(
                     stat.get_block(),
@@ -1094,7 +1332,8 @@ impl Interpreter<'_> {
             }
             LuaStat::ForStat(stat) => {
                 for expr in stat.get_iter_expr() {
-                    self.value(&expr, state);
+                    let bound = self.value(&expr, state);
+                    self.check_operation(&bound, &self.location(&expr), "numeric for bound");
                 }
                 let bindings = stat
                     .get_var_name()
@@ -1143,19 +1382,13 @@ impl Interpreter<'_> {
                 return Abstract::derived(&values, location, "iterate");
             }
         };
-        let Some(id) = iterated.object else {
+        if iterated.objects.is_empty() {
             return iterated.step(location, "iterate");
         };
-        let mut element = state
-            .fields
-            .object_fields(id)
-            .map(|(_, value)| value.clone())
-            .reduce(Abstract::join)
-            .unwrap_or_default();
-        if let Some(opaque) = state.opaque_objects.get(&id) {
-            element = element.join_state(opaque);
-        }
-        element.step(location, "iterate")
+        state
+            .field(&iterated, &FieldKey::Any)
+            .unwrap_or_default()
+            .step(location, "iterate")
     }
 
     fn branches(
@@ -1189,8 +1422,7 @@ impl Interpreter<'_> {
         result
     }
 
-    /// Run a loop body twice from the joined entry state, so loop-carried values reach
-    /// a second iteration without widening every later read.
+    /// Explore at most two iterations, keeping break and return paths off the back edge.
     fn loop_block(
         &mut self,
         block: Option<LuaBlock>,
@@ -1199,48 +1431,59 @@ impl Interpreter<'_> {
         bindings: Vec<(String, Abstract)>,
         state: &mut State,
     ) -> Control {
-        let mut exits = Control::next();
+        let mut exits = Control::default();
+        let mut after_loop = None;
+        let mut iteration = state.clone();
         for pass in 0..2 {
-            let mut iteration = state.clone();
             iteration.scopes.push(Scope::new());
             for (name, value) in &bindings {
                 iteration.local(self.object(), name.clone(), value.clone());
             }
-            if !repeat
-                && let Some(condition) = &condition
-                && self.condition(condition, &mut iteration) == Some(false)
-            {
-                iteration.scopes.pop();
-                *state = iteration;
-                break;
+            if !repeat {
+                let enter = condition
+                    .as_ref()
+                    .and_then(|c| self.condition(c, &mut iteration));
+                if enter != Some(true) {
+                    let mut skipped = iteration.clone();
+                    skipped.scopes.pop();
+                    after_loop = join_paths(after_loop, Some(skipped));
+                }
+                if enter == Some(false) {
+                    break;
+                }
             }
             let mut result = block
                 .as_ref()
                 .map_or_else(Control::next, |b| self.block(b, &mut iteration));
-            let finished = !result.continues
-                || (repeat
-                    && condition
-                        .as_ref()
-                        .and_then(|c| self.condition(c, &mut iteration))
-                        == Some(true));
-            result.pop_scope(&mut iteration);
-            *state = if repeat && pass == 0 {
-                iteration
+            let continues = result.continues;
+            let until = if repeat && continues {
+                condition
+                    .as_ref()
+                    .and_then(|c| self.condition(c, &mut iteration))
             } else {
-                std::mem::take(state).join(iteration)
+                None
             };
-            if repeat && pass == 0 && !result.continues {
-                return result;
-            }
+            result.pop_scope(&mut iteration);
+            after_loop = join_paths(after_loop, result.breaks.take());
             exits.merge_exits(result);
-            if finished {
+            if !continues {
+                break;
+            }
+            if repeat && until != Some(false) {
+                after_loop = join_paths(after_loop, Some(iteration.clone()));
+            }
+            if until == Some(true) {
                 break;
             }
             if pass == 1 {
                 self.limited = true;
+                after_loop = join_paths(after_loop, Some(iteration.clone()));
             }
         }
-        exits.continues = true;
+        if let Some(next) = after_loop {
+            *state = next;
+            exits.continues = true;
+        }
         exits
     }
 
@@ -1311,12 +1554,29 @@ impl Interpreter<'_> {
         }
     }
 
+    fn may_change_bindings(&self, expr: &LuaExpr, state: &State) -> bool {
+        let mut calls = expr.syntax().descendants().filter_map(LuaCallExpr::cast);
+        calls.any(|call| {
+            !call
+                .get_prefix_expr()
+                .and_then(|prefix| syntax::path(&prefix))
+                .is_some_and(|name| {
+                    self.calls.contains_key(name.as_str())
+                        && state.read(&name).is_none()
+                        && (ACCESS_WHEN_TRUE.contains(&name.as_str())
+                            || ACCESS_WHEN_FALSE.contains(&name.as_str()))
+                })
+        })
+    }
+
     fn guard(&mut self, condition: &LuaExpr, state: &mut State, when_true: bool) {
         match Test::parse(condition) {
             Test::Truth(inner, positive) => self.guard(&inner, state, positive == when_true),
             Test::Logical(left, right, and) => {
                 if and == when_true {
-                    self.guard(&left, state, when_true);
+                    if !self.may_change_bindings(&right, state) {
+                        self.guard(&left, state, when_true);
+                    }
                     self.guard(&right, state, when_true);
                 } else if and && self.predicate_exists(&left, state) {
                     self.guard(&right, state, when_true);
@@ -1364,7 +1624,11 @@ impl Interpreter<'_> {
                     let variadic =
                         matches!(callee.as_str(), "hasanysecretvalues" | "canaccessallvalues");
                     if args.len() == 1 || variadic {
-                        for arg in &args {
+                        for arg in args.iter().rev() {
+                            // Earlier arguments were sampled before this call could rebind them.
+                            if self.may_change_bindings(arg, state) {
+                                break;
+                            }
                             self.declassify(
                                 arg,
                                 state,
@@ -1379,24 +1643,41 @@ impl Interpreter<'_> {
 
     /// Narrow a guarded path to clean without inventing writes through unknown tables.
     fn declassify(&mut self, arg: &LuaExpr, state: &mut State, contents: bool) {
-        let Some(path) = syntax::path(arg) else {
+        if let LuaExpr::ParenExpr(paren) = arg {
+            if let Some(inner) = paren.get_expr() {
+                self.declassify(&inner, state, contents);
+            }
+            return;
+        }
+        // Only plain paths can be re-read without running the argument again.
+        if syntax::path(arg).is_none() {
+            return;
+        }
+        let target = self.assignment_target(arg, state);
+        let value = match &target {
+            AssignmentTarget::Name(name) => state.read(name),
+            AssignmentTarget::Field(ids, key) if ids.len() == 1 => {
+                ids.first().and_then(|id| state.object_field(*id, key))
+            }
+            _ => None,
+        };
+        let Some(mut value) = value else {
             return;
         };
-        let Some(mut value) = state.lookup(&path) else {
-            return;
-        };
-        if contents && let Some(id) = value.object {
+        if contents && let Some(id) = value.sole_object() {
             state.declassify(id);
         }
         value.state = ValueState::Clean;
         value.chain.clear();
         value.omitted_steps = 0;
-        if let Some((parent, key)) = path.rsplit_once('.') {
-            if let Some(id) = state.lookup(parent).and_then(|v| v.object) {
-                state.fields.insert((id, key.into()), value);
+        match target {
+            AssignmentTarget::Name(name) => state.assign(name, value),
+            AssignmentTarget::Field(ids, key) => {
+                for id in ids {
+                    state.write_field(id, key.clone(), value.clone(), false);
+                }
             }
-        } else {
-            state.assign(path, value);
+            AssignmentTarget::Unsupported => {}
         }
     }
 
@@ -1439,13 +1720,25 @@ impl Interpreter<'_> {
             LuaExpr::LiteralExpr(lit)
                 if matches!(lit.get_literal(), Some(LuaLiteralToken::Dots(_))) =>
             {
-                state.varargs.first().cloned().unwrap_or_default()
+                state
+                    .varargs
+                    .first()
+                    .cloned()
+                    .map(Abstract::scalar)
+                    .unwrap_or_else(Abstract::nil)
             }
             LuaExpr::LiteralExpr(lit) => Abstract {
                 truthy: match lit.get_literal() {
                     Some(LuaLiteralToken::Nil(_)) => Some(false),
                     Some(LuaLiteralToken::Bool(token)) => Some(token.get_text() == "true"),
                     Some(LuaLiteralToken::Number(_) | LuaLiteralToken::String(_)) => Some(true),
+                    _ => None,
+                },
+                integer: match lit.get_literal() {
+                    Some(LuaLiteralToken::Number(token)) => match token.get_number_value() {
+                        emmylua_parser::NumberResult::Int(n) => Some(n),
+                        _ => None,
+                    },
                     _ => None,
                 },
                 literal: syntax::literal_string(expr),
@@ -1460,45 +1753,35 @@ impl Interpreter<'_> {
                 })
                 .unwrap_or_default(),
             LuaExpr::IndexExpr(index) => {
-                let owner = index
-                    .get_prefix_expr()
-                    .map(|owner| self.value(&owner, state))
-                    .unwrap_or_default();
-                let key = self.index_key(index.get_index_key(), state);
-                if owner.state == ValueState::Secret {
-                    self.finding(&location, FindingKind::SecretOperation, "index", &owner);
+                let (owner, key) = self.index_operands(index, state);
+                let field = state.field(&owner, &key);
+                if key == FieldKey::Any {
+                    return field
+                        .unwrap_or_default()
+                        .join(self.boundary(&location, "dynamic table index"))
+                        .join_state(&owner);
                 }
-                let Some(id) = owner.object else {
-                    if owner.state == ValueState::Clean {
-                        return self.native_value(syntax::path(expr), state);
-                    }
-                    let detail = match key {
-                        Some(k) => format!("read {k} on an unresolved object"),
-                        None => "dynamic table index".into(),
+                if let Some(field) = field {
+                    return field.join_state(&owner).step(&location, "read table field");
+                }
+                if owner.state != ValueState::Clean {
+                    return self
+                        .boundary(&location, "dynamic table index")
+                        .join_state(&owner);
+                }
+                if owner.objects.contains(&GLOBAL_TABLE)
+                    && let FieldKey::Name(name) = key
+                {
+                    return Abstract {
+                        native: self.calls.contains_key(name.as_str()).then_some(name),
+                        ..Abstract::default()
                     };
-                    self.boundary(&location, &detail);
-                    return Abstract::default()
-                        .join_state(&owner)
-                        .step(&location, &detail);
-                };
-                let element = state.fields.get(&(id, ARRAY_ELEMENT.into()));
-                let field = match key {
-                    None => element
-                        .cloned()
-                        .unwrap_or_else(|| self.boundary(&location, "dynamic table index")),
-                    Some(key) => {
-                        let field = state.fields.get(&(id, key.clone())).cloned();
-                        if let Some(item) = element.filter(|_| key.parse::<usize>().is_ok()) {
-                            field.map_or_else(|| item.clone(), |v| v.join(item.clone()))
-                        } else {
-                            field
-                                .or_else(|| state.opaque_objects.get(&id).cloned())
-                                .unwrap_or_default()
-                                .step(&location, &format!("read field {key}"))
-                        }
-                    }
-                };
-                field.join_state(&owner)
+                }
+                if owner.objects.is_empty() {
+                    self.native_value(syntax::path(expr), state)
+                } else {
+                    Abstract::nil()
+                }
             }
             LuaExpr::ParenExpr(paren) => paren
                 .get_expr()
@@ -1507,7 +1790,8 @@ impl Interpreter<'_> {
                 .call(call, state)
                 .into_iter()
                 .next()
-                .unwrap_or_default(),
+                .map(Abstract::scalar)
+                .unwrap_or_else(Abstract::nil),
             LuaExpr::ClosureExpr(closure) => self.function(closure.clone(), state, false),
             LuaExpr::TableExpr(table) => {
                 let id = self.object();
@@ -1526,24 +1810,24 @@ impl Interpreter<'_> {
                         for value in values {
                             sequence += 1;
                             state.fields.insert(
-                                (id, sequence.to_string()),
-                                value.step(&location, "construct table field"),
+                                (
+                                    id,
+                                    if value.open_tail {
+                                        FieldKey::ArrayElement
+                                    } else {
+                                        FieldKey::Integer(sequence)
+                                    },
+                                ),
+                                value.scalar().step(&location, "construct table field"),
                             );
                         }
                         continue;
                     }
-                    let key = field.get_field_key().and_then(syntax::key_name);
-                    let value = self.value(&expr, state);
-                    if let Some(key) = key {
-                        state
-                            .fields
-                            .insert((id, key), value.step(&location, "construct table field"));
-                    } else if value.state != ValueState::Clean {
-                        let unknown = self
-                            .boundary(&location, "dynamic table constructor key")
-                            .join_state(&value);
-                        state.opaque_objects.insert(id, unknown);
-                    }
+                    let key = self.index_key(field.get_field_key(), state);
+                    let value = self
+                        .value(&expr, state)
+                        .step(&location, "construct table field");
+                    state.write_field(id, key, value, false);
                 }
                 Abstract::object(id)
             }
@@ -1553,13 +1837,18 @@ impl Interpreter<'_> {
                     .map(|expr| self.value(&expr, state))
                     .unwrap_or_default();
                 let token = unary.get_op_token();
-                self.operation(
+                let integer = operand.integer;
+                let mut result = self.operation(
                     operand,
                     &location,
                     token
                         .as_ref()
                         .map_or("unary operator", LuaAstToken::get_text),
-                )
+                );
+                if token.is_some_and(|t| t.get_text() == "-") {
+                    result.integer = integer.and_then(i64::checked_neg);
+                }
+                result
             }
             LuaExpr::BinaryExpr(binary) => {
                 let Some((left, right)) = binary.get_exprs() else {
@@ -1614,10 +1903,14 @@ impl Interpreter<'_> {
         }
     }
 
-    fn operation(&mut self, value: Abstract, location: &Location, operator: &str) -> Abstract {
+    fn check_operation(&mut self, value: &Abstract, location: &Location, operator: &str) {
         if value.state != ValueState::Clean {
-            self.finding(location, FindingKind::SecretOperation, operator, &value);
+            self.finding(location, FindingKind::SecretOperation, operator, value);
         }
+    }
+
+    fn operation(&mut self, value: Abstract, location: &Location, operator: &str) -> Abstract {
+        self.check_operation(&value, location, operator);
         let truthy = if operator == "not" {
             value.truthy.map(|t| !t)
         } else {
@@ -1643,23 +1936,46 @@ impl Interpreter<'_> {
                 .get_name_text()
                 .map_or(AssignmentTarget::Unsupported, AssignmentTarget::Name),
             LuaExpr::IndexExpr(index) => {
-                let object = index
-                    .get_prefix_expr()
-                    .and_then(|owner| self.value(&owner, state).object);
-                let key = self.index_key(index.get_index_key(), state);
-                AssignmentTarget::Field(object, key)
+                let (owner, key) = self.index_operands(index, state);
+                AssignmentTarget::Field(owner.objects, key)
             }
             _ => AssignmentTarget::Unsupported,
         }
     }
 
-    fn index_key(&mut self, key: Option<LuaIndexKey>, state: &mut State) -> Option<String> {
-        match key? {
-            LuaIndexKey::Expr(expr) => {
+    fn index_operands(&mut self, index: &LuaIndexExpr, state: &mut State) -> (Abstract, FieldKey) {
+        let owner = index
+            .get_prefix_expr()
+            .map(|owner| self.value(&owner, state))
+            .unwrap_or_default();
+        let key = self.index_key(index.get_index_key(), state);
+        self.check_operation(&owner, &self.location(index), "index");
+        (owner, key)
+    }
+
+    fn index_key(&mut self, key: Option<LuaIndexKey>, state: &mut State) -> FieldKey {
+        match key {
+            Some(LuaIndexKey::Expr(expr)) => {
                 let value = self.value(&expr, state);
-                value.literal.filter(|_| value.state == ValueState::Clean)
+                if value.state == ValueState::Clean {
+                    value
+                        .integer
+                        .map(FieldKey::Integer)
+                        .or_else(|| value.literal.map(FieldKey::Name))
+                        .unwrap_or_default()
+                } else {
+                    self.check_operation(&value, &self.location(&expr), "index key");
+                    FieldKey::Any
+                }
             }
-            key => syntax::key_name(key),
+            Some(LuaIndexKey::Integer(token)) => match token.get_number_value() {
+                emmylua_parser::NumberResult::Int(n) => FieldKey::Integer(n),
+                _ => FieldKey::Any,
+            },
+            Some(key) => syntax::key_name(key)
+                .map(FieldKey::Name)
+                .unwrap_or_default(),
+            None => FieldKey::Any,
         }
     }
 
@@ -1675,20 +1991,13 @@ impl Interpreter<'_> {
         let value = value.step(location, &format!("assign {label}"));
         match target {
             AssignmentTarget::Name(name) => state.assign(name, value),
-            AssignmentTarget::Field(Some(id), Some(key)) => {
-                state.fields.insert((id, key), value);
-            }
-            AssignmentTarget::Field(Some(id), None) => {
-                if value.state != ValueState::Clean {
-                    let unknown = self
-                        .boundary(location, "dynamic table write")
-                        .join_state(&value);
-                    state.opaque_objects.insert(id, unknown);
-                }
-            }
-            AssignmentTarget::Field(None, _) => {
-                if value.state != ValueState::Clean {
+            AssignmentTarget::Field(objects, key) => {
+                if objects.is_empty() && value.state != ValueState::Clean {
                     self.boundary(location, "write through an unresolved object");
+                }
+                let weak = objects.len() > 1;
+                for id in objects {
+                    state.write_field(id, key.clone(), value.clone(), weak);
                 }
             }
             AssignmentTarget::Unsupported => {
@@ -1742,7 +2051,7 @@ impl Interpreter<'_> {
         if self.depth >= MAX_CALL_DEPTH {
             self.limited = true;
             let unknown = self.boundary(location, "call depth limit");
-            return vec![unknown];
+            return vec![unknown.repeated()];
         }
         let function = self.functions[index].clone();
         self.depth += 1;
@@ -1750,16 +2059,24 @@ impl Interpreter<'_> {
         let previous_scopes = std::mem::replace(&mut state.scopes, function.captured);
         let previous_varargs = std::mem::take(&mut state.varargs);
         state.scopes.push(Scope::new());
-        let mut args = args.into_iter();
-        for name in function.params {
-            let value = args
-                .next()
-                .unwrap_or_default()
-                .step(location, &format!("pass parameter {name}"));
+        let mut args = args;
+        let count = function.params.len();
+        let rest = if args.len() > count {
+            args.split_off(count)
+        } else {
+            args.last()
+                .filter(|v| v.open_tail)
+                .cloned()
+                .into_iter()
+                .collect()
+        };
+        adjust_values(&mut args, count);
+        for (name, value) in function.params.into_iter().zip(args) {
+            let value = value.step(location, &format!("pass parameter {name}"));
             state.local(self.object(), name, value);
         }
         if function.variadic {
-            state.varargs.extend(args);
+            state.varargs = rest;
         }
         let result = function
             .body
@@ -1775,7 +2092,7 @@ impl Interpreter<'_> {
     fn call(&mut self, call: &LuaCallExpr, state: &mut State) -> Vec<Abstract> {
         let location = self.location(call);
         if !self.tick(&location) {
-            return vec![self.boundary(&location, "unvisited call")];
+            return vec![self.boundary(&location, "unvisited call").repeated()];
         }
         let prefix = call.get_prefix_expr();
         let path = prefix.as_ref().and_then(syntax::path);
@@ -1789,12 +2106,9 @@ impl Interpreter<'_> {
         let method = member
             .and_then(|index| index.get_index_key())
             .and_then(syntax::key_name);
-        let target = match (&method, &receiver, &path, &prefix) {
-            (Some(method), Some(value), _, _) => value
-                .object
-                .and_then(|id| state.fields.get(&(id, method.clone())).cloned()),
-            (_, _, Some(path), _) => state.lookup(path),
-            (_, _, _, Some(expr)) => Some(self.value(expr, state)),
+        let target = match (&method, &receiver, &prefix) {
+            (Some(method), Some(value), _) => state.field(value, &method.as_str().into()),
+            (_, _, Some(expr)) => Some(self.value(expr, state)),
             _ => None,
         }
         .unwrap_or_default();
@@ -1816,7 +2130,7 @@ impl Interpreter<'_> {
             }
             return self.run_function(id, args, &location, state);
         }
-        if target.object.is_some() || target.state != ValueState::Clean {
+        if !target.objects.is_empty() || target.state != ValueState::Clean {
             let label = name.to_owned();
             args.insert(0, target);
             return self.dynamic_call(state, &location, &label, &args);
@@ -1833,9 +2147,7 @@ impl Interpreter<'_> {
             return self.method_call(owner, method, receiver, rest, state, &location);
         }
         let root = name.split('.').next().unwrap_or(name);
-        if target.native.is_none()
-            && (state.binding(root).is_some() || state.globals.contains_key(root))
-        {
+        if target.native.is_none() && state.read(root).is_some() {
             return self.dynamic_call(state, &location, name, &args);
         }
         if let Some(results) = self.builtin_call(name, &args, state, &location) {
@@ -1888,30 +2200,69 @@ impl Interpreter<'_> {
                 vec![Abstract::default()]
             }
             "InCombatLockdown" => vec![Abstract::default()],
-            "scrubsecretvalues" if self.calls.contains_key(name) => {
-                vec![Abstract::default(); args.len().max(1)]
-            }
+            "scrubsecretvalues" if self.calls.contains_key(name) => args
+                .iter()
+                .cloned()
+                .map(|value| {
+                    if value.state == ValueState::Clean {
+                        value
+                    } else {
+                        Abstract {
+                            open_tail: value.open_tail,
+                            ..Abstract::nil()
+                        }
+                        .join(Abstract {
+                            state: ValueState::Clean,
+                            ..value
+                        })
+                    }
+                })
+                .collect(),
             "secretwrap" if self.calls.contains_key(name) => args
                 .iter()
-                .map(|_| secret(location, "secretwrap result"))
+                .map(|arg| Abstract {
+                    open_tail: arg.open_tail,
+                    ..secret(location, "secretwrap result")
+                })
                 .collect(),
             "table.insert" | "tinsert" if (2..=3).contains(&args.len()) => {
-                if let (Some(id), Some(value)) = (args[0].object, args.last()) {
-                    let key = (id, ARRAY_ELEMENT.into());
-                    let element = state
-                        .fields
-                        .get(&key)
-                        .cloned()
-                        .map_or_else(|| value.clone(), |old| old.join(value.clone()));
-                    state.fields.insert(key, element);
+                let table = &args[0];
+                let value = &args[args.len() - 1];
+                for &id in &table.objects {
+                    state.write_field(id, FieldKey::ArrayElement, value.clone(), true);
+                    if let [_, pos, _] = args {
+                        if let Some(i) = pos
+                            .integer
+                            .filter(|i| *i > 0 && pos.state == ValueState::Clean)
+                        {
+                            state.insert_at(id, i, value, table.objects.len() > 1);
+                        } else {
+                            state.permute_array(id);
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            "table.sort" | "sort" => {
+                if let Some(table) = args.first() {
+                    for &id in &table.objects {
+                        let element = state.permute_array(id);
+                        if args.len() == 1
+                            && let Some(element) = element
+                        {
+                            self.check_operation(&element, location, name);
+                        }
+                    }
                 }
                 Vec::new()
             }
             "setmetatable" => {
                 let mut unknown = self.boundary(location, "unknown metatable");
-                if let Some(object) = args.first().and_then(|arg| arg.object) {
-                    state.opaque_objects.insert(object, unknown.clone());
-                    unknown.object = Some(object);
+                if let Some(table) = args.first() {
+                    for &id in &table.objects {
+                        state.opaque_objects.insert(id, unknown.clone());
+                    }
+                    unknown.objects.clone_from(&table.objects);
                 }
                 vec![unknown]
             }
@@ -1927,63 +2278,201 @@ impl Interpreter<'_> {
                 let info = ObjectInfo { widget, protected };
                 let value = self.widget_object(info);
                 if let Some(global) = literal(1) {
-                    state.globals.insert(global.into(), value.clone());
+                    state.set_global(global.into(), value.clone());
                 }
                 vec![value]
             }
             "CreateFromMixins" | "Mixin" => self.mix(name, args, state, location),
             "loadstring" | "load" | "getmetatable" | "setfenv" | "getfenv" | "rawset"
             | "rawget" | "pcall" | "xpcall" => self.dynamic_call(state, location, name, args),
-            "select" => match literal(0) {
-                Some(_) => vec![Abstract::default()],
-                None => args.iter().skip(1).cloned().collect(),
-            },
-            "ipairs" | "pairs" | "next" => vec![
+            "select" if literal(0) == Some("#") => vec![Abstract::default()],
+            "select" => {
+                let values = args.get(1..).unwrap_or_default();
+                let offset = args.first().and_then(|v| v.integer).and_then(|n| {
+                    if n > 0 {
+                        usize::try_from(n - 1).ok()
+                    } else if n < 0 && !values.last().is_some_and(|v| v.open_tail) {
+                        values.len().checked_sub(n.unsigned_abs() as usize)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(i) = offset {
+                    if i < values.len() {
+                        values[i..].to_vec()
+                    } else {
+                        values
+                            .last()
+                            .filter(|v| v.open_tail)
+                            .cloned()
+                            .into_iter()
+                            .collect()
+                    }
+                } else {
+                    let mut suffix = None::<Abstract>;
+                    let mut result: Vec<_> = values
+                        .iter()
+                        .rev()
+                        .map(|v| {
+                            let joined = suffix
+                                .take()
+                                .map_or_else(|| v.clone(), |later| v.clone().join(later));
+                            suffix = Some(joined.clone());
+                            joined
+                        })
+                        .collect();
+                    result.reverse();
+                    result
+                }
+            }
+            "ipairs" | "pairs" => vec![
                 Abstract::default(),
                 args.first().cloned().unwrap_or_default(),
                 Abstract::default(),
             ],
-            "unpack" | "table.unpack" | "table.concat" => {
-                let fields: Vec<_> = args
-                    .first()
-                    .and_then(|arg| arg.object)
-                    .map(|id| {
-                        state
-                            .fields
-                            .object_fields(id)
-                            .map(|(_, value)| value.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let joined = Abstract::derived(&fields, location, name);
-                if name == "table.concat" {
-                    vec![joined]
-                } else {
-                    vec![joined; fields.len().max(1)]
-                }
+            "next" => vec![
+                Abstract::default(),
+                args.first()
+                    .and_then(|v| state.field(v, &FieldKey::Any))
+                    .unwrap_or_else(Abstract::nil),
+            ],
+            "unpack" | "table.unpack" | "table.concat" | "table.remove" | "tremove" => {
+                self.sequence_call(name, args, state, location)
             }
+            "tostringall" => args
+                .iter()
+                .map(|v| Abstract {
+                    open_tail: v.open_tail,
+                    ..Abstract::derived(std::slice::from_ref(v), location, name)
+                })
+                .collect(),
             "string.find" | "string.match" | "string.gsub" | "string.gmatch" | "string.split"
             | "strfind" | "strmatch" | "gsub" | "gmatch" | "strsplit" => {
                 vec![Abstract::derived(args, location, &format!("{name} result")); 4]
             }
-            "tostring" | "tonumber" | "tostringall" | "string.format" | "format"
-            | "string.lower" | "string.upper" | "string.sub" | "string.rep" | "string.reverse"
-            | "string.len" | "string.byte" | "string.char" | "string.trim" | "string.join"
-            | "string.utf8len" | "strlower" | "strupper" | "strsub" | "strlen" | "strlenutf8"
-            | "strtrim" | "strjoin" | "strconcat" | "strrep" | "strrev" | "strbyte" | "strchar"
+            "tostring" | "tonumber" | "string.format" | "format" | "string.lower"
+            | "string.upper" | "string.sub" | "string.rep" | "string.reverse" | "string.len"
+            | "string.byte" | "string.char" | "string.trim" | "string.join" | "string.utf8len"
+            | "strlower" | "strupper" | "strsub" | "strlen" | "strlenutf8" | "strtrim"
+            | "strjoin" | "strconcat" | "strrep" | "strrev" | "strbyte" | "strchar"
             | "math.floor" | "math.ceil" | "math.abs" | "math.max" | "math.min" | "math.sqrt"
             | "math.fmod" | "math.modf" | "floor" | "ceil" | "abs" | "max" | "min" | "sqrt"
             | "mod" => {
                 vec![Abstract::derived(args, location, &format!("{name} result"))]
             }
-            "tremove" | "table.remove" | "GetTime" | "debugprofilestop" | "type" => {
+            "GetTime" | "debugprofilestop" | "type" => {
                 vec![Abstract::default()]
             }
-            "print" | "error" | "wipe" | "table.wipe" | "sort" | "table.sort" | "rawequal"
-            | "collectgarbage" | "hooksecurefunc" | "geterrorhandler" => Vec::new(),
+            "print" | "error" | "wipe" | "table.wipe" | "rawequal" | "collectgarbage"
+            | "hooksecurefunc" | "geterrorhandler" => Vec::new(),
             _ => return None,
         };
         Some(results)
+    }
+
+    fn sequence_call(
+        &mut self,
+        name: &str,
+        args: &[Abstract],
+        state: &mut State,
+        location: &Location,
+    ) -> Vec<Abstract> {
+        let Some(table) = args.first() else {
+            return Vec::new();
+        };
+        let mut last = 0i64;
+        let mut borders = BTreeSet::new();
+        let mut open = table.objects.is_empty();
+        let mut elements = Vec::new();
+        for &id in &table.objects {
+            for ((_, key), value) in state.fields.object_fields(id) {
+                match key {
+                    FieldKey::Integer(n) => {
+                        last = last.max(*n);
+                        // Lua's sequence length can end at any hole. Different possible
+                        // tables can also have different final slots.
+                        if *n > 0
+                            && n.checked_add(1)
+                                .and_then(|i| state.fields.get(&(id, FieldKey::Integer(i))))
+                                .is_none_or(|next| next.truthy != Some(true))
+                        {
+                            borders.insert(*n);
+                        }
+                    }
+                    FieldKey::Any | FieldKey::ArrayElement => open = true,
+                    FieldKey::Name(_) => continue,
+                }
+                elements.push(value.clone());
+            }
+            if let Some(value) = state.opaque_objects.get(&id) {
+                elements.push(value.clone());
+                open = true;
+            }
+        }
+        let element = elements
+            .into_iter()
+            .reduce(Abstract::join)
+            .unwrap_or_else(Abstract::nil)
+            .join_state(table);
+        if name == "table.concat" {
+            return vec![Abstract::derived(&[element], location, name)];
+        }
+        let at = |i| {
+            state
+                .field(table, &FieldKey::Integer(i))
+                .unwrap_or_else(Abstract::nil)
+                .join_state(table)
+        };
+        if matches!(name, "table.remove" | "tremove") {
+            let position = args.get(1).and_then(|v| v.integer).or_else(|| {
+                (args.len() == 1 && !open && borders.len() == 1).then(|| *borders.first().unwrap())
+            });
+            let removed = if let Some(i) = position {
+                at(i)
+            } else if args.len() == 1 && !open {
+                borders
+                    .into_iter()
+                    .map(at)
+                    .reduce(Abstract::join)
+                    .unwrap_or_else(Abstract::nil)
+            } else {
+                element
+            };
+            // Removing a non-final item shifts each following element down a slot.
+            for &id in &table.objects {
+                let fields: BTreeSet<_> = state
+                    .fields
+                    .object_fields(id)
+                    .filter_map(|((_, key), _)| match key {
+                        FieldKey::Integer(i) => Some(*i),
+                        _ => None,
+                    })
+                    .flat_map(|i| [Some(i), i.checked_sub(1)].into_iter().flatten())
+                    .filter(|i| *i >= position.unwrap_or(1))
+                    .collect();
+                for i in fields {
+                    let next = i
+                        .checked_add(1)
+                        .and_then(|j| state.object_field(id, &FieldKey::Integer(j)))
+                        .unwrap_or_else(Abstract::nil);
+                    state.write_field(
+                        id,
+                        FieldKey::Integer(i),
+                        next,
+                        position.is_none() || table.objects.len() > 1,
+                    );
+                }
+            }
+            return vec![removed.step(location, name)];
+        }
+        let start = args.get(1).map_or(Some(1), |v| v.integer);
+        let end = args.get(2).map_or((!open).then_some(last), |v| v.integer);
+        match (start, end) {
+            (Some(first), Some(last)) if last.saturating_sub(first) < MAX_STEPS as i64 => {
+                (first..=last).map(at).collect()
+            }
+            _ => vec![element.step(location, name).repeated()],
+        }
     }
 
     fn method_call(
@@ -1995,7 +2484,7 @@ impl Interpreter<'_> {
         state: &mut State,
         location: &Location,
     ) -> Vec<Abstract> {
-        let receiver = receiver_value.object;
+        let receiver = receiver_value.sole_object();
         if matches!(
             method,
             "RegisterEvent" | "RegisterUnitEvent" | "SetScript" | "HookScript"
@@ -2065,7 +2554,12 @@ impl Interpreter<'_> {
             record.map(|r| self.api_call(r, args, state, location, receiver.map(|id| (id, info))));
         self.creation_result(method, args, info.protected)
             .or(result)
-            .unwrap_or_default()
+            .unwrap_or_else(|| {
+                let inputs: Vec<_> = std::iter::once(receiver_value.clone())
+                    .chain(args.iter().cloned())
+                    .collect();
+                self.dynamic_call(state, location, &format!("{owner}:{method}"), &inputs)
+            })
     }
 
     /// Objects returned by widget factory methods.
@@ -2111,22 +2605,30 @@ impl Interpreter<'_> {
         } else {
             (Abstract::object(self.object()), args)
         };
-        let Some(object) = target.object else {
+        if target.objects.is_empty() {
             return self.dynamic_call(state, location, name, args);
-        };
+        }
         for source in sources {
-            if let Some(source_id) = source.object {
-                let snapshot = state.fields.clone();
-                for ((_, field), value) in snapshot.object_fields(source_id) {
-                    let value = value.clone().step(location, &format!("mix in {field}"));
-                    state.fields.insert((object, field.clone()), value);
+            let snapshot = state.fields.clone();
+            for &object in &target.objects {
+                if source.objects.is_empty() && source.state != ValueState::Clean {
+                    let unknown = self.boundary(location, "unresolved mixin source");
+                    state.opaque_objects.insert(object, unknown);
                 }
-                if let Some(opaque) = state.opaque_objects.get(&source_id) {
-                    state.opaque_objects.insert(object, opaque.clone());
+                for &source_id in &source.objects {
+                    let weak = target.objects.len() > 1 || source.objects.len() > 1;
+                    for ((_, field), value) in snapshot.object_fields(source_id) {
+                        state.write_field(
+                            object,
+                            field.clone(),
+                            value.clone().step(location, "mix in field"),
+                            weak,
+                        );
+                    }
+                    if let Some(opaque) = state.opaque_objects.get(&source_id).cloned() {
+                        state.write_field(object, FieldKey::Any, opaque, true);
+                    }
                 }
-            } else if source.state != ValueState::Clean {
-                let unknown = self.boundary(location, "unresolved mixin source");
-                state.opaque_objects.insert(object, unknown);
             }
         }
         vec![target]
@@ -2141,7 +2643,7 @@ impl Interpreter<'_> {
     ) -> Vec<Abstract> {
         let detail = format!("dynamic or unmodeled call {name}");
         let boundary = self.boundary(location, &detail);
-        for id in args.iter().filter_map(|value| value.object) {
+        for id in args.iter().flat_map(|value| value.objects.iter().copied()) {
             if !self.objects.contains_key(&id) {
                 state.opaque_objects.insert(id, boundary.clone());
             }
@@ -2156,8 +2658,7 @@ impl Interpreter<'_> {
             .step(location, &detail),
             None => boundary,
         };
-        // An unmodeled call contributes one value; never expand it into many arguments.
-        vec![value]
+        vec![value.repeated()]
     }
 
     fn combat_check(&mut self, state: &State, location: &Location, subject: &str) {
@@ -2179,6 +2680,15 @@ impl Interpreter<'_> {
         location: &Location,
         receiver: Option<(usize, ObjectInfo)>,
     ) -> Vec<Abstract> {
+        let mut expanded;
+        let args =
+            if args.len() < record.arguments.len() && args.last().is_some_and(|v| v.open_tail) {
+                expanded = args.to_vec();
+                adjust_values(&mut expanded, record.arguments.len());
+                expanded.as_slice()
+            } else {
+                args
+            };
         let restricted = restricted_arguments(record, args.len());
         for (i, (arg, restricted)) in args.iter().zip(restricted).enumerate() {
             if restricted && arg.state != ValueState::Clean {
@@ -2210,7 +2720,7 @@ impl Interpreter<'_> {
                 aspect_names(&record.security["SecretArgumentsAddAspect"]).map(str::to_owned),
             );
         }
-        let base = self.return_origin(record, args, receiver.map(|(id, _)| id));
+        let base = self.return_origin(record, args, receiver.map(|(id, _)| id), location);
         if record.returns.is_empty() {
             return (base.state != ValueState::Clean)
                 .then(|| base.step(location, &format!("{} secret return", record.name)))
@@ -2279,7 +2789,9 @@ impl Interpreter<'_> {
                         .step(location, &format!("field {ty}.{}", field.name))
                 };
                 let field_value = self.slot_value(field, field_value, state, location, depth + 1);
-                state.fields.insert((id, field.name.clone()), field_value);
+                state
+                    .fields
+                    .insert((id, field.name.as_str().into()), field_value);
             }
             Abstract::object(id)
         } else if self.is_object_type(ty) {
@@ -2289,7 +2801,7 @@ impl Interpreter<'_> {
         };
         if inner.is_some() {
             let id = self.object();
-            state.fields.insert((id, ARRAY_ELEMENT.into()), item);
+            state.fields.insert((id, FieldKey::ArrayElement), item);
             Abstract::object(id)
         } else {
             item
@@ -2297,10 +2809,11 @@ impl Interpreter<'_> {
     }
 
     fn return_origin(
-        &self,
+        &mut self,
         record: &ApiRecord,
         args: &[Abstract],
         receiver: Option<usize>,
+        location: &Location,
     ) -> Abstract {
         let security = &record.security;
         if active(security, "ReturnsNeverSecret") {
@@ -2325,7 +2838,13 @@ impl Interpreter<'_> {
             .map(|key| match unit_literals.as_deref() {
                 Some(units) => units
                     .iter()
-                    .map(|unit| unit_predicate_secrecy(key, unit))
+                    .map(|unit| {
+                        let result = unit_predicate_secrecy(key, unit);
+                        if result == ValueState::Unknown {
+                            self.boundary(location, &format!("{}: {key} for {unit}", record.name));
+                        }
+                        result
+                    })
                     .max()
                     .unwrap_or(ValueState::Secret),
                 None => ValueState::Secret,

@@ -366,8 +366,20 @@ fn validate_prepared(
             .is_none_or(|prefix| path.starts_with(prefix))
     };
     let mut closure = load_closure(&manifest, docs, &context);
-    let active = active_snapshot_files(index, target.product);
-    let api = index.api()?;
+    let active = active_snapshot_files(index, target.product, &context);
+    let mut api = index.api()?;
+    let documented_c_namespaces: BTreeSet<String> = api
+        .iter()
+        .filter_map(|record| record.namespace.as_ref())
+        .filter(|ns| ns.starts_with("C_"))
+        .cloned()
+        .collect();
+    api.retain(|record| {
+        index
+            .files()
+            .binary_search_by(|file| file.path.as_str().cmp(&record.path))
+            .is_ok_and(|id| active[id])
+    });
     let mut issues = Vec::new();
     let mut issue = |code: &str, path: &str, line, detail: String| {
         issues.push(ValidationIssue {
@@ -538,11 +550,6 @@ fn validate_prepared(
                     .contains("blizzard_deprecated"))
             .then(|| name.to_owned())
         })
-        .collect();
-    let documented_c_namespaces: BTreeSet<&str> = api
-        .iter()
-        .filter_map(|record| record.namespace.as_deref())
-        .filter(|ns| ns.starts_with("C_"))
         .collect();
     let mut mixin_parents = BTreeMap::<String, BTreeSet<String>>::new();
     for edge in index
@@ -911,8 +918,11 @@ fn is_lua_ident(name: &str) -> bool {
 }
 
 /// Use the load graph when the snapshot contains a Blizzard addon manifest.
-fn active_snapshot_files(index: &SnapshotFile, product: ProductId) -> Vec<bool> {
-    let context = LoadContext::from(product);
+fn active_snapshot_files(
+    index: &SnapshotFile,
+    product: ProductId,
+    context: &LoadContext,
+) -> Vec<bool> {
     let files = index.files();
     let paths: BTreeMap<_, _> = files
         .iter()
@@ -920,20 +930,13 @@ fn active_snapshot_files(index: &SnapshotFile, product: ProductId) -> Vec<bool> 
         .map(|(id, f)| (f.path.as_str().to_ascii_lowercase(), id))
         .collect();
     let manifests = blizzard_manifests(index, product);
-    let mut pending = Vec::new();
+    let mut pending: Vec<_> = manifests.values().flatten().map(|&id| (id, id)).collect();
     let mut children = BTreeMap::<usize, Vec<&str>>::new();
     for edge in index.edges().iter().filter(|e| e.kind == 6) {
         children
             .entry(edge.file.to_native() as usize)
             .or_default()
             .push(edge.to.as_str());
-    }
-    for id in manifests.values().flatten().copied() {
-        let file = &files[id];
-        let toc = parse_toc(&Document::new(file.bytes.as_slice().to_vec()));
-        if context.allows_toc(&toc) {
-            pending.push((id, id));
-        }
     }
     let eligible = |path: &str| {
         if path.to_ascii_lowercase().contains("blizzard_deprecated") {
@@ -957,6 +960,15 @@ fn active_snapshot_files(index: &SnapshotFile, product: ProductId) -> Vec<bool> 
         if active[id] || !eligible(path) {
             continue;
         }
+        let manifest = if Topic::from(&files[id].topic) == Topic::Toc {
+            let toc = parse_toc(&Document::new(files[id].bytes.as_slice().to_vec()));
+            if !context.allows_toc(&toc) {
+                continue;
+            }
+            id
+        } else {
+            manifest
+        };
         active[id] = true;
         for &raw in children.get(&id).into_iter().flatten() {
             let (child, status) = context.resolve_load(raw);

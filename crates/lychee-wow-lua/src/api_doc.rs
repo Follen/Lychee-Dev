@@ -256,7 +256,7 @@ enum StaticValue {
     Table {
         line_offset: usize,
         keyed: BTreeMap<String, Self>,
-        sequence: Vec<Self>,
+        sequence: BTreeMap<i64, Self>,
     },
     Unresolved,
 }
@@ -317,25 +317,37 @@ impl StaticValue {
                 .map_or(Self::Unresolved, |path| Self::Literal(path.into())),
             LuaExpr::TableExpr(table) => {
                 let mut keyed = BTreeMap::new();
-                let mut sequence = Vec::new();
+                let mut sequence = BTreeMap::new();
+                let mut next = 0;
                 for field in table.get_fields() {
                     let value = field.get_value_expr().map_or(Self::Unresolved, |value| {
                         Self::parse(&value, bindings, depth + 1)
                     });
-                    if field.is_value_field() {
-                        sequence.push(value);
-                    } else if let Some(key) = field.get_field_key().and_then(syntax::key_name) {
-                        use std::collections::btree_map::Entry;
-                        match keyed.entry(key) {
-                            Entry::Vacant(entry) => {
-                                entry.insert(value);
-                            }
-                            Entry::Occupied(mut entry) => {
-                                entry.insert(Self::Unresolved);
-                            }
-                        }
+                    let index = if field.is_value_field() {
+                        next += 1;
+                        Some(next)
+                    } else if let Some(emmylua_parser::LuaIndexKey::Integer(token)) =
+                        field.get_field_key()
+                        && let emmylua_parser::NumberResult::Int(n) = token.get_number_value()
+                        && n > 0
+                    {
+                        Some(n)
                     } else {
-                        sequence.push(Self::Unresolved);
+                        None
+                    };
+                    if let Some(index) = index {
+                        sequence
+                            .entry(index)
+                            .and_modify(|v| *v = Self::Unresolved)
+                            .or_insert(value);
+                    } else if let Some(key) = field.get_field_key().and_then(syntax::key_name) {
+                        keyed
+                            .entry(key)
+                            .and_modify(|v| *v = Self::Unresolved)
+                            .or_insert(value);
+                    } else {
+                        next += 1;
+                        sequence.insert(next, Self::Unresolved);
                     }
                 }
                 Self::Table {
@@ -353,7 +365,10 @@ impl StaticValue {
             Self::Unresolved => true,
             Self::Table {
                 keyed, sequence, ..
-            } => keyed.values().chain(sequence).any(Self::has_unresolved),
+            } => keyed
+                .values()
+                .chain(sequence.values())
+                .any(Self::has_unresolved),
             Self::Literal(_) => false,
         }
     }
@@ -364,7 +379,9 @@ impl StaticValue {
             Self::Unresolved => Value::Null,
             Self::Table {
                 keyed, sequence, ..
-            } if keyed.is_empty() => Value::Array(sequence.iter().map(Self::json).collect()),
+            } if keyed.is_empty() && sequence.keys().copied().eq((1..).take(sequence.len())) => {
+                Value::Array(sequence.values().map(Self::json).collect())
+            }
             Self::Table {
                 keyed, sequence, ..
             } => {
@@ -372,10 +389,8 @@ impl StaticValue {
                     .iter()
                     .map(|(key, value)| (key.clone(), value.json()))
                     .collect();
-                for (i, value) in sequence.iter().enumerate() {
-                    fields
-                        .entry((i + 1).to_string())
-                        .or_insert_with(|| value.json());
+                for (i, value) in sequence {
+                    fields.entry(i.to_string()).or_insert_with(|| value.json());
                 }
                 Value::Object(fields)
             }
@@ -445,7 +460,7 @@ fn collect_records(
         ("Predicates", Some(ApiKind::Predicate)),
     ] {
         if let Some(StaticValue::Table { sequence, .. }) = fields.get(key) {
-            for child in sequence {
+            for child in sequence.values() {
                 if let StaticValue::Table {
                     line_offset, keyed, ..
                 } = child
@@ -578,7 +593,7 @@ fn push_record(
 fn doc_lines(fields: &Fields) -> Vec<String> {
     match fields.get("Documentation") {
         Some(StaticValue::Table { sequence, .. }) => sequence
-            .iter()
+            .values()
             .filter_map(|v| v.string().map(str::to_owned))
             .collect(),
         Some(value) => value.string().map(str::to_owned).into_iter().collect(),
@@ -591,7 +606,7 @@ fn slots(fields: &Fields, key: &str) -> Vec<ApiSlot> {
         return Vec::new();
     };
     sequence
-        .iter()
+        .values()
         .enumerate()
         .map(|(index, child)| {
             let StaticValue::Table { keyed, .. } = child else {
@@ -862,7 +877,9 @@ pub fn export_api_definition_chunks_for_limit(
                     .iter()
                     .enumerate()
                     .map(|(i, slot)| {
-                        if is_lua_name(&slot.name)
+                        if slot.name == "..." && i + 1 == record.arguments.len() {
+                            "...".to_owned()
+                        } else if is_lua_name(&slot.name)
                             && !record.arguments[..i]
                                 .iter()
                                 .any(|prior| prior.name == slot.name)
@@ -888,7 +905,7 @@ pub fn export_api_definition_chunks_for_limit(
                     let _ = writeln!(
                         out,
                         "---@param {name}{} {ty}{comment}",
-                        if optional { "?" } else { "" },
+                        if optional && name != "..." { "?" } else { "" },
                     );
                 }
                 let may_return_nothing =

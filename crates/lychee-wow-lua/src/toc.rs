@@ -388,6 +388,13 @@ pub fn load_closure(
             trace.target = path.into();
         }
         let path = trace.target.clone();
+        let toc = (trace.status == LoadStatus::Loaded
+            && path.to_ascii_lowercase().ends_with(".toc"))
+        .then(|| documents.get(&path).map(parse_toc))
+        .flatten();
+        if toc.as_ref().is_some_and(|toc| !context.allows_toc(toc)) {
+            trace.status = LoadStatus::Excluded;
+        }
         let status = trace.status;
         result.trace.push(trace);
         if status != LoadStatus::Loaded {
@@ -435,7 +442,7 @@ pub fn load_closure(
             .as_str()
         {
             "toc" => {
-                let toc = parse_toc(document);
+                let Some(toc) = toc else { continue };
                 work.extend(toc.loads.iter().rev().map(edge));
                 for (deps, missing) in [
                     (&toc.optional_dependencies, LoadStatus::OptionalMissing),

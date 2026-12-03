@@ -360,6 +360,15 @@ fn semantic_manifest(index: &SnapshotFile) -> Result<BTreeMap<(String, String), 
                 let location = (std::mem::take(&mut entry.path), entry.line);
                 entry.line = 0;
                 entry.documentation.clear();
+                for slot in entry
+                    .arguments
+                    .iter_mut()
+                    .chain(&mut entry.returns)
+                    .chain(&mut entry.payload)
+                    .chain(&mut entry.fields)
+                {
+                    slot.documentation.clear();
+                }
                 serde_json::to_value(entry).map(|value| (value, location))
             })
             .collect::<serde_json::Result<_>>()?;
