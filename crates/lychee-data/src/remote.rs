@@ -426,8 +426,8 @@ impl<'a> SearchIndex<'a> {
         };
         if let Some(id) = query.file_id {
             let start = self.rows.partition_point(|row| word(row, 0) < Some(id));
-            for i in start..self.rows.len() {
-                if word(&self.rows[i], 0) != Some(id) || !visit(i)? {
+            for (i, row) in self.rows.iter().enumerate().skip(start) {
+                if word(row, 0) != Some(id) || !visit(i)? {
                     break;
                 }
             }
