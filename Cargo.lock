@@ -2572,7 +2572,7 @@ dependencies = [
 
 [[package]]
 name = "lychee-cli"
-version = "3.2.10"
+version = "4.0.0"
 dependencies = [
  "arrow",
  "base64 0.22.1",
@@ -2597,7 +2597,7 @@ dependencies = [
 
 [[package]]
 name = "lychee-core"
-version = "3.2.10"
+version = "4.0.0"
 dependencies = [
  "blake3",
  "proptest",
@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "lychee-data"
-version = "3.2.10"
+version = "4.0.0"
 dependencies = [
  "arrow",
  "bytes",
@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "lychee-live"
-version = "3.2.10"
+version = "4.0.0"
 dependencies = [
  "blake3",
  "flate2",
@@ -2660,7 +2660,7 @@ dependencies = [
 
 [[package]]
 name = "lychee-publish"
-version = "3.2.10"
+version = "4.0.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2684,7 +2684,7 @@ dependencies = [
 
 [[package]]
 name = "lychee-source"
-version = "3.2.10"
+version = "4.0.0"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -2705,7 +2705,7 @@ dependencies = [
 
 [[package]]
 name = "lychee-wow-lua"
-version = "3.2.10"
+version = "4.0.0"
 dependencies = [
  "blake3",
  "emmylua_code_analysis",
