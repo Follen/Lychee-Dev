@@ -364,7 +364,14 @@ fn validate_prepared(
         }
         &pinned_interfaces
     } else {
-        fixed_interfaces
+        let mut combined = fixed_interfaces.to_vec();
+        for version in snapshot_interfaces(index, &context, target.product) {
+            if target.product.matches_interface(version) && !combined.contains(&version) {
+                combined.push(version);
+            }
+        }
+        pinned_interfaces = combined;
+        &pinned_interfaces
     };
     let manifest = choose_toc(addon, docs, target, interfaces)?;
     let primary_prefix = manifest

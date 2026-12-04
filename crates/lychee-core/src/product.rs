@@ -30,6 +30,26 @@ string_ids! { ProductId;
     Anniversary => "anniversary",
 }
 
+impl ProductId {
+    /// Inclusive numeric TOC interface range (`XXYYZZ`) owned by this product line.
+    pub const fn interface_range(self) -> (u32, u32) {
+        match self {
+            Self::Retail => (120_000, 129_999),
+            Self::Classic => (50_500, 50_599),
+            Self::ClassicEra => (11_500, 11_599),
+            Self::Titan => (38_000, 38_999),
+            Self::Forever => (16_000, 16_999),
+            Self::Anniversary => (20_500, 20_599),
+        }
+    }
+
+    /// Whether `interface` belongs to this product line's interface band.
+    pub const fn matches_interface(self, interface: u32) -> bool {
+        let (min, max) = self.interface_range();
+        interface >= min && interface <= max
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ProductSpec {
     pub id: ProductId,
@@ -60,7 +80,7 @@ impl ProductCatalog {
                     ProductId::Retail.as_str(),
                     "_retail_",
                 ],
-                interfaces: &[120105, 120100],
+                interfaces: &[120107, 120105, 120100],
             },
             ProductSpec {
                 id: ProductId::Classic,

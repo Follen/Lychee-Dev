@@ -55,7 +55,14 @@ ns.Platform = {
             or not string.match(build, "^%d+$") or type(interface) ~= "number" then
             return nil, "platform_invalid_identity"
         end
-        if version ~= profile.version or interface ~= profile.interface then
+        local majorText, minorText, patchText = string.match(version, "^(%d+)%.(%d+)%.(%d+)$")
+        local major, minor, patch = tonumber(majorText), tonumber(minorText), tonumber(patchText)
+        if not major or not minor or not patch or minor >= 100 or patch >= 100 then
+            return nil, "platform_unsupported_build"
+        end
+        local expectedInterface = major * 10000 + minor * 100 + patch
+        if interface ~= expectedInterface
+            or interface < profile.minInterface or interface > profile.maxInterface then
             return nil, "platform_unsupported_build"
         end
         return { product = profile.product, build = version .. "." .. build,

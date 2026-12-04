@@ -282,3 +282,50 @@ do
     dispatch(driver,"PLAYER_LOGIN")
     assert(ns.EventMonitor.GetCount()==1 and not next(safety.events))
 end
+
+do
+    local function probeBuild(version, build, interface)
+        local testNs = {}
+        local savedGetBuildInfo = _G.GetBuildInfo
+        _G.GetBuildInfo = function()
+            return version, build, "Dec 04 2026", interface
+        end
+        local ok, resultOrErr, reason = pcall(function()
+            assert(loadfile(arg[1] .. "/../Core/ClientGate.lua"))("Lychee Dev", testNs)
+            assert(loadfile(arg[1] .. "/../Core/Platform.lua"))("Lychee Dev", testNs)
+            return testNs.Platform.ObserveBuild()
+        end)
+        _G.GetBuildInfo = savedGetBuildInfo
+        assert(ok, resultOrErr)
+        return testNs, resultOrErr, reason
+    end
+
+    for _, case in ipairs({
+        { "12.1.7", "71263", 120107, "retail" },
+        { "12.1.5", "70961", 120105, "retail" },
+        { "12.1.0", "69000", 120100, "retail" },
+        { "12.2.0", "72000", 120200, "retail" },
+        { "5.5.5", "71500", 50505, "classic" },
+        { "1.15.10", "70800", 11510, "classic-era" },
+        { "1.60.2", "71200", 16002, "forever" },
+        { "2.5.7", "70900", 20507, "anniversary" },
+        { "3.80.3", "70950", 38003, "titan" },
+    }) do
+        local testNs, identity, reason = probeBuild(case[1], case[2], case[3])
+        assert(identity and not reason, case[1] .. " failed: " .. tostring(reason))
+        assert(testNs.Client == case[4] and identity.product == case[4], case[1])
+        assert(identity.build == case[1] .. "." .. case[2], case[1])
+        assert(identity.interface == case[3], case[1])
+    end
+
+    for _, bad in ipairs({
+        { "12.1.5", "71263", 120107 },
+        { "13.0.0", "80000", 130000 },
+        { "10.2.7", "55000", 100207 },
+        { "12.100.0", "71263", 130000 },
+    }) do
+        local _, identity, reason = probeBuild(bad[1], bad[2], bad[3])
+        assert(not identity and reason == "platform_unsupported_build",
+            bad[1] .. "/" .. tostring(bad[3]) .. " should fail closed")
+    end
+end
