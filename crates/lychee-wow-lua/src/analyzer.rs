@@ -1,10 +1,10 @@
 //! WoW syntax facts and in-memory Lua 5.1 semantic analysis.
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fmt::Write,
     ops::Range,
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use emmylua_code_analysis::{
@@ -664,17 +664,79 @@ impl<'a> ParsedLua<'a> {
     }
 }
 
+fn unit_facts_key(unit: &LuaUnit) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(unit.path.as_bytes());
+    hasher.update(&[0]);
+    if let Some(handler) = &unit.handler {
+        hasher.update(handler.as_bytes());
+    }
+    hasher.update(&[0]);
+    for &line in &unit.inline_lines {
+        hasher.update(&(line as u64).to_le_bytes());
+    }
+    hasher.update(&[0]);
+    hasher.update(&unit.bytes);
+    hasher.finalize()
+}
+
+struct UnitFactsCache {
+    map: HashMap<blake3::Hash, Arc<LuaFacts>>,
+    order: VecDeque<blake3::Hash>,
+}
+
+impl UnitFactsCache {
+    const MAX_ENTRIES: usize = 512;
+
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &blake3::Hash) -> Option<Arc<LuaFacts>> {
+        self.map.get(key).map(Arc::clone)
+    }
+
+    fn insert(&mut self, key: blake3::Hash, facts: Arc<LuaFacts>) {
+        if self.map.contains_key(&key) {
+            return;
+        }
+        if self.order.len() >= Self::MAX_ENTRIES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key);
+        self.map.insert(key, facts);
+    }
+}
+
+static UNIT_FACTS_CACHE: OnceLock<Mutex<UnitFactsCache>> = OnceLock::new();
+
 /// Original declarations, relationships and guards for a standalone or inline load unit.
 pub fn scan_unit_facts(unit: &LuaUnit) -> LuaFacts {
+    let key = unit_facts_key(unit);
+    let cache = UNIT_FACTS_CACHE.get_or_init(|| Mutex::new(UnitFactsCache::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return (*hit).clone();
+    }
     let doc = Document::new(unit.bytes.clone());
-    scan(
+    let facts = scan(
         &unit.path,
         &doc,
         &unit.inline_lines,
         unit.handler.as_deref(),
         true,
         syntax::parse(doc.text()).as_ref(),
-    )
+    );
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, Arc::new(facts.clone()));
+    }
+    facts
 }
 
 /// Immutable API records and the complete EmmyLua definitions generated from them.
@@ -682,6 +744,7 @@ pub fn scan_unit_facts(unit: &LuaUnit) -> LuaFacts {
 pub struct PreparedApi {
     records: Vec<ApiRecord>,
     definitions: OnceLock<String>,
+    locations: OnceLock<HashMap<String, usize>>,
 }
 
 impl PreparedApi {
@@ -689,11 +752,71 @@ impl PreparedApi {
         Self {
             records,
             definitions: OnceLock::new(),
+            locations: OnceLock::new(),
         }
     }
 
     pub fn records(&self) -> &[ApiRecord] {
         &self.records
+    }
+
+    fn record_by_name(&self, name: &str) -> Option<&ApiRecord> {
+        let index = self.locations.get_or_init(|| {
+            let mut map = HashMap::with_capacity(self.records.len());
+            for (i, rec) in self.records.iter().enumerate() {
+                map.insert(rec.name.clone(), i);
+            }
+            map
+        });
+        self.records.get(*index.get(name)?)
+    }
+}
+
+struct ReusableEmmyEngine {
+    engine: EmmyLuaAnalysis,
+    root: PathBuf,
+    api_id: Option<FileId>,
+    last_api_hash: Option<blake3::Hash>,
+    last_sources: Vec<(PathBuf, blake3::Hash, FileId)>,
+}
+
+impl ReusableEmmyEngine {
+    fn new() -> Self {
+        let mut engine = EmmyLuaAnalysis::new();
+        let mut config = Emmyrc::default();
+        config.runtime.version = EmmyrcLuaVersion::Lua51;
+        engine.update_config(Arc::new(config));
+        engine.init_std_lib(None);
+        let root = std::env::temp_dir().join("lycheedev-virtual");
+        engine.add_main_workspace(root.clone());
+        Self {
+            engine,
+            root,
+            api_id: None,
+            last_api_hash: None,
+            last_sources: Vec::new(),
+        }
+    }
+}
+
+static EMMY_POOL: OnceLock<Mutex<Vec<ReusableEmmyEngine>>> = OnceLock::new();
+
+fn acquire_emmy_engine() -> ReusableEmmyEngine {
+    let pool = EMMY_POOL.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = pool.lock()
+        && let Some(engine) = guard.pop()
+    {
+        return engine;
+    }
+    ReusableEmmyEngine::new()
+}
+
+fn release_emmy_engine(engine: ReusableEmmyEngine) {
+    let pool = EMMY_POOL.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = pool.lock()
+        && guard.len() < 2
+    {
+        guard.push(engine);
     }
 }
 
@@ -773,7 +896,7 @@ impl WowLuaAnalyzer {
         let addon_paths: BTreeSet<_> = units.iter().map(|u| u.path.as_str()).collect();
         let docs = &parsed.docs;
         let mut output = Analysis::default();
-        let mut engine = EmmyLuaAnalysis::new();
+        let mut slot = acquire_emmy_engine();
         let mut config = Emmyrc::default();
         config.runtime.version = EmmyrcLuaVersion::Lua51;
         config
@@ -798,10 +921,8 @@ impl WowLuaAnalyzer {
                 )
             })
             .collect();
-        engine.update_config(Arc::new(config));
-        engine.init_std_lib(None);
-        let root = std::env::temp_dir().join("lycheedev-virtual");
-        engine.add_main_workspace(root.clone());
+        slot.engine.update_config(Arc::new(config));
+        let root = slot.root.clone();
         let api = self.api.records();
         let mut extra_defs = String::new();
         self.env
@@ -828,29 +949,65 @@ impl WowLuaAnalyzer {
                 .clone()
         };
         defs.push_str(&extra_defs);
-        let mut ids = HashMap::new();
-        let api_id = engine.update_file_by_path(&root.join("api.d.lua"), Some(defs));
+        let api_hash = blake3::hash(defs.as_bytes());
+        if slot.last_api_hash != Some(api_hash) {
+            slot.api_id = slot
+                .engine
+                .update_file_by_path(&root.join("api.d.lua"), Some(defs));
+            slot.last_api_hash = Some(api_hash);
+        }
+        let api_id = slot.api_id;
         let paths: Vec<PathBuf> = (0..units.len())
             .map(|i| root.join(format!("source_{i}.lua")))
             .collect();
-        let ordered_ids = paths
-            .iter()
-            .zip(&mut sources)
-            .enumerate()
-            .filter_map(|(index, (path, source))| {
-                let uri = file_path_to_uri(path)?;
-                let id = engine
+        let mut ids = HashMap::with_capacity(units.len());
+        let mut stale_ids = Vec::new();
+        let mut changed_ids = Vec::new();
+        let mut new_sources = Vec::with_capacity(units.len());
+        for (index, (path, source)) in paths.iter().zip(&mut sources).enumerate() {
+            let text_hash = blake3::hash(source.text.as_bytes());
+            if let Some((prev_path, prev_hash, prev_id)) = slot.last_sources.get(index)
+                && prev_path == path
+                && *prev_hash == text_hash
+            {
+                ids.insert(*prev_id, index);
+                new_sources.push((prev_path.clone(), *prev_hash, *prev_id));
+                source.text.clear();
+                continue;
+            }
+            if let Some((_, _, prev_id)) = slot.last_sources.get(index) {
+                stale_ids.push(*prev_id);
+            }
+            if let Some(uri) = file_path_to_uri(path) {
+                let id = slot
+                    .engine
                     .compilation
                     .get_db_mut()
                     .get_vfs_mut()
                     .set_file_content(&uri, Some(std::mem::take(&mut source.text)));
                 ids.insert(id, index);
-                Some(id)
-            })
-            .collect();
-        engine.compilation.update_index(ordered_ids);
-        let api_locations: BTreeMap<_, _> =
-            api.iter().map(|api| (api.name.as_str(), api)).collect();
+                changed_ids.push(id);
+                new_sources.push((path.clone(), text_hash, id));
+            }
+        }
+        for (old_path, _, old_id) in slot.last_sources.iter().skip(units.len()) {
+            if let Some(uri) = file_path_to_uri(old_path) {
+                slot.engine
+                    .compilation
+                    .get_db_mut()
+                    .get_vfs_mut()
+                    .set_file_content(&uri, None);
+                stale_ids.push(*old_id);
+            }
+        }
+        slot.last_sources = new_sources;
+        if !stale_ids.is_empty() {
+            slot.engine.compilation.remove_index(stale_ids);
+        }
+        if !changed_ids.is_empty() {
+            slot.engine.compilation.update_index(changed_ids);
+        }
+        let engine = &slot.engine;
         for (index, (unit, doc)) in units.iter().zip(docs).enumerate() {
             let mut facts = parsed.unit_facts(index);
 
@@ -956,7 +1113,7 @@ impl WowLuaAnalyzer {
                 let definition = info.semantic_decl.and_then(|decl| {
                     let (fid, offset) = declaration_offset(decl)?;
                     if Some(fid) == api_id {
-                        let api = api_locations.get(name.as_str())?;
+                        let api = self.api.record_by_name(name.as_str())?;
                         return Some(Location {
                             path: api.path.clone(),
                             line: api.line,
@@ -1026,6 +1183,7 @@ impl WowLuaAnalyzer {
             );
             output.facts.push(facts);
         }
+        release_emmy_engine(slot);
         (output, bindings)
     }
 }
@@ -1958,4 +2116,53 @@ fn semantic_sources(
             source
         })
         .collect()
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn pooled_emmy_engine_evicts_globals_from_edited_and_removed_files() {
+        let analyzer =
+            WowLuaAnalyzer::new(Vec::new(), Vec::new()).with_globals_mode(GlobalsMode::Strict);
+
+        // Run 1: two files where file 1 defines EditedGlobal and file 2 defines OnlyInFile2.
+        let addon_a = vec![
+            LuaUnit::file("A/One.lua".into(), b"EditedGlobal = 1\n".to_vec()),
+            LuaUnit::file("A/Two.lua".into(), b"OnlyInFile2 = 2\n".to_vec()),
+        ];
+        let a_res = analyzer.analyze(&addon_a);
+        assert!(
+            a_res
+                .facts
+                .iter()
+                .flat_map(|f| &f.diagnostics)
+                .all(|d| d.code != "undefined-global"),
+            "unexpected diagnostics in first run: {:?}",
+            a_res.facts
+        );
+
+        // Run 2: single file referencing both previous globals must flag BOTH as undefined-global.
+        let addon_b = vec![LuaUnit::file(
+            "B/One.lua".into(),
+            b"local x = EditedGlobal + OnlyInFile2\n".to_vec(),
+        )];
+        let b_res = analyzer.analyze(&addon_b);
+        let undef_msgs: Vec<_> = b_res
+            .facts
+            .iter()
+            .flat_map(|f| &f.diagnostics)
+            .filter(|d| d.code == "undefined-global")
+            .map(|d| d.message.clone())
+            .collect();
+        assert!(
+            undef_msgs.iter().any(|m| m.contains("EditedGlobal")),
+            "stale global from edited file leaked into pooled engine: {undef_msgs:?}"
+        );
+        assert!(
+            undef_msgs.iter().any(|m| m.contains("OnlyInFile2")),
+            "stale global from removed trailing file leaked into pooled engine: {undef_msgs:?}"
+        );
+    }
 }

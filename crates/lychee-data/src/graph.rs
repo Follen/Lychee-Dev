@@ -49,12 +49,28 @@ impl IndexedRow {
     }
 }
 
-#[derive(Default)]
+enum ReverseMap {
+    Int(HashMap<i64, Vec<IndexedRow>>),
+    Uint(HashMap<u64, Vec<IndexedRow>>),
+    Float(HashMap<u64, Vec<IndexedRow>>),
+    Str(HashMap<Box<str>, Vec<IndexedRow>>),
+}
+
 struct ReverseIndex {
-    matches: HashMap<Value, Vec<IndexedRow>>,
+    matches: ReverseMap,
 }
 
 impl ReverseIndex {
+    fn new(kind: Kind) -> Self {
+        let matches = match kind {
+            Kind::Int => ReverseMap::Int(HashMap::new()),
+            Kind::Uint => ReverseMap::Uint(HashMap::new()),
+            Kind::Float => ReverseMap::Float(HashMap::new()),
+            Kind::String | Kind::Locstring => ReverseMap::Str(HashMap::new()),
+        };
+        Self { matches }
+    }
+
     fn build(table: &Table, column: usize, effective: bool) -> Result<Self> {
         let definition = table.definition();
         let identity = definition.identity();
@@ -73,7 +89,7 @@ impl ReverseIndex {
                     RowKey::Unkeyed(ordinal) => IndexedRow::Unkeyed(ordinal, Arc::new(row)),
                 });
         let mut implicit_ids = None;
-        let mut index = Self::default();
+        let mut index = Self::new(field.kind);
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
         let budget = MemoryConsumer::new("graph foreign keys").register(&pool);
         // Bound temporary Arrow buffers even for wide array columns.
@@ -99,8 +115,9 @@ impl ReverseIndex {
                     None => {
                         let ids = match &mut implicit_ids {
                             Some(ids) => ids,
-                            None => implicit_ids
-                                .insert(nonzero_record_ids(table, effective)?.into_iter()),
+                            None => {
+                                implicit_ids.insert(table.nonzero_record_ids(effective).into_iter())
+                            }
                         };
                         rows.extend(
                             ids.by_ref()
@@ -119,51 +136,65 @@ impl ReverseIndex {
                         .flat_map(|(row, offsets)| {
                             std::iter::repeat_n(row, (offsets[1] - offsets[0]) as usize)
                         });
-                index.add_values(elements, lists.values(), field.kind);
+                index.add_values(elements, lists.values());
             } else {
-                index.add_values(rows.iter(), values, field.kind);
+                index.add_values(rows.iter(), values);
             }
             Ok(())
         })?;
         Ok(index)
     }
 
-    fn add_values<'a>(
-        &mut self,
-        rows: impl Iterator<Item = &'a IndexedRow>,
-        values: &ArrayRef,
-        kind: Kind,
-    ) {
-        let values: Box<dyn Iterator<Item = Option<Value>> + '_> = match kind {
-            Kind::Int => Box::new(
-                values
-                    .as_primitive::<Int64Type>()
-                    .iter()
-                    .map(|v| v.map(Value::from)),
-            ),
-            Kind::Uint => Box::new(
-                values
-                    .as_primitive::<UInt64Type>()
-                    .iter()
-                    .map(|v| v.map(Value::from)),
-            ),
-            Kind::Float => Box::new(
-                values
-                    .as_primitive::<Float64Type>()
-                    .iter()
-                    .map(|v| v.map(Value::from)),
-            ),
-            Kind::String | Kind::Locstring => {
-                Box::new(values.as_string::<i32>().iter().map(|v| v.map(Value::from)))
+    fn push_row(matches: &mut Vec<IndexedRow>, row: &IndexedRow) {
+        if matches.len() <= MAX_MATCHES && matches.last().is_none_or(|last| last.key() != row.key())
+        {
+            matches.push(row.clone());
+        }
+    }
+
+    fn normalize_float_bits(v: f64) -> Option<u64> {
+        if !v.is_finite() {
+            return None;
+        }
+        Some(if v == 0.0 {
+            0.0f64.to_bits()
+        } else {
+            v.to_bits()
+        })
+    }
+
+    fn add_values<'a>(&mut self, rows: impl Iterator<Item = &'a IndexedRow>, values: &ArrayRef) {
+        match &mut self.matches {
+            ReverseMap::Int(map) => {
+                for (row, val) in rows.zip(values.as_primitive::<Int64Type>().iter()) {
+                    if let Some(v) = val {
+                        Self::push_row(map.entry(v).or_default(), row);
+                    }
+                }
             }
-        };
-        for (row, value) in rows.zip(values) {
-            if let Some(value) = value {
-                let matches = self.matches.entry(value).or_default();
-                if matches.len() <= MAX_MATCHES
-                    && matches.last().is_none_or(|last| last.key() != row.key())
-                {
-                    matches.push(row.clone());
+            ReverseMap::Uint(map) => {
+                for (row, val) in rows.zip(values.as_primitive::<UInt64Type>().iter()) {
+                    if let Some(v) = val {
+                        Self::push_row(map.entry(v).or_default(), row);
+                    }
+                }
+            }
+            ReverseMap::Float(map) => {
+                for (row, val) in rows.zip(values.as_primitive::<Float64Type>().iter()) {
+                    if let Some(bits) = val.and_then(Self::normalize_float_bits) {
+                        Self::push_row(map.entry(bits).or_default(), row);
+                    }
+                }
+            }
+            ReverseMap::Str(map) => {
+                for (row, val) in rows.zip(values.as_string::<i32>().iter()) {
+                    if let Some(s) = val {
+                        if let Some(matches) = map.get_mut(s) {
+                            Self::push_row(matches, row);
+                        } else {
+                            map.insert(Box::from(s), vec![row.clone()]);
+                        }
+                    }
                 }
             }
         }
@@ -172,23 +203,20 @@ impl ReverseIndex {
     fn rows(
         &self,
         table: &Table,
-        kind: Kind,
+        _kind: Kind,
         value: &Value,
         effective: bool,
     ) -> Result<Vec<(RowKey, Fields)>> {
-        // Float cells also compare equal to integer queries after conversion to f64.
-        let float;
-        let value = if kind == Kind::Float {
-            let Some(number) = value.as_f64() else {
-                return Ok(Vec::new());
-            };
-            float = Value::from(number);
-            &float
-        } else {
-            value
+        let slice = match &self.matches {
+            ReverseMap::Int(map) => value.as_i64().and_then(|v| map.get(&v)),
+            ReverseMap::Uint(map) => value.as_u64().and_then(|v| map.get(&v)),
+            ReverseMap::Float(map) => value
+                .as_f64()
+                .and_then(Self::normalize_float_bits)
+                .and_then(|bits| map.get(&bits)),
+            ReverseMap::Str(map) => value.as_str().and_then(|s| map.get(s)),
         };
-        self.matches
-            .get(value)
+        slice
             .into_iter()
             .flatten()
             .map(|row| {
@@ -202,28 +230,6 @@ impl ReverseIndex {
             })
             .collect()
     }
-}
-
-// A DBD without an identity column can still describe keyed WDC rows or keyed hotfixes.
-// Their record envelopes expose IDs even when the projection contains no columns.
-fn nonzero_record_ids(table: &Table, effective: bool) -> Result<Vec<u64>> {
-    #[derive(Deserialize)]
-    struct Frame {
-        id: Option<u64>,
-    }
-    let mut frames = Vec::new();
-    let scan = Scan {
-        projection: Some(Vec::new()),
-        ..Default::default()
-    };
-    table.write_jsonl(&mut frames, &scan, effective)?;
-    let mut ids = Vec::new();
-    for frame in serde_json::Deserializer::from_slice(&frames).into_iter::<Frame>() {
-        if let Some(id) = frame?.id.filter(|&id| id != 0) {
-            ids.push(id);
-        }
-    }
-    Ok(ids)
 }
 
 impl std::fmt::Debug for Slot {

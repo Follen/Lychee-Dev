@@ -2297,3 +2297,408 @@ fn source_context_builtin_typedefs_and_chained_aci_contracts() {
         "{aura_refs}"
     );
 }
+
+#[test]
+fn daemon_read_only_blocks_network_and_cache_writes_on_empty_cache() {
+    use std::io::Read;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    let dir = fixture();
+    let root = dir.path();
+    let home = root.join(".test-home");
+    let cache = root.join(".test-cache");
+    let runtime = root.join(".test-runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    let sample_csv = root.join("sample.csv");
+    fs::write(&sample_csv, "123;dbfilesclient/spellname.db2\n").unwrap();
+    let actor_db2 = root.join("Actor.db2");
+    fs::write(&actor_db2, wdc(&[&[1, 5, 3]], 17)).unwrap();
+
+    // Local counting HTTP proxy that rejects immediately with 403 Forbidden (zero internet access).
+    // Any outbound network attempt from the daemon or fallback CLI increments `network_attempts`.
+    let proxy_listener =
+        TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    proxy_listener.set_nonblocking(true).unwrap();
+    let network_attempts = Arc::new(AtomicUsize::new(0));
+    let proxy_stop = Arc::new(AtomicBool::new(false));
+    let attempts_bg = Arc::clone(&network_attempts);
+    let stop_bg = Arc::clone(&proxy_stop);
+    let proxy_thread = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match proxy_listener.accept() {
+                Ok((mut conn, _)) => {
+                    attempts_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = conn.set_read_timeout(Some(Duration::from_millis(100)));
+                    let mut buf = [0u8; 512];
+                    let _ = conn.read(&mut buf);
+                    let _ = conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                    let _ = conn.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+
+    // Spawn the real daemon process directly with an isolated runtime directory and empty cache.
+    // Unset LYCHEEDEV_OFFLINE / LYCHEEDEV_TACT_KEYS / LYCHEEDEV_LISTFILE so ONLY the daemon's
+    // internal read-only enforcement can block network downloads and derived cache writes.
+    let child = Command::new(env!("CARGO_BIN_EXE_lycheedev"))
+        .current_dir(root)
+        .env("LYCHEEDEV_DAEMON_SERVE", "1")
+        .env("LYCHEEDEV_DAEMON_IDLE_SECS", "15")
+        .env("LYCHEEDEV_HOME", &home)
+        .env("LYCHEEDEV_CACHE_DIR", &cache)
+        .env("LYCHEEDEV_WOW_ROOT", "")
+        .env("LYCHEEDEV_SOURCE_MIRROR", "")
+        .env("LOCALAPPDATA", &runtime)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("HTTP_PROXY", &proxy_url)
+        .env_remove("LYCHEEDEV_OFFLINE")
+        .env_remove("LYCHEEDEV_TACT_KEYS")
+        .env_remove("LYCHEEDEV_LISTFILE")
+        .env_remove("LYCHEEDEV_NO_DAEMON")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    struct CleanupGuard {
+        child: std::process::Child,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+    let _guard = CleanupGuard {
+        child,
+        stop: proxy_stop,
+        thread: Some(proxy_thread),
+    };
+
+    // Wait for the daemon to publish its descriptor in the isolated runtime directory.
+    let runtime_dir = runtime.join("lycheedev-runtime");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (desc_path, desc): (std::path::PathBuf, serde_json::Value) = loop {
+        if let Ok(entries) = fs::read_dir(&runtime_dir) {
+            let found = entries.flatten().find_map(|entry| {
+                let path = entry.path();
+                let name = path.file_name()?.to_str()?;
+                if name.starts_with("daemon-") && name.ends_with(".json") {
+                    let raw = fs::read(&path).ok()?;
+                    let parsed = serde_json::from_slice::<serde_json::Value>(&raw).ok()?;
+                    Some((path, parsed))
+                } else {
+                    None
+                }
+            });
+            if let Some(d) = found {
+                break d;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for daemon descriptor in {}",
+            runtime_dir.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let port = desc["port"].as_u64().unwrap() as u16;
+    let token = desc["token"].as_str().unwrap().to_owned();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // Send raw framed RPC requests directly over the daemon TCP socket (zero possibility of
+    // silent local fallback).
+    let mut rpc = |args: &[&str]| -> (u8, serde_json::Value) {
+        let mut full_args = vec!["lycheedev"];
+        full_args.extend_from_slice(args);
+        let req = json!({
+            "token": token,
+            "cwd": root,
+            "args": full_args,
+        });
+        let payload = serde_json::to_vec(&req).unwrap();
+        stream
+            .write_all(&(payload.len() as u32).to_le_bytes())
+            .unwrap();
+        stream.write_all(&payload).unwrap();
+        stream.flush().unwrap();
+
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).unwrap();
+        let code = hdr[0];
+        let out_len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut stdout = vec![0u8; out_len];
+        stream.read_exact(&mut stdout).unwrap();
+        let mut err_len_buf = [0u8; 4];
+        stream.read_exact(&mut err_len_buf).unwrap();
+        let err_len = u32::from_le_bytes(err_len_buf) as usize;
+        let mut stderr = vec![0u8; err_len];
+        stream.read_exact(&mut stderr).unwrap();
+        assert!(
+            stderr.is_empty(),
+            "unexpected daemon stderr: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        (code, serde_json::from_slice(&stdout).unwrap())
+    };
+
+    // 1. Live RPC health check on empty cache.
+    let (code, status_json) = rpc(&["cache", "status"]);
+    assert_eq!(code, 0, "{status_json}");
+    assert_eq!(status_json["data"]["files"], 0);
+
+    // 2. Managed listfile query on empty cache must fail offline without network or cache writes.
+    let (code, missing_json) = rpc(&["data", "listfile", "--extension", "db2", "spell"]);
+    assert_eq!(code, 3, "{missing_json}");
+    assert!(
+        missing_json["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("offline cache entry (LYCHEEDEV_OFFLINE)"),
+        "{missing_json}"
+    );
+    assert!(!cache.exists(), "daemon created cache dir on listfile miss");
+
+    // 3. Explicit --file listfile query must succeed purely in memory without writing derived v5 indexes.
+    let (code, local_json) = rpc(&[
+        "data",
+        "listfile",
+        "--file",
+        sample_csv.to_str().unwrap(),
+        "--extension",
+        "db2",
+        "spell",
+    ]);
+    assert_eq!(code, 0, "{local_json}");
+    assert_eq!(local_json["data"]["entries"][0]["id"], 123);
+    assert!(
+        !cache.exists(),
+        "daemon wrote derived listfile index into empty cache"
+    );
+
+    // 4. Local WDC5 DB2 without --dbd on empty cache must hit managed DBD lookup, fail offline
+    //    with zero network attempts and zero cache files created.
+    let (code, missing_dbd_json) = rpc(&["data", "db2", "--file", actor_db2.to_str().unwrap()]);
+    assert_eq!(code, 3, "{missing_dbd_json}");
+    assert!(
+        missing_dbd_json["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("offline cache entry (LYCHEEDEV_OFFLINE)"),
+        "{missing_dbd_json}"
+    );
+    assert!(
+        !cache.exists(),
+        "daemon created cache files on db2 DBD miss"
+    );
+    assert!(!home.exists(), "daemon created home dir on read-only query");
+    assert_eq!(
+        network_attempts.load(Ordering::SeqCst),
+        0,
+        "daemon attempted outbound network access on empty cache"
+    );
+
+    // 5. Stale cached managed DBD (layout mismatch) over raw TCP must signal layout refresh
+    //    without making network requests or modifying the cached DBD.
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(cache.join("dbd")).unwrap();
+    let stale_dbd = ACTOR.replace("LAYOUT AABBCCDD", "LAYOUT 11223344");
+    let cached_dbd_path = cache.join("dbd/Actor.dbd");
+    fs::write(&cached_dbd_path, &stale_dbd).unwrap();
+    let (code, stale_json) = rpc(&["data", "db2", "--file", actor_db2.to_str().unwrap()]);
+    assert_eq!(code, 3, "{stale_json}");
+    assert!(
+        stale_json["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("managed DBD layout refresh required"),
+        "{stale_json}"
+    );
+    assert_eq!(fs::read_to_string(&cached_dbd_path).unwrap(), stale_dbd);
+    assert_eq!(
+        network_attempts.load(Ordering::SeqCst),
+        0,
+        "daemon attempted outbound network access on stale DBD layout"
+    );
+
+    // Close the raw persistent TCP test connection before invoking the normal CLI entry point
+    // so the single-threaded daemon accept loop immediately services the CLI connection.
+    drop(rpc);
+    drop(stream);
+
+    // Interpose a transparent loopback TCP tap in front of the SAME running daemon so we prove
+    // the normal CLI entry point actually delivered the Actor.db2 RPC to the daemon, received the
+    // read-only layout-refresh sentinel while network_attempts == 0, and ONLY THEN fell back to
+    // direct HTTP refresh.
+    let tap_listener =
+        TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    let tap_port = tap_listener.local_addr().unwrap().port();
+    tap_listener.set_nonblocking(true).unwrap();
+    let mut tapped_desc = desc.clone();
+    tapped_desc["port"] = json!(tap_port);
+    fs::write(&desc_path, serde_json::to_vec(&tapped_desc).unwrap()).unwrap();
+
+    let daemon_hits = Arc::new(AtomicUsize::new(0));
+    let saw_actor_req = Arc::new(AtomicBool::new(false));
+    let daemon_replied_refresh = Arc::new(AtomicBool::new(false));
+    let zero_net_before_fallback = Arc::new(AtomicBool::new(false));
+    let tap_stop = Arc::new(AtomicBool::new(false));
+    let hits_bg = Arc::clone(&daemon_hits);
+    let actor_bg = Arc::clone(&saw_actor_req);
+    let refresh_bg = Arc::clone(&daemon_replied_refresh);
+    let net_before_bg = Arc::clone(&zero_net_before_fallback);
+    let net_for_tap = Arc::clone(&network_attempts);
+    let tap_stop_bg = Arc::clone(&tap_stop);
+    let tap_thread = std::thread::spawn(move || {
+        let mut client_conn = loop {
+            match tap_listener.accept() {
+                Ok((conn, _)) => break conn,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if tap_stop_bg.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        };
+        let _ = client_conn.set_nonblocking(false);
+        let _ = client_conn.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = client_conn.set_write_timeout(Some(Duration::from_secs(2)));
+        hits_bg.fetch_add(1, Ordering::SeqCst);
+        let mut len_buf = [0u8; 4];
+        if client_conn.read_exact(&mut len_buf).is_err() {
+            return;
+        }
+        let req_len = u32::from_le_bytes(len_buf) as usize;
+        let mut req_payload = vec![0u8; req_len];
+        if client_conn.read_exact(&mut req_payload).is_err() {
+            return;
+        }
+        if String::from_utf8_lossy(&req_payload).contains("Actor.db2") {
+            actor_bg.store(true, Ordering::SeqCst);
+        }
+        let Ok(mut daemon_conn) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+            return;
+        };
+        let _ = daemon_conn.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = daemon_conn.set_write_timeout(Some(Duration::from_secs(2)));
+        if daemon_conn.write_all(&len_buf).is_err()
+            || daemon_conn.write_all(&req_payload).is_err()
+            || daemon_conn.flush().is_err()
+        {
+            return;
+        }
+        let mut resp_hdr = [0u8; 5];
+        if daemon_conn.read_exact(&mut resp_hdr).is_err() {
+            return;
+        }
+        let out_len =
+            u32::from_le_bytes([resp_hdr[1], resp_hdr[2], resp_hdr[3], resp_hdr[4]]) as usize;
+        let mut resp_out = vec![0u8; out_len];
+        if daemon_conn.read_exact(&mut resp_out).is_err() {
+            return;
+        }
+        let mut err_len_buf = [0u8; 4];
+        if daemon_conn.read_exact(&mut err_len_buf).is_err() {
+            return;
+        }
+        let err_len = u32::from_le_bytes(err_len_buf) as usize;
+        let mut resp_err = vec![0u8; err_len];
+        if daemon_conn.read_exact(&mut resp_err).is_err() {
+            return;
+        }
+        if resp_hdr[0] == 3
+            && String::from_utf8_lossy(&resp_out).contains("managed DBD layout refresh required")
+        {
+            refresh_bg.store(true, Ordering::SeqCst);
+        }
+        if net_for_tap.load(Ordering::SeqCst) == 0 {
+            net_before_bg.store(true, Ordering::SeqCst);
+        }
+        let _ = client_conn.write_all(&resp_hdr);
+        let _ = client_conn.write_all(&resp_out);
+        let _ = client_conn.write_all(&err_len_buf);
+        let _ = client_conn.write_all(&resp_err);
+        let _ = client_conn.flush();
+    });
+
+    // 6. Normal online CLI entry point hitting the SAME running daemon with the stale DBD
+    //    must contact the daemon first, receive the layout-refresh sentinel, and automatically
+    //    fall back to direct execution to attempt the DBD refresh over HTTP.
+    let cli_fallback = Command::new(env!("CARGO_BIN_EXE_lycheedev"))
+        .current_dir(root)
+        .env("LYCHEEDEV_HOME", &home)
+        .env("LYCHEEDEV_CACHE_DIR", &cache)
+        .env("LYCHEEDEV_WOW_ROOT", "")
+        .env("LYCHEEDEV_SOURCE_MIRROR", "")
+        .env("LOCALAPPDATA", &runtime)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("HTTP_PROXY", &proxy_url)
+        .env_remove("LYCHEEDEV_OFFLINE")
+        .env_remove("LYCHEEDEV_TACT_KEYS")
+        .env_remove("LYCHEEDEV_LISTFILE")
+        .env_remove("LYCHEEDEV_NO_DAEMON")
+        .env_remove("LYCHEEDEV_DAEMON")
+        .args(["data", "db2", "--file", actor_db2.to_str().unwrap()])
+        .output()
+        .unwrap();
+    tap_stop.store(true, Ordering::Relaxed);
+    tap_thread.join().unwrap();
+    let cli_json: serde_json::Value = serde_json::from_slice(&cli_fallback.stdout).unwrap();
+    assert_eq!(
+        daemon_hits.load(Ordering::SeqCst),
+        1,
+        "normal CLI bypassed the running daemon instead of contacting it first"
+    );
+    assert!(
+        saw_actor_req.load(Ordering::SeqCst),
+        "daemon tap did not observe the Actor.db2 request from the CLI"
+    );
+    assert!(
+        daemon_replied_refresh.load(Ordering::SeqCst),
+        "daemon did not return the managed DBD layout refresh sentinel to the CLI"
+    );
+    assert!(
+        zero_net_before_fallback.load(Ordering::SeqCst),
+        "network attempt occurred before the daemon returned the fallback sentinel"
+    );
+    assert_eq!(
+        cli_fallback.status.code(),
+        Some(5),
+        "expected HTTP refresh attempt via direct fallback (exit 5), got: {cli_json}"
+    );
+    assert!(
+        network_attempts.load(Ordering::SeqCst) >= 1,
+        "normal CLI entry point did not fall back to direct DBD refresh"
+    );
+}

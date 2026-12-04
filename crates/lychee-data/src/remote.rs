@@ -3,12 +3,12 @@ use lychee_core::{display_path, replace_output};
 use serde::{Deserialize, Serialize};
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     fs::{self, File},
     io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -99,7 +99,7 @@ pub fn read_cached_build_tact_keys(cache_dir: &Path, build_key_hex: &str) -> Opt
 
 /// Persist extracted `TACTKey.db2` + `TACTKeyLookup.db2` pairs for `build_key_hex`.
 pub fn write_cached_build_tact_keys(cache_dir: &Path, build_key_hex: &str, text: &str) {
-    if crate::cdn::parse_key(build_key_hex).is_err() {
+    if lychee_core::is_read_only_mode() || crate::cdn::parse_key(build_key_hex).is_err() {
         return;
     }
     let dir = cache_dir.join("tact");
@@ -137,10 +137,10 @@ pub async fn ensure_listfile(cache_dir: &Path) -> Result<PathBuf> {
     if let Some(path) = cached_listfile(cache_dir)? {
         return Ok(path);
     }
+    let bytes = download_bytes(LISTFILE_URL, 256 << 20).await?;
     let dir = cache_dir.join("listfile");
     let path = dir.join("community-listfile.csv");
     fs::create_dir_all(&dir)?;
-    let bytes = download_bytes(LISTFILE_URL, 256 << 20).await?;
     replace_output(&path, |writer| writer.write_all(&bytes))?;
     Ok(path)
 }
@@ -196,16 +196,19 @@ pub async fn db2_file_id_map(cache_dir: &Path) -> Result<BTreeMap<String, u32>> 
         entries.insert(stem.to_owned(), id);
     }
 
-    let _ = fs::create_dir_all(&index_dir);
-    let payload = Db2IdCache {
-        source_path,
-        source_len,
-        modified_unix_nanos,
-        entries,
-    };
-    let encoded = serde_json::to_vec(&payload)?;
-    let _ = replace_output(&index_path, |writer| writer.write_all(&encoded));
-    Ok(payload.entries)
+    if !lychee_core::is_read_only_mode() {
+        let _ = fs::create_dir_all(&index_dir);
+        let payload = Db2IdCache {
+            source_path,
+            source_len,
+            modified_unix_nanos,
+            entries: entries.clone(),
+        };
+        if let Ok(encoded) = serde_json::to_vec(&payload) {
+            let _ = replace_output(&index_path, |writer| writer.write_all(&encoded));
+        }
+    }
+    Ok(entries)
 }
 
 // Both indexes are disposable snapshots. The full source fingerprint also detects
@@ -226,9 +229,16 @@ fn index_path(dir: &Path, source: &Path, kind: &str) -> Option<PathBuf> {
 }
 
 fn cache_index(path: &Path, bytes: &[u8]) {
+    if lychee_core::is_read_only_mode() {
+        return;
+    }
     let Ok(safe_path) = lychee_core::safe_cache_output_path(path) else {
         return;
     };
+    if let Some(cache) = OPEN_INDEX_CACHE.get() {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(k, _)| k.0 != path && k.0 != safe_path);
+    }
     if let Some(dir) = safe_path.parent()
         && fs::create_dir_all(dir).is_ok()
         && lychee_core::reject_symlink_or_reparse(dir).is_ok()
@@ -268,17 +278,22 @@ fn open_index(path: &Path, max: usize) -> Option<bytes::Bytes> {
     lychee_core::read_bounded(path, max).ok().map(Into::into)
 }
 
-// Fixed block boundaries make a streamed fingerprint identical to the fingerprint
-// of the bytes used to build an index. Reuse a small buffer on cache hits.
-const SOURCE_BLOCK: usize = 256 << 10;
-
-fn source_hash(bytes: &[u8]) -> u64 {
-    let mut hash = datafusion_common::hash_utils::QualityRandomState::with_seed(0).build_hasher();
-    hash.write_u64(bytes.len() as u64);
-    for block in bytes.chunks(SOURCE_BLOCK) {
-        hash.write(block);
+// Full-file cryptographic BLAKE3 fingerprint (parallelized with Rayon on >= 256 KiB files).
+// Authenticates every byte of the listfile source so even mid-file edits that preserve
+// size and mtime invalidate the cached search index immediately.
+fn parallel_blake3(bytes: &[u8]) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    if bytes.len() >= (256 << 10) {
+        hasher.update_rayon(bytes);
+    } else {
+        hasher.update(bytes);
     }
-    hash.finish()
+    hasher.finalize()
+}
+
+fn source_fingerprint_bytes(bytes: &[u8]) -> u64 {
+    let hash = parallel_blake3(bytes);
+    u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap())
 }
 
 #[cfg(windows)]
@@ -290,28 +305,74 @@ fn verified_source(path: &Path, max: usize) -> Option<(File, u64)> {
         .share_mode(1 | 4)
         .open(path)
         .ok()?;
-    let mut remaining = usize::try_from(file.metadata().ok()?.len()).ok()?;
-    if remaining > max {
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len > max {
         return None;
     }
-    let mut hash = datafusion_common::hash_utils::QualityRandomState::with_seed(0).build_hasher();
-    hash.write_u64(remaining as u64);
-    let mut buffer = vec![0; remaining.min(SOURCE_BLOCK)];
-    while remaining > 0 {
-        let block = &mut buffer[..remaining.min(SOURCE_BLOCK)];
-        file.read_exact(block).ok()?;
-        hash.write(block);
-        remaining -= block.len();
+    if len == 0 {
+        return Some((file, source_fingerprint_bytes(&[])));
     }
-    Some((file, hash.finish()))
+    if len >= (256 << 10)
+        // SAFETY: Windows denies concurrent write handles while this read-only mapping lives.
+        && let Ok(map) = unsafe { memmap2::MmapOptions::new().map(&file) }
+    {
+        return Some((file, source_fingerprint_bytes(&map)));
+    }
+    let mut buf = vec![0; len];
+    file.read_exact(&mut buf).ok()?;
+    Some((file, source_fingerprint_bytes(&buf)))
 }
 
 #[cfg(not(windows))]
-fn verified_source(path: &Path, max: usize) -> Option<(io::Cursor<Vec<u8>>, u64)> {
-    // Without mandatory sharing, hold a snapshot so collision checks see the same bytes.
-    let bytes = lychee_core::read_bounded(path, max).ok()?;
-    let hash = source_hash(&bytes);
-    Some((io::Cursor::new(bytes), hash))
+fn verified_source(path: &Path, max: usize) -> Option<(File, u64)> {
+    use std::io::Read;
+    let mut file = File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len > max {
+        return None;
+    }
+    let mut buf = vec![0; len];
+    file.read_exact(&mut buf).ok()?;
+    Some((file, source_fingerprint_bytes(&buf)))
+}
+
+type IndexCache = Mutex<VecDeque<((PathBuf, u64), bytes::Bytes)>>;
+
+static OPEN_INDEX_CACHE: OnceLock<IndexCache> = OnceLock::new();
+
+fn cached_open_index(path: &Path, digest: u64, max: usize) -> Option<bytes::Bytes> {
+    let cache = OPEN_INDEX_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(4)));
+    let key = (path.to_path_buf(), digest);
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, bytes)) = guard.iter().find(|(k, _)| *k == key) {
+            return Some(bytes.clone());
+        }
+    }
+    let map = open_index(path, max)?;
+    // Verify both the source fingerprint at bytes[8..16] and the full trailing 32-byte BLAKE3
+    // integrity trailer before pinning the mmap in RAM, so a corrupted or stale index is rejected.
+    if map.len() < 48 || map.get(8..16) != Some(digest.to_le_bytes().as_slice()) {
+        return None;
+    }
+    let payload_len = map.len() - 32;
+    if parallel_blake3(&map[..payload_len]).as_bytes() != &map[payload_len..] {
+        return None;
+    }
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|(k, _)| k.0 != key.0);
+    while guard.len() >= 4 {
+        guard.pop_back();
+    }
+    guard.push_front((key, map.clone()));
+    Some(map)
+}
+
+/// Drop all in-process cached listfile index mappings (called before cache deletion/pruning).
+pub fn clear_in_process_caches() {
+    if let Some(cache) = OPEN_INDEX_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 fn word(row: &[u8], at: usize) -> Option<u32> {
@@ -343,30 +404,40 @@ fn suffix(path: &str) -> Option<&str> {
         .map(|(_, ext)| ext)
 }
 
-// Each group records which four-byte sequences occur in its paths. Hash collisions
+// Each group records which 4-byte and 2-byte sequences occur in its paths. Hash collisions
 // merely make the exact substring check visit an extra group.
 const GROUP_ROWS: usize = 256;
 const FILTER_BYTES: usize = 1024;
+const BIGRAM_BYTES: usize = 128;
+const SELECTIVE_EXT_LIMIT: usize = 65_536;
 
 fn gram_bit(gram: &[u8; 4]) -> (usize, u8) {
     let bit = (u32::from_le_bytes(*gram).wrapping_mul(0x9e37_79b9) >> 19) as usize;
     (bit / 8, 1 << (bit % 8))
 }
 
-// ID-ordered (id, path offset) rows, two (hash, row) posting lists, then
-// NUL-terminated canonical paths in row order for contiguous substring search.
+fn bigram_bit(gram: &[u8; 2]) -> (usize, u8) {
+    let bit = ((u32::from(u16::from_le_bytes(*gram)).wrapping_mul(0x9e37_79b9)) >> 22) as usize;
+    (bit / 8, 1 << (bit % 8))
+}
+
+// ID-ordered (id, path offset) rows, two (hash, row) posting lists, 4-gram and 2-gram filters,
+// then NUL-terminated canonical paths in row order for contiguous substring search.
 struct SearchIndex<'a> {
     rows: &'a [[u8; 8]],
     paths: &'a [[u8; 12]],
     extensions: &'a [[u8; 12]],
     filters: &'a [[u8; FILTER_BYTES]],
+    bigrams: &'a [[u8; BIGRAM_BYTES]],
     strings: &'a [u8],
 }
 
 impl<'a> SearchIndex<'a> {
     fn open(bytes: &'a [u8], source: u64) -> Option<Self> {
+        let payload_len = bytes.len().checked_sub(32)?;
+        let bytes = &bytes[..payload_len];
         let bytes = bytes
-            .strip_prefix(b"LYCLST03")?
+            .strip_prefix(b"LYCLST05")?
             .strip_prefix(source.to_le_bytes().as_slice())?;
         let count = word(bytes, 0)? as usize;
         let extensions = word(bytes, 4)? as usize;
@@ -375,8 +446,13 @@ impl<'a> SearchIndex<'a> {
         let rows = body.split_off(..count.checked_mul(8)?)?.as_chunks().0;
         let paths = body.split_off(..count.checked_mul(12)?)?.as_chunks().0;
         let extensions = body.split_off(..extensions.checked_mul(12)?)?.as_chunks().0;
+        let groups = count.div_ceil(GROUP_ROWS);
         let filters = body
-            .split_off(..count.div_ceil(GROUP_ROWS).checked_mul(FILTER_BYTES)?)?
+            .split_off(..groups.checked_mul(FILTER_BYTES)?)?
+            .as_chunks()
+            .0;
+        let bigrams = body
+            .split_off(..groups.checked_mul(BIGRAM_BYTES)?)?
             .as_chunks()
             .0;
         (body.len() == pool_len).then_some(Self {
@@ -384,6 +460,7 @@ impl<'a> SearchIndex<'a> {
             paths,
             extensions,
             filters,
+            bigrams,
             strings: body,
         })
     }
@@ -401,17 +478,24 @@ impl<'a> SearchIndex<'a> {
             truncated: false,
         };
         let offset = |row: &[u8; 8]| u32::from_le_bytes([row[4], row[5], row[6], row[7]]) as usize;
+        let finder = (!needle.is_empty()).then(|| memchr::memmem::Finder::new(needle.as_bytes()));
         let mut visit = |i: usize| {
             let row = self.rows.get(i)?;
             let start = offset(row);
             let end = self.rows.get(i + 1).map_or(self.strings.len(), offset);
-            let name =
-                std::str::from_utf8(self.strings.get(start..end)?.strip_suffix(&[0])?).ok()?;
+            let name_bytes = self.strings.get(start..end)?.strip_suffix(&[0])?;
             let id = word(row, 0)?;
-            if query.file_id.is_none_or(|wanted| wanted == id)
-                && path.as_deref().is_none_or(|p| name == p)
+            if query.file_id.is_some_and(|wanted| wanted != id) {
+                return Some(true);
+            }
+            if let Some(ref f) = finder
+                && f.find(name_bytes).is_none()
+            {
+                return Some(true);
+            }
+            let name = std::str::from_utf8(name_bytes).ok()?;
+            if path.as_deref().is_none_or(|p| name == p)
                 && ext.as_deref().is_none_or(|e| suffix(name) == Some(e))
-                && name.contains(&needle)
             {
                 if matches.entries.len() == query.limit {
                     matches.truncated = true;
@@ -431,12 +515,18 @@ impl<'a> SearchIndex<'a> {
                     break;
                 }
             }
-        } else if let Some((key, index)) = path.as_ref().map(|s| (s, self.paths)).or_else(|| {
-            ext.as_ref()
-                .filter(|_| needle.is_empty())
-                .map(|s| (s, self.extensions))
-        }) {
-            for posting in postings(index, fingerprint(key.as_bytes())) {
+        } else if let Some(p) = path.as_ref() {
+            for posting in postings(self.paths, fingerprint(p.as_bytes())) {
+                if !visit(word(posting, 8)? as usize)? {
+                    break;
+                }
+            }
+        } else if let Some(e) = ext.as_ref()
+            && (needle.is_empty()
+                || postings(self.extensions, fingerprint(e.as_bytes())).len()
+                    <= SELECTIVE_EXT_LIMIT)
+        {
+            for posting in postings(self.extensions, fingerprint(e.as_bytes())) {
                 if !visit(word(posting, 8)? as usize)? {
                     break;
                 }
@@ -448,26 +538,43 @@ impl<'a> SearchIndex<'a> {
                 }
             }
         } else if !needle.contains('\0') {
-            let mut bits: Vec<_> = needle
-                .as_bytes()
-                .array_windows::<4>()
-                .step_by(needle.len().div_ceil(32).max(1))
-                .map(gram_bit)
-                .collect();
-            bits.sort_unstable();
-            bits.dedup();
-            for (group, filter) in self.filters.iter().enumerate() {
-                if bits.iter().any(|&(at, mask)| filter[at] & mask == 0) {
-                    continue;
+            let finder = finder.as_ref()?;
+            let needle_bytes = needle.as_bytes();
+            let mut quad_bits: Vec<(usize, u8)> = Vec::new();
+            let mut bi_bits: Vec<(usize, u8)> = Vec::new();
+            if needle_bytes.len() >= 4 {
+                quad_bits = needle_bytes
+                    .array_windows::<4>()
+                    .step_by(needle_bytes.len().div_ceil(32).max(1))
+                    .map(gram_bit)
+                    .collect();
+                quad_bits.sort_unstable();
+                quad_bits.dedup();
+            } else if needle_bytes.len() >= 2 {
+                bi_bits = needle_bytes.array_windows::<2>().map(bigram_bit).collect();
+                bi_bits.sort_unstable();
+                bi_bits.dedup();
+            }
+            for group in 0..self.filters.len() {
+                if !quad_bits.is_empty() {
+                    let filter = &self.filters[group];
+                    if quad_bits.iter().any(|&(at, mask)| filter[at] & mask == 0) {
+                        continue;
+                    }
+                } else if !bi_bits.is_empty() {
+                    let filter = &self.bigrams[group];
+                    if bi_bits.iter().any(|&(at, mask)| filter[at] & mask == 0) {
+                        continue;
+                    }
                 }
                 let first = group * GROUP_ROWS;
                 let end_row = (first + GROUP_ROWS).min(self.rows.len());
                 let rows = &self.rows[first..end_row];
                 let start = offset(rows.first()?);
                 let end = self.rows.get(end_row).map_or(self.strings.len(), offset);
-                let block = std::str::from_utf8(self.strings.get(start..end)?).ok()?;
+                let block = self.strings.get(start..end)?;
                 let mut pos = 0;
-                while let Some(found) = block.get(pos..)?.find(&needle) {
+                while let Some(found) = finder.find(block.get(pos..)?) {
                     let i = rows
                         .partition_point(|row| offset(row) <= start + pos + found)
                         .checked_sub(1)?;
@@ -490,19 +597,21 @@ struct SearchIndexBuilder {
     rows: Vec<u8>,
     strings: Vec<u8>,
     filters: Vec<[u8; FILTER_BYTES]>,
+    bigrams: Vec<[u8; BIGRAM_BYTES]>,
     paths: Vec<(u64, u32)>,
     extensions: Vec<(u64, u32)>,
 }
 
 impl SearchIndexBuilder {
     fn new(source: u64) -> Self {
-        let mut rows = b"LYCLST03".to_vec();
+        let mut rows = b"LYCLST05".to_vec();
         rows.extend_from_slice(&source.to_le_bytes());
         rows.extend_from_slice(&[0; 12]);
         Self {
             rows,
             strings: Vec::new(),
             filters: Vec::new(),
+            bigrams: Vec::new(),
             paths: Vec::new(),
             extensions: Vec::new(),
         }
@@ -524,11 +633,17 @@ impl SearchIndexBuilder {
         let name = &self.strings[start..];
         if self.paths.len().is_multiple_of(GROUP_ROWS) {
             self.filters.push([0; FILTER_BYTES]);
+            self.bigrams.push([0; BIGRAM_BYTES]);
         }
         let filter = self.filters.last_mut()?;
         for gram in name.array_windows::<4>() {
             let (at, mask) = gram_bit(gram);
             filter[at] |= mask;
+        }
+        let bigram = self.bigrams.last_mut()?;
+        for gram in name.array_windows::<2>() {
+            let (at, mask) = bigram_bit(gram);
+            bigram[at] |= mask;
         }
         self.paths.push((fingerprint(name), i));
         if let Some(dot) = name.iter().rposition(|b| matches!(b, b'.' | b'/'))
@@ -544,12 +659,19 @@ impl SearchIndexBuilder {
         self.rows[16..20].copy_from_slice(&(self.paths.len() as u32).to_le_bytes());
         self.rows[20..24].copy_from_slice(&(self.extensions.len() as u32).to_le_bytes());
         self.rows[24..28].copy_from_slice(&(self.strings.len() as u32).to_le_bytes());
-        self.rows
-            .reserve(self.paths.len() * 12 + self.extensions.len() * 12 + self.strings.len());
+        self.rows.reserve(
+            self.paths.len() * 12
+                + self.extensions.len() * 12
+                + self.filters.len() * (FILTER_BYTES + BIGRAM_BYTES)
+                + self.strings.len(),
+        );
         write_postings(&mut self.rows, &mut self.paths);
         write_postings(&mut self.rows, &mut self.extensions);
         self.rows.extend_from_slice(self.filters.as_flattened());
+        self.rows.extend_from_slice(self.bigrams.as_flattened());
         self.rows.extend_from_slice(&self.strings);
+        let checksum = parallel_blake3(&self.rows);
+        self.rows.extend_from_slice(checksum.as_bytes());
         self.rows
     }
 
@@ -589,18 +711,19 @@ pub fn search_listfile(
     query: &listfile::Query,
 ) -> Result<listfile::Matches> {
     let limits = listfile::Limits::default();
-    let cache = cache_dir.and_then(|dir| index_path(dir, source, "search"));
+    let cache = cache_dir.and_then(|dir| index_path(dir, source, "search-v5"));
     if let Some(path) = &cache
         && format != listfile::Format::WowexportBinary
-        && let Ok(size) =
-            fs::metadata(source).and_then(|m| usize::try_from(m.len()).map_err(io::Error::other))
-        && let Some(map) = open_index(
+        && let Ok(meta) = fs::metadata(source)
+        && let Ok(size) = usize::try_from(meta.len())
+        && let Some((_source, digest)) = verified_source(source, limits.bytes)
+        && let Some(map) = cached_open_index(
             path,
+            digest,
             size.min(limits.bytes)
                 .saturating_mul(16)
-                .saturating_add(28 + FILTER_BYTES),
+                .saturating_add(60 + FILTER_BYTES + BIGRAM_BYTES),
         )
-        && let Some((_source, digest)) = verified_source(source, limits.bytes)
         && let Some(index) = SearchIndex::open(&map, digest)
         && let Some(matches) = index.search(query)
     {
@@ -610,7 +733,7 @@ pub fn search_listfile(
     let Some(path) = cache.filter(|_| format != listfile::Format::WowexportBinary) else {
         return Ok(listfile::Listfile::parse_text(format, &bytes, &limits)?.search(query));
     };
-    let digest = source_hash(&bytes);
+    let digest = source_fingerprint_bytes(&bytes);
     if let Some(encoded) = SearchIndexBuilder::sorted_text(&bytes, &limits, digest)
         && let Some(matches) =
             SearchIndex::open(&encoded, digest).and_then(|index| index.search(query))
@@ -632,6 +755,83 @@ pub fn search_listfile(
         }
     }
     cache_index(&path, &builder.finish());
+    Ok(matches)
+}
+
+/// Search a `wow.export` binary listfile directory using a cached `LYCLST05` index when available.
+pub fn search_listfile_binary(
+    cache_dir: Option<&Path>,
+    dir_path: &Path,
+    query: &listfile::Query,
+) -> Result<listfile::Matches> {
+    let limits = listfile::Limits::default();
+    let mut total_size = 0usize;
+    let mut digest_hasher = blake3::Hasher::new();
+    let mut all_verified = true;
+    for name in listfile::Listfile::binary_components() {
+        let comp = dir_path.join(name);
+        if let Ok(meta) = fs::metadata(&comp)
+            && let Ok(sz) = usize::try_from(meta.len())
+            && let Some((_, d)) = verified_source(&comp, limits.bytes.saturating_sub(total_size))
+        {
+            total_size = total_size.saturating_add(sz);
+            digest_hasher.update(name.as_bytes());
+            digest_hasher.update(&d.to_le_bytes());
+        } else {
+            all_verified = false;
+            break;
+        }
+    }
+    let digest = u64::from_le_bytes(digest_hasher.finalize().as_bytes()[..8].try_into().unwrap());
+    let cache = cache_dir.and_then(|dir| index_path(dir, dir_path, "search-bin-v5"));
+    if all_verified
+        && let Some(path) = &cache
+        && let Some(map) = cached_open_index(
+            path,
+            digest,
+            total_size
+                .min(limits.bytes)
+                .saturating_mul(16)
+                .saturating_add(60 + FILTER_BYTES + BIGRAM_BYTES),
+        )
+        && let Some(index) = SearchIndex::open(&map, digest)
+        && let Some(matches) = index.search(query)
+    {
+        return Ok(matches);
+    }
+
+    let mut remaining = limits.bytes;
+    let mut components = BTreeMap::new();
+    let mut built_hasher = blake3::Hasher::new();
+    for name in listfile::Listfile::binary_components() {
+        let bytes = lychee_core::read_bounded(&dir_path.join(name), remaining)?;
+        remaining -= bytes.len();
+        built_hasher.update(name.as_bytes());
+        built_hasher.update(&source_fingerprint_bytes(&bytes).to_le_bytes());
+        components.insert(name.to_owned(), bytes);
+    }
+    let built_digest =
+        u64::from_le_bytes(built_hasher.finalize().as_bytes()[..8].try_into().unwrap());
+    let borrowed = components
+        .iter()
+        .map(|(name, bytes)| (name.clone(), bytes.as_slice()))
+        .collect();
+    let list = listfile::Listfile::parse_binary(&borrowed, &limits)?;
+    let matches = list.search(query);
+    if let Some(path) = cache {
+        let rows = list.search(&listfile::Query {
+            limit: usize::MAX,
+            ..Default::default()
+        });
+        drop(list);
+        let mut builder = SearchIndexBuilder::new(built_digest);
+        for row in rows.entries {
+            if builder.push(row.id, &row.path).is_none() {
+                return Ok(matches);
+            }
+        }
+        cache_index(&path, &builder.finish());
+    }
     Ok(matches)
 }
 
@@ -711,14 +911,20 @@ pub fn lookup_db2_file_id(
 // For assets, offsets point into the original CSV: a hash collision is checked
 // against the actual path and duplicate paths keep their first source occurrence.
 fn indexed_casc_id(cache_dir: &Path, source: &Path, target: &str) -> Option<Option<u32>> {
-    let path = index_path(cache_dir, source, "casc-path")?;
+    let path = index_path(cache_dir, source, "casc-path-v5")?;
     let limit = listfile::Limits::default().bytes;
-    let size = usize::try_from(fs::metadata(source).ok()?.len()).ok()?;
+    let meta = fs::metadata(source).ok()?;
+    let size = usize::try_from(meta.len()).ok()?;
     let key = fingerprint(target.as_bytes());
-    if let Some(map) = open_index(&path, size.min(limit).saturating_mul(4).saturating_add(16))
-        && let Some((file, digest)) = verified_source(source, limit)
-        && let Some(body) = map
-            .strip_prefix(b"LYCPTH03")
+    if let Some((file, digest)) = verified_source(source, limit)
+        && let Some(map) = cached_open_index(
+            &path,
+            digest,
+            size.min(limit).saturating_mul(4).saturating_add(48),
+        )
+        && let Some(payload) = map.get(..map.len().saturating_sub(32))
+        && let Some(body) = payload
+            .strip_prefix(b"LYCPTH05")
             .and_then(|b| b.strip_prefix(digest.to_le_bytes().as_slice()))
         && let (rows, []) = body.as_chunks::<12>()
     {
@@ -738,7 +944,7 @@ fn indexed_casc_id(cache_dir: &Path, source: &Path, target: &str) -> Option<Opti
         return Some(None);
     }
     let bytes = lychee_core::read_bounded(source, limit).ok()?;
-    let digest = source_hash(&bytes);
+    let digest = source_fingerprint_bytes(&bytes);
     let text = std::str::from_utf8(&bytes).ok()?;
     let mut entries = Vec::new();
     let mut found = None;
@@ -752,9 +958,11 @@ fn indexed_casc_id(cache_dir: &Path, source: &Path, target: &str) -> Option<Opti
         }
         offset += line.len();
     }
-    let mut index = b"LYCPTH03".to_vec();
+    let mut index = b"LYCPTH05".to_vec();
     index.extend_from_slice(&digest.to_le_bytes());
     write_postings(&mut index, &mut entries);
+    let checksum = parallel_blake3(&index);
+    index.extend_from_slice(checksum.as_bytes());
     cache_index(&path, &index);
     Some(found)
 }
@@ -840,6 +1048,11 @@ pub async fn ensure_dbd(
         && let Some(found) = cached
     {
         return Ok(found);
+    }
+    if lychee_core::is_offline() {
+        return Err(Error::Missing(
+            "offline cache entry (LYCHEEDEV_OFFLINE)".into(),
+        ));
     }
 
     fs::create_dir_all(&dir)?;
@@ -1075,10 +1288,12 @@ pub async fn load_local_global_strings(
         .filter(|name| lua_identifier(name))
         .map(str::to_owned)
         .collect();
-    fs::create_dir_all(&dir)?;
-    replace_output(&path, |writer| {
-        names.iter().try_for_each(|name| writeln!(writer, "{name}"))
-    })?;
+    if !lychee_core::is_read_only_mode() {
+        fs::create_dir_all(&dir)?;
+        replace_output(&path, |writer| {
+            names.iter().try_for_each(|name| writeln!(writer, "{name}"))
+        })?;
+    }
     Ok(names)
 }
 

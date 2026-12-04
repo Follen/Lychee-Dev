@@ -22,6 +22,7 @@ mod windows;
 pub use windows::WindowsProcessMemory;
 
 const PAGE: u64 = 4096;
+const SCAN_CHUNK: usize = 2 * 1024 * 1024;
 const TEXT_LIMIT: u64 = 128 * 1024 * 1024;
 const HEADER_LIMIT: u64 = 1024 * 1024;
 const MAX_ROOTS: usize = 256;
@@ -223,8 +224,28 @@ fn scan(memory: &dyn MemoryReader, base: u64, size: u64) -> io::Result<Scan> {
         })
         .collect();
     let overlap = patterns.iter().map(Vec::len).max().unwrap_or(1) - 1;
-    let mut data = Vec::with_capacity(PAGE as usize + overlap);
-    let mut page = [0; PAGE as usize];
+    // Longest fixed literal sub-slices for SIMD pre-filtering:
+    // Pattern 0 at offset 14: 48 8b cf 44 8b 05
+    // Patterns 1 & 2 at offset 29: 48 8b cb 44 8b 40 08 e8
+    const ANCHOR_0_OFFSET: usize = 14;
+    const ANCHOR_0: &[u8] = &[0x48, 0x8b, 0xcf, 0x44, 0x8b, 0x05];
+    const ANCHOR_12_OFFSET: usize = 29;
+    const ANCHOR_12: &[u8] = &[0x48, 0x8b, 0xcb, 0x44, 0x8b, 0x40, 0x08, 0xe8];
+    debug_assert!(
+        ANCHOR_0
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| patterns[0][ANCHOR_0_OFFSET + i] == Some(b))
+    );
+    debug_assert!(ANCHOR_12.iter().enumerate().all(|(i, &b)| {
+        patterns[1][ANCHOR_12_OFFSET + i] == Some(b) && patterns[2][ANCHOR_12_OFFSET + i] == Some(b)
+    }));
+    let finder0 = memchr::memmem::Finder::new(ANCHOR_0);
+    let finder12 = memchr::memmem::Finder::new(ANCHOR_12);
+    let chunk_cap = ((text.end - text.start) as usize).min(SCAN_CHUNK);
+    let mut data = Vec::with_capacity(chunk_cap + overlap);
+    let mut chunk = vec![0u8; chunk_cap];
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
     let mut at = text.start;
     let mut roots = BTreeMap::new();
     let mut evidence = ScanEvidence {
@@ -247,12 +268,13 @@ fn scan(memory: &dyn MemoryReader, base: u64, size: u64) -> io::Result<Scan> {
             break;
         }
         reads += 1;
-        let end = at + (text.end - at).min(PAGE - at % PAGE);
-        let count = match memory.read(at, &mut page[..(end - at) as usize]) {
-            Ok(count) if count <= (end - at) as usize => count,
+        let want = (text.end - at).min(chunk.len() as u64) as usize;
+        let count = match memory.read(at, &mut chunk[..want]) {
+            Ok(count) if count <= want => count,
             _ => 0,
         };
         if count == 0 {
+            let end = at + (text.end - at).min(PAGE - at % PAGE);
             evidence.scan_complete = false;
             if let Some(last) = evidence.gaps.last_mut().filter(|last| last.end == at) {
                 last.end = end;
@@ -266,47 +288,61 @@ fn scan(memory: &dyn MemoryReader, base: u64, size: u64) -> io::Result<Scan> {
             continue;
         }
         let previous = data.len();
-        data.extend_from_slice(&page[..count]);
-        for index in memchr::memchr_iter(0x48, &data) {
-            for pattern in &patterns {
-                let end = index + pattern.len();
-                if end <= previous || end > data.len() {
-                    continue;
-                }
-                let code = &data[index..end];
-                if !code
-                    .iter()
-                    .zip(pattern)
-                    .all(|(b, p)| p.is_none_or(|want| want == *b))
-                {
-                    continue;
-                }
-                evidence.pattern_matches += 1;
-                let address = at - previous as u64 + index as u64;
-                let rip = i64::from(i32::from_le_bytes([code[3], code[4], code[5], code[6]]));
-                let Some(root) = (address + 7).checked_add_signed(rip).filter(|root| {
-                    root % 8 == 0
-                        && sections.iter().any(|s| {
-                            s.flags & (EXEC | READ | WRITE) == (READ | WRITE)
-                                && *root >= s.addresses.start
-                                && root
-                                    .checked_add(8)
-                                    .is_some_and(|last| last <= s.addresses.end)
-                        })
-                }) else {
-                    evidence.rejected_matches += 1;
-                    continue;
-                };
-                if roots.len() == MAX_ROOTS && !roots.contains_key(&root) {
-                    evidence.candidate_limit_reached = true;
-                    evidence.scan_complete = false;
-                    continue;
-                }
-                roots.entry(root).or_insert_with(|| Anchor {
-                    address,
-                    bytes: code.to_vec(),
-                });
+        data.extend_from_slice(&chunk[..count]);
+        candidates.clear();
+        for pos in finder0.find_iter(&data) {
+            if let Some(index) = pos.checked_sub(ANCHOR_0_OFFSET) {
+                candidates.push((index, 0));
             }
+        }
+        for pos in finder12.find_iter(&data) {
+            if let Some(index) = pos.checked_sub(ANCHOR_12_OFFSET) {
+                candidates.push((index, 1));
+                candidates.push((index, 2));
+            }
+        }
+        if candidates.len() > 1 {
+            candidates.sort_unstable();
+        }
+        for &(index, pat_idx) in &candidates {
+            let pattern = &patterns[pat_idx];
+            let end = index + pattern.len();
+            if end <= previous || end > data.len() {
+                continue;
+            }
+            let code = &data[index..end];
+            if !code
+                .iter()
+                .zip(pattern)
+                .all(|(b, p)| p.is_none_or(|want| want == *b))
+            {
+                continue;
+            }
+            evidence.pattern_matches += 1;
+            let address = at - previous as u64 + index as u64;
+            let rip = i64::from(i32::from_le_bytes([code[3], code[4], code[5], code[6]]));
+            let Some(root) = (address + 7).checked_add_signed(rip).filter(|root| {
+                root % 8 == 0
+                    && sections.iter().any(|s| {
+                        s.flags & (EXEC | READ | WRITE) == (READ | WRITE)
+                            && *root >= s.addresses.start
+                            && root
+                                .checked_add(8)
+                                .is_some_and(|last| last <= s.addresses.end)
+                    })
+            }) else {
+                evidence.rejected_matches += 1;
+                continue;
+            };
+            if roots.len() == MAX_ROOTS && !roots.contains_key(&root) {
+                evidence.candidate_limit_reached = true;
+                evidence.scan_complete = false;
+                continue;
+            }
+            roots.entry(root).or_insert_with(|| Anchor {
+                address,
+                bytes: code.to_vec(),
+            });
         }
         if data.len() > overlap {
             let suffix = data.len() - overlap;

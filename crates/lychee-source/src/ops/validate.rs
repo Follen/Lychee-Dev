@@ -927,6 +927,9 @@ fn read_checked<T: serde::de::DeserializeOwned>(path: &Path, key: blake3::Hash) 
 }
 
 fn write_checked(path: &Path, key: blake3::Hash, value: &impl Serialize) {
+    if lychee_core::is_read_only_mode() {
+        return;
+    }
     let Ok(safe_path) = lychee_core::safe_cache_output_path(path) else {
         return;
     };
@@ -985,7 +988,7 @@ impl SnapshotEnvironment {
         if let Some(existing) = lookup(&mut entries) {
             return Ok(existing);
         }
-        entries.truncate(1);
+        entries.truncate(5);
         entries.push_front((key, Arc::clone(&env)));
         Ok(env)
     }

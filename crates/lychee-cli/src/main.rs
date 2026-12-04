@@ -53,14 +53,17 @@ macro_rules! commands {
 }
 
 mod cache;
+mod daemon;
 mod data;
 mod describe;
 mod error;
+mod hot_cache;
 mod live;
 #[cfg(feature = "publish")]
 mod publish;
 mod source;
 
+use std::cell::RefCell;
 use std::env;
 use std::ffi::OsString;
 use std::future::Future;
@@ -89,6 +92,9 @@ use describe::{Description, ProductOutput};
     disable_help_subcommand = true
 )]
 struct Cli {
+    /// Bypass the local background daemon and execute directly in-process.
+    #[arg(long, global = true)]
+    no_daemon: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -135,9 +141,94 @@ struct ProductsInput {
     resolve: Option<String>,
 }
 
+struct CapturedOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+thread_local! {
+    static OUTPUT_CAPTURE: RefCell<Option<CapturedOutput>> = const { RefCell::new(None) };
+}
+
 fn main() -> ProcessExitCode {
+    if env::var_os("LYCHEEDEV_DAEMON_SERVE").is_some() {
+        return ProcessExitCode::from(daemon::serve_forever().as_u8());
+    }
     let args: Vec<_> = env::args_os().collect();
-    let code = match Cli::try_parse_from(&args) {
+    if env::var("LYCHEEDEV_DAEMON_WAIT")
+        .ok()
+        .is_none_or(|v| v.trim() != "1")
+        && let Some(code) = fast_static_dispatch(&args)
+    {
+        return ProcessExitCode::from(code.as_u8());
+    }
+    if let Some(code) = daemon::try_proxy(&args) {
+        return ProcessExitCode::from(code.as_u8());
+    }
+    let code = dispatch_local(&args);
+    ProcessExitCode::from(code.as_u8())
+}
+
+pub(crate) fn dispatch_captured(args: &[OsString]) -> (ExitCode, Vec<u8>, Vec<u8>) {
+    OUTPUT_CAPTURE.with(|slot| {
+        *slot.borrow_mut() = Some(CapturedOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        });
+    });
+    let code = dispatch_local(args);
+    let captured = OUTPUT_CAPTURE
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or(CapturedOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        });
+    (code, captured.stdout, captured.stderr)
+}
+
+fn fast_static_dispatch(args: &[OsString]) -> Option<ExitCode> {
+    let mut filtered = Vec::with_capacity(args.len().saturating_sub(1));
+    for raw in args.get(1..)? {
+        let text = raw.to_str()?;
+        if text == "--no-daemon" {
+            continue;
+        }
+        filtered.push(text);
+    }
+    match filtered.as_slice() {
+        ["products"] => {
+            let bytes = hot_cache::products_catalog_json(|| {
+                let mut buf = Vec::with_capacity(2048);
+                let _ = serde_json::to_writer(
+                    &mut buf,
+                    &Envelope::success("products", ProductOutput::Catalog(ProductCatalog::ALL)),
+                );
+                buf.push(b'\n');
+                buf
+            });
+            Some(write_raw_stdout(bytes))
+        }
+        ["describe"] => {
+            let bytes = hot_cache::describe_catalog_json(|| {
+                let mut buf = Vec::with_capacity(8192);
+                let _ = serde_json::to_writer(
+                    &mut buf,
+                    &Envelope::success("describe", Description::Catalog(describe::catalog())),
+                );
+                buf.push(b'\n');
+                buf
+            });
+            Some(write_raw_stdout(bytes))
+        }
+        _ => None,
+    }
+}
+
+fn dispatch_local(args: &[OsString]) -> ExitCode {
+    if let Some(code) = fast_static_dispatch(args) {
+        return code;
+    }
+    match Cli::try_parse_from(args) {
         Ok(cli) => execute(cli.command),
         Err(error)
             if matches!(
@@ -151,23 +242,41 @@ fn main() -> ProcessExitCode {
             }
         }
         Err(error) => argument_failure(&args[1..], error),
-    };
-    ProcessExitCode::from(code.as_u8())
+    }
 }
 
 fn execute(command: Command) -> ExitCode {
     match command {
-        Command::Describe(input) if input.path.is_empty() => write_envelope(Envelope::success(
-            "describe",
-            Description::Catalog(describe::catalog()),
-        )),
+        Command::Describe(input) if input.path.is_empty() => {
+            let bytes = hot_cache::describe_catalog_json(|| {
+                let mut buf = Vec::with_capacity(8192);
+                let _ = serde_json::to_writer(
+                    &mut buf,
+                    &Envelope::success("describe", Description::Catalog(describe::catalog())),
+                );
+                buf.push(b'\n');
+                buf
+            });
+            write_raw_stdout(bytes)
+        }
         Command::Describe(input) => {
             let path = input.path.join(" ");
             match describe::find(&path) {
-                Some(contract) => write_envelope(Envelope::success(
-                    "describe",
-                    Description::Detail(contract.detail(input.full)),
-                )),
+                Some(contract) => {
+                    let bytes = hot_cache::describe_detail_json(&path, input.full, || {
+                        let mut buf = Vec::with_capacity(4096);
+                        let _ = serde_json::to_writer(
+                            &mut buf,
+                            &Envelope::success(
+                                "describe",
+                                Description::Detail(contract.detail(input.full)),
+                            ),
+                        );
+                        buf.push(b'\n');
+                        buf
+                    });
+                    write_raw_stdout(&bytes)
+                }
                 None => {
                     let paths = describe::paths();
                     fail(
@@ -179,10 +288,18 @@ fn execute(command: Command) -> ExitCode {
                 }
             }
         }
-        Command::Products(ProductsInput { resolve: None }) => write_envelope(Envelope::success(
-            "products",
-            ProductOutput::Catalog(ProductCatalog::ALL),
-        )),
+        Command::Products(ProductsInput { resolve: None }) => {
+            let bytes = hot_cache::products_catalog_json(|| {
+                let mut buf = Vec::with_capacity(2048);
+                let _ = serde_json::to_writer(
+                    &mut buf,
+                    &Envelope::success("products", ProductOutput::Catalog(ProductCatalog::ALL)),
+                );
+                buf.push(b'\n');
+                buf
+            });
+            write_raw_stdout(bytes)
+        }
         Command::Products(ProductsInput {
             resolve: Some(input),
         }) => match resolve_product(&input) {
@@ -252,7 +369,7 @@ fn respond<T: Serialize>(
                 message: error.message,
             });
             response.hints = error.hints;
-            match emit(io::stdout().lock(), &response) {
+            match emit_stdout(&response) {
                 Ok(()) => error.code,
                 Err(error) => output_failure(&error),
             }
@@ -451,16 +568,52 @@ fn suggestions(kind: &str, candidates: &[String]) -> Vec<String> {
 
 fn fail(command: &str, code: ExitCode, message: String, hints: Vec<String>) -> ExitCode {
     let response = Envelope::<()>::failure(command, code, message, hints);
-    match emit(io::stdout().lock(), &response) {
+    match emit_stdout(&response) {
         Ok(()) => code,
         Err(error) => output_failure(&error),
     }
 }
 
 fn write_envelope<T: serde::Serialize>(response: Envelope<T>) -> ExitCode {
-    match emit(io::stdout().lock(), &response) {
+    match emit_stdout(&response) {
         Ok(()) => ExitCode::Complete,
         Err(error) => output_failure(&error),
+    }
+}
+
+fn write_raw_stdout(bytes: &[u8]) -> ExitCode {
+    let written = OUTPUT_CAPTURE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(captured) = guard.as_mut() {
+            captured.stdout.extend_from_slice(bytes);
+            Some(Ok(()))
+        } else {
+            None
+        }
+    });
+    let result = written.unwrap_or_else(|| {
+        let mut out = io::stdout().lock();
+        out.write_all(bytes)?;
+        out.flush()
+    });
+    match result {
+        Ok(()) => ExitCode::Complete,
+        Err(error) => output_failure(&error),
+    }
+}
+
+fn emit_stdout(response: &impl serde::Serialize) -> io::Result<()> {
+    let captured = OUTPUT_CAPTURE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        guard.as_mut().map(|captured| {
+            serde_json::to_writer(&mut captured.stdout, response)?;
+            captured.stdout.push(b'\n');
+            Ok(())
+        })
+    });
+    match captured {
+        Some(res) => res,
+        None => emit(io::stdout().lock(), response),
     }
 }
 
@@ -477,6 +630,15 @@ fn output_failure(error: &io::Error) -> ExitCode {
         format!("could not write CLI output: {error}"),
         Vec::new(),
     );
-    let _ = emit(io::stderr().lock(), &response);
+    let captured = OUTPUT_CAPTURE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        guard.as_mut().map(|captured| {
+            let _ = serde_json::to_writer(&mut captured.stderr, &response);
+            captured.stderr.push(b'\n');
+        })
+    });
+    if captured.is_none() {
+        let _ = emit(io::stderr().lock(), &response);
+    }
     ExitCode::Internal
 }
