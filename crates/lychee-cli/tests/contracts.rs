@@ -137,6 +137,54 @@ fn skill_product_table_matches_catalog() {
 }
 
 #[test]
+fn addon_tocs_and_client_gate_align_with_product_catalog() {
+    let parse_toc_interfaces = |rel: &str| -> Vec<u32> {
+        let content = fs::read_to_string(root().join(rel)).unwrap();
+        let line = content
+            .lines()
+            .find(|line| line.starts_with("## Interface:"))
+            .unwrap_or_else(|| panic!("missing ## Interface in {rel}"));
+        line.trim_start_matches("## Interface:")
+            .split(',')
+            .map(|item| item.trim().parse::<u32>().unwrap())
+            .collect()
+    };
+    let addon_ifaces = parse_toc_interfaces("addon/Lychee Dev.toc");
+    let slot_ifaces = parse_toc_interfaces("crates/lychee-live/src/slot.toc.in");
+    assert_eq!(
+        addon_ifaces, slot_ifaces,
+        "addon/Lychee Dev.toc and slot.toc.in must declare identical ## Interface lists"
+    );
+    let gate = fs::read_to_string(root().join("addon/Core/ClientGate.lua")).unwrap();
+    for product in ProductCatalog::ALL.products {
+        let (min, max) = product.id.interface_range();
+        for &iface in product.interfaces {
+            assert!(
+                product.id.matches_interface(iface),
+                "{:?} interface {iface} outside range {min}..={max}",
+                product.id
+            );
+            assert!(
+                addon_ifaces.contains(&iface),
+                "{:?} interface {iface} missing from addon/Lychee Dev.toc",
+                product.id
+            );
+        }
+        let expected_band = format!("product = \"{}\"", product.id.as_str());
+        let line = gate
+            .lines()
+            .find(|line| line.contains(&expected_band))
+            .unwrap_or_else(|| panic!("missing {:?} in ClientGate.lua", product.id));
+        assert!(
+            line.contains(&format!("minInterface = {min}"))
+                && line.contains(&format!("maxInterface = {max}")),
+            "ClientGate.lua range mismatch for {:?}: {line}",
+            product.id
+        );
+    }
+}
+
+#[test]
 fn source_selectors_and_cdn_pins_are_described_like_cli_arguments() {
     use serde_json::json;
     for leaf in [

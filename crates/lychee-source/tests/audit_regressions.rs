@@ -3344,3 +3344,72 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
     assert_eq!(overridden.signatures[0].fields.len(), 1);
     assert_eq!(overridden.signatures[0].fields[0].name, "spellId");
 }
+
+#[test]
+fn validate_accepts_retail_120107_and_newer_snapshot_interfaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = snapshot(
+        dir.path(),
+        "retail-120108",
+        &[
+            (
+                "Interface/AddOns/Blizzard_SharedXML/Blizzard_SharedXML_Mainline.toc",
+                "## Interface: 120108\n",
+            ),
+            (
+                "Interface/AddOns/Blizzard_APIDocumentationGenerated/SpellDoc.lua",
+                r#"APIDocumentation:AddDocumentationTable({
+                    Namespace = "C_Spell",
+                    Functions = { { Name = "GetSpellInfo", Type = "Function" } },
+                })"#,
+            ),
+        ],
+    );
+    let check_interface = |declared: u32| {
+        let addon = AddonTree {
+            manifests: vec!["Sample/Sample.toc".into()],
+            files: [
+                (
+                    "Sample/Sample.toc".into(),
+                    format!("## Interface: {declared}\nCore.lua\n").into_bytes(),
+                ),
+                (
+                    "Sample/Core.lua".into(),
+                    b"local _ = C_Spell.GetSpellInfo\n".to_vec(),
+                ),
+            ]
+            .into(),
+            ..AddonTree::default()
+        };
+        validate(
+            &addon,
+            &index,
+            &ValidateTarget {
+                product: ProductId::Retail,
+                manifest: None,
+                interface: None,
+            },
+            &ValidateOptions::default(),
+        )
+        .unwrap()
+    };
+
+    for ok_interface in [120107, 120108] {
+        let report = check_interface(ok_interface);
+        assert!(
+            !report.issues.iter().any(|i| i.code == "interface-mismatch"),
+            "Retail interface {ok_interface} should be accepted: {:#?}",
+            report.issues
+        );
+    }
+
+    let classic_on_retail = check_interface(11509);
+    assert!(
+        classic_on_retail
+            .issues
+            .iter()
+            .any(|i| i.code == "interface-mismatch"),
+        "Classic interface 11509 must still be rejected on Retail: {:#?}",
+        classic_on_retail.issues
+    );
+}
