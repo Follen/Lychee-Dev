@@ -4,10 +4,31 @@ use std::fmt;
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Whether network access is disabled by the process environment.
-pub fn is_offline() -> bool {
+static READ_ONLY_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Enable or disable process-wide read-only mode (used by the resident local daemon).
+///
+/// While active, network fetches (`is_offline()`) and atomic file writes (`replace_output()`)
+/// are unconditionally refused.
+pub fn set_read_only_mode(enabled: bool) {
+    READ_ONLY_MODE.store(enabled, Ordering::Release);
+}
+
+/// Whether process-wide read-only mode is active.
+pub fn is_read_only_mode() -> bool {
+    READ_ONLY_MODE.load(Ordering::Acquire)
+}
+
+/// Whether network access is explicitly disabled by `LYCHEEDEV_OFFLINE`.
+pub fn is_env_offline() -> bool {
     env::var("LYCHEEDEV_OFFLINE").is_ok_and(|value| offline_value(&value))
+}
+
+/// Whether network access is disabled by read-only mode or the process environment.
+pub fn is_offline() -> bool {
+    is_read_only_mode() || is_env_offline()
 }
 
 fn offline_value(value: &str) -> bool {
@@ -497,6 +518,13 @@ pub fn replace_output<E: From<io::Error>>(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<&mut fs::File>) -> Result<(), E>,
 ) -> Result<(), E> {
+    if is_read_only_mode() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "file writes are disabled in read-only daemon mode",
+        )
+        .into());
+    }
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,

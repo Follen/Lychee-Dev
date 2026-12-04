@@ -934,14 +934,14 @@ fn collect_related_events(
         let scope_files: BTreeSet<u32> = example_scopes.iter().map(|(f, _, _)| *f).collect();
         // Preserve archive order because we stop at the first MAX_RELATED_EVENTS + 1 distinct names.
         let registrations = lookup.registrations(index);
-        let mut ids: Vec<_> = scope_files
+        let mut ids: Vec<u32> = scope_files
             .iter()
-            .flat_map(|&f| &registrations[f as usize])
+            .flat_map(|&f| registrations.for_file(f as usize))
             .copied()
             .collect();
         ids.sort_unstable();
         for id in ids {
-            let edge = &index.edges()[id];
+            let edge = &index.edges()[id as usize];
             let ev = edge.to.as_str();
             if ev.starts_with('<') || is_script_handler_name(ev) {
                 continue;

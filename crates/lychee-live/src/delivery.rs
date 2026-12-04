@@ -749,16 +749,10 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-fn check_directory(path: &Path) -> io::Result<bool> {
-    check_kind(path, true)
-}
-fn check_file(path: &Path) -> io::Result<bool> {
-    check_kind(path, false)
-}
-fn check_kind(path: &Path, directory: bool) -> io::Result<bool> {
+fn check_kind_meta(path: &Path, directory: bool) -> io::Result<Option<fs::Metadata>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     #[cfg(windows)]
@@ -769,14 +763,24 @@ fn check_kind(path: &Path, directory: bool) -> io::Result<bool> {
         }
     }
     if (directory && meta.is_dir()) || (!directory && meta.is_file()) {
-        Ok(true)
+        Ok(Some(meta))
     } else {
         Err(invalid("unexpected managed filesystem object"))
     }
 }
 
+fn check_directory(path: &Path) -> io::Result<bool> {
+    Ok(check_kind_meta(path, true)?.is_some())
+}
+fn check_file(path: &Path) -> io::Result<bool> {
+    Ok(check_kind_meta(path, false)?.is_some())
+}
+
 fn read_bounded(path: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
-    if !check_file(path)? {
+    let Some(meta) = check_kind_meta(path, false)? else {
+        return Ok(None);
+    };
+    if meta.len() > max as u64 {
         return Ok(None);
     }
     let file = match File::open(path) {
@@ -784,13 +788,26 @@ fn read_bounded(path: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max));
     file.take(max as u64 + 1).read_to_end(&mut bytes)?;
     Ok((bytes.len() <= max).then_some(bytes))
 }
 
 fn same_file(path: &Path, bytes: &[u8]) -> io::Result<bool> {
-    Ok(read_bounded(path, bytes.len())?.as_deref() == Some(bytes))
+    let Some(meta) = check_kind_meta(path, false)? else {
+        return Ok(false);
+    };
+    if meta.len() != bytes.len() as u64 {
+        return Ok(false);
+    }
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut actual = Vec::with_capacity(bytes.len());
+    file.take(bytes.len() as u64 + 1).read_to_end(&mut actual)?;
+    Ok(actual.as_slice() == bytes)
 }
 
 fn addon_directory(name: &str) -> bool {

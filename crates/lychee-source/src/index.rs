@@ -1,10 +1,13 @@
 //! A verified memory-mapped archive for one immutable source revision.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use fst::Map;
@@ -344,7 +347,7 @@ impl Snapshot {
             writer.write_all(&payload)?;
             writer.sync_all()?;
         }
-        let verified = SnapshotFile::open(&temporary.0)?;
+        let verified = SnapshotFile::open_full(&temporary.0)?;
         if verified.commit() != self.content.commit {
             return Err(invalid("snapshot revision failed verification"));
         }
@@ -955,6 +958,33 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     fs::hard_link(from, to)
 }
 
+// In-process only set of 256-bit BLAKE3 payload digests already structurally validated
+// by this exact process via full `rkyv::access` + row-bounds + FST verification.
+// Never persisted to disk, so external/temp files can never bypass structural validation.
+const VERIFIED_IN_PROCESS_MAX: usize = 64;
+
+fn verified_in_process() -> &'static Mutex<HashSet<[u8; 32]>> {
+    static VERIFIED: OnceLock<Mutex<HashSet<[u8; 32]>>> = OnceLock::new();
+    VERIFIED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn is_digest_verified_in_process(digest: blake3::Hash) -> bool {
+    verified_in_process()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(digest.as_bytes())
+}
+
+fn record_verified_in_process(digest: blake3::Hash) {
+    let mut set = verified_in_process()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if set.len() >= VERIFIED_IN_PROCESS_MAX && !set.contains(digest.as_bytes()) {
+        set.clear();
+    }
+    set.insert(*digest.as_bytes());
+}
+
 /// A read-only handle to a fully verified index.
 #[derive(Debug)]
 pub struct SnapshotFile {
@@ -969,6 +999,14 @@ impl SnapshotFile {
     /// # Errors
     /// Returns an error for corrupt, truncated, incompatible, or unavailable indexes.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_inner(path, false)
+    }
+
+    fn open_full(path: &Path) -> Result<Self> {
+        Self::open_inner(path, true)
+    }
+
+    fn open_inner(path: &Path, force_structural: bool) -> Result<Self> {
         let (map, backing) = map_snapshot(path)?;
         let header = map
             .get(..HEADER)
@@ -989,6 +1027,13 @@ impl SnapshotFile {
         if header[16..48] != digest.as_bytes()[..] {
             return Err(invalid("index digest mismatch"));
         }
+        if !force_structural && is_digest_verified_in_process(digest) {
+            return Ok(Self {
+                map,
+                digest,
+                _backing: backing,
+            });
+        }
         let content = rkyv::access::<ArchivedContent, ArchiveError>(payload)
             .map_err(|error| invalid(error.to_string()))?;
         let bad_symbol = |row: &ArchivedSymbolRow| {
@@ -1000,20 +1045,26 @@ impl SnapshotFile {
         };
         let bad_edge =
             |edge: &ArchivedEdgeRow| edge.file.to_native() as usize >= content.files.len();
-        let invalid_rows = if content.symbols.len().saturating_add(content.edges.len()) > 8192 {
-            content
-                .symbols
-                .par_iter()
-                .with_min_len(4096)
-                .any(bad_symbol)
-                || content.edges.par_iter().with_min_len(4096).any(bad_edge)
-        } else {
-            content.symbols.iter().any(bad_symbol) || content.edges.iter().any(bad_edge)
-        };
+        let (invalid_rows, fst_result) = rayon::join(
+            || {
+                if content.symbols.len().saturating_add(content.edges.len()) > 8192 {
+                    content
+                        .symbols
+                        .par_iter()
+                        .with_min_len(4096)
+                        .any(bad_symbol)
+                        || content.edges.par_iter().with_min_len(4096).any(bad_edge)
+                } else {
+                    content.symbols.iter().any(bad_symbol) || content.edges.iter().any(bad_edge)
+                }
+            },
+            || verify_symbol_map(content),
+        );
         if invalid_rows {
             return Err(invalid("index row refers outside archive"));
         }
-        verify_symbol_map(content)?;
+        fst_result?;
+        record_verified_in_process(digest);
         Ok(Self {
             map,
             digest,
@@ -1103,16 +1154,16 @@ impl SnapshotFile {
 #[cfg(windows)]
 fn map_snapshot(path: &Path) -> Result<(Mmap, File)> {
     use std::os::windows::fs::OpenOptionsExt;
-    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_READ_DELETE: u32 = 1 | 4;
     let file = OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(FILE_SHARE_READ_DELETE)
         .open(path)?;
     if file.metadata()?.len() < HEADER as u64 {
         return Err(invalid("truncated index header"));
     }
-    // SAFETY: The exclusive-to-read Windows share mode denies writes and deletes,
-    // including conflicting existing opens. The mapping keeps that restriction alive.
+    // SAFETY: Windows denies concurrent write handles for the lifetime of this
+    // read-only mapping. Atomic replacements leave the mapped file intact.
     let map = unsafe { memmap2::MmapOptions::new().map(&file)? };
     Ok((map, file))
 }

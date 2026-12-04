@@ -146,10 +146,24 @@ impl Storage {
             .get(offset / 8..)
             .ok_or(Error::Invalid("WDC sparse string offset"))?;
         for _ in 0..count {
-            let text = std::ffi::CStr::from_bytes_until_nul(bytes)
-                .map_err(|_| Error::Invalid("WDC sparse string"))?;
-            emit(text.to_bytes())?;
-            bytes = &bytes[text.to_bytes_with_nul().len()..];
+            let nul = memchr::memchr(0, bytes).ok_or(Error::Invalid("WDC sparse string"))?;
+            emit(&bytes[..nul])?;
+            bytes = &bytes[nul + 1..];
+        }
+        *tail = bytes;
+        Ok(())
+    }
+
+    fn skip_sparse_strings(&self, tail: &mut &[u8], offset: usize, count: usize) -> Result<()> {
+        if self.codec != 0 || !offset.is_multiple_of(8) {
+            return Err(Error::Invalid("WDC sparse string storage"));
+        }
+        let mut bytes = tail
+            .get(offset / 8..)
+            .ok_or(Error::Invalid("WDC sparse string offset"))?;
+        for _ in 0..count {
+            let nul = memchr::memchr(0, bytes).ok_or(Error::Invalid("WDC sparse string"))?;
+            bytes = &bytes[nul + 1..];
         }
         *tail = bytes;
         Ok(())
@@ -248,22 +262,38 @@ impl NumberReader<'_> {
 
 /// Extract up to 64 little-endian bits from one isolated record.
 pub fn bit_unpack(record: &[u8], offset: usize, width: usize) -> Result<u64> {
-    if width > 64
-        || offset
-            .checked_add(width)
-            .is_none_or(|end| end.div_ceil(8) > record.len())
-    {
+    if width > 64 {
         return Err(Error::Invalid("WDC packed field extent"));
     }
-    let (mut value, mut copied) = (0_u64, 0);
-    while copied < width {
-        let bit = offset + copied;
-        let shift = bit % 8;
-        let n = (8 - shift).min(width - copied);
-        value |= ((u64::from(record[bit / 8] >> shift)) & ((1_u64 << n) - 1)) << copied;
-        copied += n;
+    let Some(end_bit) = offset.checked_add(width) else {
+        return Err(Error::Invalid("WDC packed field extent"));
+    };
+    let end_byte = end_bit.div_ceil(8);
+    if end_byte > record.len() {
+        return Err(Error::Invalid("WDC packed field extent"));
     }
-    Ok(value)
+    if width == 0 {
+        return Ok(0);
+    }
+    let byte_off = offset >> 3;
+    let bit_shift = offset & 7;
+    let mask = if width == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << width) - 1
+    };
+    if let Some(chunk) = record.get(byte_off..byte_off + 8) {
+        let lo = u64::from_le_bytes(chunk.try_into().unwrap()) >> bit_shift;
+        if bit_shift + width <= 64 {
+            return Ok(lo & mask);
+        }
+        let hi = u64::from(record[byte_off + 8]) << (64 - bit_shift);
+        return Ok((lo | hi) & mask);
+    }
+    let mut buf = [0u8; 8];
+    let slice = &record[byte_off..end_byte];
+    buf[..slice.len()].copy_from_slice(slice);
+    Ok((u64::from_le_bytes(buf) >> bit_shift) & mask)
 }
 
 #[derive(Debug)]
@@ -1113,6 +1143,13 @@ impl Table {
         (!effective || self.overlay_ids.is_empty()).then_some(self.db.rows.len())
     }
 
+    /// Direct non-zero logical record IDs in scan order without JSON serialization.
+    pub(crate) fn nonzero_record_ids(&self, effective: bool) -> Vec<u64> {
+        self.selected(None, effective)
+            .filter_map(|(id, _)| (id != 0).then_some(id))
+            .collect()
+    }
+
     /// Materialize only the projected columns for the selected logical IDs and limit.
     pub fn scan(&self, scan: &Scan, effective: bool) -> Result<(RecordBatch, ScanStats)> {
         self.scan_impl(scan, effective, false)
@@ -1698,16 +1735,22 @@ impl<'a> BatchRows<'a> {
         columns: &mut [BatchColumn],
     ) -> Result<()> {
         let count = self.table.definition.fields[index].elements.unwrap_or(1);
+        if columns.is_empty() {
+            for ((_, row), tail) in self.rows.iter().zip(&mut self.tails) {
+                if matches!(row, Row::Base(_)) {
+                    store.skip_sparse_strings(tail, offset, count)?;
+                }
+            }
+            return Ok(());
+        }
         for ((id, row), tail) in self.rows.iter().zip(&mut self.tails) {
             match row {
                 Row::Base(_) => {
                     store.sparse_strings(tail, offset, count, |raw| {
-                        if !columns.is_empty() {
-                            let text = String::from_utf8_lossy(raw);
-                            for col in &mut *columns {
-                                col.scalar
-                                    .push(Cell::Text(Cow::Borrowed(&text)), self.budget)?;
-                            }
+                        let text = String::from_utf8_lossy(raw);
+                        for col in &mut *columns {
+                            col.scalar
+                                .push(Cell::Text(Cow::Borrowed(&text)), self.budget)?;
                         }
                         Ok(())
                     })?;

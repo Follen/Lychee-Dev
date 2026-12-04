@@ -9,12 +9,101 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fmt,
+    env, fmt,
     fs::{self, File},
     future::Future,
+    io::Write,
     path::{Path, PathBuf},
     str::FromStr,
+    sync::{Arc, Mutex},
 };
+
+const CASC_CACHE_DIR: &str = "lycheedev-casc-v2";
+const CASC_TABLE_CACHE_MIN_BYTES: usize = 1 << 20;
+const LYCENC_MAGIC: &[u8; 8] = b"LYCENC01";
+const LYCROOT_MAGIC: &[u8; 8] = b"LYCROOT2";
+
+fn casc_cache_disabled() -> bool {
+    env::var("LYCHEEDEV_NO_CASC_CACHE")
+        .ok()
+        .is_some_and(|v| v.trim() == "1")
+}
+
+fn casc_cache_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let base = env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    #[cfg(not(windows))]
+    let base = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })?;
+    let dir = base.join(CASC_CACHE_DIR);
+    if dir.exists() {
+        lychee_core::reject_symlink_or_reparse(&dir).ok()?;
+    } else if lychee_core::is_read_only_mode() {
+        return None;
+    } else {
+        fs::create_dir_all(&dir).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        lychee_core::reject_symlink_or_reparse(&dir).ok()?;
+    }
+    Some(dir)
+}
+
+fn parallel_blake3(bytes: &[u8]) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    if bytes.len() >= (256 << 10) {
+        hasher.update_rayon(bytes);
+    } else {
+        hasher.update(bytes);
+    }
+    hasher.finalize()
+}
+
+fn reject_if_existing(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => lychee_core::reject_symlink_or_reparse(path).map(|_| ()),
+    }
+}
+
+fn open_archive_read(path: &Path) -> std::io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Include FILE_SHARE_WRITE so pooled read handles never block Battle.net/WoW updates.
+        opts.share_mode(1 | 2 | 4);
+    }
+    opts.open(path)
+}
+
+fn open_shared_read(path: &Path) -> std::io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(1 | 4);
+    }
+    opts.open(path)
+}
+
+fn map_readonly_file(file: &File) -> std::io::Result<memmap2::Mmap> {
+    // SAFETY: Caller maps immutable local CASC files or atomically replaced cache files.
+    unsafe { memmap2::Mmap::map(file) }
+}
 
 /// A 128-bit CASC content key or encoding key.
 pub type Key = [u8; 16];
@@ -251,6 +340,7 @@ pub struct Local {
     root: PathBuf,
     info: BuildInfo,
     indices: BTreeMap<u8, Index>,
+    open_archives: Mutex<Vec<(u64, Arc<File>, u64)>>,
 }
 
 #[derive(Debug)]
@@ -321,6 +411,7 @@ impl Local {
             root,
             info,
             indices,
+            open_archives: Mutex::new(Vec::new()),
         })
     }
 
@@ -400,18 +491,42 @@ impl Local {
             .unwrap_or_else(|| Error::Missing(format!("local encoding key {}", hex_string(&key)))))
     }
 
-    fn read_span(&self, archive: u64, offset: u64, size: usize, key: Key) -> Result<Bytes> {
-        let mut file = File::open(
-            self.root
+    fn open_archive(&self, archive: u64) -> Result<(Arc<File>, u64)> {
+        #[cfg(any(windows, unix))]
+        {
+            if let Ok(guard) = self.open_archives.lock()
+                && let Some((_, file, len)) = guard.iter().find(|(id, _, _)| *id == archive)
+            {
+                return Ok((Arc::clone(file), *len));
+            }
+        }
+        let file = open_archive_read(
+            &self
+                .root
                 .join("Data/data")
                 .join(format!("data.{archive:03}")),
         )?;
         let len = file.metadata()?.len();
+        let shared = Arc::new(file);
+        #[cfg(any(windows, unix))]
+        if let Ok(mut guard) = self.open_archives.lock()
+            && !guard.iter().any(|(id, _, _)| *id == archive)
+        {
+            if guard.len() >= 16 {
+                guard.remove(0);
+            }
+            guard.push((archive, Arc::clone(&shared), len));
+        }
+        Ok((shared, len))
+    }
+
+    fn read_span(&self, archive: u64, offset: u64, size: usize, key: Key) -> Result<Bytes> {
+        let (file, len) = self.open_archive(archive)?;
         if size as u64 > len.saturating_sub(offset) {
             return Err(Error::Invalid("local CASC archive extent"));
         }
         let mut bytes = vec![0; size - 30];
-        read_exact_at(&mut file, &mut bytes, offset + 30)?;
+        read_exact_at(&file, &mut bytes, offset + 30)?;
         if blte::encoding_key(&bytes)? != key {
             return Err(Error::Invalid("local BLTE encoding key"));
         }
@@ -430,7 +545,7 @@ impl ByteSource for Local {
     }
 }
 
-fn read_exact_at(file: &mut File, mut buffer: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+fn read_exact_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> std::io::Result<()> {
     while !buffer.is_empty() {
         #[cfg(windows)]
         let result = std::os::windows::fs::FileExt::seek_read(file, buffer, offset);
@@ -439,8 +554,9 @@ fn read_exact_at(file: &mut File, mut buffer: &mut [u8], mut offset: u64) -> std
         #[cfg(not(any(windows, unix)))]
         let result = {
             use std::io::{Read, Seek, SeekFrom};
-            file.seek(SeekFrom::Start(offset))?;
-            file.read(buffer)
+            let mut f = file.try_clone()?;
+            f.seek(SeekFrom::Start(offset))?;
+            f.read(buffer)
         };
         match result {
             Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
@@ -530,10 +646,11 @@ fn default_locale_from_build_info(region: &str, tags: &str) -> Option<Locale> {
 }
 
 impl Index {
-    fn parse(mut bytes: Vec<u8>, bucket: u8) -> Result<Self> {
-        let header = bytes
-            .get(..40)
-            .ok_or(Error::Invalid("local CASC index header"))?;
+    fn validate_header(
+        header: &[u8],
+        bucket: u8,
+        total_len: usize,
+    ) -> Result<(u8, std::ops::Range<usize>)> {
         let meta = &header[8..24];
         if u32(header, 0)? != 16
             || u16(meta, 0)? != 7
@@ -547,8 +664,19 @@ impl Index {
             return Err(Error::Invalid("local CASC index header checksum"));
         }
         let segment_bits = meta[7];
+        let span = range(40, u32(header, 32)? as usize, total_len)?;
+        if !span.len().is_multiple_of(18) {
+            return Err(Error::Invalid("local CASC index directory"));
+        }
+        Ok((segment_bits, span))
+    }
+
+    fn parse(mut bytes: Vec<u8>, bucket: u8) -> Result<Self> {
+        let header = bytes
+            .get(..40)
+            .ok_or(Error::Invalid("local CASC index header"))?;
+        let (segment_bits, span) = Self::validate_header(header, bucket, bytes.len())?;
         let expected = u32(header, 36)?;
-        let span = range(40, u32(header, 32)? as usize, bytes.len())?;
         let (entries, tail) = bytes[span.clone()].as_chunks::<18>();
         if !tail.is_empty() || entries.windows(2).any(|w| w[0][..9] > w[1][..9]) {
             return Err(Error::Invalid("local CASC index directory"));
@@ -658,8 +786,33 @@ pub struct RootEntry {
 }
 
 #[derive(Debug)]
+enum GroupIds {
+    Owned(Vec<u32>),
+    Mapped(Bytes),
+}
+
+impl GroupIds {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.len(),
+            Self::Mapped(b) => b.len() / 4,
+        }
+    }
+
+    fn binary_search(&self, target: u32) -> std::result::Result<usize, usize> {
+        match self {
+            Self::Owned(v) => v.binary_search(&target),
+            Self::Mapped(b) => b
+                .as_chunks::<4>()
+                .0
+                .binary_search_by_key(&target, |chunk| u32::from_le_bytes(*chunk)),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct Group {
-    ids: Vec<u32>,
+    ids: GroupIds,
     keys: Bytes,
     stride: usize,
     locale: u32,
@@ -726,7 +879,7 @@ impl Root {
                 next = id + 1;
             }
             groups.push(Group {
-                ids,
+                ids: GroupIds::Owned(ids),
                 keys,
                 stride,
                 locale,
@@ -737,6 +890,132 @@ impl Root {
             return Err(Error::Invalid("CASC root counts"));
         }
         Ok(Self(groups))
+    }
+
+    fn open_cached(bytes: Bytes, expected_key: Key) -> Option<Self> {
+        if bytes.len() < 60 || &bytes[..8] != LYCROOT_MAGIC || bytes[8..24] != expected_key {
+            return None;
+        }
+        let group_count = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as usize;
+        if group_count > 65_536 {
+            return None;
+        }
+        let table_end = 28usize.checked_add(group_count.checked_mul(32)?)?;
+        let digest_end = table_end.checked_add(32)?;
+        if bytes.len() < digest_end {
+            return None;
+        }
+        let actual_digest = {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&bytes[..table_end]);
+            let body = &bytes[digest_end..];
+            if body.len() >= (256 << 10) {
+                hasher.update_rayon(body);
+            } else {
+                hasher.update(body);
+            }
+            hasher.finalize()
+        };
+        if actual_digest.as_bytes() != &bytes[table_end..digest_end] {
+            return None;
+        }
+        let mut groups = Vec::with_capacity(group_count);
+        for i in 0..group_count {
+            let off = 28 + i * 32;
+            let locale = u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?);
+            let flags = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().ok()?);
+            let count = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().ok()?) as usize;
+            let stride = u32::from_le_bytes(bytes[off + 12..off + 16].try_into().ok()?) as usize;
+            if stride != 16 && stride != 24 {
+                return None;
+            }
+            let ids_off = u64::from_le_bytes(bytes[off + 16..off + 24].try_into().ok()?) as usize;
+            let keys_off = u64::from_le_bytes(bytes[off + 24..off + 32].try_into().ok()?) as usize;
+            let ids_len = count.checked_mul(4)?;
+            let keys_len = count.checked_mul(stride)?;
+            let ids_end = ids_off.checked_add(ids_len)?;
+            let keys_end = keys_off.checked_add(keys_len)?;
+            if ids_end > bytes.len() || keys_end > bytes.len() {
+                return None;
+            }
+            groups.push(Group {
+                ids: GroupIds::Mapped(bytes.slice(ids_off..ids_end)),
+                keys: bytes.slice(keys_off..keys_end),
+                stride,
+                locale,
+                flags,
+            });
+        }
+        Some(Self(groups))
+    }
+
+    fn save_cached(&self, path: &Path, key: Key) {
+        if lychee_core::is_read_only_mode() {
+            return;
+        }
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let group_count = self.0.len();
+        let table_end = 28 + group_count * 32;
+        let data_start = table_end + 32;
+        let mut header = Vec::with_capacity(data_start);
+        header.extend_from_slice(LYCROOT_MAGIC);
+        header.extend_from_slice(&key);
+        header.extend_from_slice(&(group_count as u32).to_le_bytes());
+        let mut cursor = data_start as u64;
+        for g in &self.0 {
+            let count = g.ids.len();
+            let ids_off = cursor;
+            cursor += (count as u64) * 4;
+            let keys_off = cursor;
+            cursor += (count as u64) * (g.stride as u64);
+            header.extend_from_slice(&g.locale.to_le_bytes());
+            header.extend_from_slice(&g.flags.to_le_bytes());
+            header.extend_from_slice(&(count as u32).to_le_bytes());
+            header.extend_from_slice(&(g.stride as u32).to_le_bytes());
+            header.extend_from_slice(&ids_off.to_le_bytes());
+            header.extend_from_slice(&keys_off.to_le_bytes());
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&header[..table_end]);
+        for g in &self.0 {
+            match &g.ids {
+                GroupIds::Owned(ids) => {
+                    let mut chunk = Vec::with_capacity(ids.len() * 4);
+                    for &id in ids {
+                        chunk.extend_from_slice(&id.to_le_bytes());
+                    }
+                    hasher.update(&chunk);
+                }
+                GroupIds::Mapped(b) => {
+                    hasher.update(b);
+                }
+            }
+            hasher.update(&g.keys);
+        }
+        let digest = hasher.finalize();
+        header.extend_from_slice(digest.as_bytes());
+        let _ = lychee_core::replace_output(path, |writer| {
+            writer.write_all(&header)?;
+            for g in &self.0 {
+                match &g.ids {
+                    GroupIds::Owned(ids) => {
+                        let mut chunk = Vec::with_capacity(ids.len() * 4);
+                        for &id in ids {
+                            chunk.extend_from_slice(&id.to_le_bytes());
+                        }
+                        writer.write_all(&chunk)?;
+                    }
+                    GroupIds::Mapped(b) => writer.write_all(b)?,
+                }
+                writer.write_all(&g.keys)?;
+            }
+            Ok::<(), std::io::Error>(())
+        });
     }
 }
 
@@ -876,21 +1155,99 @@ impl<S: ByteSource> Data<S> {
         max_bytes: usize,
     ) -> Result<Self> {
         let default_locale = source.default_locale();
-        let encoded = source.read_encoded(build.encoding_key, max_bytes).await?;
-        let encoding = decode_checked(
-            encoded,
-            build.encoding_key,
-            build.encoding_content,
-            &keys,
-            build.encoding_bytes,
-            max_bytes,
-        )?;
-        let encoding = Encoding::parse(encoding)?;
-        let root = fetch_content(&source, &encoding, &keys, build.root, max_bytes).await?;
+        let use_cache = !casc_cache_disabled()
+            && build.encoding_bytes >= CASC_TABLE_CACHE_MIN_BYTES
+            && build.encoding_bytes <= max_bytes;
+        let cache_dir = (use_cache).then(casc_cache_dir).flatten();
+        let enc_cache_path = cache_dir.as_deref().map(|dir| {
+            dir.join(format!(
+                "enc-{}-{}.lycenc1",
+                hex_string(&build.encoding_key),
+                hex_string(&build.encoding_content)
+            ))
+        });
+        let cached_encoding = enc_cache_path.as_deref().and_then(|path| {
+            lychee_core::reject_symlink_or_reparse(path).ok()?;
+            let file = open_shared_read(path).ok()?;
+            let expected_len = 72usize.checked_add(build.encoding_bytes)?;
+            let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+            if len != expected_len {
+                return None;
+            }
+            let map = map_readonly_file(&file).ok()?;
+            let mapped = Bytes::from_owner(map);
+            if &mapped[..8] != LYCENC_MAGIC
+                || mapped[8..24] != build.encoding_key
+                || mapped[24..40] != build.encoding_content
+            {
+                return None;
+            }
+            let body = mapped.slice(72..);
+            if parallel_blake3(&body).as_bytes() != &mapped[40..72] {
+                return None;
+            }
+            Encoding::parse(body).ok()
+        });
+        let encoding = match cached_encoding {
+            Some(enc) => enc,
+            None => {
+                let encoded = source.read_encoded(build.encoding_key, max_bytes).await?;
+                let raw = decode_checked(
+                    encoded,
+                    build.encoding_key,
+                    build.encoding_content,
+                    &keys,
+                    build.encoding_bytes,
+                    max_bytes,
+                )?;
+                let enc = Encoding::parse(raw.clone())?;
+                if !lychee_core::is_read_only_mode()
+                    && let Some(path) = enc_cache_path.as_deref()
+                    && reject_if_existing(path).is_ok()
+                {
+                    let digest = parallel_blake3(&raw);
+                    let mut hdr = [0u8; 72];
+                    hdr[..8].copy_from_slice(LYCENC_MAGIC);
+                    hdr[8..24].copy_from_slice(&build.encoding_key);
+                    hdr[24..40].copy_from_slice(&build.encoding_content);
+                    hdr[40..72].copy_from_slice(digest.as_bytes());
+                    let _ = lychee_core::replace_output(path, |w| {
+                        w.write_all(&hdr)?;
+                        w.write_all(&raw)
+                    });
+                }
+                enc
+            }
+        };
+
+        let root_cache_path = cache_dir
+            .as_deref()
+            .map(|dir| dir.join(format!("root-{}.lycroot2", hex_string(&build.root))));
+        let cached_root = root_cache_path.as_deref().and_then(|path| {
+            lychee_core::reject_symlink_or_reparse(path).ok()?;
+            let file = open_shared_read(path).ok()?;
+            let map = map_readonly_file(&file).ok()?;
+            Root::open_cached(Bytes::from_owner(map), build.root)
+        });
+        let root = match cached_root {
+            Some(root) => root,
+            None => {
+                let raw_root =
+                    fetch_content(&source, &encoding, &keys, build.root, max_bytes).await?;
+                let parsed = Root::parse(raw_root)?;
+                if let Some(path) = root_cache_path.as_deref()
+                    && reject_if_existing(path).is_ok()
+                {
+                    parsed.save_cached(path, build.root);
+                }
+                parsed
+            }
+        };
+
         Ok(Self {
             source,
             encoding,
-            root: Root::parse(root)?,
+            root,
             keys,
             max_bytes,
             default_locale,
@@ -916,7 +1273,7 @@ impl<S: ByteSource> Data<S> {
     /// Discover all root variants for one file ID.
     pub fn variants(&self, id: u32) -> impl Iterator<Item = RootEntry> + '_ {
         self.root.0.iter().filter_map(move |group| {
-            let index = group.ids.binary_search(&id).ok()?;
+            let index = group.ids.binary_search(id).ok()?;
             Some(RootEntry {
                 content_key: array(&group.keys, index * group.stride).ok()?,
                 locale_mask: group.locale,

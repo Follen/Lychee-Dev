@@ -3,7 +3,10 @@
 //! The generated documentation omits `CreateFrame`, the WoW string and table helpers
 //! and the secure binding functions. These records let validation, flow analysis,
 //! query and definitions treat them as known client functions.
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::OnceLock,
+};
 
 use serde_json::Value;
 
@@ -451,7 +454,15 @@ fn make_builtin_typedef(ty_name: &str, lua_type: &str, doc: &str) -> ApiRecord {
 
 /// Synthesize a documented typedef record for well-known C++ API type aliases.
 pub fn builtin_typedef(name: &str) -> Option<ApiRecord> {
-    let (ty_name, lua_type, doc) = BUILTIN_TYPEDEFS.iter().find(|(n, _, _)| *n == name)?;
+    static INDEX: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
+    let map = INDEX.get_or_init(|| {
+        BUILTIN_TYPEDEFS
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _, _))| (*n, i))
+            .collect()
+    });
+    let &(ty_name, lua_type, doc) = BUILTIN_TYPEDEFS.get(*map.get(name)?)?;
     Some(make_builtin_typedef(ty_name, lua_type, doc))
 }
 

@@ -126,6 +126,57 @@ fn distinct_validated_roots_are_ambiguous() {
 }
 
 #[test]
+fn distinct_validated_roots_across_all_three_patterns_are_ambiguous() {
+    fn sig_pattern(pat_hex: &str, address: u64, root: u64) -> Vec<u8> {
+        let mut pat = hex::decode(pat_hex).unwrap();
+        let disp = i32::try_from(root as i64 - (address + 7) as i64).unwrap();
+        pat[3..7].copy_from_slice(&disp.to_le_bytes());
+        pat
+    }
+    const PAT1: &str = "488b1d00000000488bcbe800000000488bcb4c8b38e800000000498bd7488bcb448b4008e800000000488bcbe800000000";
+    const PAT2: &str = "488b1d00000000488bcbe800000000488bcb488b28e800000000488bd5488bcb448b4008e800000000488bcbe800000000";
+
+    for pat_hex in [PAT1, PAT2] {
+        let mut fixture = Fixture::new();
+        fixture.mailbox(ROOT, &sample(), &state(false), None);
+        fixture.mailbox(ROOT + 8, &sample(), &state(false), None);
+        let mut text = vec![0; 4096];
+        let s0 = signature(TEXT + 20, ROOT);
+        text[20..20 + s0.len()].copy_from_slice(&s0);
+        let s_alt = sig_pattern(pat_hex, TEXT + 200, ROOT + 8);
+        text[200..200 + s_alt.len()].copy_from_slice(&s_alt);
+        fixture.memory.map(TEXT, text);
+        let located = locate_mailbox(&fixture.memory, BASE, IMAGE_SIZE).unwrap();
+        assert_eq!(located.evidence.pattern_matches, 2);
+        assert!(located.evidence.ambiguous());
+        assert_eq!(located.evidence.validated_roots, [ROOT, ROOT + 8]);
+        assert!(located.mailbox.is_none());
+    }
+
+    // Single scan containing all three patterns simultaneously.
+    let mut fixture = Fixture::new();
+    fixture.mailbox(ROOT, &sample(), &state(false), None);
+    fixture.mailbox(ROOT + 8, &sample(), &state(false), None);
+    fixture.mailbox(ROOT + 16, &sample(), &state(false), None);
+    let mut text = vec![0; 4096];
+    let s0 = signature(TEXT + 20, ROOT);
+    text[20..20 + s0.len()].copy_from_slice(&s0);
+    let s1 = sig_pattern(PAT1, TEXT + 200, ROOT + 8);
+    text[200..200 + s1.len()].copy_from_slice(&s1);
+    let s2 = sig_pattern(PAT2, TEXT + 400, ROOT + 16);
+    text[400..400 + s2.len()].copy_from_slice(&s2);
+    fixture.memory.map(TEXT, text);
+    let located = locate_mailbox(&fixture.memory, BASE, IMAGE_SIZE).unwrap();
+    assert_eq!(located.evidence.pattern_matches, 3);
+    assert!(located.evidence.ambiguous());
+    assert_eq!(
+        located.evidence.validated_roots,
+        [ROOT, ROOT + 8, ROOT + 16]
+    );
+    assert!(located.mailbox.is_none());
+}
+
+#[test]
 fn exact_ticket_reads_matching_head_and_body() {
     let mut fixture = Fixture::new();
     let ticket = token(9);
@@ -269,4 +320,80 @@ fn lua_teardown_reads_return_would_block_while_corrupt_frames_stay_invalid() {
     // Once reload finishes, reads succeed again.
     *mem.teardown.borrow_mut() = None;
     assert!(mailbox.state().unwrap().is_some());
+}
+
+#[test]
+fn bulk_64mb_text_scan_batches_reads_and_handles_chunk_boundaries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingMemory {
+        inner: MockMemory,
+        reads: AtomicUsize,
+    }
+    impl lychee_live::memory::MemoryReader for CountingMemory {
+        fn read(&self, address: u64, output: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read(address, output)
+        }
+    }
+
+    const BIG_BASE: u64 = 0x1000_0000;
+    const BIG_TEXT: u64 = BIG_BASE + 0x1000;
+    const TEXT_LEN: u32 = 64 * 1024 * 1024;
+    const DATA_OFF: u32 = 0x1000 + TEXT_LEN;
+    const IMG_SIZE: u64 = DATA_OFF as u64 + 0x2000;
+    let root_addr = BIG_BASE + DATA_OFF as u64;
+
+    let mut h = vec![0u8; 512];
+    h[..2].copy_from_slice(b"MZ");
+    h[60..64].copy_from_slice(&64_u32.to_le_bytes());
+    h[64..68].copy_from_slice(b"PE\0\0");
+    h[68..70].copy_from_slice(&0x8664_u16.to_le_bytes());
+    h[70..72].copy_from_slice(&2_u16.to_le_bytes());
+    h[84..86].copy_from_slice(&112_u16.to_le_bytes());
+    h[88..90].copy_from_slice(&0x20b_u16.to_le_bytes());
+    h[144..148].copy_from_slice(&(IMG_SIZE as u32).to_le_bytes());
+    h[148..152].copy_from_slice(&512_u32.to_le_bytes());
+    // .text
+    h[200..205].copy_from_slice(b".text");
+    h[208..212].copy_from_slice(&TEXT_LEN.to_le_bytes());
+    h[212..216].copy_from_slice(&0x1000_u32.to_le_bytes());
+    h[236..240].copy_from_slice(&0x60000000_u32.to_le_bytes());
+    // .data
+    h[240..245].copy_from_slice(b".data");
+    h[248..252].copy_from_slice(&0x1000_u32.to_le_bytes());
+    h[252..256].copy_from_slice(&DATA_OFF.to_le_bytes());
+    h[276..280].copy_from_slice(&0xc0000000_u32.to_le_bytes());
+
+    let mut fixture = Fixture::new();
+    fixture.mailbox(root_addr, &sample(), &state(false), None);
+    fixture.memory.map(BIG_BASE, h);
+    // Fill 64 MiB .text with 0x48 (worst case for single-byte REX.W prefix scan)
+    // and place the signature straddling the 2 MiB chunk boundary!
+    let mut text = vec![0x48_u8; TEXT_LEN as usize];
+    let boundary_off = 2 * 1024 * 1024 - 17;
+    let sig = signature(BIG_TEXT + boundary_off as u64, root_addr);
+    text[boundary_off..boundary_off + sig.len()].copy_from_slice(&sig);
+    fixture.memory.map(BIG_TEXT, text);
+
+    let mem = CountingMemory {
+        inner: fixture.memory,
+        reads: AtomicUsize::new(0),
+    };
+    let t0 = std::time::Instant::now();
+    let located = locate_mailbox(&mem, BIG_BASE, IMG_SIZE).unwrap();
+    let elapsed = t0.elapsed();
+    let read_calls = mem.reads.load(Ordering::Relaxed);
+    eprintln!(
+        "64 MiB PE .text scan: {:.2} ms, read_calls={}",
+        elapsed.as_secs_f64() * 1e3,
+        read_calls
+    );
+    assert!(located.evidence.scan_complete);
+    assert_eq!(located.evidence.pattern_matches, 1);
+    assert_eq!(located.evidence.validated_roots, [root_addr]);
+    assert!(
+        read_calls < 200,
+        "expected batched reads (<200), got {read_calls}"
+    );
 }

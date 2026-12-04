@@ -2576,6 +2576,7 @@ version = "4.0.0"
 dependencies = [
  "arrow",
  "base64 0.22.1",
+ "blake3",
  "bytes",
  "clap",
  "jsonschema",
@@ -2593,6 +2594,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2613,6 +2615,7 @@ name = "lychee-data"
 version = "4.0.0"
 dependencies = [
  "arrow",
+ "blake3",
  "bytes",
  "datafusion-common",
  "datafusion-execution",
@@ -2627,6 +2630,7 @@ dependencies = [
  "lychee-core",
  "lz4_flex 0.11.7",
  "md-5",
+ "memchr",
  "memmap2",
  "proptest",
  "rayon",

@@ -1,9 +1,10 @@
 //! Agent-facing queries, version comparison, and addon validation.
 use std::{
-    collections::{BTreeSet, VecDeque},
-    fs,
+    borrow::Cow,
+    collections::{BTreeSet, HashSet, VecDeque},
+    env, fs,
     hash::{BuildHasher, RandomState},
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
@@ -43,10 +44,11 @@ struct Lookups {
     predicates: OnceLock<bool>,
     builtins: OnceLock<Vec<ApiRecord>>,
     builtin_typedefs: OnceLock<Vec<ApiRecord>>,
+    builtin_names: OnceLock<HashSet<String>>,
     names: OnceLock<FoldedNames>,
     outgoing: OnceLock<EdgeBuckets>,
     methods: OnceLock<EdgeBuckets>,
-    registrations: OnceLock<Vec<Vec<usize>>>,
+    registrations: OnceLock<RegistrationsCsr>,
     events: OnceLock<Vec<context::DocumentedEvent>>,
     flow_api: OnceLock<Vec<ApiRecord>>,
 }
@@ -60,7 +62,7 @@ fn lookups(index: &SnapshotFile) -> Arc<Lookups> {
         return Arc::clone(lookup);
     }
     let result = Arc::new(Lookups::default());
-    recent.truncate(1);
+    recent.truncate(7);
     recent.push_front((digest, Arc::clone(&result)));
     result
 }
@@ -97,7 +99,10 @@ impl Lookups {
     }
 
     fn has_builtin_api(&self, index: &SnapshotFile, name: &str) -> bool {
-        self.builtin_api(index).any(|r| r.name == name)
+        let names = self
+            .builtin_names
+            .get_or_init(|| self.builtin_api(index).map(|r| r.name.clone()).collect());
+        names.contains(name)
     }
 
     fn files(&self, index: &SnapshotFile) -> &FileOrder {
@@ -145,19 +150,185 @@ impl Lookups {
             .filter(move |&id| method_name(&index.edges()[id]) == Some(method))
     }
 
-    fn registrations(&self, index: &SnapshotFile) -> &[Vec<usize>] {
-        self.registrations.get_or_init(|| {
-            let mut files = vec![Vec::new(); index.files().len()];
-            for (id, edge) in index
-                .edges()
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.kind == 1)
-            {
-                files[edge.file.to_native() as usize].push(id);
-            }
-            files
-        })
+    fn registrations(&self, index: &SnapshotFile) -> &RegistrationsCsr {
+        self.registrations
+            .get_or_init(|| RegistrationsCsr::load_or_build(index))
+    }
+}
+
+fn reject_if_existing(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => lychee_core::reject_symlink_or_reparse(path).map(|_| ()),
+    }
+}
+
+fn src_secondary_cache_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let base = env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    #[cfg(not(windows))]
+    let base = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })?;
+    let dir = base.join("lycheedev-src-idx-v2");
+    if dir.exists() {
+        lychee_core::reject_symlink_or_reparse(&dir).ok()?;
+    } else if lychee_core::is_read_only_mode() {
+        return None;
+    } else {
+        fs::create_dir_all(&dir).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        lychee_core::reject_symlink_or_reparse(&dir).ok()?;
+    }
+    Some(dir)
+}
+
+struct RegistrationsCsr {
+    offsets: Vec<u32>,
+    edges: Vec<u32>,
+}
+
+impl RegistrationsCsr {
+    const MAGIC: &'static [u8; 8] = b"LYCREG02";
+
+    fn for_file(&self, file_id: usize) -> &[u32] {
+        let Some(&start) = self.offsets.get(file_id) else {
+            return &[];
+        };
+        let Some(&end) = self.offsets.get(file_id + 1) else {
+            return &[];
+        };
+        &self.edges[start as usize..end as usize]
+    }
+
+    fn cache_path(digest: blake3::Hash) -> Option<PathBuf> {
+        Some(src_secondary_cache_dir()?.join(format!("reg-{}.bin", digest.to_hex())))
+    }
+
+    fn load_or_build(index: &SnapshotFile) -> Self {
+        let digest = index.digest();
+        let persist = index.files().len() >= 128;
+        if persist
+            && let Some(path) = Self::cache_path(digest)
+            && let Some(loaded) =
+                Self::try_load(&path, digest, index.files().len(), index.edges().len())
+        {
+            return loaded;
+        }
+        let n_files = index.files().len();
+        let mut counts = vec![0u32; n_files];
+        let mut total = 0usize;
+        for edge in index.edges().iter().filter(|e| e.kind == 1) {
+            counts[edge.file.to_native() as usize] += 1;
+            total += 1;
+        }
+        let mut offsets = Vec::with_capacity(n_files + 1);
+        let mut cur = 0u32;
+        offsets.push(0);
+        for c in &counts {
+            cur += *c;
+            offsets.push(cur);
+        }
+        let mut edges = vec![0u32; total];
+        let mut write_pos = offsets[..n_files].to_vec();
+        for (id, edge) in index
+            .edges()
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == 1)
+        {
+            let fid = edge.file.to_native() as usize;
+            let pos = write_pos[fid] as usize;
+            edges[pos] = id as u32;
+            write_pos[fid] += 1;
+        }
+        let csr = Self { offsets, edges };
+        if persist && let Some(path) = Self::cache_path(digest) {
+            csr.save(&path, digest);
+        }
+        csr
+    }
+
+    fn try_load(path: &Path, digest: blake3::Hash, n_files: usize, n_edges: usize) -> Option<Self> {
+        lychee_core::reject_symlink_or_reparse(path).ok()?;
+        let bytes = fs::read(path).ok()?;
+        if bytes.len() < 80 || &bytes[..8] != Self::MAGIC || &bytes[8..40] != digest.as_bytes() {
+            return None;
+        }
+        let payload_len = bytes.len() - 32;
+        if blake3::hash(&bytes[..payload_len]).as_bytes() != &bytes[payload_len..] {
+            return None;
+        }
+        let stored_files = u32::from_le_bytes(bytes[40..44].try_into().ok()?) as usize;
+        let stored_edges = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;
+        if stored_files != n_files || stored_edges > n_edges {
+            return None;
+        }
+        let expected_len = 48usize
+            .checked_add((stored_files + 1).checked_mul(4)?)?
+            .checked_add(stored_edges.checked_mul(4)?)?;
+        if payload_len != expected_len {
+            return None;
+        }
+        let off_end = 48 + (stored_files + 1) * 4;
+        let offsets: Vec<u32> = bytes[48..off_end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        if *offsets.first()? != 0
+            || *offsets.last()? as usize != stored_edges
+            || offsets.windows(2).any(|w| w[0] > w[1])
+        {
+            return None;
+        }
+        let edges: Vec<u32> = bytes[off_end..payload_len]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        if edges.iter().any(|&id| (id as usize) >= n_edges) {
+            return None;
+        }
+        Some(Self { offsets, edges })
+    }
+
+    fn save(&self, path: &Path, digest: blake3::Hash) {
+        if reject_if_existing(path).is_err() {
+            return;
+        }
+        let n_files = self.offsets.len().saturating_sub(1);
+        let n_edges = self.edges.len();
+        let mut buf = Vec::with_capacity(80 + self.offsets.len() * 4 + n_edges * 4);
+        buf.extend_from_slice(Self::MAGIC);
+        buf.extend_from_slice(digest.as_bytes());
+        buf.extend_from_slice(&(n_files as u32).to_le_bytes());
+        buf.extend_from_slice(&(n_edges as u32).to_le_bytes());
+        for &v in &self.offsets {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.edges {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        if lychee_core::is_read_only_mode() {
+            return;
+        }
+        let checksum = blake3::hash(&buf);
+        buf.extend_from_slice(checksum.as_bytes());
+        let _ = lychee_core::replace_output(path, |w| w.write_all(&buf));
     }
 }
 
@@ -253,7 +424,21 @@ struct FoldedNames {
 }
 
 impl FoldedNames {
+    const MAGIC: &'static [u8; 8] = b"LYCFLD02";
+
+    fn cache_path(digest: blake3::Hash) -> Option<PathBuf> {
+        Some(src_secondary_cache_dir()?.join(format!("folded-{}.bin", digest.to_hex())))
+    }
+
     fn new(index: &SnapshotFile) -> Self {
+        let digest = index.digest();
+        let persist = index.symbols().len() >= 1024;
+        if persist
+            && let Some(path) = Self::cache_path(digest)
+            && let Some(loaded) = Self::try_load(&path, digest, index.symbols().len())
+        {
+            return loaded;
+        }
         let mut text = Vec::new();
         let mut starts = Vec::new();
         let mut row = 0;
@@ -263,7 +448,82 @@ impl FoldedNames {
             text.push(0);
             row += group.len();
         }
-        Self { text, starts }
+        let built = Self { text, starts };
+        if persist && let Some(path) = Self::cache_path(digest) {
+            built.save(&path, digest);
+        }
+        built
+    }
+
+    fn try_load(path: &Path, digest: blake3::Hash, n_symbols: usize) -> Option<Self> {
+        lychee_core::reject_symlink_or_reparse(path).ok()?;
+        let bytes = fs::read(path).ok()?;
+        if bytes.len() < 80 || &bytes[..8] != Self::MAGIC || &bytes[8..40] != digest.as_bytes() {
+            return None;
+        }
+        let payload_len = bytes.len() - 32;
+        if blake3::hash(&bytes[..payload_len]).as_bytes() != &bytes[payload_len..] {
+            return None;
+        }
+        let n_starts = u32::from_le_bytes(bytes[40..44].try_into().ok()?) as usize;
+        let text_len = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;
+        let starts_end = 48usize.checked_add(n_starts.checked_mul(8)?)?;
+        if payload_len != starts_end.checked_add(text_len)? {
+            return None;
+        }
+        let starts: Vec<(usize, usize)> = bytes[48..starts_end]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                let a = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize;
+                let b = u32::from_le_bytes([c[4], c[5], c[6], c[7]]) as usize;
+                (a, b)
+            })
+            .collect();
+        let text = bytes[starts_end..payload_len].to_vec();
+        if !starts.is_empty() {
+            if starts[0].0 != 0 || !text.ends_with(b"\0") {
+                return None;
+            }
+            if starts
+                .iter()
+                .any(|&(off, row)| off >= text_len || row >= n_symbols)
+            {
+                return None;
+            }
+            if starts
+                .windows(2)
+                .any(|w| w[0].0 >= w[1].0 || w[0].1 >= w[1].1)
+            {
+                return None;
+            }
+        } else if !text.is_empty() {
+            return None;
+        }
+        Some(Self { text, starts })
+    }
+
+    fn save(&self, path: &Path, digest: blake3::Hash) {
+        if reject_if_existing(path).is_err() {
+            return;
+        }
+        let mut buf = Vec::with_capacity(80 + self.starts.len() * 8 + self.text.len());
+        buf.extend_from_slice(Self::MAGIC);
+        buf.extend_from_slice(digest.as_bytes());
+        buf.extend_from_slice(&(self.starts.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.text.len() as u32).to_le_bytes());
+        for &(off, row) in &self.starts {
+            buf.extend_from_slice(&(off as u32).to_le_bytes());
+            buf.extend_from_slice(&(row as u32).to_le_bytes());
+        }
+        buf.extend_from_slice(&self.text);
+        if lychee_core::is_read_only_mode() {
+            return;
+        }
+        let checksum = blake3::hash(&buf);
+        buf.extend_from_slice(checksum.as_bytes());
+        let _ = lychee_core::replace_output(path, |w| w.write_all(&buf));
     }
 
     fn matching(&self, folded: &str, mut visit: impl FnMut(usize)) {
@@ -531,6 +791,39 @@ pub(crate) fn kind_rank(kind: &str) -> usize {
     }
 }
 
+/// Zero-copy extraction of a single 1-based line matching `Document::lines()` exactly.
+fn raw_line_at(bytes: &[u8], line_no: usize) -> Option<Cow<'_, str>> {
+    if line_no == 0 {
+        return None;
+    }
+    let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if let Ok(text) = std::str::from_utf8(body) {
+        let raw = text.as_bytes();
+        let mut cur_line = 1usize;
+        let mut start = 0usize;
+        for pos in memchr::memchr2_iter(b'\n', b'\r', raw) {
+            if raw[pos] == b'\r' && raw.get(pos + 1) == Some(&b'\n') {
+                continue;
+            }
+            if cur_line == line_no {
+                return Some(Cow::Borrowed(
+                    text[start..pos].trim_end_matches(['\r', '\n']),
+                ));
+            }
+            cur_line += 1;
+            start = pos + 1;
+        }
+        if cur_line == line_no {
+            return Some(Cow::Borrowed(text[start..].trim_end_matches(['\r', '\n'])));
+        }
+        return None;
+    }
+    let doc = Document::new(bytes.to_vec());
+    doc.lines()
+        .nth(line_no - 1)
+        .map(|s| Cow::Owned(s.to_owned()))
+}
+
 /// Detect `local X = X` / `local X = SomeTable.X` upvalue caches or function-indented
 /// `local X = ...` temporary variable/table declarations in Lua files.
 pub(crate) fn is_local_noise_declaration(
@@ -545,10 +838,10 @@ pub(crate) fn is_local_noise_declaration(
     if Topic::from(&file.topic) != Topic::Lua {
         return false;
     }
-    let doc = Document::new(file.bytes.as_slice().to_vec());
-    let Some(text) = doc.lines().nth(line.saturating_sub(1)) else {
+    let Some(text) = raw_line_at(file.bytes.as_slice(), line) else {
         return false;
     };
+    let text = text.as_ref();
     let indented = text.starts_with([' ', '\t']);
     let trimmed = text.trim();
     let Some(rest) = trimmed.strip_prefix("local ") else {
@@ -1181,6 +1474,43 @@ pub fn inspect(index: &SnapshotFile, path: &str, first: usize, last: usize) -> R
     let bytes = index
         .file(path)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no source file {path}")))?;
+    let want = last
+        .saturating_sub(first)
+        .saturating_add(1)
+        .min(MAX_LINES + 1);
+    let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if let Ok(text) = std::str::from_utf8(body) {
+        let raw = text.as_bytes();
+        let mut lines = Vec::with_capacity(want.min(MAX_LINES + 1));
+        let mut cur_line = 1usize;
+        let mut start = 0usize;
+        for pos in memchr::memchr2_iter(b'\n', b'\r', raw) {
+            if raw[pos] == b'\r' && raw.get(pos + 1) == Some(&b'\n') {
+                continue;
+            }
+            if cur_line >= first {
+                lines.push(text[start..pos].trim_end_matches(['\r', '\n']).to_owned());
+                if lines.len() >= want {
+                    break;
+                }
+            }
+            cur_line += 1;
+            start = pos + 1;
+        }
+        if lines.len() < want && cur_line >= first && cur_line <= last {
+            lines.push(text[start..].trim_end_matches(['\r', '\n']).to_owned());
+        }
+        let truncated = lines.len() > MAX_LINES;
+        lines.truncate(MAX_LINES);
+        return Ok(Inspection {
+            path: path.into(),
+            first_line: first,
+            lines,
+            hash: blake3::hash(bytes).to_hex().to_string(),
+            encoding: None,
+            truncated,
+        });
+    }
     let doc = Document::new(bytes.to_vec());
     let mut lines = doc
         .lines()
