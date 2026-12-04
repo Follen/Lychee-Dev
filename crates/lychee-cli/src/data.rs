@@ -336,11 +336,46 @@ impl StorageInput {
         session: &mut cache::CacheRead,
         hotfix_cache: Option<&hotfix::Cache>,
     ) -> Result<(
-        Data<SharedStorage>,
+        Arc<Data<SharedStorage>>,
         BuildInfo,
         StorageProduct<'_>,
         Option<PathBuf>,
     )> {
+        let cache_dir = cache::cache_root()?;
+        let product = self.resolved_product()?;
+        // Read user-supplied --keys once up front so the cache digest and parsed Keyset
+        // always derive from the exact same bytes (no TOCTOU across open/read).
+        let user_key_bytes = match self.keys.as_deref() {
+            Some(path) => Some((path, cache::read_keyset_bytes(path)?)),
+            None => None,
+        };
+        let cache_key = if self.cdn.is_none() && hotfix_cache.is_none() {
+            let keys_digest = user_key_bytes
+                .as_ref()
+                .map(|(_, bytes)| *blake3::hash(bytes).as_bytes());
+            self.resolved_client()
+                .and_then(|c| cache::find_build_info_root(&c))
+                .and_then(|root| {
+                    let build_info_stamp =
+                        crate::hot_cache::FileStamp::read(&root.join(".build.info"))?;
+                    let idx_fingerprint = crate::hot_cache::local_idx_fingerprint(&root)?;
+                    Some(crate::hot_cache::CascCacheKey {
+                        build_info_stamp,
+                        idx_fingerprint,
+                        tact_product: product.tact.to_owned(),
+                        keys_digest,
+                        cache_dir: cache_dir.clone(),
+                    })
+                })
+        } else {
+            None
+        };
+        if let Some(ref key) = cache_key
+            && let Some((data, info, local_root)) = crate::hot_cache::get_casc_data(key)
+        {
+            return Ok((data, info, product, local_root));
+        }
+
         let (storage, info, product) = self.open().await?;
         validate_hotfix_build(hotfix_cache, Some(&info.version))?;
         let local_root = storage
@@ -361,13 +396,12 @@ impl StorageInput {
             }
         };
 
-        // 1. Load user-supplied --keys first (highest precedence).
-        let mut keyset = match &self.keys {
-            Some(path) => cache::load_keyset_file(path)?,
+        // 1. Parse user-supplied --keys from the exact bytes hashed above (highest precedence).
+        let mut keyset = match user_key_bytes {
+            Some((path, bytes)) => cache::parse_keyset_bytes(path, &bytes)?,
             None => Keyset::default(),
         };
 
-        let cache_dir = cache::cache_root()?;
         // 2. Merge community wowdev/TACTKeys WoW.txt (best-effort, never overriding --keys).
         if let Some(wow_txt) = remote::ensure_public_tact_keys_text(&cache_dir).await {
             remote::merge_wow_text_into(&mut keyset, &wow_txt);
@@ -401,6 +435,13 @@ impl StorageInput {
             }
         }
 
+        let data = Arc::new(data);
+        if let Some(key) = cache_key {
+            crate::hot_cache::put_casc_data(
+                key,
+                (Arc::clone(&data), info.clone(), local_root.clone()),
+            );
+        }
         Ok((data, info, product, local_root))
     }
 
@@ -409,7 +450,7 @@ impl StorageInput {
         session: &mut cache::CacheRead,
         hotfix_choice: HotfixChoice,
     ) -> Result<(
-        Data<SharedStorage>,
+        Arc<Data<SharedStorage>>,
         BuildInfo,
         Option<PathBuf>,
         Option<hotfix::Cache>,
@@ -441,7 +482,7 @@ impl StorageInput {
 }
 
 #[derive(Clone)]
-struct SharedStorage(Arc<Storage>);
+pub(crate) struct SharedStorage(Arc<Storage>);
 
 struct Storage {
     local: Option<Local>,
@@ -806,20 +847,11 @@ fn search_listfile_file(
     format: listfile::Format,
     query: &listfile::Query,
 ) -> Result<listfile::Matches> {
-    let limits = listfile::Limits::default();
     if format == listfile::Format::WowexportBinary {
-        let mut remaining = limits.bytes;
-        let mut components = BTreeMap::new();
-        for name in listfile::Listfile::binary_components() {
-            let bytes = read_flag_file(&file_path.join(name), remaining, "--file")?;
-            remaining -= bytes.len();
-            components.insert(name.to_owned(), bytes);
-        }
-        let borrowed = components
-            .iter()
-            .map(|(name, bytes)| (name.clone(), bytes.as_slice()))
-            .collect();
-        Ok(listfile::Listfile::parse_binary(&borrowed, &limits)?.search(query))
+        remote::search_listfile_binary(cache_dir, file_path, query).map_err(|e| match e {
+            Error::Io(error) => flag_file_error(file_path, "--file", error),
+            other => other.into(),
+        })
     } else {
         remote::search_listfile(cache_dir, file_path, format, query).map_err(|e| match e {
             Error::Io(error) => flag_file_error(file_path, "--file", error),
@@ -1013,7 +1045,8 @@ fn db2(mut input: Db2Input, session: &mut cache::CacheRead) -> Result<Db2Output>
                     let name = name.ok_or_else(|| {
                         CliError::args("specify a DB2 table name, --file, or --file-id")
                     })?;
-                    remote::resolve_db2_file_id(&cache::cache_root()?, name).await?
+                    let map = cached_db2_file_id_map(&cache::cache_root()?).await?;
+                    remote::lookup_db2_file_id(&map, name)?
                 }
             };
             let db = data.db2(fid, input.storage.selection()).await?;
@@ -1127,10 +1160,25 @@ fn read_hotfix(path: Option<&Path>) -> Result<Option<hotfix::Cache>> {
     .transpose()
 }
 
-fn read_dbd(path: &Path) -> Result<dbd::Document> {
+async fn cached_db2_file_id_map(cache_dir: &Path) -> Result<Arc<BTreeMap<String, u32>>> {
+    let csv_path = remote::ensure_listfile(cache_dir).await?;
+    if let Some(map) = crate::hot_cache::get_db2_id_map(&csv_path) {
+        return Ok(map);
+    }
+    let map = Arc::new(remote::db2_file_id_map(cache_dir).await?);
+    crate::hot_cache::put_db2_id_map(&csv_path, Arc::clone(&map));
+    Ok(map)
+}
+
+fn read_dbd(path: &Path) -> Result<Arc<dbd::Document>> {
+    if let Some((_, doc)) = crate::hot_cache::get_dbd(path) {
+        return Ok(doc);
+    }
     let text = String::from_utf8(read_flag_file(path, 4 << 20, "--dbd")?)
         .map_err(|_| CliError::protocol(format!("{} is not UTF-8 DBD text", display_path(path))))?;
-    Ok(dbd::parse(&text)?)
+    let doc = Arc::new(dbd::parse(&text)?);
+    crate::hot_cache::put_dbd(path, Arc::clone(&doc));
+    Ok(doc)
 }
 
 enum SchemaPath {
@@ -1152,9 +1200,16 @@ impl SchemaPath {
         let mut doc = read_dbd(path)?;
         if matches!(self, Self::Managed(_))
             && !doc.variants.iter().any(|v| v.layouts.contains(&layout))
-            && !lychee_core::is_offline()
+            && !lychee_core::is_env_offline()
             && std::env::var("LYCHEEDEV_DBD_DIR").map_or(true, |s| s.trim().is_empty())
         {
+            if lychee_core::is_read_only_mode() {
+                return Err(Error::Missing(
+                    "offline cache entry (LYCHEEDEV_OFFLINE): managed DBD layout refresh required"
+                        .into(),
+                )
+                .into());
+            }
             let name = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -1525,7 +1580,7 @@ impl CatalogInput {
         } else if auto_tables.is_empty() {
             Vec::new()
         } else {
-            let map = remote::db2_file_id_map(&cache::cache_root()?).await?;
+            let map = cached_db2_file_id_map(&cache::cache_root()?).await?;
             if include_all_names {
                 for name in map.keys() {
                     catalog.register_table_name(name);
@@ -1601,7 +1656,7 @@ impl CatalogInput {
         }
 
         const MAX_AUTO_GRAPH_TABLES: usize = 32;
-        let map = remote::db2_file_id_map(&cache::cache_root()?).await?;
+        let map = cached_db2_file_id_map(&cache::cache_root()?).await?;
         while let Some((name, level)) = queue.pop_front() {
             let is_root = level == 0;
             let fid = match remote::lookup_db2_file_id(&map, &name) {

@@ -26,6 +26,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 bytes = "1"
+blake3 = "1"
 rayon = "1"
 arrow = { version = "=60.1.0", default-features = false, features = ["json"] }
 lychee-core = { path = "../lychee-core" }
@@ -35,6 +36,9 @@ lychee-data = { path = "../lychee-data" }
 lychee-live = { path = "../lychee-live" }
 url = { version = "2", optional = true }
 lychee-publish = { path = "../lychee-publish", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 jsonschema.workspace = true

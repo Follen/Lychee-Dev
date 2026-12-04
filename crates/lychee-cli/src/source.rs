@@ -1,6 +1,7 @@
 use std::{
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use clap::Args;
@@ -240,9 +241,9 @@ fn open_snapshot(
     product: Option<&str>,
     reference: Option<&str>,
     flag: &str,
-) -> Result<SnapshotFile> {
+) -> Result<Arc<SnapshotFile>> {
     if let Some(path) = snapshot {
-        return SnapshotFile::open(path).map_err(|error| {
+        return crate::hot_cache::open_snapshot_cached(path).map_err(|error| {
             path_io_error(
                 flag,
                 path,
@@ -270,7 +271,7 @@ fn open_source_or_addon(
     addon: Option<&str>,
     client: Option<&Path>,
     flag: &str,
-) -> Result<SnapshotFile> {
+) -> Result<Arc<SnapshotFile>> {
     if let Some(addon_ref) = addon {
         let spec = resolve_channel(product.unwrap_or("retail"))?;
         let dir = cache::resolve_addon_dir(addon_ref, Some(spec), client)?;

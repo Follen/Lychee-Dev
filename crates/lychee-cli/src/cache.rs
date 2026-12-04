@@ -5,6 +5,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -228,13 +229,29 @@ pub(crate) struct CacheRead {
 
 pub(crate) fn with_reader<T>(read: impl FnOnce(&mut CacheRead) -> Result<T>) -> Result<T> {
     let root = cache_root()?;
-    let lock = lock_cache(&root, false)?;
+    let lock = if lychee_core::is_read_only_mode() {
+        if root.exists() {
+            check_roots(&root)?;
+            let path = root.join(".cache.lock");
+            if metadata(&path)?.is_some() {
+                let file = File::open(&path)?;
+                file.lock_shared()?;
+                Some(file)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        Some(lock_cache(&root, false)?)
+    };
     let mut session = CacheRead {
         pending: Vec::new(),
     };
     let result = read(&mut session);
     drop(lock);
-    if !session.pending.is_empty() {
+    if !lychee_core::is_read_only_mode() && !session.pending.is_empty() {
         let _lock = lock_cache(&root, true)?;
         let (mut roots, previous) = Roots::load_with_bytes(&root)?.unwrap_or_default();
         let mut registered = false;
@@ -537,6 +554,7 @@ fn delete(root: &Path, entries: Vec<Entry>, roots: &Roots) -> Result<Changes> {
 }
 
 fn clean(input: CleanInput) -> Result<Changes> {
+    crate::hot_cache::invalidate_all();
     let root = cache_root()?;
     let _lock = lock_cache(&root, true)?;
     let existing = Roots::load(&root)?;
@@ -592,6 +610,7 @@ fn snapshot_filename(path: &Path) -> bool {
 }
 
 fn prune(_: Empty) -> Result<Changes> {
+    crate::hot_cache::invalidate_all();
     let root = cache_root()?;
     let _lock = lock_cache(&root, true)?;
     let mut scopes = CDN_SCOPES.to_vec();
@@ -693,9 +712,24 @@ fn prune(_: Empty) -> Result<Changes> {
     delete(&root, remove, &roots)
 }
 
-/// Load a user-supplied TACT key file (`WoW.txt` or JSON format) strictly.
-pub(crate) fn load_keyset_file(path: &Path) -> Result<Keyset> {
-    let text = fs::read_to_string(path).map_err(|error| {
+/// Read raw bytes of a user-supplied TACT key file (`WoW.txt` or JSON format) with size cap.
+pub(crate) fn read_keyset_bytes(path: &Path) -> Result<Vec<u8>> {
+    lychee_core::read_bounded(path, 8 << 20).map_err(|error| {
+        let mut err = CliError::new(
+            ExitCode::CapabilityOrEnv,
+            format!("--keys {}: {error}", display_path(path)),
+        );
+        err.hints.push(
+            "Pass a readable WoW.txt or JSON TACT key file to --keys, or omit it to use managed public keys."
+                .into(),
+        );
+        err
+    })
+}
+
+/// Parse a user-supplied TACT key file (`WoW.txt` or JSON format) strictly from already-read bytes.
+pub(crate) fn parse_keyset_bytes(path: &Path, bytes: &[u8]) -> Result<Keyset> {
+    let text = std::str::from_utf8(bytes).map_err(|error| {
         let mut err = CliError::new(
             ExitCode::CapabilityOrEnv,
             format!("--keys {}: {error}", display_path(path)),
@@ -708,9 +742,9 @@ pub(crate) fn load_keyset_file(path: &Path) -> Result<Keyset> {
     })?;
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        Ok(Keyset::from_json(&text)?)
+        Ok(Keyset::from_json(text)?)
     } else {
-        Ok(Keyset::from_wow_text(&text)?)
+        Ok(Keyset::from_wow_text(text)?)
     }
 }
 
@@ -737,42 +771,45 @@ pub(crate) fn find_build_info_root(path: &Path) -> Option<PathBuf> {
 ///
 /// Honors `LYCHEEDEV_WOW_ROOT` (set to empty string `""` to disable auto-discovery).
 pub(crate) fn discover_wow_root() -> Option<PathBuf> {
-    if let Ok(value) = env::var("LYCHEEDEV_WOW_ROOT") {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            return None;
+    let env_val = env::var("LYCHEEDEV_WOW_ROOT").ok();
+    crate::hot_cache::cached_wow_root(env_val.as_deref(), || {
+        if let Some(value) = env_val.as_deref() {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            return find_build_info_root(Path::new(trimmed));
         }
-        return find_build_info_root(Path::new(trimmed));
-    }
 
-    // Check Battle.net's product.db for custom install roots on Windows (zero extra deps).
-    #[cfg(windows)]
-    if let Some(found) = scan_battlenet_product_db() {
-        return Some(found);
-    }
-
-    const CANDIDATES: &[&str] = &[
-        r"D:\Game\World of Warcraft",
-        r"C:\Program Files (x86)\World of Warcraft",
-        r"C:\Program Files\World of Warcraft",
-        r"C:\World of Warcraft",
-        r"D:\World of Warcraft",
-        r"E:\World of Warcraft",
-        r"E:\Game\World of Warcraft",
-        r"D:\Games\World of Warcraft",
-        r"E:\Games\World of Warcraft",
-        r"C:\Games\World of Warcraft",
-        r"F:\World of Warcraft",
-        r"F:\Game\World of Warcraft",
-        r"F:\Games\World of Warcraft",
-    ];
-    for candidate in CANDIDATES {
-        let path = Path::new(candidate);
-        if path.join(".build.info").is_file() {
-            return Some(path.to_path_buf());
+        // Check Battle.net's product.db for custom install roots on Windows (zero extra deps).
+        #[cfg(windows)]
+        if let Some(found) = scan_battlenet_product_db() {
+            return Some(found);
         }
-    }
-    None
+
+        const CANDIDATES: &[&str] = &[
+            r"D:\Game\World of Warcraft",
+            r"C:\Program Files (x86)\World of Warcraft",
+            r"C:\Program Files\World of Warcraft",
+            r"C:\World of Warcraft",
+            r"D:\World of Warcraft",
+            r"E:\World of Warcraft",
+            r"E:\Game\World of Warcraft",
+            r"D:\Games\World of Warcraft",
+            r"E:\Games\World of Warcraft",
+            r"C:\Games\World of Warcraft",
+            r"F:\World of Warcraft",
+            r"F:\Game\World of Warcraft",
+            r"F:\Games\World of Warcraft",
+        ];
+        for candidate in CANDIDATES {
+            let path = Path::new(candidate);
+            if path.join(".build.info").is_file() {
+                return Some(path.to_path_buf());
+            }
+        }
+        None
+    })
 }
 
 #[cfg(windows)]
@@ -1198,7 +1235,7 @@ pub(crate) fn resolve_product_snapshot(
         let file = format!("{fast_commit}.lycsrc");
         let relative = Path::new("snapshots").join(&file);
         if checked_file(&root, &relative)?
-            && let Ok(archive) = SnapshotFile::open(&root.join(&relative))
+            && let Ok(archive) = crate::hot_cache::open_snapshot_cached(&root.join(&relative))
             && archive.commit() == fast_commit
         {
             let selector = channel.map_or_else(
@@ -1384,15 +1421,15 @@ pub(crate) fn resolve_dir_snapshot(session: &mut CacheRead, dir: &Path) -> Resul
 }
 
 pub(crate) enum CachedSnapshot {
-    Verified(SnapshotFile),
+    Verified(Arc<SnapshotFile>),
     Published(PathBuf),
 }
 
 impl CachedSnapshot {
-    pub(crate) fn open(self, flag: &str, hint: &str) -> Result<SnapshotFile> {
+    pub(crate) fn open(self, flag: &str, hint: &str) -> Result<Arc<SnapshotFile>> {
         match self {
             Self::Verified(archive) => Ok(archive),
-            Self::Published(path) => SnapshotFile::open(&path)
+            Self::Published(path) => crate::hot_cache::open_snapshot_cached(&path)
                 .map_err(|error| crate::error::path_io_error(flag, &path, error, hint)),
         }
     }
@@ -1408,7 +1445,7 @@ fn cached_snapshot(
     let cached = root.join(&relative);
     let exists = checked_file(&root, &relative)?;
     let verified = || {
-        SnapshotFile::open(&cached)
+        crate::hot_cache::open_snapshot_cached(&cached)
             .ok()
             .filter(|archive| archive.commit() == commit)
     };
