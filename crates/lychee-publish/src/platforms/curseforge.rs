@@ -14,9 +14,9 @@ use super::http::{
 use super::{archive, http};
 use crate::metadata::{Fields, non_blank, non_empty_array, one_of, positive_integer};
 use crate::{
-    Action, Artifact, DiagnosticStage, Operation, PlatformId, PreflightCheck, PreflightReport,
-    ProblemDetail, PublishError, PublishPlatform, PublishRequest, Readback, ReadbackOutcome,
-    Receipt, Resource, Submission,
+    Action, Artifact, CatalogReport, DiagnosticStage, Operation, PlatformId, PreflightCheck,
+    PreflightReport, ProblemDetail, PublishError, PublishPlatform, PublishRequest, Readback,
+    ReadbackOutcome, Receipt, Resource, Submission,
 };
 
 const CORE: &str = "https://api.curseforge.com";
@@ -515,6 +515,61 @@ impl PublishPlatform for CurseForge {
             ok,
             binding: self.binding.clone(),
             checks,
+        })
+    }
+
+    async fn catalog(
+        &self,
+        resource: Option<Resource>,
+        project: Option<&str>,
+    ) -> Result<CatalogReport, PublishError> {
+        let game_versions = http::scrub_json(&self.game_versions().await?);
+        let categories = match http::raw(
+            self.core
+                .client
+                .get(self.core.route("/v1/categories"))
+                .header("x-api-key", secret(&self.key)?)
+                .query(&[("gameId", "1")]),
+        )
+        .await
+        {
+            Ok(reply) => cf_json(&reply, false)
+                .map(|v| http::scrub_json(&v["data"]))
+                .unwrap_or(Value::Null),
+            Err(_) => Value::Null,
+        };
+        let items = if let Some(mod_id) = project {
+            if !positive(mod_id) {
+                return Err(input(
+                    "CurseForge --project must be a positive integer mod ID",
+                ));
+            }
+            let reply = http::raw(
+                self.core
+                    .client
+                    .get(self.core.route(&format!("/v1/mods/{mod_id}/files")))
+                    .header("x-api-key", secret(&self.key)?)
+                    .query(&[("index", 0usize), ("pageSize", MAX_PAGE_SIZE)]),
+            )
+            .await?;
+            let body = cf_json(&reply, false)?;
+            body["data"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| http::scrub_json(&row))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(CatalogReport {
+            platform: PlatformId::Curseforge,
+            resource,
+            project: project.map(str::to_owned),
+            game_versions,
+            categories,
+            items,
         })
     }
 }

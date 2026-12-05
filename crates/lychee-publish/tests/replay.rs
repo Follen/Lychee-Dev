@@ -1022,7 +1022,7 @@ async fn newbee_checks_release_metadata_and_packed_file_evidence_after_restart()
     let platform = newbee_push_fixture(
         dir.path(),
         &json!({"uploaded":true,"mod_id":23,"version":"1.0.1",
-        "zip_bytes":125,"server_result":{"file_id":81,"md5":digest}}),
+        "zip_bytes":125,"server_result":{"file_id":81,"file_size":125,"md5":digest}}),
         0,
     );
     let mut request = newbee_push_request(dir.path(), Resource::Plugin);
@@ -1068,6 +1068,50 @@ async fn newbee_checks_release_metadata_and_packed_file_evidence_after_restart()
             .state,
         State::Verified
     );
+}
+
+#[tokio::test]
+async fn newbee_verifies_unique_version_when_server_repacks_zip_size() {
+    let dir = tempdir().unwrap();
+    let platform = newbee_push_fixture(
+        dir.path(),
+        &json!({
+            "uploaded": true,
+            "mod_id": 23,
+            "version": "1.0.1",
+            "zip_bytes": 16_550_376,
+            "server_result": {}
+        }),
+        0,
+    );
+    let mut request = newbee_push_request(dir.path(), Resource::Plugin);
+    request.metadata["game_versions"] = json!("1.60.1");
+    request.metadata["changelog"] = json!("Line 1\nLine 2");
+    fs::write(
+        dir.path().join("before.json"),
+        json!([{"file_id": 844769, "version_name": "1.0.0"}]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("after.json"),
+        json!([
+            {"file_id": 844769, "version_name": "1.0.0", "file_size": 16_551_194},
+            {
+                "file_id": 844808,
+                "version_name": "1.0.1",
+                "file_size": 16_551_198,
+                "game_versions": ["1.60.1"],
+                "changelog": "Line 1\r\nLine 2"
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let journal = dir.path().join("journal");
+    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let result = execute(&engine, &request).await;
+    assert_eq!(result.operation.state, State::Verified);
+    assert_eq!(result.receipt.unwrap().remote_id, "844808");
 }
 
 #[tokio::test]

@@ -13,8 +13,8 @@ pub mod session;
 
 pub use engine::{PublishEngine, validate_backup_output};
 pub use platform::{
-    Action, Artifact, ArtifactDigest, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX, Operation,
-    Outcome, Plan, PlanMode, PlatformId, PreflightCheck, PreflightReport, ProblemDetail,
+    Action, Artifact, ArtifactDigest, CatalogReport, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX,
+    Operation, Outcome, Plan, PlanMode, PlatformId, PreflightCheck, PreflightReport, ProblemDetail,
     PublishError, PublishPlatform, PublishRequest, Readback, ReadbackOutcome, Receipt, RemoteState,
     Resource, Run, State, Submission, SweepCandidate, SweepFailure, SweepReport, Target,
 };

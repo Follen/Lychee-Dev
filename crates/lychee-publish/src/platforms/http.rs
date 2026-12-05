@@ -11,7 +11,74 @@ use crate::PublishError;
 use crate::platform::valid_id;
 
 pub(super) const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_LOCAL_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub(super) type Credential = Box<dyn Fn() -> Result<String, PublishError> + Send + Sync>;
+
+/// Validated local image file ready for base64 encoding or S3/media upload.
+pub(super) struct LocalImage {
+    pub file_name: String,
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+pub(super) fn read_local_image(raw_path: &str) -> Result<LocalImage, PublishError> {
+    use std::io::Read as _;
+    use std::path::Path;
+
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(input("image file path must be non-blank"));
+    }
+    let path = Path::new(trimmed);
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    let mime = match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => {
+            return Err(input(
+                "local image files must use a .png, .jpg, .jpeg, .gif, or .webp extension",
+            ));
+        }
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| input("invalid local image file name"))?
+        .to_owned();
+    let file = std::fs::File::open(path)
+        .map_err(|_| input(&format!("cannot open local image file: {trimmed}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| input(&format!("cannot inspect local image file: {trimmed}")))?;
+    if !meta.is_file() {
+        return Err(input(&format!("local image path is not a file: {trimmed}")));
+    }
+    if meta.len() == 0 || meta.len() > MAX_LOCAL_IMAGE_BYTES as u64 {
+        return Err(input(
+            "local image file must be non-empty and at most 10 MiB",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_LOCAL_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| input(&format!("cannot read local image file: {trimmed}")))?;
+    if bytes.is_empty() || bytes.len() > MAX_LOCAL_IMAGE_BYTES {
+        return Err(input(
+            "local image file must be non-empty and at most 10 MiB",
+        ));
+    }
+    Ok(LocalImage {
+        file_name,
+        mime,
+        bytes,
+    })
+}
 
 pub(super) struct Http {
     pub client: Client,

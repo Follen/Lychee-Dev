@@ -3,11 +3,11 @@ use auth::{
     AuthListInput, AuthLoginInput, AuthLogoutInput, AuthStatusInput, auth_list, auth_login,
     auth_logout, auth_status,
 };
-use clap::Args;
+use clap::{Args, ValueEnum};
 use lychee_core::ExitCode;
 use lychee_publish::{
-    Outcome, Plan, PlanMode, PlatformId, PreflightReport, PublishEngine, PublishError,
-    PublishPlatform, PublishRequest, Run, SweepReport,
+    CatalogReport, Outcome, Plan, PlanMode, PlatformId, PreflightReport, PublishEngine,
+    PublishError, PublishPlatform, PublishRequest, Resource, Run, SweepReport,
     platforms::{
         blackbox::{self, Blackbox, BlackboxAuthClient},
         curseforge::CurseForge,
@@ -50,6 +50,11 @@ commands! {
         "--request release.json --config auth.json",
         "--request release.json --config auth.json --sessions sessions",
         request_schemas;
+    /// Query read-only platform catalogs (game versions, categories, and author-owned items) without journal writes.
+    "catalog" Catalog(CatalogInput) -> CatalogReport, false, catalog,
+        "--platform blackbox",
+        "--platform modus --resource project",
+        config_schemas;
     /// Execute a publish request using the configured account and a durable journal.
     "run" Run(RunInput) -> Outcome, true, run => outcome_status,
         "--request release.json --config auth.json",
@@ -204,6 +209,79 @@ struct JournalInput {
     #[arg(long)]
     #[serde(default)]
     game_root: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+enum CatalogPlatform {
+    Curseforge,
+    Blackbox,
+    Dd,
+    Newbee,
+    Modus,
+}
+
+impl From<CatalogPlatform> for PlatformId {
+    fn from(value: CatalogPlatform) -> Self {
+        match value {
+            CatalogPlatform::Curseforge => Self::Curseforge,
+            CatalogPlatform::Blackbox => Self::Blackbox,
+            CatalogPlatform::Dd => Self::Dd,
+            CatalogPlatform::Newbee => Self::Newbee,
+            CatalogPlatform::Modus => Self::Modus,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+enum CatalogResource {
+    Plugin,
+    #[value(name = "weak_aura")]
+    WeakAura,
+    Backup,
+    Project,
+    Share,
+}
+
+impl From<CatalogResource> for Resource {
+    fn from(value: CatalogResource) -> Self {
+        match value {
+            CatalogResource::Plugin => Self::Plugin,
+            CatalogResource::WeakAura => Self::WeakAura,
+            CatalogResource::Backup => Self::Backup,
+            CatalogResource::Project => Self::Project,
+            CatalogResource::Share => Self::Share,
+        }
+    }
+}
+
+#[derive(Args, Deserialize, JsonSchema)]
+struct CatalogInput {
+    /// Platform to query via its saved local session (alternative to --config).
+    #[arg(long)]
+    platform: Option<CatalogPlatform>,
+    /// Account or author ID to select when multiple sessions are saved (required for --platform newbee/curseforge without --config).
+    #[arg(long)]
+    account: Option<String>,
+    /// Optional resource scope (plugin, project, weak_aura, share, backup).
+    #[arg(long)]
+    resource: Option<CatalogResource>,
+    /// Optional project ID, game type, or branch filter (for example 7, 200000081, or wowretail).
+    #[arg(long)]
+    project: Option<String>,
+    /// Override the DD installation directory when using --platform dd.
+    #[arg(long)]
+    dd_root: Option<PathBuf>,
+    /// Account and authorization JSON, or set LYCHEEDEV_PUBLISH_CONFIG to its path.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Override the directory holding encrypted publishing sessions. Defaults to --journal.
+    #[arg(long)]
+    sessions: Option<PathBuf>,
+    /// Override the default state/publish directory (fallback for --sessions).
+    #[arg(long)]
+    journal: Option<PathBuf>,
 }
 
 #[derive(Args, Deserialize, JsonSchema)]
@@ -418,15 +496,23 @@ impl Config {
 enum Job {
     Plan(PublishRequest),
     Preflight(PublishRequest),
+    Catalog {
+        resource: Option<Resource>,
+        project: Option<String>,
+    },
     Execute(PublishRequest),
     Status(String),
     Delete(String),
-    Sweep { prefix: String, dry_run: bool },
+    Sweep {
+        prefix: String,
+        dry_run: bool,
+    },
 }
 
 enum JobOutput {
     Plan(Plan),
     Preflight(PreflightReport),
+    Catalog(CatalogReport),
     Outcome(Outcome),
     Sweep(SweepReport),
 }
@@ -525,6 +611,65 @@ fn preflight(input: RunInput) -> Result<PreflightReport> {
     }
 }
 
+fn catalog(input: CatalogInput) -> Result<CatalogReport> {
+    let config = if let Some(platform) = input.platform {
+        if input.config.is_some() {
+            return Err(CliError::args(
+                "specify either --platform or --config, not both",
+            ));
+        }
+        let platform = PlatformId::from(platform);
+        match platform {
+            PlatformId::Blackbox => Config::Blackbox {
+                account: input.account,
+                endpoint: None,
+                api_endpoint: None,
+                session: None,
+            },
+            PlatformId::Dd => Config::Dd {
+                author: input.account,
+                endpoint: None,
+                dd_root: input.dd_root,
+                cookie: None,
+            },
+            PlatformId::Modus => Config::Modus {
+                account: input.account,
+                endpoint: None,
+                device: None,
+                token: None,
+            },
+            PlatformId::Newbee => Config::Newbee {
+                account: input.account.ok_or_else(|| {
+                    CliError::args("specify --account or --config for NewBee catalog")
+                })?,
+                cli_path: None,
+                profile: None,
+            },
+            PlatformId::Curseforge => {
+                return Err(CliError::args(
+                    "CurseForge catalog requires --config with API credentials",
+                ));
+            }
+        }
+    } else {
+        let path = resolve_config_path(input.config)?;
+        read_config(&path)?
+    };
+    match perform(
+        config,
+        input.journal,
+        input.sessions,
+        vec![],
+        Job::Catalog {
+            resource: input.resource.map(Resource::from),
+            project: input.project,
+        },
+    )? {
+        JobOutput::Catalog(report) => Ok(report),
+        _ => Err(invalid_mode()),
+    }
+}
+
 fn sweep(input: SweepInput) -> Result<SweepReport> {
     let path = resolve_config_path(input.journal.config)?;
     match perform(
@@ -603,7 +748,7 @@ fn perform(
     };
     let journal = journal.as_path();
     let session_dir = session_dir.as_path();
-    let read_only_sessions = session_dir != journal;
+    let read_only_sessions = session_dir != journal || matches!(&job, Job::Catalog { .. });
     if let Job::Plan(request) | Job::Execute(request) = &job
         && let Some(path) = &request.backup_output
     {
@@ -807,6 +952,11 @@ async fn run_job(
     roots: &[PathBuf],
     job: Job,
 ) -> Result<JobOutput> {
+    if let Job::Catalog { resource, project } = job {
+        return Ok(JobOutput::Catalog(
+            platform.catalog(resource, project.as_deref()).await?,
+        ));
+    }
     let engine = PublishEngine::new(platform, journal, roots)?;
     match job {
         Job::Plan(request) => match engine.run(PlanMode::Plan, &request).await? {
@@ -816,6 +966,7 @@ async fn run_job(
         Job::Preflight(request) => Ok(JobOutput::Preflight(
             engine.preflight_online(&request).await?,
         )),
+        Job::Catalog { .. } => unreachable!("handled before opening publish journal"),
         Job::Execute(request) => match engine.run(PlanMode::Execute, &request).await? {
             Run::Execute(outcome) => Ok(JobOutput::Outcome(outcome)),
             Run::Plan(_) => Err(invalid_mode()),

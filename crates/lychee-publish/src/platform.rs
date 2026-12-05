@@ -505,6 +505,26 @@ pub struct SweepFailure {
     pub reason: String,
 }
 
+/// Read-only platform catalog of dynamic game versions, categories, and author-owned items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogReport {
+    pub platform: PlatformId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<Resource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Platform game types, branches, or game version catalogs.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub game_versions: Value,
+    /// Platform category or tag definitions for the selected resource.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub categories: Value,
+    /// Author-owned items or release rows visible to the authenticated account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<Value>,
+}
+
 /// Result of scanning and optionally deleting prefix-matched orphan test resources.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SweepReport {
@@ -773,6 +793,19 @@ pub trait PublishPlatform: Send + Sync {
                     detail: "local configuration validated; online checks unavailable".into(),
                 }],
             })
+        }
+    }
+
+    /// Fetch read-only platform catalogs (game versions, categories, and author-owned items).
+    fn catalog(
+        &self,
+        _resource: Option<Resource>,
+        _project: Option<&str>,
+    ) -> impl Future<Output = Result<CatalogReport, PublishError>> + Send {
+        async {
+            Err(PublishError::Capability(
+                "platform catalog query unavailable".into(),
+            ))
         }
     }
 
