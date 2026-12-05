@@ -2,7 +2,7 @@
 #[path = "dd_nep.rs"]
 pub mod nep;
 
-use crate::session::{QrPollState, StoredSession};
+use crate::session::{DdSessionCookieName, QrPollState, StoredSession};
 use reqwest::header::HeaderMap;
 use serde_json::Map;
 
@@ -2508,6 +2508,7 @@ fn safe_message(reply: &Value) -> Option<&str> {
             "user_ip",
             "user_account",
             "ntes_yd_sess",
+            "ntes_sess",
             "x-w163-token",
             "://",
         ]
@@ -2524,6 +2525,163 @@ fn safe_message(reply: &Value) -> Option<&str> {
 pub struct DdQrChallenge {
     pub uuid: String,
     pub qr_url: String,
+}
+
+/// Session cookie pair captured from NetEase QR confirmation or inline config.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DdSessionCookie {
+    pub name: DdSessionCookieName,
+    pub value: String,
+}
+
+impl std::fmt::Debug for DdSessionCookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DdSessionCookie")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DdSessionCookie {
+    /// Parse an inline config cookie (`NTES_SESS=<val>`, `NTES_YD_SESS=<val>`, or bare `<val>`).
+    ///
+    /// # Errors
+    /// Returns [`PublishError::Input`] if the value is empty or contains invalid cookie octets.
+    pub fn parse_config_value(raw: &str) -> Result<Self, PublishError> {
+        let trimmed = raw.trim();
+        let (name, value) = if let Some(rest) = trimmed.strip_prefix("NTES_SESS=") {
+            (DdSessionCookieName::NtesSess, rest)
+        } else if let Some(rest) = trimmed.strip_prefix("NTES_YD_SESS=") {
+            (DdSessionCookieName::NtesYdSess, rest)
+        } else {
+            (DdSessionCookieName::NtesYdSess, trimmed)
+        };
+        if !valid_cookie(value) {
+            return Err(input("invalid DD session cookie"));
+        }
+        Ok(Self {
+            name,
+            value: value.to_owned(),
+        })
+    }
+
+    #[must_use]
+    pub(super) fn header_value(&self) -> String {
+        format!("{}={}", self.name.as_str(), self.value)
+    }
+}
+
+#[derive(Default)]
+struct DdCookieCollector {
+    ntes_yd_sess: Option<String>,
+    ntes_sess: Option<String>,
+    observed_names: BTreeSet<String>,
+}
+
+impl DdCookieCollector {
+    fn observe_header(&mut self, raw: &str) {
+        let mut parts = raw.split(';');
+        let Some(pair) = parts.next().map(str::trim) else {
+            return;
+        };
+        let Some((raw_name, raw_value)) = pair.split_once('=') else {
+            return;
+        };
+        let name = raw_name.trim();
+        if self.observed_names.len() < 16 && safe_cookie_name(name) {
+            self.observed_names.insert(name.to_owned());
+        }
+        let Some(cookie_name) = DdSessionCookieName::parse(name) else {
+            return;
+        };
+        let value = strip_cookie_quotes(raw_value.trim());
+        let expired = parts.any(is_expired_cookie_attribute);
+        let slot = match cookie_name {
+            DdSessionCookieName::NtesYdSess => &mut self.ntes_yd_sess,
+            DdSessionCookieName::NtesSess => &mut self.ntes_sess,
+        };
+        if expired || !valid_cookie(value) {
+            *slot = None;
+        } else {
+            *slot = Some(value.to_owned());
+        }
+    }
+
+    fn observe_headers(&mut self, headers: &HeaderMap) {
+        for header in headers.get_all(reqwest::header::SET_COOKIE) {
+            if let Ok(text) = header.to_str() {
+                self.observe_header(text);
+            }
+        }
+    }
+
+    fn selected(&self) -> Option<DdSessionCookie> {
+        if let Some(value) = &self.ntes_yd_sess {
+            Some(DdSessionCookie {
+                name: DdSessionCookieName::NtesYdSess,
+                value: value.clone(),
+            })
+        } else {
+            self.ntes_sess.as_ref().map(|value| DdSessionCookie {
+                name: DdSessionCookieName::NtesSess,
+                value: value.clone(),
+            })
+        }
+    }
+
+    fn missing_error(&self, fallback: &Self) -> String {
+        let mut names = BTreeSet::new();
+        for name in fallback.observed_names.iter().chain(&self.observed_names) {
+            if names.len() >= 16 {
+                break;
+            }
+            names.insert(name.as_str());
+        }
+        let observed = if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        };
+        format!(
+            "DD QR confirmation omitted its session cookie (expected NTES_YD_SESS or NTES_SESS; observed cookies: {observed})"
+        )
+    }
+}
+
+fn strip_cookie_quotes(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(value)
+}
+
+fn safe_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 48
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn is_expired_cookie_attribute(raw_attr: &str) -> bool {
+    let Some((raw_key, raw_value)) = raw_attr.split_once('=') else {
+        return false;
+    };
+    let key = raw_key.trim();
+    let value = raw_value.trim();
+    if key.eq_ignore_ascii_case("max-age") {
+        return value.parse::<i64>().is_ok_and(|secs| secs <= 0);
+    }
+    if key.eq_ignore_ascii_case("expires") {
+        return value
+            .split(|c: char| c.is_ascii_whitespace() || matches!(c, '-' | ','))
+            .any(|token| {
+                token.len() == 4
+                    && token.bytes().all(|b| b.is_ascii_digit())
+                    && token.parse::<u16>().is_ok_and(|year| year < 2000)
+            });
+    }
+    false
 }
 
 /// HTTPS QR challenge, session exchange, and server clock for UIBox.
@@ -2576,7 +2734,7 @@ impl DdAuthClient {
     pub async fn poll_qr(
         &self,
         challenge: &DdQrChallenge,
-    ) -> Result<(QrPollState, Option<String>), PublishError> {
+    ) -> Result<(QrPollState, Option<DdSessionCookie>), PublishError> {
         let req = self
             .qr
             .client
@@ -2587,7 +2745,8 @@ impl DdAuthClient {
                 ("newQrCode", "1"),
                 ("uuid", &challenge.uuid),
             ]);
-        let response = http::json(req).await?;
+        let raw_auth = http::raw(req).await?;
+        let response = raw_auth.success_json()?;
         let state = match number(&response["retCode"]) {
             Some(408) => QrPollState::Waiting,
             Some(409) => QrPollState::Scanned,
@@ -2595,6 +2754,10 @@ impl DdAuthClient {
                 reason: "DD QR challenge expired".into(),
             },
             Some(200) => {
+                let mut auth_cookies = DdCookieCollector::default();
+                for header in &raw_auth.set_cookie_headers {
+                    auth_cookies.observe_header(header);
+                }
                 let raw = response["crossSetCookieUrl"]
                     .as_str()
                     .ok_or_else(|| protocol("DD QR confirmation omitted the cookie URL"))?;
@@ -2610,22 +2773,16 @@ impl DdAuthClient {
                         url.query_pairs_mut().append_pair(key, value);
                     }
                 }
+                let mut exchange_cookies = DdCookieCollector::default();
                 for _ in 0..5 {
                     let reply = http::response(self.qr.client.get(url.clone())).await?;
                     let redirect = reply.status().is_redirection();
                     if !redirect && !reply.status().is_success() {
                         return Err(protocol("DD QR cookie exchange failed"));
                     }
-                    for header in reply.headers().get_all("set-cookie") {
-                        if let Some(value) = header
-                            .to_str()
-                            .ok()
-                            .and_then(|s| s.split(';').next())
-                            .and_then(|s| s.trim().strip_prefix("NTES_YD_SESS="))
-                            .filter(|s| valid_cookie(s))
-                        {
-                            return Ok((QrPollState::Confirmed, Some(value.to_owned())));
-                        }
+                    exchange_cookies.observe_headers(reply.headers());
+                    if let Some(cookie) = exchange_cookies.selected() {
+                        return Ok((QrPollState::Confirmed, Some(cookie)));
                     }
                     if !redirect {
                         break;
@@ -2640,7 +2797,10 @@ impl DdAuthClient {
                         .map_err(|_| protocol("invalid DD QR redirect"))?;
                     self.check_cookie_url(&mut url)?;
                 }
-                return Err(protocol("DD QR confirmation omitted its session cookie"));
+                if let Some(cookie) = auth_cookies.selected() {
+                    return Ok((QrPollState::Confirmed, Some(cookie)));
+                }
+                return Err(protocol(&exchange_cookies.missing_error(&auth_cookies)));
             }
             _ => return Err(protocol("unrecognized DD QR status")),
         };
@@ -2677,33 +2837,33 @@ impl DdAuthClient {
 
     pub async fn exchange_dflogin(
         &self,
-        ntes_yd_sess: &str,
+        cookie: &DdSessionCookie,
         signer: &dyn DdSigner,
     ) -> Result<StoredSession, PublishError> {
         let ts = self.server_time().await?;
-        self.exchange_at(ntes_yd_sess, signer, ts).await
+        self.exchange_at(cookie, signer, ts).await
     }
 
-    async fn exchange_at(
+    pub(super) async fn exchange_at(
         &self,
-        session: &str,
+        cookie: &DdSessionCookie,
         signer: &dyn DdSigner,
         ts: u64,
     ) -> Result<StoredSession, PublishError> {
-        if !valid_cookie(session) {
+        if !valid_cookie(&cookie.value) {
             return Err(input("invalid DD session cookie"));
         }
         let url = self.api.route("/login/dflogin");
         let time = ts.to_string();
         let signed = signer.sign_with_session(&url, None, "", &time)?;
-        let cookie = format!("NTES_YD_SESS={session}");
+        let header = cookie.header_value();
         let req = signed_request(
             &self.api,
             &url,
             &signed,
             Method::GET,
             &[
-                ("cookie", &cookie),
+                ("cookie", &header),
                 ("x-w163-token", ""),
                 ("x-timestamp", &time),
             ],
@@ -2719,7 +2879,8 @@ impl DdAuthClient {
             .ok_or_else(|| protocol("DD login omitted a usable token"))?;
         Ok(StoredSession::Dd {
             uid,
-            ntes_yd_sess: session.into(),
+            ntes_yd_sess: cookie.value.clone(),
+            cookie_name: cookie.name,
             token: Some(token.into()),
             token_updated_at: Some(ts),
             dd_root: None,
@@ -3738,5 +3899,174 @@ mod tests {
                 .unwrap(),
             Readback::Verified(receipt)
         );
+    }
+
+    #[tokio::test]
+    async fn dd_qr_supports_ntes_sess_and_skips_deleted_yd_cookie() {
+        let server = Server::start(move |req, base| match req.path.split('?').next().unwrap() {
+            "/qrcode/getqrcodeid" => {
+                Response::bytes(200, br#"qr({"l":{"i":"uuid-ntes"}});"#.to_vec())
+            }
+            "/qrcode/qrcodeauth" => Response::json(
+                200,
+                json!({"retCode": 200, "crossSetCookieUrl": format!("{base}/cross")}),
+            ),
+            "/cross" => Response::bytes(200, vec![])
+                .header(
+                    "Set-Cookie",
+                    "NTES_YD_SESS=deleted; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/".into(),
+                )
+                .header(
+                    "Set-Cookie",
+                    "NTES_SESS=\"fixture-ntes-cookie\"; Path=/; HttpOnly".into(),
+                )
+                .header("Set-Cookie", "NTES_YD_SESS=stale; Max-Age=0; Path=/".into()),
+            "/server/ts" => result(json!({"ts": 12000, "duration": 300})),
+            "/login/dflogin" => {
+                assert_eq!(req.headers["cookie"], "NTES_SESS=fixture-ntes-cookie");
+                result(json!({"uid": 456, "token": "ntes-token"}))
+            }
+            route => panic!("unexpected route {route}"),
+        })
+        .await;
+        let auth = DdAuthClient::with_endpoints(&server.url, &server.url).unwrap();
+        let qr = auth.start_qr().await.unwrap();
+        let (state, cookie) = auth.poll_qr(&qr).await.unwrap();
+        assert_eq!(state, QrPollState::Confirmed);
+        let cookie = cookie.expect("NTES_SESS cookie should be extracted");
+        assert_eq!(cookie.name, DdSessionCookieName::NtesSess);
+        assert_eq!(cookie.value, "fixture-ntes-cookie");
+        let session = auth.exchange_dflogin(&cookie, &TestSigner).await.unwrap();
+        assert!(matches!(
+            &session,
+            StoredSession::Dd {
+                uid,
+                cookie_name: DdSessionCookieName::NtesSess,
+                token: Some(token),
+                ..
+            } if uid == "456" && token == "ntes-token"
+        ));
+
+        struct FixtureCipher;
+        impl crate::session::SessionCipher for FixtureCipher {
+            fn encrypt(&self, bytes: &[u8], _: &[u8]) -> Result<Vec<u8>, PublishError> {
+                Ok(bytes.to_vec())
+            }
+            fn decrypt(&self, bytes: &[u8], _: &[u8]) -> Result<Vec<u8>, PublishError> {
+                Ok(bytes.to_vec())
+            }
+        }
+        let tmp = tempdir().unwrap();
+        let store = Arc::new(crate::session::SessionStore::with_cipher(
+            tmp.path(),
+            FixtureCipher,
+        ));
+        store.save("456", &session).unwrap();
+        let signer = nep::DdSessionSigner::open(
+            DdAuthClient::with_endpoints(&server.url, &server.url).unwrap(),
+            TestSigner,
+            session,
+            Some(store.clone()),
+        )
+        .await
+        .unwrap();
+        let signed = signer
+            .sign(
+                &Url::parse(&format!("{}/addon/list", server.url)).unwrap(),
+                None,
+            )
+            .unwrap();
+        assert!(
+            signed
+                .headers
+                .iter()
+                .any(|(k, v)| k == "cookie" && v == "NTES_SESS=fixture-ntes-cookie"),
+            "signed request headers must preserve NTES_SESS: {:?}",
+            signed.headers
+        );
+        assert!(matches!(
+            store.load(PlatformId::Dd, "456").unwrap(),
+            Some(StoredSession::Dd {
+                cookie_name: DdSessionCookieName::NtesSess,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn dd_qr_falls_back_to_auth_cookie_and_reports_observed_names_without_values() {
+        let auth_only_server =
+            Server::start(move |req, base| match req.path.split('?').next().unwrap() {
+                "/qrcode/getqrcodeid" => {
+                    Response::bytes(200, br#"qr({"l":{"i":"uuid-auth"}});"#.to_vec())
+                }
+                "/qrcode/qrcodeauth" => Response::json(
+                    200,
+                    json!({"retCode": 200, "crossSetCookieUrl": format!("{base}/cross")}),
+                )
+                .header(
+                    "Set-Cookie",
+                    "NTES_SESS=auth-header-cookie; Path=/; HttpOnly".into(),
+                ),
+                "/cross" => Response::bytes(200, vec![]),
+                route => panic!("unexpected route {route}"),
+            })
+            .await;
+        let auth =
+            DdAuthClient::with_endpoints(&auth_only_server.url, &auth_only_server.url).unwrap();
+        let qr = auth.start_qr().await.unwrap();
+        let (state, cookie) = auth.poll_qr(&qr).await.unwrap();
+        assert_eq!(state, QrPollState::Confirmed);
+        let cookie = cookie.unwrap();
+        assert_eq!(cookie.name, DdSessionCookieName::NtesSess);
+        assert_eq!(cookie.value, "auth-header-cookie");
+
+        let missing_server =
+            Server::start(move |req, base| match req.path.split('?').next().unwrap() {
+                "/qrcode/getqrcodeid" => {
+                    Response::bytes(200, br#"qr({"l":{"i":"uuid-miss"}});"#.to_vec())
+                }
+                "/qrcode/qrcodeauth" => Response::json(
+                    200,
+                    json!({"retCode": 200, "crossSetCookieUrl": format!("{base}/cross")}),
+                ),
+                "/cross" => Response::bytes(200, vec![])
+                    .header("Set-Cookie", "P_INFO=secret-pinfo-val; Path=/".into())
+                    .header("Set-Cookie", "S_INFO=secret-sinfo-val; Path=/".into()),
+                route => panic!("unexpected route {route}"),
+            })
+            .await;
+        let auth = DdAuthClient::with_endpoints(&missing_server.url, &missing_server.url).unwrap();
+        let qr = auth.start_qr().await.unwrap();
+        let err = auth.poll_qr(&qr).await.unwrap_err().to_string();
+        assert!(
+            err.contains("DD QR confirmation omitted its session cookie")
+                && err.contains("P_INFO, S_INFO"),
+            "{err}"
+        );
+        assert!(!err.contains("secret-pinfo-val") && !err.contains("secret-sinfo-val"));
+    }
+
+    #[test]
+    fn dd_session_cookie_config_parsing_and_ntes_sess_redaction() {
+        let explicit_ntes = DdSessionCookie::parse_config_value("NTES_SESS=abc==").unwrap();
+        assert_eq!(explicit_ntes.name, DdSessionCookieName::NtesSess);
+        assert_eq!(explicit_ntes.value, "abc==");
+        assert!(!format!("{explicit_ntes:?}").contains("abc=="));
+
+        let explicit_yd = DdSessionCookie::parse_config_value("NTES_YD_SESS=yd-val").unwrap();
+        assert_eq!(explicit_yd.name, DdSessionCookieName::NtesYdSess);
+        assert_eq!(explicit_yd.value, "yd-val");
+
+        let bare = DdSessionCookie::parse_config_value("bare-base64==").unwrap();
+        assert_eq!(bare.name, DdSessionCookieName::NtesYdSess);
+        assert_eq!(bare.value, "bare-base64==");
+
+        assert!(DdSessionCookie::parse_config_value("NTES_SESS=").is_err());
+        assert!(safe_message(&json!({"msg": "bad NTES_SESS header"})).is_none());
+        assert!(http::echoes_credential(
+            &json!({"ntes_sess": "top-secret-sess"}),
+            "echo top-secret-sess"
+        ));
     }
 }

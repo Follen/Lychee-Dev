@@ -753,6 +753,7 @@ fn auth_list_and_config_hints_discover_only_accounts_on_the_selected_platform() 
                 &StoredSession::Dd {
                     uid: account.into(),
                     ntes_yd_sess: "private-dd-cookie".into(),
+                    cookie_name: lychee_publish::session::DdSessionCookieName::NtesYdSess,
                     token: None,
                     token_updated_at: None,
                     dd_root: None,

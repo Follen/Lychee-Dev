@@ -60,6 +60,7 @@ fn session(platform: PlatformId, account: &str, credential: &str) -> StoredSessi
         PlatformId::Dd => StoredSession::Dd {
             uid: account.into(),
             ntes_yd_sess: credential.into(),
+            cookie_name: lychee_publish::session::DdSessionCookieName::NtesYdSess,
             token: None,
             token_updated_at: None,
             dd_root: None,
