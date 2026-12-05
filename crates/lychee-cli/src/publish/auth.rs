@@ -13,6 +13,7 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::{Args, ValueEnum};
+use image::{GrayImage, ImageEncoder, Luma, codecs::png::PngEncoder};
 use lychee_core::ExitCode;
 use lychee_publish::{
     PlatformId,
@@ -21,7 +22,7 @@ use lychee_publish::{
         dd::{self, DdAuthClient, DdQrChallenge, nep::NepDllSigner},
         modus::{self, ModusAuthClient, ModusQrChallenge},
     },
-    session::{QrPollState, SessionStatus, SessionStore, StoredSession},
+    session::{QrPollState, SessionList, SessionStatus, SessionStore, StoredSession},
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -64,6 +65,9 @@ pub(super) struct AuthLoginInput {
     /// Directory holding the publishing journal and encrypted sessions.
     #[arg(long)]
     journal: Option<PathBuf>,
+    /// Override the directory holding encrypted publishing sessions. Defaults to --journal.
+    #[arg(long)]
+    sessions: Option<PathBuf>,
     /// Installation containing the DD signer.
     #[arg(long)]
     dd_root: Option<PathBuf>,
@@ -73,7 +77,7 @@ pub(super) struct AuthLoginInput {
     /// Account API origin for DD or Blackbox.
     #[arg(long)]
     api_endpoint: Option<String>,
-    /// Write the issued URL or decoded image to this new file. By default, show a temporary image path.
+    /// Write the QR image to a new file. DD and Blackbox support PNG, SVG (default), or raw URL text for .txt. Omitting the path creates a temporary image.
     #[arg(long)]
     qr_out: Option<PathBuf>,
     /// Total time allowed to complete the QR login.
@@ -88,6 +92,24 @@ fn default_timeout() -> u64 {
 }
 
 #[derive(Args, Deserialize, JsonSchema)]
+pub(super) struct AuthListInput {
+    /// List only sessions for this platform. By default, list all QR-login platforms.
+    #[arg(long)]
+    platform: Option<AuthPlatform>,
+    /// Directory holding the publishing journal and encrypted sessions.
+    #[arg(long)]
+    journal: Option<PathBuf>,
+    /// Override the directory holding encrypted publishing sessions. Defaults to --journal.
+    #[arg(long)]
+    sessions: Option<PathBuf>,
+}
+
+pub(super) fn auth_list(input: AuthListInput) -> Result<SessionList> {
+    let store = SessionStore::new(journal_path(input.sessions.or(input.journal), vec![])?);
+    Ok(store.list(input.platform.map(PlatformId::from))?)
+}
+
+#[derive(Args, Deserialize, JsonSchema)]
 pub(super) struct AuthStatusInput {
     /// Platform holding the session.
     #[arg(long)]
@@ -98,6 +120,9 @@ pub(super) struct AuthStatusInput {
     /// Directory holding the publishing journal and encrypted sessions.
     #[arg(long)]
     journal: Option<PathBuf>,
+    /// Override the directory holding encrypted publishing sessions. Defaults to --journal.
+    #[arg(long)]
+    sessions: Option<PathBuf>,
 }
 
 #[derive(Args, Deserialize, JsonSchema)]
@@ -115,7 +140,7 @@ pub(super) struct AuthLogoutInput {
 }
 
 pub(super) fn auth_status(input: AuthStatusInput) -> Result<SessionStatus> {
-    let store = SessionStore::new(journal_path(input.journal, vec![])?);
+    let store = SessionStore::new(journal_path(input.sessions.or(input.journal), vec![])?);
     Ok(store.status(input.platform.into(), &input.account)?)
 }
 
@@ -124,9 +149,10 @@ pub(super) fn auth_logout(input: AuthLogoutInput) -> Result<SessionStatus> {
         platform,
         account,
         journal,
+        sessions,
     } = input.selected;
     let platform = platform.into();
-    let store = SessionStore::new(journal_path(journal, vec![])?);
+    let store = SessionStore::new(journal_path(sessions.or(journal), vec![])?);
     if input.remote {
         if platform != PlatformId::Blackbox {
             return Err(CliError::args(
@@ -151,11 +177,32 @@ enum Challenge {
 }
 
 fn qr_url_payload(url: &str, out: Option<&Path>) -> Result<(Vec<u8>, &'static str)> {
-    if out.is_some() {
+    let extension = out
+        .and_then(Path::extension)
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if extension.eq_ignore_ascii_case("txt") {
         return Ok((url.as_bytes().to_vec(), ".txt"));
     }
     let qr = qrcode::QrCode::new(url.as_bytes())
         .map_err(|_| CliError::protocol("invalid QR payload size"))?;
+    if extension.eq_ignore_ascii_case("png") {
+        let image: GrayImage = qr
+            .render::<Luma<u8>>()
+            .quiet_zone(true)
+            .module_dimensions(8, 8)
+            .build();
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                image::ExtendedColorType::L8,
+            )
+            .map_err(|_| CliError::protocol("cannot encode QR image"))?;
+        return Ok((bytes, ".png"));
+    }
     Ok((
         qr.render::<qrcode::render::svg::Color>()
             .build()
@@ -256,7 +303,10 @@ impl Challenge {
 }
 
 pub(super) fn auth_login(input: AuthLoginInput) -> Result<SessionStatus> {
-    let journal = journal_path(input.journal.clone(), vec![])?;
+    let session_root = journal_path(
+        input.sessions.clone().or_else(|| input.journal.clone()),
+        vec![],
+    )?;
     let qr_out = input
         .qr_out
         .as_ref()
@@ -315,7 +365,7 @@ pub(super) fn auth_login(input: AuthLoginInput) -> Result<SessionStatus> {
     if let StoredSession::Dd { dd_root, .. } = &mut session {
         *dd_root = input.dd_root;
     }
-    let store = SessionStore::new(journal);
+    let store = SessionStore::new(session_root);
     store.save(session.account_id(), &session)?;
     Ok(store.status(session.platform(), session.account_id())?)
 }

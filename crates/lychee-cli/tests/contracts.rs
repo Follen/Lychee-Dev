@@ -290,13 +290,16 @@ fn all_commands_have_valid_schemas() {
     if cfg!(feature = "publish") {
         expected.extend([
             "publish",
+            "publish auth-list",
             "publish auth-login",
             "publish auth-logout",
             "publish auth-status",
             "publish delete",
             "publish plan",
+            "publish preflight",
             "publish run",
             "publish status",
+            "publish sweep",
         ]);
         expected.sort_unstable();
     }
@@ -349,6 +352,7 @@ fn all_commands_have_valid_schemas() {
                     | "publish delete"
                     | "publish run"
                     | "publish status"
+                    | "publish sweep"
             )
         );
         // Every CLI argument must have a non-empty description.
@@ -511,11 +515,74 @@ fn release_version_matches_binary() {
     let version: Value =
         serde_json::from_str(&fs::read_to_string(root().join("release/version.json")).unwrap())
             .unwrap();
+    let expected = version["version"].as_str().unwrap();
     let output = invoke(&["--version"]);
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
-        format!("lycheedev {}", version["version"].as_str().unwrap())
+        format!("lycheedev {expected}")
+    );
+
+    let channel: Value =
+        serde_json::from_str(&fs::read_to_string(root().join("release/npm-channel.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        channel["version"].as_str(),
+        Some(expected),
+        "release/npm-channel.json version must match release/version.json ({expected})"
+    );
+
+    let pkg: Value = serde_json::from_str(
+        &fs::read_to_string(root().join("packages/npm/lycheedev/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        pkg["version"].as_str(),
+        Some(expected),
+        "packages/npm/lycheedev/package.json version must match release/version.json ({expected})"
+    );
+    assert_ne!(
+        pkg["private"].as_bool(),
+        Some(true),
+        "packages/npm/lycheedev/package.json must remain publishable (private != true)"
+    );
+
+    let pkg_lock: Value = serde_json::from_str(
+        &fs::read_to_string(root().join("packages/npm/lycheedev/package-lock.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        pkg_lock["version"].as_str(),
+        Some(expected),
+        "packages/npm/lycheedev/package-lock.json version must match release/version.json ({expected})"
+    );
+    assert_eq!(
+        pkg_lock["packages"][""]["version"].as_str(),
+        Some(expected),
+        "packages/npm/lycheedev/package-lock.json root package version must match release/version.json ({expected})"
+    );
+
+    let cargo = fs::read_to_string(root().join("Cargo.toml")).unwrap();
+    assert!(
+        cargo
+            .lines()
+            .any(|line| line.trim() == format!("version = \"{expected}\"")),
+        "Cargo.toml workspace version must match release/version.json ({expected})"
+    );
+
+    let toc = fs::read_to_string(root().join("addon/Lychee Dev.toc")).unwrap();
+    assert!(
+        toc.lines()
+            .any(|line| line.trim() == format!("## Version: {expected}")),
+        "addon/Lychee Dev.toc ## Version must match release/version.json ({expected})"
+    );
+
+    let runtime = fs::read_to_string(root().join("addon/Core/Runtime.lua")).unwrap();
+    assert!(
+        runtime
+            .lines()
+            .any(|line| line.trim() == format!("ns.Release = \"{expected}\"")),
+        "addon/Core/Runtime.lua ns.Release must match release/version.json ({expected})"
     );
 }
 

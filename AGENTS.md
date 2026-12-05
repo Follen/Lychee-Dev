@@ -41,6 +41,8 @@
 | Storage path helpers return `io::Result` (no `.expect`) | `contracts::core_storage_paths_avoid_expect` |
 | Source guard soundness & empty-TOC `--interface` error | `lychee-wow-lua` & `lychee-source` `audit_regressions` |
 | Live cleanup/dead-lock & Publish idempotency | `lychee-live` / `lychee-publish` tests + `scripts/verify-formal.ps1` (12 TLA+ models, 65 negative mutations) + crate `formal_invariants` proptests |
+| Release version alignment across Cargo, npm, channel, and addon | `contracts::release_version_matches_binary` + `lychee-live::delivery::tests::compiled_in_payload_digest_matches_addon_and_templates` |
+| Opt-in live E2E isolation & publish hardening regressions | `lychee-publish` `contracts::live_e2e_tests_are_strictly_ignored_and_opt_in` + `hardening_regressions` |
 
 ## Handoff
 

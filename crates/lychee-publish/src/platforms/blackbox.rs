@@ -17,8 +17,10 @@ use super::http::{self, Http, identifier, input, positive, protocol, required_id
 use crate::metadata::{Fields, non_blank, non_empty_array};
 use crate::session::{QrPollState, SessionCookie, StoredSession};
 use crate::{
-    Action, Artifact, Deletion, Operation, PlatformId, PublishError, PublishPlatform,
-    PublishRequest, Readback, Receipt, Resource, Submission,
+    Action, Artifact, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX, Operation, PlatformId,
+    PreflightCheck, PreflightReport, ProblemDetail, PublishError, PublishPlatform, PublishRequest,
+    Readback, ReadbackOutcome, Receipt, Resource, Submission, SweepCandidate, SweepFailure,
+    SweepReport,
 };
 
 pub const ORIGIN: &str = "https://workshopapi.xiaoheihe.cn";
@@ -178,8 +180,9 @@ fn safe_message<'a>(v: &'a Value, fallback: &'a str) -> &'a str {
 }
 
 fn envelope(status: u16, body: &[u8], qr_poll: bool) -> Result<Value, PublishError> {
-    let value = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
-    if status >= 500 || matches!(status, 408 | 409 | 425 | 429 | 499) {
+    let parsed = serde_json::from_slice::<Value>(body).ok();
+    let value = parsed.clone().unwrap_or(Value::Null);
+    if status >= 500 || matches!(status, 408 | 425 | 429 | 499) {
         return Err(PublishError::Pending(format!(
             "unconfirmed Blackbox HTTP {status}"
         )));
@@ -199,7 +202,22 @@ fn envelope(status: u16, body: &[u8], qr_poll: bool) -> Result<Value, PublishErr
     if status == 401 {
         return Err(PublishError::Capability("Blackbox HTTP 401".into()));
     }
+    if status == 403 && business.is_none() {
+        return Err(PublishError::Capability("Blackbox HTTP 403".into()));
+    }
     if business == Some("failed") {
+        if let Some(code) = http::number(&value["code"]) {
+            if matches!(code, 401 | 403) {
+                return Err(PublishError::Capability(format!(
+                    "Blackbox authorization failed (code {code})"
+                )));
+            }
+            if matches!(code, 429 | 500..=599) {
+                return Err(PublishError::Pending(format!(
+                    "Blackbox transient error (code {code})"
+                )));
+            }
+        }
         let fallback = "Blackbox rejected the request";
         let message = safe_message(
             &value["result"]["sbe"]["user_message"],
@@ -214,17 +232,32 @@ fn envelope(status: u16, body: &[u8], qr_poll: bool) -> Result<Value, PublishErr
             .into(),
         ));
     }
+    if status == 409 {
+        return Err(PublishError::Pending(
+            "unconfirmed Blackbox HTTP 409".into(),
+        ));
+    }
     if (400..500).contains(&status) {
         return Err(PublishError::Rejected(format!("Blackbox HTTP {status}")));
     }
     match business {
         Some("ok") => Ok(value),
-        Some("network_error" | "axios_failed") => {
+        Some("network_error" | "axios_failed" | "timeout" | "busy" | "rate_limit") => {
             Err(PublishError::Pending("Blackbox network error".into()))
         }
-        _ => Err(protocol(&format!(
-            "invalid Blackbox envelope (HTTP {status})"
-        ))),
+        _ => {
+            let html = parsed.is_none()
+                && body.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'<');
+            if html {
+                Err(protocol(&format!(
+                    "Blackbox HTTP {status} returned HTML instead of JSON"
+                )))
+            } else {
+                Err(protocol(&format!(
+                    "invalid Blackbox envelope (HTTP {status})"
+                )))
+            }
+        }
     }
 }
 
@@ -918,6 +951,12 @@ impl Blackbox {
         Err(invalid_page())
     }
 
+    /// Fetch the current WeakAura tag groups accepted by Blackbox.
+    pub async fn wa_tags(&self) -> Result<Value, PublishError> {
+        self.call(Method::POST, "/wow/get_wa_tag_list/", &[], None)
+            .await
+    }
+
     async fn backups(&self) -> Result<Vec<Value>, PublishError> {
         let response = self.call(Method::POST, BACKUPS, &[], None).await?;
         let rows = response["backupList"].as_array().ok_or_else(invalid_page)?;
@@ -1273,14 +1312,22 @@ impl Blackbox {
         &self,
         op: &Operation,
         receipt: Option<&Receipt>,
-    ) -> Result<Readback, PublishError> {
+    ) -> Result<ReadbackOutcome, PublishError> {
         let Some(baseline) = &op.baseline else {
-            return Ok(Readback::Pending);
+            return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                DiagnosticStage::Readback,
+                "Blackbox operation has no recorded author baseline",
+            )));
         };
-        Ok(self
-            .find_author(op, receipt, baseline)
-            .await?
-            .map_or(Readback::Pending, |(_, audit)| audit))
+        Ok(self.find_author(op, receipt, baseline).await?.map_or_else(
+            || {
+                ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                    DiagnosticStage::Readback,
+                    "Blackbox publication is not yet uniquely matched in author list",
+                ))
+            },
+            |(_, audit)| audit,
+        ))
     }
 
     async fn find_author(
@@ -1288,7 +1335,7 @@ impl Blackbox {
         op: &Operation,
         receipt: Option<&Receipt>,
         baseline: &[String],
-    ) -> Result<Option<(Receipt, Readback)>, PublishError> {
+    ) -> Result<Option<(Receipt, ReadbackOutcome)>, PublishError> {
         let resource = op.target.resource;
         let selected = receipt.map(|r| &r.remote_id).or(op.target.id.as_ref());
         let mut found = None;
@@ -1308,6 +1355,7 @@ impl Blackbox {
                 continue;
             }
             let mut version_rejected = false;
+            let mut version_reviewing = false;
             if resource == Resource::Plugin && http::number(&detail["status"]) == Some(1) {
                 let mut matches = 0;
                 for version in self.versions(&id).await? {
@@ -1327,6 +1375,7 @@ impl Blackbox {
                     }
                     match http::number(&version["auditState"]) {
                         Some(3 | 4) => version_rejected = true,
+                        Some(1) => version_reviewing = true,
                         Some(2) | None => {}
                         _ => continue,
                     }
@@ -1338,19 +1387,57 @@ impl Blackbox {
             }
             let receipt = Receipt { remote_id: id };
             let audit = match resource {
-                Resource::Plugin if version_rejected => Readback::Rejected,
+                Resource::Plugin if version_rejected => {
+                    ReadbackOutcome::rejected(ProblemDetail::rejected(
+                        DiagnosticStage::Readback,
+                        Some("auditState=rejected".into()),
+                        "Blackbox initial module version was rejected during review",
+                    ))
+                }
+                Resource::Plugin if version_reviewing => {
+                    ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                        DiagnosticStage::Readback,
+                        Some("auditState=1".into()),
+                        "Blackbox initial module version is awaiting moderation review (auditState 1)",
+                    ))
+                }
                 Resource::WeakAura | Resource::Share => match http::number(&detail["AuditState"]) {
-                    Some(2) => Readback::Verified(receipt.clone()),
-                    Some(3) => Readback::Rejected,
+                    Some(2) => ReadbackOutcome::verified(receipt.clone()),
+                    Some(3) => ReadbackOutcome::rejected(ProblemDetail::rejected(
+                        DiagnosticStage::Readback,
+                        Some("AuditState=3".into()),
+                        "Blackbox publication was rejected during moderation review (AuditState 3)",
+                    )),
                     None if resource == Resource::Share && detail["Open"] == false => {
-                        Readback::Verified(receipt.clone())
+                        ReadbackOutcome::verified(receipt.clone())
                     }
-                    _ => Readback::Pending,
+                    Some(1) => ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                        DiagnosticStage::Readback,
+                        Some("AuditState=1".into()),
+                        "Blackbox publication is awaiting moderation review (AuditState 1)",
+                    )),
+                    Some(5) => ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                        DiagnosticStage::Readback,
+                        Some("AuditState=5".into()),
+                        "Blackbox publication is awaiting manual moderation review (AuditState 5)",
+                    )),
+                    other => ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                        DiagnosticStage::Readback,
+                        format!("Blackbox publication AuditState is {other:?}"),
+                    )),
                 },
                 _ => match http::number(&detail["status"]) {
-                    Some(1) => Readback::Verified(receipt.clone()),
-                    Some(4) => Readback::Rejected,
-                    _ => Readback::Pending,
+                    Some(1) => ReadbackOutcome::verified(receipt.clone()),
+                    Some(4) => ReadbackOutcome::rejected(ProblemDetail::rejected(
+                        DiagnosticStage::Readback,
+                        Some("status=4".into()),
+                        "Blackbox module was rejected during review (status 4)",
+                    )),
+                    other => ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                        DiagnosticStage::Readback,
+                        other.map(|s| format!("status={s}")),
+                        "Blackbox module is awaiting moderation review",
+                    )),
                 },
             };
             if found.replace((receipt, audit)).is_some() {
@@ -1501,7 +1588,9 @@ impl Blackbox {
         let rehosted = url.path().starts_with("/wow/wow_module_file/");
         match http::matches_bytes(self.http.client.get(url), digest).await {
             Ok(matched) => Ok(matched),
-            Err(PublishError::Rejected(msg)) if rehosted && msg == "platform returned HTTP 403" => {
+            Err(PublishError::Capability(msg) | PublishError::Rejected(msg))
+                if rehosted && msg.contains("HTTP 403") =>
+            {
                 // Heybox re-hosts accepted module packages under /wow/wow_module_file/ behind CDN HTTP 403.
                 // COS PUT already verified ETag == MD5 and package/inspect accepted the archive before upsert.
                 Ok(true)
@@ -1695,7 +1784,8 @@ impl PublishPlatform for Blackbox {
             .artifact
             .as_ref()
             .ok_or_else(|| protocol("missing artifact fingerprint"))?;
-        submission.claim_with_evidence(crate::journal::SubmissionEvidence::Baseline(ids))?;
+        submission
+            .claim_with_evidence(crate::journal::SubmissionEvidence::Baseline(ids.clone()))?;
         let url = self.upload_module(artifact, digest).await?;
         let versions = request.metadata["gameVersions"]
             .as_array()
@@ -1729,12 +1819,31 @@ impl PublishPlatform for Blackbox {
                 Some(&body),
             )
             .await?;
-        let remote_id = identifier(&result["versionId"])
+        let remote_id = match identifier(&result["versionId"])
             .or_else(|| identifier(&result["id"]))
             .or_else(|| request.target.id.clone())
-            .ok_or_else(|| {
-                PublishError::Pending("Blackbox version requires list readback".into())
-            })?;
+        {
+            Some(id) => id,
+            None => {
+                let mut op = submission.operation().clone();
+                op.baseline = Some(ids);
+                match self.readback_with_diagnostic(&op, None).await {
+                    Ok(outcome) => match outcome.readback {
+                        Readback::Verified(receipt) => receipt.remote_id,
+                        _ => {
+                            return Err(PublishError::Pending(
+                                "Blackbox version requires list readback".into(),
+                            ));
+                        }
+                    },
+                    Err(_) => {
+                        return Err(PublishError::Pending(
+                            "Blackbox version requires list readback".into(),
+                        ));
+                    }
+                }
+            }
+        };
         if request
             .target
             .id
@@ -1751,52 +1860,97 @@ impl PublishPlatform for Blackbox {
         operation: &Operation,
         receipt: Option<&Receipt>,
     ) -> Result<Readback, PublishError> {
+        self.readback_with_diagnostic(operation, receipt)
+            .await
+            .map(|outcome| outcome.readback)
+    }
+
+    async fn readback_with_diagnostic(
+        &self,
+        operation: &Operation,
+        receipt: Option<&Receipt>,
+    ) -> Result<ReadbackOutcome, PublishError> {
         if author_publication(operation.target.resource, operation.action) {
             return self.read_author(operation, receipt).await;
         }
         if operation.target.resource == Resource::Backup {
             let Some(receipt) = receipt else {
-                return Ok(Readback::Pending);
+                return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                    DiagnosticStage::Readback,
+                    "Blackbox backup operation has no saved receipt",
+                )));
             };
             let rows = self.backups().await?;
-            let matches = rows
+            let Some(mut row) = rows
                 .into_iter()
                 .find(|row| identifier(&row["ID"]).as_ref() == Some(&receipt.remote_id))
-                .is_some_and(|mut row| {
-                    if operation.action == Action::Update {
-                        return row["Name"].is_string()
-                            && operation.evidence.as_ref()
-                                == Some(&http::fingerprint(&row["Name"]));
-                    }
-                    if !operation.finalizing {
-                        return false;
-                    }
-                    for key in ["UnknownAddons", "Fonts", "Materials"] {
-                        if let Some(desc) = row.get_mut(key)
-                            && !strip_storage(desc, operation.artifact.as_ref())
-                        {
-                            return false;
-                        }
-                    }
-                    if let Some(wtf) = row["WTFList"].as_array_mut()
-                        && !wtf
-                            .iter_mut()
-                            .all(|desc| strip_storage(desc, operation.artifact.as_ref()))
+            else {
+                return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                    DiagnosticStage::Readback,
+                    "Blackbox backup is not yet visible in backup list",
+                )));
+            };
+            if operation.action == Action::Update {
+                return Ok(
+                    if row["Name"].is_string()
+                        && operation.evidence.as_ref() == Some(&http::fingerprint(&row["Name"]))
                     {
-                        return false;
-                    }
-                    matches_fields(operation.evidence.as_deref(), &row)
-                });
-            return Ok(if matches {
-                Readback::Verified(receipt.clone())
+                        ReadbackOutcome::verified(receipt.clone())
+                    } else {
+                        ReadbackOutcome::pending(ProblemDetail::mismatch(
+                            DiagnosticStage::Readback,
+                            vec!["Name".into()],
+                            "Blackbox backup Name does not match requested rename",
+                        ))
+                    },
+                );
+            }
+            if !operation.finalizing {
+                return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                    DiagnosticStage::Readback,
+                    "Blackbox backup finalization has not been recorded",
+                )));
+            }
+            for key in ["UnknownAddons", "Fonts", "Materials"] {
+                if let Some(desc) = row.get_mut(key)
+                    && !strip_storage(desc, operation.artifact.as_ref())
+                {
+                    return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                        DiagnosticStage::Readback,
+                        vec![key.into()],
+                        format!("Blackbox backup {key} storage metadata did not match"),
+                    )));
+                }
+            }
+            if let Some(wtf) = row["WTFList"].as_array_mut()
+                && !wtf
+                    .iter_mut()
+                    .all(|desc| strip_storage(desc, operation.artifact.as_ref()))
+            {
+                return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                    DiagnosticStage::Readback,
+                    vec!["WTFList".into()],
+                    "Blackbox backup WTFList storage metadata did not match",
+                )));
+            }
+            return Ok(if matches_fields(operation.evidence.as_deref(), &row) {
+                ReadbackOutcome::verified(receipt.clone())
             } else {
-                Readback::Pending
+                ReadbackOutcome::pending(ProblemDetail::mismatch(
+                    DiagnosticStage::Readback,
+                    vec!["backup_manifest".into()],
+                    "Blackbox backup readback fields do not match uploaded manifest",
+                ))
             });
         }
         let (Some(digest), Some(baseline)) = (&operation.artifact, &operation.baseline) else {
-            return Ok(Readback::Pending);
+            return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                DiagnosticStage::Readback,
+                "Blackbox module version has no artifact digest or baseline",
+            )));
         };
         let mut matched = None;
+        let mut saw_reviewing = false;
         for row in self.versions(&operation.target.project).await? {
             let id = required_id(&row["id"])?;
             let selected = receipt
@@ -1808,7 +1962,17 @@ impl PublishPlatform for Blackbox {
                 continue;
             }
             match http::number(&row["auditState"]) {
-                Some(3) if selected.is_some() => return Ok(Readback::Rejected),
+                Some(3) if selected.is_some() => {
+                    return Ok(ReadbackOutcome::rejected(ProblemDetail::rejected(
+                        DiagnosticStage::Readback,
+                        Some("auditState=3".into()),
+                        "Blackbox module version was rejected during review (auditState 3)",
+                    )));
+                }
+                Some(1) => {
+                    saw_reviewing = true;
+                    continue;
+                }
                 Some(state) if state != 2 => continue,
                 _ => {}
             }
@@ -1817,12 +1981,261 @@ impl PublishPlatform for Blackbox {
             }) && self.matches_artifact(&row, digest).await?
             {
                 if matched.is_some() {
-                    return Ok(Readback::Pending);
+                    return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                        DiagnosticStage::Readback,
+                        "multiple Blackbox module versions matched the same release evidence",
+                    )));
                 }
                 matched = Some(Receipt { remote_id: id });
             }
         }
-        Ok(matched.map_or(Readback::Pending, Readback::Verified))
+        Ok(match matched {
+            Some(receipt) => ReadbackOutcome::verified(receipt),
+            None if saw_reviewing => ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                DiagnosticStage::Readback,
+                Some("auditState=1".into()),
+                "Blackbox module version is awaiting moderation review (auditState 1)",
+            )),
+            None => ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                DiagnosticStage::Readback,
+                "Blackbox module version is not yet confirmed in version list",
+            )),
+        })
+    }
+
+    async fn preflight_online(
+        &self,
+        request: &PublishRequest,
+        _artifact: Option<&Artifact>,
+    ) -> Result<PreflightReport, PublishError> {
+        let mut checks = Vec::new();
+        let mut ok = true;
+        match request.target.resource {
+            Resource::Backup => {
+                let rows = self.backups().await?;
+                if let Some(id) = request.target.id.as_deref() {
+                    let found = rows
+                        .iter()
+                        .any(|row| identifier(&row["ID"]).as_deref() == Some(id));
+                    checks.push(PreflightCheck {
+                        name: "blackbox_backup_ownership".into(),
+                        ok: found,
+                        detail: if found {
+                            format!("Blackbox backup {id} exists in owned backups")
+                        } else {
+                            format!("Blackbox backup {id} was not found in owned backups")
+                        },
+                    });
+                    ok &= found;
+                } else {
+                    checks.push(PreflightCheck {
+                        name: "blackbox_backups_readable".into(),
+                        ok: true,
+                        detail: format!("Blackbox backup list readable ({} item(s))", rows.len()),
+                    });
+                }
+            }
+            Resource::Plugin if request.action != Action::Create => {
+                let rows = self.versions(&request.target.project).await?;
+                let id_ok = request.target.id.as_deref().is_none_or(|id| {
+                    rows.iter()
+                        .any(|row| identifier(&row["id"]).as_deref() == Some(id))
+                });
+                checks.push(PreflightCheck {
+                    name: "blackbox_module_versions".into(),
+                    ok: id_ok,
+                    detail: if id_ok {
+                        format!(
+                            "Blackbox module {} readable ({} version(s))",
+                            request.target.project,
+                            rows.len()
+                        )
+                    } else {
+                        "target Blackbox version ID was not found in module versions".into()
+                    },
+                });
+                ok &= id_ok;
+            }
+            resource => {
+                let rows = self
+                    .author_rows(resource, &request.target.project, None)
+                    .await?;
+                let id_ok = request.target.id.as_deref().is_none_or(|id| {
+                    rows.iter()
+                        .any(|row| identifier(&row[author_key(resource)]).as_deref() == Some(id))
+                });
+                checks.push(PreflightCheck {
+                    name: "blackbox_author_rows".into(),
+                    ok: id_ok,
+                    detail: if id_ok {
+                        format!(
+                            "Blackbox {resource} author list readable ({} item(s))",
+                            rows.len()
+                        )
+                    } else {
+                        format!("target Blackbox {resource} ID was not found in author list")
+                    },
+                });
+                ok &= id_ok;
+            }
+        }
+        Ok(PreflightReport {
+            platform: PlatformId::Blackbox,
+            ok,
+            binding: self.binding.clone(),
+            checks,
+        })
+    }
+
+    async fn sweep_orphans(
+        &self,
+        prefix: &str,
+        dry_run: bool,
+    ) -> Result<SweepReport, PublishError> {
+        if !prefix.starts_with(E2E_SWEEP_PREFIX) {
+            return Err(PublishError::Selection(format!(
+                "Blackbox sweeper requires prefix starting with '{E2E_SWEEP_PREFIX}'"
+            )));
+        }
+        let mut matched = Vec::new();
+        let mut deleted = Vec::new();
+        let mut failed = Vec::new();
+        // Sweep Shares before Backups so backup reference checks pass.
+        for &b in BLACKBOX_BRANCHES {
+            if let Ok(rows) = self.author_rows(Resource::Share, b, None).await {
+                for row in rows {
+                    let label = row["Title"]
+                        .as_str()
+                        .or_else(|| row["Name"].as_str())
+                        .unwrap_or("");
+                    if !label.starts_with(prefix) {
+                        continue;
+                    }
+                    if let Some(remote_id) = identifier(&row["ShareID"]) {
+                        matched.push(SweepCandidate {
+                            resource: Resource::Share,
+                            project: b.into(),
+                            remote_id,
+                            label: label.to_owned(),
+                        });
+                    }
+                }
+            }
+            if let Ok(rows) = self.author_rows(Resource::WeakAura, b, None).await {
+                for row in rows {
+                    let label = row["Name"].as_str().unwrap_or("");
+                    if !label.starts_with(prefix) {
+                        continue;
+                    }
+                    if let Some(remote_id) = identifier(&row["Slug"]) {
+                        matched.push(SweepCandidate {
+                            resource: Resource::WeakAura,
+                            project: b.into(),
+                            remote_id,
+                            label: label.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        for row in self.backups().await? {
+            let label = row["Name"].as_str().unwrap_or("");
+            if !label.starts_with(prefix) {
+                continue;
+            }
+            if let Some(remote_id) = identifier(&row["ID"]) {
+                let project = identifier(&row["Strappid"])
+                    .filter(|s| branch(s))
+                    .unwrap_or_else(|| "wowretail".into());
+                matched.push(SweepCandidate {
+                    resource: Resource::Backup,
+                    project,
+                    remote_id,
+                    label: label.to_owned(),
+                });
+            }
+        }
+        if !dry_run {
+            for candidate in &matched {
+                if !candidate.label.starts_with(prefix) {
+                    continue;
+                }
+                let result = match candidate.resource {
+                    Resource::Share => {
+                        match self
+                            .author_rows(Resource::Share, &candidate.project, None)
+                            .await
+                        {
+                            Ok(rows) => {
+                                if let Some(row) = rows.into_iter().find(|r| {
+                                    identifier(&r["ShareID"]).as_deref()
+                                        == Some(candidate.remote_id.as_str())
+                                }) {
+                                    match self.detail(Resource::Share, &row).await {
+                                        Ok(detail) => match required_id(&detail["BackupID"]) {
+                                            Ok(backup_id) => self
+                                                .call(
+                                                    Method::POST,
+                                                    "/wow/update_config_share/",
+                                                    &[
+                                                        ("share_id", candidate.remote_id.as_str()),
+                                                        ("backup_id", backup_id.as_str()),
+                                                        ("delete", "1"),
+                                                    ],
+                                                    None,
+                                                )
+                                                .await
+                                                .map(|_| ()),
+                                            Err(e) => Err(e),
+                                        },
+                                        Err(e) => Err(e),
+                                    }
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Resource::WeakAura => self
+                        .call(
+                            Method::POST,
+                            "/wow/update_wa/",
+                            &[("slug", candidate.remote_id.as_str()), ("delete", "1")],
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                    Resource::Backup => self
+                        .call(
+                            Method::POST,
+                            "/wow/remove_user_configuration_backup/",
+                            &[("backup_id", candidate.remote_id.as_str())],
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                    _ => Err(PublishError::Capability(
+                        "unsupported Blackbox sweep resource".into(),
+                    )),
+                };
+                match result {
+                    Ok(()) => deleted.push(candidate.clone()),
+                    Err(error) => failed.push(SweepFailure {
+                        candidate: candidate.clone(),
+                        reason: error.to_string(),
+                    }),
+                }
+            }
+        }
+        Ok(SweepReport {
+            platform: PlatformId::Blackbox,
+            prefix: prefix.to_owned(),
+            dry_run,
+            matched,
+            deleted,
+            failed,
+        })
     }
 
     async fn check_delete(
@@ -1992,18 +2405,32 @@ impl PublishPlatform for Blackbox {
                 &[("backup_id", &receipt.remote_id), ("file_type", "known")],
             )?;
             let raw = http::raw(req).await?;
-            // This lookup selects a component. Only a backup-level tombstone proves
-            // the backup is gone; a missing component can belong to a live backup.
+            // This lookup selects a component. Accept a backup-level tombstone
+            // (not-found error or Deleted=true) or Blackbox's real deleted-backup
+            // download response (`{"status":"ok","result":{"Signs":[],"Strategies":[]}}`
+            // with no backup ID or signed downloads) after list absence is proven.
             let gone = (raw.status == 404 || (200..300).contains(&raw.status))
                 && raw.json().is_ok_and(|v| {
                     let backup = &v["result"];
                     let message = v["msg"].as_str().unwrap_or("").trim();
+                    let empty_download = backup.as_object().is_some_and(|obj| {
+                        obj.get("ID").is_none()
+                            && obj
+                                .get("Signs")
+                                .and_then(Value::as_array)
+                                .is_some_and(Vec::is_empty)
+                            && obj
+                                .get("Strategies")
+                                .and_then(Value::as_array)
+                                .is_none_or(Vec::is_empty)
+                    });
                     (matches!(v["status"].as_str(), Some("failed" | "not_found"))
                         && (message.eq_ignore_ascii_case("backup not found")
                             || matches!(message, "备份不存在" | "备份已删除")))
                         || (v["status"] == "ok"
-                            && identifier(&backup["ID"]).as_ref() == Some(&receipt.remote_id)
-                            && backup["Deleted"] == true)
+                            && ((identifier(&backup["ID"]).as_ref() == Some(&receipt.remote_id)
+                                && backup["Deleted"] == true)
+                                || empty_download))
                 });
             return Ok(if gone {
                 Readback::Deleted
@@ -2050,16 +2477,17 @@ fn author_publication(resource: Resource, action: Action) -> bool {
     ) || (resource == Resource::Plugin && action == Action::Create)
 }
 
+const BLACKBOX_BRANCHES: &[&str] = &[
+    "wowretail",
+    "wowclassicera",
+    "wowclassicwlk",
+    "wowclassictbc",
+    "wowanniversary",
+    "wowforever",
+];
+
 fn branch(name: &str) -> bool {
-    matches!(
-        name,
-        "wowretail"
-            | "wowclassicera"
-            | "wowclassicwlk"
-            | "wowclassictbc"
-            | "wowanniversary"
-            | "wowforever"
-    )
+    BLACKBOX_BRANCHES.contains(&name)
 }
 
 struct BackupPlan {
@@ -2585,14 +3013,30 @@ fn matches_fields(evidence: Option<&str>, remote: &Value) -> bool {
     let Some((fields, digest)) = evidence.and_then(|s| s.split_once(':')) else {
         return false;
     };
-    let mut selected = json!({});
+    let mut selected = serde_json::Map::new();
     for k in fields.split(',') {
-        let Some(value) = remote.get(k) else {
-            return false;
+        let value = match remote.get(k) {
+            Some(value) => value.clone(),
+            // Retail backups may omit Strappid while IsClassic == false.
+            None if k == "Strappid" && remote.get("IsClassic") == Some(&Value::Bool(false)) => {
+                Value::String("wowretail".into())
+            }
+            None => return false,
         };
-        selected[k] = value.clone();
+        selected.insert(k.into(), value);
     }
-    http::fingerprint(&selected) == digest
+    let exact = Value::Object(selected.clone());
+    if http::fingerprint(&exact) == digest {
+        return true;
+    }
+    for value in selected.values_mut() {
+        if let Value::String(text) = value
+            && text.contains('\r')
+        {
+            *text = http::normalize_newlines(text);
+        }
+    }
+    http::fingerprint(&Value::Object(selected)) == digest
 }
 
 fn author_fields(req: &PublishRequest) -> Result<Value, PublishError> {
@@ -3539,7 +3983,7 @@ mod tests {
                 digest
             )
             .await,
-            Err(PublishError::Rejected(_))
+            Err(PublishError::Capability(_))
         ));
 
         let share_req = request(

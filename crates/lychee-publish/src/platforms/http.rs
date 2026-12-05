@@ -1,7 +1,9 @@
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
+use reqwest::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER, WWW_AUTHENTICATE};
 use reqwest::{Client, RequestBuilder, Response};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::{Host, Url};
 
@@ -136,13 +138,138 @@ pub(super) fn secret(credential: &Credential) -> Result<HeaderValue, PublishErro
     Ok(header)
 }
 
+/// Scrubbed HTTP interaction captured during an opt-in live E2E run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CassetteEntry {
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_json: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_html: Option<bool>,
+}
+
+type CassetteLog = Arc<Mutex<Vec<CassetteEntry>>>;
+
+/// Active cassette recorder guard. Dropping it detaches recording and yields scrubbed entries.
+#[derive(Debug, Clone)]
+pub struct CassetteRecorder {
+    entries: CassetteLog,
+}
+
+impl CassetteRecorder {
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<CassetteEntry> {
+        self.entries
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
+static ACTIVE_RECORDER: OnceLock<Mutex<Option<CassetteLog>>> = OnceLock::new();
+
+fn recorder_slot() -> &'static Mutex<Option<CassetteLog>> {
+    ACTIVE_RECORDER.get_or_init(|| Mutex::new(None))
+}
+
+/// Enable or disable process-wide scrubbed HTTP cassette recording for opt-in E2E tests.
+pub fn record_cassettes(enabled: bool) -> Option<CassetteRecorder> {
+    let mut slot = recorder_slot().lock().ok()?;
+    if enabled {
+        let entries = Arc::new(Mutex::new(Vec::new()));
+        *slot = Some(Arc::clone(&entries));
+        Some(CassetteRecorder { entries })
+    } else {
+        *slot = None;
+        None
+    }
+}
+
+fn current_recorder() -> Option<CassetteLog> {
+    recorder_slot().lock().ok()?.clone()
+}
+
+pub(crate) fn scrub_json(value: &Value) -> Value {
+    fn walk(value: &Value, sensitive: bool) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (key, item) in map {
+                    let lower = key.to_ascii_lowercase();
+                    let is_secret = sensitive
+                        || lower.contains("token")
+                        || lower.contains("cookie")
+                        || lower.contains("secret")
+                        || lower.contains("signature")
+                        || lower.contains("password")
+                        || lower.contains("sess")
+                        || lower.contains("pkey")
+                        || lower == "ip"
+                        || lower.ends_with("_ip")
+                        || lower.starts_with("ip_")
+                        || lower.contains("phone")
+                        || lower.contains("email")
+                        || matches!(
+                            lower.as_str(),
+                            "authorization"
+                                | "qr"
+                                | "qr_url"
+                                | "uuid"
+                                | "headers"
+                                | "u_url"
+                                | "upload_url"
+                                | "presigned_url"
+                                | "signed_url"
+                                | "signedurl"
+                                | "user_account"
+                        );
+                    out.insert(key.clone(), walk(item, is_secret));
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => Value::Array(items.iter().map(|v| walk(v, sensitive)).collect()),
+            Value::String(text) if sensitive => Value::String(if text.is_empty() {
+                String::new()
+            } else {
+                "<redacted>".into()
+            }),
+            Value::String(text)
+                if text.contains("X-Amz-Signature=")
+                    || text.contains("q-signature")
+                    || text.contains("q-sign-algorithm")
+                    || text.contains("Signature=") =>
+            {
+                let base = text.split('?').next().unwrap_or("<redacted-url>");
+                Value::String(format!("{base}?<redacted>"))
+            }
+            Value::Number(_) if sensitive => Value::String("<redacted>".into()),
+            other => other.clone(),
+        }
+    }
+    walk(value, false)
+}
+
 pub(super) async fn send(request: RequestBuilder) -> Result<Response, PublishError> {
     require_success(response(request).await?)
 }
 
 pub(super) async fn response(request: RequestBuilder) -> Result<Response, PublishError> {
-    request.send().await.map_err(|_| {
-        PublishError::Pending("platform request did not return a complete response".into())
+    request.send().await.map_err(|error| {
+        let message = if error.is_timeout() {
+            "platform request timed out"
+        } else if error.is_connect() {
+            "cannot connect to publishing platform"
+        } else if error.is_body() || error.is_decode() {
+            "interrupted platform response"
+        } else {
+            "platform request did not return a complete response"
+        };
+        PublishError::Pending(message.into())
     })
 }
 
@@ -155,7 +282,12 @@ pub(super) fn check_status(status: u16) -> Result<(), PublishError> {
     if (200..300).contains(&status) {
         return Ok(());
     }
-    if (400..500).contains(&status) && !matches!(status, 408 | 409 | 425 | 429 | 499) {
+    if matches!(status, 401 | 403) {
+        return Err(PublishError::Capability(format!(
+            "platform authorization failed (HTTP {status})"
+        )));
+    }
+    if (400..500).contains(&status) && !matches!(status, 408 | 425 | 429 | 499) {
         return Err(PublishError::Rejected(format!(
             "platform returned HTTP {status}"
         )));
@@ -163,6 +295,26 @@ pub(super) fn check_status(status: u16) -> Result<(), PublishError> {
     Err(PublishError::Pending(format!(
         "unconfirmed platform HTTP {status}"
     )))
+}
+
+/// Status classifier for storage presigned PUTs. Once an op is claimed, a 4xx PUT means
+/// no bytes landed and this op_id cannot replay, so settle cleanly as `Rejected` with the HTTP status.
+pub(super) fn check_storage_status(status: u16) -> Result<(), PublishError> {
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    if matches!(status, 401 | 403) {
+        return Err(PublishError::Rejected(format!(
+            "storage upload authorization failed (HTTP {status})"
+        )));
+    }
+    check_status(status)
+}
+
+pub(super) async fn send_storage(request: RequestBuilder) -> Result<Response, PublishError> {
+    let reply = response(request).await?;
+    check_storage_status(reply.status().as_u16())?;
+    Ok(reply)
 }
 
 pub(super) async fn bytes(mut reply: Response, maximum: usize) -> Result<Vec<u8>, PublishError> {
@@ -195,6 +347,9 @@ pub(super) struct RawResponse {
     pub content_type: Option<String>,
     pub body: Vec<u8>,
     pub(super) rotated_cookies: Vec<String>,
+    pub retry_after: Option<String>,
+    pub request_id: Option<String>,
+    pub www_authenticate: Option<String>,
 }
 
 impl RawResponse {
@@ -206,6 +361,28 @@ impl RawResponse {
             .get(CONTENT_TYPE)
             .and_then(|header| header.to_str().ok())
             .map(str::to_owned);
+        let retry_after = reply
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|header| header.to_str().ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty() && value.len() <= 64);
+        let request_id = ["x-request-id", "cf-ray", "x-trace-id", "x-amzn-requestid"]
+            .into_iter()
+            .find_map(|name| {
+                reply
+                    .headers()
+                    .get(name)
+                    .and_then(|header| header.to_str().ok())
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty() && value.len() <= 128)
+            });
+        let www_authenticate = reply
+            .headers()
+            .get(WWW_AUTHENTICATE)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|value| value.split_whitespace().next())
+            .map(str::to_owned);
         let body = bytes(reply, MAX_RESPONSE_BYTES).await.map_err(|error| {
             // A broken error body must preserve a definitive platform rejection.
             check_status(status).err().unwrap_or(error)
@@ -215,17 +392,30 @@ impl RawResponse {
             content_type,
             body,
             rotated_cookies,
+            retry_after,
+            request_id,
+            www_authenticate,
         })
+    }
+
+    pub(super) fn is_html(&self) -> bool {
+        let media_html = self
+            .content_type
+            .as_deref()
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/html"));
+        if media_html {
+            return true;
+        }
+        let prefix = self.body.iter().take(64).copied().collect::<Vec<_>>();
+        let text = String::from_utf8_lossy(&prefix);
+        let trimmed = text.trim_start().to_ascii_lowercase();
+        trimmed.starts_with("<!doctype html") || trimmed.starts_with("<html")
     }
 
     pub(super) fn json(&self) -> Result<Value, PublishError> {
         serde_json::from_slice(&self.body).map_err(|_| {
-            let html = self
-                .content_type
-                .as_deref()
-                .and_then(|value| value.split(';').next())
-                .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/html"));
-            let detail = if html {
+            let detail = if self.is_html() {
                 "returned HTML instead of JSON"
             } else {
                 "returned invalid JSON"
@@ -241,7 +431,37 @@ impl RawResponse {
 }
 
 pub(super) async fn raw(request: RequestBuilder) -> Result<RawResponse, PublishError> {
-    RawResponse::read(response(request).await?).await
+    let meta = current_recorder().and_then(|recorder| {
+        let cloned = request.try_clone()?;
+        let built = cloned.build().ok()?;
+        let method = built.method().as_str().to_owned();
+        let host = built.url().host_str().unwrap_or_default().to_owned();
+        let path = built.url().path().to_owned();
+        Some((recorder, method, host, path))
+    });
+    let reply = RawResponse::read(response(request).await?).await?;
+    if let Some((recorder, method, host, path)) = meta {
+        let response_json = serde_json::from_slice::<Value>(&reply.body)
+            .ok()
+            .map(|value| scrub_json(&value));
+        let response_html = if response_json.is_none() && reply.is_html() {
+            Some(true)
+        } else {
+            None
+        };
+        if let Ok(mut entries) = recorder.lock() {
+            entries.push(CassetteEntry {
+                method,
+                host,
+                path,
+                status: reply.status,
+                content_type: reply.content_type.clone(),
+                response_json,
+                response_html,
+            });
+        }
+    }
+    Ok(reply)
 }
 
 pub(super) async fn json(request: RequestBuilder) -> Result<Value, PublishError> {
@@ -336,6 +556,10 @@ pub(super) fn echoes_credential(payload: &Value, message: &str) -> bool {
         }
     }
     contains(payload, message, false)
+}
+
+pub(super) fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 pub(super) fn fingerprint(value: &Value) -> String {

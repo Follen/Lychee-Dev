@@ -8,14 +8,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::http::{
-    Credential, Http, PageCoverage, identifier, input, json, number, positive, protocol,
-    required_id, secret,
+    Credential, Http, PageCoverage, identifier, input, number, positive, protocol, required_id,
+    secret,
 };
 use super::{archive, http};
 use crate::metadata::{Fields, non_blank, non_empty_array, one_of, positive_integer};
 use crate::{
-    Action, Artifact, Operation, PlatformId, PublishError, PublishPlatform, PublishRequest,
-    Readback, Receipt, Resource, Submission,
+    Action, Artifact, DiagnosticStage, Operation, PlatformId, PreflightCheck, PreflightReport,
+    ProblemDetail, PublishError, PublishPlatform, PublishRequest, Readback, ReadbackOutcome,
+    Receipt, Resource, Submission,
 };
 
 const CORE: &str = "https://api.curseforge.com";
@@ -171,7 +172,7 @@ impl CurseForge {
             let endpoint = self.core.route(&format!("/v1/mods/{project}/files"));
             let offset = files.len();
             let page_size = MAX_PAGE_SIZE.min(MAX_FILE_INDEX_PLUS_SIZE - offset);
-            let value = json(
+            let reply = http::raw(
                 self.core
                     .client
                     .get(endpoint)
@@ -179,6 +180,7 @@ impl CurseForge {
                     .query(&[("index", offset), ("pageSize", page_size)]),
             )
             .await?;
+            let value = cf_json(&reply, false)?;
             let rows = value["data"]
                 .as_array()
                 .ok_or_else(|| protocol("CurseForge file list is missing"))?;
@@ -220,13 +222,14 @@ impl CurseForge {
     ///
     /// Returns an error for missing authorization or an invalid response.
     pub async fn game_versions(&self) -> Result<Value, PublishError> {
-        let value = json(
+        let reply = http::raw(
             self.upload
                 .client
                 .get(self.upload.route("/api/game/versions"))
                 .header("X-Api-Token", secret(&self.token)?),
         )
         .await?;
+        let value = cf_json(&reply, false)?;
         if !value.is_array() {
             return Err(protocol("CurseForge game versions are not an array"));
         }
@@ -356,7 +359,8 @@ impl PublishPlatform for CurseForge {
             .header("X-Api-Token", secret(&self.token)?)
             .multipart(Form::new().text("metadata", metadata).part("file", file));
         submission.claim_with_evidence(crate::journal::SubmissionEvidence::Baseline(baseline))?;
-        let response = json(upload).await?;
+        let reply = http::raw(upload).await?;
+        let response = cf_json(&reply, true)?;
         let remote_id = required_id(&response["id"])?;
         if !positive(&remote_id) {
             return Err(protocol("invalid CurseForge file ID"));
@@ -377,17 +381,37 @@ impl PublishPlatform for CurseForge {
         operation: &Operation,
         receipt: Option<&Receipt>,
     ) -> Result<Readback, PublishError> {
+        self.readback_with_diagnostic(operation, receipt)
+            .await
+            .map(|outcome| outcome.readback)
+    }
+
+    async fn readback_with_diagnostic(
+        &self,
+        operation: &Operation,
+        receipt: Option<&Receipt>,
+    ) -> Result<ReadbackOutcome, PublishError> {
         let Some(artifact) = &operation.artifact else {
-            return Ok(Readback::Pending);
+            return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                DiagnosticStage::Readback,
+                "CurseForge operation has no recorded artifact digest",
+            )));
         };
         let project = &operation.target.project;
         let Some(baseline) = &operation.baseline else {
-            return Ok(Readback::Pending);
+            return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                DiagnosticStage::Readback,
+                "CurseForge operation has no recorded file baseline",
+            )));
         };
         if let Some(receipt) = receipt {
             let id = &receipt.remote_id;
             if baseline.contains(id) {
-                return Ok(Readback::Pending);
+                return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                    DiagnosticStage::Readback,
+                    vec!["remote_id".into()],
+                    "CurseForge receipt ID matches a pre-existing baseline file",
+                )));
             }
             let endpoint = self.core.route(&format!("/v1/mods/{project}/files/{id}"));
             let reply = http::raw(
@@ -398,44 +422,156 @@ impl PublishPlatform for CurseForge {
             )
             .await?;
             if reply.status == 404 {
-                return Ok(Readback::Pending);
+                return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                    DiagnosticStage::Readback,
+                    "CurseForge uploaded file is not yet propagated (HTTP 404)",
+                )));
             }
-            let response = reply.success_json()?;
+            let response = cf_json(&reply, false)?;
             let file = &response["data"];
             if identifier(&file["id"]).as_ref() != Some(id)
                 || identifier(&file["modId"]).as_deref() != Some(project)
             {
-                return Ok(Readback::Pending);
+                return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                    DiagnosticStage::Readback,
+                    vec!["id".into(), "modId".into()],
+                    "CurseForge file detail identity does not match receipt",
+                )));
             }
-            if rejected_file(file) {
-                return Ok(Readback::Rejected);
-            }
-            return Ok(
-                if matches_file(file, project, artifact, operation.evidence.as_deref()) {
-                    Readback::Verified(receipt.clone())
-                } else {
-                    Readback::Pending
-                },
-            );
+            return Ok(classify_file_outcome(
+                file,
+                project,
+                artifact,
+                operation.evidence.as_deref(),
+                receipt.clone(),
+            ));
         }
         let mut found = None;
         for file in self.files(project).await? {
             let id = required_id(&file["id"])?;
             if !baseline.contains(&id)
-                && matches_file(&file, project, artifact, operation.evidence.as_deref())
+                && file_diff(&file, project, artifact, operation.evidence.as_deref()).is_empty()
             {
                 if found.is_some() {
-                    return Ok(Readback::Pending);
+                    return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                        DiagnosticStage::Readback,
+                        "multiple CurseForge files matched the uploaded artifact",
+                    )));
                 }
-                found = Some(if rejected_file(&file) {
-                    Readback::Rejected
-                } else {
-                    Readback::Verified(Receipt { remote_id: id })
-                });
+                found = Some(classify_file_outcome(
+                    &file,
+                    project,
+                    artifact,
+                    operation.evidence.as_deref(),
+                    Receipt { remote_id: id },
+                ));
             }
         }
-        Ok(found.unwrap_or(Readback::Pending))
+        Ok(found.unwrap_or_else(|| {
+            ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                DiagnosticStage::Readback,
+                "CurseForge uploaded file is not yet visible in project file list",
+            ))
+        }))
     }
+
+    async fn preflight_online(
+        &self,
+        request: &PublishRequest,
+        _artifact: Option<&Artifact>,
+    ) -> Result<PreflightReport, PublishError> {
+        let mut checks = Vec::new();
+        let versions = self.game_versions().await?;
+        let count = versions.as_array().map_or(0, Vec::len);
+        checks.push(PreflightCheck {
+            name: "curseforge_game_versions".into(),
+            ok: count > 0,
+            detail: format!("CurseForge upload token verified ({count} game version(s))"),
+        });
+        let endpoint = self
+            .core
+            .route(&format!("/v1/mods/{}/files", request.target.project));
+        let reply = http::raw(
+            self.core
+                .client
+                .get(endpoint)
+                .header("x-api-key", secret(&self.key)?)
+                .query(&[("index", 0usize), ("pageSize", 1usize)]),
+        )
+        .await?;
+        let body = cf_json(&reply, false)?;
+        let total = number(&body["pagination"]["totalCount"]).unwrap_or(0);
+        let ok = count > 0 && body["data"].is_array();
+        checks.push(PreflightCheck {
+            name: "curseforge_project_files".into(),
+            ok: body["data"].is_array(),
+            detail: format!(
+                "CurseForge Core API key verified for project {} ({total} file(s))",
+                request.target.project
+            ),
+        });
+        Ok(PreflightReport {
+            platform: PlatformId::Curseforge,
+            ok,
+            binding: self.binding.clone(),
+            checks,
+        })
+    }
+}
+
+fn cf_json(reply: &http::RawResponse, write: bool) -> Result<Value, PublishError> {
+    if (200..300).contains(&reply.status) {
+        return reply.json();
+    }
+    let parsed = serde_json::from_slice::<Value>(&reply.body).ok();
+    let detail = parsed.as_ref().and_then(|value| {
+        let msg = value["errorMessage"]
+            .as_str()
+            .or_else(|| value["message"].as_str())?
+            .trim();
+        if msg.is_empty()
+            || msg.len() > 240
+            || msg.chars().any(char::is_control)
+            || http::echoes_credential(value, msg)
+        {
+            return None;
+        }
+        Some(match number(&value["errorCode"]) {
+            Some(code) => format!("code {code}: {msg}"),
+            None => msg.to_owned(),
+        })
+    });
+    let mut suffix = String::new();
+    if let Some(detail) = detail {
+        suffix.push_str(&format!(": {detail}"));
+    }
+    if let Some(retry) = &reply.retry_after {
+        suffix.push_str(&format!(" [retry_after={retry}]"));
+    }
+    if let Some(req_id) = &reply.request_id {
+        suffix.push_str(&format!(" [request_id={req_id}]"));
+    }
+    if reply.status == 401 || (reply.status == 403 && !write) {
+        let auth = reply
+            .www_authenticate
+            .as_deref()
+            .map(|scheme| format!(" ({scheme})"))
+            .unwrap_or_default();
+        return Err(PublishError::Capability(format!(
+            "CurseForge authorization failed (HTTP {}{auth}){suffix}",
+            reply.status
+        )));
+    }
+    if matches!(reply.status, 408 | 425 | 429 | 499 | 500..=599) {
+        return Err(PublishError::Pending(format!(
+            "CurseForge transient HTTP {}{suffix}",
+            reply.status
+        )));
+    }
+    Err(PublishError::Rejected(format!(
+        "CurseForge returned HTTP {}{suffix}",
+        reply.status
+    )))
 }
 
 fn upload_metadata(request: &PublishRequest) -> Result<UploadMetadata, PublishError> {
@@ -443,28 +579,79 @@ fn upload_metadata(request: &PublishRequest) -> Result<UploadMetadata, PublishEr
         .map_err(|error| input(&format!("invalid CurseForge upload metadata: {error}")))
 }
 
-fn matches_file(
+fn file_diff(
     file: &Value,
     project: &str,
     artifact: &crate::ArtifactDigest,
     display_name: Option<&str>,
-) -> bool {
-    identifier(&file["modId"]).as_deref() == Some(project)
-        && display_name.is_none_or(|expected| http::fingerprint(&file["displayName"]) == expected)
-        && number(&file["fileLength"]) == Some(artifact.bytes)
-        && file["hashes"].as_array().is_some_and(|hashes| {
-            hashes.iter().any(|hash| {
-                number(&hash["algo"]) == Some(1)
-                    && hash["value"]
-                        .as_str()
-                        .is_some_and(|digest| digest.eq_ignore_ascii_case(&artifact.sha1))
-            })
+) -> Vec<String> {
+    let mut mismatched = Vec::new();
+    if identifier(&file["modId"]).as_deref() != Some(project) {
+        mismatched.push("modId".into());
+    }
+    if display_name.is_some_and(|expected| http::fingerprint(&file["displayName"]) != expected) {
+        mismatched.push("displayName".into());
+    }
+    if number(&file["fileLength"]) != Some(artifact.bytes) {
+        mismatched.push("fileLength".into());
+    }
+    let sha1_ok = file["hashes"].as_array().is_some_and(|hashes| {
+        hashes.iter().any(|hash| {
+            number(&hash["algo"]) == Some(1)
+                && hash["value"]
+                    .as_str()
+                    .is_some_and(|digest| digest.eq_ignore_ascii_case(&artifact.sha1))
         })
+    });
+    if !sha1_ok {
+        mismatched.push("sha1".into());
+    }
+    mismatched
 }
 
-fn rejected_file(file: &Value) -> bool {
-    // Rejected, MalwareDetected, Deleted, or FailedPublishing.
-    matches!(number(&file["fileStatus"]), Some(5 | 6 | 7 | 15))
+fn classify_file_outcome(
+    file: &Value,
+    project: &str,
+    artifact: &crate::ArtifactDigest,
+    display_name: Option<&str>,
+    receipt: Receipt,
+) -> ReadbackOutcome {
+    match number(&file["fileStatus"]) {
+        // Rejected, MalwareDetected, Deleted, FailedPublishing, CookingFailed, ContentModerationSuspended.
+        Some(status @ (5 | 6 | 7 | 15 | 17 | 18)) => {
+            ReadbackOutcome::rejected(ProblemDetail::rejected(
+                DiagnosticStage::Readback,
+                Some(format!("fileStatus={status}")),
+                format!("CurseForge rejected file with fileStatus {status}"),
+            ))
+        }
+        // Processing, Baking, Cooking.
+        Some(status @ (1 | 13 | 16)) => ReadbackOutcome::pending(ProblemDetail::processing(
+            DiagnosticStage::Readback,
+            Some(format!("fileStatus={status}")),
+            format!("CurseForge file is processing (fileStatus {status})"),
+        )),
+        // ChangesRequired, UnderReview, ReadyForReview, AwaitingPublishing.
+        Some(status @ (2 | 3 | 11 | 14)) => {
+            ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                DiagnosticStage::Readback,
+                Some(format!("fileStatus={status}")),
+                format!("CurseForge file is awaiting review or publication (fileStatus {status})"),
+            ))
+        }
+        _ => {
+            let mismatched = file_diff(file, project, artifact, display_name);
+            if mismatched.is_empty() {
+                ReadbackOutcome::verified(receipt)
+            } else {
+                ReadbackOutcome::pending(ProblemDetail::mismatch(
+                    DiagnosticStage::Readback,
+                    mismatched,
+                    "CurseForge file metadata or digest does not yet match uploaded ZIP",
+                ))
+            }
+        }
+    }
 }
 
 #[cfg(test)]

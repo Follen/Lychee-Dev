@@ -867,8 +867,10 @@ if (args[0] === "whoami") {
   }
   fs.writeFileSync(args[5], value.wa_str);
 } else if (args[2] === "versions") {
-  const list = fs.existsSync(pushed) || fs.existsSync("existing-version") ? [{file_id: 81, version_name: "1.0.1"}] : [];
+  let list = fs.existsSync(pushed) || fs.existsSync("existing-version") ? [{file_id: 81, version_name: "1.0.1"}] : [];
   if (list.length && fs.existsSync("version-row.json")) Object.assign(list[0],JSON.parse(fs.readFileSync("version-row.json")));
+  const snapshot = fs.existsSync(pushed) ? "after.json" : "before.json";
+  if (fs.existsSync(snapshot)) list = JSON.parse(fs.readFileSync(snapshot));
   value = {total: list.length, list};
 } else {
   process.exit(11);
@@ -902,6 +904,76 @@ fn newbee_push_request(root: &Path, resource: Resource) -> PublishRequest {
     request.artifact = Some(artifact);
     request.metadata = json!({"version": "1.0.1", "changelog": "Fixture"});
     request
+}
+
+#[tokio::test]
+async fn newbee_plugin_resolves_nested_top_level_and_absent_file_ids() {
+    for location in ["nested", "top", "absent"] {
+        let dir = tempdir().unwrap();
+        let mut response = json!({"uploaded":true,"mod_id":23,"version":"1.0.1","server_result":{},"zip_bytes":125});
+        match location {
+            "nested" => response["server_result"]["data"] = json!({"file_id":81}),
+            "top" => response["file_id"] = json!(81),
+            _ => (),
+        }
+        let platform = newbee_push_fixture(dir.path(), &response, 0);
+        let mut request = newbee_push_request(dir.path(), Resource::Plugin);
+        request.metadata["changelog"] = json!("one\rtwo");
+        fs::write(
+            dir.path().join("before.json"),
+            json!([{"file_id":80,"version_name":"older"}]).to_string(),
+        )
+        .unwrap();
+        let row = |id, size| json!({"file_id":id, "version_name":"1.0.1","file_size":size,"changelog":"one\r\ntwo"});
+        let other_size = if location == "absent" { 126 } else { 125 };
+        fs::write(
+            dir.path().join("after.json"),
+            json!([row(80, 125), row(81, 125), row(82, other_size)]).to_string(),
+        )
+        .unwrap();
+        let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+        let result = execute(&engine, &request).await;
+        assert_eq!(result.operation.state, State::Verified, "{location}");
+        assert_eq!(result.receipt.unwrap().remote_id, "81");
+    }
+}
+
+#[tokio::test]
+async fn newbee_receiptless_plugin_waits_for_one_matching_file_across_restart() {
+    let dir = tempdir().unwrap();
+    let digest = "0123456789abcdef0123456789abcdef";
+    let platform = newbee_push_fixture(
+        dir.path(),
+        &json!({"uploaded":true,"mod_id":23,"version":"1.0.1",
+        "server_result":{"data":{"md5":digest}}}),
+        0,
+    );
+    let request = newbee_push_request(dir.path(), Resource::Plugin);
+    let journal = dir.path().join("journal");
+    let after = dir.path().join("after.json");
+    let row = |id, md5| json!({"file_id":id,"version_name":"1.0.1","md5":md5});
+    fs::write(
+        &after,
+        json!([row(81, digest), row(82, digest)]).to_string(),
+    )
+    .unwrap();
+    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let result = execute(&engine, &request).await;
+    assert!(result.receipt.is_none());
+    assert_eq!(result.operation.state, State::Unknown);
+    let reopened = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    for (rows, expected) in [
+        (json!([]), State::Unknown),
+        (json!([row(81, "other")]), State::Unknown),
+        (json!([row(82, digest)]), State::Verified),
+    ] {
+        fs::write(&after, rows.to_string()).unwrap();
+        let result = reopened.status(&request.op_id).await.unwrap();
+        assert_eq!(result.operation.state, expected);
+        if expected == State::Verified {
+            assert_eq!(result.receipt.unwrap().remote_id, "82");
+        }
+    }
 }
 
 #[tokio::test]
@@ -955,6 +1027,7 @@ async fn newbee_checks_release_metadata_and_packed_file_evidence_after_restart()
     );
     let mut request = newbee_push_request(dir.path(), Resource::Plugin);
     request.metadata["game_versions"] = json!("1,2");
+    request.metadata["changelog"] = json!("First\nSecond");
     let journal = dir.path().join("journal");
     let path = dir.path().join("version-row.json");
     fs::write(&path, json!({"changelog":"other"}).to_string()).unwrap();
@@ -982,7 +1055,7 @@ async fn newbee_checks_release_metadata_and_packed_file_evidence_after_restart()
     }
     fs::write(
         path,
-        json!({"file_size":125,"md5":digest,"game_versions":["2","1"],"changelog":"Fixture"})
+        json!({"file_size":125,"md5":digest,"game_versions":["2","1"],"changelog":"First\r\nSecond"})
             .to_string(),
     )
     .unwrap();
@@ -1058,7 +1131,7 @@ async fn newbee_receiptless_wa_requires_matching_changelog_even_when_version_and
     let dir = tempdir().unwrap();
     let platform = newbee_push_fixture(dir.path(), &Value::Null, 3);
     let mut request = newbee_push_request(dir.path(), Resource::WeakAura);
-    request.metadata["changelog"] = json!("Requested change");
+    request.metadata["changelog"] = json!("Requested\nchange");
     let journal = dir.path().join("journal");
     let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
     let initial = execute(&engine, &request).await;
@@ -1080,7 +1153,7 @@ async fn newbee_receiptless_wa_requires_matching_changelog_even_when_version_and
             State::Unknown,
         ),
         (
-            json!({"wa_id": 23, "version": "1.0.1", "wa_str": "!WA:fixture", "wa_log": "Requested change"}),
+            json!({"wa_id": 23, "version": "1.0.1", "wa_str": "!WA:fixture", "wa_log": "Requested\r\nchange"}),
             State::Verified,
         ),
     ] {
@@ -1140,21 +1213,68 @@ async fn newbee_matching_wa_after_receipt_loss_needs_an_observed_change() {
     for baseline in [
         json!({"wa_id": 23, "wa_str": "!WA:fixture"}),
         json!({"wa_id": 23, "version": "1.0.1", "wa_str": "!WA:fixture"}),
-        json!({"wa_id": 23, "version": "1.0.1", "wa_str": "!WA:fixture", "changelog": "Fixture"}),
+        json!({"wa_id": 23, "version": "1.0.1", "wa_str": "!WA:fixture", "changelog": "First\nSecond"}),
     ] {
         let dir = tempdir().unwrap();
         let platform = newbee_push_fixture(dir.path(), &Value::Null, 3);
-        let request = newbee_push_request(dir.path(), Resource::WeakAura);
+        let mut request = newbee_push_request(dir.path(), Resource::WeakAura);
+        request.metadata["changelog"] = json!("First\nSecond");
         let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
         let remote = dir.path().join("remote-wa.json");
         fs::write(&remote, baseline.to_string()).unwrap();
         assert!(execute(&engine, &request).await.receipt.is_none());
-        let visible =
-            json!({"wa_id":23, "version":"1.0.1", "wa_str":"!WA:fixture", "changelog":"Fixture"});
+        let visible = json!({"wa_id":23, "version":"1.0.1", "wa_str":"!WA:fixture", "changelog":"First\r\nSecond"});
         fs::write(&remote, visible.to_string()).unwrap();
         let outcome = engine.resume(&request.op_id).await.unwrap();
         assert_eq!(outcome.operation.state, State::Unknown, "{baseline}");
         assert!(outcome.receipt.is_none());
+    }
+}
+
+#[tokio::test]
+async fn newbee_resumes_legacy_wa_journals_with_raw_changelog_hashes() {
+    let hash = |value: &Value| {
+        blake3::hash(value.to_string().as_bytes())
+            .to_hex()
+            .to_string()
+    };
+    for (old_log, readback_log, requested_log, expected) in [
+        ("before", "one\r\ntwo", "one\ntwo", State::Verified),
+        ("before", "one\r\ntwo", "one\r\ntwo", State::Verified),
+        ("one\r\ntwo", "one\ntwo", "one\ntwo", State::Unknown),
+    ] {
+        let dir = tempdir().unwrap();
+        let platform = newbee_push_fixture(dir.path(), &Value::Null, 3);
+        let mut request = newbee_push_request(dir.path(), Resource::WeakAura);
+        request.metadata["changelog"] = json!(requested_log);
+        let journal = dir.path().join("journal");
+        let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+        assert_eq!(
+            execute(&engine, &request).await.operation.state,
+            State::Unknown
+        );
+        let slot = journal.join(blake3::hash(request.op_id.as_bytes()).to_hex().as_str());
+        let persisted = slot.join("persisted.json");
+        let mut operation: Value = serde_json::from_slice(&fs::read(&persisted).unwrap()).unwrap();
+        operation["evidence"] = json!(json!({"version":hash(&json!("1.0.1")), "changelog":hash(&json!(requested_log)), "game_versions":null}).to_string());
+        fs::write(persisted, operation.to_string()).unwrap();
+        fs::write(slot.join("submitted.json"), json!({"baseline":[hash(&json!("1.0.1")),hash(&json!("!WA:fixture")),hash(&json!(old_log))]}).to_string()).unwrap();
+        fs::write(
+            dir.path().join("pull.json"),
+            json!({"wa_id":23,"version":"1.0.1","wa_str":"!WA:fixture","changelog":readback_log})
+                .to_string(),
+        )
+        .unwrap();
+        let reopened = PublishEngine::new(&platform, &journal, &[]).unwrap();
+        assert_eq!(
+            reopened
+                .status(&request.op_id)
+                .await
+                .unwrap()
+                .operation
+                .state,
+            expected
+        );
     }
 }
 

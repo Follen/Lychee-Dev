@@ -8,4 +8,4 @@ pub mod modus;
 pub mod newbee;
 
 mod archive;
-mod http;
+pub(crate) mod http;

@@ -14,11 +14,12 @@ harness = false
 
 [features]
 default = ["publish"]
-publish = ["dep:lychee-publish", "dep:url", "dep:base64", "dep:qrcode", "dep:tempfile"]
+publish = ["dep:lychee-publish", "dep:url", "dep:base64", "dep:qrcode", "dep:image", "dep:tempfile"]
 
 [dependencies]
 base64 = { version = "0.22", optional = true }
-qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+qrcode = { version = "0.14", default-features = false, features = ["image", "svg"], optional = true }
 tempfile = { workspace = true, optional = true }
 clap.workspace = true
 schemars.workspace = true

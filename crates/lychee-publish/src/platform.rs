@@ -246,6 +246,276 @@ pub struct Receipt {
     pub remote_id: String,
 }
 
+/// Stage where a publishing diagnostic was captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticStage {
+    Preflight,
+    Submit,
+    Readback,
+    Delete,
+    DeleteReadback,
+}
+
+/// High-level classification of an unverified or failed remote state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteState {
+    AwaitingReview,
+    Processing,
+    PendingVisibility,
+    Mismatch,
+    TransportError,
+    AuthRequired,
+    Rejected,
+    ProtocolError,
+}
+
+/// Redacted machine-readable diagnostic persisted alongside a journaled operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProblemDetail {
+    pub stage: DiagnosticStage,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_state: Option<RemoteState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mismatched_fields: Vec<String>,
+    pub detail: String,
+}
+
+impl ProblemDetail {
+    #[must_use]
+    pub fn from_error(stage: DiagnosticStage, error: &PublishError) -> Self {
+        let (kind, remote_state) = match error {
+            PublishError::Selection(_) => ("selection", Some(RemoteState::ProtocolError)),
+            PublishError::Input(_) => ("input", Some(RemoteState::Rejected)),
+            PublishError::Capability(_) => ("capability", Some(RemoteState::AuthRequired)),
+            PublishError::Protocol(_) => ("protocol", Some(RemoteState::ProtocolError)),
+            PublishError::Rejected(_) => ("rejected", Some(RemoteState::Rejected)),
+            PublishError::Pending(_) => ("pending", Some(RemoteState::TransportError)),
+            PublishError::Journal(_) => ("journal", Some(RemoteState::ProtocolError)),
+        };
+        let detail = error.to_string();
+        let http_status = extract_http_status(&detail);
+        Self {
+            stage,
+            kind: kind.into(),
+            remote_state,
+            http_status,
+            remote_code: None,
+            mismatched_fields: Vec::new(),
+            detail,
+        }
+    }
+
+    #[must_use]
+    pub fn awaiting_review(
+        stage: DiagnosticStage,
+        remote_code: Option<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            stage,
+            kind: "pending".into(),
+            remote_state: Some(RemoteState::AwaitingReview),
+            http_status: None,
+            remote_code,
+            mismatched_fields: Vec::new(),
+            detail: detail.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn processing(
+        stage: DiagnosticStage,
+        remote_code: Option<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            stage,
+            kind: "pending".into(),
+            remote_state: Some(RemoteState::Processing),
+            http_status: None,
+            remote_code,
+            mismatched_fields: Vec::new(),
+            detail: detail.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn pending_visibility(stage: DiagnosticStage, detail: impl Into<String>) -> Self {
+        Self {
+            stage,
+            kind: "pending".into(),
+            remote_state: Some(RemoteState::PendingVisibility),
+            http_status: None,
+            remote_code: None,
+            mismatched_fields: Vec::new(),
+            detail: detail.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn mismatch(
+        stage: DiagnosticStage,
+        mut mismatched_fields: Vec<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        mismatched_fields.sort();
+        mismatched_fields.dedup();
+        Self {
+            stage,
+            kind: "pending".into(),
+            remote_state: Some(RemoteState::Mismatch),
+            http_status: None,
+            remote_code: None,
+            mismatched_fields,
+            detail: detail.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn rejected(
+        stage: DiagnosticStage,
+        remote_code: Option<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            stage,
+            kind: "rejected".into(),
+            remote_state: Some(RemoteState::Rejected),
+            http_status: None,
+            remote_code,
+            mismatched_fields: Vec::new(),
+            detail: detail.into(),
+        }
+    }
+
+    /// One-line summary safe for CLI error surfaces.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        if !self.mismatched_fields.is_empty() {
+            return format!(
+                "{} (mismatched fields: {})",
+                self.detail,
+                self.mismatched_fields.join(", ")
+            );
+        }
+        self.detail.clone()
+    }
+}
+
+fn extract_http_status(text: &str) -> Option<u16> {
+    let idx = text.find("HTTP ")?;
+    let digits: String = text[idx + 5..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    (digits.len() == 3)
+        .then(|| digits.parse::<u16>().ok())
+        .flatten()
+}
+
+/// Readback result paired with an optional redacted diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadbackOutcome {
+    pub readback: Readback,
+    pub diagnostic: Option<ProblemDetail>,
+}
+
+impl ReadbackOutcome {
+    #[must_use]
+    pub fn from_readback(readback: Readback) -> Self {
+        Self {
+            readback,
+            diagnostic: None,
+        }
+    }
+
+    #[must_use]
+    pub fn verified(receipt: Receipt) -> Self {
+        Self {
+            readback: Readback::Verified(receipt),
+            diagnostic: None,
+        }
+    }
+
+    #[must_use]
+    pub fn deleted() -> Self {
+        Self {
+            readback: Readback::Deleted,
+            diagnostic: None,
+        }
+    }
+
+    #[must_use]
+    pub fn pending(diagnostic: ProblemDetail) -> Self {
+        Self {
+            readback: Readback::Pending,
+            diagnostic: Some(diagnostic),
+        }
+    }
+
+    #[must_use]
+    pub fn rejected(diagnostic: ProblemDetail) -> Self {
+        Self {
+            readback: Readback::Rejected,
+            diagnostic: Some(diagnostic),
+        }
+    }
+}
+
+/// Single check inside an online read-only preflight report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PreflightCheck {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// Result of a read-only online preflight check before any mutation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PreflightReport {
+    pub platform: PlatformId,
+    pub ok: bool,
+    pub binding: String,
+    pub checks: Vec<PreflightCheck>,
+}
+
+/// Hard-coded synthetic prefix required for orphan test resource sweeping.
+pub const E2E_SWEEP_PREFIX: &str = "lychee-e2e-";
+
+/// Remote test resource matched by the prefix-locked orphan sweeper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SweepCandidate {
+    pub resource: Resource,
+    pub project: String,
+    pub remote_id: String,
+    pub label: String,
+}
+
+/// Failure encountered while sweeping a single matched orphan test resource.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SweepFailure {
+    pub candidate: SweepCandidate,
+    pub reason: String,
+}
+
+/// Result of scanning and optionally deleting prefix-matched orphan test resources.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SweepReport {
+    pub platform: PlatformId,
+    pub prefix: String,
+    pub dry_run: bool,
+    pub matched: Vec<SweepCandidate>,
+    pub deleted: Vec<SweepCandidate>,
+    pub failed: Vec<SweepFailure>,
+}
+
 /// Platform readback evidence for the original mutation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -263,6 +533,8 @@ pub struct Outcome {
     pub receipt: Option<Receipt>,
     pub delete_submitted: bool,
     pub delete_rejected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<ProblemDetail>,
 }
 
 impl Outcome {
@@ -470,6 +742,52 @@ pub trait PublishPlatform: Send + Sync {
         operation: &Operation,
         receipt: Option<&Receipt>,
     ) -> impl Future<Output = Result<Readback, PublishError>> + Send;
+
+    /// Check the original operation and return any structured redacted diagnostic.
+    fn readback_with_diagnostic(
+        &self,
+        operation: &Operation,
+        receipt: Option<&Receipt>,
+    ) -> impl Future<Output = Result<ReadbackOutcome, PublishError>> + Send {
+        async move {
+            self.readback(operation, receipt)
+                .await
+                .map(ReadbackOutcome::from_readback)
+        }
+    }
+
+    /// Perform read-only online checks against the platform before any mutation.
+    fn preflight_online(
+        &self,
+        _request: &PublishRequest,
+        _artifact: Option<&Artifact>,
+    ) -> impl Future<Output = Result<PreflightReport, PublishError>> + Send {
+        async move {
+            Ok(PreflightReport {
+                platform: self.id(),
+                ok: true,
+                binding: self.binding().to_owned(),
+                checks: vec![PreflightCheck {
+                    name: "local_preflight".into(),
+                    ok: true,
+                    detail: "local configuration validated; online checks unavailable".into(),
+                }],
+            })
+        }
+    }
+
+    /// Scan and optionally delete orphan remote resources matching a required `lychee-e2e-` prefix.
+    fn sweep_orphans(
+        &self,
+        _prefix: &str,
+        _dry_run: bool,
+    ) -> impl Future<Output = Result<SweepReport, PublishError>> + Send {
+        async {
+            Err(PublishError::Capability(
+                "platform orphan sweeper unavailable".into(),
+            ))
+        }
+    }
 
     /// Succeed only with positive evidence of complete coverage and zero references.
     fn check_delete(

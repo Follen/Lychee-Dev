@@ -8,8 +8,9 @@ use sha1::Sha1;
 use crate::journal::{Journal, SubmissionClaim, SubmissionEvidence, invalid_record};
 use crate::platform::valid_id;
 use crate::{
-    Action, Artifact, ArtifactDigest, Deletion, Operation, Outcome, Plan, PlanMode, PlatformId,
-    PublishError, PublishPlatform, PublishRequest, Readback, Run, State, Submission,
+    Action, Artifact, ArtifactDigest, Deletion, DiagnosticStage, Operation, Outcome, Plan,
+    PlanMode, PlatformId, PreflightReport, ProblemDetail, PublishError, PublishPlatform,
+    PublishRequest, Readback, ReadbackOutcome, Run, State, Submission, SweepReport,
 };
 
 const MAX_ARTIFACT_BYTES: u64 = 300 * 1024 * 1024;
@@ -83,11 +84,21 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
             .await;
         if self.journal.submission(id)?.is_none() {
             return match result {
-                Err(PublishError::Rejected(_)) => {
+                Err(error @ PublishError::Rejected(_)) => {
+                    self.journal.record_diagnostic(
+                        id,
+                        &ProblemDetail::from_error(DiagnosticStage::Submit, &error),
+                    )?;
                     self.journal.settle(id, "outcome", &Readback::Rejected)?;
                     self.outcome(operation).map(Run::Execute)
                 }
-                Err(PublishError::Pending(_)) => self.outcome(operation).map(Run::Execute),
+                Err(error @ PublishError::Pending(_)) => {
+                    self.journal.record_diagnostic(
+                        id,
+                        &ProblemDetail::from_error(DiagnosticStage::Submit, &error),
+                    )?;
+                    self.outcome(operation).map(Run::Execute)
+                }
                 Err(error) => Err(error),
                 Ok(_) => Err(invalid_record()),
             };
@@ -98,15 +109,58 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
                 drop(lease);
                 self.status(id).await.map(Run::Execute)
             }
-            Err(PublishError::Rejected(_)) => {
+            Err(error @ PublishError::Rejected(_)) => {
+                self.journal.record_diagnostic(
+                    id,
+                    &ProblemDetail::from_error(DiagnosticStage::Submit, &error),
+                )?;
                 self.journal.settle(id, "outcome", &Readback::Rejected)?;
                 self.outcome(operation).map(Run::Execute)
             }
-            Err(_) => {
+            Err(error) => {
+                self.journal.record_diagnostic(
+                    id,
+                    &ProblemDetail::from_error(DiagnosticStage::Submit, &error),
+                )?;
                 self.journal.mark(id, "unknown")?;
                 self.outcome(operation).map(Run::Execute)
             }
         }
+    }
+
+    /// Run read-only online preflight checks without writing any journal state or remote mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns local validation errors or platform preflight transport/auth errors.
+    pub async fn preflight_online(
+        &self,
+        request: &PublishRequest,
+    ) -> Result<PreflightReport, PublishError> {
+        let (_plan, artifact) = self.prepare(request)?;
+        self.platform.preflight(request)?;
+        self.platform
+            .preflight_online(request, artifact.as_ref())
+            .await
+    }
+
+    /// Scan and optionally delete orphan remote test resources matching a `lychee-e2e-` prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns a selection error if `prefix` does not start with `lychee-e2e-` or if sweeping is unavailable.
+    pub async fn sweep_orphans(
+        &self,
+        prefix: &str,
+        dry_run: bool,
+    ) -> Result<SweepReport, PublishError> {
+        if !prefix.starts_with(crate::E2E_SWEEP_PREFIX) || prefix.len() > 64 {
+            return Err(PublishError::Selection(format!(
+                "orphan sweeper prefix must start with '{}' and be at most 64 bytes",
+                crate::E2E_SWEEP_PREFIX
+            )));
+        }
+        self.platform.sweep_orphans(prefix, dry_run).await
     }
 
     /// Recover the original operation by readback alone.
@@ -129,25 +183,90 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
             && current.operation.state == State::Unknown
         {
             let receipt = current.receipt.as_ref().ok_or_else(invalid_record)?;
-            if let Ok(readback @ (Readback::Deleted | Readback::Rejected)) = self
+            match self
                 .platform
                 .readback_delete(&current.operation, receipt)
                 .await
             {
-                self.journal.settle(id, "delete-outcome", &readback)?;
+                Ok(readback @ Readback::Deleted) => {
+                    self.journal.clear_diagnostic(id)?;
+                    self.journal.settle(id, "delete-outcome", &readback)?;
+                }
+                Ok(readback @ Readback::Rejected) => {
+                    self.journal.record_diagnostic(
+                        id,
+                        &ProblemDetail::rejected(
+                            DiagnosticStage::DeleteReadback,
+                            None,
+                            "platform rejected deletion during readback",
+                        ),
+                    )?;
+                    self.journal.settle(id, "delete-outcome", &readback)?;
+                }
+                Ok(_) => {
+                    self.journal.record_diagnostic(
+                        id,
+                        &ProblemDetail::pending_visibility(
+                            DiagnosticStage::DeleteReadback,
+                            "remote resource is still visible after deletion request",
+                        ),
+                    )?;
+                }
+                Err(error) => {
+                    self.journal.record_diagnostic(
+                        id,
+                        &ProblemDetail::from_error(DiagnosticStage::DeleteReadback, &error),
+                    )?;
+                }
             }
         } else if matches!(current.operation.state, State::Submitted | State::Unknown)
             && !current.delete_submitted
         {
             match self
                 .platform
-                .readback(&current.operation, current.receipt.as_ref())
+                .readback_with_diagnostic(&current.operation, current.receipt.as_ref())
                 .await
             {
-                Ok(readback @ (Readback::Verified(_) | Readback::Rejected)) => {
+                Ok(ReadbackOutcome {
+                    readback: readback @ Readback::Verified(_),
+                    ..
+                }) => {
+                    self.journal.clear_diagnostic(id)?;
                     self.journal.settle(id, "outcome", &readback)?;
                 }
-                _ => {
+                Ok(ReadbackOutcome {
+                    readback: readback @ Readback::Rejected,
+                    diagnostic,
+                }) => {
+                    let problem = diagnostic.unwrap_or_else(|| {
+                        ProblemDetail::rejected(
+                            DiagnosticStage::Readback,
+                            None,
+                            "platform readback reported rejection",
+                        )
+                    });
+                    self.journal.record_diagnostic(id, &problem)?;
+                    self.journal.settle(id, "outcome", &readback)?;
+                }
+                Ok(ReadbackOutcome { diagnostic, .. }) => {
+                    if let Some(problem) = diagnostic {
+                        self.journal.record_diagnostic(id, &problem)?;
+                    } else if self.journal.diagnostic(id)?.is_none() {
+                        self.journal.record_diagnostic(
+                            id,
+                            &ProblemDetail::pending_visibility(
+                                DiagnosticStage::Readback,
+                                "published changes are not yet confirmed on platform readback",
+                            ),
+                        )?;
+                    }
+                    self.journal.mark(id, "unknown")?;
+                }
+                Err(error) => {
+                    self.journal.record_diagnostic(
+                        id,
+                        &ProblemDetail::from_error(DiagnosticStage::Readback, &error),
+                    )?;
                     self.journal.mark(id, "unknown")?;
                 }
             }
@@ -210,12 +329,22 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
                 drop(lease);
                 self.status(id).await
             }
-            Err(PublishError::Rejected(_)) => {
+            Err(error @ PublishError::Rejected(_)) => {
+                self.journal.record_diagnostic(
+                    id,
+                    &ProblemDetail::from_error(DiagnosticStage::Delete, &error),
+                )?;
                 self.journal
                     .settle(id, "delete-outcome", &Readback::Rejected)?;
                 self.original(id)
             }
-            Err(_) => self.original(id),
+            Err(error) => {
+                self.journal.record_diagnostic(
+                    id,
+                    &ProblemDetail::from_error(DiagnosticStage::Delete, &error),
+                )?;
+                self.original(id)
+            }
         }
     }
 
@@ -391,11 +520,18 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
         {
             operation.newbee_file = self.journal.read(id, "newbee-file")?;
         }
+        let diagnostic =
+            if matches!(operation.state, State::Verified | State::Deleted) && !delete_rejected {
+                None
+            } else {
+                self.journal.diagnostic(id)?
+            };
         Ok(Outcome {
             operation,
             receipt,
             delete_submitted,
             delete_rejected,
+            diagnostic,
         })
     }
 }

@@ -213,3 +213,33 @@ fn published_metadata_covers_authoring_actions_and_exact_release_channels() {
         (Some(1.0), Some(3.0))
     );
 }
+
+#[test]
+fn live_e2e_tests_are_strictly_ignored_and_opt_in() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live_e2e.rs");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut test_count = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed == "#[test]" || trimmed == "#[tokio::test]" {
+            test_count += 1;
+            let window = lines[idx.saturating_sub(2)..(idx + 4).min(lines.len())].join("\n");
+            assert!(
+                window.contains("#[ignore"),
+                "live_e2e.rs:{} must carry #[ignore] so offline cargo test never touches remote platforms",
+                idx + 1
+            );
+            let fn_window = lines[idx..(idx + 12).min(lines.len())].join("\n");
+            assert!(
+                fn_window.contains("require_live_opt_in()"),
+                "live_e2e.rs:{} must call require_live_opt_in() before any live network call",
+                idx + 1
+            );
+        }
+    }
+    assert!(
+        test_count > 0,
+        "expected opt-in live E2E tests in live_e2e.rs"
+    );
+}

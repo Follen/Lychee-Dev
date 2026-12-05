@@ -109,6 +109,21 @@ pub struct SessionStatus {
     pub detail: Option<String>,
 }
 
+/// Local publishing accounts and the number of encrypted slots without a valid index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionList {
+    pub sessions: Vec<SessionStatus>,
+    pub unindexed_count: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionMeta {
+    platform: PlatformId,
+    account: String,
+}
+
 /// Protects session bytes and authenticates their platform/account binding.
 pub trait SessionCipher: Send + Sync {
     fn encrypt(&self, plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, PublishError>;
@@ -180,6 +195,90 @@ impl SessionStore {
         self.replace(&path, account, session)
     }
 
+    /// Write or repair the account index sidecar for an existing verified session slot.
+    pub fn ensure_index(&self, platform: PlatformId, account: &str) -> Result<bool, PublishError> {
+        let path = self.path(platform, account)?;
+        let _lock = self.slot_lock(platform, &path)?;
+        if self.load(platform, account)?.is_none() {
+            return Ok(false);
+        }
+        let meta_path = path.with_extension("meta.json");
+        let expected = SessionMeta {
+            platform,
+            account: account.to_owned(),
+        };
+        let already_valid = fs::read(&meta_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<SessionMeta>(&bytes).ok())
+            .is_some_and(|m| m.platform == expected.platform && m.account == expected.account);
+        if already_valid {
+            return Ok(false);
+        }
+        let directory = self.root.join(platform.as_str());
+        fs::create_dir_all(&directory).map_err(session_io)?;
+        let metadata = serde_json::to_vec(&expected).map_err(|_| invalid_record())?;
+        atomic_replace(&directory, &meta_path, &metadata)?;
+        Ok(true)
+    }
+
+    /// Discover indexed accounts without changing the store or contacting any platform.
+    pub fn list(&self, platform: Option<PlatformId>) -> Result<SessionList, PublishError> {
+        let mut list = SessionList {
+            sessions: Vec::new(),
+            unindexed_count: 0,
+        };
+        let platforms = [PlatformId::Dd, PlatformId::Blackbox, PlatformId::Modus];
+        for &platform in platform
+            .as_ref()
+            .map_or(platforms.as_slice(), std::slice::from_ref)
+        {
+            let entries = match fs::read_dir(self.root.join(platform.as_str())) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(session_io(error)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(session_io)?;
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "session")
+                    || !entry.file_type().map_err(session_io)?.is_file()
+                {
+                    continue;
+                }
+                let meta = match fs::read(path.with_extension("meta.json")) {
+                    Ok(bytes) => serde_json::from_slice::<SessionMeta>(&bytes).ok(),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(session_io(error)),
+                };
+                let Some(meta) = meta.filter(|m| {
+                    m.platform == platform
+                        && valid_id(&m.account)
+                        && path.file_stem().and_then(|s| s.to_str())
+                            == Some(blake3::hash(m.account.as_bytes()).to_hex().as_str())
+                }) else {
+                    list.unindexed_count += 1;
+                    continue;
+                };
+                list.sessions
+                    .push(match self.status(platform, &meta.account) {
+                        Ok(status) => status,
+                        Err(PublishError::Protocol(_)) => SessionStatus {
+                            platform,
+                            account: meta.account,
+                            authenticated: false,
+                            expires_at: None,
+                            detail: Some("stored session is unreadable".into()),
+                        },
+                        Err(error) => return Err(error),
+                    });
+            }
+        }
+        list.sessions.sort_by(|a, b| {
+            (a.platform.as_str(), &a.account).cmp(&(b.platform.as_str(), &b.account))
+        });
+        Ok(list)
+    }
+
     fn slot_lock(&self, platform: PlatformId, path: &Path) -> Result<fs::File, PublishError> {
         // Keep the lock inode stable across logout and atomic session replacement.
         let dir = self.root.join("locks").join(platform.as_str());
@@ -211,32 +310,14 @@ impl SessionStore {
             .encrypt(&plaintext, entropy(platform, account).as_bytes())?;
         let directory = self.root.join(platform.as_str());
         fs::create_dir_all(&directory).map_err(session_io)?;
-        let (stage, mut file) = crate::journal::stage_file(&directory).map_err(session_io)?;
-        let result = (|| {
-            file.write_all(&encrypted)?;
-            file.sync_all()?;
-            drop(file);
-            #[cfg(windows)]
-            {
-                use windows_sys::Win32::Storage::FileSystem::{
-                    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-                };
-                crate::journal::move_file(
-                    &stage,
-                    path,
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )?;
-            }
-            #[cfg(not(windows))]
-            fs::rename(&stage, path)?;
-            #[cfg(unix)]
-            fs::File::open(&directory)?.sync_all()?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&stage);
-        }
-        result.map_err(session_io)
+        let meta = SessionMeta {
+            platform,
+            account: account.to_owned(),
+        };
+        let metadata = serde_json::to_vec(&meta).map_err(|_| invalid_record())?;
+        // Readers enumerate ciphertext. Publish its index before making a new slot visible.
+        atomic_replace(&directory, &path.with_extension("meta.json"), &metadata)?;
+        atomic_replace(&directory, path, &encrypted)
     }
 
     /// Replace credentials for the same platform and account after renewal.
@@ -268,15 +349,19 @@ impl SessionStore {
 
     pub fn delete(&self, platform: PlatformId, account: &str) -> Result<(), PublishError> {
         let path = self.path(platform, account)?;
-        if !path.try_exists().map_err(session_io)? {
+        let meta = path.with_extension("meta.json");
+        if !path.try_exists().map_err(session_io)? && !meta.try_exists().map_err(session_io)? {
             return Ok(());
         }
         let _lock = self.slot_lock(platform, &path)?;
-        match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(session_io(error)),
+        for file in [path, meta] {
+            match fs::remove_file(file) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(session_io(error)),
+            }
         }
+        Ok(())
     }
 
     /// Inspect local credentials and their recorded expiry without contacting the platform.
@@ -317,6 +402,35 @@ impl SessionStore {
             detail: detail.map(str::to_owned),
         })
     }
+}
+
+fn atomic_replace(directory: &Path, path: &Path, bytes: &[u8]) -> Result<(), PublishError> {
+    let (stage, mut file) = crate::journal::stage_file(directory).map_err(session_io)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Storage::FileSystem::{
+                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            };
+            crate::journal::move_file(
+                &stage,
+                path,
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )?;
+        }
+        #[cfg(not(windows))]
+        fs::rename(&stage, path)?;
+        #[cfg(unix)]
+        fs::File::open(directory)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&stage);
+    }
+    result.map_err(session_io)
 }
 
 fn entropy(platform: PlatformId, account: &str) -> String {
@@ -510,6 +624,86 @@ mod tests {
         let status = store.status(PlatformId::Modus, "Author").unwrap();
         assert!(!status.authenticated);
         assert_eq!(status.expires_at, Some(1));
+    }
+
+    #[test]
+    fn discover_sorted_local_sessions_without_writing_or_exposing_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("publish");
+        let store = SessionStore::with_cipher(&root, FixtureCipher);
+        assert_eq!(
+            store.list(None).unwrap(),
+            SessionList {
+                sessions: vec![],
+                unindexed_count: 0
+            }
+        );
+        assert!(!root.exists());
+        for session in sessions()
+            .into_iter()
+            .chain([modus("Alice", "private-token")])
+        {
+            let account = session.account_id();
+            let platform = session.platform();
+            store.save(account, &session).unwrap();
+            let path = store
+                .path(platform, account)
+                .unwrap()
+                .with_extension("meta.json");
+            let bytes = fs::read(path).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::json!({"platform":platform, "account":account})
+            );
+        }
+        let slot = store.path(PlatformId::Modus, "Author").unwrap();
+        fs::write(&slot, b"private-corruption").unwrap();
+        let list = store.list(None).unwrap();
+        assert!(!format!("{list:?}").contains("private-"));
+        assert!(!serde_json::to_string(&list).unwrap().contains("private-"));
+        assert_eq!(list.unindexed_count, 0);
+        assert_eq!(
+            list.sessions
+                .iter()
+                .map(|s| (s.platform, s.account.as_str(), s.authenticated))
+                .collect::<Vec<_>>(),
+            [
+                (PlatformId::Blackbox, "Author", true),
+                (PlatformId::Dd, "Author", true),
+                (PlatformId::Modus, "Alice", true),
+                (PlatformId::Modus, "Author", false)
+            ]
+        );
+        assert_eq!(
+            list.sessions[3].detail.as_deref(),
+            Some("stored session is unreadable")
+        );
+
+        let meta = slot.with_extension("meta.json");
+        let original = fs::read(&meta).unwrap();
+        for bad in [
+            None,
+            Some("private-garbage"),
+            Some(r#"{"platform":"dd","account":"Author"}"#),
+            Some(r#"{"platform":"modus","account":"Alice"}"#),
+            Some(r#"{"platform":"modus","account":"../invalid"}"#),
+            Some(r#"{"platform":"modus","account":"Author","token":"private-token"}"#),
+        ] {
+            if let Some(bad) = bad {
+                fs::write(&meta, bad).unwrap()
+            } else {
+                fs::remove_file(&meta).unwrap()
+            }
+            let list = store.list(Some(PlatformId::Modus)).unwrap();
+            assert_eq!(list.unindexed_count, 1);
+            assert_eq!(
+                list.sessions,
+                [store.status(PlatformId::Modus, "Alice").unwrap()]
+            );
+        }
+        fs::write(&meta, original).unwrap();
+        store.delete(PlatformId::Modus, "Author").unwrap();
+        assert!(!meta.exists() && !slot.exists());
     }
 
     #[test]

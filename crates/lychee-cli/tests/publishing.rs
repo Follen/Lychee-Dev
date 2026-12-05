@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 const READBACK: &str = "/api/system/user/backup/detail/81";
 const DELETE: &str = "/api/system/user/backup/delete/81";
+const QR_URL: &str = "heybox://scan?qr=private-qr-challenge";
 
 #[derive(Default)]
 struct Remote {
@@ -119,6 +120,13 @@ fn handle(mut stream: TcpStream, remote: &Remote) {
     remote.calls.fetch_add(1, Ordering::SeqCst);
     let path = url.split('?').next().unwrap();
     let (status, payload) = match (method.as_str(), path) {
+        ("GET", "/account/get_qrcode_url/") => {
+            ("200 OK", json!({"status":"ok","result":{"qr_url":QR_URL}}))
+        }
+        ("GET", "/account/qr_state/") => (
+            "200 OK",
+            json!({"status":"ok","result":{"error":"expired"}}),
+        ),
         ("POST", "/api/system/user/wechat/qrcode/generate") => success(json!({
             "scene":"private-challenge","qrCodeImage":"data:image/png;base64,iVBORw0KGgo="
         })),
@@ -564,20 +572,15 @@ fn plan_ignores_session_storage_native_signer_and_credentials() {
             "dd",
             "1",
             json!({"title":"Raid UI"}),
-            json!({"author":"fixture","dd_root":"missing-dd"}),
+            json!({"dd_root":"missing-dd"}),
         ),
         (
             "blackbox",
             "wowretail",
             json!({"name":"New name"}),
-            json!({"account":"fixture","api_endpoint":server.endpoint}),
+            json!({"api_endpoint":server.endpoint}),
         ),
-        (
-            "modus",
-            "5",
-            json!({"backupName":"New name"}),
-            json!({"account":"fixture"}),
-        ),
+        ("modus", "5", json!({"backupName":"New name"}), json!({})),
     ] {
         let resource = if platform == "dd" { "share" } else { "backup" };
         fs::write(root.join("request.json"),json!({"op_id":"plan","platform":platform,"action":"update","target":{"resource":resource,"project":project,"id":"81"},"metadata":metadata}).to_string()).unwrap();
@@ -627,6 +630,13 @@ fn plan_ignores_session_storage_native_signer_and_credentials() {
 #[test]
 fn auth_status_and_local_logout_are_idempotent_for_missing_accounts() {
     let dir = fixture();
+    assert_eq!(
+        data(
+            dir.path(),
+            &["publish", "auth-list", "--journal", "journal"]
+        ),
+        json!({"sessions":[], "unindexed_count":0})
+    );
     for platform in ["dd", "blackbox", "modus"] {
         for action in ["auth-status", "auth-logout", "auth-logout"] {
             let response = data(
@@ -648,6 +658,176 @@ fn auth_status_and_local_logout_are_idempotent_for_missing_accounts() {
         }
     }
     assert!(!dir.path().join("journal").exists());
+}
+
+#[test]
+fn url_login_writes_the_requested_qr_format_and_keeps_the_challenge_off_the_console() {
+    let dir = fixture();
+    let server = Server::start();
+    for file in ["qr.PNG", "qr.SvG", "qr.TxT", "qr.other"] {
+        let output = common::command(dir.path())
+            .args([
+                "publish",
+                "auth-login",
+                "--platform",
+                "blackbox",
+                "--endpoint",
+                &server.endpoint,
+                "--journal",
+                "journal",
+                "--qr-out",
+                file,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(5));
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("private-qr-challenge"));
+        }
+        let bytes = fs::read(dir.path().join(file)).unwrap();
+        match file {
+            "qr.PNG" => {
+                assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+                let pixels = image::load_from_memory(&bytes).unwrap().to_luma8();
+                let qr = qrcode::QrCode::new(QR_URL).unwrap();
+                let width = (qr.width() as u32 + 8) * 8;
+                assert_eq!(pixels.dimensions(), (width, width));
+                for (x, y, pixel) in pixels.enumerate_pixels() {
+                    let in_symbol = (32..width - 32).contains(&x) && (32..width - 32).contains(&y);
+                    let dark = in_symbol
+                        && qr[((x / 8 - 4) as usize, (y / 8 - 4) as usize)] == qrcode::Color::Dark;
+                    assert_eq!(pixel.0[0], if dark { 0 } else { 255 });
+                }
+            }
+            "qr.TxT" => assert_eq!(bytes, QR_URL.as_bytes()),
+            _ => assert!(String::from_utf8(bytes).unwrap().contains("<svg")),
+        }
+    }
+}
+
+#[test]
+fn inline_credentials_require_an_explicit_account_before_any_platform_access() {
+    let dir = fixture();
+    for config in [
+        json!({"platform":"dd","cookie":{"value":"private-inline"}}),
+        json!({"platform":"blackbox","session":{"env":"private-inline"}}),
+        json!({"platform":"modus","token":{"value":"private-inline"}}),
+    ] {
+        fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let out = cli(
+            dir.path(),
+            &[
+                "publish",
+                "status",
+                "--op-id",
+                "absent",
+                "--config",
+                "config.json",
+                "--journal",
+                "journal",
+            ],
+            2,
+        );
+        let field = if config["platform"] == "dd" {
+            "author"
+        } else {
+            "account"
+        };
+        assert!(out["error"]["message"].as_str().unwrap().contains(field));
+        assert!(!out.to_string().contains("private-inline"));
+        assert!(!dir.path().join("journal").exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn auth_list_and_config_hints_discover_only_accounts_on_the_selected_platform() {
+    use lychee_publish::session::{SessionStore, StoredSession};
+    let dir = fixture();
+    let root = dir.path();
+    let store = SessionStore::new(root.join("journal"));
+    let save_dd = |account: &str| {
+        store
+            .save(
+                account,
+                &StoredSession::Dd {
+                    uid: account.into(),
+                    ntes_yd_sess: "private-dd-cookie".into(),
+                    token: None,
+                    token_updated_at: None,
+                    dd_root: None,
+                },
+            )
+            .unwrap()
+    };
+    save_dd("alice");
+    store
+        .save(
+            "bob",
+            &StoredSession::Modus {
+                user_id: "bob".into(),
+                token: "private-modus-token".into(),
+                device_id: None,
+                expire_at: None,
+                author_name: None,
+            },
+        )
+        .unwrap();
+    let all = data(root, &["publish", "auth-list", "--journal", "journal"]);
+    let sessions = all["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0]["account"], "alice");
+    assert_eq!(sessions[1]["account"], "bob");
+    assert!(!all.to_string().contains("private-"));
+    let check = |config: Value, exit| {
+        fs::write(root.join("config.json"), config.to_string()).unwrap();
+        let out = cli(
+            root,
+            &[
+                "publish",
+                "status",
+                "--op-id",
+                "absent",
+                "--config",
+                "config.json",
+                "--journal",
+                "journal",
+            ],
+            exit,
+        );
+        assert!(!out.to_string().contains("private-"));
+        out["hints"].to_string()
+    };
+    let wrong = check(json!({"platform":"dd","author":"wrong"}), 3);
+    assert!(wrong.contains("alice") && wrong.contains("author") && !wrong.contains("bob"));
+    let legacy = root.join("journal/sessions/dd/old.session");
+    fs::write(&legacy, b"private-legacy").unwrap();
+    let dd = data(
+        root,
+        &[
+            "publish",
+            "auth-list",
+            "--platform",
+            "dd",
+            "--journal",
+            "journal",
+        ],
+    );
+    assert_eq!(dd, json!({"sessions":[sessions[0]], "unindexed_count":1}));
+    let ambiguous = check(json!({"platform":"dd"}), 2);
+    assert!(ambiguous.contains("alice") && ambiguous.contains("unindexed"));
+    store
+        .delete(lychee_publish::PlatformId::Dd, "alice")
+        .unwrap();
+    assert!(check(json!({"platform":"dd"}), 3).contains("unindexed"));
+    fs::remove_file(legacy).unwrap();
+    assert!(check(json!({"platform":"dd"}), 3).contains("auth-login"));
+    save_dd("alice");
+    save_dd("charlie");
+    let multiple = check(json!({"platform":"dd"}), 2);
+    assert!(
+        multiple.contains("alice") && multiple.contains("charlie") && multiple.contains("author")
+    );
 }
 
 #[test]
@@ -708,7 +888,7 @@ fn qr_login_persists_only_the_confirmed_account_and_logout_removes_it() {
     assert_eq!(args("auth-status")["authenticated"], true);
     fs::write(
         root.join("config.json"),
-        json!({"platform":"modus","account":"42","endpoint":server.endpoint}).to_string(),
+        json!({"platform":"modus","endpoint":server.endpoint}).to_string(),
     )
     .unwrap();
     request(root, "stored-login", "same", None);
@@ -864,4 +1044,72 @@ fn invalid_credential_tags_are_redacted_from_cli_errors() {
     );
     assert!(!error.to_string().contains("sensitive-enum-value"));
     assert!(error["error"]["message"].as_str().unwrap().contains("line"));
+}
+
+#[test]
+fn decoupled_sessions_and_sweep_prefix_guard_work_without_polluting_session_dir() {
+    let dir = fixture();
+    let root = dir.path();
+    let server = Server::start();
+    let sessions_dir = root.join("saved-sessions");
+    let journal_dir = root.join("ephemeral-journal");
+    let store = lychee_publish::session::SessionStore::new(&sessions_dir);
+    store
+        .save(
+            "42",
+            &lychee_publish::session::StoredSession::Modus {
+                user_id: "42".into(),
+                token: "valid-modus-token".into(),
+                device_id: Some("dev".into()),
+                expire_at: None,
+                author_name: Some("Fixture".into()),
+            },
+        )
+        .unwrap();
+    fs::write(
+        root.join("config.json"),
+        json!({"platform": "modus", "endpoint": server.endpoint}).to_string(),
+    )
+    .unwrap();
+    // auth-list with --sessions discovers the saved session.
+    let listed = data(
+        root,
+        &[
+            "publish",
+            "auth-list",
+            "--platform",
+            "modus",
+            "--sessions",
+            sessions_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sessions"][0]["account"], "42");
+
+    // sweep refuses any prefix that does not start with lychee-e2e-.
+    let rejected = cli(
+        root,
+        &[
+            "publish",
+            "sweep",
+            "--prefix",
+            "LycheeGroup",
+            "--dry-run",
+            "--config",
+            "config.json",
+            "--journal",
+            journal_dir.to_str().unwrap(),
+            "--sessions",
+            sessions_dir.to_str().unwrap(),
+        ],
+        2,
+    );
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("lychee-e2e-")
+    );
+    // Ephemeral journal directory was never created under saved-sessions.
+    assert!(!sessions_dir.join("delete.lock").exists());
 }

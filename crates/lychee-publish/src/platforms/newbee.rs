@@ -17,8 +17,9 @@ use crate::journal::SubmissionEvidence;
 use crate::metadata::{Fields, non_blank};
 use crate::platform::ReceiptConflict;
 use crate::{
-    Action, Artifact, Operation, PlatformId, PublishError, PublishPlatform, PublishRequest,
-    Readback, Receipt, Resource, Submission,
+    Action, Artifact, DiagnosticStage, Operation, PlatformId, PreflightCheck, PreflightReport,
+    ProblemDetail, PublishError, PublishPlatform, PublishRequest, Readback, ReadbackOutcome,
+    Receipt, Resource, Submission,
 };
 
 /// Optional exact official CLI entrypoint and explicitly selected login profile.
@@ -101,7 +102,7 @@ impl NewBee {
             .args(["-o", "json"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| {
@@ -111,13 +112,27 @@ impl NewBee {
             .stdout
             .take()
             .ok_or_else(|| protocol("ncc stdout unavailable"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| protocol("ncc stderr unavailable"))?;
         tokio::time::timeout(Duration::from_secs(600), async {
-            let mut output = Vec::new();
-            stdout
-                .take(http::MAX_RESPONSE_BYTES as u64 + 1)
-                .read_to_end(&mut output)
-                .await
-                .map_err(|_| PublishError::Pending("interrupted ncc response".into()))?;
+            let read_out = async {
+                let mut output = Vec::new();
+                stdout
+                    .take(http::MAX_RESPONSE_BYTES as u64 + 1)
+                    .read_to_end(&mut output)
+                    .await
+                    .map_err(|_| PublishError::Pending("interrupted ncc response".into()))?;
+                Ok::<_, PublishError>(output)
+            };
+            let read_err = async {
+                let mut err_buf = Vec::new();
+                let _ = stderr.take(64 * 1024).read_to_end(&mut err_buf).await;
+                err_buf
+            };
+            let (output, err_buf) = tokio::join!(read_out, read_err);
+            let output = output?;
             if output.len() > http::MAX_RESPONSE_BYTES {
                 return Err(protocol("official ncc output exceeds size limit"));
             }
@@ -125,7 +140,7 @@ impl NewBee {
                 .wait()
                 .await
                 .map_err(|_| PublishError::Pending("official ncc did not exit cleanly".into()))?;
-            ncc_output(status.code(), &output)
+            ncc_output_with_stderr(status.code(), &output, &err_buf)
         })
         .await
         .map_err(|_| PublishError::Pending("official ncc timed out".into()))?
@@ -199,6 +214,30 @@ impl NewBee {
             }
         }
         Err(protocol("ncc version pagination exceeded its limit"))
+    }
+
+    async fn matching_plugin(
+        &self,
+        operation: &Operation,
+        baseline: &[String],
+        receipt: Option<&Receipt>,
+        file: Option<&PluginFileEvidence>,
+    ) -> Result<Option<Receipt>, PublishError> {
+        let mut matched = None;
+        for row in self.versions(&operation.target.project).await? {
+            let id = version_id(&row)?;
+            if baseline.contains(&id) || receipt.is_some_and(|r| r.remote_id != id) {
+                continue;
+            }
+            if release_matches(&row, operation, false) && file.is_none_or(|f| f.matches(&id, &row))
+            {
+                if matched.is_some() {
+                    return Ok(None);
+                }
+                matched = Some(Receipt { remote_id: id });
+            }
+        }
+        Ok(matched)
     }
 }
 
@@ -276,8 +315,12 @@ impl PublishPlatform for NewBee {
             .as_str()
             .filter(|v| !v.eq_ignore_ascii_case("auto"))
             .map(|v| game_versions_hash(v.split(',')));
-        Some(json!({"version":version, "changelog":metadata.get("changelog").filter(|v| v.is_string()).map(http::fingerprint),
-            "game_versions":versions}).to_string())
+        let changelog = metadata["changelog"].as_str().map(changelog_hash);
+        Some(
+            json!({"version":version, "changelog":changelog,
+            "game_versions":versions})
+            .to_string(),
+        )
     }
 
     fn preflight(&self, _request: &PublishRequest) -> Result<(), PublishError> {
@@ -300,7 +343,7 @@ impl PublishPlatform for NewBee {
         let metadata = release_options(request)?;
         self.check_account().await?;
         let project = &request.target.project;
-        let response = if request.target.resource == Resource::Plugin {
+        let (command, baseline) = if request.target.resource == Resource::Plugin {
             let previous = self.versions(project).await?;
             if previous
                 .iter()
@@ -320,9 +363,7 @@ impl PublishPlatform for NewBee {
                 "--game-versions",
                 metadata.game_versions.as_deref(),
             );
-            ensure_same(artifact)?;
-            submission.claim_with_evidence(SubmissionEvidence::Baseline(baseline))?;
-            self.run(&command).await?
+            (command, baseline)
         } else {
             let previous = self
                 .pull_wa(project)
@@ -332,10 +373,17 @@ impl PublishPlatform for NewBee {
             command.push(path.as_os_str().into());
             append(&mut command, "--log", metadata.changelog.as_deref());
             append(&mut command, "--version", Some(&metadata.version));
-            ensure_same(artifact)?;
-            submission
-                .claim_with_evidence(SubmissionEvidence::Baseline(wa_fingerprints(&previous)))?;
-            self.run(&command).await?
+            (command, wa_fingerprints(&previous))
+        };
+        ensure_same(artifact)?;
+        submission.claim_with_evidence(SubmissionEvidence::Baseline(baseline.clone()))?;
+        let response = match self.run(&command).await {
+            Ok(response) => response,
+            Err(PublishError::Rejected(msg)) if msg.contains("(api_error)") => {
+                // Generic upstream api_error after claim may have already committed; recover via readback.
+                return Err(PublishError::Pending(msg));
+            }
+            Err(error) => return Err(error),
         };
 
         let project_key = if request.target.resource == Resource::Plugin {
@@ -369,20 +417,37 @@ impl PublishPlatform for NewBee {
                     "official ncc receipt does not identify the uploaded release",
                 ));
             }
-            let remote_id = version_id(&response["server_result"])?;
             let file = &response["server_result"];
+            let remote_id = version_id(file)
+                .or_else(|_| version_id(&file["data"]))
+                .or_else(|_| version_id(&response))
+                .ok();
             let facts = PluginFileEvidence {
                 id: remote_id.clone(),
                 size: http::number(&response["zip_bytes"]),
-                md5: digest_field(file, "md5", 32),
-                sha1: digest_field(file, "sha1", 40),
+                md5: digest_field(file, "md5", 32)
+                    .or_else(|| digest_field(&file["data"], "md5", 32)),
+                sha1: digest_field(file, "sha1", 40)
+                    .or_else(|| digest_field(&file["data"], "sha1", 40)),
             };
             if facts.size.is_some() || facts.md5.is_some() || facts.sha1.is_some() {
                 submission
                     .journal
                     .remember_newbee_file(&submission.operation().op_id, &facts)?;
             }
-            Ok(Receipt { remote_id })
+            if let Some(remote_id) = remote_id {
+                return Ok(Receipt { remote_id });
+            }
+            // A failed list request cannot reject an already accepted upload.
+            match self
+                .matching_plugin(submission.operation(), &baseline, None, Some(&facts))
+                .await
+            {
+                Ok(Some(receipt)) => Ok(receipt),
+                Ok(None) | Err(_) => Err(PublishError::Pending(
+                    "official ncc upload accepted; waiting for version list readback".into(),
+                )),
+            }
         } else {
             let updated = response.get("pushed").unwrap_or(&response["updated"]);
             if updated != true || !version_matches {
@@ -401,134 +466,311 @@ impl PublishPlatform for NewBee {
         operation: &Operation,
         receipt: Option<&Receipt>,
     ) -> Result<Readback, PublishError> {
+        self.readback_with_diagnostic(operation, receipt)
+            .await
+            .map(|outcome| outcome.readback)
+    }
+
+    async fn readback_with_diagnostic(
+        &self,
+        operation: &Operation,
+        receipt: Option<&Receipt>,
+    ) -> Result<ReadbackOutcome, PublishError> {
         if operation.receipt_conflict.is_some() {
-            return Ok(Readback::Pending);
+            return Ok(ReadbackOutcome::from_readback(Readback::Pending));
         }
         let project = &operation.target.project;
         if operation.target.resource == Resource::Plugin {
             let Some(baseline) = &operation.baseline else {
-                return Ok(Readback::Pending);
+                return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                    DiagnosticStage::Readback,
+                    "NewBee plugin operation has no recorded version baseline",
+                )));
             };
             self.check_account().await?;
-            let mut matched = None;
-            for row in self.versions(project).await? {
-                let id = version_id(&row)?;
-                if baseline.contains(&id) || receipt.is_some_and(|receipt| receipt.remote_id != id)
-                {
-                    continue;
-                }
-                if release_matches(&row, operation, false)
-                    && operation
-                        .newbee_file
-                        .as_ref()
-                        .is_none_or(|file| file.matches(&id, &row))
-                {
-                    if matched.is_some() {
-                        return Ok(Readback::Pending);
-                    }
-                    matched = Some(Receipt { remote_id: id });
-                }
-            }
-            return Ok(matched.map_or(Readback::Pending, Readback::Verified));
+            let matched = self
+                .matching_plugin(operation, baseline, receipt, operation.newbee_file.as_ref())
+                .await?;
+            return Ok(match matched {
+                Some(verified) => ReadbackOutcome::verified(verified),
+                None => ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                    DiagnosticStage::Readback,
+                    "NewBee plugin version is not yet uniquely matched in version list",
+                )),
+            });
         }
 
         if receipt.is_some_and(|receipt| &receipt.remote_id != project) {
-            return Ok(Readback::Pending);
+            return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                DiagnosticStage::Readback,
+                vec!["remote_id".into()],
+                "NewBee WeakAura receipt does not match target.project",
+            )));
         }
         self.check_account().await?;
         let Some(readback) = self.pull_wa(project).await? else {
-            return Ok(Readback::Pending);
+            return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                DiagnosticStage::Readback,
+                "official ncc pull returned no WeakAura record",
+            )));
         };
-        let matches = release_matches(&readback, operation, receipt.is_none())
-            && readback["wa_str"].as_str().is_some_and(|code| {
-                operation.artifact.as_ref().is_some_and(|digest| {
-                    blake3::hash(code.as_bytes()).to_hex().as_str() == digest.blake3
-                })
-            });
+        let mut mismatched = release_diff(&readback, operation, receipt.is_none());
+        let code_matches = readback["wa_str"].as_str().is_some_and(|code| {
+            operation.artifact.as_ref().is_some_and(|digest| {
+                blake3::hash(code.as_bytes()).to_hex().as_str() == digest.blake3
+                    || blake3::hash(http::normalize_newlines(code).as_bytes())
+                        .to_hex()
+                        .as_str()
+                        == digest.blake3
+            })
+        });
+        if !code_matches {
+            mismatched.push("wa_str".into());
+        }
         let confirmed = receipt.is_some()
             || operation.baseline.as_deref().is_some_and(|before| {
                 let after = wa_fingerprints(&readback);
-                before.iter().zip(&after).any(|(old, new)| {
-                    old != WA_FIELD_UNAVAILABLE && new != WA_FIELD_UNAVAILABLE && old != new
-                })
+                before
+                    .iter()
+                    .zip(&after)
+                    .enumerate()
+                    .any(|(index, (old, new))| {
+                        old != WA_FIELD_UNAVAILABLE
+                            && new != WA_FIELD_UNAVAILABLE
+                            && old != new
+                            && !(index == 2
+                                && wa_changelog(&readback)
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|log| legacy_log_matches(old, log)))
+                    })
             });
-        Ok(if matches && confirmed {
-            Readback::Verified(Receipt {
+        Ok(if mismatched.is_empty() && confirmed {
+            ReadbackOutcome::verified(Receipt {
                 remote_id: project.clone(),
             })
+        } else if !mismatched.is_empty() {
+            ReadbackOutcome::pending(ProblemDetail::mismatch(
+                DiagnosticStage::Readback,
+                mismatched,
+                "NewBee WeakAura readback fields do not match submitted release",
+            ))
         } else {
-            Readback::Pending
+            ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                DiagnosticStage::Readback,
+                "NewBee WeakAura baseline has not yet changed",
+            ))
+        })
+    }
+
+    async fn preflight_online(
+        &self,
+        request: &PublishRequest,
+        artifact: Option<&Artifact>,
+    ) -> Result<PreflightReport, PublishError> {
+        let mut checks = Vec::new();
+        let mut ok = true;
+        self.check_account().await?;
+        checks.push(PreflightCheck {
+            name: "ncc_whoami".into(),
+            ok: true,
+            detail: format!("ncc authenticated for account {}", self.account),
+        });
+        let project = &request.target.project;
+        let metadata = release_options(request)?;
+        if request.target.resource == Resource::Plugin {
+            let previous = self.versions(project).await?;
+            let dup = previous
+                .iter()
+                .any(|row| version_name(row) == Some(metadata.version.as_str()));
+            checks.push(PreflightCheck {
+                name: "ncc_version_unused".into(),
+                ok: !dup,
+                detail: if dup {
+                    format!(
+                        "NewBee version {} already exists on project {project}",
+                        metadata.version
+                    )
+                } else {
+                    format!(
+                        "NewBee project {project} readable ({} version(s)); {} is unused",
+                        previous.len(),
+                        metadata.version
+                    )
+                },
+            });
+            ok &= !dup;
+            if let Some(artifact) = artifact {
+                let path = artifact
+                    .path()
+                    .canonicalize()
+                    .map_err(|_| input("NewBee artifact is not readable"))?;
+                let path = command_path(&path);
+                let mut command = args(["wow", "addons", "push", "--dry-run"]);
+                command.push(path.as_os_str().into());
+                command.extend(args(["--id", project, "--version", &metadata.version]));
+                append(&mut command, "--changelog", metadata.changelog.as_deref());
+                append(
+                    &mut command,
+                    "--game-versions",
+                    metadata.game_versions.as_deref(),
+                );
+                match self.run(&command).await {
+                    Ok(_) => checks.push(PreflightCheck {
+                        name: "ncc_push_dry_run".into(),
+                        ok: true,
+                        detail: "ncc wow addons push --dry-run succeeded".into(),
+                    }),
+                    Err(error) => {
+                        ok = false;
+                        checks.push(PreflightCheck {
+                            name: "ncc_push_dry_run".into(),
+                            ok: false,
+                            detail: error.to_string(),
+                        });
+                    }
+                }
+            }
+        } else {
+            let previous = self.pull_wa(project).await?;
+            let exists = previous.is_some();
+            checks.push(PreflightCheck {
+                name: "ncc_wa_pull".into(),
+                ok: exists,
+                detail: if exists {
+                    format!("NewBee WeakAura {project} is readable")
+                } else {
+                    format!("NewBee WeakAura {project} was not found")
+                },
+            });
+            ok &= exists;
+        }
+        Ok(PreflightReport {
+            platform: PlatformId::Newbee,
+            ok,
+            binding: self.binding.clone(),
+            checks,
         })
     }
 }
 
 fn wa_changelog(row: &Value) -> Option<&Value> {
-    row.get("wa_log")
-        .or_else(|| row.get("changelog"))
-        .or_else(|| row.get("log"))
+    ["wa_log", "changelog", "log"]
+        .into_iter()
+        .find_map(|key| row.get(key).filter(|value| !value.is_null()))
+}
+
+fn normalize_newlines(text: &str) -> String {
+    http::normalize_newlines(text)
+}
+
+fn changelog_hash(text: &str) -> String {
+    http::fingerprint(&json!(normalize_newlines(text)))
+}
+
+// Previous WA baselines stored the raw log. A change in line endings alone cannot prove a push.
+fn legacy_log_matches(hash: &str, text: &str) -> bool {
+    let lf = normalize_newlines(text);
+    lf.contains('\n')
+        && [
+            text.to_owned(),
+            lf.replace('\n', "\r\n"),
+            lf.replace('\n', "\r"),
+        ]
+        .iter()
+        .any(|spelling| http::fingerprint(&json!(spelling)) == hash)
 }
 
 const WA_FIELD_UNAVAILABLE: &str = "unavailable";
 
 fn wa_fingerprints(row: &Value) -> Vec<String> {
     // Preserve field positions so a field appearing or disappearing cannot prove a push.
-    [row.get("version"), row.get("wa_str"), wa_changelog(row)]
-        .map(|field| {
-            field
-                .filter(|v| v.is_string())
-                .map_or_else(|| WA_FIELD_UNAVAILABLE.to_owned(), http::fingerprint)
-        })
-        .into()
+    let field_hash = |field: &Value| field.is_string().then(|| http::fingerprint(field));
+    [
+        field_hash(&row["version"]),
+        field_hash(&row["wa_str"]),
+        wa_changelog(row)
+            .and_then(Value::as_str)
+            .map(changelog_hash),
+    ]
+    .map(|hash| hash.unwrap_or_else(|| WA_FIELD_UNAVAILABLE.to_owned()))
+    .into()
 }
 
 fn game_versions_hash<'a>(versions: impl Iterator<Item = &'a str>) -> String {
     let set = versions
         .map(str::trim)
+        .filter(|version| !version.is_empty())
         .collect::<std::collections::BTreeSet<_>>();
     http::fingerprint(&json!(set))
 }
 
 fn release_matches(row: &Value, operation: &Operation, require_changelog: bool) -> bool {
+    release_diff(row, operation, require_changelog).is_empty()
+}
+
+fn release_diff(row: &Value, operation: &Operation, require_changelog: bool) -> Vec<String> {
     let (version, changelog) = if operation.target.resource == Resource::WeakAura {
         (row["version"].as_str(), wa_changelog(row))
     } else {
-        (version_name(row), row.get("changelog"))
+        (
+            version_name(row),
+            row.get("changelog").filter(|v| !v.is_null()),
+        )
     };
     let (Some(version), Some(expected)) = (version, operation.evidence.as_deref()) else {
-        return false;
+        return vec!["version".into()];
     };
     let version = http::fingerprint(&json!(version));
     if !expected.starts_with('{') {
-        return expected == version; // Original journals stored only the version hash.
+        return if expected == version {
+            Vec::new()
+        } else {
+            vec!["version".into()]
+        };
     }
     let Ok(fields) = serde_json::from_str::<Value>(expected) else {
-        return false;
+        return vec!["evidence".into()];
     };
+    let mut mismatched = Vec::new();
+    if fields["version"] != version {
+        mismatched.push("version".into());
+    }
     let changelog_ok = match fields["changelog"].as_str() {
-        Some(hash) if require_changelog => {
-            changelog.is_some_and(|log| http::fingerprint(log) == hash)
-        }
-        Some(hash) => changelog.is_none_or(|log| http::fingerprint(log) == hash),
+        Some(hash) => match changelog {
+            Some(log) => {
+                http::fingerprint(log) == hash
+                    || log
+                        .as_str()
+                        .is_some_and(|text| changelog_hash(text) == hash)
+            }
+            None => !require_changelog,
+        },
         None => true,
     };
-    fields["version"] == version
-        && changelog_ok
-        && row
-            .get("game_versions")
-            .or_else(|| row.get("versions"))
-            .is_none_or(|values| {
-                fields["game_versions"].as_str().is_none_or(|hash| {
-                    values.as_array().is_some_and(|rows| {
-                        rows.iter().all(Value::is_string)
-                            && game_versions_hash(rows.iter().filter_map(Value::as_str)) == hash
-                    })
+    if !changelog_ok {
+        mismatched.push("changelog".into());
+    }
+    let versions_ok = row
+        .get("game_versions")
+        .or_else(|| row.get("versions"))
+        .filter(|v| !v.is_null())
+        .is_none_or(|values| {
+            fields["game_versions"].as_str().is_none_or(|hash| {
+                values.as_array().is_some_and(|rows| {
+                    rows.iter().all(Value::is_string)
+                        && game_versions_hash(rows.iter().filter_map(Value::as_str)) == hash
                 })
             })
+        });
+    if !versions_ok {
+        mismatched.push("game_versions".into());
+    }
+    mismatched
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct PluginFileEvidence {
-    id: String,
+    id: Option<String>,
     size: Option<u64>,
     md5: Option<String>,
     sha1: Option<String>,
@@ -536,17 +778,19 @@ pub(crate) struct PluginFileEvidence {
 
 impl PluginFileEvidence {
     fn matches(&self, id: &str, row: &Value) -> bool {
-        self.id == id
+        self.id.as_deref().is_none_or(|expected| id == expected)
             && self.size.is_none_or(|size| {
-                ["file_size", "t_file_length"]
-                    .into_iter()
-                    .all(|key| row.get(key).is_none_or(|v| http::number(v) == Some(size)))
+                ["file_size", "t_file_length"].into_iter().all(|key| {
+                    row.get(key)
+                        .filter(|v| !v.is_null())
+                        .is_none_or(|v| http::number(v) == Some(size))
+                })
             })
             && [("md5", &self.md5), ("sha1", &self.sha1)]
                 .into_iter()
                 .all(|(key, expected)| {
                     expected.as_deref().is_none_or(|expected| {
-                        row.get(key).is_none_or(|v| {
+                        row.get(key).filter(|v| !v.is_null()).is_none_or(|v| {
                             v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(expected))
                         })
                     })
@@ -561,7 +805,16 @@ fn digest_field(file: &Value, key: &str, length: usize) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[cfg(test)]
 fn ncc_output(exit: Option<i32>, output: &[u8]) -> Result<Value, PublishError> {
+    ncc_output_with_stderr(exit, output, b"")
+}
+
+fn ncc_output_with_stderr(
+    exit: Option<i32>,
+    output: &[u8],
+    stderr: &[u8],
+) -> Result<Value, PublishError> {
     let parsed = serde_json::from_slice::<Value>(output);
     let payload = parsed.as_ref().ok();
     if exit == Some(0) && payload.is_none_or(|v| v["error"].is_null()) {
@@ -616,6 +869,7 @@ fn ncc_output(exit: Option<i32>, output: &[u8]) -> Result<Value, PublishError> {
     if known && !payload.is_some_and(|v| http::echoes_credential(v, code)) {
         message.push_str(&format!(" ({code})"));
     }
+    let mut had_detail = false;
     for field in ["message", "hint"] {
         if let Some(detail) = payload
             .and_then(|v| v[field].as_str())
@@ -623,7 +877,17 @@ fn ncc_output(exit: Option<i32>, output: &[u8]) -> Result<Value, PublishError> {
             .filter(|message| !payload.is_some_and(|v| http::echoes_credential(v, message)))
         {
             message.push_str(&format!("; {field}: {detail}"));
+            had_detail = true;
         }
+    }
+    if !had_detail
+        && let Ok(text) = std::str::from_utf8(stderr)
+        && let Some(line) = text
+            .lines()
+            .find_map(public_detail)
+            .filter(|line| !payload.is_some_and(|v| http::echoes_credential(v, line)))
+    {
+        message.push_str(&format!("; stderr: {line}"));
     }
     Err(kind(message))
 }
@@ -674,7 +938,7 @@ fn version_id(row: &Value) -> Result<String, PublishError> {
 fn version_name(row: &Value) -> Option<&str> {
     ["version_name", "t_display_name", "t_file_name", "version"]
         .iter()
-        .find_map(|key| row[*key].as_str())
+        .find_map(|key| row[*key].as_str().filter(|s| !s.trim().is_empty()))
 }
 
 fn release_options(request: &PublishRequest) -> Result<ReleaseOptions, PublishError> {

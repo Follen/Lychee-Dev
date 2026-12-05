@@ -1,12 +1,13 @@
 mod auth;
 use auth::{
-    AuthLoginInput, AuthLogoutInput, AuthStatusInput, auth_login, auth_logout, auth_status,
+    AuthListInput, AuthLoginInput, AuthLogoutInput, AuthStatusInput, auth_list, auth_login,
+    auth_logout, auth_status,
 };
 use clap::Args;
 use lychee_core::ExitCode;
 use lychee_publish::{
-    Outcome, Plan, PlanMode, PlatformId, PublishEngine, PublishError, PublishPlatform,
-    PublishRequest, Run,
+    Outcome, Plan, PlanMode, PlatformId, PreflightReport, PublishEngine, PublishError,
+    PublishPlatform, PublishRequest, Run, SweepReport,
     platforms::{
         blackbox::{self, Blackbox, BlackboxAuthClient},
         curseforge::CurseForge,
@@ -17,7 +18,7 @@ use lychee_publish::{
         modus::Modus,
         newbee::{NewBee, Options},
     },
-    session::{SessionStatus, SessionStore, StoredSession},
+    session::{SessionList, SessionStatus, SessionStore, StoredSession},
 };
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -44,6 +45,11 @@ commands! {
         "--request release.json",
         "--request release.json --config auth.json",
         request_schemas;
+    /// Run read-only online preflight checks without writing journal state or mutating remote resources.
+    "preflight" Preflight(RunInput) -> PreflightReport, false, preflight => preflight_status,
+        "--request release.json --config auth.json",
+        "--request release.json --config auth.json --sessions sessions",
+        request_schemas;
     /// Execute a publish request using the configured account and a durable journal.
     "run" Run(RunInput) -> Outcome, true, run => outcome_status,
         "--request release.json --config auth.json",
@@ -59,9 +65,17 @@ commands! {
         "--op-id release-1 --config auth.json",
         "--op-id release-1",
         config_schemas;
+    /// Scan and optionally delete orphan test resources matching a lychee-e2e- prefix.
+    "sweep" Sweep(SweepInput) -> SweepReport, true, sweep => sweep_status,
+        "--prefix lychee-e2e-run1 --config auth.json --dry-run",
+        "--prefix lychee-e2e-run1 --config auth.json --sessions sessions",
+        config_schemas;
     /// Sign in by scanning a platform QR code and save the verified account locally.
     "auth-login" AuthLogin(AuthLoginInput) -> SessionStatus, true, auth_login,
         "--platform blackbox", "--platform modus --account 123 --qr-out login.png";
+    /// List saved local publishing sessions and their availability.
+    "auth-list" AuthList(AuthListInput) -> SessionList, false, auth_list,
+        "--platform dd", "--journal journal";
     /// Inspect the selected account's local session and expiration.
     "auth-status" AuthStatus(AuthStatusInput) -> SessionStatus, false, auth_status,
         "--platform dd --account 123", "--platform modus --account 123 --journal journal";
@@ -103,15 +117,52 @@ impl From<PublishError> for CliError {
 fn outcome_status(outcome: &Outcome) -> Option<CliError> {
     match outcome.exit_code() {
         0 => None,
-        5 => Some(CliError::new(
-            ExitCode::ExternalOrBusinessFailure,
-            "publishing operation rejected",
-        )),
-        _ => Some(CliError::new(
-            ExitCode::Pending,
-            "publishing operation awaits verified readback",
-        )),
+        5 => {
+            let message = outcome
+                .diagnostic
+                .as_ref()
+                .map_or_else(|| "publishing operation rejected".into(), |d| d.summary());
+            Some(CliError::new(ExitCode::ExternalOrBusinessFailure, message))
+        }
+        _ => {
+            let message = outcome.diagnostic.as_ref().map_or_else(
+                || "publishing operation awaits verified readback".into(),
+                |d| d.summary(),
+            );
+            Some(CliError::new(ExitCode::Pending, message))
+        }
     }
+}
+
+fn preflight_status(report: &PreflightReport) -> Option<CliError> {
+    if report.ok {
+        return None;
+    }
+    let failed: Vec<_> = report
+        .checks
+        .iter()
+        .filter(|check| !check.ok)
+        .map(|check| format!("{}: {}", check.name, check.detail))
+        .collect();
+    let message = if failed.is_empty() {
+        "publishing preflight failed".into()
+    } else {
+        failed.join("; ")
+    };
+    Some(CliError::new(ExitCode::ExternalOrBusinessFailure, message))
+}
+
+fn sweep_status(report: &SweepReport) -> Option<CliError> {
+    if report.failed.is_empty() {
+        return None;
+    }
+    Some(CliError::new(
+        ExitCode::ExternalOrBusinessFailure,
+        format!(
+            "failed to delete {} matched test resource(s)",
+            report.failed.len()
+        ),
+    ))
 }
 
 #[derive(Args, Deserialize, JsonSchema)]
@@ -146,6 +197,9 @@ struct JournalInput {
     /// Override the default state/publish journal directory.
     #[arg(long)]
     journal: Option<PathBuf>,
+    /// Override the directory holding encrypted publishing sessions. Defaults to --journal.
+    #[arg(long)]
+    sessions: Option<PathBuf>,
     /// Account and authorization JSON, or set LYCHEEDEV_PUBLISH_CONFIG to its path.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -153,6 +207,20 @@ struct JournalInput {
     #[arg(long)]
     #[serde(default)]
     game_root: Vec<PathBuf>,
+}
+
+#[derive(Args, Deserialize, JsonSchema)]
+struct SweepInput {
+    /// Required synthetic resource prefix starting with lychee-e2e-.
+    #[arg(long)]
+    prefix: String,
+    /// List matched test resources without deleting them.
+    #[arg(long)]
+    #[serde(default)]
+    dry_run: bool,
+    #[command(flatten)]
+    #[serde(flatten)]
+    journal: JournalInput,
 }
 
 #[derive(Args, Deserialize, JsonSchema)]
@@ -179,7 +247,8 @@ struct OperationInput {
 #[serde(tag = "platform", rename_all = "snake_case", deny_unknown_fields)]
 enum Config {
     Blackbox {
-        account: String,
+        #[serde(default)]
+        account: Option<String>,
         endpoint: Option<String>,
         api_endpoint: Option<String>,
         session: Option<Credential<StoredSession>>,
@@ -192,13 +261,15 @@ enum Config {
         token: Option<Credential<String>>,
     },
     Dd {
-        author: String,
+        #[serde(default)]
+        author: Option<String>,
         endpoint: Option<String>,
         dd_root: Option<PathBuf>,
         cookie: Option<Credential<String>>,
     },
     Modus {
-        account: String,
+        #[serde(default)]
+        account: Option<String>,
         endpoint: Option<String>,
         device: Option<String>,
         token: Option<Credential<String>>,
@@ -255,12 +326,58 @@ impl DdSigner for PlanSigner {
     }
 }
 
-fn stored(
+fn resolve_stored_session(
     store: &SessionStore,
     platform: PlatformId,
-    account: &str,
-) -> std::result::Result<StoredSession, PublishError> {
-    store.load(platform, account)?.ok_or_else(missing_auth)
+    explicit: Option<&str>,
+    read_only_sessions: bool,
+) -> Result<(String, StoredSession)> {
+    let list = if let Some(account) = explicit {
+        if let Some(session) = store.load(platform, account)? {
+            if !read_only_sessions {
+                let _ = store.ensure_index(platform, account);
+            }
+            return Ok((account.to_owned(), session));
+        }
+        store.list(Some(platform)).ok()
+    } else {
+        Some(store.list(Some(platform))?)
+    };
+    let field = if platform == PlatformId::Dd {
+        "author"
+    } else {
+        "account"
+    };
+    let mut error = CliError::from(missing_auth());
+    if let Some(list) = list {
+        let accounts: Vec<_> = list
+            .sessions
+            .iter()
+            .filter(|s| s.authenticated)
+            .map(|s| s.account.as_str())
+            .collect();
+        if explicit.is_none() {
+            match accounts.as_slice() {
+                [] => (),
+                [account] if list.unindexed_count == 0 => {
+                    if let Some(session) = store.load(platform, account)? {
+                        return Ok(((*account).to_owned(), session));
+                    }
+                }
+                _ => error = CliError::args("more than one local publishing session could match"),
+            }
+        }
+        if !accounts.is_empty() {
+            error = error.with_hint(format!(
+                "Specify {field} in the config. Authenticated local {platform} accounts: {}.",
+                accounts.join(", ")
+            ));
+        }
+        if list.unindexed_count > 0 {
+            error = error.with_hint(format!("Found {} unindexed legacy session(s). Specify the original {field} in the config or sign in again to index it.", list.unindexed_count));
+        }
+    }
+    Err(error.with_hint(format!("Run lycheedev publish auth-list --platform {platform} to inspect local accounts or lycheedev publish auth-login --platform {platform} to sign in.")))
 }
 
 impl Config {
@@ -268,7 +385,7 @@ impl Config {
         let account = "1".to_owned();
         match id {
             PlatformId::Blackbox => Self::Blackbox {
-                account,
+                account: None,
                 endpoint: None,
                 api_endpoint: None,
                 session: None,
@@ -281,13 +398,13 @@ impl Config {
                 token: None,
             },
             PlatformId::Dd => Self::Dd {
-                author: account,
+                author: None,
                 endpoint: None,
                 dd_root: None,
                 cookie: None,
             },
             PlatformId::Modus => Self::Modus {
-                account,
+                account: None,
                 endpoint: None,
                 device: None,
                 token: None,
@@ -303,14 +420,18 @@ impl Config {
 
 enum Job {
     Plan(PublishRequest),
+    Preflight(PublishRequest),
     Execute(PublishRequest),
     Status(String),
     Delete(String),
+    Sweep { prefix: String, dry_run: bool },
 }
 
 enum JobOutput {
     Plan(Plan),
+    Preflight(PreflightReport),
     Outcome(Outcome),
+    Sweep(SweepReport),
 }
 
 const REQUEST_SCHEMA_HINT: &str = "Run `lycheedev describe publish plan` to inspect the PublishRequest schema and per-platform metadata examples.";
@@ -377,12 +498,50 @@ fn plan(input: PlanInput) -> Result<Plan> {
         .transpose()?
         .map(|local| local.0)
         .unwrap_or_else(|| Config::for_plan(request.platform));
-    match perform(config, input.journal, input.game_root, Job::Plan(request))? {
+    match perform(
+        config,
+        input.journal,
+        None,
+        input.game_root,
+        Job::Plan(request),
+    )? {
         JobOutput::Plan(mut plan) => {
             plan.backup_output = plan.backup_output.map(|path| clean_path(&path));
             Ok(plan)
         }
-        JobOutput::Outcome(_) => Err(invalid_mode()),
+        _ => Err(invalid_mode()),
+    }
+}
+
+fn preflight(input: RunInput) -> Result<PreflightReport> {
+    let request = read_request(&input.request)?;
+    let path = resolve_config_path(input.journal.config)?;
+    match perform(
+        read_config(&path)?,
+        input.journal.journal,
+        input.journal.sessions,
+        input.journal.game_root,
+        Job::Preflight(request),
+    )? {
+        JobOutput::Preflight(report) => Ok(report),
+        _ => Err(invalid_mode()),
+    }
+}
+
+fn sweep(input: SweepInput) -> Result<SweepReport> {
+    let path = resolve_config_path(input.journal.config)?;
+    match perform(
+        read_config(&path)?,
+        input.journal.journal,
+        input.journal.sessions,
+        input.journal.game_root,
+        Job::Sweep {
+            prefix: input.prefix,
+            dry_run: input.dry_run,
+        },
+    )? {
+        JobOutput::Sweep(report) => Ok(report),
+        _ => Err(invalid_mode()),
     }
 }
 
@@ -399,16 +558,25 @@ fn delete(input: OperationInput) -> Result<Outcome> {
     outcome(input.journal, Job::Delete(input.op_id))
 }
 
-fn outcome(input: JournalInput, job: Job) -> Result<Outcome> {
-    let path = input
-        .config
+fn resolve_config_path(config: Option<PathBuf>) -> Result<PathBuf> {
+    config
         .or_else(|| env::var_os("LYCHEEDEV_PUBLISH_CONFIG").map(PathBuf::from))
         .ok_or_else(|| {
             CliError::args("provide --config or set LYCHEEDEV_PUBLISH_CONFIG to its path")
-        })?;
-    match perform(read_config(&path)?, input.journal, input.game_root, job)? {
+        })
+}
+
+fn outcome(input: JournalInput, job: Job) -> Result<Outcome> {
+    let path = resolve_config_path(input.config)?;
+    match perform(
+        read_config(&path)?,
+        input.journal,
+        input.sessions,
+        input.game_root,
+        job,
+    )? {
         JobOutput::Outcome(outcome) => Ok(outcome),
-        JobOutput::Plan(_) => Err(invalid_mode()),
+        _ => Err(invalid_mode()),
     }
 }
 
@@ -427,11 +595,18 @@ fn journal_path(journal: Option<PathBuf>, roots: Vec<PathBuf>) -> Result<PathBuf
 fn perform(
     config: Config,
     journal: Option<PathBuf>,
+    sessions: Option<PathBuf>,
     roots: Vec<PathBuf>,
     job: Job,
 ) -> Result<JobOutput> {
     let journal = journal_path(journal, roots.clone())?;
+    let session_dir = match sessions {
+        Some(path) => journal_path(Some(path), roots.clone())?,
+        None => journal.clone(),
+    };
     let journal = journal.as_path();
+    let session_dir = session_dir.as_path();
+    let read_only_sessions = session_dir != journal;
     if let Job::Plan(request) | Job::Execute(request) = &job
         && let Some(path) = &request.backup_output
     {
@@ -447,14 +622,23 @@ fn perform(
                 session,
             } => {
                 let origin = endpoint.as_deref().unwrap_or(blackbox::ORIGIN);
-                let session = if planning {
-                    None
+                let (account, session) = if planning {
+                    (account.unwrap_or_else(|| "1".into()), None)
                 } else {
-                    let (current, store) = match session {
-                        Some(credential) => (credential.get()?, None),
+                    let (account, current, store) = match session {
+                        Some(credential) => (
+                            account.ok_or_else(|| CliError::args("specify account in the config when supplying a Blackbox session"))?,
+                            credential.get()?, None
+                        ),
                         None => {
-                            let store = SessionStore::new(journal);
-                            (stored(&store, PlatformId::Blackbox, &account)?, Some(store))
+                            let store = SessionStore::new(session_dir);
+                            let (account, session) = resolve_stored_session(
+                                &store,
+                                PlatformId::Blackbox,
+                                account.as_deref(),
+                                read_only_sessions,
+                            )?;
+                            (account, session, (!read_only_sessions).then_some(store))
                         }
                     };
                     if current.account_id() != account || current.platform() != PlatformId::Blackbox
@@ -476,9 +660,9 @@ fn perform(
                         if let Some(store) = store {
                             store.renew(&account, &current, &renewed)?;
                         }
-                        Some(renewed)
+                        (account, Some(renewed))
                     } else {
-                        Some(current)
+                        (account, Some(current))
                     }
                 };
                 let platform = Blackbox::from_session_provider(&account, origin, move || {
@@ -516,23 +700,35 @@ fn perform(
             } => {
                 let origin = endpoint.as_deref().unwrap_or(dd::ORIGIN);
                 if planning {
-                    let platform = Dd::with_endpoint(&author, origin, PlanSigner)?;
+                    let platform =
+                        Dd::with_endpoint(author.as_deref().unwrap_or("1"), origin, PlanSigner)?;
                     return run_job(&platform, journal, &roots, job).await;
                 }
-                let (session, store) = match cookie {
-                    Some(cookie) => (
-                        StoredSession::Dd {
+                let (author, session, store) = match cookie {
+                    Some(cookie) => {
+                        let author = author.ok_or_else(|| {
+                            CliError::args(
+                                "specify author in the config when supplying a DD cookie",
+                            )
+                        })?;
+                        let session = StoredSession::Dd {
                             uid: author.clone(),
                             ntes_yd_sess: cookie.get()?,
                             token: None,
                             token_updated_at: None,
                             dd_root: dd_root.clone(),
-                        },
-                        None,
-                    ),
+                        };
+                        (author, session, None)
+                    }
                     None => {
-                        let store = Arc::new(SessionStore::new(journal));
-                        (stored(&store, PlatformId::Dd, &author)?, Some(store))
+                        let store = Arc::new(SessionStore::new(session_dir));
+                        let (author, session) = resolve_stored_session(
+                            &store,
+                            PlatformId::Dd,
+                            author.as_deref(),
+                            read_only_sessions,
+                        )?;
+                        (author, session, (!read_only_sessions).then_some(store))
                     }
                 };
                 let StoredSession::Dd {
@@ -554,17 +750,35 @@ fn perform(
                 device,
                 token,
             } => {
-                let (device, token) = match token {
-                    Some(token) => (device, Some(token)),
-                    None if planning => (device, None),
+                let (account, device, token) = match token {
+                    _ if planning => (account.unwrap_or_else(|| "1".into()), device, None),
+                    Some(token) => (
+                        account.ok_or_else(|| {
+                            CliError::args(
+                                "specify account in the config when supplying a ModUs token",
+                            )
+                        })?,
+                        device,
+                        Some(token),
+                    ),
                     None => {
+                        let (account, session) = resolve_stored_session(
+                            &SessionStore::new(session_dir),
+                            PlatformId::Modus,
+                            account.as_deref(),
+                            read_only_sessions,
+                        )?;
                         let StoredSession::Modus {
                             token, device_id, ..
-                        } = stored(&SessionStore::new(journal), PlatformId::Modus, &account)?
+                        } = session
                         else {
                             return Err(CliError::protocol("expected ModUs session"));
                         };
-                        (device.or(device_id), Some(Credential::Value(token)))
+                        (
+                            account,
+                            device.or(device_id),
+                            Some(Credential::Value(token)),
+                        )
                     }
                 };
                 let token = move || credential(&token);
@@ -600,11 +814,17 @@ async fn run_job(
             Run::Plan(plan) => Ok(JobOutput::Plan(plan)),
             Run::Execute(_) => Err(invalid_mode()),
         },
+        Job::Preflight(request) => Ok(JobOutput::Preflight(
+            engine.preflight_online(&request).await?,
+        )),
         Job::Execute(request) => match engine.run(PlanMode::Execute, &request).await? {
             Run::Execute(outcome) => Ok(JobOutput::Outcome(outcome)),
             Run::Plan(_) => Err(invalid_mode()),
         },
         Job::Status(id) => Ok(JobOutput::Outcome(engine.status(&id).await?)),
         Job::Delete(id) => Ok(JobOutput::Outcome(engine.delete(&id).await?)),
+        Job::Sweep { prefix, dry_run } => Ok(JobOutput::Sweep(
+            engine.sweep_orphans(&prefix, dry_run).await?,
+        )),
     }
 }

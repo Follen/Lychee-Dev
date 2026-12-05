@@ -2572,13 +2572,14 @@ dependencies = [
 
 [[package]]
 name = "lychee-cli"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "arrow",
  "base64 0.22.1",
  "blake3",
  "bytes",
  "clap",
+ "image",
  "jsonschema",
  "lychee-core",
  "lychee-data",
@@ -2599,7 +2600,7 @@ dependencies = [
 
 [[package]]
 name = "lychee-core"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "blake3",
  "proptest",
@@ -2612,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "lychee-data"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "arrow",
  "blake3",
@@ -2646,7 +2647,7 @@ dependencies = [
 
 [[package]]
 name = "lychee-live"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "blake3",
  "flate2",
@@ -2664,7 +2665,7 @@ dependencies = [
 
 [[package]]
 name = "lychee-publish"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2688,7 +2689,7 @@ dependencies = [
 
 [[package]]
 name = "lychee-source"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -2709,7 +2710,7 @@ dependencies = [
 
 [[package]]
 name = "lychee-wow-lua"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "blake3",
  "emmylua_code_analysis",
@@ -3291,6 +3292,9 @@ name = "qrcode"
 version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+dependencies = [
+ "image",
+]
 
 [[package]]
 name = "quick-error"

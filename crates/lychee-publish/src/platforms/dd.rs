@@ -23,8 +23,10 @@ use crate::journal::SubmissionEvidence;
 use crate::metadata::{Fields, non_blank};
 use crate::platform::BackupComponentDigest;
 use crate::{
-    Action, Artifact, Deletion, Operation, PlatformId, PublishError, PublishPlatform,
-    PublishRequest, Readback, Receipt, Resource, Submission,
+    Action, Artifact, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX, Operation, PlatformId,
+    PreflightCheck, PreflightReport, ProblemDetail, PublishError, PublishPlatform, PublishRequest,
+    Readback, ReadbackOutcome, Receipt, Resource, Submission, SweepCandidate, SweepFailure,
+    SweepReport,
 };
 
 pub const ORIGIN: &str = "https://uiapi.w.163.com";
@@ -44,6 +46,153 @@ const SHARE_GROUPS: [&str; 6] = [
     "unknown_wa",
     "material",
     "font",
+];
+/// Field-ownership allowlists: only client-owned writable keys are carried from DD detail
+/// into `/modify` requests so server-computed read-only fields can never trigger HTTP 422.
+const DD_PLUGIN_WRITABLE_FIELDS: &[&str] = &[
+    "addon_type",
+    "author_words",
+    "brief_desc",
+    "buy_life_type",
+    "buy_url",
+    "category_id",
+    "category_ids",
+    "channel_id",
+    "channel_type",
+    "contact",
+    "creation_statement",
+    "dependencies",
+    "desc",
+    "description",
+    "detail_imgs",
+    "detail_url",
+    "display_imgs",
+    "extension",
+    "extra",
+    "file_install_path",
+    "folder_names",
+    "folders",
+    "game_type",
+    "game_versions",
+    "github_url",
+    "homepage",
+    "html_desc",
+    "icon",
+    "install_path",
+    "is_open",
+    "is_top",
+    "jump_room",
+    "logo",
+    "name",
+    "need_anchor_vip",
+    "need_buy",
+    "open",
+    "price",
+    "price_fen",
+    "primary_category_id",
+    "qq_group",
+    "release_type",
+    "remark",
+    "room_id",
+    "scope",
+    "second_category_ids",
+    "share_code_life_type",
+    "sort",
+    "support_url",
+    "sync_room",
+    "toc_name",
+    "update_desc",
+    "url",
+    "version",
+    "video_url",
+    "vip_levels",
+];
+const DD_WA_WRITABLE_FIELDS: &[&str] = &[
+    "name",
+    "version",
+    "content",
+    "brief_desc",
+    "desc",
+    "description",
+    "html_desc",
+    "update_desc",
+    "icon",
+    "display_imgs",
+    "detail_imgs",
+    "category_id",
+    "category_ids",
+    "second_category_ids",
+    "game_type",
+    "game_version",
+    "game_versions",
+    "file_install_path",
+    "file_path",
+    "with_file",
+    "parse_wa_id",
+    "parse_wa_uid",
+    "scope",
+    "creation_statement",
+    "buy_life_type",
+    "share_code_life_type",
+    "channel_id",
+    "channel_type",
+    "jump_room",
+    "room_id",
+    "sync_room",
+    "need_anchor_vip",
+    "vip_levels",
+    "need_buy",
+    "price",
+    "price_fen",
+    "video_url",
+    "extension",
+    "url",
+    "remark",
+    "is_open",
+    "open",
+];
+const DD_SHARE_WRITABLE_FIELDS: &[&str] = &[
+    "backup_sn",
+    "title",
+    "name",
+    "brief_desc",
+    "desc",
+    "description",
+    "html_desc",
+    "update_desc",
+    "display_imgs",
+    "detail_imgs",
+    "icon",
+    "scope",
+    "creation_statement",
+    "buy_life_type",
+    "share_code_life_type",
+    "channel_id",
+    "channel_type",
+    "jump_room",
+    "room_id",
+    "sync_room",
+    "need_anchor_vip",
+    "need_buy",
+    "price",
+    "price_fen",
+    "vip_levels",
+    "category_id",
+    "category_ids",
+    "second_category_ids",
+    "known_addon",
+    "unknown_addon",
+    "known_wa",
+    "unknown_wa",
+    "material",
+    "font",
+    "wtf",
+    "retail_ui_config",
+    "video_url",
+    "extension",
+    "remark",
+    "is_open",
+    "open",
 ];
 
 /// Authorization returned by an integration using an explicitly supplied DD session.
@@ -187,7 +336,7 @@ impl<S: DdSigner> Dd<S> {
         };
         let mime = header("Content-Type", ZIP_MIME);
         let acl = header("x-amz-acl", "public-read");
-        http::send(
+        http::send_storage(
             self.http
                 .client
                 .put(url)
@@ -380,35 +529,125 @@ impl<S: DdSigner> Dd<S> {
         Ok(value)
     }
 
-    async fn verify(
+    async fn plugin_versions(&self, sn: &str, game: &str) -> Result<Vec<Value>, PublishError> {
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
+        let mut expected = None;
+        for page in 1..=20 {
+            let page_str = page.to_string();
+            let reply = self
+                .call(
+                    "/addon/addon_versions",
+                    &[("sn", sn), ("game_type", game), ("page", &page_str)],
+                    None,
+                )
+                .await?;
+            let rows = items(&reply["result"])?;
+            let before = all.len();
+            for row in rows {
+                let key = identifier(&row["sn"])
+                    .or_else(|| row["version"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| http::fingerprint(row));
+                if seen.insert(key) {
+                    all.push(row.clone());
+                }
+            }
+            if let Some(count) = total(&reply)? {
+                if expected.is_some_and(|prev| prev != count) {
+                    return Err(protocol("DD plugin version pagination changed"));
+                }
+                expected = Some(count);
+                if all.len() as u64 >= count {
+                    return Ok(all);
+                }
+            }
+            if rows.is_empty() || all.len() == before || expected.is_none() {
+                return Ok(all);
+            }
+        }
+        Ok(all)
+    }
+
+    async fn version_archive(
+        &self,
+        sn: &str,
+        game: &str,
+        latest_sn: Option<&str>,
+        version: Option<&str>,
+    ) -> Result<Option<String>, PublishError> {
+        let versions = self.plugin_versions(sn, game).await?;
+        let row = versions.iter().find(|row| match latest_sn {
+            Some(id) => identifier(&row["sn"]).as_deref() == Some(id),
+            None => version.is_some_and(|v| row["version"].as_str() == Some(v)),
+        });
+        Ok(row
+            .and_then(|r| r["file_path"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned))
+    }
+
+    async fn verify_with_diagnostic(
         &self,
         operation: &Operation,
         sn: &str,
         author_rows: Option<&[Value]>,
-    ) -> Result<bool, PublishError> {
+    ) -> Result<ReadbackOutcome, PublishError> {
         let resource = operation.target.resource;
         let game = &operation.target.project;
+        let receipt = Receipt {
+            remote_id: sn.to_owned(),
+        };
         let detail = self.detail(resource, game, sn).await?;
         if !matches_game(&detail, game)
             && !(resource == Resource::Share
                 && detail["game_type"].is_null()
                 && detail["game_types"].is_null())
         {
-            return Ok(false);
+            return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                DiagnosticStage::Readback,
+                vec!["game_type".into()],
+                "DD resource game_type does not match target.project",
+            )));
         }
         if resource == Resource::Backup {
-            return Ok(operation.finalizing
-                && backup_components_match(&detail, operation.backup_components.as_ref())
-                && backup_projection(&detail).is_some_and(|projection| {
-                    let expected = operation.evidence.as_ref();
-                    expected == Some(&http::fingerprint(&projection))
-                        || expected == Some(&http::fingerprint(&projection["groups"]))
-                })
-                && self
-                    .backup_rows()
-                    .await?
-                    .iter()
-                    .any(|row| identifier(&row["sn"]).as_deref() == Some(sn)));
+            if !operation.finalizing {
+                return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                    DiagnosticStage::Readback,
+                    "DD backup finalization has not been recorded",
+                )));
+            }
+            if !backup_components_match(&detail, operation.backup_components.as_ref()) {
+                return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                    DiagnosticStage::Readback,
+                    vec!["backup_components".into()],
+                    "DD backup component digests do not match local archive",
+                )));
+            }
+            let projection_ok = backup_projection(&detail).is_some_and(|projection| {
+                let expected = operation.evidence.as_ref();
+                expected == Some(&http::fingerprint(&projection))
+                    || expected == Some(&http::fingerprint(&projection["groups"]))
+            });
+            if !projection_ok {
+                return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                    DiagnosticStage::Readback,
+                    vec!["backup_manifest".into()],
+                    "DD backup manifest projection does not match uploaded manifest",
+                )));
+            }
+            let listed = self
+                .backup_rows()
+                .await?
+                .iter()
+                .any(|row| identifier(&row["sn"]).as_deref() == Some(sn));
+            return Ok(if listed {
+                ReadbackOutcome::verified(receipt)
+            } else {
+                ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                    DiagnosticStage::Readback,
+                    "DD backup is not yet visible in /backup/list",
+                ))
+            });
         }
         let mut fields = detail
             .as_object()
@@ -417,13 +656,21 @@ impl<S: DdSigner> Dd<S> {
         if resource == Resource::Plugin {
             project_latest(&mut fields);
             if number(&detail["status"]) == Some(3)
-                && fields.get("detail_url").is_none_or(Value::is_null)
+                && !fields.get("detail_url").is_some_and(non_blank)
             {
-                if operation.action == Action::Update
-                    || !operation.finalizing
-                    || operation.evidence.is_none()
-                {
-                    return Ok(false);
+                if operation.action == Action::Update {
+                    return Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                        DiagnosticStage::Readback,
+                        Some("status=3".into()),
+                        "DD plugin update is awaiting moderation review (status 3)",
+                    )));
+                }
+                if !operation.finalizing || operation.evidence.is_none() {
+                    return Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                        DiagnosticStage::Readback,
+                        Some("status=3".into()),
+                        "DD plugin submission is awaiting moderation review (status 3)",
+                    )));
                 }
                 let owned;
                 let rows = if let Some(rows) = author_rows {
@@ -436,25 +683,32 @@ impl<S: DdSigner> Dd<S> {
                     .iter()
                     .any(|v| identifier(&v["sn"]).as_deref() == Some(sn))
                 {
-                    return Ok(false);
+                    return Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                        DiagnosticStage::Readback,
+                        Some("status=3".into()),
+                        "DD plugin awaiting review is not yet visible in author list",
+                    )));
                 }
-                let versions = self
-                    .call(
-                        "/addon/addon_versions",
-                        &[("sn", sn), ("game_type", game), ("page", "1")],
-                        None,
-                    )
-                    .await?;
+                let versions = self.plugin_versions(sn, game).await?;
                 // Review hides latest_version until approval. A version row proves submission visibility.
-                return Ok(items(&versions["result"])?.iter().any(|version| {
+                let matched = versions.iter().any(|version| {
                     let mut published = fields.clone();
                     for key in ["version", "release_type", "game_versions"] {
                         if let Some(v) = version.get(key).filter(|v| !v.is_null()) {
                             published.insert(key.into(), v.clone());
                         }
                     }
-                    evidence_matches(operation, &Value::Object(published))
-                }));
+                    evidence_diff(operation, &Value::Object(published)).is_ok()
+                });
+                return Ok(if matched {
+                    ReadbackOutcome::verified(receipt)
+                } else {
+                    ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                        DiagnosticStage::Readback,
+                        Some("status=3".into()),
+                        "DD plugin is awaiting moderation review (status 3)",
+                    ))
+                });
             }
         }
         if resource == Resource::Share {
@@ -465,64 +719,119 @@ impl<S: DdSigner> Dd<S> {
                 owned = self.author_rows(resource, game).await?;
                 &owned
             };
+            if detail["audit_state"] == "rejected"
+                || rows.iter().any(|row| {
+                    resource_id(row).ok().as_deref() == Some(sn) && row["audit_state"] == "rejected"
+                })
+            {
+                return Ok(ReadbackOutcome::rejected(ProblemDetail::rejected(
+                    DiagnosticStage::Readback,
+                    Some("audit_state=rejected".into()),
+                    "DD share was rejected during moderation review",
+                )));
+            }
             if detail["audit_state"] == "not_ready"
                 || !rows.iter().any(|row| {
                     resource_id(row).ok().as_deref() == Some(sn)
                         && row["audit_state"] != "not_ready"
                 })
             {
-                return Ok(false);
+                return Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                    DiagnosticStage::Readback,
+                    Some("audit_state=not_ready".into()),
+                    "DD share is awaiting moderation review (audit_state not_ready)",
+                )));
             }
         }
         let fields = Value::Object(fields);
-        if !evidence_matches(operation, &fields) {
-            return Ok(false);
+        if let Err(mismatched) = evidence_diff(operation, &fields) {
+            if resource == Resource::Plugin && number(&detail["status"]) == Some(3) {
+                return Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                    DiagnosticStage::Readback,
+                    Some("status=3".into()),
+                    format!(
+                        "DD plugin update is awaiting moderation review (status 3; pending fields: {})",
+                        mismatched.join(", ")
+                    ),
+                )));
+            }
+            return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                DiagnosticStage::Readback,
+                mismatched,
+                "DD readback metadata does not yet match submitted fields",
+            )));
         }
         let Some(digest) = &operation.artifact else {
-            return Ok(operation.evidence.is_some());
+            return Ok(if operation.evidence.is_some() {
+                ReadbackOutcome::verified(receipt)
+            } else {
+                ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                    DiagnosticStage::Readback,
+                    "DD operation has no recorded evidence fingerprint",
+                ))
+            });
         };
         match resource {
             Resource::Plugin => {
-                let path =
-                    if let Some(path) = fields["detail_url"].as_str().filter(|s| !s.is_empty()) {
-                        Some(path.to_owned())
-                    } else {
-                        let versions = self
-                            .call(
-                                "/addon/addon_versions",
-                                &[("sn", sn), ("game_type", game), ("page", "1")],
-                                None,
-                            )
-                            .await?;
-                        let want_sn = detail["latest_version"]["sn"]
-                            .as_str()
-                            .filter(|s| !s.is_empty());
-                        let want_version = fields["version"].as_str().filter(|s| !s.is_empty());
-                        items(&versions["result"])?
-                            .iter()
-                            .find(|row| {
-                                want_sn.is_some_and(|id| row["sn"].as_str() == Some(id))
-                                    || want_sn.is_none()
-                                        && want_version
-                                            .is_some_and(|v| row["version"].as_str() == Some(v))
-                            })
-                            .and_then(|row| row["file_path"].as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    };
+                let path = if let Some(path) = fields["detail_url"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(path.to_owned())
+                } else {
+                    self.version_archive(
+                        sn,
+                        game,
+                        identifier(&detail["latest_version"]["sn"]).as_deref(),
+                        fields["version"].as_str(),
+                    )
+                    .await?
+                };
                 let Some(path) = path else {
-                    return Ok(false);
+                    return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                        DiagnosticStage::Readback,
+                        "DD plugin readback omitted detail_url and version file_path",
+                    )));
                 };
                 let url = self.storage(&json!(path))?;
                 if url.query().is_some() {
                     return Err(protocol("DD readback requires a stable archive URL"));
                 }
-                http::matches_bytes(self.http.client.get(url), digest).await
+                if http::matches_bytes(self.http.client.get(url), digest).await? {
+                    Ok(ReadbackOutcome::verified(receipt))
+                } else if number(&detail["status"]) == Some(3) {
+                    Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                        DiagnosticStage::Readback,
+                        Some("status=3".into()),
+                        "DD plugin archive update is awaiting moderation review (status 3)",
+                    )))
+                } else {
+                    Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                        DiagnosticStage::Readback,
+                        vec!["artifact".into()],
+                        "DD hosted plugin archive bytes do not match uploaded ZIP",
+                    )))
+                }
             }
             Resource::WeakAura => {
                 let text = fields["content"].as_str().unwrap_or("");
                 if !text.is_empty() {
-                    Ok(blake3::hash(text.as_bytes()).to_hex().as_str() == digest.blake3)
+                    let raw_match =
+                        blake3::hash(text.as_bytes()).to_hex().as_str() == digest.blake3;
+                    let lf_match = !raw_match
+                        && blake3::hash(http::normalize_newlines(text).as_bytes())
+                            .to_hex()
+                            .as_str()
+                            == digest.blake3;
+                    if raw_match || lf_match {
+                        Ok(ReadbackOutcome::verified(receipt))
+                    } else {
+                        Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                            DiagnosticStage::Readback,
+                            vec!["content".into()],
+                            "DD WeakAura content does not match uploaded text",
+                        )))
+                    }
                 } else if fields["state"] == "not_ready"
                     && fields["audit_state"] == "init"
                     && operation.finalizing
@@ -535,14 +844,43 @@ impl<S: DdSigner> Dd<S> {
                         owned = self.author_rows(resource, game).await?;
                         &owned
                     };
-                    Ok(rows
+                    if rows
                         .iter()
-                        .any(|row| resource_id(row).ok().as_deref() == Some(sn)))
+                        .any(|row| resource_id(row).ok().as_deref() == Some(sn))
+                    {
+                        Ok(ReadbackOutcome::verified(receipt))
+                    } else {
+                        Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                            DiagnosticStage::Readback,
+                            Some("audit_state=init".into()),
+                            "DD WeakAura is awaiting moderation review",
+                        )))
+                    }
+                } else if fields["state"] == "not_ready"
+                    || matches!(
+                        fields["audit_state"].as_str(),
+                        Some("init" | "pending" | "auditing" | "not_ready")
+                    )
+                {
+                    Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
+                        DiagnosticStage::Readback,
+                        fields["audit_state"]
+                            .as_str()
+                            .map(|s| format!("audit_state={s}")),
+                        "DD WeakAura is awaiting moderation review",
+                    )))
                 } else {
-                    Ok(false)
+                    Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                        DiagnosticStage::Readback,
+                        vec!["content".into()],
+                        "DD WeakAura readback omitted content",
+                    )))
                 }
             }
-            _ => Ok(false),
+            _ => Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                DiagnosticStage::Readback,
+                "unsupported DD readback resource",
+            ))),
         }
     }
 
@@ -551,21 +889,71 @@ impl<S: DdSigner> Dd<S> {
         operation: &Operation,
         baseline: &[String],
     ) -> Result<Option<Receipt>, PublishError> {
+        Ok(
+            match self
+                .correlate_with_diagnostic(operation, baseline)
+                .await?
+                .readback
+            {
+                Readback::Verified(receipt) => Some(receipt),
+                _ => None,
+            },
+        )
+    }
+
+    async fn correlate_with_diagnostic(
+        &self,
+        operation: &Operation,
+        baseline: &[String],
+    ) -> Result<ReadbackOutcome, PublishError> {
         let rows = self
             .author_rows(operation.target.resource, &operation.target.project)
             .await?;
         let previous: HashSet<_> = baseline.iter().map(String::as_str).collect();
         let mut found = None;
+        let mut last_diagnostic = None;
         for row in &rows {
             let id = resource_id(row)?;
-            if !previous.contains(id.as_str()) && self.verify(operation, &id, Some(&rows)).await? {
-                if found.is_some() {
-                    return Ok(None);
+            if previous.contains(id.as_str()) {
+                continue;
+            }
+            let outcome = self
+                .verify_with_diagnostic(operation, &id, Some(&rows))
+                .await?;
+            match outcome.readback {
+                Readback::Verified(receipt) => {
+                    if found.is_some() {
+                        return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                            DiagnosticStage::Readback,
+                            "multiple DD author records matched the submitted operation",
+                        )));
+                    }
+                    found = Some(receipt);
                 }
-                found = Some(Receipt { remote_id: id });
+                Readback::Pending => {
+                    if let Some(diag) = outcome.diagnostic {
+                        let prefer =
+                            matches!(diag.remote_state, Some(crate::RemoteState::AwaitingReview));
+                        if prefer || last_diagnostic.is_none() {
+                            last_diagnostic = Some(diag);
+                        }
+                    }
+                }
+                Readback::Rejected => {
+                    return Ok(outcome);
+                }
+                Readback::Deleted => {}
             }
         }
-        Ok(found)
+        Ok(match found {
+            Some(receipt) => ReadbackOutcome::verified(receipt),
+            None => ReadbackOutcome::pending(last_diagnostic.unwrap_or_else(|| {
+                ProblemDetail::pending_visibility(
+                    DiagnosticStage::Readback,
+                    "DD submission is not yet uniquely matched in author list",
+                )
+            })),
+        })
     }
 
     async fn submit_backup(
@@ -777,10 +1165,12 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                 if let Some(v) = fields.get_mut("release_type") {
                     *v = json!(release_type(v).ok()?);
                 }
-                if let Some(v) = fields.get_mut("vip_levels")
-                    && v.is_null()
-                {
-                    *v = json!([]);
+                for key in ["vip_levels", "second_category_ids"] {
+                    if let Some(v) = fields.get_mut(key)
+                        && v.is_null()
+                    {
+                        *v = json!([]);
+                    }
                 }
                 fields.remove("detail_url");
                 if (request.action != Action::Update || artifact.is_some())
@@ -823,6 +1213,7 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
             _ => return None,
         }
         fields.remove("game_type");
+        normalize_text_fields(&mut fields);
         let keys = fields.keys().collect::<Vec<_>>();
         Some(json!({"fields":keys,"hash": http::fingerprint(&json!(fields))}).to_string())
     }
@@ -845,7 +1236,7 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         let sn = request.target.id.as_deref();
         let game = &request.target.project;
         let patch = object(&request.metadata)?;
-        let mut fields = if let Some(sn) = sn {
+        let (mut fields, latest_sn) = if let Some(sn) = sn {
             let detail = self.detail(resource, game, sn).await?;
             if !matches_game(&detail, game) {
                 let unscoped_share = resource == Resource::Share
@@ -866,23 +1257,34 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                     "DD resource belongs to another author".into(),
                 ));
             }
-            object(&detail)?.clone()
+            let detail_obj = object(&detail)?;
+            let latest_sn = detail_obj
+                .get("latest_version")
+                .and_then(|v| identifier(&v["sn"]));
+            let mut projected = project_writable_detail(resource, detail_obj);
+            if resource == Resource::Plugin {
+                if !patch.contains_key("second_category_ids") {
+                    remove_terminal_category(&mut projected);
+                }
+                if let Some(latest) = detail_obj.get("latest_version").cloned() {
+                    projected.insert("latest_version".into(), latest);
+                    project_latest(&mut projected);
+                }
+            }
+            (projected, latest_sn)
         } else {
-            Map::new()
+            (Map::new(), None)
         };
         let prior_version = fields.get("version").cloned();
-        if resource == Resource::Plugin {
-            project_latest(&mut fields);
-        }
         fields.extend(patch.clone());
         let mut grant = None;
         match resource {
             Resource::Plugin => {
                 project_latest(&mut fields);
-                if sn.is_none() {
-                    fields
-                        .entry("second_category_ids")
-                        .or_insert_with(|| json!([]));
+                for key in ["second_category_ids", "vip_levels"] {
+                    if fields.get(key).is_none_or(Value::is_null) {
+                        fields.insert(key.into(), json!([]));
+                    }
                 }
                 let channel = fields
                     .get("release_type")
@@ -895,12 +1297,27 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                     let (url, download) = self.plugin_grant(artifact).await?;
                     fields.insert("detail_url".into(), json!(download.as_str()));
                     grant = Some((url, artifact.bytes().to_vec()));
-                } else if !fields.get("detail_url").is_some_and(non_blank)
-                    || !fields.get("version").is_some_and(non_blank)
-                {
-                    return Err(PublishError::Pending(
-                        "DD has no current archive and version for a metadata edit".into(),
-                    ));
+                } else {
+                    if !fields.get("detail_url").is_some_and(non_blank)
+                        && let Some(sn) = sn
+                        && let Some(path) = self
+                            .version_archive(
+                                sn,
+                                game,
+                                latest_sn.as_deref(),
+                                prior_version.as_ref().and_then(Value::as_str),
+                            )
+                            .await?
+                    {
+                        fields.insert("detail_url".into(), json!(path));
+                    }
+                    if !fields.get("detail_url").is_some_and(non_blank)
+                        || !fields.get("version").is_some_and(non_blank)
+                    {
+                        return Err(PublishError::Pending(
+                            "DD has no current archive and version for a metadata edit".into(),
+                        ));
+                    }
                 }
             }
             Resource::WeakAura => {
@@ -1021,22 +1438,265 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         operation: &Operation,
         receipt: Option<&Receipt>,
     ) -> Result<Readback, PublishError> {
+        self.readback_with_diagnostic(operation, receipt)
+            .await
+            .map(|outcome| outcome.readback)
+    }
+
+    async fn readback_with_diagnostic(
+        &self,
+        operation: &Operation,
+        receipt: Option<&Receipt>,
+    ) -> Result<ReadbackOutcome, PublishError> {
         if let Some(receipt) = receipt {
-            return Ok(if self.verify(operation, &receipt.remote_id, None).await? {
-                Readback::Verified(receipt.clone())
-            } else {
-                Readback::Pending
-            });
+            return self
+                .verify_with_diagnostic(operation, &receipt.remote_id, None)
+                .await;
         }
         if operation.finalizing
             && let Some(ids) = &operation.baseline
         {
-            return Ok(self
-                .correlate(operation, ids)
-                .await?
-                .map_or(Readback::Pending, Readback::Verified));
+            return self.correlate_with_diagnostic(operation, ids).await;
         }
-        Ok(Readback::Pending)
+        Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+            DiagnosticStage::Readback,
+            "DD operation has no saved receipt or finalized baseline",
+        )))
+    }
+
+    async fn preflight_online(
+        &self,
+        request: &PublishRequest,
+        _artifact: Option<&Artifact>,
+    ) -> Result<PreflightReport, PublishError> {
+        let mut checks = Vec::new();
+        let mut ok = true;
+        let games = self.call("/game_type/list", &[], None).await?;
+        let catalog = items(&games["result"])?;
+        let game_id = request.target.project.parse::<u64>().ok();
+        let game_found =
+            game_id.is_some_and(|id| catalog.iter().any(|row| game_type(row) == Some(id)));
+        checks.push(PreflightCheck {
+            name: "dd_game_catalog".into(),
+            ok: game_found,
+            detail: if game_found {
+                format!(
+                    "DD game_type {} is present in live catalog",
+                    request.target.project
+                )
+            } else {
+                format!(
+                    "DD game_type {} was not found in /game_type/list",
+                    request.target.project
+                )
+            },
+        });
+        ok &= game_found;
+
+        if let Some(sn) = request.target.id.as_deref() {
+            let detail = self
+                .detail(request.target.resource, &request.target.project, sn)
+                .await?;
+            let owner_ok = detail["is_owner"] != false;
+            let game_ok = matches_game(&detail, &request.target.project)
+                || (request.target.resource == Resource::Share
+                    && detail["game_type"].is_null()
+                    && detail["game_types"].is_null());
+            checks.push(PreflightCheck {
+                name: "dd_target_ownership".into(),
+                ok: owner_ok && game_ok,
+                detail: if owner_ok && game_ok {
+                    format!(
+                        "DD target {sn} is readable and owned for game {}",
+                        request.target.project
+                    )
+                } else if !owner_ok {
+                    format!("DD target {sn} belongs to another author")
+                } else {
+                    format!("DD target {sn} belongs to another game_type")
+                },
+            });
+            ok &= owner_ok && game_ok;
+        } else if request.target.resource == Resource::Share
+            && let Some(backup_sn) = request.metadata.get("backup_sn").and_then(Value::as_str)
+        {
+            let exists = self
+                .backup_rows()
+                .await?
+                .iter()
+                .any(|row| identifier(&row["sn"]).as_deref() == Some(backup_sn));
+            checks.push(PreflightCheck {
+                name: "dd_share_backup".into(),
+                ok: exists,
+                detail: if exists {
+                    format!("DD backup {backup_sn} exists in owned backups")
+                } else {
+                    format!("DD backup {backup_sn} was not found in /backup/list")
+                },
+            });
+            ok &= exists;
+        } else {
+            let rows = self
+                .author_rows(request.target.resource, &request.target.project)
+                .await?;
+            checks.push(PreflightCheck {
+                name: "dd_author_list".into(),
+                ok: true,
+                detail: format!(
+                    "DD {} author list readable ({} item(s))",
+                    request.target.resource,
+                    rows.len()
+                ),
+            });
+        }
+        Ok(PreflightReport {
+            platform: PlatformId::Dd,
+            ok,
+            binding: self.binding.clone(),
+            checks,
+        })
+    }
+
+    async fn sweep_orphans(
+        &self,
+        prefix: &str,
+        dry_run: bool,
+    ) -> Result<SweepReport, PublishError> {
+        if !prefix.starts_with(E2E_SWEEP_PREFIX) {
+            return Err(PublishError::Selection(format!(
+                "DD sweeper requires prefix starting with '{E2E_SWEEP_PREFIX}'"
+            )));
+        }
+        let mut matched = Vec::new();
+        let mut deleted = Vec::new();
+        let mut failed = Vec::new();
+
+        let games = self.call("/game_type/list", &[], None).await?;
+        let mut game_types = BTreeSet::new();
+        for row in items(&games["result"])? {
+            if let Some(id) = game_type(row) {
+                game_types.insert(id.to_string());
+            }
+        }
+        if game_types.is_empty() {
+            game_types.insert("10001".into());
+        }
+        // Delete Shares before Backups so backup reference checks pass.
+        for game in &game_types {
+            for (resource, label_keys) in [
+                (Resource::Share, ["title", "name"]),
+                (Resource::WeakAura, ["name", "title"]),
+                (Resource::Plugin, ["name", "title"]),
+            ] {
+                let rows = match self.author_rows(resource, game).await {
+                    Ok(rows) => rows,
+                    Err(_) => continue,
+                };
+                for row in rows {
+                    let label = label_keys
+                        .iter()
+                        .find_map(|key| row[*key].as_str())
+                        .unwrap_or("");
+                    if !label.starts_with(prefix) {
+                        continue;
+                    }
+                    if let Ok(remote_id) = resource_id(&row) {
+                        matched.push(SweepCandidate {
+                            resource,
+                            project: game.clone(),
+                            remote_id,
+                            label: label.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        for row in self.backup_rows().await? {
+            let label = row["name"].as_str().unwrap_or("");
+            if !label.starts_with(prefix) {
+                continue;
+            }
+            if let Some(remote_id) = identifier(&row["sn"]) {
+                let project = game_type(&row)
+                    .map(|g| g.to_string())
+                    .unwrap_or_else(|| "10001".into());
+                matched.push(SweepCandidate {
+                    resource: Resource::Backup,
+                    project,
+                    remote_id,
+                    label: label.to_owned(),
+                });
+            }
+        }
+        if !dry_run {
+            for candidate in &matched {
+                if !candidate.label.starts_with(prefix) {
+                    continue;
+                }
+                let path = match resource_path(candidate.resource) {
+                    Ok(path) => format!("/{path}/delete"),
+                    Err(error) => {
+                        failed.push(SweepFailure {
+                            candidate: candidate.clone(),
+                            reason: error.to_string(),
+                        });
+                        continue;
+                    }
+                };
+                match self
+                    .call(&path, &[], Some(&json!({"sn": candidate.remote_id})))
+                    .await
+                {
+                    Ok(_) => {
+                        let gone = match candidate.resource {
+                            Resource::Backup => {
+                                let in_list = self
+                                    .backup_rows()
+                                    .await
+                                    .map(|rows| {
+                                        rows.iter().any(|r| {
+                                            identifier(&r["sn"]).as_deref()
+                                                == Some(candidate.remote_id.as_str())
+                                        })
+                                    })
+                                    .unwrap_or(true);
+                                !in_list
+                            }
+                            other => self
+                                .author_rows(other, &candidate.project)
+                                .await
+                                .map(|rows| {
+                                    !rows.iter().any(|r| {
+                                        resource_id(r).ok().as_deref()
+                                            == Some(candidate.remote_id.as_str())
+                                    })
+                                })
+                                .unwrap_or(false),
+                        };
+                        if gone {
+                            deleted.push(candidate.clone());
+                        } else {
+                            failed.push(SweepFailure {
+                                candidate: candidate.clone(),
+                                reason: "resource remained visible after delete call".into(),
+                            });
+                        }
+                    }
+                    Err(error) => failed.push(SweepFailure {
+                        candidate: candidate.clone(),
+                        reason: error.to_string(),
+                    }),
+                }
+            }
+        }
+        Ok(SweepReport {
+            platform: PlatformId::Dd,
+            prefix: prefix.to_owned(),
+            dry_run,
+            matched,
+            deleted,
+            failed,
+        })
     }
 
     async fn check_delete(
@@ -1195,7 +1855,11 @@ fn project_latest(fields: &mut Map<String, Value>) {
             ("game_versions", "game_versions"),
             ("release_type", "release_type"),
         ] {
-            if let Some(v) = latest.get(key).filter(|v| !v.is_null()) {
+            if let Some(v) = latest.get(key).filter(|v| {
+                !v.is_null()
+                    && !(matches!(key, "file_path" | "version")
+                        && v.as_str().is_some_and(|s| s.trim().is_empty()))
+            }) {
                 fields.insert(form_key.into(), v.clone());
             }
         }
@@ -1251,6 +1915,12 @@ fn share_form(fields: &mut Map<String, Value>) -> Result<(), PublishError> {
         .transpose()?
         .unwrap_or(0);
     fields.insert("need_buy".into(), json!(paid));
+    for key in ["channel_id", "channel_type", "room_id", "update_desc"] {
+        fields.entry(key).or_insert_with(|| json!(""));
+    }
+    for key in ["jump_room", "sync_room"] {
+        fields.entry(key).or_insert_with(|| json!(false));
+    }
     for key in SHARE_GROUPS.into_iter().chain(["wtf"]) {
         fields.entry(key).or_insert_with(|| json!({}));
     }
@@ -1292,7 +1962,9 @@ fn share_selections(fields: &mut Map<String, Value>) -> Result<(), PublishError>
             return Err(input("invalid DD share wtf accounts"));
         }
     }
-    if fields
+    if fields.get("retail_ui_config").is_some_and(Value::is_null) {
+        fields.remove("retail_ui_config");
+    } else if fields
         .get("retail_ui_config")
         .is_some_and(|v| !v.is_object())
     {
@@ -1312,16 +1984,58 @@ fn matches_game(v: &Value, game: &str) -> bool {
         })
 }
 
-fn evidence_matches(op: &Operation, fields: &Value) -> bool {
+fn remove_terminal_category(fields: &mut Map<String, Value>) -> bool {
+    if let Some(categories) = fields
+        .get_mut("second_category_ids")
+        .and_then(Value::as_array_mut)
+        && categories.last().and_then(number) == Some(999)
+    {
+        categories.pop();
+        return true;
+    }
+    false
+}
+
+fn project_writable_detail(resource: Resource, detail: &Map<String, Value>) -> Map<String, Value> {
+    let allowlist = match resource {
+        Resource::Plugin => DD_PLUGIN_WRITABLE_FIELDS,
+        Resource::WeakAura => DD_WA_WRITABLE_FIELDS,
+        Resource::Share => DD_SHARE_WRITABLE_FIELDS,
+        Resource::Backup | Resource::Project => &[],
+    };
+    let mut out = Map::new();
+    for &key in allowlist {
+        if let Some(value) = detail.get(key) {
+            out.insert(key.into(), value.clone());
+        }
+    }
+    out
+}
+
+fn normalize_text_fields(fields: &mut Map<String, Value>) {
+    for value in fields.values_mut() {
+        if let Value::String(text) = value
+            && text.contains('\r')
+        {
+            *text = http::normalize_newlines(text);
+        }
+    }
+}
+
+fn evidence_diff(op: &Operation, fields: &Value) -> Result<(), Vec<String>> {
     let Some(evidence) = op.evidence.as_deref() else {
-        return op.artifact.is_some();
+        return if op.artifact.is_some() {
+            Ok(())
+        } else {
+            Err(vec!["evidence".into()])
+        };
     };
     if !evidence.starts_with('{') {
         let Some(mut identity) = metadata_projection(fields) else {
-            return false;
+            return Err(vec!["name".into(), "version".into()]);
         };
         if http::fingerprint(&identity) == evidence {
-            return true;
+            return Ok(());
         }
         if op.target.resource == Resource::WeakAura
             && op.action == Action::Upload
@@ -1331,31 +2045,38 @@ fn evidence_matches(op: &Operation, fields: &Value) -> bool {
             for spelling in [version.clone(), format!("{version}.0")] {
                 identity["version"] = json!(spelling);
                 if http::fingerprint(&identity) == evidence {
-                    return true;
+                    return Ok(());
                 }
             }
         }
-        return false;
+        return Err(vec!["name".into(), "version".into()]);
     }
     let Ok(saved) = serde_json::from_str::<Value>(evidence) else {
-        return false;
+        return Err(vec!["evidence".into()]);
     };
     let Some(keys) = saved["fields"].as_array() else {
-        return false;
+        return Err(vec!["evidence".into()]);
     };
     let mut projection = Map::new();
+    let mut missing = Vec::new();
     for key in keys {
         let Some(key) = key.as_str() else {
-            return false;
+            return Err(vec!["evidence".into()]);
         };
         let normalized = match (op.target.resource, key) {
-            (Resource::Plugin, "vip_levels") => match fields.get(key) {
+            (Resource::Plugin, "vip_levels" | "second_category_ids") => match fields.get(key) {
                 None | Some(Value::Null) => Some(json!([])),
                 Some(v) => Some(v.clone()),
             },
+            (Resource::Plugin, "release_type") => fields
+                .get(key)
+                .filter(|v| !v.is_null())
+                .and_then(|v| release_type(v).ok())
+                .map(|v| json!(v)),
             _ => {
                 let Some(v) = fields.get(key) else {
-                    return false;
+                    missing.push(key.to_owned());
+                    continue;
                 };
                 match (op.target.resource, key) {
                     (Resource::WeakAura, "version") => {
@@ -1368,10 +2089,34 @@ fn evidence_matches(op: &Operation, fields: &Value) -> bool {
                 }
             }
         };
-        let Some(v) = normalized else { return false };
-        projection.insert(key.into(), v);
+        match normalized {
+            Some(v) => {
+                projection.insert(key.into(), v);
+            }
+            None => missing.push(key.to_owned()),
+        }
     }
-    saved["hash"].as_str() == Some(&http::fingerprint(&Value::Object(projection)))
+    if !missing.is_empty() {
+        return Err(missing);
+    }
+    // Older journals hashed the exact text returned by DD.
+    if saved["hash"] == http::fingerprint(&json!(projection)) {
+        return Ok(());
+    }
+    normalize_text_fields(&mut projection);
+    if saved["hash"] == http::fingerprint(&json!(projection))
+        || (op.target.resource == Resource::Plugin
+            && remove_terminal_category(&mut projection)
+            && saved["hash"] == http::fingerprint(&Value::Object(projection)))
+    {
+        return Ok(());
+    }
+    let tracked = keys
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    Err(tracked)
 }
 
 fn normalize_share_group(value: &Value) -> Option<Value> {
@@ -1594,7 +2339,11 @@ fn backup_projection(value: &Value) -> Option<Value> {
         };
         groups.insert(group.into(), Value::Array(entries));
     }
-    let name = value["name"].as_str()?;
+    let name = match value.get("name") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(name)) => name.as_str(),
+        _ => return None,
+    };
     Some(json!({"groups": groups, "name": name}))
 }
 
@@ -1677,21 +2426,36 @@ fn envelope(raw: &http::RawResponse, write: bool) -> Result<Value, PublishError>
         "non-JSON"
     };
     let diagnostic = || {
-        format!(
+        let mut msg = format!(
             "DD HTTP {} ({media}, {classification}, {} bytes)",
             raw.status,
             raw.body.len()
-        )
+        );
+        if let Some(req_id) = &raw.request_id {
+            msg.push_str(&format!(" [request_id={req_id}]"));
+        }
+        if let Some(retry) = &raw.retry_after {
+            msg.push_str(&format!(" [retry_after={retry}]"));
+        }
+        msg
     };
-    let transient = matches!(raw.status, 408 | 409 | 425 | 429 | 499 | 500..=599);
+    if matches!(raw.status, 401 | 403) {
+        return Err(PublishError::Capability(format!(
+            "DD authorization failed: {}",
+            diagnostic()
+        )));
+    }
+    let transient = matches!(raw.status, 408 | 425 | 429 | 499 | 500..=599);
     if transient {
         return Err(PublishError::Pending(diagnostic()));
     }
     let Some(reply) = parsed else {
-        return Err(if write {
+        return Err(if raw.status == 409 {
             PublishError::Pending(diagnostic())
         } else if (400..500).contains(&raw.status) {
             PublishError::Rejected(diagnostic())
+        } else if write {
+            PublishError::Pending(diagnostic())
         } else {
             protocol(&diagnostic())
         });
@@ -1703,6 +2467,14 @@ fn envelope(raw: &http::RawResponse, write: bool) -> Result<Value, PublishError>
         Some(409) => Err(PublishError::Capability(
             "DD rejected request signature".into(),
         )),
+        Some(401 | 403) => Err(PublishError::Capability(format!(
+            "DD session expired or unauthorized (code {})",
+            code.unwrap_or_default()
+        ))),
+        Some(429 | 500..=599) => Err(PublishError::Pending(format!(
+            "DD transient backend error (code {})",
+            code.unwrap_or_default()
+        ))),
         Some(c) if c != 0 => {
             let fallback = if c == 4 {
                 "content rejected"
@@ -1718,6 +2490,7 @@ fn envelope(raw: &http::RawResponse, write: bool) -> Result<Value, PublishError>
                 .unwrap_or(fallback);
             Err(PublishError::Rejected(format!("DD code {c}: {msg}")))
         }
+        _ if raw.status == 409 => Err(PublishError::Pending(diagnostic())),
         _ if !(200..300).contains(&raw.status) => Err(PublishError::Rejected(diagnostic())),
         Some(_) => Ok(reply),
         None if write => Err(PublishError::Pending(diagnostic())),
@@ -2036,6 +2809,7 @@ mod tests {
             "/private"=>Response::json(200,json!({"code":4,"msg":"error from private_user","user_account":"private_user"})),
             "/signature"=>Response::json(200,json!({"code":409,"msg":"bad signature"})),
             "/invalid"=>Response::json(200,json!({"code":-9,"msg":"Invalid field"})),
+            "/unprocessable"=>Response::bytes(422,b"<html>private validation details</html>".to_vec()).header("Content-Type","text/html".into()),
             "/html"=>Response::bytes(502,b"<html>internal details</html>".to_vec()).header("Content-Type","text/html; charset=utf-8".into()),
             "/empty"=>Response::bytes(200,vec![]),
             "/reflected-media"=>Response::bytes(503,vec![]).header("Content-Type","application/opaque-header-value".into()),
@@ -2048,6 +2822,10 @@ mod tests {
             Err(PublishError::Rejected(_))
         ));
         assert!(dd.call("/ok", &[], Some(&json!({}))).await.is_ok());
+        assert!(
+            matches!(dd.call("/unprocessable", &[], Some(&json!({}))).await,
+            Err(PublishError::Rejected(ref s)) if s.contains("422") && s.contains("HTML") && !s.contains("private"))
+        );
         let error = dd.call("/reflected-media", &[], None).await.unwrap_err();
         assert!(
             !dd.call("/rotated", &[], None)
@@ -2423,11 +3201,17 @@ mod tests {
     #[tokio::test]
     async fn dd_metadata_only_plugin_edit_preserves_detail_and_deletes_by_sn() {
         let saved = Mutex::new(
-            json!({"sn":"addon","game_types":[10001],"name":"Before","extension":{"value":7},"latest_version":{"file_path":"https://uires.w.163.com/addon.zip","version":"4.1","release_type":2,"game_versions":["12.1"]}}),
+            json!({"sn":"addon","game_types":[10001],"name":"Before","extension":{"value":7},"second_category_ids":[4,"999"],
+                "author_sn":"readonly","status":1,"downloads":123,"is_owner":true,"vip_levels":null,
+                "latest_version":{"sn":57,"file_path":"","version":"4.1","release_type":2,"game_versions":["12.1"]}}),
         );
         let deleted = AtomicBool::new(false);
         let server = Server::start(move |req, _| match req.path.split('?').next().unwrap() {
             "/addon/detail_v2" => result(saved.lock().unwrap().clone()),
+            "/addon/addon_versions" => result(json!([
+                {"sn":56, "version":"4.1", "file_path":"https://uires.w.163.com/old.zip"},
+                {"sn":"57", "version":"4.1", "file_path":"https://uires.w.163.com/addon.zip"}
+            ])),
             "/addon/modify" => {
                 let v: Value = serde_json::from_slice(&req.body).unwrap();
                 assert_eq!(v["extension"], json!({"value":7}));
@@ -2436,9 +3220,16 @@ mod tests {
                 assert_eq!(v["release_type"], 3);
                 assert_eq!(v["game_versions"], json!(["12.1"]));
                 assert_eq!(v["sn"], "addon");
+                assert_eq!(v["second_category_ids"], json!([4]));
+                assert_eq!(v["vip_levels"], json!([]));
+                for key in ["is_owner", "downloads", "author_sn", "status", "game_types"] {
+                    assert!(v.get(key).is_none(), "{key}");
+                }
                 assert!(v.get("latest_version").is_none());
                 let mut existing = saved.lock().unwrap();
                 existing["name"] = v["name"].clone();
+                existing["update_desc"] = json!("one\r\ntwo");
+                existing["html_desc"] = json!("one\ntwo");
                 existing["latest_version"]["release_type"] = v["release_type"].clone();
                 Response::json(200, json!({"code":0}))
             }
@@ -2465,13 +3256,22 @@ mod tests {
             Resource::Plugin,
             Action::Update,
             Some("addon"),
-            json!({"name":"After","release_type":"alpha"}),
+            json!({"name":"After","release_type":"alpha", "update_desc":"one\ntwo", "html_desc":"one\r\ntwo"}),
         );
         let Run::Execute(outcome) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
             panic!("expected execute")
         };
         assert_eq!(outcome.operation.state, State::Verified);
         assert_eq!(server.count("GET", "/file/upload"), 0);
+        let mut legacy = outcome.operation;
+        let raw = json!({"update_desc":"one\r\ntwo"});
+        legacy.evidence =
+            Some(json!({"fields":["update_desc"],"hash":http::fingerprint(&raw)}).to_string());
+        let receipt = outcome.receipt.unwrap();
+        assert_eq!(
+            dd.readback(&legacy, Some(&receipt)).await.unwrap(),
+            Readback::Verified(receipt)
+        );
         assert_eq!(
             engine.delete(&req.op_id).await.unwrap().operation.state,
             State::Deleted
@@ -2889,6 +3689,7 @@ mod tests {
                 "name": "Demo",
                 "game_type": 10001,
                 "is_owner": true,
+                "second_category_ids": [999],
                 "detail_imgs": ["https://uires.w.163.com/img1.png"],
                 "latest_version": {
                     "version": "0.0.1",
@@ -2922,7 +3723,7 @@ mod tests {
             Resource::Plugin,
             Action::Update,
             Some("p-cat"),
-            json!({"vip_levels": [], "detail_imgs": ["https://uires.w.163.com/img1.png"]}),
+            json!({"vip_levels": [], "second_category_ids": null, "detail_imgs": ["https://uires.w.163.com/img1.png"]}),
         );
         edit_req.op_id = "edit-vip".into();
         let Run::Plan(edit_plan) = engine.run(PlanMode::Plan, &edit_req).await.unwrap() else {

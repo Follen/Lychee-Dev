@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use url::Url;
 
-use super::http::{Http, input, protocol, send};
+use super::http::{Http, input, protocol};
 use crate::{Artifact, ArtifactDigest, PublishError};
 
 /// A validated, credential-free COS object address.
@@ -354,7 +354,7 @@ pub(super) async fn put_bytes(
     if let Some(media) = content_type {
         request = request.header(CONTENT_TYPE, media);
     }
-    let reply = send(request.body(bytes.to_vec())).await?;
+    let reply = super::http::send_storage(request.body(bytes.to_vec())).await?;
     let matches = reply
         .headers()
         .get("etag")

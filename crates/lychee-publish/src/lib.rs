@@ -13,7 +13,9 @@ pub mod session;
 
 pub use engine::{PublishEngine, validate_backup_output};
 pub use platform::{
-    Action, Artifact, ArtifactDigest, Deletion, Operation, Outcome, Plan, PlanMode, PlatformId,
-    PublishError, PublishPlatform, PublishRequest, Readback, Receipt, Resource, Run, State,
-    Submission, Target,
+    Action, Artifact, ArtifactDigest, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX, Operation,
+    Outcome, Plan, PlanMode, PlatformId, PreflightCheck, PreflightReport, ProblemDetail,
+    PublishError, PublishPlatform, PublishRequest, Readback, ReadbackOutcome, Receipt, RemoteState,
+    Resource, Run, State, Submission, SweepCandidate, SweepFailure, SweepReport, Target,
 };
+pub use platforms::http::{CassetteEntry, CassetteRecorder, record_cassettes};

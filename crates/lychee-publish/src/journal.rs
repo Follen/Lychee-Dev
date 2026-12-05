@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::platform::{BackupComponentDigest, ReceiptConflict, valid_id};
+use crate::platform::{BackupComponentDigest, ProblemDetail, ReceiptConflict, valid_id};
 use crate::{Operation, PublishError, Readback, Receipt, State};
 
 const MAX_RECORD: u64 = 2 * 1024 * 1024;
@@ -210,6 +210,27 @@ impl Journal {
         Ok(receipt)
     }
 
+    pub(crate) fn record_diagnostic(
+        &self,
+        id: &str,
+        diagnostic: &ProblemDetail,
+    ) -> Result<(), PublishError> {
+        self.replace(id, "diagnostic", diagnostic)
+    }
+
+    pub(crate) fn clear_diagnostic(&self, id: &str) -> Result<(), PublishError> {
+        let path = self.directory(id)?.join("diagnostic.json");
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(journal_io(error)),
+        }
+    }
+
+    pub(crate) fn diagnostic(&self, id: &str) -> Result<Option<ProblemDetail>, PublishError> {
+        self.read(id, "diagnostic")
+    }
+
     pub(crate) fn settle(
         &self,
         id: &str,
@@ -263,6 +284,29 @@ impl Journal {
             .join(blake3::hash(id.as_bytes()).to_hex().as_str()))
     }
 
+    fn replace<T: Serialize>(&self, id: &str, stage: &str, data: &T) -> Result<(), PublishError> {
+        let directory = self.directory(id)?;
+        let bytes = serde_json::to_vec(data).map_err(|_| invalid_record())?;
+        if bytes.len() as u64 > MAX_RECORD {
+            return Err(invalid_record());
+        }
+        fs::create_dir_all(&directory).map_err(journal_io)?;
+        let (path, mut file) = stage_file(&directory).map_err(journal_io)?;
+        let result = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            replace_file(&path, &directory.join(format!("{stage}.json")))?;
+            #[cfg(unix)]
+            for parent in directory.ancestors().take(3) {
+                File::open(parent)?.sync_all()?;
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_file(path);
+        result.map_err(journal_io)
+    }
+
     fn write<T: Serialize>(&self, id: &str, stage: &str, data: &T) -> Result<bool, PublishError> {
         let directory = self.directory(id)?;
         let bytes = serde_json::to_vec(data).map_err(|_| invalid_record())?;
@@ -298,6 +342,11 @@ fn install(from: &Path, to: &Path) -> io::Result<()> {
     fs::hard_link(from, to)
 }
 
+#[cfg(not(windows))]
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
 #[cfg(windows)]
 fn install(from: &Path, to: &Path) -> io::Result<()> {
     move_file(
@@ -305,6 +354,14 @@ fn install(from: &Path, to: &Path) -> io::Result<()> {
         to,
         windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
     )
+}
+
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    move_file(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
 }
 
 #[cfg(windows)]

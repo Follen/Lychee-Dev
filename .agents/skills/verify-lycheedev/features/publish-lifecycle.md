@@ -37,5 +37,5 @@ Preconditions:
 - Official `ncc` (`0.1.29`) has no CLI delete command for NewBee addons, WeakAuras, or UI packs. Never push disposable test versions to real user NewBee projects.
 - CurseForge requires both an upload `token` and a Core API `key` in `--config`. Report it honestly as skipped when live credentials are not configured.
 - Blackbox re-hosts accepted plugin archives under `/wow/wow_module_file/` behind CDN HTTP 403, does not support CLI deletion of created plugins, and leaves newly created WAs in `AuditState=1` (`exit 6`).
-- ModUs project creation with icons or screenshots remains `exit 6` by contract until image readback is available.
+- ModUs project `create` verifies when `project/detail` publishes a non-empty `logo` alongside all text fields; `update` image mutations (`imagesOps`, `screenshotBase64sReqs`, `images`) remain `exit 6` by contract until image-byte readback is available.
 - DD backup creation rejects a top-level `name` in `/backup/pre_create`. The CLI strips it and applies the name via `/backup/modify_name`. Deletion readback uses platform-specific list absence and detail/tombstone checks where available.

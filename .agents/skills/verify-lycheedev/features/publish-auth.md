@@ -4,12 +4,14 @@ Publish authentication lets an author sign in by QR code on DD, Blackbox, or Mod
 
 ## Sub-features
 
+- `auth-list` enumerates indexed local DPAPI sessions (and counts unindexed legacy `.session` files) offline without revealing secrets.
 - `auth-status` checks stored DPAPI session presence and recorded expiry offline and returns public `platform`, `account`, `authenticated`, `expires_at`, and `detail` fields.
 - `auth-login` issues a platform QR challenge, polls until confirmation, verifies account identity when `--account` is supplied, and saves an encrypted session.
 - `auth-logout` removes only the selected platform/account session slot locally, with optional `--remote` revocation on Blackbox.
 
 ## How to get to it (user POV)
 
+- Run `lycheedev.exe publish auth-list [--platform <dd|blackbox|modus>] [--journal <dir>]` in a terminal.
 - Run `lycheedev.exe publish auth-status --platform <dd|blackbox|modus> --account <account>` (optional `--journal <dir>`) in a terminal.
 - Run `lycheedev.exe publish auth-login --platform <dd|blackbox|modus> [--account <account>] [--qr-out <path>] [--journal <dir>]` in a terminal.
 - Run `lycheedev.exe publish auth-logout --platform <dd|blackbox|modus> --account <account> [--remote] [--journal <dir>]` in a terminal.
@@ -29,7 +31,7 @@ Preconditions:
 ## Gotchas
 
 - Windows stores DPAPI sessions under `<journal>\sessions` (default `%LOCALAPPDATA%\lycheedev\state\publish\sessions`), not `%USERPROFILE%\.lycheedev`.
-- On DD and Blackbox, passing `--qr-out <path>` writes the raw QR URL text (not a PNG image); omit `--qr-out` to render a temporary `.svg` QR image, or use `.txt` when saving the URL.
+- On DD and Blackbox, passing `--qr-out <path>.png` writes a PNG QR image, `.svg` (or any non-`.txt`/non-`.png` extension) writes an SVG QR image, and `.txt` writes the raw QR URL text; omit `--qr-out` to render a temporary `.svg` QR image.
 - ModUs WeChat QR payloads are decoded image bytes (typically JPEG). Omit `--qr-out` or use `.jpg` so the saved file matches its image format.
 - `auth-status` only inspects local stored credentials and recorded expiry; it does not contact remote servers.
 - Never run `publish auth-logout` against the user's real default session store unless explicitly asked. Passing a loopback `--endpoint` alone still touches the default store unless you also pass `--journal <dir>` or an isolated `LYCHEEDEV_HOME`.

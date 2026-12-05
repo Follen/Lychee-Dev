@@ -21,8 +21,10 @@ use crate::journal::SubmissionEvidence;
 use crate::metadata::{Fields, MODUS_PROJECT_FIELDS, integer, non_blank, non_empty_array};
 use crate::session::{QrPollState, StoredSession};
 use crate::{
-    Action, Artifact, Deletion, Operation, PlatformId, PublishError, PublishPlatform,
-    PublishRequest, Readback, Receipt, Resource, Submission,
+    Action, Artifact, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX, Operation, PlatformId,
+    PreflightCheck, PreflightReport, ProblemDetail, PublishError, PublishPlatform, PublishRequest,
+    Readback, ReadbackOutcome, Receipt, Resource, Submission, SweepCandidate, SweepFailure,
+    SweepReport,
 };
 
 pub const ORIGIN: &str = "https://app.modus.cool";
@@ -131,9 +133,11 @@ pub struct ZipMetadata {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WowBuildGroup {
+    #[serde(default)]
     pub code: u64,
     #[serde(default)]
     pub order: u64,
+    #[serde(default)]
     pub versions: Vec<String>,
     #[serde(default)]
     pub name_cn: String,
@@ -161,21 +165,55 @@ fn bearer(token: &str) -> Result<HeaderValue, PublishError> {
     Ok(header)
 }
 
+fn safe_modus_message(value: &Value) -> Option<String> {
+    let msg = value["msg"].as_str()?.trim();
+    if msg.is_empty()
+        || msg.chars().count() > 240
+        || msg.chars().any(char::is_control)
+        || http::echoes_credential(value, msg)
+    {
+        return None;
+    }
+    Some(msg.to_owned())
+}
+
+fn is_transient_modus_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("timeout")
+        || lower.contains("busy")
+        || lower.contains("unavailable")
+        || lower.contains("rate")
+        || msg.contains("超时")
+        || msg.contains("繁忙")
+        || msg.contains("限流")
+        || msg.contains("稍后")
+}
+
+fn strip_null_fields(body: &mut Value, keep: &[&str]) {
+    if let Some(map) = body.as_object_mut() {
+        map.retain(|key, value| !value.is_null() || keep.contains(&key.as_str()));
+    }
+}
+
 fn envelope(reply: &http::RawResponse, project_write: bool) -> Result<Value, PublishError> {
     let login = || PublishError::Capability("ModUs session expired; sign in again".into());
     match reply.status {
         200..=299 => {}
         401 => return Err(login()),
-        408 | 409 | 425 | 429 | 499 | 500..=599 => {
+        300..=399 | 408 | 409 | 425 | 429 | 499 | 500..=599 => {
             return Err(PublishError::Pending(format!(
                 "ModUs HTTP {}",
                 reply.status
             )));
         }
+        status if status == 403 && reply.is_html() => {
+            return Err(PublishError::Capability(
+                "ModUs authorization or WAF blocked request (HTTP 403 HTML)".into(),
+            ));
+        }
         status => return Err(PublishError::Rejected(format!("ModUs HTTP {status}"))),
     }
-    let value: Value =
-        serde_json::from_slice(&reply.body).map_err(|_| protocol("ModUs returned invalid JSON"))?;
+    let value: Value = reply.json()?;
     let code = number(&value["code"])
         .ok_or_else(|| protocol("ModUs response omitted its business code"))?;
     if let (Some(outer), Some(inner)) = (value.get("total"), value["data"].get("total"))
@@ -183,16 +221,32 @@ fn envelope(reply: &http::RawResponse, project_write: bool) -> Result<Value, Pub
     {
         return Err(protocol("ModUs pagination totals disagree"));
     }
+    let detail = safe_modus_message(&value);
     match code {
         401 => Err(login()),
+        403 => Err(PublishError::Capability(match detail {
+            Some(msg) => format!("ModUs authorization denied (code 403): {msg}"),
+            None => "ModUs authorization denied (code 403)".into(),
+        })),
         200 if value["success"] != false => Ok(value),
         250 | 251 if project_write => Ok(value),
-        408 | 409 | 425 | 429 | 500..=599 => {
-            Err(PublishError::Pending(format!("ModUs business code {code}")))
-        }
-        _ => Err(PublishError::Rejected(format!(
-            "ModUs rejected the request (business code {code})"
-        ))),
+        500 => match detail {
+            Some(msg) if !is_transient_modus_msg(&msg) => {
+                Err(PublishError::Rejected(format!("ModUs code 500: {msg}")))
+            }
+            Some(msg) => Err(PublishError::Pending(format!(
+                "ModUs business code 500: {msg}"
+            ))),
+            None => Err(PublishError::Pending("ModUs business code 500".into())),
+        },
+        408 | 409 | 425 | 429 | 501..=599 => Err(PublishError::Pending(match detail {
+            Some(msg) => format!("ModUs business code {code}: {msg}"),
+            None => format!("ModUs business code {code}"),
+        })),
+        _ => Err(PublishError::Rejected(match detail {
+            Some(msg) => format!("ModUs rejected the request (business code {code}): {msg}"),
+            None => format!("ModUs rejected the request (business code {code})"),
+        })),
     }
 }
 
@@ -664,7 +718,8 @@ impl Modus {
             .find(|row| row["key"] == "wow_builds")
             .and_then(|row| row["value"].as_str())
             .ok_or_else(|| protocol("ModUs config omitted wow_builds"))?;
-        serde_json::from_str(encoded).map_err(|_| protocol("invalid ModUs wow_builds catalog"))
+        serde_json::from_str(encoded)
+            .map_err(|err| protocol(&format!("invalid ModUs wow_builds catalog: {err}")))
     }
 
     async fn backup_detail(&self, id: &str, build: u64) -> Result<Value, PublishError> {
@@ -853,7 +908,7 @@ impl Modus {
             before.iter().cloned().collect(),
         ))?;
         if let Some((file, url, key)) = upload {
-            http::send(
+            http::send_storage(
                 self.http
                     .client
                     .put(url)
@@ -921,7 +976,30 @@ impl Modus {
         {
             return created_receipt(id, &before);
         }
-        self.recover_created(submission.operation(), before).await
+        match self
+            .recover_created(submission.operation(), before.clone())
+            .await
+        {
+            Ok(receipt) => Ok(receipt),
+            Err(err) => {
+                // ModUs `share/list` and `import/list` can briefly lag behind create,
+                // and Import IDs may be 16-digit zero-padded strings (rejected by
+                // `positive`). Verify any candidate string ID returned in `data`
+                // directly against `detail` before trusting it.
+                if let Some(candidate) = identifier(&reply)
+                    && !before.contains(&candidate)
+                    && self
+                        .content_detail(kind, server, &candidate)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    return created_receipt(candidate, &before);
+                }
+                Err(err)
+            }
+        }
     }
 
     async fn backup_references(&self, backup: &str) -> Result<(), PublishError> {
@@ -1058,6 +1136,7 @@ impl Modus {
             remote_id: id.clone(),
         };
         let mut body = request.metadata.clone();
+        strip_null_fields(&mut body, &["changelog"]);
         if let Some(channel) = body.get_mut("type") {
             *channel = json!(
                 ReleaseChannel::parse(channel)
@@ -1125,7 +1204,7 @@ impl Modus {
             if update {
                 submission.claim()?;
             }
-            http::send(
+            http::send_storage(
                 self.http
                     .client
                     .put(url)
@@ -1335,6 +1414,7 @@ impl PublishPlatform for Modus {
             Resource::Plugin => self.submit_release(submission, request, artifact).await,
             Resource::Project => {
                 let mut body = request.metadata.clone();
+                strip_null_fields(&mut body, &[]);
                 if let Some(categories) = body.get_mut("categories")
                     && let Some(csv) = category_csv(categories)
                 {
@@ -1409,6 +1489,16 @@ impl PublishPlatform for Modus {
         operation: &Operation,
         receipt: Option<&Receipt>,
     ) -> Result<Readback, PublishError> {
+        self.readback_with_diagnostic(operation, receipt)
+            .await
+            .map(|outcome| outcome.readback)
+    }
+
+    async fn readback_with_diagnostic(
+        &self,
+        operation: &Operation,
+        receipt: Option<&Receipt>,
+    ) -> Result<ReadbackOutcome, PublishError> {
         let recovered;
         let receipt = if let Some(receipt) = receipt {
             receipt
@@ -1439,7 +1529,10 @@ impl PublishPlatform for Modus {
             )?;
             &recovered
         } else {
-            return Ok(Readback::Pending);
+            return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                DiagnosticStage::Readback,
+                "ModUs operation has no saved receipt or finalized baseline",
+            )));
         };
         let id = &receipt.remote_id;
         if operation.action != Action::Update
@@ -1448,19 +1541,26 @@ impl PublishPlatform for Modus {
                 .as_ref()
                 .is_some_and(|ids| ids.contains(id))
         {
-            return Ok(Readback::Pending);
+            return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                DiagnosticStage::Readback,
+                vec!["remote_id".into()],
+                "ModUs receipt ID matches a pre-existing baseline record",
+            )));
         }
-        let fields: BTreeMap<String, String> =
+        let mut fields: BTreeMap<String, String> =
             serde_json::from_str(operation.evidence.as_deref().unwrap_or("{}"))
                 .map_err(|_| protocol("invalid original ModUs readback fields"))?;
-        if fields.keys().any(|key| {
-            matches!(
-                key.as_str(),
-                "imagesOps" | "screenshotBase64sReqs" | "images"
-            )
-        }) {
+        let unverified_image_mutation = fields.contains_key("imagesOps")
+            || (operation.action != Action::Create
+                && fields
+                    .keys()
+                    .any(|key| matches!(key.as_str(), "screenshotBase64sReqs" | "images")));
+        if unverified_image_mutation {
             // Project detail does not provide a reliable image-byte readback.
-            return Ok(Readback::Pending);
+            return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                DiagnosticStage::Readback,
+                "ModUs project image updates cannot be verified by detail readback",
+            )));
         }
         let value = match operation.target.resource {
             Resource::Plugin => {
@@ -1484,7 +1584,11 @@ impl PublishPlatform for Modus {
                         }
                     }
                 {
-                    return Ok(Readback::Pending);
+                    return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                        DiagnosticStage::Readback,
+                        vec!["projectId".into(), "fileId".into()],
+                        "ModUs file detail does not match original project or file ID",
+                    )));
                 }
                 if let Some(digest) = &operation.artifact {
                     let path = required_text(&detail, "path")?;
@@ -1496,10 +1600,21 @@ impl PublishPlatform for Modus {
                             &["cdn.modus.cool"],
                         )?
                     };
-                    if url.query().is_some()
-                        || !http::matches_bytes(self.http.client.get(url), digest).await?
-                    {
-                        return Ok(Readback::Pending);
+                    let cdn_matches = url.query().is_none()
+                        && http::matches_bytes(self.http.client.get(url), digest).await?;
+                    // Overwriting an existing release path can hit stale CDN edge cache
+                    // even after COS PUT and file/detail already reflect the new MD5/size.
+                    let detail_digest_matches = operation.action == Action::Update
+                        && detail["md5"]
+                            .as_str()
+                            .is_some_and(|m| m.eq_ignore_ascii_case(&digest.md5))
+                        && number(&detail["zipSize"]) == Some(digest.bytes);
+                    if !cdn_matches && !detail_digest_matches {
+                        return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                            DiagnosticStage::Readback,
+                            vec!["artifact".into()],
+                            "ModUs CDN release file bytes do not match uploaded ZIP",
+                        )));
                     }
                 }
                 detail
@@ -1514,7 +1629,21 @@ impl PublishPlatform for Modus {
                     )
                     .await?;
                 if record_id(&value, &["projectId", "id"])? != *id {
-                    return Ok(Readback::Pending);
+                    return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                        DiagnosticStage::Readback,
+                        vec!["projectId".into()],
+                        "ModUs project detail ID does not match receipt",
+                    )));
+                }
+                if operation.action == Action::Create
+                    && fields.remove("screenshotBase64sReqs").is_some()
+                    && !value["logo"].as_str().is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                        DiagnosticStage::Readback,
+                        vec!["logo".into()],
+                        "ModUs project detail has not published the uploaded logo",
+                    )));
                 }
                 value
             }
@@ -1533,7 +1662,11 @@ impl PublishPlatform for Modus {
                     if url.query().is_some()
                         || !http::matches_bytes(self.http.client.get(url), digest).await?
                     {
-                        return Ok(Readback::Pending);
+                        return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
+                            DiagnosticStage::Readback,
+                            vec!["manifest".into()],
+                            "ModUs backup manifest bytes do not match uploaded manifest",
+                        )));
                     }
                 }
                 detail
@@ -1545,7 +1678,10 @@ impl PublishPlatform for Modus {
                     .content_detail(kind, build(&operation.target.project)?, id)
                     .await?
                 else {
-                    return Ok(Readback::Pending);
+                    return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                        DiagnosticStage::Readback,
+                        "ModUs community item is not yet visible in detail endpoint",
+                    )));
                 };
                 if resource == Resource::WeakAura
                     && operation.action == Action::Update
@@ -1557,19 +1693,228 @@ impl PublishPlatform for Modus {
                     && detail["versionList"].as_array().is_some_and(|versions| {
                         versions
                             .iter()
-                            .any(|v| matches_fields(resource, operation.action, &fields, v))
+                            .any(|v| fields_diff(resource, operation.action, &fields, v).is_empty())
                     })
                 {
-                    return Ok(Readback::Verified(receipt.clone()));
+                    return Ok(ReadbackOutcome::verified(receipt.clone()));
                 }
                 detail
             }
         };
-        let matches = matches_fields(operation.target.resource, operation.action, &fields, &value);
-        Ok(if matches {
-            Readback::Verified(receipt.clone())
+        let mismatched = fields_diff(operation.target.resource, operation.action, &fields, &value);
+        Ok(if mismatched.is_empty() {
+            ReadbackOutcome::verified(receipt.clone())
         } else {
-            Readback::Pending
+            ReadbackOutcome::pending(ProblemDetail::mismatch(
+                DiagnosticStage::Readback,
+                mismatched,
+                "ModUs readback fields do not yet match submitted metadata",
+            ))
+        })
+    }
+
+    async fn preflight_online(
+        &self,
+        request: &PublishRequest,
+        _artifact: Option<&Artifact>,
+    ) -> Result<PreflightReport, PublishError> {
+        let mut checks = Vec::new();
+        let mut ok = true;
+        let builds = self.wow_builds().await?;
+        checks.push(PreflightCheck {
+            name: "modus_wow_builds".into(),
+            ok: !builds.is_empty(),
+            detail: format!(
+                "ModUs wow_builds catalog loaded ({} group(s))",
+                builds.len()
+            ),
+        });
+        ok &= !builds.is_empty();
+        match request.target.resource {
+            Resource::Plugin => {
+                let project = &request.target.project;
+                let detail = self
+                    .call(
+                        Method::GET,
+                        &format!("game/data/author/project/detail/{project}"),
+                        None,
+                        None,
+                    )
+                    .await?;
+                let project_ok = record_id(&detail, &["projectId", "id"]).ok().as_deref()
+                    == Some(project.as_str());
+                checks.push(PreflightCheck {
+                    name: "modus_project_detail".into(),
+                    ok: project_ok,
+                    detail: if project_ok {
+                        format!("ModUs project {project} is readable")
+                    } else {
+                        format!("ModUs project {project} detail identity mismatch")
+                    },
+                });
+                ok &= project_ok;
+            }
+            Resource::Project => {
+                if let Some(id) = request.target.id.as_deref() {
+                    let detail = self
+                        .call(
+                            Method::GET,
+                            &format!("game/data/author/project/detail/{id}"),
+                            None,
+                            None,
+                        )
+                        .await?;
+                    let project_ok =
+                        record_id(&detail, &["projectId", "id"]).ok().as_deref() == Some(id);
+                    checks.push(PreflightCheck {
+                        name: "modus_project_detail".into(),
+                        ok: project_ok,
+                        detail: format!("ModUs project {id} readable={project_ok}"),
+                    });
+                    ok &= project_ok;
+                }
+            }
+            Resource::Backup => {
+                let server = build(&request.target.project)?;
+                let ids = self.backup_ids(server).await?;
+                let id_ok = request
+                    .target
+                    .id
+                    .as_deref()
+                    .is_none_or(|id| ids.contains(id));
+                checks.push(PreflightCheck {
+                    name: "modus_backup_list".into(),
+                    ok: id_ok,
+                    detail: format!(
+                        "ModUs build {server} backup list readable ({} item(s))",
+                        ids.len()
+                    ),
+                });
+                ok &= id_ok;
+            }
+            resource @ (Resource::WeakAura | Resource::Share) => {
+                let server = build(&request.target.project)?;
+                if let Some(kind) = Community::for_resource(resource) {
+                    let ids = self.owner_ids(kind, server).await?;
+                    let id_ok = request
+                        .target
+                        .id
+                        .as_deref()
+                        .is_none_or(|id| ids.contains(id));
+                    checks.push(PreflightCheck {
+                        name: "modus_community_list".into(),
+                        ok: id_ok,
+                        detail: format!(
+                            "ModUs build {server} {resource} list readable ({} item(s))",
+                            ids.len()
+                        ),
+                    });
+                    ok &= id_ok;
+                }
+            }
+        }
+        Ok(PreflightReport {
+            platform: PlatformId::Modus,
+            ok,
+            binding: self.binding.clone(),
+            checks,
+        })
+    }
+
+    async fn sweep_orphans(
+        &self,
+        prefix: &str,
+        dry_run: bool,
+    ) -> Result<SweepReport, PublishError> {
+        if !prefix.starts_with(E2E_SWEEP_PREFIX) {
+            return Err(PublishError::Selection(format!(
+                "ModUs sweeper requires prefix starting with '{E2E_SWEEP_PREFIX}'"
+            )));
+        }
+        let mut matched = Vec::new();
+        let mut deleted = Vec::new();
+        let mut failed = Vec::new();
+        // Sweep Shares and WeakAuras before Backups across all 6 WoW builds.
+        for server in 0..=5u64 {
+            let project = server.to_string();
+            for (resource, kind) in [
+                (Resource::Share, Community::Share),
+                (Resource::WeakAura, Community::Import),
+            ] {
+                let ids = match self.owner_ids(kind, server).await {
+                    Ok(ids) => ids,
+                    Err(_) => continue,
+                };
+                for id in ids {
+                    let Ok(Some(detail)) = self.content_detail(kind, server, &id).await else {
+                        continue;
+                    };
+                    let label = detail["title"]
+                        .as_str()
+                        .or_else(|| detail["name"].as_str())
+                        .unwrap_or("");
+                    if label.starts_with(prefix) {
+                        matched.push(SweepCandidate {
+                            resource,
+                            project: project.clone(),
+                            remote_id: id,
+                            label: label.to_owned(),
+                        });
+                    }
+                }
+            }
+            if let Ok(ids) = self.backup_ids(server).await {
+                for id in ids {
+                    let Ok(detail) = self.backup_detail(&id, server).await else {
+                        continue;
+                    };
+                    let label = detail["backupName"]
+                        .as_str()
+                        .or_else(|| detail["name"].as_str())
+                        .unwrap_or("");
+                    if label.starts_with(prefix) {
+                        matched.push(SweepCandidate {
+                            resource: Resource::Backup,
+                            project: project.clone(),
+                            remote_id: id,
+                            label: label.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        if !dry_run {
+            for candidate in &matched {
+                if !candidate.label.starts_with(prefix) {
+                    continue;
+                }
+                let server = build(&candidate.project)?;
+                let route = match candidate.resource {
+                    Resource::Share => format!("system/user/share/delete/{}", candidate.remote_id),
+                    Resource::WeakAura => {
+                        format!("system/user/import/delete/{}", candidate.remote_id)
+                    }
+                    Resource::Backup => {
+                        format!("system/user/backup/delete/{}", candidate.remote_id)
+                    }
+                    _ => continue,
+                };
+                match self.call(Method::DELETE, &route, None, Some(server)).await {
+                    Ok(_) => deleted.push(candidate.clone()),
+                    Err(error) => failed.push(SweepFailure {
+                        candidate: candidate.clone(),
+                        reason: error.to_string(),
+                    }),
+                }
+            }
+        }
+        Ok(SweepReport {
+            platform: PlatformId::Modus,
+            prefix: prefix.to_owned(),
+            dry_run,
+            matched,
+            deleted,
+            failed,
         })
     }
 
@@ -1767,13 +2112,24 @@ fn deleted_detail(raw: &http::RawResponse, resource: Resource, id: &str) -> Read
         let msg = value["msg"].as_str().unwrap_or("").trim();
         let missing = match resource {
             Resource::Backup => {
-                matches!(msg, "没有备份信息" | "备份不存在")
-                    || msg.eq_ignore_ascii_case("backup not found")
+                matches!(
+                    msg,
+                    "没有备份信息"
+                        | "没有备份信息，获取失败"
+                        | "没有备份信息,获取失败"
+                        | "备份不存在"
+                ) || msg.eq_ignore_ascii_case("backup not found")
             }
-            Resource::Plugin => msg == "文件不存在" || msg.eq_ignore_ascii_case("file not found"),
+            Resource::Plugin => {
+                msg == "文件不存在"
+                    || msg == format!("文件不存在，ID: {id}")
+                    || msg == format!("文件不存在,ID: {id}")
+                    || msg.eq_ignore_ascii_case("file not found")
+            }
             Resource::Project => {
                 msg == "项目不存在"
                     || msg == format!("项目不存在，ID: {id}")
+                    || msg == format!("项目不存在,ID: {id}")
                     || msg.eq_ignore_ascii_case("project not found")
             }
             _ => false,
@@ -1793,7 +2149,8 @@ fn field_hash(resource: Resource, key: &str, value: &Value) -> String {
             version_pairs(value).map(|pairs| json!(pairs))
         }
         (Resource::Plugin, "changelog") if value.is_null() || value.is_string() => {
-            let text = value.as_str().unwrap_or("").trim();
+            let normalized = http::normalize_newlines(value.as_str().unwrap_or(""));
+            let text = normalized.trim();
             Some(json!(if text == "<null>" { "" } else { text }))
         }
         (Resource::Share, "excludeWtf") => value
@@ -1809,7 +2166,10 @@ fn field_hash(resource: Resource, key: &str, value: &Value) -> String {
                 None
             }
         }),
-        _ => None,
+        _ => value
+            .as_str()
+            .filter(|text| text.contains('\r'))
+            .map(|text| Value::String(http::normalize_newlines(text))),
     };
     http::fingerprint(canonical.as_ref().unwrap_or(value))
 }
@@ -1850,14 +2210,15 @@ fn version_pairs(value: &Value) -> Option<BTreeSet<(&str, &str)>> {
     Some(pairs)
 }
 
-fn matches_fields(
+fn fields_diff(
     resource: Resource,
     action: Action,
     fields: &BTreeMap<String, String>,
     value: &Value,
-) -> bool {
+) -> Vec<String> {
     let mut observed = false;
-    let matches = fields.iter().all(|(key, expected)| {
+    let mut mismatched = Vec::new();
+    for (key, expected) in fields {
         let alias = match key.as_str() {
             "supportedGameVersionsReqs" => "supportedGameVersions",
             "backupName" => "name",
@@ -1870,16 +2231,22 @@ fn matches_fields(
             && matches!(resource, Resource::WeakAura | Resource::Share)
             && matches!(key.as_str(), "contentText" | "platform")
         {
-            return true;
+            continue;
         }
         let field = field.or_else(|| {
             (resource == Resource::Plugin && key == "changelog").then_some(&Value::Null)
         });
-        field.is_some_and(|field| {
+        let matched = field.is_some_and(|field| {
             field_hash(resource, key, field) == *expected || http::fingerprint(field) == *expected
-        })
-    });
-    matches && observed
+        });
+        if !matched {
+            mismatched.push(key.clone());
+        }
+    }
+    if !observed && mismatched.is_empty() {
+        mismatched.push("detail".into());
+    }
+    mismatched
 }
 
 fn created_receipt(id: String, before: &BTreeSet<String>) -> Result<Receipt, PublishError> {
@@ -2845,6 +3212,9 @@ mod tests {
                     status,
                     rotated_cookies: vec![],
                     content_type: None,
+                    retry_after: None,
+                    request_id: None,
+                    www_authenticate: None,
                     body: json!({"code":code,"msg":msg,"data":null})
                         .to_string()
                         .into_bytes(),
