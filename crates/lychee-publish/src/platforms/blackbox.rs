@@ -17,10 +17,10 @@ use super::http::{self, Http, identifier, input, positive, protocol, required_id
 use crate::metadata::{Fields, non_blank, non_empty_array};
 use crate::session::{QrPollState, SessionCookie, StoredSession};
 use crate::{
-    Action, Artifact, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX, Operation, PlatformId,
-    PreflightCheck, PreflightReport, ProblemDetail, PublishError, PublishPlatform, PublishRequest,
-    Readback, ReadbackOutcome, Receipt, Resource, Submission, SweepCandidate, SweepFailure,
-    SweepReport,
+    Action, Artifact, CatalogReport, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX, Operation,
+    PlatformId, PreflightCheck, PreflightReport, ProblemDetail, PublishError, PublishPlatform,
+    PublishRequest, Readback, ReadbackOutcome, Receipt, Resource, Submission, SweepCandidate,
+    SweepFailure, SweepReport,
 };
 
 pub const ORIGIN: &str = "https://workshopapi.xiaoheihe.cn";
@@ -2087,6 +2087,145 @@ impl PublishPlatform for Blackbox {
         })
     }
 
+    async fn catalog(
+        &self,
+        resource: Option<Resource>,
+        project: Option<&str>,
+    ) -> Result<CatalogReport, PublishError> {
+        let dynamic = self
+            .call(Method::GET, "/wow/v2/dynamic_conf/", &[], None)
+            .await?;
+        let mut game_versions = dynamic
+            .get("strappidInfos")
+            .cloned()
+            .unwrap_or_else(|| dynamic.clone());
+        let mut extra_categories = serde_json::Map::new();
+        let collect_categories = |target: &mut serde_json::Map<String, Value>, source: &Value| {
+            if let Some(obj) = source.as_object() {
+                for (key, value) in obj {
+                    let lower = key.to_ascii_lowercase();
+                    if lower.contains("category") || lower.contains("tag") {
+                        target.insert(key.clone(), http::scrub_json(value));
+                    }
+                }
+            }
+        };
+        collect_categories(&mut extra_categories, &dynamic);
+        let items = match resource.unwrap_or(Resource::Plugin) {
+            Resource::Plugin | Resource::Project => {
+                if let Some(module_id) = project {
+                    if !positive(module_id) {
+                        return Err(input("Blackbox module ID must be a positive integer"));
+                    }
+                    let detail = self
+                        .call(
+                            Method::GET,
+                            "/wow/open_platform/module/detail/",
+                            &[("moduleId", module_id)],
+                            None,
+                        )
+                        .await?;
+                    collect_categories(&mut extra_categories, &detail);
+                    let first_page = self
+                        .call(
+                            Method::GET,
+                            VERSIONS,
+                            &[("moduleId", module_id), ("offset", "0"), ("limit", "1")],
+                            None,
+                        )
+                        .await?;
+                    if let Some(infos) = first_page.get("strappidInfos").filter(|v| !v.is_null()) {
+                        game_versions = infos.clone();
+                    }
+                    collect_categories(&mut extra_categories, &first_page);
+                    let versions = self.versions(module_id).await?;
+                    vec![http::scrub_json(&json!({
+                        "module": detail.get("module").unwrap_or(&detail),
+                        "versions": versions,
+                    }))]
+                } else {
+                    let listed = self
+                        .call(Method::GET, "/wow/open_platform/module/list/", &[], None)
+                        .await?;
+                    collect_categories(&mut extra_categories, &listed);
+                    let rows = listed["moduleList"].as_array().ok_or_else(invalid_page)?;
+                    identities(rows, "id")?;
+                    if let Some(first_id) = rows.first().and_then(|row| identifier(&row["id"])) {
+                        if let Ok(first_page) = self
+                            .call(
+                                Method::GET,
+                                VERSIONS,
+                                &[
+                                    ("moduleId", first_id.as_str()),
+                                    ("offset", "0"),
+                                    ("limit", "1"),
+                                ],
+                                None,
+                            )
+                            .await
+                        {
+                            if let Some(infos) =
+                                first_page.get("strappidInfos").filter(|v| !v.is_null())
+                            {
+                                game_versions = infos.clone();
+                            }
+                            collect_categories(&mut extra_categories, &first_page);
+                        }
+                        if let Ok(detail) = self
+                            .call(
+                                Method::GET,
+                                "/wow/open_platform/module/detail/",
+                                &[("moduleId", first_id.as_str())],
+                                None,
+                            )
+                            .await
+                        {
+                            collect_categories(&mut extra_categories, &detail);
+                        }
+                    }
+                    rows.iter().map(http::scrub_json).collect()
+                }
+            }
+            Resource::Backup => self
+                .backups()
+                .await?
+                .into_iter()
+                .map(|row| http::scrub_json(&row))
+                .collect(),
+            other @ (Resource::WeakAura | Resource::Share) => {
+                let branch = project.ok_or_else(|| {
+                    input("Blackbox weak_aura/share catalog requires --project <strappid>")
+                })?;
+                self.author_rows(other, branch, None)
+                    .await?
+                    .into_iter()
+                    .map(|row| http::scrub_json(&row))
+                    .collect()
+            }
+        };
+        let categories = if resource == Some(Resource::WeakAura) {
+            let tags = self.wa_tags().await?;
+            http::scrub_json(tags.get("list").unwrap_or(&tags))
+        } else if extra_categories.len() == 1 && extra_categories.contains_key("categoryList") {
+            extra_categories
+                .remove("categoryList")
+                .unwrap_or(Value::Null)
+        } else if extra_categories.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(extra_categories)
+        };
+        game_versions = http::scrub_json(&game_versions);
+        Ok(CatalogReport {
+            platform: PlatformId::Blackbox,
+            resource,
+            project: project.map(str::to_owned),
+            game_versions,
+            categories,
+            items,
+        })
+    }
+
     async fn sweep_orphans(
         &self,
         prefix: &str,
@@ -4013,5 +4152,36 @@ mod tests {
                 .unwrap(),
             Readback::Deleted
         );
+    }
+
+    #[tokio::test]
+    async fn blackbox_catalog_returns_game_versions_categories_and_modules() {
+        let server = Server::start(move |r, _| match path(r) {
+            "/wow/v2/dynamic_conf/" => ok(json!({
+                "strappidInfos": [{"strappid": "wowforever", "name": "无限服"}]
+            })),
+            "/wow/open_platform/module/list/" => ok(json!({
+                "moduleList": [{"id": 211855824, "name": "DemoAddon", "status": 1}]
+            })),
+            "/wow/open_platform/module_version/list/" => ok(json!({
+                "total": 1,
+                "strappidInfos": [{"strappid": "wowforever", "name": "无限服", "gameVersions": ["1.60.1"]}],
+                "versionList": [{"id": 900, "name": "1.0.0", "type": 1, "gameVersions": ["1.60.1"]}]
+            })),
+            "/wow/open_platform/module/detail/" => ok(json!({
+                "module": {"id": 211855824, "name": "DemoAddon"},
+                "categoryList": [{"Id": 1001, "Name": "聊天社交"}]
+            })),
+            route => panic!("unexpected Blackbox catalog route: {route}"),
+        })
+        .await;
+        let bb = client(&server);
+        let report = bb.catalog(None, None).await.unwrap();
+        assert_eq!(report.platform, PlatformId::Blackbox);
+        assert_eq!(report.game_versions[0]["strappid"], "wowforever");
+        assert_eq!(report.game_versions[0]["gameVersions"], json!(["1.60.1"]));
+        assert_eq!(report.categories, json!([{"Id": 1001, "Name": "聊天社交"}]));
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0]["id"], 211855824);
     }
 }

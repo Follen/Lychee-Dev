@@ -294,6 +294,7 @@ fn all_commands_have_valid_schemas() {
             "publish auth-login",
             "publish auth-logout",
             "publish auth-status",
+            "publish catalog",
             "publish delete",
             "publish plan",
             "publish preflight",

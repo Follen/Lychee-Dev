@@ -58,38 +58,117 @@ pub struct ModusReleaseMetadata {
     pub supported_game_versions_reqs: Vec<GameVersion>,
 }
 
-/// ModUs project fields (`project` create or update, no artifact). Values are
-/// forwarded to ModUs unchanged.
+/// Inline base64 logo payload accepted by ModUs `project/release` (`screenshotBase64sReqs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModusLogoPayload {
+    /// Image filename with extension (for example `"logo.png"` or `"logo.webp"`).
+    pub name: String,
+    /// Raw base64-encoded image bytes (without a `data:...;base64,` prefix; prefixes are stripped automatically).
+    pub screenshot_base64s: String,
+}
+
+/// ModUs project category selection: comma-separated IDs (`"1000,1001"`), an array of IDs (`[1000]`), or `[{"id": 1000}]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ModusCategoryInput {
+    Csv(String),
+    Ids(Vec<GameVersionId>),
+    Objects(Vec<ModusCategoryRef>),
+}
+
+/// Object form of a ModUs category ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModusCategoryRef {
+    pub id: GameVersionId,
+}
+
+/// ModUs project license: either a JSON-encoded string (`"{\"type\":\"MIT\"}"`) or an object (`{"type":"MIT"}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ModusLicenseInput {
+    JsonString(String),
+    Object(ModusLicenseObject),
+}
+
+/// Structured ModUs license object (serialized to a JSON string on the wire).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModusLicenseObject {
+    /// License type such as `"MIT"`, `"GPL-3.0"`, `"All Rights Reserved"`, or `"Custom"`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Required when `type` is `"Custom"` / `"自定义"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+/// Gallery image mutation entry for ModUs project update (`imagesOps`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModusImageOp {
+    /// Image operation: `"upload"`, `"delete"`, or `"rename"`.
+    pub op: String,
+    /// Target image filename for `"upload"` or `"delete"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Source filename for `"rename"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Destination filename for `"rename"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Base64-encoded image bytes for `"upload"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base64: Option<String>,
+}
+
+/// ModUs project fields (`project` create or update, no artifact).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModusProjectMetadata {
     /// Project name; required when creating a project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Optional alternate/localized project name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub alt_name: Option<Value>,
+    pub alt_name: Option<String>,
+    /// Short one-line project summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<Value>,
+    pub summary: Option<String>,
+    /// Source repository or homepage URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo_url: Option<Value>,
+    pub repo_url: Option<String>,
+    /// Full project description (Markdown/plain text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<Value>,
+    pub description: Option<String>,
+    /// Category IDs from `lycheedev publish catalog --platform modus` (CSV string or array of IDs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub categories: Option<Value>,
+    pub categories: Option<ModusCategoryInput>,
+    /// Comma-separated or JSON dependency list forwarded to ModUs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_dependencies: Option<Value>,
+    /// Publish platform bitmask: `1` = ModUs (default on create), `2` = BigFoot, `3` = both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub synchronization_type: Option<Value>,
+    #[schemars(range(min = 1, max = 3))]
+    pub synchronization_type: Option<u64>,
+    /// Project license: object `{"type":"MIT"}` or JSON-encoded string `"{\"type\":\"MIT\"}"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub license: Option<Value>,
+    pub license: Option<ModusLicenseInput>,
+    /// Optional creator subscription tier ID (string or integer, or `"<null>"` on update to clear).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub required_tier_id: Option<Value>,
+    pub required_tier_id: Option<GameVersionId>,
+    /// Gallery image count integer (`0` for logo-only project creation; defaults to `0` automatically when `logoFile` or `screenshotBase64sReqs` is set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub images: Option<Value>,
+    pub images: Option<u64>,
+    /// Incremental gallery image mutations for project update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub images_ops: Option<Value>,
+    pub images_ops: Option<Vec<ModusImageOp>>,
+    /// Logo payload object `{"name":"logo.png","screenshotBase64s":"<raw-base64>"}`. Prefer `logoFile` for local images.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub screenshot_base64s_reqs: Option<Value>,
+    pub screenshot_base64s_reqs: Option<ModusLogoPayload>,
+    /// Local PNG/JPEG/GIF/WebP logo file path (<= 10 MiB). Automatically base64-encoded into `screenshotBase64sReqs` with `images: 0` on project create.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_file: Option<String>,
 }
 
 /// Every key ModUs project metadata accepts.
@@ -107,6 +186,7 @@ pub(crate) const MODUS_PROJECT_FIELDS: &[&str] = &[
     "images",
     "imagesOps",
     "screenshotBase64sReqs",
+    "logoFile",
 ];
 
 /// ModUs configuration backup rename (`backup` update, no artifact).
@@ -131,6 +211,15 @@ pub struct DdResourceMetadata {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_version: Option<DdLatestVersion>,
+    /// Local PNG/JPEG/GIF/WebP logo path (<= 10 MiB) automatically uploaded to DD media storage into `logo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_file: Option<String>,
+    /// Local gallery image paths (<= 10 MiB each, up to 8 combined with `detail_imgs`) automatically uploaded to DD media storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_img_files: Option<Vec<String>>,
+    /// Local preview image paths (<= 10 MiB each, up to 8 combined with `display_imgs`) automatically uploaded to DD media storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_img_files: Option<Vec<String>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -302,8 +391,9 @@ const VARIANTS: &[Variant] = &[
         resource: Resource::Project,
         actions: &[Action::Create],
         artifact: "none",
-        description: "ModUs project creation. name is required; other listed fields are \
-            forwarded unchanged.",
+        description: "ModUs project creation. Supply logoFile (local PNG/JPEG/GIF/WebP path) or \
+            screenshotBase64sReqs ({name, screenshotBase64s} with raw base64); images defaults to 0 \
+            and synchronizationType defaults to 1. Query category IDs via `lycheedev publish catalog --platform modus`.",
         schema: || {
             let mut schema = inline::<ModusProjectMetadata>();
             schema["required"] = json!(["name"]);
@@ -314,7 +404,21 @@ const VARIANTS: &[Variant] = &[
             );
             schema
         },
-        example: || json!({"name": "My Addon", "summary": "Short description"}),
+        example: || {
+            json!({
+                "name": "My Addon",
+                "summary": "Short description",
+                "description": "Full project description",
+                "categories": "1000",
+                "license": {"type": "MIT"},
+                "synchronizationType": 1,
+                "images": 0,
+                "screenshotBase64sReqs": {
+                    "name": "logo.png",
+                    "screenshotBase64s": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+                }
+            })
+        },
     },
     Variant {
         platform: PlatformId::Modus,
@@ -674,14 +778,21 @@ fn blackbox_game_version_schema() -> Value {
 
 fn dd_share_schema(update: bool) -> Value {
     let mut schema = json!({"type":"object","minProperties":1,
-        "not":{"anyOf":[{"required":["sn"]},{"required":["share_sn"]}]},
-        "properties":{"display_imgs":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","pattern":NON_BLANK}},
-            "need_buy":{"enum":[0,1,"0","1",true,false]}}});
+    "not":{"anyOf":[{"required":["sn"]},{"required":["share_sn"]}]},
+    "properties":{
+        "display_imgs":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","pattern":NON_BLANK}},
+        "display_img_files":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","pattern":NON_BLANK}},
+        "need_buy":{"enum":[0,1,"0","1",true,false]}
+    }});
     for key in ["backup_sn", "title", "brief_desc", "desc"] {
         schema["properties"][key] = json!({"type":"string","pattern":NON_BLANK});
     }
     if !update {
-        schema["required"] = json!(["backup_sn", "title", "brief_desc", "desc", "display_imgs"]);
+        schema["required"] = json!(["backup_sn", "title", "brief_desc", "desc"]);
+        schema["anyOf"] = json!([
+            {"required": ["display_imgs"]},
+            {"required": ["display_img_files"]}
+        ]);
     }
     schema
 }

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::path::PathBuf;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Method, RequestBuilder};
 use schemars::JsonSchema;
@@ -21,10 +22,10 @@ use crate::journal::SubmissionEvidence;
 use crate::metadata::{Fields, MODUS_PROJECT_FIELDS, integer, non_blank, non_empty_array};
 use crate::session::{QrPollState, StoredSession};
 use crate::{
-    Action, Artifact, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX, Operation, PlatformId,
-    PreflightCheck, PreflightReport, ProblemDetail, PublishError, PublishPlatform, PublishRequest,
-    Readback, ReadbackOutcome, Receipt, Resource, Submission, SweepCandidate, SweepFailure,
-    SweepReport,
+    Action, Artifact, CatalogReport, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX, Operation,
+    PlatformId, PreflightCheck, PreflightReport, ProblemDetail, PublishError, PublishPlatform,
+    PublishRequest, Readback, ReadbackOutcome, Receipt, Resource, Submission, SweepCandidate,
+    SweepFailure, SweepReport,
 };
 
 pub const ORIGIN: &str = "https://app.modus.cool";
@@ -1340,6 +1341,7 @@ impl PublishPlatform for Modus {
                     )
                     .deny_unknown()
                     .finish()?;
+                validate_project_fields(&request.metadata, request.action)?;
             }
             (Resource::Backup, Action::Create | Action::Upload, artifact) => {
                 backup_create_body(request, artifact)?;
@@ -1420,7 +1422,50 @@ impl PublishPlatform for Modus {
                 {
                     *categories = Value::String(csv);
                 }
+                if let Some(license) = body.get_mut("license")
+                    && license.is_object()
+                {
+                    *license = Value::String(
+                        serde_json::to_string(license)
+                            .map_err(|_| input("invalid ModUs license object"))?,
+                    );
+                }
                 let previous_id = request.target.id.as_ref();
+                if previous_id.is_none() {
+                    if let Some(path) = body
+                        .as_object_mut()
+                        .and_then(|map| map.remove("logoFile"))
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                    {
+                        let image = http::read_local_image(&path)?;
+                        let encoded = STANDARD.encode(&image.bytes);
+                        body["screenshotBase64sReqs"] = json!({
+                            "name": image.file_name,
+                            "screenshotBase64s": encoded,
+                        });
+                        if body.get("images").is_none() {
+                            body["images"] = json!(0);
+                        }
+                    } else if let Some(reqs) = body
+                        .get_mut("screenshotBase64sReqs")
+                        .and_then(Value::as_object_mut)
+                    {
+                        if let Some(raw) = reqs
+                            .get("screenshotBase64s")
+                            .and_then(Value::as_str)
+                            .map(strip_data_uri_prefix)
+                            .map(str::to_owned)
+                        {
+                            reqs.insert("screenshotBase64s".into(), Value::String(raw));
+                        }
+                        if body.get("images").is_none() {
+                            body["images"] = json!(0);
+                        }
+                    }
+                    if body.get("synchronizationType").is_none() {
+                        body["synchronizationType"] = json!(1);
+                    }
+                }
                 let route = if let Some(id) = previous_id {
                     body["projectId"] = json!(
                         id.parse::<u64>()
@@ -1552,9 +1597,12 @@ impl PublishPlatform for Modus {
                 .map_err(|_| protocol("invalid original ModUs readback fields"))?;
         let unverified_image_mutation = fields.contains_key("imagesOps")
             || (operation.action != Action::Create
-                && fields
-                    .keys()
-                    .any(|key| matches!(key.as_str(), "screenshotBase64sReqs" | "images")));
+                && fields.keys().any(|key| {
+                    matches!(
+                        key.as_str(),
+                        "screenshotBase64sReqs" | "images" | "logoFile"
+                    )
+                }));
         if unverified_image_mutation {
             // Project detail does not provide a reliable image-byte readback.
             return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
@@ -1636,7 +1684,8 @@ impl PublishPlatform for Modus {
                     )));
                 }
                 if operation.action == Action::Create
-                    && fields.remove("screenshotBase64sReqs").is_some()
+                    && (fields.remove("screenshotBase64sReqs").is_some()
+                        || fields.remove("logoFile").is_some())
                     && !value["logo"].as_str().is_some_and(|s| !s.trim().is_empty())
                 {
                     return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
@@ -1818,6 +1867,118 @@ impl PublishPlatform for Modus {
             ok,
             binding: self.binding.clone(),
             checks,
+        })
+    }
+
+    async fn catalog(
+        &self,
+        resource: Option<Resource>,
+        project: Option<&str>,
+    ) -> Result<CatalogReport, PublishError> {
+        let builds = self.wow_builds().await?;
+        let game_versions = serde_json::to_value(&builds)
+            .map_err(|_| protocol("failed to serialize ModUs wow_builds"))?;
+        let categories = http::scrub_json(
+            &self
+                .call(Method::GET, "plugin/list/Categories", None, None)
+                .await?,
+        );
+        let items = match resource.unwrap_or(Resource::Project) {
+            Resource::Project => {
+                if let Some(id) = project {
+                    let detail = self
+                        .call(
+                            Method::GET,
+                            &format!("game/data/author/project/detail/{id}"),
+                            None,
+                            None,
+                        )
+                        .await?;
+                    vec![http::scrub_json(&detail)]
+                } else {
+                    let reply = self
+                        .call(
+                            Method::POST,
+                            "game/data/author/project/list",
+                            Some(&json!({"pageNum": 1, "pageSize": 100})),
+                            None,
+                        )
+                        .await?;
+                    extract_modus_rows(&reply)
+                        .into_iter()
+                        .map(|row| http::scrub_json(&row))
+                        .collect()
+                }
+            }
+            Resource::Plugin => {
+                let id = project
+                    .ok_or_else(|| input("ModUs plugin catalog requires --project <project_id>"))?;
+                let pid = id
+                    .parse::<u64>()
+                    .map_err(|_| input("ModUs plugin catalog requires a numeric --project ID"))?;
+                let reply = self
+                    .call(
+                        Method::POST,
+                        "game/data/author/project/file/list",
+                        Some(&json!({"projectId": pid, "pageNum": 1, "pageSize": 100})),
+                        None,
+                    )
+                    .await?;
+                extract_modus_rows(&reply)
+                    .into_iter()
+                    .map(|row| http::scrub_json(&row))
+                    .collect()
+            }
+            Resource::Backup => {
+                let server = build(project.ok_or_else(|| {
+                    input("ModUs backup catalog requires --project <build 0-5>")
+                })?)?;
+                let reply = self
+                    .call(
+                        Method::POST,
+                        "system/user/backup/list",
+                        Some(&json!({"pageNum": 1, "pageSize": 100})),
+                        Some(server),
+                    )
+                    .await?;
+                extract_modus_rows(&reply)
+                    .into_iter()
+                    .map(|row| http::scrub_json(&row))
+                    .collect()
+            }
+            other @ (Resource::WeakAura | Resource::Share) => {
+                let server = build(project.ok_or_else(|| {
+                    input("ModUs weak_aura/share catalog requires --project <build 0-5>")
+                })?)?;
+                let kind = Community::for_resource(other)
+                    .ok_or_else(|| input("invalid ModUs resource"))?;
+                let reply = self
+                    .call(
+                        Method::POST,
+                        &kind.route("list"),
+                        Some(&json!({
+                            "mine": true,
+                            "platform": 0,
+                            "server": server,
+                            "pageNum": 1,
+                            "pageSize": 100
+                        })),
+                        Some(server),
+                    )
+                    .await?;
+                extract_modus_rows(&reply)
+                    .into_iter()
+                    .map(|row| http::scrub_json(&row))
+                    .collect()
+            }
+        };
+        Ok(CatalogReport {
+            platform: PlatformId::Modus,
+            resource,
+            project: project.map(str::to_owned),
+            game_versions,
+            categories,
+            items,
         })
     }
 
@@ -2144,6 +2305,11 @@ fn deleted_detail(raw: &http::RawResponse, resource: Resource, id: &str) -> Read
 fn field_hash(resource: Resource, key: &str, value: &Value) -> String {
     let canonical = match (resource, key) {
         (Resource::Project, "categories") => category_csv(value).map(Value::String),
+        (Resource::Project, "license") => match value {
+            Value::String(raw) => serde_json::from_str::<Value>(raw).ok(),
+            Value::Object(_) => Some(value.clone()),
+            _ => None,
+        },
         (Resource::Plugin, "type") => ReleaseChannel::parse(value).map(|channel| json!(channel)),
         (Resource::Plugin, "supportedGameVersionsReqs") => {
             version_pairs(value).map(|pairs| json!(pairs))
@@ -2172,6 +2338,109 @@ fn field_hash(resource: Resource, key: &str, value: &Value) -> String {
             .map(|text| Value::String(http::normalize_newlines(text))),
     };
     http::fingerprint(canonical.as_ref().unwrap_or(value))
+}
+
+fn strip_data_uri_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+        .map_or(trimmed, |(_, data)| data.trim())
+}
+
+fn validate_project_fields(metadata: &Value, action: Action) -> Result<(), PublishError> {
+    let Some(map) = metadata.as_object() else {
+        return Err(input("ModUs project metadata must be a JSON object"));
+    };
+    if let Some(images) = map.get("images")
+        && !images.is_null()
+        && images.as_u64().is_none()
+    {
+        return Err(input(
+            "ModUs project metadata.images must be a non-negative integer (use 0 with logoFile or screenshotBase64sReqs on create)",
+        ));
+    }
+    if let Some(sync_type) = map.get("synchronizationType")
+        && !sync_type.is_null()
+        && !sync_type.as_u64().is_some_and(|n| (1..=3).contains(&n))
+    {
+        return Err(input(
+            "ModUs project metadata.synchronizationType must be 1 (ModUs), 2 (BigFoot), or 3 (both)",
+        ));
+    }
+    if let Some(license) = map.get("license")
+        && !license.is_null()
+    {
+        match license {
+            Value::String(s) if !s.trim().is_empty() => {}
+            Value::Object(obj)
+                if obj.get("type").is_some_and(non_blank)
+                    && obj.keys().all(|k| matches!(k.as_str(), "type" | "content")) => {}
+            _ => {
+                return Err(input(
+                    "ModUs project metadata.license must be a non-blank JSON string or {\"type\": \"MIT\", ...} object",
+                ));
+            }
+        }
+    }
+    let has_logo_file = map.get("logoFile").is_some_and(|v| !v.is_null());
+    let has_reqs = map
+        .get("screenshotBase64sReqs")
+        .is_some_and(|v| !v.is_null());
+    if has_logo_file && action != Action::Create {
+        return Err(input(
+            "ModUs project metadata.logoFile is supported only on action create",
+        ));
+    }
+    if has_logo_file && has_reqs {
+        return Err(input(
+            "ModUs project metadata must not set both logoFile and screenshotBase64sReqs",
+        ));
+    }
+    if let Some(path) = map.get("logoFile").filter(|v| !v.is_null()) {
+        let Some(raw) = path.as_str() else {
+            return Err(input(
+                "ModUs project metadata.logoFile must be a file path string",
+            ));
+        };
+        http::read_local_image(raw)?;
+    }
+    if let Some(reqs) = map.get("screenshotBase64sReqs").filter(|v| !v.is_null()) {
+        let Some(obj) = reqs.as_object() else {
+            return Err(input(
+                "ModUs project metadata.screenshotBase64sReqs must be an object {\"name\": \"logo.png\", \"screenshotBase64s\": \"<raw-base64>\"} (or use logoFile)",
+            ));
+        };
+        if !obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "name" | "screenshotBase64s"))
+            || !obj.get("name").is_some_and(non_blank)
+            || !obj
+                .get("screenshotBase64s")
+                .and_then(Value::as_str)
+                .map(strip_data_uri_prefix)
+                .is_some_and(|s| !s.is_empty())
+        {
+            return Err(input(
+                "ModUs project metadata.screenshotBase64sReqs requires non-blank \"name\" and \"screenshotBase64s\" fields (or use logoFile)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extract_modus_rows(value: &Value) -> Vec<Value> {
+    if let Some(arr) = value.as_array() {
+        return arr.clone();
+    }
+    if let Some(obj) = value.as_object() {
+        for key in ["rows", "list", "items", "records", "data"] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                return arr.clone();
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn category_csv(value: &Value) -> Option<String> {
@@ -3494,5 +3763,98 @@ mod tests {
                 .unwrap(),
             Readback::Deleted
         );
+    }
+
+    #[tokio::test]
+    async fn modus_project_create_supports_logo_file_license_object_and_rejects_bad_images() {
+        let dir = tempdir().unwrap();
+        let logo_path = dir.path().join("icon.png");
+        let logo_bytes = b"\x89PNG\r\n\x1a\nfake-png-bytes";
+        std::fs::write(&logo_path, logo_bytes).unwrap();
+        let expected_b64 = STANDARD.encode(logo_bytes);
+        let seen = std::sync::Arc::new(Mutex::new(None::<Value>));
+        let seen_ref = std::sync::Arc::clone(&seen);
+        let server = Server::start(move |req, _| match req.path.as_str() {
+            "/api/game/data/author/project/release" => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                *seen_ref.lock().unwrap() = Some(body);
+                ok(json!({"projectId": 200000123}))
+            }
+            "/api/game/data/author/project/detail/200000123" => ok(json!({
+                "projectId": 200000123,
+                "name": "LycheeGroupForever",
+                "summary": "Group finder",
+                "categories": [{"id": 1000}],
+                "license": "{\"type\":\"MIT\"}",
+                "synchronizationType": 1,
+                "logo": "https://cdn.modus.cool/logo/200000123.png"
+            })),
+            "/api/game/data/config/detail" => ok(json!([{
+                "key": "wow_builds",
+                "value": json!({"wow_forever": {"order": 6, "code": 0, "versions": ["1.60.1"]}}).to_string()
+            }])),
+            "/api/plugin/list/Categories" => ok(json!([{"id": 1000, "nameCn": "成就"}])),
+            "/api/game/data/author/project/list" => {
+                ok(json!({"rows": [{"projectId": 200000123, "name": "LycheeGroupForever"}]}))
+            }
+            route => panic!("unexpected ModUs route: {route}"),
+        })
+        .await;
+        let modus = client(&server);
+        let engine = PublishEngine::new(&modus, &dir.path().join("journal"), &[]).unwrap();
+
+        // Reject invalid `images` and array-shaped `screenshotBase64sReqs` locally before network.
+        for bad_meta in [
+            json!({"name": "Bad", "images": "https://example.org/a.png"}),
+            json!({"name": "Bad", "images": []}),
+            json!({"name": "Bad", "screenshotBase64sReqs": [{"screenshotBase64": "abc"}]}),
+            json!({"name": "Bad", "logoFile": logo_path, "screenshotBase64sReqs": {"name": "a.png", "screenshotBase64s": "abc"}}),
+        ] {
+            let bad_req = request(Resource::Project, Action::Create, bad_meta);
+            assert!(
+                matches!(
+                    engine.run(PlanMode::Plan, &bad_req).await,
+                    Err(PublishError::Input(_))
+                ),
+                "expected local input validation failure"
+            );
+        }
+
+        // Valid create with logoFile + license object.
+        let req = request(
+            Resource::Project,
+            Action::Create,
+            json!({
+                "name": "LycheeGroupForever",
+                "summary": "Group finder",
+                "categories": [1000],
+                "license": {"type": "MIT"},
+                "logoFile": logo_path.to_str().unwrap()
+            }),
+        );
+        let Run::Execute(out) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
+            panic!("expected execute");
+        };
+        assert_eq!(out.operation.state, State::Verified);
+        assert_eq!(out.receipt.unwrap().remote_id, "200000123");
+        let sent = seen.lock().unwrap().clone().unwrap();
+        assert!(sent.get("logoFile").is_none());
+        assert_eq!(sent["images"], 0);
+        assert_eq!(sent["synchronizationType"], 1);
+        assert_eq!(sent["categories"], "1000");
+        assert_eq!(sent["license"], "{\"type\":\"MIT\"}");
+        assert_eq!(
+            sent["screenshotBase64sReqs"],
+            json!({"name": "icon.png", "screenshotBase64s": expected_b64})
+        );
+
+        let catalog = modus.catalog(None, None).await.unwrap();
+        assert_eq!(catalog.platform, PlatformId::Modus);
+        assert_eq!(
+            catalog.game_versions["wow_forever"]["versions"],
+            json!(["1.60.1"])
+        );
+        assert_eq!(catalog.categories[0]["id"], 1000);
+        assert_eq!(catalog.items.len(), 1);
     }
 }

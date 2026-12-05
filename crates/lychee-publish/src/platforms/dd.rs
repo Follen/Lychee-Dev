@@ -23,10 +23,10 @@ use crate::journal::SubmissionEvidence;
 use crate::metadata::{Fields, non_blank};
 use crate::platform::BackupComponentDigest;
 use crate::{
-    Action, Artifact, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX, Operation, PlatformId,
-    PreflightCheck, PreflightReport, ProblemDetail, PublishError, PublishPlatform, PublishRequest,
-    Readback, ReadbackOutcome, Receipt, Resource, Submission, SweepCandidate, SweepFailure,
-    SweepReport,
+    Action, Artifact, CatalogReport, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX, Operation,
+    PlatformId, PreflightCheck, PreflightReport, ProblemDetail, PublishError, PublishPlatform,
+    PublishRequest, Readback, ReadbackOutcome, Receipt, Resource, Submission, SweepCandidate,
+    SweepFailure, SweepReport,
 };
 
 pub const ORIGIN: &str = "https://uiapi.w.163.com";
@@ -329,12 +329,21 @@ impl<S: DdSigner> Dd<S> {
     }
 
     async fn put(&self, url: Url, bytes: Vec<u8>) -> Result<(), PublishError> {
+        self.put_with_mime(url, ZIP_MIME, bytes).await
+    }
+
+    async fn put_with_mime(
+        &self,
+        url: Url,
+        default_mime: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), PublishError> {
         let header = |key: &str, default: &str| {
             url.query_pairs()
                 .find(|(k, _)| k.eq_ignore_ascii_case(key))
                 .map_or_else(|| default.to_owned(), |(_, v)| v.into_owned())
         };
-        let mime = header("Content-Type", ZIP_MIME);
+        let mime = header("Content-Type", default_mime);
         let acl = header("x-amz-acl", "public-read");
         http::send_storage(
             self.http
@@ -346,6 +355,32 @@ impl<S: DdSigner> Dd<S> {
         )
         .await?;
         Ok(())
+    }
+
+    async fn media_grant(
+        &self,
+        resource: Resource,
+        image: &http::LocalImage,
+    ) -> Result<(Url, Url), PublishError> {
+        let mut query = vec![
+            ("file_type", "a19-ui-media"),
+            ("business_id", "img"),
+            ("mime_type", image.mime),
+        ];
+        if resource == Resource::Plugin {
+            query.push(("file_name", ""));
+        }
+        let value = self.call("/file/upload", &query, None).await?;
+        let grant = &value["result"];
+        let upload = self.storage(&grant["url"])?;
+        let download = self.storage(&grant["d_url"])?;
+        if download.query().is_some()
+            || number(&grant["maxSize"])
+                .is_some_and(|limit| limit > 0 && limit < image.bytes.len() as u64)
+        {
+            return Err(protocol("invalid DD media grant"));
+        }
+        Ok((upload, download))
     }
 
     async fn plugin_grant(&self, artifact: &Artifact) -> Result<(Url, Url), PublishError> {
@@ -1139,6 +1174,7 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
             if fields.contains_key("sn") || fields.contains_key("share_sn") {
                 return Err(input("set DD resource identity with target.id"));
             }
+            validate_dd_local_images(resource, fields)?;
             if update && fields.is_empty() && artifact.is_none() {
                 return Err(input("DD update requires metadata or an artifact"));
             }
@@ -1159,6 +1195,9 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
             }));
         }
         let mut fields = object(&request.metadata).ok()?.clone();
+        for key in ["logo_file", "detail_img_files", "display_img_files"] {
+            fields.remove(key);
+        }
         match request.target.resource {
             Resource::Plugin => {
                 project_latest(&mut fields);
@@ -1278,6 +1317,46 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         let prior_version = fields.get("version").cloned();
         fields.extend(patch.clone());
         let mut grant = None;
+        let mut media_uploads = Vec::new();
+        if let Some(raw_logo) = fields.remove("logo_file").filter(|v| !v.is_null()) {
+            let path = raw_logo
+                .as_str()
+                .ok_or_else(|| input("DD logo_file must be a file path string"))?;
+            let image = http::read_local_image(path)?;
+            let (url, download) = self.media_grant(resource, &image).await?;
+            fields.insert("logo".into(), json!(download.as_str()));
+            media_uploads.push((url, image.mime, image.bytes));
+        }
+        for (files_key, urls_key) in [
+            ("detail_img_files", "detail_imgs"),
+            ("display_img_files", "display_imgs"),
+        ] {
+            if let Some(raw_files) = fields.remove(files_key).filter(|v| !v.is_null()) {
+                let paths = raw_files.as_array().ok_or_else(|| {
+                    input(&format!("DD {files_key} must be an array of file paths"))
+                })?;
+                let mut urls = match fields.get(urls_key) {
+                    Some(Value::Array(items)) => items.clone(),
+                    Some(Value::Null) | None => Vec::new(),
+                    _ => return Err(input(&format!("DD {urls_key} must be an array of URLs"))),
+                };
+                if urls.len() + paths.len() > 8 {
+                    return Err(input(&format!(
+                        "DD {urls_key} and {files_key} combined allow at most 8 images"
+                    )));
+                }
+                for item in paths {
+                    let path = item.as_str().ok_or_else(|| {
+                        input(&format!("DD {files_key} entries must be file path strings"))
+                    })?;
+                    let image = http::read_local_image(path)?;
+                    let (url, download) = self.media_grant(resource, &image).await?;
+                    urls.push(json!(download.as_str()));
+                    media_uploads.push((url, image.mime, image.bytes));
+                }
+                fields.insert(urls_key.into(), Value::Array(urls));
+            }
+        }
         match resource {
             Resource::Plugin => {
                 project_latest(&mut fields);
@@ -1398,6 +1477,9 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         };
         if let Some((url, bytes)) = grant {
             self.put(url, bytes).await?;
+        }
+        for (url, mime, bytes) in media_uploads {
+            self.put_with_mime(url, mime, bytes).await?;
         }
         if let Some(id) = sn {
             submission.remember(&Receipt {
@@ -1554,6 +1636,66 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
             ok,
             binding: self.binding.clone(),
             checks,
+        })
+    }
+
+    async fn catalog(
+        &self,
+        resource: Option<Resource>,
+        project: Option<&str>,
+    ) -> Result<CatalogReport, PublishError> {
+        let game_types = self.call("/game_type/list", &[], None).await?;
+        let game_versions = if let Some(game) = project {
+            let versions = self
+                .call("/game_versions/list", &[("game_type", game)], None)
+                .await?;
+            http::scrub_json(&json!({
+                "game_types": game_types["result"],
+                "game_versions": versions["result"],
+            }))
+        } else {
+            http::scrub_json(&json!({
+                "game_types": game_types["result"],
+            }))
+        };
+        let categories = match resource {
+            Some(Resource::WeakAura) => {
+                let cats = self.call("/wa/categories", &[], None).await?;
+                http::scrub_json(&cats["result"])
+            }
+            Some(Resource::Backup | Resource::Share) => Value::Null,
+            _ => {
+                let cats = self.call("/addon/category", &[], None).await?;
+                http::scrub_json(&cats["result"])
+            }
+        };
+        let items = match resource.unwrap_or(Resource::Plugin) {
+            Resource::Backup => self
+                .backup_rows()
+                .await?
+                .into_iter()
+                .map(|row| http::scrub_json(&row))
+                .collect(),
+            other @ (Resource::Plugin | Resource::WeakAura | Resource::Share) => {
+                if let Some(game) = project {
+                    self.author_rows(other, game)
+                        .await?
+                        .into_iter()
+                        .map(|row| http::scrub_json(&row))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            Resource::Project => return Err(input("unsupported DD resource")),
+        };
+        Ok(CatalogReport {
+            platform: PlatformId::Dd,
+            resource,
+            project: project.map(str::to_owned),
+            game_versions,
+            categories,
+            items,
         })
     }
 
@@ -1890,19 +2032,79 @@ fn share_price_flag(v: &Value) -> Result<u64, PublishError> {
         .ok_or_else(|| input("DD share need_buy requires 0 or 1"))
 }
 
+fn validate_dd_local_images(
+    resource: Resource,
+    fields: &Map<String, Value>,
+) -> Result<(), PublishError> {
+    if let Some(logo_file) = fields.get("logo_file").filter(|v| !v.is_null()) {
+        if resource != Resource::Plugin {
+            return Err(input("DD logo_file is supported only for resource plugin"));
+        }
+        if fields.get("logo").is_some_and(non_blank) {
+            return Err(input("DD metadata must not set both logo and logo_file"));
+        }
+        let path = logo_file
+            .as_str()
+            .ok_or_else(|| input("DD logo_file must be a file path string"))?;
+        http::read_local_image(path)?;
+    }
+    for (files_key, urls_key) in [
+        ("detail_img_files", "detail_imgs"),
+        ("display_img_files", "display_imgs"),
+    ] {
+        if let Some(raw_files) = fields.get(files_key).filter(|v| !v.is_null()) {
+            let paths = raw_files
+                .as_array()
+                .ok_or_else(|| input(&format!("DD {files_key} must be an array of file paths")))?;
+            let existing = match fields.get(urls_key) {
+                Some(Value::Array(items)) => items.len(),
+                Some(Value::Null) | None => 0,
+                _ => return Err(input(&format!("DD {urls_key} must be an array of URLs"))),
+            };
+            if existing + paths.len() > 8 {
+                return Err(input(&format!(
+                    "DD {urls_key} and {files_key} combined allow at most 8 images"
+                )));
+            }
+            for item in paths {
+                let path = item.as_str().ok_or_else(|| {
+                    input(&format!("DD {files_key} entries must be file path strings"))
+                })?;
+                http::read_local_image(path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_share_fields(fields: &Map<String, Value>, required: bool) -> Result<(), PublishError> {
     for key in ["backup_sn", "title", "brief_desc", "desc"] {
         if (required || fields.contains_key(key)) && !fields.get(key).is_some_and(non_blank) {
             return Err(input(&format!("DD share requires {key}")));
         }
     }
-    if (required || fields.contains_key("display_imgs"))
-        && !fields
-            .get("display_imgs")
-            .and_then(Value::as_array)
-            .is_some_and(|v| (1..=8).contains(&v.len()) && v.iter().all(non_blank))
-    {
-        return Err(input("DD share requires one to eight display_imgs"));
+    let has_urls = fields.contains_key("display_imgs");
+    let has_files = fields.contains_key("display_img_files");
+    if required || has_urls || has_files {
+        let urls = match fields.get("display_imgs") {
+            Some(Value::Array(v)) if v.iter().all(non_blank) => v.len(),
+            Some(Value::Null) | None => 0,
+            _ => return Err(input("DD share requires one to eight display_imgs")),
+        };
+        let files = match fields.get("display_img_files") {
+            Some(Value::Array(v)) if v.iter().all(non_blank) => v.len(),
+            Some(Value::Null) | None => 0,
+            _ => {
+                return Err(input(
+                    "DD share display_img_files must be file path strings",
+                ));
+            }
+        };
+        if !(1..=8).contains(&(urls + files)) {
+            return Err(input(
+                "DD share requires one to eight display_imgs or display_img_files",
+            ));
+        }
     }
     Ok(())
 }
@@ -4068,5 +4270,132 @@ mod tests {
             &json!({"ntes_sess": "top-secret-sess"}),
             "echo top-secret-sess"
         ));
+    }
+
+    #[tokio::test]
+    async fn dd_plugin_uploads_local_logo_and_detail_images_and_catalog_works() {
+        let bytes = crate::fixture::archive();
+        let archive_bytes = bytes.clone();
+        let dir = tempdir().unwrap();
+        let zip = dir.path().join("addon.zip");
+        let logo = dir.path().join("logo.png");
+        let shot = dir.path().join("shot.jpg");
+        std::fs::write(&zip, &bytes).unwrap();
+        std::fs::write(&logo, b"\x89PNG\r\n\x1a\nlogo").unwrap();
+        std::fs::write(&shot, b"\xff\xd8\xff\xe0shot").unwrap();
+
+        let created = Arc::new(Mutex::new(None::<Value>));
+        let created_ref = Arc::clone(&created);
+        let media_puts = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let puts_ref = Arc::clone(&media_puts);
+        let grant_seq = AtomicUsize::new(0);
+        let server = Server::start(move |req, base| match req.path.split('?').next().unwrap() {
+            "/file/upload" => {
+                if req.path.contains("file_type=a19-ui-media") {
+                    assert!(req.path.contains("business_id=img"));
+                    let n = grant_seq.fetch_add(1, Ordering::SeqCst);
+                    result(json!({
+                        "url": format!("{base}/put-media/{n}"),
+                        "d_url": format!("{base}/media/{n}.img")
+                    }))
+                } else {
+                    result(json!({
+                        "url": format!("{base}/put-addon"),
+                        "d_url": format!("{base}/files/addon.zip")
+                    }))
+                }
+            }
+            "/put-addon" => Response::bytes(200, vec![]),
+            p if p.starts_with("/put-media/") => {
+                puts_ref.lock().unwrap().push((
+                    req.headers.get("content-type").cloned().unwrap_or_default(),
+                    req.body.clone(),
+                ));
+                Response::bytes(200, vec![])
+            }
+            "/files/addon.zip" => Response::bytes(200, archive_bytes.clone()),
+            "/addon/addon_list" => result(json!([])),
+            "/addon/create" => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                *created_ref.lock().unwrap() = Some(body);
+                result(json!({"sn": "p-media"}))
+            }
+            "/addon/detail_v2" => result(json!({
+                "sn": "p-media",
+                "name": "MediaAddon",
+                "game_type": 7,
+                "is_owner": true,
+                "logo": format!("{base}/media/0.img"),
+                "detail_imgs": [format!("{base}/media/1.img")],
+                "latest_version": {
+                    "version": "1.0.0",
+                    "release_type": 1,
+                    "file_path": format!("{base}/files/addon.zip")
+                }
+            })),
+            "/game_type/list" => result(json!([{"game_type": 7, "name": "无限服"}])),
+            "/game_versions/list" => result(json!(["1.60.1"])),
+            "/addon/category" => result(json!([{"id": 1014, "name": "副本"}])),
+            route => panic!("unexpected DD route: {route}"),
+        })
+        .await;
+
+        let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
+        let engine = PublishEngine::new(&dd, &dir.path().join("journal"), &[]).unwrap();
+
+        // Reject ambiguous logo + logo_file locally.
+        let mut bad = request(
+            Resource::Plugin,
+            Action::Create,
+            None,
+            json!({
+                "name": "Bad",
+                "version": "1.0.0",
+                "logo": "https://example.org/a.png",
+                "logo_file": logo.to_str().unwrap()
+            }),
+        );
+        bad.artifact = Some(zip.clone());
+        assert!(matches!(
+            engine.run(PlanMode::Plan, &bad).await,
+            Err(PublishError::Input(_))
+        ));
+
+        let mut req = request(
+            Resource::Plugin,
+            Action::Create,
+            None,
+            json!({
+                "name": "MediaAddon",
+                "version": "1.0.0",
+                "logo_file": logo.to_str().unwrap(),
+                "detail_img_files": [shot.to_str().unwrap()]
+            }),
+        );
+        req.target.project = "7".into();
+        req.artifact = Some(zip);
+        let Run::Execute(out) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
+            panic!("expected execute");
+        };
+        assert_eq!(out.operation.state, State::Verified);
+        let body = created.lock().unwrap().clone().unwrap();
+        assert!(body.get("logo_file").is_none());
+        assert!(body.get("detail_img_files").is_none());
+        assert_eq!(body["logo"], format!("{}/media/0.img", server.url));
+        assert_eq!(
+            body["detail_imgs"],
+            json!([format!("{}/media/1.img", server.url)])
+        );
+        {
+            let puts = media_puts.lock().unwrap();
+            assert_eq!(puts.len(), 2);
+            assert_eq!(puts[0].0, "image/png");
+            assert_eq!(puts[1].0, "image/jpeg");
+        }
+
+        let catalog = dd.catalog(Some(Resource::Plugin), Some("7")).await.unwrap();
+        assert_eq!(catalog.platform, PlatformId::Dd);
+        assert_eq!(catalog.game_versions["game_versions"], json!(["1.60.1"]));
+        assert_eq!(catalog.categories[0]["id"], 1014);
     }
 }

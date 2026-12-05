@@ -17,9 +17,9 @@ use crate::journal::SubmissionEvidence;
 use crate::metadata::{Fields, non_blank};
 use crate::platform::ReceiptConflict;
 use crate::{
-    Action, Artifact, DiagnosticStage, Operation, PlatformId, PreflightCheck, PreflightReport,
-    ProblemDetail, PublishError, PublishPlatform, PublishRequest, Readback, ReadbackOutcome,
-    Receipt, Resource, Submission,
+    Action, Artifact, CatalogReport, DiagnosticStage, Operation, PlatformId, PreflightCheck,
+    PreflightReport, ProblemDetail, PublishError, PublishPlatform, PublishRequest, Readback,
+    ReadbackOutcome, Receipt, Resource, Submission,
 };
 
 /// Optional exact official CLI entrypoint and explicitly selected login profile.
@@ -223,21 +223,34 @@ impl NewBee {
         receipt: Option<&Receipt>,
         file: Option<&PluginFileEvidence>,
     ) -> Result<Option<Receipt>, PublishError> {
-        let mut matched = None;
+        let mut candidates = Vec::new();
         for row in self.versions(&operation.target.project).await? {
             let id = version_id(&row)?;
             if baseline.contains(&id) || receipt.is_some_and(|r| r.remote_id != id) {
                 continue;
             }
-            if release_matches(&row, operation, false) && file.is_none_or(|f| f.matches(&id, &row))
+            if release_matches(&row, operation, false)
+                && file.is_none_or(|f| f.matches_strict(&id, &row))
             {
-                if matched.is_some() {
-                    return Ok(None);
-                }
-                matched = Some(Receipt { remote_id: id });
+                candidates.push((id, row));
             }
         }
-        Ok(matched)
+        if candidates.len() == 1 {
+            return Ok(Some(Receipt {
+                remote_id: candidates.remove(0).0,
+            }));
+        }
+        if candidates.len() > 1
+            && let Some(evidence) = file.filter(|f| f.size.is_some())
+        {
+            candidates.retain(|(_, row)| evidence.matches_client_size(row));
+            if candidates.len() == 1 {
+                return Ok(Some(Receipt {
+                    remote_id: candidates.remove(0).0,
+                }));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -422,15 +435,24 @@ impl PublishPlatform for NewBee {
                 .or_else(|_| version_id(&file["data"]))
                 .or_else(|_| version_id(&response))
                 .ok();
+            let server_size = http::number(&file["file_size"])
+                .or_else(|| http::number(&file["t_file_length"]))
+                .or_else(|| http::number(&file["data"]["file_size"]))
+                .or_else(|| http::number(&file["data"]["t_file_length"]));
             let facts = PluginFileEvidence {
                 id: remote_id.clone(),
                 size: http::number(&response["zip_bytes"]),
+                server_size,
                 md5: digest_field(file, "md5", 32)
                     .or_else(|| digest_field(&file["data"], "md5", 32)),
                 sha1: digest_field(file, "sha1", 40)
                     .or_else(|| digest_field(&file["data"], "sha1", 40)),
             };
-            if facts.size.is_some() || facts.md5.is_some() || facts.sha1.is_some() {
+            if facts.size.is_some()
+                || facts.server_size.is_some()
+                || facts.md5.is_some()
+                || facts.sha1.is_some()
+            {
                 submission
                     .journal
                     .remember_newbee_file(&submission.operation().op_id, &facts)?;
@@ -651,6 +673,43 @@ impl PublishPlatform for NewBee {
             checks,
         })
     }
+
+    async fn catalog(
+        &self,
+        resource: Option<Resource>,
+        project: Option<&str>,
+    ) -> Result<CatalogReport, PublishError> {
+        self.check_account().await?;
+        let items = if let Some(mod_id) = project {
+            if !positive(mod_id) {
+                return Err(input("NewBee --project must be a positive integer mod ID"));
+            }
+            self.versions(mod_id)
+                .await?
+                .into_iter()
+                .map(|row| http::scrub_json(&row))
+                .collect()
+        } else {
+            let reply = self
+                .run(&args(["wow", "addons", "list", "--pagesize", "100"]))
+                .await?;
+            reply["list"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| http::scrub_json(&row))
+                .collect()
+        };
+        Ok(CatalogReport {
+            platform: PlatformId::Newbee,
+            resource,
+            project: project.map(str::to_owned),
+            game_versions: Value::Null,
+            categories: Value::Null,
+            items,
+        })
+    }
 }
 
 fn wa_changelog(row: &Value) -> Option<&Value> {
@@ -771,21 +830,21 @@ fn release_diff(row: &Value, operation: &Operation, require_changelog: bool) -> 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct PluginFileEvidence {
     id: Option<String>,
+    /// Pre-upload local ZIP size reported by `ncc` (`zip_bytes`); used only as a tie-breaker
+    /// because NewBee's backend repacks uploaded ZIPs and changes `file_size`.
     size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_size: Option<u64>,
     md5: Option<String>,
     sha1: Option<String>,
 }
 
 impl PluginFileEvidence {
-    fn matches(&self, id: &str, row: &Value) -> bool {
+    fn matches_strict(&self, id: &str, row: &Value) -> bool {
         self.id.as_deref().is_none_or(|expected| id == expected)
-            && self.size.is_none_or(|size| {
-                ["file_size", "t_file_length"].into_iter().all(|key| {
-                    row.get(key)
-                        .filter(|v| !v.is_null())
-                        .is_none_or(|v| http::number(v) == Some(size))
-                })
-            })
+            && self
+                .server_size
+                .is_none_or(|size| row_size_matches(row, size))
             && [("md5", &self.md5), ("sha1", &self.sha1)]
                 .into_iter()
                 .all(|(key, expected)| {
@@ -796,6 +855,18 @@ impl PluginFileEvidence {
                     })
                 })
     }
+
+    fn matches_client_size(&self, row: &Value) -> bool {
+        self.size.is_none_or(|size| row_size_matches(row, size))
+    }
+}
+
+fn row_size_matches(row: &Value, size: u64) -> bool {
+    ["file_size", "t_file_length"].into_iter().all(|key| {
+        row.get(key)
+            .filter(|v| !v.is_null())
+            .is_none_or(|v| http::number(v) == Some(size))
+    })
 }
 
 fn digest_field(file: &Value, key: &str, length: usize) -> Option<String> {

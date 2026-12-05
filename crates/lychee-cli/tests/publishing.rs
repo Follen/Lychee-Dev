@@ -1114,3 +1114,32 @@ fn decoupled_sessions_and_sweep_prefix_guard_work_without_polluting_session_dir(
     // Ephemeral journal directory was never created under saved-sessions.
     assert!(!sessions_dir.join("delete.lock").exists());
 }
+
+#[test]
+fn publish_catalog_rejects_conflicting_platform_and_config_flags_without_creating_journal() {
+    let dir = fixture();
+    let root = dir.path();
+    fs::write(root.join("config.json"), r#"{"platform":"modus"}"#).unwrap();
+    let out = cli(
+        root,
+        &[
+            "publish",
+            "catalog",
+            "--platform",
+            "modus",
+            "--config",
+            "config.json",
+            "--journal",
+            "journal",
+        ],
+        2,
+    );
+    assert!(
+        out["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("either --platform or --config"),
+        "{out}"
+    );
+    assert!(!root.join("journal").exists());
+}
