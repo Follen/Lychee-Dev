@@ -121,8 +121,8 @@ try {
             @{
                 Name = "PublishIdempotency"
                 Desc = "--plan mutates external IO state"
-                Find = "planRuns' = planRuns + 1`n    /\ UNCHANGED <<opState, remoteWrites, remoteDeletes, refCheckPassed, paginationValid, planTouchedIO>>"
-                Repl = "planRuns' = planRuns + 1`n    /\ planTouchedIO' = TRUE`n    /\ UNCHANGED <<opState, remoteWrites, remoteDeletes, refCheckPassed, paginationValid>>"
+                Find = "planRuns' = planRuns + 1`n    /\ UNCHANGED <<opState, remoteWrites, remoteDeletes, refCheckPassed, paginationValid, planTouchedIO, catalogRuns, catalogMutatedJournal>>"
+                Repl = "planRuns' = planRuns + 1`n    /\ planTouchedIO' = TRUE`n    /\ UNCHANGED <<opState, remoteWrites, remoteDeletes, refCheckPassed, paginationValid, catalogRuns, catalogMutatedJournal>>"
                 Expect = "PlanHasZeroSideEffects"
             },
             @{
@@ -304,8 +304,8 @@ try {
             @{
                 Name = "PublishAuthSession"
                 Desc = "session renewal resets unknown op state allowing duplicate remote write"
-                Find = "RenewSession(s) ==`n    /\ storedOwner[s] = `"same`"`n    /\ tokenFresh[s] = FALSE`n    /\ tokenFresh' = [tokenFresh EXCEPT ![s] = TRUE]`n    /\ storedOwner' = [storedOwner EXCEPT ![s] = `"same`"]`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedFromPhase, opState, remoteWrites, planTouchedAuth, planRuns>>"
-                Repl = "RenewSession(s) ==`n    /\ storedOwner[s] = `"same`"`n    /\ tokenFresh[s] = FALSE`n    /\ tokenFresh' = [tokenFresh EXCEPT ![s] = TRUE]`n    /\ storedOwner' = [storedOwner EXCEPT ![s] = `"same`"]`n    /\ opState' = [opState EXCEPT ![s] = IF @ = `"unknown`" THEN `"none`" ELSE @]`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedFromPhase, remoteWrites, planTouchedAuth, planRuns>>"
+                Find = "RenewSession(s) ==`n    /\ storedOwner[s] = `"same`"`n    /\ tokenFresh[s] = FALSE`n    /\ tokenFresh' = [tokenFresh EXCEPT ![s] = TRUE]`n    /\ storedOwner' = [storedOwner EXCEPT ![s] = `"same`"]`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedFromPhase, opState, remoteWrites, planTouchedAuth, planRuns, catalogRuns>>"
+                Repl = "RenewSession(s) ==`n    /\ storedOwner[s] = `"same`"`n    /\ tokenFresh[s] = FALSE`n    /\ tokenFresh' = [tokenFresh EXCEPT ![s] = TRUE]`n    /\ storedOwner' = [storedOwner EXCEPT ![s] = `"same`"]`n    /\ opState' = [opState EXCEPT ![s] = IF @ = `"unknown`" THEN `"none`" ELSE @]`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedFromPhase, remoteWrites, planTouchedAuth, planRuns, catalogRuns>>"
                 Expect = "RenewalNeverReplaysWrite"
             },
             @{
@@ -326,8 +326,8 @@ try {
             @{
                 Name = "PublishAuthSession"
                 Desc = "plan clears a fresh token without setting its auth flag"
-                Find = "planRuns' = planRuns + 1`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedOwner, storedFromPhase, tokenFresh, opState, remoteWrites>>"
-                Repl = "planRuns' = planRuns + 1`n    /\ tokenFresh' = [s \in Slots |-> FALSE]`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedOwner, storedFromPhase, opState, remoteWrites>>"
+                Find = "planRuns' = planRuns + 1`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedOwner, storedFromPhase, tokenFresh, opState, remoteWrites, catalogRuns>>"
+                Repl = "planRuns' = planRuns + 1`n    /\ tokenFresh' = [s \in Slots |-> FALSE]`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedOwner, storedFromPhase, opState, remoteWrites, catalogRuns>>"
                 Expect = "PlanPreservesAuth"
                 ExpectedExit = 13
             },
@@ -464,8 +464,8 @@ try {
             @{
                 Name = "PublishUploadStages"
                 Desc = "proceed to release registration after failed object PUT"
-                Find = "RegisterRelease(o) ==`n    /\ tokenFresh = TRUE`n    /\ stage[o] = `"put_ok`""
-                Repl = "RegisterRelease(o) ==`n    /\ tokenFresh = TRUE`n    /\ stage[o] \in {`"put_ok`", `"put_failed`"}"
+                Find = "RegisterRelease(o) ==`n    /\ tokenFresh = TRUE`n    /\ stage[o] = `"media_ok`""
+                Repl = "RegisterRelease(o) ==`n    /\ tokenFresh = TRUE`n    /\ stage[o] \in {`"media_ok`", `"put_failed`"}"
                 Expect = "FailedPutBlocksRegister"
             },
             @{
@@ -524,6 +524,58 @@ try {
                 Find = "          /\ resolution' = IF bareMembers > 1 THEN `"ambiguous`" ELSE `"fuzzy`""
                 Repl = "          /\ resolution' = `"ambiguous`""
                 Expect = "OutcomeDistinguishableInJson"
+            },
+            @{
+                Name = "PublishAuthSession"
+                Desc = "publish catalog mutates persisted session token (violates read_only_sessions)"
+                Find = "CatalogRun(s) ==`n    /\ catalogRuns < 1`n    /\ catalogRuns' = catalogRuns + 1`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedOwner, storedFromPhase, tokenFresh, opState, remoteWrites, planTouchedAuth, planRuns>>"
+                Repl = "CatalogRun(s) ==`n    /\ catalogRuns < 1`n    /\ catalogRuns' = catalogRuns + 1`n    /\ tokenFresh' = [tokenFresh EXCEPT ![s] = TRUE]`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedOwner, storedFromPhase, opState, remoteWrites, planTouchedAuth, planRuns>>"
+                Expect = "CatalogPreservesAuth"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "PublishAuthSession"
+                Desc = "publish catalog triggers a remote publish write"
+                Find = "CatalogRun(s) ==`n    /\ catalogRuns < 1`n    /\ catalogRuns' = catalogRuns + 1`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedOwner, storedFromPhase, tokenFresh, opState, remoteWrites, planTouchedAuth, planRuns>>"
+                Repl = "CatalogRun(s) ==`n    /\ catalogRuns < 1`n    /\ catalogRuns' = catalogRuns + 1`n    /\ remoteWrites' = [remoteWrites EXCEPT ![s] = IF @ < 2 THEN @ + 1 ELSE @]`n    /\ UNCHANGED <<qrPhase, qrVerifiedOwner, storedOwner, storedFromPhase, tokenFresh, opState, planTouchedAuth, planRuns>>"
+                Expect = "CatalogPreservesAuth"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "PublishIdempotency"
+                Desc = "publish catalog creates or mutates publish journal"
+                Find = "catalogRuns' = catalogRuns + 1`n    /\ UNCHANGED <<opState, remoteWrites, remoteDeletes, refCheckPassed, paginationValid, planRuns, planTouchedIO, catalogMutatedJournal>>"
+                Repl = "catalogRuns' = catalogRuns + 1`n    /\ catalogMutatedJournal' = TRUE`n    /\ UNCHANGED <<opState, remoteWrites, remoteDeletes, refCheckPassed, paginationValid, planRuns, planTouchedIO>>"
+                Expect = "CatalogHasZeroJournalSideEffects"
+            },
+            @{
+                Name = "PublishIdempotency"
+                Desc = "publish catalog mutates opState without setting journal flag"
+                Find = "catalogRuns' = catalogRuns + 1`n    /\ UNCHANGED <<opState, remoteWrites, remoteDeletes, refCheckPassed, paginationValid, planRuns, planTouchedIO, catalogMutatedJournal>>"
+                Repl = "catalogRuns' = catalogRuns + 1`n    /\ opState' = [o \in Ops |-> `"persisted`"]`n    /\ UNCHANGED <<remoteWrites, remoteDeletes, refCheckPassed, paginationValid, planRuns, planTouchedIO, catalogMutatedJournal>>"
+                Expect = "CatalogPreservesJournal"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "PublishUploadStages"
+                Desc = "proceed to release registration after failed media PUT"
+                Find = "RegisterRelease(o) ==`n    /\ tokenFresh = TRUE`n    /\ stage[o] = `"media_ok`""
+                Repl = "RegisterRelease(o) ==`n    /\ tokenFresh = TRUE`n    /\ stage[o] \in {`"media_ok`", `"media_failed`"}"
+                Expect = "FailedMediaPutBlocksRegister"
+            },
+            @{
+                Name = "PublishUploadStages"
+                Desc = "replay media PUT on unknown upload after archive PUT succeeded"
+                Find = "PutMediaSuccess(o) ==`n    /\ stage[o] = `"put_ok`""
+                Repl = "PutMediaSuccess(o) ==`n    /\ (stage[o] = `"put_ok`" \/ (stage[o] = `"unknown`" /\ putSucceeded[o] = TRUE))"
+                Expect = "NoDuplicateSubmitAfterClaim"
+            },
+            @{
+                Name = "PublishUploadStages"
+                Desc = "settle verified on ambiguous multi-candidate readback"
+                Find = "    /\ readbackCandidates[o] = `"unique`""
+                Repl = "    /\ readbackCandidates[o] \in {`"unique`", `"ambiguous`"}"
+                Expect = "AmbiguousReadbackNeverVerifies"
             }
         )
 

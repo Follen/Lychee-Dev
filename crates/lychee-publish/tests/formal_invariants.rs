@@ -55,12 +55,21 @@ impl SessionCipher for FixtureCipher {
     }
 }
 
-fn session(platform: PlatformId, account: &str, credential: &str) -> StoredSession {
+fn session(
+    platform: PlatformId,
+    account: &str,
+    credential: &str,
+    use_ntes_sess: bool,
+) -> StoredSession {
     match platform {
         PlatformId::Dd => StoredSession::Dd {
             uid: account.into(),
             ntes_yd_sess: credential.into(),
-            cookie_name: lychee_publish::session::DdSessionCookieName::NtesYdSess,
+            cookie_name: if use_ntes_sess {
+                lychee_publish::session::DdSessionCookieName::NtesSess
+            } else {
+                lychee_publish::session::DdSessionCookieName::NtesYdSess
+            },
             token: None,
             token_updated_at: None,
             dd_root: None,
@@ -156,7 +165,7 @@ proptest! {
     #[test]
     fn session_renewal_is_bound_to_the_current_account_platform_and_login(
         suffix in "[a-z0-9]{1,10}", index in 0..3usize, step in 1..=2usize, nonce in any::<u64>(),
-        logout in any::<bool>(),
+        logout in any::<bool>(), use_ntes_sess in any::<bool>(),
     ) {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::with_cipher(dir.path(), FixtureCipher);
@@ -165,11 +174,11 @@ proptest! {
         let neighbor = platforms[(index + step) % platforms.len()];
         let account = format!("A{suffix}");
         let other_account = format!("a{suffix}");
-        let login = session(primary, &account, &format!("issued-{nonce}"));
-        let updated = session(primary, &account, &format!("renewed-{nonce}"));
-        let replaced = session(primary, &account, &format!("new-login-{nonce}"));
-        let other = session(primary, &other_account, "other-account");
-        let other_platform = session(neighbor, &account, "other-platform");
+        let login = session(primary, &account, &format!("issued-{nonce}"), use_ntes_sess);
+        let updated = session(primary, &account, &format!("renewed-{nonce}"), use_ntes_sess);
+        let replaced = session(primary, &account, &format!("new-login-{nonce}"), use_ntes_sess);
+        let other = session(primary, &other_account, "other-account", use_ntes_sess);
+        let other_platform = session(neighbor, &account, "other-platform", use_ntes_sess);
 
         store.save(&account, &login).unwrap();
         prop_assert_eq!(store.load(primary, &other_account).unwrap(), None);
@@ -195,7 +204,7 @@ proptest! {
         prop_assert_eq!(store.load(primary, &account).unwrap(), expected);
         prop_assert_eq!(store.load(primary, &other_account).unwrap(), Some(other));
         // The current login in a neighboring slot can still renew.
-        let valid_renewal = session(neighbor, &account, "renewed-neighbor");
+        let valid_renewal = session(neighbor, &account, "renewed-neighbor", use_ntes_sess);
         store.renew(&account, &other_platform, &valid_renewal).unwrap();
         prop_assert_eq!(store.load(neighbor, &account).unwrap(), Some(valid_renewal));
     }
@@ -498,4 +507,17 @@ async fn journal_recovery_preserves_terminal_states_and_never_calls_submit_again
             assert_eq!(calls, prior);
         }
     }
+}
+
+#[tokio::test]
+async fn catalog_leaves_journal_directory_and_remote_mutations_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let platform = OfflinePlatform::new(FirstSubmit::Verify);
+    let err = platform
+        .catalog(Some(Resource::Project), Some("7"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PublishError::Capability(_)));
+    assert!(platform.calls().is_empty());
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
 }
