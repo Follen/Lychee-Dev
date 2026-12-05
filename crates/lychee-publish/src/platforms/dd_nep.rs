@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use url::Url;
 
-use super::{DdAuthClient, DdSigner, SignedRequest, valid_cookie};
+use super::{DdAuthClient, DdSessionCookie, DdSigner, SignedRequest, valid_cookie};
 use crate::PublishError;
 use crate::session::{SessionStore, StoredSession};
 
@@ -409,6 +409,7 @@ impl<S: DdSigner> DdSessionSigner<S> {
         let StoredSession::Dd {
             uid,
             ntes_yd_sess,
+            cookie_name,
             dd_root,
             ..
         } = &self.session
@@ -420,12 +421,13 @@ impl<S: DdSigner> DdSessionSigner<S> {
         if !valid_cookie(ntes_yd_sess) {
             return Err(PublishError::Input("invalid DD session cookie".into()));
         }
+        let cookie = DdSessionCookie {
+            name: *cookie_name,
+            value: ntes_yd_sess.clone(),
+        };
         let ts = self.auth.server_time().await?;
         let sample = Instant::now();
-        let mut updated = self
-            .auth
-            .exchange_at(ntes_yd_sess, &self.provider, ts)
-            .await?;
+        let mut updated = self.auth.exchange_at(&cookie, &self.provider, ts).await?;
         if updated.account_id() != uid {
             return Err(PublishError::Capability(
                 "DD refreshed session belongs to a different account".into(),
@@ -462,6 +464,7 @@ impl<S: DdSigner> DdSigner for DdSessionSigner<S> {
         let StoredSession::Dd {
             token: Some(token),
             ntes_yd_sess,
+            cookie_name,
             ..
         } = &self.session
         else {
@@ -480,7 +483,10 @@ impl<S: DdSigner> DdSigner for DdSessionSigner<S> {
                 .any(|name| k.eq_ignore_ascii_case(name))
         });
         request.headers.extend([
-            ("cookie".into(), format!("NTES_YD_SESS={ntes_yd_sess}")),
+            (
+                "cookie".into(),
+                format!("{}={ntes_yd_sess}", cookie_name.as_str()),
+            ),
             ("x-w163-token".into(), token.clone()),
             ("x-timestamp".into(), ts),
         ]);

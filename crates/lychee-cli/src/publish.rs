@@ -95,10 +95,7 @@ impl From<PublishError> for CliError {
             PublishError::Journal(_) => ExitCode::Internal,
         };
         let mut cli_error = Self::new(code, error.to_string());
-        if matches!(
-            code,
-            ExitCode::InvalidArgs | ExitCode::InvalidInputOrProtocol
-        ) {
+        if matches!(error, PublishError::Selection(_) | PublishError::Input(_)) {
             cli_error.hints.push(
                 "Run lycheedev describe publish plan to inspect required request and platform metadata schemas."
                     .into(),
@@ -711,9 +708,11 @@ fn perform(
                                 "specify author in the config when supplying a DD cookie",
                             )
                         })?;
+                        let parsed = dd::DdSessionCookie::parse_config_value(&cookie.get()?)?;
                         let session = StoredSession::Dd {
                             uid: author.clone(),
-                            ntes_yd_sess: cookie.get()?,
+                            ntes_yd_sess: parsed.value,
+                            cookie_name: parsed.name,
                             token: None,
                             token_updated_at: None,
                             dd_root: dd_root.clone(),
@@ -826,5 +825,34 @@ async fn run_job(
         Job::Sweep { prefix, dry_run } => Ok(JobOutput::Sweep(
             engine.sweep_orphans(&prefix, dry_run).await?,
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_errors_do_not_attach_publish_plan_schema_hint() {
+        let protocol_err = CliError::from(PublishError::Protocol(
+            "DD QR confirmation omitted its session cookie".into(),
+        ));
+        assert_eq!(protocol_err.code, ExitCode::InvalidInputOrProtocol);
+        assert!(
+            protocol_err.hints.is_empty(),
+            "unexpected hints on protocol error: {:?}",
+            protocol_err.hints
+        );
+
+        let input_err = CliError::from(PublishError::Input("missing required metadata".into()));
+        assert_eq!(input_err.code, ExitCode::InvalidInputOrProtocol);
+        assert!(
+            input_err
+                .hints
+                .iter()
+                .any(|hint| hint.contains("describe publish plan")),
+            "expected publish plan hint on input error: {:?}",
+            input_err.hints
+        );
     }
 }

@@ -347,6 +347,7 @@ pub(super) struct RawResponse {
     pub content_type: Option<String>,
     pub body: Vec<u8>,
     pub(super) rotated_cookies: Vec<String>,
+    pub(super) set_cookie_headers: Vec<String>,
     pub retry_after: Option<String>,
     pub request_id: Option<String>,
     pub www_authenticate: Option<String>,
@@ -356,6 +357,12 @@ impl RawResponse {
     async fn read(reply: Response) -> Result<Self, PublishError> {
         let status = reply.status().as_u16();
         let rotated_cookies = set_cookie_values(&reply);
+        let set_cookie_headers = reply
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|header| header.to_str().ok().map(str::to_owned))
+            .collect();
         let content_type = reply
             .headers()
             .get(CONTENT_TYPE)
@@ -392,6 +399,7 @@ impl RawResponse {
             content_type,
             body,
             rotated_cookies,
+            set_cookie_headers,
             retry_after,
             request_id,
             www_authenticate,
@@ -464,10 +472,6 @@ pub(super) async fn raw(request: RequestBuilder) -> Result<RawResponse, PublishE
     Ok(reply)
 }
 
-pub(super) async fn json(request: RequestBuilder) -> Result<Value, PublishError> {
-    raw(request).await?.success_json()
-}
-
 pub(super) fn positive(s: &str) -> bool {
     s.parse::<u64>()
         .is_ok_and(|number| number > 0 && number.to_string() == s)
@@ -538,6 +542,7 @@ pub(super) fn echoes_credential(payload: &Value, message: &str) -> bool {
                             | "user_ip"
                             | "user_account"
                             | "ntes_yd_sess"
+                            | "ntes_sess"
                     );
                 contains(value, message, private || sensitive)
             }),

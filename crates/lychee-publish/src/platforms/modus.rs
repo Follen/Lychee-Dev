@@ -3211,6 +3211,7 @@ mod tests {
                 let raw = http::RawResponse {
                     status,
                     rotated_cookies: vec![],
+                    set_cookie_headers: vec![],
                     content_type: None,
                     retry_after: None,
                     request_id: None,

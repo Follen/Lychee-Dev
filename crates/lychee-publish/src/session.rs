@@ -43,6 +43,35 @@ impl fmt::Debug for SessionCookie {
     }
 }
 
+/// NetEase URS session cookie name issued for DD login.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum DdSessionCookieName {
+    #[default]
+    #[serde(rename = "NTES_YD_SESS")]
+    NtesYdSess,
+    #[serde(rename = "NTES_SESS")]
+    NtesSess,
+}
+
+impl DdSessionCookieName {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NtesYdSess => "NTES_YD_SESS",
+            Self::NtesSess => "NTES_SESS",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "NTES_YD_SESS" => Some(Self::NtesYdSess),
+            "NTES_SESS" => Some(Self::NtesSess),
+            _ => None,
+        }
+    }
+}
+
 /// Credential payload serialized only for encrypted persistence.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "platform", rename_all = "snake_case")]
@@ -50,6 +79,8 @@ pub enum StoredSession {
     Dd {
         uid: String,
         ntes_yd_sess: String,
+        #[serde(default)]
+        cookie_name: DdSessionCookieName,
         token: Option<String>,
         token_updated_at: Option<u64>,
         dd_root: Option<PathBuf>,
@@ -581,6 +612,7 @@ mod tests {
             StoredSession::Dd {
                 uid: "Author".into(),
                 ntes_yd_sess: "private-session".into(),
+                cookie_name: DdSessionCookieName::NtesYdSess,
                 token: Some("private-token".into()),
                 token_updated_at: Some(12345),
                 dd_root: Some("private-path".into()),
@@ -864,6 +896,28 @@ mod tests {
             assert!(store.load(platform, account).unwrap().is_none());
             assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn legacy_dd_session_json_defaults_to_ntes_yd_sess() {
+        let legacy = serde_json::json!({
+            "platform": "dd",
+            "uid": "123",
+            "ntes_yd_sess": "legacy-cookie",
+            "token": "legacy-token",
+            "token_updated_at": 12345,
+            "dd_root": null
+        });
+        let parsed: StoredSession = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(
+            parsed,
+            StoredSession::Dd {
+                uid,
+                ntes_yd_sess,
+                cookie_name: DdSessionCookieName::NtesYdSess,
+                ..
+            } if uid == "123" && ntes_yd_sess == "legacy-cookie"
+        ));
     }
 
     #[cfg(not(windows))]

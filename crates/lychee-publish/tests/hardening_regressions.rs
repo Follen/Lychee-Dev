@@ -957,6 +957,7 @@ fn dd_session_save_and_ensure_index_eliminate_unindexed_legacy_slots() {
     let session = StoredSession::Dd {
         uid: "1374813".into(),
         ntes_yd_sess: "sess-token".into(),
+        cookie_name: lychee_publish::session::DdSessionCookieName::NtesYdSess,
         token: None,
         token_updated_at: None,
         dd_root: None,
