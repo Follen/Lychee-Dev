@@ -364,3 +364,101 @@ fn journal_state_machine_never_replays_a_submitted_or_interrupted_send() {
         assert_eq!(input.events(), sent);
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        rng_seed: RngSeed::Fixed(0x1c4e_0003),
+        failure_persistence: None,
+        ..ProptestConfig::with_cases(128)
+    })]
+
+    #[test]
+    fn input_clock_calibrates_arbitrary_skew_and_never_accepts_stale_samples(
+        skew_ms in prop::sample::select(vec![
+            -5_000_000_i64,
+            -1_500,
+            -250,
+            0,
+            600,
+            3_600_000,
+            4_294_967_296,
+        ]),
+        steps in proptest::collection::vec((0u8..4u8, 1u64..=300u64), 1..25),
+    ) {
+        use lychee_live::protocol::{InputClock, MAX_INPUT_AGE_MILLIS};
+
+        let mut host_now: u64 = 10_000_000_000;
+        let mut true_write_host: u64 = host_now;
+        let mut seq: u32 = 1;
+        let mut current = sample();
+        current.frame_sequence = Some(seq);
+        current.sample_millis = (i128::from(true_write_host) - i128::from(skew_ms)) as u64;
+
+        let mut clock = InputClock::new();
+        for (action, dt) in steps {
+            host_now += dt;
+            match action {
+                0 => {
+                    // Live Lua publish at current host_now.
+                    seq += 1;
+                    true_write_host = host_now;
+                    current.frame_sequence = Some(seq);
+                    current.sample_millis =
+                        (i128::from(true_write_host) - i128::from(skew_ms)) as u64;
+                }
+                1 => {
+                    // Runtime reload: new runtime token, sequence restarts at 1.
+                    seq = 1;
+                    true_write_host = host_now;
+                    current.runtime = if current.runtime == token(1) {
+                        token(5)
+                    } else {
+                        token(1)
+                    };
+                    current.frame_sequence = Some(seq);
+                    current.sample_millis =
+                        (i128::from(true_write_host) - i128::from(skew_ms)) as u64;
+                }
+                _ => {
+                    // No Lua write (client idle or frozen while host_now advances).
+                }
+            }
+            let accepted = clock.observe(&current, host_now);
+            if accepted && (clock.calibrated_offset_millis().is_some() || skew_ms == 0) {
+                let true_age = host_now - true_write_host;
+                prop_assert!(
+                    true_age <= MAX_INPUT_AGE_MILLIS,
+                    "accepted stale sample: true_age={true_age}, skew={skew_ms}, offset={:?}",
+                    clock.calibrated_offset_millis()
+                );
+            }
+        }
+
+        // Regardless of skew, once a client ticks every 200ms under 50ms polling, InputClock calibrates and accepts.
+        let mut fresh_clock = InputClock::new();
+        let mut host: u64 = 20_000_000_000;
+        let mut s = sample();
+        let mut tick_seq = 1u32;
+        let mut last_write = host;
+        s.frame_sequence = Some(tick_seq);
+        s.sample_millis = (i128::from(last_write) - i128::from(skew_ms)) as u64;
+        let mut ever_accepted = fresh_clock.observe(&s, host);
+        for _ in 0..10 {
+            host += 50;
+            if host - last_write >= 200 {
+                tick_seq += 1;
+                last_write = host;
+                s.frame_sequence = Some(tick_seq);
+                s.sample_millis = (i128::from(last_write) - i128::from(skew_ms)) as u64;
+            }
+            if fresh_clock.observe(&s, host) && (skew_ms == 0 || tick_seq > 1) {
+                ever_accepted = true;
+                break;
+            }
+        }
+        prop_assert!(ever_accepted, "live skewed client failed to calibrate for skew={skew_ms}");
+
+        // Freezing after calibration must expire after MAX_INPUT_AGE_MILLIS + 1 ms.
+        prop_assert!(!fresh_clock.observe(&s, host + MAX_INPUT_AGE_MILLIS + 1));
+    }
+}
