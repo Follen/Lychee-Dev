@@ -691,12 +691,15 @@ mod native {
     };
 
     use lychee_live::{
-        channel::{LiveChannel, Readback, readback},
+        channel::{LiveChannel, Readback, readback_with_clock},
         delivery::ManagedInstallation,
         desktop::{InputDriver, WindowsInputDriver},
         doctor::WindowsDiscovery,
         memory::{MemoryMailbox, locate_mailbox},
-        protocol::{MAX_CODE, Mailbox, Operation, Request, SCHEMA},
+        protocol::{
+            CLOCK_CALIBRATION_WINDOW_MILLIS, InputClock, MAX_CODE, Mailbox, Operation, Request,
+            SCHEMA, observe_fresh_input,
+        },
     };
 
     use super::{
@@ -779,7 +782,15 @@ mod native {
         entry: &JournalEntry,
     ) -> Result<Option<Readback>> {
         mailbox(&connection.window, |mailbox| {
-            Ok(readback(connection, entry, mailbox, &WindowsInputDriver)?)
+            let mut clock = InputClock::new();
+            Ok(readback_with_clock(
+                connection,
+                entry,
+                mailbox,
+                &WindowsInputDriver,
+                &mut clock,
+                CLOCK_CALIBRATION_WINDOW_MILLIS,
+            )?)
         })
     }
 
@@ -876,6 +887,7 @@ mod native {
         let install = ManagedInstallation::new(&window.installation)?;
         let mut active = None;
         let mut needs_bind = false;
+        let mut clock = InputClock::new();
         if let Some(lock) = install.connection_lock()? {
             let project = &lock.project_connection;
             if (explicit && project != &root)
@@ -911,9 +923,14 @@ mod native {
                     .state()?
                     .ok_or_else(|| pending("mailbox state unavailable"))?;
                 if current.runtime == lock.connection.runtime {
-                    if let Some(sample) = mailbox.input()?
-                        && sample.schema == SCHEMA
-                        && sample.fresh_at(driver.now_millis())
+                    if let Some((sample, fresh)) = observe_fresh_input(
+                        mailbox,
+                        &mut clock,
+                        || driver.now_millis(),
+                        |duration| driver.wait(duration),
+                        CLOCK_CALIBRATION_WINDOW_MILLIS,
+                    )? && sample.schema == SCHEMA
+                        && fresh
                         && sample.runtime == lock.connection.runtime
                         && sample.guid == lock.connection.guid
                         && sample.build == lock.connection.build
@@ -937,19 +954,24 @@ mod native {
         let (connection, project) = match active {
             Some(active) => active,
             None => {
-                let sample = mailbox
-                    .input()?
-                    .ok_or_else(|| pending("fresh INPUT unavailable; check live doctor"))?;
+                let (sample, fresh) = observe_fresh_input(
+                    mailbox,
+                    &mut clock,
+                    || driver.now_millis(),
+                    |duration| driver.wait(duration),
+                    CLOCK_CALIBRATION_WINDOW_MILLIS,
+                )?
+                .ok_or_else(|| pending("fresh INPUT unavailable; check live doctor"))?;
                 let project = if explicit {
                     root.clone()
                 } else {
                     super::next_default_project(&root, &sample.runtime)?
                 };
-                let connection = new_connection(window, &project, sample, driver)?;
+                let connection = new_connection(window, &project, sample, fresh)?;
                 (connection, project)
             }
         };
-        let channel = LiveChannel::new(&connection, &project, mailbox, driver);
+        let channel = LiveChannel::with_clock(&connection, &project, mailbox, driver, clock);
         let deadline = driver.now_millis() + input.timeout_ms;
         if binding {
             let entry = submit(&channel, driver, Operation::Bind, deadline, cancelled)?;
@@ -964,10 +986,9 @@ mod native {
         window: &WindowIdentity,
         project: &Path,
         sample: lychee_live::protocol::InputSample,
-        driver: &impl InputDriver,
+        fresh: bool,
     ) -> Result<Connection> {
-        if sample.schema != SCHEMA || !sample.fresh_at(driver.now_millis()) || sample.input_blocked
-        {
+        if sample.schema != SCHEMA || !fresh || sample.input_blocked {
             return Err(pending(
                 "fresh compatible INPUT required; check live doctor",
             ));
@@ -1709,5 +1730,201 @@ mod tests {
         let saved = read_journal(&project).unwrap();
         assert_eq!(saved.entries[&expired_ticket].state, IntentState::Expired);
         assert_eq!(saved.entries.len(), 3);
+    }
+
+    #[test]
+    fn perform_connected_calibrates_skewed_live_input_and_rejects_frozen_skewed_input() {
+        use lychee_live::{
+            desktop::{InputDriver, MockInputDriver},
+            doctor::{Discovery, Inventory, ProcessImage},
+            protocol::{
+                Bindings, Bootstrap, Diagnostic, InputSample, Mailbox, MailboxState, Operation,
+                Receipt, SCHEMA, SLOT_COUNT,
+            },
+        };
+
+        struct SkewedClient<'a> {
+            runtime: Token,
+            driver: &'a MockInputDriver,
+            start_host: u64,
+            skew_millis: i64,
+            live_ticking: bool,
+        }
+
+        impl Mailbox for SkewedClient<'_> {
+            fn input(&self) -> io::Result<Option<InputSample>> {
+                let now = self.driver.now_millis();
+                let ticks = if self.live_ticking {
+                    now.saturating_sub(self.start_host) / 200
+                } else {
+                    0
+                };
+                let write_host = self.start_host + ticks * 200;
+                Ok(Some(InputSample {
+                    schema: SCHEMA.into(),
+                    runtime: self.runtime.clone(),
+                    owner: String::new(),
+                    fence: 0,
+                    guid: "Player-1".into(),
+                    build: "1.60.1.71309".into(),
+                    next_slot: 1,
+                    next_challenge: token("a"),
+                    sample_millis: (i128::from(write_host) - i128::from(self.skew_millis)) as u64,
+                    input_blocked: false,
+                    escape_limit: 0,
+                    bindings: Bindings {
+                        wake: "ALT-CTRL-F12".into(),
+                        reload: "ALT-CTRL-F11".into(),
+                    },
+                    reason: String::new(),
+                    slot_reload_required: false,
+                    frame_sequence: Some((ticks as u32) + 1),
+                }))
+            }
+            fn receipt(&self, _: &Token, _: &Token) -> io::Result<Option<Receipt>> {
+                Ok(None)
+            }
+            fn bootstrap(&self) -> io::Result<Option<Bootstrap>> {
+                Ok(None)
+            }
+            fn state(&self) -> io::Result<Option<MailboxState>> {
+                Ok(Some(MailboxState {
+                    schema: SCHEMA.into(),
+                    release: lychee_live::delivery::VERSION.into(),
+                    runtime: self.runtime.clone(),
+                    owner: String::new(),
+                    fence: 0,
+                    guid: "Player-1".into(),
+                    build: "1.60.1.71309".into(),
+                    product: "wow_forever".into(),
+                    next_slot: 1,
+                    slots: SLOT_COUNT,
+                    inventory: SLOT_COUNT,
+                    in_combat: false,
+                    running: false,
+                    reload_required: false,
+                }))
+            }
+            fn errors(&self) -> io::Result<Vec<Diagnostic>> {
+                Ok(Vec::new())
+            }
+            fn events(&self) -> io::Result<Vec<Diagnostic>> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct NoopDiscovery;
+        impl Discovery for NoopDiscovery {
+            fn process_alive(&self, _: &WindowIdentity) -> io::Result<bool> {
+                Ok(true)
+            }
+            fn inventory(&self) -> io::Result<Inventory> {
+                unreachable!()
+            }
+            fn verify(&self, _: &WindowIdentity) -> io::Result<()> {
+                unreachable!()
+            }
+            fn image(&self, _: &WindowIdentity) -> io::Result<ProcessImage> {
+                unreachable!()
+            }
+            fn now_millis(&self) -> u64 {
+                10_000_000
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let installation = dir.path().join("_forever_");
+        std::fs::create_dir_all(&installation).unwrap();
+        std::fs::write(installation.join("Wow.exe"), b"").unwrap();
+        assert!(
+            doctor(DoctorInput {
+                installation: Some(installation.clone()),
+                project_connection: None,
+                fix: true,
+                probe_processes: false,
+            })
+            .unwrap()
+            .addon_repaired
+        );
+        let installation = installation.canonicalize().unwrap();
+
+        let window = WindowIdentity {
+            installation: installation.clone(),
+            executable: installation.join("Wow.exe"),
+            pid: 42,
+            creation_time: 100,
+            hwnd: 200,
+        };
+        let driver = MockInputDriver::new(window.clone(), 10_000_000);
+        // Frozen skewed client (1 hour behind GetTickCount64) must fail new_connection with Pending.
+        let frozen_client = SkewedClient {
+            runtime: token("7"),
+            driver: &driver,
+            start_host: 10_000_000,
+            skew_millis: 3_600_000,
+            live_ticking: false,
+        };
+        let err = match native::perform_connected(
+            TransactionInput {
+                window: WindowInput {
+                    installation: installation.clone(),
+                    pid: Some(42),
+                },
+                project_connection: Some(dir.path().join("frozen-project")),
+                timeout_ms: 5_000,
+            },
+            &window,
+            &frozen_client,
+            &NoopDiscovery,
+            &driver,
+            Operation::Run {
+                code: "return 1".into(),
+                budget: 30,
+            },
+            &|| false,
+        ) {
+            Ok(_) => panic!("frozen skewed INPUT must fail with Pending"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, ExitCode::Pending);
+
+        // Live skewed clients (both 1 hour behind and 5s ahead of GetTickCount64) calibrate and pass new_connection.
+        for (idx, skew) in [(8, 3_600_000_i64), (9, -5_000_i64)] {
+            let driver_live = MockInputDriver::new(window.clone(), 10_000_000);
+            let live_client = SkewedClient {
+                runtime: token(&idx.to_string()),
+                driver: &driver_live,
+                start_host: 10_000_000,
+                skew_millis: skew,
+                live_ticking: true,
+            };
+            let result = match native::perform_connected(
+                TransactionInput {
+                    window: WindowInput {
+                        installation: installation.clone(),
+                        pid: Some(42),
+                    },
+                    project_connection: Some(dir.path().join(format!("live-project-{idx}"))),
+                    timeout_ms: 5_000,
+                },
+                &window,
+                &live_client,
+                &NoopDiscovery,
+                &driver_live,
+                Operation::Run {
+                    code: "return 1".into(),
+                    budget: 30,
+                },
+                &|| true,
+            ) {
+                Ok(_) => panic!("cancelled submit must return Cancelled"),
+                Err(err) => err,
+            };
+            assert_eq!(
+                result.code,
+                ExitCode::Cancelled,
+                "live skewed INPUT (skew={skew}) should pass new_connection and reach submit cancellation"
+            );
+        }
     }
 }

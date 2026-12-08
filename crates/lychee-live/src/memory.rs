@@ -618,13 +618,13 @@ impl MemoryMailbox<'_> {
         Ok(value)
     }
 
-    fn read_field<T: DeserializeOwned>(
+    fn read_field_with_sequence<T: DeserializeOwned>(
         &self,
         bootstrap: bool,
         field: &str,
         kind: u8,
         cap: usize,
-    ) -> io::Result<Option<T>> {
+    ) -> io::Result<Option<(T, u32)>> {
         self.transaction(bootstrap, |reader, table, runtime, compatible| {
             if !bootstrap && !compatible && field != "state" {
                 return Err(invalid("mailbox schema or release incompatible"));
@@ -638,9 +638,21 @@ impl MemoryMailbox<'_> {
             } else {
                 runtime.as_str()
             };
-            let (payload, _) = frame_payload(&frame, kind, runtime, runtime, ticket, cap)?;
-            Ok(Some(serde_json::from_slice(payload)?))
+            let (payload, sequence) = frame_payload(&frame, kind, runtime, runtime, ticket, cap)?;
+            Ok(Some((serde_json::from_slice(payload)?, sequence)))
         })
+    }
+
+    fn read_field<T: DeserializeOwned>(
+        &self,
+        bootstrap: bool,
+        field: &str,
+        kind: u8,
+        cap: usize,
+    ) -> io::Result<Option<T>> {
+        Ok(self
+            .read_field_with_sequence(bootstrap, field, kind, cap)?
+            .map(|(value, _)| value))
     }
 }
 
@@ -690,7 +702,12 @@ fn diagnostic_ring(value: Option<serde_json::Value>) -> io::Result<Vec<Diagnosti
 
 impl Mailbox for MemoryMailbox<'_> {
     fn input(&self) -> io::Result<Option<InputSample>> {
-        self.read_field(false, "input", 5, 2048)
+        Ok(self
+            .read_field_with_sequence::<InputSample>(false, "input", 5, 2048)?
+            .map(|(mut sample, sequence)| {
+                sample.frame_sequence = Some(sequence);
+                sample
+            }))
     }
 
     fn receipt(&self, runtime: &Token, ticket: &Token) -> io::Result<Option<Receipt>> {

@@ -7,11 +7,12 @@ use crate::{
     journal::{IntentState, Journal, JournalEntry, PublishedSlot},
     pending,
     protocol::{
-        AllowedKeyAction, Binding, Connection, InputSample, MAX_FENCE, Mailbox, Operation, Receipt,
-        ReceiptState, Request, SCHEMA, SLOT_COUNT, SlotEnvelope, Token,
+        AllowedKeyAction, Binding, Connection, InputClock, InputSample, MAX_FENCE, Mailbox,
+        Operation, Receipt, ReceiptState, Request, SCHEMA, SLOT_COUNT, SlotEnvelope, Token,
+        observe_fresh_input,
     },
 };
-use std::{io, path::Path, time::Duration};
+use std::{io, path::Path, sync::Mutex, time::Duration};
 
 /// Borrow the original connection and the independent read-only and input adapters.
 pub struct LiveChannel<'a, D> {
@@ -19,6 +20,7 @@ pub struct LiveChannel<'a, D> {
     project_connection: &'a Path,
     mailbox: &'a dyn Mailbox,
     input: &'a D,
+    clock: Mutex<InputClock>,
 }
 
 /// The capability created by one durable, published slot.
@@ -70,12 +72,43 @@ impl<D: InputDriver> LiveChannel<'_, D> {
         mailbox: &'a dyn Mailbox,
         input: &'a D,
     ) -> LiveChannel<'a, D> {
+        Self::with_clock(
+            connection,
+            project_connection,
+            mailbox,
+            input,
+            InputClock::new(),
+        )
+    }
+
+    pub fn with_clock<'a>(
+        connection: &'a Connection,
+        project_connection: &'a Path,
+        mailbox: &'a dyn Mailbox,
+        input: &'a D,
+        clock: InputClock,
+    ) -> LiveChannel<'a, D> {
         LiveChannel {
             connection,
             project_connection,
             mailbox,
             input,
+            clock: Mutex::new(clock),
         }
+    }
+
+    fn observe_input(&self, sample: &InputSample, now: u64) -> bool {
+        self.clock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .observe(sample, now)
+    }
+
+    fn is_input_fresh(&self, sample: &InputSample, now: u64) -> bool {
+        self.clock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_fresh(sample, now)
     }
 
     /// Send at most one chord. Call resume with the same ticket to retrieve the receipt.
@@ -223,7 +256,21 @@ impl<D: InputDriver> LiveChannel<'_, D> {
             return Ok(entry);
         }
         let readback_error;
-        let reason = match readback(self.connection, &entry, self.mailbox, self.input) {
+        let readback_result = {
+            let mut clock = self
+                .clock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            readback_with_clock(
+                self.connection,
+                &entry,
+                self.mailbox,
+                self.input,
+                &mut clock,
+                0,
+            )
+        };
+        let reason = match readback_result {
             Err(error) if self.input.now_millis() >= entry.deadline_millis => {
                 readback_error = format!("original deadline elapsed; receipt unavailable: {error}");
                 &readback_error
@@ -357,7 +404,7 @@ impl<D: InputDriver> LiveChannel<'_, D> {
         if now >= request.deadline_millis {
             return Err(pending("original deadline elapsed before input"));
         }
-        if !current.fresh_at(now) {
+        if !self.is_input_fresh(&current, now) {
             return Err(pending("INPUT stale before input"));
         }
         Ok(())
@@ -392,7 +439,7 @@ impl<D: InputDriver> LiveChannel<'_, D> {
         {
             return Err(invalid("INPUT does not authorize the next v2 slot"));
         }
-        if !sample.fresh_at(self.input.now_millis()) || sample.input_blocked {
+        if !self.observe_input(&sample, self.input.now_millis()) || sample.input_blocked {
             return Err(pending("INPUT stale or blocked"));
         }
         Ok(sample)
@@ -416,6 +463,24 @@ pub fn readback(
     entry: &JournalEntry,
     mailbox: &dyn Mailbox,
     input: &impl InputDriver,
+) -> io::Result<Option<Readback>> {
+    let mut clock = InputClock::new();
+    readback_with_clock(connection, entry, mailbox, input, &mut clock, 0)
+}
+
+/// Look up a receipt or verify a reload's replacement runtime using a shared
+/// [`InputClock`] and an optional bounded liveness calibration window.
+///
+/// # Errors
+///
+/// Returns an error if the bound window or the mailbox evidence cannot be validated.
+pub fn readback_with_clock(
+    connection: &Connection,
+    entry: &JournalEntry,
+    mailbox: &dyn Mailbox,
+    input: &impl InputDriver,
+    clock: &mut InputClock,
+    max_wait_millis: u64,
 ) -> io::Result<Option<Readback>> {
     input.verify(&connection.window)?;
     let receipt = mailbox.receipt(&connection.runtime, &entry.ticket)?;
@@ -448,8 +513,14 @@ pub fn readback(
     if entry.is_reload()
         && accepted
         && input.now_millis() < entry.deadline_millis
-        && let Some(runtime) =
-            replacement_runtime(connection, entry.deadline_millis, mailbox, input)?
+        && let Some(runtime) = replacement_runtime(
+            connection,
+            entry.deadline_millis,
+            mailbox,
+            input,
+            clock,
+            max_wait_millis,
+        )?
     {
         return Ok(Some(Readback::RuntimeReplaced(runtime)));
     }
@@ -461,6 +532,8 @@ fn replacement_runtime(
     deadline: u64,
     mailbox: &dyn Mailbox,
     input: &impl InputDriver,
+    clock: &mut InputClock,
+    max_wait_millis: u64,
 ) -> io::Result<Option<Token>> {
     let Some(current) = mailbox.state()? else {
         return Ok(None);
@@ -474,13 +547,21 @@ fn replacement_runtime(
     {
         return Ok(None);
     }
-    let Some(sample) = mailbox.input()? else {
+    let budget = max_wait_millis.min(deadline.saturating_sub(input.now_millis()));
+    let Some((sample, fresh)) = observe_fresh_input(
+        mailbox,
+        clock,
+        || input.now_millis(),
+        |duration| input.wait(duration),
+        budget,
+    )?
+    else {
         return Ok(None);
     };
     input.verify(&connection.window)?;
     let now = input.now_millis();
     Ok((now < deadline
-        && sample.fresh_at(now)
+        && fresh
         && sample.schema == SCHEMA
         && sample.runtime == current.runtime
         && sample.guid == current.guid
