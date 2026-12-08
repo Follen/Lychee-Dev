@@ -576,6 +576,43 @@ try {
                 Find = "    /\ readbackCandidates[o] = `"unique`""
                 Repl = "    /\ readbackCandidates[o] \in {`"unique`", `"ambiguous`"}"
                 Expect = "AmbiguousReadbackNeverVerifies"
+            },
+            @{
+                Name = "LiveInputClockFreshness"
+                Desc = "calibrate offset from current hostNow instead of obsLastSeenHost (overestimates write time)"
+                Find = "            candidate == obsLastSeenHost - clientSample"
+                Repl = "            candidate == hostNow - clientSample"
+                Expect = "OffsetNeverOverestimatesWriteTime"
+            },
+            @{
+                Name = "LiveInputClockFreshness"
+                Desc = "accept newly advanced frame across a host poll stall exceeding MaxAge"
+                Find = "                /\ (hostNow - obsLastSeenHost) <= MaxAge"
+                Repl = "                /\ TRUE"
+                ExtraFind = "            freshNow == IF nextCal`n                        THEN FreshWithOffset(clientSample, hostNow, nextOff)`n                        ELSE DirectFresh(clientSample, hostNow)"
+                ExtraRepl = "            freshNow == IF canCalibrate THEN TRUE`n                        ELSE IF nextCal`n                        THEN FreshWithOffset(clientSample, hostNow, nextOff)`n                        ELSE DirectFresh(clientSample, hostNow)"
+                Expect = "StaleSampleNeverAccepted"
+            },
+            @{
+                Name = "LiveInputClockFreshness"
+                Desc = "calibrate on unchanged frozen frame without requiring advance"
+                Find = "        /\ acceptedFresh' = IF hasCalibrated`n                            THEN FreshWithOffset(clientSample, hostNow, calibratedOffset)`n                            ELSE DirectFresh(clientSample, hostNow)"
+                Repl = "        /\ acceptedFresh' = TRUE"
+                Expect = "StaleSampleNeverAccepted"
+            },
+            @{
+                Name = "LiveInputClockFreshness"
+                Desc = "retain prior runtime calibration across runtime switch"
+                Find = "        /\ hasCalibrated' = FALSE`n        /\ calibratedOffset' = 0`n        /\ calibratedRuntime' = `"none`"`n        /\ acceptedFresh' = DirectFresh(clientSample, hostNow)"
+                Repl = "        /\ hasCalibrated' = hasCalibrated`n        /\ calibratedOffset' = calibratedOffset`n        /\ calibratedRuntime' = calibratedRuntime`n        /\ acceptedFresh' = DirectFresh(clientSample, hostNow)"
+                Expect = "RuntimeSwitchClearsCalibration"
+            },
+            @{
+                Name = "LiveInputClockFreshness"
+                Desc = "accept regressed client timestamp instead of failing closed"
+                Find = "        LET acceptOnRegress == FALSE IN"
+                Repl = "        LET acceptOnRegress == TRUE IN"
+                Expect = "RegressedFrameNeverAccepted"
             }
         )
 

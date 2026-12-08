@@ -4,7 +4,7 @@ use crate::invalid;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fmt, io, path::PathBuf};
+use std::{fmt, io, path::PathBuf, time::Duration};
 
 pub const SCHEMA: &str = "Lycheedev mailbox protocol v2";
 pub const SLOT_COUNT: u16 = 128;
@@ -111,6 +111,15 @@ impl Bindings {
     }
 }
 
+/// Maximum age of an INPUT sample relative to host time once aligned or calibrated.
+pub const MAX_INPUT_AGE_MILLIS: u64 = 500;
+/// Maximum ahead-of-host clock tolerance before calibration is required.
+pub const MAX_INPUT_AHEAD_MILLIS: u64 = 100;
+/// Bounded window for proving INPUT liveness when client and host clocks are skewed.
+pub const CLOCK_CALIBRATION_WINDOW_MILLIS: u64 = 1_000;
+/// Poll cadence during bounded clock-skew liveness calibration.
+pub const CLOCK_CALIBRATION_POLL_MILLIS: u64 = 50;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct InputSample {
@@ -129,13 +138,169 @@ pub struct InputSample {
     pub reason: String,
     #[serde(default)]
     pub slot_reload_required: bool,
+    /// Monotonic LYCMEM06 header sequence populated by memory readers.
+    #[serde(skip)]
+    pub frame_sequence: Option<u32>,
 }
 
 impl InputSample {
     pub fn fresh_at(&self, now: u64) -> bool {
-        now.saturating_sub(self.sample_millis) <= 500
-            && self.sample_millis.saturating_sub(now) <= 100
+        self.fresh_at_with_offset(now, 0)
     }
+
+    pub fn fresh_at_with_offset(&self, now: u64, offset_millis: i128) -> bool {
+        let Some(adjusted) = i128::from(self.sample_millis).checked_add(offset_millis) else {
+            return false;
+        };
+        let age = i128::from(now) - adjusted;
+        age <= i128::from(MAX_INPUT_AGE_MILLIS) && age >= -i128::from(MAX_INPUT_AHEAD_MILLIS)
+    }
+}
+
+/// Per-runtime INPUT freshness tracker that tolerates arbitrary constant offsets
+/// between WoW's `GetTime()` clock and the host's `GetTickCount64()` clock by
+/// calibrating a conservative lower bound on `host_write_time - sample_millis`
+/// whenever a live strictly-advancing INPUT frame is observed within 500 ms.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputClock {
+    runtime: Option<Token>,
+    last_sample_millis: Option<u64>,
+    last_frame_sequence: Option<u32>,
+    last_seen_host_millis: Option<u64>,
+    calibrated_offset_millis: Option<i128>,
+}
+
+impl InputClock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn calibrated_offset_millis(&self) -> Option<i128> {
+        self.calibrated_offset_millis
+    }
+
+    pub fn is_fresh(&self, sample: &InputSample, now: u64) -> bool {
+        if self.runtime.as_ref() == Some(&sample.runtime)
+            && let Some(offset) = self.calibrated_offset_millis
+        {
+            return sample.fresh_at_with_offset(now, offset);
+        }
+        sample.fresh_at(now)
+    }
+
+    pub fn observe(&mut self, sample: &InputSample, now: u64) -> bool {
+        if self.runtime.as_ref() != Some(&sample.runtime) {
+            self.runtime = Some(sample.runtime.clone());
+            self.last_sample_millis = Some(sample.sample_millis);
+            self.last_frame_sequence = sample.frame_sequence;
+            self.last_seen_host_millis = Some(now);
+            self.calibrated_offset_millis = None;
+            return sample.fresh_at(now);
+        }
+
+        let prev_ms = self.last_sample_millis.unwrap_or(sample.sample_millis);
+        let prev_seq = self.last_frame_sequence;
+        let prev_host = self.last_seen_host_millis.unwrap_or(now);
+
+        let seq_regressed = prev_seq
+            .zip(sample.frame_sequence)
+            .is_some_and(|(prev, curr)| curr < prev);
+        if sample.sample_millis < prev_ms || seq_regressed {
+            self.last_sample_millis = Some(sample.sample_millis);
+            self.last_frame_sequence = sample.frame_sequence;
+            self.last_seen_host_millis = Some(now);
+            self.calibrated_offset_millis = None;
+            return false;
+        }
+
+        if sample.sample_millis == prev_ms {
+            if sample.frame_sequence != prev_seq {
+                self.last_frame_sequence = sample.frame_sequence;
+            }
+            self.last_seen_host_millis = Some(prev_host.max(now));
+            return self.is_fresh(sample, now);
+        }
+
+        let seq_advanced = prev_seq
+            .zip(sample.frame_sequence)
+            .is_none_or(|(prev, curr)| curr > prev);
+        if seq_advanced
+            && now >= prev_host
+            && now - prev_host <= MAX_INPUT_AGE_MILLIS
+            && (self.calibrated_offset_millis.is_some() || !sample.fresh_at(now))
+        {
+            let candidate = i128::from(prev_host) - i128::from(sample.sample_millis);
+            let updated = match self.calibrated_offset_millis {
+                Some(existing) if sample.fresh_at_with_offset(now, existing) => {
+                    existing.max(candidate)
+                }
+                _ => candidate,
+            };
+            self.calibrated_offset_millis = Some(updated);
+        }
+
+        self.last_sample_millis = Some(sample.sample_millis);
+        self.last_frame_sequence = sample.frame_sequence;
+        self.last_seen_host_millis = Some(now);
+        self.is_fresh(sample, now)
+    }
+}
+
+/// Read the mailbox INPUT record, falling back to a bounded liveness probe when
+/// an otherwise healthy sample is skewed relative to the host clock.
+pub fn observe_fresh_input<Now, Wait>(
+    mailbox: &dyn Mailbox,
+    clock: &mut InputClock,
+    mut now_millis: Now,
+    mut wait: Wait,
+    max_wait_millis: u64,
+) -> io::Result<Option<(InputSample, bool)>>
+where
+    Now: FnMut() -> u64,
+    Wait: FnMut(Duration),
+{
+    let Some(mut sample) = mailbox.input()? else {
+        return Ok(None);
+    };
+    let start = now_millis();
+    if clock.observe(&sample, start) {
+        return Ok(Some((sample, true)));
+    }
+    if sample.schema != SCHEMA
+        || sample.input_blocked
+        || sample.slot_reload_required
+        || sample.escape_limit != 0
+        || max_wait_millis == 0
+    {
+        return Ok(Some((sample, false)));
+    }
+    let max_polls = max_wait_millis
+        .div_ceil(CLOCK_CALIBRATION_POLL_MILLIS)
+        .max(1);
+    for _ in 0..max_polls {
+        let elapsed = now_millis().saturating_sub(start);
+        if elapsed >= max_wait_millis {
+            break;
+        }
+        let step = CLOCK_CALIBRATION_POLL_MILLIS.min(max_wait_millis - elapsed);
+        wait(Duration::from_millis(step));
+        let Some(next) = mailbox.input()? else {
+            return Ok(None);
+        };
+        sample = next;
+        let now = now_millis();
+        if clock.observe(&sample, now) {
+            return Ok(Some((sample, true)));
+        }
+        if sample.schema != SCHEMA
+            || sample.input_blocked
+            || sample.slot_reload_required
+            || sample.escape_limit != 0
+        {
+            return Ok(Some((sample, false)));
+        }
+    }
+    Ok(Some((sample, false)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

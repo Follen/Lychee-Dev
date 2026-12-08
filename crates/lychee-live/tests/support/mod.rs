@@ -39,6 +39,7 @@ pub fn sample() -> InputSample {
         bindings: bindings(),
         reason: String::new(),
         slot_reload_required: false,
+        frame_sequence: Some(1),
     }
 }
 
@@ -243,7 +244,13 @@ impl Fixture {
         let schema = self.text(SCHEMA.as_bytes());
         let release = self.text(VERSION.as_bytes());
         let runtime_text = self.text(runtime.as_str().as_bytes());
-        let input = self.text(&frame(runtime, None, 5, 1, input));
+        let input = self.text(&frame(
+            runtime,
+            None,
+            5,
+            input.frame_sequence.unwrap_or(1),
+            input,
+        ));
         let state = self.text(&frame(runtime, None, 1, 1, state));
         let error = Diagnostic {
             sequence: 1,

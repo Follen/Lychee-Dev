@@ -1399,3 +1399,213 @@ fn doctor_fix_upgrades_outdated_addon_while_preserving_active_connection_and_slo
     );
     assert_eq!(fs::read(env.payload(1)).unwrap(), expected_slot1);
 }
+
+#[test]
+fn doctor_calibrates_skewed_live_input_and_reports_detail_for_frozen_input() {
+    use lychee_live::memory::MemoryReader;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    struct DynamicMemory {
+        host_now: Arc<AtomicU64>,
+        skew_millis: i64,
+        live_ticking: bool,
+        start_host: u64,
+    }
+
+    impl DynamicMemory {
+        fn snapshot(&self) -> Fixture {
+            let now = self.host_now.load(Ordering::Relaxed);
+            let ticks = if self.live_ticking {
+                (now.saturating_sub(self.start_host)) / 200
+            } else {
+                0
+            };
+            let write_host = self.start_host + ticks * 200;
+            let mut input = sample();
+            input.frame_sequence = Some((ticks as u32) + 1);
+            input.sample_millis = (i128::from(write_host) - i128::from(self.skew_millis)) as u64;
+            let mut fixture = Fixture::new();
+            fixture.mailbox(ROOT, &input, &state(false), None);
+            fixture
+        }
+    }
+
+    impl MemoryReader for DynamicMemory {
+        fn read(&self, address: u64, out: &mut [u8]) -> io::Result<usize> {
+            self.snapshot().memory.read(address, out)
+        }
+    }
+
+    struct SkewDiscovery {
+        window: WindowIdentity,
+        host_now: Arc<AtomicU64>,
+        skew_millis: i64,
+        live_ticking: bool,
+        start_host: u64,
+    }
+
+    impl Discovery for SkewDiscovery {
+        fn inventory(&self) -> io::Result<Inventory> {
+            Ok(Inventory {
+                installations: vec![self.window.installation.clone()],
+                windows: vec![self.window.clone()],
+            })
+        }
+        fn verify(&self, target: &WindowIdentity) -> io::Result<()> {
+            (target == &self.window)
+                .then_some(())
+                .ok_or_else(|| io::Error::other("window mismatch"))
+        }
+        fn process_alive(&self, target: &WindowIdentity) -> io::Result<bool> {
+            Ok(target == &self.window)
+        }
+        fn image(&self, _target: &WindowIdentity) -> io::Result<ProcessImage> {
+            Ok(ProcessImage {
+                memory: Box::new(DynamicMemory {
+                    host_now: Arc::clone(&self.host_now),
+                    skew_millis: self.skew_millis,
+                    live_ticking: self.live_ticking,
+                    start_host: self.start_host,
+                }),
+                base: BASE,
+                size: IMAGE_SIZE,
+            })
+        }
+        fn now_millis(&self) -> u64 {
+            self.host_now.load(Ordering::Relaxed)
+        }
+        fn wait(&self, duration: Duration) {
+            self.host_now
+                .fetch_add(duration.as_millis() as u64, Ordering::Relaxed);
+        }
+    }
+
+    let env = Environment::new();
+    env.install();
+
+    // Case 1: Live WoW client whose GetTime() is 1 hour behind GetTickCount64 (post-sleep skew).
+    let live_discovery = SkewDiscovery {
+        window: env.discovery.window.clone(),
+        host_now: Arc::new(AtomicU64::new(10_000_000)),
+        skew_millis: 3_600_000,
+        live_ticking: true,
+        start_host: 10_000_000,
+    };
+    let live_report = doctor(&live_discovery, &env.request(false));
+    let live_input = live_report
+        .checks
+        .iter()
+        .find(|c| c.check == "input")
+        .expect("input check");
+    assert_eq!(live_input.severity, Severity::Ok, "{live_input:?}");
+    assert!(
+        live_input.detail.contains("clock offset") && live_input.detail.contains("calibrated"),
+        "expected calibrated clock offset detail, got: {:?}",
+        live_input.detail
+    );
+
+    // Case 2: Frozen WoW client with skewed clock — must warn with non-empty diagnostic detail.
+    let frozen_discovery = SkewDiscovery {
+        window: env.discovery.window.clone(),
+        host_now: Arc::new(AtomicU64::new(10_000_000)),
+        skew_millis: 3_600_000,
+        live_ticking: false,
+        start_host: 10_000_000,
+    };
+    let frozen_report = doctor(&frozen_discovery, &env.request(false));
+    let frozen_input = frozen_report
+        .checks
+        .iter()
+        .find(|c| c.check == "input")
+        .expect("input check");
+    assert_eq!(frozen_input.severity, Severity::Warn, "{frozen_input:?}");
+    assert_eq!(frozen_input.action_code, "input_not_ready");
+    assert!(
+        !frozen_input.detail.is_empty()
+            && frozen_input.detail.contains("INPUT stale")
+            && frozen_input.detail.contains("sampleMillis=6400000"),
+        "expected non-empty stale detail, got: {:?}",
+        frozen_input.detail
+    );
+}
+
+#[test]
+fn skewed_clock_input_calibrates_submits_and_still_rejects_frozen_aging() {
+    struct SkewedMailbox<'a> {
+        clock: &'a MockInputDriver,
+        start_host: u64,
+        skew_millis: i64,
+        frozen: Cell<bool>,
+    }
+
+    impl Mailbox for SkewedMailbox<'_> {
+        fn input(&self) -> io::Result<Option<InputSample>> {
+            let now = self.clock.now_millis();
+            let ticks = if self.frozen.get() {
+                0
+            } else {
+                now.saturating_sub(self.start_host) / 200
+            };
+            let write_host = self.start_host + ticks * 200;
+            let mut s = sample();
+            s.frame_sequence = Some((ticks as u32) + 1);
+            s.sample_millis = (i128::from(write_host) - i128::from(self.skew_millis)) as u64;
+            Ok(Some(s))
+        }
+        fn receipt(&self, _: &Token, _: &Token) -> io::Result<Option<Receipt>> {
+            Ok(None)
+        }
+        fn bootstrap(&self) -> io::Result<Option<Bootstrap>> {
+            Ok(None)
+        }
+        fn state(&self) -> io::Result<Option<MailboxState>> {
+            Ok(Some(state(false)))
+        }
+        fn errors(&self) -> io::Result<Vec<Diagnostic>> {
+            Ok(Vec::new())
+        }
+        fn events(&self) -> io::Result<Vec<Diagnostic>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let env = Environment::new();
+    env.install();
+    // Advance host clock to 10_000_000 ms while client clock sits 1 hour behind (or 5s ahead).
+    env.input.wait(Duration::from_millis(9_999_000));
+    let start = env.input.now_millis();
+    let live_box = SkewedMailbox {
+        clock: &env.input,
+        start_host: start,
+        skew_millis: 3_600_000,
+        frozen: Cell::new(false),
+    };
+    let submitted = env
+        .channel(&live_box)
+        .submit(&run(21, start + 3_000), &|| false)
+        .unwrap();
+    assert_eq!(submitted.state, IntentState::Submitted);
+    assert!(!env.input.events().is_empty());
+
+    // Frozen skewed mailbox never advances and must time out as NotSent without sending keys.
+    let env2 = Environment::new();
+    env2.install();
+    env2.input.wait(Duration::from_millis(9_999_000));
+    let start2 = env2.input.now_millis();
+    let frozen_box = SkewedMailbox {
+        clock: &env2.input,
+        start_host: start2,
+        skew_millis: 3_600_000,
+        frozen: Cell::new(true),
+    };
+    let rejected = env2
+        .channel(&frozen_box)
+        .submit(&run(22, start2 + 1_000), &|| false)
+        .unwrap();
+    assert_eq!(rejected.state, IntentState::NotSent);
+    assert_eq!(rejected.not_sent_code, Some(NotSentCode::Pending));
+    assert!(env2.input.events().is_empty());
+}

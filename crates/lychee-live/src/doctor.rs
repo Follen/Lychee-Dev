@@ -6,7 +6,8 @@ use crate::{
     journal::{IntentState, Journal, JournalEntry, read_json},
     memory::{MemoryReader, ScanEvidence, locate_mailbox},
     protocol::{
-        AllowedKeyAction, Connection, Diagnostic, SCHEMA, SLOT_COUNT, Token, WindowIdentity,
+        AllowedKeyAction, CLOCK_CALIBRATION_WINDOW_MILLIS, Connection, Diagnostic, InputClock,
+        SCHEMA, SLOT_COUNT, Token, WindowIdentity, observe_fresh_input,
     },
 };
 use schemars::JsonSchema;
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -103,6 +105,9 @@ pub trait Discovery {
     fn process_alive(&self, target: &WindowIdentity) -> io::Result<bool>;
     fn image(&self, target: &WindowIdentity) -> io::Result<ProcessImage>;
     fn now_millis(&self) -> u64;
+    fn wait(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
 
     /// Whether this discovery can observe running clients at all. A disk-only
     /// discovery skips window and mailbox checks instead of reporting them as
@@ -712,9 +717,16 @@ fn inspect_window(
         ),
         Err(error) => checks.unavailable("protocol", error.to_string()),
     }
-    let input = mailbox.input();
+    let mut clock = InputClock::new();
+    let input = observe_fresh_input(
+        &mailbox,
+        &mut clock,
+        || discovery.now_millis(),
+        |duration| discovery.wait(duration),
+        CLOCK_CALIBRATION_WINDOW_MILLIS,
+    );
     match &input {
-        Ok(Some(sample)) if sample.bindings.resolve(AllowedKeyAction::Wake).is_ok() => {
+        Ok(Some((sample, _))) if sample.bindings.resolve(AllowedKeyAction::Wake).is_ok() => {
             checks.ok("bindings", "effective wake and reload bindings valid")
         }
         Ok(_) => checks.user(
@@ -726,32 +738,53 @@ fn inspect_window(
         Err(error) => checks.unavailable("bindings", error.to_string()),
     }
     match input {
-        Ok(Some(sample)) if sample.reason == "input_combat_lockdown" => checks.user(
+        Ok(Some((sample, _))) if sample.reason == "input_combat_lockdown" => checks.user(
             "input",
             "in_combat",
             "input blocked by combat",
             "Leave combat before sending input.",
         ),
-        Ok(Some(sample)) if sample.slot_reload_required => checks.user(
+        Ok(Some((sample, _))) if sample.slot_reload_required => checks.user(
             "input",
             "manual_reload_required",
             "client enabled managed slots",
             "Run /reload once to activate those slots.",
         ),
-        Ok(Some(sample))
-            if sample.fresh_at(discovery.now_millis())
-                && !sample.input_blocked
-                && sample.escape_limit == 0 =>
-        {
-            checks.ok("input", "fresh INPUT permits zero-Esc input")
+        Ok(Some((sample, true))) if !sample.input_blocked && sample.escape_limit == 0 => {
+            if let Some(offset) = clock.calibrated_offset_millis() {
+                checks.ok(
+                    "input",
+                    format!(
+                        "fresh INPUT permits zero-Esc input (clock offset {offset:+}ms calibrated)"
+                    ),
+                )
+            } else {
+                checks.ok("input", "fresh INPUT permits zero-Esc input")
+            }
         }
-        Ok(Some(sample)) => {
+        Ok(Some((sample, fresh))) => {
+            let detail = if !sample.reason.is_empty() {
+                sample.reason
+            } else if sample.escape_limit != 0 {
+                format!("INPUT escapeLimit={} (expected 0)", sample.escape_limit)
+            } else if sample.input_blocked {
+                "INPUT blocked without a specific reason".to_owned()
+            } else if !fresh {
+                let host = discovery.now_millis();
+                let delta = i128::from(host) - i128::from(sample.sample_millis);
+                format!(
+                    "INPUT stale (sampleMillis={}, hostMillis={}, delta={delta:+}ms; did not advance within {}ms)",
+                    sample.sample_millis, host, CLOCK_CALIBRATION_WINDOW_MILLIS
+                )
+            } else {
+                "INPUT not ready".to_owned()
+            };
             checks.add(
                 "input",
                 Severity::Warn,
                 Owner::EnvBlocker,
                 "input_not_ready",
-                sample.reason,
+                detail,
             );
         }
         Ok(None) => checks.unavailable("input", "INPUT unavailable"),
