@@ -18,14 +18,14 @@ The highest-cost bugs in `emulate` are ordering and crash-recovery races across 
    - `NoAckWithoutCommit`: The host never acknowledges a request before its journal commit lands (prevents lost writes after crash).
    - `StaleRevisionRejected`: A request whose `if_revision` does not match the current committed revision is rejected as a conflict (prevents lost updates between GUI panel and CLI `apply`).
    - `HotReloadAtomicSwap`: A failed Lua/XML hot reload keeps the prior VM generation intact; old-generation handles cannot mutate a newer generation.
-   - `ScreenshotManifestNeverTorn`: A published screenshot manifest always references committed PNG bytes at the matching revision (prevents readers observing a new manifest pointing at stale or partial PNG bytes).
+   - `ScreenshotManifestNeverTorn`: Any pre-existing manifest at a reused output path is removed before PNG replacement, and a published manifest always references committed PNG bytes at the exact same revision (`manifestRev > 0 => pngRev = manifestRev`).
 2. **`CacheLifecycleGC` (`formal/CacheLifecycleGC.tla`, `formal/CacheLifecycleGC.cfg`)**
    - `StateNeverTouched`: `cache clean --scope emulate` and `cache clean --scope all` clear `cache/emulate` and never modify or delete durable `state/emulate` journals or SavedVariables.
    - `CleanAllClearsManagedCache`: `cache clean --scope all` clears every managed cache class including `emulate_cache`.
 
 ## Bounds and Scope (Honest Limits)
 
-- `EmulateSession.cfg` exhaustively checks `MaxRev = 2`, `MaxGen = 2`, 2 request IDs (`r1`, `r2`), 2 payloads (`pA`, `pB`), and 2 host identity tokens (`h1`, `h2`) (21,433 states generated, 2,692 distinct states).
+- `EmulateSession.cfg` exhaustively checks `MaxRev = 2`, `MaxGen = 2`, 2 request IDs (`r1`, `r2`), 2 payloads (`pA`, `pB`), and 2 host identity tokens (`h1`, `h2`) (20,281 states generated, 2,564 distinct states).
 - `CacheLifecycleGC.cfg` exhaustively checks `MaxReaders = 2` across snapshots, shared CDN blobs, `dbd`, `emulate_cache`, `validation_exports`, and `state/{live/hash,publish,emulate}` (157,265 states generated, 30,440 distinct states).
 - Passing TLC proves the modeled state machine invariants hold within these bounds; it does not prove OS filesystem atomicity bugs, D3D11 driver bugs, or WoW client C++ behavior.
 
@@ -39,7 +39,7 @@ Check this skill whenever any of the following files change:
 - `crates/lychee-cli/src/cache.rs` (`Scope::Emulate` and `Scope::All` cleanup)
 - `crates/lychee-core/src/path.rs` (`default_emulate_cache_dir`, `default_emulate_state_dir`, `ensure_disjoint_roots`)
 
-Last verified sync commit: `176e31ca` (advance this SHA only after confirming the models still describe the code at a new commit).
+Last verified sync commit: `8227a119` (advance this SHA only after confirming the models still describe the code at a new commit).
 
 ## How to Run
 
@@ -49,7 +49,7 @@ Ensure Java (`java` on `PATH`, e.g., JDK 17/21) and `%LOCALAPPDATA%\lycheedev\to
 pwsh -NoProfile -File scripts/verify-formal.ps1
 ```
 
-Expected result: all 14 TLA+ specifications pass and all 83 negative mutation proofs (`#1`–`#83`, including `#78` for `CacheLifecycleGC` `delete_emulate` and `#79`–`#83` for `EmulateSession`) report `[MUT-RED OK]`.
+Expected result: all 14 TLA+ specifications pass and all 84 negative mutation proofs (`#1`–`#84`, including `#78` for `CacheLifecycleGC` `delete_emulate` and `#79`–`#84` for `EmulateSession`) report `[MUT-RED OK]`.
 
 ## Reading Results with `/statechart`
 
