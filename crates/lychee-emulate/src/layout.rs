@@ -247,6 +247,12 @@ pub struct FrameNode {
     pub cooldown_start: f64,
     pub cooldown_duration: f64,
     pub cooldown_reverse: bool,
+
+    // Active AnimationGroup runtime transforms (reset cleanly on Stop/Finish)
+    pub anim_alpha: f32,
+    pub anim_offset: [f32; 2],
+    pub anim_scale: [f32; 2],
+    pub anim_rotation: f32,
 }
 
 impl FrameNode {
@@ -333,6 +339,11 @@ impl FrameNode {
             cooldown_start: 0.0,
             cooldown_duration: 0.0,
             cooldown_reverse: false,
+
+            anim_alpha: 1.0,
+            anim_offset: [0.0, 0.0],
+            anim_scale: [1.0, 1.0],
+            anim_rotation: 0.0,
         }
     }
 
@@ -429,7 +440,7 @@ pub fn effective_alpha(nodes: &BTreeMap<u64, FrameNode>, id: u64) -> f32 {
         let Some(node) = nodes.get(&nid) else {
             break;
         };
-        alpha *= node.alpha.clamp(0.0, 1.0);
+        alpha *= (node.alpha * node.anim_alpha).clamp(0.0, 1.0);
         cur = node.parent;
     }
     alpha
@@ -732,6 +743,22 @@ fn resolve_wow_rect(
         rect.bottom += parent.vertical_scroll;
     }
 
+    // Apply active AnimationGroup translation & scale transforms around node center.
+    if node.anim_offset[0] != 0.0 || node.anim_offset[1] != 0.0 {
+        rect.left += node.anim_offset[0];
+        rect.bottom += node.anim_offset[1];
+    }
+    if (node.anim_scale[0] - 1.0).abs() > 1e-5 || (node.anim_scale[1] - 1.0).abs() > 1e-5 {
+        let cx = rect.left + rect.width * 0.5;
+        let cy = rect.bottom + rect.height * 0.5;
+        let nw = (rect.width * node.anim_scale[0]).max(0.0);
+        let nh = (rect.height * node.anim_scale[1]).max(0.0);
+        rect.left = cx - nw * 0.5;
+        rect.bottom = cy - nh * 0.5;
+        rect.width = nw;
+        rect.height = nh;
+    }
+
     visiting.pop();
     cache.insert(id, rect);
     rect
@@ -940,7 +967,7 @@ pub fn build_frame_scene(
                         cr.scissor_rect,
                         tex_srv_id,
                         region.tex_coords,
-                        region.rotation,
+                        region.rotation + region.anim_rotation,
                         region.address_mode,
                         region.desaturated,
                     );

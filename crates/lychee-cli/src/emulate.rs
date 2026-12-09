@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
 #[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 #[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,6 +15,7 @@ use lychee_core::{
     EvidenceKind, ExitCode, default_emulate_cache_dir, default_emulate_state_dir,
     detected_game_roots, display_path, resolve_channel,
 };
+use lychee_emulate::ports::{AtlasEntry, CVarMetaRecord, DataLookup, DataProvider};
 #[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
 use lychee_emulate::{EventRecord, FrameSummary, WorldState};
 use lychee_emulate::{
@@ -634,32 +636,389 @@ fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
     })
 }
 
-fn build_session_from_args(
-    addons: &[PathBuf],
-    toc: Option<&Path>,
-    channel: &str,
-    viewport_str: &str,
+struct ProjectedClientTables {
+    global_colors: Option<HashMap<String, u32>>,
+    global_strings: Option<HashMap<String, Arc<str>>>,
+    atlas: Option<lychee_data::emulate_proj::Atlas>,
+    spell_names: Option<HashMap<u32, Arc<str>>>,
+    spell_secrecy: Option<HashMap<u32, u32>>,
+}
+
+/// Lazy, offline-safe `DataProvider` backed by local WoW CASC + cached DBDs via `lychee_data::emulate_proj`.
+/// Never performs network I/O and never mutates disk when `read_only` is true.
+struct ClientDataProvider {
+    channel: String,
+    locale: String,
+    read_only: bool,
+    loaded: OnceLock<std::result::Result<ProjectedClientTables, String>>,
+}
+
+impl ClientDataProvider {
+    fn shared(channel: &str, locale: &str, read_only: bool) -> Arc<dyn DataProvider> {
+        Arc::new(Self {
+            channel: channel.to_owned(),
+            locale: locale.to_owned(),
+            read_only,
+            loaded: OnceLock::new(),
+        })
+    }
+
+    fn tables(&self) -> std::result::Result<&ProjectedClientTables, &str> {
+        self.loaded
+            .get_or_init(|| self.load_tables())
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
+    fn load_tables(&self) -> std::result::Result<ProjectedClientTables, String> {
+        use lychee_data::{
+            casc::{Data, FileSelection, Local, Locale},
+            dbd,
+            emulate_proj::{
+                ProjectionDb, project_atlas, project_global_colors, project_global_strings,
+                project_spell_core,
+            },
+            remote,
+            tact::Keyset,
+        };
+
+        let Some(wow_root) = crate::cache::discover_wow_root() else {
+            return Err("no local WoW installation configured".to_owned());
+        };
+        let cache_dir = crate::cache::cache_root().map_err(|e| e.message)?;
+        let db2_ids_path = cache_dir.join("listfile").join("db2-ids.json");
+        let db2_ids_bytes = fs::read(&db2_ids_path)
+            .map_err(|_| "local listfile DB2 index cache is not populated".to_owned())?;
+        let db2_ids_json: Value = serde_json::from_slice(&db2_ids_bytes)
+            .map_err(|_| "invalid local listfile DB2 index cache".to_owned())?;
+        let entries = db2_ids_json
+            .get("entries")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "missing entries in local DB2 index cache".to_owned())?;
+
+        let channel_spec =
+            resolve_channel(&self.channel).map_err(|e| format!("unknown channel: {e}"))?;
+        let local = Local::open(&wow_root, channel_spec.cdn)
+            .map_err(|e| format!("failed to open local CASC: {e}"))?;
+        let build_info = local.info().clone();
+        let build_config = local
+            .build_config()
+            .map_err(|e| format!("failed to read local CASC build config: {e}"))?;
+
+        if self.read_only && !lychee_core::is_read_only_mode() {
+            // Avoid letting `Data::open` create new `.lycenc1`/`.lycroot2` cache files during
+            // strictly non-mutating `emulate run`.
+            let enc_hex = build_config
+                .encoding_key
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            let enc_content_hex = build_config
+                .encoding_content
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            let enc_path = cache_dir
+                .join("casc")
+                .join(format!("enc-{enc_hex}-{enc_content_hex}.lycenc1"));
+            if !enc_path.is_file() {
+                return Err(
+                    "CASC table cache not primed for read-only run; run `lycheedev data build-info` first"
+                        .to_owned(),
+                );
+            }
+        }
+
+        let mut keyset = Keyset::default();
+        if let Ok(text) = fs::read_to_string(cache_dir.join("tact").join("WoW.txt")) {
+            remote::merge_wow_text_into(&mut keyset, &text);
+        }
+        if let Some(text) = remote::read_cached_build_tact_keys(&cache_dir, &build_info.build_key_hex())
+        {
+            remote::merge_wow_text_into(&mut keyset, &text);
+        }
+
+        let selection = Locale::parse(&self.locale)
+            .map(FileSelection::with_locale)
+            .unwrap_or_default();
+        let dbd_dir = cache_dir.join("dbd");
+        let build_ver = build_info.version.clone();
+
+        let table_names = [
+            "GlobalColor",
+            "GlobalStrings",
+            "SpellName",
+            "SpellMisc",
+            "SpellEffect",
+            "SpellPower",
+            "UiTextureAtlas",
+            "UiTextureAtlasMember",
+            "UiTextureAtlasElement",
+            "UiTextureAtlasElementSliceData",
+        ];
+
+        let mut wanted: Vec<(&str, u32, PathBuf)> = Vec::new();
+        for name in table_names {
+            let dbd_path = dbd_dir.join(format!("{name}.dbd"));
+            if !dbd_path.is_file() {
+                continue;
+            }
+            if let Some(fdid) = entries
+                .get(&name.to_ascii_lowercase())
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+            {
+                wanted.push((name, fdid, dbd_path));
+            }
+        }
+        if wanted.is_empty() {
+            return Err("no cached DBD definitions available for emulate projections".to_owned());
+        }
+
+        let db = crate::run(async move {
+            let data = Data::open(local, &build_config, keyset, 512 << 20).await?;
+            let mut proj = ProjectionDb::default();
+            for (name, fdid, dbd_path) in wanted {
+                let Ok(db2) = data.db2(fdid, selection).await else {
+                    continue;
+                };
+                let Ok(dbd_text) = fs::read_to_string(&dbd_path) else {
+                    continue;
+                };
+                let Ok(doc) = dbd::parse(&dbd_text) else {
+                    continue;
+                };
+                let layout = db2.metadata().layout_hash;
+                let Ok(def) = doc.select(Some(layout), Some(&build_ver)) else {
+                    continue;
+                };
+                let _ = proj.bind(name, db2, def.clone(), None);
+            }
+            Ok(proj)
+        })
+        .map_err(|e| e.message)?;
+
+        let global_colors = project_global_colors(&db, false).ok().map(|rows| {
+            rows.into_iter()
+                .map(|r| (r.base_tag, r.packed_color))
+                .collect::<HashMap<_, _>>()
+        });
+        let global_strings = project_global_strings(&db, false).ok().map(|map| {
+            map.into_iter()
+                .map(|(k, v)| (k, Arc::<str>::from(v)))
+                .collect::<HashMap<_, _>>()
+        });
+        let atlas = project_atlas(&db, false).ok();
+        let (spell_names, spell_secrecy) = match project_spell_core(&db, false) {
+            Ok(core) => (
+                Some(
+                    core.names
+                        .into_iter()
+                        .map(|(id, name)| (id, Arc::<str>::from(name)))
+                        .collect::<HashMap<_, _>>(),
+                ),
+                Some(
+                    core.misc
+                        .into_iter()
+                        .map(|(id, m)| (id, m.spell_aura_secrecy))
+                        .collect::<HashMap<_, _>>(),
+                ),
+            ),
+            Err(_) => {
+                // Fall back to standalone `SpellName` scan when auxiliary spell tables are uncached.
+                let names = db.table("SpellName").ok().and_then(|table| {
+                    use arrow::array::Array as _;
+                    let (batch, _) = table.scan(&lychee_data::db2::Scan::default(), false).ok()?;
+                    let schema = batch.schema();
+                    let id_idx = schema.index_of("ID").ok()?;
+                    let name_idx = schema.index_of("Name_lang").ok()?;
+                    let id_col = batch.column(id_idx);
+                    let name_col = batch
+                        .column(name_idx)
+                        .as_any()
+                        .downcast_ref::<arrow::array::StringArray>()?;
+                    let mut out = HashMap::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        if name_col.is_null(row) {
+                            continue;
+                        }
+                        let id = if let Some(a) = id_col.as_any().downcast_ref::<arrow::array::Int64Array>() {
+                            u32::try_from(a.value(row)).ok()
+                        } else if let Some(a) = id_col.as_any().downcast_ref::<arrow::array::UInt64Array>() {
+                            u32::try_from(a.value(row)).ok()
+                        } else {
+                            None
+                        };
+                        if let Some(id) = id {
+                            out.insert(id, Arc::<str>::from(name_col.value(row)));
+                        }
+                    }
+                    Some(out)
+                });
+                (names, None)
+            }
+        };
+
+        Ok(ProjectedClientTables {
+            global_colors,
+            global_strings,
+            atlas,
+            spell_names,
+            spell_secrecy,
+        })
+    }
+}
+
+impl DataProvider for ClientDataProvider {
+    fn global_string(&self, key: &str) -> DataLookup<Arc<str>> {
+        match self.tables() {
+            Ok(tables) => match &tables.global_strings {
+                Some(map) => match map.get(key) {
+                    Some(v) => DataLookup::Found {
+                        value: Arc::clone(v),
+                        provenance: DataProvenance::ClientDb2,
+                    },
+                    None => DataLookup::NotFound,
+                },
+                None => DataLookup::Unavailable {
+                    reason: "GlobalStrings table not bound".to_owned(),
+                },
+            },
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.to_owned(),
+            },
+        }
+    }
+
+    fn global_color(&self, tag: &str) -> DataLookup<u32> {
+        match self.tables() {
+            Ok(tables) => match &tables.global_colors {
+                Some(map) => match map.get(tag) {
+                    Some(&v) => DataLookup::Found {
+                        value: v,
+                        provenance: DataProvenance::ClientDb2,
+                    },
+                    None => DataLookup::NotFound,
+                },
+                None => DataLookup::Unavailable {
+                    reason: "GlobalColor table not bound".to_owned(),
+                },
+            },
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.to_owned(),
+            },
+        }
+    }
+
+    fn atlas_by_name(&self, name: &str) -> DataLookup<AtlasEntry> {
+        match self.tables() {
+            Ok(tables) => match &tables.atlas {
+                Some(atlas) => match atlas.lookup(name) {
+                    Some(m) => DataLookup::Found {
+                        value: AtlasEntry {
+                            name: name.to_owned(),
+                            file: format!("filedataid:{}", m.file_data_id),
+                            file_data_id: m.file_data_id,
+                            width: m.width,
+                            height: m.height,
+                            left_tex_coord: m.tex_coords[0],
+                            right_tex_coord: m.tex_coords[1],
+                            top_tex_coord: m.tex_coords[2],
+                            bottom_tex_coord: m.tex_coords[3],
+                            tiles_horizontally: m.tiles_horizontally,
+                            tiles_vertically: m.tiles_vertically,
+                        },
+                        provenance: DataProvenance::ClientDb2,
+                    },
+                    None => DataLookup::NotFound,
+                },
+                None => DataLookup::Unavailable {
+                    reason: "UiTextureAtlas table not bound".to_owned(),
+                },
+            },
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.to_owned(),
+            },
+        }
+    }
+
+    fn spell_name(&self, spell_id: u32) -> DataLookup<Arc<str>> {
+        match self.tables() {
+            Ok(tables) => match &tables.spell_names {
+                Some(map) => match map.get(&spell_id) {
+                    Some(v) => DataLookup::Found {
+                        value: Arc::clone(v),
+                        provenance: DataProvenance::ClientDb2,
+                    },
+                    None => DataLookup::NotFound,
+                },
+                None => DataLookup::Unavailable {
+                    reason: "SpellName table not bound".to_owned(),
+                },
+            },
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.to_owned(),
+            },
+        }
+    }
+
+    fn spell_aura_secrecy_mask(&self, spell_id: u32) -> DataLookup<u32> {
+        match self.tables() {
+            Ok(tables) => match &tables.spell_secrecy {
+                Some(map) => match map.get(&spell_id) {
+                    Some(&v) => DataLookup::Found {
+                        value: v,
+                        provenance: DataProvenance::ClientDb2,
+                    },
+                    None => DataLookup::NotFound,
+                },
+                None => DataLookup::Unavailable {
+                    reason: "SpellMisc table not bound".to_owned(),
+                },
+            },
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.to_owned(),
+            },
+        }
+    }
+
+    fn cvar_meta(&self, _name: &str) -> DataLookup<CVarMetaRecord> {
+        DataLookup::Unavailable {
+            reason: "CVar metadata table not attached".to_owned(),
+        }
+    }
+}
+
+struct SessionBootArgs<'a> {
+    addons: &'a [PathBuf],
+    toc: Option<&'a Path>,
+    channel: &'a str,
+    viewport_str: &'a str,
     ui_scale: f32,
-    locale: &str,
+    locale: &'a str,
     seed: u32,
-) -> Result<EmulateSession> {
-    let (viewport_width, viewport_height) = parse_viewport(viewport_str)?;
-    if !(0.25..=4.0).contains(&ui_scale) {
+    read_only_data: bool,
+}
+
+fn build_session_from_args(args: SessionBootArgs<'_>) -> Result<EmulateSession> {
+    let (viewport_width, viewport_height) = parse_viewport(args.viewport_str)?;
+    if !(0.25..=4.0).contains(&args.ui_scale) {
         return Err(CliError::args("--ui-scale must be between 0.25 and 4.0"));
     }
-    let profile = resolve_runtime_profile(channel, locale)?;
+    let profile = resolve_runtime_profile(args.channel, args.locale)?;
     let config = SessionConfig {
         profile,
         viewport_width,
         viewport_height,
-        ui_scale,
+        ui_scale: args.ui_scale,
         instruction_budget: Some(200_000_000),
-        deterministic_seed: seed,
+        deterministic_seed: args.seed,
     };
-    let mut session = EmulateSession::new(config, None, None)
+    let provider = ClientDataProvider::shared(args.channel, args.locale, args.read_only_data);
+    let mut session = EmulateSession::new(config, Some(provider), None)
         .map_err(|e| CliError::new(ExitCode::Internal, e.to_string()))?;
-    for (idx, addon) in addons.iter().enumerate() {
-        let explicit_toc = if idx == 0 { toc } else { None };
+    for (idx, addon) in args.addons.iter().enumerate() {
+        let explicit_toc = if idx == 0 { args.toc } else { None };
         session
             .load_addon_dir(addon, explicit_toc)
             .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?;
@@ -672,15 +1031,16 @@ fn build_session_from_args(
 
 fn run(input: RunInput) -> Result<RunOutput> {
     // Strictly stdout-only, mutating = false: NEVER writes any file to disk.
-    let mut session = build_session_from_args(
-        &input.addons,
-        input.toc.as_deref(),
-        &input.channel,
-        &input.viewport,
-        input.ui_scale,
-        &input.locale,
-        input.seed,
-    )?;
+    let mut session = build_session_from_args(SessionBootArgs {
+        addons: &input.addons,
+        toc: input.toc.as_deref(),
+        channel: &input.channel,
+        viewport_str: &input.viewport,
+        ui_scale: input.ui_scale,
+        locale: &input.locale,
+        seed: input.seed,
+        read_only_data: true,
+    })?;
     if let Some(ref slash) = input.slash {
         let handled = session
             .run_slash_command(slash, &input.slash_args)
@@ -989,6 +1349,19 @@ fn apply(input: ApplyInput) -> Result<ApplyOutput> {
             "Retry with --if-revision {revision} and a fresh --request-id."
         ))),
         Reply::Applied(journal_receipt) => {
+            if let Some(err) = journal_receipt
+                .result
+                .get("eval_error")
+                .and_then(Value::as_str)
+            {
+                return Err(CliError::new(
+                    ExitCode::ExternalOrBusinessFailure,
+                    format!(
+                        "{err} (recorded at revision {} for idempotent request `{}`)",
+                        journal_receipt.revision, journal_receipt.request_id
+                    ),
+                ));
+            }
             let receipt: ApplyReceipt = serde_json::from_value(
                 journal_receipt
                     .result
@@ -1092,18 +1465,144 @@ fn inspect(input: InspectInput) -> Result<InspectOutput> {
 }
 
 #[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
-fn resolve_font_bytes(explicit: Option<&Path>) -> Result<(Vec<u8>, String)> {
-    let candidates: Vec<PathBuf> = if let Some(p) = explicit {
-        vec![p.to_path_buf()]
-    } else {
-        vec![
-            PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"),
-            PathBuf::from(r"C:\Windows\Fonts\simhei.ttf"),
-            PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf"),
-            PathBuf::from(r"C:\Windows\Fonts\arial.ttf"),
-        ]
-    };
-    for path in candidates {
+fn wow_flavor_folder(channel: lychee_core::ChannelId) -> &'static str {
+    match channel {
+        lychee_core::ChannelId::Retail => "_retail_",
+        lychee_core::ChannelId::Ptr => "_ptr_",
+        lychee_core::ChannelId::Ptr2 => "_xptr_",
+        lychee_core::ChannelId::Beta => "_beta_",
+        lychee_core::ChannelId::Classic => "_classic_",
+        lychee_core::ChannelId::ClassicPtr => "_classic_ptr_",
+        lychee_core::ChannelId::ClassicBeta => "_classic_beta_",
+        lychee_core::ChannelId::Titan => "_classic_titan_",
+        lychee_core::ChannelId::Forever => "_forever_",
+        lychee_core::ChannelId::ClassicEra => "_classic_era_",
+        lychee_core::ChannelId::ClassicEraPtr => "_classic_era_ptr_",
+        lychee_core::ChannelId::Anniversary => "_anniversary_",
+    }
+}
+
+#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+fn find_file_case_insensitive(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let direct = dir.join(filename);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(filename))
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+fn known_casc_font_fdid(lower_filename: &str) -> Option<u32> {
+    match lower_filename {
+        "arialn.ttf" => Some(615_958),
+        "frizqt__.ttf" => Some(615_960),
+        "skurri.ttf" => Some(615_961),
+        "morpheus.ttf" => Some(615_962),
+        "blei00d.ttf" => Some(615_963),
+        "arhei.ttf" => Some(615_964),
+        "bkai00m.ttf" => Some(615_965),
+        "2002.ttf" => Some(615_966),
+        "2002b.ttf" => Some(615_968),
+        "bhei00m.ttf" => Some(615_969),
+        "arkai_c.ttf" => Some(615_970),
+        "arkai_t.ttf" => Some(615_974),
+        "bhei01b.ttf" => Some(615_977),
+        "arheiuhk_bd.ttf" => Some(2_888_293),
+        _ => None,
+    }
+}
+
+#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+fn resolve_font_bytes_for_key(
+    font_key: &str,
+    channel: lychee_core::ChannelId,
+    explicit: Option<&Path>,
+) -> Result<(Vec<u8>, String)> {
+    // 1. Explicit --font override always wins.
+    if let Some(p) = explicit {
+        let bytes = fs::read(p)
+            .map_err(|e| path_io_error("--font", p, e, "Check the font file path."))?;
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        return Ok((bytes, hash));
+    }
+
+    let basename = font_key
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("FRIZQT__.TTF");
+
+    // 2. Local WoW client `<wow_root>/<flavor>/Fonts/<basename>` override (identical to Wow.exe priority)
+    //    and 3. local WoW CASC archive fallback (`fonts/<basename>`).
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let game_roots = detected_game_roots(&cwd).unwrap_or_default();
+    let flavor_dir_name = wow_flavor_folder(channel);
+    for root in &game_roots {
+        let fonts_dir = root.join(flavor_dir_name).join("Fonts");
+        if fonts_dir.is_dir()
+            && let Some(found) = find_file_case_insensitive(&fonts_dir, basename)
+            && let Ok(bytes) = fs::read(&found)
+        {
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            return Ok((bytes, hash));
+        }
+        // Also check direct root/Fonts in case root already points at `_retail_`.
+        let direct_fonts = root.join("Fonts");
+        if direct_fonts.is_dir()
+            && let Some(found) = find_file_case_insensitive(&direct_fonts, basename)
+            && let Ok(bytes) = fs::read(&found)
+        {
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            return Ok((bytes, hash));
+        }
+    }
+
+    // 3. Try local WoW CASC archive if product maps to an installed flavor.
+    if let Ok(channel_spec) = resolve_channel(channel.as_str())
+        && let Some(fdid) = known_casc_font_fdid(&basename.to_ascii_lowercase())
+    {
+        for root in &game_roots {
+            if let Ok(local) = lychee_data::casc::Local::open(root, channel_spec.cdn)
+                && let Ok(build_cfg) = local.build_config()
+                && let Ok(bytes) = crate::run(async move {
+                    let data = lychee_data::casc::Data::open(
+                        local,
+                        &build_cfg,
+                        lychee_data::tact::Keyset::default(),
+                        512 << 20,
+                    )
+                    .await?;
+                    Ok(data
+                        .file(fdid, lychee_data::casc::FileSelection::default())
+                        .await?)
+                })
+                && !bytes.is_empty()
+            {
+                let vec = bytes.to_vec();
+                let hash = blake3::hash(&vec).to_hex().to_string();
+                return Ok((vec, hash));
+            }
+        }
+    }
+
+    // 4. Fallback to Windows system fonts when no local WoW client is configured/present.
+    for path in [
+        PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"),
+        PathBuf::from(r"C:\Windows\Fonts\simhei.ttf"),
+        PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf"),
+        PathBuf::from(r"C:\Windows\Fonts\arial.ttf"),
+    ] {
         if path.is_file() {
             let bytes = fs::read(&path)?;
             let hash = blake3::hash(&bytes).to_hex().to_string();
@@ -1204,12 +1703,20 @@ fn render_scene_and_write_atomic(
         })?;
     }
 
-    let (font_bytes, font_hash) = resolve_font_bytes(font_override)?;
     let mut win_scene = to_render_scene(scene);
-    // Register every referenced font_key in the in-memory DirectWrite collection.
+    // Register every referenced font_key in the in-memory DirectWrite collection
+    // using real WoW client `<flavor>/Fonts/` or CASC TTF first, then system fallback.
     let mut loaded_keys = std::collections::BTreeSet::new();
+    let mut font_hasher = blake3::Hasher::new();
     for tr in &win_scene.text {
         if loaded_keys.insert(tr.font_key.clone()) {
+            let (font_bytes, single_hash) = resolve_font_bytes_for_key(
+                &tr.font_key,
+                status.profile.channel,
+                font_override,
+            )?;
+            font_hasher.update(tr.font_key.as_bytes());
+            font_hasher.update(single_hash.as_bytes());
             renderer.load_font(&tr.font_key, &font_bytes).map_err(|e| {
                 CliError::new(
                     ExitCode::CapabilityOrEnv,
@@ -1218,6 +1725,7 @@ fn render_scene_and_write_atomic(
             })?;
         }
     }
+    let font_hash = font_hasher.finalize().to_hex().to_string();
     align_text_runs_with_renderer(scene, &mut win_scene, &renderer);
 
     renderer.render(&win_scene).map_err(|e| {
@@ -1242,7 +1750,11 @@ fn render_scene_and_write_atomic(
     }
     let pixel_sha256 = blake3::hash(&rgba).to_hex().to_string();
 
-    // TLA+ `ScreenshotManifestNeverTorn`: write PNG atomically FIRST, then manifest atomically SECOND.
+    // TLA+ `ScreenshotManifestNeverTorn`: invalidate any stale manifest at a reused path BEFORE
+    // atomically writing PNG bytes, then publish the matching manifest atomically SECOND.
+    if safe_manifest.exists() {
+        let _ = fs::remove_file(&safe_manifest);
+    }
     write_atomic(&safe_png, &png_bytes)?;
 
     let manifest = CaptureManifest {
@@ -1328,24 +1840,19 @@ fn screenshot(input: ScreenshotInput) -> Result<ScreenshotOutput> {
             "provide either --session <id> or --addon <path> for `emulate screenshot`",
         ));
     }
-    let mut session = build_session_from_args(
-        &input.addons,
-        input.toc.as_deref(),
-        &input.channel,
-        &input.viewport,
-        input.ui_scale,
-        &input.locale,
-        default_seed(),
-    )?;
+    let mut session = build_session_from_args(SessionBootArgs {
+        addons: &input.addons,
+        toc: input.toc.as_deref(),
+        channel: &input.channel,
+        viewport_str: &input.viewport,
+        ui_scale: input.ui_scale,
+        locale: &input.locale,
+        seed: default_seed(),
+        read_only_data: false,
+    })?;
     if let Some(ref slash) = input.slash {
         let _ = session
             .run_slash_command(slash, "")
-            .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?;
-    }
-    let actions = parse_actions(input.actions_json.as_deref(), None)?;
-    if !actions.is_empty() {
-        let _ = session
-            .apply_actions(&actions)
             .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?;
     }
     if let Some(ref code) = input.eval {
@@ -1353,9 +1860,16 @@ fn screenshot(input: ScreenshotInput) -> Result<ScreenshotOutput> {
             .eval_addon_lua(code)
             .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?;
     }
-    session
-        .step_frames(12)
-        .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?;
+    let actions = parse_actions(input.actions_json.as_deref(), None)?;
+    if !actions.is_empty() {
+        let _ = session
+            .apply_actions(&actions)
+            .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?;
+    } else {
+        session
+            .step_frames(12)
+            .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?;
+    }
 
     let status = session.status();
     let scene = session.snapshot_scene();
@@ -1676,6 +2190,9 @@ fn stop(input: StopInput) -> Result<StopOutput> {
     let _ = fs::remove_file(
         default_emulate_state_dir()?.join(format!("{}.launch.json", input.session)),
     );
+    let _ = fs::remove_file(
+        default_emulate_state_dir()?.join(format!("{}.journal.json", input.session)),
+    );
     Ok(StopOutput {
         evidence_kind: EvidenceKind::Emulated,
         session_id: input.session,
@@ -1697,8 +2214,31 @@ fn stop(_input: StopInput) -> Result<StopOutput> {
 // ---------------------------------------------------------------------------
 
 #[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+fn journal_path_for(session_id: &str) -> Option<PathBuf> {
+    default_emulate_state_dir()
+        .ok()
+        .map(|d| d.join(format!("{session_id}.journal.json")))
+}
+
+#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+fn load_journal(path: Option<&Path>) -> lychee_emulate_win::ipc::SessionJournal {
+    path.and_then(|p| fs::read(p).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+fn persist_journal(path: Option<&Path>, journal: &lychee_emulate_win::ipc::SessionJournal) {
+    if let Some(p) = path
+        && let Ok(bytes) = serde_json::to_vec(journal)
+    {
+        let _ = write_atomic(p, &bytes);
+    }
+}
+
+#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
 pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
-    use lychee_emulate_win::ipc::{PipeServer, Request, SessionJournal, read_frame, write_frame};
+    use lychee_emulate_win::ipc::{PipeServer, Request, read_frame, write_frame};
 
     let Some(launch_path) = args.first().map(PathBuf::from) else {
         return ExitCode::InvalidArgs;
@@ -1709,26 +2249,48 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
     let Ok(spec) = serde_json::from_slice::<HostLaunchSpec>(&bytes) else {
         return ExitCode::InvalidInputOrProtocol;
     };
-    let Ok(mut session) = build_session_from_args(
-        &spec.addons,
-        spec.toc.as_deref(),
-        &spec.channel,
-        &spec.viewport,
-        spec.ui_scale,
-        &spec.locale,
-        spec.seed,
-    ) else {
+    let Ok(mut session) = build_session_from_args(SessionBootArgs {
+        addons: &spec.addons,
+        toc: spec.toc.as_deref(),
+        channel: &spec.channel,
+        viewport_str: &spec.viewport,
+        ui_scale: spec.ui_scale,
+        locale: &spec.locale,
+        seed: spec.seed,
+        read_only_data: false,
+    }) else {
         return ExitCode::ExternalOrBusinessFailure;
     };
     let Ok(mut server) = PipeServer::bind(&spec.session_id) else {
         return ExitCode::CapabilityOrEnv;
     };
-    let mut journal = SessionJournal::default();
+    let jpath = journal_path_for(&spec.session_id);
+    let mut journal = load_journal(jpath.as_deref());
+
+    #[cfg(feature = "emulate-gui")]
+    if spec.headed {
+        return serve_headed_host(spec, session, server, journal, jpath);
+    }
+
+    #[cfg(feature = "emulate-gui")]
+    let mut watcher = if spec.watch {
+        spec.addons
+            .first()
+            .and_then(|p| lychee_emulate_win::workbench::DirectoryWatcher::new(p).ok())
+    } else {
+        None
+    };
 
     loop {
         let Ok(mut conn) = server.accept() else {
             continue;
         };
+        #[cfg(feature = "emulate-gui")]
+        if let Some(ref mut w) = watcher
+            && w.poll(Duration::ZERO).ok().flatten().is_some()
+        {
+            let _ = session.reload_atomic();
+        }
         let req = match read_frame::<_, Request>(conn.stream()) {
             Ok(r) => r,
             Err(_) => continue,
@@ -1758,7 +2320,10 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
                 let resp = match journal.apply(req, |payload| {
                     execute_host_apply(&mut session, payload).map_err(std::io::Error::other)
                 }) {
-                    Ok(reply) => json!({ "reply": reply }),
+                    Ok(reply) => {
+                        persist_journal(jpath.as_deref(), &journal);
+                        json!({ "reply": reply })
+                    }
                     Err(e) => json!({ "error": e.to_string() }),
                 };
                 let _ = write_frame(conn.stream(), &resp);
@@ -1778,28 +2343,175 @@ pub(crate) fn serve_host_args(_args: &[OsString]) -> ExitCode {
     ExitCode::CapabilityOrEnv
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
-fn execute_host_apply(session: &mut EmulateSession, payload: &Value) -> std::result::Result<Value, String> {
-    if payload.get("reload").and_then(Value::as_bool).unwrap_or(false) {
-        let _ = session.reload_atomic().map_err(|e| e.to_string())?;
-    }
-    if let Some(slash) = payload.get("slash").and_then(Value::as_str) {
-        let args = payload
-            .get("slash_args")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let ok = session
-            .run_slash_command(slash, args)
-            .map_err(|e| e.to_string())?;
-        if !ok {
-            return Err(format!("slash command `{slash}` not registered"));
-        }
-    }
-    let eval_result = if let Some(code) = payload.get("eval").and_then(Value::as_str) {
-        Some(session.eval_addon_lua(code).map_err(|e| e.to_string())?)
+#[cfg(all(feature = "emulate-gui", windows, target_arch = "x86_64", target_env = "msvc"))]
+fn serve_headed_host(
+    spec: HostLaunchSpec,
+    mut session: EmulateSession,
+    mut server: lychee_emulate_win::ipc::PipeServer,
+    mut journal: lychee_emulate_win::ipc::SessionJournal,
+    jpath: Option<PathBuf>,
+) -> ExitCode {
+    use std::collections::BTreeSet;
+    use std::sync::mpsc;
+    use lychee_emulate_win::adapter::{
+        align_text_runs_with_renderer, from_win_input, to_render_scene,
+    };
+    use lychee_emulate_win::ipc::{Request, read_frame, write_frame};
+    use lychee_emulate_win::render::RendererAdapter;
+    use lychee_emulate_win::scene::{GpuTextureUpload, TextureMips};
+    use lychee_emulate_win::workbench::{DirectoryWatcher, Workbench};
+
+    let (w, h) = parse_viewport(&spec.viewport).unwrap_or((1600, 900));
+    let gpu_adapter = match spec.adapter {
+        AdapterChoice::Warp => RendererAdapter::Warp,
+        AdapterChoice::Hardware => RendererAdapter::Hardware,
+        AdapterChoice::Auto => RendererAdapter::Auto,
+    };
+    let title = format!("Lychee Dev Emulate — {}", spec.session_id);
+    let Ok(mut wb) = Workbench::new(&title, [w, h], 260, gpu_adapter, true) else {
+        return ExitCode::CapabilityOrEnv;
+    };
+
+    let mut watcher = if spec.watch {
+        spec.addons
+            .first()
+            .and_then(|p| DirectoryWatcher::new(p).ok())
     } else {
         None
     };
+
+    let (req_tx, req_rx) = mpsc::channel::<(Request, mpsc::Sender<Value>)>();
+    std::thread::spawn(move || {
+        loop {
+            let Ok(mut conn) = server.accept() else {
+                continue;
+            };
+            let Ok(req) = read_frame::<_, Request>(conn.stream()) else {
+                continue;
+            };
+            let is_shutdown = req.payload.get("cmd").and_then(Value::as_str) == Some("shutdown");
+            let (resp_tx, resp_rx) = mpsc::channel();
+            if req_tx.send((req, resp_tx)).is_err() {
+                break;
+            }
+            if let Ok(resp) = resp_rx.recv() {
+                let _ = write_frame(conn.stream(), &resp);
+                let _ = conn.finish();
+            }
+            if is_shutdown {
+                break;
+            }
+        }
+    });
+
+    let mut uploaded_textures: BTreeMap<u32, String> = BTreeMap::new();
+    let mut loaded_fonts: BTreeSet<String> = BTreeSet::new();
+    let frame_period = Duration::from_micros(16_667);
+    let mut last_tick = Instant::now();
+
+    while wb.is_open() {
+        // 1. Drain native Win32 mouse/keyboard/IME events into EmulateSession.
+        for ev in wb.poll() {
+            if let Some(mapped) = from_win_input(ev) {
+                let _ = session.dispatch_input(mapped);
+            }
+        }
+
+        // 2. Drain hot-reload file watcher if enabled.
+        if let Some(ref mut w) = watcher
+            && w.poll(Duration::ZERO).ok().flatten().is_some()
+        {
+            let _ = session.reload_atomic();
+        }
+
+        // 3. Process pending Named Pipe commands without blocking the 60fps UI loop.
+        let mut shutdown = false;
+        while let Ok((req, reply_tx)) = req_rx.try_recv() {
+            let cmd = req.payload.get("cmd").and_then(Value::as_str).unwrap_or("");
+            let resp = match cmd {
+                "shutdown" => {
+                    shutdown = true;
+                    json!({ "ok": true })
+                }
+                "inspect" => handle_host_inspect(&mut session, &req.payload),
+                "screenshot" => handle_host_screenshot(&session, &req.payload),
+                "apply" => match journal.apply(req, |payload| {
+                    execute_host_apply(&mut session, payload).map_err(std::io::Error::other)
+                }) {
+                    Ok(reply) => {
+                        persist_journal(jpath.as_deref(), &journal);
+                        json!({ "reply": reply })
+                    }
+                    Err(e) => json!({ "error": e.to_string() }),
+                },
+                _ => json!({ "error": "unknown host command" }),
+            };
+            let _ = reply_tx.send(resp);
+            if shutdown {
+                break;
+            }
+        }
+        if shutdown {
+            break;
+        }
+
+        // 4. Advance virtual clock at ~60 FPS so AnimationGroups and OnUpdate animate live.
+        let now = Instant::now();
+        if now.duration_since(last_tick) >= frame_period {
+            let dt_us = now.duration_since(last_tick).as_micros().min(50_000) as u64;
+            last_tick = now;
+            let _ = session.step_clock(dt_us);
+
+            let status = session.status();
+            let scene = session.snapshot_scene();
+            let addon_roots = session.addon_roots();
+            for (idx, wow_path) in scene.texture_table.iter().enumerate() {
+                let srv_id = (idx + 1) as u32;
+                if uploaded_textures.get(&srv_id).map(String::as_str) != Some(wow_path.as_str()) {
+                    let upload = if let Some(disk_path) =
+                        resolve_addon_texture_path(wow_path, &addon_roots)
+                        && let Ok(img) = image::open(&disk_path)
+                    {
+                        let rgba = img.to_rgba8();
+                        let (tw, th) = rgba.dimensions();
+                        GpuTextureUpload::Rgba8(TextureMips {
+                            size: [tw, th],
+                            levels: vec![rgba.into_raw()],
+                        })
+                    } else {
+                        GpuTextureUpload::Rgba8(TextureMips {
+                            size: [1, 1],
+                            levels: vec![vec![255, 255, 255, 255]],
+                        })
+                    };
+                    if wb.renderer_mut().upload(srv_id, &upload).is_ok() {
+                        uploaded_textures.insert(srv_id, wow_path.clone());
+                    }
+                }
+            }
+
+            let mut win_scene = to_render_scene(&scene);
+            for tr in &win_scene.text {
+                if !loaded_fonts.contains(&tr.font_key)
+                    && let Ok((font_bytes, _)) =
+                        resolve_font_bytes_for_key(&tr.font_key, status.profile.channel, None)
+                    && wb.renderer_mut().load_font(&tr.font_key, &font_bytes).is_ok()
+                {
+                    loaded_fonts.insert(tr.font_key.clone());
+                }
+            }
+            align_text_runs_with_renderer(&scene, &mut win_scene, wb.renderer_mut());
+            let _ = wb.draw(&win_scene);
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    ExitCode::Complete
+}
+
+#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+fn execute_host_apply(session: &mut EmulateSession, payload: &Value) -> std::result::Result<Value, String> {
+    // 1. Validate all inputs BEFORE any session state mutation.
     let actions: Vec<AdminAction> = payload
         .get("actions")
         .cloned()
@@ -1807,9 +2519,88 @@ fn execute_host_apply(session: &mut EmulateSession, payload: &Value) -> std::res
         .transpose()
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    let receipt = session
-        .apply_actions(&actions)
-        .map_err(|e| e.to_string())?;
+    let reload = payload
+        .get("reload")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let slash = payload.get("slash").and_then(Value::as_str);
+    let slash_args = payload
+        .get("slash_args")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let eval_code = payload.get("eval").and_then(Value::as_str);
+    if let Some(code) = eval_code {
+        session.check_lua_syntax(code).map_err(|e| e.to_string())?;
+    }
+
+    // 2. When `--reload` is requested, execute the entire batch against a fresh candidate VM
+    //    and swap atomically ONLY when every step succeeds (zero partial mutation on failure).
+    if reload {
+        let mut candidate = session.build_reload_candidate().map_err(|e| e.to_string())?;
+        if let Some(cmd) = slash {
+            let ok = candidate
+                .run_slash_command(cmd, slash_args)
+                .map_err(|e| e.to_string())?;
+            if !ok {
+                return Err(format!("slash command `{cmd}` not registered"));
+            }
+        }
+        let eval_result = if let Some(code) = eval_code {
+            Some(candidate.eval_addon_lua(code).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let receipt = candidate
+            .apply_actions(&actions)
+            .map_err(|e| e.to_string())?;
+        *session = candidate;
+        return Ok(json!({
+            "receipt": receipt,
+            "eval_result": eval_result,
+        }));
+    }
+
+    // 3. Non-reload apply: track whether state has been mutated so a later runtime error
+    //    still records an idempotent receipt instead of allowing retries to double-apply.
+    let mut mutated = false;
+    if let Some(cmd) = slash {
+        let ok = session
+            .run_slash_command(cmd, slash_args)
+            .map_err(|e| e.to_string())?;
+        if !ok {
+            return Err(format!("slash command `{cmd}` not registered"));
+        }
+        mutated = true;
+    }
+    let eval_result = if let Some(code) = eval_code {
+        match session.eval_addon_lua(code) {
+            Ok(v) => {
+                mutated = true;
+                Some(v)
+            }
+            Err(e) if mutated => {
+                let receipt = session.apply_actions(&[]).map_err(|err| err.to_string())?;
+                return Ok(json!({
+                    "receipt": receipt,
+                    "eval_error": e.to_string(),
+                }));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    } else {
+        None
+    };
+    let receipt = match session.apply_actions(&actions) {
+        Ok(r) => r,
+        Err(e) if mutated => {
+            let empty_receipt = session.apply_actions(&[]).map_err(|err| err.to_string())?;
+            return Ok(json!({
+                "receipt": empty_receipt,
+                "eval_error": e.to_string(),
+            }));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     Ok(json!({
         "receipt": receipt,
         "eval_result": eval_result,

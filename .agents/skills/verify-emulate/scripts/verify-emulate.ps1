@@ -168,6 +168,7 @@ switch ($Action) {
     'drive-replay' {
         $addonDir = Join-Path $RepoRoot 'addon'
         $runs = @()
+        $replayActions = '[{"op":"set_unit_health","unit":"player","current":512000,"max":1000000},{"op":"set_combat","in_combat":true},{"op":"step_frames","frames":12}]'
         for ($i = 1; $i -le 3; $i++) {
             $isoHome = Join-Path $WorkFull "replay-home-$i"
             New-Item -ItemType Directory -Force -Path $isoHome | Out-Null
@@ -178,22 +179,28 @@ switch ($Action) {
                 '--viewport', '2560x1440',
                 '--ui-scale', '1.0',
                 '--slash', '/dev',
-                '--eval', 'type(A_Admin)'
+                '--eval', "LycheeDevInternal.Workbench.ShowPage('events'); return type(A_Admin)",
+                '--actions-json', $replayActions
             )
             $entries = @(Get-ChildItem -Path $isoHome -Force)
             if ($entries.Count -ne 0) {
                 throw "emulate run wrote unexpected files to $isoHome"
+            }
+            if ($res.Json.data.eval_result -ne 'nil') {
+                throw "A_Admin leaked in replay process $i"
             }
             $runs += $res.Json.data
         }
         if ($runs[0].status.world_hash -ne $runs[1].status.world_hash -or
             $runs[1].status.world_hash -ne $runs[2].status.world_hash -or
             $runs[0].status.scene_hash -ne $runs[1].status.scene_hash -or
-            $runs[1].status.scene_hash -ne $runs[2].status.scene_hash) {
+            $runs[1].status.scene_hash -ne $runs[2].status.scene_hash -or
+            $runs[0].status.event_trace_hash -ne $runs[1].status.event_trace_hash -or
+            $runs[1].status.event_trace_hash -ne $runs[2].status.event_trace_hash) {
             throw "3-process replay hashes diverged"
         }
         ($runs | ConvertTo-Json -Depth 10) | Set-Content -Path (Join-Path $ProofFull 'replay-3proc.json') -Encoding utf8
-        Write-Host "PASS drive-replay (3 procs identical scene_hash=$($runs[0].status.scene_hash), 0 files written)"
+        Write-Host "PASS drive-replay (3 procs identical scene_hash=$($runs[0].status.scene_hash), event_trace_hash=$($runs[0].status.event_trace_hash), 0 files written)"
     }
 
     'drive-visual-diff' {

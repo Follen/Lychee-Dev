@@ -461,6 +461,109 @@ fn atomic_hot_reload_keeps_previous_generation_intact_on_syntax_error() {
 }
 
 #[test]
+fn animation_group_alpha_translation_scale_rotation_and_theme_reveal_work_deterministically() {
+    let mut session = boot_lychee_dev_session();
+    session.eval_addon_lua(
+        r#"
+        local f = CreateFrame("Frame", "AnimTestFrame", UIParent)
+        f:SetSize(100, 40)
+        f:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 50, -50)
+        local tex = f:CreateTexture("AnimTestTex", "ARTWORK")
+        tex:SetAllPoints()
+        tex:SetColorTexture(1, 0, 0, 1)
+
+        local ag = f:CreateAnimationGroup("AnimTestGroup")
+        ag:SetToFinalAlpha(true)
+        local fade = ag:CreateAnimation("Alpha")
+        fade:SetDuration(0.2)
+        fade:SetFromAlpha(0.0)
+        fade:SetToAlpha(1.0)
+        fade:SetSmoothing("OUT")
+
+        local move = ag:CreateAnimation("Translation")
+        move:SetDuration(0.2)
+        move:SetOffset(40, -20)
+
+        local rot = ag:CreateAnimation("Rotation")
+        rot:SetDuration(0.2)
+        rot:SetDegrees(90)
+
+        _G.ANIM_EVENTS = ""
+        ag:SetScript("OnPlay", function() _G.ANIM_EVENTS = _G.ANIM_EVENTS .. "P" end)
+        ag:SetScript("OnFinished", function() _G.ANIM_EVENTS = _G.ANIM_EVENTS .. "F" end)
+        ag:Play()
+        "#,
+    )
+    .unwrap();
+
+    // At t = 0.0, OnPlay fired and frame starts at alpha 0.
+    assert_eq!(session.eval_addon_lua("_G.ANIM_EVENTS").unwrap(), "P");
+    let a0: f32 = session
+        .eval_addon_lua("AnimTestFrame:GetEffectiveAlpha()")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(a0 < 0.05, "expected starting alpha ~0, got {a0}");
+
+    // At t = 0.1s (midpoint), OUT easing gives progress = 1 - (1 - 0.5)^2 = 0.75, and translation shifted x by +20 units.
+    session.step_clock(100_000).unwrap();
+    let a_mid: f32 = session
+        .eval_addon_lua("AnimTestFrame:GetEffectiveAlpha()")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (a_mid - 0.75).abs() < 0.02,
+        "expected OUT-smoothed midpoint alpha ~0.75, got {a_mid}"
+    );
+    let left_mid: f32 = session
+        .eval_addon_lua("AnimTestFrame:GetLeft()")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (left_mid - 70.0).abs() < 0.5,
+        "expected midpoint left 50 + 20 = 70, got {left_mid}"
+    );
+
+    // At t = 0.2s+, OnFinished fires and SetToFinalAlpha(true) commits alpha = 1.0.
+    session.step_clock(120_000).unwrap();
+    assert_eq!(session.eval_addon_lua("_G.ANIM_EVENTS").unwrap(), "PF");
+    let a_end: f32 = session
+        .eval_addon_lua("AnimTestFrame:GetEffectiveAlpha()")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((a_end - 1.0).abs() < 0.01, "expected final alpha 1.0, got {a_end}");
+
+    // Also verify real addon Theme.Reveal 140ms cubic ease-out progression.
+    assert!(session.run_slash_command("/dev", "").unwrap());
+    let win_alpha_start: f32 = session
+        .eval_addon_lua("LycheeToolkitWindow:GetAlpha()")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(win_alpha_start < 0.1, "Theme.Reveal should start near 0.01");
+    session.step_clock(70_000).unwrap();
+    let win_alpha_mid: f32 = session
+        .eval_addon_lua("LycheeToolkitWindow:GetAlpha()")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        win_alpha_mid > 0.5 && win_alpha_mid < 0.99,
+        "Theme.Reveal midpoint should ease out, got {win_alpha_mid}"
+    );
+    session.step_clock(100_000).unwrap();
+    let win_alpha_end: f32 = session
+        .eval_addon_lua("LycheeToolkitWindow:GetAlpha()")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((win_alpha_end - 1.0).abs() < 0.01, "Theme.Reveal should finish at 1.0");
+}
+
+#[test]
 fn emulate_sources_contain_zero_catch_unwind() {
     let mut dirs = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
     while let Some(dir) = dirs.pop() {

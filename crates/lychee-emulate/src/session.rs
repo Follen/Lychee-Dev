@@ -1601,6 +1601,15 @@ impl EmulateSession {
         Ok(matches!(ret.first(), Some(Val::Bool(true))))
     }
 
+    /// Pre-validate Lua syntax without executing or mutating session state.
+    pub fn check_lua_syntax(&mut self, code: &str) -> Result<(), SessionError> {
+        let _ = self
+            .lua
+            .load_bytes(format!("return {code}").as_bytes(), "=(eval)")
+            .or_else(|_| self.lua.load_bytes(code.as_bytes(), "=(eval)"))?;
+        Ok(())
+    }
+
     /// Evaluate Lua code in addon `_G` (strictly NO `A_Admin`).
     pub fn eval_addon_lua(&mut self, code: &str) -> Result<String, SessionError> {
         self.reset_budget();
@@ -1625,10 +1634,8 @@ impl EmulateSession {
         Ok(format_lua_vals(&self.lua, &vals))
     }
 
-    /// Atomic hot reload matching `formal/EmulateSession.tla::HotReloadAtomicSwap`.
-    /// Builds a fresh candidate VM in `generation + 1`, reloads all addons and startup events;
-    /// swaps `self` ONLY when the candidate succeeds with zero load errors.
-    pub fn reload_atomic(&mut self) -> Result<u64, SessionError> {
+    /// Build a fresh reloaded candidate session in `generation + 1` without mutating `self`.
+    pub fn build_reload_candidate(&self) -> Result<Self, SessionError> {
         let (config, next_gen, specs, provider, measurer, prev_rev) = {
             let guard = self.core.lock().expect("session lock");
             (
@@ -1655,6 +1662,15 @@ impl EmulateSession {
             return Err(SessionError::Lua(cand_errors.join("; ")));
         }
         candidate.core.lock().expect("session lock").revision = prev_rev + 1;
+        Ok(candidate)
+    }
+
+    /// Atomic hot reload matching `formal/EmulateSession.tla::HotReloadAtomicSwap`.
+    /// Builds a fresh candidate VM in `generation + 1`, reloads all addons and startup events;
+    /// swaps `self` ONLY when the candidate succeeds with zero load errors.
+    pub fn reload_atomic(&mut self) -> Result<u64, SessionError> {
+        let candidate = self.build_reload_candidate()?;
+        let next_gen = candidate.core.lock().expect("session lock").generation;
         *self = candidate;
         Ok(next_gen)
     }
@@ -2858,6 +2874,26 @@ fn build_host_bridge_table(lua: &mut Lua) -> LuaResult<Table> {
             .unwrap_or("BLEND");
         let v = intern_str(state, m);
         push_vals(state, &[v])
+    })?;
+
+    lua.table_set_function(&host, "set_anim_transform", |state| {
+        let id = arg_u64(state, 1)?;
+        let alpha = arg_f32(state, 2, 1.0).clamp(0.0, 1.0);
+        let ox = arg_f32(state, 3, 0.0);
+        let oy = arg_f32(state, 4, 0.0);
+        let sx = arg_f32(state, 5, 1.0).max(0.0);
+        let sy = arg_f32(state, 6, 1.0).max(0.0);
+        let rot = arg_f32(state, 7, 0.0);
+        let core = core_arc(state)?;
+        let mut g = core.lock().expect("lock");
+        if let Some(n) = g.nodes.get_mut(&id) {
+            n.anim_alpha = alpha;
+            n.anim_offset = [ox, oy];
+            n.anim_scale = [sx, sy];
+            n.anim_rotation = rot;
+            g.layout_dirty = true;
+        }
+        Ok(0)
     })?;
 
     lua.table_set_function(&host, "set_rotation", |state| {

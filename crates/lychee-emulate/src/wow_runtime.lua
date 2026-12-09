@@ -334,6 +334,352 @@ function RegionMethods:HasScript(handlerName)
     return type(handlerName) == "string" and #handlerName > 0
 end
 
+-- WoW AnimationGroup / Animation runtime (Alpha, Translation, Scale, Rotation, Looping, Smoothing)
+local animGroups = {}
+
+local function applySmoothing(mode, t)
+    t = clamp(t, 0, 1)
+    if mode == "IN" then
+        return t * t
+    elseif mode == "OUT" then
+        return 1 - (1 - t) * (1 - t)
+    elseif mode == "IN_OUT" then
+        return t < 0.5 and (2 * t * t) or (1 - (-2 * t + 2) * (-2 * t + 2) * 0.5)
+    elseif mode == "OUT_IN" then
+        if t < 0.5 then
+            local u = t * 2
+            return 0.5 * (1 - (1 - u) * (1 - u))
+        else
+            local u = (t - 0.5) * 2
+            return 0.5 + 0.5 * (u * u)
+        end
+    end
+    return t
+end
+
+local function invokeGroupScript(obj, name, ...)
+    local fn = obj._scripts and obj._scripts[name]
+    if type(fn) == "function" then
+        local ok, err = pcall(fn, obj, ...)
+        if not ok then host.record_lua_error(tostring(err)) end
+    end
+    local hooks = obj._hooks and obj._hooks[name]
+    if hooks then
+        for i = 1, #hooks do
+            local ok, err = pcall(hooks[i], obj, ...)
+            if not ok then host.record_lua_error(tostring(err)) end
+        end
+    end
+end
+
+local AnimMethods = {}
+function AnimMethods:GetObjectType() return self._type end
+function AnimMethods:IsObjectType(t) return t == self._type or t == "Animation" or t == "UIObject" end
+function AnimMethods:GetParent() return self._group end
+function AnimMethods:SetDuration(d) self._duration = math.max(0, tonumber(d) or 0) end
+function AnimMethods:GetDuration() return self._duration end
+function AnimMethods:SetStartDelay(d) self._startDelay = math.max(0, tonumber(d) or 0) end
+function AnimMethods:GetStartDelay() return self._startDelay end
+function AnimMethods:SetEndDelay(d) self._endDelay = math.max(0, tonumber(d) or 0) end
+function AnimMethods:GetEndDelay() return self._endDelay end
+function AnimMethods:SetOrder(o) self._order = math.max(1, math.floor(tonumber(o) or 1)) end
+function AnimMethods:GetOrder() return self._order end
+function AnimMethods:SetSmoothing(m) self._smoothing = tostring(m or "NONE"):upper() end
+function AnimMethods:GetSmoothing() return self._smoothing end
+function AnimMethods:SetFromAlpha(a) self._fromAlpha = tonumber(a) or 1 end
+function AnimMethods:GetFromAlpha() return self._fromAlpha end
+function AnimMethods:SetToAlpha(a) self._toAlpha = tonumber(a) or 1 end
+function AnimMethods:GetToAlpha() return self._toAlpha end
+function AnimMethods:SetOffset(dx, dy) self._dx, self._dy = tonumber(dx) or 0, tonumber(dy) or 0 end
+function AnimMethods:GetOffset() return self._dx, self._dy end
+function AnimMethods:SetScale(sx, sy) self._fromSx, self._fromSy, self._toSx, self._toSy = 1, 1, tonumber(sx) or 1, tonumber(sy) or 1 end
+function AnimMethods:SetScaleFrom(sx, sy) self._fromSx, self._fromSy = tonumber(sx) or 1, tonumber(sy) or 1 end
+function AnimMethods:SetScaleTo(sx, sy) self._toSx, self._toSy = tonumber(sx) or 1, tonumber(sy) or 1 end
+function AnimMethods:GetScaleFrom() return self._fromSx, self._fromSy end
+function AnimMethods:GetScaleTo() return self._toSx, self._toSy end
+function AnimMethods:SetDegrees(deg) self._radians = (tonumber(deg) or 0) * math.pi / 180.0 end
+function AnimMethods:GetDegrees() return self._radians * 180.0 / math.pi end
+function AnimMethods:SetRadians(rad) self._radians = tonumber(rad) or 0 end
+function AnimMethods:GetRadians() return self._radians end
+function AnimMethods:SetOrigin(_, _, _) end
+function AnimMethods:SetTarget(target) self._target = target end
+function AnimMethods:SetChildKey(key) self._childKey = key end
+function AnimMethods:SetTargetKey(key) self._childKey = key end
+function AnimMethods:GetTarget()
+    if self._target then return self._target end
+    local owner = self._group._owner
+    if self._childKey and owner and owner[self._childKey] then return owner[self._childKey] end
+    return owner
+end
+function AnimMethods:GetProgress() return self._progress or 0 end
+function AnimMethods:GetSmoothProgress() return applySmoothing(self._smoothing, self._progress or 0) end
+function AnimMethods:IsPlaying() return self._group:IsPlaying() and self._active == true end
+function AnimMethods:IsDone() return self._done == true end
+function AnimMethods:SetScript(name, fn) self._scripts[name] = fn end
+function AnimMethods:GetScript(name) return self._scripts[name] end
+function AnimMethods:HookScript(name, fn)
+    self._hooks[name] = self._hooks[name] or {}
+    self._hooks[name][#self._hooks[name] + 1] = fn
+end
+
+local AnimGroupMethods = {}
+function AnimGroupMethods:GetObjectType() return "AnimationGroup" end
+function AnimGroupMethods:IsObjectType(t) return t == "AnimationGroup" or t == "UIObject" end
+function AnimGroupMethods:GetParent() return self._owner end
+function AnimGroupMethods:SetLooping(mode) self._looping = tostring(mode or "NONE"):upper() end
+function AnimGroupMethods:GetLooping() return self._looping end
+function AnimGroupMethods:GetLoopState() return self._loopState or "NONE" end
+function AnimGroupMethods:SetToFinalAlpha(flag) self._toFinalAlpha = flag == true end
+function AnimGroupMethods:IsSetToFinalAlpha() return self._toFinalAlpha == true end
+function AnimGroupMethods:IsPlaying() return self._playing == true end
+function AnimGroupMethods:IsPaused() return self._paused == true end
+function AnimGroupMethods:IsDone() return self._done == true end
+function AnimGroupMethods:IsPendingFinish() return self._pendingFinish == true end
+function AnimGroupMethods:GetProgress() return self._progress or 0 end
+function AnimGroupMethods:GetAnimations() return unpack(self._anims) end
+function AnimGroupMethods:SetScript(name, fn) self._scripts[name] = fn end
+function AnimGroupMethods:GetScript(name) return self._scripts[name] end
+function AnimGroupMethods:HookScript(name, fn)
+    self._hooks[name] = self._hooks[name] or {}
+    self._hooks[name][#self._hooks[name] + 1] = fn
+end
+
+function AnimGroupMethods:GetDuration()
+    local byOrder = {}
+    for i = 1, #self._anims do
+        local a = self._anims[i]
+        local o = a._order or 1
+        local total = (a._startDelay or 0) + (a._duration or 0) + (a._endDelay or 0)
+        if not byOrder[o] or total > byOrder[o] then
+            byOrder[o] = total
+        end
+    end
+    local sum = 0
+    for _, v in pairs(byOrder) do sum = sum + v end
+    return sum
+end
+
+function AnimGroupMethods:CreateAnimation(animType, name, _)
+    local a = setmetatable({
+        _type = tostring(animType or "Animation"),
+        _group = self,
+        _duration = 0,
+        _startDelay = 0,
+        _endDelay = 0,
+        _order = 1,
+        _smoothing = "NONE",
+        _fromAlpha = 1,
+        _toAlpha = 1,
+        _dx = 0,
+        _dy = 0,
+        _fromSx = 1,
+        _fromSy = 1,
+        _toSx = 1,
+        _toSy = 1,
+        _radians = 0,
+        _progress = 0,
+        _active = false,
+        _done = false,
+        _scripts = {},
+        _hooks = {},
+    }, { __index = AnimMethods })
+    self._anims[#self._anims + 1] = a
+    if type(name) == "string" and name ~= "" then
+        _G[name] = a
+    end
+    return a
+end
+
+local function resetGroupTransforms(group)
+    local touched = {}
+    for i = 1, #group._anims do
+        local target = group._anims[i]:GetTarget()
+        local tid = getId(target)
+        if tid and not touched[tid] then
+            touched[tid] = true
+            host.set_anim_transform(tid, 1, 0, 0, 1, 1, 0)
+        end
+    end
+end
+
+local function applyGroupAtTime(group, elapsed)
+    local orders = {}
+    local seen = {}
+    for i = 1, #group._anims do
+        local o = group._anims[i]._order or 1
+        if not seen[o] then seen[o] = true; orders[#orders + 1] = o end
+    end
+    table.sort(orders)
+
+    local accByTarget = {}
+    local function ensureTarget(tid)
+        if not accByTarget[tid] then
+            accByTarget[tid] = { alpha = 1, ox = 0, oy = 0, sx = 1, sy = 1, rot = 0 }
+        end
+        return accByTarget[tid]
+    end
+
+    local cursor = 0
+    for oi = 1, #orders do
+        local o = orders[oi]
+        local phaseDur = 0
+        for i = 1, #group._anims do
+            local a = group._anims[i]
+            if (a._order or 1) == o then
+                local tot = a._startDelay + a._duration + a._endDelay
+                if tot > phaseDur then phaseDur = tot end
+            end
+        end
+        local phaseTime = elapsed - cursor
+        for i = 1, #group._anims do
+            local a = group._anims[i]
+            if (a._order or 1) == o then
+                local localT = phaseTime - a._startDelay
+                local rawP
+                if a._duration <= 0 then
+                    rawP = localT >= 0 and 1 or 0
+                else
+                    rawP = clamp(localT / a._duration, 0, 1)
+                end
+                if group._reverse then rawP = 1 - rawP end
+                a._progress = rawP
+                a._active = phaseTime >= 0 and phaseTime <= phaseDur
+                a._done = phaseTime >= (a._startDelay + a._duration + a._endDelay)
+                local p = applySmoothing(a._smoothing, rawP)
+                local tid = getId(a:GetTarget())
+                if tid then
+                    local acc = ensureTarget(tid)
+                    if a._type == "Alpha" then
+                        acc.alpha = acc.alpha * (a._fromAlpha + (a._toAlpha - a._fromAlpha) * p)
+                    elseif a._type == "Translation" then
+                        acc.ox = acc.ox + a._dx * p
+                        acc.oy = acc.oy + a._dy * p
+                    elseif a._type == "Scale" then
+                        acc.sx = acc.sx * (a._fromSx + (a._toSx - a._fromSx) * p)
+                        acc.sy = acc.sy * (a._fromSy + (a._toSy - a._fromSy) * p)
+                    elseif a._type == "Rotation" then
+                        acc.rot = acc.rot + a._radians * p
+                    end
+                end
+            end
+        end
+        cursor = cursor + phaseDur
+    end
+
+    for tid, acc in pairs(accByTarget) do
+        host.set_anim_transform(tid, acc.alpha, acc.ox, acc.oy, acc.sx, acc.sy, acc.rot)
+    end
+    return cursor
+end
+
+function AnimGroupMethods:Play(reverse, offset)
+    self._reverse = reverse == true
+    self._elapsed = math.max(0, tonumber(offset) or 0)
+    self._playing = true
+    self._paused = false
+    self._done = false
+    self._pendingFinish = false
+    self._loopState = self._reverse and "REVERSE" or "FORWARD"
+    applyGroupAtTime(self, self._elapsed)
+    invokeGroupScript(self, "OnPlay")
+end
+
+function AnimGroupMethods:Restart(reverse, offset)
+    self:Stop()
+    self:Play(reverse, offset)
+end
+
+function AnimGroupMethods:Pause()
+    if self._playing then
+        self._playing = false
+        self._paused = true
+        invokeGroupScript(self, "OnPause")
+    end
+end
+
+function AnimGroupMethods:Stop()
+    local wasActive = self._playing or self._paused
+    self._playing = false
+    self._paused = false
+    self._pendingFinish = false
+    resetGroupTransforms(self)
+    if wasActive then
+        invokeGroupScript(self, "OnStop", true)
+    end
+end
+
+function AnimGroupMethods:Finish()
+    if self._playing then
+        self._pendingFinish = true
+    end
+end
+
+local function stepAnimationGroups(deltaSec)
+    for i = 1, #animGroups do
+        local g = animGroups[i]
+        if g._playing then
+            g._elapsed = (g._elapsed or 0) + deltaSec
+            local total = applyGroupAtTime(g, g._elapsed)
+            g._progress = total > 0 and clamp(g._elapsed / total, 0, 1) or 1
+            invokeGroupScript(g, "OnUpdate", deltaSec)
+            if total <= 0 or g._elapsed >= total then
+                if g._pendingFinish or g._looping == "NONE" then
+                    if g._toFinalAlpha then
+                        for ai = 1, #g._anims do
+                            local a = g._anims[ai]
+                            if a._type == "Alpha" then
+                                local target = a:GetTarget()
+                                if target and target.SetAlpha then
+                                    target:SetAlpha(g._reverse and a._fromAlpha or a._toAlpha)
+                                end
+                            end
+                        end
+                    end
+                    g._playing = false
+                    g._done = true
+                    g._pendingFinish = false
+                    resetGroupTransforms(g)
+                    invokeGroupScript(g, "OnFinished", false)
+                elseif g._looping == "REPEAT" then
+                    g._elapsed = total > 0 and (g._elapsed % total) or 0
+                    applyGroupAtTime(g, g._elapsed)
+                    invokeGroupScript(g, "OnLoop", "FORWARD")
+                elseif g._looping == "BOUNCE" then
+                    g._reverse = not g._reverse
+                    g._loopState = g._reverse and "REVERSE" or "FORWARD"
+                    g._elapsed = total > 0 and (g._elapsed % total) or 0
+                    applyGroupAtTime(g, g._elapsed)
+                    invokeGroupScript(g, "OnLoop", g._loopState)
+                end
+            end
+        end
+    end
+end
+
+function RegionMethods:CreateAnimationGroup(name, _)
+    local group = setmetatable({
+        _owner = self,
+        _anims = {},
+        _looping = "NONE",
+        _loopState = "NONE",
+        _toFinalAlpha = false,
+        _playing = false,
+        _paused = false,
+        _done = false,
+        _pendingFinish = false,
+        _reverse = false,
+        _elapsed = 0,
+        _progress = 0,
+        _scripts = {},
+        _hooks = {},
+    }, { __index = AnimGroupMethods })
+    animGroups[#animGroups + 1] = group
+    if type(name) == "string" and name ~= "" then
+        _G[name] = group
+    end
+    return group
+end
+
 -- Texture methods
 local TextureMethods = setmetatable({}, { __index = RegionMethods })
 
@@ -970,9 +1316,20 @@ end
 local uiParentId = host.get_uiparent_id()
 _G.UIParent = wrapFrame(uiParentId, "Frame", "UIParent")
 
+-- Locale-matched default font matching Blizzard_Fonts_Shared/Shared/GameFonts.xml
+local locale = host.get_locale()
+local defaultFont = "Fonts\\FRIZQT__.TTF"
+if locale == "zhCN" then
+    defaultFont = "Fonts\\ARKai_T.ttf"
+elseif locale == "zhTW" then
+    defaultFont = "Fonts\\blei00d.TTF"
+elseif locale == "koKR" then
+    defaultFont = "Fonts\\2002.TTF"
+end
+
 -- Standard font objects
 local function registerFontObject(name, height)
-    local fo = { font = "Fonts\\FRIZQT__.TTF", height = height, flags = "" }
+    local fo = { font = defaultFont, height = height, flags = "" }
     fontObjects[name] = fo
     _G[name] = fo
 end
@@ -982,7 +1339,7 @@ registerFontObject("GameFontHighlightSmall", 12)
 registerFontObject("GameFontDisableSmall", 11)
 registerFontObject("ChatFontNormal", 14)
 
-_G.STANDARD_TEXT_FONT = "Fonts\\FRIZQT__.TTF"
+_G.STANDARD_TEXT_FONT = defaultFont
 _G.UISpecialFrames = {}
 _G.SlashCmdList = {}
 _G.DEFAULT_CHAT_FRAME = {
@@ -1441,6 +1798,7 @@ return {
         end
     end,
     fire_on_update = function(deltaSec)
+        stepAnimationGroups(deltaSec)
         -- Snapshot keys in ascending id order for 100% deterministic OnUpdate order
         local ids = host.visible_frame_ids()
         for i = 1, #ids do

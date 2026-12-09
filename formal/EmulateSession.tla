@@ -147,13 +147,14 @@ HostRestart ==
                    ackedWithoutCommit, staleApplyCommitted, reloadFailedBumpedGen,
                    pngRev, manifestRev, manifestPngMatch>>
 
-\* Screenshot writes PNG bytes first via atomic replace_output.
+\* Screenshot invalidates any stale manifest at the reused path before writing PNG bytes.
 WriteScreenshotPng ==
     /\ revision > 0
     /\ pngRev' = revision
+    /\ manifestRev' = 0
     /\ UNCHANGED <<hostId, generation, revision, reqState, reqPayload, reqExpectedRev, commitCount,
                    ackedWithoutCommit, staleApplyCommitted, reloadFailedBumpedGen,
-                   manifestRev, manifestPngMatch>>
+                   manifestPngMatch>>
 
 \* Manifest is atomically published ONLY after matching PNG bytes are on disk.
 PublishScreenshotManifest ==
@@ -194,6 +195,6 @@ HotReloadAtomicSwap ==
 
 ScreenshotManifestNeverTorn ==
     /\ manifestPngMatch
-    /\ (manifestRev > 0 => pngRev >= manifestRev)
+    /\ (manifestRev > 0 => pngRev = manifestRev)
 
 =============================================================================

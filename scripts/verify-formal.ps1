@@ -655,6 +655,13 @@ try {
                 Find = "PublishScreenshotManifest ==`n    /\ pngRev > 0`n    /\ manifestRev' = pngRev`n    /\ manifestPngMatch' = (pngRev > 0)"
                 Repl = "PublishScreenshotManifest ==`n    /\ revision > 0`n    /\ manifestRev' = revision`n    /\ manifestPngMatch' = (pngRev = revision)"
                 Expect = "ScreenshotManifestNeverTorn"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "overwrite PNG at reused path without clearing stale manifest"
+                Find = "WriteScreenshotPng ==`n    /\ revision > 0`n    /\ pngRev' = revision`n    /\ manifestRev' = 0`n    /\ UNCHANGED <<hostId, generation, revision, reqState, reqPayload, reqExpectedRev, commitCount,`n                   ackedWithoutCommit, staleApplyCommitted, reloadFailedBumpedGen,`n                   manifestPngMatch>>"
+                Repl = "WriteScreenshotPng ==`n    /\ revision > 0`n    /\ pngRev' = revision`n    /\ UNCHANGED <<hostId, generation, revision, reqState, reqPayload, reqExpectedRev, commitCount,`n                   ackedWithoutCommit, staleApplyCommitted, reloadFailedBumpedGen,`n                   manifestRev, manifestPngMatch>>"
+                Expect = "ScreenshotManifestNeverTorn"
             }
         )
 
