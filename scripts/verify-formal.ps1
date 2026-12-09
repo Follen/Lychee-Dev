@@ -613,6 +613,48 @@ try {
                 Find = "        LET acceptOnRegress == FALSE IN"
                 Repl = "        LET acceptOnRegress == TRUE IN"
                 Expect = "RegressedFrameNeverAccepted"
+            },
+            @{
+                Name = "CacheLifecycleGC"
+                Desc = "emulate cache clean deletes durable state/emulate"
+                Find = '[] kind = "delete_emulate" -> {"emulate_cache"}'
+                Repl = '[] kind = "delete_emulate" -> {"emulate_cache", "state/emulate"}'
+                Expect = "StateNeverTouched"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "retry of committed request_id commits a second time"
+                Find = "RetrySamePayload(r, p) ==`n    /\ reqState[r] \in {`"committed`", `"acked`"}`n    /\ p = reqPayload[r]`n    /\ reqState' = [reqState EXCEPT ![r] = `"acked`"]`n    /\ UNCHANGED <<hostId, generation, revision, reqPayload, reqExpectedRev, commitCount,"
+                Repl = "RetrySamePayload(r, p) ==`n    /\ reqState[r] \in {`"committed`", `"acked`"}`n    /\ p = reqPayload[r]`n    /\ reqState' = [reqState EXCEPT ![r] = `"acked`"]`n    /\ commitCount' = [commitCount EXCEPT ![r] = IF @ < 2 THEN @ + 1 ELSE @]`n    /\ UNCHANGED <<hostId, generation, revision, reqPayload, reqExpectedRev,"
+                Expect = "AtMostOnceCommit"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "emit ACK before request has committed"
+                Find = "AckCommitted(r) ==`n    /\ reqState[r] = `"committed`""
+                Repl = "AckCommitted(r) ==`n    /\ reqState[r] \in {`"intent`", `"committed`"}"
+                Expect = "NoAckWithoutCommit"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "commit stale if_revision without CAS rejection"
+                Find = "    /\ reqExpectedRev[r] = revision`n    /\ revision < MaxRev`n    /\ revision' = revision + 1`n    /\ reqState' = [reqState EXCEPT ![r] = `"committed`"]`n    /\ commitCount' = [commitCount EXCEPT ![r] = @ + 1]`n    /\ UNCHANGED <<hostId, generation, reqPayload, reqExpectedRev, ackedWithoutCommit,`n                   staleApplyCommitted, reloadFailedBumpedGen, pngRev, manifestRev, manifestPngMatch>>"
+                Repl = "    /\ revision < MaxRev`n    /\ revision' = revision + 1`n    /\ reqState' = [reqState EXCEPT ![r] = `"committed`"]`n    /\ commitCount' = [commitCount EXCEPT ![r] = @ + 1]`n    /\ staleApplyCommitted' = (reqExpectedRev[r] # revision)`n    /\ UNCHANGED <<hostId, generation, reqPayload, reqExpectedRev, ackedWithoutCommit,`n                   reloadFailedBumpedGen, pngRev, manifestRev, manifestPngMatch>>"
+                Expect = "StaleRevisionRejected"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "failed hot reload bumps generation"
+                Find = "HotReloadFail ==`n    /\ UNCHANGED vars"
+                Repl = "HotReloadFail ==`n    /\ generation < MaxGen`n    /\ generation' = generation + 1`n    /\ reloadFailedBumpedGen' = TRUE`n    /\ UNCHANGED <<hostId, revision, reqState, reqPayload, reqExpectedRev, commitCount, ackedWithoutCommit, staleApplyCommitted, pngRev, manifestRev, manifestPngMatch>>"
+                Expect = "HotReloadAtomicSwap"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "publish screenshot manifest before PNG bytes commit"
+                Find = "PublishScreenshotManifest ==`n    /\ pngRev > 0`n    /\ manifestRev' = pngRev`n    /\ manifestPngMatch' = (pngRev > 0)"
+                Repl = "PublishScreenshotManifest ==`n    /\ revision > 0`n    /\ manifestRev' = revision`n    /\ manifestPngMatch' = (pngRev = revision)"
+                Expect = "ScreenshotManifestNeverTorn"
             }
         )
 

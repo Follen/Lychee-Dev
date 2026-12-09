@@ -15,6 +15,9 @@ harness = false
 [features]
 default = ["publish"]
 publish = ["dep:lychee-publish", "dep:url", "dep:base64", "dep:qrcode", "dep:image", "dep:tempfile"]
+emulate = []
+emulate-render = ["emulate"]
+emulate-gui = ["emulate-render"]
 
 [dependencies]
 base64 = { version = "0.22", optional = true }

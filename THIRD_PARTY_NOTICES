@@ -1,0 +1,13 @@
+THIRD-PARTY NOTICES for Lychee Dev Toolkit
+============================================
+
+Lychee Dev Toolkit is distributed under the GNU General Public License v3.0
+(GPL-3.0-only). See LICENSE for the full text.
+
+The canonical package notice file is mirrored at
+packages/npm/lycheedev/THIRD_PARTY_NOTICES and provenance metadata is tracked
+in third_party/emulate/sources.toml.
+
+1. Osso/wow-ui-sim (commit 1e975edc010e75632ada2db31d5f74c70950dd99) - GPL-3.0-only
+2. Osso/rilua (commit dfb33a0df6e0e3d085c461e1506bec27ac0f642e) - MIT OR Apache-2.0
+3. wowless CVar metadata provenance - MIT

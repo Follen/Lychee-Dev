@@ -1,0 +1,47 @@
+schema = "lycheedev.emulate.sources.v1"
+
+[target]
+license = "GPL-3.0-only"
+platform = "x86_64-pc-windows-msvc"
+calibration_channel = "retail"
+calibration_build = "12.1.7.71319"
+calibration_locale = "zhCN"
+calibration_viewport = "2560x1440"
+calibration_ui_scale = 1.0
+
+[[upstream]]
+id = "rilua"
+repository = "https://github.com/Osso/rilua"
+commit = "dfb33a0df6e0e3d085c461e1506bec27ac0f642e"
+license = "MIT OR Apache-2.0"
+original_author = "Daniel S. Reichenbach <daniel@kogito.network> and Osso contributors"
+destination = "crates/lychee-lua-vm"
+modifications = [
+  "Replace process-global static INTERRUPTED with per-LuaState Arc<AtomicBool> cancel flag for multi-VM isolation.",
+  "Remove std::panic::catch_unwind from execution_watchdog.rs using RAII Drop scope guard for panic=abort compatibility.",
+  "Separate default watchdog check interval (10_001) from explicit deterministic instruction budget.",
+  "Omit standalone rilua/riluac binaries and dynmod feature."
+]
+
+[[upstream]]
+id = "wow-ui-sim"
+repository = "https://github.com/Osso/wow-ui-sim"
+commit = "1e975edc010e75632ada2db31d5f74c70950dd99"
+license = "GPL-3.0-only"
+original_author = "Osso / wow-ui-sim contributors"
+destination = "crates/lychee-emulate"
+modifications = [
+  "Consolidate sim-widget, sim-event, sim-lua-bridge, sim-xml, and pure 2D scene/input logic into crates/lychee-emulate with Lychee Dev naming.",
+  "Omit iced, iced-wgpu-patched, iced-dynamic, wgpu, cosmic-text, rodio, wow-ui-sim-dylib, vcpkg static ICU C build, and cascette-rs.",
+  "Do not bulk-import 128.70 MiB crates/sim-data and crates/sim-data-profile generated Rust tables; replace with same-build/locale/Hotfix lychee-data projections and lychee-source snapshots.",
+  "Replace mutually exclusive client-* compile-time features with runtime RuntimeProfile across all 12 Lychee Dev channels.",
+  "Implement direct native Windows Win32 + D3D11 + DirectWrite + System32 icu.dll backend in crates/lychee-emulate-win."
+]
+
+[[upstream]]
+id = "wowless-cvar-metadata"
+repository = "https://github.com/wowless/wowless"
+via_commit = "1e975edc010e75632ada2db31d5f74c70950dd99"
+license = "MIT"
+destination = "crates/lychee-emulate/src/data_proj/facts.rs"
+notes = "Minimal CVar metadata flags provenance (account/character/locked/secure/readonly); supplemented by local live probes."

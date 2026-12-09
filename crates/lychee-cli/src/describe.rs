@@ -110,7 +110,7 @@ impl Contract {
         }
     }
 
-    #[cfg(feature = "publish")]
+    #[cfg(any(feature = "publish", feature = "emulate"))]
     pub(crate) const fn with_files(
         mut self,
         schemas: fn() -> BTreeMap<&'static str, Value>,
