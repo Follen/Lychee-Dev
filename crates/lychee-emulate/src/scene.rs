@@ -1,0 +1,313 @@
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Pure 2D geometry primitives replacing `iced::{Point, Size, Rectangle}`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UiPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UiSize {
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UiRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl UiRect {
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn contains(&self, p: UiPoint) -> bool {
+        p.x >= self.x && p.x < self.x + self.width && p.y >= self.y && p.y < self.y + self.height
+    }
+
+    pub fn intersect(&self, other: &Self) -> Option<Self> {
+        let left = self.x.max(other.x);
+        let top = self.y.max(other.y);
+        let right = (self.x + self.width).min(other.x + other.width);
+        let bottom = (self.y + self.height).min(other.y + other.height);
+        if right > left && bottom > top {
+            Some(Self::new(left, top, right - left, bottom - top))
+        } else {
+            None
+        }
+    }
+}
+
+/// Full 6 WoW 2D UI blend modes aligned with Wow.exe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[repr(u32)]
+pub enum UiBlendMode {
+    Disable = 0,
+    #[default]
+    Blend = 1,
+    AlphaKey = 2,
+    Add = 3,
+    Mod = 4,
+    Mod2x = 5,
+}
+
+impl UiBlendMode {
+    pub fn from_wow_token(token: &str) -> Self {
+        if token.eq_ignore_ascii_case("DISABLE") {
+            Self::Disable
+        } else if token.eq_ignore_ascii_case("ALPHAKEY") {
+            Self::AlphaKey
+        } else if token.eq_ignore_ascii_case("ADD") {
+            Self::Add
+        } else if token.eq_ignore_ascii_case("MOD") {
+            Self::Mod
+        } else if token.eq_ignore_ascii_case("MOD2X") {
+            Self::Mod2x
+        } else {
+            Self::Blend
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TexAddressMode {
+    #[default]
+    Clamp,
+    TileU,
+    TileV,
+    TileUv,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FontOutlineMode {
+    #[default]
+    None,
+    Outline,
+    ThickOutline,
+}
+
+/// Vertex flags bitmask shared with D3D11 HLSL `quad.hlsl`.
+pub mod vertex_flags {
+    pub const BLEND_MASK: u32 = 0x0F;
+    pub const CIRCLE_CLIP: u32 = 1 << 8;
+    pub const COOLDOWN_SWIPE: u32 = 1 << 9;
+    pub const COOLDOWN_REVERSE: u32 = 1 << 10;
+    pub const MASK0_LUMINANCE: u32 = 1 << 11;
+    pub const MASK1_LUMINANCE: u32 = 1 << 12;
+    pub const TILE_U: u32 = 1 << 13;
+    pub const TILE_V: u32 = 1 << 14;
+    pub const GLYPH_MONOCHROME: u32 = 1 << 15;
+}
+
+/// Platform-neutral GPU vertex matching D3D11 input layout.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct UiVertex {
+    pub position: [f32; 2],
+    pub tex_coords: [f32; 2],
+    pub color: [f32; 4],
+    pub local_uv: [f32; 2],
+    pub mask0_uv: [f32; 2],
+    pub mask1_uv: [f32; 2],
+    pub desat_and_progress: [f32; 2],
+    pub tex_slot: i32,
+    pub mask0_slot: i32,
+    pub mask1_slot: i32,
+    pub flags: u32,
+    pub cell_bounds: [f32; 4],
+}
+
+// Compile-time layout assertions matching D3D11_INPUT_ELEMENT_DESC (no hand-counted drift).
+const _: () = assert!(std::mem::size_of::<UiVertex>() == 96);
+const _: () = assert!(std::mem::align_of::<UiVertex>() == 4);
+const _: () = assert!(std::mem::offset_of!(UiVertex, position) == 0);
+const _: () = assert!(std::mem::offset_of!(UiVertex, tex_coords) == 8);
+const _: () = assert!(std::mem::offset_of!(UiVertex, color) == 16);
+const _: () = assert!(std::mem::offset_of!(UiVertex, local_uv) == 32);
+const _: () = assert!(std::mem::offset_of!(UiVertex, mask0_uv) == 40);
+const _: () = assert!(std::mem::offset_of!(UiVertex, mask1_uv) == 48);
+const _: () = assert!(std::mem::offset_of!(UiVertex, desat_and_progress) == 56);
+const _: () = assert!(std::mem::offset_of!(UiVertex, tex_slot) == 64);
+const _: () = assert!(std::mem::offset_of!(UiVertex, mask0_slot) == 68);
+const _: () = assert!(std::mem::offset_of!(UiVertex, mask1_slot) == 72);
+const _: () = assert!(std::mem::offset_of!(UiVertex, flags) == 76);
+const _: () = assert!(std::mem::offset_of!(UiVertex, cell_bounds) == 80);
+
+/// Explicit batch key; adjacent draws merge only when every key matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct DrawRun {
+    pub index_start: u32,
+    pub index_count: u32,
+    pub blend_mode: UiBlendMode,
+    pub scissor_rect: [i32; 4],
+    pub address_mode: TexAddressMode,
+    pub texture_srv_id: Option<u32>,
+    pub mask0_srv_id: Option<u32>,
+    pub mask1_srv_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TextDrawRun {
+    pub frame_id: u64,
+    pub rect: UiRect,
+    pub scissor_rect: [i32; 4],
+    pub text: String,
+    pub font_key: String,
+    pub font_height: f32,
+    pub color: [f32; 4],
+    pub shadow_offset: [f32; 2],
+    pub shadow_color: [f32; 4],
+    pub outline: FontOutlineMode,
+    pub monochrome: bool,
+    pub justify_h: String,
+    pub justify_v: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StrataDrawList {
+    pub vertices: Vec<UiVertex>,
+    pub indices: Vec<u32>,
+    pub runs: Vec<DrawRun>,
+    pub text_runs: Vec<TextDrawRun>,
+}
+
+impl StrataDrawList {
+    pub fn push_solid_rect(
+        &mut self,
+        rect: UiRect,
+        color: [f32; 4],
+        blend_mode: UiBlendMode,
+        scissor_rect: [i32; 4],
+    ) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let base = self.vertices.len() as u32;
+        let flags = (blend_mode as u32) & vertex_flags::BLEND_MASK;
+        let mk = |x: f32, y: f32, u: f32, v: f32| UiVertex {
+            position: [x, y],
+            tex_coords: [u, v],
+            color,
+            local_uv: [u, v],
+            mask0_uv: [0.0, 0.0],
+            mask1_uv: [0.0, 0.0],
+            desat_and_progress: [0.0, 0.0],
+            tex_slot: -1,
+            mask0_slot: -1,
+            mask1_slot: -1,
+            flags,
+            cell_bounds: [0.0, 0.0, 1.0, 1.0],
+        };
+        let x0 = rect.x;
+        let y0 = rect.y;
+        let x1 = rect.x + rect.width;
+        let y1 = rect.y + rect.height;
+        self.vertices.extend_from_slice(&[
+            mk(x0, y0, 0.0, 0.0),
+            mk(x1, y0, 1.0, 0.0),
+            mk(x1, y1, 1.0, 1.0),
+            mk(x0, y1, 0.0, 1.0),
+        ]);
+        let index_start = self.indices.len() as u32;
+        self.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        self.append_run(DrawRun {
+            index_start,
+            index_count: 6,
+            blend_mode,
+            scissor_rect,
+            address_mode: TexAddressMode::Clamp,
+            texture_srv_id: None,
+            mask0_srv_id: None,
+            mask1_srv_id: None,
+        });
+    }
+
+    pub fn append_run(&mut self, run: DrawRun) {
+        if let Some(prev) = self.runs.last_mut()
+            && prev.blend_mode == run.blend_mode
+            && prev.scissor_rect == run.scissor_rect
+            && prev.address_mode == run.address_mode
+            && prev.texture_srv_id == run.texture_srv_id
+            && prev.mask0_srv_id == run.mask0_srv_id
+            && prev.mask1_srv_id == run.mask1_srv_id
+            && prev.index_start + prev.index_count == run.index_start
+        {
+            prev.index_count += run.index_count;
+            return;
+        }
+        self.runs.push(run);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HitRegion {
+    pub frame_id: u64,
+    pub name: Option<String>,
+    pub widget_type: String,
+    pub rect: UiRect,
+    pub scissor_rect: [i32; 4],
+    pub strata: u8,
+    pub frame_level: i32,
+    pub creation_seq: u64,
+    pub mouse_enabled: bool,
+    pub mouse_wheel_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Unsupported3dRegion {
+    pub frame_id: u64,
+    pub name: Option<String>,
+    pub widget_type: String,
+    pub rect: UiRect,
+}
+
+/// Frozen read-only scene shared identically by headless screenshots and headed window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameScene {
+    pub generation: u64,
+    pub revision: u64,
+    pub physical_viewport: (u32, u32),
+    pub ui_scale: f32,
+    pub pixel_ratio: f32,
+    pub clear_color: [f32; 4],
+    pub strata_batches: Vec<StrataDrawList>,
+    pub hit_regions: Vec<HitRegion>,
+    pub unsupported_3d: Vec<Unsupported3dRegion>,
+}
+
+impl FrameScene {
+    pub fn empty(generation: u64, revision: u64, width: u32, height: u32, ui_scale: f32) -> Self {
+        let pixel_ratio = 768.0 / ((height.max(1) as f32) * ui_scale.max(0.1));
+        Self {
+            generation,
+            revision,
+            physical_viewport: (width, height),
+            ui_scale,
+            pixel_ratio,
+            clear_color: [0.06, 0.07, 0.09, 1.0],
+            strata_batches: vec![StrataDrawList::default(); 10],
+            hit_regions: Vec::new(),
+            unsupported_3d: Vec::new(),
+        }
+    }
+
+    /// Deterministic BLAKE3 digest of the committed scene for headless replay verification.
+    pub fn deterministic_hash(&self) -> String {
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        blake3::hash(&bytes).to_hex().to_string()
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "lychee-emulate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3 = "1"
+lychee-core = { path = "../lychee-core" }
+lychee-lua-vm = { path = "../lychee-lua-vm" }
+lychee-wow-lua = { path = "../lychee-wow-lua" }
+quick-xml = { version = "0.37", features = ["serialize"] }
+regex = "1"
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile.workspace = true

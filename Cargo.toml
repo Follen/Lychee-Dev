@@ -2,6 +2,7 @@
 members = [
     "crates/lychee-core",
     "crates/lychee-lua-vm",
+    "crates/lychee-emulate",
     "crates/lychee-wow-lua",
     "crates/lychee-source",
     "crates/lychee-data",
