@@ -35,11 +35,11 @@ Check this skill whenever any of the following files change:
 
 - `crates/lychee-emulate-win/src/ipc/` (Named Pipe framing, `(pid, creation_time)` verification, `SessionJournal` idempotency and `if_revision` CAS)
 - `crates/lychee-emulate/src/session.rs` (monotonic `revision`, atomic `generation` swap on reload)
-- `crates/lychee-cli/src/emulate/` (`apply`, `screenshot` PNG-before-manifest `replace_output`, `start`/`stop`)
+- `crates/lychee-cli/src/emulate.rs` (`apply`, `screenshot` PNG-before-manifest `replace_output`, `start`/`stop`)
 - `crates/lychee-cli/src/cache.rs` (`Scope::Emulate` and `Scope::All` cleanup)
 - `crates/lychee-core/src/path.rs` (`default_emulate_cache_dir`, `default_emulate_state_dir`, `ensure_disjoint_roots`)
 
-Last verified sync commit: `feat/emulate` (update this SHA after confirming the models still describe the code at a new commit).
+Last verified sync commit: `176e31ca` (advance this SHA only after confirming the models still describe the code at a new commit).
 
 ## How to Run
 

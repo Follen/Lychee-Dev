@@ -63,6 +63,12 @@ lycheedev data graph --product 正式服 --table SpellName --id 133 --depth 1
 # Asset export (resolves CASC path via managed listfile; enforces game-root guard)
 lycheedev asset export --product 正式服 --path interface/icons/inv_misc_questionmark.blp --output icon.png
 
+# Offline Windows 2D UI emulation (`evidence_kind = "emulated"`, never substitutes for `live`)
+lycheedev emulate inspect --kind doctor
+lycheedev emulate run --addon ./addon --channel retail --viewport 2560x1440 --ui-scale 1.0 --slash /dev
+lycheedev emulate screenshot --addon ./addon --slash /dev --out ./dev.png
+lycheedev emulate visual-diff --reference ./ref.png --candidate ./cand.png --heatmap ./diff.png
+
 # Local Live v2 workbench & addon publishing
 lycheedev live doctor --installation "D:/Game/World of Warcraft/_retail_"
 lycheedev publish plan --request release.json
@@ -101,7 +107,15 @@ unqualified table names to `effective`.
 
 Use `cache status` for file counts, bytes and registered roots, `cache prune`
 to discard unreachable snapshots and CDN objects, and `cache clean --scope
-<cdn|snapshots|mirrors|dbd|listfile|tact|all>` to clear a selected scope.
+<cdn|snapshots|mirrors|dbd|listfile|tact|emulate|all>` to clear a selected scope.
+
+## Evidence Routing (Never Conflate Domains)
+
+- `source` (`static`): fast cross-channel API/taint/secret/flow static checks (no game client needed).
+- `data` / `asset` (`build_data`): authoritative DB2/SQL/Hotfix/CASC facts for a pinned build.
+- `emulate` (`emulated`): deterministic offline Lua 5.1/Elune UI runtime, `A_Admin` scenarios, and D3D11/DirectWrite 2D screenshots. Keep `emulate` results distinct from real `Wow.exe` behavior.
+- `live` (`live_observed`): authoritative in-client behavior, protected UI, combat lockdown, and real WoW rendering.
+- `publish` (`publish`): external release packaging and upload.
 
 ## Safety boundaries
 

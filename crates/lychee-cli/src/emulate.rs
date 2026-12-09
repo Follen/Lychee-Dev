@@ -692,6 +692,15 @@ fn run(input: RunInput) -> Result<RunOutput> {
             ));
         }
     }
+    let eval_result = if let Some(ref code) = input.eval {
+        Some(
+            session
+                .eval_addon_lua(code)
+                .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?,
+        )
+    } else {
+        None
+    };
     let actions = parse_actions(input.actions_json.as_deref(), input.actions_file.as_deref())?;
     let receipt = if actions.is_empty() {
         None
@@ -701,15 +710,6 @@ fn run(input: RunInput) -> Result<RunOutput> {
                 .apply_actions(&actions)
                 .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?,
         )
-    };
-    let eval_result = if let Some(ref code) = input.eval {
-        Some(
-            session
-                .eval_addon_lua(code)
-                .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?,
-        )
-    } else {
-        None
     };
     if input.frames > 0 {
         session
@@ -1731,6 +1731,11 @@ fn execute_host_apply(session: &mut EmulateSession, payload: &Value) -> std::res
             return Err(format!("slash command `{slash}` not registered"));
         }
     }
+    let eval_result = if let Some(code) = payload.get("eval").and_then(Value::as_str) {
+        Some(session.eval_addon_lua(code).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let actions: Vec<AdminAction> = payload
         .get("actions")
         .cloned()
@@ -1741,11 +1746,6 @@ fn execute_host_apply(session: &mut EmulateSession, payload: &Value) -> std::res
     let receipt = session
         .apply_actions(&actions)
         .map_err(|e| e.to_string())?;
-    let eval_result = if let Some(code) = payload.get("eval").and_then(Value::as_str) {
-        Some(session.eval_addon_lua(code).map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
     Ok(json!({
         "receipt": receipt,
         "eval_result": eval_result,
