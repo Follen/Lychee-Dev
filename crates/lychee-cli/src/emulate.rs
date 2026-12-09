@@ -1097,6 +1097,7 @@ fn resolve_font_bytes(explicit: Option<&Path>) -> Result<(Vec<u8>, String)> {
         vec![p.to_path_buf()]
     } else {
         vec![
+            PathBuf::from(r"C:\Windows\Fonts\msyh.ttc"),
             PathBuf::from(r"C:\Windows\Fonts\simhei.ttf"),
             PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf"),
             PathBuf::from(r"C:\Windows\Fonts\arial.ttf"),
@@ -1116,16 +1117,50 @@ fn resolve_font_bytes(explicit: Option<&Path>) -> Result<(Vec<u8>, String)> {
 }
 
 #[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+fn resolve_addon_texture_path(
+    wow_path: &str,
+    addon_roots: &BTreeMap<String, PathBuf>,
+) -> Option<PathBuf> {
+    let norm = wow_path.replace('/', "\\");
+    let lower = norm.to_ascii_lowercase();
+    let prefix = "interface\\addons\\";
+    let rest = if lower.starts_with(prefix) {
+        &norm[prefix.len()..]
+    } else {
+        return None;
+    };
+    let (addon_name, rel) = rest.split_once('\\')?;
+    let root = addon_roots
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(addon_name))
+        .map(|(_, v)| v)?;
+    let rel_path = rel.replace('\\', "/");
+    let direct = root.join(&rel_path);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    for ext in ["png", "tga"] {
+        let with_ext = root.join(format!("{rel_path}.{ext}"));
+        if with_ext.is_file() {
+            return Some(with_ext);
+        }
+    }
+    None
+}
+
+#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
 fn render_scene_and_write_atomic(
     scene: &lychee_emulate::FrameScene,
     status: &SessionStatus,
+    addon_roots: &BTreeMap<String, PathBuf>,
     adapter: AdapterChoice,
     font_override: Option<&Path>,
     out_png: &Path,
     out_manifest: &Path,
 ) -> Result<CaptureManifest> {
-    use lychee_emulate_win::adapter::to_render_scene;
+    use lychee_emulate_win::adapter::{align_text_runs_with_renderer, to_render_scene};
     use lychee_emulate_win::render::{D3D11UiRenderer, RendererAdapter};
+    use lychee_emulate_win::scene::{GpuTextureUpload, TextureMips};
 
     let safe_png = validated_output(out_png)?;
     let safe_manifest = validated_output(out_manifest)?;
@@ -1143,8 +1178,34 @@ fn render_scene_and_write_atomic(
         )
     })?;
 
+    // Upload real addon textures (PNG/TGA) referenced by `scene.texture_table`; fallback to 1x1 white if unresolved.
+    for (idx, wow_path) in scene.texture_table.iter().enumerate() {
+        let srv_id = (idx + 1) as u32;
+        let upload = if let Some(disk_path) = resolve_addon_texture_path(wow_path, addon_roots)
+            && let Ok(img) = image::open(&disk_path)
+        {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            GpuTextureUpload::Rgba8(TextureMips {
+                size: [w, h],
+                levels: vec![rgba.into_raw()],
+            })
+        } else {
+            GpuTextureUpload::Rgba8(TextureMips {
+                size: [1, 1],
+                levels: vec![vec![255, 255, 255, 255]],
+            })
+        };
+        renderer.upload(srv_id, &upload).map_err(|e| {
+            CliError::new(
+                ExitCode::Internal,
+                format!("texture upload failed for `{wow_path}`: {e}"),
+            )
+        })?;
+    }
+
     let (font_bytes, font_hash) = resolve_font_bytes(font_override)?;
-    let win_scene = to_render_scene(scene);
+    let mut win_scene = to_render_scene(scene);
     // Register every referenced font_key in the in-memory DirectWrite collection.
     let mut loaded_keys = std::collections::BTreeSet::new();
     for tr in &win_scene.text {
@@ -1157,6 +1218,7 @@ fn render_scene_and_write_atomic(
             })?;
         }
     }
+    align_text_runs_with_renderer(scene, &mut win_scene, &renderer);
 
     renderer.render(&win_scene).map_err(|e| {
         CliError::new(ExitCode::Internal, format!("D3D11 render failed: {e}"))
@@ -1297,9 +1359,11 @@ fn screenshot(input: ScreenshotInput) -> Result<ScreenshotOutput> {
 
     let status = session.status();
     let scene = session.snapshot_scene();
+    let addon_roots = session.addon_roots();
     let manifest = render_scene_and_write_atomic(
         &scene,
         &status,
+        &addon_roots,
         input.adapter,
         input.font.as_deref(),
         &input.out,
@@ -1812,9 +1876,11 @@ fn handle_host_screenshot(session: &EmulateSession, payload: &Value) -> Value {
     let font = payload.get("font").and_then(Value::as_str).map(PathBuf::from);
     let status = session.status();
     let scene = session.snapshot_scene();
+    let addon_roots = session.addon_roots();
     match render_scene_and_write_atomic(
         &scene,
         &status,
+        &addon_roots,
         adapter,
         font.as_deref(),
         Path::new(out_str),

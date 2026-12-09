@@ -16,7 +16,7 @@ use crate::input::{HostInputEvent, MouseButton, hit_test_regions};
 use crate::layout::{
     Anchor, AnchorPoint, ComputedFrame, DrawLayer, FrameNode, FrameStrata, build_frame_scene,
     char_to_byte_index, effective_alpha, effective_level, effective_scale, effective_strata,
-    is_node_visible, solve_layout,
+    is_node_visible, solve_layout, wow_pixels_per_unit,
 };
 use crate::ports::{
     DataLookup, DataProvider, FallbackTextMeasurer, NullDataProvider, TextMeasureRequest,
@@ -190,6 +190,7 @@ struct SessionCore {
     lua_errors: Vec<String>,
     coverage: CoverageSummary,
     addon_metadata: BTreeMap<String, BTreeMap<String, String>>,
+    addon_roots: BTreeMap<String, PathBuf>,
     loaded_addons: Vec<String>,
     loaded_specs: Vec<LoadedAddonSpec>,
     focused_editbox: Option<u64>,
@@ -220,9 +221,10 @@ impl SessionCore {
 
         let mut nodes = BTreeMap::new();
         let ui_parent_id = 1;
+        let ppu = wow_pixels_per_unit(config.viewport_height, config.ui_scale);
         let mut root = FrameNode::new(ui_parent_id, 1, "Frame", Some("UIParent".to_owned()), None);
-        root.explicit_width = Some(config.viewport_width as f32 / config.ui_scale.max(0.1));
-        root.explicit_height = Some(config.viewport_height as f32 / config.ui_scale.max(0.1));
+        root.explicit_width = Some(config.viewport_width as f32 / ppu);
+        root.explicit_height = Some(config.viewport_height as f32 / ppu);
         root.strata = FrameStrata::Medium;
         root.strata_explicit = true;
         root.frame_level = 0;
@@ -250,6 +252,7 @@ impl SessionCore {
             lua_errors: Vec::new(),
             coverage: CoverageSummary::default(),
             addon_metadata: BTreeMap::new(),
+            addon_roots: BTreeMap::new(),
             loaded_addons: Vec::new(),
             loaded_specs: Vec::new(),
             focused_editbox: None,
@@ -425,9 +428,11 @@ impl EmulateSession {
         for header in &parsed.headers {
             meta.insert(header.key.clone(), header.value.clone());
         }
+        let base_dir = toc_path.parent().unwrap_or(addon_dir).to_path_buf();
         {
             let mut guard = self.core.lock().expect("session lock");
             guard.addon_metadata.insert(addon_name.clone(), meta);
+            guard.addon_roots.insert(addon_name.clone(), base_dir.clone());
             if !guard.loaded_addons.contains(&addon_name) {
                 guard.loaded_addons.push(addon_name.clone());
             }
@@ -441,7 +446,7 @@ impl EmulateSession {
         let addon_name_val = self.lua.create_string(addon_name.as_bytes());
         let ns_val = Val::Table(ns_table.gc_ref());
 
-        let base_dir = toc_path.parent().unwrap_or(addon_dir);
+        let base_dir = base_dir.as_path();
         let mut files_loaded = 0usize;
         let err_start = self.core.lock().expect("session lock").lua_errors.len();
 
@@ -1070,8 +1075,9 @@ impl EmulateSession {
                         && parsed > 0.1
                     {
                         guard.config.ui_scale = parsed;
-                        let w = guard.config.viewport_width as f32 / parsed;
-                        let h = guard.config.viewport_height as f32 / parsed;
+                        let ppu = wow_pixels_per_unit(guard.config.viewport_height, parsed);
+                        let w = guard.config.viewport_width as f32 / ppu;
+                        let h = guard.config.viewport_height as f32 / ppu;
                         let root_id = guard.ui_parent_id;
                         if let Some(root) = guard.nodes.get_mut(&root_id) {
                             root.explicit_width = Some(w);
@@ -1736,6 +1742,10 @@ impl EmulateSession {
 
     pub fn prints(&self) -> Vec<String> {
         self.core.lock().expect("session lock").prints.clone()
+    }
+
+    pub fn addon_roots(&self) -> BTreeMap<String, PathBuf> {
+        self.core.lock().expect("session lock").addon_roots.clone()
     }
 
     fn reset_budget(&mut self) {
@@ -3727,8 +3737,9 @@ fn build_host_bridge_table(lua: &mut Lua) -> LuaResult<Table> {
     lua.table_set_function(&host, "get_screen_size", |state| {
         let core = core_arc(state)?;
         let g = core.lock().expect("lock");
-        let w = g.config.viewport_width as f64 / g.config.ui_scale.max(0.1) as f64;
-        let h = g.config.viewport_height as f64 / g.config.ui_scale.max(0.1) as f64;
+        let ppu = wow_pixels_per_unit(g.config.viewport_height, g.config.ui_scale) as f64;
+        let w = g.config.viewport_width as f64 / ppu;
+        let h = g.config.viewport_height as f64 / ppu;
         push_vals(state, &[Val::Num(w), Val::Num(h)])
     })?;
 

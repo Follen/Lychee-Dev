@@ -174,6 +174,12 @@ pub struct TextDrawRun {
     pub monochrome: bool,
     pub justify_h: String,
     pub justify_v: String,
+    #[serde(default = "default_true")]
+    pub word_wrap: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -192,24 +198,72 @@ impl StrataDrawList {
         blend_mode: UiBlendMode,
         scissor_rect: [i32; 4],
     ) {
+        self.push_quad(
+            rect,
+            color,
+            blend_mode,
+            scissor_rect,
+            None,
+            [0.0, 1.0, 0.0, 1.0],
+            0.0,
+            TexAddressMode::Clamp,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_quad(
+        &mut self,
+        rect: UiRect,
+        color: [f32; 4],
+        blend_mode: UiBlendMode,
+        scissor_rect: [i32; 4],
+        texture_srv_id: Option<u32>,
+        tex_coords: [f32; 4],
+        rotation: f32,
+        address_mode: TexAddressMode,
+        desaturated: bool,
+    ) {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
         let base = self.vertices.len() as u32;
         let flags = (blend_mode as u32) & vertex_flags::BLEND_MASK;
+        let cell_bounds = [tex_coords[0], tex_coords[2], tex_coords[1], tex_coords[3]];
+        let desat = if desaturated { 1.0 } else { 0.0 };
+        let tex_slot = texture_srv_id.map(|id| id as i32).unwrap_or(-1);
+
+        let cx = rect.x + rect.width * 0.5;
+        let cy = rect.y + rect.height * 0.5;
+        // WoW SetRotation is counter-clockwise in +Y-up UI space, which is -rotation in +Y-down screen space.
+        let (sin_r, cos_r) = if rotation.abs() > 1e-6 {
+            (-rotation).sin_cos()
+        } else {
+            (0.0, 1.0)
+        };
+        let rot = |x: f32, y: f32| -> [f32; 2] {
+            if rotation.abs() <= 1e-6 {
+                [x, y]
+            } else {
+                let dx = x - cx;
+                let dy = y - cy;
+                [cx + dx * cos_r - dy * sin_r, cy + dx * sin_r + dy * cos_r]
+            }
+        };
+
         let mk = |x: f32, y: f32, u: f32, v: f32| UiVertex {
-            position: [x, y],
+            position: rot(x, y),
             tex_coords: [u, v],
             color,
             local_uv: [u, v],
             mask0_uv: [0.0, 0.0],
             mask1_uv: [0.0, 0.0],
-            desat_and_progress: [0.0, 0.0],
-            tex_slot: -1,
+            desat_and_progress: [desat, 0.0],
+            tex_slot,
             mask0_slot: -1,
             mask1_slot: -1,
             flags,
-            cell_bounds: [0.0, 0.0, 1.0, 1.0],
+            cell_bounds,
         };
         let x0 = rect.x;
         let y0 = rect.y;
@@ -229,8 +283,8 @@ impl StrataDrawList {
             index_count: 6,
             blend_mode,
             scissor_rect,
-            address_mode: TexAddressMode::Clamp,
-            texture_srv_id: None,
+            address_mode,
+            texture_srv_id,
             mask0_srv_id: None,
             mask1_srv_id: None,
         });
@@ -284,6 +338,9 @@ pub struct FrameScene {
     pub ui_scale: f32,
     pub pixel_ratio: f32,
     pub clear_color: [f32; 4],
+    /// Deduplicated WoW texture paths referenced by 1-based `DrawRun::texture_srv_id`.
+    #[serde(default)]
+    pub texture_table: Vec<String>,
     pub strata_batches: Vec<StrataDrawList>,
     pub hit_regions: Vec<HitRegion>,
     pub unsupported_3d: Vec<Unsupported3dRegion>,
@@ -299,10 +356,19 @@ impl FrameScene {
             ui_scale,
             pixel_ratio,
             clear_color: [0.06, 0.07, 0.09, 1.0],
+            texture_table: Vec::new(),
             strata_batches: vec![StrataDrawList::default(); 10],
             hit_regions: Vec::new(),
             unsupported_3d: Vec::new(),
         }
+    }
+
+    pub fn intern_texture(&mut self, path: &str) -> u32 {
+        if let Some(pos) = self.texture_table.iter().position(|p| p == path) {
+            return (pos + 1) as u32;
+        }
+        self.texture_table.push(path.to_owned());
+        self.texture_table.len() as u32
     }
 
     /// Deterministic BLAKE3 digest of the committed scene for headless replay verification.

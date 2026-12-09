@@ -107,7 +107,9 @@ impl D3D11UiRenderer {
                     run.origin[0] + atlas.offset[0],
                     run.origin[1] + atlas.offset[1],
                 ];
-                if run.shadow_color[3] > 0. {
+                if run.shadow_color[3] > 0.
+                    && (run.shadow_offset[0] != 0. || run.shadow_offset[1] != 0.)
+                {
                     quad(
                         &mut scene,
                         ink,

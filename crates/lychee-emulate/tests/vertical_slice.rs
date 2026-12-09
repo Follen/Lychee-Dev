@@ -331,7 +331,13 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
 
 #[test]
 fn gate_3b_nested_framexml_scrollframe_scissor_and_hit_clipping() {
-    let mut session = EmulateSession::new(SessionConfig::default(), None, None).unwrap();
+    let config = SessionConfig {
+        viewport_width: 1366,
+        viewport_height: 768,
+        ui_scale: 1.0,
+        ..SessionConfig::default()
+    };
+    let mut session = EmulateSession::new(config, None, None).unwrap();
     let xml = r#"
 <Ui>
     <ScrollFrame name="OuterScroll" parent="UIParent" enableMouseWheel="true">

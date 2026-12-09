@@ -233,6 +233,12 @@ impl D3D11UiRenderer {
         }
         self.text.as_mut().ok_or(E_POINTER)?.load_font(key, bytes)
     }
+    pub fn measure_text(&self, run: &TextDrawRun) -> Result<crate::text::TextMetrics> {
+        self.text
+            .as_ref()
+            .ok_or_else(|| invalid("text measurement requires a loaded font"))?
+            .measure_text(run)
+    }
     pub fn upload(&mut self, id: u32, upload: &GpuTextureUpload) -> Result<()> {
         use GpuTextureUpload::*;
         let (mips, format, block, bytes) = match upload {

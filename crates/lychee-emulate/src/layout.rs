@@ -501,6 +501,12 @@ pub fn effective_level(nodes: &BTreeMap<u64, FrameNode>, id: u64) -> i32 {
     level
 }
 
+/// WoW UI coordinate scale: `UIParent` virtual height is always `768 / uiScale`.
+/// At `2560x1440` with `uiScale = 1.0`, one WoW UI unit is `1440 / 768 = 1.875` physical pixels.
+pub fn wow_pixels_per_unit(physical_height: u32, ui_scale: f32) -> f32 {
+    (physical_height.max(1) as f32 * ui_scale.max(0.1)) / 768.0
+}
+
 /// Solve deterministic WoW-space layout rects for every frame and region.
 pub fn solve_layout(
     nodes: &BTreeMap<u64, FrameNode>,
@@ -510,9 +516,9 @@ pub fn solve_layout(
     snap_pixels: bool,
     measurer: &dyn TextMeasurer,
 ) -> BTreeMap<u64, ComputedFrame> {
-    let ui_scale = ui_scale.max(0.1);
-    let ui_width = physical_viewport.0 as f32 / ui_scale;
-    let ui_height = physical_viewport.1 as f32 / ui_scale;
+    let ppu = wow_pixels_per_unit(physical_viewport.1, ui_scale);
+    let ui_width = physical_viewport.0 as f32 / ppu;
+    let ui_height = physical_viewport.1 as f32 / ppu;
     let root_rect = WowRect {
         left: 0.0,
         bottom: 0.0,
@@ -541,7 +547,7 @@ pub fn solve_layout(
             &mut scissor_visiting,
             full_scissor,
             ui_height,
-            ui_scale,
+            ppu,
             snap_pixels,
         );
     }
@@ -549,7 +555,7 @@ pub fn solve_layout(
     let mut out = BTreeMap::new();
     for &id in nodes.keys() {
         let wow_rect = wow_rects.get(&id).copied().unwrap_or_default();
-        let screen_rect = wow_rect.to_screen_rect(ui_height, ui_scale, snap_pixels);
+        let screen_rect = wow_rect.to_screen_rect(ui_height, ppu, snap_pixels);
         let scissor_rect = scissors.get(&id).copied().unwrap_or(full_scissor);
         out.insert(
             id,
@@ -807,6 +813,7 @@ pub fn build_frame_scene(
     nodes: &BTreeMap<u64, FrameNode>,
     computed: &BTreeMap<u64, ComputedFrame>,
 ) -> FrameScene {
+    let ppu = wow_pixels_per_unit(physical_viewport.1, ui_scale);
     let mut scene = FrameScene::empty(
         generation,
         revision,
@@ -839,21 +846,23 @@ pub fn build_frame_scene(
                 rect: cf.screen_rect,
             });
             // Render a subtle deterministic placeholder border so 3D holes are visible in captures.
-            scene.strata_batches[strata_idx].push_solid_rect(
-                cf.screen_rect,
-                [0.14, 0.10, 0.18, 0.65 * cf.effective_alpha],
-                UiBlendMode::Blend,
-                cf.scissor_rect,
-            );
+            if cf.effective_alpha > 0.001 {
+                scene.strata_batches[strata_idx].push_solid_rect(
+                    cf.screen_rect,
+                    [0.14, 0.10, 0.18, 0.65 * cf.effective_alpha],
+                    UiBlendMode::Blend,
+                    cf.scissor_rect,
+                );
+            }
         }
 
         if frame.mouse_enabled || frame.mouse_wheel_enabled {
             let [l, r, t, b] = frame.hit_rect_insets;
             let hit_rect = UiRect::new(
-                cf.screen_rect.x + l * ui_scale,
-                cf.screen_rect.y + t * ui_scale,
-                (cf.screen_rect.width - (l + r) * ui_scale).max(0.0),
-                (cf.screen_rect.height - (t + b) * ui_scale).max(0.0),
+                cf.screen_rect.x + l * ppu,
+                cf.screen_rect.y + t * ppu,
+                (cf.screen_rect.width - (l + r) * ppu).max(0.0),
+                (cf.screen_rect.height - (t + b) * ppu).max(0.0),
             );
             scene.hit_regions.push(HitRegion {
                 frame_id: frame.id,
@@ -869,10 +878,14 @@ pub fn build_frame_scene(
             });
         }
 
+        if cf.effective_alpha <= 0.001 {
+            continue;
+        }
+
         // Emit optional BackdropTemplate background & 1px border.
         if let Some(bg) = frame.backdrop_bg {
             let color = [bg[0], bg[1], bg[2], bg[3] * cf.effective_alpha];
-            if color[3] > 0.0 {
+            if color[3] > 0.001 {
                 scene.strata_batches[strata_idx].push_solid_rect(
                     cf.screen_rect,
                     color,
@@ -883,8 +896,8 @@ pub fn build_frame_scene(
         }
         if let Some(border) = frame.backdrop_border {
             let color = [border[0], border[1], border[2], border[3] * cf.effective_alpha];
-            let edge = (frame.backdrop_edge_size * ui_scale).max(1.0);
-            if color[3] > 0.0 && cf.screen_rect.width > 0.0 && cf.screen_rect.height > 0.0 {
+            let edge = (frame.backdrop_edge_size * ppu).max(1.0);
+            if color[3] > 0.001 && cf.screen_rect.width > 0.0 && cf.screen_rect.height > 0.0 {
                 let r = cf.screen_rect;
                 let batch = &mut scene.strata_batches[strata_idx];
                 batch.push_solid_rect(UiRect::new(r.x, r.y, r.width, edge), color, UiBlendMode::Blend, cf.scissor_rect);
@@ -899,26 +912,37 @@ pub fn build_frame_scene(
             .regions
             .iter()
             .filter_map(|rid| nodes.get(rid))
-            .filter(|r| computed.get(&r.id).is_some_and(|c| c.visible))
+            .filter(|r| computed.get(&r.id).is_some_and(|c| c.visible && c.effective_alpha > 0.001))
             .collect();
         frame_regions.sort_by_key(|r| (r.draw_layer, r.draw_sublevel, r.creation_seq));
 
         for region in frame_regions {
             let cr = computed[&region.id];
             if region.widget_type == "Texture" {
-                let base_color = region.color_texture.unwrap_or(region.vertex_color);
+                let (tex_srv_id, base_color) = if let Some(c) = region.color_texture {
+                    (None, c)
+                } else if let Some(ref path) = region.texture_path {
+                    (Some(scene.intern_texture(path)), region.vertex_color)
+                } else {
+                    (None, region.vertex_color)
+                };
                 let color = [
                     base_color[0],
                     base_color[1],
                     base_color[2],
                     base_color[3] * cr.effective_alpha,
                 ];
-                if color[3] > 0.0 || region.blend_mode == UiBlendMode::Disable {
-                    scene.strata_batches[strata_idx].push_solid_rect(
+                if color[3] > 0.001 || region.blend_mode == UiBlendMode::Disable {
+                    scene.strata_batches[strata_idx].push_quad(
                         cr.screen_rect,
                         color,
                         region.blend_mode,
                         cr.scissor_rect,
+                        tex_srv_id,
+                        region.tex_coords,
+                        region.rotation,
+                        region.address_mode,
+                        region.desaturated,
                     );
                 }
             } else if region.widget_type == "FontString" && !region.text.is_empty() {
@@ -928,20 +952,61 @@ pub fn build_frame_scene(
                     region.text_color[2],
                     region.text_color[3] * cr.effective_alpha,
                 ];
+                if color[3] <= 0.001 {
+                    continue;
+                }
+                let has_shadow =
+                    region.shadow_offset[0].abs() > 1e-4 || region.shadow_offset[1].abs() > 1e-4;
+                let shadow_color = if has_shadow {
+                    [
+                        region.shadow_color[0],
+                        region.shadow_color[1],
+                        region.shadow_color[2],
+                        region.shadow_color[3] * cr.effective_alpha,
+                    ]
+                } else {
+                    [0.0, 0.0, 0.0, 0.0]
+                };
+                let shadow_offset = [region.shadow_offset[0] * ppu, -region.shadow_offset[1] * ppu];
+                let has_left = region.anchors.iter().any(|a| {
+                    matches!(
+                        a.point,
+                        AnchorPoint::TopLeft | AnchorPoint::Left | AnchorPoint::BottomLeft
+                    )
+                });
+                let has_right = region.anchors.iter().any(|a| {
+                    matches!(
+                        a.point,
+                        AnchorPoint::TopRight | AnchorPoint::Right | AnchorPoint::BottomRight
+                    )
+                });
+                let constrained_width = region.explicit_width.is_some() || (has_left && has_right);
+                let effective_justify_h = if !constrained_width {
+                    if has_left && !has_right {
+                        "LEFT".to_owned()
+                    } else if has_right && !has_left {
+                        "RIGHT".to_owned()
+                    } else {
+                        region.justify_h.clone()
+                    }
+                } else {
+                    region.justify_h.clone()
+                };
                 scene.strata_batches[strata_idx].text_runs.push(TextDrawRun {
                     frame_id: region.id,
                     rect: cr.screen_rect,
                     scissor_rect: cr.scissor_rect,
                     text: region.text.clone(),
                     font_key: region.font_key.clone(),
-                    font_height: region.font_height * ui_scale,
+                    font_height: region.font_height * ppu,
                     color,
-                    shadow_offset: region.shadow_offset,
-                    shadow_color: region.shadow_color,
+                    shadow_offset,
+                    shadow_color,
                     outline: region.font_outline,
                     monochrome: region.font_monochrome,
-                    justify_h: region.justify_h.clone(),
+                    justify_h: effective_justify_h,
                     justify_v: region.justify_v.clone(),
+                    word_wrap: region.word_wrap && constrained_width,
                 });
             }
         }
@@ -960,10 +1025,10 @@ pub fn build_frame_scene(
             };
             let [l, r, t, b] = frame.text_insets;
             let text_rect = UiRect::new(
-                cf.screen_rect.x + l * ui_scale,
-                cf.screen_rect.y + t * ui_scale,
-                (cf.screen_rect.width - (l + r) * ui_scale).max(0.0),
-                (cf.screen_rect.height - (t + b) * ui_scale).max(0.0),
+                cf.screen_rect.x + l * ppu,
+                cf.screen_rect.y + t * ppu,
+                (cf.screen_rect.width - (l + r) * ppu).max(0.0),
+                (cf.screen_rect.height - (t + b) * ppu).max(0.0),
             );
             let color = [
                 frame.text_color[0],
@@ -971,21 +1036,24 @@ pub fn build_frame_scene(
                 frame.text_color[2],
                 frame.text_color[3] * cf.effective_alpha,
             ];
-            scene.strata_batches[strata_idx].text_runs.push(TextDrawRun {
-                frame_id: frame.id,
-                rect: text_rect,
-                scissor_rect: cf.scissor_rect,
-                text: displayed,
-                font_key: frame.font_key.clone(),
-                font_height: frame.font_height * ui_scale,
-                color,
-                shadow_offset: frame.shadow_offset,
-                shadow_color: frame.shadow_color,
-                outline: frame.font_outline,
-                monochrome: frame.font_monochrome,
-                justify_h: "LEFT".to_owned(),
-                justify_v: if frame.multi_line { "TOP" } else { "MIDDLE" }.to_owned(),
-            });
+            if color[3] > 0.001 {
+                scene.strata_batches[strata_idx].text_runs.push(TextDrawRun {
+                    frame_id: frame.id,
+                    rect: text_rect,
+                    scissor_rect: cf.scissor_rect,
+                    text: displayed,
+                    font_key: frame.font_key.clone(),
+                    font_height: frame.font_height * ppu,
+                    color,
+                    shadow_offset: [0.0, 0.0],
+                    shadow_color: [0.0, 0.0, 0.0, 0.0],
+                    outline: frame.font_outline,
+                    monochrome: frame.font_monochrome,
+                    justify_h: "LEFT".to_owned(),
+                    justify_v: if frame.multi_line { "TOP" } else { "MIDDLE" }.to_owned(),
+                    word_wrap: frame.multi_line,
+                });
+            }
         }
     }
 

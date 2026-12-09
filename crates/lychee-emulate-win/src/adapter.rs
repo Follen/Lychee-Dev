@@ -86,13 +86,18 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
 
         let after_strata_run = out.runs.len();
         for t in &strata.text_runs {
+            let wrap_width = if t.word_wrap {
+                t.rect.width.max(1.0)
+            } else {
+                t.rect.width.max(4096.0)
+            };
             out.text.push(win_scene::TextDrawRun {
                 before_run: after_strata_run,
                 text: t.text.clone(),
                 font_key: t.font_key.clone(),
                 size: t.font_height.max(1.0),
                 origin: [t.rect.x, t.rect.y],
-                wrap_width: t.rect.width.max(1.0),
+                wrap_width,
                 color: t.color,
                 shadow_offset: t.shadow_offset,
                 shadow_color: t.shadow_color,
@@ -111,6 +116,44 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
     }
 
     out
+}
+
+/// Align `TextDrawRun` origins inside their WoW layout boxes using real DirectWrite metrics
+/// (`justify_h`: `LEFT`/`CENTER`/`RIGHT`, `justify_v`: `TOP`/`MIDDLE`/`BOTTOM`).
+pub fn align_text_runs_with_renderer(
+    src: &lychee_emulate::FrameScene,
+    win_scene: &mut win_scene::FrameScene,
+    renderer: &crate::render::D3D11UiRenderer,
+) {
+    let mut dst_idx = 0usize;
+    for strata in &src.strata_batches {
+        for t in &strata.text_runs {
+            let Some(run) = win_scene.text.get_mut(dst_idx) else {
+                return;
+            };
+            dst_idx += 1;
+            if let Ok(m) = renderer.measure_text(run) {
+                let x = if t.justify_h.eq_ignore_ascii_case("CENTER") {
+                    t.rect.x + (t.rect.width - m.width) * 0.5
+                } else if t.justify_h.eq_ignore_ascii_case("RIGHT") {
+                    t.rect.x + (t.rect.width - m.width)
+                } else {
+                    t.rect.x
+                };
+                let y = if t.justify_v.eq_ignore_ascii_case("MIDDLE") {
+                    t.rect.y + (t.rect.height - m.height) * 0.5
+                } else if t.justify_v.eq_ignore_ascii_case("BOTTOM") {
+                    t.rect.y + (t.rect.height - m.height)
+                } else {
+                    t.rect.y
+                };
+                run.origin = [x.round(), y.round()];
+                if !t.word_wrap {
+                    run.wrap_width = m.width.max(t.rect.width).max(1.0) + 4.0;
+                }
+            }
+        }
+    }
 }
 
 /// Convert a Win32 workbench input event into a pure-logic `lychee_emulate::HostInputEvent`.
