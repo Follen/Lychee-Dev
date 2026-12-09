@@ -6,6 +6,7 @@ pub mod casc;
 pub mod cdn;
 pub mod db2;
 pub mod dbd;
+pub mod emulate_proj;
 pub mod graph;
 pub mod hotfix;
 pub mod listfile;

@@ -349,6 +349,7 @@ pub struct Db2 {
     meta: Metadata,
     fields: Vec<Storage>,
     rows: Rows,
+    copy_ids: Vec<u32>,
     has_relations: bool,
     sections: Vec<SectionData>,
     sparse: bool,
@@ -512,6 +513,7 @@ pub fn parse_available(bytes: Bytes, unavailable: &[crate::blte::Gap]) -> Result
         meta,
         fields,
         rows: Rows::Keyed(Vec::new()),
+        copy_ids: Vec::new(),
         has_relations: word(48)? > 0 || sections.iter().any(|s| s.relation_bytes > 0),
         sections: Vec::with_capacity(section_count),
         sparse,
@@ -539,7 +541,7 @@ pub fn parse_available(bytes: Bytes, unavailable: &[crate::blte::Gap]) -> Result
         return Err(index.first_error(&sections, error));
     }
     let physical_available = index.db.rows.len();
-    resolve_copies(&mut index.db.rows, index.copies, &index.db.meta.gaps)?;
+    index.db.copy_ids = resolve_copies(&mut index.db.rows, index.copies, &index.db.meta.gaps)?;
     db.meta.row_count = db.rows.len();
     db.meta.copy_row_count = db.rows.len().saturating_sub(physical_available);
     db.meta.gap_summary = GapSummary::from_gaps(&db.meta.gaps);
@@ -841,9 +843,13 @@ enum CopySource {
     Resolved(Option<Location>),
 }
 
-fn resolve_copies(rows: &mut Rows, mut copies: Vec<(u32, CopySource)>, gaps: &[Gap]) -> Result<()> {
+fn resolve_copies(
+    rows: &mut Rows,
+    mut copies: Vec<(u32, CopySource)>,
+    gaps: &[Gap],
+) -> Result<Vec<u32>> {
     if copies.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if !copies.is_sorted_by(|a, b| a.0 < b.0) {
         sort_unique(&mut copies, "duplicate WDC copy ID")?;
@@ -897,6 +903,7 @@ fn resolve_copies(rows: &mut Rows, mut copies: Vec<(u32, CopySource)>, gaps: &[G
             copies[index].1 = CopySource::Resolved(source);
         }
     }
+    let copy_ids = copies.iter().map(|&(id, _)| id).collect();
     let physical = rows.len();
     rows.extend(copies.into_iter().filter_map(|(id, source)| match source {
         CopySource::Resolved(Some(location)) => Some((id, location)),
@@ -909,7 +916,7 @@ fn resolve_copies(rows: &mut Rows, mut copies: Vec<(u32, CopySource)>, gaps: &[G
     {
         rows.sort_unstable_by_key(|r| r.0);
     }
-    Ok(())
+    Ok(copy_ids)
 }
 
 #[derive(Clone)]
@@ -1136,6 +1143,43 @@ impl Table {
     /// Source metadata, including unreadable sections.
     pub fn metadata(&self) -> &Metadata {
         &self.db.meta
+    }
+
+    /// Copy targets in ascending ID order, for feeds that visit physical rows first.
+    pub fn copy_ids(&self) -> &[u32] {
+        &self.db.copy_ids
+    }
+
+    /// Physical file order, followed by copy and hotfix-only rows in ID order.
+    pub(crate) fn feed_order(&self, id: u32) -> (u8, u32) {
+        if self.copy_ids().binary_search(&id).is_ok() {
+            return (1, id);
+        }
+        if let Rows::Keyed(rows) = &self.db.rows
+            && let Ok(index) = rows.binary_search_by_key(&id, |r| r.0)
+        {
+            return (0, rows[index].1.ordinal);
+        }
+        (2, id)
+    }
+
+    pub(crate) fn has_patch(&self, id: u32, effective: bool) -> bool {
+        effective && self.overlay_ids.binary_search(&u64::from(id)).is_ok()
+    }
+
+    pub(crate) fn encrypted_key(&self, id: u32, effective: bool) -> Option<u64> {
+        if self.has_patch(id, effective) {
+            return None;
+        }
+        self.metadata()
+            .gaps
+            .iter()
+            .find(|gap| gap.ids.contains(&id))
+            .map(|gap| gap.key)
+    }
+
+    pub(crate) fn is_removed(&self, id: u32, effective: bool) -> bool {
+        effective && matches!(self.overlay.get(id.into()), Some(None))
     }
 
     /// Exact readable row count for an unfiltered view with no active patches.

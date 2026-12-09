@@ -357,3 +357,109 @@ fn avi_maps_vp9_track_after_audio_and_uses_stream_rate() {
     assert_eq!(result.frames[1].timestamp_us, 100_100);
     assert_eq!(&result.frames[0].payload(&raw).unwrap()[..], b"vp9");
 }
+
+#[test]
+fn blp2_gpu_preserves_bc_blocks_and_partial_tail_mips() {
+    use asset::{Blp2Encoding as E, Blp2GpuFormat as F};
+    for (alpha, mode, block, encoding, format) in [
+        (0, 0, 8, E::Dxt1, F::Bc1Srgb),
+        (4, 1, 16, E::Dxt3, F::Bc2Srgb),
+        (8, 7, 16, E::Dxt5, F::Bc3Srgb),
+    ] {
+        let mut raw = blp(2, alpha, mode, &vec![10; 4 * block]);
+        set32(&mut raw, 12, 7);
+        set32(&mut raw, 16, 5);
+        for level in 1..3 {
+            let start = raw.len() as u32;
+            set32(&mut raw, 20 + 4 * level, start);
+            set32(&mut raw, 84 + 4 * level, block as u32);
+            raw.extend(vec![level as u8; block]);
+        }
+        let header = asset::inspect_blp2_header(&raw[..148]).unwrap();
+        assert_eq!(
+            (
+                header.width,
+                header.height,
+                header.encoding,
+                header.mip_count
+            ),
+            (7, 5, encoding, Some(3))
+        );
+        let prefix = asset::inspect_blp2_header(&raw[..20]).unwrap();
+        assert_eq!(
+            (prefix.width, prefix.height, prefix.mip_count),
+            (7, 5, None)
+        );
+        let gpu = asset::extract_blp2_gpu_payload(&raw).unwrap();
+        assert_eq!((gpu.width, gpu.height, gpu.format), (7, 5, format));
+        assert_eq!(
+            gpu.mips
+                .iter()
+                .map(|m| (m.width, m.height, m.bytes.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (7, 5, vec![10; 4 * block]),
+                (3, 2, vec![1; block]),
+                (1, 1, vec![2; block])
+            ]
+        );
+    }
+}
+
+#[test]
+fn blp2_gpu_rejects_invalid_dimensions_directory_and_late_mip_lengths() {
+    let base = blp(2, 0, 0, &[0; 8]);
+    for end in 0..base.len() {
+        assert!(asset::extract_blp2_gpu_payload(&base[..end]).is_err());
+    }
+    for (at, value) in [
+        (12, 0),
+        (16, 0),
+        (20, 0),
+        (20, 147),
+        (84, 0),
+        (84, 7),
+        (24, 149),
+        (88, 8),
+    ] {
+        let mut bad = base.clone();
+        set32(&mut bad, at, value);
+        assert!(
+            asset::extract_blp2_gpu_payload(&bad).is_err(),
+            "{at} {value}"
+        );
+    }
+    for (offset, len) in [(148, 8), (156, 7), (156, 9), (u32::MAX, 8)] {
+        let mut bad = base.clone();
+        bad.extend([0; 8]);
+        set32(&mut bad, 24, offset);
+        set32(&mut bad, 88, len);
+        assert!(asset::extract_blp2_gpu_payload(&bad).is_err());
+    }
+    let mut bad = base.clone();
+    bad[8] = 4;
+    assert!(asset::inspect_blp2_header(&bad).is_err());
+    let mut overflow = blp(2, 8, 7, &[0; 16]);
+    set32(&mut overflow, 12, u32::MAX);
+    set32(&mut overflow, 16, u32::MAX);
+    assert!(asset::extract_blp2_gpu_payload(&overflow).is_err());
+}
+
+#[test]
+fn blp2_gpu_converts_palette_and_bgra_base_level() {
+    for (raw, expected) in [
+        (blp(1, 4, 0, &[1, 10]), [191, 80, 7, 170]),
+        (blp(3, 8, 0, &[1, 2, 3, 4]), [3, 2, 1, 4]),
+    ] {
+        let gpu = asset::extract_blp2_gpu_payload(&raw).unwrap();
+        assert_eq!(gpu.format, asset::Blp2GpuFormat::Rgba8);
+        assert_eq!(
+            gpu.mips,
+            [asset::Blp2GpuMip {
+                width: 1,
+                height: 1,
+                bytes: expected.to_vec()
+            }]
+        );
+    }
+}

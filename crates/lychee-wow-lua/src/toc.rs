@@ -10,6 +10,168 @@ use crate::{
     xml::{XmlDocument, XmlStep, parse_xml},
 };
 
+/// Preferred filename suffixes in client precedence order.
+pub fn product_primary_suffixes(product: ProductId) -> &'static [&'static str] {
+    match product {
+        ProductId::Retail => &["mainline", "standard"],
+        ProductId::Classic => &["mists", "mop"],
+        ProductId::ClassicEra => &["vanilla", "era", "classic"],
+        ProductId::Anniversary => &["anniversary", "tbc", "bcc"],
+        ProductId::Titan => &["titan", "wrath", "wotlkc", "wotlk"],
+        ProductId::Forever => &["forever", "camelot"],
+    }
+}
+
+/// Fallback suffixes tried after the unsuffixed addon manifest.
+pub fn product_fallback_suffixes(product: ProductId) -> &'static [&'static str] {
+    match product {
+        ProductId::Retail => &[],
+        ProductId::Classic | ProductId::Anniversary | ProductId::Titan => &["classic"],
+        ProductId::ClassicEra => &[],
+        ProductId::Forever => &["mainline"],
+    }
+}
+
+fn interface_major_compatible(declared: u32, target: u32) -> bool {
+    let d_major = declared / 10_000;
+    let t_major = target / 10_000;
+    if d_major != t_major {
+        return false;
+    }
+    // Classic Era (115xx) and Forever (160xx) both have major 1; keep them distinct.
+    if d_major == 1 {
+        return (declared / 100) == (target / 100);
+    }
+    true
+}
+
+fn match_suffixes<'a>(
+    manifests: &[&'a str],
+    tags: &[&str],
+) -> Result<Option<&'a str>, &'static str> {
+    for tag in tags {
+        let under = format!("_{tag}.toc");
+        let dash = format!("-{tag}.toc");
+        let matched: Vec<_> = manifests
+            .iter()
+            .copied()
+            .filter(|path| {
+                let lower = path.to_ascii_lowercase();
+                lower.ends_with(&under) || lower.ends_with(&dash)
+            })
+            .collect();
+        match matched.as_slice() {
+            [path] => return Ok(Some(*path)),
+            [] => {}
+            _ => return Err("multiple TOCs match the selected product"),
+        }
+    }
+    Ok(None)
+}
+
+/// Select a manifest for one addon and product. Declared interfaces are read lazily,
+/// only when filename precedence leaves multiple candidates.
+pub fn choose_toc<'a>(
+    manifests: impl IntoIterator<Item = &'a str>,
+    requested: Option<&str>,
+    product: ProductId,
+    interfaces: &[u32],
+    declared_interfaces: impl Fn(&str) -> Vec<u32>,
+) -> Result<&'a str, &'static str> {
+    let manifests: Vec<_> = manifests.into_iter().collect();
+    if let Some(requested) = requested {
+        return manifests
+            .into_iter()
+            .find(|path| {
+                path.eq_ignore_ascii_case(requested)
+                    || path
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(requested))
+            })
+            .ok_or("the selected TOC is outside the addon");
+    }
+
+    // Prefer TOCs whose stem starts with the addon's folder name so addon-manager metadata files
+    // (such as `dd_author.toc`) do not interfere with automatic manifest selection.
+    let folder_matching: Vec<_> = manifests
+        .iter()
+        .copied()
+        .filter(|path| {
+            let Some((folder, leaf)) = path.rsplit_once('/') else {
+                return false;
+            };
+            let folder = folder.rsplit('/').next().unwrap_or(folder);
+            let leaf_lower = leaf.to_ascii_lowercase();
+            let stem = leaf_lower.strip_suffix(".toc").unwrap_or(&leaf_lower);
+            let folder_lower = folder.to_ascii_lowercase();
+            stem == folder_lower
+                || stem
+                    .strip_prefix(&folder_lower)
+                    .is_some_and(|rest| rest.starts_with('_') || rest.starts_with('-'))
+        })
+        .collect();
+    let candidates = if folder_matching.is_empty() {
+        manifests
+    } else {
+        folder_matching
+    };
+
+    let mut candidates = candidates;
+    if product == ProductId::Classic && candidates.len() > 1 {
+        candidates.retain(|path| {
+            !path.to_ascii_lowercase().ends_with("_cata.toc")
+                && !path.to_ascii_lowercase().ends_with("-cata.toc")
+        });
+    }
+    if let Some(path) = match_suffixes(&candidates, product_primary_suffixes(product))? {
+        return Ok(path);
+    }
+
+    // When multiple TOCs exist without a primary flavor suffix, match by `## Interface:`.
+    if candidates.len() > 1 && !interfaces.is_empty() {
+        let parsed: Vec<_> = candidates
+            .iter()
+            .copied()
+            .map(|path| (path, declared_interfaces(path)))
+            .collect();
+        for matches in [
+            |v, t| v == t,
+            |v, t| v / 100 == t / 100,
+            interface_major_compatible,
+        ] {
+            let mut matching = parsed.iter().filter(|(_, declared)| {
+                declared
+                    .iter()
+                    .any(|v| interfaces.iter().any(|t| matches(*v, *t)))
+            });
+            if let (Some((path, _)), None) = (matching.next(), matching.next()) {
+                return Ok(*path);
+            }
+        }
+    }
+
+    let base = candidates.iter().copied().find(|path| {
+        let Some((folder, leaf)) = path.rsplit_once('/') else {
+            return false;
+        };
+        let folder = folder.rsplit('/').next().unwrap_or(folder);
+        leaf.eq_ignore_ascii_case(&format!("{folder}.toc"))
+    });
+    if let Some(base) = base {
+        return Ok(base);
+    }
+
+    if let Some(path) = match_suffixes(&candidates, product_fallback_suffixes(product))? {
+        return Ok(path);
+    }
+
+    if let [only] = candidates.as_slice() {
+        return Ok(*only);
+    }
+    Err("no default or product-matching TOC; select one explicitly")
+}
+
 /// One header, retaining the original spelling and line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Header {

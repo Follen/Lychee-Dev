@@ -573,3 +573,86 @@ async fn local_global_strings_cold_and_cached() {
         ["TEST_CACHE_HIT"]
     );
 }
+
+#[tokio::test]
+#[ignore = "requires local zhCN Retail CASC, its DBCache, and the pinned WoWDBDefs"]
+async fn retail_emulate_proj_data() {
+    use lychee_data::emulate_proj::{
+        ProjectionDb, project_atlas, project_global_colors, project_global_strings,
+        project_item_spec_inputs, project_quest_ui_map, project_spell_core,
+    };
+    let root = install();
+    let local = Local::open(&root, "wow").unwrap();
+    let build = local.info().version.clone();
+    let config = local.build_config().unwrap();
+    let cas = Data::open(local, &config, Keyset::default(), MAX_BYTES)
+        .await
+        .unwrap()
+        .with_default_locale(Some(lychee_data::casc::Locale::ZhCn));
+    let cache = hotfix::parse_dbcache(
+        std::fs::read(root.join("Cache/ADB/zhCN/DBCache.bin"))
+            .unwrap()
+            .into(),
+    )
+    .unwrap();
+    let current = build
+        .rsplit('.')
+        .next()
+        .and_then(|number| number.parse().ok())
+        == Some(cache.build);
+    eprintln!(
+        "Retail {build}, DBCache {}, applying overlay: {current}",
+        cache.build
+    );
+    let mut db = ProjectionDb::default();
+    for (name, id) in [
+        ("GlobalColor", 4328468),
+        ("GlobalStrings", 1394440),
+        ("UiTextureAtlas", 897470),
+        ("UiTextureAtlasElement", 1989276),
+        ("UiTextureAtlasMember", 897532),
+        ("UiTextureAtlasElementSliceData", 5319042),
+        ("SpellName", SPELL_NAME),
+        ("SpellMisc", 1003144),
+        ("SpellEffect", 1140088),
+        ("SpellPower", 982806),
+        ("Item", 841626),
+        ("ItemSparse", 1572924),
+        ("GemProperties", 1343604),
+        ("ItemSpec", 1135120),
+        ("ItemSpecOverride", 1134576),
+        ("ChrSpecialization", SPECIALIZATION),
+        ("QuestPOIBlob", 1251882),
+    ] {
+        let mut table = load_table(&cas, name, id, &build).await;
+        if current {
+            table.set_overlay(
+                cache
+                    .overlay(table.metadata().table_hash, table.definition())
+                    .unwrap_or_else(|err| panic!("{name}: {err}")),
+            );
+        }
+        db.insert(name, table);
+    }
+    let colors = project_global_colors(&db, true).unwrap();
+    let strings = project_global_strings(&db, true).unwrap();
+    let atlas = project_atlas(&db, true).unwrap();
+    let spells = project_spell_core(&db, true).unwrap();
+    let items = project_item_spec_inputs(&db, true).unwrap();
+    let quests = project_quest_ui_map(&db, true).unwrap();
+    assert!(colors.iter().any(|r| r.base_tag == "WHITE_FONT_COLOR"));
+    assert!(strings.get("CANCEL").is_some_and(|s| !s.is_ascii()));
+    assert!(!atlas.members.is_empty() && !atlas.elements.is_empty());
+    assert!(spells.names.contains_key(&19750));
+    assert!(items.items.contains_key(&25));
+    assert!(!quests.is_empty());
+    eprintln!(
+        "{build} zhCN: {} colors, {} strings, {} atlases, {} spell names, {} items, {} quests",
+        colors.len(),
+        strings.len(),
+        atlas.members.len(),
+        spells.names.len(),
+        items.items.len(),
+        quests.len()
+    );
+}
