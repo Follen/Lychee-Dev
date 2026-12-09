@@ -4,6 +4,26 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::input::HostInputEvent;
+use crate::ports::DataProvenance;
+
+fn default_synthetic_provenance() -> DataProvenance {
+    DataProvenance::SyntheticSeed
+}
+
+/// Deterministic API stub rule installed via `AdminAction::StubApi`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ApiStubRule {
+    #[serde(default)]
+    pub returns: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub sequence: Vec<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub match_args: Option<Vec<serde_json::Value>>,
+    #[serde(default = "default_synthetic_provenance")]
+    pub provenance: DataProvenance,
+    #[serde(default)]
+    pub call_count: u64,
+}
 
 /// Deterministic virtual microsecond clock; wall-clock time never enters simulation logic.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -68,6 +88,8 @@ pub struct WorldState {
     pub auras: BTreeMap<String, Vec<AuraRecord>>,
     pub cvars: BTreeMap<String, String>,
     pub next_aura_instance_id: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub api_stubs: BTreeMap<String, Vec<ApiStubRule>>,
 }
 
 impl Default for WorldState {
@@ -100,6 +122,7 @@ impl Default for WorldState {
             auras: BTreeMap::new(),
             cvars,
             next_aura_instance_id: 1,
+            api_stubs: BTreeMap::new(),
         }
     }
 }
@@ -162,6 +185,21 @@ pub enum AdminAction {
     SetCVar {
         name: String,
         value: String,
+    },
+    StubApi {
+        api: String,
+        #[serde(default)]
+        returns: Vec<serde_json::Value>,
+        #[serde(default)]
+        sequence: Vec<Vec<serde_json::Value>>,
+        #[serde(default)]
+        match_args: Option<Vec<serde_json::Value>>,
+        #[serde(default = "default_synthetic_provenance")]
+        provenance: DataProvenance,
+    },
+    ClearApiStub {
+        #[serde(default)]
+        api: Option<String>,
     },
 }
 

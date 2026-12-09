@@ -750,44 +750,46 @@ pub fn project_atlas(db: &ProjectionDb, effective: bool) -> Result<Atlas> {
             .elements
             .insert(row.num("ID")?, row.text("Name")?.to_lowercase());
     }
-    let slices = db.scan(
-        "UiTextureAtlasElementSliceData",
-        &[
-            "ID",
-            "UiTextureAtlasElementID",
-            "Left",
-            "Top",
-            "Right",
-            "Bottom",
-            "SliceMode",
-        ],
-        effective,
-    )?;
-    for row in slices.ordered(db.table("UiTextureAtlasElementSliceData")?)? {
-        let Some(name) = result
-            .elements
-            .get(&row.num::<u32>("UiTextureAtlasElementID")?)
-        else {
-            continue;
-        };
-        let mode = match row.int("SliceMode")? {
-            0 => SliceMode::Stretch,
-            1 => SliceMode::Tile,
-            _ => {
-                result.slices.remove(name);
+    if db.table("UiTextureAtlasElementSliceData").is_ok() {
+        let slices = db.scan(
+            "UiTextureAtlasElementSliceData",
+            &[
+                "ID",
+                "UiTextureAtlasElementID",
+                "Left",
+                "Top",
+                "Right",
+                "Bottom",
+                "SliceMode",
+            ],
+            effective,
+        )?;
+        for row in slices.ordered(db.table("UiTextureAtlasElementSliceData")?)? {
+            let Some(name) = result
+                .elements
+                .get(&row.num::<u32>("UiTextureAtlasElementID")?)
+            else {
                 continue;
-            }
-        };
-        result.slices.insert(
-            name.clone(),
-            AtlasSlice {
-                left: row.num("Left")?,
-                top: row.num("Top")?,
-                right: row.num("Right")?,
-                bottom: row.num("Bottom")?,
-                mode,
-            },
-        );
+            };
+            let mode = match row.int("SliceMode")? {
+                0 => SliceMode::Stretch,
+                1 => SliceMode::Tile,
+                _ => {
+                    result.slices.remove(name);
+                    continue;
+                }
+            };
+            result.slices.insert(
+                name.clone(),
+                AtlasSlice {
+                    left: row.num("Left")?,
+                    top: row.num("Top")?,
+                    right: row.num("Right")?,
+                    bottom: row.num("Bottom")?,
+                    mode,
+                },
+            );
+        }
     }
     let members = db.scan(
         "UiTextureAtlasMember",

@@ -47,8 +47,9 @@ pub mod xml;
 pub use input::{HostInputEvent, MouseButton, hit_test_regions};
 pub use layout::{Anchor, AnchorPoint, ComputedFrame, DrawLayer, FrameNode, FrameStrata, WowRect};
 pub use ports::{
-    AtlasEntry, CVarMetaRecord, DataLookup, DataProvenance, DataProvider, FallbackTextMeasurer,
-    NullDataProvider, SourceLayer, SourceOrigin, TextMeasureRequest, TextMeasurer, TextMetrics,
+    ApiCatalogOverlay, AtlasEntry, CVarMetaRecord, DataLookup, DataProvenance, DataProvider,
+    FallbackTextMeasurer, NullDataProvider, SourceLayer, SourceOrigin, TextMeasureRequest,
+    TextMeasurer, TextMetrics,
 };
 pub use profile::{AlignmentLevel, ApiCapabilitySet, RuntimeProfile, SourceFamily};
 pub use scene::{
@@ -59,4 +60,6 @@ pub use session::{
     ApplyReceipt, EmulateSession, EventRecord, FrameSummary, LoadedAddonReport, SessionConfig,
     SessionError, SessionStatus,
 };
-pub use world::{AdminAction, AuraRecord, CoverageSummary, ManualClock, UnitRecord, WorldState};
+pub use world::{
+    AdminAction, ApiStubRule, AuraRecord, CoverageSummary, ManualClock, UnitRecord, WorldState,
+};

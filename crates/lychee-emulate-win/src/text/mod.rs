@@ -1,7 +1,7 @@
 //! DirectWrite shapes and wraps text from an in-memory font collection.
 //! A software Direct2D target produces one coverage value per pixel.
 use crate::scene::{FontOutline, InlineIcon, TextDrawRun};
-use std::{collections::HashMap, ffi::c_void, marker::PhantomData, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, ffi::c_void, marker::PhantomData, rc::Rc, sync::Arc};
 use windows::{
     Win32::{
         Foundation::{BOOL, E_INVALIDARG, RPC_E_CHANGED_MODE},
@@ -34,8 +34,49 @@ impl Drop for Apartment {
     }
 }
 
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct TextCacheKey {
+    font_key: String,
+    text: String,
+    size_bits: u32,
+    wrap_bits: u32,
+    outline: u8,
+    monochrome: bool,
+}
+
+impl TextCacheKey {
+    fn from_run(run: &TextDrawRun) -> Option<Self> {
+        if !run.inline_icons.is_empty() {
+            return None;
+        }
+        Some(Self {
+            font_key: run.font_key.clone(),
+            text: run.text.clone(),
+            size_bits: run.size.to_bits(),
+            wrap_bits: run.wrap_width.to_bits(),
+            outline: match run.outline {
+                FontOutline::None => 0,
+                FontOutline::Outline => 1,
+                FontOutline::ThickOutline => 2,
+            },
+            monochrome: run.monochrome,
+        })
+    }
+}
+
+struct ScratchSurface {
+    size: [u32; 2],
+    bitmap: IWICBitmap,
+    target: ID2D1RenderTarget,
+    brush: ID2D1SolidColorBrush,
+}
+
 pub struct TextEngine {
     fonts: HashMap<String, (Vec<u16>, IDWriteFontCollection1)>,
+    metrics_cache: RefCell<HashMap<TextCacheKey, TextMetrics>>,
+    raster_cache: RefCell<HashMap<TextCacheKey, Arc<GlyphAtlas>>>,
+    scratch: RefCell<Option<ScratchSurface>>,
+    crisp_params: Option<IDWriteRenderingParams>,
     loader: IDWriteInMemoryFontFileLoader,
     factory: IDWriteFactory5,
     d2d: ID2D1Factory,
@@ -105,8 +146,24 @@ impl TextEngine {
             let wic = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let d2d = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             factory.RegisterFontFileLoader(&loader)?;
+            let crisp_params: Option<IDWriteRenderingParams> = factory
+                .CreateCustomRenderingParams(
+                    1.8,
+                    0.5,
+                    0.5,
+                    0.0,
+                    DWRITE_PIXEL_GEOMETRY_FLAT,
+                    DWRITE_RENDERING_MODE1_NATURAL,
+                    DWRITE_GRID_FIT_MODE_ENABLED,
+                )
+                .ok()
+                .and_then(|p| p.cast().ok());
             Ok(Self {
                 fonts: HashMap::new(),
+                metrics_cache: RefCell::new(HashMap::new()),
+                raster_cache: RefCell::new(HashMap::new()),
+                scratch: RefCell::new(None),
+                crisp_params,
                 loader,
                 factory,
                 d2d,
@@ -137,6 +194,8 @@ impl TextEngine {
             let mut family = vec![0; names.GetStringLength(0)? as usize + 1];
             names.GetString(0, &mut family)?;
             self.fonts.insert(key.to_owned(), (family, collection));
+            self.metrics_cache.borrow_mut().clear();
+            self.raster_cache.borrow_mut().clear();
             Ok(())
         }
     }
@@ -164,6 +223,12 @@ impl TextEngine {
                 run.size,
                 w!("en-US"),
             )?;
+            let wrapping = if run.wrap_width >= 4000.0 {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            } else {
+                DWRITE_WORD_WRAPPING_WHOLE_WORD
+            };
+            format.SetWordWrapping(wrapping)?;
             let layout = self
                 .factory
                 .CreateTextLayout(&utf16, &format, run.wrap_width, 1e7)?;
@@ -196,7 +261,34 @@ impl TextEngine {
         }
     }
     pub fn measure_text(&self, run: &TextDrawRun) -> Result<TextMetrics> {
+        if let Some(key) = TextCacheKey::from_run(run) {
+            if let Some(&cached) = self.metrics_cache.borrow().get(&key) {
+                return Ok(cached);
+            }
+            let m = self.layout(run)?.1;
+            let mut cache = self.metrics_cache.borrow_mut();
+            if cache.len() >= 4096 {
+                cache.clear();
+            }
+            cache.insert(key, m);
+            return Ok(m);
+        }
         Ok(self.layout(run)?.1)
+    }
+    pub(crate) fn rasterize_cached(&self, run: &TextDrawRun) -> Result<Arc<GlyphAtlas>> {
+        if let Some(key) = TextCacheKey::from_run(run) {
+            if let Some(cached) = self.raster_cache.borrow().get(&key) {
+                return Ok(Arc::clone(cached));
+            }
+            let atlas = Arc::new(self.rasterize(run)?);
+            let mut cache = self.raster_cache.borrow_mut();
+            if cache.len() >= 4096 {
+                cache.clear();
+            }
+            cache.insert(key, Arc::clone(&atlas));
+            return Ok(atlas);
+        }
+        Ok(Arc::new(self.rasterize(run)?))
     }
     pub fn rasterize(&self, run: &TextDrawRun) -> Result<GlyphAtlas> {
         let (layout, m) = self.layout(run)?;
@@ -212,7 +304,12 @@ impl TextEngine {
             let pad = radius as f32 + 1.;
             let x = pad + over.left.max(0.).ceil();
             let y = pad + over.top.max(0.).ceil();
-            let width = (x + (run.wrap_width + over.right).max(m.width) + pad).ceil() as u32;
+            let ink_right = if run.wrap_width >= 4000.0 {
+                m.width + over.right.max(0.)
+            } else {
+                (run.wrap_width + over.right).max(m.width + over.right.max(0.))
+            };
+            let width = (x + ink_right.max(1.) + pad).ceil() as u32;
             let height = (y + m.height + over.bottom.max(0.) + pad).ceil() as u32;
             if width > 16384 || height > 16384 || width as u64 * height as u64 > 32 * 1024 * 1024 {
                 return Err(Error::new(
@@ -220,50 +317,95 @@ impl TextEngine {
                     "text atlas exceeds texture bounds",
                 ));
             }
-            let bitmap = self.wic.CreateBitmap(
-                width,
-                height,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapCacheOnLoad,
-            )?;
-            let target = self.d2d.CreateWicBitmapRenderTarget(
-                &bitmap,
-                &D2D1_RENDER_TARGET_PROPERTIES {
-                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            let mut scratch_ref = self.scratch.borrow_mut();
+            let needs_alloc = match scratch_ref.as_ref() {
+                Some(s) => s.size[0] < width || s.size[1] < height,
+                None => true,
+            };
+            if needs_alloc {
+                let sw = width.max(scratch_ref.as_ref().map_or(1024, |s| s.size[0])).min(16384);
+                let sh = height.max(scratch_ref.as_ref().map_or(256, |s| s.size[1])).min(16384);
+                let bitmap = self.wic.CreateBitmap(
+                    sw,
+                    sh,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapCacheOnLoad,
+                )?;
+                let target = self.d2d.CreateWicBitmapRenderTarget(
+                    &bitmap,
+                    &D2D1_RENDER_TARGET_PROPERTIES {
+                        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.,
+                        dpiY: 96.,
+                        ..Default::default()
                     },
-                    dpiX: 96.,
-                    dpiY: 96.,
-                    ..Default::default()
-                },
-            )?;
-            let brush = target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.,
-                    g: 1.,
-                    b: 1.,
-                    a: 1.,
-                },
-                None,
-            )?;
-            target.SetTextAntialiasMode(if run.monochrome {
-                D2D1_TEXT_ANTIALIAS_MODE_ALIASED
+                )?;
+                if let Some(ref params) = self.crisp_params {
+                    target.SetTextRenderingParams(params);
+                }
+                let brush = target.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 1.,
+                        g: 1.,
+                        b: 1.,
+                        a: 1.,
+                    },
+                    None,
+                )?;
+                *scratch_ref = Some(ScratchSurface {
+                    size: [sw, sh],
+                    bitmap,
+                    target,
+                    brush,
+                });
+            }
+            let surface = scratch_ref.as_ref().expect("scratch surface initialized");
+            if run.monochrome {
+                surface.target.SetTextRenderingParams(None);
+                surface
+                    .target
+                    .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_ALIASED);
             } else {
-                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
-            });
-            target.BeginDraw();
-            target.Clear(Some(&D2D1_COLOR_F::default()));
-            target.DrawTextLayout(
+                if let Some(ref params) = self.crisp_params {
+                    surface.target.SetTextRenderingParams(params);
+                }
+                surface
+                    .target
+                    .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            }
+            surface.target.BeginDraw();
+            surface.target.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: 0.,
+                    top: 0.,
+                    right: width as f32,
+                    bottom: height as f32,
+                },
+                D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+            surface.target.Clear(Some(&D2D1_COLOR_F::default()));
+            surface.target.DrawTextLayout(
                 D2D_POINT_2F { x, y },
                 &layout,
-                &brush,
+                &surface.brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
-            target.EndDraw(None, None)?;
+            surface.target.PopAxisAlignedClip();
+            surface.target.EndDraw(None, None)?;
             let mut bgra = vec![0; width as usize * height as usize * 4];
-            bitmap.CopyPixels(std::ptr::null(), width * 4, &mut bgra)?;
+            let copy_rect = WICRect {
+                X: 0,
+                Y: 0,
+                Width: width as i32,
+                Height: height as i32,
+            };
+            surface
+                .bitmap
+                .CopyPixels(&copy_rect, width * 4, &mut bgra)?;
             let coverage: Vec<_> = bgra.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
             let stroke =
                 (radius > 0).then(|| dilate(&coverage, width as usize, height as usize, radius));

@@ -310,10 +310,34 @@ function RegionMethods:GetDrawLayer()
     return host.get_draw_layer(getId(self))
 end
 
+local onUpdateFrames = {}
+local function syncTickActive()
+    local active = false
+    if next(onUpdateFrames) ~= nil then
+        active = true
+    else
+        for i = 1, #animGroups do
+            if animGroups[i]._playing then
+                active = true
+                break
+            end
+        end
+    end
+    host.set_tick_active(active)
+end
+
 function RegionMethods:SetScript(handlerName, fn)
     local id = getId(self)
     scriptsById[id] = scriptsById[id] or {}
     scriptsById[id][handlerName] = fn
+    if handlerName == "OnUpdate" then
+        if type(fn) == "function" then
+            onUpdateFrames[id] = true
+        else
+            onUpdateFrames[id] = nil
+        end
+        syncTickActive()
+    end
 end
 
 function RegionMethods:GetScript(handlerName)
@@ -581,6 +605,7 @@ function AnimGroupMethods:Play(reverse, offset)
     self._pendingFinish = false
     self._loopState = self._reverse and "REVERSE" or "FORWARD"
     applyGroupAtTime(self, self._elapsed)
+    syncTickActive()
     invokeGroupScript(self, "OnPlay")
 end
 
@@ -593,6 +618,7 @@ function AnimGroupMethods:Pause()
     if self._playing then
         self._playing = false
         self._paused = true
+        syncTickActive()
         invokeGroupScript(self, "OnPause")
     end
 end
@@ -603,6 +629,7 @@ function AnimGroupMethods:Stop()
     self._paused = false
     self._pendingFinish = false
     resetGroupTransforms(self)
+    syncTickActive()
     if wasActive then
         invokeGroupScript(self, "OnStop", true)
     end
@@ -639,6 +666,7 @@ local function stepAnimationGroups(deltaSec)
                     g._done = true
                     g._pendingFinish = false
                     resetGroupTransforms(g)
+                    syncTickActive()
                     invokeGroupScript(g, "OnFinished", false)
                 elseif g._looping == "REPEAT" then
                     g._elapsed = total > 0 and (g._elapsed % total) or 0
@@ -872,9 +900,24 @@ function FrameMethods:IsMovable()
     return host.is_movable(getId(self))
 end
 
-function FrameMethods:StartMoving() end
-function FrameMethods:StopMovingOrSizing() end
-function FrameMethods:RegisterForDrag(...) end
+function FrameMethods:StartMoving()
+    host.start_moving(getId(self))
+end
+
+function FrameMethods:StopMovingOrSizing()
+    host.stop_moving_or_sizing(getId(self))
+end
+
+function FrameMethods:RegisterForDrag(...)
+    local btns = {}
+    for i = 1, select("#", ...) do
+        local v = select(i, ...)
+        if type(v) == "string" and v ~= "" then
+            btns[#btns + 1] = v
+        end
+    end
+    host.register_for_drag(getId(self), table.concat(btns, ","))
+end
 
 function FrameMethods:EnableMouse(flag)
     host.enable_mouse(getId(self), flag ~= false)
@@ -894,6 +937,18 @@ end
 
 function FrameMethods:EnableKeyboard(flag)
     host.enable_keyboard(getId(self), flag ~= false)
+end
+
+function FrameMethods:IsKeyboardEnabled()
+    return host.is_keyboard_enabled(getId(self))
+end
+
+function FrameMethods:SetPropagateKeyboardInput(flag)
+    host.set_propagate_keyboard_input(getId(self), flag == true)
+end
+
+function FrameMethods:GetPropagateKeyboardInput()
+    return host.get_propagate_keyboard_input(getId(self))
 end
 
 function FrameMethods:SetHitRectInsets(l, r, t, b)
@@ -996,7 +1051,16 @@ function FrameMethods:Disable()
     self:SetEnabled(false)
 end
 
-function FrameMethods:RegisterForClicks(...) end
+function FrameMethods:RegisterForClicks(...)
+    local modes = {}
+    for i = 1, select("#", ...) do
+        local v = select(i, ...)
+        if type(v) == "string" and v ~= "" then
+            modes[#modes + 1] = v
+        end
+    end
+    host.register_for_clicks(getId(self), table.concat(modes, ","))
+end
 
 -- Button methods
 local ButtonMethods = setmetatable({}, { __index = FrameMethods })
@@ -1022,16 +1086,49 @@ function ButtonMethods:GetFontString()
     return self._buttonText
 end
 
-function ButtonMethods:SetNormalTexture(tex)
-    self._normalTexture = tex
+local function setButtonStateTex(self, kind, tex, layer)
+    if tex == nil then
+        host.set_button_state_texture(getId(self), kind, nil)
+        return nil
+    end
+    local region
+    if type(tex) == "table" and getId(tex) then
+        region = tex
+    else
+        region = self:CreateTexture(nil, layer)
+        region:SetAllPoints(self)
+        region:SetTexture(tex)
+    end
+    host.set_button_state_texture(getId(self), kind, getId(region))
+    return region
 end
 
-function ButtonMethods:SetHighlightTexture(tex)
-    self._highlightTexture = tex
+function ButtonMethods:SetNormalTexture(tex)
+    self._normalTexture = setButtonStateTex(self, "normal", tex, "ARTWORK")
+end
+
+function ButtonMethods:GetNormalTexture()
+    return self._normalTexture
+end
+
+function ButtonMethods:SetHighlightTexture(tex, blendMode)
+    local r = setButtonStateTex(self, "highlight", tex, "HIGHLIGHT")
+    if r and blendMode and r.SetBlendMode then
+        r:SetBlendMode(blendMode)
+    end
+    self._highlightTexture = r
+end
+
+function ButtonMethods:GetHighlightTexture()
+    return self._highlightTexture
 end
 
 function ButtonMethods:SetPushedTexture(tex)
-    self._pushedTexture = tex
+    self._pushedTexture = setButtonStateTex(self, "pushed", tex, "ARTWORK")
+end
+
+function ButtonMethods:GetPushedTexture()
+    return self._pushedTexture
 end
 
 -- EditBox methods
@@ -1131,6 +1228,7 @@ end
 function EditBoxMethods:HighlightText(startPos, endPos)
     self._highlightStart = startPos
     self._highlightEnd = endPos
+    host.highlight_text(getId(self), startPos or 0, endPos or -1)
 end
 
 -- Slider methods
@@ -1258,12 +1356,43 @@ function StatusBarMethods:GetValue()
     return host.get_value(getId(self))
 end
 
+function StatusBarMethods:SetOrientation(ori)
+    host.set_orientation(getId(self), tostring(ori or "HORIZONTAL"))
+end
+
+function StatusBarMethods:GetOrientation()
+    return host.get_orientation(getId(self))
+end
+
 function StatusBarMethods:SetStatusBarTexture(tex)
     self._statusBarTexture = tex
+    if type(tex) == "table" and tex.GetTexture then
+        host.set_statusbar_texture(getId(self), tex:GetTexture())
+    elseif type(tex) == "string" then
+        host.set_statusbar_texture(getId(self), tex)
+    else
+        host.set_statusbar_texture(getId(self), nil)
+    end
+end
+
+function StatusBarMethods:GetStatusBarTexture()
+    return self._statusBarTexture
 end
 
 function StatusBarMethods:SetStatusBarColor(r, g, b, a)
-    self._statusBarColor = { r, g, b, a or 1 }
+    self._statusBarColor = { tonumber(r) or 1, tonumber(g) or 1, tonumber(b) or 1, a == nil and 1 or tonumber(a) or 1 }
+    host.set_statusbar_color(
+        getId(self),
+        self._statusBarColor[1],
+        self._statusBarColor[2],
+        self._statusBarColor[3],
+        self._statusBarColor[4]
+    )
+end
+
+function StatusBarMethods:GetStatusBarColor()
+    local c = self._statusBarColor or { 0.25, 0.72, 0.35, 1 }
+    return c[1], c[2], c[3], c[4]
 end
 
 -- Cooldown methods
@@ -1341,6 +1470,21 @@ registerFontObject("ChatFontNormal", 14)
 
 _G.STANDARD_TEXT_FONT = defaultFont
 _G.UISpecialFrames = {}
+_G.CloseSpecialWindows = function()
+    local closed = false
+    for i = #_G.UISpecialFrames, 1, -1 do
+        local name = _G.UISpecialFrames[i]
+        local frame = type(name) == "string" and _G[name] or nil
+        if frame and type(frame.IsShown) == "function" and frame:IsShown() then
+            if type(frame.Hide) == "function" then
+                frame:Hide()
+                closed = true
+                break
+            end
+        end
+    end
+    return closed
+end
 _G.SlashCmdList = {}
 _G.DEFAULT_CHAT_FRAME = {
     AddMessage = function(_, msg)
@@ -1441,6 +1585,122 @@ function _G.UnitPowerMax(unit, powerType)
     return host.unit_power_max(tostring(unit or ""), powerType and tonumber(powerType) or nil)
 end
 
+function _G.UnitPowerType(unit)
+    return host.unit_power_type(tostring(unit or ""))
+end
+
+function _G.UnitRace(unit)
+    if not _G.UnitExists(unit) then return nil, nil, nil end
+    return "Human", "Human", 1
+end
+
+function _G.UnitSex(unit)
+    if not _G.UnitExists(unit) then return nil end
+    return 2
+end
+
+function _G.UnitIsPlayer(unit)
+    local guid = _G.UnitGUID(unit)
+    return type(guid) == "string" and guid:sub(1, 7) == "Player-"
+end
+
+function _G.UnitIsDead(unit)
+    return _G.UnitExists(unit) and _G.UnitHealth(unit) <= 0
+end
+
+function _G.UnitIsDeadOrGhost(unit)
+    return _G.UnitIsDead(unit)
+end
+
+function _G.UnitIsGhost(_)
+    return false
+end
+
+function _G.UnitIsConnected(unit)
+    return _G.UnitExists(unit)
+end
+
+function _G.UnitIsEnemy(unitA, unitB)
+    return _G.UnitExists(unitA) and _G.UnitExists(unitB) and not _G.UnitIsUnit(unitA, unitB) and unitB == "target"
+end
+
+function _G.UnitIsFriend(unitA, unitB)
+    return _G.UnitExists(unitA) and _G.UnitExists(unitB) and not _G.UnitIsEnemy(unitA, unitB)
+end
+
+function _G.UnitIsUnit(unitA, unitB)
+    local gA, gB = _G.UnitGUID(unitA), _G.UnitGUID(unitB)
+    return gA ~= nil and gA == gB
+end
+
+function _G.UnitReaction(unitA, unitB)
+    if not _G.UnitExists(unitA) or not _G.UnitExists(unitB) then return nil end
+    return _G.UnitIsEnemy(unitA, unitB) and 2 or 5
+end
+
+function _G.UnitAffectingCombat(unit)
+    if unit == "player" then return _G.InCombatLockdown() end
+    return false
+end
+
+function _G.UnitFactionGroup(unit)
+    if not _G.UnitExists(unit) then return nil, nil end
+    return "Alliance", "Alliance"
+end
+
+function _G.UnitInParty(_) return false end
+function _G.UnitInRaid(_) return nil end
+function _G.UnitIsAFK(_) return false end
+function _G.UnitIsDND(_) return false end
+function _G.UnitClassification(unit)
+    return _G.UnitExists(unit) and "normal" or "trivial"
+end
+function _G.UnitCreatureType(unit)
+    return _G.UnitExists(unit) and "Humanoid" or nil
+end
+
+function _G.GetNormalizedRealmName()
+    return "EmulatedRealm"
+end
+
+function _G.GetCurrentRegion()
+    return 5
+end
+
+function _G.GetCurrentRegionName()
+    return "CN"
+end
+
+function _G.GetRealZoneText()
+    local z = host.get_zone_info()
+    return z or ""
+end
+
+function _G.GetZoneText()
+    local z = host.get_zone_info()
+    return z or ""
+end
+
+function _G.GetSubZoneText()
+    local _, sz = host.get_zone_info()
+    return sz or ""
+end
+
+function _G.GetFramerate() return 60.0 end
+function _G.GetNetStats() return 0, 0, 12, 14 end
+function _G.IsMounted() return false end
+function _G.IsFlying() return false end
+function _G.IsResting() return true end
+function _G.GetMoney() return 0 end
+function _G.GetServerTime()
+    return 1735689600 + math.floor(host.get_time())
+end
+function _G.IsInGroup(_) return false end
+function _G.IsInRaid(_) return false end
+function _G.GetNumGroupMembers(_) return 0 end
+function _G.GetNumSubgroupMembers(_) return 0 end
+function _G.IsInInstance() return false, "none" end
+
 function _G.GetCurrentKeyBoardFocus()
     local fid = host.get_focused_editbox()
     return fid and framesById[fid] or nil
@@ -1452,6 +1712,277 @@ function _G.GetMouseFoci()
         return { framesById[hid] }
     end
     return {}
+end
+
+function _G.GetMouseFocus()
+    local hid = host.get_hovered_frame()
+    return hid and framesById[hid] or nil
+end
+
+function _G.IsMouseButtonDown(button)
+    return host.is_mouse_button_down(button and tostring(button) or nil)
+end
+
+function _G.GetCursorPosition()
+    return host.get_pointer_position()
+end
+
+function _G.GetRealmName()
+    return "EmulatedRealm"
+end
+
+_G.SOUNDKIT = setmetatable({
+    IG_MAINMENU_OPTION_CHECKBOX_ON = 856,
+    IG_MAINMENU_OPTION_CHECKBOX_OFF = 857,
+    IG_MAINMENU_OPEN = 850,
+    IG_MAINMENU_CLOSE = 851,
+    U_CHAT_SCROLL_BUTTON = 1115,
+    GS_TITLE_OPTION_OK = 798,
+}, { __index = function(_, _) return 0 end })
+
+-- Real TOOLTIP-strata GameTooltip implementation
+local function createGameTooltip()
+    local tip = _G.CreateFrame("Frame", "GameTooltip", _G.UIParent)
+    tip:SetFrameStrata("TOOLTIP")
+    tip:SetFrameLevel(100)
+    tip:SetClampedToScreen(true)
+    tip:SetBackdrop({ edgeSize = 1 })
+    tip:SetBackdropColor(0.06, 0.06, 0.08, 0.96)
+    tip:SetBackdropBorderColor(0.35, 0.35, 0.40, 0.9)
+    tip:Hide()
+    tip._owner = nil
+    tip._lines = {}
+    tip._linePool = {}
+
+    function tip:SetOwner(owner, anchor, xOff, yOff)
+        self._owner = owner
+        self._anchor = anchor or "ANCHOR_RIGHT"
+        self:ClearLines()
+        self:ClearAllPoints()
+        local ox = tonumber(xOff) or 0
+        local oy = tonumber(yOff) or 0
+        if self._anchor == "ANCHOR_CURSOR" then
+            local cx, cy = _G.GetCursorPosition()
+            local s = _G.UIParent:GetEffectiveScale()
+            if s <= 0 then s = 1 end
+            self:SetPoint("BOTTOMLEFT", _G.UIParent, "BOTTOMLEFT", cx / s + 12 + ox, cy / s + 12 + oy)
+        elseif self._anchor == "ANCHOR_TOP" or self._anchor == "ANCHOR_TOPLEFT" then
+            self:SetPoint("BOTTOMLEFT", owner or _G.UIParent, "TOPLEFT", ox, 6 + oy)
+        elseif self._anchor == "ANCHOR_BOTTOM" or self._anchor == "ANCHOR_BOTTOMRIGHT" then
+            self:SetPoint("TOPLEFT", owner or _G.UIParent, "BOTTOMLEFT", ox, -6 + oy)
+        elseif self._anchor == "ANCHOR_LEFT" then
+            self:SetPoint("TOPRIGHT", owner or _G.UIParent, "TOPLEFT", -6 + ox, oy)
+        else
+            self:SetPoint("TOPLEFT", owner or _G.UIParent, "TOPRIGHT", 6 + ox, oy)
+        end
+    end
+
+    function tip:IsOwned(frame)
+        return self._owner == frame and self:IsShown()
+    end
+
+    function tip:GetOwner()
+        return self._owner
+    end
+
+    function tip:ClearLines()
+        self._lines = {}
+        for i = 1, #self._linePool do
+            self._linePool[i].left:Hide()
+            self._linePool[i].right:Hide()
+        end
+    end
+
+    function tip:SetText(text, r, g, b, a, wrap)
+        self:ClearLines()
+        self:AddLine(text, r or 1, g or 0.82, b or 0, wrap)
+        self:Show()
+    end
+
+    function tip:AddLine(text, r, g, b, wrap)
+        if text == nil then return end
+        self._lines[#self._lines + 1] = {
+            left = tostring(text),
+            lr = r or 1, lg = g or 1, lb = b or 1,
+            wrap = wrap == true,
+        }
+    end
+
+    function tip:AddDoubleLine(leftText, rightText, lr, lg, lb, rr, rg, rb)
+        self._lines[#self._lines + 1] = {
+            left = tostring(leftText or ""),
+            right = tostring(rightText or ""),
+            lr = lr or 1, lg = lg or 1, lb = lb or 1,
+            rr = rr or 1, rg = rg or 1, rb = rb or 1,
+        }
+    end
+
+    local origShow = tip.Show
+    function tip:Show()
+        local y = -10
+        local maxW = 60
+        for i = 1, #self._lines do
+            local entry = self._lines[i]
+            local slot = self._linePool[i]
+            if not slot then
+                local lf = self:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+                lf:SetJustifyH("LEFT")
+                local rf = self:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+                rf:SetJustifyH("RIGHT")
+                slot = { left = lf, right = rf }
+                self._linePool[i] = slot
+            end
+            local fsSize = (i == 1) and 14 or 12
+            slot.left:SetFont(defaultFont, fsSize, "")
+            slot.left:SetTextColor(entry.lr, entry.lg, entry.lb, 1)
+            slot.left:SetText(entry.left)
+            slot.left:ClearAllPoints()
+            slot.left:SetPoint("TOPLEFT", self, "TOPLEFT", 10, y)
+            slot.left:Show()
+            local lw = slot.left:GetStringWidth()
+            local rw = 0
+            if entry.right and entry.right ~= "" then
+                slot.right:SetFont(defaultFont, fsSize, "")
+                slot.right:SetTextColor(entry.rr, entry.rg, entry.rb, 1)
+                slot.right:SetText(entry.right)
+                slot.right:ClearAllPoints()
+                slot.right:SetPoint("TOPRIGHT", self, "TOPRIGHT", -10, y)
+                slot.right:Show()
+                rw = slot.right:GetStringWidth() + 18
+            else
+                slot.right:Hide()
+            end
+            if lw + rw > maxW then maxW = lw + rw end
+            y = y - (fsSize + 6)
+        end
+        self:SetSize(math.min(460, maxW + 20), math.max(28, -y + 6))
+        origShow(self)
+    end
+
+    return tip
+end
+_G.GameTooltip = createGameTooltip()
+
+-- Real DIALOG-strata MenuUtil.CreateContextMenu implementation
+local activeContextMenu
+_G.MenuUtil = {}
+function _G.MenuUtil.CreateContextMenu(owner, generator)
+    if activeContextMenu then
+        activeContextMenu:Hide()
+    end
+    local menu = activeContextMenu
+    if not menu then
+        menu = _G.CreateFrame("Frame", "LycheeEmulateContextMenu", _G.UIParent)
+        menu:SetFrameStrata("DIALOG")
+        menu:SetFrameLevel(200)
+        menu:SetClampedToScreen(true)
+        menu:EnableMouse(true)
+        menu:SetBackdrop({ edgeSize = 1 })
+        menu:SetBackdropColor(0.08, 0.08, 0.10, 0.98)
+        menu:SetBackdropBorderColor(0.32, 0.32, 0.38, 0.95)
+        menu._items = {}
+        table.insert(_G.UISpecialFrames, "LycheeEmulateContextMenu")
+        activeContextMenu = menu
+    end
+    for i = 1, #menu._items do
+        menu._items[i]:Hide()
+    end
+    local entries = {}
+    local desc = {}
+    function desc:CreateTitle(text)
+        entries[#entries + 1] = { kind = "title", text = tostring(text or "") }
+    end
+    function desc:CreateDivider()
+        entries[#entries + 1] = { kind = "divider" }
+    end
+    function desc:CreateButton(text, onClick, data)
+        entries[#entries + 1] = { kind = "button", text = tostring(text or ""), onClick = onClick, data = data }
+    end
+    function desc:CreateCheckbox(text, isSelected, setSelected, data)
+        entries[#entries + 1] = { kind = "checkbox", text = tostring(text or ""), isSelected = isSelected, setSelected = setSelected, data = data }
+    end
+    function desc:CreateRadio(text, isSelected, setSelected, data)
+        entries[#entries + 1] = { kind = "checkbox", text = tostring(text or ""), isSelected = isSelected, setSelected = setSelected, data = data }
+    end
+    if type(generator) == "function" then
+        local ok, err = pcall(generator, owner, desc)
+        if not ok then host.record_lua_error(tostring(err)) end
+    end
+    local y = -6
+    local maxW = 140
+    for i = 1, #entries do
+        local e = entries[i]
+        local row = menu._items[i]
+        if not row then
+            row = _G.CreateFrame("Button", nil, menu)
+            local bg = row:CreateTexture(nil, "BACKGROUND")
+            bg:SetAllPoints(row)
+            bg:SetColorTexture(0, 0, 0, 0)
+            row._bg = bg
+            local lbl = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            lbl:SetPoint("LEFT", 10, 0)
+            lbl:SetJustifyH("LEFT")
+            row._lbl = lbl
+            row:SetScript("OnEnter", function(self)
+                if self._clickable then self._bg:SetColorTexture(0.18, 0.17, 0.20, 1) end
+            end)
+            row:SetScript("OnLeave", function(self)
+                self._bg:SetColorTexture(0, 0, 0, 0)
+            end)
+            menu._items[i] = row
+        end
+        row:ClearAllPoints()
+        row:SetPoint("TOPLEFT", menu, "TOPLEFT", 4, y)
+        row:SetPoint("TOPRIGHT", menu, "TOPRIGHT", -4, y)
+        if e.kind == "divider" then
+            row._clickable = false
+            row:SetHeight(7)
+            row._bg:SetColorTexture(0.25, 0.25, 0.30, 0.7)
+            row._lbl:SetText("")
+            row:SetScript("OnClick", nil)
+            y = y - 7
+        elseif e.kind == "title" then
+            row._clickable = false
+            row:SetHeight(22)
+            row._bg:SetColorTexture(0, 0, 0, 0)
+            row._lbl:SetFont(defaultFont, 12, "")
+            row._lbl:SetTextColor(0.60, 0.60, 0.64, 1)
+            row._lbl:SetText(e.text)
+            row:SetScript("OnClick", nil)
+            maxW = math.max(maxW, row._lbl:GetStringWidth() + 28)
+            y = y - 22
+        else
+            row._clickable = true
+            row:SetHeight(24)
+            row._bg:SetColorTexture(0, 0, 0, 0)
+            row._lbl:SetFont(defaultFont, 13, "")
+            row._lbl:SetTextColor(0.94, 0.93, 0.91, 1)
+            local prefix = ""
+            if e.kind == "checkbox" and type(e.isSelected) == "function" then
+                prefix = e.isSelected(e.data) and "[x] " or "[ ] "
+            end
+            row._lbl:SetText(prefix .. e.text)
+            row:SetScript("OnClick", function()
+                menu:Hide()
+                if e.kind == "checkbox" and type(e.setSelected) == "function" then
+                    e.setSelected(e.data)
+                elseif type(e.onClick) == "function" then
+                    e.onClick(e.data)
+                end
+            end)
+            maxW = math.max(maxW, row._lbl:GetStringWidth() + 28)
+            y = y - 24
+        end
+        row:Show()
+    end
+    menu:SetSize(maxW, math.max(24, -y + 6))
+    menu:ClearAllPoints()
+    local cx, cy = _G.GetCursorPosition()
+    local s = _G.UIParent:GetEffectiveScale()
+    if s <= 0 then s = 1 end
+    menu:SetPoint("TOPLEFT", _G.UIParent, "BOTTOMLEFT", cx / s, cy / s)
+    menu:Show()
+    return menu
 end
 
 function _G.IsShiftKeyDown() return host.modifier_down("shift") end
@@ -1587,6 +2118,202 @@ function _G.strjoin(delim, ...)
     return table.concat(parts, delim)
 end
 
+function _G.strsplittable(delim, str, pieces)
+    if type(str) ~= "string" then return {} end
+    if delim == "" then return { str } end
+    local out = {}
+    local start = 1
+    while true do
+        if pieces and #out + 1 >= pieces then
+            out[#out + 1] = str:sub(start)
+            break
+        end
+        local s, e = str:find(delim, start, true)
+        if not s then
+            out[#out + 1] = str:sub(start)
+            break
+        end
+        out[#out + 1] = str:sub(start, s - 1)
+        start = e + 1
+    end
+    return out
+end
+
+function _G.strconcat(...)
+    return _G.strjoin("", ...)
+end
+
+function _G.tostringall(...)
+    local n = select("#", ...)
+    local out = {}
+    for i = 1, n do
+        out[i] = tostring(select(i, ...))
+    end
+    return unpack(out, 1, n)
+end
+
+function _G.CopyTable(settings, shallow)
+    if type(settings) ~= "table" then return settings end
+    local copy = {}
+    for k, v in pairs(settings) do
+        if type(v) == "table" and not shallow then
+            copy[k] = _G.CopyTable(v, false)
+        else
+            copy[k] = v
+        end
+    end
+    return copy
+end
+
+function _G.tContains(tbl, item)
+    if type(tbl) ~= "table" then return false end
+    for _, v in pairs(tbl) do
+        if v == item then return true end
+    end
+    return false
+end
+
+function _G.tIndexOf(tbl, item)
+    if type(tbl) ~= "table" then return nil end
+    for i = 1, #tbl do
+        if tbl[i] == item then return i end
+    end
+    return nil
+end
+
+function _G.tDeleteItem(tbl, item)
+    if type(tbl) ~= "table" then return end
+    local i = 1
+    while tbl[i] ~= nil do
+        if tbl[i] == item then
+            table.remove(tbl, i)
+        else
+            i = i + 1
+        end
+    end
+end
+
+function _G.tInvert(tbl)
+    local out = {}
+    if type(tbl) ~= "table" then return out end
+    for k, v in pairs(tbl) do
+        out[v] = k
+    end
+    return out
+end
+
+function _G.tFilter(tbl, pred, isIndexTable)
+    local out = {}
+    if type(tbl) ~= "table" or type(pred) ~= "function" then return out end
+    if isIndexTable then
+        for i = 1, #tbl do
+            if pred(tbl[i]) then out[#out + 1] = tbl[i] end
+        end
+    else
+        for k, v in pairs(tbl) do
+            if pred(v) then out[k] = v end
+        end
+    end
+    return out
+end
+
+_G.TableUtil = {
+    CopyTable = _G.CopyTable,
+    Contains = _G.tContains,
+    IndexOf = _G.tIndexOf,
+    FindIf = function(tbl, pred)
+        for i = 1, #tbl do
+            if pred(tbl[i]) then return i, tbl[i] end
+        end
+        return nil, nil
+    end,
+    Transform = function(tbl, fn)
+        local out = {}
+        for k, v in pairs(tbl) do out[k] = fn(v) end
+        return out
+    end,
+    IsEmpty = function(tbl)
+        return type(tbl) ~= "table" or next(tbl) == nil
+    end,
+    GetKeys = function(tbl)
+        local out = {}
+        for k in pairs(tbl) do out[#out + 1] = k end
+        return out
+    end,
+    GetValues = function(tbl)
+        local out = {}
+        for _, v in pairs(tbl) do out[#out + 1] = v end
+        return out
+    end,
+}
+
+-- Pure-Lua 32-bit `bit` library matching WoW's built-in bitlib
+local function toU32(x)
+    local n = math.floor(tonumber(x) or 0) % 4294967296
+    if n < 0 then n = n + 4294967296 end
+    return n
+end
+
+local function bitOp(a, b, mode)
+    local x, y = toU32(a), toU32(b)
+    local res, p = 0, 1
+    for _ = 1, 32 do
+        local bx = x % 2
+        local by = y % 2
+        local bitVal = 0
+        if mode == 1 then
+            bitVal = (bx == 1 and by == 1) and 1 or 0
+        elseif mode == 2 then
+            bitVal = (bx == 1 or by == 1) and 1 or 0
+        else
+            bitVal = (bx ~= by) and 1 or 0
+        end
+        if bitVal == 1 then res = res + p end
+        x = (x - bx) / 2
+        y = (y - by) / 2
+        p = p * 2
+    end
+    return res
+end
+
+_G.bit = {
+    band = function(a, ...)
+        local r = toU32(a)
+        for i = 1, select("#", ...) do r = bitOp(r, select(i, ...), 1) end
+        return r
+    end,
+    bor = function(a, ...)
+        local r = toU32(a)
+        for i = 1, select("#", ...) do r = bitOp(r, select(i, ...), 2) end
+        return r
+    end,
+    bxor = function(a, ...)
+        local r = toU32(a)
+        for i = 1, select("#", ...) do r = bitOp(r, select(i, ...), 3) end
+        return r
+    end,
+    bnot = function(a)
+        return 4294967295 - toU32(a)
+    end,
+    lshift = function(a, n)
+        local shift = (math.floor(tonumber(n) or 0)) % 32
+        return toU32(toU32(a) * (2 ^ shift))
+    end,
+    rshift = function(a, n)
+        local shift = (math.floor(tonumber(n) or 0)) % 32
+        return math.floor(toU32(a) / (2 ^ shift))
+    end,
+    arshift = function(a, n)
+        local shift = (math.floor(tonumber(n) or 0)) % 32
+        local u = toU32(a)
+        local shifted = math.floor(u / (2 ^ shift))
+        if u >= 2147483648 and shift > 0 then
+            shifted = shifted + (4294967296 - (2 ^ (32 - shift)))
+        end
+        return shifted
+    end,
+}
+
 function _G.Mixin(object, ...)
     for i = 1, select("#", ...) do
         local mixin = select(i, ...)
@@ -1603,15 +2330,72 @@ function _G.CreateFromMixins(...)
     return _G.Mixin({}, ...)
 end
 
+_G.ColorMixin = {
+    OnLoad = function(self, r, g, b, a)
+        self.r = r or 1
+        self.g = g or 1
+        self.b = b or 1
+        self.a = a or 1
+    end,
+    GetRGB = function(self) return self.r, self.g, self.b end,
+    GetRGBA = function(self) return self.r, self.g, self.b, self.a or 1 end,
+    GetRGBAsBytes = function(self)
+        return math.floor((self.r or 0) * 255 + 0.5),
+            math.floor((self.g or 0) * 255 + 0.5),
+            math.floor((self.b or 0) * 255 + 0.5)
+    end,
+    GetRGBAAsBytes = function(self)
+        return math.floor((self.r or 0) * 255 + 0.5),
+            math.floor((self.g or 0) * 255 + 0.5),
+            math.floor((self.b or 0) * 255 + 0.5),
+            math.floor((self.a or 1) * 255 + 0.5)
+    end,
+    SetRGB = function(self, r, g, b) self.r, self.g, self.b = r, g, b end,
+    SetRGBA = function(self, r, g, b, a) self.r, self.g, self.b, self.a = r, g, b, a end,
+    GenerateHexColor = function(self)
+        local r, g, b, a = self:GetRGBAAsBytes()
+        return string.format("%02x%02x%02x%02x", a, r, g, b)
+    end,
+    GenerateHexColorNoAlpha = function(self)
+        local r, g, b = self:GetRGBAsBytes()
+        return string.format("%02x%02x%02x", r, g, b)
+    end,
+    GenerateHexColorMarkup = function(self)
+        return "|c" .. self:GenerateHexColor()
+    end,
+    WrapTextInColorCode = function(self, text)
+        return "|c" .. self:GenerateHexColor() .. tostring(text or "") .. "|r"
+    end,
+    IsEqualTo = function(self, other)
+        return type(other) == "table" and self.r == other.r and self.g == other.g and self.b == other.b and (self.a or 1) == (other.a or 1)
+    end,
+}
+
 function _G.CreateColor(r, g, b, a)
-    return {
-        r = r or 1,
-        g = g or 1,
-        b = b or 1,
-        a = a or 1,
-        GetRGB = function(self) return self.r, self.g, self.b end,
-        GetRGBA = function(self) return self.r, self.g, self.b, self.a end,
-    }
+    local c = _G.CreateFromMixins(_G.ColorMixin)
+    c:OnLoad(r, g, b, a)
+    return c
+end
+
+function _G.CreateColorFromBytes(r, g, b, a)
+    return _G.CreateColor((r or 0) / 255, (g or 0) / 255, (b or 0) / 255, (a or 255) / 255)
+end
+
+function _G.CreateColorFromHexString(hex)
+    local s = tostring(hex or "")
+    if #s == 8 then
+        local a = tonumber(s:sub(1, 2), 16) or 255
+        local r = tonumber(s:sub(3, 4), 16) or 255
+        local g = tonumber(s:sub(5, 6), 16) or 255
+        local b = tonumber(s:sub(7, 8), 16) or 255
+        return _G.CreateColorFromBytes(r, g, b, a)
+    elseif #s == 6 then
+        local r = tonumber(s:sub(1, 2), 16) or 255
+        local g = tonumber(s:sub(3, 4), 16) or 255
+        local b = tonumber(s:sub(5, 6), 16) or 255
+        return _G.CreateColorFromBytes(r, g, b, 255)
+    end
+    return _G.CreateColor(1, 1, 1, 1)
 end
 
 function _G.securecall(fn, ...)
@@ -1699,19 +2483,92 @@ function _G.C_Timer.NewTicker(seconds, callback, iterations)
     return handle
 end
 
--- C_AddOns
+-- Core Blizzard Enum & Constants defaults (augmented by `.lycsrc` snapshot overlay when cached)
+_G.Enum = {
+    PowerType = {
+        Mana = 0, Rage = 1, Focus = 2, Energy = 3, ComboPoints = 4, Runes = 5,
+        RunicPower = 6, SoulShards = 7, LunarPower = 8, HolyPower = 9, Alternate = 10,
+        Maelstrom = 11, Chi = 12, Insanity = 13, ArcaneCharges = 16, Fury = 17,
+        Pain = 18, Essence = 19,
+    },
+    ItemQuality = {
+        Poor = 0, Common = 1, Standard = 1, Uncommon = 2, Good = 2,
+        Rare = 3, Epic = 4, Legendary = 5, Artifact = 6, Heirloom = 7, WoWToken = 8,
+    },
+    InventoryType = {
+        IndexNonEquipType = 0, IndexHeadType = 1, IndexNeckType = 2, IndexShoulderType = 3,
+        IndexBodyType = 4, IndexChestType = 5, IndexWaistType = 6, IndexLegsType = 7,
+        IndexFeetType = 8, IndexWristType = 9, IndexHandType = 10, IndexFingerType = 11,
+        IndexTrinketType = 12, IndexWeaponType = 13, IndexShieldType = 14, IndexRangedType = 15,
+        IndexCloakType = 16, Index2HweaponType = 17, IndexBagType = 18, IndexTabardType = 19,
+        IndexRobeType = 20, IndexWeaponmainhandType = 21, IndexWeaponoffhandType = 22,
+        IndexHoldableType = 23, IndexAmmoType = 24, IndexThrownType = 25,
+    },
+    BagIndex = {
+        Backpack = 0, Bag_1 = 1, Bag_2 = 2, Bag_3 = 3, Bag_4 = 4, ReagentBag = 5,
+    },
+    UIMapType = {
+        Cosmic = 0, World = 1, Continent = 2, Zone = 3, Dungeon = 4, Micro = 5, Orphan = 6,
+    },
+    AddOnEnableState = {
+        None = 0, Some = 1, All = 2,
+    },
+    SpellBookSpellBank = {
+        Player = 0, Pet = 1,
+    },
+    SendAddonMessageResult = {
+        Success = 0, InvalidPrefix = 1, InvalidMessage = 2, AddonMessageThrottle = 3,
+        InvalidChatType = 4, NotInGroup = 5, TargetRequired = 6, InvalidChannel = 7,
+        ChannelThrottle = 8, GeneralError = 9, AddOnMessageLockdown = 10, TargetOffline = 11,
+    },
+}
+_G.Constants = {}
+
+-- C_AddOns (full set + legacy global aliases)
+local addonEnabledState = {}
 _G.C_AddOns = {
+    GetNumAddOns = function()
+        return host.get_num_addons()
+    end,
+    GetAddOnInfo = function(indexOrName)
+        return host.get_addon_info(indexOrName)
+    end,
+    DoesAddOnExist = function(addonName)
+        return host.does_addon_exist(tostring(addonName or ""))
+    end,
     GetAddOnMetadata = function(addonName, field)
         return host.get_addon_metadata(tostring(addonName or ""), tostring(field or ""))
     end,
     IsAddOnLoaded = function(addonName)
-        return host.is_addon_loaded(tostring(addonName or "")), true
+        local loaded = host.is_addon_loaded(tostring(addonName or ""))
+        return loaded, loaded
     end,
-    LoadAddOn = function(_) return false, "MISSING" end,
-    GetAddOnEnableState = function(_, _) return 2 end,
-    EnableAddOn = function(_, _) end,
+    IsAddOnLoadOnDemand = function(addonName)
+        local lod = host.get_addon_metadata(tostring(addonName or ""), "LoadOnDemand")
+        return lod == "1"
+    end,
+    LoadAddOn = function(addonName)
+        if host.is_addon_loaded(tostring(addonName or "")) then return true, nil end
+        return false, "MISSING"
+    end,
+    GetAddOnEnableState = function(addonName, _character)
+        local key = tostring(addonName or "")
+        if addonEnabledState[key] ~= nil then return addonEnabledState[key] end
+        return host.does_addon_exist(key) and 2 or 0
+    end,
+    EnableAddOn = function(addonName, _character)
+        addonEnabledState[tostring(addonName or "")] = 2
+    end,
+    DisableAddOn = function(addonName, _character)
+        addonEnabledState[tostring(addonName or "")] = 0
+    end,
     SaveAddOns = function() end,
 }
+_G.GetNumAddOns = _G.C_AddOns.GetNumAddOns
+_G.GetAddOnInfo = _G.C_AddOns.GetAddOnInfo
+_G.GetAddOnMetadata = _G.C_AddOns.GetAddOnMetadata
+_G.IsAddOnLoaded = _G.C_AddOns.IsAddOnLoaded
+_G.LoadAddOn = _G.C_AddOns.LoadAddOn
 
 _G.C_UI = {
     Reload = function() return true end,
@@ -1723,15 +2580,255 @@ _G.C_Texture = {
     end,
 }
 
+_G.C_UIColor = {
+    GetColors = function()
+        local raw = host.get_all_global_colors()
+        for i = 1, #raw do
+            local c = raw[i].color
+            if type(c) == "table" then
+                raw[i].color = _G.CreateColor(c.r, c.g, c.b, c.a)
+            end
+        end
+        return raw
+    end,
+}
+
+_G.C_EncodingUtil = {
+    SerializeJSON = function(value, _options)
+        return host.json_encode(value)
+    end,
+    DeserializeJSON = function(text)
+        return host.json_decode(tostring(text or ""))
+    end,
+    EncodeBase64 = function(text, _variant)
+        return host.base64_encode(tostring(text or ""))
+    end,
+    DecodeBase64 = function(text, _variant)
+        return host.base64_decode(tostring(text or ""))
+    end,
+}
+
+_G.C_StringUtil = {
+    EscapeQuotedCodes = function(text)
+        return (tostring(text or ""):gsub("|", "||"))
+    end,
+    StripHyperlinks = function(text)
+        local s = tostring(text or "")
+        s = s:gsub("|H[^|]*|h([^|]*)|h", "%1")
+        s = s:gsub("|c%x%x%x%x%x%x%x%x", "")
+        s = s:gsub("|r", "")
+        return s
+    end,
+    TruncateWhenZero = function(num)
+        local n = tonumber(num) or 0
+        return n == 0 and "" or tostring(n)
+    end,
+    WrapString = function(text, prefix, suffix)
+        return tostring(prefix or "") .. tostring(text or "") .. tostring(suffix or "")
+    end,
+}
+
+_G.C_DateAndTime = {
+    GetCurrentCalendarTime = function()
+        local sec = math.floor(host.get_time())
+        local minute = math.floor(sec / 60) % 60
+        local hour = math.floor(sec / 3600) % 24
+        return {
+            year = 2026,
+            month = 1,
+            monthDay = 1,
+            weekday = 5,
+            hour = hour,
+            minute = minute,
+        }
+    end,
+    GetServerTimeLocal = function()
+        return _G.GetServerTime()
+    end,
+    GetSecondsUntilDailyReset = function()
+        return 86400 - (math.floor(host.get_time()) % 86400)
+    end,
+    GetSecondsUntilWeeklyReset = function()
+        return 604800 - (math.floor(host.get_time()) % 604800)
+    end,
+    AdjustTimeByMinutes = function(cal, minutes)
+        local out = _G.CopyTable(cal)
+        local total = (out.hour or 0) * 60 + (out.minute or 0) + (tonumber(minutes) or 0)
+        out.hour = math.floor(total / 60) % 24
+        out.minute = total % 60
+        return out
+    end,
+    AdjustTimeByDays = function(cal, days)
+        local out = _G.CopyTable(cal)
+        out.monthDay = (out.monthDay or 1) + (tonumber(days) or 0)
+        return out
+    end,
+    CompareCalendarTime = function(lhs, rhs)
+        local keys = { "year", "month", "monthDay", "hour", "minute" }
+        for i = 1, #keys do
+            local k = keys[i]
+            local a, b = (lhs and lhs[k] or 0), (rhs and rhs[k] or 0)
+            if a < b then return 1 elseif a > b then return -1 end
+        end
+        return 0
+    end,
+}
+
 _G.C_Spell = {
     GetSpellName = function(spellId)
         return host.get_spell_name(math.floor(tonumber(spellId) or 0))
     end,
     GetSpellInfo = function(spellId)
-        local name = host.get_spell_name(math.floor(tonumber(spellId) or 0))
+        local id = math.floor(tonumber(spellId) or 0)
+        local name = host.get_spell_name(id)
         if not name then return nil end
-        return { name = name, spellID = math.floor(tonumber(spellId) or 0), iconID = 134400 }
+        return {
+            name = name,
+            spellID = id,
+            iconID = 134400,
+            originalIconID = 134400,
+            castTime = 0,
+            minRange = 0,
+            maxRange = 40,
+        }
     end,
+    GetSpellTexture = function(spellId)
+        local id = math.floor(tonumber(spellId) or 0)
+        if not host.get_spell_name(id) then return nil, nil end
+        return 134400, 134400
+    end,
+    GetSpellDescription = function(spellId)
+        local id = math.floor(tonumber(spellId) or 0)
+        return host.get_spell_name(id) and "" or nil
+    end,
+    DoesSpellExist = function(spellId)
+        return host.get_spell_name(math.floor(tonumber(spellId) or 0)) ~= nil
+    end,
+    IsSpellUsable = function(spellId)
+        return host.get_spell_name(math.floor(tonumber(spellId) or 0)) ~= nil, false
+    end,
+    GetSpellCooldown = function(_)
+        return { startTime = 0, duration = 0, isEnabled = true, modRate = 1 }
+    end,
+    GetSpellCharges = function(_)
+        return nil
+    end,
+}
+
+_G.C_SpellBook = {
+    IsSpellInSpellBook = function(spellId, _bank, _includeOverrides)
+        return host.get_spell_name(math.floor(tonumber(spellId) or 0)) ~= nil
+    end,
+    IsSpellKnown = function(spellId)
+        return host.get_spell_name(math.floor(tonumber(spellId) or 0)) ~= nil
+    end,
+    GetSpellBookItemName = function(slot, _bank)
+        return host.get_spell_name(math.floor(tonumber(slot) or 0)), ""
+    end,
+}
+
+function _G.GetSpellInfo(spellId)
+    local info = _G.C_Spell.GetSpellInfo(spellId)
+    if not info then return nil end
+    return info.name, nil, info.iconID, info.castTime, info.minRange, info.maxRange, info.spellID, info.originalIconID
+end
+_G.GetSpellTexture = _G.C_Spell.GetSpellTexture
+_G.IsSpellKnown = _G.C_SpellBook.IsSpellKnown
+
+_G.C_Item = {
+    GetItemNameByID = function(_) return nil end,
+    GetItemIconByID = function(_) return nil end,
+    GetItemInfo = function(_) return nil end,
+    GetItemInfoInstant = function(_) return nil end,
+    GetItemCount = function(_, _includeBank, _includeUses, _includeReagentBank) return 0 end,
+    DoesItemExistByID = function(_) return false end,
+}
+_G.GetItemInfo = _G.C_Item.GetItemInfo
+_G.GetItemInfoInstant = _G.C_Item.GetItemInfoInstant
+_G.GetItemCount = _G.C_Item.GetItemCount
+
+_G.C_Container = {
+    GetContainerNumSlots = function(bagId)
+        return bagId == 0 and 16 or 0
+    end,
+    GetContainerNumFreeSlots = function(bagId)
+        return (bagId == 0 and 16 or 0), 0
+    end,
+    GetContainerItemInfo = function(_, _) return nil end,
+    GetContainerItemID = function(_, _) return nil end,
+}
+
+_G.C_Map = {
+    GetBestMapForUnit = function(unit)
+        return _G.UnitExists(unit) and 2339 or nil
+    end,
+    GetMapInfo = function(mapId)
+        local id = math.floor(tonumber(mapId) or 0)
+        if id <= 0 then return nil end
+        return {
+            mapID = id,
+            name = _G.GetZoneText(),
+            mapType = _G.Enum.UIMapType.Zone,
+            parentMapID = 2274,
+            flags = 0,
+        }
+    end,
+    GetPlayerMapPosition = function(_, unit)
+        if not _G.UnitExists(unit) then return nil end
+        return {
+            x = 0.5,
+            y = 0.5,
+            GetXY = function(self) return self.x, self.y end,
+        }
+    end,
+}
+
+local registeredAddonPrefixes = {}
+_G.C_ChatInfo = {
+    RegisterAddonMessagePrefix = function(prefix)
+        local p = tostring(prefix or "")
+        if p == "" or #p > 16 then return false end
+        registeredAddonPrefixes[p] = true
+        return true
+    end,
+    IsAddonMessagePrefixRegistered = function(prefix)
+        return registeredAddonPrefixes[tostring(prefix or "")] == true
+    end,
+    GetRegisteredAddonMessagePrefixes = function()
+        local out = {}
+        for p in pairs(registeredAddonPrefixes) do out[#out + 1] = p end
+        table.sort(out)
+        return out
+    end,
+    SendAddonMessage = function(prefix, _message, _chatType, _target)
+        return registeredAddonPrefixes[tostring(prefix or "")] == true
+    end,
+}
+
+_G.C_SpecializationInfo = {
+    GetSpecialization = function() return 1 end,
+    GetSpecializationInfo = function(specIndex)
+        local idx = math.floor(tonumber(specIndex) or 1)
+        if idx ~= 1 then return nil end
+        return 62, "Arcane", "", 135932, "DAMAGER", 1, "INT"
+    end,
+}
+_G.GetSpecialization = _G.C_SpecializationInfo.GetSpecialization
+_G.GetSpecializationInfo = _G.C_SpecializationInfo.GetSpecializationInfo
+
+_G.C_PartyInfo = {
+    IsPartyFull = function() return false end,
+    GetActiveCategories = function() return {} end,
+}
+
+_G.C_System = {
+    GetFrameStack = function()
+        return _G.GetMouseFoci()
+    end,
+}
+
+_G.C_Console = {
+    GetAllCommands = function() return {} end,
 }
 
 _G.C_UnitAuras = {
@@ -1742,6 +2839,188 @@ _G.C_UnitAuras = {
         return host.get_aura_by_id(tostring(unit or ""), math.floor(tonumber(auraId) or 0))
     end,
 }
+
+-- Private API stub registry & Blizzard API catalog tracking (never exposed on `_G`)
+local stubEntries = {}
+local catalogKnownMethods = {}
+local catalogTrackerCache = {}
+
+local function splitApiPath(path)
+    local parts = {}
+    for seg in tostring(path):gmatch("[^%.]+") do
+        parts[#parts + 1] = seg
+    end
+    return parts
+end
+
+local function handleStubResult(origFn, args, matched, ...)
+    if matched then
+        return ...
+    end
+    if type(origFn) == "function" then
+        return origFn(unpack(args, 1, args.n))
+    end
+    return nil
+end
+
+local function installApiStub(apiName)
+    local parts = splitApiPath(apiName)
+    if #parts == 0 then return end
+    if stubEntries[apiName] then return end
+
+    local parent = _G
+    local createdParents = {}
+    for i = 1, #parts - 1 do
+        local key = parts[i]
+        local nextTbl = rawget(parent, key)
+        if type(nextTbl) ~= "table" then
+            nextTbl = {}
+            rawset(parent, key, nextTbl)
+            createdParents[#createdParents + 1] = { tbl = parent, key = key }
+        end
+        parent = nextTbl
+    end
+
+    local leafKey = parts[#parts]
+    local existed = rawget(parent, leafKey) ~= nil
+    local origFn = rawget(parent, leafKey)
+    stubEntries[apiName] = {
+        parent = parent,
+        leafKey = leafKey,
+        existed = existed,
+        origFn = origFn,
+        createdParents = createdParents,
+    }
+    rawset(parent, leafKey, function(...)
+        local args = { n = select("#", ...), ... }
+        return handleStubResult(origFn, args, host.call_api_stub(apiName, ...))
+    end)
+end
+
+local function clearOneApiStub(apiName)
+    local entry = stubEntries[apiName]
+    if not entry then return end
+    if entry.existed then
+        rawset(entry.parent, entry.leafKey, entry.origFn)
+    else
+        rawset(entry.parent, entry.leafKey, nil)
+    end
+    for i = #entry.createdParents, 1, -1 do
+        local cp = entry.createdParents[i]
+        local sub = rawget(cp.tbl, cp.key)
+        if type(sub) == "table" and next(sub) == nil then
+            rawset(cp.tbl, cp.key, nil)
+        end
+    end
+    stubEntries[apiName] = nil
+end
+
+local function clearApiStub(apiName)
+    if apiName == nil then
+        local keys = {}
+        for k in pairs(stubEntries) do keys[#keys + 1] = k end
+        for i = 1, #keys do clearOneApiStub(keys[i]) end
+    else
+        clearOneApiStub(tostring(apiName))
+    end
+end
+
+local function attachCatalogTracker(nsName, nsTbl)
+    if getmetatable(nsTbl) ~= nil then return end
+    setmetatable(nsTbl, {
+        __index = function(_, key)
+            local known = catalogKnownMethods[nsName]
+            if known and known[key] then
+                local full = nsName .. "." .. tostring(key)
+                local fn = catalogTrackerCache[full]
+                if not fn then
+                    fn = function()
+                        host.record_unsupported_api(full)
+                        return nil
+                    end
+                    catalogTrackerCache[full] = fn
+                end
+                return fn
+            end
+            return nil
+        end,
+    })
+end
+
+local function installApiCatalog(enumsTbl, constsTbl, namespacesTbl)
+    if type(enumsTbl) == "table" then
+        for enumName, fields in pairs(enumsTbl) do
+            local target = rawget(_G.Enum, enumName)
+            if type(target) ~= "table" then
+                target = {}
+                rawset(_G.Enum, enumName, target)
+            end
+            if type(fields) == "table" then
+                for k, v in pairs(fields) do
+                    if rawget(target, k) == nil then
+                        rawset(target, k, v)
+                    end
+                end
+            end
+        end
+    end
+    if type(constsTbl) == "table" then
+        for constName, fields in pairs(constsTbl) do
+            local target = rawget(_G.Constants, constName)
+            if type(target) ~= "table" then
+                target = {}
+                rawset(_G.Constants, constName, target)
+            end
+            if type(fields) == "table" then
+                for k, v in pairs(fields) do
+                    if rawget(target, k) == nil then
+                        rawset(target, k, v)
+                    end
+                end
+            end
+        end
+    end
+    if type(namespacesTbl) == "table" then
+        for nsName, methods in pairs(namespacesTbl) do
+            local nsTbl = rawget(_G, nsName)
+            if type(nsTbl) ~= "table" then
+                nsTbl = {}
+                rawset(_G, nsName, nsTbl)
+            end
+            local known = catalogKnownMethods[nsName] or {}
+            if type(methods) == "table" then
+                for i = 1, #methods do
+                    known[methods[i]] = true
+                end
+            end
+            catalogKnownMethods[nsName] = known
+            attachCatalogTracker(nsName, nsTbl)
+        end
+    end
+end
+
+-- Careful GlobalStrings lookup fallback on `_G` for uppercase WoW GlobalString tags
+local globalStringMisses = {}
+if getmetatable(_G) == nil then
+    setmetatable(_G, {
+        __index = function(_, key)
+            if type(key) ~= "string" then return nil end
+            if globalStringMisses[key] then return nil end
+            if key == "A_Admin" or key:sub(1, 6) == "SLASH_" or key:sub(1, 8) == "BINDING_" then
+                return nil
+            end
+            if not key:match("^[A-Z][A-Z0-9_]+$") then
+                return nil
+            end
+            local val = host.get_global_string(key)
+            if val ~= nil then
+                return val
+            end
+            globalStringMisses[key] = true
+            return nil
+        end,
+    })
+end
 
 -- EventRegistry
 local registryCallbacks = {}
@@ -1799,12 +3078,19 @@ return {
     end,
     fire_on_update = function(deltaSec)
         stepAnimationGroups(deltaSec)
-        -- Snapshot keys in ascending id order for 100% deterministic OnUpdate order
-        local ids = host.visible_frame_ids()
+        if next(onUpdateFrames) == nil then
+            return
+        end
+        -- Snapshot active OnUpdate IDs in ascending order for 100% deterministic OnUpdate order
+        local ids = {}
+        for id in pairs(onUpdateFrames) do
+            ids[#ids + 1] = id
+        end
+        table.sort(ids)
         for i = 1, #ids do
             local id = ids[i]
             local s = scriptsById[id]
-            if s and s.OnUpdate then
+            if s and s.OnUpdate and host.is_visible(id) then
                 invokeScript(id, "OnUpdate", deltaSec)
             end
         end
@@ -1829,5 +3115,17 @@ return {
     end,
     wrap_existing = function(id, widgetType, name)
         return wrapFrame(id, widgetType, name)
+    end,
+    close_special_windows = function()
+        return _G.CloseSpecialWindows()
+    end,
+    install_api_stub = function(apiName)
+        installApiStub(apiName)
+    end,
+    clear_api_stub = function(apiName)
+        clearApiStub(apiName)
+    end,
+    install_api_catalog = function(enumsTbl, constsTbl, namespacesTbl)
+        installApiCatalog(enumsTbl, constsTbl, namespacesTbl)
     end,
 }

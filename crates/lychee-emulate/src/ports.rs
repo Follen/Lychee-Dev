@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
@@ -80,10 +81,24 @@ pub struct CVarMetaRecord {
 pub trait DataProvider: Send + Sync {
     fn global_string(&self, key: &str) -> DataLookup<Arc<str>>;
     fn global_color(&self, tag: &str) -> DataLookup<u32>;
+    fn all_global_colors(&self) -> DataLookup<Vec<(String, u32)>> {
+        DataLookup::Unavailable {
+            reason: "GlobalColor projection not attached".to_owned(),
+        }
+    }
     fn atlas_by_name(&self, name: &str) -> DataLookup<AtlasEntry>;
     fn spell_name(&self, spell_id: u32) -> DataLookup<Arc<str>>;
     fn spell_aura_secrecy_mask(&self, spell_id: u32) -> DataLookup<u32>;
     fn cvar_meta(&self, name: &str) -> DataLookup<CVarMetaRecord>;
+}
+
+/// Read-only Blizzard API metadata overlay (enums, constants, and known `C_*` namespaces)
+/// extracted from a cached `.lycsrc` snapshot without executing Blizzard UI Lua.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiCatalogOverlay {
+    pub enums: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    pub constants: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    pub namespaces: BTreeMap<String, Vec<String>>,
 }
 
 /// Empty offline data provider reporting `Unavailable` honestly (zero fabricated values).

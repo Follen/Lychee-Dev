@@ -100,12 +100,12 @@ impl D3D11UiRenderer {
         let mut text = ordered.into_iter().peekable();
         for index in 0..=src.runs.len() {
             while let Some(run) = text.next_if(|r| r.before_run == index) {
-                let atlas = engine.rasterize(run)?;
+                let atlas = engine.rasterize_cached(run)?;
                 let ink = pack(atlas.size, &atlas.coverage)?;
                 let size = atlas.size.map(|n| n as f32);
                 let pos = [
-                    run.origin[0] + atlas.offset[0],
-                    run.origin[1] + atlas.offset[1],
+                    (run.origin[0] + atlas.offset[0]).round(),
+                    (run.origin[1] + atlas.offset[1]).round(),
                 ];
                 if run.shadow_color[3] > 0.
                     && (run.shadow_offset[0] != 0. || run.shadow_offset[1] != 0.)
@@ -119,10 +119,10 @@ impl D3D11UiRenderer {
                         run.scissor_rect,
                     )?;
                 }
-                if let Some(stroke) = atlas.stroke {
+                if let Some(ref stroke) = atlas.stroke {
                     quad(
                         &mut scene,
-                        pack(atlas.size, &stroke)?,
+                        pack(atlas.size, stroke)?,
                         pos,
                         size,
                         [0., 0., 0., run.color[3]],
@@ -130,7 +130,7 @@ impl D3D11UiRenderer {
                     )?;
                 }
                 quad(&mut scene, ink, pos, size, run.color, run.scissor_rect)?;
-                for (icon, offset) in atlas.icons {
+                for (icon, offset) in &atlas.icons {
                     if !self.textures.contains_key(&icon.texture_srv_id) {
                         return Err(invalid("missing inline icon texture"));
                     }

@@ -189,7 +189,10 @@ pub struct FrameNode {
     pub mouse_enabled: bool,
     pub mouse_wheel_enabled: bool,
     pub keyboard_enabled: bool,
+    pub propagate_keyboard_input: bool,
     pub hit_rect_insets: [f32; 4],
+    pub drag_buttons: Vec<String>,
+    pub registered_clicks: Vec<String>,
     pub registered_events: Vec<String>,
     pub registered_all_events: bool,
 
@@ -210,6 +213,8 @@ pub struct FrameNode {
     pub preedit_text: String,
     pub preedit_cursor: usize,
     pub cursor_position: usize,
+    pub highlight_start: usize,
+    pub highlight_end: usize,
     pub font_key: String,
     pub font_height: f32,
     pub font_outline: FontOutlineMode,
@@ -232,6 +237,13 @@ pub struct FrameNode {
     pub value_step: f32,
     pub obey_step_on_drag: bool,
     pub thumb_texture: Option<u64>,
+    pub statusbar_texture: Option<String>,
+    pub statusbar_color: [f32; 4],
+
+    // Button state textures
+    pub button_normal_tex: Option<u64>,
+    pub button_pushed_tex: Option<u64>,
+    pub button_highlight_tex: Option<u64>,
 
     // ScrollFrame properties
     pub scroll_child: Option<u64>,
@@ -287,7 +299,10 @@ impl FrameNode {
             mouse_enabled,
             mouse_wheel_enabled: false,
             keyboard_enabled: widget_type == "EditBox",
+            propagate_keyboard_input: false,
             hit_rect_insets: [0.0; 4],
+            drag_buttons: Vec::new(),
+            registered_clicks: Vec::new(),
             registered_events: Vec::new(),
             registered_all_events: false,
 
@@ -306,6 +321,8 @@ impl FrameNode {
             preedit_text: String::new(),
             preedit_cursor: 0,
             cursor_position: 0,
+            highlight_start: 0,
+            highlight_end: 0,
             font_key: "Fonts\\FRIZQT__.TTF".to_owned(),
             font_height: 14.0,
             font_outline: FontOutlineMode::None,
@@ -327,6 +344,11 @@ impl FrameNode {
             value_step: 0.0,
             obey_step_on_drag: false,
             thumb_texture: None,
+            statusbar_texture: None,
+            statusbar_color: [0.25, 0.72, 0.35, 1.0],
+            button_normal_tex: None,
+            button_pushed_tex: None,
+            button_highlight_tex: None,
 
             scroll_child: None,
             horizontal_scroll: 0.0,
@@ -658,7 +680,9 @@ fn resolve_wow_rect(
                 right_edge = Some(px);
             }
             AnchorPoint::Top | AnchorPoint::Center | AnchorPoint::Bottom => {
-                center_x = Some(px);
+                if center_x.is_none() {
+                    center_x = Some(px);
+                }
             }
         }
         match anchor.point {
@@ -669,7 +693,9 @@ fn resolve_wow_rect(
                 top_edge = Some(py);
             }
             AnchorPoint::Left | AnchorPoint::Center | AnchorPoint::Right => {
-                center_y = Some(py);
+                if center_y.is_none() {
+                    center_y = Some(py);
+                }
             }
         }
     }
@@ -832,6 +858,7 @@ pub fn intersect_scissor(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
 }
 
 /// Emit a frozen, deterministic `FrameScene` from solved layout nodes.
+#[allow(clippy::too_many_arguments)]
 pub fn build_frame_scene(
     generation: u64,
     revision: u64,
@@ -839,6 +866,9 @@ pub fn build_frame_scene(
     ui_scale: f32,
     nodes: &BTreeMap<u64, FrameNode>,
     computed: &BTreeMap<u64, ComputedFrame>,
+    focused_editbox: Option<u64>,
+    hovered_frame: Option<u64>,
+    pressed_frame: Option<u64>,
 ) -> FrameScene {
     let ppu = wow_pixels_per_unit(physical_viewport.1, ui_scale);
     let mut scene = FrameScene::empty(
@@ -934,12 +964,77 @@ pub fn build_frame_scene(
             }
         }
 
+        // Emit StatusBar proportional fill bar when configured.
+        if frame.widget_type == "StatusBar" {
+            let span = (frame.max_value - frame.min_value).max(f32::EPSILON);
+            let frac = ((frame.value - frame.min_value) / span).clamp(0.0, 1.0);
+            if frac > 0.0 && cf.screen_rect.width > 0.0 && cf.screen_rect.height > 0.0 {
+                let fill_rect = if frame.orientation.eq_ignore_ascii_case("VERTICAL") {
+                    let h = cf.screen_rect.height * frac;
+                    UiRect::new(
+                        cf.screen_rect.x,
+                        cf.screen_rect.y + cf.screen_rect.height - h,
+                        cf.screen_rect.width,
+                        h,
+                    )
+                } else {
+                    UiRect::new(
+                        cf.screen_rect.x,
+                        cf.screen_rect.y,
+                        cf.screen_rect.width * frac,
+                        cf.screen_rect.height,
+                    )
+                };
+                let color = [
+                    frame.statusbar_color[0],
+                    frame.statusbar_color[1],
+                    frame.statusbar_color[2],
+                    frame.statusbar_color[3] * cf.effective_alpha,
+                ];
+                if color[3] > 0.001 {
+                    let tex_srv = frame
+                        .statusbar_texture
+                        .as_deref()
+                        .map(|p| scene.intern_texture(p));
+                    scene.strata_batches[strata_idx].push_quad(
+                        fill_rect,
+                        color,
+                        UiBlendMode::Blend,
+                        cf.scissor_rect,
+                        tex_srv,
+                        [0.0, 1.0, 0.0, 1.0],
+                        0.0,
+                        TexAddressMode::Clamp,
+                        false,
+                    );
+                }
+            }
+        }
+
         // Emit frame regions ordered by (draw_layer, draw_sublevel, creation_seq).
+        let is_hovered = hovered_frame == Some(frame.id);
+        let is_pressed = pressed_frame == Some(frame.id);
         let mut frame_regions: Vec<&FrameNode> = frame
             .regions
             .iter()
             .filter_map(|rid| nodes.get(rid))
-            .filter(|r| computed.get(&r.id).is_some_and(|c| c.visible && c.effective_alpha > 0.001))
+            .filter(|r| {
+                if frame.button_highlight_tex == Some(r.id) && !is_hovered {
+                    return false;
+                }
+                if frame.button_pushed_tex == Some(r.id) && !is_pressed {
+                    return false;
+                }
+                if frame.button_normal_tex == Some(r.id)
+                    && is_pressed
+                    && frame.button_pushed_tex.is_some()
+                {
+                    return false;
+                }
+                computed
+                    .get(&r.id)
+                    .is_some_and(|c| c.visible && c.effective_alpha > 0.001)
+            })
             .collect();
         frame_regions.sort_by_key(|r| (r.draw_layer, r.draw_sublevel, r.creation_seq));
 
@@ -1019,10 +1114,17 @@ pub fn build_frame_scene(
                 } else {
                     region.justify_h.clone()
                 };
+                let mut text_scissor = cr.scissor_rect;
+                if constrained_width && cr.screen_rect.width > 0.0 {
+                    let clip_left = cr.screen_rect.x.floor() as i32;
+                    let clip_right = (cr.screen_rect.x + cr.screen_rect.width).ceil() as i32;
+                    text_scissor[0] = text_scissor[0].max(clip_left);
+                    text_scissor[2] = text_scissor[2].min(clip_right).max(text_scissor[0]);
+                }
                 scene.strata_batches[strata_idx].text_runs.push(TextDrawRun {
                     frame_id: region.id,
                     rect: cr.screen_rect,
-                    scissor_rect: cr.scissor_rect,
+                    scissor_rect: text_scissor,
                     text: region.text.clone(),
                     font_key: region.font_key.clone(),
                     font_height: region.font_height * ppu,
@@ -1038,8 +1140,9 @@ pub fn build_frame_scene(
             }
         }
 
-        // Emit EditBox text (including live IME preedit composition if active).
-        if frame.widget_type == "EditBox" && (!frame.text.is_empty() || !frame.preedit_text.is_empty()) {
+        // Emit EditBox text (including live IME preedit composition if active) and focused caret overlay.
+        if frame.widget_type == "EditBox" {
+            let is_focused = focused_editbox == Some(frame.id);
             let displayed = if frame.preedit_text.is_empty() {
                 frame.text.clone()
             } else {
@@ -1057,17 +1160,44 @@ pub fn build_frame_scene(
                 (cf.screen_rect.width - (l + r) * ppu).max(0.0),
                 (cf.screen_rect.height - (t + b) * ppu).max(0.0),
             );
+            let mut edit_scissor = cf.scissor_rect;
+            if text_rect.width > 0.0 && text_rect.height > 0.0 {
+                edit_scissor[0] = edit_scissor[0].max(text_rect.x.floor() as i32);
+                edit_scissor[1] = edit_scissor[1].max(text_rect.y.floor() as i32);
+                edit_scissor[2] = edit_scissor[2]
+                    .min((text_rect.x + text_rect.width).ceil() as i32)
+                    .max(edit_scissor[0]);
+                edit_scissor[3] = edit_scissor[3]
+                    .min((text_rect.y + text_rect.height).ceil() as i32)
+                    .max(edit_scissor[1]);
+            }
             let color = [
                 frame.text_color[0],
                 frame.text_color[1],
                 frame.text_color[2],
                 frame.text_color[3] * cf.effective_alpha,
             ];
-            if color[3] > 0.001 {
+            if is_focused && color[3] > 0.001 {
+                let cursor_char = frame.cursor_position + frame.preedit_text.chars().count();
+                scene.focused_editbox = Some(crate::scene::FocusedEditBoxOverlay {
+                    frame_id: frame.id,
+                    rect: text_rect,
+                    scissor_rect: edit_scissor,
+                    text: displayed.clone(),
+                    font_key: frame.font_key.clone(),
+                    font_height: frame.font_height * ppu,
+                    multi_line: frame.multi_line,
+                    cursor_char,
+                    highlight_start: frame.highlight_start,
+                    highlight_end: frame.highlight_end,
+                    color,
+                });
+            }
+            if (!frame.text.is_empty() || !frame.preedit_text.is_empty()) && color[3] > 0.001 {
                 scene.strata_batches[strata_idx].text_runs.push(TextDrawRun {
                     frame_id: frame.id,
                     rect: text_rect,
-                    scissor_rect: cf.scissor_rect,
+                    scissor_rect: edit_scissor,
                     text: displayed,
                     font_key: frame.font_key.clone(),
                     font_height: frame.font_height * ppu,

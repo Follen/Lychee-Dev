@@ -21,7 +21,13 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::{ScreenToClient, ValidateRect},
-        System::LibraryLoader::GetModuleHandleW,
+        System::{
+            DataExchange::{
+                CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+            },
+            LibraryLoader::GetModuleHandleW,
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+        },
         UI::{
             HiDpi::*,
             Input::{Ime::*, KeyboardAndMouse::*},
@@ -30,6 +36,75 @@ use windows_sys::{
     },
     w,
 };
+
+const CF_UNICODETEXT: u32 = 13;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+
+/// Read UTF-16 text from the Windows clipboard.
+pub fn get_clipboard_text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
+                return None;
+            }
+            let ptr = GlobalLock(handle) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+                if len > 4 * 1024 * 1024 {
+                    break;
+                }
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(handle);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// Write UTF-16 text to the Windows clipboard.
+pub fn set_clipboard_text(text: &str) -> bool {
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = utf16.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return false;
+        }
+        let ok = (|| {
+            if EmptyClipboard() == 0 {
+                return false;
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if hmem.is_null() {
+                return false;
+            }
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if ptr.is_null() {
+                let _ = GlobalFree(hmem);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
+            let _ = GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                let _ = GlobalFree(hmem);
+                return false;
+            }
+            true
+        })();
+        let _ = CloseClipboard();
+        ok
+    }
+}
 
 pub fn canvas_size(client: [u32; 2], panel_width_dip: u32, dpi: u32) -> [u32; 2] {
     let panel = (u64::from(panel_width_dip) * u64::from(dpi) + 48) / 96;
@@ -148,15 +223,23 @@ impl Workbench {
                 input: RefCell::default(),
             }));
             let ptr = Rc::as_ptr(&state.0).cast();
+            let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+            let mut outer = RECT {
+                left: 0,
+                top: 0,
+                right: i32::try_from(size[0]).map_err(|_| windows::Win32::Foundation::E_INVALIDARG)?,
+                bottom: i32::try_from(size[1]).map_err(|_| windows::Win32::Foundation::E_INVALIDARG)?,
+            };
+            let _ = AdjustWindowRectExForDpi(&mut outer, style, 0, 0, GetDpiForSystem());
             let root = CreateWindowExW(
                 0,
                 class,
                 title.as_ptr(),
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                style,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                i32::try_from(size[0]).map_err(|_| windows::Win32::Foundation::E_INVALIDARG)?,
-                i32::try_from(size[1]).map_err(|_| windows::Win32::Foundation::E_INVALIDARG)?,
+                outer.right - outer.left,
+                outer.bottom - outer.top,
                 null_mut(),
                 null_mut(),
                 instance,
@@ -166,7 +249,27 @@ impl Workbench {
                 return Err(windows::core::Error::from_win32());
             }
             state.root.set(root);
-            state.dpi.set(GetDpiForWindow(root));
+            let win_dpi = GetDpiForWindow(root);
+            state.dpi.set(win_dpi);
+            if win_dpi != GetDpiForSystem() {
+                let mut adj = RECT {
+                    left: 0,
+                    top: 0,
+                    right: i32::try_from(size[0]).unwrap_or(1600),
+                    bottom: i32::try_from(size[1]).unwrap_or(900),
+                };
+                if AdjustWindowRectExForDpi(&mut adj, style, 0, 0, win_dpi) != 0 {
+                    SetWindowPos(
+                        root,
+                        null_mut(),
+                        0,
+                        0,
+                        adj.right - adj.left,
+                        adj.bottom - adj.top,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
             let canvas = CreateWindowExW(
                 0,
                 class,
@@ -185,28 +288,30 @@ impl Workbench {
                 return Err(windows::core::Error::from_win32());
             }
             state.canvas.set(canvas);
-            let panel = CreateWindowExW(
-                WS_EX_CLIENTEDGE,
-                w!("EDIT"),
-                w!(""),
-                WS_CHILD
-                    | WS_VISIBLE
-                    | WS_TABSTOP
-                    | WS_VSCROLL
-                    | (ES_MULTILINE | ES_AUTOVSCROLL) as u32,
-                0,
-                0,
-                1,
-                1,
-                root,
-                null_mut(),
-                instance,
-                null(),
-            );
-            if panel.is_null() {
-                return Err(windows::core::Error::from_win32());
+            if panel_width_dip > 0 {
+                let panel = CreateWindowExW(
+                    WS_EX_CLIENTEDGE,
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WS_TABSTOP
+                        | WS_VSCROLL
+                        | (ES_MULTILINE | ES_AUTOVSCROLL) as u32,
+                    0,
+                    0,
+                    1,
+                    1,
+                    root,
+                    null_mut(),
+                    instance,
+                    null(),
+                );
+                if panel.is_null() {
+                    return Err(windows::core::Error::from_win32());
+                }
+                state.panel.set(panel);
             }
-            state.panel.set(panel);
             state.arrange();
             let texture_size = state.size.get().map(|n| n.max(1));
             let renderer = D3D11UiRenderer::new(texture_size, adapter)?;
@@ -249,7 +354,7 @@ impl Workbench {
         unsafe {
             let mut msg = std::mem::zeroed();
             while !self.state.root.get().is_null()
-                && PeekMessageW(&mut msg, self.state.root.get(), 0, 0, PM_REMOVE) != 0
+                && PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0
             {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -364,11 +469,27 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         let pos = [(l as u16 as i16) as i32, ((l >> 16) as u16 as i16) as i32];
         match msg {
-            WM_MOUSEMOVE => state
-                .input
-                .borrow_mut()
-                .events
-                .push(HostInputEvent::MouseMove(pos)),
+            WM_MOUSEMOVE => {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                state
+                    .input
+                    .borrow_mut()
+                    .events
+                    .push(HostInputEvent::MouseMove(pos));
+            }
+            WM_MOUSELEAVE_MSG => {
+                state
+                    .input
+                    .borrow_mut()
+                    .events
+                    .push(HostInputEvent::MouseMove([-1, -1]));
+            }
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
             | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
                 let button = match msg {

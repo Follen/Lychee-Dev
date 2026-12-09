@@ -95,8 +95,8 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
                 before_run: after_strata_run,
                 text: t.text.clone(),
                 font_key: t.font_key.clone(),
-                size: t.font_height.max(1.0),
-                origin: [t.rect.x, t.rect.y],
+                size: t.font_height.round().max(1.0),
+                origin: [t.rect.x.round(), t.rect.y.round()],
                 wrap_width,
                 color: t.color,
                 shadow_offset: t.shadow_offset,
@@ -156,6 +156,156 @@ pub fn align_text_runs_with_renderer(
     }
 }
 
+/// Draw the focused EditBox selection highlight and blinking vertical caret using DirectWrite
+/// measurements, and return the screen pixel `[x, y]` for Windows IME candidate positioning.
+pub fn append_editbox_caret_and_selection(
+    src: &lychee_emulate::FrameScene,
+    win_scene: &mut win_scene::FrameScene,
+    renderer: &crate::render::D3D11UiRenderer,
+    show_caret: bool,
+) -> Option<[i32; 2]> {
+    let ov = src.focused_editbox.as_ref()?;
+    let line_height = (ov.font_height * 1.25).max(12.0);
+    let sample_run = |text: String| win_scene::TextDrawRun {
+        before_run: 0,
+        text,
+        font_key: ov.font_key.clone(),
+        size: ov.font_height.max(1.0),
+        origin: [ov.rect.x, ov.rect.y],
+        wrap_width: 4096.0,
+        color: ov.color,
+        shadow_offset: [0.0, 0.0],
+        shadow_color: [0.0, 0.0, 0.0, 0.0],
+        outline: win_scene::FontOutline::None,
+        monochrome: false,
+        inline_icons: Vec::new(),
+        scissor_rect: ov.scissor_rect,
+    };
+    let measure_advance = |s: &str| -> (f32, f32) {
+        if s.is_empty() {
+            return (0.0, line_height);
+        }
+        match renderer.measure_text(&sample_run(s.to_owned())) {
+            Ok(m) => (m.advance.max(m.width), m.height.max(line_height)),
+            Err(_) => (s.chars().count() as f32 * ov.font_height * 0.55, line_height),
+        }
+    };
+
+    let char_to_byte = |s: &str, ch: usize| -> usize {
+        s.char_indices().nth(ch).map(|(b, _)| b).unwrap_or(s.len())
+    };
+    let total_chars = ov.text.chars().count();
+    let cursor_ch = ov.cursor_char.min(total_chars);
+    let cursor_byte = char_to_byte(&ov.text, cursor_ch);
+
+    let (base_y, line_h) = if ov.multi_line {
+        (ov.rect.y, line_height)
+    } else {
+        let (_, mh) = measure_advance(if ov.text.is_empty() { "Ag" } else { &ov.text });
+        (ov.rect.y + (ov.rect.height - mh) * 0.5, mh)
+    };
+
+    let prefix_all = &ov.text[..cursor_byte];
+    let (caret_line_idx, caret_line_prefix) = if ov.multi_line {
+        let count = prefix_all.bytes().filter(|&b| b == b'\n').count();
+        let after_nl = prefix_all.rsplit('\n').next().unwrap_or(prefix_all);
+        (count, after_nl)
+    } else {
+        (0usize, prefix_all)
+    };
+    let (caret_dx, _) = measure_advance(caret_line_prefix);
+    let caret_x = (ov.rect.x + caret_dx).round();
+    let caret_y = (base_y + caret_line_idx as f32 * line_h).round();
+
+    let mut push_rect = |x: f32, y: f32, w: f32, h: f32, color: [f32; 4]| {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let base = win_scene.vertices.len() as u32;
+        let index_start = win_scene.indices.len() as u32;
+        let pts = [
+            ([x, y], [0.0, 0.0]),
+            ([x + w, y], [1.0, 0.0]),
+            ([x + w, y + h], [1.0, 1.0]),
+            ([x, y + h], [0.0, 1.0]),
+        ];
+        for (position, uv) in pts {
+            win_scene.vertices.push(win_scene::UiVertex {
+                position,
+                uv,
+                color,
+                local_uv: uv,
+                mask_uv: [uv, uv],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                flags: 0,
+                desaturation: 0.0,
+                cooldown_progress: 0.0,
+            });
+        }
+        win_scene
+            .indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        win_scene.runs.push(win_scene::DrawRun {
+            index_start,
+            index_count: 6,
+            blend_mode: win_scene::UiBlendMode::Blend,
+            scissor_rect: ov.scissor_rect,
+            address_mode: win_scene::TexAddressMode::Clamp,
+            texture_srv_id: None,
+            mask0_srv_id: None,
+            mask1_srv_id: None,
+        });
+    };
+
+    // Draw selection highlight rectangle when a range is selected.
+    if ov.highlight_start != ov.highlight_end {
+        let a = ov.highlight_start.min(ov.highlight_end).min(total_chars);
+        let b = ov.highlight_start.max(ov.highlight_end).min(total_chars);
+        if !ov.multi_line {
+            let ab = char_to_byte(&ov.text, a);
+            let bb = char_to_byte(&ov.text, b);
+            let (x0, _) = measure_advance(&ov.text[..ab]);
+            let (x1, _) = measure_advance(&ov.text[..bb]);
+            push_rect(
+                (ov.rect.x + x0).round(),
+                base_y.round(),
+                (x1 - x0).max(2.0).round(),
+                line_h.round(),
+                [0.835, 0.235, 0.285, 0.34],
+            );
+        } else {
+            let lines: Vec<&str> = ov.text.split('\n').collect();
+            let mut ch_cursor = 0usize;
+            for (li, line) in lines.iter().enumerate() {
+                let line_chars = line.chars().count();
+                let line_start = ch_cursor;
+                let line_end = ch_cursor + line_chars;
+                if b > line_start && a < line_end {
+                    let s0 = a.saturating_sub(line_start);
+                    let s1 = b.min(line_end).saturating_sub(line_start);
+                    let (x0, _) = measure_advance(&line[..char_to_byte(line, s0)]);
+                    let (x1, _) = measure_advance(&line[..char_to_byte(line, s1)]);
+                    push_rect(
+                        (ov.rect.x + x0).round(),
+                        (base_y + li as f32 * line_h).round(),
+                        (x1 - x0).max(2.0).round(),
+                        line_h.round(),
+                        [0.835, 0.235, 0.285, 0.34],
+                    );
+                }
+                ch_cursor = line_end + 1;
+            }
+        }
+    }
+
+    if show_caret {
+        let caret_color = [ov.color[0], ov.color[1], ov.color[2], 0.95];
+        push_rect(caret_x, caret_y, 2.0, line_h.round().max(12.0), caret_color);
+    }
+
+    Some([caret_x as i32, (caret_y + line_h) as i32])
+}
+
 /// Convert a Win32 workbench input event into a pure-logic `lychee_emulate::HostInputEvent`.
 pub fn from_win_input(ev: win_scene::HostInputEvent) -> Option<lychee_emulate::HostInputEvent> {
     use lychee_emulate::{HostInputEvent as Dst, MouseButton as DstBtn};
@@ -166,6 +316,16 @@ pub fn from_win_input(ev: win_scene::HostInputEvent) -> Option<lychee_emulate::H
         SrcBtn::Middle => DstBtn::Middle,
         SrcBtn::X1 => DstBtn::Button4,
         SrcBtn::X2 => DstBtn::Button5,
+    };
+    let modifiers = || unsafe {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+        };
+        (
+            GetKeyState(i32::from(VK_SHIFT)) < 0,
+            GetKeyState(i32::from(VK_CONTROL)) < 0,
+            GetKeyState(i32::from(VK_MENU)) < 0,
+        )
     };
     Some(match ev {
         Src::MouseMove([x, y]) => Dst::MouseMove {
@@ -187,18 +347,24 @@ pub fn from_win_input(ev: win_scene::HostInputEvent) -> Option<lychee_emulate::H
             x: position[0] as f32,
             y: position[1] as f32,
         },
-        Src::KeyDown(vk) => Dst::KeyDown {
-            key: vk_to_wow_key(vk),
-            shift: false,
-            ctrl: false,
-            alt: false,
-        },
-        Src::KeyUp(vk) => Dst::KeyUp {
-            key: vk_to_wow_key(vk),
-            shift: false,
-            ctrl: false,
-            alt: false,
-        },
+        Src::KeyDown(vk) => {
+            let (shift, ctrl, alt) = modifiers();
+            Dst::KeyDown {
+                key: vk_to_wow_key(vk),
+                shift,
+                ctrl,
+                alt,
+            }
+        }
+        Src::KeyUp(vk) => {
+            let (shift, ctrl, alt) = modifiers();
+            Dst::KeyUp {
+                key: vk_to_wow_key(vk),
+                shift,
+                ctrl,
+                alt,
+            }
+        }
         Src::Char(c) => {
             if c.is_control() {
                 return None;
@@ -221,13 +387,18 @@ pub fn from_win_input(ev: win_scene::HostInputEvent) -> Option<lychee_emulate::H
 fn vk_to_wow_key(vk: u32) -> String {
     match vk {
         0x08 => "BACKSPACE".to_owned(),
+        0x09 => "TAB".to_owned(),
         0x0D => "ENTER".to_owned(),
         0x1B => "ESCAPE".to_owned(),
+        0x20 => "SPACE".to_owned(),
+        0x23 => "END".to_owned(),
+        0x24 => "HOME".to_owned(),
         0x25 => "LEFT".to_owned(),
         0x26 => "UP".to_owned(),
         0x27 => "RIGHT".to_owned(),
         0x28 => "DOWN".to_owned(),
         0x2E => "DELETE".to_owned(),
+        0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_string(),
         other => format!("VK_{other:02X}"),
     }
 }

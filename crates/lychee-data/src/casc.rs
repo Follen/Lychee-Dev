@@ -1235,7 +1235,8 @@ impl<S: ByteSource> Data<S> {
                 let raw_root =
                     fetch_content(&source, &encoding, &keys, build.root, max_bytes).await?;
                 let parsed = Root::parse(raw_root)?;
-                if let Some(path) = root_cache_path.as_deref()
+                if !lychee_core::is_read_only_mode()
+                    && let Some(path) = root_cache_path.as_deref()
                     && reject_if_existing(path).is_ok()
                 {
                     parsed.save_cached(path, build.root);

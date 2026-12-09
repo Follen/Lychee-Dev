@@ -221,10 +221,10 @@ struct StartInput {
     #[arg(long, default_value = "zhCN")]
     #[serde(default = "default_locale")]
     locale: String,
-    /// Render adapter for screenshots and headed window.
-    #[arg(long, value_enum, default_value_t = AdapterChoice::Warp)]
+    /// Render adapter for screenshots and headed window (defaults to `auto` when `--headed`, else `warp`).
+    #[arg(long, value_enum)]
     #[serde(default)]
-    adapter: AdapterChoice,
+    adapter: Option<AdapterChoice>,
     /// Open a native Win32/D3D11 headed workbench window (requires `emulate-gui`).
     #[arg(long)]
     #[serde(default)]
@@ -597,6 +597,19 @@ fn validated_output(path: &Path) -> Result<PathBuf> {
     Ok(safe_output_path(path, &roots)?)
 }
 
+const EMULATE_CORE_DBDS: &[&str] = &[
+    "GlobalColor",
+    "GlobalStrings",
+    "SpellName",
+    "SpellMisc",
+    "SpellEffect",
+    "SpellPower",
+    "UiTextureAtlas",
+    "UiTextureAtlasMember",
+    "UiTextureAtlasElement",
+    "UiTextureAtlasElementSliceData",
+];
+
 fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
     let viewport = parse_viewport(&input.viewport)?;
     if !(0.25..=4.0).contains(&input.ui_scale) {
@@ -616,7 +629,38 @@ fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
     if let Some(ref custom) = input.client {
         roots.insert(0, display_path(custom));
     }
-    let checks = check_windows_runtime();
+    let mut checks = check_windows_runtime();
+
+    // Best-effort warm up core emulate DB2 schemas + listfile in the managed cache when online.
+    if let Ok(shared_cache) = crate::cache::cache_root() {
+        if !lychee_core::is_offline() {
+            let cache_clone = shared_cache.clone();
+            let _ = crate::run(async move {
+                let _ = lychee_data::remote::db2_file_id_map(&cache_clone).await;
+                for &table in EMULATE_CORE_DBDS {
+                    let _ = lychee_data::remote::ensure_dbd(
+                        &cache_clone,
+                        table,
+                        lychee_data::remote::DbdRefresh::Cached,
+                    )
+                    .await;
+                }
+                Ok(())
+            });
+        }
+        let dbd_dir = shared_cache.join("dbd");
+        checks.insert(
+            "listfile:db2-ids.json".to_owned(),
+            shared_cache.join("listfile").join("db2-ids.json").is_file(),
+        );
+        for &table in EMULATE_CORE_DBDS {
+            checks.insert(
+                format!("dbd:{table}"),
+                dbd_dir.join(format!("{table}.dbd")).is_file(),
+            );
+        }
+    }
+
     let ready = checks.get("d3dcompiler_47.dll").copied().unwrap_or(false)
         && checks.get("icu.dll").copied().unwrap_or(false)
         && checks.get("d3d10warp.dll").copied().unwrap_or(false);
@@ -705,29 +749,22 @@ impl ClientDataProvider {
             .build_config()
             .map_err(|e| format!("failed to read local CASC build config: {e}"))?;
 
-        if self.read_only && !lychee_core::is_read_only_mode() {
-            // Avoid letting `Data::open` create new `.lycenc1`/`.lycroot2` cache files during
-            // strictly non-mutating `emulate run`.
-            let enc_hex = build_config
-                .encoding_key
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            let enc_content_hex = build_config
-                .encoding_content
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            let enc_path = cache_dir
-                .join("casc")
-                .join(format!("enc-{enc_hex}-{enc_content_hex}.lycenc1"));
-            if !enc_path.is_file() {
-                return Err(
-                    "CASC table cache not primed for read-only run; run `lycheedev data build-info` first"
-                        .to_owned(),
-                );
+        struct ReadOnlyGuard(bool);
+        impl ReadOnlyGuard {
+            fn enter(read_only: bool) -> Self {
+                let prev = lychee_core::is_read_only_mode();
+                if read_only {
+                    lychee_core::set_read_only_mode(true);
+                }
+                Self(prev)
             }
         }
+        impl Drop for ReadOnlyGuard {
+            fn drop(&mut self) {
+                lychee_core::set_read_only_mode(self.0);
+            }
+        }
+        let _ro_guard = ReadOnlyGuard::enter(self.read_only);
 
         let mut keyset = Keyset::default();
         if let Ok(text) = fs::read_to_string(cache_dir.join("tact").join("WoW.txt")) {
@@ -744,21 +781,8 @@ impl ClientDataProvider {
         let dbd_dir = cache_dir.join("dbd");
         let build_ver = build_info.version.clone();
 
-        let table_names = [
-            "GlobalColor",
-            "GlobalStrings",
-            "SpellName",
-            "SpellMisc",
-            "SpellEffect",
-            "SpellPower",
-            "UiTextureAtlas",
-            "UiTextureAtlasMember",
-            "UiTextureAtlasElement",
-            "UiTextureAtlasElementSliceData",
-        ];
-
         let mut wanted: Vec<(&str, u32, PathBuf)> = Vec::new();
-        for name in table_names {
+        for &name in EMULATE_CORE_DBDS {
             let dbd_path = dbd_dir.join(format!("{name}.dbd"));
             if !dbd_path.is_file() {
                 continue;
@@ -910,6 +934,28 @@ impl DataProvider for ClientDataProvider {
         }
     }
 
+    fn all_global_colors(&self) -> DataLookup<Vec<(String, u32)>> {
+        match self.tables() {
+            Ok(tables) => match &tables.global_colors {
+                Some(map) => {
+                    let mut rows: Vec<(String, u32)> =
+                        map.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                    rows.sort_by(|a, b| a.0.cmp(&b.0));
+                    DataLookup::Found {
+                        value: rows,
+                        provenance: DataProvenance::ClientDb2,
+                    }
+                }
+                None => DataLookup::Unavailable {
+                    reason: "GlobalColor table not bound".to_owned(),
+                },
+            },
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.to_owned(),
+            },
+        }
+    }
+
     fn atlas_by_name(&self, name: &str) -> DataLookup<AtlasEntry> {
         match self.tables() {
             Ok(tables) => match &tables.atlas {
@@ -1000,6 +1046,78 @@ struct SessionBootArgs<'a> {
     read_only_data: bool,
 }
 
+/// Strictly read-only loader for Blizzard API metadata (`Enum`, `Constants`, and `C_*` catalog)
+/// from an already-cached `.lycsrc` snapshot for the selected channel. Never mutates cache or runs git.
+fn load_cached_api_catalog(channel: &str) -> Option<Arc<lychee_emulate::ApiCatalogOverlay>> {
+    use lychee_source::index::SnapshotFile;
+    use lychee_wow_lua::api_doc::ApiKind;
+
+    let spec = resolve_channel(channel).ok()?;
+    let cache_dir = crate::cache::cache_root().ok()?;
+    let roots_bytes = fs::read(cache_dir.join("gc-roots.json")).ok()?;
+    let roots_json: Value = serde_json::from_slice(&roots_bytes).ok()?;
+    let snapshots = roots_json.get("snapshots")?.as_object()?;
+
+    let selector = format!("channel:{}", spec.id.as_str());
+    let file_name = snapshots
+        .get(&selector)
+        .and_then(|entry| entry.get("file"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            snapshots.values().find_map(|entry| {
+                let sref = entry.get("source_ref").and_then(Value::as_str)?;
+                let matches = sref == spec.source_ref
+                    || sref.strip_prefix("refs/heads/") == Some(spec.source_ref);
+                if matches {
+                    entry.get("file").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+        })?;
+    let snap_path = cache_dir.join("snapshots").join(file_name);
+    if !snap_path.is_file() {
+        return None;
+    }
+    let snap = SnapshotFile::open(&snap_path).ok()?;
+    let records = snap.api().ok()?;
+
+    let mut overlay = lychee_emulate::ApiCatalogOverlay::default();
+    for rec in records {
+        match rec.kind {
+            ApiKind::Enumeration => {
+                let entry = overlay.enums.entry(rec.name).or_default();
+                for field in rec.fields {
+                    if let Some(val) = field.enum_value.or(field.default) {
+                        entry.insert(field.name, val);
+                    }
+                }
+            }
+            ApiKind::Constants => {
+                let entry = overlay.constants.entry(rec.name).or_default();
+                for field in rec.fields {
+                    if let Some(val) = field.enum_value.or(field.default) {
+                        entry.insert(field.name, val);
+                    }
+                }
+            }
+            ApiKind::Function => {
+                if let Some(ns) = rec.namespace
+                    && ns.starts_with("C_")
+                {
+                    overlay.namespaces.entry(ns).or_default().push(rec.name);
+                }
+            }
+            _ => {}
+        }
+    }
+    for methods in overlay.namespaces.values_mut() {
+        methods.sort();
+        methods.dedup();
+    }
+    Some(Arc::new(overlay))
+}
+
 fn build_session_from_args(args: SessionBootArgs<'_>) -> Result<EmulateSession> {
     let (viewport_width, viewport_height) = parse_viewport(args.viewport_str)?;
     if !(0.25..=4.0).contains(&args.ui_scale) {
@@ -1017,6 +1135,11 @@ fn build_session_from_args(args: SessionBootArgs<'_>) -> Result<EmulateSession> 
     let provider = ClientDataProvider::shared(args.channel, args.locale, args.read_only_data);
     let mut session = EmulateSession::new(config, Some(provider), None)
         .map_err(|e| CliError::new(ExitCode::Internal, e.to_string()))?;
+    if let Some(catalog) = load_cached_api_catalog(args.channel) {
+        session
+            .install_api_catalog(catalog)
+            .map_err(|e| CliError::new(ExitCode::Internal, e.to_string()))?;
+    }
     for (idx, addon) in args.addons.iter().enumerate() {
         let explicit_toc = if idx == 0 { args.toc } else { None };
         session
@@ -1041,6 +1164,16 @@ fn run(input: RunInput) -> Result<RunOutput> {
         seed: input.seed,
         read_only_data: true,
     })?;
+    let actions = parse_actions(input.actions_json.as_deref(), input.actions_file.as_deref())?;
+    let receipt = if actions.is_empty() {
+        None
+    } else {
+        Some(
+            session
+                .apply_actions(&actions)
+                .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?,
+        )
+    };
     if let Some(ref slash) = input.slash {
         let handled = session
             .run_slash_command(slash, &input.slash_args)
@@ -1060,16 +1193,6 @@ fn run(input: RunInput) -> Result<RunOutput> {
         )
     } else {
         None
-    };
-    let actions = parse_actions(input.actions_json.as_deref(), input.actions_file.as_deref())?;
-    let receipt = if actions.is_empty() {
-        None
-    } else {
-        Some(
-            session
-                .apply_actions(&actions)
-                .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?,
-        )
     };
     if input.frames > 0 {
         session
@@ -1188,7 +1311,11 @@ fn start(input: StartInput) -> Result<StartOutput> {
         viewport: input.viewport,
         ui_scale: input.ui_scale,
         locale: input.locale,
-        adapter: input.adapter,
+        adapter: input.adapter.unwrap_or(if input.headed {
+            AdapterChoice::Auto
+        } else {
+            AdapterChoice::Warp
+        }),
         headed: input.headed,
         watch: input.watch,
         seed: input.seed,
@@ -1546,7 +1673,15 @@ fn resolve_font_bytes_for_key(
     // 2. Local WoW client `<wow_root>/<flavor>/Fonts/<basename>` override (identical to Wow.exe priority)
     //    and 3. local WoW CASC archive fallback (`fonts/<basename>`).
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let game_roots = detected_game_roots(&cwd).unwrap_or_default();
+    let mut game_roots = Vec::new();
+    if let Some(discovered) = crate::cache::discover_wow_root() {
+        game_roots.push(discovered);
+    }
+    for root in detected_game_roots(&cwd).unwrap_or_default() {
+        if !game_roots.contains(&root) {
+            game_roots.push(root);
+        }
+    }
     let flavor_dir_name = wow_flavor_folder(channel);
     for root in &game_roots {
         let fonts_dir = root.join(flavor_dir_name).join("Fonts");
@@ -1663,6 +1798,11 @@ fn render_scene_and_write_atomic(
 
     let safe_png = validated_output(out_png)?;
     let safe_manifest = validated_output(out_manifest)?;
+    if safe_png == safe_manifest {
+        return Err(CliError::args(
+            "--out and --manifest-out must point to distinct file paths",
+        ));
+    }
 
     let gpu_adapter = match adapter {
         AdapterChoice::Warp => RendererAdapter::Warp,
@@ -1753,7 +1893,15 @@ fn render_scene_and_write_atomic(
     // TLA+ `ScreenshotManifestNeverTorn`: invalidate any stale manifest at a reused path BEFORE
     // atomically writing PNG bytes, then publish the matching manifest atomically SECOND.
     if safe_manifest.exists() {
-        let _ = fs::remove_file(&safe_manifest);
+        fs::remove_file(&safe_manifest).map_err(|e| {
+            CliError::new(
+                ExitCode::ExternalOrBusinessFailure,
+                format!(
+                    "failed to clear stale manifest before replacing PNG ({}): {e}",
+                    display_path(&safe_manifest)
+                ),
+            )
+        })?;
     }
     write_atomic(&safe_png, &png_bytes)?;
 
@@ -2228,12 +2376,15 @@ fn load_journal(path: Option<&Path>) -> lychee_emulate_win::ipc::SessionJournal 
 }
 
 #[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
-fn persist_journal(path: Option<&Path>, journal: &lychee_emulate_win::ipc::SessionJournal) {
-    if let Some(p) = path
-        && let Ok(bytes) = serde_json::to_vec(journal)
-    {
-        let _ = write_atomic(p, &bytes);
+fn persist_journal(
+    path: Option<&Path>,
+    journal: &lychee_emulate_win::ipc::SessionJournal,
+) -> std::result::Result<(), String> {
+    if let Some(p) = path {
+        let bytes = serde_json::to_vec(journal).map_err(|e| e.to_string())?;
+        write_atomic(p, &bytes).map_err(|e| e.message)?;
     }
+    Ok(())
 }
 
 #[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
@@ -2273,12 +2424,13 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
     }
 
     #[cfg(feature = "emulate-gui")]
-    let mut watcher = if spec.watch {
+    let mut watchers: Vec<lychee_emulate_win::workbench::DirectoryWatcher> = if spec.watch {
         spec.addons
-            .first()
-            .and_then(|p| lychee_emulate_win::workbench::DirectoryWatcher::new(p).ok())
+            .iter()
+            .filter_map(|p| lychee_emulate_win::workbench::DirectoryWatcher::new(p).ok())
+            .collect()
     } else {
-        None
+        Vec::new()
     };
 
     loop {
@@ -2286,8 +2438,9 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
             continue;
         };
         #[cfg(feature = "emulate-gui")]
-        if let Some(ref mut w) = watcher
-            && w.poll(Duration::ZERO).ok().flatten().is_some()
+        if watchers
+            .iter_mut()
+            .any(|w| w.poll(Duration::ZERO).ok().flatten().is_some())
         {
             let _ = session.reload_atomic();
         }
@@ -2320,10 +2473,10 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
                 let resp = match journal.apply(req, |payload| {
                     execute_host_apply(&mut session, payload).map_err(std::io::Error::other)
                 }) {
-                    Ok(reply) => {
-                        persist_journal(jpath.as_deref(), &journal);
-                        json!({ "reply": reply })
-                    }
+                    Ok(reply) => match persist_journal(jpath.as_deref(), &journal) {
+                        Ok(()) => json!({ "reply": reply }),
+                        Err(e) => json!({ "error": format!("failed to persist journal: {e}") }),
+                    },
                     Err(e) => json!({ "error": e.to_string() }),
                 };
                 let _ = write_frame(conn.stream(), &resp);
@@ -2353,13 +2506,17 @@ fn serve_headed_host(
 ) -> ExitCode {
     use std::collections::BTreeSet;
     use std::sync::mpsc;
+    use lychee_emulate::HostInputEvent as EmuInput;
     use lychee_emulate_win::adapter::{
-        align_text_runs_with_renderer, from_win_input, to_render_scene,
+        align_text_runs_with_renderer, append_editbox_caret_and_selection, from_win_input,
+        to_render_scene,
     };
     use lychee_emulate_win::ipc::{Request, read_frame, write_frame};
     use lychee_emulate_win::render::RendererAdapter;
-    use lychee_emulate_win::scene::{GpuTextureUpload, TextureMips};
-    use lychee_emulate_win::workbench::{DirectoryWatcher, Workbench};
+    use lychee_emulate_win::scene::{GpuTextureUpload, HostInputEvent as WinInput, TextureMips};
+    use lychee_emulate_win::workbench::{
+        DirectoryWatcher, Workbench, get_clipboard_text, set_clipboard_text,
+    };
 
     let (w, h) = parse_viewport(&spec.viewport).unwrap_or((1600, 900));
     let gpu_adapter = match spec.adapter {
@@ -2368,16 +2525,22 @@ fn serve_headed_host(
         AdapterChoice::Auto => RendererAdapter::Auto,
     };
     let title = format!("Lychee Dev Emulate — {}", spec.session_id);
-    let Ok(mut wb) = Workbench::new(&title, [w, h], 260, gpu_adapter, true) else {
+    // Pure WoW viewport canvas (panel_width = 0) so no Win32 side panel clips the right edge.
+    let Ok(mut wb) = Workbench::new(&title, [w, h], 0, gpu_adapter, true) else {
         return ExitCode::CapabilityOrEnv;
     };
+    let initial_canvas = wb.canvas_size();
+    if initial_canvas[0] > 0 && initial_canvas[1] > 0 {
+        session.set_viewport(initial_canvas[0], initial_canvas[1]);
+    }
 
-    let mut watcher = if spec.watch {
+    let mut watchers: Vec<DirectoryWatcher> = if spec.watch {
         spec.addons
-            .first()
-            .and_then(|p| DirectoryWatcher::new(p).ok())
+            .iter()
+            .filter_map(|p| DirectoryWatcher::new(p).ok())
+            .collect()
     } else {
-        None
+        Vec::new()
     };
 
     let (req_tx, req_rx) = mpsc::channel::<(Request, mpsc::Sender<Value>)>();
@@ -2408,20 +2571,111 @@ fn serve_headed_host(
     let mut loaded_fonts: BTreeSet<String> = BTreeSet::new();
     let frame_period = Duration::from_micros(16_667);
     let mut last_tick = Instant::now();
+    let mut last_input_at = Instant::now();
+    let mut last_drawn_fp: Option<[u8; 32]> = None;
+    let mut last_drawn_size: [u32; 2] = [0, 0];
+    let mut last_drawn_caret: Option<bool> = None;
 
     while wb.is_open() {
-        // 1. Drain native Win32 mouse/keyboard/IME events into EmulateSession.
+        // 1. Drain native Win32 events, coalescing high-frequency MouseMove and MouseWheel.
+        let mut had_input = false;
+        let mut pending_move: Option<[i32; 2]> = None;
+        let mut pending_wheel: Option<([i32; 2], i32)> = None;
+        let flush_coalesced =
+            |session: &mut EmulateSession,
+             pending_move: &mut Option<[i32; 2]>,
+             pending_wheel: &mut Option<([i32; 2], i32)>| {
+                if let Some([mx, my]) = pending_move.take() {
+                    let _ = session.dispatch_input(EmuInput::MouseMove {
+                        x: mx as f32,
+                        y: my as f32,
+                    });
+                }
+                if let Some(([wx, wy], dy)) = pending_wheel.take() {
+                    let _ = session.dispatch_input(EmuInput::MouseWheel {
+                        delta: dy as f32 / 120.0,
+                        x: wx as f32,
+                        y: wy as f32,
+                    });
+                }
+            };
+
         for ev in wb.poll() {
-            if let Some(mapped) = from_win_input(ev) {
-                let _ = session.dispatch_input(mapped);
+            match ev {
+                WinInput::Resize([cw, ch]) => {
+                    if cw > 0 && ch > 0 {
+                        session.set_viewport(cw, ch);
+                        had_input = true;
+                    }
+                }
+                WinInput::MouseMove(pos) => {
+                    pending_move = Some(pos);
+                    had_input = true;
+                }
+                WinInput::MouseWheel { position, delta } => {
+                    if let Some((prev_pos, prev_dy)) = pending_wheel {
+                        pending_wheel = Some((prev_pos, prev_dy + delta[1]));
+                    } else {
+                        pending_wheel = Some((position, delta[1]));
+                    }
+                    had_input = true;
+                }
+                other => {
+                    flush_coalesced(&mut session, &mut pending_move, &mut pending_wheel);
+                    if let Some(mapped) = from_win_input(other) {
+                        had_input = true;
+                        match &mapped {
+                            EmuInput::KeyDown {
+                                key,
+                                ctrl: true,
+                                alt: false,
+                                ..
+                            } if key.eq_ignore_ascii_case("C") => {
+                                if let Some(text) = session.focused_editbox_selected_text() {
+                                    let _ = set_clipboard_text(&text);
+                                }
+                            }
+                            EmuInput::KeyDown {
+                                key,
+                                ctrl: true,
+                                alt: false,
+                                ..
+                            } if key.eq_ignore_ascii_case("X") => {
+                                if let Ok(Some(text)) = session.cut_focused_editbox_selection() {
+                                    let _ = set_clipboard_text(&text);
+                                }
+                            }
+                            EmuInput::KeyDown {
+                                key,
+                                ctrl: true,
+                                alt: false,
+                                ..
+                            } if key.eq_ignore_ascii_case("V") => {
+                                if let Some(text) = get_clipboard_text() {
+                                    let _ = session.paste_into_focused_editbox(&text);
+                                }
+                            }
+                            _ => {
+                                let _ = session.dispatch_input(mapped);
+                            }
+                        }
+                    }
+                }
             }
         }
+        flush_coalesced(&mut session, &mut pending_move, &mut pending_wheel);
+        if had_input {
+            last_input_at = Instant::now();
+        }
 
-        // 2. Drain hot-reload file watcher if enabled.
-        if let Some(ref mut w) = watcher
-            && w.poll(Duration::ZERO).ok().flatten().is_some()
+        // 2. Drain hot-reload file watchers across all loaded addon roots if enabled.
+        let mut host_mutated = false;
+        if watchers
+            .iter_mut()
+            .any(|w| w.poll(Duration::ZERO).ok().flatten().is_some())
+            && session.reload_atomic().is_ok()
         {
-            let _ = session.reload_atomic();
+            host_mutated = true;
         }
 
         // 3. Process pending Named Pipe commands without blocking the 60fps UI loop.
@@ -2438,10 +2692,13 @@ fn serve_headed_host(
                 "apply" => match journal.apply(req, |payload| {
                     execute_host_apply(&mut session, payload).map_err(std::io::Error::other)
                 }) {
-                    Ok(reply) => {
-                        persist_journal(jpath.as_deref(), &journal);
-                        json!({ "reply": reply })
-                    }
+                    Ok(reply) => match persist_journal(jpath.as_deref(), &journal) {
+                        Ok(()) => {
+                            host_mutated = true;
+                            json!({ "reply": reply })
+                        }
+                        Err(e) => json!({ "error": format!("failed to persist journal: {e}") }),
+                    },
                     Err(e) => json!({ "error": e.to_string() }),
                 },
                 _ => json!({ "error": "unknown host command" }),
@@ -2455,55 +2712,105 @@ fn serve_headed_host(
             break;
         }
 
-        // 4. Advance virtual clock at ~60 FPS so AnimationGroups and OnUpdate animate live.
+        // 4. Advance virtual clock only when timers/OnUpdate/animations are active,
+        //    and only snapshot/draw when input, animation, resize, or caret blink changed state.
         let now = Instant::now();
-        if now.duration_since(last_tick) >= frame_period {
-            let dt_us = now.duration_since(last_tick).as_micros().min(50_000) as u64;
+        let elapsed = now.duration_since(last_tick);
+        let pending_tick = session.has_pending_tick();
+        let ticked = if pending_tick && elapsed >= frame_period {
+            let dt_us = elapsed.as_micros().min(50_000) as u64;
             last_tick = now;
             let _ = session.step_clock(dt_us);
+            true
+        } else {
+            if !pending_tick {
+                last_tick = now;
+            }
+            false
+        };
 
-            let status = session.status();
+        let canvas_sz = wb.canvas_size();
+        let has_focus = session.has_focused_editbox();
+        let caret_visible =
+            has_focus && (now.duration_since(last_input_at).as_millis() / 530).is_multiple_of(2);
+        let must_check_scene = last_drawn_fp.is_none()
+            || had_input
+            || host_mutated
+            || ticked
+            || last_drawn_size != canvas_sz
+            || last_drawn_caret != Some(caret_visible);
+
+        if must_check_scene {
             let scene = session.snapshot_scene();
-            let addon_roots = session.addon_roots();
-            for (idx, wow_path) in scene.texture_table.iter().enumerate() {
-                let srv_id = (idx + 1) as u32;
-                if uploaded_textures.get(&srv_id).map(String::as_str) != Some(wow_path.as_str()) {
-                    let upload = if let Some(disk_path) =
-                        resolve_addon_texture_path(wow_path, &addon_roots)
-                        && let Ok(img) = image::open(&disk_path)
+            let fp = scene.visual_fingerprint();
+            let needs_redraw = last_drawn_fp != Some(fp)
+                || last_drawn_size != canvas_sz
+                || last_drawn_caret != Some(caret_visible);
+
+            if needs_redraw {
+                let channel = session.channel();
+                let addon_roots = session.addon_roots();
+                for (idx, wow_path) in scene.texture_table.iter().enumerate() {
+                    let srv_id = (idx + 1) as u32;
+                    if uploaded_textures.get(&srv_id).map(String::as_str) != Some(wow_path.as_str())
                     {
-                        let rgba = img.to_rgba8();
-                        let (tw, th) = rgba.dimensions();
-                        GpuTextureUpload::Rgba8(TextureMips {
-                            size: [tw, th],
-                            levels: vec![rgba.into_raw()],
-                        })
-                    } else {
-                        GpuTextureUpload::Rgba8(TextureMips {
-                            size: [1, 1],
-                            levels: vec![vec![255, 255, 255, 255]],
-                        })
-                    };
-                    if wb.renderer_mut().upload(srv_id, &upload).is_ok() {
-                        uploaded_textures.insert(srv_id, wow_path.clone());
+                        let upload = if let Some(disk_path) =
+                            resolve_addon_texture_path(wow_path, &addon_roots)
+                            && let Ok(img) = image::open(&disk_path)
+                        {
+                            let rgba = img.to_rgba8();
+                            let (tw, th) = rgba.dimensions();
+                            GpuTextureUpload::Rgba8(TextureMips {
+                                size: [tw, th],
+                                levels: vec![rgba.into_raw()],
+                            })
+                        } else {
+                            GpuTextureUpload::Rgba8(TextureMips {
+                                size: [1, 1],
+                                levels: vec![vec![255, 255, 255, 255]],
+                            })
+                        };
+                        if wb.renderer_mut().upload(srv_id, &upload).is_ok() {
+                            uploaded_textures.insert(srv_id, wow_path.clone());
+                        }
                     }
                 }
-            }
 
-            let mut win_scene = to_render_scene(&scene);
-            for tr in &win_scene.text {
-                if !loaded_fonts.contains(&tr.font_key)
+                let mut win_scene = to_render_scene(&scene);
+                for tr in &win_scene.text {
+                    if !loaded_fonts.contains(&tr.font_key)
+                        && let Ok((font_bytes, _)) =
+                            resolve_font_bytes_for_key(&tr.font_key, channel, None)
+                        && wb.renderer_mut().load_font(&tr.font_key, &font_bytes).is_ok()
+                    {
+                        loaded_fonts.insert(tr.font_key.clone());
+                    }
+                }
+                if let Some(ref ov) = scene.focused_editbox
+                    && !loaded_fonts.contains(&ov.font_key)
                     && let Ok((font_bytes, _)) =
-                        resolve_font_bytes_for_key(&tr.font_key, status.profile.channel, None)
-                    && wb.renderer_mut().load_font(&tr.font_key, &font_bytes).is_ok()
+                        resolve_font_bytes_for_key(&ov.font_key, channel, None)
+                    && wb.renderer_mut().load_font(&ov.font_key, &font_bytes).is_ok()
                 {
-                    loaded_fonts.insert(tr.font_key.clone());
+                    loaded_fonts.insert(ov.font_key.clone());
+                }
+                align_text_runs_with_renderer(&scene, &mut win_scene, wb.renderer_mut());
+                if let Some(ime_pos) = append_editbox_caret_and_selection(
+                    &scene,
+                    &mut win_scene,
+                    wb.renderer_mut(),
+                    caret_visible,
+                ) {
+                    wb.set_ime_caret(ime_pos);
+                }
+                if wb.draw(&win_scene).is_ok() {
+                    last_drawn_fp = Some(fp);
+                    last_drawn_size = canvas_sz;
+                    last_drawn_caret = Some(caret_visible);
                 }
             }
-            align_text_runs_with_renderer(&scene, &mut win_scene, wb.renderer_mut());
-            let _ = wb.draw(&win_scene);
         } else {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(4));
         }
     }
     ExitCode::Complete
@@ -2537,6 +2844,9 @@ fn execute_host_apply(session: &mut EmulateSession, payload: &Value) -> std::res
     //    and swap atomically ONLY when every step succeeds (zero partial mutation on failure).
     if reload {
         let mut candidate = session.build_reload_candidate().map_err(|e| e.to_string())?;
+        let receipt = candidate
+            .apply_actions(&actions)
+            .map_err(|e| e.to_string())?;
         if let Some(cmd) = slash {
             let ok = candidate
                 .run_slash_command(cmd, slash_args)
@@ -2550,9 +2860,6 @@ fn execute_host_apply(session: &mut EmulateSession, payload: &Value) -> std::res
         } else {
             None
         };
-        let receipt = candidate
-            .apply_actions(&actions)
-            .map_err(|e| e.to_string())?;
         *session = candidate;
         return Ok(json!({
             "receipt": receipt,
@@ -2560,28 +2867,41 @@ fn execute_host_apply(session: &mut EmulateSession, payload: &Value) -> std::res
         }));
     }
 
-    // 3. Non-reload apply: track whether state has been mutated so a later runtime error
-    //    still records an idempotent receipt instead of allowing retries to double-apply.
+    // 3. Non-reload apply: apply actions first so stubs/events are active for `--slash` and `--eval`,
+    //    tracking whether state has been mutated so a later runtime error still records an idempotent receipt.
     let mut mutated = false;
+    let receipt = match session.apply_actions(&actions) {
+        Ok(r) => {
+            if !actions.is_empty() {
+                mutated = true;
+            }
+            r
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     if let Some(cmd) = slash {
         let ok = session
             .run_slash_command(cmd, slash_args)
             .map_err(|e| e.to_string())?;
         if !ok {
+            if mutated {
+                let latest = session.apply_actions(&[]).map_err(|err| err.to_string())?;
+                return Ok(json!({
+                    "receipt": latest,
+                    "eval_error": format!("slash command `{cmd}` not registered"),
+                }));
+            }
             return Err(format!("slash command `{cmd}` not registered"));
         }
         mutated = true;
     }
     let eval_result = if let Some(code) = eval_code {
         match session.eval_addon_lua(code) {
-            Ok(v) => {
-                mutated = true;
-                Some(v)
-            }
+            Ok(v) => Some(v),
             Err(e) if mutated => {
-                let receipt = session.apply_actions(&[]).map_err(|err| err.to_string())?;
+                let latest = session.apply_actions(&[]).map_err(|err| err.to_string())?;
                 return Ok(json!({
-                    "receipt": receipt,
+                    "receipt": latest,
                     "eval_error": e.to_string(),
                 }));
             }
@@ -2590,19 +2910,13 @@ fn execute_host_apply(session: &mut EmulateSession, payload: &Value) -> std::res
     } else {
         None
     };
-    let receipt = match session.apply_actions(&actions) {
-        Ok(r) => r,
-        Err(e) if mutated => {
-            let empty_receipt = session.apply_actions(&[]).map_err(|err| err.to_string())?;
-            return Ok(json!({
-                "receipt": empty_receipt,
-                "eval_error": e.to_string(),
-            }));
-        }
-        Err(e) => return Err(e.to_string()),
+    let final_receipt = if slash.is_some() || eval_code.is_some() {
+        session.apply_actions(&[]).map_err(|e| e.to_string())?
+    } else {
+        receipt
     };
     Ok(json!({
-        "receipt": receipt,
+        "receipt": final_receipt,
         "eval_result": eval_result,
     }))
 }

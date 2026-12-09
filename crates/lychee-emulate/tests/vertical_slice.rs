@@ -564,6 +564,455 @@ fn animation_group_alpha_translation_scale_rotation_and_theme_reveal_work_determ
 }
 
 #[test]
+fn full_ui_interactions_esc_drag_tab_cursor_tooltip_menu_and_statusbar() {
+    let mut session = boot_lychee_dev_session();
+    assert!(session.run_slash_command("/dev", "").unwrap());
+    session.step_frames(12).unwrap();
+
+    // 1. Window drag moves LycheeToolkitWindow via RegisterForDrag + StartMoving + StopMovingOrSizing
+    let win_before = session
+        .frame_by_id_or_name("LycheeToolkitWindow")
+        .expect("window");
+    let start_x = win_before.rect.x + 20.0;
+    let start_y = win_before.rect.y + 12.0;
+    session
+        .dispatch_input(HostInputEvent::MouseDown {
+            button: MouseButton::Left,
+            x: start_x,
+            y: start_y,
+        })
+        .unwrap();
+    session
+        .dispatch_input(HostInputEvent::MouseMove {
+            x: start_x + 80.0,
+            y: start_y + 40.0,
+        })
+        .unwrap();
+    session
+        .dispatch_input(HostInputEvent::MouseUp {
+            button: MouseButton::Left,
+            x: start_x + 80.0,
+            y: start_y + 40.0,
+        })
+        .unwrap();
+    let win_after = session
+        .frame_by_id_or_name("LycheeToolkitWindow")
+        .expect("window");
+    assert!(
+        (win_after.rect.x - win_before.rect.x) > 50.0,
+        "dragging LycheeToolkitWindow should move it right (before={}, after={})",
+        win_before.rect.x,
+        win_after.rect.x
+    );
+
+    // 2. Keyboard-enabled frame with SetPropagateKeyboardInput(false) consumes ESC before UISpecialFrames
+    session
+        .eval_addon_lua(
+            r#"
+        local kb = CreateFrame("Frame", "TestKbCapture", UIParent)
+        kb:SetFrameStrata("DIALOG")
+        kb:SetSize(20, 20)
+        kb:SetPoint("CENTER")
+        kb:EnableKeyboard(true)
+        _G.KB_EVENTS = ""
+        kb:SetScript("OnKeyDown", function(self, key)
+            _G.KB_EVENTS = _G.KB_EVENTS .. "D:" .. key .. ";"
+            if key == "ESCAPE" then
+                self:SetPropagateKeyboardInput(false)
+                self:Hide()
+            else
+                self:SetPropagateKeyboardInput(true)
+            end
+        end)
+        kb:SetScript("OnKeyUp", function(self, key)
+            _G.KB_EVENTS = _G.KB_EVENTS .. "U:" .. key .. ";"
+        end)
+        "#,
+        )
+        .unwrap();
+    session
+        .dispatch_input(HostInputEvent::KeyDown {
+            key: "ESCAPE".to_owned(),
+            shift: false,
+            ctrl: false,
+            alt: false,
+        })
+        .unwrap();
+    assert_eq!(session.eval_addon_lua("_G.KB_EVENTS").unwrap(), "D:ESCAPE;");
+    assert_eq!(
+        session.eval_addon_lua("LycheeToolkitWindow:IsShown()").unwrap(),
+        "true",
+        "consumed ESC must not close UISpecialFrames window"
+    );
+
+    // 3. Second ESC with no keyboard-capturing frame closes LycheeToolkitWindow via UISpecialFrames
+    session
+        .dispatch_input(HostInputEvent::KeyDown {
+            key: "ESCAPE".to_owned(),
+            shift: false,
+            ctrl: false,
+            alt: false,
+        })
+        .unwrap();
+    assert_eq!(
+        session.eval_addon_lua("LycheeToolkitWindow:IsShown()").unwrap(),
+        "false",
+        "unconsumed ESC should close UISpecialFrames window"
+    );
+
+    // 4. OnTabPressed, OnCursorChanged, OnKeyUp, GameTooltip, MenuUtil, StatusBar fill quad
+    session
+        .eval_addon_lua(
+            r#"
+        local eb = CreateFrame("EditBox", "TestTabEdit", UIParent)
+        eb:SetSize(200, 30)
+        eb:SetPoint("TOPLEFT", 20, -20)
+        _G.TAB_COUNT = 0
+        _G.CURSOR_COUNT = 0
+        _G.KEYUP_SEEN = ""
+        eb:SetScript("OnTabPressed", function(self)
+            _G.TAB_COUNT = _G.TAB_COUNT + 1
+            self:Insert("    ")
+        end)
+        eb:SetScript("OnCursorChanged", function()
+            _G.CURSOR_COUNT = _G.CURSOR_COUNT + 1
+        end)
+        eb:SetScript("OnKeyUp", function(_, k)
+            _G.KEYUP_SEEN = k
+        end)
+        eb:SetFocus()
+
+        GameTooltip:SetOwner(eb, "ANCHOR_RIGHT")
+        GameTooltip:SetText("Tip Title")
+        GameTooltip:AddDoubleLine("Key", "Val")
+        GameTooltip:Show()
+
+        _G.MENU_CLICKED = false
+        local menu = MenuUtil.CreateContextMenu(eb, function(_, root)
+            root:CreateTitle("Actions")
+            root:CreateButton("Run Action", function() _G.MENU_CLICKED = true end)
+        end)
+        menu._items[2]:Click("LeftButton")
+
+        local bar = CreateFrame("StatusBar", "TestHealthBar", UIParent)
+        bar:SetSize(200, 20)
+        bar:SetPoint("TOPLEFT", 20, -80)
+        bar:SetMinMaxValues(0, 100)
+        bar:SetValue(50)
+        bar:SetStatusBarColor(0.2, 0.8, 0.3, 1)
+        "#,
+        )
+        .unwrap();
+    session
+        .dispatch_input(HostInputEvent::KeyDown {
+            key: "TAB".to_owned(),
+            shift: false,
+            ctrl: false,
+            alt: false,
+        })
+        .unwrap();
+    session
+        .dispatch_input(HostInputEvent::KeyUp {
+            key: "TAB".to_owned(),
+            shift: false,
+            ctrl: false,
+            alt: false,
+        })
+        .unwrap();
+    assert_eq!(session.eval_addon_lua("_G.TAB_COUNT").unwrap(), "1");
+    assert_eq!(session.eval_addon_lua("TestTabEdit:GetText()").unwrap(), "    ");
+    assert_eq!(session.eval_addon_lua("_G.KEYUP_SEEN").unwrap(), "TAB");
+    assert!(
+        session
+            .eval_addon_lua("_G.CURSOR_COUNT")
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+            >= 1
+    );
+    assert_eq!(session.eval_addon_lua("GameTooltip:IsShown()").unwrap(), "true");
+    assert_eq!(session.eval_addon_lua("_G.MENU_CLICKED").unwrap(), "true");
+    let scene = session.snapshot_scene();
+    let has_green_bar = scene.strata_batches.iter().any(|b| {
+        b.vertices
+            .iter()
+            .any(|v| (v.color[0] - 0.2).abs() < 0.01 && (v.color[1] - 0.8).abs() < 0.01)
+    });
+    assert!(has_green_bar, "StatusBar fill quad should be emitted into scene");
+}
+
+#[test]
+fn api_stubs_server_event_flow_and_isolation() {
+    use lychee_emulate::DataProvenance;
+
+    let mut session = EmulateSession::new(SessionConfig::default(), None, None).unwrap();
+
+    // Register an addon event listener simulating a server query/response flow.
+    session
+        .eval_addon_lua(
+            r#"
+        local f = CreateFrame("Frame", "AuctionListener", UIParent)
+        _G.LAST_AUCTION_PRICE = -1
+        f:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED")
+        f:SetScript("OnEvent", function(_, event)
+            if event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then
+                local row = C_AuctionHouse.GetBrowseResults()
+                if row and row[1] then
+                    _G.LAST_AUCTION_PRICE = row[1].minPrice
+                end
+            end
+        end)
+        "#,
+        )
+        .unwrap();
+
+    // 1. Stub a non-existent C_* namespace method + fire matching server event.
+    let receipt = session
+        .apply_actions(&[
+            AdminAction::StubApi {
+                api: "C_AuctionHouse.GetBrowseResults".to_owned(),
+                returns: vec![serde_json::json!([
+                    { "itemID": 212241, "minPrice": 425000 }
+                ])],
+                sequence: vec![],
+                match_args: None,
+                provenance: DataProvenance::SyntheticSeed,
+            },
+            AdminAction::FireEvent {
+                name: "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED".to_owned(),
+                args: vec![],
+            },
+        ])
+        .unwrap();
+    assert!(receipt.lua_errors.is_empty());
+    assert_eq!(session.eval_addon_lua("_G.LAST_AUCTION_PRICE").unwrap(), "425000");
+
+    // 2. Multi-return with embedded nil hole + match_args specificity + fallthrough.
+    session
+        .apply_actions(&[
+            AdminAction::StubApi {
+                api: "C_Item.GetItemInfo".to_owned(),
+                returns: vec![serde_json::Value::Null, serde_json::json!("ERR_LOCKED")],
+                sequence: vec![],
+                match_args: Some(vec![serde_json::json!(999)]),
+                provenance: DataProvenance::SyntheticSeed,
+            },
+            AdminAction::StubApi {
+                api: "C_Item.GetItemInfo".to_owned(),
+                returns: vec![serde_json::json!("Thunderfury"), serde_json::json!(5)],
+                sequence: vec![],
+                match_args: Some(vec![serde_json::json!(19019)]),
+                provenance: DataProvenance::SyntheticSeed,
+            },
+        ])
+        .unwrap();
+    assert_eq!(
+        session
+            .eval_addon_lua("local a, b = C_Item.GetItemInfo(999); return tostring(a) .. ':' .. tostring(b)")
+            .unwrap(),
+        "nil:ERR_LOCKED"
+    );
+    assert_eq!(
+        session
+            .eval_addon_lua("local name, q = C_Item.GetItemInfo(19019); return name .. ':' .. tostring(q)")
+            .unwrap(),
+        "Thunderfury:5"
+    );
+    // Unmatched args fall through to original C_Item.GetItemInfo (which returns nil).
+    assert_eq!(
+        session.eval_addon_lua("C_Item.GetItemInfo(12345)").unwrap(),
+        "nil"
+    );
+
+    // 3. Sequential returns advance deterministically and clamp on the last entry.
+    session
+        .apply_actions(&[AdminAction::StubApi {
+            api: "C_MythicPlus.GetRunHistory".to_owned(),
+            returns: vec![],
+            sequence: vec![
+                vec![serde_json::json!(10)],
+                vec![serde_json::json!(20)],
+            ],
+            match_args: None,
+            provenance: DataProvenance::SyntheticSeed,
+        }])
+        .unwrap();
+    assert_eq!(
+        session
+            .eval_addon_lua(
+                "return C_MythicPlus.GetRunHistory(), C_MythicPlus.GetRunHistory(), C_MythicPlus.GetRunHistory()"
+            )
+            .unwrap(),
+        "10\t20\t20"
+    );
+
+    // 4. Isolation: A_Admin and stub internals never leak to addon _G.
+    assert_eq!(session.eval_addon_lua("type(A_Admin)").unwrap(), "nil");
+    assert_eq!(session.eval_addon_lua("type(stubEntries)").unwrap(), "nil");
+
+    // 5. ClearApiStub restores original function and cleans up synthetic namespace.
+    session
+        .apply_actions(&[AdminAction::ClearApiStub {
+            api: Some("C_AuctionHouse.GetBrowseResults".to_owned()),
+        }])
+        .unwrap();
+    assert_eq!(
+        session.eval_addon_lua("type(C_AuctionHouse)").unwrap(),
+        "nil"
+    );
+    session
+        .apply_actions(&[AdminAction::ClearApiStub { api: None }])
+        .unwrap();
+    assert_eq!(
+        session.eval_addon_lua("C_Item.GetItemInfo(19019)").unwrap(),
+        "nil"
+    );
+    assert_eq!(session.eval_addon_lua("type(C_MythicPlus)").unwrap(), "nil");
+
+    // 6. Invalid API path rejected cleanly.
+    let bad = session.apply_actions(&[AdminAction::StubApi {
+        api: "bad path!".to_owned(),
+        returns: vec![],
+        sequence: vec![],
+        match_args: None,
+        provenance: DataProvenance::SyntheticSeed,
+    }]);
+    assert!(bad.is_err());
+}
+
+#[test]
+fn expanded_c_apis_data_provider_and_catalog_tracking() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use lychee_emulate::{
+        ApiCatalogOverlay, AtlasEntry, CVarMetaRecord, DataLookup, DataProvenance, DataProvider,
+    };
+
+    struct FixtureDataProvider;
+    impl DataProvider for FixtureDataProvider {
+        fn global_string(&self, key: &str) -> DataLookup<Arc<str>> {
+            match key {
+                "OKAY" => DataLookup::Found {
+                    value: Arc::from("确定"),
+                    provenance: DataProvenance::ClientDb2,
+                },
+                _ => DataLookup::NotFound,
+            }
+        }
+        fn global_color(&self, tag: &str) -> DataLookup<u32> {
+            match tag {
+                "GOLD_FONT_COLOR" => DataLookup::Found {
+                    value: 0xffff_d100,
+                    provenance: DataProvenance::ClientDb2,
+                },
+                _ => DataLookup::NotFound,
+            }
+        }
+        fn all_global_colors(&self) -> DataLookup<Vec<(String, u32)>> {
+            DataLookup::Found {
+                value: vec![("GOLD_FONT_COLOR".to_owned(), 0xffff_d100)],
+                provenance: DataProvenance::ClientDb2,
+            }
+        }
+        fn atlas_by_name(&self, _name: &str) -> DataLookup<AtlasEntry> {
+            DataLookup::NotFound
+        }
+        fn spell_name(&self, spell_id: u32) -> DataLookup<Arc<str>> {
+            match spell_id {
+                133 => DataLookup::Found {
+                    value: Arc::from("Fireball"),
+                    provenance: DataProvenance::ClientDb2,
+                },
+                _ => DataLookup::NotFound,
+            }
+        }
+        fn spell_aura_secrecy_mask(&self, _spell_id: u32) -> DataLookup<u32> {
+            DataLookup::NotFound
+        }
+        fn cvar_meta(&self, _name: &str) -> DataLookup<CVarMetaRecord> {
+            DataLookup::NotFound
+        }
+    }
+
+    let mut session = EmulateSession::new(
+        SessionConfig::default(),
+        Some(Arc::new(FixtureDataProvider)),
+        None,
+    )
+    .unwrap();
+
+    // Install Blizzard catalog overlay (enums, constants, and unimplemented C_QuestLog method).
+    let mut overlay = ApiCatalogOverlay::default();
+    overlay.enums.insert(
+        "QuestTag".to_owned(),
+        BTreeMap::from([("Raid".to_owned(), serde_json::json!(62))]),
+    );
+    overlay.constants.insert(
+        "CharCustomizationConsts".to_owned(),
+        BTreeMap::from([("CHAR_CUSTOMIZE_CUSTOM_DISPLAY_OPTION_FIRST".to_owned(), serde_json::json!(5))]),
+    );
+    overlay.namespaces.insert(
+        "C_QuestLog".to_owned(),
+        vec!["GetNumQuestLogEntries".to_owned()],
+    );
+    session.install_api_catalog(Arc::new(overlay)).unwrap();
+
+    // GlobalStrings fallback on _G + C_UIColor + C_EncodingUtil + C_StringUtil + bit + Enum + C_ChatInfo + C_Spell
+    let check = session
+        .eval_addon_lua(
+            r#"
+        assert(_G.OKAY == "确定", "GlobalStrings fallback failed")
+        assert(_G.A_Admin == nil, "A_Admin must remain nil")
+
+        local colors = C_UIColor.GetColors()
+        assert(#colors == 1 and colors[1].baseTag == "GOLD_FONT_COLOR", "C_UIColor.GetColors failed")
+        assert(colors[1].color:GenerateHexColor() == "ffffd100", "ColorMixin hex failed")
+
+        local encoded = C_EncodingUtil.SerializeJSON({ a = 1, b = { "x", "y" } })
+        local decoded = C_EncodingUtil.DeserializeJSON(encoded)
+        assert(decoded.a == 1 and decoded.b[2] == "y", "JSON roundtrip failed")
+
+        local b64 = C_EncodingUtil.EncodeBase64("LycheeDev!")
+        assert(C_EncodingUtil.DecodeBase64(b64) == "LycheeDev!", "Base64 roundtrip failed")
+
+        assert(C_StringUtil.StripHyperlinks("|cffff0000|Hspell:133|h[Fireball]|h|r") == "[Fireball]")
+        assert(C_Spell.GetSpellName(133) == "Fireball")
+        assert(C_Spell.DoesSpellExist(133) == true)
+        assert(GetSpellInfo(133) == "Fireball")
+
+        assert(C_ChatInfo.RegisterAddonMessagePrefix("LYCHEE") == true)
+        assert(C_ChatInfo.IsAddonMessagePrefixRegistered("LYCHEE") == true)
+        assert(C_ChatInfo.SendAddonMessage("LYCHEE", "ping", "PARTY") == true)
+
+        assert(bit.band(0x0F, 0x36) == 6)
+        assert(bit.lshift(1, 4) == 16)
+        assert(Enum.PowerType.Mana == 0)
+        assert(Enum.QuestTag.Raid == 62)
+        assert(Constants.CharCustomizationConsts.CHAR_CUSTOMIZE_CUSTOM_DISPLAY_OPTION_FIRST == 5)
+        assert(TableUtil.Contains({ 3, 5, 7 }, 5) == true)
+
+        -- Calling a documented but unimplemented catalog method logs into coverage without crashing
+        local q = C_QuestLog.GetNumQuestLogEntries()
+        assert(q == nil)
+        -- Non-catalog methods stay nil so feature detection works
+        assert(C_QuestLog.NonExistentFutureApi == nil)
+        return "OK"
+        "#,
+        )
+        .unwrap();
+    assert_eq!(check, "OK");
+    assert!(session.lua_errors().is_empty());
+
+    let cov = session.coverage();
+    assert!(
+        cov.unsupported_apis
+            .contains(&"C_QuestLog.GetNumQuestLogEntries".to_owned()),
+        "expected C_QuestLog.GetNumQuestLogEntries in coverage.unsupported_apis, got {:?}",
+        cov.unsupported_apis
+    );
+}
+
+#[test]
 fn emulate_sources_contain_zero_catch_unwind() {
     let mut dirs = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
     while let Some(dir) = dirs.pop() {

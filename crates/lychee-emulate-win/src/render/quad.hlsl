@@ -101,7 +101,7 @@ float4 sample_base(Pixel p) {
     if (frac(lod) > 0) {
         low = lerp(low, sample_mip(uv, p.uv_rect, level + 1), frac(lod));
     }
-    return (resources & GLYPH_COVERAGE) ? float4(1, 1, 1, low.r) : low;
+    return (resources & GLYPH_COVERAGE) ? float4(1, 1, 1, decode_srgb(low.rrr).r) : low;
 }
 
 float4 ps_main(Pixel p) : SV_TARGET {

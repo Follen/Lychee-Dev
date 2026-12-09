@@ -329,6 +329,21 @@ pub struct Unsupported3dRegion {
     pub rect: UiRect,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FocusedEditBoxOverlay {
+    pub frame_id: u64,
+    pub rect: UiRect,
+    pub scissor_rect: [i32; 4],
+    pub text: String,
+    pub font_key: String,
+    pub font_height: f32,
+    pub multi_line: bool,
+    pub cursor_char: usize,
+    pub highlight_start: usize,
+    pub highlight_end: usize,
+    pub color: [f32; 4],
+}
+
 /// Frozen read-only scene shared identically by headless screenshots and headed window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrameScene {
@@ -344,6 +359,8 @@ pub struct FrameScene {
     pub strata_batches: Vec<StrataDrawList>,
     pub hit_regions: Vec<HitRegion>,
     pub unsupported_3d: Vec<Unsupported3dRegion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_editbox: Option<FocusedEditBoxOverlay>,
 }
 
 impl FrameScene {
@@ -360,6 +377,7 @@ impl FrameScene {
             strata_batches: vec![StrataDrawList::default(); 10],
             hit_regions: Vec::new(),
             unsupported_3d: Vec::new(),
+            focused_editbox: None,
         }
     }
 
@@ -375,5 +393,62 @@ impl FrameScene {
     pub fn deterministic_hash(&self) -> String {
         let bytes = serde_json::to_vec(self).unwrap_or_default();
         blake3::hash(&bytes).to_hex().to_string()
+    }
+
+    /// Allocation-free visual fingerprint ignoring `revision`, used by the 60 FPS headed loop
+    /// to skip GPU redraws when nothing visual changed.
+    pub fn visual_fingerprint(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(&self.physical_viewport.0.to_le_bytes());
+        h.update(&self.physical_viewport.1.to_le_bytes());
+        h.update(&self.ui_scale.to_le_bytes());
+        for t in &self.texture_table {
+            h.update(t.as_bytes());
+            h.update(&[0]);
+        }
+        for batch in &self.strata_batches {
+            h.update(&(batch.vertices.len() as u32).to_le_bytes());
+            for v in &batch.vertices {
+                for f in v.position {
+                    h.update(&f.to_le_bytes());
+                }
+                for f in v.color {
+                    h.update(&f.to_le_bytes());
+                }
+                for f in v.tex_coords {
+                    h.update(&f.to_le_bytes());
+                }
+            }
+            for r in &batch.runs {
+                h.update(&r.index_start.to_le_bytes());
+                h.update(&r.index_count.to_le_bytes());
+                for s in r.scissor_rect {
+                    h.update(&s.to_le_bytes());
+                }
+                h.update(&r.texture_srv_id.unwrap_or(0).to_le_bytes());
+            }
+            for tr in &batch.text_runs {
+                h.update(&tr.rect.x.to_le_bytes());
+                h.update(&tr.rect.y.to_le_bytes());
+                h.update(&tr.rect.width.to_le_bytes());
+                h.update(&tr.rect.height.to_le_bytes());
+                for s in tr.scissor_rect {
+                    h.update(&s.to_le_bytes());
+                }
+                for f in tr.color {
+                    h.update(&f.to_le_bytes());
+                }
+                h.update(tr.text.as_bytes());
+                h.update(&[0]);
+            }
+        }
+        if let Some(ref ov) = self.focused_editbox {
+            h.update(&ov.frame_id.to_le_bytes());
+            h.update(&(ov.cursor_char as u64).to_le_bytes());
+            h.update(&(ov.highlight_start as u64).to_le_bytes());
+            h.update(&(ov.highlight_end as u64).to_le_bytes());
+            h.update(ov.text.as_bytes());
+        }
+        *h.finalize().as_bytes()
     }
 }
