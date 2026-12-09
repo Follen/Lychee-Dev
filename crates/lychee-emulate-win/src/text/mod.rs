@@ -1,0 +1,313 @@
+//! DirectWrite shapes and wraps text from an in-memory font collection.
+//! A software Direct2D target produces one coverage value per pixel.
+use crate::scene::{FontOutline, InlineIcon, TextDrawRun};
+use std::{collections::HashMap, ffi::c_void, marker::PhantomData, rc::Rc};
+use windows::{
+    Win32::{
+        Foundation::{BOOL, E_INVALIDARG, RPC_E_CHANGED_MODE},
+        Graphics::{
+            Direct2D::{Common::*, *},
+            DirectWrite::*,
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Imaging::*,
+        },
+        System::Com::*,
+    },
+    core::{Error, IUnknown, Interface, PCWSTR, Result, implement, w},
+};
+
+struct Apartment(bool, PhantomData<Rc<()>>);
+impl Apartment {
+    fn enter() -> Result<Self> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr != RPC_E_CHANGED_MODE {
+            hr.ok()?;
+        }
+        Ok(Self(hr.is_ok(), PhantomData))
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() }
+        }
+    }
+}
+
+pub struct TextEngine {
+    fonts: HashMap<String, (Vec<u16>, IDWriteFontCollection1)>,
+    loader: IDWriteInMemoryFontFileLoader,
+    factory: IDWriteFactory5,
+    d2d: ID2D1Factory,
+    wic: IWICImagingFactory,
+    _apartment: Apartment,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct TextMetrics {
+    pub advance: f32,
+    pub width: f32,
+    pub height: f32,
+    pub lines: u32,
+}
+#[derive(Debug)]
+pub struct GlyphAtlas {
+    pub size: [u32; 2],
+    pub coverage: Vec<u8>,
+    pub stroke: Option<Vec<u8>>,
+    pub offset: [f32; 2],
+    pub icons: Vec<(InlineIcon, [f32; 2])>,
+}
+
+#[implement(IDWriteInlineObject)]
+struct IconSlot([f32; 2]);
+impl IDWriteInlineObject_Impl for IconSlot_Impl {
+    fn Draw(
+        &self,
+        _: *const c_void,
+        _: Option<&IDWriteTextRenderer>,
+        _: f32,
+        _: f32,
+        _: BOOL,
+        _: BOOL,
+        _: Option<&IUnknown>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn GetMetrics(&self) -> Result<DWRITE_INLINE_OBJECT_METRICS> {
+        Ok(DWRITE_INLINE_OBJECT_METRICS {
+            width: self.0[0],
+            height: self.0[1],
+            baseline: self.0[1],
+            supportsSideways: false.into(),
+        })
+    }
+    fn GetOverhangMetrics(&self) -> Result<DWRITE_OVERHANG_METRICS> {
+        Ok(Default::default())
+    }
+    fn GetBreakConditions(
+        &self,
+        before: *mut DWRITE_BREAK_CONDITION,
+        after: *mut DWRITE_BREAK_CONDITION,
+    ) -> Result<()> {
+        unsafe {
+            *before = DWRITE_BREAK_CONDITION_NEUTRAL;
+            *after = DWRITE_BREAK_CONDITION_NEUTRAL;
+        }
+        Ok(())
+    }
+}
+impl TextEngine {
+    pub fn new() -> Result<Self> {
+        let apartment = Apartment::enter()?;
+        unsafe {
+            let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED)?;
+            let loader = factory.CreateInMemoryFontFileLoader()?;
+            let wic = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let d2d = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            factory.RegisterFontFileLoader(&loader)?;
+            Ok(Self {
+                fonts: HashMap::new(),
+                loader,
+                factory,
+                d2d,
+                wic,
+                _apartment: apartment,
+            })
+        }
+    }
+    pub fn load_font(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
+        let size = bytes
+            .len()
+            .try_into()
+            .map_err(|_| Error::from(E_INVALIDARG))?;
+        unsafe {
+            // A null owner requests DirectWrite's own copy of the bytes.
+            let file = self.loader.CreateInMemoryFontFileReference(
+                &self.factory,
+                bytes.as_ptr().cast(),
+                size,
+                None,
+            )?;
+            let builder = self.factory.CreateFontSetBuilder()?;
+            builder.AddFontFile(&file)?;
+            let collection = self
+                .factory
+                .CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?;
+            let names = collection.GetFontFamily(0)?.GetFamilyNames()?;
+            let mut family = vec![0; names.GetStringLength(0)? as usize + 1];
+            names.GetString(0, &mut family)?;
+            self.fonts.insert(key.to_owned(), (family, collection));
+            Ok(())
+        }
+    }
+    fn layout(&self, run: &TextDrawRun) -> Result<(IDWriteTextLayout, TextMetrics)> {
+        let (family, collection) = self
+            .fonts
+            .get(&run.font_key)
+            .ok_or_else(|| Error::new(E_INVALIDARG, "unknown font key"))?;
+        let utf16: Vec<_> = run.text.encode_utf16().collect();
+        if !run.size.is_finite()
+            || run.size <= 0.
+            || !run.wrap_width.is_finite()
+            || run.wrap_width <= 0.
+        {
+            return Err(E_INVALIDARG.into());
+        }
+        unsafe {
+            let base: IDWriteFontCollection = collection.cast()?;
+            let format = self.factory.CreateTextFormat(
+                PCWSTR(family.as_ptr()),
+                &base,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                run.size,
+                w!("en-US"),
+            )?;
+            let layout = self
+                .factory
+                .CreateTextLayout(&utf16, &format, run.wrap_width, 1e7)?;
+            for slot in &run.inline_icons {
+                if utf16.get(slot.utf16_index as usize) != Some(&0xfffc)
+                    || slot.size.iter().any(|n| !n.is_finite() || *n <= 0.)
+                {
+                    return Err(Error::new(E_INVALIDARG, "invalid inline icon slot"));
+                }
+                let object: IDWriteInlineObject = IconSlot(slot.size).into();
+                layout.SetInlineObject(
+                    &object,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: slot.utf16_index,
+                        length: 1,
+                    },
+                )?;
+            }
+            let mut m = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut m)?;
+            Ok((
+                layout,
+                TextMetrics {
+                    advance: m.widthIncludingTrailingWhitespace,
+                    width: m.width,
+                    height: m.height,
+                    lines: m.lineCount,
+                },
+            ))
+        }
+    }
+    pub fn measure_text(&self, run: &TextDrawRun) -> Result<TextMetrics> {
+        Ok(self.layout(run)?.1)
+    }
+    pub fn rasterize(&self, run: &TextDrawRun) -> Result<GlyphAtlas> {
+        let (layout, m) = self.layout(run)?;
+        let radius = match run.outline {
+            FontOutline::None => 0,
+            FontOutline::Outline => 1,
+            FontOutline::ThickOutline => 2,
+        };
+        unsafe {
+            // Tighten the layout box so overhangs are relative to the actual ink.
+            layout.SetMaxHeight(m.height.max(1.))?;
+            let over = layout.GetOverhangMetrics()?;
+            let pad = radius as f32 + 1.;
+            let x = pad + over.left.max(0.).ceil();
+            let y = pad + over.top.max(0.).ceil();
+            let width = (x + (run.wrap_width + over.right).max(m.width) + pad).ceil() as u32;
+            let height = (y + m.height + over.bottom.max(0.) + pad).ceil() as u32;
+            if width > 16384 || height > 16384 || width as u64 * height as u64 > 32 * 1024 * 1024 {
+                return Err(Error::new(
+                    E_INVALIDARG,
+                    "text atlas exceeds texture bounds",
+                ));
+            }
+            let bitmap = self.wic.CreateBitmap(
+                width,
+                height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad,
+            )?;
+            let target = self.d2d.CreateWicBitmapRenderTarget(
+                &bitmap,
+                &D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                    ..Default::default()
+                },
+            )?;
+            let brush = target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.,
+                    g: 1.,
+                    b: 1.,
+                    a: 1.,
+                },
+                None,
+            )?;
+            target.SetTextAntialiasMode(if run.monochrome {
+                D2D1_TEXT_ANTIALIAS_MODE_ALIASED
+            } else {
+                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+            });
+            target.BeginDraw();
+            target.Clear(Some(&D2D1_COLOR_F::default()));
+            target.DrawTextLayout(
+                D2D_POINT_2F { x, y },
+                &layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+            target.EndDraw(None, None)?;
+            let mut bgra = vec![0; width as usize * height as usize * 4];
+            bitmap.CopyPixels(std::ptr::null(), width * 4, &mut bgra)?;
+            let coverage: Vec<_> = bgra.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
+            let stroke =
+                (radius > 0).then(|| dilate(&coverage, width as usize, height as usize, radius));
+            let mut icons = Vec::new();
+            for slot in &run.inline_icons {
+                let (mut x, mut y) = (0., 0.);
+                let mut hit = DWRITE_HIT_TEST_METRICS::default();
+                layout.HitTestTextPosition(slot.utf16_index, false, &mut x, &mut y, &mut hit)?;
+                icons.push((slot.clone(), [x, y + hit.height - slot.size[1]]));
+            }
+            Ok(GlyphAtlas {
+                size: [width, height],
+                coverage,
+                stroke,
+                offset: [-x, -y],
+                icons,
+            })
+        }
+    }
+}
+impl Drop for TextEngine {
+    fn drop(&mut self) {
+        self.fonts.clear();
+        unsafe {
+            let _ = self.factory.UnregisterFontFileLoader(&self.loader);
+        }
+    }
+}
+fn dilate(mask: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+    let mut stroke = vec![0; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let value = mask[y * w + x];
+            if value == 0 {
+                continue;
+            }
+            for j in y.saturating_sub(r)..=(y + r).min(h - 1) {
+                for i in x.saturating_sub(r)..=(x + r).min(w - 1) {
+                    if i.abs_diff(x).pow(2) + j.abs_diff(y).pow(2) <= r * r {
+                        stroke[j * w + i] = stroke[j * w + i].max(value);
+                    }
+                }
+            }
+        }
+    }
+    stroke
+}
