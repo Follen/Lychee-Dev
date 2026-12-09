@@ -2664,6 +2664,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lychee-lua-vm"
+version = "4.0.5"
+dependencies = [
+ "proptest",
+ "smallvec",
+ "tempfile",
+]
+
+[[package]]
 name = "lychee-publish"
 version = "4.0.5"
 dependencies = [
