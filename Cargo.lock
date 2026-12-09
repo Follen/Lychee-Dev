@@ -2583,6 +2583,8 @@ dependencies = [
  "jsonschema",
  "lychee-core",
  "lychee-data",
+ "lychee-emulate",
+ "lychee-emulate-win",
  "lychee-live",
  "lychee-publish",
  "lychee-source",

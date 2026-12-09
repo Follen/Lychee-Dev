@@ -302,8 +302,22 @@ fn all_commands_have_valid_schemas() {
             "publish status",
             "publish sweep",
         ]);
-        expected.sort_unstable();
     }
+    if cfg!(feature = "emulate") {
+        expected.extend([
+            "emulate",
+            "emulate apply",
+            "emulate import",
+            "emulate inspect",
+            "emulate prepare",
+            "emulate run",
+            "emulate screenshot",
+            "emulate start",
+            "emulate stop",
+            "emulate visual-diff",
+        ]);
+    }
+    expected.sort_unstable();
     assert_eq!(paths, expected);
     assert_eq!(summary["data"]["products"].as_array().unwrap().len(), 6);
     let listed = envelope(&["products"], 0);
@@ -354,6 +368,12 @@ fn all_commands_have_valid_schemas() {
                     | "publish run"
                     | "publish status"
                     | "publish sweep"
+                    | "emulate prepare"
+                    | "emulate start"
+                    | "emulate apply"
+                    | "emulate screenshot"
+                    | "emulate visual-diff"
+                    | "emulate stop"
             )
         );
         // Every CLI argument must have a non-empty description.
@@ -825,4 +845,215 @@ fn input_schemas_enforce_argument_groups() {
             );
         }
     }
+}
+
+#[test]
+fn emulate_crates_never_depend_on_lychee_live_or_enter_daemon() {
+    for rel in [
+        "crates/lychee-lua-vm/Cargo.toml",
+        "crates/lychee-emulate/Cargo.toml",
+        "crates/lychee-emulate-win/Cargo.toml",
+    ] {
+        let toml = fs::read_to_string(root().join(rel)).unwrap();
+        assert!(
+            !toml.contains("lychee-live"),
+            "{rel} must never depend on lychee-live"
+        );
+    }
+    let daemon = fs::read_to_string(root().join("crates/lychee-cli/src/daemon.rs")).unwrap();
+    assert!(
+        !daemon.contains("\"emulate\""),
+        "emulate commands must never be proxied through the read-only daemon"
+    );
+}
+
+#[cfg(feature = "emulate")]
+#[test]
+fn emulate_run_is_non_mutating_stdout_only_and_tags_emulated_evidence() {
+    let desc = envelope(&["describe", "emulate", "run"], 0);
+    assert_eq!(desc["data"]["command"]["mutating"], false);
+
+    let home = tempfile::tempdir().unwrap();
+    let cache = home.path().join("cache");
+    let addon = root().join("addon");
+    let output = Command::new(BINARY)
+        .env("LYCHEEDEV_HOME", home.path())
+        .env("LYCHEEDEV_CACHE_DIR", &cache)
+        .env("LYCHEEDEV_WOW_ROOT", "")
+        .env("LYCHEEDEV_OFFLINE", "1")
+        .args([
+            "emulate",
+            "run",
+            "--addon",
+            addon.to_str().unwrap(),
+            "--slash",
+            "/dev",
+            "--eval",
+            "type(A_Admin)",
+            "--viewport",
+            "2560x1440",
+            "--ui-scale",
+            "1.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let val: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(val["data"]["evidence_kind"], "emulated");
+    assert_eq!(val["data"]["eval_result"], "nil");
+    assert_eq!(val["data"]["lua_errors"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        fs::read_dir(home.path()).unwrap().count(),
+        0,
+        "emulate run must write zero files to LYCHEEDEV_HOME"
+    );
+    assert!(!cache.exists(), "emulate run must not create cache dir");
+}
+
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+#[test]
+fn emulate_e2e_session_lifecycle_2560x1440_screenshot_and_visual_diff() {
+    let home = tempfile::tempdir().unwrap();
+    let out_dir = tempfile::tempdir().unwrap();
+    let addon = root().join("addon");
+    let run_cli = |args: &[&str]| -> Output {
+        Command::new(BINARY)
+            .env("LYCHEEDEV_HOME", home.path())
+            .env("LYCHEEDEV_CACHE_DIR", home.path().join("cache"))
+            .env("LYCHEEDEV_WOW_ROOT", "")
+            .env("LYCHEEDEV_OFFLINE", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Start detached session, apply idempotent transaction, verify replay + conflict, inspect, screenshot, stop.
+    let sid = format!("e2e_{}", std::process::id());
+    let started = run_cli(&[
+        "emulate",
+        "start",
+        "--session",
+        &sid,
+        "--addon",
+        addon.to_str().unwrap(),
+        "--viewport",
+        "2560x1440",
+        "--ui-scale",
+        "1.0",
+    ]);
+    assert_eq!(started.status.code(), Some(0), "{started:?}");
+    let start_json: Value = serde_json::from_slice(&started.stdout).unwrap();
+    assert_eq!(start_json["data"]["evidence_kind"], "emulated");
+
+    let apply1 = run_cli(&[
+        "emulate",
+        "apply",
+        "--session",
+        &sid,
+        "--request-id",
+        "req-open",
+        "--if-revision",
+        "0",
+        "--slash",
+        "/dev",
+        "--eval",
+        "LycheeDevInternal.Workbench.ShowPage('events')",
+    ]);
+    assert_eq!(apply1.status.code(), Some(0), "{apply1:?}");
+    let apply1_json: Value = serde_json::from_slice(&apply1.stdout).unwrap();
+    assert_eq!(apply1_json["data"]["journal_revision"], 1);
+    assert_eq!(apply1_json["data"]["eval_result"], "true");
+
+    // Exact retry with same request_id + if_revision returns identical cached receipt (AtMostOnceCommit).
+    let replay = run_cli(&[
+        "emulate",
+        "apply",
+        "--session",
+        &sid,
+        "--request-id",
+        "req-open",
+        "--if-revision",
+        "0",
+        "--slash",
+        "/dev",
+        "--eval",
+        "LycheeDevInternal.Workbench.ShowPage('events')",
+    ]);
+    assert_eq!(replay.status.code(), Some(0), "{replay:?}");
+    let replay_json: Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(replay_json["data"]["journal_revision"], 1);
+
+    // Stale if_revision with a new request_id is rejected (StaleRevisionRejected).
+    let stale = run_cli(&[
+        "emulate",
+        "apply",
+        "--session",
+        &sid,
+        "--request-id",
+        "req-stale",
+        "--if-revision",
+        "0",
+        "--eval",
+        "1+1",
+    ]);
+    assert_eq!(stale.status.code(), Some(4), "{stale:?}");
+
+    // Render two 2560x1440 WARP screenshots and verify atomic PNG + manifest + visual-diff.
+    let ref_png = out_dir.path().join("ref.png");
+    let cand_png = out_dir.path().join("cand.png");
+    let shot1 = run_cli(&[
+        "emulate",
+        "screenshot",
+        "--session",
+        &sid,
+        "--adapter",
+        "warp",
+        "--out",
+        ref_png.to_str().unwrap(),
+    ]);
+    assert_eq!(shot1.status.code(), Some(0), "{shot1:?}");
+    let shot2 = run_cli(&[
+        "emulate",
+        "screenshot",
+        "--session",
+        &sid,
+        "--adapter",
+        "warp",
+        "--out",
+        cand_png.to_str().unwrap(),
+    ]);
+    assert_eq!(shot2.status.code(), Some(0), "{shot2:?}");
+    let s1: Value = serde_json::from_slice(&shot1.stdout).unwrap();
+    let s2: Value = serde_json::from_slice(&shot2.stdout).unwrap();
+    assert_eq!(s1["data"]["manifest"]["viewport"], serde_json::json!([2560, 1440]));
+    assert_eq!(
+        s1["data"]["manifest"]["pixel_sha256"],
+        s2["data"]["manifest"]["pixel_sha256"]
+    );
+
+    let heatmap = out_dir.path().join("diff.png");
+    let diff = run_cli(&[
+        "emulate",
+        "visual-diff",
+        "--reference",
+        ref_png.to_str().unwrap(),
+        "--candidate",
+        cand_png.to_str().unwrap(),
+        "--heatmap",
+        heatmap.to_str().unwrap(),
+    ]);
+    assert_eq!(diff.status.code(), Some(0), "{diff:?}");
+    let diff_json: Value = serde_json::from_slice(&diff.stdout).unwrap();
+    assert_eq!(diff_json["data"]["comparable"], true);
+    assert_eq!(diff_json["data"]["passed"], true);
+    assert!(heatmap.is_file());
+
+    // Stop detached session cleanly.
+    let stopped = run_cli(&["emulate", "stop", "--session", &sid]);
+    assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
 }

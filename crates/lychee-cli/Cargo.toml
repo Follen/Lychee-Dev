@@ -13,10 +13,10 @@ name = "perf_suite"
 harness = false
 
 [features]
-default = ["publish"]
+default = ["publish", "emulate-gui"]
 publish = ["dep:lychee-publish", "dep:url", "dep:base64", "dep:qrcode", "dep:image", "dep:tempfile"]
-emulate = []
-emulate-render = ["emulate"]
+emulate = ["dep:lychee-emulate"]
+emulate-render = ["emulate", "dep:lychee-emulate-win", "dep:image"]
 emulate-gui = ["emulate-render"]
 
 [dependencies]
@@ -34,6 +34,7 @@ blake3 = "1"
 rayon = "1"
 arrow = { version = "=60.1.0", default-features = false, features = ["json"] }
 lychee-core = { path = "../lychee-core" }
+lychee-emulate = { path = "../lychee-emulate", optional = true }
 lychee-source = { path = "../lychee-source" }
 lychee-wow-lua = { path = "../lychee-wow-lua" }
 lychee-data = { path = "../lychee-data" }
@@ -43,6 +44,9 @@ lychee-publish = { path = "../lychee-publish", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[target.'cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))'.dependencies]
+lychee-emulate-win = { path = "../lychee-emulate-win", optional = true }
 
 [dev-dependencies]
 jsonschema.workspace = true
