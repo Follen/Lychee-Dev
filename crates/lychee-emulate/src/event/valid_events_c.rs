@@ -1,4 +1,4 @@
-// Ported from Osso/wow-ui-sim@1e975edc010e75632ada2db31d5f74c70950dd99 (crates/sim-event/src/valid_events_c.rs, GPL-3.0-only).
+// Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-event/src/valid_events_c.rs, GPL-3.0-only).
 //! Valid WoW event names Q–Z (split for file-length limits).
 //! Sorted for binary search. Part 3 of 3.
 

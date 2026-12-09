@@ -1,4 +1,6 @@
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
@@ -46,11 +48,53 @@ pub struct AddonFileEntry {
     pub rel_path: String,
 }
 
+/// Explicit read/write permission policy for derived bytecode or AST caches.
+/// `emulate run` MUST always pass `Disabled` or `ReadOnly` (zero disk writes).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum BytecodeCachePolicy {
+    #[default]
+    Disabled,
+    ReadOnly(PathBuf),
+    ReadWrite(PathBuf),
+}
+
+/// Explicit source read failure reason distinguishing missing files, case ambiguities, and path safety.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceReadError {
+    NotFound,
+    Ambiguous(Vec<String>),
+    OutOfBounds(String),
+    Io(String),
+}
+
 /// Read-only source layer mounting Layer 0 (`.lycsrc` Blizzard UI) and Layer 1 (`--addon`).
 pub trait SourceLayer: Send + Sync {
+    fn list_addon_dirs(&self, origin: SourceOrigin) -> Vec<String>;
+    fn list_addon_tocs(&self, origin: SourceOrigin, addon_folder: &str) -> Vec<String>;
     fn read_file(&self, origin: SourceOrigin, rel_path: &str) -> Option<Arc<[u8]>>;
     fn resolve_case_insensitive(&self, origin: SourceOrigin, rel_path: &str) -> Option<String>;
+    fn read_file_checked(
+        &self,
+        origin: SourceOrigin,
+        rel_path: &str,
+    ) -> Result<Arc<[u8]>, SourceReadError> {
+        self.read_file(origin, rel_path)
+            .ok_or(SourceReadError::NotFound)
+    }
     fn layer_digest(&self) -> String;
+    fn api_catalog(&self) -> Option<Arc<ApiCatalogOverlay>> {
+        None
+    }
+}
+
+/// 9-slice / 3-slice margin metadata for a DB2 atlas element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtlasSliceRecord {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub tiled: bool,
 }
 
 /// Compact runtime projection row for `C_Texture.GetAtlasInfo`.
@@ -87,9 +131,47 @@ pub trait DataProvider: Send + Sync {
         }
     }
     fn atlas_by_name(&self, name: &str) -> DataLookup<AtlasEntry>;
+    fn atlas_slice(&self, _name: &str) -> DataLookup<AtlasSliceRecord> {
+        DataLookup::Unavailable {
+            reason: "UiTextureAtlasElementSliceData projection not attached".to_owned(),
+        }
+    }
     fn spell_name(&self, spell_id: u32) -> DataLookup<Arc<str>>;
     fn spell_aura_secrecy_mask(&self, spell_id: u32) -> DataLookup<u32>;
+    fn quest_ui_map(&self, _quest_id: u32) -> DataLookup<u32> {
+        DataLookup::Unavailable {
+            reason: "QuestPOIBlob projection not attached".to_owned(),
+        }
+    }
     fn cvar_meta(&self, name: &str) -> DataLookup<CVarMetaRecord>;
+}
+
+/// Narrow locale formatting / collation port backed by `System32\icu.dll` on Windows.
+pub trait IntlProvider: Send + Sync {
+    fn format_number(&self, locale: &str, value: f64) -> Option<String>;
+    fn format_percent(&self, locale: &str, value: f64) -> Option<String>;
+    fn compare_collation(&self, locale: &str, a: &str, b: &str) -> Option<Ordering>;
+}
+
+#[derive(Debug, Default)]
+pub struct FallbackIntlProvider;
+
+impl IntlProvider for FallbackIntlProvider {
+    fn format_number(&self, _locale: &str, value: f64) -> Option<String> {
+        if value.fract() == 0.0 && value.abs() < 1e15 {
+            Some(format!("{}", value as i64))
+        } else {
+            Some(format!("{value:.2}"))
+        }
+    }
+
+    fn format_percent(&self, _locale: &str, value: f64) -> Option<String> {
+        Some(format!("{:.0}%", value * 100.0))
+    }
+
+    fn compare_collation(&self, _locale: &str, a: &str, b: &str) -> Option<Ordering> {
+        Some(a.cmp(b))
+    }
 }
 
 /// Read-only Blizzard API metadata overlay (enums, constants, and known `C_*` namespaces)
@@ -156,7 +238,9 @@ pub struct TextMetrics {
     pub baseline: f32,
 }
 
-pub trait TextMeasurer: Send + Sync {
+/// Text measurement port used exclusively on the single-threaded `EmulateSession` thread.
+/// Intentionally does not require `Send + Sync` so DirectWrite COM objects stay on their owning thread.
+pub trait TextMeasurer {
     fn measure(&self, req: &TextMeasureRequest<'_>) -> TextMetrics;
 }
 

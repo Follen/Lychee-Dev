@@ -1,4 +1,4 @@
-// Ported from Osso/wow-ui-sim@1e975edc010e75632ada2db31d5f74c70950dd99 (crates/sim-lua-bridge/src/lib.rs, GPL-3.0-only).
+// Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-lua-bridge/src/lib.rs, GPL-3.0-only).
 //! Ergonomic bridge layer between rilua's stack API and wow-ui-sim.
 //!
 //! Provides typed extraction/injection traits and macros that give
@@ -11,6 +11,9 @@
 //! first register / arg 0). This layer wraps that convention with typed
 //! [`FromStack`] and [`IntoStack`] traits so call sites don't manually
 //! index the stack.
+
+#[doc(hidden)]
+pub use lychee_lua_vm as __vm;
 
 mod from_stack;
 mod into_stack;

@@ -1,3 +1,15 @@
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+mod assets;
+mod source;
+use lychee_emulate::{
+    AdminAction, ApplyReceipt, CoverageSummary, DataProvenance, EmulateSession,
+    RuntimeProfile, SessionConfig, SessionStatus, SourceLayer,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
@@ -18,10 +30,6 @@ use lychee_core::{
 use lychee_emulate::ports::{AtlasEntry, CVarMetaRecord, DataLookup, DataProvider};
 #[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
 use lychee_emulate::{EventRecord, FrameSummary, WorldState};
-use lychee_emulate::{
-    AdminAction, AlignmentLevel, ApplyReceipt, CoverageSummary, DataProvenance, EmulateSession,
-    RuntimeProfile, SessionConfig, SessionStatus,
-};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -184,6 +192,7 @@ struct RunInput {
 
 #[derive(Serialize, JsonSchema)]
 struct RunOutput {
+    snapshot_commit: Option<String>,
     evidence_kind: EvidenceKind,
     status: SessionStatus,
     eval_result: Option<String>,
@@ -390,6 +399,22 @@ struct CaptureManifest {
     scene_hash: String,
     world_hash: String,
     pixel_sha256: String,
+    #[serde(default)]
+    missing_assets: Vec<MissingAsset>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+struct MissingAsset {
+    texture: String,
+    kind: AssetFailureKind,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum AssetFailureKind {
+    Missing,
+    Failed,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -525,31 +550,18 @@ fn parse_viewport(raw: &str) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
-fn resolve_runtime_profile(channel: &str, locale: &str) -> Result<RuntimeProfile> {
-    let spec = resolve_channel(channel).map_err(|e| CliError::args(e.to_string()))?;
-    let (build_version, build_number, iface) = match spec.id {
-        lychee_core::ChannelId::Retail
-        | lychee_core::ChannelId::Ptr
-        | lychee_core::ChannelId::Ptr2
-        | lychee_core::ChannelId::Beta => ("12.1.7", 71319, 120_107),
-        lychee_core::ChannelId::Classic
-        | lychee_core::ChannelId::ClassicPtr
-        | lychee_core::ChannelId::ClassicBeta => ("5.5.4", 71317, 50_504),
-        lychee_core::ChannelId::Titan => ("3.80.2", 71312, 38_002),
-        lychee_core::ChannelId::Forever => ("1.60.1", 71346, 16_001),
-        lychee_core::ChannelId::ClassicEra | lychee_core::ChannelId::ClassicEraPtr => {
-            ("1.15.9", 71313, 11_509)
-        }
-        lychee_core::ChannelId::Anniversary => ("2.5.6", 71321, 20_506),
-    };
-    Ok(RuntimeProfile::from_channel_spec(
-        &spec,
-        build_version,
-        build_number,
-        iface,
-        locale,
-        AlignmentLevel::InterfaceOnly,
-    ))
+fn profile_for_source(
+    source: &source::SnapshotSourceLayer,
+    spec: &lychee_core::ChannelSpec,
+    locale: &str,
+    client: Option<&Path>,
+) -> RuntimeProfile {
+    let installed = client.map(Path::to_owned).or_else(crate::cache::discover_wow_root).and_then(|root| {
+        lychee_data::casc::Local::read_build_info(&root, spec.cdn)
+            .ok()
+            .map(|(_, info)| info.version)
+    });
+    source.profile(spec, locale, installed.as_deref())
 }
 
 fn parse_actions(
@@ -600,6 +612,7 @@ fn validated_output(path: &Path) -> Result<PathBuf> {
 const EMULATE_CORE_DBDS: &[&str] = &[
     "GlobalColor",
     "GlobalStrings",
+    "QuestPOIBlob",
     "SpellName",
     "SpellMisc",
     "SpellEffect",
@@ -615,7 +628,9 @@ fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
     if !(0.25..=4.0).contains(&input.ui_scale) {
         return Err(CliError::args("--ui-scale must be between 0.25 and 4.0"));
     }
-    let profile = resolve_runtime_profile(&input.channel, &input.locale)?;
+    let spec = resolve_channel(&input.channel).map_err(|e| CliError::args(e.to_string()))?;
+    let source = source::SnapshotSourceLayer::open(&crate::cache::cache_root()?, &spec)?;
+    let profile = profile_for_source(&source, &spec, &input.locale, input.client.as_deref());
     let cache_dir = default_emulate_cache_dir()?;
     let state_dir = default_emulate_state_dir()?;
     fs::create_dir_all(&cache_dir)?;
@@ -630,6 +645,7 @@ fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
         roots.insert(0, display_path(custom));
     }
     let mut checks = check_windows_runtime();
+    checks.insert(format!("snapshot:{}", spec.id.as_str()), source.snapshot_commit().is_some());
 
     // Best-effort warm up core emulate DB2 schemas + listfile in the managed cache when online.
     if let Ok(shared_cache) = crate::cache::cache_root() {
@@ -684,25 +700,25 @@ struct ProjectedClientTables {
     global_colors: Option<HashMap<String, u32>>,
     global_strings: Option<HashMap<String, Arc<str>>>,
     atlas: Option<lychee_data::emulate_proj::Atlas>,
+    slices_available: bool,
+    quest_maps: Option<BTreeMap<u32, u32>>,
     spell_names: Option<HashMap<u32, Arc<str>>>,
     spell_secrecy: Option<HashMap<u32, u32>>,
 }
 
 /// Lazy, offline-safe `DataProvider` backed by local WoW CASC + cached DBDs via `lychee_data::emulate_proj`.
-/// Never performs network I/O and never mutates disk when `read_only` is true.
+/// Uses only local data and the command-scoped cache write policy.
 struct ClientDataProvider {
     channel: String,
     locale: String,
-    read_only: bool,
     loaded: OnceLock<std::result::Result<ProjectedClientTables, String>>,
 }
 
 impl ClientDataProvider {
-    fn shared(channel: &str, locale: &str, read_only: bool) -> Arc<dyn DataProvider> {
+    fn shared(channel: &str, locale: &str) -> Arc<dyn DataProvider> {
         Arc::new(Self {
             channel: channel.to_owned(),
             locale: locale.to_owned(),
-            read_only,
             loaded: OnceLock::new(),
         })
     }
@@ -748,23 +764,6 @@ impl ClientDataProvider {
         let build_config = local
             .build_config()
             .map_err(|e| format!("failed to read local CASC build config: {e}"))?;
-
-        struct ReadOnlyGuard(bool);
-        impl ReadOnlyGuard {
-            fn enter(read_only: bool) -> Self {
-                let prev = lychee_core::is_read_only_mode();
-                if read_only {
-                    lychee_core::set_read_only_mode(true);
-                }
-                Self(prev)
-            }
-        }
-        impl Drop for ReadOnlyGuard {
-            fn drop(&mut self) {
-                lychee_core::set_read_only_mode(self.0);
-            }
-        }
-        let _ro_guard = ReadOnlyGuard::enter(self.read_only);
 
         let mut keyset = Keyset::default();
         if let Ok(text) = fs::read_to_string(cache_dir.join("tact").join("WoW.txt")) {
@@ -884,6 +883,8 @@ impl ClientDataProvider {
         };
 
         Ok(ProjectedClientTables {
+            slices_available: db.table("UiTextureAtlasElementSliceData").is_ok(),
+            quest_maps: lychee_data::emulate_proj::project_quest_ui_map(&db, false).ok(),
             global_colors,
             global_strings,
             atlas,
@@ -988,6 +989,54 @@ impl DataProvider for ClientDataProvider {
         }
     }
 
+    fn atlas_slice(&self, name: &str) -> DataLookup<lychee_emulate::AtlasSliceRecord> {
+        let tables = match self.tables() {
+            Ok(tables) => tables,
+            Err(reason) => {
+                return DataLookup::Unavailable {
+                    reason: reason.into(),
+                };
+            }
+        };
+        let Some(atlas) = tables.atlas.as_ref().filter(|_| tables.slices_available) else {
+            return DataLookup::Unavailable {
+                reason: "UiTextureAtlasElementSliceData projection unavailable".into(),
+            };
+        };
+        atlas
+            .slice(name)
+            .map_or(DataLookup::NotFound, |s| DataLookup::Found {
+                value: lychee_emulate::AtlasSliceRecord {
+                    left: s.left,
+                    top: s.top,
+                    right: s.right,
+                    bottom: s.bottom,
+                    tiled: s.mode == lychee_data::emulate_proj::SliceMode::Tile,
+                },
+                provenance: DataProvenance::ClientDb2,
+            })
+    }
+
+    fn quest_ui_map(&self, quest_id: u32) -> DataLookup<u32> {
+        match self.tables() {
+            Ok(t) => match &t.quest_maps {
+                Some(maps) => {
+                    maps.get(&quest_id)
+                        .map_or(DataLookup::NotFound, |&value| DataLookup::Found {
+                            value,
+                            provenance: DataProvenance::ClientDb2,
+                        })
+                }
+                None => DataLookup::Unavailable {
+                    reason: "QuestPOIBlob projection unavailable".into(),
+                },
+            },
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.into(),
+            },
+        }
+    }
+
     fn spell_name(&self, spell_id: u32) -> DataLookup<Arc<str>> {
         match self.tables() {
             Ok(tables) => match &tables.spell_names {
@@ -1043,87 +1092,97 @@ struct SessionBootArgs<'a> {
     ui_scale: f32,
     locale: &'a str,
     seed: u32,
-    read_only_data: bool,
+    font: Option<&'a Path>,
 }
 
-/// Strictly read-only loader for Blizzard API metadata (`Enum`, `Constants`, and `C_*` catalog)
-/// from an already-cached `.lycsrc` snapshot for the selected channel. Never mutates cache or runs git.
-fn load_cached_api_catalog(channel: &str) -> Option<Arc<lychee_emulate::ApiCatalogOverlay>> {
-    use lychee_source::index::SnapshotFile;
-    use lychee_wow_lua::api_doc::ApiKind;
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+struct SessionFonts {
+    channel: lychee_core::ChannelId,
+    explicit: Option<PathBuf>,
+    engine: std::cell::RefCell<lychee_emulate_win::DirectWriteTextMeasurer>,
+}
 
-    let spec = resolve_channel(channel).ok()?;
-    let cache_dir = crate::cache::cache_root().ok()?;
-    let roots_bytes = fs::read(cache_dir.join("gc-roots.json")).ok()?;
-    let roots_json: Value = serde_json::from_slice(&roots_bytes).ok()?;
-    let snapshots = roots_json.get("snapshots")?.as_object()?;
-
-    let selector = format!("channel:{}", spec.id.as_str());
-    let file_name = snapshots
-        .get(&selector)
-        .and_then(|entry| entry.get("file"))
-        .and_then(Value::as_str)
-        .or_else(|| {
-            snapshots.values().find_map(|entry| {
-                let sref = entry.get("source_ref").and_then(Value::as_str)?;
-                let matches = sref == spec.source_ref
-                    || sref.strip_prefix("refs/heads/") == Some(spec.source_ref);
-                if matches {
-                    entry.get("file").and_then(Value::as_str)
-                } else {
-                    None
-                }
-            })
-        })?;
-    let snap_path = cache_dir.join("snapshots").join(file_name);
-    if !snap_path.is_file() {
-        return None;
-    }
-    let snap = SnapshotFile::open(&snap_path).ok()?;
-    let records = snap.api().ok()?;
-
-    let mut overlay = lychee_emulate::ApiCatalogOverlay::default();
-    for rec in records {
-        match rec.kind {
-            ApiKind::Enumeration => {
-                let entry = overlay.enums.entry(rec.name).or_default();
-                for field in rec.fields {
-                    if let Some(val) = field.enum_value.or(field.default) {
-                        entry.insert(field.name, val);
-                    }
-                }
-            }
-            ApiKind::Constants => {
-                let entry = overlay.constants.entry(rec.name).or_default();
-                for field in rec.fields {
-                    if let Some(val) = field.enum_value.or(field.default) {
-                        entry.insert(field.name, val);
-                    }
-                }
-            }
-            ApiKind::Function => {
-                if let Some(ns) = rec.namespace
-                    && ns.starts_with("C_")
-                {
-                    overlay.namespaces.entry(ns).or_default().push(rec.name);
-                }
-            }
-            _ => {}
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+impl lychee_emulate::TextMeasurer for SessionFonts {
+    fn measure(&self, req: &lychee_emulate::TextMeasureRequest<'_>) -> lychee_emulate::TextMetrics {
+        let mut engine = self.engine.borrow_mut();
+        if !engine.has_font(req.font_key)
+            && let Ok((bytes, _)) =
+                resolve_font_bytes_for_key(req.font_key, self.channel, self.explicit.as_deref())
+        {
+            let _ = engine.load_font_bytes(req.font_key, &bytes);
         }
+        engine.measure(req)
     }
-    for methods in overlay.namespaces.values_mut() {
-        methods.sort();
-        methods.dedup();
-    }
-    Some(Arc::new(overlay))
 }
 
-fn build_session_from_args(args: SessionBootArgs<'_>) -> Result<EmulateSession> {
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+fn session_text_measurer(
+    channel: lychee_core::ChannelId,
+    explicit: Option<&Path>,
+) -> Result<Option<Arc<dyn lychee_emulate::TextMeasurer>>> {
+    let engine = lychee_emulate_win::DirectWriteTextMeasurer::new().map_err(|e| {
+        CliError::new(
+            ExitCode::CapabilityOrEnv,
+            format!("DirectWrite initialization failed: {e}"),
+        )
+    })?;
+    // The session port shares this handle across reloads on its owner thread.
+    #[allow(clippy::arc_with_non_send_sync)]
+    let fonts = Arc::new(SessionFonts {
+        channel,
+        explicit: explicit.map(Path::to_owned),
+        engine: engine.into(),
+    });
+    Ok(Some(fonts))
+}
+
+#[cfg(not(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+)))]
+fn session_text_measurer(
+    _: lychee_core::ChannelId,
+    _: Option<&Path>,
+) -> Result<Option<Arc<dyn lychee_emulate::TextMeasurer>>> {
+    Ok(None)
+}
+
+fn build_session_from_args(
+    args: SessionBootArgs<'_>,
+) -> Result<(EmulateSession, source::SnapshotSourceLayer)> {
     let (viewport_width, viewport_height) = parse_viewport(args.viewport_str)?;
     if !(0.25..=4.0).contains(&args.ui_scale) {
         return Err(CliError::args("--ui-scale must be between 0.25 and 4.0"));
     }
-    let profile = resolve_runtime_profile(args.channel, args.locale)?;
+    let spec = resolve_channel(args.channel).map_err(|e| CliError::args(e.to_string()))?;
+    let mut source = source::SnapshotSourceLayer::open(&crate::cache::cache_root()?, &spec)?;
+    let profile = profile_for_source(&source, &spec, args.locale, None);
+    for (idx, path) in args.addons.iter().enumerate() {
+        source.mount(
+            path,
+            if idx == 0 { args.toc } else { None },
+            &spec,
+            profile.interface_version,
+        )?;
+    }
     let config = SessionConfig {
         profile,
         viewport_width,
@@ -1132,29 +1191,37 @@ fn build_session_from_args(args: SessionBootArgs<'_>) -> Result<EmulateSession> 
         instruction_budget: Some(200_000_000),
         deterministic_seed: args.seed,
     };
-    let provider = ClientDataProvider::shared(args.channel, args.locale, args.read_only_data);
-    let mut session = EmulateSession::new(config, Some(provider), None)
+    let provider = ClientDataProvider::shared(args.channel, args.locale);
+    let measurer = session_text_measurer(spec.id, args.font)?;
+    let mut session = EmulateSession::new(config, Some(provider), measurer)
         .map_err(|e| CliError::new(ExitCode::Internal, e.to_string()))?;
-    if let Some(catalog) = load_cached_api_catalog(args.channel) {
+    if let Some(catalog) = source.api_catalog() {
         session
             .install_api_catalog(catalog)
             .map_err(|e| CliError::new(ExitCode::Internal, e.to_string()))?;
     }
-    for (idx, addon) in args.addons.iter().enumerate() {
-        let explicit_toc = if idx == 0 { args.toc } else { None };
+    for addon in source.mounts() {
         session
-            .load_addon_dir(addon, explicit_toc)
+            .load_addon_dir(&addon.root, Some(&addon.toc))
             .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?;
     }
     session
         .fire_startup_events()
         .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?;
-    Ok(session)
+    Ok((session, source))
 }
 
 fn run(input: RunInput) -> Result<RunOutput> {
-    // Strictly stdout-only, mutating = false: NEVER writes any file to disk.
-    let mut session = build_session_from_args(SessionBootArgs {
+    // Font and DB2 lookups can open CASC lazily at any point during the session.
+    struct RestoreReadOnly(bool);
+    impl Drop for RestoreReadOnly {
+        fn drop(&mut self) {
+            lychee_core::set_read_only_mode(self.0);
+        }
+    }
+    let _restore = RestoreReadOnly(lychee_core::is_read_only_mode());
+    lychee_core::set_read_only_mode(true);
+    let (mut session, source) = build_session_from_args(SessionBootArgs {
         addons: &input.addons,
         toc: input.toc.as_deref(),
         channel: &input.channel,
@@ -1162,7 +1229,7 @@ fn run(input: RunInput) -> Result<RunOutput> {
         ui_scale: input.ui_scale,
         locale: &input.locale,
         seed: input.seed,
-        read_only_data: true,
+        font: None,
     })?;
     let actions = parse_actions(input.actions_json.as_deref(), input.actions_file.as_deref())?;
     let receipt = if actions.is_empty() {
@@ -1201,6 +1268,7 @@ fn run(input: RunInput) -> Result<RunOutput> {
     }
 
     Ok(RunOutput {
+        snapshot_commit: source.snapshot_commit().map(str::to_owned),
         evidence_kind: EvidenceKind::Emulated,
         status: session.status(),
         eval_result,
@@ -1284,7 +1352,7 @@ fn start(input: StartInput) -> Result<StartOutput> {
         ));
     }
     let _ = parse_viewport(&input.viewport)?;
-    let _ = resolve_runtime_profile(&input.channel, &input.locale)?;
+    resolve_channel(&input.channel).map_err(|e| CliError::args(e.to_string()))?;
 
     let session_id = match input.session {
         Some(sid) => {
@@ -1750,39 +1818,12 @@ fn resolve_font_bytes_for_key(
     ))
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
-fn resolve_addon_texture_path(
-    wow_path: &str,
-    addon_roots: &BTreeMap<String, PathBuf>,
-) -> Option<PathBuf> {
-    let norm = wow_path.replace('/', "\\");
-    let lower = norm.to_ascii_lowercase();
-    let prefix = "interface\\addons\\";
-    let rest = if lower.starts_with(prefix) {
-        &norm[prefix.len()..]
-    } else {
-        return None;
-    };
-    let (addon_name, rel) = rest.split_once('\\')?;
-    let root = addon_roots
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(addon_name))
-        .map(|(_, v)| v)?;
-    let rel_path = rel.replace('\\', "/");
-    let direct = root.join(&rel_path);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    for ext in ["png", "tga"] {
-        let with_ext = root.join(format!("{rel_path}.{ext}"));
-        if with_ext.is_file() {
-            return Some(with_ext);
-        }
-    }
-    None
-}
-
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn render_scene_and_write_atomic(
     scene: &lychee_emulate::FrameScene,
     status: &SessionStatus,
@@ -1794,7 +1835,6 @@ fn render_scene_and_write_atomic(
 ) -> Result<CaptureManifest> {
     use lychee_emulate_win::adapter::{align_text_runs_with_renderer, to_render_scene};
     use lychee_emulate_win::render::{D3D11UiRenderer, RendererAdapter};
-    use lychee_emulate_win::scene::{GpuTextureUpload, TextureMips};
 
     let safe_png = validated_output(out_png)?;
     let safe_manifest = validated_output(out_manifest)?;
@@ -1817,33 +1857,10 @@ fn render_scene_and_write_atomic(
         )
     })?;
 
-    // Upload real addon textures (PNG/TGA) referenced by `scene.texture_table`; fallback to 1x1 white if unresolved.
-    for (idx, wow_path) in scene.texture_table.iter().enumerate() {
-        let srv_id = (idx + 1) as u32;
-        let upload = if let Some(disk_path) = resolve_addon_texture_path(wow_path, addon_roots)
-            && let Ok(img) = image::open(&disk_path)
-        {
-            let rgba = img.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            GpuTextureUpload::Rgba8(TextureMips {
-                size: [w, h],
-                levels: vec![rgba.into_raw()],
-            })
-        } else {
-            GpuTextureUpload::Rgba8(TextureMips {
-                size: [1, 1],
-                levels: vec![vec![255, 255, 255, 255]],
-            })
-        };
-        renderer.upload(srv_id, &upload).map_err(|e| {
-            CliError::new(
-                ExitCode::Internal,
-                format!("texture upload failed for `{wow_path}`: {e}"),
-            )
-        })?;
-    }
-
+    let mut resolver =
+        assets::AssetTextureResolver::new(status.profile.channel, &status.profile.locale);
     let mut win_scene = to_render_scene(scene);
+    resolver.upload_scene(scene, &mut win_scene, addon_roots, &mut renderer)?;
     // Register every referenced font_key in the in-memory DirectWrite collection
     // using real WoW client `<flavor>/Fonts/` or CASC TTF first, then system fallback.
     let mut loaded_keys = std::collections::BTreeSet::new();
@@ -1919,6 +1936,7 @@ fn render_scene_and_write_atomic(
         scene_hash: scene.deterministic_hash(),
         world_hash: status.world_hash.clone(),
         pixel_sha256,
+        missing_assets: resolver.missing,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| CliError::new(ExitCode::Internal, e.to_string()))?;
@@ -1988,7 +2006,7 @@ fn screenshot(input: ScreenshotInput) -> Result<ScreenshotOutput> {
             "provide either --session <id> or --addon <path> for `emulate screenshot`",
         ));
     }
-    let mut session = build_session_from_args(SessionBootArgs {
+    let (mut session, source) = build_session_from_args(SessionBootArgs {
         addons: &input.addons,
         toc: input.toc.as_deref(),
         channel: &input.channel,
@@ -1996,7 +2014,7 @@ fn screenshot(input: ScreenshotInput) -> Result<ScreenshotOutput> {
         ui_scale: input.ui_scale,
         locale: &input.locale,
         seed: default_seed(),
-        read_only_data: false,
+        font: input.font.as_deref(),
     })?;
     if let Some(ref slash) = input.slash {
         let _ = session
@@ -2021,7 +2039,7 @@ fn screenshot(input: ScreenshotInput) -> Result<ScreenshotOutput> {
 
     let status = session.status();
     let scene = session.snapshot_scene();
-    let addon_roots = session.addon_roots();
+    let addon_roots = source.addon_roots();
     let manifest = render_scene_and_write_atomic(
         &scene,
         &status,
@@ -2400,7 +2418,7 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
     let Ok(spec) = serde_json::from_slice::<HostLaunchSpec>(&bytes) else {
         return ExitCode::InvalidInputOrProtocol;
     };
-    let Ok(mut session) = build_session_from_args(SessionBootArgs {
+    let Ok((mut session, source)) = build_session_from_args(SessionBootArgs {
         addons: &spec.addons,
         toc: spec.toc.as_deref(),
         channel: &spec.channel,
@@ -2408,10 +2426,11 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
         ui_scale: spec.ui_scale,
         locale: &spec.locale,
         seed: spec.seed,
-        read_only_data: false,
+        font: None,
     }) else {
         return ExitCode::ExternalOrBusinessFailure;
     };
+    let addon_roots = source.addon_roots();
     let Ok(mut server) = PipeServer::bind(&spec.session_id) else {
         return ExitCode::CapabilityOrEnv;
     };
@@ -2420,7 +2439,7 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
 
     #[cfg(feature = "emulate-gui")]
     if spec.headed {
-        return serve_headed_host(spec, session, server, journal, jpath);
+        return serve_headed_host(spec, session, addon_roots, server, journal, jpath);
     }
 
     #[cfg(feature = "emulate-gui")]
@@ -2465,7 +2484,7 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
                 let _ = conn.finish();
             }
             "screenshot" => {
-                let resp = handle_host_screenshot(&session, &req.payload);
+                let resp = handle_host_screenshot(&session, &addon_roots, &req.payload);
                 let _ = write_frame(conn.stream(), &resp);
                 let _ = conn.finish();
             }
@@ -2500,6 +2519,7 @@ pub(crate) fn serve_host_args(_args: &[OsString]) -> ExitCode {
 fn serve_headed_host(
     spec: HostLaunchSpec,
     mut session: EmulateSession,
+    addon_roots: BTreeMap<String, PathBuf>,
     mut server: lychee_emulate_win::ipc::PipeServer,
     mut journal: lychee_emulate_win::ipc::SessionJournal,
     jpath: Option<PathBuf>,
@@ -2513,7 +2533,7 @@ fn serve_headed_host(
     };
     use lychee_emulate_win::ipc::{Request, read_frame, write_frame};
     use lychee_emulate_win::render::RendererAdapter;
-    use lychee_emulate_win::scene::{GpuTextureUpload, HostInputEvent as WinInput, TextureMips};
+    use lychee_emulate_win::scene::HostInputEvent as WinInput;
     use lychee_emulate_win::workbench::{
         DirectoryWatcher, Workbench, get_clipboard_text, set_clipboard_text,
     };
@@ -2567,7 +2587,7 @@ fn serve_headed_host(
         }
     });
 
-    let mut uploaded_textures: BTreeMap<u32, String> = BTreeMap::new();
+    let mut resolver = assets::AssetTextureResolver::new(session.channel(), &spec.locale);
     let mut loaded_fonts: BTreeSet<String> = BTreeSet::new();
     let frame_period = Duration::from_micros(16_667);
     let mut last_tick = Instant::now();
@@ -2687,8 +2707,15 @@ fn serve_headed_host(
                     shutdown = true;
                     json!({ "ok": true })
                 }
+                "inspect"
+                    if req.payload.get("kind").and_then(Value::as_str) == Some("coverage") =>
+                {
+                    let mut result = handle_host_inspect(&mut session, &req.payload);
+                    result["data"]["missing_assets"] = json!(resolver.missing);
+                    result
+                }
                 "inspect" => handle_host_inspect(&mut session, &req.payload),
-                "screenshot" => handle_host_screenshot(&session, &req.payload),
+                "screenshot" => handle_host_screenshot(&session, &addon_roots, &req.payload),
                 "apply" => match journal.apply(req, |payload| {
                     execute_host_apply(&mut session, payload).map_err(std::io::Error::other)
                 }) {
@@ -2743,40 +2770,20 @@ fn serve_headed_host(
         if must_check_scene {
             let scene = session.snapshot_scene();
             let fp = scene.visual_fingerprint();
-            let needs_redraw = last_drawn_fp != Some(fp)
+            let needs_redraw = resolver.generation() != Some(scene.generation)
+                || last_drawn_fp != Some(fp)
                 || last_drawn_size != canvas_sz
                 || last_drawn_caret != Some(caret_visible);
 
             if needs_redraw {
                 let channel = session.channel();
-                let addon_roots = session.addon_roots();
-                for (idx, wow_path) in scene.texture_table.iter().enumerate() {
-                    let srv_id = (idx + 1) as u32;
-                    if uploaded_textures.get(&srv_id).map(String::as_str) != Some(wow_path.as_str())
-                    {
-                        let upload = if let Some(disk_path) =
-                            resolve_addon_texture_path(wow_path, &addon_roots)
-                            && let Ok(img) = image::open(&disk_path)
-                        {
-                            let rgba = img.to_rgba8();
-                            let (tw, th) = rgba.dimensions();
-                            GpuTextureUpload::Rgba8(TextureMips {
-                                size: [tw, th],
-                                levels: vec![rgba.into_raw()],
-                            })
-                        } else {
-                            GpuTextureUpload::Rgba8(TextureMips {
-                                size: [1, 1],
-                                levels: vec![vec![255, 255, 255, 255]],
-                            })
-                        };
-                        if wb.renderer_mut().upload(srv_id, &upload).is_ok() {
-                            uploaded_textures.insert(srv_id, wow_path.clone());
-                        }
-                    }
-                }
-
                 let mut win_scene = to_render_scene(&scene);
+                if let Err(e) =
+                    resolver.upload_scene(&scene, &mut win_scene, &addon_roots, wb.renderer_mut())
+                {
+                    eprintln!("{}", e.message);
+                    return e.code;
+                }
                 for tr in &win_scene.text {
                     if !loaded_fonts.contains(&tr.font_key)
                         && let Ok((font_bytes, _)) =
@@ -2965,8 +2972,17 @@ fn handle_host_inspect(session: &mut EmulateSession, payload: &Value) -> Value {
     }
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
-fn handle_host_screenshot(session: &EmulateSession, payload: &Value) -> Value {
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+fn handle_host_screenshot(
+    session: &EmulateSession,
+    addon_roots: &BTreeMap<String, PathBuf>,
+    payload: &Value,
+) -> Value {
     let Some(out_str) = payload.get("out").and_then(Value::as_str) else {
         return json!({ "error": "missing screenshot out path" });
     };
@@ -2981,11 +2997,10 @@ fn handle_host_screenshot(session: &EmulateSession, payload: &Value) -> Value {
     let font = payload.get("font").and_then(Value::as_str).map(PathBuf::from);
     let status = session.status();
     let scene = session.snapshot_scene();
-    let addon_roots = session.addon_roots();
     match render_scene_and_write_atomic(
         &scene,
         &status,
-        &addon_roots,
+        addon_roots,
         adapter,
         font.as_deref(),
         Path::new(out_str),

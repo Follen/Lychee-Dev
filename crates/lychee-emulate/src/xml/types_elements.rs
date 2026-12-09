@@ -1,4 +1,4 @@
-// Ported from Osso/wow-ui-sim@1e975edc010e75632ada2db31d5f74c70950dd99 (crates/sim-xml/src/types_elements.rs, GPL-3.0-only).
+// Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-xml/src/types_elements.rs, GPL-3.0-only).
 //! XML element type definitions: layers, textures, fontstrings, etc.
 
 use serde::{Deserialize, Deserializer};
@@ -354,12 +354,9 @@ pub struct FramesXml {
 #[serde(rename_all = "PascalCase")]
 pub enum FrameElement {
     Frame(FrameXml),
-    
     AuraContainer(FrameXml),
-    
     ManagedAuraContainer(FrameXml),
     Button(FrameXml),
-    
     AuraButton(FrameXml),
     ItemButton(FrameXml),
     CheckButton(FrameXml),
@@ -427,15 +424,12 @@ type WidgetTagMapping = (&'static str, WidgetMapping);
 
 const DIRECT_WIDGET_MAPPINGS: &[WidgetTagMapping] = &[
     ("Frame", ("Frame", None)),
-    
     ("AuraContainer", ("Frame", Some("AuraContainer"))),
-    
     (
         "ManagedAuraContainer",
         ("Frame", Some("ManagedAuraContainer")),
     ),
     ("Button", ("Button", None)),
-    
     ("AuraButton", ("Button", Some("AuraButton"))),
     ("ItemButton", ("Button", Some("ItemButton"))),
     ("CheckButton", ("CheckButton", None)),
@@ -522,6 +516,19 @@ pub fn widget_type_for_tag(tag: &str) -> Option<(&'static str, Option<&'static s
     }
 
     direct_widget_mapping(tag)
+}
+
+/// Resolve an XML tag for instantiation by the selected client.
+pub fn widget_type_for_profile(
+    tag: &str,
+    profile: &crate::RuntimeProfile,
+) -> Option<(&'static str, Option<&'static str>)> {
+    if !profile.caps.aura_containers
+        && matches!(tag, "AuraContainer" | "ManagedAuraContainer" | "AuraButton")
+    {
+        return None;
+    }
+    widget_type_for_tag(tag)
 }
 
 #[cfg(test)]

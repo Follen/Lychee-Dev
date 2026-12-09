@@ -433,6 +433,7 @@ impl EmulateSession {
 
         let provider = data_provider.unwrap_or_else(|| Arc::new(NullDataProvider));
         let measurer = text_measurer.unwrap_or_else(|| Arc::new(FallbackTextMeasurer));
+        #[allow(clippy::arc_with_non_send_sync)]
         let core = Arc::new(Mutex::new(SessionCore::new(
             config,
             generation,

@@ -59,6 +59,7 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
             out.indices.push(base_vertex + idx);
         }
 
+        let base_run = out.runs.len();
         for r in &strata.runs {
             out.runs.push(win_scene::DrawRun {
                 index_start: base_index + r.index_start,
@@ -84,7 +85,6 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
             });
         }
 
-        let after_strata_run = out.runs.len();
         for t in &strata.text_runs {
             let wrap_width = if t.word_wrap {
                 t.rect.width.max(1.0)
@@ -92,7 +92,7 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
                 t.rect.width.max(4096.0)
             };
             out.text.push(win_scene::TextDrawRun {
-                before_run: after_strata_run,
+                before_run: base_run + t.before_run.min(strata.runs.len()),
                 text: t.text.clone(),
                 font_key: t.font_key.clone(),
                 size: t.font_height.round().max(1.0),
@@ -109,7 +109,15 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
                     }
                 },
                 monochrome: t.monochrome,
-                inline_icons: Vec::new(),
+                inline_icons: t
+                    .inline_icons
+                    .iter()
+                    .map(|ic| win_scene::InlineIcon {
+                        utf16_index: ic.utf16_index,
+                        size: [ic.width, ic.height],
+                        texture_srv_id: ic.texture_srv_id,
+                    })
+                    .collect(),
                 scissor_rect: t.scissor_rect,
             });
         }
@@ -400,5 +408,64 @@ fn vk_to_wow_key(vk: u32) -> String {
         0x2E => "DELETE".to_owned(),
         0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_string(),
         other => format!("VK_{other:02X}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lychee_emulate::{
+        FontOutlineMode, FrameScene, SceneInlineIcon, TextDrawRun, UiBlendMode, UiRect,
+    };
+
+    #[test]
+    fn interleaves_text_and_icons_with_quads_across_strata() {
+        let mut scene = FrameScene::empty(1, 1, 32, 32, 1.0);
+        let rect = UiRect::new(0., 0., 32., 32.);
+        let clip = [0, 0, 32, 32];
+        scene.strata_batches[0].push_solid_rect(rect, [1.; 4], UiBlendMode::Blend, clip);
+        let strata = &mut scene.strata_batches[1];
+        for blend in [UiBlendMode::Blend, UiBlendMode::Add] {
+            strata.push_solid_rect(rect, [1.; 4], blend, clip);
+        }
+        let text = TextDrawRun {
+            before_run: 1,
+            frame_id: 1,
+            rect,
+            scissor_rect: clip,
+            text: "😀\u{fffc}".into(),
+            font_key: "test".into(),
+            font_height: 12.,
+            color: [1.; 4],
+            shadow_offset: [0.; 2],
+            shadow_color: [0.; 4],
+            outline: FontOutlineMode::None,
+            monochrome: false,
+            justify_h: "LEFT".into(),
+            justify_v: "TOP".into(),
+            word_wrap: false,
+            inline_icons: vec![SceneInlineIcon {
+                utf16_index: 2,
+                width: 9.,
+                height: 13.,
+                texture_srv_id: 7,
+            }],
+        };
+        strata.text_runs.push(text.clone());
+        strata.text_runs.push(TextDrawRun {
+            before_run: usize::MAX,
+            ..text
+        });
+        let out = to_render_scene(&scene);
+        assert_eq!(out.runs.len(), 3);
+        assert_eq!(out.text[0].before_run, 2);
+        assert_eq!(out.text[1].before_run, 3);
+        let [icon] = out.text[0].inline_icons.as_slice() else {
+            panic!("missing icon")
+        };
+        assert_eq!(
+            (icon.utf16_index, icon.size, icon.texture_srv_id),
+            (2, [9., 13.], 7)
+        );
     }
 }

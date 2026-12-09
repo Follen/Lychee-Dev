@@ -1,4 +1,4 @@
-// Ported from Osso/wow-ui-sim@1e975edc010e75632ada2db31d5f74c70950dd99 (crates/sim-lua-bridge/src/multivalue.rs, GPL-3.0-only).
+// Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-lua-bridge/src/multivalue.rs, GPL-3.0-only).
 //! Variable-length Lua argument and return container.
 
 use lychee_lua_vm::LuaResult;

@@ -1,4 +1,4 @@
-// Ported from Osso/wow-ui-sim@1e975edc010e75632ada2db31d5f74c70950dd99 (crates/sim-xml/src/types_frame_data.rs, GPL-3.0-only).
+// Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-xml/src/types_frame_data.rs, GPL-3.0-only).
 use super::types::{FrameXml, XmlElement};
 use super::types_elements::FrameElement;
 
@@ -22,7 +22,6 @@ macro_rules! impl_frame_data_for {
             }
 
             fn as_primary_frame_data(&self) -> Option<(&FrameXml, &'static str)> {
-                
                 if let Some(frame_data) =
                     frame_variant_data!(self, AuraContainer, ManagedAuraContainer, AuraButton,)
                 {

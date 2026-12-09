@@ -1,4 +1,4 @@
-// Ported from Osso/wow-ui-sim@1e975edc010e75632ada2db31d5f74c70950dd99 (crates/sim-event/src/known_events.rs, GPL-3.0-only).
+// Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-event/src/known_events.rs, GPL-3.0-only).
 //! Finite generated event-name baseline shared by mainline and Forever.
 
 #[path = "valid_events_a.rs"]

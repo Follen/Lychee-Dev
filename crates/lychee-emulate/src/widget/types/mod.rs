@@ -1,4 +1,4 @@
-// Ported from Osso/wow-ui-sim@1e975edc010e75632ada2db31d5f74c70950dd99 (crates/sim-widget/src/widget/mod.rs, GPL-3.0-only).
+// Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-widget/src/widget/mod.rs, GPL-3.0-only).
 //! Profile-neutral widget types and identities.
 pub mod anchor;
 pub mod frame_enums;
@@ -7,21 +7,6 @@ pub mod simple_html;
 pub use anchor::{Anchor, AnchorPoint};
 pub use frame_enums::{DrawLayer, FrameStrata};
 pub use frame_types::*;
-
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_WIDGET_ID: AtomicU64 = AtomicU64::new(1);
-static NEXT_REGION_ORDER: AtomicU64 = AtomicU64::new(1);
-
-/// Generate a unique widget ID.
-pub fn next_widget_id() -> u64 {
-    NEXT_WIDGET_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Generate a monotonic ordering value for same-layer regions.
-pub fn next_region_order() -> u64 {
-    NEXT_REGION_ORDER.fetch_add(1, Ordering::Relaxed)
-}
 
 /// Widget types supported by the simulator.
 #[repr(u8)]

@@ -1,17 +1,13 @@
-// Ported from Osso/wow-ui-sim@1e975edc010e75632ada2db31d5f74c70950dd99 (crates/sim-xml/src/template.rs, GPL-3.0-only).
+// Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-xml/src/template.rs, GPL-3.0-only).
 //! Template registry for virtual frames.
 
-use super::types::{FrameChildElement, FrameXml};
+use super::{
+    AnimationGroupXml, AnimationXml, FontStringXml, FrameChildElement, FrameXml, TextureXml,
+};
+use crate::SourceFamily;
 use lychee_lua_vm::Val;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-
-/// Template declaration behavior selected by the composition crate.
-#[derive(Debug, Clone, Copy)]
-pub struct TemplatePolicy {
-    pub retain_wrath_declarations: bool,
-}
 
 /// Stores a template (virtual frame) with its widget type.
 #[derive(Debug, Clone)]
@@ -22,131 +18,6 @@ pub struct TemplateEntry {
     pub local_source: Option<Val>,
     /// Taint of the XML declaration, independent of the frame constructor's caller.
     pub declaration_taint: Option<String>,
-}
-
-#[derive(Default)]
-struct TemplateRegistry {
-    entries: HashMap<String, Arc<TemplateEntry>>,
-    entries_ci: HashMap<String, String>,
-    chain_cache: HashMap<String, Arc<Vec<Arc<TemplateEntry>>>>,
-    lifecycle_cache: HashMap<String, (bool, bool)>,
-}
-
-thread_local! {
-    static TEMPLATE_REGISTRY: RefCell<TemplateRegistry> = RefCell::new(TemplateRegistry::default());
-    static TEXTURE_TEMPLATE_REGISTRY: RefCell<HashMap<String, TextureXml>> = RefCell::new(HashMap::new());
-    static ANIM_GROUP_TEMPLATE_REGISTRY: RefCell<HashMap<String, AnimationGroupXml>> = RefCell::new(HashMap::new());
-    static FONT_STRING_TEMPLATE_REGISTRY: RefCell<HashMap<String, FontStringXml>> = RefCell::new(HashMap::new());
-}
-
-fn with_template_registry<R>(f: impl FnOnce(&TemplateRegistry) -> R) -> R {
-    TEMPLATE_REGISTRY.with(|registry| f(&registry.borrow()))
-}
-
-fn with_template_registry_mut<R>(f: impl FnOnce(&mut TemplateRegistry) -> R) -> R {
-    TEMPLATE_REGISTRY.with(|registry| f(&mut registry.borrow_mut()))
-}
-
-fn with_texture_template_registry<R>(f: impl FnOnce(&HashMap<String, TextureXml>) -> R) -> R {
-    TEXTURE_TEMPLATE_REGISTRY.with(|registry| f(&registry.borrow()))
-}
-
-fn with_texture_template_registry_mut<R>(
-    f: impl FnOnce(&mut HashMap<String, TextureXml>) -> R,
-) -> R {
-    TEXTURE_TEMPLATE_REGISTRY.with(|registry| f(&mut registry.borrow_mut()))
-}
-
-fn with_anim_group_template_registry<R>(
-    f: impl FnOnce(&HashMap<String, AnimationGroupXml>) -> R,
-) -> R {
-    ANIM_GROUP_TEMPLATE_REGISTRY.with(|registry| f(&registry.borrow()))
-}
-
-fn with_anim_group_template_registry_mut<R>(
-    f: impl FnOnce(&mut HashMap<String, AnimationGroupXml>) -> R,
-) -> R {
-    ANIM_GROUP_TEMPLATE_REGISTRY.with(|registry| f(&mut registry.borrow_mut()))
-}
-
-/// Register a template (virtual frame) in the global registry.
-pub fn register_template(name: &str, widget_type: &str, frame: FrameXml, policy: TemplatePolicy) {
-    register_template_with_local_source(name, widget_type, frame, None, None, policy);
-}
-
-pub fn register_template_with_local_source(
-    name: &str,
-    widget_type: &str,
-    frame: FrameXml,
-    local_source: Option<Val>,
-    declaration_taint: Option<String>,
-    policy: TemplatePolicy,
-) {
-    with_template_registry_mut(|registry| {
-        let lower = name.to_ascii_lowercase();
-        if policy.retain_wrath_declarations
-            && retain_wrath_declaration(registry, &lower, declaration_taint.as_deref())
-        {
-            tracing::warn!("Duplicate virtual frame template: {}", name);
-            return;
-        }
-        if policy.retain_wrath_declarations
-            && let Some(previous) = registry.entries_ci.get(&lower)
-        {
-            registry.entries.remove(previous);
-        }
-        registry.entries.insert(
-            name.to_string(),
-            Arc::new(TemplateEntry {
-                name: name.to_string(),
-                widget_type: widget_type.to_string(),
-                frame,
-                local_source,
-                declaration_taint,
-            }),
-        );
-        registry.entries_ci.insert(lower, name.to_string());
-        registry.chain_cache.clear();
-        registry.lifecycle_cache.clear();
-    });
-}
-
-fn retain_wrath_declaration(
-    registry: &TemplateRegistry,
-    lowercase_name: &str,
-    incoming_taint: Option<&str>,
-) -> bool {
-    let Some(existing) = registry
-        .entries_ci
-        .get(lowercase_name)
-        .and_then(|name| registry.entries.get(name))
-    else {
-        return false;
-    };
-    existing.declaration_taint.is_none() || incoming_taint.is_some()
-}
-
-/// Get a template by name from the registry (case-insensitive).
-///
-/// WoW's CreateFrame passes type names in various cases (e.g. "DROPDOWNBUTTON"
-/// from Lua vs "DropdownButton" from XML). The registry stores the canonical
-/// PascalCase name from the XML definition.
-pub fn get_template(name: &str) -> Option<TemplateEntry> {
-    get_template_arc(name).map(|entry| entry.as_ref().clone())
-}
-
-fn get_template_arc(name: &str) -> Option<Arc<TemplateEntry>> {
-    with_template_registry(|registry| {
-        if let Some(entry) = registry.entries.get(name) {
-            return Some(Arc::clone(entry));
-        }
-        let lower = name.to_ascii_lowercase();
-        registry
-            .entries_ci
-            .get(&lower)
-            .and_then(|canonical| registry.entries.get(canonical))
-            .cloned()
-    })
 }
 
 /// Template info for C_XMLUtil.GetTemplateInfo.
@@ -166,26 +37,297 @@ pub struct TemplateInfo {
     pub key_values: Vec<TemplateKeyValueInfo>,
 }
 
-/// Get template info (type, width, height) by resolving inheritance chain.
-pub fn get_template_info(name: &str) -> Option<TemplateInfo> {
-    let chain = get_template_chain(name);
-    if chain.is_empty() {
-        return get_texture_template_info(name);
+/// XML declarations and derived caches owned by one session generation.
+#[derive(Debug)]
+pub struct XmlTemplateStore {
+    family: SourceFamily,
+    entries: HashMap<String, Arc<TemplateEntry>>,
+    canonical_names: HashMap<String, String>,
+    chain_cache: HashMap<String, Arc<Vec<Arc<TemplateEntry>>>>,
+    lifecycle_cache: HashMap<String, (bool, bool)>,
+    textures: HashMap<String, TextureXml>,
+    font_strings: HashMap<String, FontStringXml>,
+    animation_groups: HashMap<String, AnimationGroupXml>,
+    pub(super) animations: HashMap<String, AnimationXml>,
+}
+
+impl Default for XmlTemplateStore {
+    fn default() -> Self {
+        Self::new()
     }
-    let frame_type = resolve_frame_type(&chain);
-    let (width, height) = resolve_chain_size(&chain);
-    let template_name = chain
-        .last()
-        .map(|entry| entry.name.clone())
-        .unwrap_or_else(|| name.to_string());
-    let key_values = collect_key_values(&chain);
-    Some(TemplateInfo {
-        frame_type,
-        template_name,
-        width,
-        height,
-        key_values,
-    })
+}
+
+impl XmlTemplateStore {
+    pub fn new() -> Self {
+        Self::for_family(SourceFamily::Mainline)
+    }
+
+    pub fn for_family(family: SourceFamily) -> Self {
+        Self {
+            family,
+            entries: HashMap::new(),
+            canonical_names: HashMap::new(),
+            chain_cache: HashMap::new(),
+            lifecycle_cache: HashMap::new(),
+            textures: HashMap::new(),
+            font_strings: HashMap::new(),
+            animation_groups: HashMap::new(),
+            animations: HashMap::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::for_family(self.family);
+    }
+
+    pub fn register_frame_template(&mut self, name: &str, widget_type: &str, frame: FrameXml) {
+        self.register_template_with_local_source(name, widget_type, frame, None, None);
+    }
+
+    pub fn register_template_with_local_source(
+        &mut self,
+        name: &str,
+        widget_type: &str,
+        frame: FrameXml,
+        local_source: Option<Val>,
+        declaration_taint: Option<String>,
+    ) {
+        let lower = name.to_ascii_lowercase();
+        if self.family == SourceFamily::WrathTitan
+            && let Some(previous) = self.canonical_names.get(&lower)
+        {
+            if self.entries[previous].declaration_taint.is_none() || declaration_taint.is_some() {
+                tracing::warn!("Duplicate virtual frame template: {name}");
+                return;
+            }
+            self.entries.remove(previous);
+        }
+        self.entries.insert(
+            name.to_owned(),
+            Arc::new(TemplateEntry {
+                name: name.to_owned(),
+                widget_type: widget_type.to_owned(),
+                frame,
+                local_source,
+                declaration_taint,
+            }),
+        );
+        self.canonical_names.insert(lower, name.to_owned());
+        self.chain_cache.clear();
+        self.lifecycle_cache.clear();
+    }
+
+    pub fn get_template(&self, name: &str) -> Option<&TemplateEntry> {
+        self.lookup(name).map(Arc::as_ref)
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Arc<TemplateEntry>> {
+        self.entries.get(name).or_else(|| {
+            let canonical = self.canonical_names.get(&name.to_ascii_lowercase())?;
+            self.entries.get(canonical)
+        })
+    }
+
+    pub fn get_template_chain(&mut self, names: &str) -> Arc<Vec<Arc<TemplateEntry>>> {
+        let names = names.trim();
+        if let Some(chain) = self.chain_cache.get(names) {
+            return Arc::clone(chain);
+        }
+        let mut chain = Vec::new();
+        let mut visited = HashSet::new();
+        for name in names
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            self.collect_chain(name, &mut visited, &mut chain);
+        }
+        let chain = Arc::new(chain);
+        self.chain_cache
+            .insert(names.to_owned(), Arc::clone(&chain));
+        chain
+    }
+
+    fn collect_chain(
+        &self,
+        name: &str,
+        visited: &mut HashSet<String>,
+        chain: &mut Vec<Arc<TemplateEntry>>,
+    ) {
+        let Some(entry) = self.lookup(name) else {
+            return;
+        };
+        if !visited.insert(entry.name.clone()) {
+            return;
+        }
+        if let Some(inherits) = &entry.frame.inherits {
+            for parent in inherits
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                self.collect_chain(parent, visited, chain);
+            }
+        }
+        chain.push(Arc::clone(entry));
+    }
+
+    pub fn get_template_lifecycle_flags(&mut self, names: &str) -> (bool, bool) {
+        let key = names.trim();
+        if let Some(flags) = self.lifecycle_cache.get(key) {
+            return *flags;
+        }
+        let chain = self.get_template_chain(key);
+        let mut on_load = false;
+        let mut on_show = false;
+        for entry in chain.iter() {
+            let Some(scripts) = entry.frame.scripts() else {
+                continue;
+            };
+            on_load |= !scripts.on_load.is_empty();
+            on_show |= !scripts.on_show.is_empty();
+            if on_load && on_show {
+                break;
+            }
+        }
+
+        let flags = (on_load, on_show);
+        self.lifecycle_cache.insert(key.to_owned(), flags);
+        flags
+    }
+
+    pub fn register_intrinsic_templates(&mut self) {
+        for spec in intrinsic_frame_templates() {
+            self.register_frame_template(spec.name, spec.widget_type, intrinsic_frame_xml(spec));
+        }
+        self.register_frame_template("ButtonFrameTemplate", "Frame", button_frame_template_xml());
+        super::profile_templates::register_all(self, self.family);
+    }
+
+    pub fn register_texture_template(&mut self, name: &str, texture: TextureXml) {
+        self.textures.insert(name.to_owned(), texture);
+    }
+
+    pub fn get_texture_template(&self, name: &str) -> Option<&TextureXml> {
+        self.textures.get(name)
+    }
+
+    pub fn register_font_string_template(&mut self, name: &str, font_string: FontStringXml) {
+        self.font_strings.insert(name.to_owned(), font_string);
+    }
+
+    pub fn get_font_string_template(&self, name: &str) -> Option<&FontStringXml> {
+        self.font_strings.get(name)
+    }
+
+    pub fn register_anim_group_template(&mut self, name: &str, group: AnimationGroupXml) {
+        self.animation_groups.insert(name.to_owned(), group);
+    }
+
+    pub fn get_anim_group_template(&self, name: &str) -> Option<&AnimationGroupXml> {
+        self.animation_groups.get(name)
+    }
+
+    pub fn collect_anim_group_mixins(&self, group: &AnimationGroupXml) -> Vec<String> {
+        collect_inherited_mixins(group.inherits.as_deref(), group.mixin.as_deref(), |name| {
+            self.animation_groups
+                .get(name)
+                .and_then(|p| p.mixin.clone())
+        })
+    }
+
+    pub fn collect_font_string_mixins(
+        &self,
+        inherits: Option<&str>,
+        own_mixin: Option<&str>,
+    ) -> Vec<String> {
+        collect_inherited_mixins(inherits, own_mixin, |name| {
+            self.font_strings.get(name).and_then(|p| p.mixin.clone())
+        })
+    }
+
+    pub fn collect_texture_mixins(&self, texture: &TextureXml) -> Vec<String> {
+        collect_inherited_mixins(
+            texture.inherits.as_deref(),
+            texture.mixin.as_deref(),
+            |name| self.textures.get(name).and_then(|p| p.mixin.clone()),
+        )
+    }
+
+    pub fn collect_texture_key_values(&self, texture: &TextureXml) -> Vec<TemplateKeyValueInfo> {
+        let mut values = Vec::new();
+        collect_texture_key_values_from_inherits(
+            &self.textures,
+            texture.inherits.as_deref(),
+            &mut HashSet::new(),
+            &mut values,
+        );
+        append_texture_key_values(texture, &mut values);
+        values
+    }
+
+    pub fn get_texture_template_size(&self, name: &str) -> Option<(f32, f32)> {
+        let size = self.get_texture_template(name)?.size.as_ref()?;
+        let (width, height) = (size.x?, size.y?);
+        (width > 0.0 && height > 0.0).then_some((width, height))
+    }
+
+    pub fn resolve_texture_inheritance(&self, texture: &TextureXml) -> TextureXml {
+        let Some(inherits) = &texture.inherits else {
+            return texture.clone();
+        };
+        let templates: Vec<_> = inherits
+            .split(',')
+            .map(str::trim)
+            .filter_map(|name| self.textures.get(name).cloned())
+            .collect();
+        merge_texture_template_chain(texture, &templates)
+    }
+
+    /// Get template info (type, width, height) by resolving inheritance chain.
+    pub fn get_template_info(&mut self, name: &str) -> Option<TemplateInfo> {
+        let chain = self.get_template_chain(name);
+        if chain.is_empty() {
+            return self.get_texture_template_info(name);
+        }
+        let frame_type = resolve_frame_type(&chain);
+        let (width, height) = resolve_chain_size(&chain);
+        let template_name = chain
+            .last()
+            .map(|entry| entry.name.clone())
+            .unwrap_or_else(|| name.to_string());
+        let key_values = collect_key_values(&chain);
+        Some(TemplateInfo {
+            frame_type,
+            template_name,
+            width,
+            height,
+            key_values,
+        })
+    }
+
+    fn get_texture_template_info(&self, name: &str) -> Option<TemplateInfo> {
+        let template = self.get_texture_template(name)?;
+        let texture = self.resolve_texture_inheritance(template);
+        let size = texture.size.as_ref();
+        let key_values = texture
+            .key_values
+            .iter()
+            .flat_map(|values| &values.values)
+            .map(|value| TemplateKeyValueInfo {
+                key: value.key.clone(),
+                value: value.value.clone(),
+                value_type: value.value_type.clone(),
+            })
+            .collect();
+        Some(TemplateInfo {
+            frame_type: "Texture".to_string(),
+            template_name: name.to_string(),
+            width: size.and_then(|size| size.x).unwrap_or(0.0),
+            height: size.and_then(|size| size.y).unwrap_or(0.0),
+            key_values,
+        })
+    }
 }
 
 /// Resolve the frame type from an inheritance chain.
@@ -250,119 +392,11 @@ fn resolve_chain_size(chain: &[Arc<TemplateEntry>]) -> (f32, f32) {
     (width, height)
 }
 
-/// Get the full inheritance chain for a template (including the template itself).
-/// Returns templates in order from most base to most derived.
-/// Returns Arc to avoid cloning the chain on every access.
-pub fn get_template_chain(names: &str) -> Arc<Vec<Arc<TemplateEntry>>> {
-    let key = names.trim().to_string();
-    if key.is_empty() {
-        return Arc::new(Vec::new());
-    }
-
-    if let Some(cached) = with_template_registry(|registry| registry.chain_cache.get(&key).cloned())
-    {
-        return cached;
-    }
-
-    let mut chain = Vec::new();
-    let mut visited = HashSet::new();
-
-    // Process comma-separated template names
-    for name in key.split(',').map(|s| s.trim()) {
-        if name.is_empty() || visited.contains(name) {
-            continue;
-        }
-        collect_template_chain(name, &mut chain, &mut visited);
-    }
-
-    let arc_chain = Arc::new(chain);
-    with_template_registry_mut(|registry| {
-        registry.chain_cache.insert(key, Arc::clone(&arc_chain));
-    });
-    arc_chain
-}
-
-/// Get cached lifecycle flags (OnLoad, OnShow) for a template inheritance chain.
-pub fn get_template_lifecycle_flags(names: &str) -> (bool, bool) {
-    let key = names.trim().to_string();
-    if key.is_empty() {
-        return (false, false);
-    }
-
-    if let Some(cached) =
-        with_template_registry(|registry| registry.lifecycle_cache.get(&key).copied())
-    {
-        return cached;
-    }
-
-    let chain = get_template_chain(&key);
-    let mut on_load = false;
-    let mut on_show = false;
-    for entry in chain.iter() {
-        let Some(scripts) = entry.frame.scripts() else {
-            continue;
-        };
-        on_load |= !scripts.on_load.is_empty();
-        on_show |= !scripts.on_show.is_empty();
-        if on_load && on_show {
-            break;
-        }
-    }
-
-    let flags = (on_load, on_show);
-    with_template_registry_mut(|registry| {
-        registry.lifecycle_cache.insert(key, flags);
-    });
-    flags
-}
-
-/// Recursively collect templates in the inheritance chain.
-fn collect_template_chain(
-    name: &str,
-    chain: &mut Vec<Arc<TemplateEntry>>,
-    visited: &mut HashSet<String>,
-) {
-    if visited.contains(name) {
-        return;
-    }
-    visited.insert(name.to_string());
-
-    if let Some(entry) = get_template_arc(name) {
-        // First, process parent templates (if this template inherits from others)
-        if let Some(ref inherits) = entry.frame.inherits {
-            for parent in inherits.split(',').map(|s| s.trim()) {
-                if !parent.is_empty() {
-                    collect_template_chain(parent, chain, visited);
-                }
-            }
-        }
-        // Then add this template
-        chain.push(entry);
-    }
-}
-
-/// Register synthetic templates for C++ intrinsic frame types.
-///
-/// WoW has several frame types built into the C++ engine that don't have XML
-/// definitions in the extracted Interface files. They behave as templates that
-/// inherit from a base template and apply a mixin. Register them so the
-/// template chain resolution and CreateFrame can find them.
-pub fn register_intrinsic_templates(policy: TemplatePolicy) {
-    register_intrinsic_frame_templates(policy);
-    register_button_frame_template(policy);
-}
-
 struct IntrinsicFrameTemplate {
     name: &'static str,
     widget_type: &'static str,
     inherits: &'static str,
     mixin: &'static str,
-}
-
-fn register_intrinsic_frame_templates(policy: TemplatePolicy) {
-    for spec in intrinsic_frame_templates() {
-        register_intrinsic_frame_template(spec, policy);
-    }
 }
 
 fn intrinsic_frame_templates() -> &'static [IntrinsicFrameTemplate] {
@@ -394,15 +428,6 @@ fn intrinsic_frame_templates() -> &'static [IntrinsicFrameTemplate] {
     ]
 }
 
-fn register_intrinsic_frame_template(spec: &IntrinsicFrameTemplate, policy: TemplatePolicy) {
-    register_template(
-        spec.name,
-        spec.widget_type,
-        intrinsic_frame_xml(spec),
-        policy,
-    );
-}
-
 fn intrinsic_frame_xml(spec: &IntrinsicFrameTemplate) -> FrameXml {
     FrameXml {
         inherits: Some(spec.inherits.to_string()),
@@ -420,15 +445,6 @@ fn intrinsic_mixin(mixin: &str) -> Option<String> {
     }
 }
 
-fn register_button_frame_template(policy: TemplatePolicy) {
-    register_template(
-        "ButtonFrameTemplate",
-        "Frame",
-        button_frame_template_xml(),
-        policy,
-    );
-}
-
 fn button_frame_template_xml() -> FrameXml {
     FrameXml {
         is_virtual: Some(true),
@@ -443,135 +459,6 @@ fn button_frame_inset_child() -> FrameChildElement {
         parent_key: Some("Inset".to_string()),
         inherits: Some("InsetFrameTemplate".to_string()),
         ..Default::default()
-    })
-}
-
-/// Clear the template registry (useful for testing).
-pub fn clear_templates() {
-    with_template_registry_mut(|registry| {
-        registry.entries.clear();
-        registry.entries_ci.clear();
-        registry.chain_cache.clear();
-        registry.lifecycle_cache.clear();
-    });
-
-    with_texture_template_registry_mut(|registry| registry.clear());
-    with_anim_group_template_registry_mut(|registry| registry.clear());
-    super::animation_templates::clear_animation_templates();
-    with_font_string_template_registry_mut(|registry| registry.clear());
-}
-
-// ---------------------------------------------------------------------------
-// Texture template registry (virtual textures with mixin/inherits)
-// ---------------------------------------------------------------------------
-
-use super::types_animation::AnimationGroupXml;
-use super::types_elements::{FontStringXml, TextureXml};
-
-fn with_font_string_template_registry<R>(
-    f: impl FnOnce(&HashMap<String, FontStringXml>) -> R,
-) -> R {
-    FONT_STRING_TEMPLATE_REGISTRY.with(|registry| f(&registry.borrow()))
-}
-
-fn with_font_string_template_registry_mut<R>(
-    f: impl FnOnce(&mut HashMap<String, FontStringXml>) -> R,
-) -> R {
-    FONT_STRING_TEMPLATE_REGISTRY.with(|registry| f(&mut registry.borrow_mut()))
-}
-
-/// Register a virtual `<FontString>` template (e.g.
-/// `UserScaledFontStringTemplate` from Blizzard_AccessibilityTemplates).
-///
-/// FontStrings live in their own registry rather than the unified
-/// `TemplateRegistry` (which only holds `FrameXml`) so the inherits-chain
-/// walker can keep its frame-vs-fontstring shape distinction.
-pub fn register_font_string_template(name: &str, fontstring: FontStringXml) {
-    with_font_string_template_registry_mut(|registry| {
-        registry.insert(name.to_string(), fontstring);
-    });
-}
-
-/// Get a virtual `<FontString>` template by name. Returns `None` when the
-/// name is unknown — callers should treat this as the inherits-chain
-/// terminator for FontString instances.
-pub fn get_font_string_template(name: &str) -> Option<FontStringXml> {
-    with_font_string_template_registry(|registry| registry.get(name).cloned())
-}
-
-/// Collect all mixins for a FontString by resolving its `inherits` chain.
-pub fn collect_font_string_mixins(inherits: Option<&str>, own_mixin: Option<&str>) -> Vec<String> {
-    with_font_string_template_registry(|registry| {
-        collect_inherited_mixins(inherits, own_mixin, |name| {
-            registry.get(name).and_then(|p| p.mixin.clone())
-        })
-    })
-}
-
-/// Register a virtual texture template.
-pub fn register_texture_template(name: &str, texture: TextureXml) {
-    with_texture_template_registry_mut(|registry| {
-        registry.insert(name.to_string(), texture);
-    });
-}
-
-fn get_texture_template_info(name: &str) -> Option<TemplateInfo> {
-    let template = with_texture_template_registry(|registry| registry.get(name).cloned())?;
-    let texture = resolve_texture_inheritance(&template);
-    let size = texture.size.as_ref();
-    let key_values = texture
-        .key_values
-        .iter()
-        .flat_map(|values| &values.values)
-        .map(|value| TemplateKeyValueInfo {
-            key: value.key.clone(),
-            value: value.value.clone(),
-            value_type: value.value_type.clone(),
-        })
-        .collect();
-    Some(TemplateInfo {
-        frame_type: "Texture".to_string(),
-        template_name: name.to_string(),
-        width: size.and_then(|size| size.x).unwrap_or(0.0),
-        height: size.and_then(|size| size.y).unwrap_or(0.0),
-        key_values,
-    })
-}
-
-/// Get size from a texture template by name. Returns (width, height) if found.
-pub fn get_texture_template_size(name: &str) -> Option<(f32, f32)> {
-    with_texture_template_registry(|registry| {
-        let tex = registry.get(name)?;
-        let size = tex.size.as_ref()?;
-        let w = size.x.unwrap_or(0.0);
-        let h = size.y.unwrap_or(0.0);
-        if w > 0.0 && h > 0.0 {
-            Some((w, h))
-        } else {
-            None
-        }
-    })
-}
-
-/// Resolve texture inheritance: merge properties from the template chain.
-///
-/// Returns a new `TextureXml` with inherited properties filled in.
-/// Instance properties override template properties (most-derived wins).
-pub fn resolve_texture_inheritance(texture: &TextureXml) -> TextureXml {
-    let Some(inherits) = texture.inherits.as_deref() else {
-        return texture.clone();
-    };
-    let templates = find_texture_templates(inherits);
-    merge_texture_template_chain(texture, &templates)
-}
-
-fn find_texture_templates(inherits: &str) -> Vec<TextureXml> {
-    with_texture_template_registry(|registry| {
-        inherits
-            .split(',')
-            .map(str::trim)
-            .filter_map(|name| registry.get(name).cloned())
-            .collect()
     })
 }
 
@@ -645,33 +532,6 @@ fn merge_texture_blend_mode(dst: &mut TextureXml, src: &TextureXml) {
     dst.blend_mode = Some(mode);
 }
 
-/// Collect all mixins for a texture by resolving its `inherits` chain.
-pub fn collect_texture_mixins(texture: &TextureXml) -> Vec<String> {
-    with_texture_template_registry(|registry| {
-        collect_inherited_mixins(
-            texture.inherits.as_deref(),
-            texture.mixin.as_deref(),
-            |name| registry.get(name).and_then(|p| p.mixin.clone()),
-        )
-    })
-}
-
-/// Collect all key-value pairs for a texture by resolving its `inherits` chain.
-pub fn collect_texture_key_values(texture: &TextureXml) -> Vec<TemplateKeyValueInfo> {
-    with_texture_template_registry(|registry| {
-        let mut values = Vec::new();
-        let mut visited = HashSet::new();
-        collect_texture_key_values_from_inherits(
-            registry,
-            texture.inherits.as_deref(),
-            &mut visited,
-            &mut values,
-        );
-        append_texture_key_values(texture, &mut values);
-        values
-    })
-}
-
 fn collect_texture_key_values_from_inherits(
     registry: &HashMap<String, TextureXml>,
     inherits: Option<&str>,
@@ -710,32 +570,6 @@ fn append_texture_key_values(texture: &TextureXml, values: &mut Vec<TemplateKeyV
                 value_type: key_value.value_type.clone(),
             }),
     );
-}
-
-// ---------------------------------------------------------------------------
-// AnimationGroup template registry (virtual animation groups with mixin)
-// ---------------------------------------------------------------------------
-
-/// Register a virtual AnimationGroup template.
-pub fn register_anim_group_template(name: &str, anim_group: AnimationGroupXml) {
-    with_anim_group_template_registry_mut(|registry| {
-        registry.insert(name.to_string(), anim_group);
-    });
-}
-
-pub fn get_anim_group_template(name: &str) -> Option<AnimationGroupXml> {
-    with_anim_group_template_registry(|registry| registry.get(name).cloned())
-}
-
-/// Collect all mixins for an AnimationGroup by resolving its `inherits` chain.
-pub fn collect_anim_group_mixins(anim_group: &AnimationGroupXml) -> Vec<String> {
-    with_anim_group_template_registry(|registry| {
-        collect_inherited_mixins(
-            anim_group.inherits.as_deref(),
-            anim_group.mixin.as_deref(),
-            |name| registry.get(name).and_then(|p| p.mixin.clone()),
-        )
-    })
 }
 
 /// Append unique mixin names from a comma-separated string.

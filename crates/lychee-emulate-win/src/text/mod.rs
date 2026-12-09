@@ -89,6 +89,7 @@ pub struct TextMetrics {
     pub width: f32,
     pub height: f32,
     pub lines: u32,
+    pub baseline: f32,
 }
 #[derive(Debug)]
 pub struct GlyphAtlas {
@@ -200,6 +201,14 @@ impl TextEngine {
         }
     }
     fn layout(&self, run: &TextDrawRun) -> Result<(IDWriteTextLayout, TextMetrics)> {
+        self.layout_wrapped(run, run.wrap_width < 4000.)
+    }
+
+    fn layout_wrapped(
+        &self,
+        run: &TextDrawRun,
+        wrap: bool,
+    ) -> Result<(IDWriteTextLayout, TextMetrics)> {
         let (family, collection) = self
             .fonts
             .get(&run.font_key)
@@ -223,10 +232,10 @@ impl TextEngine {
                 run.size,
                 w!("en-US"),
             )?;
-            let wrapping = if run.wrap_width >= 4000.0 {
-                DWRITE_WORD_WRAPPING_NO_WRAP
-            } else {
+            let wrapping = if wrap {
                 DWRITE_WORD_WRAPPING_WHOLE_WORD
+            } else {
+                DWRITE_WORD_WRAPPING_NO_WRAP
             };
             format.SetWordWrapping(wrapping)?;
             let layout = self
@@ -249,6 +258,9 @@ impl TextEngine {
             }
             let mut m = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut m)?;
+            let mut lines = vec![DWRITE_LINE_METRICS::default(); m.lineCount as usize];
+            layout.GetLineMetrics(Some(&mut lines), &mut 0)?;
+            let baseline = lines.first().map_or(0., |line| line.baseline);
             Ok((
                 layout,
                 TextMetrics {
@@ -256,6 +268,7 @@ impl TextEngine {
                     width: m.width,
                     height: m.height,
                     lines: m.lineCount,
+                    baseline,
                 },
             ))
         }
@@ -452,4 +465,106 @@ fn dilate(mask: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
         }
     }
     stroke
+}
+
+/// Single-threaded DirectWrite layout using the same in-memory font collections as rendering.
+pub struct DirectWriteTextMeasurer {
+    engine: TextEngine,
+}
+
+impl DirectWriteTextMeasurer {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            engine: TextEngine::new()?,
+        })
+    }
+
+    pub fn load_font_bytes(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.engine.load_font(key, bytes)
+    }
+
+    pub fn has_font(&self, key: &str) -> bool {
+        self.engine.fonts.contains_key(key)
+    }
+}
+
+impl lychee_emulate::TextMeasurer for DirectWriteTextMeasurer {
+    fn measure(&self, req: &lychee_emulate::TextMeasureRequest<'_>) -> lychee_emulate::TextMetrics {
+        let wrap = req.word_wrap && req.max_width.is_some();
+        let run = TextDrawRun {
+            before_run: 0,
+            text: req.text.into(),
+            font_key: req.font_key.into(),
+            size: req.font_height.round().max(1.),
+            origin: [0.; 2],
+            wrap_width: if wrap {
+                req.max_width.unwrap_or(1.).max(1.)
+            } else {
+                1e7
+            },
+            color: [1.; 4],
+            shadow_offset: [0.; 2],
+            shadow_color: [0.; 4],
+            outline: FontOutline::None,
+            monochrome: false,
+            inline_icons: Vec::new(),
+            scissor_rect: [0; 4],
+        };
+        let metrics = if wrap && run.wrap_width >= 4000. {
+            self.engine.layout_wrapped(&run, true).map(|(_, m)| m)
+        } else {
+            self.engine.measure_text(&run)
+        };
+        metrics.map_or_else(
+            |_| lychee_emulate::FallbackTextMeasurer.measure(req),
+            |m| lychee_emulate::TextMetrics {
+                width: m.advance,
+                height: m.height,
+                line_count: m.lines,
+                baseline: m.baseline,
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod measurer_tests {
+    use super::*;
+    use lychee_emulate::{TextMeasureRequest, TextMeasurer};
+
+    #[test]
+    fn directwrite_shapes_latin_and_wraps_cjk() {
+        let mut measurer = DirectWriteTextMeasurer::new().unwrap();
+        let font =
+            std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("Fonts/segoeui.ttf");
+        measurer
+            .load_font_bytes("ui", &std::fs::read(font).unwrap())
+            .unwrap();
+        let req = TextMeasureRequest {
+            text: "WWW",
+            font_key: "ui",
+            font_height: 20.,
+            max_width: None,
+            word_wrap: false,
+        };
+        let latin = measurer.measure(&req);
+        assert!(
+            latin.width
+                > measurer
+                    .measure(&TextMeasureRequest {
+                        text: "iii",
+                        ..req.clone()
+                    })
+                    .width
+                    * 2.
+        );
+        let cjk = measurer.measure(&TextMeasureRequest {
+            text: "中文漢字",
+            word_wrap: true,
+            max_width: Some(24.),
+            ..req
+        });
+        assert!(cjk.width > 0. && cjk.line_count > 1 && cjk.height > latin.height);
+        assert!(latin.baseline > 0. && latin.baseline < latin.height);
+    }
 }

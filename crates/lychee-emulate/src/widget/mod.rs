@@ -1,7 +1,21 @@
-// Ported from Osso/wow-ui-sim@1e975edc010e75632ada2db31d5f74c70950dd99 (crates/sim-widget/src/lib.rs, GPL-3.0-only).
+// Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-widget/src/lib.rs, GPL-3.0-only).
 //! Profile-neutral widget types, identities and geometry.
 pub mod atlas;
+mod clamp_geometry;
+mod editbox;
+mod editbox_history;
+mod frame;
+mod frame_size;
+mod registry;
 pub mod types;
+
+pub use atlas::NineSliceAtlasInfo;
+pub use clamp_geometry::{ClampGeometryAuxWord, ClampInsetAccessInput};
+pub use editbox::EditBoxPresentation;
+pub use frame::Frame;
+pub use registry::{AnchorCyclePath, RenderDirtyBatch, RenderDirtySource, WidgetRegistry};
+pub use types::{Anchor, AnchorPoint, DrawLayer, FrameStrata, WidgetType, frame_types::*};
+use types::{frame_enums, frame_types};
 
 /// Blend mode for quad rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -16,18 +30,22 @@ pub enum BlendMode {
     Modulate = 2,
     /// Replace destination color without alpha blending.
     Opaque = 3,
+    /// Discard fragments below the alpha cutoff.
+    AlphaKey = 4,
+    /// Multiply the source and destination, then double the result.
+    Mod2x = 5,
 }
 
 impl BlendMode {
     pub fn from_token(token: &str) -> Self {
-        if token.eq_ignore_ascii_case("MOD") {
-            Self::Modulate
-        } else if token.eq_ignore_ascii_case("DISABLE") {
-            Self::Opaque
-        } else if token.eq_ignore_ascii_case("ADD") {
-            Self::Additive
-        } else {
-            Self::Alpha
+        use crate::UiBlendMode;
+        match UiBlendMode::from_wow_token(token) {
+            UiBlendMode::Disable => Self::Opaque,
+            UiBlendMode::Blend => Self::Alpha,
+            UiBlendMode::AlphaKey => Self::AlphaKey,
+            UiBlendMode::Add => Self::Additive,
+            UiBlendMode::Mod => Self::Modulate,
+            UiBlendMode::Mod2x => Self::Mod2x,
         }
     }
 }

@@ -3,6 +3,9 @@
 
 pub mod adapter;
 pub mod intl;
+mod intl_adapter;
+pub use intl_adapter::WinIcuIntlProvider;
+pub use text::DirectWriteTextMeasurer;
 pub mod ipc;
 pub mod render;
 pub mod scene;

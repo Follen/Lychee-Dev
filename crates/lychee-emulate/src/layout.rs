@@ -1121,7 +1121,9 @@ pub fn build_frame_scene(
                     text_scissor[0] = text_scissor[0].max(clip_left);
                     text_scissor[2] = text_scissor[2].min(clip_right).max(text_scissor[0]);
                 }
+                let before_run = scene.strata_batches[strata_idx].runs.len();
                 scene.strata_batches[strata_idx].text_runs.push(TextDrawRun {
+                    before_run,
                     frame_id: region.id,
                     rect: cr.screen_rect,
                     scissor_rect: text_scissor,
@@ -1136,6 +1138,7 @@ pub fn build_frame_scene(
                     justify_h: effective_justify_h,
                     justify_v: region.justify_v.clone(),
                     word_wrap: region.word_wrap && constrained_width,
+                    inline_icons: Vec::new(),
                 });
             }
         }
@@ -1194,7 +1197,9 @@ pub fn build_frame_scene(
                 });
             }
             if (!frame.text.is_empty() || !frame.preedit_text.is_empty()) && color[3] > 0.001 {
+                let before_run = scene.strata_batches[strata_idx].runs.len();
                 scene.strata_batches[strata_idx].text_runs.push(TextDrawRun {
+                    before_run,
                     frame_id: frame.id,
                     rect: text_rect,
                     scissor_rect: edit_scissor,
@@ -1209,6 +1214,7 @@ pub fn build_frame_scene(
                     justify_h: "LEFT".to_owned(),
                     justify_v: if frame.multi_line { "TOP" } else { "MIDDLE" }.to_owned(),
                     word_wrap: frame.multi_line,
+                    inline_icons: Vec::new(),
                 });
             }
         }

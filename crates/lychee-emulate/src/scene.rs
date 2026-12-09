@@ -159,8 +159,21 @@ pub struct DrawRun {
     pub mask1_srv_id: Option<u32>,
 }
 
+/// Inline icon placeholder (`|T...|t` / `|A...|a`) embedded at a UTF-16 `U+FFFC` slot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SceneInlineIcon {
+    pub utf16_index: u32,
+    pub width: f32,
+    pub height: f32,
+    pub texture_srv_id: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TextDrawRun {
+    /// Geometry run index in the owning `StrataDrawList` before which this text must draw
+    /// (preserves exact intra-strata Z-order interleaving).
+    #[serde(default)]
+    pub before_run: usize,
     pub frame_id: u64,
     pub rect: UiRect,
     pub scissor_rect: [i32; 4],
@@ -176,6 +189,8 @@ pub struct TextDrawRun {
     pub justify_v: String,
     #[serde(default = "default_true")]
     pub word_wrap: bool,
+    #[serde(default)]
+    pub inline_icons: Vec<SceneInlineIcon>,
 }
 
 fn default_true() -> bool {
@@ -291,7 +306,12 @@ impl StrataDrawList {
     }
 
     pub fn append_run(&mut self, run: DrawRun) {
-        if let Some(prev) = self.runs.last_mut()
+        let blocked_by_text = self
+            .text_runs
+            .last()
+            .is_some_and(|t| t.before_run == self.runs.len());
+        if !blocked_by_text
+            && let Some(prev) = self.runs.last_mut()
             && prev.blend_mode == run.blend_mode
             && prev.scissor_rect == run.scissor_rect
             && prev.address_mode == run.address_mode
@@ -428,6 +448,7 @@ impl FrameScene {
                 h.update(&r.texture_srv_id.unwrap_or(0).to_le_bytes());
             }
             for tr in &batch.text_runs {
+                h.update(&(tr.before_run as u64).to_le_bytes());
                 h.update(&tr.rect.x.to_le_bytes());
                 h.update(&tr.rect.y.to_le_bytes());
                 h.update(&tr.rect.width.to_le_bytes());
@@ -440,6 +461,12 @@ impl FrameScene {
                 }
                 h.update(tr.text.as_bytes());
                 h.update(&[0]);
+                for icon in &tr.inline_icons {
+                    h.update(&icon.utf16_index.to_le_bytes());
+                    h.update(&icon.width.to_le_bytes());
+                    h.update(&icon.height.to_le_bytes());
+                    h.update(&icon.texture_srv_id.to_le_bytes());
+                }
             }
         }
         if let Some(ref ov) = self.focused_editbox {
@@ -450,5 +477,46 @@ impl FrameScene {
             h.update(ov.text.as_bytes());
         }
         *h.finalize().as_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_run_does_not_merge_same_key_quads_across_text_boundary() {
+        let mut list = StrataDrawList::default();
+        let scissor = [0, 0, 200, 200];
+        list.push_solid_rect(UiRect::new(0.0, 0.0, 100.0, 100.0), [1.0, 0.0, 0.0, 1.0], UiBlendMode::Blend, scissor);
+        assert_eq!(list.runs.len(), 1);
+
+        let before_run = list.runs.len();
+        list.text_runs.push(TextDrawRun {
+            before_run,
+            frame_id: 2,
+            rect: UiRect::new(10.0, 10.0, 80.0, 20.0),
+            scissor_rect: scissor,
+            text: "Between".to_owned(),
+            font_key: "default".to_owned(),
+            font_height: 14.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+            shadow_offset: [0.0, 0.0],
+            shadow_color: [0.0, 0.0, 0.0, 0.0],
+            outline: FontOutlineMode::None,
+            monochrome: false,
+            justify_h: "LEFT".to_owned(),
+            justify_v: "MIDDLE".to_owned(),
+            word_wrap: false,
+            inline_icons: Vec::new(),
+        });
+
+        // Second quad has identical blend/scissor/texture key; must NOT merge into run 0 across text.
+        list.push_solid_rect(UiRect::new(20.0, 20.0, 60.0, 60.0), [0.0, 1.0, 0.0, 1.0], UiBlendMode::Blend, scissor);
+        assert_eq!(list.runs.len(), 2);
+        assert_eq!(list.text_runs[0].before_run, 1);
+        assert_eq!(list.runs[0].index_count, 6);
+        assert_eq!(list.runs[1].index_start, 6);
+        assert_eq!(list.runs[1].index_count, 6);
     }
 }

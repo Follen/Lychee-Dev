@@ -15,6 +15,64 @@ pub enum SourceFamily {
     Anniversary,
 }
 
+impl SourceFamily {
+    /// Ordered TOC suffix preferences matching real WoW client behavior for each product family.
+    pub const fn toc_suffixes(self) -> &'static [&'static str] {
+        match self {
+            Self::Mainline => &["_Mainline", "_Standard", ""],
+            Self::Forever => &["_Forever", "_Camelot", "", "_Mainline"],
+            Self::Mists => &["_Mists", "_MOP", "_Classic", ""],
+            Self::WrathTitan => &["_Titan", "_Wrath", "_Classic", ""],
+            Self::Anniversary => &["_Anniversary", "_TBC", "_Classic", ""],
+            Self::ClassicEra => &["_Vanilla", "_Era", "_Classic", ""],
+        }
+    }
+
+    /// `(family, game)` pair matching `## AllowLoadGameType` / `[Family]` / `[Game]` TOC conditionals.
+    pub const fn load_context_family_game(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Mainline => ("Mainline", "Standard"),
+            Self::Forever => ("Mainline", "Camelot"),
+            Self::Mists => ("Classic", "Mists"),
+            Self::WrathTitan => ("Classic", "Wrath"),
+            Self::Anniversary => ("Classic", "TBC"),
+            Self::ClassicEra => ("Classic", "Vanilla"),
+        }
+    }
+
+    pub const fn is_mainline_family(self) -> bool {
+        matches!(self, Self::Mainline | Self::Forever)
+    }
+
+    pub const fn is_classic_family(self) -> bool {
+        !self.is_mainline_family()
+    }
+
+    pub const fn expansion_level(self) -> u32 {
+        match self {
+            Self::Mainline => 11,
+            Self::Forever => 0,
+            Self::Mists => 4,
+            Self::WrathTitan => 2,
+            Self::Anniversary => 1,
+            Self::ClassicEra => 0,
+        }
+    }
+}
+
+/// Blizzard Base UI boot strategy for an emulation session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BlizzardBootMode {
+    /// Full real Game eager non-LoD Blizzard UI set + bootstrap-only subsets (default when `.lycsrc` is mounted).
+    #[default]
+    FullGame,
+    /// Diagnostic dependency closure around core HUD addons.
+    CoreClosure,
+    /// Pure offline engine primitives when `.lycsrc` is absent or explicitly requested.
+    OfflineMinimal,
+}
+
 /// Alignment grade between frozen inputs and real client build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

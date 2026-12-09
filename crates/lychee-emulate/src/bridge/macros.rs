@@ -1,4 +1,4 @@
-// Ported from Osso/wow-ui-sim@1e975edc010e75632ada2db31d5f74c70950dd99 (crates/sim-lua-bridge/src/macros.rs, GPL-3.0-only).
+// Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-lua-bridge/src/macros.rs, GPL-3.0-only).
 //! Macros for ergonomic method and function registration on rilua.
 //!
 //! These macros generate `RustFn`-compatible closures (actually function items)
@@ -93,12 +93,12 @@ macro_rules! define_methods {
         $( $name:literal => |$frame_pat:ident : $frame_ty:ty $(, $arg_pat:ident : $arg_ty:ty)* $(,)?| $(-> $ret_ty:ty)? $body:block ),* $(,)?
     }) => {
         {
-            let __result: ::lychee_lua_vm::LuaResult<()> = (|| {
+            let __result: $crate::bridge::__vm::LuaResult<()> = (|| {
                 $(
                     {
-                        fn __method(state: &mut ::lychee_lua_vm::vm::state::LuaState) -> ::lychee_lua_vm::LuaResult<u32> {
+                        fn __method(state: &mut $crate::bridge::__vm::vm::state::LuaState) -> $crate::bridge::__vm::LuaResult<u32> {
                             let mut __idx: i32 = 2;
-                            $crate::bridge::__lua_bridge_extract_method_args!(state, __idx, $($arg_pat : $arg_ty),*);
+                            $crate::__lua_bridge_extract_method_args!(state, __idx, $($arg_pat : $arg_ty),*);
                             let _ = __idx;
 
                             let __result = $crate::bridge::run_method_body::<$frame_ty, _, _>(
@@ -129,7 +129,7 @@ macro_rules! __lua_bridge_extract_args {
     ($state:expr, $idx:ident, $arg_pat:ident : $arg_ty:ty $(, $rest_pat:ident : $rest_ty:ty)* $(,)?) => {
         let $arg_pat: $arg_ty = <$arg_ty as $crate::bridge::FromStack>::from_stack($state, $idx)?;
         $idx += 1;
-        $crate::bridge::__lua_bridge_extract_args!($state, $idx, $($rest_pat : $rest_ty),*);
+        $crate::__lua_bridge_extract_args!($state, $idx, $($rest_pat : $rest_ty),*);
     };
 }
 
@@ -140,7 +140,7 @@ macro_rules! __lua_bridge_extract_method_args {
     ($state:expr, $idx:ident, $arg_pat:ident : $arg_ty:ty $(, $rest_pat:ident : $rest_ty:ty)* $(,)?) => {
         let $arg_pat: $arg_ty = <$arg_ty as $crate::bridge::FromStack>::from_stack($state, $idx)?;
         $idx += 1;
-        $crate::bridge::__lua_bridge_extract_method_args!($state, $idx, $($rest_pat : $rest_ty),*);
+        $crate::__lua_bridge_extract_method_args!($state, $idx, $($rest_pat : $rest_ty),*);
     };
 }
 
@@ -154,24 +154,24 @@ macro_rules! __lua_bridge_define_function_entries {
         Ok(())
     };
     ($state:expr, $table:expr, $name:literal => || $(-> $ret_ty:ty)? $body:block $(, $($rest:tt)*)?) => {{
-        fn __func(state: &mut ::lychee_lua_vm::vm::state::LuaState) -> ::lychee_lua_vm::LuaResult<u32> {
-            let __result: ::lychee_lua_vm::LuaResult<_> = $body;
+        fn __func(state: &mut $crate::bridge::__vm::vm::state::LuaState) -> $crate::bridge::__vm::LuaResult<u32> {
+            let __result: $crate::bridge::__vm::LuaResult<_> = $body;
             $crate::bridge::push_lua_result(state, __result)
         }
         $crate::bridge::table_set_rust_fn_static($state, $table, $name, __func)?;
-        $crate::bridge::__lua_bridge_define_function_entries!($state, $table $(, $($rest)*)?)
+        $crate::__lua_bridge_define_function_entries!($state, $table $(, $($rest)*)?)
     }};
     ($state:expr, $table:expr, $name:literal => |$first_pat:ident : $first_ty:ty $(, $arg_pat:ident : $arg_ty:ty)* $(,)?| $(-> $ret_ty:ty)? $body:block $(, $($rest:tt)*)?) => {{
-        fn __func(state: &mut ::lychee_lua_vm::vm::state::LuaState) -> ::lychee_lua_vm::LuaResult<u32> {
+        fn __func(state: &mut $crate::bridge::__vm::vm::state::LuaState) -> $crate::bridge::__vm::LuaResult<u32> {
             let mut __idx: i32 = 1;
-            $crate::bridge::__lua_bridge_extract_args!(state, __idx, $first_pat : $first_ty $(, $arg_pat : $arg_ty)*);
+            $crate::__lua_bridge_extract_args!(state, __idx, $first_pat : $first_ty $(, $arg_pat : $arg_ty)*);
             let _ = __idx;
 
-            let __result: ::lychee_lua_vm::LuaResult<_> = $body;
+            let __result: $crate::bridge::__vm::LuaResult<_> = $body;
             $crate::bridge::push_lua_result(state, __result)
         }
         $crate::bridge::table_set_rust_fn_static($state, $table, $name, __func)?;
-        $crate::bridge::__lua_bridge_define_function_entries!($state, $table $(, $($rest)*)?)
+        $crate::__lua_bridge_define_function_entries!($state, $table $(, $($rest)*)?)
     }};
 }
 
@@ -185,8 +185,8 @@ macro_rules! __lua_bridge_define_function_entries {
 macro_rules! define_functions {
     ($state:expr, $table:expr, { $($entries:tt)* }) => {
         {
-            let __result: ::lychee_lua_vm::LuaResult<()> = (|| {
-                $crate::bridge::__lua_bridge_define_function_entries!($state, $table, $($entries)*)
+            let __result: $crate::bridge::__vm::LuaResult<()> = (|| {
+                $crate::__lua_bridge_define_function_entries!($state, $table, $($entries)*)
             })();
             __result
         }

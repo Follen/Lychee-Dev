@@ -1,40 +1,30 @@
-// Ported from Osso/wow-ui-sim@1e975edc010e75632ada2db31d5f74c70950dd99 (crates/sim-xml/src/animation_templates.rs, GPL-3.0-only).
+// Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-xml/src/animation_templates.rs, GPL-3.0-only).
 //! Virtual animation definitions, separate from widget and animation-group templates.
-use std::cell::RefCell;
+use super::{AnimationXml, XmlTemplateStore};
 use std::collections::HashMap;
 
-use super::AnimationXml;
+impl XmlTemplateStore {
+    pub fn register_animation_template(&mut self, name: &str, animation: AnimationXml) {
+        self.animations.insert(name.to_owned(), animation);
+    }
 
-thread_local! {
-    static ANIMATION_TEMPLATES: RefCell<HashMap<String, AnimationXml>> = RefCell::new(HashMap::new());
-}
+    pub fn get_animation_template(&self, name: &str) -> Option<&AnimationXml> {
+        self.animations.get(name)
+    }
 
-pub fn register_animation_template(name: &str, animation: AnimationXml) {
-    ANIMATION_TEMPLATES.with(|templates| {
-        templates.borrow_mut().insert(name.to_owned(), animation);
-    });
-}
-
-pub(super) fn clear_animation_templates() {
-    ANIMATION_TEMPLATES.with(|templates| templates.borrow_mut().clear());
-}
-
-/// Resolve parents before children, retaining explicit left-to-right inheritance order.
-/// Unknown names and recursion are rejected before the factory allocates an instance.
-pub fn resolve_animation_templates(inherits: &str) -> Result<Vec<AnimationXml>, String> {
-    let mut chain = Vec::new();
-    let mut visiting = Vec::new();
-    ANIMATION_TEMPLATES.with(|templates| {
-        let templates = templates.borrow();
+    /// Resolve parents before children, rejecting missing or cyclic definitions.
+    pub fn resolve_animation_templates(&self, inherits: &str) -> Result<Vec<AnimationXml>, String> {
+        let mut chain = Vec::new();
+        let mut visiting = Vec::new();
         for name in inherits
             .split(',')
             .map(str::trim)
             .filter(|name| !name.is_empty())
         {
-            append_template(name, &templates, &mut visiting, &mut chain)?;
+            append_template(name, &self.animations, &mut visiting, &mut chain)?;
         }
         Ok(chain)
-    })
+    }
 }
 
 fn append_template(

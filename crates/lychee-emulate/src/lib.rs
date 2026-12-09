@@ -47,14 +47,18 @@ pub mod xml;
 pub use input::{HostInputEvent, MouseButton, hit_test_regions};
 pub use layout::{Anchor, AnchorPoint, ComputedFrame, DrawLayer, FrameNode, FrameStrata, WowRect};
 pub use ports::{
-    ApiCatalogOverlay, AtlasEntry, CVarMetaRecord, DataLookup, DataProvenance, DataProvider,
-    FallbackTextMeasurer, NullDataProvider, SourceLayer, SourceOrigin, TextMeasureRequest,
-    TextMeasurer, TextMetrics,
+    ApiCatalogOverlay, AtlasEntry, AtlasSliceRecord, BytecodeCachePolicy, CVarMetaRecord,
+    DataLookup, DataProvenance, DataProvider, FallbackIntlProvider, FallbackTextMeasurer,
+    IntlProvider, NullDataProvider, SourceLayer, SourceOrigin, SourceReadError,
+    TextMeasureRequest, TextMeasurer, TextMetrics,
 };
-pub use profile::{AlignmentLevel, ApiCapabilitySet, RuntimeProfile, SourceFamily};
+pub use profile::{
+    AlignmentLevel, ApiCapabilitySet, BlizzardBootMode, RuntimeProfile, SourceFamily,
+};
 pub use scene::{
-    DrawRun, FontOutlineMode, FrameScene, HitRegion, StrataDrawList, TexAddressMode, TextDrawRun,
-    UiBlendMode, UiPoint, UiRect, UiSize, UiVertex, Unsupported3dRegion, vertex_flags,
+    DrawRun, FontOutlineMode, FrameScene, HitRegion, SceneInlineIcon, StrataDrawList,
+    TexAddressMode, TextDrawRun, UiBlendMode, UiPoint, UiRect, UiSize, UiVertex,
+    Unsupported3dRegion, vertex_flags,
 };
 pub use session::{
     ApplyReceipt, EmulateSession, EventRecord, FrameSummary, LoadedAddonReport, SessionConfig,
