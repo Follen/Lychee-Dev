@@ -119,6 +119,12 @@ impl EventQueue {
 /// Script handlers that can be attached to widgets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScriptHandler {
+    OnPause,
+    OnTooltipAddMoney,
+    OnTooltipSetQuest,
+    PreClick,
+    PostClick,
+
     OnEvent,
     OnUpdate,
     OnShow,
@@ -219,6 +225,11 @@ impl ScriptHandler {
 }
 
 const SCRIPT_HANDLERS_BY_NAME: &[(&'static str, ScriptHandler)] = &[
+    ("OnPause", ScriptHandler::OnPause),
+    ("OnTooltipAddMoney", ScriptHandler::OnTooltipAddMoney),
+    ("OnTooltipSetQuest", ScriptHandler::OnTooltipSetQuest),
+    ("PreClick", ScriptHandler::PreClick),
+    ("PostClick", ScriptHandler::PostClick),
     ("OnEvent", ScriptHandler::OnEvent),
     ("OnUpdate", ScriptHandler::OnUpdate),
     ("OnShow", ScriptHandler::OnShow),

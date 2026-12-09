@@ -59,6 +59,12 @@ impl IntoStack for bool {
 // f64
 // ---------------------------------------------------------------------------
 
+impl IntoStack for f32 {
+    fn into_stack(self, state: &mut LuaState) -> LuaResult<u32> {
+        f64::from(self).into_stack(state)
+    }
+}
+
 impl IntoStack for f64 {
     fn into_stack(self, state: &mut LuaState) -> LuaResult<u32> {
         state.push(Val::Num(self));

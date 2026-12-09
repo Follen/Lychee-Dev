@@ -1,0 +1,466 @@
+// Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/mod.rs, GPL-3.0-only).
+use super::{methods::*, sim, sim_mut};
+use crate::{
+    bridge::{self, FromStack, stack_val},
+    event::{Event, EventArg, ScriptHandler},
+    widget::{AnchorPoint, Frame, WidgetType},
+};
+use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, RustFn, Val, runtime_error, vm::state::LuaState};
+mod attributes;
+mod native;
+mod ordering;
+mod properties;
+pub(crate) fn id(state: &LuaState, value: Val) -> LuaResult<u64> {
+    let Val::Table(t) = value else {
+        return Err(runtime_error("expected frame"));
+    };
+    let identity = state
+        .gc
+        .tables
+        .get(t)
+        .and_then(|t| match t.get_int(0) {
+            Val::Userdata(r) => state
+                .gc
+                .userdata
+                .get(r)?
+                .downcast_ref::<bridge::FrameIdentity>(),
+            _ => None,
+        })
+        .ok_or_else(|| runtime_error("expected frame-backed table"))?;
+    Ok(pack_id(identity.index, identity.generation))
+}
+pub(crate) fn reference(state: &mut LuaState, id: u64) -> Val {
+    match registry_get(state, "frame.objects") {
+        Val::Table(t) => table_get_num(state, t, id as f64),
+        _ => Val::Nil,
+    }
+}
+pub(crate) fn allocate(
+    state: &mut LuaState,
+    kind: &str,
+    name: Option<String>,
+    parent: Option<u64>,
+) -> LuaResult<(u64, Val)> {
+    use super::animation::{AnimGroupState, AnimState, AnimationType};
+    if name
+        .as_deref()
+        .is_some_and(|n| matches!(n, "_G" | "A_Admin" | "secretwrap" | "secretunwrap"))
+    {
+        return Err(runtime_error("reserved widget name"));
+    }
+    let anim_type = AnimationType::parse(kind);
+    let is_animation = kind == "Animation" || anim_type != AnimationType::Animation;
+    if kind == "AnimationGroup" && parent.is_none() {
+        return Err(runtime_error("animation group requires owner"));
+    }
+    if is_animation
+        && !parent.is_some_and(|p| sim(state).is_ok_and(|s| s.animation_groups.contains_key(&p)))
+    {
+        return Err(runtime_error("animation requires animation group"));
+    }
+    let widget = match kind {
+        _ if is_animation => WidgetType::Frame,
+        "WorldFrame" => WidgetType::WorldFrame,
+        "MaskTexture" => WidgetType::Texture,
+        "AnimationGroup" | "Animation" | "Alpha" | "Scale" | "Rotation" | "Translation"
+        | "Path" | "LineScale" | "VertexColor" | "Font" | "FontFamily" => WidgetType::Frame,
+        "ControlPoint" => WidgetType::Frame,
+        _ => WidgetType::from_str(kind)
+            .or_else(|| {
+                crate::xml::widget_type_for_profile(kind, &sim(state).ok()?.profile)
+                    .and_then(|(base, _)| WidgetType::from_str(base))
+            })
+            .ok_or_else(|| runtime_error(format!("unknown widget type {kind}")))?,
+    };
+    if kind == "ControlPoint"
+        && !parent.is_some_and(|p| {
+            sim(state).is_ok_and(|s| {
+                s.anim_frame_to_anim.get(&p).is_some_and(|(g, i)| {
+                    s.animation_groups[g].animations[*i].anim_type == AnimationType::Path
+                })
+            })
+        })
+    {
+        return Err(runtime_error("control point requires a path"));
+    }
+    let mut frame = Frame::new(widget, name.clone(), parent);
+    frame.object_type_name = Some(kind.into());
+    let index = sim_mut(state)?.widgets.register(frame);
+    if let Some(p) = parent {
+        let mut s = sim_mut(state)?;
+        if kind == "ControlPoint" {
+            let (g, i) = s.anim_frame_to_anim[&p];
+            let points = &mut s.animation_groups.get_mut(&g).unwrap().animations[i].control_points;
+            points.push(super::animation::ControlPointState {
+                frame_id: index,
+                order: 1,
+                offset: [0.; 2],
+            });
+        }
+        if kind == "AnimationGroup" {
+            let mut group = AnimGroupState::new(p);
+            group.frame_id = Some(index);
+            group.name = name.clone();
+            s.animation_groups.insert(index, group);
+            s.anim_frame_to_group.insert(index, index);
+        }
+        if is_animation {
+            let group = s.animation_groups.get_mut(&p).unwrap();
+            let i = group.animations.len();
+            let mut anim = AnimState::new(anim_type);
+            anim.name = name.clone();
+            group.animations.push(anim);
+            s.anim_frame_to_anim.insert(index, (p, i));
+        }
+    }
+    let (lo, hi) = unpack_id(index);
+    let t = bridge::create_frame_table(state, lo, hi);
+    let value = Val::Table(t);
+    let objects = registry_table_or_create(state, "frame.objects");
+    if let Val::Table(objects) = objects {
+        table_set_num(state, objects, index as f64, value);
+    }
+    let metas = registry_get(state, "frame.metatables");
+    let mut meta = table_get(state, metas, kind);
+    if meta.is_nil() {
+        meta = table_get(state, metas, widget.as_str());
+    }
+    if meta.is_nil() {
+        meta = table_get_static(state, metas, "Frame");
+    }
+    if let Val::Table(mt) = meta {
+        state.gc.tables.get_mut(t).unwrap().set_metatable(Some(mt));
+        state.gc.barrier_back(t);
+    }
+    if let Some(name) = name {
+        state.set_global_val(&name, value)?;
+    }
+    Ok((index, value))
+}
+pub(crate) fn create(state: &mut LuaState) -> LuaResult<u32> {
+    let kind = String::from_stack(state, 1)?;
+    let mut name = Option::<String>::from_stack(state, 2)?;
+    let p = stack_val(state, 3);
+    let parent = if p.is_nil() {
+        None
+    } else {
+        Some(id(state, p)?)
+    };
+    if let (Some(n), Some(p)) = (&mut name, parent) {
+        let sim = sim(state)?;
+        *n = n.replace(
+            "$parent",
+            sim.widgets
+                .get(p)
+                .and_then(|f| f.name.as_deref())
+                .unwrap_or(""),
+        );
+    }
+    let inherits = Option::<String>::from_stack(state, 4)?;
+    let frame =
+        crate::loader::template::construct(state, &kind, name, parent, inherits.as_deref(), None)?;
+    state.push(frame);
+    Ok(1)
+}
+pub(crate) fn fire(state: &mut LuaState, index: u64, script: &str, args: &[Val]) -> LuaResult<()> {
+    let Some(handler) = ScriptHandler::from_str(script) else {
+        return Ok(());
+    };
+    if sim(state)?
+        .widgets
+        .get(index)
+        .is_some_and(|f| f.forbidden || f.full_lockdown)
+        && !lychee_lua_vm::api::state_is_secure(state)
+    {
+        return Ok(());
+    }
+    let key = sim(state)?.scripts.get(index, handler);
+    if let Some(key) = key {
+        let Val::Table(t) = registry_get(state, "frame.scripts") else {
+            return Ok(());
+        };
+        let callback = table_get_num(state, t, key as f64);
+        let mut values = vec![reference(state, index)];
+        values.extend_from_slice(args);
+        call_function_state(state, callback, &values)?;
+    }
+    Ok(())
+}
+pub(crate) fn event(state: &mut LuaState, name: &str, args: &[Val]) -> LuaResult<()> {
+    let event = Event {
+        name: name.into(),
+        args: args
+            .iter()
+            .map(|v| match *v {
+                Val::Bool(b) => EventArg::Boolean(b),
+                Val::Num(n) => EventArg::Number(n),
+                Val::Str(_) => EventArg::String(val_to_string(state, *v).unwrap_or_default()),
+                _ => EventArg::Nil,
+            })
+            .collect(),
+    };
+    let listeners = event.listeners(&sim(state)?.widgets);
+    let mut values = vec![create_string(state, name)];
+    values.extend_from_slice(args);
+    for index in listeners {
+        let has_handler = {
+            let sim = sim(state)?;
+            event
+                .handler_for(index, &sim.widgets, &sim.scripts)
+                .is_some()
+        };
+        if has_handler {
+            fire(state, index, "OnEvent", &values)?;
+        }
+    }
+    Ok(())
+}
+fn set_script(state: &mut LuaState) -> LuaResult<u32> {
+    let index = super::methods::frame_id_from_stack(state, 1)?;
+    let script = String::from_stack(state, 2)?;
+    let handler = ScriptHandler::from_str(&script)
+        .ok_or_else(|| runtime_error(format!("unknown script {script}")))?;
+    let fun = stack_val(state, 3);
+    if !matches!(fun, Val::Function(_) | Val::Nil) {
+        return Err(runtime_error("expected script function"));
+    }
+    let key = {
+        let mut sim = sim_mut(state)?;
+        if let Some(key) = sim.scripts.get(index, handler) {
+            if fun.is_nil() {
+                sim.scripts.remove(index, handler);
+            }
+            key
+        } else if fun.is_nil() {
+            return Ok(0);
+        } else {
+            let key = sim.next_script;
+            sim.next_script += 1;
+            sim.scripts.set(index, handler, key);
+            key
+        }
+    };
+    if let Val::Table(t) = registry_table_or_create(state, "frame.scripts") {
+        table_set_num(state, t, key as f64, fun);
+    }
+    Ok(0)
+}
+fn reg_event(state: &mut LuaState) -> LuaResult<u32> {
+    let index = super::methods::frame_id_from_stack(state, 1)?;
+    let op = String::from_stack(state, 2)?;
+    let name = Option::<String>::from_stack(state, 3)?.unwrap_or_default();
+    let units: Vec<_> = (4..=(state.top - state.base) as i32)
+        .map(|i| String::from_stack(state, i))
+        .collect::<LuaResult<_>>()?;
+    let mut s = sim_mut(state)?;
+    let result = match op.as_str() {
+        "callback" => {
+            if !crate::event::is_callback_event(&name) {
+                return Err(runtime_error("unknown callback event"));
+            }
+            s.widgets.register_event_listener(index, &name);
+            !crate::event::is_restricted_event(&name)
+        }
+        "all" => {
+            s.widgets.register_all_event_listener(index);
+            true
+        }
+        "none" => {
+            s.widgets.unregister_all_event_listeners(index);
+            true
+        }
+        "remove" => s.widgets.unregister_event_listener(index, &name),
+        "query" => s
+            .widgets
+            .get(index)
+            .is_some_and(|f| f.is_registered_for_event(&name)),
+        _ if !crate::event::is_registerable_event(&name, &s.profile) => {
+            return Err(runtime_error(format!("unknown event {name}")));
+        }
+        "unit" => {
+            s.widgets
+                .register_unit_event_listener(index, &name, units)
+                .0
+        }
+        _ if crate::event::is_restricted_event(&name) => false,
+        _ => s.widgets.register_event_listener(index, &name),
+    };
+    drop(s);
+    state.push(Val::Bool(result));
+    Ok(1)
+}
+fn children(state: &mut LuaState) -> LuaResult<u32> {
+    let index = super::methods::frame_id_from_stack(state, 1)?;
+    let regions = bool::from_stack(state, 2)?;
+    let ids = {
+        let sim = sim(state)?;
+        sim.widgets
+            .get(index)
+            .unwrap()
+            .children
+            .iter()
+            .copied()
+            .filter(|c| {
+                sim.widgets.get(*c).is_some_and(|f| {
+                    matches!(
+                        f.widget_type,
+                        WidgetType::Texture | WidgetType::Line | WidgetType::FontString
+                    ) == regions
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    for c in &ids {
+        let child = reference(state, *c);
+        state.push(child);
+    }
+    Ok(ids.len() as u32)
+}
+fn rect(state: &mut LuaState) -> LuaResult<u32> {
+    let index = super::methods::frame_id_from_stack(state, 1)?;
+    native::secret_origin::require_geometry_readable(state, index)?;
+    let sim = sim(state)?;
+    let viewport = sim.viewport;
+    let r =
+        crate::layout_v2::compute_frame_rect(&sim.widgets, index, viewport.width, viewport.height);
+    let scale = sim
+        .widgets
+        .get(index)
+        .unwrap()
+        .effective_scale
+        .max(f32::EPSILON);
+    drop(sim);
+    for v in [r.x, viewport.height - r.y - r.height, r.width, r.height] {
+        state.push(Val::Num((v / scale).into()));
+    }
+    Ok(4)
+}
+fn anchor(state: &mut LuaState) -> LuaResult<u32> {
+    let index = super::methods::frame_id_from_stack(state, 1)?;
+    let point = Option::<String>::from_stack(state, 2)?;
+    let mut s = sim_mut(state)?;
+    if let Some(point) = point {
+        let point = AnchorPoint::from_str(&point).ok_or_else(|| runtime_error("invalid anchor"))?;
+        let target = match stack_val(state, 3) {
+            Val::Nil => None,
+            Val::Table(t) => Some(id(state, Val::Table(t))?),
+            v => val_to_string(state, v).and_then(|n| s.widgets.get_id_by_name(&n)),
+        };
+        let other = Option::<String>::from_stack(state, 4)?
+            .as_deref()
+            .and_then(AnchorPoint::from_str)
+            .unwrap_or(point);
+        let x = Option::<f64>::from_stack(state, 5)?.unwrap_or(0.) as f32;
+        let y = Option::<f64>::from_stack(state, 6)?.unwrap_or(0.) as f32;
+        if s.widgets.get(index).is_some_and(|f| f.is_protected)
+            && target.is_some_and(|t| s.widgets.anchor_chain_reaches_region(t))
+        {
+            return Err(runtime_error("protected frame cannot anchor to region"));
+        }
+        if target.is_some_and(|t| s.widgets.would_create_anchor_cycle(index, t)) {
+            return Err(runtime_error("anchor cycle"));
+        }
+        s.widgets.get_mut_for_anchor_edit(index).unwrap().set_point(
+            point,
+            target.map(|v| v as usize),
+            other,
+            x,
+            y,
+        );
+    } else {
+        s.widgets
+            .get_mut_for_anchor_edit(index)
+            .unwrap()
+            .clear_all_points();
+    }
+    s.widgets.mark_anchor_rect_dirty(index);
+    Ok(0)
+}
+fn parent(state: &mut LuaState) -> LuaResult<u32> {
+    let index = super::methods::frame_id_from_stack(state, 1)?;
+    if state.top - state.base > 1 {
+        let p = stack_val(state, 2);
+        if p.is_nil() {
+            sim_mut(state)?.widgets.detach_child(index);
+        } else {
+            let pid = id(state, p)?;
+            sim_mut(state)?.widgets.add_child(pid, index);
+        }
+    }
+    let pid = sim(state)?.widgets.get(index).and_then(|f| f.parent_id);
+    let value = pid.map_or(Val::Nil, |p| reference(state, p));
+    state.push(value);
+    Ok(1)
+}
+fn attachment(state: &mut LuaState) -> LuaResult<u32> {
+    let owner = id(state, stack_val(state, 1))?;
+    let key = String::from_stack(state, 2)?;
+    let v = stack_val(state, 3);
+    if state.top - state.base == 2 {
+        let child = sim(state)?
+            .widgets
+            .get(owner)
+            .and_then(|f| f.children_keys.get(&key).copied());
+        let result = child.map_or(Val::Nil, |c| reference(state, c));
+        state.push(result);
+        return Ok(1);
+    }
+    let child = if v.is_nil() {
+        None
+    } else {
+        Some(id(state, v)?)
+    };
+    let mut s = sim_mut(state)?;
+    let f = s
+        .widgets
+        .get_mut(owner)
+        .ok_or_else(|| runtime_error("missing attachment owner"))?;
+    match key.as_str() {
+        "TooltipOwner" => f.tooltip_owner_id = child,
+        "ScrollChild" => f.scroll_child_id = child,
+        "StatusBarTexture" => f.statusbar_bar_id = child,
+        _ => {}
+    }
+    if key == "TooltipOwner" {
+        s.tooltips.entry(owner).or_default().owner_id = child;
+        return Ok(0);
+    }
+    if key != "TooltipOwner" {
+        if let Some(c) = child {
+            f.children_keys.insert(key.clone(), c);
+            s.widgets.add_child(owner, c);
+        } else {
+            f.children_keys.remove(&key);
+        }
+    }
+    Ok(0)
+}
+pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
+    let host = lua.create_table();
+    for (name, fun) in [
+        ("attribute", attributes::method as RustFn),
+        ("html", super::simple_html::method as RustFn),
+        ("tooltip", super::tooltip::method as RustFn),
+        ("attach", attachment as RustFn),
+        ("animation", super::animation_runtime::method as RustFn),
+        ("native", native::register as RustFn),
+        ("create", create as RustFn),
+        ("bind", set_script),
+        ("events", reg_event),
+        ("children", children),
+        ("rect", rect),
+        ("anchor", anchor),
+        ("parent", parent),
+        ("property", properties::property),
+        ("point", properties::get_point),
+        ("visible", properties::visibility),
+        ("guard", properties::guard),
+    ] {
+        bridge::table_set_rust_fn(lua.state_mut(), host.gc_ref(), name, fun)?;
+    }
+    let boot = lua.load_bytes(include_bytes!("frame.lua"), "@engine/frame.lua")?;
+    let result = lua.call_function(&boot, &[Val::Table(host.gc_ref())])?;
+    registry_set(lua.state_mut(), "frame.metatables", result[0]);
+    registry_set(lua.state_mut(), "frame.xml", result[1]);
+    Ok(())
+}

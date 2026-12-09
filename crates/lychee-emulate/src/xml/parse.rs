@@ -97,7 +97,7 @@ fn record_binding_event(
     }
 }
 
-fn preprocess_xml(xml: &str) -> Result<String, quick_xml::DeError> {
+pub(crate) fn preprocess_xml(xml: &str) -> Result<String, quick_xml::DeError> {
     let contents = strip_packager_xml_comments(xml);
     let contents = strip_regular_xml_comments(&contents);
     let fixed = strip_duplicate_self_closing(&contents, "Size")?;

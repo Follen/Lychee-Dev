@@ -3,22 +3,11 @@
 //! Incorporates adapted core modules from `Osso/wow-ui-sim`
 //! (`1e975edc010e75632ada2db31d5f74c70950dd99`, GPL-3.0-only) backed by
 //! `lychee-lua-vm` (`Osso/rilua@dfb33a0d`, MIT OR Apache-2.0).
+//! The generation-owned engine also adapts Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (GPL-3.0-only).
 
-#[allow(
-    clippy::all,
-    dead_code,
-    unused_imports,
-    unused_variables,
-    unreachable_pub
-)]
+#[allow(clippy::all, unused_imports, unused_variables, unreachable_pub)]
 pub mod bridge;
-#[allow(
-    clippy::all,
-    dead_code,
-    unused_imports,
-    unused_variables,
-    unreachable_pub
-)]
+#[allow(clippy::all, unused_imports, unused_variables, unreachable_pub)]
 pub mod event;
 pub mod input;
 pub mod layout;
@@ -26,22 +15,10 @@ pub mod ports;
 pub mod profile;
 pub mod scene;
 pub mod session;
-#[allow(
-    clippy::all,
-    dead_code,
-    unused_imports,
-    unused_variables,
-    unreachable_pub
-)]
+#[allow(clippy::all, unused_imports, unused_variables, unreachable_pub)]
 pub mod widget;
 pub mod world;
-#[allow(
-    clippy::all,
-    dead_code,
-    unused_imports,
-    unused_variables,
-    unreachable_pub
-)]
+#[allow(clippy::all, unused_imports, unused_variables, unreachable_pub)]
 pub mod xml;
 
 pub use input::{HostInputEvent, MouseButton, hit_test_regions};
@@ -49,8 +26,8 @@ pub use layout::{Anchor, AnchorPoint, ComputedFrame, DrawLayer, FrameNode, Frame
 pub use ports::{
     ApiCatalogOverlay, AtlasEntry, AtlasSliceRecord, BytecodeCachePolicy, CVarMetaRecord,
     DataLookup, DataProvenance, DataProvider, FallbackIntlProvider, FallbackTextMeasurer,
-    IntlProvider, NullDataProvider, SourceLayer, SourceOrigin, SourceReadError,
-    TextMeasureRequest, TextMeasurer, TextMetrics,
+    IntlProvider, ItemTooltipQuery, ItemTooltipRecord, NullDataProvider, SourceLayer, SourceOrigin,
+    SourceReadError, TextMeasureRequest, TextMeasurer, TextMetrics,
 };
 pub use profile::{
     AlignmentLevel, ApiCapabilitySet, BlizzardBootMode, RuntimeProfile, SourceFamily,
@@ -67,3 +44,12 @@ pub use session::{
 pub use world::{
     AdminAction, ApiStubRule, AuraRecord, CoverageSummary, ManualClock, UnitRecord, WorldState,
 };
+
+pub mod cvars;
+pub mod layout_v2;
+pub mod loader;
+pub mod lua_api;
+pub mod saved_vars;
+pub mod startup;
+pub mod toc;
+pub use lua_api::{SimState, WowLuaEnv};

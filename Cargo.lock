@@ -2654,6 +2654,7 @@ dependencies = [
  "blake3",
  "lychee-core",
  "lychee-lua-vm",
+ "lychee-source",
  "lychee-wow-lua",
  "quick-xml",
  "regex",

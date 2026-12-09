@@ -1,8 +1,8 @@
 // Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-widget/src/lib.rs, GPL-3.0-only).
 //! Profile-neutral widget types, identities and geometry.
 pub mod atlas;
-mod clamp_geometry;
-mod editbox;
+pub(crate) mod clamp_geometry;
+pub(crate) mod editbox;
 mod editbox_history;
 mod frame;
 mod frame_size;
@@ -50,11 +50,4 @@ impl BlendMode {
     }
 }
 
-/// Computed layout position for a frame.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct LayoutRect {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
+pub type LayoutRect = crate::UiRect;

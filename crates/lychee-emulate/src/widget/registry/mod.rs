@@ -33,7 +33,7 @@ pub struct RenderDirtyBatch {
 pub struct WidgetRegistry {
     last_widget_id: u64,
     last_region_order: u64,
-    retail_clamp: bool,
+    pub(crate) retail_clamp: bool,
     layout_pixel_scale: pixel_scale::LayoutPixelScale,
     /// Widgets by ID.
     pub(super) widgets: HashMap<u64, Frame>,
@@ -451,6 +451,22 @@ impl WidgetRegistry {
         }
         self.propagate_effective_alpha(child_id, parent_eff_alpha);
         self.propagate_effective_scale(child_id, parent_eff_scale);
+    }
+
+    pub fn detach_child(&mut self, id: u64) {
+        if let Some(old) = self.get(id).and_then(|f| f.parent_id) {
+            self.child_links.remove(&(old, id));
+            if let Some(frame) = self.get_mut(old) {
+                frame.children.retain(|v| *v != id);
+                frame.children_keys.retain(|_, v| *v != id);
+            }
+            if let Some(frame) = self.get_mut(id) {
+                frame.parent_id = None;
+            }
+            self.propagate_effective_scale(id, 1.);
+            self.propagate_effective_alpha(id, 1.);
+            self.mark_rect_dirty(id);
+        }
     }
 
     fn reparent_child_if_needed(&mut self, parent_id: u64, child_id: u64) {

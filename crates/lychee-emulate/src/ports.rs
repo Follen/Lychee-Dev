@@ -121,6 +121,22 @@ pub struct CVarMetaRecord {
     pub provenance: DataProvenance,
 }
 
+/// Public item-related tooltip records available from an attached data projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemTooltipQuery {
+    Item(u32),
+    Toy(u32),
+    Heirloom(u32),
+    TradeSkill { recipe: u32, reagent: Option<u32> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemTooltipRecord {
+    pub name: String,
+    pub link: Option<String>,
+    pub lines: Vec<(String, Option<String>)>,
+}
+
 /// Narrow data query port implemented by local `lychee-data` projections or test fixtures.
 pub trait DataProvider: Send + Sync {
     fn global_string(&self, key: &str) -> DataLookup<Arc<str>>;
@@ -134,6 +150,11 @@ pub trait DataProvider: Send + Sync {
     fn atlas_slice(&self, _name: &str) -> DataLookup<AtlasSliceRecord> {
         DataLookup::Unavailable {
             reason: "UiTextureAtlasElementSliceData projection not attached".to_owned(),
+        }
+    }
+    fn item_tooltip(&self, _query: ItemTooltipQuery) -> DataLookup<ItemTooltipRecord> {
+        DataLookup::Unavailable {
+            reason: "item tooltip projection not attached".to_owned(),
         }
     }
     fn spell_name(&self, spell_id: u32) -> DataLookup<Arc<str>>;
@@ -257,7 +278,11 @@ impl TextMeasurer for FallbackTextMeasurer {
         for raw_line in req.text.split('\n') {
             let mut line_w = 0.0f32;
             for ch in raw_line.chars() {
-                let advance = if ch.is_ascii() { char_w } else { req.font_height };
+                let advance = if ch.is_ascii() {
+                    char_w
+                } else {
+                    req.font_height
+                };
                 if let Some(limit) = req.max_width
                     && req.word_wrap
                     && line_w > 0.0

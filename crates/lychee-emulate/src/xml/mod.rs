@@ -13,6 +13,7 @@ mod types_frame_data;
 mod types_support;
 
 // Re-export all public types and functions
+pub(crate) use parse::preprocess_xml;
 pub use parse::{XmlLoadError, parse_xml, parse_xml_file};
 pub use template::{TemplateEntry, TemplateInfo, TemplateKeyValueInfo, XmlTemplateStore};
 pub use types::{FrameChildElement, FrameXml, ScopedModifierXml, UiXml, XmlElement};
