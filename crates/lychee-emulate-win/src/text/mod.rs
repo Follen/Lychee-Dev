@@ -46,7 +46,7 @@ struct TextCacheKey {
 
 impl TextCacheKey {
     fn from_run(run: &TextDrawRun) -> Option<Self> {
-        if !run.inline_icons.is_empty() {
+        if !run.inline_icons.is_empty() || !run.color_spans.is_empty() {
             return None;
         }
         Some(Self {
@@ -95,6 +95,7 @@ pub struct TextMetrics {
 pub struct GlyphAtlas {
     pub size: [u32; 2],
     pub coverage: Vec<u8>,
+    pub rgba: Option<Vec<u8>>,
     pub stroke: Option<Vec<u8>>,
     pub offset: [f32; 2],
     pub icons: Vec<(InlineIcon, [f32; 2])>,
@@ -390,6 +391,26 @@ impl TextEngine {
                     .target
                     .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             }
+            let brush_color = |[r, g, b, a]: [f32; 4]| D2D1_COLOR_F { r, g, b, a };
+            let foreground = if run.color_spans.is_empty() {
+                surface.brush.clone()
+            } else {
+                for span in &run.color_spans {
+                    let tint = surface
+                        .target
+                        .CreateSolidColorBrush(&brush_color(span.color), None)?;
+                    layout.SetDrawingEffect(
+                        &tint,
+                        DWRITE_TEXT_RANGE {
+                            startPosition: span.start,
+                            length: span.length,
+                        },
+                    )?;
+                }
+                surface
+                    .target
+                    .CreateSolidColorBrush(&brush_color(run.color), None)?
+            };
             surface.target.BeginDraw();
             surface.target.PushAxisAlignedClip(
                 &D2D_RECT_F {
@@ -404,7 +425,7 @@ impl TextEngine {
             surface.target.DrawTextLayout(
                 D2D_POINT_2F { x, y },
                 &layout,
-                &surface.brush,
+                &foreground,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
             surface.target.PopAxisAlignedClip();
@@ -431,6 +452,16 @@ impl TextEngine {
             }
             Ok(GlyphAtlas {
                 size: [width, height],
+                rgba: (!run.color_spans.is_empty()).then(|| {
+                    bgra.as_chunks::<4>().0.iter()
+                        .flat_map(|p| {
+                            let straight = |c: u8| {
+                                ((u32::from(c) * 255) / u32::from(p[3].max(1))).min(255) as u8
+                            };
+                            [straight(p[2]), straight(p[1]), straight(p[0]), p[3]]
+                        })
+                        .collect()
+                }),
                 coverage,
                 stroke,
                 offset: [-x, -y],
@@ -488,10 +519,11 @@ impl DirectWriteTextMeasurer {
     }
 }
 
-impl lychee_emulate::TextMeasurer for DirectWriteTextMeasurer {
-    fn measure(&self, req: &lychee_emulate::TextMeasureRequest<'_>) -> lychee_emulate::TextMetrics {
+impl DirectWriteTextMeasurer {
+    fn request_run(req: &lychee_emulate::TextMeasureRequest<'_>) -> TextDrawRun {
         let wrap = req.word_wrap && req.max_width.is_some();
-        let run = TextDrawRun {
+        TextDrawRun {
+            color_spans: vec![],
             before_run: 0,
             text: req.text.into(),
             font_key: req.font_key.into(),
@@ -509,7 +541,31 @@ impl lychee_emulate::TextMeasurer for DirectWriteTextMeasurer {
             monochrome: false,
             inline_icons: Vec::new(),
             scissor_rect: [0; 4],
-        };
+        }
+    }
+}
+impl lychee_emulate::TextMeasurer for DirectWriteTextMeasurer {
+    fn caret(
+        &self,
+        req: &lychee_emulate::TextMeasureRequest<'_>,
+        byte: usize,
+    ) -> lychee_emulate::UiRect {
+        let run = Self::request_run(req);
+        if let Ok((layout, _)) = self.engine.layout_wrapped(&run, req.word_wrap) {
+            let (mut x, mut y) = (0., 0.);
+            let mut hit = DWRITE_HIT_TEST_METRICS::default();
+            let prefix = req.text.get(..byte).unwrap_or(req.text);
+            let index = prefix.encode_utf16().count() as u32;
+            if unsafe { layout.HitTestTextPosition(index, false, &mut x, &mut y, &mut hit) }.is_ok()
+            {
+                return lychee_emulate::UiRect::new(x, y, 1., hit.height.max(1.));
+            }
+        }
+        lychee_emulate::FallbackTextMeasurer.caret(req, byte)
+    }
+    fn measure(&self, req: &lychee_emulate::TextMeasureRequest<'_>) -> lychee_emulate::TextMetrics {
+        let wrap = req.word_wrap && req.max_width.is_some();
+        let run = Self::request_run(req);
         let metrics = if wrap && run.wrap_width >= 4000. {
             self.engine.layout_wrapped(&run, true).map(|(_, m)| m)
         } else {

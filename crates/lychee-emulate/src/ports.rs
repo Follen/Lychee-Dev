@@ -263,6 +263,51 @@ pub struct TextMetrics {
 /// Intentionally does not require `Send + Sync` so DirectWrite COM objects stay on their owning thread.
 pub trait TextMeasurer {
     fn measure(&self, req: &TextMeasureRequest<'_>) -> TextMetrics;
+    /// Position within the laid-out string at a UTF-8 boundary, relative to its origin.
+    fn caret(&self, req: &TextMeasureRequest<'_>, byte: usize) -> crate::UiRect {
+        let mut start = 0;
+        let mut y = 0.;
+        let line_height = self
+            .measure(&TextMeasureRequest {
+                text: "M",
+                word_wrap: false,
+                ..req.clone()
+            })
+            .height;
+        for (offset, ch) in req
+            .text
+            .char_indices()
+            .take_while(|(offset, _)| *offset < byte)
+        {
+            let end = offset + ch.len_utf8();
+            if ch == '\n' {
+                start = end;
+                y += line_height;
+            } else if req.word_wrap
+                && offset > start
+                && req.max_width.is_some_and(|width| {
+                    self.measure(&TextMeasureRequest {
+                        text: &req.text[start..end],
+                        word_wrap: false,
+                        ..req.clone()
+                    })
+                    .width
+                        > width
+                })
+            {
+                start = offset;
+                y += line_height;
+            }
+        }
+        let x = self
+            .measure(&TextMeasureRequest {
+                text: req.text.get(start..byte).unwrap_or(""),
+                word_wrap: false,
+                ..req.clone()
+            })
+            .width;
+        crate::UiRect::new(x, y, 1., line_height)
+    }
 }
 
 /// Deterministic fallback measurer for unit tests when DirectWrite is not attached.

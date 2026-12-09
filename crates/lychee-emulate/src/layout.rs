@@ -1123,6 +1123,7 @@ pub fn build_frame_scene(
                 }
                 let before_run = scene.strata_batches[strata_idx].runs.len();
                 scene.strata_batches[strata_idx].text_runs.push(TextDrawRun {
+                    color_spans: Vec::new(),
                     before_run,
                     frame_id: region.id,
                     rect: cr.screen_rect,
@@ -1183,6 +1184,9 @@ pub fn build_frame_scene(
             if is_focused && color[3] > 0.001 {
                 let cursor_char = frame.cursor_position + frame.preedit_text.chars().count();
                 scene.focused_editbox = Some(crate::scene::FocusedEditBoxOverlay {
+                    preedit_text: frame.preedit_text.clone(),
+                    preedit_cursor: frame.preedit_text.chars().count(),
+                    caret_rect: None,
                     frame_id: frame.id,
                     rect: text_rect,
                     scissor_rect: edit_scissor,
@@ -1199,6 +1203,7 @@ pub fn build_frame_scene(
             if (!frame.text.is_empty() || !frame.preedit_text.is_empty()) && color[3] > 0.001 {
                 let before_run = scene.strata_batches[strata_idx].runs.len();
                 scene.strata_batches[strata_idx].text_runs.push(TextDrawRun {
+                    color_spans: Vec::new(),
                     before_run,
                     frame_id: frame.id,
                     rect: text_rect,

@@ -16,6 +16,7 @@ for _,name in ipairs({"Width","Height","Alpha","Scale","IgnoreParentScale","Igno
 for _,name in ipairs({"Name","ObjectType","EffectiveScale","EffectiveAlpha","NumPoints"}) do property(Region,name,name,nil,false) end
 function Region:GetSize() return self:GetWidth(),self:GetHeight() end
 function Region:SetSize(w,h) self:SetWidth(w);self:SetHeight(h) end
+function Region:IsMouseOver() return host.property(self,"MouseOver") end
 Region.GetParent=host.parent
 function Region:SetParent(p) host.guard(self);if type(p)=="string" then p=_G[p] end;host.parent(self,p) end
 Region.GetRect=host.rect
@@ -192,16 +193,23 @@ local Line=copy(Texture)
 for _,name in ipairs({"StartPoint","EndPoint","Thickness"}) do stored(Line,name) end
 local function font_methods(methods)
     property(methods,"Text");property(methods,"WordWrap");property(methods,"StringWidth",nil,nil,false);property(methods,"StringHeight",nil,nil,false)
-    function methods:SetFont(file,size,flags) host.property(self,"Font",file);host.property(self,"FontSize",size);fields(self).fontFlags=flags;return true end
+    function methods:SetFont(file,size,flags) host.property(self,"Font",file);host.property(self,"FontSize",size);host.property(self,"FontFlags",flags or "");fields(self).fontFlags=flags;return true end
     function methods:GetFont() return host.property(self,"Font"),host.property(self,"FontSize"),fields(self).fontFlags end
     function methods:SetFormattedText(fmt,...) self:SetText(string.format(fmt,...)) end
-    for _,name in ipairs({"FontObject","JustifyH","JustifyV","TextColor","ShadowColor","ShadowOffset","Spacing","TextScale"}) do stored(methods,name) end
+    for _,name in ipairs({"FontObject","Spacing","TextScale"}) do stored(methods,name) end
+    for _,name in ipairs({"JustifyH","JustifyV","TextColor","ShadowColor","ShadowOffset"}) do
+        methods["Set"..name]=function(self,...) host.property(self,name,...) end
+        methods["Get"..name]=function(self) return host.property(self,name) end
+    end
 end
 local FontString=copy(Region);font_methods(FontString)
+FontString.SetDrawLayer,FontString.GetDrawLayer=Texture.SetDrawLayer,Texture.GetDrawLayer
 local Button=copy(Frame);font_methods(Button)
 for _,name in ipairs({"NormalTexture","PushedTexture","HighlightTexture","DisabledTexture","CheckedTexture","ButtonState","FontString"}) do stored(Button,name) end
-function Button:SetEnabled(on) fields(self).disabled=not on end
-function Button:IsEnabled() return not fields(self).disabled end
+function Button:SetEnabled(on) host.property(self,"Enabled",not not on) end
+function Button:IsEnabled() return host.property(self,"Enabled") end
+function Button:SetButtonState(state) host.property(self,"ButtonState",state) end
+function Button:GetButtonState() return host.property(self,"ButtonState") end
 function Button:Enable() self:SetEnabled(true) end
 function Button:Disable() self:SetEnabled(false) end
 function Button:Click(button,down) if self:IsEnabled() then dispatch(self,"PreClick",button or "LeftButton",down);dispatch(self,"OnClick",button or "LeftButton",down);dispatch(self,"PostClick",button or "LeftButton",down) end end
@@ -211,8 +219,8 @@ function CheckButton:SetChecked(v) fields(self).checked=not not v end
 function CheckButton:GetChecked() return not not fields(self).checked end
 local EditBox=copy(Frame);font_methods(EditBox)
 for _,n in ipairs({"CursorPosition","MaxLetters","MaxBytes","MultiLine","AutoFocus","Numeric","Password"}) do property(EditBox,n) end
-function EditBox:SetFocus() host.property(self,"Focus",true);dispatch(self,"OnEditFocusGained") end
-function EditBox:ClearFocus() host.property(self,"Focus",false);dispatch(self,"OnEditFocusLost") end
+function EditBox:SetFocus() host.focus(self,true) end
+function EditBox:ClearFocus() host.focus(self,false) end
 property(EditBox,"Focus","Focus","HasFocus",false)
 function EditBox:Insert(text) local pos=self:GetCursorPosition();local old=self:GetText() or "";self:SetText(old:sub(1,pos)..text..old:sub(pos+1));self:SetCursorPosition(pos+#text);dispatch(self,"OnTextChanged",false) end
 local Slider=copy(Frame)
@@ -289,7 +297,7 @@ local function texture_slot(methods,key)
         if texture==nil then host.attach(self,key,nil);return end
         if type(texture)~="table" then
             local child=self["Get"..key](self) or self:CreateTexture()
-            child:SetTexture(texture);texture=child
+            child:SetTexture(texture); if key~="ThumbTexture" and child:GetNumPoints()==0 then child:SetAllPoints(self) end;texture=child
         end
         assert(texture:IsObjectType("Texture"),"expected texture")
         host.attach(self,key,texture)
@@ -332,7 +340,14 @@ for name,methods in pairs(types) do
     end
 end
 local function xml(op,self,a,b,c)
-    if op=="script" then
+    if op=="escape" then
+        local closed=false
+        for _,name in ipairs(UISpecialFrames or {}) do
+            local f=_G[name]
+            if f and f:IsShown() then f:Hide();closed=true end
+        end
+        return closed
+    elseif op=="script" then
         local old=self:GetScript(a)
         if old and c=="prepend" then self:SetScript(a,function(...) b(...);old(...) end)
         elseif old and c=="append" then self:SetScript(a,function(...) old(...);b(...) end)

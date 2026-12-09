@@ -41,11 +41,23 @@ impl InputState {
     pub fn start(&mut self) {
         self.composing = true;
         self.echo.clear();
-        self.events.push(HostInputEvent::ImePreedit(String::new()));
+        self.events.push(HostInputEvent::ImePreedit {
+            text: String::new(),
+            cursor: 0,
+        });
     }
-    pub fn preedit(&mut self, s: String) {
+    pub fn preedit(&mut self, s: String, utf16_cursor: i32) {
         self.composing = true;
-        self.events.push(HostInputEvent::ImePreedit(s));
+        let mut units = 0;
+        let cursor = s
+            .chars()
+            .take_while(|c| {
+                units += c.len_utf16();
+                units <= usize::try_from(utf16_cursor).unwrap_or(usize::MAX)
+            })
+            .count();
+        self.events
+            .push(HostInputEvent::ImePreedit { text: s, cursor });
     }
     pub fn commit(&mut self, s: String) {
         self.composing = false;
@@ -92,7 +104,7 @@ mod tests {
     fn composition_echo_and_surrogate_input() {
         let mut s = InputState::default();
         s.start();
-        s.preedit("zh".into());
+        s.preedit("中😀文".into(), 3);
         s.commit("中".into());
         s.end();
         for unit in "中😀".encode_utf16() {
@@ -101,8 +113,14 @@ mod tests {
         assert_eq!(
             s.events,
             [
-                HostInputEvent::ImePreedit("".into()),
-                HostInputEvent::ImePreedit("zh".into()),
+                HostInputEvent::ImePreedit {
+                    text: "".into(),
+                    cursor: 0
+                },
+                HostInputEvent::ImePreedit {
+                    text: "中😀文".into(),
+                    cursor: 2
+                },
                 HostInputEvent::ImeCommit("中".into()),
                 HostInputEvent::Char('😀')
             ]

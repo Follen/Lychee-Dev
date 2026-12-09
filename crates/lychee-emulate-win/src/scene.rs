@@ -98,6 +98,7 @@ pub enum FontOutline {
 #[derive(Debug, Clone)]
 pub struct InlineIcon {
     /// UTF-16 index of the U+FFFC placeholder.
+    pub uv_rect: [f32; 4],
     pub utf16_index: u32,
     pub size: [f32; 2],
     pub texture_srv_id: u32,
@@ -111,6 +112,7 @@ pub struct TextDrawRun {
     pub size: f32,
     pub origin: [f32; 2],
     pub wrap_width: f32,
+    pub color_spans: Vec<lychee_emulate::scene::TextColorSpan>,
     pub color: [f32; 4],
     pub shadow_offset: [f32; 2],
     pub shadow_color: [f32; 4],
@@ -154,7 +156,7 @@ pub enum HostInputEvent {
     KeyDown(u32),
     KeyUp(u32),
     Char(char),
-    ImePreedit(String),
+    ImePreedit { text: String, cursor: usize },
     ImeCommit(String),
     ImeCancel,
     Resize([u32; 2]),

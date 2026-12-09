@@ -5,6 +5,14 @@
     target_env = "msvc"
 ))]
 mod assets;
+#[cfg(all(
+    test,
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+mod minimap_warp_tests;
 mod source;
 use lychee_emulate::{
     AdminAction, ApplyReceipt, CoverageSummary, DataProvenance, EmulateSession,

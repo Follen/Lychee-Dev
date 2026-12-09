@@ -10,10 +10,12 @@ pub mod bridge;
 #[allow(clippy::all, unused_imports, unused_variables, unreachable_pub)]
 pub mod event;
 pub mod input;
+pub mod input_dispatch;
 pub mod layout;
 pub mod ports;
 pub mod profile;
 pub mod scene;
+pub mod scene_emit;
 pub mod session;
 #[allow(clippy::all, unused_imports, unused_variables, unreachable_pub)]
 pub mod widget;

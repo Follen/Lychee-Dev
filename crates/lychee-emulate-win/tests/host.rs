@@ -20,6 +20,7 @@ fn font_bytes() -> Vec<u8> {
 }
 fn run(text: &str) -> TextDrawRun {
     TextDrawRun {
+        color_spans: vec![],
         before_run: 0,
         text: text.into(),
         font_key: "ui".into(),
@@ -63,6 +64,7 @@ fn directwrite_measures_and_rasterizes_in_memory_latin_cjk_and_icons() {
     }
     let mut r = run("A\u{fffc}B");
     r.inline_icons.push(InlineIcon {
+        uv_rect: [0., 0., 1., 1.],
         utf16_index: 1,
         size: [10., 14.],
         texture_srv_id: 9,
@@ -88,6 +90,7 @@ fn gpu_composites_glyph_atlas_shadow_stroke_and_inline_icon() {
     .unwrap();
     let mut r = run("Hi\u{fffc}");
     r.inline_icons.push(InlineIcon {
+        uv_rect: [0., 0., 1., 1.],
         utf16_index: 2,
         size: [12., 14.],
         texture_srv_id: 42,

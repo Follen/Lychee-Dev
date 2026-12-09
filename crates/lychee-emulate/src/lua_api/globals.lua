@@ -73,4 +73,5 @@ local function tick()
     end
     if failure then error(failure) end
 end
+UISpecialFrames = UISpecialFrames or {}
 return wrap,clear,tick

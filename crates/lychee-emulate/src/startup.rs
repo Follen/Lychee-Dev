@@ -38,18 +38,7 @@ pub fn advance(state: &mut LuaState, delta: u64) -> LuaResult<()> {
         for d in s.message_frames.values_mut() {
             d.update_wrath_rows(dt);
         }
-        let ids = s.widgets.iter_ids().collect::<Vec<_>>();
-        let dirty = ids
-            .into_iter()
-            .filter(|i| {
-                s.widgets.is_rect_dirty(*i)
-                    || s.widgets.get(*i).is_some_and(|f| f.layout_rect.is_none())
-            })
-            .collect::<Vec<_>>();
-        for id in dirty {
-            s.resolve_rect_if_dirty(id);
-            s.widgets.clear_rect_dirty(id);
-        }
+        crate::scene_emit::resolve_layout(&mut s);
     }
     let sizes = sim_mut(state)?.widgets.drain_size_changes();
     for (id, (w, h)) in sizes {

@@ -667,17 +667,6 @@ impl Frame {
         self.full_lockdown || !self.access_allowed
     }
 
-    pub(crate) fn editbox_selection(&self) -> Option<std::ops::Range<usize>> {
-        self.editbox_highlight_range
-            .and_then(|(start, end)| (start != end).then(|| start as usize..end as usize))
-    }
-
-    pub(crate) fn take_editbox_selection(&mut self) -> Option<std::ops::Range<usize>> {
-        let selection = self.editbox_selection();
-        self.editbox_highlight_range = None;
-        selection
-    }
-
     /// Own shown state after roleset filtering; ancestors are not consulted.
     pub fn is_displayed(&self) -> bool {
         self.visible && !self.roleset_filtered
@@ -728,6 +717,9 @@ impl Frame {
             clips_children: false,
             ..Default::default()
         };
+        if matches!(widget_type, WidgetType::Button | WidgetType::CheckButton) {
+            frame.registered_click_buttons.insert("LeftButtonUp".into());
+        }
         if widget_type == WidgetType::GameTooltip {
             frame.frame_strata = FrameStrata::Tooltip;
             frame.has_fixed_frame_strata = true;

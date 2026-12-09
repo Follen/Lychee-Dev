@@ -102,7 +102,7 @@ pub(super) fn attach_to_new_parent(
     }
 }
 
-pub(super) fn recalculate_strata_level_pub(widgets: &mut WidgetRegistry, root_id: u64) {
+pub(crate) fn recalculate_strata_level_pub(widgets: &mut WidgetRegistry, root_id: u64) {
     recalculate_strata_level(widgets, root_id);
 }
 

@@ -207,7 +207,11 @@ fn parse_line_anchor_args(
         _ => None,
     };
     if let (Some(x_offset), Some(y_offset)) = (x, y) {
-        return Ok((point, None, x_offset, y_offset));
+        let target = borrow_state(state)?
+            .widgets
+            .get(frame_id)
+            .and_then(|f| f.parent_id);
+        return Ok((point, target, x_offset, y_offset));
     }
 
     let target_id = extract_frame_id(state, arg3)

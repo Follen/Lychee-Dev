@@ -92,6 +92,7 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
                 t.rect.width.max(4096.0)
             };
             out.text.push(win_scene::TextDrawRun {
+                color_spans: t.color_spans.clone(),
                 before_run: base_run + t.before_run.min(strata.runs.len()),
                 text: t.text.clone(),
                 font_key: t.font_key.clone(),
@@ -113,6 +114,7 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
                     .inline_icons
                     .iter()
                     .map(|ic| win_scene::InlineIcon {
+                        uv_rect: ic.uv_rect,
                         utf16_index: ic.utf16_index,
                         size: [ic.width, ic.height],
                         texture_srv_id: ic.texture_srv_id,
@@ -175,6 +177,7 @@ pub fn append_editbox_caret_and_selection(
     let ov = src.focused_editbox.as_ref()?;
     let line_height = (ov.font_height * 1.25).max(12.0);
     let sample_run = |text: String| win_scene::TextDrawRun {
+        color_spans: vec![],
         before_run: 0,
         text,
         font_key: ov.font_key.clone(),
@@ -222,8 +225,13 @@ pub fn append_editbox_caret_and_selection(
         (0usize, prefix_all)
     };
     let (caret_dx, _) = measure_advance(caret_line_prefix);
-    let caret_x = (ov.rect.x + caret_dx).round();
-    let caret_y = (base_y + caret_line_idx as f32 * line_h).round();
+    let caret_x = ov
+        .caret_rect
+        .map_or((ov.rect.x + caret_dx).round(), |r| r.x);
+    let caret_y = ov
+        .caret_rect
+        .map_or((base_y + caret_line_idx as f32 * line_h).round(), |r| r.y);
+    let caret_height = ov.caret_rect.map_or(line_h, |r| r.height);
 
     let mut push_rect = |x: f32, y: f32, w: f32, h: f32, color: [f32; 4]| {
         if w <= 0.0 || h <= 0.0 {
@@ -308,10 +316,10 @@ pub fn append_editbox_caret_and_selection(
 
     if show_caret {
         let caret_color = [ov.color[0], ov.color[1], ov.color[2], 0.95];
-        push_rect(caret_x, caret_y, 2.0, line_h.round().max(12.0), caret_color);
+        push_rect(caret_x, caret_y, 2.0, caret_height, caret_color);
     }
 
-    Some([caret_x as i32, (caret_y + line_h) as i32])
+    Some([caret_x as i32, (caret_y + caret_height) as i32])
 }
 
 /// Convert a Win32 workbench input event into a pure-logic `lychee_emulate::HostInputEvent`.
@@ -381,10 +389,7 @@ pub fn from_win_input(ev: win_scene::HostInputEvent) -> Option<lychee_emulate::H
                 text: c.to_string(),
             }
         }
-        Src::ImePreedit(text) => {
-            let cursor = text.chars().count();
-            Dst::ImePreedit { text, cursor }
-        }
+        Src::ImePreedit { text, cursor } => Dst::ImePreedit { text, cursor },
         Src::ImeCommit(text) => Dst::ImeCommit { text },
         Src::ImeCancel => Dst::ImeCancel,
         Src::FocusLost => Dst::FocusLost,
@@ -429,6 +434,7 @@ mod tests {
             strata.push_solid_rect(rect, [1.; 4], blend, clip);
         }
         let text = TextDrawRun {
+            color_spans: vec![],
             before_run: 1,
             frame_id: 1,
             rect,
@@ -445,6 +451,7 @@ mod tests {
             justify_v: "TOP".into(),
             word_wrap: false,
             inline_icons: vec![SceneInlineIcon {
+                uv_rect: [0., 0., 1., 1.],
                 utf16_index: 2,
                 width: 9.,
                 height: 13.,
@@ -453,6 +460,7 @@ mod tests {
         };
         strata.text_runs.push(text.clone());
         strata.text_runs.push(TextDrawRun {
+            color_spans: vec![],
             before_run: usize::MAX,
             ..text
         });

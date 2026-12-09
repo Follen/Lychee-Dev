@@ -172,6 +172,19 @@ pub(super) fn get_texel_snapping_bias(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
+pub(super) fn set_texture_slice_margins(state: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id_from_stack(state, 1)?;
+    let [left, top, right, bottom] = [2, 3, 4, 5].map(|i| {
+        super::widgets_shared::opt_f32(state, i)
+            .unwrap_or(0.)
+            .max(0.)
+    });
+    if let Some(frame) = borrow_state_mut(state)?.widgets.get_mut_visual(id) {
+        frame.texture_slice_margins = (left, right, top, bottom);
+    }
+    Ok(0)
+}
+
 pub(super) fn get_texture_slice_margins(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let (left, right, top, bottom) = borrow_state(state)?

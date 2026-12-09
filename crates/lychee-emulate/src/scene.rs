@@ -159,9 +159,22 @@ pub struct DrawRun {
     pub mask1_srv_id: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TextColorSpan {
+    pub start: u32,
+    pub length: u32,
+    pub color: [f32; 4],
+}
+
+fn full_uv() -> [f32; 4] {
+    [0., 0., 1., 1.]
+}
+
 /// Inline icon placeholder (`|T...|t` / `|A...|a`) embedded at a UTF-16 `U+FFFC` slot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SceneInlineIcon {
+    #[serde(default = "full_uv")]
+    pub uv_rect: [f32; 4],
     pub utf16_index: u32,
     pub width: f32,
     pub height: f32,
@@ -180,6 +193,8 @@ pub struct TextDrawRun {
     pub text: String,
     pub font_key: String,
     pub font_height: f32,
+    #[serde(default)]
+    pub color_spans: Vec<TextColorSpan>,
     pub color: [f32; 4],
     pub shadow_offset: [f32; 2],
     pub shadow_color: [f32; 4],
@@ -242,7 +257,6 @@ impl StrataDrawList {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-        let base = self.vertices.len() as u32;
         let flags = (blend_mode as u32) & vertex_flags::BLEND_MASK;
         let cell_bounds = [tex_coords[0], tex_coords[2], tex_coords[1], tex_coords[3]];
         let desat = if desaturated { 1.0 } else { 0.0 };
@@ -284,15 +298,35 @@ impl StrataDrawList {
         let y0 = rect.y;
         let x1 = rect.x + rect.width;
         let y1 = rect.y + rect.height;
-        self.vertices.extend_from_slice(&[
-            mk(x0, y0, 0.0, 0.0),
-            mk(x1, y0, 1.0, 0.0),
-            mk(x1, y1, 1.0, 1.0),
-            mk(x0, y1, 0.0, 1.0),
-        ]);
+        self.push_rich_quad(
+            [
+                mk(x0, y0, 0.0, 0.0),
+                mk(x1, y0, 1.0, 0.0),
+                mk(x1, y1, 1.0, 1.0),
+                mk(x0, y1, 0.0, 1.0),
+            ],
+            blend_mode,
+            scissor_rect,
+            address_mode,
+            texture_srv_id,
+            [None; 2],
+        );
+    }
+
+    pub fn push_rich_quad(
+        &mut self,
+        vertices: [UiVertex; 4],
+        blend_mode: UiBlendMode,
+        scissor_rect: [i32; 4],
+        address_mode: TexAddressMode,
+        texture_srv_id: Option<u32>,
+        masks: [Option<u32>; 2],
+    ) {
+        let base = self.vertices.len() as u32;
+        self.vertices.extend(vertices);
         let index_start = self.indices.len() as u32;
         self.indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         self.append_run(DrawRun {
             index_start,
             index_count: 6,
@@ -300,8 +334,8 @@ impl StrataDrawList {
             scissor_rect,
             address_mode,
             texture_srv_id,
-            mask0_srv_id: None,
-            mask1_srv_id: None,
+            mask0_srv_id: masks[0],
+            mask1_srv_id: masks[1],
         });
     }
 
@@ -358,6 +392,12 @@ pub struct FocusedEditBoxOverlay {
     pub font_key: String,
     pub font_height: f32,
     pub multi_line: bool,
+    #[serde(default)]
+    pub preedit_text: String,
+    #[serde(default)]
+    pub preedit_cursor: usize,
+    #[serde(default)]
+    pub caret_rect: Option<UiRect>,
     pub cursor_char: usize,
     pub highlight_start: usize,
     pub highlight_end: usize,
@@ -422,6 +462,9 @@ impl FrameScene {
         h.update(&self.physical_viewport.0.to_le_bytes());
         h.update(&self.physical_viewport.1.to_le_bytes());
         h.update(&self.ui_scale.to_le_bytes());
+        for c in self.clear_color {
+            h.update(&c.to_le_bytes());
+        }
         for t in &self.texture_table {
             h.update(t.as_bytes());
             h.update(&[0]);
@@ -429,15 +472,23 @@ impl FrameScene {
         for batch in &self.strata_batches {
             h.update(&(batch.vertices.len() as u32).to_le_bytes());
             for v in &batch.vertices {
-                for f in v.position {
+                for f in v
+                    .position
+                    .into_iter()
+                    .chain(v.color)
+                    .chain(v.tex_coords)
+                    .chain(v.local_uv)
+                    .chain(v.mask0_uv)
+                    .chain(v.mask1_uv)
+                    .chain(v.desat_and_progress)
+                    .chain(v.cell_bounds)
+                {
                     h.update(&f.to_le_bytes());
                 }
-                for f in v.color {
-                    h.update(&f.to_le_bytes());
-                }
-                for f in v.tex_coords {
-                    h.update(&f.to_le_bytes());
-                }
+                h.update(&v.flags.to_le_bytes());
+            }
+            for index in &batch.indices {
+                h.update(&index.to_le_bytes());
             }
             for r in &batch.runs {
                 h.update(&r.index_start.to_le_bytes());
@@ -445,7 +496,11 @@ impl FrameScene {
                 for s in r.scissor_rect {
                     h.update(&s.to_le_bytes());
                 }
-                h.update(&r.texture_srv_id.unwrap_or(0).to_le_bytes());
+                h.update(&[r.blend_mode as u8, r.address_mode as u8]);
+                for id in [r.texture_srv_id, r.mask0_srv_id, r.mask1_srv_id] {
+                    h.update(&[u8::from(id.is_some())]);
+                    h.update(&id.unwrap_or_default().to_le_bytes());
+                }
             }
             for tr in &batch.text_runs {
                 h.update(&(tr.before_run as u64).to_le_bytes());
@@ -459,9 +514,32 @@ impl FrameScene {
                 for f in tr.color {
                     h.update(&f.to_le_bytes());
                 }
+                for s in [&tr.font_key, &tr.justify_h, &tr.justify_v] {
+                    h.update(s.as_bytes());
+                    h.update(&[0]);
+                }
+                for f in tr
+                    .shadow_color
+                    .into_iter()
+                    .chain(tr.shadow_offset)
+                    .chain([tr.font_height])
+                {
+                    h.update(&f.to_le_bytes());
+                }
+                h.update(&[tr.outline as u8, tr.monochrome as u8, tr.word_wrap as u8]);
                 h.update(tr.text.as_bytes());
                 h.update(&[0]);
+                for span in &tr.color_spans {
+                    h.update(&span.start.to_le_bytes());
+                    h.update(&span.length.to_le_bytes());
+                    for c in span.color {
+                        h.update(&c.to_le_bytes());
+                    }
+                }
                 for icon in &tr.inline_icons {
+                    for v in icon.uv_rect {
+                        h.update(&v.to_le_bytes());
+                    }
                     h.update(&icon.utf16_index.to_le_bytes());
                     h.update(&icon.width.to_le_bytes());
                     h.update(&icon.height.to_le_bytes());
@@ -470,11 +548,8 @@ impl FrameScene {
             }
         }
         if let Some(ref ov) = self.focused_editbox {
-            h.update(&ov.frame_id.to_le_bytes());
-            h.update(&(ov.cursor_char as u64).to_le_bytes());
-            h.update(&(ov.highlight_start as u64).to_le_bytes());
-            h.update(&(ov.highlight_end as u64).to_le_bytes());
-            h.update(ov.text.as_bytes());
+            // Overlay geometry and composition also affect the caret rendered by the host.
+            serde_json::to_writer(&mut h, ov).expect("serializable overlay");
         }
         *h.finalize().as_bytes()
     }
@@ -494,6 +569,7 @@ mod tests {
         let before_run = list.runs.len();
         list.text_runs.push(TextDrawRun {
             before_run,
+            color_spans: vec![],
             frame_id: 2,
             rect: UiRect::new(10.0, 10.0, 80.0, 20.0),
             scissor_rect: scissor,

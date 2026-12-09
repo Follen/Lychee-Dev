@@ -40,7 +40,7 @@ pub(super) fn is_down(state: &mut LuaState) -> LuaResult<u32> {
         let sim = borrow_state(state)?;
         sim.widgets
             .get(id)
-            .map(|frame| frame.button_state == 1)
+            .map(|frame| frame.button_state == 1 || sim.is_pressed(id))
             .unwrap_or(false)
     };
     state.push(Val::Bool(is_down));
@@ -49,10 +49,7 @@ pub(super) fn is_down(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(super) fn is_over(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
-    let is_over = {
-        let fields = get_or_create_frame_fields(state, id);
-        matches!(table_get(state, fields, "over"), Val::Bool(true))
-    };
+    let is_over = borrow_state(state)?.is_hovered(id);
     state.push(Val::Bool(is_over));
     Ok(1)
 }
@@ -63,13 +60,10 @@ pub(super) fn is_down_over(state: &mut LuaState) -> LuaResult<u32> {
         let sim = borrow_state(state)?;
         sim.widgets
             .get(id)
-            .map(|frame| frame.button_state == 1)
+            .map(|frame| frame.button_state == 1 || sim.is_pressed(id))
             .unwrap_or(false)
     };
-    let is_over = {
-        let fields = get_or_create_frame_fields(state, id);
-        matches!(table_get(state, fields, "over"), Val::Bool(true))
-    };
+    let is_over = borrow_state(state)?.is_hovered(id);
     state.push(Val::Bool(is_down && is_over));
     Ok(1)
 }

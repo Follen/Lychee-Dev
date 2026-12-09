@@ -41,6 +41,17 @@ const CF_UNICODETEXT: u32 = 13;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 /// Read UTF-16 text from the Windows clipboard.
+pub struct SystemClipboard;
+
+impl lychee_emulate::input_dispatch::ClipboardPort for SystemClipboard {
+    fn read(&mut self) -> Option<String> {
+        get_clipboard_text()
+    }
+    fn write(&mut self, text: &str) -> bool {
+        set_clipboard_text(text)
+    }
+}
+
 pub fn get_clipboard_text() -> Option<String> {
     unsafe {
         if OpenClipboard(null_mut()) == 0 {
@@ -564,11 +575,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     {
                         state.input.borrow_mut().commit(s);
                     }
-                    if l as u32 & GCS_COMPSTR != 0
+                    if l as u32 & (GCS_COMPSTR | GCS_CURSORPOS) != 0
                         && let Some(s) = composition(himc, GCS_COMPSTR)
                         && (l as u32 & GCS_RESULTSTR == 0 || !s.is_empty())
                     {
-                        state.input.borrow_mut().preedit(s);
+                        let cursor =
+                            ImmGetCompositionStringW(himc, GCS_CURSORPOS, std::ptr::null_mut(), 0);
+                        state.input.borrow_mut().preedit(s, cursor);
                     }
                     ImmReleaseContext(hwnd, himc);
                 }

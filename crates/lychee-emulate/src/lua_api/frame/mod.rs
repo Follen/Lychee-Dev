@@ -8,6 +8,7 @@ use crate::{
 use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, RustFn, Val, runtime_error, vm::state::LuaState};
 mod attributes;
 mod native;
+pub(crate) use native::finish_movement;
 mod ordering;
 mod properties;
 pub(crate) fn id(state: &LuaState, value: Val) -> LuaResult<u64> {
@@ -84,6 +85,19 @@ pub(crate) fn allocate(
         return Err(runtime_error("control point requires a path"));
     }
     let mut frame = Frame::new(widget, name.clone(), parent);
+    if let Some(p) = parent.and_then(|id| {
+        sim(state)
+            .ok()?
+            .widgets
+            .get(id)
+            .map(|f| (f.frame_strata, f.frame_level))
+    }) {
+        if !frame.has_fixed_frame_strata {
+            frame.frame_strata = p.0;
+        }
+        frame.frame_level = p.1.saturating_add(1);
+    }
+    frame.is_mask = kind == "MaskTexture";
     frame.object_type_name = Some(kind.into());
     let index = sim_mut(state)?.widgets.register(frame);
     if let Some(p) = parent {
@@ -435,9 +449,17 @@ fn attachment(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(0)
 }
+fn set_focus(state: &mut LuaState) -> LuaResult<u32> {
+    properties::guard(state)?;
+    let index = id(state, stack_val(state, 1))?;
+    let focus = bool::from_stack(state, 2)?;
+    crate::input_dispatch::set_focus(state, index, focus)?;
+    Ok(0)
+}
 pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
     let host = lua.create_table();
     for (name, fun) in [
+        ("focus", set_focus as RustFn),
         ("attribute", attributes::method as RustFn),
         ("html", super::simple_html::method as RustFn),
         ("tooltip", super::tooltip::method as RustFn),

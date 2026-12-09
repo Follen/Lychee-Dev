@@ -22,9 +22,11 @@ mod core_state_visibility;
 mod map_frames;
 mod methods_helpers;
 mod methods_hierarchy;
+pub(super) use methods_hierarchy::recalculate_strata_level_pub as propagate_frame_order;
 mod misc_alpha_gradient;
 mod misc_bounds;
 mod misc_drag_input;
+pub(crate) use misc_drag_input::finish_movement;
 mod misc_draw_layer;
 mod misc_frame_buffer;
 mod misc_frame_level;
@@ -2105,6 +2107,11 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
             ),
         ],
         "Texture" => &[
+            (
+                "SetTextureSliceMargins",
+                widgets_texture_coords::set_texture_slice_margins,
+                0,
+            ),
             ("SetTexCoord", widgets_texture_coords::set_tex_coord, 0),
             ("SetBlendMode", widgets_texture_coords::set_blend_mode, 0),
             (

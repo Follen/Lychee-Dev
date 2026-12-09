@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) struct ExpandedFrame {
     pub scene: FrameScene,
+    pub colored: HashMap<u32, ID3D11ShaderResourceView>,
     pub atlases: HashMap<u32, ID3D11ShaderResourceView>,
 }
 
@@ -83,14 +84,17 @@ impl D3D11UiRenderer {
             ..Default::default()
         };
         let mut pages = Vec::<Page>::new();
-        let mut free_ids = (0..=u32::MAX)
-            .rev()
-            .filter(|id| !self.textures.contains_key(id));
+        let free_ids = std::cell::RefCell::new(
+            (0..=u32::MAX)
+                .rev()
+                .filter(|id| !self.textures.contains_key(id)),
+        );
+        let mut colored = HashMap::new();
         let mut pack = |size, mask: &[u8]| -> Result<Sprite> {
             if let Some(sprite) = pages.last_mut().and_then(|p| p.insert(size, mask)) {
                 return Ok(sprite);
             }
-            let mut page = Page::new(free_ids.next().ok_or(E_INVALIDARG)?, size);
+            let mut page = Page::new(free_ids.borrow_mut().next().ok_or(E_INVALIDARG)?, size);
             let sprite = page.insert(size, mask).ok_or(E_INVALIDARG)?;
             pages.push(page);
             Ok(sprite)
@@ -129,7 +133,32 @@ impl D3D11UiRenderer {
                         run.scissor_rect,
                     )?;
                 }
-                quad(&mut scene, ink, pos, size, run.color, run.scissor_rect)?;
+                if let Some(pixels) = &atlas.rgba {
+                    let id = free_ids.borrow_mut().next().ok_or(E_INVALIDARG)?;
+                    let view = self.upload_mips(
+                        &TextureMips {
+                            size: atlas.size,
+                            levels: vec![pixels.clone()],
+                        },
+                        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                        1,
+                        4,
+                    )?;
+                    colored.insert(id, view);
+                    quad(
+                        &mut scene,
+                        Sprite {
+                            id,
+                            uv: [0., 0., 1., 1.],
+                        },
+                        pos,
+                        size,
+                        [1.; 4],
+                        run.scissor_rect,
+                    )?;
+                } else {
+                    quad(&mut scene, ink, pos, size, run.color, run.scissor_rect)?;
+                }
                 for (icon, offset) in &atlas.icons {
                     if !self.textures.contains_key(&icon.texture_srv_id) {
                         return Err(invalid("missing inline icon texture"));
@@ -138,7 +167,7 @@ impl D3D11UiRenderer {
                         &mut scene,
                         Sprite {
                             id: icon.texture_srv_id,
-                            uv: [0., 0., 1., 1.],
+                            uv: icon.uv_rect,
                         },
                         [run.origin[0] + offset[0], run.origin[1] + offset[1]],
                         icon.size,
@@ -164,7 +193,11 @@ impl D3D11UiRenderer {
             )?;
             atlases.insert(page.id, view);
         }
-        Ok(Some(ExpandedFrame { scene, atlases }))
+        Ok(Some(ExpandedFrame {
+            scene,
+            atlases,
+            colored,
+        }))
     }
 }
 fn quad(

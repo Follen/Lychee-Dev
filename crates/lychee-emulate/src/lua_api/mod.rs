@@ -12,10 +12,8 @@ pub mod frame;
 pub mod global_slots;
 pub mod globals;
 pub mod hot_literals;
-mod key_dispatch;
 pub mod message_frame;
 pub mod methods;
-mod mouse;
 mod security;
 pub mod simple_html;
 mod string_format;
@@ -74,7 +72,8 @@ pub struct SimState {
     pub animation_groups: std::collections::BTreeMap<u64, animation::AnimGroupState>,
     pub anim_frame_to_group: std::collections::HashMap<u64, u64>,
     pub anim_frame_to_anim: std::collections::HashMap<u64, (u64, usize)>,
-    pointer: mouse::PointerState,
+    pub(crate) pointer: crate::input_dispatch::mouse::PointerState,
+    pub(crate) clipboard: crate::input_dispatch::MemoryClipboard,
     top_levels: std::collections::HashMap<u64, u64>,
     show_sequence: u64,
     pub(crate) active_drag_frame: Option<u64>,
@@ -156,6 +155,7 @@ impl SimState {
             anim_frame_to_anim: Default::default(),
             active_drag_frame: None,
             pointer: Default::default(),
+            clipboard: Default::default(),
             top_levels: Default::default(),
             show_sequence: 0,
             clamp_inset_access_input: Default::default(),
@@ -256,16 +256,6 @@ impl WowLuaEnv {
         s.widgets.clear_all_layout_rects();
         s.widgets.invalidate_editbox_presentations();
         Ok(())
-    }
-    pub fn hit_test(&self, point: crate::UiPoint) -> Option<u64> {
-        mouse::hit(&self.state.borrow(), point, |f| f.has_hit_grid_input())
-    }
-    pub fn dispatch_input(&mut self, event: &crate::HostInputEvent) -> LuaResult<bool> {
-        let state = self.lua.state_mut();
-        match mouse::dispatch(state, event)? {
-            Some(handled) => Ok(handled),
-            None => key_dispatch::dispatch(state, event),
-        }
     }
     pub fn apply_stub(&mut self, action: crate::AdminAction) -> LuaResult<()> {
         stub_api::apply(self.lua.state_mut(), action)

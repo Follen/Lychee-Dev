@@ -157,9 +157,14 @@ pub(super) fn start_sizing(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(super) fn stop_moving_or_sizing(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
+    finish_movement(state, id)?;
+    Ok(0)
+}
+
+pub(crate) fn finish_movement(state: &mut LuaState, id: u64) -> LuaResult<()> {
     if !can_change_protected_state_for(state, id) {
         emit_addon_action_blocked(state, id, "StopMovingOrSizing");
-        return Ok(0);
+        return Ok(());
     }
     let mut sim = borrow_state_mut(state)?;
     if sim.widgets.retail_clamp
@@ -182,7 +187,7 @@ pub(super) fn stop_moving_or_sizing(state: &mut LuaState) -> LuaResult<u32> {
     if sim.active_drag_frame == Some(id) {
         sim.active_drag_frame = None;
     }
-    Ok(0)
+    Ok(())
 }
 
 pub(super) fn anchor_movement_to_coordinate_root(sim: &mut crate::lua_api::SimState, id: u64) {

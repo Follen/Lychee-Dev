@@ -106,6 +106,9 @@ fn blend_desc(mode: UiBlendMode) -> D3D11_BLEND_DESC {
     desc
 }
 impl D3D11UiRenderer {
+    pub fn new_warp(size: [u32; 2]) -> Result<Self> {
+        Self::new(size, RendererAdapter::Warp)
+    }
     pub fn new(size: [u32; 2], adapter: RendererAdapter) -> Result<Self> {
         let create = |driver| unsafe {
             let mut device = None;
@@ -372,6 +375,7 @@ impl D3D11UiRenderer {
                         }
                         views[n] = Some(
                             atlas
+                                .or_else(|| expanded.as_ref().and_then(|e| e.colored.get(&id)))
                                 .or_else(|| self.textures.get(&id))
                                 .ok_or_else(|| invalid("draw references unknown texture"))?
                                 .clone(),

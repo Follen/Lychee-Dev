@@ -99,15 +99,35 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         } else {
             None
         };
+        let slice = atlas
+            .as_ref()
+            .and_then(|a| match s.data_provider.atlas_slice(&a.name) {
+                crate::DataLookup::Found { value, .. } => Some(value),
+                _ => None,
+            });
         let f = s.widgets.get_mut_visual(index).unwrap();
         if key == "Atlas" && text.is_some() && atlas.is_none() {
             return Ok(0);
         }
+        f.color_texture = None;
+        f.texture_source_dimensions = None;
         f.atlas = None;
         f.texture = None;
         f.texture_file_data_id = None;
         f.atlas_tex_coords = None;
         if let Some(a) = atlas {
+            f.texture_source_dimensions = Some((a.width, a.height));
+            f.horiz_tile = a.tiles_horizontally;
+            f.vert_tile = a.tiles_vertically;
+            if let Some(slice) = slice {
+                f.texture_slice_margins = (
+                    slice.left as f32,
+                    slice.right as f32,
+                    slice.top as f32,
+                    slice.bottom as f32,
+                );
+                f.texture_slice_mode = i32::from(slice.tiled);
+            }
             f.texture = Some(a.file);
             f.atlas = text;
             f.texture_file_data_id = Some(a.file_data_id.into());
@@ -240,6 +260,45 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         }
         if !frame_fields!(set_fields, f) {
             match key.as_str() {
+                "FontFlags" => {
+                    f.font_outline =
+                        crate::widget::TextOutline::from_wow_str(&String::from_stack(state, 3)?);
+                }
+                "JustifyH" | "JustifyV" => {
+                    let value =
+                        crate::widget::TextJustify::from_wow_str(&String::from_stack(state, 3)?);
+                    if key == "JustifyH" {
+                        f.justify_h = value
+                    } else {
+                        f.justify_v = value
+                    }
+                }
+                "TextColor" | "ShadowColor" => {
+                    let c = crate::widget::Color::new(
+                        f32::from_stack(state, 3)?,
+                        f32::from_stack(state, 4)?,
+                        f32::from_stack(state, 5)?,
+                        Option::<f32>::from_stack(state, 6)?.unwrap_or(1.),
+                    );
+                    if key == "TextColor" {
+                        f.text_color = c
+                    } else {
+                        f.shadow_color = c
+                    }
+                }
+                "ShadowOffset" => {
+                    f.shadow_offset = (f32::from_stack(state, 3)?, f32::from_stack(state, 4)?);
+                }
+                "Enabled" => {
+                    f.attributes.insert(
+                        "__enabled".into(),
+                        crate::widget::AttributeValue::Boolean(bool::from_stack(state, 3)?),
+                    );
+                }
+                "ButtonState" => {
+                    f.button_state =
+                        u8::from(String::from_stack(state, 3)?.eq_ignore_ascii_case("PUSHED"));
+                }
                 "FrameStrata" => {
                     f.frame_strata =
                         crate::widget::FrameStrata::from_str(&String::from_stack(state, 3)?)
@@ -262,7 +321,17 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         if key == "Text" && f.widget_type == WidgetType::EditBox {
             f.mark_editbox_text_changed(Some(false));
         }
-        if key == "Alpha" || key == "Scale" {
+        if key == "FrameLevel" || key == "FrameStrata" {
+            if key == "FrameLevel" {
+                f.has_fixed_frame_level = true;
+            } else {
+                f.has_fixed_frame_strata = true;
+            }
+            native::propagate_frame_order(&mut sim.widgets, index);
+        } else if matches!(
+            key.as_str(),
+            "Alpha" | "Scale" | "IgnoreParentScale" | "IgnoreParentAlpha"
+        ) {
             let p = f.parent_id.and_then(|p| sim.widgets.get(p));
             let (a, s) = p.map_or((1., 1.), |f| (f.effective_alpha, f.effective_scale));
             sim.widgets.propagate_effective_alpha(index, a);
@@ -285,6 +354,24 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         }};
     }
     match key.as_str() {
+        "JustifyH" => push!(f.justify_h.as_h_str().to_owned()),
+        "JustifyV" => push!(f.justify_v.as_v_str().to_owned()),
+        "TextColor" | "ShadowColor" => {
+            let c = if key == "TextColor" {
+                f.text_color
+            } else {
+                f.shadow_color
+            };
+            push!((c.r as f64, c.g as f64, c.b as f64, c.a as f64))
+        }
+        "ShadowOffset" => push!((f.shadow_offset.0 as f64, f.shadow_offset.1 as f64)),
+        "MouseOver" => push!(sim.is_hovered(index)),
+        "Enabled" => push!(crate::scene_emit::enabled(f)),
+        "ButtonState" => push!(if f.button_state == 1 || sim.is_pressed(index) {
+            "PUSHED".to_owned()
+        } else {
+            "NORMAL".to_owned()
+        }),
         "CooldownRemaining" => push!(f.cooldown_remaining_seconds(sim.clock.seconds())),
         "ObjectType" => push!(f.object_type_name.clone()),
         "Name" => push!(f.name.clone()),
