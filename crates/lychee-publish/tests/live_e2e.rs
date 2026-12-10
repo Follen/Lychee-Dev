@@ -548,7 +548,7 @@ async fn dd_share_lifecycle<P: lychee_publish::PublishPlatform>(
         "select",
         Resource::Share,
         Action::Update,
-        Some(share),
+        Some(share.clone()),
         None,
         json!({
             "unknown_addon_ids": ["LycheeE2EAddonV2"],
@@ -560,13 +560,38 @@ async fn dd_share_lifecycle<P: lychee_publish::PublishPlatform>(
         }),
     );
     verified_dd_write(engine, &select).await?;
+    // Mixed remote display_imgs + local display_img_files must resolve evidence after media grants.
+    let preview_png = dir.join("mixed-preview.png");
+    std::fs::write(
+        &preview_png,
+        [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ],
+    )
+    .map_err(|e| format!("write mixed preview png: {e}"))?;
+    let mixed_media = request(
+        "mixed-media",
+        Resource::Share,
+        Action::Update,
+        Some(share),
+        None,
+        json!({
+            "display_imgs": ["https://uires.w.163.com/img/img/C39CL4Wk42OAht4jAub5OI2pFJsENTQh"],
+            "display_img_files": [preview_png.to_string_lossy()]
+        }),
+    );
+    verified_dd_write(engine, &mixed_media).await?;
     if !matches!(
         engine.delete(&backup_v2.op_id).await,
         Err(lychee_publish::PublishError::Rejected(message)) if message.contains("backup has a public share")
     ) {
         return Err("expected reference guard on backup v2".into());
     }
-    for op in [&select, &backup_v1, &backup_v2] {
+    for op in [&mixed_media, &backup_v1, &backup_v2] {
         let deleted = engine.delete(&op.op_id).await?;
         if deleted.operation.state != State::Deleted {
             return Err(format!("{} deletion: {:?}", op.op_id, deleted.operation.state).into());
