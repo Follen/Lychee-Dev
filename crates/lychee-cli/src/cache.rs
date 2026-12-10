@@ -70,6 +70,7 @@ enum Scope {
     Dbd,
     Listfile,
     Tact,
+    Wago,
     All,
 }
 
@@ -227,22 +228,31 @@ pub(crate) struct CacheRead {
     pending: Vec<Pending>,
 }
 
+fn existing_reader_lock(root: &Path) -> Result<Option<File>> {
+    check_roots(root)?;
+    let path = root.join(".cache.lock");
+    if metadata(&path)?.is_some() {
+        let file = File::open(&path)?;
+        file.lock_shared()?;
+        return Ok(Some(file));
+    }
+    Ok(None)
+}
+
+/// Lock a provider lookup without initializing cache storage during offline replay.
+pub(crate) fn with_lookup_reader<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
+    if lychee_core::is_offline() {
+        let _lock = existing_reader_lock(&cache_root()?)?;
+        read()
+    } else {
+        with_reader(|_| read())
+    }
+}
+
 pub(crate) fn with_reader<T>(read: impl FnOnce(&mut CacheRead) -> Result<T>) -> Result<T> {
     let root = cache_root()?;
     let lock = if lychee_core::is_read_only_mode() {
-        if root.exists() {
-            check_roots(&root)?;
-            let path = root.join(".cache.lock");
-            if metadata(&path)?.is_some() {
-                let file = File::open(&path)?;
-                file.lock_shared()?;
-                Some(file)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        existing_reader_lock(&root)?
     } else {
         Some(lock_cache(&root, false)?)
     };
@@ -574,6 +584,7 @@ fn clean(input: CleanInput) -> Result<Changes> {
         (Scope::Listfile, "listfile"),
         (Scope::Dbd, "dbd"),
         (Scope::Tact, "tact"),
+        (Scope::Wago, "wago"),
     ] {
         if matches!(input.scope, Scope::All) || input.scope == selected {
             scopes.push(name.to_owned());

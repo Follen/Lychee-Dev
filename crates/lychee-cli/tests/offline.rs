@@ -10,6 +10,144 @@ use std::{
 use common::{cli, data, fixture};
 use serde_json::json;
 
+// A version-one whole-window fixture, produced independently of the reader.
+fn seed_wago(root: &Path, cells: serde_json::Value) -> std::path::PathBuf {
+    let identity = r#"{"magic":"LYCWAG01","parser_version":1,"base_url":"https://wago.tools","effective_search":"SpellName","first_page":1,"pages":2}"#;
+    let make_row = |id: u64, status: u8, region: u32, payload: serde_json::Value| {
+        json!({
+            "id":id,"push_id":-1,"record_id":7,"status":status,"build":71346,"table_name":"SpellName",
+            "region_id":region,"locale":"enUS","created_at":"2024-02-01 03:04:05","data":payload
+        })
+    };
+    let payload = json!({"identity":serde_json::from_str::<serde_json::Value>(identity).unwrap(), "fetched_at_unix":1,
+        "pages":[{"current_page":1,"last_page":1,"per_page":25,"total":3,"next_page_url":null,
+            "data":[make_row(9000000001,1,93,cells), make_row(2,2,91,json!("removed")),make_row(3,1,92,serde_json::Value::Null)]}]});
+    let dir = root.join(".test-cache/wago");
+    fs::create_dir_all(&dir).unwrap();
+    let key = blake3::hash(identity.as_bytes()).to_hex();
+    let path = dir.join(format!("{}.bin", &key[..32]));
+    let mut bytes = b"LYCWAG01".to_vec();
+    serde_json::to_writer(&mut bytes, &payload).unwrap();
+    let digest = blake3::hash(&bytes);
+    bytes.extend_from_slice(digest.as_bytes());
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn wago_offline_replay_and_cleanup_follow_whole_windows() {
+    let fixture = fixture();
+    let root = fixture.path();
+    let base = ["data", "online-hotfix", "SpellName", "--push-id", "-1"];
+    cli(root, &base, 3);
+    assert!(!root.join(".test-cache").exists());
+    let path = seed_wago(root, json!([7, "Fire"]));
+    let call = |flags: &[&str], code| cli(root, &[base.as_slice(), flags].concat(), code);
+    let output = data(root, &base);
+    assert_eq!(output["source"], "wago");
+    assert_eq!(output["records"][0]["id"], 9000000001_u64);
+    assert_eq!(output["records"][0]["data"], json!([7, "Fire"]));
+    assert!(output["records"][0].get("decode").is_none());
+    assert_eq!(output["stale"], true);
+    assert_eq!(output["from_cache"], true);
+    assert!(!root.join(".test-cache/.cache.lock").exists());
+    assert_eq!(
+        call(&["--region-id", "91", "--status", "2"], 0)["data"]["records"][0]["id"],
+        2
+    );
+    assert_eq!(
+        call(
+            &[
+                "--from",
+                "2024-02-01T04:04:05+01:00",
+                "--to",
+                "2024-02-01T03:04:05Z"
+            ],
+            0
+        )["data"]["records"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(
+        call(&["--from", "2024-03-01 00:00:00"], 0)["data"]["records"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    call(&["--refresh"], 3);
+    call(&["--pages", "1"], 3);
+    let dbd = "COLUMNS\nint ID\nlocstring Name_lang\n\nBUILD 1.60.1.71346\n$noninline,id$ID<32>\nName_lang\n";
+    fs::write(root.join("spell.dbd"), dbd).unwrap();
+    let decoded = data(root, &[base.as_slice(), &["--dbd", "spell.dbd"]].concat());
+    let records = decoded["records"].as_array().unwrap();
+    assert_eq!(
+        records[0]["decode"],
+        json!({"kind":"fields","full_build":"1.60.1.71346","fields":{"ID":7,"Name_lang":"Fire"}})
+    );
+    assert_eq!(records[1]["decode"]["kind"], "not_valid");
+    assert_eq!(records[2]["decode"]["kind"], "no_payload");
+    fs::create_dir_all(root.join(".test-cache/dbd")).unwrap();
+    fs::write(root.join(".test-cache/dbd/SpellName.dbd"), dbd).unwrap();
+    let branch = ["--search", "SpellName", "--build", "12.1.7.71346"];
+    let missing = call(&[&branch[..], &["--decode"]].concat(), 0);
+    assert_eq!(missing["data"]["decode_failures"], 1);
+    assert_eq!(
+        missing["data"]["records"][0]["decode"]["kind"],
+        "schema_missing"
+    );
+    assert_eq!(missing["data"]["records"][0]["data"], json!([7, "Fire"]));
+    call(&[&branch[..], &["--dbd", "spell.dbd"]].concat(), 3);
+    fs::create_dir_all(root.join("WoW/_classic_")).unwrap();
+    fs::write(root.join("WoW/.build.info"),"Branch|Active|Build Key|CDN Key|CDN Path|CDN Hosts|Version|Product\ncn|1|11111111111111111111111111111111|22222222222222222222222222222222|tpr/wow|fixture.invalid|1.60.1.71346|wow_classic\n").unwrap();
+    let local = call(
+        &[
+            "--search",
+            "SpellName",
+            "--client",
+            "WoW/_classic_",
+            "--decode",
+        ],
+        0,
+    );
+    assert_eq!(local["data"]["resolved_build"], "1.60.1.71346");
+    assert_eq!(local["data"]["records"].as_array().unwrap().len(), 3);
+    seed_wago(root, json!([99, "Fire"]));
+    call(&["--dbd", "spell.dbd"], 4);
+    fs::write(&path, b"bad checksum").unwrap();
+    call(&[], 4);
+    for scope in ["wago", "all"] {
+        seed_wago(root, json!(null));
+        data(root, &["cache", "clean", "--scope", scope]);
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn wago_rejects_linked_cache_directories() {
+    let fixture = fixture();
+    let root = fixture.path();
+    let cache = root.join(".test-cache");
+    let other = root.join("other");
+    fs::create_dir(&cache).unwrap();
+    fs::create_dir(&other).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other, cache.join("wago")).unwrap();
+    #[cfg(windows)]
+    assert!(
+        Command::new("cmd.exe")
+            .current_dir(&cache)
+            .args(["/D", "/C", "mklink", "/J", "wago"])
+            .arg(&other)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    cli(root, &["data", "online-hotfix"], 4);
+}
+
 #[test]
 fn cleaners_reject_links_into_state_before_any_deletions() {
     let fixture = fixture();
