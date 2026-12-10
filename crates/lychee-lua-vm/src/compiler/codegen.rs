@@ -2070,7 +2070,7 @@ fn compile_while(
     let condexit = compiler.compile_condition(&mut cond_e, cond_line)?;
 
     compiler.enter_block(true); // breakable
-    compile_block(compiler, body)?;
+    compile_block_scoped(compiler, body)?;
     // PUC-Rio: luaK_jump uses lastline from the last token in the body.
     let jmp = compiler.emit_jump(compiler.current_line);
     compiler.patch_list(jmp as i32, whileinit);

@@ -149,12 +149,47 @@ fn apply_texture(
         .map(|c| xml_color(state, c))
         .transpose()?
         .flatten();
+    let gradient = if let Some(g) = &t.gradient {
+        let min = g
+            .min_color
+            .as_ref()
+            .map(|c| xml_color(state, c))
+            .transpose()?
+            .flatten()
+            .unwrap_or(Color::new(1., 1., 1., 1.));
+        let max = g
+            .max_color
+            .as_ref()
+            .map(|c| xml_color(state, c))
+            .transpose()?
+            .flatten()
+            .unwrap_or(Color::new(1., 1., 1., 1.));
+        let vertical = g
+            .orientation
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case("VERTICAL"));
+        Some(crate::widget::Gradient {
+            vertical,
+            min_color: min,
+            max_color: max,
+        })
+    } else {
+        None
+    };
     {
         let mut s = sim_mut(state)?;
-        let f = s.widgets.get_mut(id).unwrap();
         if let Some(v) = &t.atlas {
-            f.atlas = Some(v.clone());
+            let applied = crate::lua_api::frame::properties::apply_atlas_to_frame(
+                &mut s,
+                id,
+                v,
+                t.use_atlas_size.unwrap_or(false),
+            );
+            if !applied && let Some(f) = s.widgets.get_mut(id) {
+                f.atlas = Some(v.clone());
+            }
         }
+        let f = s.widgets.get_mut(id).unwrap();
         if let Some(v) = &t.file {
             f.texture = Some(v.clone());
         }
@@ -167,14 +202,36 @@ fn apply_texture(
         if let Some(v) = t.thickness {
             f.line_thickness = v;
         }
-        if let Some(v) = t.horiz_tile {
-            f.horiz_tile = v;
+        if t.horiz_tile.is_some() || t.h_wrap_mode.is_some() {
+            f.horiz_tile = t.wants_horiz_tile();
         }
-        if let Some(v) = t.vert_tile {
-            f.vert_tile = v;
+        if t.vert_tile.is_some() || t.v_wrap_mode.is_some() {
+            f.vert_tile = t.wants_vert_tile();
+        }
+        if let Some(mode) = t.effective_blend_mode() {
+            f.blend_mode = crate::widget::BlendMode::from_token(mode);
+        }
+        if let Some(tc) = &t.tex_coords {
+            if let Some(rect) = &tc.rect {
+                let l = rect.ul_x.unwrap_or(0.);
+                let r = rect.ur_x.unwrap_or(1.);
+                let top = rect.ul_y.unwrap_or(0.);
+                let b = rect.ll_y.unwrap_or(1.);
+                f.tex_coords = Some((l, r, top, b));
+            } else {
+                f.tex_coords = Some((
+                    tc.left.unwrap_or(0.),
+                    tc.right.unwrap_or(1.),
+                    tc.top.unwrap_or(0.),
+                    tc.bottom.unwrap_or(1.),
+                ));
+            }
         }
         if let Some(v) = tint {
             f.color_texture = Some(v);
+        }
+        if let Some(g) = gradient {
+            f.gradient = Some(g);
         }
     }
     if let Some(group) = &t.animations {

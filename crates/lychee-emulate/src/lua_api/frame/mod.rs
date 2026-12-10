@@ -11,7 +11,7 @@ mod native;
 pub(crate) use native::finish_movement;
 pub(crate) use native::{can_change_protected_state_for, emit_addon_action_blocked};
 mod ordering;
-mod properties;
+pub(crate) mod properties;
 pub(crate) fn id(state: &LuaState, value: Val) -> LuaResult<u64> {
     let Val::Table(t) = value else {
         return Err(runtime_error("expected frame"));

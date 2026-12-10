@@ -189,72 +189,7 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
             return Err(runtime_error("widget prevents secret values"));
         }
         let raw = lychee_lua_vm::table_security::unwrap_secret(state, raw)?;
-        let text = if let Val::Str(_) = raw {
-            val_to_string(state, raw)
-        } else {
-            None
-        };
-        let mut s = sim_mut(state)?;
-        let atlas = if key != "Texture" {
-            text.as_deref()
-                .and_then(|n| match s.data_provider.atlas_by_name(n) {
-                    crate::DataLookup::Found { value, .. } => Some(value),
-                    _ => None,
-                })
-        } else {
-            None
-        };
-        let slice = atlas
-            .as_ref()
-            .and_then(|a| match s.data_provider.atlas_slice(&a.name) {
-                crate::DataLookup::Found { value, .. } => Some(value),
-                _ => None,
-            });
-        let f = s.widgets.get_mut_visual(index).unwrap();
-        if key == "Atlas" && text.is_some() && atlas.is_none() {
-            return Ok(0);
-        }
-        f.secret_texture = secret;
-        f.color_texture = None;
-        f.texture_source_dimensions = None;
-        f.atlas = None;
-        f.texture = None;
-        f.texture_file_data_id = None;
-        f.atlas_tex_coords = None;
-        if let Some(a) = atlas {
-            f.texture_source_dimensions = Some((a.width, a.height));
-            f.horiz_tile = a.tiles_horizontally;
-            f.vert_tile = a.tiles_vertically;
-            if let Some(slice) = slice {
-                f.texture_slice_margins = (
-                    slice.left as f32,
-                    slice.right as f32,
-                    slice.top as f32,
-                    slice.bottom as f32,
-                );
-                f.texture_slice_mode = i32::from(slice.tiled);
-            }
-            f.texture = Some(a.file);
-            f.atlas = text;
-            f.texture_file_data_id = Some(a.file_data_id.into());
-            f.tex_coords = Some((
-                a.left_tex_coord,
-                a.right_tex_coord,
-                a.top_tex_coord,
-                a.bottom_tex_coord,
-            ));
-            f.atlas_tex_coords = f.tex_coords;
-            if bool::from_stack(state, 4).unwrap_or(false) {
-                f.width = a.width as f32;
-                f.height = a.height as f32;
-            }
-        } else if let Val::Num(n) = raw {
-            f.texture_file_data_id = Some(n as i64);
-        } else {
-            f.texture = text;
-        }
-        s.widgets.mark_rect_dirty(index);
-        return Ok(0);
+        return apply_atlas_or_texture_from_stack(state, index, &key, raw, secret);
     }
     if key == "Text" {
         if set {
@@ -596,4 +531,96 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         }
         _ => Err(runtime_error("unknown frame property")),
     }
+}
+
+pub(crate) fn apply_atlas_to_frame(
+    s: &mut crate::lua_api::SimState,
+    index: u64,
+    atlas_name: &str,
+    use_atlas_size: bool,
+) -> bool {
+    let atlas = match s.data_provider.atlas_by_name(atlas_name) {
+        crate::DataLookup::Found { value, .. } => value,
+        _ => return false,
+    };
+    let slice = match s.data_provider.atlas_slice(&atlas.name) {
+        crate::DataLookup::Found { value, .. } => Some(value),
+        _ => None,
+    };
+    let Some(f) = s.widgets.get_mut_visual(index) else {
+        return false;
+    };
+    f.color_texture = None;
+    f.texture_source_dimensions = Some((atlas.width, atlas.height));
+    f.horiz_tile = atlas.tiles_horizontally;
+    f.vert_tile = atlas.tiles_vertically;
+    if let Some(slice) = slice {
+        f.texture_slice_margins = (
+            slice.left as f32,
+            slice.right as f32,
+            slice.top as f32,
+            slice.bottom as f32,
+        );
+        f.texture_slice_mode = i32::from(slice.tiled);
+    }
+    f.texture = Some(atlas.file);
+    f.atlas = Some(atlas_name.to_owned());
+    f.texture_file_data_id = Some(atlas.file_data_id.into());
+    f.tex_coords = Some((
+        atlas.left_tex_coord,
+        atlas.right_tex_coord,
+        atlas.top_tex_coord,
+        atlas.bottom_tex_coord,
+    ));
+    f.atlas_tex_coords = f.tex_coords;
+    if use_atlas_size {
+        f.width = atlas.width as f32;
+        f.height = atlas.height as f32;
+    }
+    s.widgets.mark_rect_dirty(index);
+    true
+}
+
+fn apply_atlas_or_texture_from_stack(
+    state: &mut LuaState,
+    index: u64,
+    key: &str,
+    raw: Val,
+    secret: bool,
+) -> LuaResult<u32> {
+    let text = if let Val::Str(_) = raw {
+        val_to_string(state, raw)
+    } else {
+        None
+    };
+    let use_atlas_size = bool::from_stack(state, 4).unwrap_or(false);
+    let mut s = sim_mut(state)?;
+    if key != "Texture"
+        && let Some(name) = text.as_deref()
+    {
+        if apply_atlas_to_frame(&mut s, index, name, use_atlas_size) {
+            if let Some(f) = s.widgets.get_mut_visual(index) {
+                f.secret_texture = secret;
+            }
+            return Ok(0);
+        }
+        if key == "Atlas" {
+            return Ok(0);
+        }
+    }
+    let f = s.widgets.get_mut_visual(index).unwrap();
+    f.secret_texture = secret;
+    f.color_texture = None;
+    f.texture_source_dimensions = None;
+    f.atlas = None;
+    f.texture = None;
+    f.texture_file_data_id = None;
+    f.atlas_tex_coords = None;
+    if let Val::Num(n) = raw {
+        f.texture_file_data_id = Some(n as i64);
+    } else {
+        f.texture = text;
+    }
+    s.widgets.mark_rect_dirty(index);
+    Ok(0)
 }

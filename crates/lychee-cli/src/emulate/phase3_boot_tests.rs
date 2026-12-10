@@ -132,6 +132,13 @@ fn phase3_rurutiasuite() {
     env.exec(r#"assert(RurutiaSuite.addonName == 'RurutiaSuite')
         assert(RurutiaSuite.Bootstrap.initialized == true and RurutiaSuite.Launcher.initialized == true)
         assert(RurutiaSuiteMainWindow:IsShown())
+        local mw = RurutiaSuite.UISystem and RurutiaSuite.UISystem.mainWindow
+        assert(mw and mw.currentPage ~= nil, 'MainWindow right content pane failed to select a page')
+        local vp = mw.contentViewport and mw.contentViewport.frame
+        local page = vp and ({vp:GetChildren()})[1]
+        assert(page and page:IsShown() and page:GetWidth() > 400 and page:GetHeight() > 300, 'MainWindow right content pane is blank or collapsed')
+        local cr, cg, cb = ChatFrame1Background:GetVertexColor()
+        assert(cr < 0.1 and cg < 0.1 and cb < 0.1 and ChatFrame1Background:GetAlpha() < 0.9, 'ChatFrame1Background stayed opaque white')
         assert(RSOptionsPanel and RurutiaSuite.OptionsPanel.registered == true)"#).unwrap();
     let scene = env.emit_scene_interned();
     let icon = scene

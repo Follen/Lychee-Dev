@@ -32,6 +32,9 @@ pub fn boot(state: &mut LuaState) -> LuaResult<()> {
         "PLAYER_ENTERING_WORLD",
         &[Val::Bool(true), Val::Bool(false)],
     )?;
+    for name in ["UPDATE_CHAT_WINDOWS", "UPDATE_FLOATING_CHAT_WINDOWS"] {
+        frame::event(state, name, &[])?;
+    }
     advance(state, 0)
 }
 pub fn advance(state: &mut LuaState, delta: u64) -> LuaResult<()> {

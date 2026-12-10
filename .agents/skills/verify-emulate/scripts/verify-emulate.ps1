@@ -50,7 +50,7 @@ if (Test-Path -LiteralPath $marker) {
 $sessions = Join-Path $work 'sessions.txt'
 $hostHome = Join-Path $work 'session-home'
 $products = 'retail','forever','classic','titan','anniversary','classic-era'
-$verifiedRS = 'RurutiaSuite.addonName == "RurutiaSuite" and RurutiaSuite.Bootstrap.initialized and RurutiaSuite.Launcher.initialized and RurutiaSuiteMainWindow:IsShown() and A_Admin == nil'
+$verifiedRS = 'local mw = RurutiaSuite.UISystem and RurutiaSuite.UISystem.mainWindow; local vp = mw and mw.contentViewport and mw.contentViewport.frame; local page = vp and ({vp:GetChildren()})[1]; local cr, cg, cb = ChatFrame1Background:GetVertexColor(); return RurutiaSuite.addonName == "RurutiaSuite" and RurutiaSuite.Bootstrap.initialized and RurutiaSuite.Launcher.initialized and RurutiaSuiteMainWindow:IsShown() and mw.currentPage ~= nil and page ~= nil and page:IsShown() and page:GetWidth() > 400 and page:GetHeight() > 300 and cr < 0.1 and cg < 0.1 and cb < 0.1 and ChatFrame1Background:GetAlpha() < 0.9 and A_Admin == nil'
 
 function Check([bool]$condition, [string]$message) {
     if (!$condition) { throw $message }

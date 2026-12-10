@@ -175,3 +175,40 @@ fn taint_and_secret_access_follow_the_active_frame() -> LuaResult<()> {
     ",
     )
 }
+
+#[test]
+fn while_loop_closures_capture_distinct_iteration_locals() -> LuaResult<()> {
+    let mut lua = Lua::new()?;
+    lua.exec(
+        r"
+        local entries = {
+            { name = 'A', enabled = true },
+            { name = 'B', enabled = true },
+            { name = 'C', enabled = false },
+            { name = 'D', enabled = true },
+        }
+        local getters = {}
+        local function build(manager, list)
+            local index = 1
+            while index <= #list do
+                local entry = list[index]
+                if entry.enabled then
+                    local tag = 'item:' .. index
+                    getters[#getters + 1] = function()
+                        return manager, tag, type(entry), entry.name
+                    end
+                end
+                index = index + 1
+            end
+        end
+        build('mgr', entries)
+        assert(#getters == 3)
+        local m1, t1, k1, n1 = getters[1]()
+        local m2, t2, k2, n2 = getters[2]()
+        local m3, t3, k3, n3 = getters[3]()
+        assert(m1 == 'mgr' and t1 == 'item:1' and k1 == 'table' and n1 == 'A')
+        assert(m2 == 'mgr' and t2 == 'item:2' and k2 == 'table' and n2 == 'B')
+        assert(m3 == 'mgr' and t3 == 'item:4' and k3 == 'table' and n3 == 'D')
+    ",
+    )
+}

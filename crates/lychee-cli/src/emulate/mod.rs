@@ -1757,6 +1757,7 @@ struct SessionBootArgs<'a> {
 struct SessionFonts {
     channel: lychee_core::ChannelId,
     explicit: Option<PathBuf>,
+    addon_roots: BTreeMap<String, PathBuf>,
     engine: std::cell::RefCell<lychee_emulate_win::DirectWriteTextMeasurer>,
 }
 
@@ -1770,8 +1771,12 @@ impl lychee_emulate::TextMeasurer for SessionFonts {
     fn measure(&self, req: &lychee_emulate::TextMeasureRequest<'_>) -> lychee_emulate::TextMetrics {
         let mut engine = self.engine.borrow_mut();
         if !engine.has_font(req.font_key)
-            && let Ok((bytes, _)) =
-                resolve_font_bytes_for_key(req.font_key, self.channel, self.explicit.as_deref())
+            && let Ok((bytes, _)) = resolve_font_bytes_for_key(
+                req.font_key,
+                self.channel,
+                self.explicit.as_deref(),
+                &self.addon_roots,
+            )
         {
             let _ = engine.load_font_bytes(req.font_key, &bytes);
         }
@@ -1788,6 +1793,7 @@ impl lychee_emulate::TextMeasurer for SessionFonts {
 fn session_text_measurer(
     channel: lychee_core::ChannelId,
     explicit: Option<&Path>,
+    addon_roots: BTreeMap<String, PathBuf>,
 ) -> Result<Rc<dyn lychee_emulate::TextMeasurer>> {
     let engine = lychee_emulate_win::DirectWriteTextMeasurer::new().map_err(|e| {
         CliError::new(
@@ -1799,6 +1805,7 @@ fn session_text_measurer(
     let fonts = Rc::new(SessionFonts {
         channel,
         explicit: explicit.map(Path::to_owned),
+        addon_roots,
         engine: engine.into(),
     });
     Ok(fonts)
@@ -1813,6 +1820,7 @@ fn session_text_measurer(
 fn session_text_measurer(
     _: lychee_core::ChannelId,
     _: Option<&Path>,
+    _: BTreeMap<String, PathBuf>,
 ) -> Result<Rc<dyn lychee_emulate::TextMeasurer>> {
     Ok(Rc::new(lychee_emulate::FallbackTextMeasurer))
 }
@@ -1848,7 +1856,7 @@ fn build_session_from_args(
         deterministic_seed: args.seed,
     };
     let provider = ClientDataProvider::shared(args.channel, args.locale);
-    let measurer = session_text_measurer(spec.id, args.font)?;
+    let measurer = session_text_measurer(spec.id, args.font, source.addon_roots())?;
     let source = Arc::new(source);
     #[cfg(all(
         feature = "emulate-render",
@@ -2497,6 +2505,7 @@ fn resolve_font_bytes_for_key(
     font_key: &str,
     channel: lychee_core::ChannelId,
     explicit: Option<&Path>,
+    addon_roots: &BTreeMap<String, PathBuf>,
 ) -> Result<(Vec<u8>, String)> {
     // 1. Explicit --font override always wins.
     if let Some(p) = explicit {
@@ -2504,6 +2513,35 @@ fn resolve_font_bytes_for_key(
             fs::read(p).map_err(|e| path_io_error("--font", p, e, "Check the font file path."))?;
         let hash = blake3::hash(&bytes).to_hex().to_string();
         return Ok((bytes, hash));
+    }
+
+    // 1b. Addon-bundled TrueType/OpenType fonts (`Interface\AddOns\<AddonName>\...`).
+    let normalized = font_key.replace('\\', "/");
+    if let Some(rest) = normalized
+        .strip_prefix("Interface/AddOns/")
+        .or_else(|| normalized.strip_prefix("interface/addons/"))
+        .or_else(|| {
+            let lower = normalized.to_ascii_lowercase();
+            lower
+                .strip_prefix("interface/addons/")
+                .map(|_| &normalized["interface/addons/".len()..])
+        })
+        && let Some((addon_dir, rel)) = rest.split_once('/')
+    {
+        for (name, root) in addon_roots {
+            let root_matches = name.eq_ignore_ascii_case(addon_dir)
+                || root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(addon_dir));
+            if root_matches
+                && let Ok(path) = source::disk_file(root, rel)
+                && let Ok(bytes) = fs::read(&path)
+            {
+                let hash = blake3::hash(&bytes).to_hex().to_string();
+                return Ok((bytes, hash));
+            }
+        }
     }
 
     let basename = font_key
@@ -2646,8 +2684,12 @@ fn render_scene_and_write_atomic(
     let mut font_hasher = blake3::Hasher::new();
     for tr in &win_scene.text {
         if loaded_keys.insert(tr.font_key.clone()) {
-            let (font_bytes, single_hash) =
-                resolve_font_bytes_for_key(&tr.font_key, status.profile.channel, font_override)?;
+            let (font_bytes, single_hash) = resolve_font_bytes_for_key(
+                &tr.font_key,
+                status.profile.channel,
+                font_override,
+                addon_roots,
+            )?;
             font_hasher.update(tr.font_key.as_bytes());
             font_hasher.update(single_hash.as_bytes());
             renderer.load_font(&tr.font_key, &font_bytes).map_err(|e| {
@@ -3614,7 +3656,7 @@ fn serve_headed_host(
                 for tr in &win_scene.text {
                     if !loaded_fonts.contains(&tr.font_key)
                         && let Ok((font_bytes, _)) =
-                            resolve_font_bytes_for_key(&tr.font_key, channel, None)
+                            resolve_font_bytes_for_key(&tr.font_key, channel, None, &addon_roots)
                         && wb
                             .renderer_mut()
                             .load_font(&tr.font_key, &font_bytes)
@@ -3626,7 +3668,7 @@ fn serve_headed_host(
                 if let Some(ref ov) = scene.focused_editbox
                     && !loaded_fonts.contains(&ov.font_key)
                     && let Ok((font_bytes, _)) =
-                        resolve_font_bytes_for_key(&ov.font_key, channel, None)
+                        resolve_font_bytes_for_key(&ov.font_key, channel, None, &addon_roots)
                     && wb
                         .renderer_mut()
                         .load_font(&ov.font_key, &font_bytes)
