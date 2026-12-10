@@ -806,6 +806,7 @@ pub(super) fn get_resize_bounds(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn set_min_resize(state: &mut LuaState) -> LuaResult<u32> {
+    super::super::properties::guard(state)?;
     let id = frame_id_from_stack(state, 1)?;
     let min_width = read_optional_f32(state, 2);
     let min_height = read_optional_f32(state, 3);
@@ -817,6 +818,7 @@ pub(super) fn set_min_resize(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn set_max_resize(state: &mut LuaState) -> LuaResult<u32> {
+    super::super::properties::guard(state)?;
     let id = frame_id_from_stack(state, 1)?;
     let max_width = read_optional_max_f32(state, 2);
     let max_height = read_optional_max_f32(state, 3);
@@ -828,6 +830,7 @@ pub(super) fn set_max_resize(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn set_resize_bounds(state: &mut LuaState) -> LuaResult<u32> {
+    super::super::properties::guard(state)?;
     let id = frame_id_from_stack(state, 1)?;
     let min_width = read_optional_f32(state, 2);
     let min_height = read_optional_f32(state, 3);
@@ -998,6 +1001,9 @@ pub(crate) fn finish_movement(state: &mut LuaState, id: u64) -> LuaResult<()> {
     if !can_change_protected_state_for(state, id) {
         emit_addon_action_blocked(state, id, "StopMovingOrSizing");
         let mut sim = borrow_state_mut(state)?;
+        if sim.active_drag_frame == Some(id) {
+            sim.cancel_moving();
+        }
         if sim.active_size_frame.is_some_and(|(frame, _)| frame == id) {
             sim.cancel_sizing();
         }

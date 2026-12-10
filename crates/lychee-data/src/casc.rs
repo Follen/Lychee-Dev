@@ -527,10 +527,7 @@ impl Local {
         }
         let mut bytes = vec![0; size - 30];
         read_exact_at(&file, &mut bytes, offset + 30)?;
-        if blte::encoding_key(&bytes)? != key {
-            return Err(Error::Invalid("local BLTE encoding key"));
-        }
-        blte::check_complete(&bytes)?;
+        blte::check_complete(&bytes, key)?;
         Ok(Bytes::from(bytes))
     }
 }
@@ -1520,6 +1517,92 @@ mod tests {
         assert_eq!(Locale::from_region("eu"), Some(Locale::EnUs));
         assert_eq!(Locale::from_region("tw"), Some(Locale::ZhTw));
         assert_eq!(Locale::from_region("kr"), Some(Locale::KoKr));
+    }
+
+    #[test]
+    fn headerless_sparse_local_span_requests_fallback_but_corruption_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let archives = dir.path().join("Data/data");
+        fs::create_dir_all(&archives).unwrap();
+        let local = Local {
+            root: dir.path().to_owned(),
+            info: BuildInfo {
+                product: "wow".into(),
+                region: "us".into(),
+                version: String::new(),
+                build_key: [0; 16],
+                cdn_key: [0; 16],
+                cdn_path: String::new(),
+                cdn_hosts: Vec::new(),
+                default_locale: None,
+            },
+            indices: BTreeMap::new(),
+            open_archives: Mutex::new(Vec::new()),
+        };
+        let original = b"BLTE\0\0\0\0Nhi";
+        let key = Md5::digest(original).into();
+        let mut archive = Vec::new();
+        for payload in [b"\0\0\0", b"Nxx", b"Nhi"] {
+            archive.extend([0; 30]);
+            archive.extend(&original[..8]);
+            archive.extend(payload);
+        }
+        fs::write(archives.join("data.000"), archive).unwrap();
+        let size = 30 + original.len();
+        assert!(matches!(
+            local.read_span(0, 0, size, key),
+            Err(Error::Missing(_))
+        ));
+        assert!(matches!(
+            local.read_span(0, size as u64, size, key),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(
+            local
+                .read_span(0, 2 * size as u64, size, key)
+                .unwrap()
+                .as_ref(),
+            original
+        );
+    }
+
+    #[test]
+    fn complete_unchecked_chunks_require_both_casc_keys_and_size() {
+        let mut frame = b"BLTE\0\0\0\x24\x0f\0\0\x01".to_vec();
+        frame.extend(5_u32.to_be_bytes());
+        frame.extend(4_u32.to_be_bytes());
+        frame.extend([0; 16]);
+        frame.extend(b"Ndata");
+        let ekey = Md5::digest(&frame[..36]).into();
+        let ckey = Md5::digest(b"data").into();
+        let read = |bytes: &[u8], encoding, content, size, limit| {
+            decode_checked(
+                Bytes::copy_from_slice(bytes),
+                encoding,
+                content,
+                &Keyset::default(),
+                size,
+                limit,
+            )
+        };
+        assert_eq!(read(&frame, ekey, ckey, 4, 4).unwrap().as_ref(), b"data");
+        assert!(matches!(
+            read(&frame, [7; 16], ckey, 4, 4),
+            Err(Error::Invalid("BLTE encoding key"))
+        ));
+        assert!(matches!(
+            read(&frame, ekey, ckey, 5, 5),
+            Err(Error::Invalid("CASC content checksum or length"))
+        ));
+        assert!(matches!(
+            read(&frame, ekey, ckey, 4, 3),
+            Err(Error::Limit(_))
+        ));
+        *frame.last_mut().unwrap() = b'X';
+        assert!(matches!(
+            read(&frame, ekey, ckey, 4, 4),
+            Err(Error::Invalid("CASC content checksum or length"))
+        ));
     }
 
     #[test]

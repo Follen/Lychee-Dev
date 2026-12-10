@@ -23,6 +23,15 @@ pub fn env() -> WowLuaEnv {
 }
 
 pub fn env_for_channel(alias: &str, build_version: &str, interface_version: u32) -> WowLuaEnv {
+    env_for_source(alias, build_version, interface_version, Arc::new(Empty))
+}
+
+pub fn env_for_source(
+    alias: &str,
+    build_version: &str,
+    interface_version: u32,
+    source: Arc<dyn SourceLayer>,
+) -> WowLuaEnv {
     let profile = RuntimeProfile::from_channel_alias(
         alias,
         build_version,
@@ -35,7 +44,7 @@ pub fn env_for_channel(alias: &str, build_version: &str, interface_version: u32)
     let mut env = WowLuaEnv::new(
         SimState::new(
             profile,
-            Arc::new(Empty),
+            source,
             Arc::new(NullDataProvider),
             Rc::new(FallbackTextMeasurer),
             Arc::new(FallbackIntlProvider),

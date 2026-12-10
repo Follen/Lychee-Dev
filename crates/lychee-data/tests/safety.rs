@@ -151,6 +151,32 @@ fn recursive_blte_preserves_readable_bytes_and_rebases_inner_gaps() {
 }
 
 #[test]
+fn partial_blte_requires_checksum_coverage_for_every_outer_chunk() {
+    let key = 1_u64;
+    let encrypted = [b"E\x08", key.to_le_bytes().as_slice(), b"\x04\0\0\0\0Sx"].concat();
+    let checked = framed(&[(b"Nread", 4), (&encrypted, 3)]);
+    for digest in [20..36, 44..60] {
+        let mut unchecked = checked.to_vec();
+        unchecked[digest].fill(0);
+        assert!(blte::decode_available(unchecked.into(), &Keyset::default(), 7).is_err());
+    }
+    let mut complete = framed(&[(b"Nread", 4)]).to_vec();
+    complete[20..36].fill(0);
+    let (bytes, gaps) = blte::decode_available(complete.into(), &Keyset::default(), 4).unwrap();
+    assert_eq!(bytes.as_ref(), b"read");
+    assert!(gaps.is_empty());
+}
+
+#[test]
+fn zlib_requires_the_complete_stream_trailer() {
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    zlib.write_all(b"sample").unwrap();
+    let data = zlib.finish().unwrap();
+    let encoded = raw_frame(b'Z', &data[..data.len() - 1]);
+    assert!(blte::decode(encoded, &Keyset::default(), 6).is_err());
+}
+
+#[test]
 fn large_blte_frames_keep_order_gap_offsets_and_first_error() {
     let raw = [b"N".as_slice(), &vec![19; 256 << 10]].concat();
     let key = 0x1234567890abcdef_u64;

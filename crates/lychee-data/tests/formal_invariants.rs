@@ -260,6 +260,74 @@ proptest! {
     }
 
     #[test]
+    fn blte_available_matches_chunk_provenance_and_budget(
+        chunks in prop::collection::vec((1usize..32, any::<bool>(), any::<bool>(), any::<u8>()), 2..5),
+    ) {
+        let count = chunks.len() as u32;
+        let mut header = b"BLTE".to_vec();
+        header.extend((12 + 24 * count).to_be_bytes());
+        header.extend((0x0f00_0000 | count).to_be_bytes());
+        let mut encoded = Vec::new();
+        let mut expected = Vec::new();
+        let mut gaps = Vec::new();
+        for (i, &(n, encrypted, checked, value)) in chunks.iter().enumerate() {
+            let key = (i + 1) as u64;
+            let chunk = if encrypted {
+                gaps.push(blte::Gap { bytes: expected.len()..expected.len() + n, key });
+                expected.resize(expected.len() + n, 0);
+                [b"E\x08", key.to_le_bytes().as_slice(), b"\x04\0\0\0\0Sx"].concat()
+            } else {
+                expected.resize(expected.len() + n, value);
+                [b"N".as_slice(), &vec![value; n]].concat()
+            };
+            header.extend((chunk.len() as u32).to_be_bytes());
+            header.extend((n as u32).to_be_bytes());
+            header.extend(if checked { <[u8;16]>::from(Md5::digest(&chunk)) } else { [0;16] });
+            encoded.extend(chunk);
+        }
+        header.extend(encoded);
+        let input = Bytes::from(header);
+        let keys = Keyset::default();
+        let size = expected.len();
+        prop_assert!(blte::decode_available(input.clone(), &keys, size - 1).is_err());
+        let strict = blte::decode(input.clone(), &keys, size);
+        if gaps.is_empty() {
+            prop_assert_eq!(strict.unwrap(), expected.as_slice());
+        } else {
+            prop_assert!(matches!(strict, Err(Error::MissingKey(_))));
+        }
+        let partial = blte::decode_available(input, &keys, size);
+        if gaps.is_empty() || chunks.iter().all(|chunk| chunk.2) {
+            let (bytes, actual_gaps) = partial.unwrap();
+            prop_assert_eq!(bytes.as_ref(), expected);
+            prop_assert_eq!(actual_gaps, gaps);
+        } else {
+            prop_assert!(matches!(partial, Err(Error::Invalid(_))));
+        }
+    }
+
+    #[test]
+    fn blte_nested_output_respects_depth_and_byte_limits(
+        data in prop::collection::vec(any::<u8>(), 1..48), depth in 0..12usize,
+    ) {
+        let mut frame = blte_chunk(&data, b'N');
+        for _ in 0..depth {
+            frame = [b"BLTE\0\0\0\0F".as_slice(), &frame].concat();
+        }
+        let bytes = Bytes::from(frame);
+        let keys = Keyset::default();
+        prop_assert!(blte::decode_available(bytes.clone(), &keys, data.len()-1).is_err());
+        let result = blte::decode_available(bytes, &keys, data.len());
+        if depth <= 8 {
+            let (decoded, gaps) = result.unwrap();
+            prop_assert_eq!(decoded.as_ref(), data);
+            prop_assert!(gaps.is_empty());
+        } else {
+            prop_assert!(matches!(result, Err(Error::Limit("BLTE recursion"))));
+        }
+    }
+
+    #[test]
     fn blte_and_tact_handle_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..384)) {
         let keys = Keyset::default();
         let _ = blte::decode(Bytes::copy_from_slice(&bytes), &keys, 512);

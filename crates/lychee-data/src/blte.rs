@@ -29,7 +29,9 @@ pub struct Gap {
     pub key: u64,
 }
 
-/// Decode independently authenticated chunks and mark missing-key byte ranges.
+/// Decode chunks and mark missing-key byte ranges. Callers authenticate the
+/// encoding key and, for complete output, the content key. Partial output
+/// requires checksum coverage for every top-level chunk.
 /// Marked ranges contain zeros and must never be interpreted as decoded data.
 pub fn decode_available(
     encoded: Bytes,
@@ -37,7 +39,10 @@ pub fn decode_available(
     max_bytes: usize,
 ) -> Result<(Bytes, Vec<Gap>)> {
     let mut missing = Vec::new();
-    let bytes = container(encoded, keys, max_bytes, 0, Some((&mut missing, 0)))?;
+    let bytes = container(encoded.clone(), keys, max_bytes, 0, Some((&mut missing, 0)))?;
+    if !missing.is_empty() && !has_chunk_checksums(&encoded)? {
+        return Err(Error::Invalid("partial BLTE without frame checksums"));
+    }
     Ok((bytes, missing))
 }
 
@@ -47,36 +52,45 @@ pub(crate) fn encoding_key(encoded: &[u8]) -> Result<[u8; 16]> {
     Ok(Md5::digest(hashed).into())
 }
 
-/// Detect sparse/unfetched all-zero chunks in a locally stored BLTE container.
-/// Valid BLTE chunks always start with a non-zero ASCII mode byte, so complete
-/// files check only one byte per chunk without hashing.
-pub(crate) fn check_complete(encoded: &[u8]) -> Result<()> {
-    check_chunks(encoded, |index, count, payload, _| {
-        if is_all_zero_chunk(payload) {
-            return Err(Error::Missing(format!(
-                "local BLTE chunk {index}/{count} is unfetched (sparse all-zero payload)"
-            )));
-        }
-        Ok(())
-    })
+/// After structural validation, does the encoding key cover every payload?
+pub(crate) fn has_chunk_checksums(encoded: &[u8]) -> Result<bool> {
+    let header = header_size(encoded)?;
+    Ok(header == 0
+        || encoded[12..header]
+            .as_chunks::<FRAME_HEADER>()
+            .0
+            .iter()
+            .all(|entry| entry[8..] != [0; 16]))
+}
+
+/// Check the local encoding key and detect sparse chunks before selecting the source.
+pub(crate) fn check_complete(encoded: &[u8], key: [u8; 16]) -> Result<()> {
+    // With no chunk table the EKey covers the payload itself. A sparse span
+    // cannot match that key until it has been fetched.
+    if let Some(payload) = encoded.strip_prefix(b"BLTE\0\0\0\0") {
+        check_fetched(payload, 0, 1)?;
+    }
+    if encoding_key(encoded)? != key {
+        return Err(Error::Invalid("local BLTE encoding key"));
+    }
+    check_chunks(encoded, |_, _| Ok(()))
 }
 
 pub(crate) fn verify_chunks(encoded: &[u8]) -> Result<()> {
-    check_chunks(encoded, |_, _, payload, digest| {
-        if Md5::digest(payload)[..] != *digest {
-            return Err(Error::Invalid("BLTE frame checksum"));
-        }
-        Ok(())
-    })
+    check_chunks(encoded, verify_checksum)
 }
 
-fn check_chunks(
-    encoded: &[u8],
-    check: impl Fn(u32, u32, &[u8], &[u8]) -> Result<()>,
-) -> Result<()> {
+fn verify_checksum(payload: &[u8], digest: &[u8]) -> Result<()> {
+    if digest != [0; 16] && Md5::digest(payload)[..] != *digest {
+        return Err(Error::Invalid("BLTE frame checksum"));
+    }
+    Ok(())
+}
+
+fn check_chunks(encoded: &[u8], check: impl Fn(&[u8], &[u8]) -> Result<()>) -> Result<()> {
     let header = header_size(encoded)?;
     if header == 0 {
-        return Ok(());
+        return check_fetched(&encoded[8..], 0, 1);
     }
     if encoded[8] != 0x0f {
         return Err(Error::Invalid("BLTE header flags"));
@@ -92,10 +106,8 @@ fn check_chunks(
             .map_err(|_| Error::Invalid("truncated BLTE payload"))?;
         offset = span.end;
         let payload = &encoded[span];
-        let digest = &entry[8..24];
-        if digest != [0; 16] {
-            check(index, count, payload, digest)?;
-        }
+        check_fetched(payload, index, count)?;
+        check(payload, &entry[8..24])?;
     }
     if offset != encoded.len() {
         return Err(Error::Invalid("BLTE trailing bytes"));
@@ -103,8 +115,13 @@ fn check_chunks(
     Ok(())
 }
 
-fn is_all_zero_chunk(payload: &[u8]) -> bool {
-    payload.first() == Some(&0) && payload.iter().all(|&b| b == 0)
+fn check_fetched(payload: &[u8], index: u32, count: u32) -> Result<()> {
+    if payload.first() == Some(&0) && payload.iter().all(|&b| b == 0) {
+        return Err(Error::Missing(format!(
+            "local BLTE chunk {index}/{count} is unfetched (sparse all-zero payload)"
+        )));
+    }
+    Ok(())
 }
 
 fn header_size(encoded: &[u8]) -> Result<usize> {
@@ -127,6 +144,7 @@ fn container(
 ) -> Result<Bytes> {
     let header = header_size(&encoded)?;
     if header == 0 {
+        check_fetched(&encoded[8..], 0, 1)?;
         return frame(encoded.slice(8..), keys, max_bytes, depth, 0, missing);
     }
     if encoded[8] != 0x0f {
@@ -155,15 +173,8 @@ fn container(
     let decode =
         |(index, entry, span, output): (u32, &[u8; FRAME_HEADER], Range<usize>, Range<usize>)| {
             let payload = encoded.slice(span);
-            let digest = &entry[8..24];
-            if digest != [0; 16] && Md5::digest(&payload)[..] != *digest {
-                if is_all_zero_chunk(&payload) {
-                    return Err(Error::Missing(format!(
-                        "local BLTE chunk {index}/{count} is unfetched (sparse all-zero payload)"
-                    )));
-                }
-                return Err(Error::Invalid("BLTE frame checksum"));
-            }
+            check_fetched(&payload, index, count)?;
+            verify_checksum(&payload, &entry[8..24])?;
             let mut gaps = Vec::new();
             let len = output.len();
             let gap_start = base.unwrap_or(0) + output.start;
@@ -317,5 +328,35 @@ fn frame(
             missing,
         ),
         _ => Err(Error::Unsupported("BLTE frame mode")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_chunk_is_missing_with_or_without_a_digest() {
+        let mut encoded = b"BLTE\0\0\0\x24\x0f\0\0\x01".to_vec();
+        encoded.extend(2_u32.to_be_bytes());
+        encoded.extend(1_u32.to_be_bytes());
+        encoded.extend([0; 18]);
+        for digest in [[0; 16], Md5::digest([0, 0]).into(), [7; 16]] {
+            encoded[20..36].copy_from_slice(&digest);
+            let bytes = Bytes::copy_from_slice(&encoded);
+            assert!(matches!(
+                check_complete(&bytes, encoding_key(&bytes).unwrap()),
+                Err(Error::Missing(_))
+            ));
+            assert!(matches!(verify_chunks(&bytes), Err(Error::Missing(_))));
+            assert!(matches!(
+                decode(bytes.clone(), &Keyset::default(), 1),
+                Err(Error::Missing(_))
+            ));
+            assert!(matches!(
+                decode_available(bytes, &Keyset::default(), 1),
+                Err(Error::Missing(_))
+            ));
+        }
     }
 }

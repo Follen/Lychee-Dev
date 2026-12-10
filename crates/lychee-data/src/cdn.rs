@@ -1156,14 +1156,7 @@ fn verify_prunable_data(key: Key, bytes: &[u8]) -> Result<()> {
     verify_cached_data(key, bytes)?;
     // A chunked object's key covers only its header. A zero frame digest
     // permits decoding, but cannot authenticate the payload before deletion.
-    let header = u32::from_be_bytes(array(bytes, 4)?) as usize;
-    if header != 0
-        && bytes[12..header]
-            .as_chunks::<24>()
-            .0
-            .iter()
-            .any(|frame| frame[8..] == [0; 16])
-    {
+    if !blte::has_chunk_checksums(bytes)? {
         return Err(Error::Unsupported(
             "pruning cached BLTE frames without checksums",
         ));

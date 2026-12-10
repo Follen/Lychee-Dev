@@ -35,6 +35,14 @@ pub(crate) struct PointerState {
 }
 
 impl SimState {
+    pub(crate) fn cancel_moving(&mut self) {
+        if let Some(id) = self.active_drag_frame.take()
+            && let Some(frame) = self.widgets.get_mut_visual(id)
+        {
+            frame.is_moving = false;
+        }
+    }
+
     pub(crate) fn cancel_sizing(&mut self) {
         if let Some((id, _)) = self.active_size_frame.take()
             && let Some(f) = self.widgets.get_mut_layout(id)
@@ -128,9 +136,16 @@ fn slide(state: &mut LuaState, id: u64, p: UiPoint) -> LuaResult<()> {
         &[Val::Num(value), Val::Bool(true)],
     )
 }
-fn move_frame(s: &mut SimState, from: UiPoint, to: UiPoint) {
-    if let Some(id) = s.active_drag_frame
-        && let Some(f) = s.widgets.get_mut_for_anchor_edit(id)
+fn move_frame(state: &mut LuaState, from: UiPoint, to: UiPoint) -> LuaResult<()> {
+    let Some(id) = sim(state)?.active_drag_frame else {
+        return Ok(());
+    };
+    if !frame::can_change_protected_state_for(state, id) {
+        sim_mut(state)?.cancel_moving();
+        return Ok(());
+    }
+    let mut s = sim_mut(state)?;
+    if let Some(f) = s.widgets.get_mut_for_anchor_edit(id)
         && f.is_moving
     {
         let k = f.effective_scale.max(f32::EPSILON);
@@ -140,6 +155,7 @@ fn move_frame(s: &mut SimState, from: UiPoint, to: UiPoint) {
         }
         s.widgets.mark_anchor_rect_dirty(id);
     }
+    Ok(())
 }
 
 fn size_frame(state: &mut LuaState, from: UiPoint, to: UiPoint) -> LuaResult<()> {
@@ -555,7 +571,7 @@ pub(super) fn dispatch(state: &mut LuaState, event: &HostInputEvent) -> LuaResul
             let from = drag
                 .and_then(|(b, _)| sim(state).ok()?.pointer.pressed.get(&b).map(|(_, p)| *p))
                 .unwrap_or(previous);
-            move_frame(&mut *sim_mut(state)?, from, p);
+            move_frame(state, from, p)?;
             size_frame(state, from, p)?;
             let color = sim(state)?.pointer.color_select;
             if let Some((id, target)) = color {
