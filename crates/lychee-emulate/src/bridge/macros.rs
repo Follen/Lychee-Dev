@@ -75,10 +75,6 @@ where
     method(receiver)
 }
 
-// ---------------------------------------------------------------------------
-// define_methods!
-// ---------------------------------------------------------------------------
-
 /// Register frame methods on a rilua table (metatable).
 ///
 /// Each arm becomes a `RustFn` that:
@@ -118,10 +114,6 @@ macro_rules! define_methods {
     };
 }
 
-// ---------------------------------------------------------------------------
-// define_functions!
-// ---------------------------------------------------------------------------
-
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __lua_bridge_extract_args {
@@ -136,12 +128,7 @@ macro_rules! __lua_bridge_extract_args {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __lua_bridge_extract_method_args {
-    ($state:expr, $idx:ident,) => {};
-    ($state:expr, $idx:ident, $arg_pat:ident : $arg_ty:ty $(, $rest_pat:ident : $rest_ty:ty)* $(,)?) => {
-        let $arg_pat: $arg_ty = <$arg_ty as $crate::bridge::FromStack>::from_stack($state, $idx)?;
-        $idx += 1;
-        $crate::__lua_bridge_extract_method_args!($state, $idx, $($rest_pat : $rest_ty),*);
-    };
+    ($($args:tt)*) => { $crate::__lua_bridge_extract_args!($($args)*); };
 }
 
 #[doc(hidden)]

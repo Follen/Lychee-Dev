@@ -2,8 +2,6 @@ use super::*;
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/editbox.rs, GPL-3.0-only).
 
-frame_get!(has_text, |f| f.text.as_ref().is_some_and(|t| !t.is_empty()));
-
 pub(super) fn get_cursor_position(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let sim = borrow_state(state)?;
@@ -36,80 +34,28 @@ pub(super) fn byte_offset(text: &str, char_pos: usize) -> usize {
         .unwrap_or(text.len())
 }
 
-frame_get!(
-    get_num_letters,
-    |f| f.text.as_ref().map(|t| t.chars().count()).unwrap_or(0) as f64
-);
-
-frame_prop!(
-    editbox_max_letters,
-    get_max_letters,
-    set_max_letters,
-    |state| number_arg(state, 2) as i32
-);
-
-frame_prop!(
-    editbox_max_bytes,
-    get_max_bytes,
-    set_max_bytes,
-    |state| number_arg(state, 2) as i32
-);
-
-frame_bool_prop!(editbox_multi_line, is_multi_line, set_multi_line);
-
-frame_bool_prop!(editbox_auto_focus, is_auto_focus, set_auto_focus);
-
-frame_bool_prop!(editbox_numeric, is_numeric, set_numeric);
-
-frame_bool_prop!(editbox_password, is_password, set_password);
-
-frame_bool_prop!(editbox_secure_text, is_secure_text, set_secure_text);
-
-pub(super) fn set_security_disable_set_text(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.editbox_security_disable_set_text = true;
-    }
-    Ok(0)
+frame_properties! { |state| number_arg(state, 2) as i32;
+    editbox_max_letters => get_max_letters, set_max_letters;
+    editbox_max_bytes => get_max_bytes, set_max_bytes;
+    editbox_visible_text_byte_limit => get_visible_text_byte_limit, set_visible_text_byte_limit;
 }
 
-frame_bool_prop!(
-    editbox_alphabetic_only,
-    is_alphabetic_only,
-    set_alphabetic_only
-);
-
-frame_bool_prop!(
-    editbox_numeric_full_range,
-    is_numeric_full_range,
-    set_numeric_full_range
-);
-
-frame_bool_prop!(
-    editbox_count_invisible_letters,
-    is_count_invisible_letters,
-    set_count_invisible_letters
-);
-
-frame_prop!(
-    editbox_visible_text_byte_limit,
-    get_visible_text_byte_limit,
-    set_visible_text_byte_limit,
-    |state| number_arg(state, 2) as i32
-);
-
-pub(super) fn set_security_disable_paste(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.editbox_security_disable_paste = true;
-    }
-    Ok(0)
+frame_properties! { |state| strict_bool_arg(state, 2);
+    editbox_multi_line => is_multi_line, set_multi_line;
+    editbox_auto_focus => is_auto_focus, set_auto_focus;
+    editbox_numeric => is_numeric, set_numeric;
+    editbox_password => is_password, set_password;
+    editbox_secure_text => is_secure_text, set_secure_text;
+    editbox_alphabetic_only => is_alphabetic_only, set_alphabetic_only;
+    editbox_numeric_full_range => is_numeric_full_range, set_numeric_full_range;
+    editbox_count_invisible_letters => is_count_invisible_letters, set_count_invisible_letters;
+    editbox_alt_arrow_key_mode => get_alt_arrow_key_mode, set_alt_arrow_key_mode;
 }
 
-frame_get!(is_in_ime_composition_mode, |f| f
-    .editbox_in_ime_composition_mode);
+frame_writes! { get_mut_visual, |state| true;
+    set_security_disable_set_text => editbox_security_disable_set_text;
+    set_security_disable_paste => editbox_security_disable_paste;
+}
 
 pub(super) fn set_highlight_color(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
@@ -124,26 +70,6 @@ pub(super) fn set_highlight_color(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(0)
 }
-
-pub(super) fn get_highlight_color(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let color = sim
-        .widgets
-        .get(id)
-        .map(|f| f.editbox_highlight_color)
-        .unwrap_or(crate::widget::Color::new(1.0, 1.0, 1.0, 1.0));
-    drop(sim);
-    (
-        color.r as f64,
-        color.g as f64,
-        color.b as f64,
-        color.a as f64,
-    )
-        .into_stack(state)
-}
-
-frame_get!(get_utf8_cursor_position, |f| f.editbox_cursor_pos as f64);
 
 pub(super) fn desired_width_field(state: &mut LuaState, id: u64) -> Option<f32> {
     let fields = get_or_create_frame_fields(state, id);
@@ -163,16 +89,6 @@ pub(super) fn get_desired_width(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-pub(super) fn get_desired_height(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let height = {
-        let sim = borrow_state(state)?;
-        sim.widgets.get(id).map(|f| f.height)
-    };
-    state.push(lychee_lua_vm::Val::Num(height.unwrap_or(0.0) as f64));
-    Ok(1)
-}
-
 frame_get!(get_number, |f| f
     .text
     .as_ref()
@@ -180,16 +96,8 @@ frame_get!(get_number, |f| f
     .unwrap_or(0.0));
 
 pub(super) fn get_input_language(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let lang = {
-        let sim = borrow_state(state)?;
-        sim.widgets
-            .get(id)
-            .map(|f| f.editbox_input_language.clone())
-            .unwrap_or_else(|| "ROMAN".to_string())
-    };
-    let val = create_string(state, &lang);
-    val.into_stack(state)
+    let text = read_frame(state, |f| f.editbox_input_language.clone())?;
+    create_string(state, &text).into_stack(state)
 }
 
 pub(super) fn toggle_input_language(state: &mut LuaState) -> LuaResult<u32> {
@@ -224,31 +132,11 @@ pub(super) fn set_text_insets(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-pub(super) fn get_text_insets(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let (l, r, t, b) = sim
-        .widgets
-        .get(id)
-        .map(|f| f.editbox_text_insets)
-        .unwrap_or((0.0, 0.0, 0.0, 0.0));
-    drop(sim);
-    (l as f64, r as f64, t as f64, b as f64).into_stack(state)
-}
-
 frame_get!(get_spacing, |f| f.text_line_spacing as f64);
 
 pub(super) fn get_display_text(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let text = {
-        let sim = borrow_state(state)?;
-        sim.widgets
-            .get(id)
-            .and_then(|f| f.text.clone())
-            .unwrap_or_default()
-    };
-    let val = create_string(state, &text);
-    val.into_stack(state)
+    let text = read_frame(state, |f| f.text.clone().unwrap_or_default())?;
+    create_string(state, &text).into_stack(state)
 }
 
 frame_prop!(
@@ -256,12 +144,6 @@ frame_prop!(
     get_blink_speed,
     set_blink_speed,
     |state| number_arg(state, 2)
-);
-
-frame_bool_prop!(
-    editbox_alt_arrow_key_mode,
-    get_alt_arrow_key_mode,
-    set_alt_arrow_key_mode
 );
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/editbox/history.rs, GPL-3.0-only).

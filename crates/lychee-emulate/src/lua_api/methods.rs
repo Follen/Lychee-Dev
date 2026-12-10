@@ -340,6 +340,14 @@ pub(super) fn read_frame<T>(
     state: &LuaState,
     read: impl FnOnce(&crate::widget::Frame) -> T,
 ) -> LuaResult<T> {
+    read_frame_checked(state, |_, _| Ok(()), read)
+}
+
+pub(super) fn read_frame_checked<T>(
+    state: &LuaState,
+    check: impl FnOnce(&LuaState, u64) -> LuaResult<()>,
+    read: impl FnOnce(&crate::widget::Frame) -> T,
+) -> LuaResult<T> {
     let id = super::frame::id(state, crate::bridge::stack_val(state, 1))?;
     let sim = super::sim(state)?;
     let frame = sim
@@ -347,6 +355,7 @@ pub(super) fn read_frame<T>(
         .get(id)
         .filter(|frame| can_read_frame(state, &sim, frame))
         .ok_or_else(|| runtime_error("frame is forbidden"))?;
+    check(state, id)?;
     Ok(read(frame))
 }
 

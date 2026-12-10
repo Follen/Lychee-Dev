@@ -118,26 +118,6 @@ where
     Ok(1)
 }
 
-fn unit_has_vehicle_ui(state: &mut LuaState) -> LuaResult<u32> {
-    push_player_flag(state, |sim| sim.gameplay.vehicle.has_vehicle_ui)
-}
-
-fn unit_in_vehicle(state: &mut LuaState) -> LuaResult<u32> {
-    push_player_flag(state, |sim| sim.gameplay.vehicle.in_vehicle)
-}
-
-fn unit_has_vehicle_player_frame_ui(state: &mut LuaState) -> LuaResult<u32> {
-    push_player_flag(state, |sim| sim.gameplay.vehicle.has_vehicle_ui)
-}
-
-fn unit_controlling_vehicle(state: &mut LuaState) -> LuaResult<u32> {
-    push_player_flag(state, |sim| sim.gameplay.vehicle.controlling_vehicle)
-}
-
-fn unit_on_taxi(state: &mut LuaState) -> LuaResult<u32> {
-    push_player_flag(state, |sim| sim.gameplay.vehicle.on_taxi)
-}
-
 fn unit_vehicle_skin(state: &mut LuaState) -> LuaResult<u32> {
     let skin = if unit_arg_is_player(state, 1) {
         borrow_state(state)?
@@ -191,11 +171,11 @@ fn taxi_request_early_landing(state: &mut LuaState) -> LuaResult<u32> {
 pub(super) fn install(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {
     globals_table! { lua;
         GetPossessInfo => get_possess_info,
-        UnitInVehicle => unit_in_vehicle,
-        UnitHasVehicleUI => unit_has_vehicle_ui,
-        UnitHasVehiclePlayerFrameUI => unit_has_vehicle_player_frame_ui,
-        UnitControllingVehicle => unit_controlling_vehicle,
-        UnitOnTaxi => unit_on_taxi,
+        UnitInVehicle => |s| push_player_flag(s, |sim| sim.gameplay.vehicle.in_vehicle),
+        UnitHasVehicleUI => |s| push_player_flag(s, |sim| sim.gameplay.vehicle.has_vehicle_ui),
+        UnitHasVehiclePlayerFrameUI => |s| push_player_flag(s, |sim| sim.gameplay.vehicle.has_vehicle_ui),
+        UnitControllingVehicle => |s| push_player_flag(s, |sim| sim.gameplay.vehicle.controlling_vehicle),
+        UnitOnTaxi => |s| push_player_flag(s, |sim| sim.gameplay.vehicle.on_taxi),
         UnitVehicleSkin => unit_vehicle_skin,
         CanExitVehicle => can_exit_vehicle,
         VehicleExit => vehicle_exit,

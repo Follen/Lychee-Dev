@@ -62,76 +62,43 @@ pub enum LayerElement {
     MaskTexture(TextureXml),
 }
 
-#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
-pub struct TextureXml {
-    #[serde(rename = "@name", skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(rename = "@inherits", skip_serializing_if = "Option::is_none")]
-    pub inherits: Option<String>,
-    #[serde(
-        rename = "@parentKey",
-        alias = "@parentkey",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub parent_key: Option<String>,
-    #[serde(rename = "@file", skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
-    #[serde(rename = "@atlas", skip_serializing_if = "Option::is_none")]
-    pub atlas: Option<String>,
-    #[serde(rename = "@useAtlasSize", skip_serializing_if = "Option::is_none")]
-    pub use_atlas_size: Option<bool>,
-    #[serde(rename = "@virtual", skip_serializing_if = "Option::is_none")]
-    pub is_virtual: Option<bool>,
-    #[serde(rename = "@mixin", skip_serializing_if = "Option::is_none")]
-    pub mixin: Option<String>,
-    #[serde(rename = "@texelSnappingBias", skip_serializing_if = "Option::is_none")]
-    pub texel_snapping_bias: Option<String>,
-    #[serde(rename = "@snapToPixelGrid", skip_serializing_if = "Option::is_none")]
-    pub snap_to_pixel_grid: Option<String>,
-    #[serde(rename = "@horizTile", skip_serializing_if = "Option::is_none")]
-    pub horiz_tile: Option<bool>,
-    #[serde(rename = "@vertTile", skip_serializing_if = "Option::is_none")]
-    pub vert_tile: Option<bool>,
-    #[serde(rename = "@hWrapMode", skip_serializing_if = "Option::is_none")]
-    pub h_wrap_mode: Option<String>,
-    #[serde(rename = "@vWrapMode", skip_serializing_if = "Option::is_none")]
-    pub v_wrap_mode: Option<String>,
-    #[serde(rename = "@thickness", skip_serializing_if = "Option::is_none")]
-    pub thickness: Option<f32>,
-    #[serde(rename = "@hidden", skip_serializing_if = "Option::is_none")]
-    pub hidden: Option<bool>,
-    #[serde(rename = "@alpha", skip_serializing_if = "Option::is_none")]
-    pub alpha: Option<f32>,
-    #[serde(rename = "@scale", skip_serializing_if = "Option::is_none")]
-    pub scale: Option<f32>,
-    #[serde(rename = "@alphaMode", skip_serializing_if = "Option::is_none")]
-    pub alpha_mode: Option<String>,
-    #[serde(rename = "@blendMode", skip_serializing_if = "Option::is_none")]
-    pub blend_mode: Option<String>,
-    #[serde(rename = "@setAllPoints", skip_serializing_if = "Option::is_none")]
-    pub set_all_points: Option<bool>,
-    #[serde(rename = "@parentArray", skip_serializing_if = "Option::is_none")]
-    pub parent_array: Option<String>,
-    #[serde(rename = "Size", skip_serializing_if = "Option::is_none")]
-    pub size: Option<SizeXml>,
-    #[serde(rename = "Anchors", skip_serializing_if = "Option::is_none")]
-    pub anchors: Option<AnchorsXml>,
-    #[serde(rename = "Color", skip_serializing_if = "Option::is_none")]
-    pub color: Option<ColorXml>,
-    #[serde(rename = "Gradient", skip_serializing_if = "Option::is_none")]
-    pub gradient: Option<crate::xml::GradientXml>,
-    #[serde(rename = "Animations", skip_serializing_if = "Option::is_none")]
-    pub animations: Option<AnimationsXml>,
-    #[serde(rename = "Scripts", skip_serializing_if = "Option::is_none")]
-    pub scripts: Option<ScriptsXml>,
-    #[serde(rename = "KeyValues", skip_serializing_if = "Option::is_none")]
-    pub key_values: Option<KeyValuesXml>,
-    /// Texture coordinates (left, right, top, bottom) for UV mapping.
-    #[serde(rename = "TexCoords", skip_serializing_if = "Option::is_none")]
-    pub tex_coords: Option<TexCoordsXml>,
-    /// MaskedTextures — declares which sibling textures this mask applies to.
-    #[serde(rename = "MaskedTextures", skip_serializing_if = "Option::is_none")]
-    pub masked_textures: Option<MaskedTexturesXml>,
+xml_options! {
+    #[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
+    pub struct TextureXml {
+        name: String => "@name";
+        inherits: String => "@inherits";
+        parent_key: String => "@parentKey", alias = "@parentkey";
+        file: String => "@file";
+        atlas: String => "@atlas";
+        use_atlas_size: bool => "@useAtlasSize";
+        is_virtual: bool => "@virtual";
+        mixin: String => "@mixin";
+        texel_snapping_bias: String => "@texelSnappingBias";
+        snap_to_pixel_grid: String => "@snapToPixelGrid";
+        horiz_tile: bool => "@horizTile";
+        vert_tile: bool => "@vertTile";
+        h_wrap_mode: String => "@hWrapMode";
+        v_wrap_mode: String => "@vWrapMode";
+        thickness: f32 => "@thickness";
+        hidden: bool => "@hidden";
+        alpha: f32 => "@alpha";
+        scale: f32 => "@scale";
+        alpha_mode: String => "@alphaMode";
+        blend_mode: String => "@blendMode";
+        set_all_points: bool => "@setAllPoints";
+        parent_array: String => "@parentArray";
+        size: SizeXml => "Size";
+        anchors: AnchorsXml => "Anchors";
+        color: ColorXml => "Color";
+        gradient: crate::xml::GradientXml => "Gradient";
+        animations: AnimationsXml => "Animations";
+        scripts: ScriptsXml => "Scripts";
+        key_values: KeyValuesXml => "KeyValues";
+        /// Texture coordinates (left, right, top, bottom) for UV mapping.
+        tex_coords: TexCoordsXml => "TexCoords";
+        /// MaskedTextures — declares which sibling textures this mask applies to.
+        masked_textures: MaskedTexturesXml => "MaskedTextures";
+    }
 }
 
 impl TextureXml {
@@ -157,40 +124,31 @@ impl TextureXml {
     }
 }
 
-/// TexCoords element with left/right/top/bottom UV coordinates.
-#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
-pub struct TexCoordsXml {
-    #[serde(rename = "@left", skip_serializing_if = "Option::is_none")]
-    pub left: Option<f32>,
-    #[serde(rename = "@right", skip_serializing_if = "Option::is_none")]
-    pub right: Option<f32>,
-    #[serde(rename = "@top", skip_serializing_if = "Option::is_none")]
-    pub top: Option<f32>,
-    #[serde(rename = "@bottom", skip_serializing_if = "Option::is_none")]
-    pub bottom: Option<f32>,
-    #[serde(rename = "Rect", skip_serializing_if = "Option::is_none")]
-    pub rect: Option<TexCoordsRectXml>,
+xml_options! {
+    /// TexCoords element with left/right/top/bottom UV coordinates.
+    #[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
+    pub struct TexCoordsXml {
+        left: f32 => "@left";
+        right: f32 => "@right";
+        top: f32 => "@top";
+        bottom: f32 => "@bottom";
+        rect: TexCoordsRectXml => "Rect";
+    }
 }
 
-/// Rect child for TexCoords — corner-based UV coordinates.
-#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
-pub struct TexCoordsRectXml {
-    #[serde(rename = "@ULx", skip_serializing_if = "Option::is_none")]
-    pub ul_x: Option<f32>,
-    #[serde(rename = "@ULy", skip_serializing_if = "Option::is_none")]
-    pub ul_y: Option<f32>,
-    #[serde(rename = "@LLx", skip_serializing_if = "Option::is_none")]
-    pub ll_x: Option<f32>,
-    #[serde(rename = "@LLy", skip_serializing_if = "Option::is_none")]
-    pub ll_y: Option<f32>,
-    #[serde(rename = "@URx", skip_serializing_if = "Option::is_none")]
-    pub ur_x: Option<f32>,
-    #[serde(rename = "@URy", skip_serializing_if = "Option::is_none")]
-    pub ur_y: Option<f32>,
-    #[serde(rename = "@LRx", skip_serializing_if = "Option::is_none")]
-    pub lr_x: Option<f32>,
-    #[serde(rename = "@LRy", skip_serializing_if = "Option::is_none")]
-    pub lr_y: Option<f32>,
+xml_options! {
+    /// Rect child for TexCoords — corner-based UV coordinates.
+    #[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
+    pub struct TexCoordsRectXml {
+        ul_x: f32 => "@ULx";
+        ul_y: f32 => "@ULy";
+        ll_x: f32 => "@LLx";
+        ll_y: f32 => "@LLy";
+        ur_x: f32 => "@URx";
+        ur_y: f32 => "@URy";
+        lr_x: f32 => "@LRx";
+        lr_y: f32 => "@LRy";
+    }
 }
 
 /// Container for MaskedTexture entries inside a MaskTexture element.
@@ -260,60 +218,48 @@ pub struct MaskedTextureEntryXml {
     pub child_key: Option<String>,
 }
 
-#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
-pub struct FontStringXml {
-    #[serde(rename = "@spacing", skip_serializing_if = "Option::is_none")]
-    pub spacing: Option<f32>,
-    #[serde(rename = "@name", skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(
-        rename = "@parentKey",
-        alias = "@parentkey",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub parent_key: Option<String>,
-    #[serde(rename = "@inherits", skip_serializing_if = "Option::is_none")]
-    pub inherits: Option<String>,
-    #[serde(rename = "@font", skip_serializing_if = "Option::is_none")]
-    pub font: Option<String>,
-    #[serde(rename = "@mixin", skip_serializing_if = "Option::is_none")]
-    pub mixin: Option<String>,
-    #[serde(rename = "@virtual", skip_serializing_if = "Option::is_none")]
-    pub is_virtual: Option<bool>,
-    #[serde(rename = "@hidden", skip_serializing_if = "Option::is_none")]
-    pub hidden: Option<bool>,
-    #[serde(rename = "@alpha", skip_serializing_if = "Option::is_none")]
-    pub alpha: Option<f32>,
-    #[serde(rename = "@text", skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(rename = "@justifyH", skip_serializing_if = "Option::is_none")]
-    pub justify_h: Option<String>,
-    #[serde(rename = "@justifyV", skip_serializing_if = "Option::is_none")]
-    pub justify_v: Option<String>,
-    #[serde(rename = "Size", default)]
-    pub size: Vec<SizeXml>,
-    #[serde(rename = "Anchors", skip_serializing_if = "Option::is_none")]
-    pub anchors: Option<AnchorsXml>,
-    #[serde(rename = "Color", skip_serializing_if = "Option::is_none")]
-    pub color: Option<ColorXml>,
-    #[serde(rename = "Shadow", skip_serializing_if = "Option::is_none")]
-    pub shadow: Option<ShadowXml>,
-    #[serde(rename = "Scripts", skip_serializing_if = "Option::is_none")]
-    pub scripts: Option<ScriptsXml>,
-    #[serde(rename = "KeyValues", skip_serializing_if = "Option::is_none")]
-    pub key_values: Option<KeyValuesXml>,
-    #[serde(rename = "@setAllPoints", skip_serializing_if = "Option::is_none")]
-    pub set_all_points: Option<bool>,
-    #[serde(rename = "@parentArray", skip_serializing_if = "Option::is_none")]
-    pub parent_array: Option<String>,
-    #[serde(rename = "@wordwrap", skip_serializing_if = "Option::is_none")]
-    pub word_wrap: Option<bool>,
-    #[serde(rename = "@maxLines", skip_serializing_if = "Option::is_none")]
-    pub max_lines: Option<u32>,
-    #[serde(rename = "@smoothScaling", skip_serializing_if = "Option::is_none")]
-    pub smooth_scaling: Option<bool>,
-    #[serde(rename = "FontHeight", skip_serializing_if = "Option::is_none")]
-    pub font_height: Option<FontHeightXml>,
+xml_options! {
+    #[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
+    pub struct FontStringXml {
+        spacing: f32 => "@spacing";
+        name: String => "@name";
+        parent_key: String => "@parentKey", alias = "@parentkey";
+        inherits: String => "@inherits";
+        font: String => "@font";
+        mixin: String => "@mixin";
+        is_virtual: bool => "@virtual";
+        hidden: bool => "@hidden";
+        alpha: f32 => "@alpha";
+        text: String => "@text";
+        justify_h: String => "@justifyH";
+        justify_v: String => "@justifyV";
+        @fields {
+            #[serde(rename = "Size", default)]
+            pub size: Vec<SizeXml>,
+            #[serde(rename = "Anchors", skip_serializing_if = "Option::is_none")]
+            pub anchors: Option<AnchorsXml>,
+            #[serde(rename = "Color", skip_serializing_if = "Option::is_none")]
+            pub color: Option<ColorXml>,
+            #[serde(rename = "Shadow", skip_serializing_if = "Option::is_none")]
+            pub shadow: Option<ShadowXml>,
+            #[serde(rename = "Scripts", skip_serializing_if = "Option::is_none")]
+            pub scripts: Option<ScriptsXml>,
+            #[serde(rename = "KeyValues", skip_serializing_if = "Option::is_none")]
+            pub key_values: Option<KeyValuesXml>,
+            #[serde(rename = "@setAllPoints", skip_serializing_if = "Option::is_none")]
+            pub set_all_points: Option<bool>,
+            #[serde(rename = "@parentArray", skip_serializing_if = "Option::is_none")]
+            pub parent_array: Option<String>,
+            #[serde(rename = "@wordwrap", skip_serializing_if = "Option::is_none")]
+            pub word_wrap: Option<bool>,
+            #[serde(rename = "@maxLines", skip_serializing_if = "Option::is_none")]
+            pub max_lines: Option<u32>,
+            #[serde(rename = "@smoothScaling", skip_serializing_if = "Option::is_none")]
+            pub smooth_scaling: Option<bool>,
+            #[serde(rename = "FontHeight", skip_serializing_if = "Option::is_none")]
+            pub font_height: Option<FontHeightXml>,
+        }
+    }
 }
 
 #[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
@@ -345,15 +291,14 @@ pub struct ShadowXml {
     pub color: Option<ColorXml>,
 }
 
-/// Shadow offset - can have direct x/y attributes or nested AbsDimension.
-#[derive(Debug, serde::Serialize, Deserialize, Clone)]
-pub struct ShadowOffsetXml {
-    #[serde(rename = "@x", skip_serializing_if = "Option::is_none")]
-    pub x: Option<f32>,
-    #[serde(rename = "@y", skip_serializing_if = "Option::is_none")]
-    pub y: Option<f32>,
-    #[serde(rename = "AbsDimension", skip_serializing_if = "Option::is_none")]
-    pub abs_dimension: Option<AbsDimensionXml>,
+xml_options! {
+    /// Shadow offset - can have direct x/y attributes or nested AbsDimension.
+    #[derive(Debug, serde::Serialize, Deserialize, Clone)]
+    pub struct ShadowOffsetXml {
+        x: f32 => "@x";
+        y: f32 => "@y";
+        abs_dimension: AbsDimensionXml => "AbsDimension";
+    }
 }
 
 impl ShadowOffsetXml {
@@ -379,173 +324,40 @@ pub struct FramesXml {
     pub elements: Vec<FrameElement>,
 }
 
-/// Frame-like elements that can appear inside a <Frames> container.
-#[derive(Debug, serde::Serialize, Deserialize, Clone)]
-#[serde(rename_all = "PascalCase")]
-pub enum FrameElement {
-    Frame(FrameXml),
-    AuraContainer(FrameXml),
-    ManagedAuraContainer(FrameXml),
-    Button(FrameXml),
-    AuraButton(FrameXml),
-    ItemButton(FrameXml),
-    CheckButton(FrameXml),
-    EditBox(FrameXml),
-    ScrollFrame(FrameXml),
-    Slider(FrameXml),
-    StatusBar(FrameXml),
-    GameTooltip(FrameXml),
-    ColorSelect(FrameXml),
-    Model(FrameXml),
-    ModelScene(FrameXml),
-    EventFrame(FrameXml),
-    CinematicModel(FrameXml),
-    PlayerModel(FrameXml),
-    DressUpModel(FrameXml),
-    Browser(FrameXml),
-    Minimap(FrameXml),
-    MessageFrame(FrameXml),
-    MovieFrame(FrameXml),
-    ScrollingMessageFrame(FrameXml),
-    SimpleHTML(FrameXml),
-    WorldFrame(FrameXml),
-    DropDownToggleButton(FrameXml),
-    DropdownButton(FrameXml),
-    EventButton(FrameXml),
-    EventEditBox(FrameXml),
-    Cooldown(FrameXml),
-    TaxiRouteFrame(FrameXml),
-    ModelFFX(FrameXml),
-    TabardModel(FrameXml),
-    UiCamera(FrameXml),
-    UnitPositionFrame(FrameXml),
-    OffScreenFrame(FrameXml),
-    Checkout(FrameXml),
-    FogOfWarFrame(FrameXml),
-    QuestPOIFrame(FrameXml),
-    ArchaeologyDigSiteFrame(FrameXml),
-    ScenarioPOIFrame(FrameXml),
-    UIThemeContainerFrame(FrameXml),
-    EventScrollFrame(FrameXml),
-    ContainedAlertFrame(FrameXml),
-    MapScene(FrameXml),
-    ScopedModifier(super::types::ScopedModifierXml),
-    Line(FrameXml),
+frame_elements! {
+    /// Frame-like elements that can appear inside a <Frames> container.
+    FrameElement {}
 }
 
-fn preserved_frame_alias_type(tag: &str) -> Option<&'static str> {
-    match tag {
-        "EventFrame" => Some("EventFrame"),
-        "UnitPositionFrame" => Some("UnitPositionFrame"),
-        "OffScreenFrame" => Some("OffScreenFrame"),
-        "Checkout" => Some("Checkout"),
-        "FogOfWarFrame" => Some("FogOfWarFrame"),
-        "QuestPOIFrame" => Some("QuestPOIFrame"),
-        "ArchaeologyDigSiteFrame" => Some("ArchaeologyDigSiteFrame"),
-        "ScenarioPOIFrame" => Some("ScenarioPOIFrame"),
-        "Browser" => Some("Browser"),
-        "MovieFrame" => Some("MovieFrame"),
-        _ => None,
-    }
-}
-
-type WidgetMapping = (&'static str, Option<&'static str>);
-type WidgetTagMapping = (&'static str, WidgetMapping);
-
-const DIRECT_WIDGET_MAPPINGS: &[WidgetTagMapping] = &[
-    ("Frame", ("Frame", None)),
-    ("AuraContainer", ("Frame", Some("AuraContainer"))),
-    (
-        "ManagedAuraContainer",
-        ("Frame", Some("ManagedAuraContainer")),
-    ),
-    ("Button", ("Button", None)),
-    ("AuraButton", ("Button", Some("AuraButton"))),
-    ("ItemButton", ("Button", Some("ItemButton"))),
-    ("CheckButton", ("CheckButton", None)),
-    ("EditBox", ("EditBox", None)),
-    ("EventEditBox", ("EditBox", Some("EventEditBox"))),
-    ("ScrollFrame", ("ScrollFrame", None)),
-    (
-        "EventScrollFrame",
-        ("ScrollFrame", Some("EventScrollFrame")),
-    ),
-    ("Slider", ("Slider", None)),
-    ("StatusBar", ("StatusBar", None)),
-    ("Cooldown", ("Cooldown", None)),
-    ("GameTooltip", ("GameTooltip", None)),
-    ("ColorSelect", ("ColorSelect", None)),
-    ("Model", ("Model", None)),
-    ("ModelScene", ("ModelScene", None)),
-    ("MessageFrame", ("MessageFrame", None)),
-    (
-        "ScrollingMessageFrame",
-        ("MessageFrame", Some("ScrollingMessageFrame")),
-    ),
-    ("SimpleHTML", ("SimpleHTML", None)),
-    ("Minimap", ("Minimap", None)),
-    ("DropdownButton", ("Button", Some("DropdownButton"))),
-    (
-        "DropDownToggleButton",
-        ("Button", Some("DropDownToggleButton")),
-    ),
-    ("EventButton", ("Button", Some("EventButton"))),
-    (
-        "ContainedAlertFrame",
-        ("Button", Some("ContainedAlertFrame")),
-    ),
-];
-
-fn direct_widget_mapping(tag: &str) -> Option<(&'static str, Option<&'static str>)> {
-    DIRECT_WIDGET_MAPPINGS
-        .iter()
-        .find_map(|(mapped_tag, mapping)| (*mapped_tag == tag).then_some(*mapping))
-}
-
-fn is_player_model_family_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "PlayerModel" | "CinematicModel" | "TabardModel" | "DressUpModel"
-    )
-}
-
-fn is_frame_fallback_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "TaxiRouteFrame"
-            | "ModelFFX"
-            | "UiCamera"
-            | "UIThemeContainerFrame"
-            | "MapScene"
-            | "Line"
-            | "WorldFrame"
-    )
-}
-
-/// Shared mapping from XML element tag name to `(widget_type, intrinsic_name)`.
-///
-/// Covers the common mappings used by both `FrameElement` (inside `<Frames>`)
-/// and `XmlElement` (top-level). Callers handle divergences before calling this.
+/// Resolve a WoW XML tag to its runtime widget type and optional intrinsic name.
 pub fn widget_type_for_tag(tag: &str) -> Option<(&'static str, Option<&'static str>)> {
-    if tag == "CinematicModel" {
-        return Some(("CinematicModel", None));
+    macro_rules! widget_tags {
+        (direct: [$($direct:literal),*]; $($base:literal => [$($intrinsic:literal),*]);*) => {
+            match tag {
+                $($direct => Some(($direct, None)),)*
+                $($($intrinsic => Some(($base, Some($intrinsic))),)*)*
+                "DressUpModel" => Some(("PlayerModel", None)),
+                "TaxiRouteFrame" | "ModelFFX" | "UiCamera" | "UIThemeContainerFrame"
+                    | "MapScene" | "Line" | "WorldFrame" => Some(("Frame", None)),
+                _ => None,
+            }
+        };
     }
-    if tag == "TabardModel" {
-        return Some(("TabardModel", None));
+    widget_tags! {
+        direct: [
+            "Frame", "Button", "CheckButton", "EditBox", "ScrollFrame",
+            "Slider", "StatusBar", "Cooldown", "GameTooltip", "ColorSelect",
+            "Model", "ModelScene", "MessageFrame", "SimpleHTML", "Minimap",
+            "EventFrame", "UnitPositionFrame", "OffScreenFrame", "Checkout", "FogOfWarFrame",
+            "QuestPOIFrame", "ArchaeologyDigSiteFrame", "ScenarioPOIFrame", "Browser", "MovieFrame",
+            "CinematicModel", "TabardModel", "PlayerModel"
+        ];
+        "Frame" => ["AuraContainer", "ManagedAuraContainer"];
+        "Button" => ["AuraButton", "ItemButton", "DropdownButton", "DropDownToggleButton", "EventButton", "ContainedAlertFrame"];
+        "EditBox" => ["EventEditBox"];
+        "ScrollFrame" => ["EventScrollFrame"];
+        "MessageFrame" => ["ScrollingMessageFrame"]
     }
-    if let Some(widget_type) = preserved_frame_alias_type(tag).or_else(|| {
-        if is_player_model_family_tag(tag) {
-            Some("PlayerModel")
-        } else if is_frame_fallback_tag(tag) {
-            Some("Frame")
-        } else {
-            None
-        }
-    }) {
-        return Some((widget_type, None));
-    }
-
-    direct_widget_mapping(tag)
 }
 
 /// Resolve an XML tag for instantiation by the selected client.
@@ -635,19 +447,13 @@ pub struct ActorsXml {
     pub actors: Vec<ActorXml>,
 }
 
-/// Actor definition for ModelScene.
-#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
-pub struct ActorXml {
-    #[serde(rename = "@name", skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(
-        rename = "@parentKey",
-        alias = "@parentkey",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub parent_key: Option<String>,
-    #[serde(rename = "@mixin", skip_serializing_if = "Option::is_none")]
-    pub mixin: Option<String>,
-    #[serde(rename = "@virtual", skip_serializing_if = "Option::is_none")]
-    pub is_virtual: Option<bool>,
+xml_options! {
+    /// Actor definition for ModelScene.
+    #[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
+    pub struct ActorXml {
+        name: String => "@name";
+        parent_key: String => "@parentKey", alias = "@parentkey";
+        mixin: String => "@mixin";
+        is_virtual: bool => "@virtual";
+    }
 }

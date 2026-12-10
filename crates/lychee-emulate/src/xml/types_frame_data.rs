@@ -1,104 +1,48 @@
 // Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-xml/src/types_frame_data.rs, GPL-3.0-only).
-use super::types::{FrameXml, XmlElement};
-use super::types_elements::FrameElement;
-
-macro_rules! frame_variant_data {
-    ($self:expr, $($variant:ident),+ $(,)?) => {
-        match $self {
-            $(Self::$variant(f) => Some((f, stringify!($variant))),)+
-            _ => None,
-        }
+// Both <Ui> and <Frames> accept this set of widget tags. Preserve the enum
+// order, including the scoped modifier between MapScene and Line.
+macro_rules! frame_elements {
+    ($(#[$doc:meta])* $name:ident { $($other:tt)* }) => {
+        frame_elements!(@define [$(#[$doc])*] $name [$($other)*];
+            Frame, AuraContainer, ManagedAuraContainer, Button, AuraButton,
+            ItemButton, CheckButton, EditBox, ScrollFrame, Slider,
+            StatusBar, GameTooltip, ColorSelect, Model, ModelScene,
+            EventFrame, CinematicModel, PlayerModel, DressUpModel, Browser,
+            Minimap, MessageFrame, MovieFrame, ScrollingMessageFrame, SimpleHTML,
+            WorldFrame, DropDownToggleButton, DropdownButton, EventButton, EventEditBox,
+            Cooldown, TaxiRouteFrame, ModelFFX, TabardModel, UiCamera,
+            UnitPositionFrame, OffScreenFrame, Checkout, FogOfWarFrame, QuestPOIFrame,
+            ArchaeologyDigSiteFrame, ScenarioPOIFrame, UIThemeContainerFrame, EventScrollFrame, ContainedAlertFrame,
+            MapScene,
+        );
     };
-}
+    (@define [$($doc:tt)*] $name:ident [$($other:tt)*]; $($tag:ident),+,) => {
+        $($doc)*
+        #[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+        #[serde(rename_all = "PascalCase")]
+        pub enum $name {
+            $($tag(FrameXml),)+
+            ScopedModifier(super::types::ScopedModifierXml),
+            Line(FrameXml),
+            $($other)*
+        }
 
-macro_rules! impl_frame_data_for {
-    ($type:ty, $non_frame_note:literal) => {
-        impl $type {
-            /// Extract the inner `FrameXml` and variant tag name for frame-like elements.
-            #[doc = $non_frame_note]
+        impl $name {
+            /// Return the frame definition and the XML tag that selected it.
             pub fn as_frame_data(&self) -> Option<(&FrameXml, &'static str)> {
-                self.as_primary_frame_data()
-                    .or_else(|| self.as_secondary_frame_data())
-            }
-
-            fn as_primary_frame_data(&self) -> Option<(&FrameXml, &'static str)> {
-                if let Some(frame_data) =
-                    frame_variant_data!(self, AuraContainer, ManagedAuraContainer, AuraButton,)
-                {
-                    return Some(frame_data);
+                match self {
+                    $(Self::$tag(frame) => Some((frame, stringify!($tag))),)+
+                    Self::Line(frame) => Some((frame, "Line")),
+                    _ => None,
                 }
-
-                frame_variant_data!(
-                    self,
-                    Frame,
-                    Button,
-                    ItemButton,
-                    CheckButton,
-                    EditBox,
-                    ScrollFrame,
-                    Slider,
-                    StatusBar,
-                    GameTooltip,
-                    ColorSelect,
-                    Model,
-                    ModelScene,
-                    EventFrame,
-                    CinematicModel,
-                    PlayerModel,
-                    DressUpModel
-                )
-            }
-
-            fn as_secondary_frame_data(&self) -> Option<(&FrameXml, &'static str)> {
-                frame_variant_data!(
-                    self,
-                    Browser,
-                    Minimap,
-                    MessageFrame,
-                    MovieFrame,
-                    ScrollingMessageFrame,
-                    SimpleHTML,
-                    WorldFrame,
-                    DropDownToggleButton,
-                    DropdownButton,
-                    EventButton,
-                    EventEditBox,
-                    Cooldown,
-                    TaxiRouteFrame,
-                    ModelFFX,
-                    TabardModel,
-                    UiCamera,
-                    UnitPositionFrame,
-                    OffScreenFrame,
-                    Checkout,
-                    FogOfWarFrame,
-                    QuestPOIFrame,
-                    ArchaeologyDigSiteFrame,
-                    ScenarioPOIFrame,
-                    UIThemeContainerFrame,
-                    EventScrollFrame,
-                    ContainedAlertFrame,
-                    MapScene,
-                    Line
-                )
             }
         }
     };
 }
-
-impl_frame_data_for!(
-    XmlElement,
-    "Returns `None` for non-frame elements (Script, Include, Font, etc.)."
-);
-impl_frame_data_for!(
-    FrameElement,
-    "Returns `None` for `ScopedModifier` which has no `FrameXml`."
-);
-
 #[cfg(test)]
 mod tests {
     use super::super::types::ScopedModifierXml;
-    use super::*;
+    use super::super::{FrameElement, FrameXml, XmlElement};
 
     #[test]
     fn xml_element_frame_data_returns_frame_and_tag() {

@@ -144,27 +144,16 @@ pub(super) const ON_DISPLAY_REFRESHED_CBS: &str = "onDisplayRefreshedCallbacks";
 pub(super) const ON_TEXT_COPIED_CB: &str = "onTextCopiedCallback";
 pub(super) const ON_TEXT_COPIED_ORIG: &str = "_onTextCopiedCallback_orig";
 
-pub(super) fn set_on_scroll_changed_callback(state: &mut LuaState) -> LuaResult<u32> {
+pub(super) fn set_callback(state: &mut LuaState, key: &str) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
-    let func = stack_val(state, 2);
+    let value = stack_val(state, 2);
     let fields = get_or_create_frame_fields(state, id);
-    let stored = match func {
-        Val::Function(_) => func,
-        _ => Val::Nil,
+    let stored = if matches!(value, Val::Function(_)) {
+        value
+    } else {
+        Val::Nil
     };
-    table_set(state, fields, ON_SCROLL_CHANGED_CB, stored);
-    Ok(0)
-}
-
-pub(super) fn set_on_line_right_clicked_callback(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let func = stack_val(state, 2);
-    let fields = get_or_create_frame_fields(state, id);
-    let stored = match func {
-        Val::Function(_) => func,
-        _ => Val::Nil,
-    };
-    table_set(state, fields, ON_LINE_RIGHT_CLICKED_CB, stored);
+    table_set(state, fields, key, stored);
     Ok(0)
 }
 
@@ -521,42 +510,6 @@ pub(super) fn get_indented_word_wrap(state: &mut LuaState) -> LuaResult<u32> {
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/message_frame/scroll.rs, GPL-3.0-only).
 
-pub(super) fn scroll_up(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    adjust_scroll(state, id, 1);
-    Ok(0)
-}
-
-pub(super) fn scroll_down(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    adjust_scroll(state, id, -1);
-    Ok(0)
-}
-
-pub(super) fn page_up(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    page_scroll(state, id, true);
-    Ok(0)
-}
-
-pub(super) fn page_down(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    page_scroll(state, id, false);
-    Ok(0)
-}
-
-pub(super) fn scroll_to_top(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    scroll_to_edge(state, id, true);
-    Ok(0)
-}
-
-pub(super) fn scroll_to_bottom(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    scroll_to_edge(state, id, false);
-    Ok(0)
-}
-
 pub(super) fn set_scroll_offset(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let offset = number_arg(state, 2) as i32;
@@ -581,53 +534,28 @@ pub(super) fn set_scroll_allowed(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-pub(super) fn adjust_scroll(state: &mut LuaState, id: u64, delta: i32) {
-    scroll_by(state, id, |_| delta);
-}
-
-pub(super) fn page_scroll(state: &mut LuaState, id: u64, towards_top: bool) {
-    scroll_by(state, id, |data| {
-        let page = data.max_lines.max(1) as i32;
-        if towards_top { page } else { -page }
-    });
-}
-
 pub(super) fn scroll_by(
     state: &mut LuaState,
-    id: u64,
-    delta_for_data: impl FnOnce(&MessageFrameData) -> i32,
-) {
-    let mut sim = match borrow_state_mut(state) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let Some(data) = sim.message_frames.get_mut(&id) else {
-        return;
-    };
-    if !data.scroll_allowed {
-        return;
-    }
-    let delta = delta_for_data(data);
-    let max = message_frame_scroll_limit(data);
-    data.scroll_offset = (data.scroll_offset + delta).clamp(0, max);
+    delta: impl FnOnce(&MessageFrameData) -> i32,
+) -> LuaResult<u32> {
+    scroll_to(state, |data, limit| {
+        (data.scroll_offset + delta(data)).clamp(0, limit)
+    })
 }
 
-pub(super) fn scroll_to_edge(state: &mut LuaState, id: u64, top: bool) {
-    let mut sim = match borrow_state_mut(state) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let Some(data) = sim.message_frames.get_mut(&id) else {
-        return;
-    };
-    if !data.scroll_allowed {
-        return;
+pub(super) fn scroll_to(
+    state: &mut LuaState,
+    target: impl FnOnce(&MessageFrameData, i32) -> i32,
+) -> LuaResult<u32> {
+    let id = frame_id_from_stack(state, 1)?;
+    if let Ok(mut sim) = borrow_state_mut(state)
+        && let Some(data) = sim.message_frames.get_mut(&id)
+        && data.scroll_allowed
+    {
+        let limit = message_frame_scroll_limit(data);
+        data.scroll_offset = target(data, limit);
     }
-    data.scroll_offset = if top {
-        message_frame_scroll_limit(data)
-    } else {
-        0
-    };
+    Ok(0)
 }
 
 pub(super) fn message_frame_scroll_limit(data: &MessageFrameData) -> i32 {

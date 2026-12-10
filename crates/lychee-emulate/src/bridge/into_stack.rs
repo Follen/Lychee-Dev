@@ -6,10 +6,6 @@ use lychee_lua_vm::LuaResult;
 use lychee_lua_vm::Val;
 use lychee_lua_vm::vm::state::LuaState;
 
-// ---------------------------------------------------------------------------
-// IntoStack trait
-// ---------------------------------------------------------------------------
-
 /// Push a typed Rust value onto the rilua stack.
 ///
 /// Returns the number of `Val`s pushed (0 or more). Pushing multiple values
@@ -22,20 +18,12 @@ pub trait IntoStack {
     fn into_stack(self, state: &mut LuaState) -> LuaResult<u32>;
 }
 
-// ---------------------------------------------------------------------------
-// Passthrough: Val
-// ---------------------------------------------------------------------------
-
 impl IntoStack for Val {
     fn into_stack(self, state: &mut LuaState) -> LuaResult<u32> {
         state.push(self);
         Ok(1)
     }
 }
-
-// ---------------------------------------------------------------------------
-// ()
-// ---------------------------------------------------------------------------
 
 impl IntoStack for () {
     /// Pushes nothing; returns 0.
@@ -44,20 +32,12 @@ impl IntoStack for () {
     }
 }
 
-// ---------------------------------------------------------------------------
-// bool
-// ---------------------------------------------------------------------------
-
 impl IntoStack for bool {
     fn into_stack(self, state: &mut LuaState) -> LuaResult<u32> {
         state.push(Val::Bool(self));
         Ok(1)
     }
 }
-
-// ---------------------------------------------------------------------------
-// f64
-// ---------------------------------------------------------------------------
 
 impl IntoStack for f32 {
     fn into_stack(self, state: &mut LuaState) -> LuaResult<u32> {
@@ -71,10 +51,6 @@ impl IntoStack for f64 {
         Ok(1)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Integer types
-// ---------------------------------------------------------------------------
 
 fn push_number(state: &mut LuaState, value: f64) -> LuaResult<u32> {
     state.push(Val::Num(value));
@@ -93,10 +69,6 @@ macro_rules! impl_into_stack_int {
 
 impl_into_stack_int!(i32, i64, u32, u64);
 
-// ---------------------------------------------------------------------------
-// String / &str
-// ---------------------------------------------------------------------------
-
 impl IntoStack for String {
     fn into_stack(self, state: &mut LuaState) -> LuaResult<u32> {
         let str_ref = state.gc.intern_string(self.as_bytes());
@@ -113,10 +85,6 @@ impl IntoStack for &str {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Option<T>
-// ---------------------------------------------------------------------------
-
 impl<T: IntoStack> IntoStack for Option<T> {
     /// Pushes nil for `None`; pushes `T` for `Some(T)`.
     fn into_stack(self, state: &mut LuaState) -> LuaResult<u32> {
@@ -130,40 +98,23 @@ impl<T: IntoStack> IntoStack for Option<T> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tuples (up to 4 elements)
-// ---------------------------------------------------------------------------
-
-impl<A: IntoStack> IntoStack for (A,) {
+impl IntoStack for crate::widget::Color {
     fn into_stack(self, state: &mut LuaState) -> LuaResult<u32> {
-        let n = self.0.into_stack(state)?;
-        Ok(n)
+        (self.r, self.g, self.b, self.a).into_stack(state)
     }
 }
 
-impl<A: IntoStack, B: IntoStack> IntoStack for (A, B) {
-    fn into_stack(self, state: &mut LuaState) -> LuaResult<u32> {
-        let a = self.0.into_stack(state)?;
-        let b = self.1.into_stack(state)?;
-        Ok(a + b)
-    }
+macro_rules! tuple_into_stack {
+    ($($ty:ident: $index:tt),+) => {
+        impl<$($ty: IntoStack),+> IntoStack for ($($ty,)+) {
+            fn into_stack(self, state: &mut LuaState) -> LuaResult<u32> {
+                Ok(0 $(+ self.$index.into_stack(state)?)+)
+            }
+        }
+    };
 }
 
-impl<A: IntoStack, B: IntoStack, C: IntoStack> IntoStack for (A, B, C) {
-    fn into_stack(self, state: &mut LuaState) -> LuaResult<u32> {
-        let a = self.0.into_stack(state)?;
-        let b = self.1.into_stack(state)?;
-        let c = self.2.into_stack(state)?;
-        Ok(a + b + c)
-    }
-}
-
-impl<A: IntoStack, B: IntoStack, C: IntoStack, D: IntoStack> IntoStack for (A, B, C, D) {
-    fn into_stack(self, state: &mut LuaState) -> LuaResult<u32> {
-        let a = self.0.into_stack(state)?;
-        let b = self.1.into_stack(state)?;
-        let c = self.2.into_stack(state)?;
-        let d = self.3.into_stack(state)?;
-        Ok(a + b + c + d)
-    }
-}
+tuple_into_stack!(A: 0);
+tuple_into_stack!(A: 0, B: 1);
+tuple_into_stack!(A: 0, B: 1, C: 2);
+tuple_into_stack!(A: 0, B: 1, C: 2, D: 3);

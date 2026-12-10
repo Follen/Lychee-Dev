@@ -1,6 +1,19 @@
 // Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-widget/src/widget/frame_enums.rs, GPL-3.0-only).
 //! Frame-related enums: FrameStrata, DrawLayer.
 
+macro_rules! enum_names {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        pub fn from_str(s: &str) -> Option<Self> {
+            $(if s.eq_ignore_ascii_case($name) { return Some(Self::$variant); })+
+            None
+        }
+
+        pub fn as_str(&self) -> &'static str {
+            match self { $(Self::$variant => $name,)+ }
+        }
+    };
+}
+
 /// Frame strata (draw order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum FrameStrata {
@@ -25,42 +38,16 @@ impl FrameStrata {
         self as usize
     }
 
-    pub fn from_str(s: &str) -> Option<Self> {
-        Some(if s.eq_ignore_ascii_case("WORLD") {
-            Self::World
-        } else if s.eq_ignore_ascii_case("BACKGROUND") {
-            Self::Background
-        } else if s.eq_ignore_ascii_case("LOW") {
-            Self::Low
-        } else if s.eq_ignore_ascii_case("MEDIUM") {
-            Self::Medium
-        } else if s.eq_ignore_ascii_case("HIGH") {
-            Self::High
-        } else if s.eq_ignore_ascii_case("DIALOG") {
-            Self::Dialog
-        } else if s.eq_ignore_ascii_case("FULLSCREEN") {
-            Self::Fullscreen
-        } else if s.eq_ignore_ascii_case("FULLSCREEN_DIALOG") {
-            Self::FullscreenDialog
-        } else if s.eq_ignore_ascii_case("TOOLTIP") {
-            Self::Tooltip
-        } else {
-            return None;
-        })
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::World => "WORLD",
-            Self::Background => "BACKGROUND",
-            Self::Low => "LOW",
-            Self::Medium => "MEDIUM",
-            Self::High => "HIGH",
-            Self::Dialog => "DIALOG",
-            Self::Fullscreen => "FULLSCREEN",
-            Self::FullscreenDialog => "FULLSCREEN_DIALOG",
-            Self::Tooltip => "TOOLTIP",
-        }
+    enum_names! {
+        World => "WORLD",
+        Background => "BACKGROUND",
+        Low => "LOW",
+        Medium => "MEDIUM",
+        High => "HIGH",
+        Dialog => "DIALOG",
+        Fullscreen => "FULLSCREEN",
+        FullscreenDialog => "FULLSCREEN_DIALOG",
+        Tooltip => "TOOLTIP",
     }
 }
 
@@ -77,29 +64,11 @@ pub enum DrawLayer {
 }
 
 impl DrawLayer {
-    pub fn from_str(s: &str) -> Option<Self> {
-        Some(if s.eq_ignore_ascii_case("BACKGROUND") {
-            Self::Background
-        } else if s.eq_ignore_ascii_case("BORDER") {
-            Self::Border
-        } else if s.eq_ignore_ascii_case("ARTWORK") {
-            Self::Artwork
-        } else if s.eq_ignore_ascii_case("OVERLAY") {
-            Self::Overlay
-        } else if s.eq_ignore_ascii_case("HIGHLIGHT") {
-            Self::Highlight
-        } else {
-            return None;
-        })
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Background => "BACKGROUND",
-            Self::Border => "BORDER",
-            Self::Artwork => "ARTWORK",
-            Self::Overlay => "OVERLAY",
-            Self::Highlight => "HIGHLIGHT",
-        }
+    enum_names! {
+        Background => "BACKGROUND",
+        Border => "BORDER",
+        Artwork => "ARTWORK",
+        Overlay => "OVERLAY",
+        Highlight => "HIGHLIGHT",
     }
 }

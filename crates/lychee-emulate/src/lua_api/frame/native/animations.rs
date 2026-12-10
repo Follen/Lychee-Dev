@@ -487,168 +487,70 @@ pub(super) fn force_update_timers(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-pub(super) fn register_font_strings(state: &mut LuaState) -> LuaResult<u32> {
-    if call_fields_override_if_present(state, "RegisterFontStrings")? {
-        return Ok(0);
-    }
-    let fields = frame_fields_from_self(state)?;
-    let font_strings = collect_varargs_table(state, 2);
-    table_set(state, fields, "fontStrings", font_strings);
-    table_set_static(state, fields, "__registeredFontStrings", font_strings);
-    Ok(0)
-}
-
-pub(super) fn register_font_string(state: &mut LuaState) -> LuaResult<u32> {
-    if call_fields_override_if_present(state, "RegisterFontString")? {
-        return Ok(0);
-    }
-    let fields = frame_fields_from_self(state)?;
-    let font_strings = ensure_registry_table(state, fields, "fontStrings");
-    let font_string = stack_val(state, 2);
-    set_table_entry(state, font_strings, font_string, Val::Bool(true));
-    table_set_static(state, fields, "__registeredFontStrings", font_strings);
-    Ok(0)
-}
-
-pub(super) fn register_background_texture(state: &mut LuaState) -> LuaResult<u32> {
-    if call_fields_override_if_present(state, "RegisterBackgroundTexture")? {
-        return Ok(0);
-    }
-    let fields = frame_fields_from_self(state)?;
-    let background = stack_val(state, 2);
-    let texture_kit = stack_val(state, 3);
-    table_set(state, fields, "backgroundTexture", background);
-    table_set(state, fields, "textureKit", texture_kit);
-    Ok(0)
-}
-
-pub(super) fn register_frames(state: &mut LuaState) -> LuaResult<u32> {
-    if call_fields_override_if_present(state, "RegisterFrames")? {
-        return Ok(0);
-    }
-    let fields = frame_fields_from_self(state)?;
-    let frames = collect_varargs_table(state, 2);
-    table_set(state, fields, "frames", frames);
-    Ok(0)
-}
-
-pub(super) fn set_owning_dialog(state: &mut LuaState) -> LuaResult<u32> {
-    if call_fields_override_if_present(state, "SetOwningDialog")? {
-        return Ok(0);
-    }
-    let fields = frame_fields_from_self(state)?;
-    let dialog = stack_val(state, 2);
-    table_set(state, fields, "owningDialog", dialog);
-    table_set(state, fields, "OwningDialog", dialog);
-    Ok(0)
-}
-
-pub(super) fn set_alert_container(state: &mut LuaState) -> LuaResult<u32> {
-    if call_fields_override_if_present(state, "SetAlertContainer")? {
-        return Ok(0);
-    }
-    let fields = frame_fields_from_self(state)?;
-    table_set(state, fields, "alertContainer", stack_val(state, 2));
-    Ok(0)
-}
-
-pub(super) fn set_default_text(state: &mut LuaState) -> LuaResult<u32> {
-    if call_fields_override_if_present(state, "SetDefaultText")? {
-        return Ok(0);
-    }
-    let fields = frame_fields_from_self(state)?;
-    table_set(state, fields, "defaultText", stack_val(state, 2));
-    Ok(0)
-}
-
-pub(super) fn update_height(state: &mut LuaState) -> LuaResult<u32> {
-    if call_fields_override_if_present(state, "UpdateHeight")? {
-        return Ok(0);
-    }
-    Ok(0)
-}
-
-pub(super) fn set_selection_translator(state: &mut LuaState) -> LuaResult<u32> {
-    if call_fields_override_if_present(state, "SetSelectionTranslator")? {
-        return Ok(0);
-    }
-    let fields = frame_fields_from_self(state)?;
-    table_set(state, fields, "selectionTranslator", stack_val(state, 2));
-    Ok(0)
-}
-
-pub(super) fn set_item_button_scale(state: &mut LuaState) -> LuaResult<u32> {
-    if call_fields_override_if_present(state, "SetItemButtonScale")? {
-        return Ok(0);
-    }
-    let fields = frame_fields_from_self(state)?;
-    table_set(state, fields, "itemButtonScale", stack_val(state, 2));
-    Ok(0)
-}
-
-pub(super) fn update_item_context_matching(state: &mut LuaState) -> LuaResult<u32> {
-    if call_fields_override_if_present(state, "UpdateItemContextMatching")? {
-        return Ok(0);
-    }
-    Ok(0)
-}
-
-pub(super) fn register_for_widget_set(state: &mut LuaState) -> LuaResult<u32> {
-    if call_fields_override_if_present(state, "RegisterForWidgetSet")? {
-        return Ok(0);
-    }
-    let fields = frame_fields_from_self(state)?;
-    let registration = create_table(state);
-    table_set(state, registration, "widgetSetID", stack_val(state, 2));
-    table_set(
-        state,
-        registration,
-        "widgetLayoutFunction",
-        stack_val(state, 3),
-    );
-    table_set(
-        state,
-        registration,
-        "widgetInitFunction",
-        stack_val(state, 4),
-    );
-    table_set(state, registration, "attachedUnitInfo", stack_val(state, 5));
-    table_set(state, fields, "widgetSetRegistration", registration);
-    Ok(0)
-}
-
-pub(super) fn unregister_for_widget_set(state: &mut LuaState) -> LuaResult<u32> {
-    if call_fields_override_if_present(state, "UnregisterForWidgetSet")? {
-        return Ok(0);
-    }
-    let fields = frame_fields_from_self(state)?;
-    table_set(state, fields, "widgetSetRegistration", Val::Nil);
-    Ok(0)
-}
-
-pub(super) fn frame_fields_from_self(state: &mut LuaState) -> LuaResult<Val> {
-    let frame = stack_val(state, 1);
-    let Some(id) = extract_frame_id(state, frame) else {
-        return Ok(Val::Nil);
-    };
-    Ok(get_or_create_frame_fields(state, id))
-}
-
-pub(super) fn call_fields_override_if_present(
+// Dispatch the widget's Lua override with the original argument list. If the
+// field isn't a function, apply that method's native fallback instead.
+fn widget_method(
     state: &mut LuaState,
-    method_name: &str,
-) -> LuaResult<bool> {
-    let fields = frame_fields_from_self(state)?;
-    let override_fn = table_get(state, fields, method_name);
-    if !matches!(override_fn, Val::Function(_)) {
-        return Ok(false);
+    method: &str,
+    fallback: impl FnOnce(&mut LuaState, Val),
+) -> LuaResult<u32> {
+    let receiver = stack_val(state, 1);
+    let fields = extract_frame_id(state, receiver)
+        .map_or(Val::Nil, |id| get_or_create_frame_fields(state, id));
+    if !call_field_override(state, fields, method)? {
+        fallback(state, fields);
     }
-    let arg_count = state.top.saturating_sub(state.base) as i32;
-    let args: Vec<Val> = (1..=arg_count)
-        .map(|index| stack_val(state, index))
-        .collect();
-    let _ = call_function_state(state, override_fn, &args)?;
-    Ok(true)
+    Ok(0)
+}
+
+macro_rules! widget_methods {
+    ($($handler:ident => $method:ident, $fallback:expr;)+) => {$(
+        pub(super) fn $handler(state: &mut LuaState) -> LuaResult<u32> {
+            widget_method(state, stringify!($method), $fallback)
+        }
+    )+};
+}
+widget_methods! {
+    register_font_strings => RegisterFontStrings, |state, fields| {
+        let font_strings = collect_varargs_table(state, 2);
+        table_set(state, fields, "fontStrings", font_strings);
+        table_set_static(state, fields, "__registeredFontStrings", font_strings);
+    };
+    register_font_string => RegisterFontString, |state, fields| {
+        let font_strings = ensure_registry_table(state, fields, "fontStrings");
+        let font_string = stack_val(state, 2);
+        set_table_entry(state, font_strings, font_string, Val::Bool(true));
+        table_set_static(state, fields, "__registeredFontStrings", font_strings);
+    };
+    register_background_texture => RegisterBackgroundTexture, |state, fields| {
+        let background = stack_val(state, 2);
+        let texture_kit = stack_val(state, 3);
+        table_set(state, fields, "backgroundTexture", background);
+        table_set(state, fields, "textureKit", texture_kit);
+    };
+    register_frames => RegisterFrames, |state, fields| {
+        let frames = collect_varargs_table(state, 2);
+        table_set(state, fields, "frames", frames);
+    };
+    set_owning_dialog => SetOwningDialog, |state, fields| {
+        let dialog = stack_val(state, 2);
+        table_set(state, fields, "owningDialog", dialog);
+        table_set(state, fields, "OwningDialog", dialog);
+    };
+    set_alert_container => SetAlertContainer, |state, fields| table_set(state, fields, "alertContainer", stack_val(state, 2));
+    set_default_text => SetDefaultText, |state, fields| table_set(state, fields, "defaultText", stack_val(state, 2));
+    update_height => UpdateHeight, |_, _| ();
+    set_selection_translator => SetSelectionTranslator, |state, fields| table_set(state, fields, "selectionTranslator", stack_val(state, 2));
+    set_item_button_scale => SetItemButtonScale, |state, fields| table_set(state, fields, "itemButtonScale", stack_val(state, 2));
+    update_item_context_matching => UpdateItemContextMatching, |_, _| ();
+    register_for_widget_set => RegisterForWidgetSet, |state, fields| {
+        let registration = create_table(state);
+        for (index, field) in ["widgetSetID", "widgetLayoutFunction", "widgetInitFunction", "attachedUnitInfo"].iter().enumerate() {
+            table_set(state, registration, field, stack_val(state, index as i32 + 2));
+        }
+        table_set(state, fields, "widgetSetRegistration", registration);
+    };
+    unregister_for_widget_set => UnregisterForWidgetSet, |state, fields| table_set(state, fields, "widgetSetRegistration", Val::Nil);
 }
 
 pub(super) fn collect_varargs_table(state: &mut LuaState, start: i32) -> Val {

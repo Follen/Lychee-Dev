@@ -1,3 +1,7 @@
+#[path = "support/session.rs"]
+mod session_assertions;
+use session_assertions::SessionAssertions;
+
 use std::path::PathBuf;
 
 use lychee_emulate::{
@@ -38,16 +42,17 @@ fn real_lychee_dev_addon_boots_isolates_admin_and_opens_events_page() {
     let mut session = boot_lychee_dev_session();
 
     // Anti-misleading / security invariant: A_Admin must NEVER exist on addon _G.
-    assert_eq!(session.eval_addon_lua("type(A_Admin)").unwrap(), "nil");
-    assert_eq!(session.eval_addon_lua("LycheeDevInternal.Client").unwrap(), "retail");
-    assert_eq!(session.eval_addon_lua("LycheeDevInternal.Startup.ready").unwrap(), "true");
+    for (lua, expected) in [
+        ("type(A_Admin)", "nil"),
+        ("LycheeDevInternal.Client", "retail"),
+        ("LycheeDevInternal.Startup.ready", "true"),
+    ] {
+        session.assert_lua(lua, expected);
+    }
 
     // Open workbench via real `/dev` slash command.
     assert!(session.run_slash_command("/dev", "").unwrap());
-    assert_eq!(
-        session.eval_addon_lua("LycheeDevInternal.Workbench.IsShown()").unwrap(),
-        "true"
-    );
+    session.assert_lua("LycheeDevInternal.Workbench.IsShown()", "true");
 
     // Click the real "事件" navigation tab using its computed screen rect center.
     let tab_id = session.frame_by_lua_expression("LycheeToolkitWindow.pageTabs.events").unwrap().frame_id;
@@ -65,10 +70,7 @@ fn real_lychee_dev_addon_boots_isolates_admin_and_opens_events_page() {
         })
         .expect("click events tab");
 
-    assert_eq!(
-        session.eval_addon_lua("LycheeDevInternal.Workbench.GetActivePage()").unwrap(),
-        "events"
-    );
+    session.assert_lua("LycheeDevInternal.Workbench.GetActivePage()", "events");
     assert!(session.lua_errors().is_empty(), "lua errors: {:?}", session.lua_errors());
 }
 
@@ -76,10 +78,7 @@ fn real_lychee_dev_addon_boots_isolates_admin_and_opens_events_page() {
 fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
     let mut session = boot_lychee_dev_session();
     assert!(session.run_slash_command("/dev", "").unwrap());
-    assert_eq!(
-        session.eval_addon_lua("LycheeDevInternal.Workbench.ShowPage('events')").unwrap(),
-        "true"
-    );
+    session.assert_lua("LycheeDevInternal.Workbench.ShowPage('events')", "true");
     // Let the 140ms reveal settle cleanly.
     session.step_frames(12).unwrap();
 
@@ -96,11 +95,9 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
             y: edit_rect.y + edit_rect.height * 0.5,
         })
         .unwrap();
-    assert_eq!(
-        session
-            .eval_addon_lua("LycheeDevInternal.Workbench.GetPage('events').inputPanel.editBox:HasFocus()")
-            .unwrap(),
-        "true"
+    session.assert_lua(
+        "LycheeDevInternal.Workbench.GetPage('events').inputPanel.editBox:HasFocus()",
+        "true",
     );
 
     // Preedit displays in scene text runs WITHOUT mutating committed Lua GetText().
@@ -110,11 +107,9 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
             cursor: 2,
         })
         .unwrap();
-    assert_eq!(
-        session
-            .eval_addon_lua("LycheeDevInternal.Workbench.GetPage('events').inputPanel.editBox:GetText()")
-            .unwrap(),
-        ""
+    session.assert_lua(
+        "LycheeDevInternal.Workbench.GetPage('events').inputPanel.editBox:GetText()",
+        "",
     );
     let preedit_scene = session.snapshot_scene();
     assert!(
@@ -132,11 +127,9 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
             text: "测".to_owned(),
         })
         .unwrap();
-    assert_eq!(
-        session
-            .eval_addon_lua("LycheeDevInternal.Workbench.GetPage('events').inputPanel.editBox:GetText()")
-            .unwrap(),
-        "测"
+    session.assert_lua(
+        "LycheeDevInternal.Workbench.GetPage('events').inputPanel.editBox:GetText()",
+        "测",
     );
     session
         .dispatch_input(HostInputEvent::KeyDown {
@@ -146,11 +139,9 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
             alt: false,
         })
         .unwrap();
-    assert_eq!(
-        session
-            .eval_addon_lua("LycheeDevInternal.Workbench.GetPage('events').inputPanel.editBox:GetText()")
-            .unwrap(),
-        ""
+    session.assert_lua(
+        "LycheeDevInternal.Workbench.GetPage('events').inputPanel.editBox:GetText()",
+        "",
     );
     session
         .dispatch_input(HostInputEvent::CharInput {
@@ -165,11 +156,9 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
             alt: false,
         })
         .unwrap();
-    assert_eq!(
-        session
-            .eval_addon_lua("LycheeDevInternal.Workbench.GetPage('events').monitorButton:IsEnabled()")
-            .unwrap(),
-        "true"
+    session.assert_lua(
+        "LycheeDevInternal.Workbench.GetPage('events').monitorButton:IsEnabled()",
+        "true",
     );
 
     // --- Gate 1: Button click via real hit-testing ---
@@ -185,10 +174,7 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
             y: btn_rect.y + btn_rect.height * 0.5,
         })
         .unwrap();
-    assert_eq!(
-        session.eval_addon_lua("LycheeDevInternal.EventMonitor.IsRunning()").unwrap(),
-        "true"
-    );
+    session.assert_lua("LycheeDevInternal.EventMonitor.IsRunning()", "true");
 
     // --- Gate 4: A_Admin SetUnitHealth -> restricted probe + UNIT_HEALTH only (no UNIT_MAXHEALTH) ---
     let trace_before = session.event_trace().len();
@@ -209,10 +195,7 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
 
     // Flush zero-delay C_Timer refresh and verify Events page updated.
     session.step_frames(1).unwrap();
-    assert_eq!(
-        session.eval_addon_lua("LycheeDevInternal.EventMonitor.GetCount()").unwrap(),
-        "1"
-    );
+    session.assert_lua("LycheeDevInternal.EventMonitor.GetCount()", "1");
 
     // Changing max health DOES emit UNIT_MAXHEALTH.
     let trace_before_max = session.event_trace().len();
@@ -389,7 +372,7 @@ fn gate_3b_nested_framexml_scrollframe_scissor_and_hit_clipping() {
             y: btn_after.rect.y + 20.0,
         })
         .unwrap();
-    assert_eq!(session.eval_addon_lua("_G.DEEP_CLICKED").unwrap(), "true");
+    session.assert_lua("_G.DEEP_CLICKED", "true");
 }
 
 #[test]
@@ -434,7 +417,7 @@ fn atomic_hot_reload_keeps_previous_generation_intact_on_syntax_error() {
     session.load_addon_dir(dir.path(), None).unwrap();
     session.fire_startup_events().unwrap();
     assert_eq!(session.status().generation, 1);
-    assert_eq!(session.eval_addon_lua("_G.HOT_VAL").unwrap(), "v1");
+    session.assert_lua("_G.HOT_VAL", "v1");
 
     // XML registers both objects before the following Lua chunk fails.
     std::fs::write(
@@ -446,15 +429,15 @@ fn atomic_hot_reload_keeps_previous_generation_intact_on_syntax_error() {
     std::fs::write(dir.path().join("Main.lua"), "function broken(\n").unwrap();
     assert!(session.reload_atomic().is_err());
     assert_eq!(session.status().generation, 1);
-    assert_eq!(session.eval_addon_lua("_G.HOT_VAL").unwrap(), "v1");
+    session.assert_lua("_G.HOT_VAL", "v1");
 
     let candidate_visible =
         "C_XMLUtil.GetTemplateInfo('CandidateTemplate') ~= nil and CandidateWidget ~= nil";
     assert!(session.frame_by_id_or_name("StableWidget").is_some());
     assert!(session.frame_by_id_or_name("CandidateWidget").is_none());
-    assert_eq!(
-        session.eval_addon_lua("C_XMLUtil.GetTemplateInfo('CandidateTemplate') == nil").unwrap(),
-        "true"
+    session.assert_lua(
+        "C_XMLUtil.GetTemplateInfo('CandidateTemplate') == nil",
+        "true",
     );
 
     // Fix Lua; reload succeeds atomically to generation 2.
@@ -463,7 +446,7 @@ fn atomic_hot_reload_keeps_previous_generation_intact_on_syntax_error() {
     assert_eq!(new_gen, 2);
     assert_eq!(session.status().generation, 2);
     assert_eq!(session.eval_addon_lua(candidate_visible).unwrap(), "true");
-    assert_eq!(session.eval_addon_lua("_G.HOT_VAL").unwrap(), "v2");
+    session.assert_lua("_G.HOT_VAL", "v2");
 }
 
 #[test]
@@ -503,7 +486,7 @@ fn animation_group_alpha_translation_scale_rotation_and_theme_reveal_work_determ
     .unwrap();
 
     // At t = 0.0, OnPlay fired and frame starts at alpha 0.
-    assert_eq!(session.eval_addon_lua("_G.ANIM_EVENTS").unwrap(), "P");
+    session.assert_lua("_G.ANIM_EVENTS", "P");
     let a0: f32 = session
         .eval_addon_lua("AnimTestFrame:GetEffectiveAlpha()")
         .unwrap()
@@ -534,7 +517,7 @@ fn animation_group_alpha_translation_scale_rotation_and_theme_reveal_work_determ
 
     // At t = 0.2s+, OnFinished fires and SetToFinalAlpha(true) commits alpha = 1.0.
     session.step_clock(120_000).unwrap();
-    assert_eq!(session.eval_addon_lua("_G.ANIM_EVENTS").unwrap(), "PF");
+    session.assert_lua("_G.ANIM_EVENTS", "PF");
     let a_end: f32 = session
         .eval_addon_lua("AnimTestFrame:GetEffectiveAlpha()")
         .unwrap()
@@ -644,7 +627,7 @@ fn full_ui_interactions_esc_drag_tab_cursor_tooltip_menu_and_statusbar() {
             alt: false,
         })
         .unwrap();
-    assert_eq!(session.eval_addon_lua("_G.KB_EVENTS").unwrap(), "D:ESCAPE;");
+    session.assert_lua("_G.KB_EVENTS", "D:ESCAPE;");
     assert_eq!(
         session.eval_addon_lua("LycheeToolkitWindow:IsShown()").unwrap(),
         "true",
@@ -725,9 +708,13 @@ fn full_ui_interactions_esc_drag_tab_cursor_tooltip_menu_and_statusbar() {
             alt: false,
         })
         .unwrap();
-    assert_eq!(session.eval_addon_lua("_G.TAB_COUNT").unwrap(), "1");
-    assert_eq!(session.eval_addon_lua("TestTabEdit:GetText()").unwrap(), "    ");
-    assert_eq!(session.eval_addon_lua("_G.KEYUP_SEEN").unwrap(), "TAB");
+    for (lua, expected) in [
+        ("_G.TAB_COUNT", "1"),
+        ("TestTabEdit:GetText()", "    "),
+        ("_G.KEYUP_SEEN", "TAB"),
+    ] {
+        session.assert_lua(lua, expected);
+    }
     assert!(
         session
             .eval_addon_lua("_G.CURSOR_COUNT")
@@ -736,8 +723,8 @@ fn full_ui_interactions_esc_drag_tab_cursor_tooltip_menu_and_statusbar() {
             .unwrap()
             >= 1
     );
-    assert_eq!(session.eval_addon_lua("GameTooltip:IsShown()").unwrap(), "true");
-    assert_eq!(session.eval_addon_lua("_G.MENU_CLICKED").unwrap(), "true");
+    session.assert_lua("GameTooltip:IsShown()", "true");
+    session.assert_lua("_G.MENU_CLICKED", "true");
     let scene = session.snapshot_scene();
     let has_green_bar = scene.strata_batches.iter().any(|b| {
         b.vertices
@@ -791,7 +778,7 @@ fn api_stubs_server_event_flow_and_isolation() {
         ])
         .unwrap();
     assert!(receipt.lua_errors.is_empty());
-    assert_eq!(session.eval_addon_lua("_G.LAST_AUCTION_PRICE").unwrap(), "425000");
+    session.assert_lua("_G.LAST_AUCTION_PRICE", "425000");
 
     // 2. Multi-return with embedded nil hole + match_args specificity + fallthrough.
     session
@@ -812,23 +799,16 @@ fn api_stubs_server_event_flow_and_isolation() {
             },
         ])
         .unwrap();
-    assert_eq!(
-        session
-            .eval_addon_lua("local a, b = C_Item.GetItemInfo(999); return tostring(a) .. ':' .. tostring(b)")
-            .unwrap(),
-        "nil:ERR_LOCKED"
+    session.assert_lua(
+        "local a, b = C_Item.GetItemInfo(999); return tostring(a) .. ':' .. tostring(b)",
+        "nil:ERR_LOCKED",
     );
-    assert_eq!(
-        session
-            .eval_addon_lua("local name, q = C_Item.GetItemInfo(19019); return name .. ':' .. tostring(q)")
-            .unwrap(),
-        "Thunderfury:5"
+    session.assert_lua(
+        "local name, q = C_Item.GetItemInfo(19019); return name .. ':' .. tostring(q)",
+        "Thunderfury:5",
     );
     // Unmatched args fall through to original C_Item.GetItemInfo (which returns nil).
-    assert_eq!(
-        session.eval_addon_lua("C_Item.GetItemInfo(12345)").unwrap(),
-        "nil"
-    );
+    session.assert_lua("C_Item.GetItemInfo(12345)", "nil");
 
     session.eval_addon_lua("ORIGINAL_HISTORY = C_MythicPlus.GetRunHistory").unwrap();
     // 3. Sequential returns advance deterministically and clamp on the last entry.
@@ -844,18 +824,11 @@ fn api_stubs_server_event_flow_and_isolation() {
             provenance: DataProvenance::SyntheticSeed,
         }])
         .unwrap();
-    assert_eq!(
-        session
-            .eval_addon_lua(
-                "return C_MythicPlus.GetRunHistory(), C_MythicPlus.GetRunHistory(), C_MythicPlus.GetRunHistory()"
-            )
-            .unwrap(),
-        "10\t20\t20"
-    );
+    session.assert_lua("return C_MythicPlus.GetRunHistory(), C_MythicPlus.GetRunHistory(), C_MythicPlus.GetRunHistory()", "10\t20\t20");
 
     // 4. Isolation: A_Admin and stub internals never leak to addon _G.
-    assert_eq!(session.eval_addon_lua("type(A_Admin)").unwrap(), "nil");
-    assert_eq!(session.eval_addon_lua("type(stubEntries)").unwrap(), "nil");
+    session.assert_lua("type(A_Admin)", "nil");
+    session.assert_lua("type(stubEntries)", "nil");
 
     // Clearing the override restores the native auction results.
     session
@@ -863,26 +836,20 @@ fn api_stubs_server_event_flow_and_isolation() {
             api: Some("C_AuctionHouse.GetBrowseResults".to_owned()),
         }])
         .unwrap();
-    assert_eq!(
-        session.eval_addon_lua("return #C_AuctionHouse.GetBrowseResults()").unwrap(),
-        "0"
-    );
+    session.assert_lua("return #C_AuctionHouse.GetBrowseResults()", "0");
     session
         .apply_actions(&[AdminAction::ClearApiStub { api: None }])
         .unwrap();
-    assert_eq!(
-        session.eval_addon_lua("C_Item.GetItemInfo(19019)").unwrap(),
-        "nil"
-    );
-    assert_eq!(session.eval_addon_lua("C_MythicPlus.GetRunHistory == ORIGINAL_HISTORY").unwrap(), "true");
+    session.assert_lua("C_Item.GetItemInfo(19019)", "nil");
+    session.assert_lua("C_MythicPlus.GetRunHistory == ORIGINAL_HISTORY", "true");
 
     session.apply_actions(&[AdminAction::StubApi {
         api: "C_FixtureOnly.Read".to_owned(), returns: vec![1.into()], sequence: vec![],
         match_args: None, provenance: DataProvenance::SyntheticSeed,
     }]).unwrap();
-    assert_eq!(session.eval_addon_lua("C_FixtureOnly.Read()").unwrap(), "1");
+    session.assert_lua("C_FixtureOnly.Read()", "1");
     session.apply_actions(&[AdminAction::ClearApiStub {api:Some("C_FixtureOnly.Read".into())}]).unwrap();
-    assert_eq!(session.eval_addon_lua("type(C_FixtureOnly)").unwrap(), "nil");
+    session.assert_lua("type(C_FixtureOnly)", "nil");
 
     // 6. Invalid API path rejected cleanly.
     let bad = session.apply_actions(&[AdminAction::StubApi {
@@ -1074,11 +1041,9 @@ end)
     session.load_addon_dir(&opt_dir, None).unwrap();
     session.fire_startup_events().unwrap();
     assert_eq!(session.generation(), 1);
-    assert_eq!(
-        session
-            .eval_addon_lua("return tostring(MainReloadDB.bootCount), tostring(OPTIONAL_MODULE_LOADED)")
-            .unwrap(),
-        "1\ttrue"
+    session.assert_lua(
+        "return tostring(MainReloadDB.bootCount), tostring(OPTIONAL_MODULE_LOADED)",
+        "1\ttrue",
     );
 
     let receipt = session
@@ -1146,12 +1111,14 @@ end)
         .unwrap();
     session.load_addon_dir(&addon_dir, None).unwrap();
     session.fire_startup_events().unwrap();
-    assert!(session.lua_errors().is_empty(), "{:?}", session.lua_errors());
-    assert_eq!(
-        session
-            .eval_addon_lua("return tostring(MAIN_WAS_SECURE), tostring(HOOK_WAS_SECURE)")
-            .unwrap(),
-        "true\tfalse"
+    assert!(
+        session.lua_errors().is_empty(),
+        "{:?}",
+        session.lua_errors()
+    );
+    session.assert_lua(
+        "return tostring(MAIN_WAS_SECURE), tostring(HOOK_WAS_SECURE)",
+        "true\tfalse",
     );
 }
 

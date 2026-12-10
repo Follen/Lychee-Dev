@@ -490,31 +490,33 @@ fn merge_texture_template_chain(texture: &TextureXml, templates: &[TextureXml]) 
 
 /// Overlay `src` fields onto `dst` where `src` has a value.
 fn merge_texture_fields(dst: &mut TextureXml, src: &TextureXml) {
-    macro_rules! merge_opt {
-        ($field:ident) => {
+    macro_rules! merge_fields {
+        ($($field:ident),+) => {$(
             if src.$field.is_some() {
-                dst.$field = src.$field.clone();
+                dst.$field.clone_from(&src.$field);
             }
-        };
+        )+};
     }
-    merge_opt!(file);
-    merge_opt!(atlas);
-    merge_opt!(use_atlas_size);
-    merge_opt!(tex_coords);
-    merge_opt!(size);
-    merge_opt!(color);
-    merge_opt!(horiz_tile);
-    merge_opt!(vert_tile);
-    merge_opt!(h_wrap_mode);
-    merge_opt!(v_wrap_mode);
-    merge_opt!(thickness);
-    merge_opt!(hidden);
-    merge_opt!(alpha);
-    merge_opt!(scale);
-    merge_opt!(set_all_points);
-    merge_opt!(parent_array);
-    merge_opt!(anchors);
-    merge_opt!(mixin);
+    merge_fields!(
+        file,
+        atlas,
+        use_atlas_size,
+        tex_coords,
+        size,
+        color,
+        horiz_tile,
+        vert_tile,
+        h_wrap_mode,
+        v_wrap_mode,
+        thickness,
+        hidden,
+        alpha,
+        scale,
+        set_all_points,
+        parent_array,
+        anchors,
+        mixin
+    );
     merge_texture_key_values(dst, src);
     merge_texture_blend_mode(dst, src);
 }

@@ -1,55 +1,9 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/hot_literals.rs, GPL-3.0-only).
-//! Pre-intern whitelist for hot Lua string literals used during Blizzard
-//! UI startup.
-//!
-//! # What lives here
-//!
-//! A static, hand-curated list of byte-slices that the VM sees many times
-//! during `--no-addons --no-saved-vars` startup. These are candidates for
-//! `Gc::intern_string_static(&'static [u8])` so the pointer-keyed intern
-//! cache short-circuits them on every lookup.
-//!
-//! The list is organized by semantic category (globals, namespaces, method
-//! / property keys, metatable keys, loader sentinels) so later sub-items
-//! (registry module, hot-path conversions) can opt into categories
-//! selectively.
-//!
-//! # What does NOT live here
-//!
-//! - The registry itself (sub-item 2 in Track 1).
-//! - Any large consumer-specific hot-path logic — sub-items 3 convert the
-//!   hot paths to consume the registry. This file stays mostly data plus
-//!   a tiny registry accessor helper.
-//! - Runtime-discovered literals. The spirit of the PLAN task is "static
-//!   and versioned, not runtime-discovered", so additions to this list
-//!   should be deliberate and reviewed.
-//!
-//! # Versioning
-//!
-//! Bump [`WHITELIST_VERSION`] whenever entries change in a way that could
-//! invalidate downstream invariants (e.g. the Track 3 slotted-global
-//! fast-path is keyed by index into this list). Adding new entries at the
-//! end is a soft bump; reordering or removing entries requires a hard bump
-//! and invalidates any on-disk bytecode keyed on the old version.
-//!
-//! # Source of truth
-//!
-//! Entries originate from grepping the existing rilua wow-ui-sim codebase
-//! for repeated string literals in startup paths (namespace names,
-//! frame-method identifiers, metatable keys, chunk tags) plus first-party
-//! knowledge of the Blizzard addon API surface. The `wow_ui_sim` runtime
-//! will compare its own `intern_string` traffic against this list in a
-//! measurement step (Track 1 sub-item 4).
+//! Static Lua literals pre-interned during UI startup. The order of each
+//! category defines its handle indices and must agree with compiled consumers.
 
-/// Increment on any change that could invalidate downstream ABI (e.g.
-/// Track 3's slotted global vector is indexed off [`HOT_GLOBALS`]).
+/// Bump when a whitelist change invalidates previously indexed consumers.
 pub const WHITELIST_VERSION: u32 = 1;
-
-// ── Global symbols ─────────────────────────────────────────────────────────
-//
-// Bare globals the Blizzard UI reads many times during startup. Most enter
-// via `SETGLOBAL` at addon-load time and are then read every frame by the
-// layout / event / script dispatch paths.
 
 pub const HOT_GLOBALS: &[&[u8]] = &[
     b"_G",
@@ -91,14 +45,7 @@ pub const HOT_GLOBALS: &[&[u8]] = &[
     b"hooksecurefunc",
 ];
 
-// ── Namespace tables ───────────────────────────────────────────────────────
-//
-// All C_* namespaces plus Enum/Constants. These appear both as global
-// lookups (`C_Foo.Bar(...)`) and as table-key interns during the
-// registration phase. Full set is 83 entries (grepped from
-// `grep -rEo '"(C_[A-Za-z]+)"' src/lua_api/`); listed exhaustively because
-// Track 3 wants a stable slot per namespace.
-
+/// API namespaces read during startup.
 pub const HOT_NAMESPACES: &[&[u8]] = &[
     b"Enum",
     b"Constants",
@@ -208,13 +155,9 @@ pub const HOT_NAMESPACES: &[&[u8]] = &[
     b"C_ZoneAbility",
 ];
 
-// ── Frame method / property keys ──────────────────────────────────────────
-//
-// The most-called method names on FrameRef userdata during startup.
-// Sourced from grep over `define_methods!` call sites plus the set of
-// method names the XML loader synthesizes for setters (SetXxx) and
-// getters (GetXxx) on every frame it instantiates.
+pub const FRAME_METHOD_SET_TEXT: &str = "SetText";
 
+/// Frame methods used during startup and XML loading.
 pub const HOT_FRAME_METHODS: &[&[u8]] = &[
     // Identity / lifecycle.
     b"GetName",
@@ -296,124 +239,66 @@ pub const HOT_FRAME_METHODS: &[&[u8]] = &[
     b"CreateAnimationGroup",
 ];
 
-// ── Lua metatable keys ────────────────────────────────────────────────────
-//
-// The 5.1 metamethod names plus Blizzard-convention `__*` registry keys
-// the rilua runtime uses for its own bookkeeping.
+// Generate the named literals, their public indices, and the indexed byte
+// slice from a single ordered list. Some categories start with unnamed keys.
+macro_rules! named_keys {
+    ($keys:ident, $indices:ident, [$($prefix:literal),*]; $($constant:ident, $index:ident => $text:literal;)+) => {
+        $(pub const $constant: &str = $text;)+
+        pub const $keys: &[&[u8]] = &[$($prefix,)* $($constant.as_bytes(),)+];
 
-// Named `&str` constants for metatable keys. [`HOT_METATABLE_KEYS`] below
-// references these via `.as_bytes()` so the whitelist and call sites
-// share one source of truth.
+        pub mod $indices {
+            const PREFIX: &[&[u8]] = &[$($prefix),*];
+            named_keys!(@indices PREFIX.len(); $($index),+);
+        }
+    };
+    (@indices $next:expr; $head:ident $(, $tail:ident)*) => {
+        pub const $head: usize = $next;
+        named_keys!(@indices $head + 1; $($tail),*);
+    };
+    (@indices $next:expr;) => {};
+}
 
-pub const METATABLE_INDEX: &str = "__index";
-pub const METATABLE_NEWINDEX: &str = "__newindex";
-pub const METATABLE_TOSTRING: &str = "__tostring";
-pub const METATABLE_GC: &str = "__gc";
-pub const METATABLE_EQ: &str = "__eq";
-pub const METATABLE_LT: &str = "__lt";
-pub const METATABLE_LE: &str = "__le";
-pub const METATABLE_ADD: &str = "__add";
-pub const METATABLE_SUB: &str = "__sub";
-pub const METATABLE_MUL: &str = "__mul";
-pub const METATABLE_DIV: &str = "__div";
-pub const METATABLE_MOD: &str = "__mod";
-pub const METATABLE_POW: &str = "__pow";
-pub const METATABLE_UNM: &str = "__unm";
-pub const METATABLE_CONCAT: &str = "__concat";
-pub const METATABLE_LEN: &str = "__len";
-pub const METATABLE_CALL: &str = "__call";
-pub const METATABLE_METATABLE: &str = "__metatable";
+named_keys! {
+    HOT_METATABLE_KEYS, metatable_idx, [];
+    METATABLE_INDEX, INDEX => "__index";
+    METATABLE_NEWINDEX, NEWINDEX => "__newindex";
+    METATABLE_TOSTRING, TOSTRING => "__tostring";
+    METATABLE_GC, GC => "__gc";
+    METATABLE_EQ, EQ => "__eq";
+    METATABLE_LT, LT => "__lt";
+    METATABLE_LE, LE => "__le";
+    METATABLE_ADD, ADD => "__add";
+    METATABLE_SUB, SUB => "__sub";
+    METATABLE_MUL, MUL => "__mul";
+    METATABLE_DIV, DIV => "__div";
+    METATABLE_MOD, MOD => "__mod";
+    METATABLE_POW, POW => "__pow";
+    METATABLE_UNM, UNM => "__unm";
+    METATABLE_CONCAT, CONCAT => "__concat";
+    METATABLE_LEN, LEN => "__len";
+    METATABLE_CALL, CALL => "__call";
+    METATABLE_METATABLE, METATABLE => "__metatable";
+    REGISTRY_RILUA_FRAME_MT, RILUA_FRAME_MT => "__rilua_frame_mt";
+    REGISTRY_RILUA_FRAME_REFS, RILUA_FRAME_REFS => "__rilua_frame_refs";
+    REGISTRY_SIM_PRINT, SIM_PRINT => "__sim_print";
+    REGISTRY_SECUREENV, SECUREENV => "__secureenv";
+    REGISTRY_CVARS, CVARS => "__cvars";
+    REGISTRY_ORIGINAL_STRING_FORMAT, ORIGINAL_STRING_FORMAT => "__original_string_format";
+}
 
-// rilua / wow-ui-sim registry keys.
-pub const REGISTRY_RILUA_FRAME_MT: &str = "__rilua_frame_mt";
-pub const REGISTRY_RILUA_FRAME_REFS: &str = "__rilua_frame_refs";
-pub const REGISTRY_SIM_PRINT: &str = "__sim_print";
-pub const REGISTRY_SECUREENV: &str = "__secureenv";
-pub const REGISTRY_CVARS: &str = "__cvars";
-pub const REGISTRY_ORIGINAL_STRING_FORMAT: &str = "__original_string_format";
-
-pub const HOT_METATABLE_KEYS: &[&[u8]] = &[
-    METATABLE_INDEX.as_bytes(),
-    METATABLE_NEWINDEX.as_bytes(),
-    METATABLE_TOSTRING.as_bytes(),
-    METATABLE_GC.as_bytes(),
-    METATABLE_EQ.as_bytes(),
-    METATABLE_LT.as_bytes(),
-    METATABLE_LE.as_bytes(),
-    METATABLE_ADD.as_bytes(),
-    METATABLE_SUB.as_bytes(),
-    METATABLE_MUL.as_bytes(),
-    METATABLE_DIV.as_bytes(),
-    METATABLE_MOD.as_bytes(),
-    METATABLE_POW.as_bytes(),
-    METATABLE_UNM.as_bytes(),
-    METATABLE_CONCAT.as_bytes(),
-    METATABLE_LEN.as_bytes(),
-    METATABLE_CALL.as_bytes(),
-    METATABLE_METATABLE.as_bytes(),
-    // rilua / wow-ui-sim registry keys.
-    REGISTRY_RILUA_FRAME_MT.as_bytes(),
-    REGISTRY_RILUA_FRAME_REFS.as_bytes(),
-    REGISTRY_SIM_PRINT.as_bytes(),
-    REGISTRY_SECUREENV.as_bytes(),
-    REGISTRY_CVARS.as_bytes(),
-    REGISTRY_ORIGINAL_STRING_FORMAT.as_bytes(),
-];
-
-// ── Loader / compiler sentinels ───────────────────────────────────────────
-//
-// Chunk-name prefixes and registry tags the XML loader / template chain
-// and secure-env bootstrap pass to `load_template` and friends. These are
-// intern-cache hot because every template install synthesises one and
-// compares against prior registrations.
-
-// Individual `&str` constants for the chunk tags passed to `load_template`.
-// Exposed as a single source of truth: [`HOT_LOADER_SENTINELS`] references
-// these via `.as_bytes()`, and the template-chain builders import them by
-// name so there's no risk of a call-site literal drifting from the
-// whitelist entry.
-
-pub const TEMPLATE_INLINE_FUNCTION_NOARGS: &str = "template-inline-function-noargs";
-pub const TEMPLATE_INLINE_FUNCTION_SELF_ID: &str = "template-inline-function-self-id";
-pub const TEMPLATE_INLINE_FUNCTION_EVENT_VARARGS: &str = "template-inline-function-event-varargs";
-pub const TEMPLATE_INLINE_FUNCTION_BUTTON: &str = "template-inline-function-button";
-pub const TEMPLATE_INLINE_FUNCTION_ELAPSED: &str = "template-inline-function-elapsed";
-pub const TEMPLATE_INLINE_FUNCTION_SELF_STRING: &str = "template-inline-function-self-string";
-pub const TEMPLATE_INLINE_FUNCTION_STRING_ARG: &str = "template-inline-function-string-arg";
-pub const TEMPLATE_INLINE_FUNCTION_GLOBAL_ARG: &str = "template-inline-function-global-arg";
-pub const TEMPLATE_INLINE_FUNCTION_TWO_GLOBAL_ARGS: &str =
-    "template-inline-function-two-global-args";
-pub const TEMPLATE_GLOBAL_METHOD_HANDLER: &str = "template-global-method-handler";
-
-// Named `&str` constants for frame-method names that appear as
-// hardcoded literals in the template-chain builders. Entries here mirror
-// a position in [`HOT_FRAME_METHODS`] so the whitelist and call sites
-// share one source of truth. Grow this list only as new builder-site
-// consumers land — a frame-method name that is only ever passed through
-// from parsed XML (dynamic `&str`) stays in `HOT_FRAME_METHODS` without
-// a named constant.
-
-pub const FRAME_METHOD_SET_TEXT: &str = "SetText";
-
-pub const HOT_LOADER_SENTINELS: &[&[u8]] = &[
-    b"getfenv",
-    b"setfenv",
-    b"MARK_SECURE_PROBE",
-    b"from-secureenv",
-    // Common `template-inline-*` chunk tags emitted by the template chain
-    // builders. The full set is large and regenerated; the ten entries
-    // below cover the highest-count handlers seen on `--no-addons` startup.
-    TEMPLATE_INLINE_FUNCTION_NOARGS.as_bytes(),
-    TEMPLATE_INLINE_FUNCTION_SELF_ID.as_bytes(),
-    TEMPLATE_INLINE_FUNCTION_EVENT_VARARGS.as_bytes(),
-    TEMPLATE_INLINE_FUNCTION_BUTTON.as_bytes(),
-    TEMPLATE_INLINE_FUNCTION_ELAPSED.as_bytes(),
-    TEMPLATE_INLINE_FUNCTION_SELF_STRING.as_bytes(),
-    TEMPLATE_INLINE_FUNCTION_STRING_ARG.as_bytes(),
-    TEMPLATE_INLINE_FUNCTION_GLOBAL_ARG.as_bytes(),
-    TEMPLATE_INLINE_FUNCTION_TWO_GLOBAL_ARGS.as_bytes(),
-    TEMPLATE_GLOBAL_METHOD_HANDLER.as_bytes(),
-];
+named_keys! {
+    HOT_LOADER_SENTINELS, loader_sentinel_idx, [b"getfenv", b"setfenv", b"MARK_SECURE_PROBE", b"from-secureenv"];
+    TEMPLATE_INLINE_FUNCTION_NOARGS, TEMPLATE_INLINE_FUNCTION_NOARGS => "template-inline-function-noargs";
+    TEMPLATE_INLINE_FUNCTION_SELF_ID, TEMPLATE_INLINE_FUNCTION_SELF_ID => "template-inline-function-self-id";
+    TEMPLATE_INLINE_FUNCTION_EVENT_VARARGS, TEMPLATE_INLINE_FUNCTION_EVENT_VARARGS => "template-inline-function-event-varargs";
+    TEMPLATE_INLINE_FUNCTION_BUTTON, TEMPLATE_INLINE_FUNCTION_BUTTON => "template-inline-function-button";
+    TEMPLATE_INLINE_FUNCTION_ELAPSED, TEMPLATE_INLINE_FUNCTION_ELAPSED => "template-inline-function-elapsed";
+    TEMPLATE_INLINE_FUNCTION_SELF_STRING, TEMPLATE_INLINE_FUNCTION_SELF_STRING => "template-inline-function-self-string";
+    TEMPLATE_INLINE_FUNCTION_STRING_ARG, TEMPLATE_INLINE_FUNCTION_STRING_ARG => "template-inline-function-string-arg";
+    TEMPLATE_INLINE_FUNCTION_GLOBAL_ARG, TEMPLATE_INLINE_FUNCTION_GLOBAL_ARG => "template-inline-function-global-arg";
+    TEMPLATE_INLINE_FUNCTION_TWO_GLOBAL_ARGS, TEMPLATE_INLINE_FUNCTION_TWO_GLOBAL_ARGS => "template-inline-function-two-global-args";
+    TEMPLATE_GLOBAL_METHOD_HANDLER, TEMPLATE_GLOBAL_METHOD_HANDLER => "template-global-method-handler";
+}
 
 /// Total count of whitelisted literals, sum of all category slices.
 pub const HOT_LITERAL_COUNT: usize = HOT_GLOBALS.len()
@@ -422,24 +307,11 @@ pub const HOT_LITERAL_COUNT: usize = HOT_GLOBALS.len()
     + HOT_METATABLE_KEYS.len()
     + HOT_LOADER_SENTINELS.len();
 
-// ── Registry (Track 1 sub-item 2) ────────────────────────────────────────
-
 use lychee_lua_vm::vm::gc::arena::GcRef;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::vm::string::LuaString;
 
-/// Interned handles for every entry in every category.
-///
-/// Built once during VM bootstrap via [`HotLiteralRegistry::install`] and
-/// stashed on the environment. Each `GcRef<LuaString>`
-/// is a pointer into rilua's string arena; rilua's `intern_string_static`
-/// cache holds a parallel entry that keeps the string alive as a GC root,
-/// so the handles here remain valid for the life of the VM.
-///
-/// Indexed accessors mirror position in the underlying [`HOT_GLOBALS`],
-/// [`HOT_NAMESPACES`], etc. slices. Callers that want compile-time-checked
-/// symbolic access can build enums over the category in a follow-up patch
-/// (Track 1 sub-item 3).
+/// The static intern cache keeps these handles rooted for the VM's lifetime.
 #[derive(Clone)]
 pub struct HotLiteralHandles {
     globals: Box<[GcRef<LuaString>]>,
@@ -490,67 +362,6 @@ impl HotLiteralHandles {
     }
 }
 
-// ── Named accessors (Track 1 sub-item 3 foothold) ─────────────────────────
-//
-// Index constants for the entries that already have hot-path consumers in
-// the current codebase. New conversions add entries here so the call sites
-// stay symbolic (`handles.metatable_key(idx::RILUA_FRAME_MT)`) instead of
-// relying on raw `intern_string_static(b"...")` calls.
-
-/// Index constants into [`HOT_METATABLE_KEYS`]. Kept in lockstep with the
-/// slice order — adding or reordering entries there requires updating
-/// these and bumping [`WHITELIST_VERSION`].
-pub mod metatable_idx {
-    /// Position of `b"__index"` in [`super::HOT_METATABLE_KEYS`].
-    pub const INDEX: usize = 0;
-    /// Position of `b"__newindex"` in [`super::HOT_METATABLE_KEYS`].
-    pub const NEWINDEX: usize = 1;
-    /// Position of `b"__tostring"` in [`super::HOT_METATABLE_KEYS`].
-    pub const TOSTRING: usize = 2;
-    /// Position of `b"__gc"` in [`super::HOT_METATABLE_KEYS`].
-    pub const GC: usize = 3;
-    /// Position of `b"__eq"` in [`super::HOT_METATABLE_KEYS`].
-    pub const EQ: usize = 4;
-    /// Position of `b"__lt"` in [`super::HOT_METATABLE_KEYS`].
-    pub const LT: usize = 5;
-    /// Position of `b"__le"` in [`super::HOT_METATABLE_KEYS`].
-    pub const LE: usize = 6;
-    /// Position of `b"__add"` in [`super::HOT_METATABLE_KEYS`].
-    pub const ADD: usize = 7;
-    /// Position of `b"__sub"` in [`super::HOT_METATABLE_KEYS`].
-    pub const SUB: usize = 8;
-    /// Position of `b"__mul"` in [`super::HOT_METATABLE_KEYS`].
-    pub const MUL: usize = 9;
-    /// Position of `b"__div"` in [`super::HOT_METATABLE_KEYS`].
-    pub const DIV: usize = 10;
-    /// Position of `b"__mod"` in [`super::HOT_METATABLE_KEYS`].
-    pub const MOD: usize = 11;
-    /// Position of `b"__pow"` in [`super::HOT_METATABLE_KEYS`].
-    pub const POW: usize = 12;
-    /// Position of `b"__unm"` in [`super::HOT_METATABLE_KEYS`].
-    pub const UNM: usize = 13;
-    /// Position of `b"__concat"` in [`super::HOT_METATABLE_KEYS`].
-    pub const CONCAT: usize = 14;
-    /// Position of `b"__len"` in [`super::HOT_METATABLE_KEYS`].
-    pub const LEN: usize = 15;
-    /// Position of `b"__call"` in [`super::HOT_METATABLE_KEYS`].
-    pub const CALL: usize = 16;
-    /// Position of `b"__metatable"` in [`super::HOT_METATABLE_KEYS`].
-    pub const METATABLE: usize = 17;
-    /// Position of `b"__rilua_frame_mt"` in [`super::HOT_METATABLE_KEYS`].
-    pub const RILUA_FRAME_MT: usize = 18;
-    /// Position of `b"__rilua_frame_refs"` in [`super::HOT_METATABLE_KEYS`].
-    pub const RILUA_FRAME_REFS: usize = 19;
-    /// Position of `b"__sim_print"` in [`super::HOT_METATABLE_KEYS`].
-    pub const SIM_PRINT: usize = 20;
-    /// Position of `b"__secureenv"` in [`super::HOT_METATABLE_KEYS`].
-    pub const SECUREENV: usize = 21;
-    /// Position of `b"__cvars"` in [`super::HOT_METATABLE_KEYS`].
-    pub const CVARS: usize = 22;
-    /// Position of `b"__original_string_format"` in [`super::HOT_METATABLE_KEYS`].
-    pub const ORIGINAL_STRING_FORMAT: usize = 23;
-}
-
 /// Index constants into [`HOT_FRAME_METHODS`]. Grows as builder call
 /// sites hardcode a method name and opt into the named constant.
 pub mod frame_method_idx {
@@ -558,25 +369,7 @@ pub mod frame_method_idx {
     pub const SET_TEXT: usize = 53;
 }
 
-/// Index constants into [`HOT_LOADER_SENTINELS`]. First four entries are
-/// non-template helpers (`getfenv`, `setfenv`, `MARK_SECURE_PROBE`,
-/// `from-secureenv`), so the template-inline-* indices start at 4.
-pub mod loader_sentinel_idx {
-    pub const TEMPLATE_INLINE_FUNCTION_NOARGS: usize = 4;
-    pub const TEMPLATE_INLINE_FUNCTION_SELF_ID: usize = 5;
-    pub const TEMPLATE_INLINE_FUNCTION_EVENT_VARARGS: usize = 6;
-    pub const TEMPLATE_INLINE_FUNCTION_BUTTON: usize = 7;
-    pub const TEMPLATE_INLINE_FUNCTION_ELAPSED: usize = 8;
-    pub const TEMPLATE_INLINE_FUNCTION_SELF_STRING: usize = 9;
-    pub const TEMPLATE_INLINE_FUNCTION_STRING_ARG: usize = 10;
-    pub const TEMPLATE_INLINE_FUNCTION_GLOBAL_ARG: usize = 11;
-    pub const TEMPLATE_INLINE_FUNCTION_TWO_GLOBAL_ARGS: usize = 12;
-    pub const TEMPLATE_GLOBAL_METHOD_HANDLER: usize = 13;
-}
-
-/// Owns the pre-intern step during VM bootstrap. Call [`install`] once
-/// before any addon load so the subsequent hot paths (sub-item 3) find
-/// every whitelisted literal already in rilua's static intern cache.
+/// Installs the whitelist in the VM's static intern cache.
 pub struct HotLiteralRegistry;
 
 impl HotLiteralRegistry {

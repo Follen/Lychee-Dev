@@ -4,8 +4,6 @@ use crate::widget::WidgetType;
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/slider.rs, GPL-3.0-only).
 
-frame_get!(get_value_step, |f| f.slider_step);
-
 pub(super) fn set_orientation(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let orientation = widgets_shared::opt_string(state, 2)
@@ -26,16 +24,8 @@ pub(super) fn set_orientation(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn get_orientation(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let orientation = {
-        let sim = borrow_state(state)?;
-        sim.widgets
-            .get(id)
-            .map(|f| f.slider_orientation.clone())
-            .unwrap_or_else(|| "HORIZONTAL".to_string())
-    };
-    let val = crate::lua_api::methods::create_string(state, &orientation);
-    val.into_stack(state)
+    let text = read_frame(state, |f| f.slider_orientation.clone())?;
+    create_string(state, &text).into_stack(state)
 }
 
 frame_bool_prop!(
@@ -52,37 +42,25 @@ frame_prop!(
 );
 
 pub(super) fn shared_get_value(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    super::secret_origin::require_timing_readable(state, id)?;
-    let sim = borrow_state(state)?;
-    let v = sim
-        .widgets
-        .get(id)
-        .map(|f| match f.widget_type {
+    read_frame_checked(state, secret_origin::require_timing_readable, |f| {
+        match f.widget_type {
             WidgetType::Slider => f.slider_value,
             WidgetType::StatusBar => f.statusbar_value,
             _ => 0.0,
-        })
-        .unwrap_or(0.0);
-    drop(sim);
-    v.into_stack(state)
+        }
+    })?
+    .into_stack(state)
 }
 
 pub(super) fn shared_get_min_max_values(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    super::secret_origin::require_timing_readable(state, id)?;
-    let sim = borrow_state(state)?;
-    let (min, max) = sim
-        .widgets
-        .get(id)
-        .map(|f| match f.widget_type {
+    read_frame_checked(state, secret_origin::require_timing_readable, |f| {
+        match f.widget_type {
             WidgetType::Slider => (f.slider_min, f.slider_max),
             WidgetType::StatusBar => (f.statusbar_min, f.statusbar_max),
             _ => (0.0, 1.0),
-        })
-        .unwrap_or((0.0, 1.0));
-    drop(sim);
-    (min, max).into_stack(state)
+        }
+    })?
+    .into_stack(state)
 }
 
 pub(super) fn scroll_viewport_size(sim: &crate::lua_api::SimState, id: u64) -> (f32, f32) {
@@ -428,25 +406,17 @@ pub(super) fn colorselect_set_color_rgb(state: &mut LuaState) -> LuaResult<u32> 
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/slider/scroll_controller.rs, GPL-3.0-only).
 
-frame_get!(get_scroll_percentage, |f| f.slider_scroll_percentage);
-
 frame_visual_set!(
     set_visible_extent_percentage,
     |state| number_arg(state, 2).clamp(0.0, 1.0),
     |f, value| f.slider_visible_extent_percentage = value
 );
 
-frame_get!(get_visible_extent_percentage, |f| f
-    .slider_visible_extent_percentage);
-
 frame_visual_set!(
     set_pan_extent_percentage,
     |state| number_arg(state, 2).clamp(0.0, 1.0),
     |f, value| f.slider_pan_extent_percentage = value
 );
-
-frame_get!(get_pan_extent_percentage, |f| f
-    .slider_pan_extent_percentage);
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/slider/thumb_texture.rs, GPL-3.0-only).
 
@@ -625,23 +595,6 @@ frame_visual_set!(
     |f, value| f.statusbar_reverse_fill = value
 );
 
-pub(super) fn get_interpolated_value(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    super::secret_origin::require_timing_readable(state, id)?;
-    let sim = borrow_state(state)?;
-    let v = sim
-        .widgets
-        .get(id)
-        .map(|f| f.statusbar_interpolated_value)
-        .unwrap_or(0.0);
-    drop(sim);
-    v.into_stack(state)
-}
-
-frame_get!(is_interpolating, |f| f
-    .statusbar_interpolation_target
-    .is_some());
-
 pub(super) fn set_to_target_value(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let mut sim = borrow_state_mut(state)?;
@@ -678,8 +631,6 @@ pub(super) fn set_desaturation(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-frame_get!(get_desaturation, |f| f.statusbar_desaturation);
-
 pub(super) fn apply_desaturation(state: &mut LuaState, id: u64, desaturation: f64) {
     let clamped = desaturation.clamp(0.0, 1.0);
     let Ok(mut sim) = borrow_state_mut(state) else {
@@ -700,8 +651,6 @@ pub(super) fn apply_desaturation(state: &mut LuaState, id: u64, desaturation: f6
         }
     }
 }
-
-frame_get!(get_rotates_texture, |f| f.statusbar_rotates_texture);
 
 pub(super) fn set_rotates_texture(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
@@ -749,18 +698,8 @@ pub(super) fn get_render_mode(state: &mut LuaState) -> LuaResult<u32> {
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/button_anchor_hierarchy/buttons.rs, GPL-3.0-only).
 
-pub(super) fn register_for_clicks(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let buttons = super::core_state::collect_mouse_registration_args(state, 2);
-    if !can_change_protected_state_for(state, id) {
-        emit_addon_action_blocked(state, id, "RegisterForClicks");
-        return Ok(0);
-    }
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
-        frame.registered_click_buttons = buttons;
-    }
-    Ok(0)
+frame_writes! { get_mut_visual, |state| super::core_state::collect_mouse_registration_args(state, 2);
+    register_for_clicks @ "RegisterForClicks" => registered_click_buttons;
 }
 
 pub(super) fn is_down(state: &mut LuaState) -> LuaResult<u32> {
@@ -799,13 +738,7 @@ pub(super) fn set_item_button_scale(state: &mut LuaState) -> LuaResult<u32> {
     let self_table = stack_val(state, 1);
     if let Some(self_id) = extract_frame_id(state, self_table) {
         let fields = get_or_create_frame_fields(state, self_id);
-        let override_fn = table_get(state, fields, "SetItemButtonScale");
-        if matches!(override_fn, Val::Function(_)) {
-            let arg_count = state.top.saturating_sub(state.base) as i32;
-            let args: Vec<Val> = (1..=arg_count)
-                .map(|index| stack_val(state, index))
-                .collect();
-            let _ = call_function_state(state, override_fn, &args)?;
+        if call_field_override(state, fields, "SetItemButtonScale")? {
             return Ok(0);
         }
         table_set(state, fields, "itemButtonScale", stack_val(state, 2));
@@ -847,28 +780,10 @@ pub(super) fn get_or_create_button_font_store(state: &mut LuaState) -> Val {
     registry_table_or_create(state, "__button_font_objects")
 }
 
-pub(super) fn get_normal_font_object(state: &mut LuaState) -> LuaResult<u32> {
+pub(super) fn button_font_object(state: &mut LuaState, slot: &str) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let store = get_or_create_button_font_store(state);
-    let font_object = table_get(state, store, &format!("{id}:normal"));
-    state.push(font_object);
-    Ok(1)
-}
-
-pub(super) fn get_highlight_font_object(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let store = get_or_create_button_font_store(state);
-    let font_object = table_get(state, store, &format!("{id}:highlight"));
-    state.push(font_object);
-    Ok(1)
-}
-
-pub(super) fn get_disabled_font_object(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let store = get_or_create_button_font_store(state);
-    let font_object = table_get(state, store, &format!("{id}:disabled"));
-    state.push(font_object);
-    Ok(1)
+    table_get(state, store, &format!("{id}:{slot}")).into_stack(state)
 }
 
 pub(super) fn set_pushed_text_offset(state: &mut LuaState) -> LuaResult<u32> {
@@ -880,18 +795,6 @@ pub(super) fn set_pushed_text_offset(state: &mut LuaState) -> LuaResult<u32> {
         frame.pushed_text_offset = (x, y);
     }
     Ok(0)
-}
-
-pub(super) fn get_pushed_text_offset(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let (x, y) = {
-        let sim = borrow_state(state)?;
-        sim.widgets
-            .get(id)
-            .map(|f| f.pushed_text_offset)
-            .unwrap_or((0.0, 0.0))
-    };
-    (x as f64, y as f64).into_stack(state)
 }
 
 fn resolve_font_object_arg(state: &mut LuaState, index: i32) -> Val {

@@ -48,43 +48,37 @@ pub struct ScrollChildXml {
     pub children: Vec<FrameElement>,
 }
 
-/// Backdrop element (legacy).
-#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
-pub struct BackdropXml {
-    #[serde(rename = "@bgFile", skip_serializing_if = "Option::is_none")]
-    pub bg_file: Option<String>,
-    #[serde(rename = "@edgeFile", skip_serializing_if = "Option::is_none")]
-    pub edge_file: Option<String>,
-    #[serde(rename = "@tile", skip_serializing_if = "Option::is_none")]
-    pub tile: Option<bool>,
+xml_options! {
+    /// Backdrop element (legacy).
+    #[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
+    pub struct BackdropXml {
+        bg_file: String => "@bgFile";
+        edge_file: String => "@edgeFile";
+        tile: bool => "@tile";
+    }
 }
 
-/// ResizeBounds element.
-#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
-pub struct ResizeBoundsXml {
-    #[serde(rename = "@minWidth", skip_serializing_if = "Option::is_none")]
-    pub min_width: Option<f32>,
-    #[serde(rename = "@minHeight", skip_serializing_if = "Option::is_none")]
-    pub min_height: Option<f32>,
-    #[serde(rename = "@maxWidth", skip_serializing_if = "Option::is_none")]
-    pub max_width: Option<f32>,
-    #[serde(rename = "@maxHeight", skip_serializing_if = "Option::is_none")]
-    pub max_height: Option<f32>,
+xml_options! {
+    /// ResizeBounds element.
+    #[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
+    pub struct ResizeBoundsXml {
+        min_width: f32 => "@minWidth";
+        min_height: f32 => "@minHeight";
+        max_width: f32 => "@maxWidth";
+        max_height: f32 => "@maxHeight";
+    }
 }
 
-/// Insets element.
-#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
-pub struct InsetsXml {
-    #[serde(rename = "@left", skip_serializing_if = "Option::is_none")]
-    pub left: Option<f32>,
-    #[serde(rename = "@right", skip_serializing_if = "Option::is_none")]
-    pub right: Option<f32>,
-    #[serde(rename = "@top", skip_serializing_if = "Option::is_none")]
-    pub top: Option<f32>,
-    #[serde(rename = "@bottom", skip_serializing_if = "Option::is_none")]
-    pub bottom: Option<f32>,
-    #[serde(rename = "AbsInset", skip_serializing_if = "Option::is_none")]
-    pub abs_inset: Option<AbsInsetXml>,
+xml_options! {
+    /// Insets element.
+    #[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
+    pub struct InsetsXml {
+        left: f32 => "@left";
+        right: f32 => "@right";
+        top: f32 => "@top";
+        bottom: f32 => "@bottom";
+        abs_inset: AbsInsetXml => "AbsInset";
+    }
 }
 
 impl InsetsXml {
@@ -113,27 +107,24 @@ impl InsetsXml {
     }
 }
 
-#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
-pub struct AbsInsetXml {
-    #[serde(rename = "@left", skip_serializing_if = "Option::is_none")]
-    pub left: Option<f32>,
-    #[serde(rename = "@right", skip_serializing_if = "Option::is_none")]
-    pub right: Option<f32>,
-    #[serde(rename = "@top", skip_serializing_if = "Option::is_none")]
-    pub top: Option<f32>,
-    #[serde(rename = "@bottom", skip_serializing_if = "Option::is_none")]
-    pub bottom: Option<f32>,
+xml_options! {
+    #[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
+    pub struct AbsInsetXml {
+        left: f32 => "@left";
+        right: f32 => "@right";
+        top: f32 => "@top";
+        bottom: f32 => "@bottom";
+    }
 }
 
-/// Size definition.
-#[derive(Debug, serde::Serialize, Deserialize, Clone)]
-pub struct SizeXml {
-    #[serde(rename = "@x", skip_serializing_if = "Option::is_none")]
-    pub x: Option<f32>,
-    #[serde(rename = "@y", skip_serializing_if = "Option::is_none")]
-    pub y: Option<f32>,
-    #[serde(rename = "AbsDimension", skip_serializing_if = "Option::is_none")]
-    pub abs_dimension: Option<AbsDimensionXml>,
+xml_options! {
+    /// Size definition.
+    #[derive(Debug, serde::Serialize, Deserialize, Clone)]
+    pub struct SizeXml {
+        x: f32 => "@x";
+        y: f32 => "@y";
+        abs_dimension: AbsDimensionXml => "AbsDimension";
+    }
 }
 
 #[derive(Debug, serde::Serialize, Deserialize, Clone)]
@@ -151,171 +142,127 @@ pub struct AnchorsXml {
     pub anchors: Vec<AnchorXml>,
 }
 
-/// Single anchor definition.
-#[derive(Debug, serde::Serialize, Deserialize, Clone)]
-pub struct AnchorXml {
-    #[serde(rename = "@point", skip_serializing_if = "Option::is_none")]
-    pub point: Option<String>,
-    #[serde(rename = "@relativeTo", skip_serializing_if = "Option::is_none")]
-    pub relative_to: Option<String>,
-    /// Relative key like "$parent.ScrollBox" or "$parent.Performance"
-    #[serde(rename = "@relativeKey", skip_serializing_if = "Option::is_none")]
-    pub relative_key: Option<String>,
-    #[serde(rename = "@relativePoint", skip_serializing_if = "Option::is_none")]
-    pub relative_point: Option<String>,
-    #[serde(rename = "@x", skip_serializing_if = "Option::is_none")]
-    pub x: Option<f32>,
-    #[serde(rename = "@y", skip_serializing_if = "Option::is_none")]
-    pub y: Option<f32>,
-    #[serde(rename = "Offset", skip_serializing_if = "Option::is_none")]
-    pub offset: Option<OffsetXml>,
+xml_options! {
+    /// Single anchor definition.
+    #[derive(Debug, serde::Serialize, Deserialize, Clone)]
+    pub struct AnchorXml {
+        point: String => "@point";
+        relative_to: String => "@relativeTo";
+        /// Relative key like "$parent.ScrollBox" or "$parent.Performance"
+        relative_key: String => "@relativeKey";
+        relative_point: String => "@relativePoint";
+        x: f32 => "@x";
+        y: f32 => "@y";
+        offset: OffsetXml => "Offset";
+    }
 }
 
-#[derive(Debug, serde::Serialize, Deserialize, Clone)]
-pub struct OffsetXml {
-    #[serde(rename = "@x", skip_serializing_if = "Option::is_none")]
-    pub x: Option<f32>,
-    #[serde(rename = "@y", skip_serializing_if = "Option::is_none")]
-    pub y: Option<f32>,
-    #[serde(rename = "AbsDimension", skip_serializing_if = "Option::is_none")]
-    pub abs_dimension: Option<AbsDimensionXml>,
+xml_options! {
+    #[derive(Debug, serde::Serialize, Deserialize, Clone)]
+    pub struct OffsetXml {
+        x: f32 => "@x";
+        y: f32 => "@y";
+        abs_dimension: AbsDimensionXml => "AbsDimension";
+    }
 }
 
-/// Scripts container.
-#[derive(Debug, serde::Serialize, Deserialize, Clone, Default)]
-pub struct ScriptsXml {
-    #[serde(rename = "OnLoad", default)]
-    pub on_load: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnEvent", default)]
-    pub on_event: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnUpdate", default)]
-    pub on_update: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnMovieFinished", default)]
-    pub on_movie_finished: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnClick", default)]
-    pub on_click: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnDoubleClick", default)]
-    pub on_double_click: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnShow", default)]
-    pub on_show: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnHide", default)]
-    pub on_hide: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnEnter", default)]
-    pub on_enter: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnLeave", default)]
-    pub on_leave: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnMouseDown", default)]
-    pub on_mouse_down: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnMouseUp", default)]
-    pub on_mouse_up: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnMouseWheel", default)]
-    pub on_mouse_wheel: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnUiMapChanged", default)]
-    pub on_ui_map_changed: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnDragStart", default)]
-    pub on_drag_start: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnDragStop", default)]
-    pub on_drag_stop: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnReceiveDrag", default)]
-    pub on_receive_drag: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnEnterPressed", default)]
-    pub on_enter_pressed: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnEscapePressed", default)]
-    pub on_escape_pressed: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnTabPressed", default)]
-    pub on_tab_pressed: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnSpacePressed", default)]
-    pub on_space_pressed: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnArrowPressed", default)]
-    pub on_arrow_pressed: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnCursorChanged", default)]
-    pub on_cursor_changed: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnTextChanged", default)]
-    pub on_text_changed: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnTextSet", default)]
-    pub on_text_set: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnChar", default)]
-    pub on_char: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnEditFocusGained", default)]
-    pub on_edit_focus_gained: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnEditFocusLost", default)]
-    pub on_edit_focus_lost: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnInputLanguageChanged", default)]
-    pub on_input_language_changed: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnKeyDown", default)]
-    pub on_key_down: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnKeyUp", default)]
-    pub on_key_up: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnGamePadStick", default)]
-    pub on_game_pad_stick: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnValueChanged", default)]
-    pub on_value_changed: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnHorizontalScroll", default)]
-    pub on_horizontal_scroll: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnVerticalScroll", default)]
-    pub on_vertical_scroll: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnScrollRangeChanged", default)]
-    pub on_scroll_range_changed: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnEnable", default)]
-    pub on_enable: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnDisable", default)]
-    pub on_disable: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnSizeChanged", default)]
-    pub on_size_changed: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnAttributeChanged", default)]
-    pub on_attribute_changed: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnHyperlinkClick", default)]
-    pub on_hyperlink_click: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnHyperlinkEnter", default)]
-    pub on_hyperlink_enter: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnHyperlinkLeave", default)]
-    pub on_hyperlink_leave: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnPlay", default)]
-    pub on_play: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnFinished", default)]
-    pub on_finished: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnStop", default)]
-    pub on_stop: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnLoop", default)]
-    pub on_loop: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnPause", default)]
-    pub on_pause: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnTooltipCleared", default)]
-    pub on_tooltip_cleared: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnTooltipAddMoney", default)]
-    pub on_tooltip_add_money: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnTooltipSetDefaultAnchor", default)]
-    pub on_tooltip_set_default_anchor: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnTooltipSetFramestack", default)]
-    pub on_tooltip_set_framestack: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnTooltipSetQuest", default)]
-    pub on_tooltip_set_quest: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnTooltipSetSpell", default)]
-    pub on_tooltip_set_spell: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnTooltipSetItem", default)]
-    pub on_tooltip_set_item: Vec<ScriptBodyXml>,
-    #[serde(rename = "OnTooltipSetUnit", default)]
-    pub on_tooltip_set_unit: Vec<ScriptBodyXml>,
-    #[serde(rename = "PreClick", default)]
-    pub pre_click: Vec<ScriptBodyXml>,
-    #[serde(rename = "PostClick", default)]
-    pub post_click: Vec<ScriptBodyXml>,
+// Preserve both the serialized field order and the binding order. Click hooks
+// bind immediately after OnLoad, before the ordinary event handlers.
+macro_rules! script_handlers {
+    ($($field:ident => $event:literal),+ $(,)?) => {
+        #[derive(Debug, serde::Serialize, Deserialize, Clone, Default)]
+        pub struct ScriptsXml {
+            #[serde(rename = "OnLoad", default)]
+            pub on_load: Vec<ScriptBodyXml>,
+            $(#[serde(rename = $event, default)]
+            pub $field: Vec<ScriptBodyXml>,)+
+            #[serde(rename = "PreClick", default)]
+            pub pre_click: Vec<ScriptBodyXml>,
+            #[serde(rename = "PostClick", default)]
+            pub post_click: Vec<ScriptBodyXml>,
+        }
+
+        impl ScriptsXml {
+            pub(crate) fn handlers(&self) -> impl Iterator<Item = (&'static str, &[ScriptBodyXml])> {
+                [
+                    ("OnLoad", self.on_load.as_slice()),
+                    ("PreClick", &self.pre_click),
+                    ("PostClick", &self.post_click),
+                    $(($event, &self.$field),)+
+                ].into_iter()
+            }
+        }
+    };
 }
 
-#[derive(Debug, serde::Serialize, Deserialize, Clone, Default)]
-pub struct ScriptBodyXml {
-    #[serde(rename = "$text", skip_serializing_if = "Option::is_none")]
-    pub body: Option<String>,
-    #[serde(rename = "@function", skip_serializing_if = "Option::is_none")]
-    pub function: Option<String>,
-    #[serde(rename = "@method", skip_serializing_if = "Option::is_none")]
-    pub method: Option<String>,
-    #[serde(rename = "@inherit", skip_serializing_if = "Option::is_none")]
-    pub inherit: Option<String>,
-    #[serde(rename = "@intrinsicOrder", skip_serializing_if = "Option::is_none")]
-    pub intrinsic_order: Option<String>,
-    #[serde(rename = "@autoEnableInput", skip_serializing_if = "Option::is_none")]
-    pub auto_enable_input: Option<bool>,
+script_handlers! {
+    on_event => "OnEvent",
+    on_update => "OnUpdate",
+    on_movie_finished => "OnMovieFinished",
+    on_click => "OnClick",
+    on_double_click => "OnDoubleClick",
+    on_show => "OnShow",
+    on_hide => "OnHide",
+    on_enter => "OnEnter",
+    on_leave => "OnLeave",
+    on_mouse_down => "OnMouseDown",
+    on_mouse_up => "OnMouseUp",
+    on_mouse_wheel => "OnMouseWheel",
+    on_ui_map_changed => "OnUiMapChanged",
+    on_drag_start => "OnDragStart",
+    on_drag_stop => "OnDragStop",
+    on_receive_drag => "OnReceiveDrag",
+    on_enter_pressed => "OnEnterPressed",
+    on_escape_pressed => "OnEscapePressed",
+    on_tab_pressed => "OnTabPressed",
+    on_space_pressed => "OnSpacePressed",
+    on_arrow_pressed => "OnArrowPressed",
+    on_cursor_changed => "OnCursorChanged",
+    on_text_changed => "OnTextChanged",
+    on_text_set => "OnTextSet",
+    on_char => "OnChar",
+    on_edit_focus_gained => "OnEditFocusGained",
+    on_edit_focus_lost => "OnEditFocusLost",
+    on_input_language_changed => "OnInputLanguageChanged",
+    on_key_down => "OnKeyDown",
+    on_key_up => "OnKeyUp",
+    on_game_pad_stick => "OnGamePadStick",
+    on_value_changed => "OnValueChanged",
+    on_horizontal_scroll => "OnHorizontalScroll",
+    on_vertical_scroll => "OnVerticalScroll",
+    on_scroll_range_changed => "OnScrollRangeChanged",
+    on_enable => "OnEnable",
+    on_disable => "OnDisable",
+    on_size_changed => "OnSizeChanged",
+    on_attribute_changed => "OnAttributeChanged",
+    on_hyperlink_click => "OnHyperlinkClick",
+    on_hyperlink_enter => "OnHyperlinkEnter",
+    on_hyperlink_leave => "OnHyperlinkLeave",
+    on_play => "OnPlay",
+    on_finished => "OnFinished",
+    on_stop => "OnStop",
+    on_loop => "OnLoop",
+    on_pause => "OnPause",
+    on_tooltip_cleared => "OnTooltipCleared",
+    on_tooltip_add_money => "OnTooltipAddMoney",
+    on_tooltip_set_default_anchor => "OnTooltipSetDefaultAnchor",
+    on_tooltip_set_framestack => "OnTooltipSetFramestack",
+    on_tooltip_set_quest => "OnTooltipSetQuest",
+    on_tooltip_set_spell => "OnTooltipSetSpell",
+    on_tooltip_set_item => "OnTooltipSetItem",
+    on_tooltip_set_unit => "OnTooltipSetUnit",
+}
+
+xml_options! {
+    #[derive(Debug, serde::Serialize, Deserialize, Clone, Default)]
+    pub struct ScriptBodyXml {
+        body: String => "$text";
+        function: String => "@function";
+        method: String => "@method";
+        inherit: String => "@inherit";
+        intrinsic_order: String => "@intrinsicOrder";
+        auto_enable_input: bool => "@autoEnableInput";
+    }
 }
 
 /// Attributes container for frame attributes set via XML.
@@ -354,36 +301,34 @@ pub struct KeyValueXml {
     pub source: Option<String>,
 }
 
-#[derive(Debug, serde::Serialize, Deserialize, Clone)]
-pub struct ColorXml {
-    #[serde(rename = "@r", skip_serializing_if = "Option::is_none")]
-    pub r: Option<f32>,
-    #[serde(rename = "@g", skip_serializing_if = "Option::is_none")]
-    pub g: Option<f32>,
-    #[serde(rename = "@b", skip_serializing_if = "Option::is_none")]
-    pub b: Option<f32>,
-    #[serde(rename = "@a", skip_serializing_if = "Option::is_none")]
-    pub a: Option<f32>,
-    #[serde(rename = "@color", skip_serializing_if = "Option::is_none")]
-    pub color: Option<String>,
+xml_options! {
+    #[derive(Debug, serde::Serialize, Deserialize, Clone)]
+    pub struct ColorXml {
+        r: f32 => "@r";
+        g: f32 => "@g";
+        b: f32 => "@b";
+        a: f32 => "@a";
+        color: String => "@color";
+    }
 }
 
-#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
-pub struct BindingXml {
-    #[serde(rename = "@name", skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(rename = "@category", skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
-    #[serde(rename = "@header", skip_serializing_if = "Option::is_none")]
-    pub header: Option<String>,
-    #[serde(rename = "@runOnUp", default)]
-    pub run_on_up: bool,
-    #[serde(rename = "$text", skip_serializing_if = "Option::is_none")]
-    pub body: Option<String>,
-    #[serde(skip, skip_serializing_if = "Option::is_none")]
-    pub source_path: Option<std::path::PathBuf>,
-    #[serde(skip)]
-    pub source_line: usize,
+xml_options! {
+    #[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
+    pub struct BindingXml {
+        name: String => "@name";
+        category: String => "@category";
+        header: String => "@header";
+        @fields {
+            #[serde(rename = "@runOnUp", default)]
+            pub run_on_up: bool,
+            #[serde(rename = "$text", skip_serializing_if = "Option::is_none")]
+            pub body: Option<String>,
+            #[serde(skip, skip_serializing_if = "Option::is_none")]
+            pub source_path: Option<std::path::PathBuf>,
+            #[serde(skip)]
+            pub source_line: usize,
+        }
+    }
 }
 
 #[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
@@ -394,13 +339,12 @@ pub struct ModifiedClickXml {
     pub default: Option<String>,
 }
 
-/// `<Gradient orientation="VERTICAL"><MinColor .../><MaxColor .../></Gradient>`
-#[derive(Debug, serde::Serialize, Deserialize, Clone)]
-pub struct GradientXml {
-    #[serde(rename = "@orientation", skip_serializing_if = "Option::is_none")]
-    pub orientation: Option<String>,
-    #[serde(rename = "MinColor", skip_serializing_if = "Option::is_none")]
-    pub min_color: Option<ColorXml>,
-    #[serde(rename = "MaxColor", skip_serializing_if = "Option::is_none")]
-    pub max_color: Option<ColorXml>,
+xml_options! {
+    /// `<Gradient orientation="VERTICAL"><MinColor .../><MaxColor .../></Gradient>`
+    #[derive(Debug, serde::Serialize, Deserialize, Clone)]
+    pub struct GradientXml {
+        orientation: String => "@orientation";
+        min_color: ColorXml => "MinColor";
+        max_color: ColorXml => "MaxColor";
+    }
 }

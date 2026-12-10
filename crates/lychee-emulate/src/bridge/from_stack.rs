@@ -12,10 +12,6 @@ use lychee_lua_vm::vm::state::LuaState;
 
 use super::table_builder::FrameIdentity;
 
-// ---------------------------------------------------------------------------
-// Stack helpers
-// ---------------------------------------------------------------------------
-
 /// Convert a 1-based Lua argument index to the absolute stack slot.
 ///
 /// rilua sets `state.base` to the first register of the current frame
@@ -49,10 +45,6 @@ pub fn stack_val(state: &LuaState, index: i32) -> Val {
     }
 }
 
-// ---------------------------------------------------------------------------
-// FromStack trait
-// ---------------------------------------------------------------------------
-
 /// Extract a typed value from a rilua call frame at a given argument position.
 ///
 /// Positions are **1-based** (Lua convention): 1 = first argument, 2 = second, etc.
@@ -73,10 +65,6 @@ pub trait FromMethodSelf<'a>: Sized {
 pub trait FrameObject: Sized + 'static {
     type Arena: FrameArena<Frame = Self> + 'static;
 }
-
-// ---------------------------------------------------------------------------
-// Frame-backed table extraction
-// ---------------------------------------------------------------------------
 
 /// Host-side arena API for frame-backed Lua tables.
 pub trait FrameArena {
@@ -185,19 +173,11 @@ impl<'a, T: FrameObject> FromMethodSelf<'a> for &'a mut T {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Passthrough: Val
-// ---------------------------------------------------------------------------
-
 impl FromStack for Val {
     fn from_stack(state: &LuaState, index: i32) -> LuaResult<Self> {
         Ok(stack_val(state, index))
     }
 }
-
-// ---------------------------------------------------------------------------
-// ()
-// ---------------------------------------------------------------------------
 
 impl FromStack for () {
     /// Always succeeds; extracts nothing.
@@ -205,10 +185,6 @@ impl FromStack for () {
         Ok(())
     }
 }
-
-// ---------------------------------------------------------------------------
-// bool
-// ---------------------------------------------------------------------------
 
 impl FromStack for bool {
     fn from_stack(state: &LuaState, index: i32) -> LuaResult<Self> {
@@ -219,10 +195,6 @@ impl FromStack for bool {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// f64
-// ---------------------------------------------------------------------------
 
 impl FromStack for f64 {
     fn from_stack(state: &LuaState, index: i32) -> LuaResult<Self> {
@@ -238,10 +210,6 @@ impl FromStack for f32 {
         Ok(f64::from_stack(state, index)? as f32)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Integer types
-// ---------------------------------------------------------------------------
 
 /// Shared helper: extract a Lua number and verify it is an exact integer.
 fn num_to_int(val: Val, index: i32) -> LuaResult<i64> {
@@ -292,10 +260,6 @@ impl FromStack for u32 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// String
-// ---------------------------------------------------------------------------
-
 impl FromStack for String {
     fn from_stack(state: &LuaState, index: i32) -> LuaResult<Self> {
         match stack_val(state, index) {
@@ -317,10 +281,6 @@ impl FromStack for String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Option<T>
-// ---------------------------------------------------------------------------
-
 impl<T: FromStack> FromStack for Option<T> {
     /// Returns `None` for nil or absent stack positions; `Some(T)` otherwise.
     fn from_stack(state: &LuaState, index: i32) -> LuaResult<Self> {
@@ -331,39 +291,19 @@ impl<T: FromStack> FromStack for Option<T> {
     }
 }
 
-impl<A: FromStack, B: FromStack> FromStack for (A, B) {
-    fn from_stack(state: &LuaState, index: i32) -> LuaResult<Self> {
-        Ok((
-            A::from_stack(state, index)?,
-            B::from_stack(state, index + 1)?,
-        ))
-    }
+macro_rules! tuple_from_stack {
+    ($first:ident $(, $rest:ident: $offset:literal)+) => {
+        impl<$first: FromStack, $($rest: FromStack),+> FromStack for ($first, $($rest),+) {
+            fn from_stack(state: &LuaState, index: i32) -> LuaResult<Self> {
+                Ok(($first::from_stack(state, index)?, $($rest::from_stack(state, index + $offset)?),+))
+            }
+        }
+    };
 }
 
-impl<A: FromStack, B: FromStack, C: FromStack> FromStack for (A, B, C) {
-    fn from_stack(state: &LuaState, index: i32) -> LuaResult<Self> {
-        Ok((
-            A::from_stack(state, index)?,
-            B::from_stack(state, index + 1)?,
-            C::from_stack(state, index + 2)?,
-        ))
-    }
-}
-
-impl<A: FromStack, B: FromStack, C: FromStack, D: FromStack> FromStack for (A, B, C, D) {
-    fn from_stack(state: &LuaState, index: i32) -> LuaResult<Self> {
-        Ok((
-            A::from_stack(state, index)?,
-            B::from_stack(state, index + 1)?,
-            C::from_stack(state, index + 2)?,
-            D::from_stack(state, index + 3)?,
-        ))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Error helpers
-// ---------------------------------------------------------------------------
+tuple_from_stack!(A, B: 1);
+tuple_from_stack!(A, B: 1, C: 2);
+tuple_from_stack!(A, B: 1, C: 2, D: 3);
 
 fn type_error(expected: &str, got: &str, index: i32) -> LuaError {
     runtime_error(format!(

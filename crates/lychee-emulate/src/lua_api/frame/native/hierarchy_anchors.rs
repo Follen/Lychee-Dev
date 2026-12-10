@@ -78,16 +78,6 @@ pub(super) fn adjust_points_offset(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-pub(super) fn get_num_points(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    super::secret_origin::require_geometry_readable(state, id)?;
-    let count = {
-        let sim = borrow_state(state)?;
-        sim.widgets.get(id).map(|f| f.anchors.len()).unwrap_or(0) as i32
-    };
-    count.into_stack(state)
-}
-
 pub(super) fn get_point_by_name(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     super::secret_origin::require_geometry_readable(state, id)?;
@@ -910,16 +900,14 @@ pub(super) fn is_dragging(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-pub(super) fn register_for_drag(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let buttons = collect_string_varargs(state, 2);
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
+frame_visual_set!(
+    register_for_drag,
+    |state| collect_string_varargs(state, 2),
+    |frame, buttons| {
         frame.registered_drag_buttons.clear();
         frame.registered_drag_buttons.extend(buttons);
     }
-    Ok(0)
-}
+);
 
 pub(super) fn collect_string_varargs(state: &mut LuaState, start: i32) -> Vec<String> {
     let mut out = Vec::new();
@@ -937,21 +925,11 @@ pub(super) fn collect_string_varargs(state: &mut LuaState, start: i32) -> Vec<St
     out
 }
 
-frame_visual_set!(
-    set_movable,
-    |state| bool::from_stack(state, 2)?,
-    |f, value| f.movable = value
-);
-
-frame_get!(is_movable, |f| f.movable);
-
-frame_visual_set!(
-    set_resizable,
-    |state| bool::from_stack(state, 2)?,
-    |f, value| f.resizable = value
-);
-
-frame_get!(is_resizable, |f| f.resizable);
+frame_writes! { get_mut_visual, |state| bool::from_stack(state, 2)?;
+    set_movable => movable;
+    set_resizable => resizable;
+    set_user_placed => user_placed;
+}
 
 pub(super) fn start_moving(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
@@ -1093,14 +1071,6 @@ pub(super) fn reanchor_resolved_movement(
         sim.widgets.mark_anchor_rect_dirty(id);
     }
 }
-
-frame_visual_set!(
-    set_user_placed,
-    |state| bool::from_stack(state, 2)?,
-    |f, value| f.user_placed = value
-);
-
-frame_get!(is_user_placed, |f| f.user_placed);
 
 pub(super) fn set_clamped_to_screen(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;

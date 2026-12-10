@@ -1,4 +1,4 @@
-// Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/widget/frame.rs, GPL-3.0-only).
+// Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/widget/frame.rs and src/widget/frame_defaults.rs, GPL-3.0-only).
 //! Frame widget - the base container for UI elements.
 
 use super::BlendMode;
@@ -8,13 +8,31 @@ use super::{Anchor, AnchorPoint, WidgetType};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
-/// A Frame is the base widget type in WoW's UI system.
-#[derive(Debug)]
-pub struct Frame {
+// Declare the unregistered frame's defaults alongside its fields. Frame::new
+// applies the widget-type-specific overrides after these shared defaults.
+macro_rules! frame_fields {
+    ($($(#[$attr:meta])* $vis:vis $name:ident: $ty:ty $(= $value:expr)?),* $(,)?) => {
+        /// The base widget for WoW UI objects.
+        #[derive(Debug)]
+        pub struct Frame {
+            $($(#[$attr])* $vis $name: $ty,)*
+        }
+
+        impl Default for Frame {
+            fn default() -> Self {
+                Self { $($name: frame_fields!(@default $($value)?),)* }
+            }
+        }
+    };
+    (@default $value:expr) => { $value };
+    (@default) => { Default::default() };
+}
+
+frame_fields! {
     /// Unique widget ID.
     pub id: u64,
     /// Widget type.
-    pub widget_type: WidgetType,
+    pub widget_type: WidgetType = WidgetType::Frame,
     /// SimpleHTML styles shared by measurement, rendering and pointer dispatch.
     pub simple_html: Option<Box<super::types::simple_html::SimpleHtmlData>>,
     /// Original type name for GetObjectType() when mapped to a generic WidgetType.
@@ -47,7 +65,7 @@ pub struct Frame {
     /// pooled template instances.
     pub xml_set_all_points: bool,
     pub on_update_mode: crate::c_api::on_update::OnUpdateMode,
-    pub visible: bool,
+    pub visible: bool = true,
     /// Roleset tags from `AddRoleset`/`SetRolesets`/XML `roleset`, in add order.
     pub rolesets: Vec<String>,
     /// Hidden by the active `C_Roleset` filters (or `alwaysBlocked`) while
@@ -93,7 +111,7 @@ pub struct Frame {
     /// (verified against retail 12.0.5 via XmlFrameLevelProbe).
     pub uses_parent_level: bool,
     /// Frame strata (major draw order).
-    pub frame_strata: FrameStrata,
+    pub frame_strata: FrameStrata = FrameStrata::Medium,
     /// Whether automatic parent-strata propagation is blocked for this frame.
     pub has_fixed_frame_strata: bool,
     /// Whether this frame locally flattens descendant render layers.
@@ -101,18 +119,18 @@ pub struct Frame {
     /// Top-level frame: auto-raised above siblings when shown.
     pub toplevel: bool,
     /// Alpha transparency (0.0 - 1.0).
-    pub alpha: f32,
+    pub alpha: f32 = 1.0,
     /// Whether this frame ignores its parent's effective alpha.
     pub ignore_parent_alpha: bool,
     /// Effective alpha (product of all ancestor alphas × own alpha).
     /// Updated eagerly when visibility or alpha changes. 0.0 when any ancestor is hidden.
-    pub effective_alpha: f32,
+    pub effective_alpha: f32 = 1.0,
     /// Additive animation translation offset (from Animation Translation, not anchors).
     pub anim_offset_x: f32,
     /// Additive animation translation offset (from Animation Translation, not anchors).
     pub anim_offset_y: f32,
     /// Scale factor (affects visible size; default 1.0).
-    pub scale: f32,
+    pub scale: f32 = 1.0,
     /// Presentation transform applied after resolving the authored anchors and size.
     pub(crate) anim_scale: Option<crate::lua_api::animation::AnimationScale>,
     /// Whether this frame ignores its parent's effective scale.
@@ -121,7 +139,7 @@ pub struct Frame {
     pub round_layout_to_nearest_pixel: bool,
     /// Effective scale (product of all ancestor scales × own scale).
     /// Updated eagerly when scale changes or frame is reparented.
-    pub effective_scale: f32,
+    pub effective_scale: f32 = 1.0,
     /// Whether mouse clicks are enabled (SetMouseClickEnabled; EnableMouse sets both flags).
     pub mouse_enabled: bool,
     /// Whether mouse wheel events are enabled for this frame.
@@ -170,7 +188,7 @@ pub struct Frame {
     /// Title text (for DefaultPanelTemplate frames).
     pub title: Option<String>,
     /// Text color for FontStrings.
-    pub text_color: Color,
+    pub text_color: Color = Color::new(1.0, 0.8, 0.2, 1.0),
     /// `SetFixedColor(true)` pins the FontString color against state-driven
     /// updates (button highlight, disabled gray, theme switches). Explicit
     /// `SetTextColor` calls still apply.
@@ -179,19 +197,19 @@ pub struct Frame {
     /// Stored only; inline textures are stripped by the text renderer.
     pub desaturate_embedded_textures: bool,
     /// Shadow color for FontStrings (defaults to transparent = no shadow).
-    pub shadow_color: Color,
+    pub shadow_color: Color = Color::new(0.0, 0.0, 0.0, 0.0),
     /// Shadow offset (x, y) in pixels for FontStrings.
     pub shadow_offset: (f32, f32),
     /// Font name (for FontString widgets).
     pub font: Option<String>,
     /// Font size (for FontString widgets).
-    pub font_size: f32,
+    pub font_size: f32 = 14.0,
     /// Font outline style (OUTLINE, THICKOUTLINE).
-    pub font_outline: TextOutline,
+    pub font_outline: TextOutline = TextOutline::None,
     /// Horizontal text justification (LEFT, CENTER, RIGHT).
-    pub justify_h: TextJustify,
+    pub justify_h: TextJustify = TextJustify::Center,
     /// Vertical text justification (TOP, MIDDLE, BOTTOM).
-    pub justify_v: TextJustify,
+    pub justify_v: TextJustify = TextJustify::Center,
     /// Named attributes (for secure frames, unit frames, etc.).
     pub attributes: HashMap<String, AttributeValue>,
     /// Backdrop configuration.
@@ -232,13 +250,13 @@ pub struct Frame {
     /// Whether the frame is currently being resized via StartSizing.
     pub is_sizing: bool,
     /// Which corner/edge is being dragged for sizing (e.g., BottomRight).
-    pub sizing_point: crate::widget::AnchorPoint,
+    pub sizing_point: crate::widget::AnchorPoint = crate::widget::AnchorPoint::BottomRight,
     /// Whether text should word-wrap (for FontString widgets).
-    pub word_wrap: bool,
+    pub word_wrap: bool = true,
     /// Maximum number of lines to display (0 = unlimited, for FontString widgets).
     pub max_lines: u32,
     /// Text scale factor (for FontString widgets).
-    pub text_scale: f64,
+    pub text_scale: f64 = 1.0,
     pub font_string_scale_animation_mode: u8,
     /// Preserve fractional text line height instead of the legacy whole-pixel ceiling.
     pub font_string_smooth_scaling: bool,
@@ -273,7 +291,7 @@ pub struct Frame {
     /// Right cap texture for 3-slice buttons.
     pub right_texture: Option<String>,
     /// Draw layer for regions (textures/fontstrings).
-    pub draw_layer: DrawLayer,
+    pub draw_layer: DrawLayer = DrawLayer::Artwork,
     /// Sub-layer within draw layer (for fine-grained ordering).
     pub draw_sub_layer: i32,
     /// Monotonic same-layer region ordering. Texture source updates can bump
@@ -306,17 +324,17 @@ pub struct Frame {
     /// Raw WoW blend mode string from SetBlendMode/XML (e.g. "ADD", "MOD").
     pub alpha_mode: Option<String>,
     /// Blend mode for texture rendering (Alpha or Additive).
-    pub blend_mode: BlendMode,
+    pub blend_mode: BlendMode = BlendMode::Alpha,
     /// Whether texture sampling should snap to the pixel grid.
-    pub snap_to_pixel_grid: bool,
+    pub snap_to_pixel_grid: bool = true,
     /// Bias applied to texel snapping for textures.
-    pub texel_snapping_bias: f32,
+    pub texel_snapping_bias: f32 = 0.3,
     /// Horizontal texture wrap mode (all 6 WoW wrap modes).
-    pub wrap_h: crate::scene::TexWrapMode,
+    pub wrap_h: crate::scene::TexWrapMode = crate::scene::TexWrapMode::Clamp,
     /// Vertical texture wrap mode (all 6 WoW wrap modes).
-    pub wrap_v: crate::scene::TexWrapMode,
+    pub wrap_v: crate::scene::TexWrapMode = crate::scene::TexWrapMode::Clamp,
     /// Texture sampler filter mode (`NEAREST`, `LINEAR`, `TRILINEAR`).
-    pub tex_filter: crate::scene::TexFilterMode,
+    pub tex_filter: crate::scene::TexFilterMode = crate::scene::TexFilterMode::Trilinear,
     /// Whether font rasterization uses aliased monochrome mode (`MONOCHROME`).
     pub font_monochrome: bool,
     /// Whether font flags requested WoW `SLUG` vector curve rendering (`SLUG`).
@@ -407,15 +425,15 @@ pub struct Frame {
     /// Slider minimum value.
     pub slider_min: f64,
     /// Slider maximum value.
-    pub slider_max: f64,
+    pub slider_max: f64 = 100.0,
     /// Slider step size.
-    pub slider_step: f64,
+    pub slider_step: f64 = 1.0,
     /// Slider orientation ("HORIZONTAL" or "VERTICAL").
-    pub slider_orientation: String,
+    pub slider_orientation: String = "HORIZONTAL".to_string(),
     /// Whether slider obeys step on drag.
     pub slider_obey_step_on_drag: bool,
     /// Number of steps per page for slider.
-    pub slider_steps_per_page: i32,
+    pub slider_steps_per_page: i32 = 1,
     /// ScrollController-compatible position for slider-backed scrollbars.
     pub slider_scroll_percentage: f64,
     /// ScrollController-compatible visible extent percentage.
@@ -429,7 +447,7 @@ pub struct Frame {
     /// StatusBar minimum value.
     pub statusbar_min: f64,
     /// StatusBar maximum value.
-    pub statusbar_max: f64,
+    pub statusbar_max: f64 = 1.0,
     /// Currently displayed interpolated status bar value.
     pub statusbar_interpolated_value: f64,
     /// Target value when the status bar is interpolating.
@@ -449,7 +467,7 @@ pub struct Frame {
     /// Whether statusbar fills in reverse.
     pub statusbar_reverse_fill: bool,
     /// StatusBar orientation ("HORIZONTAL" or "VERTICAL").
-    pub statusbar_orientation: String,
+    pub statusbar_orientation: String = "HORIZONTAL".to_string(),
 
     // --- EditBox fields ---
     /// Lazily retained presentation and pending text-notification bits.
@@ -469,7 +487,7 @@ pub struct Frame {
     /// Whether editbox masks input as password.
     pub editbox_password: bool,
     /// Cursor blink speed in seconds.
-    pub editbox_blink_speed: f64,
+    pub editbox_blink_speed: f64 = 0.5,
     /// History slots: None is unused; Some("") is a stored empty entry.
     pub editbox_history: Vec<Option<String>>,
     /// Wrath capacity (zero disables); other profiles retain their existing limit semantics.
@@ -501,11 +519,11 @@ pub struct Frame {
     /// Maximum number of visible text bytes (0 = unlimited).
     pub editbox_visible_text_byte_limit: i32,
     /// Current input language identifier.
-    pub editbox_input_language: String,
+    pub editbox_input_language: String = "ROMAN".to_string(),
     /// Currently highlighted text range as character offsets.
     pub editbox_highlight_range: Option<(i32, i32)>,
     /// Highlight color for selected text.
-    pub editbox_highlight_color: Color,
+    pub editbox_highlight_color: Color = Color::new(1.0, 1.0, 1.0, 1.0),
     /// Whether this EditBox currently has keyboard focus.
     pub editbox_focused: bool,
 
@@ -527,11 +545,11 @@ pub struct Frame {
     /// Whether cooldown is reversed.
     pub cooldown_reverse: bool,
     /// Whether to draw the swipe animation.
-    pub cooldown_draw_swipe: bool,
+    pub cooldown_draw_swipe: bool = true,
     /// Whether to draw the edge highlight.
     pub cooldown_draw_edge: bool,
     /// Whether to draw the bling animation at end.
-    pub cooldown_draw_bling: bool,
+    pub cooldown_draw_bling: bool = true,
     /// Whether to hide countdown numbers.
     pub cooldown_hide_countdown: bool,
     /// Optional swipe fill texture path.
@@ -543,9 +561,9 @@ pub struct Frame {
     /// Countdown display duration in milliseconds, unaffected by modRate.
     pub cooldown_display_duration_ms: f64,
     /// Cooldown modRate value from SetCooldown* APIs.
-    pub cooldown_mod_rate: f64,
+    pub cooldown_mod_rate: f64 = 1.0,
     /// Edge highlight scale factor.
-    pub cooldown_edge_scale: f64,
+    pub cooldown_edge_scale: f64 = 1.0,
     /// Whether edge rendering should use a circular clip.
     pub cooldown_use_circular_edge: bool,
     /// Threshold in seconds at which countdown text switches to abbreviated output.
@@ -557,7 +575,7 @@ pub struct Frame {
     /// Whether countdown text should use aura-style display rules.
     pub cooldown_use_aura_display_time: bool,
     /// Edge highlight color.
-    pub cooldown_edge_color: Color,
+    pub cooldown_edge_color: Color = Color::rgb(1.0, 1.0, 1.0),
     /// UV range for cooldown swipe atlases: (low_x, low_y, high_x, high_y).
     pub cooldown_tex_coord_range: Option<(f32, f32, f32, f32)>,
     /// Countdown font string child used by GetCountdownFontString.
@@ -575,7 +593,7 @@ pub struct Frame {
     /// Line end anchor (for Line widgets).
     pub line_end: Option<LineAnchor>,
     /// Line thickness in pixels (for Line widgets).
-    pub line_thickness: f32,
+    pub line_thickness: f32 = 1.0,
 
     // --- Rendering effect fields ---
     /// Whether this texture/frame is desaturated (greyscale).
@@ -598,7 +616,7 @@ pub struct Frame {
     /// Explicit full-lockdown flag, separate from ordinary forbidden state.
     pub full_lockdown: bool,
     /// Native access-allowed flag; absence also means fully locked down.
-    pub access_allowed: bool,
+    pub access_allowed: bool = true,
     /// Owned native forbidden aspects, including inherited and implied aspects.
     pub forbidden_aspects: u64,
     /// Owned aspects that propagate through parent-child relationships.
@@ -641,13 +659,11 @@ pub struct Frame {
     pub vertex_offsets: Option<[(f32, f32); 4]>,
 
     /// Selected color for ColorSelect widgets: `(hue_deg, saturation_0_1, value_0_1)`.
-    pub color_select_hsv: (f32, f32, f32),
+    pub color_select_hsv: (f32, f32, f32) = (0.0, 0.0, 1.0),
 
     /// RadialProgress animation override `[0.0..=1.0]` for Cooldown swipe progress.
     pub animated_radial_progress: Option<f32>,
 }
-
-include!("frame_defaults.rs");
 
 impl Frame {
     pub(crate) fn cooldown_elapsed_since_start(&self, elapsed_secs: f64) -> f64 {

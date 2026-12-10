@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     DataLookup,
+    scene::TexWrapMode,
     widget::{Color, TextJustify},
 };
 use std::collections::HashSet;
@@ -118,6 +119,25 @@ pub(super) fn region_texture(
     Ok(id)
 }
 
+fn texture_wrap(mode: Option<&str>, tile: Option<bool>) -> Option<TexWrapMode> {
+    mode.map(TexWrapMode::from_wow_str).or_else(|| {
+        tile.map(|repeat| {
+            if repeat {
+                TexWrapMode::Repeat
+            } else {
+                TexWrapMode::Clamp
+            }
+        })
+    })
+}
+
+fn region_color(state: &LuaState, color: Option<&ColorXml>) -> LuaResult<Option<Color>> {
+    match color {
+        Some(color) => xml_color(state, color),
+        None => Ok(None),
+    }
+}
+
 fn apply_texture(
     state: &mut LuaState,
     id: u64,
@@ -143,27 +163,10 @@ fn apply_texture(
         keys(state, obj, block, ctx)?;
     }
     apply_mixin(state, obj, ctx, t.mixin.as_deref())?;
-    let tint = t
-        .color
-        .as_ref()
-        .map(|c| xml_color(state, c))
-        .transpose()?
-        .flatten();
+    let tint = region_color(state, t.color.as_ref())?;
     let gradient = if let Some(g) = &t.gradient {
-        let min = g
-            .min_color
-            .as_ref()
-            .map(|c| xml_color(state, c))
-            .transpose()?
-            .flatten()
-            .unwrap_or(Color::new(1., 1., 1., 1.));
-        let max = g
-            .max_color
-            .as_ref()
-            .map(|c| xml_color(state, c))
-            .transpose()?
-            .flatten()
-            .unwrap_or(Color::new(1., 1., 1., 1.));
+        let min = region_color(state, g.min_color.as_ref())?.unwrap_or(Color::new(1., 1., 1., 1.));
+        let max = region_color(state, g.max_color.as_ref())?.unwrap_or(Color::new(1., 1., 1., 1.));
         let vertical = g
             .orientation
             .as_deref()
@@ -196,35 +199,15 @@ fn apply_texture(
         if let Some(v) = t.hidden {
             f.visible = !v;
         }
-        if let Some(v) = t.alpha {
-            f.alpha = v;
-        }
-        if let Some(v) = t.thickness {
-            f.line_thickness = v;
-        }
-        if let Some(ref mode) = t.h_wrap_mode {
-            let wrap = crate::scene::TexWrapMode::from_wow_str(mode);
+        f.alpha = t.alpha.unwrap_or(f.alpha);
+        f.line_thickness = t.thickness.unwrap_or(f.line_thickness);
+        if let Some(wrap) = texture_wrap(t.h_wrap_mode.as_deref(), t.horiz_tile) {
             f.wrap_h = wrap;
-            f.horiz_tile = wrap == crate::scene::TexWrapMode::Repeat;
-        } else if t.horiz_tile.is_some() {
-            f.horiz_tile = t.wants_horiz_tile();
-            f.wrap_h = if f.horiz_tile {
-                crate::scene::TexWrapMode::Repeat
-            } else {
-                crate::scene::TexWrapMode::Clamp
-            };
+            f.horiz_tile = wrap == TexWrapMode::Repeat;
         }
-        if let Some(ref mode) = t.v_wrap_mode {
-            let wrap = crate::scene::TexWrapMode::from_wow_str(mode);
+        if let Some(wrap) = texture_wrap(t.v_wrap_mode.as_deref(), t.vert_tile) {
             f.wrap_v = wrap;
-            f.vert_tile = wrap == crate::scene::TexWrapMode::Repeat;
-        } else if t.vert_tile.is_some() {
-            f.vert_tile = t.wants_vert_tile();
-            f.wrap_v = if f.vert_tile {
-                crate::scene::TexWrapMode::Repeat
-            } else {
-                crate::scene::TexWrapMode::Clamp
-            };
+            f.vert_tile = wrap == TexWrapMode::Repeat;
         }
         if let Some(mode) = t.effective_blend_mode() {
             f.blend_mode = crate::widget::BlendMode::from_token(mode);
@@ -317,12 +300,7 @@ fn apply_text(
         .as_deref()
         .map(|s| localized_text(state, ctx, s))
         .transpose()?;
-    let color = t
-        .color
-        .as_ref()
-        .map(|c| xml_color(state, c))
-        .transpose()?
-        .flatten();
+    let color = region_color(state, t.color.as_ref())?;
     {
         let mut s = sim_mut(state)?;
         let f = s.widgets.get_mut(id).unwrap();
@@ -332,36 +310,26 @@ fn apply_text(
         if let Some(v) = &t.font {
             f.font = Some(v.clone());
         }
-        if let Some(v) = t.font_height.as_ref().and_then(|h| h.value()) {
-            f.font_size = v;
-        }
-        if let Some(v) = t.alpha {
-            f.alpha = v;
-        }
+        f.font_size = t
+            .font_height
+            .as_ref()
+            .and_then(|h| h.value())
+            .unwrap_or(f.font_size);
+        f.alpha = t.alpha.unwrap_or(f.alpha);
         if let Some(v) = t.hidden {
             f.visible = !v;
         }
-        if let Some(v) = color {
-            f.text_color = v;
-        }
+        f.text_color = color.unwrap_or(f.text_color);
         if let Some(v) = &t.justify_h {
             f.justify_h = TextJustify::from_wow_str(v);
         }
         if let Some(v) = &t.justify_v {
             f.justify_v = TextJustify::from_wow_str(v);
         }
-        if let Some(v) = t.max_lines {
-            f.max_lines = v;
-        }
-        if let Some(v) = t.word_wrap {
-            f.word_wrap = v;
-        }
-        if let Some(v) = t.spacing {
-            f.text_line_spacing = v;
-        }
-        if let Some(v) = t.smooth_scaling {
-            f.font_string_smooth_scaling = v;
-        }
+        f.max_lines = t.max_lines.unwrap_or(f.max_lines);
+        f.word_wrap = t.word_wrap.unwrap_or(f.word_wrap);
+        f.text_line_spacing = t.spacing.unwrap_or(f.text_line_spacing);
+        f.font_string_smooth_scaling = t.smooth_scaling.unwrap_or(f.font_string_smooth_scaling);
     }
     if let Some(scripts) = &t.scripts {
         bind_scripts(state, obj, scripts, ctx)?;

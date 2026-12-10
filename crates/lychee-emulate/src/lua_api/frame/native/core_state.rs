@@ -4,30 +4,6 @@ use crate::widget::Frame;
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/core_state/alpha.rs, GPL-3.0-only).
 
-pub(super) fn get_alpha(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id(state, 1)?;
-    super::secret_origin::require_aspect_readable(state, id, 128)?;
-    let sim = borrow_state(state)?;
-    let result = sim.widgets.get(id).map(|f| f.alpha).unwrap_or(1.0);
-    drop(sim);
-    state.push(Val::Num(result as f64));
-    Ok(1)
-}
-
-pub(super) fn get_effective_alpha(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id(state, 1)?;
-    super::secret_origin::require_aspect_readable(state, id, 128)?;
-    let sim = borrow_state(state)?;
-    let result = sim
-        .widgets
-        .get(id)
-        .map(|f| f.effective_alpha)
-        .unwrap_or(1.0);
-    drop(sim);
-    state.push(Val::Num(result as f64));
-    Ok(1)
-}
-
 pub(super) fn set_alpha_from_boolean(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id(state, 1)?;
     let flag = arg_bool(state, 2);
@@ -102,43 +78,14 @@ pub(super) fn get_debug_name(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-pub(super) fn set_id(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id(state, 1)?;
-    let user_id = i32::from_stack(state, 2)?;
-    if !can_change_protected_state_for(state, id) {
-        emit_addon_action_blocked(state, id, "SetID");
-        return Ok(0);
-    }
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut(id) {
-        f.user_id = user_id;
-    }
-    Ok(0)
+frame_writes! { get_mut, |state| i32::from_stack(state, 2)?;
+    set_id @ "SetID" => user_id;
 }
-
-frame_get!(get_id, |f| f.user_id as f64);
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/core_state/input.rs, GPL-3.0-only).
 
-frame_get!(is_mouse_enabled, |frame| frame.mouse_enabled
-    || frame.mouse_motion_enabled);
-
-frame_get!(is_mouse_wheel_enabled, |frame| frame.mouse_wheel_enabled);
-
-frame_get!(is_keyboard_enabled, |frame| frame.keyboard_enabled);
-
-pub(super) fn register_for_mouse(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id(state, 1)?;
-    let buttons = collect_mouse_registration_args(state, 2);
-    if !can_change_protected_state_for(state, id) {
-        emit_addon_action_blocked(state, id, "RegisterForMouse");
-        return Ok(0);
-    }
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
-        frame.registered_mouse_buttons = buttons;
-    }
-    Ok(0)
+frame_writes! { get_mut_visual, |state| collect_mouse_registration_args(state, 2);
+    register_for_mouse @ "RegisterForMouse" => registered_mouse_buttons;
 }
 
 pub(super) fn collect_mouse_registration_args(
@@ -159,10 +106,6 @@ pub(super) fn collect_mouse_registration_args(
     }
     buttons
 }
-
-frame_get!(is_mouse_motion_enabled, |frame| frame.mouse_motion_enabled);
-
-frame_get!(is_mouse_click_enabled, |frame| frame.mouse_enabled);
 
 pub(super) fn enable_mouse(state: &mut LuaState) -> LuaResult<u32> {
     set_frame_input_flag(state, "EnableMouse", Frame::set_mouse_enabled)
@@ -216,8 +159,6 @@ fn set_frame_input_flag(
 }
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/core_state/region.rs, GPL-3.0-only).
-
-frame_get!(is_rect_valid, |f| f.rect_valid);
 
 pub(super) fn is_object_loaded(state: &mut LuaState) -> LuaResult<u32> {
     let _id = frame_id(state, 1)?;
@@ -321,10 +262,6 @@ pub(super) fn set_round_layout(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/core_state/scale.rs, GPL-3.0-only).
-
-frame_get!(get_scale, |f| f.scale as f64);
-
-frame_get!(get_effective_scale, |f| f.effective_scale as f64);
 
 pub(super) fn set_scale(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id(state, 1)?;
@@ -477,57 +414,17 @@ pub(super) fn frame_strata_name(state: &mut LuaState, id: u64) -> LuaResult<&'st
     Ok(strata)
 }
 
-pub(super) fn set_fixed_frame_strata(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id(state, 1)?;
-    let fixed = arg_bool(state, 2);
-    if !can_change_protected_state_for(state, id) {
-        emit_addon_action_blocked(state, id, "SetFixedFrameStrata");
-        return Ok(0);
-    }
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
-        frame.has_fixed_frame_strata = fixed;
-    }
-    Ok(0)
+frame_writes! { get_mut_visual, |state| arg_bool(state, 2);
+    set_fixed_frame_strata @ "SetFixedFrameStrata" => has_fixed_frame_strata;
+    set_fixed_frame_level @ "SetFixedFrameLevel" => has_fixed_frame_level;
+    set_collapses_layout @ "SetCollapsesLayout" => collapses_layout;
 }
 
 frame_get!(has_fixed_frame_strata, |frame| frame.has_fixed_frame_strata);
 
-frame_get!(get_frame_level, |f| f.frame_level as f64);
-
-pub(super) fn set_fixed_frame_level(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id(state, 1)?;
-    let fixed = arg_bool(state, 2);
-    if !can_change_protected_state_for(state, id) {
-        emit_addon_action_blocked(state, id, "SetFixedFrameLevel");
-        return Ok(0);
-    }
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
-        frame.has_fixed_frame_level = fixed;
-    }
-    Ok(0)
-}
-
 frame_get!(has_fixed_frame_level, |frame| frame.has_fixed_frame_level);
 
-frame_get!(is_toplevel, |frame| frame.toplevel);
-
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/core_state/visibility.rs, GPL-3.0-only).
-
-pub(super) fn set_collapses_layout(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id(state, 1)?;
-    let val = arg_bool(state, 2);
-    if !can_change_protected_state_for(state, id) {
-        emit_addon_action_blocked(state, id, "SetCollapsesLayout");
-        return Ok(0);
-    }
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
-        frame.collapses_layout = val;
-    }
-    Ok(0)
-}
 
 frame_get!(collapses_layout, |f| f.collapses_layout);
 
@@ -604,11 +501,6 @@ pub(crate) fn collect_descendants(
     }
     ids
 }
-
-frame_get!(is_highlight_locked, |frame| frame.highlight_locked);
-
-frame_get!(is_ignoring_children_for_bounds, |frame| frame
-    .ignoring_children_for_bounds);
 
 frame_set!(
     set_ignoring_children_for_bounds,
@@ -864,9 +756,6 @@ pub(super) fn is_game_pad_stick_enabled(state: &mut LuaState) -> LuaResult<u32> 
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/misc/propagation.rs, GPL-3.0-only).
 
-frame_get!(does_hyperlink_propagate_to_parent, |frame| frame
-    .propagate_hyperlinks_to_parent);
-
 pub(super) fn set_propagation(
     state: &mut LuaState,
     method: &str,
@@ -905,11 +794,6 @@ pub(super) fn any_ancestor_flattens(widgets: &crate::widget::WidgetRegistry, sta
     }
     false
 }
-
-frame_get!(get_flattens_render_layers, |frame| frame
-    .flattens_render_layers);
-
-frame_get!(get_dont_save_position, |frame| frame.dont_save_position);
 
 frame_visual_set!(
     set_dont_save_position,

@@ -25,95 +25,40 @@ pub(super) fn get_icon_scale(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-macro_rules! map_setters {
-    ($($name:ident => $setter:ident($($field:ident).+)),+ $(,)?) => {$(
-        pub(super) fn $name(state: &mut LuaState) -> LuaResult<u32> {
-            $setter(state, |frame, value| frame.$($field).+ = value)
-        }
-    )+};
-}
-map_setters! {
-    set_blip_texture => set_minimap_texture_field(minimap_blip_texture),
-    set_minimap_mask_texture => set_minimap_texture_field(minimap_mask_texture),
-    set_minimap_icon_texture => set_minimap_texture_field(minimap_icon_texture),
-    set_minimap_player_texture => set_minimap_texture_field(minimap_player_texture),
-    set_poi_arrow_texture => set_minimap_texture_field(minimap_poi_arrow_texture),
-    set_corpse_poi_arrow_texture => set_minimap_texture_field(minimap_corpse_poi_arrow_texture),
-    set_static_poi_arrow_texture => set_minimap_texture_field(minimap_static_poi_arrow_texture),
-    set_quest_blob_inside_texture => set_blob_texture(quest_blob_inside.texture),
-    set_quest_blob_inside_alpha => set_blob_alpha(quest_blob_inside.alpha),
-    set_quest_blob_outside_texture => set_blob_texture(quest_blob_outside.texture),
-    set_quest_blob_outside_alpha => set_blob_alpha(quest_blob_outside.alpha),
-    set_quest_blob_ring_texture => set_blob_texture(quest_blob_ring.texture),
-    set_quest_blob_ring_alpha => set_blob_alpha(quest_blob_ring.alpha),
-    set_quest_blob_ring_scalar => set_blob_scalar(quest_blob_ring.scalar),
-    set_task_blob_inside_texture => set_blob_texture(task_blob_inside.texture),
-    set_task_blob_inside_alpha => set_blob_alpha(task_blob_inside.alpha),
-    set_task_blob_outside_texture => set_blob_texture(task_blob_outside.texture),
-    set_task_blob_outside_alpha => set_blob_alpha(task_blob_outside.alpha),
-    set_task_blob_ring_texture => set_blob_texture(task_blob_ring.texture),
-    set_task_blob_ring_alpha => set_blob_alpha(task_blob_ring.alpha),
-    set_task_blob_ring_scalar => set_blob_scalar(task_blob_ring.scalar),
-    set_arch_blob_inside_texture => set_blob_texture(arch_blob_inside.texture),
-    set_arch_blob_inside_alpha => set_blob_alpha(arch_blob_inside.alpha),
-    set_arch_blob_outside_texture => set_blob_texture(arch_blob_outside.texture),
-    set_arch_blob_outside_alpha => set_blob_alpha(arch_blob_outside.alpha),
-    set_arch_blob_ring_texture => set_blob_texture(arch_blob_ring.texture),
-    set_arch_blob_ring_alpha => set_blob_alpha(arch_blob_ring.alpha),
-    set_arch_blob_ring_scalar => set_blob_scalar(arch_blob_ring.scalar),
+frame_writes! {
+    get_mut_visual, |s| val_to_string(s, stack_val(s, 2));
+    set_blip_texture => minimap_blip_texture;
+    set_minimap_mask_texture => minimap_mask_texture;
+    set_minimap_icon_texture => minimap_icon_texture;
+    set_minimap_player_texture => minimap_player_texture;
+    set_poi_arrow_texture => minimap_poi_arrow_texture;
+    set_corpse_poi_arrow_texture => minimap_corpse_poi_arrow_texture;
+    set_static_poi_arrow_texture => minimap_static_poi_arrow_texture;
+    set_quest_blob_inside_texture => quest_blob_inside.texture;
+    set_quest_blob_outside_texture => quest_blob_outside.texture;
+    set_quest_blob_ring_texture => quest_blob_ring.texture;
+    set_task_blob_inside_texture => task_blob_inside.texture;
+    set_task_blob_outside_texture => task_blob_outside.texture;
+    set_task_blob_ring_texture => task_blob_ring.texture;
+    set_arch_blob_inside_texture => arch_blob_inside.texture;
+    set_arch_blob_outside_texture => arch_blob_outside.texture;
+    set_arch_blob_ring_texture => arch_blob_ring.texture;
 }
 
-pub(super) fn set_blob_texture<F>(state: &mut LuaState, write: F) -> LuaResult<u32>
-where
-    F: Fn(&mut crate::widget::Frame, Option<String>),
-{
-    set_frame_texture_field(state, write)
-}
-
-pub(super) fn set_blob_alpha<F>(state: &mut LuaState, write: F) -> LuaResult<u32>
-where
-    F: Fn(&mut crate::widget::Frame, f64),
-{
-    let id = frame_id_from_stack(state, 1)?;
-    let alpha = stack_num(state, 2).unwrap_or(0.0);
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
-        write(frame, alpha);
-    }
-    Ok(0)
-}
-
-pub(super) fn set_blob_scalar<F>(state: &mut LuaState, write: F) -> LuaResult<u32>
-where
-    F: Fn(&mut crate::widget::Frame, f64),
-{
-    let id = frame_id_from_stack(state, 1)?;
-    let scalar = stack_num(state, 2).unwrap_or(0.0);
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
-        write(frame, scalar);
-    }
-    Ok(0)
-}
-
-pub(super) fn set_minimap_texture_field<F>(state: &mut LuaState, write: F) -> LuaResult<u32>
-where
-    F: Fn(&mut crate::widget::Frame, Option<String>),
-{
-    set_frame_texture_field(state, write)
-}
-
-pub(super) fn set_frame_texture_field<F>(state: &mut LuaState, write: F) -> LuaResult<u32>
-where
-    F: Fn(&mut crate::widget::Frame, Option<String>),
-{
-    let id = frame_id_from_stack(state, 1)?;
-    let texture = val_to_string(state, stack_val(state, 2));
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
-        write(frame, texture);
-    }
-    Ok(0)
+frame_writes! {
+    get_mut_visual, |s| stack_num(s, 2).unwrap_or(0.0);
+    set_quest_blob_inside_alpha => quest_blob_inside.alpha;
+    set_quest_blob_outside_alpha => quest_blob_outside.alpha;
+    set_quest_blob_ring_alpha => quest_blob_ring.alpha;
+    set_quest_blob_ring_scalar => quest_blob_ring.scalar;
+    set_task_blob_inside_alpha => task_blob_inside.alpha;
+    set_task_blob_outside_alpha => task_blob_outside.alpha;
+    set_task_blob_ring_alpha => task_blob_ring.alpha;
+    set_task_blob_ring_scalar => task_blob_ring.scalar;
+    set_arch_blob_inside_alpha => arch_blob_inside.alpha;
+    set_arch_blob_outside_alpha => arch_blob_outside.alpha;
+    set_arch_blob_ring_alpha => arch_blob_ring.alpha;
+    set_arch_blob_ring_scalar => arch_blob_ring.scalar;
 }
 
 pub(super) fn get_zoom(state: &mut LuaState) -> LuaResult<u32> {
@@ -130,20 +75,6 @@ pub(super) fn get_zoom(state: &mut LuaState) -> LuaResult<u32> {
 pub(super) fn get_zoom_levels(state: &mut LuaState) -> LuaResult<u32> {
     state.push(Val::Num(MINIMAP_ZOOM_LEVELS as f64));
     Ok(1)
-}
-
-pub(super) fn get_ping_position(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let (x, y) = {
-        let sim = borrow_state(state)?;
-        sim.widgets
-            .get(id)
-            .and_then(|frame| frame.minimap_ping_position)
-            .unwrap_or((0.0, 0.0))
-    };
-    state.push(Val::Num(x as f64));
-    state.push(Val::Num(y as f64));
-    Ok(2)
 }
 
 pub(super) fn update_blips(state: &mut LuaState) -> LuaResult<u32> {
@@ -215,85 +146,25 @@ pub(super) fn stack_num(state: &LuaState, index: i32) -> Option<f64> {
 }
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (map_frames and frame_substates, GPL-3.0-only).
-pub(super) fn set_fill_texture(state: &mut LuaState) -> LuaResult<u32> {
-    set_quest_poi_texture(state, BlobTextureField::Fill)
+macro_rules! quest_blob_fields {
+    ($($method:ident => $field:ident, |$state:ident| $value:expr;)+) => {$(
+        pub(super) fn $method($state: &mut LuaState) -> LuaResult<u32> {
+            let id = frame_id_from_stack($state, 1)?;
+            let value = $value;
+            borrow_state_mut($state)?.gameplay.quest_blobs.entry(id).or_default().$field = value;
+            Ok(0)
+        }
+    )+};
+}
+quest_blob_fields! {
+    set_fill_texture => fill_texture, |s| val_to_string(s, stack_val(s, 2));
+    set_border_texture => border_texture, |s| val_to_string(s, stack_val(s, 2));
+    set_fill_alpha => fill_alpha, |s| stack_num(s, 2);
+    set_border_alpha => border_alpha, |s| stack_num(s, 2);
+    set_border_scalar => border_scalar, |s| stack_num(s, 2);
+    set_quest_map_id => map_id, |s| u32::from_stack(s, 2)?;
 }
 
-pub(super) fn set_fill_alpha(state: &mut LuaState) -> LuaResult<u32> {
-    set_quest_poi_alpha(state, BlobAlphaField::Fill)
-}
-
-pub(super) fn set_border_texture(state: &mut LuaState) -> LuaResult<u32> {
-    set_quest_poi_texture(state, BlobTextureField::Border)
-}
-
-pub(super) fn set_border_alpha(state: &mut LuaState) -> LuaResult<u32> {
-    set_quest_poi_alpha(state, BlobAlphaField::Border)
-}
-
-enum BlobTextureField {
-    Fill,
-    Border,
-}
-
-enum BlobAlphaField {
-    Fill,
-    Border,
-}
-
-fn set_quest_poi_texture(state: &mut LuaState, field: BlobTextureField) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let texture = val_to_string(state, stack_val(state, 2));
-    let mut sim = borrow_state_mut(state)?;
-    let blob = sim.gameplay.quest_blobs.entry(id).or_default();
-    match field {
-        BlobTextureField::Fill => blob.fill_texture = texture,
-        BlobTextureField::Border => blob.border_texture = texture,
-    }
-    Ok(0)
-}
-
-fn set_quest_poi_alpha(state: &mut LuaState, field: BlobAlphaField) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let alpha = match stack_val(state, 2) {
-        Val::Num(value) => Some(value),
-        _ => None,
-    };
-    let mut sim = borrow_state_mut(state)?;
-    let blob = sim.gameplay.quest_blobs.entry(id).or_default();
-    match field {
-        BlobAlphaField::Fill => blob.fill_alpha = alpha,
-        BlobAlphaField::Border => blob.border_alpha = alpha,
-    }
-    Ok(0)
-}
-
-pub(super) fn set_border_scalar(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let scalar = match stack_val(state, 2) {
-        Val::Num(value) => Some(value),
-        _ => None,
-    };
-    borrow_state_mut(state)?
-        .gameplay
-        .quest_blobs
-        .entry(id)
-        .or_default()
-        .border_scalar = scalar;
-    Ok(0)
-}
-
-pub(super) fn set_quest_map_id(s: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(s, 1)?;
-    let map = u32::from_stack(s, 2)?;
-    borrow_state_mut(s)?
-        .gameplay
-        .quest_blobs
-        .entry(id)
-        .or_default()
-        .map_id = map;
-    Ok(0)
-}
 pub(super) fn get_quest_map_id(s: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(s, 1)?;
     let map = borrow_state(s)?

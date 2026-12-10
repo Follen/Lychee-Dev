@@ -5,14 +5,50 @@ use std::{cmp::Ordering, rc::Rc, sync::Arc};
 mod files;
 use files::Files;
 
-fn environment(files: Files, intl: Arc<dyn IntlProvider>) -> LuaResult<WowLuaEnv> {
+fn environment_with(
+    profile: RuntimeProfile,
+    files: Files,
+    intl: Arc<dyn IntlProvider>,
+) -> LuaResult<WowLuaEnv> {
     WowLuaEnv::new(SimState::new(
-        RuntimeProfile::retail_default_zhcn(),
+        profile,
         Arc::new(files),
         Arc::new(NullDataProvider),
         Rc::new(FallbackTextMeasurer),
         intl,
     )?)
+}
+
+fn environment(files: Files) -> LuaResult<WowLuaEnv> {
+    environment_with(
+        RuntimeProfile::retail_default_zhcn(),
+        files,
+        Arc::new(FallbackIntlProvider),
+    )
+}
+
+fn channel_profiles() -> impl Iterator<Item = (&'static str, RuntimeProfile)> {
+    [
+        ("retail", 120107),
+        ("forever", 16001),
+        ("classic", 50504),
+        ("titan", 30403),
+        ("anniversary", 20505),
+        ("classic-era", 11508),
+    ]
+    .into_iter()
+    .map(|(channel, interface)| {
+        let profile = RuntimeProfile::from_channel_alias(
+            channel,
+            "",
+            0,
+            interface,
+            "enUS",
+            AlignmentLevel::InterfaceOnly,
+        )
+        .unwrap();
+        (channel, profile)
+    })
 }
 
 #[test]
@@ -65,7 +101,7 @@ fn ace_libraries_initialize_enable_save_and_dispatch() -> LuaResult<()> {
         SlashCmdList.EXAMPLE=function(arg) Example:SendMessage("EXAMPLE_CHANGE",tonumber(arg)) end
     "#,
     );
-    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(files)?;
     env.state.borrow_mut().saved_variables.import(
         "Example",
         false,
@@ -132,7 +168,11 @@ fn catalog_adds_data_and_events_without_fabricating_functions() -> LuaResult<()>
         .namespaces
         .insert("C_AddOns".into(), vec!["MissingMethod".into()]);
     files.1 = Some(Arc::new(catalog));
-    let mut env = environment(files, Arc::new(RecordingIntl))?;
+    let mut env = environment_with(
+        RuntimeProfile::retail_default_zhcn(),
+        files,
+        Arc::new(RecordingIntl),
+    )?;
     assert!(env.api_gaps().contains(&"C_NotImplemented.DoWork".into()));
     env.exec(
         r#"
@@ -182,7 +222,7 @@ fn lod_loads_reentrantly_and_reports_failures() -> LuaResult<()> {
         "## LoadOnDemand: 1\n## LoadWith: Parent\nmain.lua",
     );
     files.add("Follower", "main.lua", "error('failed follower')");
-    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(files)?;
     env.boot()?;
     env.exec(
         r#"
@@ -228,7 +268,7 @@ fn game_modes_select_eager_modules_and_preserve_lod() -> LuaResult<()> {
         }
         files.add("Example", "Example.toc", "init.lua");
         files.add("Example", "init.lua", "addonName=(...)");
-        let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+        let mut env = environment(files)?;
         assert_eq!(env.state.borrow().boot_mode, BlizzardBootMode::FullGame);
         env.state.borrow_mut().boot_mode = mode;
         env.boot()?;
@@ -287,7 +327,7 @@ fn stock_library_replays_once_in_its_own_environment() -> LuaResult<()> {
             ),
         );
     }
-    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(files)?;
     env.boot()?;
     env.exec("assert(Library.count==1 and xmlLoads==1 and LibraryWidget)")
 }
@@ -315,7 +355,7 @@ fn imports_resolve_relative_to_the_calling_module() -> LuaResult<()> {
         ReadModuleValues()
     "#,
     );
-    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(files)?;
     env.boot()?;
     env.exec("ReadModuleValues()")
 }
@@ -346,7 +386,7 @@ fn rust_families_and_cached_stubs() -> LuaResult<()> {
         count
     }
     assert!(check(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/c_api")) >= 12);
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     // Query the same dispatcher that addons call and inspect its captured native function.
     use lychee_lua_vm::{
         LuaApiMut, Val,
@@ -434,7 +474,7 @@ fn rust_families_and_cached_stubs() -> LuaResult<()> {
 
 #[test]
 fn modeled_query_families_preserve_state_and_absence() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(
         r#"
         SetMerchantFilter(7)
@@ -469,13 +509,7 @@ fn classic_font_string_pool_reuses_regions() -> LuaResult<()> {
         AlignmentLevel::InterfaceOnly,
     )
     .unwrap();
-    let mut env = WowLuaEnv::new(SimState::new(
-        profile,
-        Arc::new(Files::default()),
-        Arc::new(NullDataProvider),
-        Rc::new(FallbackTextMeasurer),
-        Arc::new(FallbackIntlProvider),
-    )?)?;
+    let mut env = environment_with(profile, Files::default(), Arc::new(FallbackIntlProvider))?;
     env.exec(
         r#"
         local frame=CreateFrame("Frame")
@@ -495,7 +529,7 @@ fn classic_font_string_pool_reuses_regions() -> LuaResult<()> {
 
 #[test]
 fn macro_storage_and_line_dispatch_share_the_client_state() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(
         r#"
         local one = CreateMacro("One", 134400, "/first", false)
@@ -523,7 +557,7 @@ fn macro_storage_and_line_dispatch_share_the_client_state() -> LuaResult<()> {
 
 #[test]
 fn tts_settings_rolesets_and_voice_provider_round_trip() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(r#"
         C_TTSSettings.SetSpeechRate(3)
         assert(C_TTSSettings.GetSpeechRate()==3)
@@ -549,7 +583,7 @@ fn tts_settings_rolesets_and_voice_provider_round_trip() -> LuaResult<()> {
 
 #[test]
 fn portraits_use_selected_quest_and_skip_nonquest_rows() -> LuaResult<()> {
-    let mut environment = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut environment = environment(Files::default())?;
     {
         let mut state = environment.state.borrow_mut();
         state.gameplay.titles.push("Explorer".into());
@@ -581,7 +615,7 @@ fn portraits_use_selected_quest_and_skip_nonquest_rows() -> LuaResult<()> {
 
 #[test]
 fn club_finder_request_reports_pending_applications() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(r#"
         local cf = C_ClubFinder
         local f = CreateFrame("Frame")
@@ -626,13 +660,7 @@ fn product_choices_use_supplied_entitlements_and_report_claims() -> LuaResult<()
         AlignmentLevel::InterfaceOnly,
     )
     .unwrap();
-    let mut env = WowLuaEnv::new(SimState::new(
-        profile,
-        Arc::new(Files::default()),
-        Arc::new(NullDataProvider),
-        Rc::new(FallbackTextMeasurer),
-        Arc::new(FallbackIntlProvider),
-    )?)?;
+    let mut env = environment_with(profile, Files::default(), Arc::new(FallbackIntlProvider))?;
     env.exec(
         r#"
         pc = C_ProductChoice
@@ -685,7 +713,7 @@ fn product_choices_use_supplied_entitlements_and_report_claims() -> LuaResult<()
 
 #[test]
 fn mainline_startup_queries_follow_character_state() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(r#"
         local f = CreateFrame("Frame")
         f:RegisterEvent("COVENANT_CALLINGS_UPDATED")
@@ -724,7 +752,7 @@ fn mainline_startup_queries_follow_character_state() -> LuaResult<()> {
 
 #[test]
 fn group_finder_and_guild_preferences_publish_character_data() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(
         r#"
         assert(not IsInGroup() and not IsInInstance())
@@ -771,7 +799,7 @@ fn group_finder_and_guild_preferences_publish_character_data() -> LuaResult<()> 
 
 #[test]
 fn social_and_damage_snapshots_follow_supplied_records() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(r#"
         assert(not C_RecentAllies.IsSystemEnabled() and not C_RecentAllies.GetRecentAllyByGUID("P1"))
         assert(#C_SocialQueue.GetAllGroups()==0 and not C_SocialQueue.RequestToJoin("G"))
@@ -813,7 +841,7 @@ fn social_and_damage_snapshots_follow_supplied_records() -> LuaResult<()> {
 
 #[test]
 fn widget_sets_zone_abilities_trial_and_token_market_use_host_values() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(r#"
         assert(#C_ZoneAbility.GetActiveAbilities()==0)
         assert(#C_UIWidgetManager.GetAllWidgetsBySetID(7)==0 and C_UIWidgetManager.GetWidgetSetInfo(7)==nil)
@@ -844,7 +872,7 @@ fn widget_sets_zone_abilities_trial_and_token_market_use_host_values() -> LuaRes
 
 #[test]
 fn private_anchors_radial_frame_and_timed_signals_dispatch_once() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(r#"
         assert(#C_UnitAurasPrivate.GetPrivateAuraAnchors()==0)
         local a,r = {},{}
@@ -888,7 +916,7 @@ fn locked_blizzard_xml_owns_its_handlers() -> LuaResult<()> {
         "addon.lua",
         r#"assert(not pcall(function() LockedButton:SetScript("OnLoad",function() end) end))"#,
     );
-    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(files)?;
     env.load_addon("Blizzard_Locked")?;
     env.load_addon("Ordinary")?;
     env.exec("assert(LOCKED_LOADED==true)")
@@ -896,7 +924,7 @@ fn locked_blizzard_xml_owns_its_handlers() -> LuaResult<()> {
 
 #[test]
 fn seconds_formatter_uses_its_curve_and_independent_configuration() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(
         r#"
         local a,b=C_StringUtil.CreateSecondsFormatter(),C_StringUtil.CreateSecondsFormatter()
@@ -918,7 +946,7 @@ fn seconds_formatter_uses_its_curve_and_independent_configuration() -> LuaResult
 }
 #[test]
 fn account_services_character_status_and_subscribed_posts_follow_host_state() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(r#"
         assert(UnitIsConnected("player") and not UnitIsConnected("missing"))
         assert(UnitGetTotalAbsorbs("player")==0 and not IsInJailersTower() and not C_MawBuffs.HasAnyMawBuffs())
@@ -963,7 +991,7 @@ fn account_services_character_status_and_subscribed_posts_follow_host_state() ->
 
 #[test]
 fn housing_legacy_journal_and_combat_speech_keep_independent_character_state() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(r#"
         assert(not C_Housing.IsHousingServiceEnabled() and C_Housing.GetTrackedHouseGuid()==nil)
         assert(C_LegacySystem.GetCurrentLegacyPoints()==0 and #C_LegacySystem.GetLegacyRewardTrackLevels()==0)
@@ -1021,7 +1049,7 @@ fn housing_legacy_journal_and_combat_speech_keep_independent_character_state() -
 }
 #[test]
 fn native_event_containers_support_cancellation_and_unregister() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(
         r#"
         containerCalls=0
@@ -1044,7 +1072,7 @@ fn native_event_containers_support_cancellation_and_unregister() -> LuaResult<()
 
 #[test]
 fn unit_frames_read_the_selected_difficulty_party_totem_and_honor_reward() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(r#"
         assert(GetDungeonDifficultyID()==1 and GetDifficultyInfo(23)==nil)
         assert(UnitIsPlayer("player") and UnitIsHumanPlayer("player") and not UnitIsPlayer("party1"))
@@ -1099,7 +1127,7 @@ fn unit_frames_read_the_selected_difficulty_party_totem_and_honor_reward() -> Lu
 
 #[test]
 fn secure_copy_preserves_identity_cycles_and_frame_ownership() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(r#"
         local shared={n=4};local source={a=shared,b=shared};source[1]=source
         local copy=securecopy(source);assert(copy~=source and copy.a~=shared and copy.a==copy.b and copy[1]==copy)
@@ -1148,14 +1176,14 @@ fn blizzard_file_environment_and_scoped_xml_methods_follow_their_partitions() ->
         assert(returned:GetObjectTable()==returned)
         assert(not pcall(GetForbiddenObjectTable,PartitionFixture))
     "#);
-    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(files)?;
     env.load_addon("Blizzard_Partition")?;
     env.load_addon("Ordinary")
 }
 
 #[test]
 fn map_pins_unit_bars_and_world_loot_follow_their_host_records() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(r#"
         pins=CreateFrame("UnitPositionFrame","TestMapUnits")
         blob=CreateFrame("QuestPOIFrame","TestQuestBlob")
@@ -1225,7 +1253,7 @@ fn map_pins_unit_bars_and_world_loot_follow_their_host_records() -> LuaResult<()
 
 #[test]
 fn update_modes_distinguish_hidden_one_shot_and_rearmed_frames() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(
         r#"
         ticks=0; frame=CreateFrame("Frame",nil,UIParent);frame:Hide()
@@ -1262,7 +1290,7 @@ fn lod_bootstrap_runs_once_and_shares_private_state_with_the_payload() -> LuaRes
         "payload.lua",
         "local _,private=...;fixturePayload=private.name",
     );
-    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(files)?;
     env.state.borrow_mut().boot_mode = BlizzardBootMode::FullGame;
     env.boot()?;
     env.exec("assert(bootstrapRuns==1 and fixturePayload==nil and not C_AddOns.IsAddOnLoaded('Blizzard_Lazy'));assert(LoadFixture());assert(bootstrapRuns==1 and fixturePayload=='Blizzard_Lazy')")
@@ -1270,7 +1298,7 @@ fn lod_bootstrap_runs_once_and_shares_private_state_with_the_payload() -> LuaRes
 
 #[test]
 fn rosters_enchants_and_time_limits_follow_world_state() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(
         r#"assert(not GetWeaponEnchantInfo() and #C_Item.GetWeaponEnchantInfo(0)==0)
         assert(C_StableInfo.GetNumStablePets()==0 and C_PetBattles.GetHealth(1,1)==0)
@@ -1333,14 +1361,14 @@ fn settings_style_private_attribute_delegate_preserves_the_callers_access() -> L
         assert(SetFixtureOption(1)==4)
     "#,
     );
-    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(files)?;
     env.load_addon("Blizzard_PrivateDelegate")?;
     env.load_addon("OptionsFixture")
 }
 
 #[test]
 fn solo_roles_character_stats_and_quest_icons_follow_state() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec("assert(not C_LFGListRoles.GetRoles().tank and not C_LFGListRoles.GetSavedRoles().healer);assert(QuestMapUpdateAllQuests()==0 and UnitStat('player',1)==0)")?;
     {
         let mut h = env.state.borrow_mut();
@@ -1372,7 +1400,7 @@ fn solo_roles_character_stats_and_quest_icons_follow_state() -> LuaResult<()> {
 
 #[test]
 fn event_lists_loot_preferences_and_pet_matchmaking_follow_host_updates() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(r#"assert(not C_EventScheduler.CanShowEvents() and not C_EventScheduler.HasSavedReminders())
         assert(not C_Housing.IsInsideHouseOrPlot() and GetLootSpecialization()==0)
         assert(not C_PetBattles.GetPVPMatchmakingInfo() and not C_PetBattles.CanAcceptQueuedPVPMatch())
@@ -1413,7 +1441,7 @@ fn event_lists_loot_preferences_and_pet_matchmaking_follow_host_updates() -> Lua
 
 #[test]
 fn conditional_state_drivers_and_script_support_follow_widget_and_player_state() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(r#"local f=CreateFrame("Frame");local b=CreateFrame("Button");local g=f:CreateAnimationGroup();local a=g:CreateAnimation("Alpha")
       assert(not f:HasScript("OnClick") and b:HasScript("OnClick") and b:GetScript("OnClick")==nil)
       assert(not b:HasScript("OnFinished") and a:HasScript("OnFinished") and not a:HasScript("OnEvent") and g:HasScript("OnLoop"))
@@ -1459,7 +1487,7 @@ fn file_asset_distinguishes_mounted_media_from_shipped_and_unknown_files() -> Lu
     }
     let mut files = Files::default();
     files.add("EllesmereUI", "media/eg-logo.tga", [1, 2, 3]);
-    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(files)?;
     env.state.borrow_mut().data_provider = Arc::new(Assets);
     env.exec(r#"
         local a = C_UIFileAsset
@@ -1480,7 +1508,7 @@ fn file_asset_distinguishes_mounted_media_from_shipped_and_unknown_files() -> Lu
 
 #[test]
 fn retail_input_profiles_and_nameplate_insets_round_trip() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.state
         .borrow_mut()
         .gameplay
@@ -1516,7 +1544,7 @@ fn retail_input_profiles_and_nameplate_insets_round_trip() -> LuaResult<()> {
 
 #[test]
 fn retail_world_queries_follow_simulated_state() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     {
         let mut state = env.state.borrow_mut();
         let game = &mut state.gameplay;
@@ -1599,7 +1627,7 @@ fn protected_attribute_callbacks_use_the_registered_handler_owner() -> LuaResult
         assert(not replacementWasSecure)
     "#,
     );
-    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(files)?;
     env.load_addon("Blizzard_Delegate")?;
     env.load_addon("Observer")
 }
@@ -1624,7 +1652,7 @@ fn declared_frame_aspects_remain_effective_inside_an_addon() -> LuaResult<()> {
         assert(issecretvalue(text:GetText()))
     "#,
     );
-    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(files)?;
     env.load_addon("AspectConsumer")
 }
 
@@ -1667,7 +1695,7 @@ fn aura_layout_restriction_preserves_trusted_handlers_and_suppresses_addon_hooks
         LayoutChild:Hide()
         LayoutChild:Show()
     "#);
-    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(files)?;
     env.load_addon("Blizzard_Layout")?;
     env.load_addon("LayoutConsumer")?;
     env.exec("LayoutChild:SetSize(100,20)")?;
@@ -1677,7 +1705,7 @@ fn aura_layout_restriction_preserves_trusted_handlers_and_suppresses_addon_hooks
 
 #[test]
 fn friends_minimap_and_texture_read_host_state() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     {
         let mut host = env.state.borrow_mut();
         host.gameplay.garrison_landing_page.selected = Some(3);
@@ -1703,7 +1731,7 @@ fn friends_minimap_and_texture_read_host_state() -> LuaResult<()> {
 
 #[test]
 fn timer_errors_are_recorded_individually_and_other_timers_run() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(
         r#"
         C_Timer.After(0, function() error("first timer failed") end)
@@ -1722,7 +1750,7 @@ fn timer_errors_are_recorded_individually_and_other_timers_run() -> LuaResult<()
 
 #[test]
 fn failing_login_listener_is_reported_and_later_listeners_run() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec(
         r#"
         for i=1,2 do
@@ -1745,7 +1773,7 @@ fn failing_login_listener_is_reported_and_later_listeners_run() -> LuaResult<()>
 
 #[test]
 fn retail_housing_queries_read_the_selected_plot_and_item() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     {
         let mut host = env.state.borrow_mut();
         host.equipment
@@ -1788,7 +1816,7 @@ fn retail_housing_queries_read_the_selected_plot_and_item() -> LuaResult<()> {
 
 #[test]
 fn retail_inventory_durability_threat_colors_and_cvar_info() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     {
         let mut state = env.state.borrow_mut();
         state
@@ -1858,13 +1886,7 @@ fn swing_range_tracks_the_selected_forever_target() -> LuaResult<()> {
         AlignmentLevel::InterfaceOnly,
     )
     .unwrap();
-    let mut env = WowLuaEnv::new(SimState::new(
-        profile,
-        Arc::new(Files::default()),
-        Arc::new(NullDataProvider),
-        Rc::new(FallbackTextMeasurer),
-        Arc::new(FallbackIntlProvider),
-    )?)?;
+    let mut env = environment_with(profile, Files::default(), Arc::new(FallbackIntlProvider))?;
     env.exec("C_SwingTimer.EnableRangeCheck(1,true);assert(C_SwingTimer.IsTargetWithinSwingRange(1)==nil)")?;
     {
         let mut state = env.state.borrow_mut();
@@ -2161,30 +2183,8 @@ fn upstream_namespace_behavior_matches_six_products() -> LuaResult<()> {
             "assert(api.ShouldDisplayInAuctionHouse())",
         ),
     ];
-    for (channel, interface) in [
-        ("retail", 120107),
-        ("forever", 16001),
-        ("classic", 50504),
-        ("titan", 30403),
-        ("anniversary", 20505),
-        ("classic-era", 11508),
-    ] {
-        let profile = RuntimeProfile::from_channel_alias(
-            channel,
-            "",
-            0,
-            interface,
-            "enUS",
-            AlignmentLevel::InterfaceOnly,
-        )
-        .unwrap();
-        let mut env = WowLuaEnv::new(SimState::new(
-            profile,
-            Arc::new(Files::default()),
-            Arc::new(NullDataProvider),
-            Rc::new(FallbackTextMeasurer),
-            Arc::new(FallbackIntlProvider),
-        )?)?;
+    for (channel, profile) in channel_profiles() {
+        let mut env = environment_with(profile, Files::default(), Arc::new(FallbackIntlProvider))?;
         {
             let mut state = env.state.borrow_mut();
             state.bags.insert(0, vec![None]);
@@ -2289,32 +2289,10 @@ fn upstream_namespace_behavior_matches_six_products() -> LuaResult<()> {
 #[test]
 fn final_upstream_namespaces_obey_profile_and_stub_contracts() -> LuaResult<()> {
     use lychee_emulate::SourceFamily::{Forever, Mainline, WrathTitan};
-    for (channel, interface) in [
-        ("retail", 120107),
-        ("forever", 16001),
-        ("classic", 50504),
-        ("titan", 30403),
-        ("anniversary", 20505),
-        ("classic-era", 11508),
-    ] {
-        let profile = RuntimeProfile::from_channel_alias(
-            channel,
-            "",
-            0,
-            interface,
-            "enUS",
-            AlignmentLevel::InterfaceOnly,
-        )
-        .unwrap();
+    for (channel, profile) in channel_profiles() {
         let family = profile.source_family;
         let modern = family.is_mainline_family();
-        let mut env = WowLuaEnv::new(SimState::new(
-            profile,
-            Arc::new(Files::default()),
-            Arc::new(NullDataProvider),
-            Rc::new(FallbackTextMeasurer),
-            Arc::new(FallbackIntlProvider),
-        )?)?;
+        let mut env = environment_with(profile, Files::default(), Arc::new(FallbackIntlProvider))?;
         {
             let mut sim = env.state.borrow_mut();
             sim.bags.insert(0, vec![Some((127, 1))]);
@@ -2508,7 +2486,7 @@ fn final_upstream_namespaces_obey_profile_and_stub_contracts() -> LuaResult<()> 
 
 #[test]
 fn cached_upstream_methods_intercept_and_clear_independently() -> LuaResult<()> {
-    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    let mut env = environment(Files::default())?;
     env.exec("readWeather=C_Weather.GetCurrentWeather; checkBlueprint=C_HousingBlueprint.IsShareCodeValid")?;
     for path in [
         "C_Weather.GetCurrentWeather",
@@ -2541,23 +2519,7 @@ fn pinned_rust_namespaces_have_callable_members_across_the_six_products() -> Lua
         .collect();
     assert_eq!(pinned.len(), 248);
     let mut found = BTreeSet::new();
-    for (channel, interface) in [
-        ("retail", 120107),
-        ("forever", 16001),
-        ("classic", 50504),
-        ("titan", 30403),
-        ("anniversary", 20505),
-        ("classic-era", 11508),
-    ] {
-        let profile = RuntimeProfile::from_channel_alias(
-            channel,
-            "",
-            0,
-            interface,
-            "enUS",
-            AlignmentLevel::InterfaceOnly,
-        )
-        .unwrap();
+    for (channel, profile) in channel_profiles() {
         let mut files = Files::default();
         files.add(
             "Blizzard_ParityFixture",
@@ -2573,13 +2535,7 @@ fn pinned_rust_namespaces_have_callable_members_across_the_six_products() -> Lua
             assert(type(C_SecureTransfer.ShouldShowTradeOfferWarning()) == 'boolean')
         "#,
         );
-        let mut env = WowLuaEnv::new(SimState::new(
-            profile,
-            Arc::new(files),
-            Arc::new(NullDataProvider),
-            Rc::new(FallbackTextMeasurer),
-            Arc::new(FallbackIntlProvider),
-        )?)?;
+        let mut env = environment_with(profile, files, Arc::new(FallbackIntlProvider))?;
         if channel == "retail" {
             env.load_addon("Blizzard_ParityFixture")?;
             assert!(env.state.borrow().lua_errors.is_empty());

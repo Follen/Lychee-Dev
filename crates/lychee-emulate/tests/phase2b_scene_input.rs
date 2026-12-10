@@ -1,3 +1,7 @@
+#[path = "support/session.rs"]
+mod session_assertions;
+use session_assertions::SessionAssertions;
+
 use lychee_emulate::{
     input_dispatch::{HitGrid, MemoryClipboard},
     *,
@@ -748,12 +752,12 @@ fn active_on_update_cache_skips_hidden_frames_and_refreshes_on_show_hide() {
     .unwrap();
     s.step_clock(16_667).unwrap();
     s.step_clock(16_667).unwrap();
-    assert_eq!(s.eval_addon_lua("return _G.HiddenTicks").unwrap(), "0");
-    assert_eq!(s.eval_addon_lua("return _G.VisibleTicks").unwrap(), "2");
+    s.assert_lua("return _G.HiddenTicks", "0");
+    s.assert_lua("return _G.VisibleTicks", "2");
 
     s.eval_addon_lua("HidTickFrame:Show(); VisTickFrame:Hide()")
         .unwrap();
     s.step_clock(16_667).unwrap();
-    assert_eq!(s.eval_addon_lua("return _G.HiddenTicks").unwrap(), "1");
-    assert_eq!(s.eval_addon_lua("return _G.VisibleTicks").unwrap(), "2");
+    s.assert_lua("return _G.HiddenTicks", "1");
+    s.assert_lua("return _G.VisibleTicks", "2");
 }

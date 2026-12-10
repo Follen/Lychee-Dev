@@ -1,37 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/global_slots.rs, GPL-3.0-only).
-//! Track 3 sub-item 2: frozen slot vector + `_G_live`-aware read path.
-//!
-//! Populates a `Box<[Val]>` at bootstrap (after `register_globals` and
-//! after the optional `freeze_globals_with_live_shadow`) by walking the
-//! Track 1 whitelist and resolving each name's current value from `_G`.
-//! The vector's index layout is fixed by the ABI design in
-//! `docs/wiki/design/track-3-global-slot-abi.md`:
-//!
-//!   - slot 0              → `_G`
-//!   - slots 1..=35        → [`HOT_GLOBALS`] (35 entries)
-//!   - slots 36..=132      → [`HOT_NAMESPACES`] (97 entries)
-//!
-//! Total slot count in ABI v1: `1 + HOT_GLOBALS.len() + HOT_NAMESPACES.len()`
-//! (= 133 for `WHITELIST_VERSION == 1`).
-//!
-//! The read path [`read_slot`] checks `_G_live` first. In the common
-//! case (shadow empty — true through the whole freeze-disabled bootstrap
-//! and through most addon loads when freeze *is* enabled), the check is
-//! `array_len() == 0 && hash_size() == 0` on the shadow table, then the
-//! frozen slot value is returned directly. When the shadow has entries,
-//! fall back to a hashed `_G_live.name` lookup — if that's non-nil, the
-//! addon-author override wins; otherwise the frozen slot value is returned.
-//!
-//! This module stands up the populator + read path so later Track 3
-//! sub-items can build on it:
-//!
-//!   - Sub-item 3 will teach the rilua compiler to rewrite
-//!     `GETGLOBAL <name>` → `GETGLOBAL_SLOT <idx>` for whitelisted
-//!     names and have the VM dispatch through [`read_slot`].
-//!   - Sub-item 4 bumps the bytecode cache key on
-//!     [`WHITELIST_VERSION`] so stale slot indexes cannot interpret
-//!     against a new whitelist.
-//!   - Sub-item 5 adds parity tests and a startup perf comparison.
+//! Global slot ABI. Slot zero holds the global table, followed by
+//! [`HOT_GLOBALS`] and [`HOT_NAMESPACES`] in whitelist order.
 
 use crate::lua_api::hot_literals::{HOT_GLOBALS, HOT_NAMESPACES, WHITELIST_VERSION};
 use lychee_lua_vm::Val;
@@ -64,13 +33,7 @@ pub fn tracks_name(name: &str) -> bool {
     HOT_GLOBALS.contains(&bytes) || HOT_NAMESPACES.contains(&bytes)
 }
 
-/// The populated slot vector, owned by the wow-ui-sim app-data.
-///
-/// Built once during bootstrap by [`install`] and stashed on
-/// `WowLuaAppData.global_slots`. The `GcRef<...>` values inside each
-/// `Val::Table` reference tables that are already pinned by bootstrap
-/// (frozen `_G` or namespace tables reachable from it), so the slot
-/// vector stays valid for the life of the VM without additional rooting.
+/// Global values and interned lookup keys pinned by the VM at bootstrap.
 #[derive(Clone)]
 pub struct GlobalSlotTable {
     values: Box<[Val]>,
@@ -103,27 +66,13 @@ impl GlobalSlotTable {
         self.version
     }
 
-    /// Raw slot read (no `_G_live` shadow check). Intended for the
-    /// future `GETGLOBAL_SLOT` opcode dispatch when the compiler has
-    /// already proven the shadow is empty, or when measurement tooling
-    /// wants the frozen value.
+    /// Read the frozen value without consulting the live shadow table.
     pub fn raw(&self, idx: usize) -> Val {
         self.values[idx]
     }
 }
 
-/// Walk the whitelist against the current `_G` table and populate a
-/// fresh [`GlobalSlotTable`]. Safe to call multiple times — each call
-/// re-resolves against whatever `_G` currently points at (though
-/// post-freeze the values are fixed, so repeat calls should produce
-/// identical results).
-///
-/// The resolution is intentionally cheap: `Table::get_str` against
-/// the frozen `_G` is an O(1) hashed lookup, but it happens exactly
-/// once per slot at bootstrap, not per access. Nil entries (names in
-/// the whitelist that don't exist in `_G`) are stored as `Val::Nil`
-/// — the slot read path will then fall back to the `_G_live`-aware
-/// path which gives the addon-author-defined value if any.
+/// Snapshot the current globals in whitelist order and install the slots in the VM.
 pub fn install(state: &mut LuaState) -> GlobalSlotTable {
     let mut values: Vec<Val> = Vec::with_capacity(SLOT_COUNT);
     let mut name_keys: Vec<GcRef<LuaString>> = Vec::with_capacity(SLOT_COUNT);
@@ -142,15 +91,9 @@ pub fn install(state: &mut LuaState) -> GlobalSlotTable {
     // Slots for HOT_GLOBALS then HOT_NAMESPACES, in the whitelist
     // order. Each resolves `_G[name]` via `intern_string_static` +
     // `get_str` — one-shot cost per bootstrap.
-    let global_ref = state.global;
     for &name_bytes in HOT_GLOBALS.iter().chain(HOT_NAMESPACES.iter()) {
         let key = state.gc.intern_string_static(name_bytes);
-        let val = state
-            .gc
-            .tables
-            .get(global_ref)
-            .map(|g| g.get_str(key, &state.gc.string_arena))
-            .unwrap_or(Val::Nil);
+        let val = current_global_value(state, key);
         values.push(val);
         name_keys.push(key);
     }
@@ -170,29 +113,16 @@ pub fn install(state: &mut LuaState) -> GlobalSlotTable {
     }
 }
 
-/// Read a slot, honoring the `_G_live` shadow if it has any entries.
-///
-/// Walk:
-///   1. Slot 0 (`_G`) bypasses the shadow — the frozen global table is
-///      the shadow's `__index` target, so there's no override path.
-///   2. If freeze never ran (`_G_live` absent), read the current root
-///      `_G[name]` directly. Without a shadow table there is no stable
-///      frozen view, and addon-created globals must stay visible to
-///      slotted reads.
-///   3. If `_G_live` exists but is empty, the frozen slot value is still
-///      valid, so return it directly.
-///   4. Otherwise look the slot's pre-interned name key up on the
-///      shadow; return the override if non-nil, else the raw slot.
+/// Read current globals until frozen, then prefer live overrides over the frozen snapshot.
 pub fn read_slot(state: &LuaState, slots: &GlobalSlotTable, idx: usize) -> Val {
     if idx == SLOT_G {
         return slots.raw(idx);
     }
 
     let key = slots.name_keys[idx];
-    let Some(live_ref) = lookup_g_live(state, slots.g_live_key) else {
-        return current_global_value(state, key);
-    };
-    let Some(live_table) = state.gc.tables.get(live_ref) else {
+    let Some(live_table) =
+        lookup_g_live(state, slots.g_live_key).and_then(|reference| state.gc.tables.get(reference))
+    else {
         return current_global_value(state, key);
     };
     if live_table.array_len() == 0 && live_table.hash_size() == 0 {

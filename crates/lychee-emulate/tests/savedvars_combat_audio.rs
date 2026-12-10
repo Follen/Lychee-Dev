@@ -1,3 +1,7 @@
+#[path = "support/session.rs"]
+mod session_assertions;
+use session_assertions::SessionAssertions;
+
 use std::{fs, io, path::Path};
 
 use lychee_emulate::{AdminAction, EmulateSession, SessionConfig, saved_vars::SavedVariables};
@@ -58,10 +62,9 @@ fn fresh_sessions_restore_both_scopes_and_omit_unserializable_values() {
     let mut next = session();
     assert_eq!(next.load_saved_variables_dir(&store).unwrap(), 2);
     next.load_addon_dir(&addon, None).unwrap();
-    assert_eq!(
-        next.eval_addon_lua("Account.count, LoadedCharacter, Account.callback, Account.cycle")
-            .unwrap(),
-        "2\t玩家\tnil\tnil"
+    next.assert_lua(
+        "Account.count, LoadedCharacter, Account.callback, Account.cycle",
+        "2\t玩家\tnil\tnil",
     );
 }
 
@@ -132,15 +135,8 @@ fn account_and_character_stores_reject_linked_directories() {
 #[test]
 fn sound_requests_are_ordered_cancellable_bounded_and_respect_mute() {
     let mut s = session();
-    assert_eq!(
-        s.eval_addon_lua("PlaySound(42, 'Master', false, true)")
-            .unwrap(),
-        "true\t1"
-    );
-    assert_eq!(
-        s.eval_addon_lua("PlaySoundFile('alert.wav')").unwrap(),
-        "true\t2"
-    );
+    s.assert_lua("PlaySound(42, 'Master', false, true)", "true\t1");
+    s.assert_lua("PlaySoundFile('alert.wav')", "true\t2");
     s.eval_addon_lua("local _, h=C_Sound.PlaySound(5); StopSound(h, 50)")
         .unwrap();
     let sounds = s.take_pending_sounds();
@@ -164,11 +160,8 @@ fn sound_requests_are_ordered_cancellable_bounded_and_respect_mute() {
     assert!(s.take_pending_sounds().is_empty());
     s.eval_addon_lua("SetCVar('Sound_EnableAllSound', '0')")
         .unwrap();
-    assert_eq!(s.eval_addon_lua("PlaySound(1)").unwrap(), "false\tnil");
-    assert_eq!(
-        s.eval_addon_lua("PlaySoundFile(12345)").unwrap(),
-        "false\tnil"
-    );
+    s.assert_lua("PlaySound(1)", "false\tnil");
+    s.assert_lua("PlaySoundFile(12345)", "false\tnil");
     assert!(s.take_pending_sounds().is_empty());
     s.eval_addon_lua("SetCVar('Sound_EnableAllSound','1'); for i=1,67 do PlaySound(i) end")
         .unwrap();
@@ -202,25 +195,14 @@ fn combat_log_exposes_the_live_payload_only_during_dispatch() {
         critical: true,
     }])
     .unwrap();
-    assert_eq!(
-        s.eval_addon_lua("unpack(CombatRow)").unwrap(),
-        "1.25\tSPELL_DAMAGE\tfalse\tfrom\tMage\t1297\t0\tto\tDummy\t68168\t0\t133\tFireball\t1\t77\t-1\t1\t0\t0\t0\ttrue"
-    );
-    assert_eq!(
-        s.eval_addon_lua("select('#',CombatLogGetCurrentEventInfo())")
-            .unwrap(),
-        "0"
-    );
+    s.assert_lua("unpack(CombatRow)", "1.25\tSPELL_DAMAGE\tfalse\tfrom\tMage\t1297\t0\tto\tDummy\t68168\t0\t133\tFireball\t1\t77\t-1\t1\t0\t0\t0\ttrue");
+    s.assert_lua("select('#',CombatLogGetCurrentEventInfo())", "0");
     s.eval_addon_lua("RegisterEventCallback('COMBAT_LOG_EVENT_UNFILTERED', function() error('observer failed') end)").unwrap();
     assert!(
         s.apply_actions(&[AdminAction::SimulateCombatTick { step: 0 }])
             .is_err()
     );
-    assert_eq!(
-        s.eval_addon_lua("select('#',CombatLogGetCurrentEventInfo())")
-            .unwrap(),
-        "0"
-    );
+    s.assert_lua("select('#',CombatLogGetCurrentEventInfo())", "0");
 }
 
 #[test]
@@ -235,12 +217,9 @@ fn combat_demo_updates_both_units_refreshes_auras_and_emits_damage() {
         first.target_guid.as_ref(),
         Some(&first.units["target"].guid)
     );
-    assert_eq!(
-        s.eval_addon_lua(
-            "row[2], row[4]==UnitGUID('player'), row[8]==UnitGUID('target'), row[15]>0"
-        )
-        .unwrap(),
-        "SPELL_DAMAGE\ttrue\ttrue\ttrue"
+    s.assert_lua(
+        "row[2], row[4]==UnitGUID('player'), row[8]==UnitGUID('target'), row[15]>0",
+        "SPELL_DAMAGE\ttrue\ttrue\ttrue",
     );
     s.step_clock(1_000_000).unwrap();
     s.apply_actions(&[AdminAction::SimulateCombatTick { step: 1 }])

@@ -2,6 +2,8 @@
 //! XML parsing functions.
 
 use super::types::UiXml;
+use regex::Regex;
+use std::sync::LazyLock;
 
 /// Parse a WoW UI XML file from a string.
 pub fn parse_xml(xml: &str) -> Result<UiXml, quick_xml::DeError> {
@@ -115,16 +117,11 @@ pub(crate) fn preprocess_xml(xml: &str) -> Result<String, quick_xml::DeError> {
 /// field name in these addon/Blizzard XML files. Keep this as a text-level preparse fixup so the
 /// downstream strongly typed XML model stays strict.
 fn normalize_attribute_equals_spacing(xml: &str) -> String {
-    use regex::Regex;
-    use std::sync::OnceLock;
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(attribute_equals_spacing_regex);
-    re.replace_all(xml, r#"$1=""#).into_owned()
-}
-
-fn attribute_equals_spacing_regex() -> regex::Regex {
-    regex::Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_:.-]*)\s+=""#)
-        .expect("attribute-equals-spacing regex compiles")
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_:.-]*)\s+=""#)
+            .expect("attribute-equals-spacing regex compiles")
+    });
+    RE.replace_all(xml, r#"$1=""#).into_owned()
 }
 
 /// Remove ordinary XML comments after source-packager comment wrappers have been handled.
@@ -132,15 +129,10 @@ fn attribute_equals_spacing_regex() -> regex::Regex {
 /// quick-xml serde can still try to deserialize XML-looking text inside comments in some addon
 /// files. Retail ignores normal comments, so strip them before typed deserialization.
 fn strip_regular_xml_comments(xml: &str) -> String {
-    use regex::Regex;
-    use std::sync::OnceLock;
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(regular_xml_comment_regex);
-    re.replace_all(xml, "").into_owned()
-}
-
-fn regular_xml_comment_regex() -> regex::Regex {
-    regex::Regex::new(r#"(?s)<!--.*?-->"#).expect("regular-xml-comment regex compiles")
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?s)<!--.*?-->"#).expect("regular-xml-comment regex compiles")
+    });
+    RE.replace_all(xml, "").into_owned()
 }
 
 /// Strip leading/trailing whitespace inside boolean-valued XML attribute values.
@@ -174,16 +166,10 @@ fn normalize_whitespace_padded_bools(xml: &str) -> String {
 /// trims numeric attribute values, so we mirror that behavior here. The regex only matches
 /// values that are pure numbers wrapped in whitespace, leaving real text attributes untouched.
 fn normalize_whitespace_padded_numbers(xml: &str) -> String {
-    use regex::Regex;
-    use std::sync::OnceLock;
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(padded_number_attr_regex);
-    re.replace_all(xml, trim_padded_number_attr).into_owned()
-}
-
-fn padded_number_attr_regex() -> regex::Regex {
-    regex::Regex::new(r#"="(\s+-?\d[\d.]*\s*|-?\d[\d.]*\s+)""#)
-        .expect("padded-number regex compiles")
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"="(\s+-?\d[\d.]*\s*|-?\d[\d.]*\s+)""#).expect("padded-number regex compiles")
+    });
+    RE.replace_all(xml, trim_padded_number_attr).into_owned()
 }
 
 fn trim_padded_number_attr(caps: &regex::Captures<'_>) -> String {
@@ -197,18 +183,13 @@ fn trim_padded_number_attr(caps: &regex::Captures<'_>) -> String {
 /// can default it later. Restrict this to known numeric attribute names so text attributes such as
 /// `name=""` keep their original value.
 fn remove_empty_numeric_attrs(xml: &str) -> String {
-    use regex::Regex;
-    use std::sync::OnceLock;
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(empty_numeric_attr_regex);
-    re.replace_all(xml, "").into_owned()
-}
-
-fn empty_numeric_attr_regex() -> regex::Regex {
-    regex::Regex::new(
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
         r#"\s(?:x|y|left|right|top|bottom|width|height|scale|alpha|value|inset|spacing|padding|degrees|duration|delay|order|level|bytes)="""#,
     )
     .expect("empty-numeric-attr regex compiles")
+    });
+    RE.replace_all(xml, "").into_owned()
 }
 
 /// Strip CurseForge/BigWigs packager XML comment markers so source-form addons parse correctly.
@@ -222,37 +203,29 @@ fn empty_numeric_attr_regex() -> regex::Regex {
 ///
 /// `<!--@no-lib-strip@-->` / `<!--@end-no-lib-strip@-->` are similarly stripped.
 fn strip_packager_xml_comments(xml: &str) -> String {
-    // Self-closing markers: remove the entire comment line
-    let xml = xml.replace("<!--@non-debug@-->", "");
-    let xml = xml.replace("<!--@end-non-debug@-->", "");
-    let xml = xml.replace("<!--@debug@-->", "");
-    let xml = xml.replace("<!--@end-debug@-->", "");
-    let xml = xml.replace("<!--@no-lib-strip@-->", "");
-    let xml = xml.replace("<!--@end-no-lib-strip@-->", "");
-
-    // Block-wrapper openers: `<!--@tag@` (no closing `-->` on same line)
-    let xml = xml.replace(
-        "<!--@non-debug@
-",
-        "",
-    );
-    let xml = xml.replace(
-        "<!--@debug@
-",
-        "",
-    );
-    let xml = xml.replace(
-        "<!--@no-lib-strip@
-",
-        "",
-    );
-
-    // Block-wrapper closers: `@end-tag@-->` (no opening `<!--` on same line)
-    let xml = xml.replace("@end-non-debug@-->", "");
-    let xml = xml.replace("@end-debug@-->", "");
-    let xml = xml.replace("@end-no-lib-strip@-->", "");
-
-    xml
+    // Remove complete comments before their shorter opening/closing markers.
+    [
+        "<!--@non-debug@-->",
+        "<!--@end-non-debug@-->",
+        "<!--@debug@-->",
+        "<!--@end-debug@-->",
+        "<!--@no-lib-strip@-->",
+        "<!--@end-no-lib-strip@-->",
+        "<!--@non-debug@\n",
+        "<!--@debug@\n",
+        "<!--@no-lib-strip@\n",
+        "@end-non-debug@-->",
+        "@end-debug@-->",
+        "@end-no-lib-strip@-->",
+    ]
+    .into_iter()
+    .fold(xml.to_owned(), |text, marker| {
+        if text.contains(marker) {
+            text.replace(marker, "")
+        } else {
+            text
+        }
+    })
 }
 
 /// Remove duplicate self-closing `<Tag .../>` elements within the same parent.

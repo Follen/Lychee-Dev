@@ -12,9 +12,9 @@ fn apply(s: &mut EmulateSession, rows: Value) {
     assert!(receipt.lua_errors.is_empty(), "{:?}", receipt.lua_errors);
 }
 
-fn check(s: &mut EmulateSession, lua: &str, expected: &str) {
-    assert_eq!(s.eval_addon_lua(lua).unwrap(), expected, "{lua}");
-}
+#[path = "support/session.rs"]
+mod session_assertions;
+use session_assertions::SessionAssertions;
 
 #[test]
 fn identity_status_threat_and_specialization_reach_unit_queries() {
@@ -30,27 +30,27 @@ fn identity_status_threat_and_specialization_reach_unit_queries() {
             {"op":"set_specialization","spec_index":2}
         ]),
     );
-    check(
-        &mut s,
-        "UnitName('player'), select(2,UnitClass('player')), UnitLevel('player'), UnitEffectiveLevel('player'), UnitSex('player'), UnitGUID('player')",
-        "River\tDRUID\t77\t70\t3\tPlayer-1",
-    );
-    check(
-        &mut s,
-        "UnitIsDead('player'), IsResting(), UnitIsAFK('player'), UnitIsDND('player'), UnitIsConnected('player'), UnitInRange('party1')",
-        "true\ttrue\ttrue\ttrue\tfalse\tfalse\ttrue",
-    );
-    check(
-        &mut s,
-        "UnitThreatSituation('player','boss1'), GetSpecialization(), UnitDetailedThreatSituation('player','boss1')",
-        "3\t2\ttrue\t3\t99.5\t120\t512",
-    );
+    for (lua, expected) in [
+        (
+            "UnitName('player'), select(2,UnitClass('player')), UnitLevel('player'), UnitEffectiveLevel('player'), UnitSex('player'), UnitGUID('player')",
+            "River\tDRUID\t77\t70\t3\tPlayer-1",
+        ),
+        (
+            "UnitIsDead('player'), IsResting(), UnitIsAFK('player'), UnitIsDND('player'), UnitIsConnected('player'), UnitInRange('party1')",
+            "true\ttrue\ttrue\ttrue\tfalse\tfalse\ttrue",
+        ),
+        (
+            "UnitThreatSituation('player','boss1'), GetSpecialization(), UnitDetailedThreatSituation('player','boss1')",
+            "3\t2\ttrue\t3\t99.5\t120\t512",
+        ),
+    ] {
+        s.assert_lua(lua, expected);
+    }
     apply(
         &mut s,
         json!([{"op":"set_unit_status","unit":"player","ghost":true},{"op":"set_unit_status","unit":"player","ghost":false,"dead":false,"resting":false},{"op":"remove_unit","unit":"party1"}]),
     );
-    check(
-        &mut s,
+    s.assert_lua(
         "UnitIsDead('player'), UnitIsGhost('player'), IsResting(), UnitExists('party1')",
         "false\tfalse\tfalse\tfalse",
     );
@@ -80,32 +80,25 @@ fn aura_list_and_event_deltas_agree() {
     s.eval_addon_lua("RegisterEventCallback('UNIT_AURA',function(_, unit, delta) AuraUnit=unit; Delta=delta end)").unwrap();
     let aura = json!({"op":"apply_aura","unit":"player","spell_id":117,"name":"Fortitude","applications":2,"duration_sec":12,"is_helpful":true});
     apply(&mut s, json!([aura, aura]));
-    check(
-        &mut s,
-        "AuraUnit, Delta.addedAuras[1].auraInstanceID, C_UnitAuras.GetAuraDataByIndex('player',1).spellId",
+    s.assert_lua("AuraUnit, Delta.addedAuras[1].auraInstanceID, C_UnitAuras.GetAuraDataByIndex('player',1).spellId",
         "player\t2\t117",
     );
     apply(
         &mut s,
         json!([{"op":"remove_aura","unit":"player","aura_instance_id":1}]),
     );
-    check(
-        &mut s,
-        "Delta.removedAuraInstanceIDs[1], C_UnitAuras.GetAuraDataByIndex('player',1).auraInstanceID",
+    s.assert_lua("Delta.removedAuraInstanceIDs[1], C_UnitAuras.GetAuraDataByIndex('player',1).auraInstanceID",
         "1\t2",
     );
     apply(
         &mut s,
         json!([aura,{"op":"remove_aura","unit":"player","spell_id":117}]),
     );
-    check(
-        &mut s,
-        "table.concat(Delta.removedAuraInstanceIDs, ','), C_UnitAuras.GetAuraDataByIndex('player',1)==nil",
+    s.assert_lua("table.concat(Delta.removedAuraInstanceIDs, ','), C_UnitAuras.GetAuraDataByIndex('player',1)==nil",
         "2,3\ttrue",
     );
     apply(&mut s, json!([aura,{"op":"clear_auras","unit":"player"}]));
-    check(
-        &mut s,
+    s.assert_lua(
         "Delta.isFullUpdate, C_UnitAuras.GetAuraDataByIndex('player',1)==nil",
         "true\ttrue",
     );
@@ -126,29 +119,24 @@ fn casts_and_channels_keep_unit_identity_and_the_same_guid_through_stop() {
             {"op":"start_cast","unit":"target","spell_id":27,"name":"Beam","duration_sec":5,"is_channel":true,"empower_stages":2}
         ]),
     );
-    check(
-        &mut s,
+    s.assert_lua(
         r#"local name,_,icon,start,finish,_,guid,_,spell=UnitCastingInfo('player')
         return name, icon, start, finish, guid==Start[2], Start[1], spell==Start[3]"#,
         "Flare\tFlareIcon\t500\t3500\ttrue\tplayer\ttrue",
     );
-    check(
-        &mut s,
-        r#"local name,_,_,start,finish,_,_,id,empowered,stages=UnitChannelInfo('target')
+    s.assert_lua(r#"local name,_,_,start,finish,_,_,id,empowered,stages=UnitChannelInfo('target')
         return name,start,finish,id,empowered,stages,UnitChannelDuration('target')~=nil,UnitChannelInfo('player')==nil"#,
         "Beam\t500\t5500\t27\ttrue\t2\ttrue\ttrue",
     );
     apply(&mut s, json!([{"op":"stop_cast","interrupted":true}]));
-    check(
-        &mut s,
-        "Stop[1], Stop[2]==Start[2], Stop[3], UnitCastingInfo('player')==nil, (UnitChannelInfo('target'))",
+    s.assert_lua("Stop[1], Stop[2]==Start[2], Stop[3], UnitCastingInfo('player')==nil, (UnitChannelInfo('target'))",
         "player\ttrue\t15\ttrue\tBeam",
     );
     apply(
         &mut s,
         json!([{"op":"stop_cast","unit":"target","is_channel":true}]),
     );
-    check(&mut s, "UnitChannelInfo('target')==nil", "true");
+    s.assert_lua("UnitChannelInfo('target')==nil", "true");
     assert!(
         s.event_trace()
             .iter()
@@ -169,23 +157,24 @@ fn resources_action_slots_and_viewer_supply_addon_data() {
             {"op":"set_cooldown_viewer","cooldown_id":42,"spell_id":51,"category":2,"charges":2}
         ]),
     );
-    check(
-        &mut s,
-        "C_SpellActivationOverlay.IsSpellOverlayed(51), GetComboPoints('player','target'), C_PaperDollInfo.GetStaggerPercentage('player'), GetActionInfo(8)",
-        "true\t4\t12.5\tspell\t51\tspell",
-    );
-    check(&mut s, "GetTotemInfo(4)", "true\tEarth\t0\t13\t99");
-    check(
-        &mut s,
-        "local v=C_CooldownViewer.GetCooldownViewerCooldownInfo(42); return C_CooldownViewer.GetCooldownViewerCategorySet(2)[1], v.spellID,v.charges,v.isKnown",
-        "42\t51\ttrue\ttrue",
-    );
+    for (lua, expected) in [
+        (
+            "C_SpellActivationOverlay.IsSpellOverlayed(51), GetComboPoints('player','target'), C_PaperDollInfo.GetStaggerPercentage('player'), GetActionInfo(8)",
+            "true\t4\t12.5\tspell\t51\tspell",
+        ),
+        ("GetTotemInfo(4)", "true\tEarth\t0\t13\t99"),
+        (
+            "local v=C_CooldownViewer.GetCooldownViewerCooldownInfo(42); return C_CooldownViewer.GetCooldownViewerCategorySet(2)[1], v.spellID,v.charges,v.isKnown",
+            "42\t51\ttrue\ttrue",
+        ),
+    ] {
+        s.assert_lua(lua, expected);
+    }
     apply(
         &mut s,
         json!([{"op":"set_spell_overlay","spell_id":51,"active":false},{"op":"set_totem","slot":4,"name":"","spell_id":0,"duration_sec":0}]),
     );
-    check(
-        &mut s,
+    s.assert_lua(
         "C_SpellActivationOverlay.IsSpellOverlayed(51), (GetTotemInfo(4))",
         "false\tfalse",
     );
@@ -210,28 +199,27 @@ fn group_instance_encounter_challenge_and_zone_follow_roster_changes() {
             {"op":"set_zone","zone_name":"Coast","subzone_name":"Pier","map_id":39,"x":0.2,"y":0.75,"pvp_territory":"hostile"}
         ]),
     );
-    check(
-        &mut s,
-        "IsInGroup(), IsInRaid(), GetNumGroupMembers(), UnitGroupRolesAssigned('raid2'), UnitIsConnected('raid2'), UnitInRaid('raid2'), GetRaidTargetIndex('raid1'), UnitHealth('raid1')",
-        "true\ttrue\t2\tHEALER\tfalse\t2\t8\t500",
-    );
-    check(
-        &mut s,
-        "local n,t,d,_,cap,_,_,map=GetInstanceInfo(); return n,t,d,cap,map,GetZoneText(),GetSubZoneText(),C_Map.GetBestMapForUnit('player')",
-        "Citadel\traid\t16\t20\t888\tCoast\tPier\t39",
-    );
-    check(
-        &mut s,
-        "local p=C_Map.GetPlayerMapPosition(39,'player');return p.x,p.y,IsEncounterInProgress(),C_ChallengeMode.IsChallengeModeActive(), C_MythicPlus.GetOwnedKeystoneLevel()",
-        "0.2\t0.75\ttrue\ttrue\t12",
-    );
+    for (lua, expected) in [
+        (
+            "IsInGroup(), IsInRaid(), GetNumGroupMembers(), UnitGroupRolesAssigned('raid2'), UnitIsConnected('raid2'), UnitInRaid('raid2'), GetRaidTargetIndex('raid1'), UnitHealth('raid1')",
+            "true\ttrue\t2\tHEALER\tfalse\t2\t8\t500",
+        ),
+        (
+            "local n,t,d,_,cap,_,_,map=GetInstanceInfo(); return n,t,d,cap,map,GetZoneText(),GetSubZoneText(),C_Map.GetBestMapForUnit('player')",
+            "Citadel\traid\t16\t20\t888\tCoast\tPier\t39",
+        ),
+        (
+            "local p=C_Map.GetPlayerMapPosition(39,'player');return p.x,p.y,IsEncounterInProgress(),C_ChallengeMode.IsChallengeModeActive(), C_MythicPlus.GetOwnedKeystoneLevel()",
+            "0.2\t0.75\ttrue\ttrue\t12",
+        ),
+    ] {
+        s.assert_lua(lua, expected);
+    }
     apply(
         &mut s,
         json!([{"op":"set_raid_target","unit":"raid1","marker":null},{"op":"set_group","is_raid":false,"members":[]},{"op":"set_encounter","active":false,"success":true},{"op":"set_challenge_mode","active":false}]),
     );
-    check(
-        &mut s,
-        "IsInGroup(),IsInRaid(),GetNumGroupMembers(),UnitExists('raid1'),IsEncounterInProgress(),C_ChallengeMode.IsChallengeModeActive()",
+    s.assert_lua("IsInGroup(),IsInRaid(),GetNumGroupMembers(),UnitExists('raid1'),IsEncounterInProgress(),C_ChallengeMode.IsChallengeModeActive()",
         "false\tfalse\t0\tfalse\tfalse\tfalse",
     );
 }
@@ -247,26 +235,19 @@ fn nameplate_events_deliver_the_registered_frame_until_removed() {
     "#).unwrap();
     let spawn = json!({"op":"spawn_nameplate","unit":"nameplate1","name":"Moth"});
     apply(&mut s, json!([spawn, spawn]));
-    check(
-        &mut s,
-        "Creates, Adds, Added, Plate:GetObjectType(), UnitName('nameplate1'), #C_NamePlate.GetNamePlates()",
+    s.assert_lua("Creates, Adds, Added, Plate:GetObjectType(), UnitName('nameplate1'), #C_NamePlate.GetNamePlates()",
         "1\t1\ttrue\tFrame\tMoth\t1",
     );
     apply(
         &mut s,
         json!([{"op":"remove_nameplate","unit":"nameplate1"}]),
     );
-    check(
-        &mut s,
+    s.assert_lua(
         "Removed, C_NamePlate.GetNamePlateForUnit('nameplate1')==nil, Plate:IsShown()",
         "true\ttrue\tfalse",
     );
     apply(&mut s, json!([spawn]));
-    check(
-        &mut s,
-        "Creates, Adds, Added, Plate:IsShown()",
-        "1\t2\ttrue\ttrue",
-    );
+    s.assert_lua("Creates, Adds, Added, Plate:IsShown()", "1\t2\ttrue\ttrue");
 }
 
 #[test]
@@ -284,33 +265,31 @@ fn bag_equipment_currency_merchant_auction_and_mail_round_trip() {
             {"op":"add_mail_message","sender":"River","subject":"Supplies","body":"Hello","money":42,"days_left":3.5}
         ]),
     );
-    check(
-        &mut s,
-        "GetMoney(), C_Container.GetContainerNumSlots(2), C_Container.GetContainerItemID(2,9), GetInventoryItemID('player',16), GetInventoryItemQuality('player',16), GetInventoryItemLink('player',16), GetInventoryItemDurability(16)",
-        "23456\t9\t17\t21\t4\titem:21\t12\t20",
-    );
-    check(
-        &mut s,
-        "local b=C_Container.GetContainerItemInfo(2,9);return b.stackCount,b.hyperlink,b.quality,C_Container.GetContainerItemLink(2,9)",
-        "7\titem:17\t2\titem:17",
-    );
-    check(
-        &mut s,
-        "local c=C_CurrencyInfo.GetCurrencyInfo(62);local a=C_AuctionHouse.GetOwnedAuctions()[1];return c.name,c.quantity,c.maxQuantity,GetMerchantItemID(1),a.auctionID,a.itemKey.itemID,a.quantity,a.buyoutAmount",
-        "Marks\t9\t12\t512\t99\t1001\t3\t4000",
-    );
-    check(
-        &mut s,
-        "local _,_,sender,title,money,_,days=GetInboxHeaderInfo(1);return GetInboxNumItems(),sender,title,money,days,(GetInboxText(1))",
-        "1\tRiver\tSupplies\t42\t3.5\tHello",
-    );
+    for (lua, expected) in [
+        (
+            "GetMoney(), C_Container.GetContainerNumSlots(2), C_Container.GetContainerItemID(2,9), GetInventoryItemID('player',16), GetInventoryItemQuality('player',16), GetInventoryItemLink('player',16), GetInventoryItemDurability(16)",
+            "23456\t9\t17\t21\t4\titem:21\t12\t20",
+        ),
+        (
+            "local b=C_Container.GetContainerItemInfo(2,9);return b.stackCount,b.hyperlink,b.quality,C_Container.GetContainerItemLink(2,9)",
+            "7\titem:17\t2\titem:17",
+        ),
+        (
+            "local c=C_CurrencyInfo.GetCurrencyInfo(62);local a=C_AuctionHouse.GetOwnedAuctions()[1];return c.name,c.quantity,c.maxQuantity,GetMerchantItemID(1),a.auctionID,a.itemKey.itemID,a.quantity,a.buyoutAmount",
+            "Marks\t9\t12\t512\t99\t1001\t3\t4000",
+        ),
+        (
+            "local _,_,sender,title,money,_,days=GetInboxHeaderInfo(1);return GetInboxNumItems(),sender,title,money,days,(GetInboxText(1))",
+            "1\tRiver\tSupplies\t42\t3.5\tHello",
+        ),
+    ] {
+        s.assert_lua(lua, expected);
+    }
     apply(
         &mut s,
         json!([{"op":"set_bag_slot","bag":2,"slot":9},{"op":"set_equipment_slot","slot":16},{"op":"set_merchant","open":false}]),
     );
-    check(
-        &mut s,
-        "C_Container.GetContainerItemID(2,9)==nil,GetInventoryItemID('player',16)==nil,GetMerchantItemID(1)==nil",
+    s.assert_lua("C_Container.GetContainerItemID(2,9)==nil,GetInventoryItemID('player',16)==nil,GetMerchantItemID(1)==nil",
         "true\ttrue\ttrue",
     );
 }
@@ -335,28 +314,27 @@ fn chat_control_secrecy_and_game_rules_are_visible_to_addons() {
             {"op":"set_game_rule","name":"BagsUIDisabled","integer":1,"number":2.5,"text":"blocked"}
         ]),
     );
-    check(
-        &mut s,
-        "#Chat, Chat[1], Chat[2], Chat[3], Chat[4], Chat[9], type(Chat[11]), Chat[12], table.concat(Addon, '|')",
-        "12\tHello\tLycheeTester\tCommon\tLocal\tLocal\tnumber\tPlayer-0000-00000001\tSYNC|hi|PARTY|Other",
-    );
-    check(
-        &mut s,
-        "local d=C_LossOfControl.GetActiveLossOfControlData(1); return C_LossOfControl.GetActiveLossOfControlDataCount(),d.locType,d.spellID,d.displayText,d.duration,d.priority",
-        "1\tSTUN\t7\tStunned\t4.5\t9",
-    );
-    check(
-        &mut s,
-        "C_Secrets.ShouldAurasBeSecret(), C_Secrets.ShouldCooldownsBeSecret(), C_Secrets.ShouldUnitStatsBeSecret(), C_Secrets.ShouldUnitIdentityBeSecret('player'), C_GameRules.GetGameRuleAsInt(Enum.GameRule.BagsUIDisabled), C_GameRules.GetGameRuleAsString('BagsUIDisabled')",
-        "true\ttrue\ttrue\ttrue\t1\tblocked",
-    );
+    for (lua, expected) in [
+        (
+            "#Chat, Chat[1], Chat[2], Chat[3], Chat[4], Chat[9], type(Chat[11]), Chat[12], table.concat(Addon, '|')",
+            "12\tHello\tLycheeTester\tCommon\tLocal\tLocal\tnumber\tPlayer-0000-00000001\tSYNC|hi|PARTY|Other",
+        ),
+        (
+            "local d=C_LossOfControl.GetActiveLossOfControlData(1); return C_LossOfControl.GetActiveLossOfControlDataCount(),d.locType,d.spellID,d.displayText,d.duration,d.priority",
+            "1\tSTUN\t7\tStunned\t4.5\t9",
+        ),
+        (
+            "C_Secrets.ShouldAurasBeSecret(), C_Secrets.ShouldCooldownsBeSecret(), C_Secrets.ShouldUnitStatsBeSecret(), C_Secrets.ShouldUnitIdentityBeSecret('player'), C_GameRules.GetGameRuleAsInt(Enum.GameRule.BagsUIDisabled), C_GameRules.GetGameRuleAsString('BagsUIDisabled')",
+            "true\ttrue\ttrue\ttrue\t1\tblocked",
+        ),
+    ] {
+        s.assert_lua(lua, expected);
+    }
     apply(
         &mut s,
         json!([{"op":"clear_loss_of_control"},{"op":"set_secrecy","auras":false}]),
     );
-    check(
-        &mut s,
-        "C_LossOfControl.GetActiveLossOfControlDataCount(), C_Secrets.ShouldAurasBeSecret(), C_Secrets.ShouldCooldownsBeSecret()",
+    s.assert_lua("C_LossOfControl.GetActiveLossOfControlDataCount(), C_Secrets.ShouldAurasBeSecret(), C_Secrets.ShouldCooldownsBeSecret()",
         "0\tfalse\ttrue",
     );
 }
@@ -364,7 +342,7 @@ fn chat_control_secrecy_and_game_rules_are_visible_to_addons() {
 #[test]
 fn probe_has_a_frozen_snapshot_and_no_addon_globals() {
     let mut s = session();
-    check(&mut s, "A_Admin", "nil");
+    s.assert_lua("A_Admin", "nil");
     s.eval_addon_lua("AddonPrivate=7; SetBinding('shift-F','JUMP'); PlaySound(88)")
         .unwrap();
     s.set_viewport(640, 480);
@@ -427,7 +405,7 @@ fn probe_has_a_frozen_snapshot_and_no_addon_globals() {
         s.probe_restricted_lua("setmetatable(A_Admin.units.player, {})")
             .is_err()
     );
-    check(&mut s, "UnitHealth('player'),A_Admin", "72\tnil");
+    s.assert_lua("UnitHealth('player'),A_Admin", "72\tnil");
 }
 
 #[test]
@@ -464,11 +442,11 @@ fn wtf_import_reads_both_scopes_without_writing_back_on_reload() {
         2
     );
     s.load_addon_dir(&addon, None).unwrap();
-    check(&mut s, "AccountValue,CharacterValue", "21\t42");
+    s.assert_lua("AccountValue,CharacterValue", "21\t42");
     s.eval_addon_lua("AccountValue=55; CharacterValue=77; ReloadUI()")
         .unwrap();
     assert!(s.service_ui_reload().unwrap());
-    check(&mut s, "AccountValue,CharacterValue", "55\t77");
+    s.assert_lua("AccountValue,CharacterValue", "55\t77");
     assert_eq!(fs::read_to_string(a).unwrap(), "AccountValue = 21");
     assert_eq!(fs::read_to_string(c).unwrap(), "CharacterValue = 42");
     fs::write(character.join("invalid..name.lua"), "x=1").unwrap();
@@ -529,7 +507,7 @@ fn fstack_aliases_yield_to_addons_and_survive_reload() {
         .unwrap();
     assert!(s.run_slash_command("/fstack", "addon").unwrap());
     assert!(!s.fstack_enabled());
-    check(&mut s, "Override", "addon");
+    s.assert_lua("Override", "addon");
     assert!(s.toggle_fstack());
     s.set_fstack(false);
     assert!(!s.fstack_enabled());

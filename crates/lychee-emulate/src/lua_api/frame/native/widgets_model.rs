@@ -43,39 +43,31 @@ model_properties! { |state| strict_bool_arg(state, 2);
     model_scene_state.light.visible => scene_is_light_visible, scene_set_light_visible;
 }
 
-pub(super) fn set_model(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let path = widgets_shared::opt_string(state, 2);
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
+frame_visual_set!(
+    set_model,
+    |state| widgets_shared::opt_string(state, 2),
+    |frame, path| {
         let model = frame.model_state_mut();
         model.model_path = path;
         model.model_file_id = None;
     }
-    Ok(0)
-}
-
-pub(super) fn get_model(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let path = {
-        let sim = borrow_state(state)?;
-        sim.widgets
-            .get(id)
-            .and_then(|f| f.model_state().model_path.clone())
-            .unwrap_or_default()
-    };
-    let val = create_string(state, &path);
-    val.into_stack(state)
-}
-
-frame_visual_set!(
-    set_model_scale,
-    |state| number_arg(state, 2) as f32,
-    |f, value| f.update_model_state(value != 1.0, |model| model.model_transform.scale = value)
 );
 
-frame_get!(get_model_scale, |f| f.model_state().model_transform.scale
-    as f64);
+pub(super) fn get_model(state: &mut LuaState) -> LuaResult<u32> {
+    let text = read_frame(state, |f| {
+        f.model_state().model_path.clone().unwrap_or_default()
+    })?;
+    create_string(state, &text).into_stack(state)
+}
+
+frame_visual_set! { |state| number_arg(state, 2) as f32;
+    set_model_scale => |f, value| f.update_model_state(value != 1.0, |model| model.model_transform.scale = value);
+    set_facing => |f, value| f.update_model_state(value != 0.0, |model| model.model_transform.facing = value);
+    set_rotation => |f, value| f.rotation = value;
+    set_model_alpha => |f, value| f.update_model_state(value != 1.0, |model| model.model_rendering.alpha = value);
+    set_portrait_zoom => |f, value| f.model_state_mut().model_transform.camera.portrait_zoom = value;
+    set_cam_distance_scale => |f, value| f.model_state_mut().model_transform.camera.distance_scale = value;
+}
 
 pub(super) fn set_position(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
@@ -90,28 +82,11 @@ pub(super) fn set_position(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-frame_get!(get_position, |f| f.model_state().model_transform.position);
-
-frame_visual_set!(
-    set_facing,
-    |state| number_arg(state, 2) as f32,
-    |f, value| f.update_model_state(value != 0.0, |model| model.model_transform.facing = value)
-);
-
-frame_get!(get_facing, |f| f.model_state().model_transform.facing
-    as f64);
-
-frame_visual_set!(
-    set_rotation,
-    |state| number_arg(state, 2) as f32,
-    |f, value| f.rotation = value
-);
-
-frame_visual_set!(
-    set_animation,
-    |state| number_arg(state, 2) as i32,
-    |f, value| f.model_state_mut().model_appearance.animation_id = Some(value)
-);
+frame_visual_set! { |state| number_arg(state, 2) as i32;
+    set_animation => |f, value| f.model_state_mut().model_appearance.animation_id = Some(value);
+    apply_spell_visual_kit => |f, value| f.model_state_mut().player_model_state.active_anim_kit = Some(value);
+    play_anim_kit => |f, value| f.model_state_mut().player_model_state.active_anim_kit = Some(value);
+}
 
 pub(super) fn set_model_by_creature_display_id(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
@@ -129,19 +104,17 @@ pub(super) fn set_model_by_creature_display_id(state: &mut LuaState) -> LuaResul
     Ok(0)
 }
 
-pub(super) fn set_creature(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let creature_id = number_arg(state, 2) as i32;
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
+frame_visual_set!(
+    set_creature,
+    |state| number_arg(state, 2) as i32,
+    |frame, creature_id| {
         let model = frame.model_state_mut();
         model.model_path = None;
         model.model_file_id = None;
         model.model_appearance.display_info = None;
         model.model_appearance.creature_id = Some(creature_id);
     }
-    Ok(0)
-}
+);
 
 pub(super) fn clear_model(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
@@ -162,61 +135,21 @@ pub(super) fn clear_model(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-frame_get!(
-    get_display_info,
-    |f| f.model_state().model_appearance.display_info.unwrap_or(0) as f64
-);
-
-frame_get!(
-    get_model_file_id,
-    |f| f.model_state().model_file_id.unwrap_or(0) as f64
+frame_visual_set!(
+    set_do_blend,
+    |state| strict_bool_arg(state, 2),
+    |f, enabled| f.update_model_state(enabled, |model| {
+        model.player_model_state.do_blend = enabled;
+    })
 );
 
 frame_visual_set!(
-    set_model_alpha,
-    |state| number_arg(state, 2) as f32,
-    |f, value| f.update_model_state(value != 1.0, |model| model.model_rendering.alpha = value)
+    set_keep_model_on_hide,
+    |state| strict_bool_arg(state, 2),
+    |f, keep| f.update_model_state(keep, |model| {
+        model.player_model_state.keep_model_on_hide = keep;
+    })
 );
-
-pub(super) fn set_do_blend(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let enabled = strict_bool_arg(state, 2);
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.update_model_state(enabled, |model| {
-            model.player_model_state.do_blend = enabled;
-        });
-    }
-    Ok(0)
-}
-
-frame_visual_set!(
-    apply_spell_visual_kit,
-    |state| number_arg(state, 2) as i32,
-    |f, value| f.model_state_mut().player_model_state.active_anim_kit = Some(value)
-);
-
-frame_get!(get_do_blend, |f| f
-    .model_state()
-    .player_model_state
-    .do_blend);
-
-pub(super) fn set_keep_model_on_hide(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let keep = strict_bool_arg(state, 2);
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.update_model_state(keep, |model| {
-            model.player_model_state.keep_model_on_hide = keep;
-        });
-    }
-    Ok(0)
-}
-
-frame_get!(get_keep_model_on_hide, |f| f
-    .model_state()
-    .player_model_state
-    .keep_model_on_hide);
 
 frame_visual_set!(set_item, |state| stringish_arg(state, 2), |f, value| f
     .model_state_mut()
@@ -228,12 +161,6 @@ frame_visual_set!(
     set_item_appearance,
     |state| stringish_arg(state, 2),
     |f, value| f.model_state_mut().player_model_state.last_item_appearance = value
-);
-
-frame_visual_set!(
-    play_anim_kit,
-    |state| number_arg(state, 2) as i32,
-    |f, value| f.model_state_mut().player_model_state.active_anim_kit = Some(value)
 );
 
 pub(super) fn stop_anim_kit(state: &mut LuaState) -> LuaResult<u32> {
@@ -268,36 +195,21 @@ frame_visual_set!(
     |f, value| f.model_state_mut().particle_override_scale = value
 );
 
-frame_get!(get_particle_override_scale, |f| f
-    .model_state()
-    .particle_override_scale);
-
-frame_get!(get_model_alpha, |f| f.model_state().model_rendering.alpha
-    as f64);
-
-frame_visual_set!(
-    set_particles_enabled,
-    |state| strict_bool_arg(state, 2),
-    |f, value| f.model_state_mut().model_rendering.particles_enabled = value
-);
+frame_visual_set! { |state| strict_bool_arg(state, 2);
+    set_particles_enabled => |f, value| f.model_state_mut().model_rendering.particles_enabled = value;
+    set_use_gbuffer => |f, value| f.model_state_mut().model_rendering.use_gbuffer = value;
+    scene_set_allow_overlapped_models => |f, value| f.model_state_mut().model_scene_state.allow_overlapped_models = value;
+}
 
 frame_visual_set!(
-    set_use_gbuffer,
-    |state| strict_bool_arg(state, 2),
-    |f, value| f.model_state_mut().model_rendering.use_gbuffer = value
-);
-
-pub(super) fn set_sequence(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let seq = number_arg(state, 2) as i32;
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
+    set_sequence,
+    |state| number_arg(state, 2) as i32,
+    |frame, seq| {
         let appearance = &mut frame.model_state_mut().model_appearance;
         appearance.sequence_id = Some(seq);
         appearance.sequence_time_ms = None;
     }
-    Ok(0)
-}
+);
 
 pub(super) fn set_sequence_time(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
@@ -311,12 +223,6 @@ pub(super) fn set_sequence_time(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(0)
 }
-
-frame_get!(has_animation, |f| f
-    .model_state()
-    .model_appearance
-    .animation_id
-    .is_some());
 
 pub(super) fn refresh_unit(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
@@ -335,12 +241,6 @@ pub(super) fn refresh_camera(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(0)
 }
-
-frame_get!(get_camera_target, |f| f
-    .model_state()
-    .model_transform
-    .camera
-    .target);
 
 pub(super) fn set_camera_target(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
@@ -374,17 +274,6 @@ pub(super) fn actor_set_animation_blend_operation(state: &mut LuaState) -> LuaRe
     }
 }
 
-frame_visual_set!(
-    set_portrait_zoom,
-    |state| number_arg(state, 2) as f32,
-    |f, value| f.model_state_mut().model_transform.camera.portrait_zoom = value
-);
-
-frame_visual_set!(
-    set_cam_distance_scale,
-    |state| number_arg(state, 2) as f32,
-    |f, value| f.model_state_mut().model_transform.camera.distance_scale = value
-);
 pub(super) fn set_unit(s: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(s, 1)?;
     let unit = widgets_shared::opt_string(s, 2);
@@ -503,8 +392,6 @@ pub(super) fn undress_slot(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-frame_get!(get_sheathed, |f| f.model_state().sheathed);
-
 pub(super) fn set_sheathed(state: &mut LuaState) -> LuaResult<u32> {
     let actor = frame_id_from_stack(state, 1)?;
     let sheathed = bool::from_stack(state, 2)?;
@@ -529,15 +416,6 @@ pub(super) fn set_sheathe_category(state: &mut LuaState) -> LuaResult<u32> {
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/model/model_scene.rs, GPL-3.0-only).
 
-frame_visual_set!(
-    scene_set_allow_overlapped_models,
-    |state| strict_bool_arg(state, 2),
-    |f, value| f
-        .model_state_mut()
-        .model_scene_state
-        .allow_overlapped_models = value
-);
-
 pub(super) fn scene_set_view_translation(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let [x, y] = [2, 3].map(|i| number_arg(state, i) as f32);
@@ -558,12 +436,6 @@ pub(super) fn scene_set_camera_position(state: &mut LuaState) -> LuaResult<u32> 
     Ok(0)
 }
 
-frame_get!(scene_get_camera_position, |f| f
-    .model_state()
-    .model_scene_state
-    .camera
-    .position);
-
 pub(super) fn scene_set_camera_orientation_by_axis_vectors(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let forward = vector_arg(state, 2);
@@ -578,24 +450,6 @@ pub(super) fn scene_set_camera_orientation_by_axis_vectors(state: &mut LuaState)
     Ok(0)
 }
 
-frame_get!(scene_get_camera_forward, |f| f
-    .model_state()
-    .model_scene_state
-    .camera
-    .forward);
-
-frame_get!(scene_get_camera_right, |f| f
-    .model_state()
-    .model_scene_state
-    .camera
-    .right);
-
-frame_get!(scene_get_camera_up, |f| f
-    .model_state()
-    .model_scene_state
-    .camera
-    .up);
-
 pub(super) fn color_arg(state: &LuaState, start: i32) -> crate::widget::Color {
     crate::widget::Color::rgb(
         number_arg(state, start) as f32,
@@ -604,43 +458,26 @@ pub(super) fn color_arg(state: &LuaState, start: i32) -> crate::widget::Color {
     )
 }
 
-frame_visual_set!(
-    scene_set_light_ambient_color,
-    |state| color_arg(state, 2),
-    |f, value| f.model_state_mut().model_scene_state.light.ambient_color = value
-);
+frame_visual_set! { |state| color_arg(state, 2);
+    scene_set_light_ambient_color => |f, value| f.model_state_mut().model_scene_state.light.ambient_color = value;
+    scene_set_light_diffuse_color => |f, value| f.model_state_mut().model_scene_state.light.diffuse_color = value;
+    scene_set_fog_color => |f, value| f.model_state_mut().model_scene_state.fog.color = value;
+}
 
 frame_get!(scene_get_light_ambient_color, |f| {
     let color = f.model_state().model_scene_state.light.ambient_color;
     (color.r, color.g, color.b)
 });
 
-frame_visual_set!(
-    scene_set_light_diffuse_color,
-    |state| color_arg(state, 2),
-    |f, value| f.model_state_mut().model_scene_state.light.diffuse_color = value
-);
-
 frame_get!(scene_get_light_diffuse_color, |f| {
     let color = f.model_state().model_scene_state.light.diffuse_color;
     (color.r, color.g, color.b)
 });
 
-frame_visual_set!(
-    scene_set_fog_color,
-    |state| color_arg(state, 2),
-    |f, value| f.model_state_mut().model_scene_state.fog.color = value
-);
-
 frame_get!(scene_get_fog_color, |f| {
     let color = f.model_state().model_scene_state.fog.color;
     (color.r, color.g, color.b)
 });
-
-frame_get!(scene_get_paused, |f| f
-    .model_state()
-    .model_scene_state
-    .paused);
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/model/model_scene_actors.rs, GPL-3.0-only).
 
@@ -669,11 +506,6 @@ pub(super) fn scene_get_actor_by_tag(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(1)
 }
-
-frame_get!(
-    scene_get_num_actors,
-    |f| f.model_state().model_scene_actor_ids.len() as f64
-);
 
 pub(super) fn scene_get_actor_at_index(state: &mut LuaState) -> LuaResult<u32> {
     let scene_id = frame_id_from_stack(state, 1)?;
@@ -752,16 +584,6 @@ pub(super) fn scene_set_view_insets(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(0)
 }
-
-frame_get!(scene_get_view_insets, |f| f
-    .model_state()
-    .model_scene_state
-    .view_insets);
-
-frame_get!(scene_is_allow_overlapped_models, |f| f
-    .model_state()
-    .model_scene_state
-    .allow_overlapped_models);
 
 pub(super) fn scene_set_reset_callback(state: &mut LuaState) -> LuaResult<u32> {
     let frame_val = stack_val(state, 1);

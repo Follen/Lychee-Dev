@@ -14,14 +14,17 @@ pub(super) fn can_change_protected_state(state: &mut LuaState) -> LuaResult<u32>
     Ok(1)
 }
 
-pub(super) fn set_flattens_render_layers(state: &mut LuaState) -> LuaResult<u32> {
+pub(super) fn set_visual_tree_flag(
+    state: &mut LuaState,
+    flag: impl FnOnce(&mut crate::widget::Frame) -> &mut bool,
+) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
-    let flatten = matches!(stack_val(state, 2), Val::Bool(b) if b);
+    let value = strict_bool_arg(state, 2);
     let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut(id)
-        && frame.flattens_render_layers != flatten
+    if let Some(stored) = sim.widgets.get_mut(id).map(flag)
+        && *stored != value
     {
-        frame.flattens_render_layers = flatten;
+        *stored = value;
         sim.widgets.mark_visual_dirty(id);
         sim.widgets.mark_all_visual_dirty();
     }
@@ -34,41 +37,6 @@ frame_set!(
     |f, value| f.motion_scripts_while_disabled = value,
     get_mut
 );
-
-frame_get!(get_motion_scripts_while_disabled, |f| f
-    .motion_scripts_while_disabled);
-
-pub(super) fn set_clips_children(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let clips = matches!(stack_val(state, 2), Val::Bool(b) if b);
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut(id)
-        && frame.clips_children != clips
-    {
-        frame.clips_children = clips;
-        sim.widgets.mark_visual_dirty(id);
-        sim.widgets.mark_all_visual_dirty();
-    }
-    Ok(0)
-}
-
-frame_get!(does_clip_children, |f| f.clips_children);
-
-pub(super) fn get_hit_rect_insets(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let (l, r, t, b) = sim
-        .widgets
-        .get(id)
-        .map(|f| f.hit_rect_insets)
-        .unwrap_or((0.0, 0.0, 0.0, 0.0));
-    drop(sim);
-    state.push(Val::Num(l as f64));
-    state.push(Val::Num(r as f64));
-    state.push(Val::Num(t as f64));
-    state.push(Val::Num(b as f64));
-    Ok(4)
-}
 
 pub(super) fn set_hit_rect_insets(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
@@ -118,74 +86,38 @@ pub(super) fn callback_event_table(
     let Val::Table(frame_ref) = frame else {
         return Ok(None);
     };
-    let callbacks = get_or_create_callbacks_table(state, frame_ref, create)?;
-    let Some(callbacks) = callbacks else {
-        return Ok(None);
-    };
-    Ok(get_or_create_event_table(state, callbacks, event, create))
-}
-
-pub(super) fn get_or_create_callbacks_table(
-    state: &mut LuaState,
-    frame_ref: GcRef<Table>,
-    create: bool,
-) -> LuaResult<Option<GcRef<Table>>> {
-    let callbacks_key = state
+    let key = state
         .gc
         .intern_string_static(FRAME_CALLBACKS_KEY.as_bytes());
-    match state
-        .gc
-        .tables
-        .get(frame_ref)
-        .map(|t| t.get_str(callbacks_key, &state.gc.string_arena))
-        .unwrap_or(Val::Nil)
-    {
-        Val::Table(t) => Ok(Some(t)),
-        _ if create => {
-            let table_ref = state.gc.alloc_table(Table::new());
-            if let Some(ft) = state.gc.tables.get_mut(frame_ref) {
-                let _ = ft.raw_set(
-                    Val::Str(callbacks_key),
-                    Val::Table(table_ref),
-                    &state.gc.string_arena,
-                );
-            }
-            state.gc.barrier_back(frame_ref);
-            Ok(Some(table_ref))
-        }
-        _ => Ok(None),
-    }
+    let Some(callbacks) = callback_subtable(state, frame_ref, key, create) else {
+        return Ok(None);
+    };
+    let key = state.gc.intern_string(event.as_bytes());
+    Ok(callback_subtable(state, callbacks, key, create))
 }
 
-pub(super) fn get_or_create_event_table(
+fn callback_subtable(
     state: &mut LuaState,
-    callbacks: GcRef<Table>,
-    event: &str,
+    parent: GcRef<Table>,
+    key: GcRef<lychee_lua_vm::vm::string::LuaString>,
     create: bool,
 ) -> Option<GcRef<Table>> {
-    let event_key = state.gc.intern_string(event.as_bytes());
-    match state
+    let existing = state
         .gc
         .tables
-        .get(callbacks)
-        .map(|t| t.get_str(event_key, &state.gc.string_arena))
-        .unwrap_or(Val::Nil)
-    {
-        Val::Table(t) => Some(t),
-        _ if create => {
-            let table_ref = state.gc.alloc_table(Table::new());
-            if let Some(ct) = state.gc.tables.get_mut(callbacks) {
-                let _ = ct.raw_set(
-                    Val::Str(event_key),
-                    Val::Table(table_ref),
-                    &state.gc.string_arena,
-                );
-            }
-            state.gc.barrier_back(callbacks);
-            Some(table_ref)
-        }
-        _ => None,
+        .get(parent)
+        .map(|table| table.get_str(key, &state.gc.string_arena));
+    if let Some(Val::Table(child)) = existing {
+        return Some(child);
     }
+    create.then(|| {
+        let child = state.gc.alloc_table(Table::new());
+        if let Some(table) = state.gc.tables.get_mut(parent) {
+            let _ = table.raw_set(Val::Str(key), Val::Table(child), &state.gc.string_arena);
+        }
+        state.gc.barrier_back(parent);
+        child
+    })
 }
 
 pub(super) fn callback_entries(state: &LuaState, event_table: GcRef<Table>) -> Vec<Val> {
@@ -254,9 +186,8 @@ pub(super) fn register_callback(state: &mut LuaState) -> LuaResult<u32> {
         owner => owner,
     };
     if let Some(event_table) = callback_event_table(state, frame_id, &event, true)? {
-        let entries = dedup_entries_by_owner(state, event_table, owner);
+        let mut new_entries = dedup_entries_by_owner(state, event_table, owner);
         let entry_ref = build_callback_entry(state, owner, func, None);
-        let mut new_entries = entries;
         new_entries.push(Val::Table(entry_ref));
         rewrite_callback_entries(state, event_table, &new_entries);
     }
@@ -338,20 +269,13 @@ pub(super) fn add_static_event_method(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-pub(super) fn setup_menu(_state: &mut LuaState) -> LuaResult<u32> {
-    let state = _state;
+pub(super) fn setup_menu(state: &mut LuaState) -> LuaResult<u32> {
     let frame = stack_val(state, 1);
     let Some(id) = extract_frame_id(state, frame) else {
         return Ok(0);
     };
     let fields = get_or_create_frame_fields(state, id);
-    let override_fn = table_get(state, fields, "SetupMenu");
-    if matches!(override_fn, Val::Function(_)) {
-        let arg_count = state.top.saturating_sub(state.base) as i32;
-        let args: Vec<Val> = (1..=arg_count)
-            .map(|index| stack_val(state, index))
-            .collect();
-        let _ = call_function_state(state, override_fn, &args)?;
+    if call_field_override(state, fields, "SetupMenu")? {
         return Ok(0);
     }
     let generator = stack_val(state, 2);
@@ -388,13 +312,7 @@ pub(super) fn set_callback_field_or_delegate(
     value_index: i32,
 ) -> LuaResult<u32> {
     let (_, fields) = frame_fields(state)?;
-    let override_fn = table_get(state, fields, method_name);
-    if matches!(override_fn, Val::Function(_)) {
-        let arg_count = state.top.saturating_sub(state.base) as i32;
-        let args: Vec<Val> = (1..=arg_count)
-            .map(|index| stack_val(state, index))
-            .collect();
-        let _ = call_function_state(state, override_fn, &args)?;
+    if call_field_override(state, fields, method_name)? {
         return Ok(0);
     }
     table_set(state, fields, key, stack_val(state, value_index));
@@ -479,8 +397,6 @@ pub(super) fn val_to_f32(val: Val, default: f32) -> f32 {
 }
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/text_attribute_event/rolesets.rs, GPL-3.0-only).
-
-frame_get!(is_roleset_filtered, |f| f.roleset_filtered);
 
 const ROLELESS: &str = "roleless";
 const SET_ROLESETS_USAGE: &str = "Usage: self:SetRolesets([rolesetsString])";
@@ -580,20 +496,14 @@ pub(super) fn frame_text_scale_value(state: &LuaState, id: u64) -> f64 {
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/text_attribute_event/text/formatting.rs, GPL-3.0-only).
 
-pub(super) fn set_font_height(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let height = match stack_val(state, 2) {
+frame_visual_set!(
+    set_font_height,
+    |state| match stack_val(state, 2) {
         Val::Num(n) => n as f32,
         _ => return Ok(0),
-    };
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
-        frame.font_size = height;
-    }
-    Ok(0)
-}
-
-frame_get!(get_font_height, |f| f.font_size as f64);
+    },
+    |frame, height| frame.font_size = height
+);
 
 pub(super) fn get_or_create_font_object_store(state: &mut LuaState) -> Val {
     registry_table_or_create(state, "__font_objects")
@@ -716,29 +626,6 @@ pub(super) fn set_shadow_color(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-pub(super) fn get_shadow_color(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let (r, g, b, a) = sim
-        .widgets
-        .get(id)
-        .map(|f| {
-            (
-                f.shadow_color.r,
-                f.shadow_color.g,
-                f.shadow_color.b,
-                f.shadow_color.a,
-            )
-        })
-        .unwrap_or((0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32));
-    drop(sim);
-    state.push(Val::Num(r as f64));
-    state.push(Val::Num(g as f64));
-    state.push(Val::Num(b as f64));
-    state.push(Val::Num(a as f64));
-    Ok(4)
-}
-
 pub(super) fn set_shadow_offset(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let x = val_to_f32(stack_val(state, 2), 0.0);
@@ -750,42 +637,20 @@ pub(super) fn set_shadow_offset(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-pub(super) fn get_shadow_offset(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let (x, y) = sim
-        .widgets
-        .get(id)
-        .map(|f| f.shadow_offset)
-        .unwrap_or((0.0_f32, 0.0_f32));
-    drop(sim);
-    state.push(Val::Num(x as f64));
-    state.push(Val::Num(y as f64));
-    Ok(2)
-}
-
 frame_visual_set!(
     set_word_wrap,
     |state| matches!(stack_val(state, 2), Val::Bool(true)),
     |f, value| f.word_wrap = value
 );
 
-frame_get!(get_max_lines, |f| f.max_lines as f64);
-
-pub(super) fn set_max_lines(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let max_lines = match stack_val(state, 2) {
+frame_visual_set!(
+    set_max_lines,
+    |state| match stack_val(state, 2) {
         Val::Num(value) if value >= 0.0 => value as u32,
         _ => 0,
-    };
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
-        frame.max_lines = max_lines;
-    }
-    Ok(0)
-}
-
-frame_get!(get_word_wrap, |f| f.word_wrap);
+    },
+    |frame, max_lines| frame.max_lines = max_lines
+);
 
 pub(super) fn set_scale_animation_mode(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
@@ -807,48 +672,20 @@ pub(super) fn set_scale_animation_mode(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-pub(super) fn get_scale_animation_mode(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let mode = {
-        let sim = borrow_state(state)?;
-        sim.widgets
-            .get(id)
-            .ok_or_else(|| lychee_lua_vm::runtime_error("FontString frame no longer exists"))?
-            .font_string_scale_animation_mode
-    };
-    state.push(Val::Num(mode as f64));
-    Ok(1)
-}
-
-pub(super) fn get_smooth_scaling(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let enabled = borrow_state(state)?
-        .widgets
-        .get(id)
-        .ok_or_else(|| lychee_lua_vm::runtime_error("FontString frame no longer exists"))?
-        .font_string_smooth_scaling;
-    state.push(Val::Bool(enabled));
-    Ok(1)
-}
-
 pub(super) fn get_text_scale(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     state.push(Val::Num(frame_text_scale_value(state, id)));
     Ok(1)
 }
 
-pub(super) fn set_text_scale(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let text_scale = match stack_val(state, 2) {
+frame_visual_set!(
+    set_text_scale,
+    |state| match stack_val(state, 2) {
         Val::Num(value) => value.max(0.0),
         _ => return Ok(0),
-    };
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
-        frame.text_scale = text_scale;
-    }
-    Ok(0)
-}
+    },
+    |frame, text_scale| frame.text_scale = text_scale
+);
 
 pub(super) fn can_word_wrap(state: &mut LuaState) -> LuaResult<u32> {
     let id = readable_font_string(state)?;
@@ -955,13 +792,6 @@ pub(super) fn can_be_accessed_in_context(state: &mut LuaState) -> LuaResult<u32>
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/misc/attribute_stubs.rs, GPL-3.0-only).
 
-pub(super) fn can_change_attribute(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let allowed = can_change_protected_state_for(state, id);
-    state.push(Val::Bool(allowed));
-    Ok(1)
-}
-
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/misc/secret.rs, GPL-3.0-only).
 
 pub(super) fn has_secret_values(state: &mut LuaState) -> LuaResult<u32> {
@@ -981,19 +811,6 @@ pub(super) fn has_secret_values(state: &mut LuaState) -> LuaResult<u32> {
 pub(super) fn is_anchoring_restricted(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let val = { frame_is_anchoring_restricted(&borrow_state(state)?.widgets, id) };
-    state.push(Val::Bool(val));
-    Ok(1)
-}
-
-pub(super) fn is_preventing_secret_values(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let val = {
-        borrow_state(state)?
-            .widgets
-            .get(id)
-            .map(|f| f.prevent_secret_values)
-            .unwrap_or(false)
-    };
     state.push(Val::Bool(val));
     Ok(1)
 }

@@ -3,61 +3,28 @@ use crate::widget::Color;
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/texture/atlas.rs, GPL-3.0-only).
 
-pub(super) fn get_texture_file_id(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    super::secret_origin::require_texture_readable(state, id)?;
-    let file_id = borrow_state(state)?
-        .widgets
-        .get(id)
-        .and_then(|frame| frame.texture_file_data_id);
-    match file_id {
-        Some(file_id) => state.push(Val::Num(file_id as f64)),
-        None => state.push(Val::Nil),
-    }
-    Ok(1)
-}
-
 pub(super) fn get_texture_file_path(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    super::secret_origin::require_texture_readable(state, id)?;
-    let path = borrow_state(state)?
-        .widgets
-        .get(id)
-        .and_then(|frame| frame.texture.clone());
-    match path {
-        Some(path) => {
-            let path_val = create_string(state, &path);
-            state.push(path_val);
-        }
-        None => state.push(Val::Nil),
-    }
-    Ok(1)
+    let path = read_frame_checked(state, secret_origin::require_texture_readable, |f| {
+        f.texture.clone()
+    })?;
+    path.map(|text| create_string(state, &text))
+        .into_stack(state)
 }
 
 pub(super) fn get_atlas(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    super::secret_origin::require_texture_readable(state, id)?;
-    let atlas = borrow_state(state)?
-        .widgets
-        .get(id)
-        .and_then(|frame| frame.atlas.clone());
-    match atlas {
-        Some(atlas) => {
-            let atlas_val = create_string(state, &atlas);
-            state.push(atlas_val);
-        }
-        None => state.push(Val::Nil),
-    }
-    Ok(1)
+    let path = read_frame_checked(state, secret_origin::require_texture_readable, |f| {
+        f.atlas.clone()
+    })?;
+    path.map(|text| create_string(state, &text))
+        .into_stack(state)
 }
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/texture/blocking_loads.rs, GPL-3.0-only).
 
-frame_bool_prop!(
-    blocking_loads_requested,
-    is_blocking_load_requested,
-    set_blocking_loads_requested
-);
+frame_properties! { |state| strict_bool_arg(state, 2);
+    blocking_loads_requested => is_blocking_load_requested, set_blocking_loads_requested;
+    snap_to_pixel_grid => is_snapping_to_pixel_grid, set_snap_to_pixel_grid;
+}
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/texture/color.rs, GPL-3.0-only).
 
@@ -213,30 +180,12 @@ pub(super) fn write_desaturated(
     }
 }
 
-frame_get!(is_desaturated, |f| f.desaturated);
-
 pub(super) fn set_desaturation(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let desaturated = number_arg(state, 2) > 0.0;
     let mut sim = borrow_state_mut(state)?;
     write_desaturated(&mut sim.widgets, id, desaturated);
     Ok(0)
-}
-
-pub(super) fn get_desaturation(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let desaturation = if borrow_state(state)?
-        .widgets
-        .get(id)
-        .map(|frame| frame.desaturated)
-        .unwrap_or(false)
-    {
-        1.0
-    } else {
-        0.0
-    };
-    state.push(Val::Num(desaturation));
-    Ok(1)
 }
 
 pub(super) fn color_from_table(state: &mut LuaState, val: Val) -> crate::widget::Color {
@@ -269,15 +218,10 @@ pub(super) fn f32_from_table_field_or(
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/texture/coords.rs, GPL-3.0-only).
 
 pub(super) fn get_blend_mode(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let mode = borrow_state(state)?
-        .widgets
-        .get(id)
-        .and_then(|frame| frame.alpha_mode.clone())
-        .unwrap_or_else(|| "BLEND".to_string());
-    let mode_val = create_string(state, &mode);
-    state.push(mode_val);
-    Ok(1)
+    let text = read_frame(state, |f| {
+        f.alpha_mode.clone().unwrap_or_else(|| "BLEND".into())
+    })?;
+    create_string(state, &text).into_stack(state)
 }
 
 pub(super) fn apply_rect_tex_coords(frame: &mut crate::widget::Frame, rect: [f32; 4]) {
@@ -363,11 +307,10 @@ frame_prop!(
     |state| number_arg(state, 2) as f32
 );
 
-pub(super) fn set_horiz_tile(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let enabled = strict_bool_arg(state, 2);
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
+frame_visual_set!(
+    set_horiz_tile,
+    |state| strict_bool_arg(state, 2),
+    |frame, enabled| {
         frame.horiz_tile = enabled;
         frame.wrap_h = if enabled {
             crate::scene::TexWrapMode::Repeat
@@ -375,16 +318,12 @@ pub(super) fn set_horiz_tile(state: &mut LuaState) -> LuaResult<u32> {
             crate::scene::TexWrapMode::Clamp
         };
     }
-    Ok(0)
-}
+);
 
-frame_get!(get_horiz_tile, |f| f.horiz_tile);
-
-pub(super) fn set_vert_tile(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let enabled = strict_bool_arg(state, 2);
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
+frame_visual_set!(
+    set_vert_tile,
+    |state| strict_bool_arg(state, 2),
+    |frame, enabled| {
         frame.vert_tile = enabled;
         frame.wrap_v = if enabled {
             crate::scene::TexWrapMode::Repeat
@@ -392,18 +331,13 @@ pub(super) fn set_vert_tile(state: &mut LuaState) -> LuaResult<u32> {
             crate::scene::TexWrapMode::Clamp
         };
     }
-    Ok(0)
-}
-
-frame_get!(get_vert_tile, |f| f.vert_tile);
+);
 
 frame_visual_set!(
     set_texel_snapping_bias,
     |state| widgets_shared::opt_f32(state, 2).unwrap_or(0.0),
     |f, value| f.texel_snapping_bias = value.clamp(0.0, 1.0)
 );
-
-frame_get!(get_texel_snapping_bias, |f| f.texel_snapping_bias as f64);
 
 pub(super) fn set_texture_slice_margins(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
@@ -425,26 +359,14 @@ pub(super) fn get_texture_slice_margins(state: &mut LuaState) -> LuaResult<u32> 
     (left as f64, top as f64, right as f64, bottom as f64).into_stack(state)
 }
 
-frame_get!(get_texture_slice_mode, |f| f.texture_slice_mode as f64);
-
-frame_bool_prop!(
-    snap_to_pixel_grid,
-    is_snapping_to_pixel_grid,
-    set_snap_to_pixel_grid
-);
-
-pub(super) fn set_texture_slice_mode(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let mode = match stack_val(state, 2) {
+frame_visual_set!(
+    set_texture_slice_mode,
+    |state| match stack_val(state, 2) {
         Val::Num(n) => n as i32,
         _ => 0,
-    };
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id) {
-        frame.texture_slice_mode = mode;
-    }
-    Ok(0)
-}
+    },
+    |frame, mode| frame.texture_slice_mode = mode
+);
 
 pub(super) fn clear_texture_slice(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
@@ -681,18 +603,6 @@ pub(super) fn set_shadow_offset(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-pub(super) fn get_shadow_offset(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let (x, y) = sim
-        .widgets
-        .get(id)
-        .map(|frame| frame.shadow_offset)
-        .unwrap_or((0.0, 0.0));
-    drop(sim);
-    (x as f64, y as f64).into_stack(state)
-}
-
 pub(super) fn set_shadow_color(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let r = widgets_shared::opt_f32(state, 2).unwrap_or(0.0);
@@ -704,24 +614,6 @@ pub(super) fn set_shadow_color(state: &mut LuaState) -> LuaResult<u32> {
         frame.shadow_color = Color::new(r, g, b, a);
     }
     Ok(0)
-}
-
-pub(super) fn get_shadow_color(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let color = sim
-        .widgets
-        .get(id)
-        .map(|frame| frame.shadow_color)
-        .unwrap_or_else(|| Color::new(0.0, 0.0, 0.0, 1.0));
-    drop(sim);
-    (
-        color.r as f64,
-        color.g as f64,
-        color.b as f64,
-        color.a as f64,
-    )
-        .into_stack(state)
 }
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/texture/radial.rs, GPL-3.0-only).
@@ -837,8 +729,6 @@ frame_visual_set!(
     |f, value| f.rotation = value
 );
 
-frame_get!(get_rotation, |f| f.rotation as f64);
-
 pub(super) fn set_gradient(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let orientation =
@@ -862,13 +752,7 @@ pub(super) fn set_gradient(state: &mut LuaState) -> LuaResult<u32> {
 pub(super) fn set_visuals(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let fields = get_or_create_frame_fields(state, id);
-    let override_fn = table_get(state, fields, "SetVisuals");
-    if matches!(override_fn, Val::Function(_)) {
-        let arg_count = state.top.saturating_sub(state.base) as i32;
-        let args: Vec<Val> = (1..=arg_count)
-            .map(|index| stack_val(state, index))
-            .collect();
-        let _ = call_function_state(state, override_fn, &args)?;
+    if call_field_override(state, fields, "SetVisuals")? {
         return Ok(0);
     }
     let visual_args = create_table(state);
@@ -991,20 +875,8 @@ pub(super) fn clear_button_texture(state: &mut LuaState, parent_key: &str) -> Lu
     Ok(0)
 }
 
-frame_visual_set!(
-    set_left_texture,
-    |state| super::hierarchy_anchors::opt_string(state, 2),
-    |f, value| f.left_texture = value
-);
-
-frame_visual_set!(
-    set_middle_texture,
-    |state| super::hierarchy_anchors::opt_string(state, 2),
-    |f, value| f.middle_texture = value
-);
-
-frame_visual_set!(
-    set_right_texture,
-    |state| super::hierarchy_anchors::opt_string(state, 2),
-    |f, value| f.right_texture = value
-);
+frame_writes! { get_mut_visual, |state| super::hierarchy_anchors::opt_string(state, 2);
+    set_left_texture => left_texture;
+    set_middle_texture => middle_texture;
+    set_right_texture => right_texture;
+}

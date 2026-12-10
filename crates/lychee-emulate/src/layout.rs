@@ -801,13 +801,10 @@ fn anchorless_rect(
 }
 
 fn is_statusbar_bar_child(registry: &WidgetRegistry, frame: &crate::widget::Frame) -> bool {
-    let Some(parent_id) = frame.parent_id else {
-        return false;
-    };
-    let Some(parent) = registry.get(parent_id) else {
-        return false;
-    };
-    parent.statusbar_bar_id == Some(frame.id)
+    frame
+        .parent_id
+        .and_then(|id| registry.get(id))
+        .is_some_and(|parent| parent.statusbar_bar_id == Some(frame.id))
 }
 
 fn apply_frame_layout_adjustments(

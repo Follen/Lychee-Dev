@@ -1,15 +1,32 @@
 // Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-xml/src/lib.rs, GPL-3.0-only).
 //! XML parsing for WoW UI definition files.
 
+// Optional XML fields share the same omission rule. Extra serde options stay
+// alongside the field; trailing fields use ordinary Rust declarations.
+macro_rules! xml_options {
+    ($(#[$attr:meta])* pub struct $name:ident {
+        $($(#[$doc:meta])* $field:ident: $ty:ty => $key:literal $(, $option:meta)*;)*
+        $(@fields { $($rest:tt)* })?
+    }) => {
+        $(#[$attr])*
+        pub struct $name {
+            $($(#[$doc])* #[serde(rename = $key, skip_serializing_if = "Option::is_none" $(, $option)*)]
+            pub $field: Option<$ty>,)*
+            $($($rest)*)?
+        }
+    };
+}
+
 mod animation_templates;
 mod parse;
 mod profile_templates;
 mod template;
+#[macro_use]
+mod types_frame_data;
 mod types;
 mod types_animation;
 mod types_elements;
 mod types_fonts;
-mod types_frame_data;
 mod types_support;
 
 // Re-export all public types and functions
