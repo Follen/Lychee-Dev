@@ -24,7 +24,8 @@ pub(crate) enum SubmissionClaim {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SubmissionEvidence {
     Baseline(Vec<String>),
-    DdShare {
+    #[serde(alias = "dd_share")]
+    Resolved {
         baseline: Option<Vec<String>>,
         evidence: String,
     },
@@ -141,7 +142,7 @@ impl Journal {
     ) -> Result<(), PublishError> {
         if let Some(
             SubmissionEvidence::Baseline(ids)
-            | SubmissionEvidence::DdShare {
+            | SubmissionEvidence::Resolved {
                 baseline: Some(ids),
                 ..
             },

@@ -529,7 +529,7 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
             ))) => {
                 operation.backup_components = Some(components);
             }
-            Some(SubmissionClaim::WithEvidence(SubmissionEvidence::DdShare {
+            Some(SubmissionClaim::WithEvidence(SubmissionEvidence::Resolved {
                 baseline,
                 evidence,
             })) => {

@@ -747,29 +747,7 @@ pub(super) fn literal_value(key: &str, value: &Value) -> Option<Value> {
     }
 }
 
-pub(super) fn resolved_evidence(
-    planned: Option<&str>,
-    fields: &Fields,
-) -> Result<String, PublishError> {
-    let mut saved: Value =
-        serde_json::from_str(planned.ok_or_else(|| input("missing DD share evidence"))?)
-            .map_err(|_| input("invalid DD share evidence"))?;
-    let mut literal = Fields::new();
-    for k in saved["fields"]
-        .as_array()
-        .ok_or_else(|| input("missing DD share literal fields"))?
-    {
-        let name = k
-            .as_str()
-            .ok_or_else(|| input("invalid DD share evidence field"))?;
-        let value = fields
-            .get(name)
-            .and_then(|v| literal_value(name, v))
-            .ok_or_else(|| input(&format!("missing DD share field {name}")))?;
-        literal.insert(name.into(), value);
-    }
-    super::normalize_text_fields(&mut literal);
-    saved["hash"] = json!(http::fingerprint(&Value::Object(literal)));
+pub(super) fn resolved_selections(fields: &Fields) -> Result<Fields, PublishError> {
     let wire = Value::Object(fields.clone());
     let mut selections = Fields::new();
     for group in SHARE_GROUPS.into_iter().chain(["wtf", "retail_ui_config"]) {
@@ -777,8 +755,22 @@ pub(super) fn resolved_evidence(
             .ok_or_else(|| input(&format!("invalid DD {group} evidence")))?;
         selections.insert(group.into(), projection);
     }
-    saved["selections"] = Value::Object(selections);
-    Ok(saved.to_string())
+    Ok(selections)
+}
+
+#[cfg(test)]
+pub(super) fn resolved_evidence(
+    planned: Option<&str>,
+    fields: &Fields,
+) -> Result<String, PublishError> {
+    super::resolve_submission_evidence(
+        crate::Resource::Share,
+        crate::Action::Update,
+        planned,
+        fields,
+        &[],
+        true,
+    )
 }
 
 pub(super) fn selection_diff(saved: &Value, actual: &Value) -> Vec<String> {
