@@ -4,6 +4,10 @@ use std::{error, fmt, io};
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// The operation exceeded its overall deadline.
+    Timeout(&'static str),
+    /// A provider response or cache entry violated its contract.
+    Protocol(String),
     Invalid(&'static str),
     Unsupported(&'static str),
     Limit(&'static str),
@@ -15,7 +19,10 @@ pub enum Error {
     Arrow(arrow::error::ArrowError),
     Image(image::ImageError),
     Output(lychee_core::PathSafetyError),
-    Sql { message: String, hints: Vec<String> },
+    Sql {
+        message: String,
+        hints: Vec<String>,
+    },
 }
 
 /// Result of a data operation.
@@ -24,6 +31,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Timeout(what) => write!(f, "{what} timed out"),
+            Self::Protocol(message) => f.write_str(message),
             Self::Invalid(what) => write!(f, "invalid {what}"),
             Self::Unsupported(what) => write!(f, "unsupported {what}"),
             Self::Limit(what) => write!(f, "{what} limit exceeded"),

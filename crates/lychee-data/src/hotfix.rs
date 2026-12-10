@@ -1,7 +1,7 @@
 //! DBCache parsing, provider adapters, and ordered effective-row overlays.
 
 use crate::binary::{Cursor, cstr, sign_extend, u32};
-use crate::dbd::{Definition, Kind, signed_id};
+use crate::dbd::{Definition, Field, Kind, signed_id};
 use crate::{Error, Result};
 use bytes::Bytes;
 use schemars::JsonSchema;
@@ -611,6 +611,121 @@ impl RowLayout {
 /// Decode an XFTH payload using sequential DBD field order, including relation fields.
 pub fn decode_fields(bytes: &[u8], id: u32, schema: &Definition) -> Result<Fields> {
     RowLayout::new(schema)?.decode(bytes, id)
+}
+
+/// Name and type one Wago payload without collapsing its provider record.
+pub fn decode_wago_fields(raw: &Value, record_id: u32, schema: &Definition) -> Result<Fields> {
+    schema.validate()?;
+    let parsed = raw
+        .as_str()
+        .map(serde_json::from_str::<Value>)
+        .transpose()?;
+    let mut fields = Fields::new();
+    let mut insert = |field: &Field, cell: &Value| -> Result<()> {
+        let value = if field.identity {
+            let expected = wago_identity(field, record_id)?;
+            let input = wago_integer(cell).ok_or(Error::Invalid("Wago identity"))?;
+            if input != i128::from(record_id) && Some(input) != wago_integer(&expected) {
+                return Err(Error::Invalid("Wago identity mismatch"));
+            }
+            expected
+        } else if cell.is_null() {
+            Value::Null
+        } else if let Some(count) = field.elements {
+            let cells = cell
+                .as_array()
+                .filter(|v| v.len() == count)
+                .ok_or(Error::Invalid("Wago field array"))?;
+            Value::Array(
+                cells
+                    .iter()
+                    .map(|item| wago_scalar(field, item))
+                    .collect::<Result<_>>()?,
+            )
+        } else {
+            wago_scalar(field, cell)?
+        };
+        if fields.insert(field.name.clone(), value).is_some() {
+            return Err(Error::Invalid("duplicate Wago field"));
+        }
+        Ok(())
+    };
+    match parsed.as_ref().unwrap_or(raw) {
+        Value::Object(map) => {
+            for (key, cell) in map {
+                if let Some(i) = schema.column(key) {
+                    insert(&schema.fields[i], cell)?;
+                }
+            }
+        }
+        Value::Array(cells) => {
+            let full = cells.len() == schema.fields.len();
+            let columns = schema
+                .fields
+                .iter()
+                .filter(|f| full || f.inline || !f.identity);
+            if columns.clone().count() != cells.len() {
+                return Err(Error::Invalid("Wago positional row"));
+            }
+            for (field, cell) in columns.zip(cells) {
+                insert(field, cell)?;
+            }
+        }
+        _ => return Err(Error::Invalid("Wago payload")),
+    }
+    if let Some(field) = schema.identity().map(|i| &schema.fields[i])
+        && !fields.contains_key(&field.name)
+    {
+        fields.insert(field.name.clone(), wago_identity(field, record_id)?);
+    }
+    Ok(fields)
+}
+
+fn wago_integer(cell: &Value) -> Option<i128> {
+    cell.as_i64()
+        .map(i128::from)
+        .or_else(|| cell.as_u64().map(i128::from))
+        .or_else(|| cell.as_str()?.parse().ok())
+}
+
+fn wago_identity(field: &Field, id: u32) -> Result<Value> {
+    if (field.inline || field.kind == Kind::Uint) && u128::from(id) >= 1_u128 << field.bits {
+        return Err(Error::Invalid("Wago identity width"));
+    }
+    Ok(if field.kind == Kind::Int {
+        Value::from(field.signed_id(id.into())?)
+    } else {
+        Value::from(id)
+    })
+}
+
+fn wago_scalar(field: &Field, cell: &Value) -> Result<Value> {
+    if cell.is_null() {
+        return Ok(Value::Null);
+    }
+    match field.kind {
+        Kind::Int | Kind::Uint => {
+            let n = wago_integer(cell).ok_or(Error::Invalid("Wago integer"))?;
+            if field.kind == Kind::Int {
+                let half = 1_i128 << (field.bits - 1);
+                if (-half..half).contains(&n) {
+                    return Ok(Value::from(n as i64));
+                }
+            } else if (0..1_i128 << field.bits).contains(&n) {
+                return Ok(Value::from(n as u64));
+            }
+            Err(Error::Invalid("Wago integer width"))
+        }
+        Kind::Float => cell
+            .as_f64()
+            .or_else(|| cell.as_str()?.parse::<f64>().ok())
+            .map(Value::from)
+            .ok_or(Error::Invalid("Wago float")),
+        Kind::String | Kind::Locstring => cell
+            .as_str()
+            .map(Value::from)
+            .ok_or(Error::Invalid("Wago string")),
+    }
 }
 
 /// Import an Inertia JSON hotfix page or its records array for one DBD table.
