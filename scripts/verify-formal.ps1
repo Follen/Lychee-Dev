@@ -645,7 +645,7 @@ try {
             @{
                 Name = "EmulateSession"
                 Desc = "failed hot reload bumps generation"
-                Find = "HotReloadFail ==`n    /\ UNCHANGED vars"
+                Find = "HotReloadFail ==`n    /\ UNCHANGED protocol"
                 Repl = "HotReloadFail ==`n    /\ generation < MaxGen`n    /\ generation' = generation + 1`n    /\ reloadFailedBumpedGen' = TRUE`n    /\ UNCHANGED <<hostId, revision, reqState, reqPayload, reqExpectedRev, commitCount, ackedWithoutCommit, staleApplyCommitted, pngRev, manifestRev, manifestPngMatch>>"
                 Expect = "HotReloadAtomicSwap"
             },
@@ -662,6 +662,27 @@ try {
                 Find = "WriteScreenshotPng ==`n    /\ revision > 0`n    /\ pngRev' = revision`n    /\ manifestRev' = 0`n    /\ UNCHANGED <<hostId, generation, revision, reqState, reqPayload, reqExpectedRev, commitCount,`n                   ackedWithoutCommit, staleApplyCommitted, reloadFailedBumpedGen,`n                   manifestPngMatch>>"
                 Repl = "WriteScreenshotPng ==`n    /\ revision > 0`n    /\ pngRev' = revision`n    /\ UNCHANGED <<hostId, generation, revision, reqState, reqPayload, reqExpectedRev, commitCount,`n                   ackedWithoutCommit, staleApplyCommitted, reloadFailedBumpedGen,`n                   manifestRev, manifestPngMatch>>"
                 Expect = "ScreenshotManifestNeverTorn"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "publish candidate XML and widget stores during failed reload"
+                Find = "/\ activeStores' = activeStores"
+                Repl = "/\ activeStores' = Owners(candidate)"
+                Expect = "FailedReloadZeroLeakage"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "publish a read-only cache miss"
+                Find = 'IF ~hit /\ policy = "ReadWrite"'
+                Repl = 'IF ~hit /\ policy # "Disabled"'
+                Expect = "ReadOnlyRunZeroDiskWrites"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "mark a failed on-demand execution as loaded"
+                Find = "lodLoaded' = ok"
+                Repl = "lodLoaded' = TRUE"
+                Expect = "FailedLodNeverMarkedLoaded"
             }
         )
 

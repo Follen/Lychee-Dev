@@ -407,6 +407,22 @@ fn blp2_gpu_preserves_bc_blocks_and_partial_tail_mips() {
 }
 
 #[test]
+fn blp2_uploads_one_stored_image_when_all_mips_alias_the_base() {
+    // Some addon exporters repeat the full BC3 image in every directory slot.
+    let mut raw = blp(2, 8, 7, &[0x66; 1024]);
+    set32(&mut raw, 12, 32);
+    set32(&mut raw, 16, 32);
+    for level in 1..6 {
+        set32(&mut raw, 20 + 4 * level, 148);
+        set32(&mut raw, 84 + 4 * level, 1024);
+    }
+    let gpu = asset::extract_blp2_gpu_payload(&raw).unwrap();
+    assert_eq!(gpu.mips.len(), 1);
+    assert_eq!(gpu.mips[0].bytes, raw[148..]);
+    assert_eq!(asset::inspect_blp2_header(&raw).unwrap().mip_count, Some(1));
+}
+
+#[test]
 fn blp2_gpu_rejects_invalid_dimensions_directory_and_late_mip_lengths() {
     let base = blp(2, 0, 0, &[0; 8]);
     for end in 0..base.len() {

@@ -15,6 +15,9 @@ EXTENDS Naturals
 \*      handles cannot mutate a newer generation.
 \*   6. ScreenshotManifestNeverTorn: published manifest always points to a committed PNG
 \*      at the matching revision.
+\*   7. FailedReloadZeroLeakage: the candidate cannot publish its stores on failure.
+\*   8. ReadOnlyRunZeroDiskWrites: read-only and disabled cache lookups never publish.
+\*   9. FailedLodNeverMarkedLoaded: failed file execution keeps the addon unloaded.
 
 CONSTANTS MaxRev, MaxGen
 ReqIds == {"r1", "r2"}
@@ -36,14 +39,27 @@ VARIABLES
     manifestRev,     \* 0 = none, 1..MaxRev = revision referenced by published manifest
     manifestPngMatch \* BOOLEAN: published manifest matched committed PNG at publish time
 
-vars == <<
+protocol == <<
     hostId, generation, revision,
     reqState, reqPayload, reqExpectedRev, commitCount,
     ackedWithoutCommit, staleApplyCommitted, reloadFailedBumpedGen,
     pngRev, manifestRev, manifestPngMatch
 >>
 
+VARIABLES candidate, activeStores, committedGen, readOnlyDiskWrites,
+          lodPhase, lodLoaded, lodSucceeded, committedPayload
+lod == <<lodPhase, lodLoaded, lodSucceeded>>
+stores == <<candidate, activeStores, committedGen>>
+vars == <<protocol, stores, readOnlyDiskWrites, lod, committedPayload>>
+Owners(g) == [templates |-> g, widgets |-> g]
+
 TypeOK ==
+    /\ candidate \in 0..MaxGen
+    /\ activeStores \in [templates : 1..MaxGen, widgets : 1..MaxGen]
+    /\ committedGen \in 1..MaxGen
+    /\ readOnlyDiskWrites \in 0..1
+    /\ lodPhase \in {"available", "loading", "finished"} /\ lodLoaded \in BOOLEAN /\ lodSucceeded \in BOOLEAN
+    /\ committedPayload \in [ReqIds -> Payloads \cup {"none"}]
     /\ hostId \in HostIds
     /\ generation \in 1..MaxGen
     /\ revision \in 0..MaxRev
@@ -59,6 +75,10 @@ TypeOK ==
     /\ manifestPngMatch \in BOOLEAN
 
 Init ==
+    /\ candidate = 0 /\ activeStores = Owners(1) /\ committedGen = 1
+    /\ readOnlyDiskWrites = 0
+    /\ lodPhase = "available" /\ lodLoaded = FALSE /\ lodSucceeded = FALSE
+    /\ committedPayload = [r \in ReqIds |-> "none"]
     /\ hostId = "h1"
     /\ generation = 1
     /\ revision = 0
@@ -125,7 +145,7 @@ RetrySamePayload(r, p) ==
 RetryConflictingPayload(r, p) ==
     /\ reqState[r] \in {"intent", "committed", "acked"}
     /\ p # reqPayload[r]
-    /\ UNCHANGED vars
+    /\ UNCHANGED protocol
 
 \* Atomic Lua/XML hot reload succeeds: new VM preloaded cleanly, generation bumps atomically.
 HotReloadSucceed ==
@@ -137,7 +157,7 @@ HotReloadSucceed ==
 
 \* Failed Lua/XML hot reload keeps prior VM and generation completely intact.
 HotReloadFail ==
-    /\ UNCHANGED vars
+    /\ UNCHANGED protocol
 
 \* Host restart rotates (pid, creation_time) identity token; stale callers must re-bind.
 HostRestart ==
@@ -164,21 +184,79 @@ PublishScreenshotManifest ==
     /\ UNCHANGED <<hostId, generation, revision, reqState, reqPayload, reqExpectedRev, commitCount,
                    ackedWithoutCommit, staleApplyCommitted, reloadFailedBumpedGen, pngRev>>
 
-Next ==
+\* A candidate's XML and frame registry share a fresh VM owner. The active
+\* stores remain usable until build_reload_candidate returns successfully.
+BuildCandidate ==
+    /\ candidate = 0 /\ generation < MaxGen
+    /\ candidate' = generation + 1
+    /\ UNCHANGED <<protocol, activeStores, committedGen>>
+
+CommitCandidate ==
+    /\ candidate # 0 /\ HotReloadSucceed
+    /\ activeStores' = Owners(candidate) /\ committedGen' = candidate
+    /\ candidate' = 0
+
+DiscardCandidate ==
+    /\ candidate # 0 /\ HotReloadFail
+    /\ activeStores' = activeStores
+    /\ candidate' = 0 /\ UNCHANGED committedGen
+
+\* An unbound/disabled run compiles in memory. A read-only lookup may
+\* hit or miss a prepared catalog. Only a writer may publish on a miss.
+RunLookup(policy, hit) ==
+    readOnlyDiskWrites' = IF ~hit /\ policy = "ReadWrite" THEN 1 ELSE readOnlyDiskWrites
+
+\* A nested LoadAddOn sees the in-progress entry. Only completion of the
+\* outer execution can move that entry to the loaded set.
+BeginLod ==
+    /\ lodPhase = "available" /\ lodPhase' = "loading"
+    /\ UNCHANGED <<lodLoaded, lodSucceeded>>
+ReenterLod == lodPhase = "loading" /\ UNCHANGED lod
+FinishLod(ok) ==
+    /\ lodPhase = "loading" /\ lodPhase' = "finished"
+    /\ lodSucceeded' = ok
+    /\ lodLoaded' = ok
+
+JournalStep ==
     \/ \E r \in ReqIds, p \in Payloads, rev \in 0..MaxRev : RecordIntent(r, p, rev)
-    \/ \E r \in ReqIds, h \in HostIds, g \in 1..MaxGen : CommitRequest(r, h, g)
     \/ \E r \in ReqIds, g \in 1..MaxGen : RejectStaleRequest(r, g)
     \/ \E r \in ReqIds : AckCommitted(r)
-    \/ \E r \in ReqIds, p \in Payloads : RetrySamePayload(r, p) \/ RetryConflictingPayload(r, p)
-    \/ HotReloadSucceed
-    \/ HotReloadFail
+    \/ \E r \in ReqIds, p \in Payloads : RetrySamePayload(r, p)
     \/ HostRestart
     \/ WriteScreenshotPng
     \/ PublishScreenshotManifest
 
+Next ==
+    \/ /\ JournalStep
+       /\ UNCHANGED <<stores, lod, readOnlyDiskWrites, committedPayload>>
+    \/ /\ \E r \in ReqIds, h \in HostIds, g \in 1..MaxGen :
+              /\ CommitRequest(r, h, g)
+              /\ committedPayload' = [committedPayload EXCEPT ![r] = reqPayload[r]]
+       /\ UNCHANGED <<stores, lod, readOnlyDiskWrites>>
+    \/ /\ \E r \in ReqIds, p \in Payloads :
+              /\ RetryConflictingPayload(r, p)
+              /\ committedPayload' = committedPayload
+       /\ UNCHANGED <<stores, lod, readOnlyDiskWrites>>
+    \/ /\ BuildCandidate \/ CommitCandidate \/ DiscardCandidate
+       /\ UNCHANGED <<lod, readOnlyDiskWrites, committedPayload>>
+    \/ /\ \E policy \in {"Disabled", "ReadOnly"}, hit \in BOOLEAN : RunLookup(policy, hit)
+       /\ UNCHANGED <<protocol, stores, lod, committedPayload>>
+    \/ /\ BeginLod \/ ReenterLod \/ (\E ok \in BOOLEAN : FinishLod(ok))
+       /\ UNCHANGED <<protocol, stores, readOnlyDiskWrites, committedPayload>>
+
 Spec == Init /\ [][Next]_vars
 
 \* --- Safety Invariants ---
+
+NoConflictingPayloadCommit ==
+    \A r \in ReqIds : committedPayload[r] # "none" => committedPayload[r] = reqPayload[r]
+
+FailedReloadZeroLeakage ==
+    generation = committedGen /\ activeStores = Owners(committedGen)
+
+ReadOnlyRunZeroDiskWrites == readOnlyDiskWrites = 0
+
+FailedLodNeverMarkedLoaded == lodLoaded => lodSucceeded
 
 AtMostOnceCommit ==
     \A r \in ReqIds : commitCount[r] <= 1

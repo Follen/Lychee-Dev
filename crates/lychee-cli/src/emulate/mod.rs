@@ -202,8 +202,9 @@ struct RunInput {
     #[arg(long,value_enum,default_value_t=BlizzardUi::Full)]
     #[serde(default)]
     blizzard_ui: BlizzardUi,
-    /// Addon directory or `.toc` file to load (repeatable).
-    #[arg(long = "addon", required = true)]
+    /// Addon directory or `.toc` file to load (repeatable). Omit to run the Base UI alone.
+    #[arg(long = "addon")]
+    #[serde(default)]
     addons: Vec<PathBuf>,
     /// Optional explicit `.toc` manifest for the first addon.
     #[arg(long)]
@@ -1819,6 +1820,9 @@ fn session_text_measurer(
 fn build_session_from_args(
     args: SessionBootArgs<'_>,
 ) -> Result<(EmulateSession, Arc<source::SnapshotSourceLayer>)> {
+    if args.toc.is_some() && args.addons.is_empty() {
+        return Err(CliError::args("--toc requires --addon"));
+    }
     let (viewport_width, viewport_height) = parse_viewport(args.viewport_str)?;
     if !(0.25..=4.0).contains(&args.ui_scale) {
         return Err(CliError::args("--ui-scale must be between 0.25 and 4.0"));

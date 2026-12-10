@@ -1,62 +1,66 @@
 ---
 name: verify-emulate-formal
-description: Formally model-check Lychee Dev emulate session idempotency, revision CAS, hot-reload VM generation swap, atomic screenshot manifest publication, and emulate cache/state GC isolation using TLC. Use whenever editing emulate IPC, session journal, hot-reload, screenshot output, or cache scope code.
+description: Model-check Lychee Dev emulate journal retries, atomic reloads, read-only runs, re-entrant addon loading, screenshot publication and cache cleanup. Use when changing these paths or their CLI verification.
 ---
 
-# Verify Emulate Formal Invariants
+# Verify emulate state transitions
 
-This skill checks the TLA+ models that guard Lychee Dev's `emulate` stateful host and cache boundaries. Every check runs in TLC and includes negative mutations that prove each invariant actually fails on broken transitions.
-
-## Why TLC (TLA+)
-
-The highest-cost bugs in `emulate` are ordering and crash-recovery races across IPC retries, concurrent hot-reload failures, torn screenshot/manifest reads, and cache cleanup touching durable session state. Exhaustive bounded state-space exploration in TLA+ checks every interleaving directly with the repository's existing `tla2tools.jar` runner (`scripts/verify-formal.ps1`).
-
-## Properties and Harms Guarded
-
-1. **`EmulateSession` (`formal/EmulateSession.tla`, `formal/EmulateSession.cfg`)**
-   - `AtMostOnceCommit`: Retrying an already committed `request_id` never executes a second state mutation (prevents double clicks, double `step`, or duplicate `A_Admin` actions).
-   - `NoAckWithoutCommit`: The host never acknowledges a request before its journal commit lands (prevents lost writes after crash).
-   - `StaleRevisionRejected`: A request whose `if_revision` does not match the current committed revision is rejected as a conflict (prevents lost updates between GUI panel and CLI `apply`).
-   - `HotReloadAtomicSwap`: A failed Lua/XML hot reload keeps the prior VM generation intact; old-generation handles cannot mutate a newer generation.
-   - `ScreenshotManifestNeverTorn`: Any pre-existing manifest at a reused output path is removed before PNG replacement, and a published manifest always references committed PNG bytes at the exact same revision (`manifestRev > 0 => pngRev = manifestRev`).
-2. **`CacheLifecycleGC` (`formal/CacheLifecycleGC.tla`, `formal/CacheLifecycleGC.cfg`)**
-   - `StateNeverTouched`: `cache clean --scope emulate` and `cache clean --scope all` clear `cache/emulate` and never modify or delete durable `state/emulate` journals or SavedVariables.
-   - `CleanAllClearsManagedCache`: `cache clean --scope all` clears every managed cache class including `emulate_cache`.
-
-## Bounds and Scope (Honest Limits)
-
-- `EmulateSession.cfg` exhaustively checks `MaxRev = 2`, `MaxGen = 2`, 2 request IDs (`r1`, `r2`), 2 payloads (`pA`, `pB`), and 2 host identity tokens (`h1`, `h2`) (20,281 states generated, 2,564 distinct states).
-- `CacheLifecycleGC.cfg` exhaustively checks `MaxReaders = 2` across snapshots, shared CDN blobs, `dbd`, `emulate_cache`, `validation_exports`, and `state/{live/hash,publish,emulate}` (157,265 states generated, 30,440 distinct states).
-- Passing TLC proves the modeled state machine invariants hold within these bounds; it does not prove OS filesystem atomicity bugs, D3D11 driver bugs, or WoW client C++ behavior.
-
-## Code Coverage Map
-
-Check this skill whenever any of the following files change:
-
-- `crates/lychee-emulate-win/src/ipc/` (Named Pipe framing, `(pid, creation_time)` verification, `SessionJournal` idempotency and `if_revision` CAS)
-- `crates/lychee-emulate/src/session.rs` (monotonic `revision`, atomic `generation` swap on reload)
-- `crates/lychee-cli/src/emulate.rs` (`apply`, `screenshot` PNG-before-manifest `replace_output`, `start`/`stop`)
-- `crates/lychee-cli/src/cache.rs` (`Scope::Emulate` and `Scope::All` cleanup)
-- `crates/lychee-core/src/path.rs` (`default_emulate_cache_dir`, `default_emulate_state_dir`, `ensure_disjoint_roots`)
-
-Last verified sync commit: `8227a119` (advance this SHA only after confirming the models still describe the code at a new commit).
-
-## How to Run
-
-Ensure Java (`java` on `PATH`, e.g., JDK 17/21) and `%LOCALAPPDATA%\lycheedev\tools\tla2tools.jar` are available, then run:
+Run from the worktree root with JDK 21 on PATH and TLC 2.19 (`tla2tools.jar` in `%LOCALAPPDATA%\lycheedev\tools`, or supply `-TlaJar`).
 
 ```powershell
 pwsh -NoProfile -File scripts/verify-formal.ps1
 ```
 
-Expected result: all 14 TLA+ specifications pass and all 84 negative mutation proofs (`#1`–`#84`, including `#78` for `CacheLifecycleGC` `delete_emulate` and `#79`–`#84` for `EmulateSession`) report `[MUT-RED OK]`.
+Expect 14 clean models and 87 named negative proofs (#1–#87). The runner mutates scratch copies and requires the expected TLC exit and property name. Use the pstack [/statechart](../statechart/SKILL.md) skill to read every result. It explains a violation as a shortest path and can diagram bounded state transitions. Pair TLC with [verify-emulate](../verify-emulate/SKILL.md) for release CLI, filesystem, input and renderer evidence.
 
-## Reading Results with `/statechart`
+## EmulateSession
 
-After running TLC, read every result with the pstack `/statechart` skill. When an invariant fails, `/statechart` renders the shortest counterexample trace in plain words so you can tell a real code bug from a modeling mismatch. When all checks pass, `/statechart` draws the state transition diagram for review.
+| Property | User-visible guarantee |
+| --- | --- |
+| AtMostOnceCommit | A repeated request ID cannot run the action twice. |
+| NoConflictingPayloadCommit | A request ID that already has an intent can commit only its original payload. |
+| NoAckWithoutCommit | A client receiving an acknowledgement can rely on a committed request. |
+| StaleRevisionRejected | An apply based on an old journal revision cannot overwrite another change. |
+| HotReloadAtomicSwap | A rejected reload keeps the current generation. Host and generation checks guard model commits. |
+| ScreenshotManifestNeverTorn | While a PNG path is being reused the old manifest is invalidated. Every published manifest refers to a matching PNG revision. |
+| FailedReloadZeroLeakage | Candidate XML templates and widgets remain private until a successful swap. Discarding a candidate preserves the active owners and generation. |
+| ReadOnlyRunZeroDiskWrites | Both a disabled cache and a read-only cache miss leave the run's write count at zero. |
+| FailedLodNeverMarkedLoaded | A nested load may see an addon in progress. Only a successful outer load publishes it as loaded. |
 
-## Updating the Verification
+`formal/EmulateSession.cfg` checks types and all nine properties over two request IDs, payloads, host identities and generations, revisions 0–2, one candidate VM, one on-demand addon and hit/miss cache lookups. Store owners represent the XML template table and widget registry. The committed-generation reference advances only when the candidate is installed. For `12ef179b` plus these verification changes TLC generated **190,909** states, found **15,384** distinct states and emptied its queue.
 
-1. If a real code bug is caught, keep the finding and fix the code — never weaken an invariant to force green.
-2. If an intentional protocol change alters states or transitions, update `formal/EmulateSession.tla` (or `formal/CacheLifecycleGC.tla`), update matching mutations in `scripts/verify-formal.ps1`, rerun `scripts/verify-formal.ps1`, and advance the sync commit above only after confirming the model matches the new code.
-3. For periodic drift audits across commits, use `/maintain-formal-verification-skill`.
+Mutations #79–#84 cover double commit, early ACK, stale revision, failed generation swap and two publication orderings. #85 publishes the discarded candidate's stores. #86 writes a read-only miss. #87 marks an unsuccessful load complete. The original-payload check also runs in the release slice via a conflicting retry.
+
+## CacheLifecycleGC
+
+| Property | Guarantee |
+| --- | --- |
+| StateNeverTouched | Cache deletion preserves durable live, publish and emulate state. |
+| NoLiveRootDeleted | Pruning preserves the reachable objects present at lock acquisition. |
+| NoConcurrentDeleteWhileReading | Destructive phases hold the cache lock and exclude active readers. |
+| GcErrorAbortsDelete | Scanning and scan failure preserve the pre-prune disk image. |
+| CleanRetiresRoots | Remaining registry roots refer to objects still present. |
+| ScanChecksDisk | Each reachable object exists when sweeping starts. |
+| PreCutoverNeverSweeps | A missing or unknown registry blocks pruning. |
+| CleanAllClearsManagedCache | Successful clean-all removes every managed cache class. |
+| UnrelatedCleanNeverFabricatesRegistry | Cleaning DBDs cannot create a previously unknown registry. |
+
+`formal/CacheLifecycleGC.cfg` checks these properties and types with up to two readers and the finite object and state paths listed in the model. TLC generated **157,265** states and found **30,440** distinct states. #78 deletes durable emulate state via cache cleanup.
+
+## Code coverage map
+
+| Implementation | What to compare with the model |
+| --- | --- |
+| `crates/lychee-emulate/src/session.rs` | `build_reload_candidate` constructs an independent environment. `reload_atomic` installs it only on success. |
+| `crates/lychee-emulate/src/loader/`, `src/c_api/addons.rs` in the same crate | The loading set admits nested calls. File execution determines when the catalog reports loaded. A later notification or LoadWith follower can report its own error. `loader/bytecode.rs` gates access to the in-memory bytecode pack by policy. |
+| `crates/lychee-emulate/src/xml/template.rs`, `crates/lychee-emulate/src/widget/registry/` | XML templates and frame identities belong to the candidate's SimState. |
+| `crates/lychee-cli/src/emulate/mod.rs` | `run` scopes read-only mode across boot, data lookup, eval and stepping. Host apply builds a candidate before replacement. Screenshot output invalidates the manifest and publishes it after the PNG. |
+| `crates/lychee-cli/src/emulate/source.rs` | `SnapshotSourceLayer::prepared_catalog` can load existing prepared data. Publication requires explicit preparation. |
+| `crates/lychee-emulate-win/src/ipc/` | The journal identifies payload conflicts, compares revisions and replays an existing receipt. Pipe identity is bound to the host process. |
+| `crates/lychee-cli/src/cache.rs`, `crates/lychee-core/src/path.rs` | Clean scopes operate on managed caches. Emulate cache and state resolve to separate trees. |
+
+Implementation sync commit **`12ef179b`**. Advance it after reviewing every affected transition against the code and rerunning both skills. TLC explores the model's finite orderings. Real byte contents, Windows writes, native-window input, WARP output and OS crashes require separate evidence.
+
+## Reproduce a break
+
+Copy `EmulateSession.tla` and its config to an empty scratch directory. In that copy, change `lodLoaded' = ok` to `lodLoaded' = TRUE` in `FinishLod`. Run TLC there with one worker. The observed trace starts unloaded, enters loading, then finishes with `lodLoaded = TRUE` and `lodSucceeded = FALSE`. TLC 2.19 exited 12 at depth 3 after generating 278 states and finding 109 distinct states. Discard the scratch copy and rerun the full runner. For a new counterexample compare its transitions to the implementation before changing the invariant. Use `/maintain-formal-verification-skill` for a later drift audit.

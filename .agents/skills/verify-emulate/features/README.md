@@ -8,3 +8,7 @@ This index maps user-facing `lycheedev emulate` journeys to their verification s
 | Headless Deterministic Replay | [headless-replay.md](headless-replay.md) | `emulate run` stdout-only zero-disk-write contract, 3-process identical hashes |
 | Render & Visual Diff | [render-visual-diff.md](render-visual-diff.md) | `emulate screenshot` atomic PNG+manifest, `emulate visual-diff` pass and negative fault rejection |
 | Detached Session Lifecycle | [session-lifecycle.md](session-lifecycle.md) | `emulate start`, `apply` idempotency + `if_revision`, `inspect`, `stop` cleanup |
+| Architecture and loader contracts | [arch-invariants.md](arch-invariants.md) | The emulator owns its Lua VM and typed API surface. Its public commands preserve the separation from the live client. |
+| Installed RurutiaSuite | [rurutiasuite-real-addon.md](rurutiasuite-real-addon.md) | Load the installed retail addon unchanged and use its actual slash command and minimap launcher. |
+| Six bound Base UI products | [six-product-boot.md](six-product-boot.md) | Boot each product directly with its own installed data and bound source archive. |
+| Native headed workbenches | [headed-workbench.md](headed-workbench.md) | Operate both addon windows inside the native Win32 workbench and capture the currently running host. |

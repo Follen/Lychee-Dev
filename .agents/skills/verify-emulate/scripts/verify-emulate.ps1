@@ -2,268 +2,247 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('doctor', 'drive-slice', 'drive-replay', 'drive-visual-diff', 'cleanup')]
+    [ValidateSet('doctor','arch-gates','drive-slice','drive-replay','drive-rurutia','drive-six-products','drive-headed-smoke','drive-visual-diff','cleanup')]
     [string]$Action,
     [string]$WorkDir = (Join-Path $env:TEMP 'lychee-emulate-verify-work'),
     [string]$ProofDir = (Join-Path $env:TEMP 'lychee-emulate-verify-proof'),
     [string]$Binary
 )
-
 $ErrorActionPreference = 'Stop'
-$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
-if (-not $Binary) {
-    $Binary = Join-Path $RepoRoot 'target\debug\lycheedev.exe'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path
+if (!$Binary) {
+    $Binary = Join-Path $repo 'target/release/lycheedev.exe'
+    if (!(Test-Path -LiteralPath $Binary)) { $Binary = Join-Path $repo 'target/debug/lycheedev.exe' }
 }
-if (-not (Test-Path -LiteralPath $Binary)) {
-    throw "Binary not found at $Binary. Run 'cargo build -p lychee-cli' first."
+$Binary = (Resolve-Path -LiteralPath $Binary).Path
+$work = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($WorkDir))
+$proof = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($ProofDir))
+$game = 'D:\Game\World of Warcraft'
+$lychee = Join-Path $repo 'addon/Lychee Dev.toc'
+$rurutia = Join-Path $game '_retail_/Interface/AddOns/RurutiaSuite/RurutiaSuite_Mainline.toc'
+$sourceCache = $env:LYCHEEDEV_CACHE_DIR
+if (!$sourceCache) {
+    $sourceHome = $env:LYCHEEDEV_HOME ?? (Join-Path $env:LOCALAPPDATA 'lycheedev')
+    $sourceCache = Join-Path $sourceHome 'cache'
 }
-
-$WorkFull = [IO.Path]::GetFullPath($WorkDir)
-$ProofFull = [IO.Path]::GetFullPath($ProofDir)
-if ($ProofFull.StartsWith($WorkFull, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "ProofDir ($ProofFull) must be strictly outside WorkDir ($WorkFull) so cleanup never deletes proof."
+function Within($path, $parent) {
+    return $path -eq $parent -or $path.StartsWith(($parent.TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase)
 }
-
-New-Item -ItemType Directory -Force -Path $WorkFull | Out-Null
-New-Item -ItemType Directory -Force -Path $ProofFull | Out-Null
-
-$SessionsLog = Join-Path $WorkFull 'sessions.txt'
-
-function Invoke-Lychee {
-    param(
-        [string[]]$CliArgs,
-        [string]$HomeDir = (Join-Path $WorkFull 'home'),
-        [int[]]$AllowedExitCodes = @(0)
-    )
-    $prevHome = $env:LYCHEEDEV_HOME
-    $prevCache = $env:LYCHEEDEV_CACHE_DIR
-    $prevWow = $env:LYCHEEDEV_WOW_ROOT
-    $prevOff = $env:LYCHEEDEV_OFFLINE
-    try {
-        $env:LYCHEEDEV_HOME = $HomeDir
-        $env:LYCHEEDEV_CACHE_DIR = Join-Path $HomeDir 'cache'
-        $env:LYCHEEDEV_WOW_ROOT = ''
-        $env:LYCHEEDEV_OFFLINE = '1'
-        $stdout = & $Binary @CliArgs
-        $code = $LASTEXITCODE
-        if ($AllowedExitCodes -notcontains $code) {
-            throw "Command failed (exit $code): lycheedev $($CliArgs -join ' ')`n$stdout"
-        }
-        $raw = ($stdout -join "`n")
-        return [pscustomobject]@{
-            ExitCode = $code
-            Raw      = $raw
-            Json     = ($raw | ConvertFrom-Json)
-        }
-    } finally {
-        $env:LYCHEEDEV_HOME = $prevHome
-        $env:LYCHEEDEV_CACHE_DIR = $prevCache
-        $env:LYCHEEDEV_WOW_ROOT = $prevWow
-        $env:LYCHEEDEV_OFFLINE = $prevOff
+foreach ($path in $work,$proof) {
+    for ($ancestor = [IO.DirectoryInfo]::new($path); $ancestor; $ancestor = $ancestor.Parent) {
+        if ($ancestor.Exists -and ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Linked output directory: $ancestor" }
+        if ([IO.File]::Exists((Join-Path $ancestor.FullName '.build.info'))) { throw "Output in a game installation: $path" }
     }
 }
+if ((Within $proof $work) -or (Within $work $proof) -or (Within $repo $work) -or (Within $game $work) -or (Within $work $game)) {
+    throw 'Use separate disposable work and durable proof directories.'
+}
+$marker = Join-Path $work '.verify-emulate'
+if (Test-Path -LiteralPath $marker) {
+    if ((Get-Content -Raw -LiteralPath $marker).Trim() -ne $work) { throw "Wrong verification owner at $work" }
+} elseif ((Test-Path -LiteralPath $work) -and @(Get-ChildItem -Force -LiteralPath $work).Count) {
+    throw "Existing nonempty work directory has no verification marker: $work"
+} else {
+    [IO.Directory]::CreateDirectory($work) | Out-Null
+    Set-Content -LiteralPath $marker -Value $work
+}
+[IO.Directory]::CreateDirectory($proof) | Out-Null
+$sessions = Join-Path $work 'sessions.txt'
+$hostHome = Join-Path $work 'session-home'
+$products = 'retail','forever','classic','titan','anniversary','classic-era'
+$verifiedRS = 'RurutiaSuite.addonName == "RurutiaSuite" and RurutiaSuite.Bootstrap.initialized and RurutiaSuite.Launcher.initialized and RurutiaSuiteMainWindow:IsShown() and A_Admin == nil'
+
+function Check([bool]$condition, [string]$message) {
+    if (!$condition) { throw $message }
+}
+function Save-Json($name, $value) {
+    ConvertTo-Json -InputObject $value -Depth 50 | Set-Content -LiteralPath (Join-Path $proof $name)
+}
+function Invoke-Emu([string[]]$arguments, [string]$name, [string]$instance = $hostHome, [int]$expected = 0) {
+    $previous = $env:LYCHEEDEV_HOME,$env:LYCHEEDEV_CACHE_DIR,$env:LYCHEEDEV_OFFLINE,$env:LYCHEEDEV_WOW_ROOT
+    try {
+        $env:LYCHEEDEV_HOME = $instance
+        $env:LYCHEEDEV_CACHE_DIR = Join-Path $instance 'cache'
+        $env:LYCHEEDEV_OFFLINE = '1'
+        # Full FrameXML reads color tables and fonts from the installed client.
+        $env:LYCHEEDEV_WOW_ROOT = if (Test-Path -LiteralPath "$instance/cache/gc-roots.json") { $game } else { '' }
+        $raw = & $Binary emulate @arguments
+        $code = $LASTEXITCODE
+        if ($name) { $raw | Set-Content -LiteralPath (Join-Path $proof "$name.json") }
+        $envelope = $raw | ConvertFrom-Json
+        Check ($code -eq $expected -and $envelope.exit_code -eq $expected -and $envelope.ok -eq ($expected -eq 0)) "emulate $($arguments -join ' ') returned $code, expected $expected. $($envelope.error.message)"
+        return $envelope.data
+    } finally {
+        $env:LYCHEEDEV_HOME,$env:LYCHEEDEV_CACHE_DIR,$env:LYCHEEDEV_OFFLINE,$env:LYCHEEDEV_WOW_ROOT = $previous
+    }
+}
+function Copy-Bindings($instance, [string[]]$channels) {
+    $cache = Join-Path $instance 'cache'
+    $dest = [IO.Directory]::CreateDirectory((Join-Path $cache 'snapshots')).FullName
+    $roots = Get-Content -LiteralPath (Join-Path $sourceCache 'gc-roots.json') -Raw | ConvertFrom-Json -AsHashtable
+    # Copy mutable caches into the run. CASC and the addon are opened in place for reads.
+    foreach ($dir in 'dbd','tact') {
+        $target = [IO.Directory]::CreateDirectory((Join-Path $cache $dir)).FullName
+        Get-ChildItem -File -LiteralPath (Join-Path $sourceCache $dir) | Copy-Item -Destination $target -Force
+    }
+    $list = [IO.Directory]::CreateDirectory((Join-Path $cache 'listfile')).FullName
+    Copy-Item -LiteralPath (Join-Path $sourceCache 'listfile/db2-ids.json') -Destination $list -Force
+    if ($instance -eq $hostHome) {
+        Copy-Item -LiteralPath (Join-Path $sourceCache 'listfile/community-listfile.csv') -Destination $list -Force
+    }
+    $bindings = @{}
+    foreach ($channel in $channels) {
+        $key = "channel:$channel"
+        $entry = $roots.snapshots[$key]
+        Check ($entry -and $entry.file -match '^[\w-]+\.lycsrc$') "Missing or invalid local snapshot binding for $channel"
+        Copy-Item -LiteralPath (Join-Path $sourceCache "snapshots/$($entry.file)") -Destination $dest -Force
+        $bindings[$key] = $entry
+    }
+    @{ version=1; snapshots=$bindings } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $cache 'gc-roots.json')
+}
+function Get-Inventory($instance) {
+    $items = @(Get-ChildItem -LiteralPath $instance -Recurse -Force | Sort-Object FullName | ForEach-Object {
+        [ordered]@{
+            path = [IO.Path]::GetRelativePath($instance, $_.FullName)
+            # NTFS may defer parent-directory timestamps after staging has finished.
+            ticks = if (!$_.PSIsContainer) { $_.LastWriteTimeUtc.Ticks }
+            sha256 = if (!$_.PSIsContainer) { (Get-FileHash -LiteralPath $_.FullName).Hash }
+        }
+    })
+    return (ConvertTo-Json -InputObject $items -Compress)
+}
+function Invoke-ReadOnlyRun($instance, $name, $arguments) {
+    [IO.Directory]::CreateDirectory($instance) | Out-Null
+    $before = Get-Inventory $instance
+    $watcher = [IO.FileSystemWatcher]::new($instance)
+    $watcher.IncludeSubdirectories = $true
+    $prefix = "emu-$([guid]::NewGuid())"
+    try {
+        foreach ($kind in 'Changed','Created','Deleted','Renamed','Error') {
+            Register-ObjectEvent $watcher $kind -SourceIdentifier "$prefix-$kind" | Out-Null
+        }
+        $watcher.EnableRaisingEvents = $true
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $data = Invoke-Emu (@('run') + $arguments) $name $instance
+        $clock.Stop()
+        $after = Get-Inventory $instance
+        Start-Sleep -Milliseconds 100
+        if ($before -cne $after) {
+            Save-Json "$name-inventory-before.json" (ConvertFrom-Json $before -NoEnumerate)
+            Save-Json "$name-inventory-after.json" (ConvertFrom-Json $after -NoEnumerate)
+        }
+        $events = @(Get-Event | Where-Object SourceIdentifier -like "$prefix-*")
+        $io = [ordered]@{ home=$instance; cache=(Join-Path $instance 'cache'); inventory_equal=($before -ceq $after); write_events=@($events | ForEach-Object { "$($_.SourceIdentifier): $($_.SourceEventArgs.FullPath)" }); initial_entries=@(ConvertFrom-Json $before).Count; elapsed_ms=$clock.ElapsedMilliseconds }
+        Save-Json "$name-io.json" $io
+        Check ($io.inventory_equal -and !$events.Count) "$name changed isolated home/cache. See $name-io.json."
+        Check ($data.eval_result -ceq 'true' -and $data.lua_errors -is [array] -and $data.lua_errors.Count -eq 0) "$name failed addon evaluation or reported Lua errors"
+        return [pscustomobject]@{ data=$data; elapsed_ms=$clock.ElapsedMilliseconds }
+    } finally {
+        $watcher.Dispose()
+        Get-EventSubscriber | Where-Object SourceIdentifier -like "$prefix-*" | Unregister-Event
+        Get-Event | Where-Object SourceIdentifier -like "$prefix-*" | Remove-Event
+    }
+}
+. (Join-Path $PSScriptRoot 'session-drives.ps1')
 
 switch ($Action) {
-    'doctor' {
-        $res = Invoke-Lychee -CliArgs @('emulate', 'inspect', '--kind', 'doctor')
-        Set-Content -Path (Join-Path $ProofFull 'doctor.json') -Value $res.Raw -Encoding utf8
-        $checks = $res.Json.data.payload.runtime_checks
-        if (-not ($checks.'d3dcompiler_47.dll' -and $checks.'icu.dll' -and $checks.'d3d10warp.dll')) {
-            throw "Required Windows System32 runtime DLL missing: $($res.Raw)"
+    doctor {
+        $d = (Invoke-Emu @('inspect','--kind','doctor') 'doctor').payload
+        Check ($d.render_enabled -and $d.gui_enabled) 'Release needs emulate-render and emulate-gui'
+        foreach ($dll in 'd3dcompiler_47.dll','icu.dll','d3d10warp.dll') {
+            Check ($d.runtime_checks.$dll -eq $true) "Missing System32 $dll"
         }
-        Write-Host "PASS doctor -> $(Join-Path $ProofFull 'doctor.json')"
     }
-
-    'drive-slice' {
-        $addonDir = Join-Path $RepoRoot 'addon'
-        $sid = "verify_$PID_$(Get-Date -Format 'HHmmss')"
-        Add-Content -Path $SessionsLog -Value $sid -Encoding utf8
-
-        $started = Invoke-Lychee -CliArgs @(
-            'emulate', 'start',
-            '--session', $sid,
-            '--addon', $addonDir,
-            '--channel', 'retail',
-            '--viewport', '2560x1440',
-            '--ui-scale', '1.0',
-            '--locale', 'zhCN'
-        )
-        Set-Content -Path (Join-Path $ProofFull 'slice-start.json') -Value $started.Raw -Encoding utf8
-
-        $apply1 = Invoke-Lychee -CliArgs @(
-            'emulate', 'apply',
-            '--session', $sid,
-            '--request-id', 'req-events-1',
-            '--if-revision', '0',
-            '--slash', '/dev',
-            '--eval', "LycheeDevInternal.Workbench.ShowPage('events')",
-            '--actions-json', '[{"op":"set_unit_health","unit":"player","current":73,"max":100},{"op":"step_frames","frames":12}]'
-        )
-        Set-Content -Path (Join-Path $ProofFull 'slice-apply.json') -Value $apply1.Raw -Encoding utf8
-        if ($apply1.Json.data.eval_result -ne 'true') {
-            throw "Expected ShowPage('events') == true, got $($apply1.Json.data.eval_result)"
-        }
-
-        # Idempotent replay check
-        $replay = Invoke-Lychee -CliArgs @(
-            'emulate', 'apply',
-            '--session', $sid,
-            '--request-id', 'req-events-1',
-            '--if-revision', '0',
-            '--slash', '/dev',
-            '--eval', "LycheeDevInternal.Workbench.ShowPage('events')",
-            '--actions-json', '[{"op":"set_unit_health","unit":"player","current":73,"max":100},{"op":"step_frames","frames":12}]'
-        )
-        Set-Content -Path (Join-Path $ProofFull 'slice-replay.json') -Value $replay.Raw -Encoding utf8
-        if ($replay.Json.data.journal_revision -ne $apply1.Json.data.journal_revision) {
-            throw "Idempotent replay advanced revision unexpectedly"
-        }
-
-        # Stale revision rejection check (expect exit 4)
-        $stale = Invoke-Lychee -CliArgs @(
-            'emulate', 'apply',
-            '--session', $sid,
-            '--request-id', 'req-stale-2',
-            '--if-revision', '0',
-            '--eval', '1+1'
-        ) -AllowedExitCodes @(4)
-        Set-Content -Path (Join-Path $ProofFull 'slice-stale-conflict.json') -Value $stale.Raw -Encoding utf8
-
-        # Admin restricted probe check
-        $probe = Invoke-Lychee -CliArgs @(
-            'emulate', 'inspect',
-            '--session', $sid,
-            '--kind', 'admin',
-            '--probe', "UnitHealth('player')"
-        )
-        Set-Content -Path (Join-Path $ProofFull 'slice-inspect-admin.json') -Value $probe.Raw -Encoding utf8
-        if ($probe.Json.data.payload.result -ne '73') {
-            throw "Expected UnitHealth('player') == 73, got $($probe.Json.data.payload.result)"
-        }
-
-        # Two deterministic 2560x1440 WARP captures + visual-diff
-        $refPng = Join-Path $ProofFull 'events-2560x1440-ref.png'
-        $candPng = Join-Path $ProofFull 'events-2560x1440-cand.png'
-        $s1 = Invoke-Lychee -CliArgs @('emulate', 'screenshot', '--session', $sid, '--adapter', 'warp', '--out', $refPng)
-        $s2 = Invoke-Lychee -CliArgs @('emulate', 'screenshot', '--session', $sid, '--adapter', 'warp', '--out', $candPng)
-        if ($s1.Json.data.manifest.pixel_sha256 -ne $s2.Json.data.manifest.pixel_sha256) {
-            throw "Non-deterministic WARP screenshot digest"
-        }
-
-        $heatmap = Join-Path $ProofFull 'visual-diff-heatmap.png'
-        $diff = Invoke-Lychee -CliArgs @(
-            'emulate', 'visual-diff',
-            '--reference', $refPng,
-            '--candidate', $candPng,
-            '--heatmap', $heatmap
-        )
-        Set-Content -Path (Join-Path $ProofFull 'visual-diff-pass.json') -Value $diff.Raw -Encoding utf8
-        if (-not ($diff.Json.data.comparable -and $diff.Json.data.passed)) {
-            throw "Expected identical captures visual-diff to pass"
-        }
-
-        Write-Host "PASS drive-slice (session=$sid, pixel_sha256=$($s1.Json.data.manifest.pixel_sha256))"
-    }
-
-    'drive-replay' {
-        $addonDir = Join-Path $RepoRoot 'addon'
-        $runs = @()
-        $replayActions = '[{"op":"set_unit_health","unit":"player","current":512000,"max":1000000},{"op":"set_combat","in_combat":true},{"op":"step_frames","frames":12}]'
-        for ($i = 1; $i -le 3; $i++) {
-            $isoHome = Join-Path $WorkFull "replay-home-$i"
-            New-Item -ItemType Directory -Force -Path $isoHome | Out-Null
-            $res = Invoke-Lychee -HomeDir $isoHome -CliArgs @(
-                'emulate', 'run',
-                '--addon', $addonDir,
-                '--channel', 'retail',
-                '--viewport', '2560x1440',
-                '--ui-scale', '1.0',
-                '--slash', '/dev',
-                '--eval', "LycheeDevInternal.Workbench.ShowPage('events'); return type(A_Admin)",
-                '--actions-json', $replayActions
-            )
-            $entries = @(Get-ChildItem -Path $isoHome -Force)
-            if ($entries.Count -ne 0) {
-                throw "emulate run wrote unexpected files to $isoHome"
-            }
-            if ($res.Json.data.eval_result -ne 'nil') {
-                throw "A_Admin leaked in replay process $i"
-            }
-            $runs += $res.Json.data
-        }
-        if ($runs[0].status.world_hash -ne $runs[1].status.world_hash -or
-            $runs[1].status.world_hash -ne $runs[2].status.world_hash -or
-            $runs[0].status.scene_hash -ne $runs[1].status.scene_hash -or
-            $runs[1].status.scene_hash -ne $runs[2].status.scene_hash -or
-            $runs[0].status.event_trace_hash -ne $runs[1].status.event_trace_hash -or
-            $runs[1].status.event_trace_hash -ne $runs[2].status.event_trace_hash) {
-            throw "3-process replay hashes diverged"
-        }
-        ($runs | ConvertTo-Json -Depth 10) | Set-Content -Path (Join-Path $ProofFull 'replay-3proc.json') -Encoding utf8
-        Write-Host "PASS drive-replay (3 procs identical scene_hash=$($runs[0].status.scene_hash), event_trace_hash=$($runs[0].status.event_trace_hash), 0 files written)"
-    }
-
-    'drive-visual-diff' {
-        $refPng = Join-Path $ProofFull 'events-2560x1440-ref.png'
-        $refManifest = "$refPng.manifest.json"
-        if (-not (Test-Path -LiteralPath $refPng)) {
-            throw "Run -Action drive-slice first to produce $refPng"
-        }
-        $faultPng = Join-Path $WorkFull 'fault-cand.png'
-        $faultManifest = "$faultPng.manifest.json"
-        Copy-Item -Force $refManifest $faultManifest
-        # Inject a 120x120 bright red block into a copy of the candidate PNG so mismatch > 0.1% flat tolerance
-        @'
-import sys
-from PIL import Image
-src, dst = sys.argv[1], sys.argv[2]
-im = Image.open(src).convert("RGBA")
-for y in range(200, 320):
-    for x in range(200, 320):
-        im.putpixel((x, y), (255, 0, 0, 255))
-im.save(dst)
-'@ | python - $refPng $faultPng
-        if ($LASTEXITCODE -ne 0) {
-            # Fallback if Pillow not installed: mutate via .NET System.Drawing
-            Add-Type -AssemblyName System.Drawing
-            $bmp = [System.Drawing.Bitmap]::new($refPng)
-            try {
-                for ($y = 200; $y -lt 320; $y++) {
-                    for ($x = 200; $x -lt 320; $x++) {
-                        $bmp.SetPixel($x, $y, [System.Drawing.Color]::FromArgb(255, 255, 0, 0))
+    arch-gates {
+        $results = @()
+        $gates = 'emulate_c_api_is_rust_typed_per_family_with_zero_lua_files','emulate_legacy_wow_runtime_is_permanently_absent','emulate_zero_catch_unwind_and_forbidden_crates','emulate_crates_never_depend_on_lychee_live_or_enter_daemon','minimal_md_gate'
+        $commands = @($gates | ForEach-Object { ,@('-p','lychee-cli','--test','contracts',$_,'--','--exact') })
+        $commands += ,@('-p','lychee-emulate','--test','phase3_core_and_ace3')
+        $commands += ,@('-p','lychee-emulate','--test','vertical_slice','atomic_hot_reload_keeps_previous_generation_intact_on_syntax_error','--','--exact')
+        Push-Location $repo
+        try {
+            foreach ($params in $commands) {
+                $log = (& cargo test @params 2>&1 | Out-String)
+                $code = $LASTEXITCODE
+                $results += @{ command="cargo test $($params -join ' ')"; exit_code=$code; output=$log }
+                Save-Json 'arch-gates.json' $results
+                Check ($code -eq 0 -and $log -match 'test result: ok\. [1-9]\d* passed') "Unexecuted or failing guard: $($params -join ' '). $log"
+                if ($params -contains 'phase3_core_and_ace3') {
+                    foreach ($guard in 'catalog_adds_data_and_events_without_fabricating_functions','rust_families_and_cached_stubs','ace_libraries_initialize_enable_save_and_dispatch','lod_loads_reentrantly_and_reports_failures') {
+                        Check ($log.Contains("test $guard ... ok")) "Missing passing behavior test: $guard"
                     }
                 }
-                $bmp.Save($faultPng, [System.Drawing.Imaging.ImageFormat]::Png)
-            } finally {
-                $bmp.Dispose()
+            }
+        } finally { Pop-Location }
+        Test-LoaderBoundaries
+    }
+    drive-slice {
+        Copy-Bindings $hostHome 'retail'
+        Invoke-SessionDrive 'slice' $lychee
+        Test-PixelFault
+    }
+    drive-visual-diff { Test-PixelFault }
+    drive-replay {
+        $results = @()
+        foreach ($mode in 'empty','bound','warm') {
+            $instance = Join-Path $work "replay-$mode"
+            [IO.Directory]::CreateDirectory($instance) | Out-Null
+            if ($mode -eq 'empty') { Check (!(Get-ChildItem -Force -LiteralPath $instance)) 'Cold replay home must be empty' }
+            else { Copy-Bindings $instance 'retail' }
+            if ($mode -eq 'warm') {
+                $ready = Invoke-Emu @('prepare','--channel','retail') 'replay-prepare' $instance
+                Check (@(Get-ChildItem -LiteralPath "$instance/cache/emulate" -Filter 'catalog-*.bin').Count -gt 0) 'Prepare did not create an API catalog'
+            }
+            for ($i=1; $i -le 3; $i++) {
+                $r = Invoke-ReadOnlyRun $instance "replay-$mode-$i" @('--addon',$lychee,'--channel','retail','--viewport','2560x1440','--ui-scale','1.0','--slash','/dev','--eval',"LycheeDevInternal.Workbench.ShowPage('events') and A_Admin == nil",'--actions-json','[{"op":"set_unit_health","unit":"player","current":512000,"max":1000000},{"op":"step_frames","frames":12}]')
+                $s = $r.data.status
+                Check (($mode -eq 'empty' -and $s.boot_mode -eq 'offline_minimal') -or ($mode -ne 'empty' -and $s.boot_mode -eq 'full_game')) "Wrong replay boot mode for $mode"
+                $results += [pscustomobject]@{ mode=$mode; boot=$s.boot_mode; world=$s.world_hash; scene=$s.scene_hash; trace=$s.event_trace_hash }
             }
         }
-        $faultDiff = Invoke-Lychee -CliArgs @(
-            'emulate', 'visual-diff',
-            '--reference', $refPng,
-            '--candidate', $faultPng
-        )
-        Set-Content -Path (Join-Path $ProofFull 'visual-diff-fault.json') -Value $faultDiff.Raw -Encoding utf8
-        if ($faultDiff.Json.data.passed) {
-            throw "Expected injected pixel fault to FAIL visual-diff"
+        Save-Json 'replay-3proc.json' $results
+        foreach ($group in ($results | Group-Object boot)) {
+            foreach ($field in 'world','scene','trace') {
+                $values = @($group.Group.$field | Select-Object -Unique)
+                Check ($values.Count -eq 1 -and $values[0]) "$($group.Name) diverged on $field"
+            }
         }
-        Write-Host "PASS drive-visual-diff negative fault rejected (different=$($faultDiff.Json.data.regions[0].different))"
     }
-
-    'cleanup' {
-        if (Test-Path -LiteralPath $SessionsLog) {
-            $sids = Get-Content -Path $SessionsLog | Where-Object { $_ -and $_.Trim() -ne '' } | Select-Object -Unique
-            foreach ($sid in $sids) {
-                try {
-                    Invoke-Lychee -CliArgs @('emulate', 'stop', '--session', $sid.Trim(), '--force') -AllowedExitCodes @(0, 3, 4, 5) | Out-Null
-                } catch {
-                    Write-Warning "Stop session $sid warning: $_"
+    drive-rurutia {
+        Check (Test-Path -LiteralPath $rurutia) "RurutiaSuite verification needs $rurutia"
+        $instance = Join-Path $work 'rurutia-run'
+        Copy-Bindings $instance 'retail'
+        $r = Invoke-ReadOnlyRun $instance 'rurutia-run' @('--channel','retail','--addon',$rurutia,'--slash','/rs','--frames','4','--eval',$verifiedRS)
+        Check ($r.data.status.boot_mode -eq 'full_game' -and $r.data.snapshot_commit) 'RurutiaSuite did not boot the bound retail UI'
+        Copy-Bindings $hostHome 'retail'
+        Invoke-SessionDrive 'rurutia' $rurutia
+    }
+    drive-six-products {
+        $instance = Join-Path $work 'six-products'
+        Copy-Bindings $instance $products
+        $results = foreach ($product in $products) {
+            $r = Invoke-ReadOnlyRun $instance "product-$product" @('--channel',$product,'--frames','2','--eval','UIParent ~= nil and A_Admin == nil')
+            Check ($r.data.status.boot_mode -eq 'full_game' -and $r.data.snapshot_commit -and $r.data.status.blizzard_addons_loaded -gt 0) "No bound Base UI for $product"
+            [ordered]@{ product=$product; snapshot=$r.data.snapshot_commit; boot=$r.data.status.boot_mode; elapsed_ms=$r.elapsed_ms; eval_result=$r.data.eval_result; lua_errors=$r.data.lua_errors }
+        }
+        Save-Json 'six-products.json' $results
+    }
+    drive-headed-smoke {
+        Copy-Bindings $hostHome 'retail'
+        Invoke-SessionDrive 'headed-lychee' $lychee -Headed
+        Invoke-SessionDrive 'headed-rurutia' $rurutia -Headed
+    }
+    cleanup {
+        if (Test-Path -LiteralPath $sessions) {
+            foreach ($sid in (Get-Content -LiteralPath $sessions | Select-Object -Unique)) {
+                if (Test-Path -LiteralPath "$hostHome/state/emulate/$sid.json") {
+                    $null = Invoke-Emu @('stop','--session',$sid) "cleanup-$sid"
                 }
             }
         }
-        if (Test-Path -LiteralPath $WorkFull) {
-            Remove-Item -Recurse -Force -LiteralPath $WorkFull
-        }
-        Write-Host "PASS cleanup (removed $WorkFull; preserved $ProofFull)"
+        Check ((Resolve-Path -LiteralPath $work).Path -eq $work -and (Get-Content -Raw -LiteralPath $marker).Trim() -eq $work) 'Wrong cleanup path'
+        Remove-Item -LiteralPath $work -Recurse -Force
+        Check (!(Test-Path -LiteralPath $work) -and (Test-Path -LiteralPath $proof)) 'Cleanup postcondition failed'
     }
 }
+Write-Host "PASS $Action ($proof)"

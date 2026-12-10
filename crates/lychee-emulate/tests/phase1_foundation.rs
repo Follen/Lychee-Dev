@@ -115,6 +115,16 @@ fn profile(channel: &str, interface: u32) -> RuntimeProfile {
 }
 
 #[test]
+fn test_build_addons_stay_out_of_live_boot() {
+    use lychee_emulate::toc::Manifest;
+    let toc = b"## OnlyBetaAndPTR: 1\nEvents.lua";
+    assert!(!Manifest::parse(toc, &profile("retail", 120107)).allowed);
+    for channel in ["ptr", "beta"] {
+        assert!(Manifest::parse(toc, &profile(channel, 120107)).allowed);
+    }
+}
+
+#[test]
 fn profiles_select_native_templates_aura_tags_and_event_rules_at_runtime() {
     let mists = profile("classic", 50500);
     let mut classic = XmlTemplateStore::for_family(mists.source_family);

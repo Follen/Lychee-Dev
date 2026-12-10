@@ -109,6 +109,7 @@ pub fn inspect_blp2_header(raw: &[u8]) -> Result<Blp2Header> {
                 .as_chunks::<4>()
                 .0
                 .iter()
+                .take(mip_directory_slots(raw, width, height))
                 .filter(|size| **size != [0; 4])
                 .count() as u8
         })
@@ -121,8 +122,24 @@ pub fn inspect_blp2_header(raw: &[u8]) -> Result<Blp2Header> {
     })
 }
 
-fn mip_spans(raw: &[u8], encoding: Blp2Encoding) -> Result<[std::ops::Range<usize>; 16]> {
-    let header = if encoding == Blp2Encoding::Palette {
+// Some addon textures list the same base image for the entire logical mip
+// chain. Upload the one stored level; partial overlaps still go through validation.
+fn mip_directory_slots(raw: &[u8], width: u32, height: u32) -> usize {
+    let levels = width.max(height).ilog2() as usize + 1;
+    if !(2..=16).contains(&levels) || raw[11] == 0 {
+        return 16;
+    }
+    let repeated = [20, 84].into_iter().all(|start| {
+        let slots = raw[start..start + 64].as_chunks::<4>().0;
+        slots[0] != [0; 4]
+            && slots[1..levels].iter().all(|slot| slot == &slots[0])
+            && slots[levels..].iter().all(|slot| *slot == [0; 4])
+    });
+    if repeated { 1 } else { 16 }
+}
+
+fn mip_spans(raw: &[u8], info: &Blp2Header) -> Result<[std::ops::Range<usize>; 16]> {
+    let header = if info.encoding == Blp2Encoding::Palette {
         1172
     } else {
         148
@@ -131,7 +148,7 @@ fn mip_spans(raw: &[u8], encoding: Blp2Encoding) -> Result<[std::ops::Range<usiz
         return Err(Error::Invalid("BLP2 header"));
     }
     let mut spans = [const { 0..0 }; 16];
-    for i in 0..spans.len() {
+    for i in 0..mip_directory_slots(raw, info.width, info.height) {
         let start = u32(raw, 20 + i * 4)? as usize;
         let size = u32(raw, 84 + i * 4)? as usize;
         if start == 0 && size == 0 {
@@ -201,7 +218,7 @@ pub fn extract_blp2_gpu_payload(raw: &[u8]) -> Result<Blp2GpuPayload> {
             });
         }
     };
-    let spans = mip_spans(raw, header.encoding)?;
+    let spans = mip_spans(raw, &header)?;
     if spans[0].is_empty() {
         return Err(Error::Invalid("BLP2 base mip"));
     }
@@ -239,7 +256,7 @@ pub fn decode_blp2(raw: &[u8], options: &TextureOptions) -> Result<Texture> {
     }
     let storage = header.encoding;
     let alpha = raw[9];
-    let spans = mip_spans(raw, storage)?;
+    let spans = mip_spans(raw, &header)?;
     let width = (header.width >> options.mipmap).max(1);
     let height = (header.height >> options.mipmap).max(1);
     let pixels = product(width as usize, height as usize)?;

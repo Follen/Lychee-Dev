@@ -345,7 +345,13 @@ local function texture_slot(methods,key)
         if texture==nil then host.attach(self,key,nil);return end
         if type(texture)~="table" then
             local child=self["Get"..key](self) or self:CreateTexture()
-            child:SetTexture(texture); if key~="ThumbTexture" and child:GetNumPoints()==0 then child:SetAllPoints(self) end;texture=child
+            if key=="StatusBarTexture" then
+                host.property(child,"StatusBarTextureAsset",texture)
+            else
+                child:SetTexture(texture)
+            end
+            if key~="ThumbTexture" and child:GetNumPoints()==0 then child:SetAllPoints(self) end
+            texture=child
         end
         assert(texture:IsObjectType("Texture"),"expected texture")
         host.attach(self,key,texture)

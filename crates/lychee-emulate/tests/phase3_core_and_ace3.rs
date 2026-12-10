@@ -159,28 +159,43 @@ fn lod_loads_reentrantly_and_reports_failures() -> LuaResult<()> {
         f:RegisterEvent("ADDON_LOADED")
         f:SetScript("OnEvent",function(_,_,name)
             if name=="Demo" then assert(C_AddOns.LoadAddOn("One")) end
+            if name=="Parent" then error("post-load listener") end
         end)
     "#,
     );
     for (name, body) in [
         ("One", "assert(C_AddOns.LoadAddOn('Two')); one=two+1"),
         ("Two", "two=(two or 0)+1"),
-        ("Broken", "error('fixture failure')"),
+        (
+            "Broken",
+            "assert(C_AddOns.LoadAddOn('Broken')); local _,done=C_AddOns.IsAddOnLoaded('Broken'); assert(not done); error('fixture failure')",
+        ),
     ] {
         files.add(name, &format!("{name}.toc"), "## LoadOnDemand: 1\nmain.lua");
         files.add(name, "main.lua", body);
     }
+    files.add("Parent", "Parent.toc", "## LoadOnDemand: 1\nmain.lua");
+    files.add("Parent", "main.lua", "assert(C_AddOns.LoadAddOn('Parent'))");
+    files.add("Follower", "Follower.toc", "## LoadOnDemand: 1\n## LoadWith: Parent\nmain.lua");
+    files.add("Follower", "main.lua", "error('failed follower')");
     let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
     env.boot()?;
     env.exec(
         r#"
+        assert(C_AddOns.LoadAddOn("Parent") and select(2,C_AddOns.IsAddOnLoaded("Parent")))
+        assert(not C_AddOns.IsAddOnLoaded("Follower"))
         assert(one==2 and two==1 and C_AddOns.IsAddOnLoaded("One"))
         assert(C_AddOns.LoadAddOn("Two") and two==1)
         local ok,reason=C_AddOns.LoadAddOn("Absent"); assert(not ok and reason:find("MISSING"))
         ok,reason=C_AddOns.LoadAddOn("Broken"); assert(not ok and reason:find("fixture failure"))
         assert(not C_AddOns.IsAddOnLoaded("Broken") and not C_AddOns.IsAddOnLoaded("Absent"))
     "#,
-    )
+    )?;
+    let state = env.state.borrow();
+    for diagnostic in ["failed follower", "post-load listener"] {
+        assert!(state.lua_errors.iter().any(|e| e.contains(diagnostic)));
+    }
+    Ok(())
 }
 
 #[test]

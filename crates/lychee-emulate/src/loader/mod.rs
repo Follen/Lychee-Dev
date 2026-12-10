@@ -173,7 +173,13 @@ pub fn load(state: &mut LuaState, name: &str) -> LuaResult<()> {
     };
     result?;
     let value = create_string(state, &addon.name);
-    crate::lua_api::frame::event(state, "ADDON_LOADED", &[value])?;
+    // The addon's files have committed. Diagnostics from listeners or other
+    // addons loaded in response must not change this addon's load receipt.
+    if let Err(error) = crate::lua_api::frame::event(state, "ADDON_LOADED", &[value]) {
+        sim_mut(state)?
+            .lua_errors
+            .push(format!("ADDON_LOADED {name}: {error}"));
+    }
     let followers: Vec<_> = sim(state)?
         .addons
         .entries
@@ -190,7 +196,11 @@ pub fn load(state: &mut LuaState, name: &str) -> LuaResult<()> {
         .map(|a| a.name.clone())
         .collect();
     for f in followers {
-        load(state, &f).map_err(|e| runtime_error(format!("{} LoadWith {name}: {e}", f)))?;
+        if let Err(error) = load(state, &f) {
+            sim_mut(state)?
+                .lua_errors
+                .push(format!("{f} LoadWith {name}: {error}"));
+        }
     }
     Ok(())
 }

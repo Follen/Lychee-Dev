@@ -177,7 +177,7 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
     if set {
         guard(state)?;
     }
-    if set && (key == "Atlas" || key == "Texture") {
+    if set && matches!(key.as_str(), "Atlas" | "Texture" | "StatusBarTextureAsset") {
         let raw = stack_val(state, 3);
         let secret = lychee_lua_vm::table_security::is_secret_value(state, raw);
         if secret
@@ -195,7 +195,7 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
             None
         };
         let mut s = sim_mut(state)?;
-        let atlas = if key == "Atlas" {
+        let atlas = if key != "Texture" {
             text.as_deref()
                 .and_then(|n| match s.data_provider.atlas_by_name(n) {
                     crate::DataLookup::Found { value, .. } => Some(value),

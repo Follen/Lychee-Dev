@@ -423,28 +423,46 @@ fn atomic_hot_reload_keeps_previous_generation_intact_on_syntax_error() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("HotTest.toc"),
-        "## Interface: 120107\n## Title: HotTest\nMain.lua\n",
+        "## Interface: 120107\n## Title: HotTest\nUI.xml\nMain.lua\n",
     )
     .unwrap();
     std::fs::write(dir.path().join("Main.lua"), "_G.HOT_VAL = 'v1'\n").unwrap();
 
+    let xml = dir.path().join("UI.xml");
+    std::fs::write(&xml, r#"<Ui><Frame name="StableWidget"/></Ui>"#).unwrap();
     let mut session = EmulateSession::new(SessionConfig::default(), None, None).unwrap();
     session.load_addon_dir(dir.path(), None).unwrap();
     session.fire_startup_events().unwrap();
     assert_eq!(session.status().generation, 1);
     assert_eq!(session.eval_addon_lua("_G.HOT_VAL").unwrap(), "v1");
 
+    // XML registers both objects before the following Lua chunk fails.
+    std::fs::write(
+        &xml,
+        r#"<Ui><Frame name="CandidateTemplate" virtual="true"/><Frame name="CandidateWidget"/></Ui>"#,
+    )
+    .unwrap();
     // Introduce syntax error; reload must fail WITHOUT replacing generation 1.
     std::fs::write(dir.path().join("Main.lua"), "function broken(\n").unwrap();
     assert!(session.reload_atomic().is_err());
     assert_eq!(session.status().generation, 1);
     assert_eq!(session.eval_addon_lua("_G.HOT_VAL").unwrap(), "v1");
 
+    let candidate_visible =
+        "C_XMLUtil.GetTemplateInfo('CandidateTemplate') ~= nil and CandidateWidget ~= nil";
+    assert!(session.frame_by_id_or_name("StableWidget").is_some());
+    assert!(session.frame_by_id_or_name("CandidateWidget").is_none());
+    assert_eq!(
+        session.eval_addon_lua("C_XMLUtil.GetTemplateInfo('CandidateTemplate') == nil").unwrap(),
+        "true"
+    );
+
     // Fix Lua; reload succeeds atomically to generation 2.
     std::fs::write(dir.path().join("Main.lua"), "_G.HOT_VAL = 'v2'\n").unwrap();
     let new_gen = session.reload_atomic().unwrap();
     assert_eq!(new_gen, 2);
     assert_eq!(session.status().generation, 2);
+    assert_eq!(session.eval_addon_lua(candidate_visible).unwrap(), "true");
     assert_eq!(session.eval_addon_lua("_G.HOT_VAL").unwrap(), "v2");
 }
 

@@ -13,7 +13,7 @@ Start a session with `emulate start`, send `emulate apply` with `--request-id` a
 
 ## Driving it with verify-emulate.ps1
 
-Covered as part of `-Action drive-slice` and torn down by `-Action cleanup`.
+Run `& $driver drive-slice @params`. The session stops in a finally block. Inspect `slice-stop.json` for the same host PID and `stopped = true`. Cleanup retries any recorded session with a remaining descriptor.
 
 ## Gotchas
 

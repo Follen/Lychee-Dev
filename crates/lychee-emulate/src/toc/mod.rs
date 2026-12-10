@@ -91,7 +91,8 @@ impl Manifest {
             load_with: list("LoadWith"),
             saved_variables: list("SavedVariables"),
             character_variables: list("SavedVariablesPerCharacter"),
-            allowed: context.allows_toc(&toc),
+            allowed: context.allows_toc(&toc)
+                && (!enabled("OnlyBetaAndPTR") || profile.product.is_none()),
             enabled: !get("DefaultState").eq_ignore_ascii_case("disabled"),
             load_first: enabled("LoadFirst"),
             secure: enabled("UseSecureEnvironment"),

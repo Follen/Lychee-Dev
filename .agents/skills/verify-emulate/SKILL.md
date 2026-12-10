@@ -1,89 +1,70 @@
 ---
 name: verify-emulate
-description: Drive and verify Lychee Dev's `emulate` CLI, detached Named Pipe host, real `addon/Lychee Dev.toc` Events page slice, 3-process deterministic replay, and 2560x1440 D3D11/WARP screenshot and visual-diff behavior from the user perspective. Use after any change to `lychee-lua-vm`, `lychee-emulate`, `lychee-emulate-win`, or `lychee-cli` emulate commands.
+description: Drive the release Lychee Dev emulate CLI, real Win32 workbenches and WARP captures for Lychee Dev, RurutiaSuite and six bound products. Use after changes to emulator architecture, addon loading, replay, input, rendering or IPC.
 ---
 
-# Verify Lychee Dev Emulate
-
-This skill drives the compiled `lycheedev.exe` binary through real `emulate` commands, detached Named Pipe sessions, real addon loading (`addon/Lychee Dev.toc`), D3D11/WARP rendering at `2560x1440` (`uiScale = 1.0`), and `visual-diff`, saving durable evidence outside scratch state.
+# Verify Lychee Dev emulate
 
 ## Launch
 
-Build the binary once in the worktree before running any verification step:
+From the assigned worktree build the default Windows x64 release. The driver selects release first and falls back to debug if release is absent. Pass an explicit binary for sign-off.
 
 ```powershell
-cargo build -p lychee-cli
+cargo build --release -p lychee-cli
+$driver = '.agents/skills/verify-emulate/scripts/verify-emulate.ps1'
+$params = @{
+    Binary = (Resolve-Path target/release/lycheedev.exe).Path
+    WorkDir = "$env:TEMP/lychee-emulate-p5-work"
+    ProofDir = "$env:TEMP/lychee-emulate-p5-proof"
+}
 ```
 
-Binary path: `target/debug/lycheedev.exe`.
-
-Every drive run isolates its state and cache directories via `LYCHEEDEV_HOME` and `LYCHEEDEV_CACHE_DIR` pointing at a run-specific `$WorkDir`, while saving proof artifacts in a separate `$ProofDir` (outside `$WorkDir`). Multiple instances can run side by side as long as each run uses a distinct `$WorkDir` and unique `--session` ID.
-
-Ready means:
-- `lycheedev.exe emulate inspect --kind doctor` exits `0` with `data.payload.runtime_checks` showing `d3dcompiler_47.dll`, `icu.dll`, and `d3d10warp.dll` all `true`.
-- For persistent sessions, `lycheedev.exe emulate start` exits `0` and returns `session_id`, `pid`, `creation_time`, and a valid `status` after completing its Named Pipe handshake.
+Use a fresh or previously driver-owned work directory and a separate proof directory. An instance is ready when `emulate start` returns its PID, pipe name, session ID and booted status. Each session drive issues `emulate stop` after its last assertion.
 
 ## Doctor
 
-Run this single read-only check before driving features or whenever a session misbehaves:
-
 ```powershell
-pwsh -NoProfile -File .agents/skills/verify-emulate/scripts/verify-emulate.ps1 -Action doctor
+& $driver doctor @params
 ```
 
-Expected output: JSON report with `ok = true`, `evidence_kind = "emulated"`, `render_enabled = true`, `gui_enabled = true`, and all required Windows System32 DLLs present.
+Check `doctor.json` for both renderer and GUI features and all three System32 DLLs. Full-game journeys require the installed products in `D:\Game\World of Warcraft` and their bound snapshots in the local Lychee cache. The driver takes inputs from `LYCHEEDEV_CACHE_DIR`, or the cache under `LYCHEEDEV_HOME`, or the default local app-data cache. It copies bound archives, registry entries and supporting DB2/listfile data into scratch. The installed client and RurutiaSuite supply read-only input. A missing installation or binding fails its journey.
 
 ## Drive
 
-Use the shipped helper script to drive mapped user journeys against the real `target/debug/lycheedev.exe` binary:
-
 ```powershell
-$work  = Join-Path $env:TEMP "lychee-verify-work"
-$proof = Join-Path $env:TEMP "lychee-verify-proof"
-
-# 1. Doctor check
-pwsh -NoProfile -File .agents/skills/verify-emulate/scripts/verify-emulate.ps1 -Action doctor -WorkDir $work -ProofDir $proof
-
-# 2. Drive the real addon/Lychee Dev.toc Events page slice + detached session + idempotent apply + 2560x1440 WARP screenshot + visual-diff
-pwsh -NoProfile -File .agents/skills/verify-emulate/scripts/verify-emulate.ps1 -Action drive-slice -WorkDir $work -ProofDir $proof
-
-# 3. Drive 3-process deterministic headless replay (`emulate run` stdout-only + zero disk writes)
-pwsh -NoProfile -File .agents/skills/verify-emulate/scripts/verify-emulate.ps1 -Action drive-replay -WorkDir $work -ProofDir $proof
-
-# 4. Tear down sessions and scratch state while keeping $proof intact
-pwsh -NoProfile -File .agents/skills/verify-emulate/scripts/verify-emulate.ps1 -Action cleanup -WorkDir $work -ProofDir $proof
+try {
+    foreach ($action in 'arch-gates','drive-slice','drive-replay','drive-rurutia','drive-six-products','drive-headed-smoke') {
+        & $driver $action @params
+    }
+} finally {
+    & $driver cleanup @params
+}
 ```
 
-See [features/README.md](features/README.md) for the full feature map.
+[Feature map](features/README.md). The headed smoke opens two native windows in succession. Keep the Windows desktop session available. The script drives the host by its Named Pipe and sends the Escape key to its own visible canvas. Each window closes once its proof is saved.
 
 ## Evidence
 
-Proof artifacts are written to `$ProofDir` (strictly outside `$WorkDir`):
-- `doctor.json`: read-only runtime check output.
-- `slice-start.json`, `slice-apply.json`, `slice-replay.json`, `slice-stale-conflict.json`, `slice-inspect-admin.json`: real CLI JSON envelopes showing idempotent apply, optimistic revision rejection (`exit_code = 4`), and `A_Admin` health reaction.
-- `events-2560x1440-ref.png` + `.manifest.json` and `events-2560x1440-cand.png` + `.manifest.json`: two 2560×1440 WARP renders and atomic manifests proving identical `pixel_sha256`.
-- `visual-diff-pass.json`, `visual-diff-heatmap.png`, `visual-diff-fault.json`: passing comparison on identical captures AND failing comparison (`passed = false`) after injecting a real pixel fault into a mutated copy.
-- `replay-3proc.json`: three independent `emulate run` process envelopes proving identical `world_hash`, `scene_hash`, `event_trace_hash`, and zero files created under `$WorkDir`.
+| Action | Inspect in ProofDir |
+| --- | --- |
+| `doctor` | `doctor.json` for the compiled capabilities and runtime DLLs. |
+| `arch-gates` | `arch-gates.json` for the exact Cargo commands, nonempty test counts and exit codes. Inspect `reload-*.json` and `lod-failure.json` for discarded XML/widgets, successful repair and a failing re-entrant addon through the built CLI. Run [verify-emulate-formal](../verify-emulate-formal/SKILL.md) for modeled failures. |
+| `drive-slice` | `slice-*.json` for apply, replay, conflicts, admin probe and stop. `events-2560x1440-ref.png`, a second capture, their manifests and `visual-diff-*.json` for positive and pixel-fault comparisons. |
+| `drive-replay` | `replay-3proc.json` groups nine independent processes by boot environment. Each `*-io.json` records write notifications and a recursive content/mtime comparison for the isolated home including its cache. |
+| `drive-rurutia` | `rurutia-run.json` and its I/O proof, launcher rectangle, hover target, observed click, stub rules, `rurutia-2560x1440.png` with manifest and a second capture for comparison. |
+| `drive-six-products` | `six-products.json` gives the bound commit, boot result, Lua errors and elapsed milliseconds for each product. Each timing includes process launch and CLI output parsing, excluding input staging and filesystem checks. |
+| `drive-headed-smoke` | `headed-lychee.png`, `headed-rurutia.png`, manifests and per-window JSON for startup, interaction, visible canvas, Escape readback and stop. |
 
-Proof standards:
-- Drive real CLI subcommands on `target/debug/lycheedev.exe`, never internal Rust setters.
-- Verify both the action envelope and resulting side effects (files written, zero writes for `emulate run`, session stopped on cleanup).
-- Never claim `live_observed` evidence from `emulate` runs; every `emulate` envelope carries `evidence_kind = "emulated"`.
+These are emulated results produced by the executable. A read-only pass covers the watched home/cache tree for that invocation. All captured scenes must have an empty missing-asset list. The headed driver advances 65 frames to catch delayed errors after boot.
 
 ## Cleanup
 
-Always run cleanup after both passing and failing runs:
-
 ```powershell
-pwsh -NoProfile -File .agents/skills/verify-emulate/scripts/verify-emulate.ps1 -Action cleanup -WorkDir $work -ProofDir $proof
+& $driver cleanup @params
 ```
 
-Cleanup stops ONLY sessions recorded in `$WorkDir\sessions.txt` via `lycheedev.exe emulate stop --session <id> --force`, deletes `$WorkDir`, and NEVER deletes `$ProofDir`. Never kill by process name (`lycheedev.exe`).
+Cleanup retries teardown only for recorded IDs with a remaining descriptor in `WorkDir\session-home`. It removes the marked work tree and preserves the proof directory. Use separate work and proof pairs for concurrent runs.
 
 ## Helpers
 
-- [scripts/verify-emulate.ps1](scripts/verify-emulate.ps1): executable PowerShell 7 driver supporting `-Action doctor|drive-slice|drive-replay|drive-visual-diff|cleanup`, `-WorkDir`, `-ProofDir`, and `-Binary`.
-
-## Maintenance
-
-Use `/maintain-verification-skill` to keep this skill and its feature map aligned as `emulate` commands or addon surfaces evolve.
+[scripts/verify-emulate.ps1](scripts/verify-emulate.ps1) is the entry point. [scripts/session-drives.ps1](scripts/session-drives.ps1) implements session input and capture. To rerun only the negative pixel comparison after a successful slice, use `& $driver drive-visual-diff @params`. Use `/maintain-verification-skill` when CLI or addon entry points change.
