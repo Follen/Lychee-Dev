@@ -11,13 +11,13 @@ Run from the worktree root with JDK 21 on PATH and TLC 2.19 (`tla2tools.jar` in 
 pwsh -NoProfile -File scripts/verify-formal.ps1
 ```
 
-Expect 19 clean models and 131 named negative proofs. Read the cache implementation findings below before using a green run as evidence for Rust. The runner mutates scratch copies and requires the expected TLC exit and property name. Use the pstack `/statechart` skill to read every result. It explains a violation as a shortest path and can diagram bounded state transitions. Pair TLC with [verify-emulate](../verify-emulate/SKILL.md) for release CLI, filesystem, input and renderer evidence.
+Expect 21 clean models and 149 named negative proofs. Both cache findings (#102 and #130) have been fixed in Rust. The runner mutates scratch copies and requires the expected TLC exit and property name. Use the pstack `/statechart` skill to read every result. It explains a violation as a shortest path and can diagram bounded state transitions. Pair TLC with [verify-emulate](../verify-emulate/SKILL.md) for release CLI, filesystem, input and renderer evidence.
 
 ## Model coverage
 
 Six models cover the emulator directly. `EmulateSession` checks request replay and VM swaps, `RenderPipelineState` checks scene and hit-grid publication, and `SavedVarsWtfIsolation` checks player settings. `EmulateCacheCoherence`, `IncrementalLayoutConvergence` and `AudioRingLifecycle` check cache provenance, resolved geometry and ownership of audio buffers. Their properties and Rust functions appear below. Every configuration also checks `TypeOK`, which catches invalid phases, IDs and values before they can invalidate a result.
 
-The other 13 models run in the same command. Each configuration links to the bounds and exact property names. State counts are generated / distinct for the checked-in bounds.
+The other 15 models run in the same command. Each configuration links to the bounds and exact property names. State counts are generated / distinct for the checked-in bounds.
 
 | Model | Bounds, property and harm | Implementation | States |
 | --- | --- | --- | ---: |
@@ -180,7 +180,7 @@ The command FIFO, decoder and mixer form one projection. The WinMM owner forms a
 | `crates/lychee-emulate-win/src/ipc/` | The journal identifies payload conflicts, compares revisions and replays an existing receipt. Pipe identity is bound to the host process. |
 | `crates/lychee-cli/src/cache.rs`, `crates/lychee-core/src/path.rs` | Clean scopes operate on managed caches. Emulate cache and state resolve to separate trees. |
 
-Implementation inspection base **`4cf95e91d321`**. The three new models were mapped to that working tree on 2026-12-11. The earlier SavedVariables proof was last synchronized at `f25f7497`. The coverage includes pending, uncommitted working-tree changes. Advance the hash after the commit, once the mapped functions still match the model and both verification skills pass. TLC explores the model's finite orderings. Real byte contents, Windows writes, native-window input, WARP output and OS crashes require separate evidence.
+Implementation inspection base **`08b5fa49`** (merged with `origin/main`, 21/21 TLA+ models + 149/149 negative mutations verified on 2026-12-11). Advance the hash after future changes to mapped functions once both verification skills pass. TLC explores the model's finite orderings. Real byte contents, Windows writes, native-window input, WARP output and OS crashes require separate evidence.
 
 ## Reproduce a break
 
