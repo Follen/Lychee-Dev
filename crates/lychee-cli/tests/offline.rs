@@ -7,7 +7,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use common::{cli, data, fixture};
+use common::{cli, data, fixture, words};
 use serde_json::json;
 
 // A version-one whole-window fixture, produced independently of the reader.
@@ -209,11 +209,7 @@ fn publish_plan_rejects_test_channels_as_backup_targets() {
             "metadata":{"backupName":"sample"}
         });
         fs::write(dir.path().join("request.json"), request.to_string()).unwrap();
-        let reply = cli(
-            dir.path(),
-            &["publish", "plan", "--request", "request.json"],
-            4,
-        );
+        let reply = cli(dir.path(), &words("publish plan --request request.json"), 4);
         assert!(
             reply["error"]["message"]
                 .as_str()
@@ -350,7 +346,7 @@ fn prune_validates_every_root_before_removing_objects() {
     fs::create_dir_all(cache.join("dbd")).unwrap();
     fs::write(cache.join("dbd/example.dbd"), b"old").unwrap();
     assert_eq!(
-        data(root, &["cache", "clean", "--scope", "dbd"])["deleted_files"],
+        data(root, &words("cache clean --scope dbd"))["deleted_files"],
         1
     );
     assert!(!registry.exists());
@@ -513,12 +509,12 @@ fn cleanup_preserves_state_routes_and_the_lock() {
     fs::write(state.join("journal"), [0, 255, 42]).unwrap();
     let reg = json!({"version":1,"snapshots":{"channel:ptr":{"file":"x.lycsrc","commit":"x","source_ref":"ptr"}},"cdn_builds":{"wow:us":{"build_key":"abc","cdn_key":"def"}}});
     fs::write(cache.join("gc-roots.json"), reg.to_string()).unwrap();
-    let changes = data(root, &["cache", "clean", "--scope", "cdn"]);
+    let changes = data(root, &words("cache clean --scope cdn"));
     assert_eq!(changes["deleted_files"], 3);
     assert_eq!(changes["retained_snapshots"], 1);
     assert_eq!(changes["retained_cdn_builds"], 0);
     assert_eq!(
-        data(root, &["cache", "clean", "--scope", "all"])["deleted_files"],
+        data(root, &words("cache clean --scope all"))["deleted_files"],
         5
     );
     assert!(cache.join(".cache.lock").is_file() && cache.join("gc-roots.json").is_file());
@@ -576,52 +572,22 @@ fn pin_and_selector_conflicts_fail_at_argument_parsing() {
     let root = fixture.path();
     let key = "1234567890abcdef1234567890abcdef";
     for args in [
-        vec!["data", "build-info", "--cdn", "--build-key", key],
-        vec!["data", "build-info", "--cdn", "--cdn-key", key],
-        vec!["data", "build-info", "--build-key", key, "--cdn-key", key],
-        vec![
-            "data",
-            "build-info",
-            "--cdn",
-            "--build-key",
-            "bad",
-            "--cdn-key",
-            key,
-        ],
-        vec![
-            "data",
-            "build-info",
-            "--cdn",
-            "--client",
-            ".",
-            "--build-key",
-            key,
-            "--cdn-key",
-            key,
-        ],
-        vec!["data", "build-info", "--cdn-product", "wow_beta"],
-        vec!["data", "build-info", "--cdn", "--cdn-product", "wow/beta"],
-        vec![
-            "data",
-            "build-info",
-            "--cdn",
-            "--cdn-product",
-            "wow_beta",
-            "--product",
-            "ptr",
-        ],
-        vec![
-            "data",
-            "db2",
-            "--file",
-            "a",
-            "--cdn",
-            "--build-key",
-            key,
-            "--cdn-key",
-            key,
-        ],
-        vec![
+        "data build-info --cdn --build-key {key}",
+        "data build-info --cdn --cdn-key {key}",
+        "data build-info --build-key {key} --cdn-key {key}",
+        "data build-info --cdn --build-key bad --cdn-key {key}",
+        "data build-info --cdn --client . --build-key {key} --cdn-key {key}",
+        "data build-info --cdn-product wow_beta",
+        "data build-info --cdn --cdn-product wow/beta",
+        "data build-info --cdn --cdn-product wow_beta --product ptr",
+        "data db2 --file a --cdn --build-key {key} --cdn-key {key}",
+        "source query --snapshot a --ref live spell",
+    ] {
+        cli(root, &words(&args.replace("{key}", key)), 2);
+    }
+    cli(
+        root,
+        &[
             "data",
             "sql",
             "--db2",
@@ -633,18 +599,8 @@ fn pin_and_selector_conflicts_fail_at_argument_parsing() {
             key,
             "SELECT 1",
         ],
-        vec![
-            "source",
-            "query",
-            "--snapshot",
-            "a",
-            "--ref",
-            "live",
-            "spell",
-        ],
-    ] {
-        cli(root, &args, 2);
-    }
+        2,
+    );
     for arg in ["", "a b", "a..b", "a@{1}", "-x"] {
         cli(root, &["source", "query", "--ref", arg, "spell"], 2);
     }
@@ -1048,70 +1004,29 @@ fn pinned_source_commands_execute_against_bare_repository() {
     assert_eq!(tagged["commit"], first);
     let current = data(
         cwd,
-        &[
-            "source",
-            "build",
-            "--repo",
-            "ui.git",
-            "--product",
-            "正式服",
-            "--output",
-            "new.index",
-        ],
+        &words("source build --repo ui.git --product 正式服 --output new.index"),
     );
     assert_eq!(current["product"], "retail");
     assert_ne!(current["commit"], old["commit"]);
 
     let query = data(
         cwd,
-        &[
-            "source",
-            "query",
-            "--snapshot",
-            "new.index",
-            "C_Test.Pong",
-            "--limit",
-            "1",
-        ],
+        &words("source query --snapshot new.index C_Test.Pong --limit 1"),
     );
     assert_eq!(query["items"][0]["name"], "C_Test.Pong");
     let view = data(
         cwd,
-        &[
-            "source",
-            "inspect",
-            "--snapshot",
-            "new.index",
-            "Interface/Fixture.lua",
-            "--first",
-            "5",
-            "--last",
-            "5",
-        ],
+        &words("source inspect --snapshot new.index Interface/Fixture.lua --first 5 --last 5"),
     );
     assert_eq!(view["lines"], json!(["function FixtureCaller()"]));
     let refs = data(
         cwd,
-        &[
-            "source",
-            "refs",
-            "--snapshot",
-            "new.index",
-            "C_Test.Pong",
-            "--direction",
-            "incoming",
-        ],
+        &words("source refs --snapshot new.index C_Test.Pong --direction incoming"),
     );
     assert!(!refs["items"].as_array().unwrap().is_empty(), "{refs}");
     let context = data(
         cwd,
-        &[
-            "source",
-            "context",
-            "--snapshot",
-            "new.index",
-            "C_Test.Pong",
-        ],
+        &words("source context --snapshot new.index C_Test.Pong"),
     );
     assert!(
         !context["signatures"].as_array().unwrap().is_empty(),
@@ -1119,14 +1034,7 @@ fn pinned_source_commands_execute_against_bare_repository() {
     );
     let diff = data(
         cwd,
-        &[
-            "source",
-            "diff",
-            "--before",
-            "old.index",
-            "--after",
-            "new.index",
-        ],
+        &words("source diff --before old.index --after new.index"),
     );
     assert!(
         diff["changes"]["items"]
@@ -1145,16 +1053,7 @@ fn pinned_source_commands_execute_against_bare_repository() {
     fs::write(cwd.join("Example/Example.lua"), "C_Test.Pong()\n").unwrap();
     let validation = data(
         cwd,
-        &[
-            "source",
-            "validate",
-            "--addon",
-            "Example",
-            "--snapshot",
-            "new.index",
-            "--product",
-            "retail",
-        ],
+        &words("source validate --addon Example --snapshot new.index --product retail"),
     );
     assert_eq!(validation["manifest"], "Example/Example.toc");
     assert_eq!(validation["commit"], current["commit"]);
@@ -1217,16 +1116,7 @@ fn pinned_source_commands_execute_against_bare_repository() {
     fs::write(cwd.join("Broken/Broken.lua"), "C_Test.MissingApi()\n").unwrap();
     let failed = cli(
         cwd,
-        &[
-            "source",
-            "validate",
-            "--addon",
-            "Broken",
-            "--snapshot",
-            "new.index",
-            "--product",
-            "retail",
-        ],
+        &words("source validate --addon Broken --snapshot new.index --product retail"),
         5,
     );
     assert!(!failed["data"]["issues"].as_array().unwrap().is_empty());
@@ -1234,20 +1124,9 @@ fn pinned_source_commands_execute_against_bare_repository() {
     // Filtered source diff (--filter, --topic, --change).
     let filtered_diff = data(
         cwd,
-        &[
-            "source",
-            "diff",
-            "--before",
-            "old.index",
-            "--after",
-            "new.index",
-            "--filter",
-            "Pong",
-            "--topic",
-            "function",
-            "--change",
-            "added",
-        ],
+        &words(
+            "source diff --before old.index --after new.index --filter Pong --topic function --change added",
+        ),
     );
     assert_eq!(filtered_diff["changes"]["items"][0]["name"], "C_Test.Pong");
 
@@ -1255,30 +1134,14 @@ fn pinned_source_commands_execute_against_bare_repository() {
     git(cwd, &["clone", "ui.git", "worktree-ui"]);
     let worktree_build = data(
         cwd,
-        &[
-            "source",
-            "build",
-            "--repo",
-            "worktree-ui",
-            "--product",
-            "retail",
-            "--output",
-            "wt.index",
-        ],
+        &words("source build --repo worktree-ui --product retail --output wt.index"),
     );
     assert_eq!(worktree_build["commit"], current["commit"]);
     assert!(!worktree_build["output"].as_str().unwrap().contains(r"\\?\"));
 
     let split_defs = data(
         cwd,
-        &[
-            "source",
-            "export-defs",
-            "--snapshot",
-            "new.index",
-            "--output",
-            "split_defs",
-        ],
+        &words("source export-defs --snapshot new.index --output split_defs"),
     );
     assert!(
         !split_defs["directory"]["files"]
@@ -1290,18 +1153,11 @@ fn pinned_source_commands_execute_against_bare_repository() {
     let sentinel = cwd.join("sentinel");
     fs::write(&sentinel, b"original definitions sentinel").unwrap();
     fs::hard_link(&sentinel, cwd.join("defs.lua")).unwrap();
-    let definitions = data(cwd, &["source", "export-defs", "--snapshot", "new.index"]);
+    let definitions = data(cwd, &words("source export-defs --snapshot new.index"));
     assert!(definitions["lua"].as_str().unwrap().contains("Pong"));
     data(
         cwd,
-        &[
-            "source",
-            "export-defs",
-            "--snapshot",
-            "new.index",
-            "--output",
-            "defs.lua",
-        ],
+        &words("source export-defs --snapshot new.index --output defs.lua"),
     );
     assert_eq!(
         fs::read_to_string(cwd.join("defs.lua")).unwrap(),
@@ -1379,14 +1235,7 @@ fn data_commands_project_filter_join_and_bound_queries() {
     .unwrap();
     let list = data(
         cwd,
-        &[
-            "data",
-            "listfile",
-            "--file",
-            "listfile.csv",
-            "--extension",
-            "db2",
-        ],
+        &words("data listfile --file listfile.csv --extension db2"),
     );
     assert_eq!(list["entries"][0]["id"], 123);
     for folder in ["db2", "dbd"] {
@@ -1417,20 +1266,9 @@ fn data_commands_project_filter_join_and_bound_queries() {
 
     let rows = data(
         cwd,
-        &[
-            "data",
-            "db2",
-            "--file",
-            "db2/Actor.db2",
-            "--dbd",
-            "dbd/Actor.dbd",
-            "--hotfix",
-            "DBCache.bin",
-            "--id",
-            "2",
-            "--columns",
-            "Flags",
-        ],
+        &words(
+            "data db2 --file db2/Actor.db2 --dbd dbd/Actor.dbd --hotfix DBCache.bin --id 2 --columns Flags",
+        ),
     );
     assert_eq!(rows["rows"], json!([{"Flags": 42}]));
     assert_eq!(rows["coverage"]["cells"], 1);
@@ -1440,16 +1278,7 @@ fn data_commands_project_filter_join_and_bound_queries() {
     // --dbd accepts a directory and auto-selects <Table>.dbd, and coverage.rows has no off-by-one.
     let bounded = data(
         cwd,
-        &[
-            "data",
-            "db2",
-            "--file",
-            "db2/Actor.db2",
-            "--dbd",
-            "dbd",
-            "--limit",
-            "1",
-        ],
+        &words("data db2 --file db2/Actor.db2 --dbd dbd --limit 1"),
     );
     assert_eq!(bounded["truncated"], true);
     assert_eq!(bounded["rows"].as_array().unwrap().len(), 1);
@@ -1457,20 +1286,7 @@ fn data_commands_project_filter_join_and_bound_queries() {
     assert_eq!(bounded["hotfix_applied"], false);
     let hinted = cli(
         cwd,
-        &[
-            "data",
-            "graph",
-            "--db2",
-            "db2",
-            "--dbd",
-            "dbd",
-            "--table",
-            "Actor",
-            "--id",
-            "2",
-            "--columns",
-            "AbsentField",
-        ],
+        &words("data graph --db2 db2 --dbd dbd --table Actor --id 2 --columns AbsentField"),
         0,
     );
     assert!(
@@ -1483,80 +1299,46 @@ fn data_commands_project_filter_join_and_bound_queries() {
 
     let graph = data(
         cwd,
-        &[
-            "data",
-            "graph",
-            "--db2",
-            "db2",
-            "--dbd",
-            "dbd",
-            "--hotfix",
-            "DBCache.bin",
-            "--table",
-            "Actor",
-            "--id",
-            "2",
-        ],
+        &words("data graph --db2 db2 --dbd dbd --hotfix DBCache.bin --table Actor --id 2"),
     );
     assert_eq!(
         graph["entities"][0]["links"][0]["entities"][0]["fields"]["Value"],
         50
     );
 
-    let query = "SELECT a.Flags, k.Value FROM effective.Actor a JOIN static.Kind k ON a.KindID = k.ID WHERE a.ID = 2";
-    let sql = data(
-        cwd,
-        &[
-            "data",
-            "sql",
-            "--db2",
-            "db2",
-            "--dbd",
-            "dbd",
-            "--hotfix",
-            "DBCache.bin",
-            query,
-        ],
-    );
-    assert_eq!(sql["rows"], json!([{"flags": 42, "value": 50}]));
-
-    // With --hotfix, unqualified table names default to effective while explicit static.* stays static.
-    let sql_default_eff = data(
-        cwd,
-        &[
-            "data",
-            "sql",
-            "--db2",
-            "db2",
-            "--dbd",
-            "dbd",
-            "--hotfix",
-            "DBCache.bin",
+    for (query, rows) in [
+        (
+            "SELECT a.Flags, k.Value FROM effective.Actor a JOIN static.Kind k ON a.KindID = k.ID WHERE a.ID = 2",
+            json!([{"flags": 42, "value": 50}]),
+        ),
+        (
             "SELECT Flags FROM Actor WHERE ID = 2",
-        ],
-    );
-    assert_eq!(sql_default_eff["rows"], json!([{"flags": 42}]));
-    let sql_explicit_diff = data(
-        cwd,
-        &[
-            "data",
-            "sql",
-            "--db2",
-            "db2",
-            "--dbd",
-            "dbd",
-            "--hotfix",
-            "DBCache.bin",
+            json!([{"flags": 42}]),
+        ),
+        (
             "SELECT s.Flags AS static_flags, e.Flags AS eff_flags FROM static.Actor s JOIN effective.Actor e ON s.ID = e.ID WHERE s.ID = 2",
-        ],
-    );
-    assert_eq!(
-        sql_explicit_diff["rows"],
-        json!([{"static_flags": 1, "eff_flags": 42}])
-    );
+            json!([{"static_flags": 1, "eff_flags": 42}]),
+        ),
+    ] {
+        let sql = data(
+            cwd,
+            &[
+                "data",
+                "sql",
+                "--db2",
+                "db2",
+                "--dbd",
+                "dbd",
+                "--hotfix",
+                "DBCache.bin",
+                query,
+            ],
+        );
+        assert_eq!(sql["rows"], rows, "{query}");
+    }
 
     // Missing --file must fail immediately with exit 3 before attempting any DBD download.
-    let missing_db2 = cli(cwd, &["data", "db2", "--file", "nonexistent.db2"], 3);
+    let missing_db2 = cli(cwd, &words("data db2 --file nonexistent.db2"), 3);
     assert!(
         missing_db2["error"]["message"]
             .as_str()
@@ -1637,11 +1419,7 @@ fn local_catalog_opens_only_tables_used_by_the_query() {
             .len(),
         2
     );
-    let direct = cli(
-        cwd,
-        &["data", "db2", "--file", "Kind.db2", "--dbd", "Kind.dbd"],
-        4,
-    );
+    let direct = cli(cwd, &words("data db2 --file Kind.db2 --dbd Kind.dbd"), 4);
     assert_eq!(query("SELECT * FROM Kind", 4)["error"], direct["error"]);
     assert_eq!(
         query("SELECT * FROM meta.gaps", 4)["error"],
@@ -1679,14 +1457,7 @@ fn texture_and_vp9_exports_enforce_game_root() {
     }
     let texture = data(
         cwd,
-        &[
-            "asset",
-            "export",
-            "--file",
-            "badge.blp",
-            "--output",
-            "badge.png",
-        ],
+        &words("asset export --file badge.blp --output badge.png"),
     );
     assert_eq!(texture["kind"], "texture");
     assert_eq!(texture["width"], 1);
@@ -1720,14 +1491,7 @@ fn texture_and_vp9_exports_enforce_game_root() {
     fs::write(cwd.join("WoW/.build.info"), "").unwrap();
     cli(
         cwd,
-        &[
-            "asset",
-            "export",
-            "--file",
-            "badge.blp",
-            "--output",
-            "WoW/badge.png",
-        ],
+        &words("asset export --file badge.blp --output WoW/badge.png"),
         2,
     );
     assert!(!cwd.join("WoW/badge.png").exists());
@@ -1751,16 +1515,7 @@ fn texture_and_vp9_exports_enforce_game_root() {
     fs::write(cwd.join("movie.avi"), movie).unwrap();
     let video = data(
         cwd,
-        &[
-            "asset",
-            "export",
-            "--file",
-            "movie.avi",
-            "--format",
-            "vp9",
-            "--output",
-            "frame.vp9",
-        ],
+        &words("asset export --file movie.avi --format vp9 --output frame.vp9"),
     );
     assert_eq!(video["frame_count"], 1);
     assert_eq!(fs::read(cwd.join("frame.vp9")).unwrap(), b"frame");
@@ -1825,14 +1580,7 @@ fn build_info_resolves_an_alias_in_a_local_casc_manifest() {
     fs::write(cwd.join("WoW/Data/data/0000000000.idx"), index).unwrap();
     let info = data(
         cwd,
-        &[
-            "data",
-            "build-info",
-            "--client",
-            "WoW/_classic_",
-            "--product",
-            "怀旧服",
-        ],
+        &words("data build-info --client WoW/_classic_ --product 怀旧服"),
     );
     assert_eq!(info["product"], "wow_classic");
     assert_eq!(info["product_id"], "classic");
@@ -1842,7 +1590,7 @@ fn build_info_resolves_an_alias_in_a_local_casc_manifest() {
     assert!(!info["client_root"].as_str().unwrap().contains(r"\\?\"));
 
     // Auto-infer --product from --client flavor subdirectory when --product is omitted.
-    let inferred = data(cwd, &["data", "build-info", "--client", "WoW/_classic_"]);
+    let inferred = data(cwd, &words("data build-info --client WoW/_classic_"));
     assert_eq!(inferred["product"], "wow_classic");
     assert_eq!(inferred["product_id"], "classic");
 }
@@ -2069,14 +1817,7 @@ fn source_dir_build_addon_query_listfile_positional_and_graph_hint_work_offline(
     // 1. source build --dir builds a valid snapshot without Git.
     let built = data(
         cwd,
-        &[
-            "source",
-            "build",
-            "--dir",
-            "SampleAddon",
-            "--output",
-            "sample.lycsrc",
-        ],
+        &words("source build --dir SampleAddon --output sample.lycsrc"),
     );
     assert_eq!(built["commit"].as_str().unwrap().len(), 64);
     assert_eq!(built["coverage"]["lua_files"], 1);
@@ -2091,21 +1832,11 @@ fn source_dir_build_addon_query_listfile_positional_and_graph_hint_work_offline(
     fs::write(cwd.join("other-addon/file.lua"), "Other = 1").unwrap();
     data(
         cwd,
-        &[
-            "source",
-            "build",
-            "--dir",
-            "other-addon",
-            "--output",
-            "other.lycsrc",
-        ],
+        &words("source build --dir other-addon --output other.lycsrc"),
     );
     for damaged in [fs::read(cwd.join("other.lycsrc")).unwrap(), vec![0; 4]] {
         fs::write(&cached, damaged).unwrap();
-        data(
-            cwd,
-            &["source", "query", "--addon", "SampleAddon", "SampleAddon"],
-        );
+        data(cwd, &words("source query --addon SampleAddon SampleAddon"));
         assert_eq!(
             lychee_source::index::SnapshotFile::open(&cached)
                 .unwrap()
@@ -2115,10 +1846,7 @@ fn source_dir_build_addon_query_listfile_positional_and_graph_hint_work_offline(
     }
 
     // 2. source query & context --addon <local_dir> work directly.
-    let queried = data(
-        cwd,
-        &["source", "query", "--addon", "SampleAddon", "SampleAddon"],
-    );
+    let queried = data(cwd, &words("source query --addon SampleAddon SampleAddon"));
     assert!(
         queried["items"]
             .as_array()
@@ -2129,13 +1857,7 @@ fn source_dir_build_addon_query_listfile_positional_and_graph_hint_work_offline(
     );
     let ctx = data(
         cwd,
-        &[
-            "source",
-            "context",
-            "--addon",
-            "SampleAddon",
-            "SampleAddon.Greet",
-        ],
+        &words("source context --addon SampleAddon SampleAddon.Greet"),
     );
     assert!(!ctx["declarations"].as_array().unwrap().is_empty(), "{ctx}");
 
@@ -2145,28 +1867,17 @@ fn source_dir_build_addon_query_listfile_positional_and_graph_hint_work_offline(
         "100;dbfilesclient/spellname.db2\n200;interface/icons/inv_sword.blp\n",
     )
     .unwrap();
-    let listed = data(
-        cwd,
-        &["data", "listfile", "--file", "list.csv", "spellname"],
-    );
+    let listed = data(cwd, &words("data listfile --file list.csv spellname"));
     assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
     assert_eq!(listed["entries"][0]["id"], 100);
     cli(
         cwd,
-        &[
-            "data",
-            "listfile",
-            "--file",
-            "list.csv",
-            "--query",
-            "spellname",
-            "other",
-        ],
+        &words("data listfile --file list.csv --query spellname other"),
         2,
     );
 
     // 4. data graph missing --id/--search hint includes both --id and --search examples.
-    let missing = cli(cwd, &["data", "graph", "--table", "ChrClasses"], 2);
+    let missing = cli(cwd, &words("data graph --table ChrClasses"), 2);
     let hints = missing["hints"].to_string();
     assert!(hints.contains("--id"), "{missing}");
     assert!(hints.contains("--search"), "{missing}");
@@ -2242,18 +1953,21 @@ fn source_context_builtin_typedefs_and_chained_aci_contracts() {
     );
 
     // 1. Chained query: GetAuraDataByIndex -> AuraData builtin typedef exact match.
-    let fn_ctx = data(
-        cwd,
-        &[
-            "source",
-            "context",
-            "C_UnitAuras.GetAuraDataByIndex",
-            "--snapshot",
-            snap_str,
-            "--examples",
-            "0",
-        ],
-    );
+    let context = |name: &str| {
+        data(
+            cwd,
+            &[
+                "source",
+                "context",
+                name,
+                "--snapshot",
+                snap_str,
+                "--examples",
+                "0",
+            ],
+        )
+    };
+    let fn_ctx = context("C_UnitAuras.GetAuraDataByIndex");
     assert_eq!(fn_ctx["resolution"], "exact");
     let aura_from_fn = fn_ctx["types"]
         .as_array()
@@ -2263,18 +1977,7 @@ fn source_context_builtin_typedefs_and_chained_aci_contracts() {
         .expect("AuraData in types")
         .clone();
 
-    let aura_ctx = data(
-        cwd,
-        &[
-            "source",
-            "context",
-            "AuraData",
-            "--snapshot",
-            snap_str,
-            "--examples",
-            "0",
-        ],
-    );
+    let aura_ctx = context("AuraData");
     assert_eq!(aura_ctx["resolution"], "exact");
     assert_eq!(aura_ctx["name"], "AuraData");
     assert!(aura_ctx.get("candidates").is_none());
@@ -2301,50 +2004,17 @@ fn source_context_builtin_typedefs_and_chained_aci_contracts() {
     assert_eq!(queried["items"][0]["path"], "<builtin>");
 
     // 3. Valid alias vs invalid alias.
-    let enum_ok = data(
-        cwd,
-        &[
-            "source",
-            "context",
-            "Enum.BagIndex.Backpack",
-            "--snapshot",
-            snap_str,
-            "--examples",
-            "0",
-        ],
-    );
+    let enum_ok = context("Enum.BagIndex.Backpack");
     assert_eq!(enum_ok["resolution"], "alias");
     assert_eq!(enum_ok["name"], "BagIndex");
 
-    let enum_bad = data(
-        cwd,
-        &[
-            "source",
-            "context",
-            "Enum.UnitAuraUpdateInfo",
-            "--snapshot",
-            snap_str,
-            "--examples",
-            "0",
-        ],
-    );
+    let enum_bad = context("Enum.UnitAuraUpdateInfo");
     assert_eq!(enum_bad["resolution"], "not_found");
     assert_eq!(enum_bad["name"], "Enum.UnitAuraUpdateInfo");
     assert!(enum_bad["signatures"].as_array().unwrap().is_empty());
 
     // 4. Ambiguous and fuzzy candidates never masquerade as exact hits.
-    let amb = data(
-        cwd,
-        &[
-            "source",
-            "context",
-            "CreateCheckbox",
-            "--snapshot",
-            snap_str,
-            "--examples",
-            "0",
-        ],
-    );
+    let amb = context("CreateCheckbox");
     assert_eq!(amb["resolution"], "ambiguous");
     assert_eq!(amb["name"], "CreateCheckbox");
     assert_eq!(amb["candidates"].as_array().unwrap().len(), 2);
@@ -2356,18 +2026,7 @@ fn source_context_builtin_typedefs_and_chained_aci_contracts() {
             .all(|d| d["layer"] == "declaration")
     );
 
-    let fuzzy = data(
-        cwd,
-        &[
-            "source",
-            "context",
-            "Aura",
-            "--snapshot",
-            snap_str,
-            "--examples",
-            "0",
-        ],
-    );
+    let fuzzy = context("Aura");
     assert_eq!(fuzzy["resolution"], "fuzzy");
     assert_eq!(fuzzy["name"], "Aura");
     assert!(!fuzzy["candidates"].as_array().unwrap().is_empty());
@@ -2380,18 +2039,7 @@ fn source_context_builtin_typedefs_and_chained_aci_contracts() {
     );
 
     // 5. Truly missing symbol.
-    let missing = data(
-        cwd,
-        &[
-            "source",
-            "context",
-            "CompletelyMissing999",
-            "--snapshot",
-            snap_str,
-            "--examples",
-            "0",
-        ],
-    );
+    let missing = context("CompletelyMissing999");
     assert_eq!(missing["resolution"], "not_found");
     assert_eq!(missing["name"], "CompletelyMissing999");
     assert!(missing["signatures"].as_array().unwrap().is_empty());

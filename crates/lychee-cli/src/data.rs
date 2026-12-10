@@ -292,6 +292,12 @@ impl StorageInput {
     async fn open(&self) -> Result<(SharedStorage, BuildInfo, StorageProduct<'_>)> {
         let (local, product) = self.local(Local::open)?;
         let cdn_cache = Some(cache::cache_root()?.join("cdn"));
+        let pin = |value: Option<&str>| {
+            value
+                .map(parse_key)
+                .transpose()
+                .map_err(|e| CliError::args(e.to_string()))
+        };
         let cdn = match (local.as_ref(), self.cdn) {
             (Some(local), Some(_)) => {
                 Some(Cdn::open_with_cache(local.info().clone(), cdn_cache).await?)
@@ -300,16 +306,8 @@ impl StorageInput {
                 Cdn::discover_pinned_with_cache(
                     region,
                     product.tact,
-                    self.build_key
-                        .as_deref()
-                        .map(parse_key)
-                        .transpose()
-                        .map_err(|e| CliError::args(e.to_string()))?,
-                    self.cdn_key
-                        .as_deref()
-                        .map(parse_key)
-                        .transpose()
-                        .map_err(|e| CliError::args(e.to_string()))?,
+                    pin(self.build_key.as_deref())?,
+                    pin(self.cdn_key.as_deref())?,
                     cdn_cache,
                 )
                 .await?,
@@ -1905,12 +1903,14 @@ fn sql(mut input: SqlInput, session: &mut cache::CacheRead) -> Result<SqlOutput>
     })?;
 
     let auto_mode = input.catalog.db2.is_none() && input.catalog.table_file_id.is_empty();
-    let auto_tables = if auto_mode {
+    let cache::SqlTables {
+        names: auto_tables,
+        reads_metadata: wants_meta_tables,
+    } = if auto_mode {
         cache::extract_sql_tables(&text)
     } else {
-        Vec::new()
+        cache::SqlTables::default()
     };
-    let wants_meta_tables = auto_mode && cache::sql_references_meta_tables(&text);
 
     run(async {
         let errors = LocalLoadErrors::default();

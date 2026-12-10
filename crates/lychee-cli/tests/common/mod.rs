@@ -53,3 +53,7 @@ pub fn data(root: &Path, args: &[&str]) -> Value {
         .unwrap_or_else(|error| panic!("{args:?}: {error}"));
     result["data"].clone()
 }
+
+pub fn words(command: &str) -> Vec<&str> {
+    command.split_ascii_whitespace().collect()
+}

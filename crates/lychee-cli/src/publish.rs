@@ -605,14 +605,7 @@ fn plan(input: PlanInput) -> Result<Plan> {
 
 fn preflight(input: RunInput) -> Result<PreflightReport> {
     let request = read_request(&input.request)?;
-    let path = resolve_config_path(input.journal.config)?;
-    match perform(
-        read_config(&path)?,
-        input.journal.journal,
-        input.journal.sessions,
-        input.journal.game_root,
-        Job::Preflight(request),
-    )? {
+    match input.journal.perform(Job::Preflight(request))? {
         JobOutput::Preflight(report) => Ok(report),
         _ => Err(invalid_mode()),
     }
@@ -678,17 +671,10 @@ fn catalog(input: CatalogInput) -> Result<CatalogReport> {
 }
 
 fn sweep(input: SweepInput) -> Result<SweepReport> {
-    let path = resolve_config_path(input.journal.config)?;
-    match perform(
-        read_config(&path)?,
-        input.journal.journal,
-        input.journal.sessions,
-        input.journal.game_root,
-        Job::Sweep {
-            prefix: input.prefix,
-            dry_run: input.dry_run,
-        },
-    )? {
+    match input.journal.perform(Job::Sweep {
+        prefix: input.prefix,
+        dry_run: input.dry_run,
+    })? {
         JobOutput::Sweep(report) => Ok(report),
         _ => Err(invalid_mode()),
     }
@@ -715,15 +701,21 @@ fn resolve_config_path(config: Option<PathBuf>) -> Result<PathBuf> {
         })
 }
 
+impl JournalInput {
+    fn perform(self, job: Job) -> Result<JobOutput> {
+        let path = resolve_config_path(self.config)?;
+        perform(
+            read_config(&path)?,
+            self.journal,
+            self.sessions,
+            self.game_root,
+            job,
+        )
+    }
+}
+
 fn outcome(input: JournalInput, job: Job) -> Result<Outcome> {
-    let path = resolve_config_path(input.config)?;
-    match perform(
-        read_config(&path)?,
-        input.journal,
-        input.sessions,
-        input.game_root,
-        job,
-    )? {
+    match input.perform(job)? {
         JobOutput::Outcome(outcome) => Ok(outcome),
         _ => Err(invalid_mode()),
     }

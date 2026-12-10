@@ -146,6 +146,7 @@ struct ProductsInput {
     resolve: Option<String>,
 }
 
+#[derive(Default)]
 struct CapturedOutput {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
@@ -180,55 +181,45 @@ fn main() -> ProcessExitCode {
 
 pub(crate) fn dispatch_captured(args: &[OsString]) -> (ExitCode, Vec<u8>, Vec<u8>) {
     OUTPUT_CAPTURE.with(|slot| {
-        *slot.borrow_mut() = Some(CapturedOutput {
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        });
+        *slot.borrow_mut() = Some(CapturedOutput::default());
     });
     let code = dispatch_local(args);
     let captured = OUTPUT_CAPTURE
         .with(|slot| slot.borrow_mut().take())
-        .unwrap_or(CapturedOutput {
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        });
+        .unwrap_or_default();
     (code, captured.stdout, captured.stderr)
 }
 
+fn envelope_line<T: Serialize>(command: &str, data: T, capacity: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(capacity);
+    let _ = serde_json::to_writer(&mut buf, &Envelope::success(command, data));
+    buf.push(b'\n');
+    buf
+}
+
+fn write_describe_catalog() -> ExitCode {
+    let bytes = hot_cache::describe_catalog_json(|| {
+        envelope_line("describe", Description::Catalog(describe::catalog()), 8192)
+    });
+    write_raw_stdout(bytes)
+}
+
+fn write_products_catalog() -> ExitCode {
+    let bytes = hot_cache::products_catalog_json(|| {
+        envelope_line(
+            "products",
+            ProductOutput::Catalog(ProductCatalog::ALL),
+            2048,
+        )
+    });
+    write_raw_stdout(bytes)
+}
+
 fn fast_static_dispatch(args: &[OsString]) -> Option<ExitCode> {
-    let mut filtered = Vec::with_capacity(args.len().saturating_sub(1));
-    for raw in args.get(1..)? {
-        let text = raw.to_str()?;
-        if text == "--no-daemon" {
-            continue;
-        }
-        filtered.push(text);
-    }
-    match filtered.as_slice() {
-        ["products"] => {
-            let bytes = hot_cache::products_catalog_json(|| {
-                let mut buf = Vec::with_capacity(2048);
-                let _ = serde_json::to_writer(
-                    &mut buf,
-                    &Envelope::success("products", ProductOutput::Catalog(ProductCatalog::ALL)),
-                );
-                buf.push(b'\n');
-                buf
-            });
-            Some(write_raw_stdout(bytes))
-        }
-        ["describe"] => {
-            let bytes = hot_cache::describe_catalog_json(|| {
-                let mut buf = Vec::with_capacity(8192);
-                let _ = serde_json::to_writer(
-                    &mut buf,
-                    &Envelope::success("describe", Description::Catalog(describe::catalog())),
-                );
-                buf.push(b'\n');
-                buf
-            });
-            Some(write_raw_stdout(bytes))
-        }
+    let mut words = args.get(1..)?.iter().filter(|arg| *arg != "--no-daemon");
+    match (words.next()?.to_str()?, words.next()) {
+        ("products", None) => Some(write_products_catalog()),
+        ("describe", None) => Some(write_describe_catalog()),
         _ => None,
     }
 }
@@ -256,33 +247,17 @@ fn dispatch_local(args: &[OsString]) -> ExitCode {
 
 fn execute(command: Command) -> ExitCode {
     match command {
-        Command::Describe(input) if input.path.is_empty() => {
-            let bytes = hot_cache::describe_catalog_json(|| {
-                let mut buf = Vec::with_capacity(8192);
-                let _ = serde_json::to_writer(
-                    &mut buf,
-                    &Envelope::success("describe", Description::Catalog(describe::catalog())),
-                );
-                buf.push(b'\n');
-                buf
-            });
-            write_raw_stdout(bytes)
-        }
+        Command::Describe(input) if input.path.is_empty() => write_describe_catalog(),
         Command::Describe(input) => {
             let path = input.path.join(" ");
             match describe::find(&path) {
                 Some(contract) => {
                     let bytes = hot_cache::describe_detail_json(&path, input.full, || {
-                        let mut buf = Vec::with_capacity(4096);
-                        let _ = serde_json::to_writer(
-                            &mut buf,
-                            &Envelope::success(
-                                "describe",
-                                Description::Detail(contract.detail(input.full)),
-                            ),
-                        );
-                        buf.push(b'\n');
-                        buf
+                        envelope_line(
+                            "describe",
+                            Description::Detail(contract.detail(input.full)),
+                            4096,
+                        )
                     });
                     write_raw_stdout(&bytes)
                 }
@@ -297,18 +272,7 @@ fn execute(command: Command) -> ExitCode {
                 }
             }
         }
-        Command::Products(ProductsInput { resolve: None }) => {
-            let bytes = hot_cache::products_catalog_json(|| {
-                let mut buf = Vec::with_capacity(2048);
-                let _ = serde_json::to_writer(
-                    &mut buf,
-                    &Envelope::success("products", ProductOutput::Catalog(ProductCatalog::ALL)),
-                );
-                buf.push(b'\n');
-                buf
-            });
-            write_raw_stdout(bytes)
-        }
+        Command::Products(ProductsInput { resolve: None }) => write_products_catalog(),
         Command::Products(ProductsInput {
             resolve: Some(input),
         }) => match resolve_product(&input) {

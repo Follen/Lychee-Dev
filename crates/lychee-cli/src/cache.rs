@@ -725,34 +725,19 @@ fn prune(_: Empty) -> Result<Changes> {
     delete(&root, remove, &roots)
 }
 
+fn keyset_error(path: &Path, error: impl std::fmt::Display) -> CliError {
+    CliError::new(ExitCode::CapabilityOrEnv, format!("--keys {}: {error}", display_path(path)))
+        .with_hint("Pass a readable WoW.txt or JSON TACT key file to --keys, or omit it to use managed public keys.")
+}
+
 /// Read raw bytes of a user-supplied TACT key file (`WoW.txt` or JSON format) with size cap.
 pub(crate) fn read_keyset_bytes(path: &Path) -> Result<Vec<u8>> {
-    lychee_core::read_bounded(path, 8 << 20).map_err(|error| {
-        let mut err = CliError::new(
-            ExitCode::CapabilityOrEnv,
-            format!("--keys {}: {error}", display_path(path)),
-        );
-        err.hints.push(
-            "Pass a readable WoW.txt or JSON TACT key file to --keys, or omit it to use managed public keys."
-                .into(),
-        );
-        err
-    })
+    lychee_core::read_bounded(path, 8 << 20).map_err(|error| keyset_error(path, error))
 }
 
 /// Parse a user-supplied TACT key file (`WoW.txt` or JSON format) strictly from already-read bytes.
 pub(crate) fn parse_keyset_bytes(path: &Path, bytes: &[u8]) -> Result<Keyset> {
-    let text = std::str::from_utf8(bytes).map_err(|error| {
-        let mut err = CliError::new(
-            ExitCode::CapabilityOrEnv,
-            format!("--keys {}: {error}", display_path(path)),
-        );
-        err.hints.push(
-            "Pass a readable WoW.txt or JSON TACT key file to --keys, or omit it to use managed public keys."
-                .into(),
-        );
-        err
-    })?;
+    let text = std::str::from_utf8(bytes).map_err(|error| keyset_error(path, error))?;
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         Ok(Keyset::from_json(text)?)
@@ -830,27 +815,11 @@ fn scan_battlenet_product_db() -> Option<PathBuf> {
     let db_path = Path::new(r"C:\ProgramData\Battle.net\Agent\product.db");
     let bytes = fs::read(db_path).ok()?;
     // Extract printable UTF-8 path runs containing "World of Warcraft".
-    let mut start = 0;
-    while start < bytes.len() {
-        if bytes[start] >= 0x20 && bytes[start] < 0x7f {
-            let mut end = start;
-            while end < bytes.len() && bytes[end] >= 0x20 && bytes[end] < 0x7f {
-                end += 1;
-            }
-            if let Ok(run) = std::str::from_utf8(&bytes[start..end])
-                && run.contains("World of Warcraft")
-            {
-                let candidate = Path::new(run.trim());
-                if let Some(root) = find_build_info_root(candidate) {
-                    return Some(root);
-                }
-            }
-            start = end;
-        } else {
-            start += 1;
-        }
-    }
-    None
+    bytes
+        .split(|b| !(0x20..0x7f).contains(b))
+        .filter_map(|run| std::str::from_utf8(run).ok())
+        .filter(|run| run.contains("World of Warcraft"))
+        .find_map(|run| find_build_info_root(Path::new(run.trim())))
 }
 
 /// Infer a WoW product from a client path pointing inside a flavor directory (`_retail_`, etc.).
@@ -1484,14 +1453,20 @@ fn cached_snapshot(
     Ok(CachedSnapshot::Published(cached))
 }
 
+#[derive(Default)]
+pub(crate) struct SqlTables {
+    pub(crate) names: Vec<String>,
+    pub(crate) reads_metadata: bool,
+}
+
 /// Extract referenced DB2 table names from a read-only SQL query.
 ///
 /// Strips `static.` / `effective.` schema prefixes, skips `meta.*` virtual metadata tables,
 /// ignores string literals and comments, and skips CTE names defined in `WITH ... AS (...)`.
-pub(crate) fn extract_sql_tables(sql: &str) -> Vec<String> {
+pub(crate) fn extract_sql_tables(sql: &str) -> SqlTables {
     let tokens = tokenize_sql(sql);
     let mut ctes = BTreeSet::new();
-    let mut tables = Vec::new();
+    let mut tables = SqlTables::default();
     let mut seen = BTreeSet::new();
 
     // Pass 1: collect CTE names defined in WITH clauses.
@@ -1530,122 +1505,56 @@ pub(crate) fn extract_sql_tables(sql: &str) -> Vec<String> {
         }
     }
 
-    // Pass 2: extract table identifiers after FROM / JOIN (including comma-joined tables after FROM).
     let mut i = 0;
-    while i < tokens.len() {
-        if tokens[i].is_keyword("FROM") || tokens[i].is_keyword("JOIN") {
-            let is_from = tokens[i].is_keyword("FROM");
-            i += 1;
-            loop {
-                if i >= tokens.len() {
-                    break;
-                }
-                if tokens[i] == SqlToken::LParen {
-                    // Derived table / subquery; recurse naturally on the tokens inside.
-                    break;
-                }
-                if let Some((schema, table, next_i)) = parse_table_ref(&tokens, i) {
-                    i = next_i;
-                    let skip_meta = schema
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("meta"));
-                    let lower = table.to_ascii_lowercase();
-                    if !skip_meta
-                        && (schema.is_some() || !ctes.contains(&lower))
-                        && !is_sql_clause_keyword(&lower)
-                        && seen.insert(lower)
-                    {
-                        tables.push(table);
-                    }
-                    if !is_from {
-                        break;
-                    }
-                    // Skip optional table alias before checking for comma join.
-                    if i < tokens.len() && tokens[i].is_keyword("AS") {
-                        i += 1;
-                        if i < tokens.len() && tokens[i].ident().is_some() {
-                            i += 1;
-                        }
-                    } else if i < tokens.len()
-                        && let Some(word) = tokens[i].ident()
-                        && !is_sql_clause_keyword(&word.to_ascii_lowercase())
-                    {
-                        i += 1;
-                    }
-                    if i < tokens.len() && tokens[i] == SqlToken::Comma {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                } else {
-                    break;
+    while let Some(token) = tokens.get(i) {
+        i += 1;
+        let from = token.is_keyword("FROM");
+        if !from && !token.is_keyword("JOIN") {
+            continue;
+        }
+        while let Some((schema, table, next)) = parse_table_ref(&tokens, i) {
+            i = next;
+            if schema.is_some_and(|s| s.eq_ignore_ascii_case("meta")) {
+                tables.reads_metadata |= table.eq_ignore_ascii_case("tables");
+            } else {
+                let lower = table.to_ascii_lowercase();
+                if (schema.is_some() || !ctes.contains(&lower))
+                    && !is_sql_clause_keyword(&lower)
+                    && seen.insert(lower)
+                {
+                    tables.names.push(table.to_owned());
                 }
             }
-        } else {
+            if !from {
+                break;
+            }
+            if tokens.get(i).is_some_and(|token| token.is_keyword("AS")) {
+                i += 1;
+                if tokens.get(i).and_then(SqlToken::ident).is_some() {
+                    i += 1;
+                }
+            } else if tokens
+                .get(i)
+                .and_then(SqlToken::ident)
+                .is_some_and(|word| !is_sql_clause_keyword(&word.to_ascii_lowercase()))
+            {
+                i += 1;
+            }
+            if tokens.get(i) != Some(&SqlToken::Comma) {
+                break;
+            }
             i += 1;
         }
     }
-
     tables
 }
 
-/// Whether a read-only SQL query references `meta.tables`.
-pub(crate) fn sql_references_meta_tables(sql: &str) -> bool {
-    let tokens = tokenize_sql(sql);
-    let mut i = 0;
-    while i < tokens.len() {
-        if tokens[i].is_keyword("FROM") || tokens[i].is_keyword("JOIN") {
-            let is_from = tokens[i].is_keyword("FROM");
-            i += 1;
-            loop {
-                if i >= tokens.len() || tokens[i] == SqlToken::LParen {
-                    break;
-                }
-                if let Some((schema, table, next_i)) = parse_table_ref(&tokens, i) {
-                    i = next_i;
-                    if schema
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("meta"))
-                        && table.eq_ignore_ascii_case("tables")
-                    {
-                        return true;
-                    }
-                    if !is_from {
-                        break;
-                    }
-                    if i < tokens.len() && tokens[i].is_keyword("AS") {
-                        i += 1;
-                        if i < tokens.len() && tokens[i].ident().is_some() {
-                            i += 1;
-                        }
-                    } else if i < tokens.len()
-                        && let Some(word) = tokens[i].ident()
-                        && !is_sql_clause_keyword(&word.to_ascii_lowercase())
-                    {
-                        i += 1;
-                    }
-                    if i < tokens.len() && tokens[i] == SqlToken::Comma {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                } else {
-                    break;
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
-fn parse_table_ref(tokens: &[SqlToken], index: usize) -> Option<(Option<String>, String, usize)> {
-    let first = tokens.get(index)?.ident()?.to_owned();
+fn parse_table_ref(tokens: &[SqlToken], index: usize) -> Option<(Option<&str>, &str, usize)> {
+    let first = tokens.get(index)?.ident()?;
     if tokens.get(index + 1) == Some(&SqlToken::Dot)
         && let Some(second) = tokens.get(index + 2).and_then(SqlToken::ident)
     {
-        return Some((Some(first), second.to_owned(), index + 3));
+        return Some((Some(first), second, index + 3));
     }
     Some((None, first, index + 1))
 }
@@ -1853,39 +1762,36 @@ mod tests {
 
     #[test]
     fn extracts_sql_table_references_cleanly() {
-        assert_eq!(
-            extract_sql_tables(
-                r#"WITH Actor AS (SELECT * FROM static.Actor) SELECT * FROM Actor JOIN "资料""表" ON true JOIN `数``据` ON true"#
+        for (sql, expected) in [
+            (
+                r#"WITH Actor AS (SELECT * FROM static.Actor) SELECT * FROM Actor JOIN "资料""表" ON true JOIN `数``据` ON true"#,
+                &["Actor", "资料\"表", "数`据"][..],
             ),
-            vec!["Actor", "资料\"表", "数`据"]
-        );
-        assert_eq!(
-            extract_sql_tables("SELECT ID, Name_lang FROM ChrClasses LIMIT 5"),
-            vec!["ChrClasses"]
-        );
-        assert_eq!(
-            extract_sql_tables(
-                "SELECT a.Flags, k.Value FROM effective.Actor a JOIN static.Kind k ON a.KindID = k.ID WHERE a.ID = 2"
+            (
+                "SELECT ID, Name_lang FROM ChrClasses LIMIT 5",
+                &["ChrClasses"][..],
             ),
-            vec!["Actor", "Kind"]
-        );
-        assert_eq!(
-            extract_sql_tables(
-                "WITH cte AS (SELECT ID FROM SpellName) SELECT * FROM cte LEFT JOIN SpellMisc m ON cte.ID = m.SpellID"
+            (
+                "SELECT a.Flags, k.Value FROM effective.Actor a JOIN static.Kind k ON a.KindID = k.ID WHERE a.ID = 2",
+                &["Actor", "Kind"][..],
             ),
-            vec!["SpellName", "SpellMisc"]
-        );
-        assert!(extract_sql_tables("SELECT * FROM meta.tables").is_empty());
-        assert_eq!(
-            extract_sql_tables(
-                "SELECT 'FROM FakeTable' FROM \"SpellName\" -- JOIN Ignored\n /* FROM AlsoIgnored */"
+            (
+                "WITH cte AS (SELECT ID FROM SpellName) SELECT * FROM cte LEFT JOIN SpellMisc m ON cte.ID = m.SpellID",
+                &["SpellName", "SpellMisc"][..],
             ),
-            vec!["SpellName"]
-        );
-        assert_eq!(
-            extract_sql_tables("SELECT * FROM Actor a, Kind k WHERE a.KindID = k.ID"),
-            vec!["Actor", "Kind"]
-        );
+            (
+                "SELECT 'FROM FakeTable' FROM \"SpellName\" -- JOIN Ignored\n /* FROM AlsoIgnored */",
+                &["SpellName"][..],
+            ),
+            (
+                "SELECT * FROM Actor a, Kind k WHERE a.KindID = k.ID",
+                &["Actor", "Kind"][..],
+            ),
+        ] {
+            assert_eq!(extract_sql_tables(sql).names, expected, "{sql}");
+        }
+        let meta = extract_sql_tables("SELECT * FROM meta.tables");
+        assert!(meta.names.is_empty() && meta.reads_metadata);
     }
 
     #[test]

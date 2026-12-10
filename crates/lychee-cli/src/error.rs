@@ -73,7 +73,15 @@ pub(crate) fn path_io_error(
     error: io::Error,
     hint: impl Into<String>,
 ) -> CliError {
-    let code = match error.kind() {
+    CliError::new(
+        io_exit_code(error.kind()),
+        format!("{flag} {}: {error}", display_path(path)),
+    )
+    .with_hint(hint)
+}
+
+fn io_exit_code(kind: io::ErrorKind) -> ExitCode {
+    match kind {
         io::ErrorKind::InvalidInput => ExitCode::InvalidArgs,
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
             ExitCode::InvalidInputOrProtocol
@@ -81,22 +89,12 @@ pub(crate) fn path_io_error(
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ExitCode::Pending,
         io::ErrorKind::Interrupted => ExitCode::Cancelled,
         _ => ExitCode::CapabilityOrEnv,
-    };
-    CliError::new(code, format!("{flag} {}: {error}", display_path(path))).with_hint(hint)
+    }
 }
 
 impl From<io::Error> for CliError {
     fn from(error: io::Error) -> Self {
-        let code = match error.kind() {
-            io::ErrorKind::InvalidInput => ExitCode::InvalidArgs,
-            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
-                ExitCode::InvalidInputOrProtocol
-            }
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ExitCode::Pending,
-            io::ErrorKind::Interrupted => ExitCode::Cancelled,
-            _ => ExitCode::CapabilityOrEnv,
-        };
-        Self::new(code, error.to_string())
+        Self::new(io_exit_code(error.kind()), error.to_string())
     }
 }
 

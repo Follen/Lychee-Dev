@@ -21,28 +21,7 @@ macro_rules! string_ids {
     };
 }
 
-string_ids! { ProductId;
-    Retail => "retail",
-    Classic => "classic",
-    ClassicEra => "classic-era",
-    Titan => "titan",
-    Forever => "forever",
-    Anniversary => "anniversary",
-}
-
 impl ProductId {
-    /// Inclusive numeric TOC interface range (`XXYYZZ`) owned by this product line.
-    pub const fn interface_range(self) -> (u32, u32) {
-        match self {
-            Self::Retail => (120_000, 129_999),
-            Self::Classic => (50_500, 50_599),
-            Self::ClassicEra => (11_500, 11_599),
-            Self::Titan => (38_000, 38_999),
-            Self::Forever => (16_000, 16_999),
-            Self::Anniversary => (20_500, 20_599),
-        }
-    }
-
     /// Whether `interface` belongs to this product line's interface band.
     pub const fn matches_interface(self, interface: u32) -> bool {
         let (min, max) = self.interface_range();
@@ -63,103 +42,6 @@ pub struct ProductSpec {
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
 pub struct ProductCatalog {
     pub products: &'static [ProductSpec],
-}
-
-impl ProductCatalog {
-    pub const ALL: Self = Self {
-        products: &[
-            ProductSpec {
-                id: ProductId::Retail,
-                folder: "_retail_",
-                cdn: "wow",
-                source_ref: "live",
-                aliases: &[
-                    "正式服",
-                    "零售服",
-                    "国服正式服",
-                    ProductId::Retail.as_str(),
-                    "_retail_",
-                ],
-                interfaces: &[120107, 120105, 120100],
-            },
-            ProductSpec {
-                id: ProductId::Classic,
-                folder: "_classic_",
-                cdn: "wow_classic",
-                source_ref: "classic",
-                aliases: &[
-                    "怀旧服",
-                    "大灾变",
-                    "熊猫人",
-                    "熊猫人服",
-                    "mop",
-                    ProductId::Classic.as_str(),
-                    "_classic_",
-                ],
-                interfaces: &[50504],
-            },
-            ProductSpec {
-                id: ProductId::ClassicEra,
-                folder: "_classic_era_",
-                cdn: "wow_classic_era",
-                source_ref: "classic_era",
-                aliases: &[
-                    "60永久怀旧",
-                    "永久60",
-                    "经典旧世",
-                    "60怀旧",
-                    ProductId::ClassicEra.as_str(),
-                    "_classic_era_",
-                ],
-                interfaces: &[11509],
-            },
-            ProductSpec {
-                id: ProductId::Titan,
-                folder: "_classic_titan_",
-                cdn: "wow_classic_titan",
-                source_ref: "classic_titan",
-                aliases: &[
-                    "泰坦重铸",
-                    "时光服",
-                    "国服时光",
-                    "wlk",
-                    "wotlk",
-                    "Titan Reforge",
-                    ProductId::Titan.as_str(),
-                    "_classic_titan_",
-                ],
-                interfaces: &[38002],
-            },
-            ProductSpec {
-                id: ProductId::Forever,
-                folder: "_forever_",
-                cdn: "wowf",
-                source_ref: "forever",
-                aliases: &[
-                    "无限服",
-                    "国服无限服",
-                    ProductId::Forever.as_str(),
-                    "wowf",
-                    "_forever_",
-                ],
-                interfaces: &[16001],
-            },
-            ProductSpec {
-                id: ProductId::Anniversary,
-                folder: "_anniversary_",
-                cdn: "wow_anniversary",
-                source_ref: "classic_anniversary",
-                aliases: &[
-                    "周年服",
-                    "20周年服",
-                    "tbc",
-                    ProductId::Anniversary.as_str(),
-                    "_anniversary_",
-                ],
-                interfaces: &[20506],
-            },
-        ],
-    };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -358,21 +240,6 @@ fn alias_suggestions(
         .collect()
 }
 
-string_ids! { ChannelId;
-    Retail => "retail",
-    Classic => "classic",
-    ClassicEra => "classic-era",
-    Titan => "titan",
-    Forever => "forever",
-    Anniversary => "anniversary",
-    Ptr => "ptr",
-    Ptr2 => "ptr2",
-    Beta => "beta",
-    ClassicPtr => "classic-ptr",
-    ClassicBeta => "classic-beta",
-    ClassicEraPtr => "classic-era-ptr",
-}
-
 /// An installed or downloadable release channel and its optional publishing identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct ChannelSpec {
@@ -387,16 +254,9 @@ pub struct ChannelSpec {
 }
 
 impl ChannelSpec {
-    const fn live(spec: ProductSpec) -> Self {
+    const fn live(id: ChannelId, spec: ProductSpec) -> Self {
         Self {
-            id: match spec.id {
-                ProductId::Retail => ChannelId::Retail,
-                ProductId::Classic => ChannelId::Classic,
-                ProductId::ClassicEra => ChannelId::ClassicEra,
-                ProductId::Titan => ChannelId::Titan,
-                ProductId::Forever => ChannelId::Forever,
-                ProductId::Anniversary => ChannelId::Anniversary,
-            },
+            id,
             product: Some(spec.id),
             source_family: spec.id,
             folder: spec.folder,
@@ -423,109 +283,76 @@ pub struct ChannelCatalog {
     pub channels: &'static [ChannelSpec],
 }
 
-impl ChannelCatalog {
-    pub const ALL: Self = Self {
-        channels: &[
-            ChannelSpec::live(ProductCatalog::ALL.products[0]),
-            ChannelSpec::live(ProductCatalog::ALL.products[1]),
-            ChannelSpec::live(ProductCatalog::ALL.products[2]),
-            ChannelSpec::live(ProductCatalog::ALL.products[3]),
-            ChannelSpec::live(ProductCatalog::ALL.products[4]),
-            ChannelSpec::live(ProductCatalog::ALL.products[5]),
-            ChannelSpec {
-                id: ChannelId::Ptr,
-                product: None,
-                folder: "_ptr_",
-                cdn: "wowt",
-                source_ref: "ptr",
-                source_family: ProductId::Retail,
-                aliases: &["ptr", "测试服", "正式服ptr", "retail-ptr", "wowt", "_ptr_"],
-                interfaces: &[],
-            },
-            ChannelSpec {
-                id: ChannelId::Ptr2,
-                product: None,
-                folder: "_xptr_",
-                cdn: "wowxptr",
-                source_ref: "ptr2",
-                source_family: ProductId::Retail,
-                aliases: &[
-                    "ptr2",
-                    "xptr",
-                    "正式服ptr2",
-                    "retail-ptr2",
-                    "wowxptr",
-                    "_xptr_",
+macro_rules! catalog {
+    (products { $( $id:ident($code:literal, $folder:literal, $cdn:literal, $source:literal)
+        $range:tt $interfaces:tt [$($alias:literal),*] $(+ $extra:literal)?; )+
+     } test_channels { $( $test:ident($test_code:literal, $test_folder:literal, $test_cdn:literal, $test_ref:literal)
+        $family:ident [$($test_alias:literal),*]; )+ }
+    ) => {
+        string_ids! { ProductId; $($id => $code),+ }
+        string_ids! { ChannelId; $($id => $code,)+ $($test => $test_code),+ }
+
+        impl ProductId {
+            /// Inclusive numeric TOC interface range (`XXYYZZ`) owned by this product line.
+            pub const fn interface_range(self) -> (u32, u32) {
+                match self { $(Self::$id => $range),+ }
+            }
+
+            const fn spec(self) -> ProductSpec {
+                match self { $(Self::$id => ProductSpec {
+                    id: self, folder: $folder, cdn: $cdn, source_ref: $source,
+                    aliases: &[$($alias,)* $code, $($extra,)? $folder],
+                    interfaces: &$interfaces,
+                }),+ }
+            }
+        }
+
+        impl ProductCatalog {
+            pub const ALL: Self = Self { products: &[$(ProductId::$id.spec()),+] };
+        }
+
+        impl ChannelCatalog {
+            pub const ALL: Self = Self {
+                channels: &[
+                    $(ChannelSpec::live(ChannelId::$id, ProductId::$id.spec()),)+
+                    $(ChannelSpec {
+                        id: ChannelId::$test, product: None, source_family: ProductId::$family,
+                        folder: $test_folder, cdn: $test_cdn, source_ref: $test_ref,
+                        aliases: &[$test_code, $($test_alias,)* $test_cdn, $test_folder],
+                        interfaces: &[],
+                    }),+
                 ],
-                interfaces: &[],
-            },
-            ChannelSpec {
-                id: ChannelId::Beta,
-                product: None,
-                folder: "_beta_",
-                cdn: "wow_beta",
-                source_ref: "beta",
-                source_family: ProductId::Retail,
-                aliases: &[
-                    "beta",
-                    "测试beta",
-                    "正式服beta",
-                    "retail-beta",
-                    "wow_beta",
-                    "_beta_",
-                ],
-                interfaces: &[],
-            },
-            ChannelSpec {
-                id: ChannelId::ClassicPtr,
-                product: None,
-                folder: "_classic_ptr_",
-                cdn: "wow_classic_ptr",
-                source_ref: "classic_ptr",
-                source_family: ProductId::Classic,
-                aliases: &[
-                    "classic-ptr",
-                    "classic_ptr",
-                    "怀旧服ptr",
-                    "wow_classic_ptr",
-                    "_classic_ptr_",
-                ],
-                interfaces: &[],
-            },
-            ChannelSpec {
-                id: ChannelId::ClassicBeta,
-                product: None,
-                folder: "_classic_beta_",
-                cdn: "wow_classic_beta",
-                source_ref: "classic_beta",
-                source_family: ProductId::Classic,
-                aliases: &[
-                    "classic-beta",
-                    "classic_beta",
-                    "怀旧服beta",
-                    "wow_classic_beta",
-                    "_classic_beta_",
-                ],
-                interfaces: &[],
-            },
-            ChannelSpec {
-                id: ChannelId::ClassicEraPtr,
-                product: None,
-                folder: "_classic_era_ptr_",
-                cdn: "wow_classic_era_ptr",
-                source_ref: "classic_era_ptr",
-                source_family: ProductId::ClassicEra,
-                aliases: &[
-                    "classic-era-ptr",
-                    "classic_era_ptr",
-                    "60怀旧ptr",
-                    "wow_classic_era_ptr",
-                    "_classic_era_ptr_",
-                ],
-                interfaces: &[],
-            },
-        ],
+            };
+        }
     };
+}
+
+catalog! {
+    products {
+        Retail("retail", "_retail_", "wow", "live")
+            (120_000, 129_999) [120107, 120105, 120100] ["正式服", "零售服", "国服正式服"];
+        Classic("classic", "_classic_", "wow_classic", "classic")
+            (50_500, 50_599) [50504] ["怀旧服", "大灾变", "熊猫人", "熊猫人服", "mop"];
+        ClassicEra("classic-era", "_classic_era_", "wow_classic_era", "classic_era")
+            (11_500, 11_599) [11509] ["60永久怀旧", "永久60", "经典旧世", "60怀旧"];
+        Titan("titan", "_classic_titan_", "wow_classic_titan", "classic_titan")
+            (38_000, 38_999) [38002] ["泰坦重铸", "时光服", "国服时光", "wlk", "wotlk", "Titan Reforge"];
+        Forever("forever", "_forever_", "wowf", "forever")
+            (16_000, 16_999) [16001] ["无限服", "国服无限服"] + "wowf";
+        Anniversary("anniversary", "_anniversary_", "wow_anniversary", "classic_anniversary")
+            (20_500, 20_599) [20506] ["周年服", "20周年服", "tbc"];
+    }
+    test_channels {
+        Ptr("ptr", "_ptr_", "wowt", "ptr") Retail ["测试服", "正式服ptr", "retail-ptr"];
+        Ptr2("ptr2", "_xptr_", "wowxptr", "ptr2") Retail ["xptr", "正式服ptr2", "retail-ptr2"];
+        Beta("beta", "_beta_", "wow_beta", "beta") Retail ["测试beta", "正式服beta", "retail-beta"];
+        ClassicPtr("classic-ptr", "_classic_ptr_", "wow_classic_ptr", "classic_ptr")
+            Classic ["classic_ptr", "怀旧服ptr"];
+        ClassicBeta("classic-beta", "_classic_beta_", "wow_classic_beta", "classic_beta")
+            Classic ["classic_beta", "怀旧服beta"];
+        ClassicEraPtr("classic-era-ptr", "_classic_era_ptr_", "wow_classic_era_ptr", "classic_era_ptr")
+            ClassicEra ["classic_era_ptr", "60怀旧ptr"];
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

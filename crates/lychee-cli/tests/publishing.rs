@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use common::{cli, data, fixture};
+use common::{cli, data, fixture, words};
 use lychee_publish::platforms::modus::{ZipMember, pack_zip};
 use serde_json::{Value, json};
 
@@ -219,7 +219,7 @@ fn plan_never_calls_transport_or_creates_a_journal() {
     let plan = data(root, &args);
     assert_eq!(plan["operation"]["state"], "planned");
     assert!(!plan["remote_prerequisites"].as_array().unwrap().is_empty());
-    cli(root, &["publish", "plan", "--request", "request.json"], 0);
+    cli(root, &words("publish plan --request request.json"), 0);
     assert!(!root.join(".test-home").exists());
     assert!(!root.join("outside").exists());
 
@@ -257,11 +257,7 @@ fn plan_never_calls_transport_or_creates_a_journal() {
         r#"{"op_id":"bad","platform":"modus","action":"update","target":{"project":"0","resource":"backup","id":"1"},"bogus_field":true}"#,
     )
     .unwrap();
-    let bad = cli(
-        root,
-        &["publish", "plan", "--request", "bad_request.json"],
-        4,
-    );
+    let bad = cli(root, &words("publish plan --request bad_request.json"), 4);
     assert!(
         bad["error"]["message"]
             .as_str()
@@ -302,16 +298,7 @@ fn publish_run_status_and_delete_preserve_terminal_and_uncertain_outcomes() {
     }
     let pending = cli(
         root,
-        &[
-            "publish",
-            "status",
-            "--op-id",
-            "uncertain",
-            "--journal",
-            "journal",
-            "--config",
-            "config.json",
-        ],
+        &words("publish status --op-id uncertain --journal journal --config config.json"),
         6,
     );
     assert_eq!(pending["data"]["operation"]["state"], "unknown");
@@ -355,14 +342,7 @@ fn default_journal_tracks_the_operation_in_the_user_home() {
     request(root, "default-journal", "same", None);
     let run = cli(
         root,
-        &[
-            "publish",
-            "run",
-            "--request",
-            "request.json",
-            "--config",
-            "config.json",
-        ],
+        &words("publish run --request request.json --config config.json"),
         0,
     );
     assert_eq!(run["data"]["operation"]["state"], "verified");
@@ -376,14 +356,7 @@ fn default_journal_tracks_the_operation_in_the_user_home() {
     assert!(operation.join("persisted.json").is_file());
     let status = cli(
         root,
-        &[
-            "publish",
-            "status",
-            "--op-id",
-            "default-journal",
-            "--config",
-            "config.json",
-        ],
+        &words("publish status --op-id default-journal --config config.json"),
         0,
     );
     assert_eq!(status["data"]["operation"], run["data"]["operation"]);
@@ -509,7 +482,7 @@ fn missing_publish_artifact_is_environment_failure() {
     let mut request: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     request["artifact"] = json!("missing.zip");
     fs::write(path, request.to_string()).unwrap();
-    cli(root, &["publish", "plan", "--request", "request.json"], 3);
+    cli(root, &words("publish plan --request request.json"), 3);
 }
 
 #[test]
@@ -521,16 +494,7 @@ fn journal_corruption_and_io_failures_have_distinct_exit_codes() {
     request(root, "io-check", "same", None);
     cli(
         root,
-        &[
-            "publish",
-            "run",
-            "--request",
-            "request.json",
-            "--journal",
-            "journal",
-            "--config",
-            "config.json",
-        ],
+        &words("publish run --request request.json --journal journal --config config.json"),
         0,
     );
     let op_dir = fs::read_dir(root.join("journal"))
@@ -602,16 +566,9 @@ fn plan_ignores_session_storage_native_signer_and_credentials() {
             fs::write(root.join("config.json"), config.to_string()).unwrap();
             let result = cli(
                 root,
-                &[
-                    "publish",
-                    "plan",
-                    "--config",
-                    "config.json",
-                    "--request",
-                    "request.json",
-                    "--journal",
-                    "journal",
-                ],
+                &words(
+                    "publish plan --config config.json --request request.json --journal journal",
+                ),
                 0,
             );
             assert_eq!(result["data"]["operation"]["state"], "planned");
@@ -631,10 +588,7 @@ fn plan_ignores_session_storage_native_signer_and_credentials() {
 fn auth_status_and_local_logout_are_idempotent_for_missing_accounts() {
     let dir = fixture();
     assert_eq!(
-        data(
-            dir.path(),
-            &["publish", "auth-list", "--journal", "journal"]
-        ),
+        data(dir.path(), &words("publish auth-list --journal journal")),
         json!({"sessions":[], "unindexed_count":0})
     );
     for platform in ["dd", "blackbox", "modus"] {
@@ -716,16 +670,7 @@ fn inline_credentials_require_an_explicit_account_before_any_platform_access() {
         fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
         let out = cli(
             dir.path(),
-            &[
-                "publish",
-                "status",
-                "--op-id",
-                "absent",
-                "--config",
-                "config.json",
-                "--journal",
-                "journal",
-            ],
+            &words("publish status --op-id absent --config config.json --journal journal"),
             2,
         );
         let field = if config["platform"] == "dd" {
@@ -774,7 +719,7 @@ fn auth_list_and_config_hints_discover_only_accounts_on_the_selected_platform() 
             },
         )
         .unwrap();
-    let all = data(root, &["publish", "auth-list", "--journal", "journal"]);
+    let all = data(root, &words("publish auth-list --journal journal"));
     let sessions = all["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 2);
     assert_eq!(sessions[0]["account"], "alice");
@@ -784,16 +729,7 @@ fn auth_list_and_config_hints_discover_only_accounts_on_the_selected_platform() 
         fs::write(root.join("config.json"), config.to_string()).unwrap();
         let out = cli(
             root,
-            &[
-                "publish",
-                "status",
-                "--op-id",
-                "absent",
-                "--config",
-                "config.json",
-                "--journal",
-                "journal",
-            ],
+            &words("publish status --op-id absent --config config.json --journal journal"),
             exit,
         );
         assert!(!out.to_string().contains("private-"));
@@ -805,14 +741,7 @@ fn auth_list_and_config_hints_discover_only_accounts_on_the_selected_platform() 
     fs::write(&legacy, b"private-legacy").unwrap();
     let dd = data(
         root,
-        &[
-            "publish",
-            "auth-list",
-            "--platform",
-            "dd",
-            "--journal",
-            "journal",
-        ],
+        &words("publish auth-list --platform dd --journal journal"),
     );
     assert_eq!(dd, json!({"sessions":[sessions[0]], "unindexed_count":1}));
     let ambiguous = check(json!({"platform":"dd"}), 2);
@@ -895,16 +824,7 @@ fn qr_login_persists_only_the_confirmed_account_and_logout_removes_it() {
     request(root, "stored-login", "same", None);
     let outcome = cli(
         root,
-        &[
-            "publish",
-            "run",
-            "--request",
-            "request.json",
-            "--config",
-            "config.json",
-            "--journal",
-            "journal",
-        ],
+        &words("publish run --request request.json --config config.json --journal journal"),
         0,
     );
     assert_eq!(outcome["data"]["operation"]["state"], "verified");
@@ -934,16 +854,7 @@ fn blackbox_renews_the_bound_account_before_a_job_and_can_revoke_it_remotely() {
     fs::write(root.join("config.json"),json!({"platform":"blackbox","account":"42","endpoint":server.endpoint,"api_endpoint":server.endpoint}).to_string()).unwrap();
     let result = cli(
         root,
-        &[
-            "publish",
-            "status",
-            "--op-id",
-            "absent",
-            "--config",
-            "config.json",
-            "--journal",
-            "journal",
-        ],
+        &words("publish status --op-id absent --config config.json --journal journal"),
         2,
     );
     assert!(!result.to_string().contains("private-"));
@@ -977,7 +888,7 @@ fn blackbox_renews_the_bound_account_before_a_job_and_can_revoke_it_remotely() {
 #[test]
 fn dd_metadata_only_updates_match_the_described_request_schema() {
     let dir = fixture();
-    let contract = cli(dir.path(), &["describe", "--full", "publish", "plan"], 0);
+    let contract = cli(dir.path(), &words("describe --full publish plan"), 0);
     let validator =
         jsonschema::validator_for(&contract["data"]["file_schemas"]["request"]).unwrap();
     for (resource, fields) in [
@@ -989,7 +900,7 @@ fn dd_metadata_only_updates_match_the_described_request_schema() {
         assert!(validator.is_valid(&req), "{req}");
         fs::write(dir.path().join("edit.json"), req.to_string()).unwrap();
         assert_eq!(
-            data(dir.path(), &["publish", "plan", "--request", "edit.json"])["operation"]["state"],
+            data(dir.path(), &words("publish plan --request edit.json"))["operation"]["state"],
             "planned"
         );
         req["metadata"]["sn"] = json!("other");
@@ -1033,14 +944,7 @@ fn invalid_credential_tags_are_redacted_from_cli_errors() {
     fs::write(root.join("config.json"),r#"{"platform":"blackbox","account":"42","session":{"value":{"platform":"sensitive-enum-value"}}}"#).unwrap();
     let error = cli(
         root,
-        &[
-            "publish",
-            "status",
-            "--op-id",
-            "any",
-            "--config",
-            "config.json",
-        ],
+        &words("publish status --op-id any --config config.json"),
         4,
     );
     assert!(!error.to_string().contains("sensitive-enum-value"));
@@ -1122,16 +1026,7 @@ fn publish_catalog_rejects_conflicting_platform_and_config_flags_without_creatin
     fs::write(root.join("config.json"), r#"{"platform":"modus"}"#).unwrap();
     let out = cli(
         root,
-        &[
-            "publish",
-            "catalog",
-            "--platform",
-            "modus",
-            "--config",
-            "config.json",
-            "--journal",
-            "journal",
-        ],
+        &words("publish catalog --platform modus --config config.json --journal journal"),
         2,
     );
     assert!(
@@ -1160,17 +1055,7 @@ fn dd_backup_pack_scans_selected_product_and_packs_for_offline_publish_plan() {
     }
     let scan = data(
         dir,
-        &[
-            "publish",
-            "backup-pack",
-            "--platform",
-            "dd",
-            "--client",
-            "WoW",
-            "--product",
-            "无限服",
-            "--scan-only",
-        ],
+        &words("publish backup-pack --platform dd --client WoW --product 无限服 --scan-only"),
     );
     assert_eq!(scan["kind"], "scan");
     assert_eq!(scan["addons"], json!(["Alpha"]));
@@ -1180,22 +1065,9 @@ fn dd_backup_pack_scans_selected_product_and_packs_for_offline_publish_plan() {
     );
     let packed = data(
         dir,
-        &[
-            "publish",
-            "backup-pack",
-            "--root",
-            "WoW/_forever_",
-            "--known-addon",
-            "Alpha",
-            "--font",
-            "Raid.ttf",
-            "--wtf-role",
-            "Test/Realm/Role",
-            "--output",
-            "pack.zip",
-            "--name",
-            "测试",
-        ],
+        &words(
+            "publish backup-pack --root WoW/_forever_ --known-addon Alpha --font Raid.ttf --wtf-role Test/Realm/Role --output pack.zip --name 测试",
+        ),
     );
     assert_eq!(packed["kind"], "packed");
     assert_eq!(packed["manifest"]["game_type"], 7);
@@ -1212,16 +1084,7 @@ fn dd_backup_pack_scans_selected_product_and_packs_for_offline_publish_plan() {
     fs::write(dir.join("dd.json"), r#"{"platform":"dd","author":"1"}"#).unwrap();
     let plan = data(
         dir,
-        &[
-            "publish",
-            "plan",
-            "--request",
-            "request.json",
-            "--config",
-            "dd.json",
-            "--journal",
-            "never-write",
-        ],
+        &words("publish plan --request request.json --config dd.json --journal never-write"),
     );
     assert_eq!(plan["operation"]["state"], "planned");
     assert_eq!(
@@ -1234,28 +1097,16 @@ fn dd_backup_pack_scans_selected_product_and_packs_for_offline_publish_plan() {
     let spec =
         json!({"root":"WoW/_forever_","output":"spec.zip","name":"测试","game_type":7,"all":true});
     fs::write(dir.join("spec.json"), spec.to_string()).unwrap();
-    let from_file = data(dir, &["publish", "backup-pack", "--spec", "spec.json"]);
+    let from_file = data(dir, &words("publish backup-pack --spec spec.json"));
     assert_eq!(
         from_file["manifest"]["unknown_addon"]["items"],
         json!(["Alpha"])
     );
-    cli(
-        dir,
-        &["publish", "backup-pack", "--spec", "spec.json", "--all"],
-        2,
-    );
+    cli(dir, &words("publish backup-pack --spec spec.json --all"), 2);
     assert!(!dir.join("WoW/inside.zip").exists());
     let invalid = cli(
         dir,
-        &[
-            "publish",
-            "backup-pack",
-            "--root",
-            "WoW/_forever_",
-            "--all",
-            "--output",
-            "WoW/inside.zip",
-        ],
+        &words("publish backup-pack --root WoW/_forever_ --all --output WoW/inside.zip"),
         4,
     );
     assert!(

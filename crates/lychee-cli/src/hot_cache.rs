@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock},
     time::UNIX_EPOCH,
 };
 
@@ -88,27 +88,21 @@ impl<K: PartialEq, V: Clone> Lru<K, V> {
     }
 }
 
-static SNAPSHOTS: OnceLock<Mutex<Lru<FileStamp, Arc<SnapshotFile>>>> = OnceLock::new();
-
-fn snapshots() -> &'static Mutex<Lru<FileStamp, Arc<SnapshotFile>>> {
-    SNAPSHOTS.get_or_init(|| Mutex::new(Lru::new(MAX_SNAPSHOTS)))
+fn lock<T>(cache: &Mutex<T>) -> MutexGuard<'_, T> {
+    cache.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+static SNAPSHOTS: LazyLock<Mutex<Lru<FileStamp, Arc<SnapshotFile>>>> =
+    LazyLock::new(|| Mutex::new(Lru::new(MAX_SNAPSHOTS)));
 
 pub(crate) fn open_snapshot_cached(path: &Path) -> lychee_source::Result<Arc<SnapshotFile>> {
     if let Some(stamp) = FileStamp::read(path) {
-        if let Some(hit) = snapshots()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&stamp)
-        {
+        if let Some(hit) = lock(&SNAPSHOTS).get(&stamp) {
             return Ok(hit);
         }
         let opened = Arc::new(SnapshotFile::open(path)?);
         if stamp.matches(path) {
-            snapshots()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(stamp, Arc::clone(&opened));
+            lock(&SNAPSHOTS).insert(stamp, Arc::clone(&opened));
         }
         return Ok(opened);
     }
@@ -173,53 +167,35 @@ type CascEntry = (
     Option<PathBuf>,
 );
 
-static CASC_DATA: OnceLock<Mutex<Lru<CascCacheKey, CascEntry>>> = OnceLock::new();
-
-fn casc_data() -> &'static Mutex<Lru<CascCacheKey, CascEntry>> {
-    CASC_DATA.get_or_init(|| Mutex::new(Lru::new(MAX_CASC_DATASETS)))
-}
+static CASC_DATA: LazyLock<Mutex<Lru<CascCacheKey, CascEntry>>> =
+    LazyLock::new(|| Mutex::new(Lru::new(MAX_CASC_DATASETS)));
 
 pub(crate) fn get_casc_data(key: &CascCacheKey) -> Option<CascEntry> {
-    casc_data()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key)
+    lock(&CASC_DATA).get(key)
 }
 
 pub(crate) fn put_casc_data(key: CascCacheKey, entry: CascEntry) {
-    casc_data()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, entry);
+    lock(&CASC_DATA).insert(key, entry);
 }
 
-static DBDS: OnceLock<Mutex<Lru<FileStamp, Arc<dbd::Document>>>> = OnceLock::new();
-
-fn dbds() -> &'static Mutex<Lru<FileStamp, Arc<dbd::Document>>> {
-    DBDS.get_or_init(|| Mutex::new(Lru::new(MAX_DBDS)))
-}
+static DBDS: LazyLock<Mutex<Lru<FileStamp, Arc<dbd::Document>>>> =
+    LazyLock::new(|| Mutex::new(Lru::new(MAX_DBDS)));
 
 pub(crate) fn get_dbd(stamp: &FileStamp) -> Option<Arc<dbd::Document>> {
-    dbds().lock().unwrap_or_else(|e| e.into_inner()).get(stamp)
+    lock(&DBDS).get(stamp)
 }
 
 pub(crate) fn put_dbd(path: &Path, before: Option<FileStamp>, doc: Arc<dbd::Document>) {
     if let Some(stamp) = before.filter(|stamp| stamp.matches(path)) {
-        dbds()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(stamp, doc);
+        lock(&DBDS).insert(stamp, doc);
     }
 }
 
 type Db2IdMapEntry = (FileStamp, Arc<BTreeMap<String, u32>>);
-static DB2_ID_MAP: OnceLock<Mutex<Option<Db2IdMapEntry>>> = OnceLock::new();
+static DB2_ID_MAP: Mutex<Option<Db2IdMapEntry>> = Mutex::new(None);
 
 pub(crate) fn get_db2_id_map(stamp: &FileStamp) -> Option<Arc<BTreeMap<String, u32>>> {
-    let guard = DB2_ID_MAP
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let guard = lock(&DB2_ID_MAP);
     guard
         .as_ref()
         .filter(|(s, _)| s == stamp)
@@ -232,10 +208,7 @@ pub(crate) fn put_db2_id_map(
     map: Arc<BTreeMap<String, u32>>,
 ) {
     if let Some(stamp) = before.filter(|stamp| stamp.matches(csv_path)) {
-        *DB2_ID_MAP
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((stamp, map));
+        *lock(&DB2_ID_MAP) = Some((stamp, map));
     }
 }
 
@@ -259,11 +232,11 @@ pub(crate) fn describe_detail_json(
 ) -> Arc<Vec<u8>> {
     let map = DESCRIBE_DETAIL_JSON.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (path.to_owned(), full);
-    if let Some(hit) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    if let Some(hit) = lock(map).get(&key) {
         return Arc::clone(hit);
     }
     let bytes = Arc::new(build());
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock(map);
     if guard.len() >= MAX_DESCRIBE_ENTRIES {
         guard.clear();
     }
@@ -271,7 +244,7 @@ pub(crate) fn describe_detail_json(
     bytes
 }
 
-static DISCOVERED_WOW_ROOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static DISCOVERED_WOW_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub(crate) fn cached_wow_root(
     env_val: Option<&str>,
@@ -281,9 +254,8 @@ pub(crate) fn cached_wow_root(
     if env_val.is_some() {
         return compute();
     }
-    let slot = DISCOVERED_WOW_ROOT.get_or_init(|| Mutex::new(None));
     {
-        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock(&DISCOVERED_WOW_ROOT);
         if let Some(cached_root) = guard.as_ref()
             && cached_root.join(".build.info").is_file()
         {
@@ -291,30 +263,18 @@ pub(crate) fn cached_wow_root(
         }
     }
     let found = compute();
-    slot.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone_from(&found);
+    lock(&DISCOVERED_WOW_ROOT).clone_from(&found);
     found
 }
 
 /// Drop all cached file handles and mmaps before cache deletion/pruning.
 pub(crate) fn invalidate_all() {
     lychee_data::remote::clear_in_process_caches();
-    snapshots()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    casc_data()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    dbds().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    if let Some(slot) = DB2_ID_MAP.get() {
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-    if let Some(slot) = DISCOVERED_WOW_ROOT.get() {
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
+    lock(&SNAPSHOTS).clear();
+    lock(&CASC_DATA).clear();
+    lock(&DBDS).clear();
+    *lock(&DB2_ID_MAP) = None;
+    *lock(&DISCOVERED_WOW_ROOT) = None;
 }
 
 #[cfg(test)]

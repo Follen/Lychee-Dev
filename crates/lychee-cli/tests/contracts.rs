@@ -614,285 +614,190 @@ fn release_version_matches_binary() {
 fn input_schemas_enforce_argument_groups() {
     use serde_json::json;
 
-    let cases = [
-        (
-            "data online-hotfix",
-            vec![
-                (
-                    json!({"build":"71346","product":"retail"}),
-                    vec!["--build", "71346", "--product", "retail"],
-                    false,
-                ),
-                (
-                    json!({"build":"71346","client":"wow"}),
-                    vec!["--build", "71346", "--client", "wow"],
-                    false,
-                ),
-                (
-                    json!({"build":"71346","cdn":"us"}),
-                    vec!["--build", "71346", "--cdn"],
-                    false,
-                ),
-                (
-                    json!({"client":"wow","cdn":"us"}),
-                    vec!["--client", "wow", "--cdn=us"],
-                    false,
-                ),
-                (
-                    json!({"table":"A","table_pos":"A"}),
-                    vec!["A", "--table", "A"],
-                    false,
-                ),
-                (json!({"decode":true}), vec!["--decode"], false),
-                (json!({"dbd":"a.dbd"}), vec!["--dbd", "a.dbd"], false),
-                (json!({"pages":0}), vec!["--pages", "0"], false),
-                (json!({"pages":21}), vec!["--pages", "21"], false),
-                (json!({"page":0}), vec!["--page", "0"], false),
-                (
-                    json!({"table_pos":"A","decode":true}),
-                    vec!["A", "--decode"],
-                    true,
-                ),
-                (
-                    json!({"table":"A","dbd":"A.dbd"}),
-                    vec!["--table", "A", "--dbd", "A.dbd"],
-                    true,
-                ),
-            ],
-        ),
-        (
-            "source build",
-            vec![
-                (
-                    json!({"repo":"missing.git","output":"index"}),
-                    vec!["--repo", "missing.git", "--output", "index"],
-                    false,
-                ),
-                (
-                    json!({"repo":"missing.git","output":"index","commit":"abc","product":"retail"}),
-                    vec![
-                        "--repo",
-                        "missing.git",
-                        "--output",
-                        "index",
-                        "--commit",
-                        "abc",
-                        "--product",
-                        "retail",
-                    ],
-                    false,
-                ),
-                (
-                    json!({"repo":"missing.git","output":"index","commit":"abc"}),
-                    vec![
-                        "--repo",
-                        "missing.git",
-                        "--output",
-                        "index",
-                        "--commit",
-                        "abc",
-                    ],
-                    true,
-                ),
-                (
-                    json!({"dir":"missing-dir","output":"index"}),
-                    vec!["--dir", "missing-dir", "--output", "index"],
-                    true,
-                ),
-                (
-                    json!({"dir":"missing-dir","repo":"missing.git","output":"index"}),
-                    vec![
-                        "--dir",
-                        "missing-dir",
-                        "--repo",
-                        "missing.git",
-                        "--output",
-                        "index",
-                    ],
-                    false,
-                ),
-                (
-                    json!({"dir":"missing-dir","product":"retail","output":"index"}),
-                    vec![
-                        "--dir",
-                        "missing-dir",
-                        "--product",
-                        "retail",
-                        "--output",
-                        "index",
-                    ],
-                    false,
-                ),
-            ],
-        ),
-        (
-            "source diff",
-            vec![
-                (
-                    json!({"before": "a.index"}),
-                    vec!["--before", "a.index"],
-                    false,
-                ),
-                (
-                    json!({"before": "a.index", "before_product": "retail", "after": "b.index"}),
-                    vec![
-                        "--before",
-                        "a.index",
-                        "--before-product",
-                        "retail",
-                        "--after",
-                        "b.index",
-                    ],
-                    false,
-                ),
-                (
-                    json!({"before": "a.index", "after": "b.index"}),
-                    vec!["--before", "a.index", "--after", "b.index"],
-                    true,
-                ),
-            ],
-        ),
-        (
-            "asset export",
-            vec![
-                (
-                    json!({"output":"badge.png","file":"missing.blp","format":"png","frame":0}),
-                    vec![
-                        "--output",
-                        "badge.png",
-                        "--file",
-                        "missing.blp",
-                        "--format",
-                        "png",
-                        "--frame",
-                        "0",
-                    ],
-                    false,
-                ),
-                (
-                    json!({"output":"frame.vp9","file":"missing.avi","frame":0}),
-                    vec![
-                        "--output",
-                        "frame.vp9",
-                        "--file",
-                        "missing.avi",
-                        "--frame",
-                        "0",
-                    ],
-                    true,
-                ),
-                (
-                    json!({"output":"badge.png"}),
-                    vec!["--output", "badge.png"],
-                    false,
-                ),
-                (
-                    json!({"output":"badge.png","file":"missing.blp","file_id":1}),
-                    vec![
-                        "--output",
-                        "badge.png",
-                        "--file",
-                        "missing.blp",
-                        "--file-id",
-                        "1",
-                    ],
-                    false,
-                ),
-                (
-                    json!({"output":"badge.png","file_id":1,"client":"missing-client"}),
-                    vec![
-                        "--output",
-                        "badge.png",
-                        "--file-id",
-                        "1",
-                        "--client",
-                        "missing-client",
-                    ],
-                    true,
-                ),
-            ],
-        ),
-        (
-            "data sql",
-            vec![
-                (
-                    json!({"db2": "missing.db2"}),
-                    vec!["--db2", "missing.db2"],
-                    false,
-                ),
-                (
-                    json!({"dbd":"missing.dbd","text":"SELECT 1","db2":"missing.db2"}),
-                    vec!["--dbd", "missing.dbd", "--db2", "missing.db2", "SELECT 1"],
-                    true,
-                ),
-            ],
-        ),
-        (
-            "data graph",
-            vec![
-                (
-                    json!({"dbd":"missing.dbd","db2":"missing.db2","table":"A"}),
-                    vec![
-                        "--dbd",
-                        "missing.dbd",
-                        "--db2",
-                        "missing.db2",
-                        "--table",
-                        "A",
-                    ],
-                    false,
-                ),
-                (
-                    json!({"dbd":"missing.dbd","db2":"missing.db2","table":"A","id":1,"search":"A"}),
-                    vec![
-                        "--dbd",
-                        "missing.dbd",
-                        "--db2",
-                        "missing.db2",
-                        "--table",
-                        "A",
-                        "--id",
-                        "1",
-                        "--search",
-                        "A",
-                    ],
-                    false,
-                ),
-                (
-                    json!({"dbd":"missing.dbd","db2":"missing.db2","table":"A","id":1}),
-                    vec![
-                        "--dbd",
-                        "missing.dbd",
-                        "--db2",
-                        "missing.db2",
-                        "--table",
-                        "A",
-                        "--id",
-                        "1",
-                    ],
-                    true,
-                ),
-            ],
-        ),
-        (
-            "live doctor",
-            vec![(json!({"fix":true}), vec!["--fix"], false)],
-        ),
-    ];
-    for (path, cases) in cases {
+    let check = |path: &str, cases: &[(Value, Vec<&str>, bool)]| {
         let words: Vec<_> = path.split_whitespace().collect();
         let response = envelope(&[&["describe"], words.as_slice()].concat(), 0);
         let validator = jsonschema::validator_for(&response["data"]["input_schema"]).unwrap();
         for (input, flags, valid) in cases {
-            assert_eq!(validator.is_valid(&input), valid, "{path}: {input}");
+            assert_eq!(validator.is_valid(input), *valid, "{path}: {input}");
             let output = invoke(&[words.as_slice(), flags.as_slice()].concat());
             assert_eq!(
                 output.status.code() != Some(2),
-                valid,
+                *valid,
                 "{path}: {flags:?} {output:?}"
             );
         }
-    }
+    };
+    let words = |args: &'static str| args.split_ascii_whitespace().collect::<Vec<_>>();
+    check(
+        "data online-hotfix",
+        &[
+            (
+                json!({"build":"71346","product":"retail"}),
+                words("--build 71346 --product retail"),
+                false,
+            ),
+            (
+                json!({"build":"71346","client":"wow"}),
+                words("--build 71346 --client wow"),
+                false,
+            ),
+            (
+                json!({"build":"71346","cdn":"us"}),
+                words("--build 71346 --cdn"),
+                false,
+            ),
+            (
+                json!({"client":"wow","cdn":"us"}),
+                words("--client wow --cdn=us"),
+                false,
+            ),
+            (
+                json!({"table":"A","table_pos":"A"}),
+                words("A --table A"),
+                false,
+            ),
+            (json!({"decode":true}), words("--decode"), false),
+            (json!({"dbd":"a.dbd"}), words("--dbd a.dbd"), false),
+            (json!({"pages":0}), words("--pages 0"), false),
+            (json!({"pages":21}), words("--pages 21"), false),
+            (json!({"page":0}), words("--page 0"), false),
+            (
+                json!({"table_pos":"A","decode":true}),
+                words("A --decode"),
+                true,
+            ),
+            (
+                json!({"table":"A","dbd":"A.dbd"}),
+                words("--table A --dbd A.dbd"),
+                true,
+            ),
+        ],
+    );
+    check(
+        "source build",
+        &[
+            (
+                json!({"repo":"missing.git","output":"index"}),
+                words("--repo missing.git --output index"),
+                false,
+            ),
+            (
+                json!({"repo":"missing.git","output":"index","commit":"abc","product":"retail"}),
+                words("--repo missing.git --output index --commit abc --product retail"),
+                false,
+            ),
+            (
+                json!({"repo":"missing.git","output":"index","commit":"abc"}),
+                words("--repo missing.git --output index --commit abc"),
+                true,
+            ),
+            (
+                json!({"dir":"missing-dir","output":"index"}),
+                words("--dir missing-dir --output index"),
+                true,
+            ),
+            (
+                json!({"dir":"missing-dir","repo":"missing.git","output":"index"}),
+                words("--dir missing-dir --repo missing.git --output index"),
+                false,
+            ),
+            (
+                json!({"dir":"missing-dir","product":"retail","output":"index"}),
+                words("--dir missing-dir --product retail --output index"),
+                false,
+            ),
+        ],
+    );
+    check(
+        "source diff",
+        &[
+            (
+                json!({"before": "a.index"}),
+                words("--before a.index"),
+                false,
+            ),
+            (
+                json!({"before": "a.index", "before_product": "retail", "after": "b.index"}),
+                words("--before a.index --before-product retail --after b.index"),
+                false,
+            ),
+            (
+                json!({"before": "a.index", "after": "b.index"}),
+                words("--before a.index --after b.index"),
+                true,
+            ),
+        ],
+    );
+    check(
+        "asset export",
+        &[
+            (
+                json!({"output":"badge.png","file":"missing.blp","format":"png","frame":0}),
+                words("--output badge.png --file missing.blp --format png --frame 0"),
+                false,
+            ),
+            (
+                json!({"output":"frame.vp9","file":"missing.avi","frame":0}),
+                words("--output frame.vp9 --file missing.avi --frame 0"),
+                true,
+            ),
+            (
+                json!({"output":"badge.png"}),
+                words("--output badge.png"),
+                false,
+            ),
+            (
+                json!({"output":"badge.png","file":"missing.blp","file_id":1}),
+                words("--output badge.png --file missing.blp --file-id 1"),
+                false,
+            ),
+            (
+                json!({"output":"badge.png","file_id":1,"client":"missing-client"}),
+                words("--output badge.png --file-id 1 --client missing-client"),
+                true,
+            ),
+        ],
+    );
+    check(
+        "data sql",
+        &[
+            (
+                json!({"db2": "missing.db2"}),
+                words("--db2 missing.db2"),
+                false,
+            ),
+            (
+                json!({"dbd":"missing.dbd","text":"SELECT 1","db2":"missing.db2"}),
+                vec!["--dbd", "missing.dbd", "--db2", "missing.db2", "SELECT 1"],
+                true,
+            ),
+        ],
+    );
+    check(
+        "data graph",
+        &[
+            (
+                json!({"dbd":"missing.dbd","db2":"missing.db2","table":"A"}),
+                words("--dbd missing.dbd --db2 missing.db2 --table A"),
+                false,
+            ),
+            (
+                json!({"dbd":"missing.dbd","db2":"missing.db2","table":"A","id":1,"search":"A"}),
+                words("--dbd missing.dbd --db2 missing.db2 --table A --id 1 --search A"),
+                false,
+            ),
+            (
+                json!({"dbd":"missing.dbd","db2":"missing.db2","table":"A","id":1}),
+                words("--dbd missing.dbd --db2 missing.db2 --table A --id 1"),
+                true,
+            ),
+        ],
+    );
+    check(
+        "live doctor",
+        &[(json!({"fix":true}), words("--fix"), false)],
+    );
 }
 
 fn source_files(path: PathBuf) -> Vec<PathBuf> {
@@ -1236,43 +1141,42 @@ fn emulate_e2e_session_lifecycle_2560x1440_screenshot_and_visual_diff() {
     let home = tempfile::tempdir().unwrap();
     let out_dir = tempfile::tempdir().unwrap();
     let addon = root().join("addon");
-    let run_cli = |args: &[&str]| -> Output {
-        Command::new(BINARY)
+    let run_cli = |args: &[&str], code| -> Value {
+        let output = Command::new(BINARY)
             .env("LYCHEEDEV_HOME", home.path())
             .env("LYCHEEDEV_CACHE_DIR", home.path().join("cache"))
             .env("LYCHEEDEV_WOW_ROOT", "")
             .env("LYCHEEDEV_OFFLINE", "1")
+            .arg("emulate")
             .args(args)
             .output()
-            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
     };
 
-    // 1. Start detached session, apply idempotent transaction, verify replay + conflict, inspect, screenshot, stop.
     let sid = format!("e2e_{}", std::process::id());
+    let session = |cmd: &str, flags: &[&str], code| {
+        run_cli(&[&[cmd, "--session", &sid], flags].concat(), code)
+    };
     let store = out_dir.path().join("saved");
-    let started = run_cli(&[
-        "emulate",
+    let started = session(
         "start",
-        "--session",
-        &sid,
-        "--addon",
-        addon.to_str().unwrap(),
-        "--saved-vars",
-        store.to_str().unwrap(),
-        "--viewport",
-        "2560x1440",
-        "--ui-scale",
-        "1.0",
-    ]);
-    assert_eq!(started.status.code(), Some(0), "{started:?}");
-    let start_json: Value = serde_json::from_slice(&started.stdout).unwrap();
-    assert_eq!(start_json["data"]["evidence_kind"], "emulated");
+        &[
+            "--addon",
+            addon.to_str().unwrap(),
+            "--saved-vars",
+            store.to_str().unwrap(),
+            "--viewport",
+            "2560x1440",
+            "--ui-scale",
+            "1.0",
+        ],
+        0,
+    );
+    assert_eq!(started["data"]["evidence_kind"], "emulated");
 
-    let apply1 = run_cli(&[
-        "emulate",
-        "apply",
-        "--session",
-        &sid,
+    let request = [
         "--request-id",
         "req-open",
         "--if-revision",
@@ -1281,73 +1185,36 @@ fn emulate_e2e_session_lifecycle_2560x1440_screenshot_and_visual_diff() {
         "/dev",
         "--eval",
         "LycheeDevInternal.Workbench.ShowPage('events')",
-    ]);
-    assert_eq!(apply1.status.code(), Some(0), "{apply1:?}");
-    let apply1_json: Value = serde_json::from_slice(&apply1.stdout).unwrap();
-    assert_eq!(apply1_json["data"]["journal_revision"], 1);
-    assert_eq!(apply1_json["data"]["eval_result"], "true");
-
-    // Exact retry with same request_id + if_revision returns identical cached receipt (AtMostOnceCommit).
-    let replay = run_cli(&[
-        "emulate",
+    ];
+    let apply = session("apply", &request, 0);
+    assert_eq!(apply["data"]["journal_revision"], 1);
+    assert_eq!(apply["data"]["eval_result"], "true");
+    let replay = session("apply", &request, 0);
+    assert_eq!(replay["data"]["journal_revision"], 1);
+    session(
         "apply",
-        "--session",
-        &sid,
-        "--request-id",
-        "req-open",
-        "--if-revision",
-        "0",
-        "--slash",
-        "/dev",
-        "--eval",
-        "LycheeDevInternal.Workbench.ShowPage('events')",
-    ]);
-    assert_eq!(replay.status.code(), Some(0), "{replay:?}");
-    let replay_json: Value = serde_json::from_slice(&replay.stdout).unwrap();
-    assert_eq!(replay_json["data"]["journal_revision"], 1);
+        &[
+            "--request-id",
+            "req-stale",
+            "--if-revision",
+            "0",
+            "--eval",
+            "1+1",
+        ],
+        4,
+    );
 
-    // Stale if_revision with a new request_id is rejected (StaleRevisionRejected).
-    let stale = run_cli(&[
-        "emulate",
-        "apply",
-        "--session",
-        &sid,
-        "--request-id",
-        "req-stale",
-        "--if-revision",
-        "0",
-        "--eval",
-        "1+1",
-    ]);
-    assert_eq!(stale.status.code(), Some(4), "{stale:?}");
-
-    // Render two 2560x1440 WARP screenshots and verify atomic PNG + manifest + visual-diff.
     let ref_png = out_dir.path().join("ref.png");
     let cand_png = out_dir.path().join("cand.png");
-    let shot1 = run_cli(&[
-        "emulate",
-        "screenshot",
-        "--session",
-        &sid,
-        "--adapter",
-        "warp",
-        "--out",
-        ref_png.to_str().unwrap(),
-    ]);
-    assert_eq!(shot1.status.code(), Some(0), "{shot1:?}");
-    let shot2 = run_cli(&[
-        "emulate",
-        "screenshot",
-        "--session",
-        &sid,
-        "--adapter",
-        "warp",
-        "--out",
-        cand_png.to_str().unwrap(),
-    ]);
-    assert_eq!(shot2.status.code(), Some(0), "{shot2:?}");
-    let s1: Value = serde_json::from_slice(&shot1.stdout).unwrap();
-    let s2: Value = serde_json::from_slice(&shot2.stdout).unwrap();
+    let shot = |path: &Path| {
+        session(
+            "screenshot",
+            &["--adapter", "warp", "--out", path.to_str().unwrap()],
+            0,
+        )
+    };
+    let s1 = shot(&ref_png);
+    let s2 = shot(&cand_png);
     assert_eq!(
         s1["data"]["manifest"]["viewport"],
         serde_json::json!([2560, 1440])
@@ -1358,53 +1225,50 @@ fn emulate_e2e_session_lifecycle_2560x1440_screenshot_and_visual_diff() {
     );
 
     let heatmap = out_dir.path().join("diff.png");
-    let diff = run_cli(&[
-        "emulate",
-        "visual-diff",
-        "--reference",
-        ref_png.to_str().unwrap(),
-        "--candidate",
-        cand_png.to_str().unwrap(),
-        "--heatmap",
-        heatmap.to_str().unwrap(),
-    ]);
-    assert_eq!(diff.status.code(), Some(0), "{diff:?}");
-    let diff_json: Value = serde_json::from_slice(&diff.stdout).unwrap();
+    let diff_json = run_cli(
+        &[
+            "visual-diff",
+            "--reference",
+            ref_png.to_str().unwrap(),
+            "--candidate",
+            cand_png.to_str().unwrap(),
+            "--heatmap",
+            heatmap.to_str().unwrap(),
+        ],
+        0,
+    );
     assert_eq!(diff_json["data"]["comparable"], true);
     assert_eq!(diff_json["data"]["passed"], true);
     assert!(heatmap.is_file());
 
-    let reload = run_cli(&[
-        "emulate",
+    session(
         "apply",
-        "--session",
-        &sid,
-        "--request-id",
-        "persist-reload",
-        "--eval",
-        "LycheeToolkitDB.contractProbe='reload-marker'; ReloadUI()",
-    ]);
-    assert_eq!(reload.status.code(), Some(0), "{reload:?}");
+        &[
+            "--request-id",
+            "persist-reload",
+            "--eval",
+            "LycheeToolkitDB.contractProbe='reload-marker'; ReloadUI()",
+        ],
+        0,
+    );
     let account = store.join("Lychee Dev.lua");
     assert!(
         fs::read_to_string(&account)
             .unwrap()
             .contains("reload-marker")
     );
-    let change = run_cli(&[
-        "emulate",
+    session(
         "apply",
-        "--session",
-        &sid,
-        "--request-id",
-        "persist-stop",
-        "--eval",
-        "LycheeToolkitDB.contractProbe='shutdown-marker'",
-    ]);
-    assert_eq!(change.status.code(), Some(0), "{change:?}");
+        &[
+            "--request-id",
+            "persist-stop",
+            "--eval",
+            "LycheeToolkitDB.contractProbe='shutdown-marker'",
+        ],
+        0,
+    );
     // A successful stop acknowledges that the latest state reached disk.
-    let stopped = run_cli(&["emulate", "stop", "--session", &sid]);
-    assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
+    session("stop", &[], 0);
     assert!(
         fs::read_to_string(account)
             .unwrap()

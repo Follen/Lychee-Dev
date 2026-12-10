@@ -1352,30 +1352,49 @@ mod tests {
     }
 
     #[cfg(windows)]
+    struct TestDiscovery {
+        alive: bool,
+        now: u64,
+    }
+    #[cfg(windows)]
+    impl Discovery for TestDiscovery {
+        fn process_alive(&self, _: &WindowIdentity) -> io::Result<bool> {
+            Ok(self.alive)
+        }
+        fn inventory(&self) -> io::Result<Inventory> {
+            unreachable!()
+        }
+        fn verify(&self, _: &WindowIdentity) -> io::Result<()> {
+            unreachable!()
+        }
+        fn image(&self, _: &WindowIdentity) -> io::Result<ProcessImage> {
+            unreachable!()
+        }
+        fn now_millis(&self) -> u64 {
+            self.now
+        }
+    }
+
+    #[cfg(windows)]
+    fn repair_installation(path: &Path) {
+        assert!(
+            doctor(DoctorInput {
+                installation: Some(path.to_owned()),
+                project_connection: None,
+                fix: true,
+                probe_processes: false,
+            })
+            .unwrap()
+            .addon_repaired
+        );
+    }
+
+    #[cfg(windows)]
     mod restart {
         use super::*;
         use lychee_live::{
             delivery::ManagedInstallation, desktop::InputDriver, protocol::Operation,
         };
-
-        struct PreviousProcessExited;
-        impl Discovery for PreviousProcessExited {
-            fn process_alive(&self, _: &WindowIdentity) -> io::Result<bool> {
-                Ok(false)
-            }
-            fn inventory(&self) -> io::Result<Inventory> {
-                unreachable!()
-            }
-            fn verify(&self, _: &WindowIdentity) -> io::Result<()> {
-                unreachable!()
-            }
-            fn image(&self, _: &WindowIdentity) -> io::Result<ProcessImage> {
-                unreachable!()
-            }
-            fn now_millis(&self) -> u64 {
-                1000
-            }
-        }
 
         struct Client<'a> {
             runtime: Token,
@@ -1442,16 +1461,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let installation = temp.path().join("_retail_");
             std::fs::create_dir(&installation).unwrap();
-            assert!(
-                doctor(DoctorInput {
-                    installation: Some(installation.clone()),
-                    project_connection: None,
-                    fix: true,
-                    probe_processes: false
-                })
-                .unwrap()
-                .addon_repaired
-            );
+            repair_installation(&installation);
             let mut tickets = Vec::new();
             for (pid, runtime) in [(101, "1"), (102, "4"), (102, "5")] {
                 let mut window = connection().window;
@@ -1475,7 +1485,10 @@ mod tests {
                     },
                     &window,
                     &client,
-                    &PreviousProcessExited,
+                    &TestDiscovery {
+                        alive: false,
+                        now: 1000,
+                    },
                     &driver,
                     Operation::Run {
                         code: "return 42".into(),
@@ -1627,16 +1640,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let installation = temp.path().join("_retail_");
         std::fs::create_dir(&installation).unwrap();
-        assert!(
-            doctor(DoctorInput {
-                installation: Some(installation.clone()),
-                project_connection: None,
-                fix: true,
-                probe_processes: false,
-            })
-            .unwrap()
-            .addon_repaired
-        );
+        repair_installation(&installation);
         let project = temp.path().join("explicit-rebind");
         std::fs::create_dir(&project).unwrap();
         let project = project.canonicalize().unwrap();
@@ -1684,24 +1688,6 @@ mod tests {
             bound: AtomicBool::new(false),
             expired_ticket: expired_ticket.clone(),
         };
-        struct DummyDiscovery;
-        impl Discovery for DummyDiscovery {
-            fn process_alive(&self, _: &WindowIdentity) -> io::Result<bool> {
-                Ok(true)
-            }
-            fn inventory(&self) -> io::Result<Inventory> {
-                unreachable!()
-            }
-            fn verify(&self, _: &WindowIdentity) -> io::Result<()> {
-                unreachable!()
-            }
-            fn image(&self, _: &WindowIdentity) -> io::Result<ProcessImage> {
-                unreachable!()
-            }
-            fn now_millis(&self) -> u64 {
-                1000
-            }
-        }
         let transaction = native::perform_connected(
             TransactionInput {
                 window: WindowInput {
@@ -1713,7 +1699,10 @@ mod tests {
             },
             &conn.window,
             &client,
-            &DummyDiscovery,
+            &TestDiscovery {
+                alive: true,
+                now: 1000,
+            },
             &driver,
             Operation::Run {
                 code: "return 7".into(),
@@ -1736,7 +1725,6 @@ mod tests {
     fn perform_connected_calibrates_skewed_live_input_and_rejects_frozen_skewed_input() {
         use lychee_live::{
             desktop::{InputDriver, MockInputDriver},
-            doctor::{Discovery, Inventory, ProcessImage},
             protocol::{
                 Bindings, Bootstrap, Diagnostic, InputSample, Mailbox, MailboxState, Operation,
                 Receipt, SCHEMA, SLOT_COUNT,
@@ -1813,39 +1801,11 @@ mod tests {
             }
         }
 
-        struct NoopDiscovery;
-        impl Discovery for NoopDiscovery {
-            fn process_alive(&self, _: &WindowIdentity) -> io::Result<bool> {
-                Ok(true)
-            }
-            fn inventory(&self) -> io::Result<Inventory> {
-                unreachable!()
-            }
-            fn verify(&self, _: &WindowIdentity) -> io::Result<()> {
-                unreachable!()
-            }
-            fn image(&self, _: &WindowIdentity) -> io::Result<ProcessImage> {
-                unreachable!()
-            }
-            fn now_millis(&self) -> u64 {
-                10_000_000
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let installation = dir.path().join("_forever_");
         std::fs::create_dir_all(&installation).unwrap();
         std::fs::write(installation.join("Wow.exe"), b"").unwrap();
-        assert!(
-            doctor(DoctorInput {
-                installation: Some(installation.clone()),
-                project_connection: None,
-                fix: true,
-                probe_processes: false,
-            })
-            .unwrap()
-            .addon_repaired
-        );
+        repair_installation(&installation);
         let installation = installation.canonicalize().unwrap();
 
         let window = WindowIdentity {
@@ -1875,7 +1835,10 @@ mod tests {
             },
             &window,
             &frozen_client,
-            &NoopDiscovery,
+            &TestDiscovery {
+                alive: true,
+                now: 10_000_000,
+            },
             &driver,
             Operation::Run {
                 code: "return 1".into(),
@@ -1909,7 +1872,10 @@ mod tests {
                 },
                 &window,
                 &live_client,
-                &NoopDiscovery,
+                &TestDiscovery {
+                    alive: true,
+                    now: 10_000_000,
+                },
                 &driver_live,
                 Operation::Run {
                     code: "return 1".into(),

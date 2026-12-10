@@ -263,29 +263,8 @@ fn open_snapshot(
     )
 }
 
-fn open_source_or_addon(
-    session: &mut cache::CacheRead,
-    snapshot: Option<&Path>,
-    product: Option<&str>,
-    reference: Option<&str>,
-    addon: Option<&str>,
-    client: Option<&Path>,
-    flag: &str,
-) -> Result<Arc<SnapshotFile>> {
-    if let Some(addon_ref) = addon {
-        let spec = resolve_channel(product.unwrap_or("retail"))?;
-        let dir = cache::resolve_addon_dir(addon_ref, Some(spec), client)?;
-        return cache::resolve_dir_snapshot(session, &dir)?.open(
-            "--addon",
-            "Rebuild the cached directory snapshot or inspect the addon folder.",
-        );
-    }
-    open_snapshot(session, snapshot, product, reference, flag)
-}
-
 #[derive(Args, Deserialize, JsonSchema)]
-#[schemars(transform = query_ref_arguments)]
-struct QueryInput {
+struct SourceSelection {
     /// Exact Git branch or fully qualified ref.
     #[arg(long, value_parser = cache::normalize_ref, conflicts_with_all = ["product","snapshot","addon"])]
     r#ref: Option<String>,
@@ -301,6 +280,43 @@ struct QueryInput {
     /// WoW installation root or flavor directory for resolving bare --addon names.
     #[arg(long)]
     client: Option<PathBuf>,
+}
+
+impl SourceSelection {
+    fn open(&self, session: &mut cache::CacheRead) -> Result<Arc<SnapshotFile>> {
+        if let Some(addon_ref) = self.addon.as_deref() {
+            let spec = resolve_channel(self.product.as_deref().unwrap_or("retail"))?;
+            let dir = cache::resolve_addon_dir(addon_ref, Some(spec), self.client.as_deref())?;
+            return cache::resolve_dir_snapshot(session, &dir)?.open(
+                "--addon",
+                "Rebuild the cached directory snapshot or inspect the addon folder.",
+            );
+        }
+        open_snapshot(
+            session,
+            self.snapshot.as_deref(),
+            self.product.as_deref(),
+            self.r#ref.as_deref(),
+            "--snapshot",
+        )
+    }
+
+    fn product_id(&self) -> Result<Option<ProductId>> {
+        Ok(
+            (self.snapshot.is_none() && self.addon.is_none() && self.r#ref.is_none())
+                .then(|| resolve_channel(self.product.as_deref().unwrap_or("retail")))
+                .transpose()?
+                .and_then(|spec| spec.product),
+        )
+    }
+}
+
+#[derive(Args, Deserialize, JsonSchema)]
+#[schemars(transform = query_ref_arguments)]
+struct QueryInput {
+    #[command(flatten)]
+    #[serde(flatten)]
+    source: SourceSelection,
     /// Symbol name, prefix, or body substring (or regex with --regex).
     text: String,
     /// Restrict search hits to one source topic (api, lua, xml, toc, asset).
@@ -320,15 +336,7 @@ struct QueryInput {
 }
 
 fn query(input: QueryInput, session: &mut cache::CacheRead) -> Result<Page<Hit>> {
-    let snap = open_source_or_addon(
-        session,
-        input.snapshot.as_deref(),
-        input.product.as_deref(),
-        input.r#ref.as_deref(),
-        input.addon.as_deref(),
-        input.client.as_deref(),
-        "--snapshot",
-    )?;
+    let snap = input.source.open(session)?;
     Ok(ops::query(
         &snap,
         &ops::Query {
@@ -344,21 +352,9 @@ fn query(input: QueryInput, session: &mut cache::CacheRead) -> Result<Page<Hit>>
 #[derive(Args, Deserialize, JsonSchema)]
 #[schemars(transform = query_ref_arguments)]
 struct InspectInput {
-    /// Exact Git branch or fully qualified ref.
-    #[arg(long, value_parser = cache::normalize_ref, conflicts_with_all = ["product","snapshot","addon"])]
-    r#ref: Option<String>,
-    /// Prebuilt source snapshot file. Omit to resolve via --product or --addon.
-    #[arg(long, conflicts_with_all = ["product", "addon", "client"])]
-    snapshot: Option<PathBuf>,
-    /// WoW product code or alias (used when --snapshot is omitted; defaults to retail).
-    #[arg(long)]
-    product: Option<String>,
-    /// Local addon directory path or installed addon name under <WoW>/<product>/Interface/AddOns/.
-    #[arg(long)]
-    addon: Option<String>,
-    /// WoW installation root or flavor directory for resolving bare --addon names.
-    #[arg(long)]
-    client: Option<PathBuf>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    source: SourceSelection,
     /// Repository-relative source file path inside the snapshot.
     path: String,
     /// One-based starting line number (inclusive).
@@ -386,36 +382,16 @@ fn inspect(input: InspectInput, session: &mut cache::CacheRead) -> Result<Inspec
             "Query a builtin symbol directly with `lycheedev source context <Symbol>` or `lycheedev source query --topic api <Symbol>`.",
         ));
     }
-    let snap = open_source_or_addon(
-        session,
-        input.snapshot.as_deref(),
-        input.product.as_deref(),
-        input.r#ref.as_deref(),
-        input.addon.as_deref(),
-        input.client.as_deref(),
-        "--snapshot",
-    )?;
+    let snap = input.source.open(session)?;
     Ok(ops::inspect(&snap, &input.path, input.first, input.last)?)
 }
 
 #[derive(Args, Deserialize, JsonSchema)]
 #[schemars(transform = query_ref_arguments)]
 struct RefsInput {
-    /// Exact Git branch or fully qualified ref.
-    #[arg(long, value_parser = cache::normalize_ref, conflicts_with_all = ["product","snapshot","addon"])]
-    r#ref: Option<String>,
-    /// Prebuilt source snapshot file. Omit to resolve via --product or --addon.
-    #[arg(long, conflicts_with_all = ["product", "addon", "client"])]
-    snapshot: Option<PathBuf>,
-    /// WoW product code or alias (used when --snapshot is omitted; defaults to retail).
-    #[arg(long)]
-    product: Option<String>,
-    /// Local addon directory path or installed addon name under <WoW>/<product>/Interface/AddOns/.
-    #[arg(long)]
-    addon: Option<String>,
-    /// WoW installation root or flavor directory for resolving bare --addon names.
-    #[arg(long)]
-    client: Option<PathBuf>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    source: SourceSelection,
     /// Exact symbol name to look up in the relationship graph.
     name: String,
     /// Edge traversal direction (incoming, outgoing, or both).
@@ -435,19 +411,8 @@ struct RefsInput {
 }
 
 fn refs(input: RefsInput, session: &mut cache::CacheRead) -> Result<Page<Relationship>> {
-    let product = (input.snapshot.is_none() && input.addon.is_none() && input.r#ref.is_none())
-        .then(|| resolve_channel(input.product.as_deref().unwrap_or("retail")))
-        .transpose()?
-        .and_then(|spec| spec.product);
-    let snap = open_source_or_addon(
-        session,
-        input.snapshot.as_deref(),
-        input.product.as_deref(),
-        input.r#ref.as_deref(),
-        input.addon.as_deref(),
-        input.client.as_deref(),
-        "--snapshot",
-    )?;
+    let product = input.source.product_id()?;
+    let snap = input.source.open(session)?;
     Ok(ops::refs(
         &snap,
         &ops::RefQuery {
@@ -464,21 +429,9 @@ fn refs(input: RefsInput, session: &mut cache::CacheRead) -> Result<Page<Relatio
 #[derive(Args, Deserialize, JsonSchema)]
 #[schemars(transform = query_ref_arguments)]
 struct ContextInput {
-    /// Exact Git branch or fully qualified ref.
-    #[arg(long, value_parser = cache::normalize_ref, conflicts_with_all = ["product","snapshot","addon"])]
-    r#ref: Option<String>,
-    /// Prebuilt source snapshot file. Omit to resolve via --product or --addon.
-    #[arg(long, conflicts_with_all = ["product", "addon", "client"])]
-    snapshot: Option<PathBuf>,
-    /// WoW product code or alias (used when --snapshot is omitted; defaults to retail).
-    #[arg(long)]
-    product: Option<String>,
-    /// Local addon directory path or installed addon name under <WoW>/<product>/Interface/AddOns/.
-    #[arg(long)]
-    addon: Option<String>,
-    /// WoW installation root or flavor directory for resolving bare --addon names.
-    #[arg(long)]
-    client: Option<PathBuf>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    source: SourceSelection,
     /// Symbol name to inspect (API function, event, struct, enum, mixin, or frame).
     name: String,
     /// Maximum number of usage examples to include from Blizzard UI files.
@@ -491,19 +444,8 @@ struct ContextInput {
 }
 
 fn context(input: ContextInput, session: &mut cache::CacheRead) -> Result<Context> {
-    let product = (input.snapshot.is_none() && input.addon.is_none() && input.r#ref.is_none())
-        .then(|| resolve_channel(input.product.as_deref().unwrap_or("retail")))
-        .transpose()?
-        .and_then(|spec| spec.product);
-    let snap = open_source_or_addon(
-        session,
-        input.snapshot.as_deref(),
-        input.product.as_deref(),
-        input.r#ref.as_deref(),
-        input.addon.as_deref(),
-        input.client.as_deref(),
-        "--snapshot",
-    )?;
+    let product = input.source.product_id()?;
+    let snap = input.source.open(session)?;
     Ok(ops::context(
         &snap,
         &ops::ContextQuery {

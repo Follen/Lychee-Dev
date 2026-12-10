@@ -126,15 +126,7 @@ enum InspectKind {
 }
 
 #[derive(Args, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct PrepareInput {
-    /// WoW release or test channel alias (e.g. `retail`, `titan`, `classic-era`).
-    #[arg(long, default_value = "retail")]
-    #[serde(default = "default_channel")]
-    channel: String,
-    /// Optional local WoW install root override.
-    #[arg(long)]
-    client: Option<PathBuf>,
+struct DisplayInput {
     /// Physical viewport size in `WIDTHxHEIGHT` pixels.
     #[arg(long, default_value = "2560x1440")]
     #[serde(default = "default_viewport")]
@@ -147,6 +139,21 @@ struct PrepareInput {
     #[arg(long, default_value = "zhCN")]
     #[serde(default = "default_locale")]
     locale: String,
+}
+
+#[derive(Args, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PrepareInput {
+    /// WoW release or test channel alias (e.g. `retail`, `titan`, `classic-era`).
+    #[arg(long, default_value = "retail")]
+    #[serde(default = "default_channel")]
+    channel: String,
+    /// Optional local WoW install root override.
+    #[arg(long)]
+    client: Option<PathBuf>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    display: DisplayInput,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -207,18 +214,9 @@ struct RunInput {
     #[arg(long, default_value = "retail")]
     #[serde(default = "default_channel")]
     channel: String,
-    /// Physical viewport size in `WIDTHxHEIGHT` pixels.
-    #[arg(long, default_value = "2560x1440")]
-    #[serde(default = "default_viewport")]
-    viewport: String,
-    /// WoW UI scale factor.
-    #[arg(long, default_value_t = 1.0)]
-    #[serde(default = "default_ui_scale")]
-    ui_scale: f32,
-    /// Client text locale.
-    #[arg(long, default_value = "zhCN")]
-    #[serde(default = "default_locale")]
-    locale: String,
+    #[command(flatten)]
+    #[serde(flatten)]
+    display: DisplayInput,
     /// Optional slash command to execute after startup (e.g. `/dev`).
     #[arg(long)]
     slash: Option<String>,
@@ -295,18 +293,9 @@ struct StartInput {
     #[arg(long, default_value = "retail")]
     #[serde(default = "default_channel")]
     channel: String,
-    /// Physical viewport size in `WIDTHxHEIGHT` pixels.
-    #[arg(long, default_value = "2560x1440")]
-    #[serde(default = "default_viewport")]
-    viewport: String,
-    /// WoW UI scale factor.
-    #[arg(long, default_value_t = 1.0)]
-    #[serde(default = "default_ui_scale")]
-    ui_scale: f32,
-    /// Client text locale.
-    #[arg(long, default_value = "zhCN")]
-    #[serde(default = "default_locale")]
-    locale: String,
+    #[command(flatten)]
+    #[serde(flatten)]
+    display: DisplayInput,
     /// Render adapter for screenshots and headed window (defaults to `auto` when `--headed`, else `warp`).
     #[arg(long, value_enum)]
     #[serde(default)]
@@ -694,13 +683,18 @@ fn check_windows_runtime() -> BTreeMap<String, bool> {
 }
 
 fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
-    let viewport = parse_viewport(&input.viewport)?;
-    if !(0.25..=4.0).contains(&input.ui_scale) {
+    let viewport = parse_viewport(&input.display.viewport)?;
+    if !(0.25..=4.0).contains(&input.display.ui_scale) {
         return Err(CliError::args("--ui-scale must be between 0.25 and 4.0"));
     }
     let spec = resolve_channel(&input.channel).map_err(|e| CliError::args(e.to_string()))?;
     let source = source::SnapshotSourceLayer::open(&crate::cache::cache_root()?, &spec)?;
-    let profile = profile_for_source(&source, &spec, &input.locale, input.client.as_deref());
+    let profile = profile_for_source(
+        &source,
+        &spec,
+        &input.display.locale,
+        input.client.as_deref(),
+    );
     let cache_dir = default_emulate_cache_dir()?;
     let state_dir = default_emulate_state_dir()?;
     for dir in [&cache_dir, &state_dir] {
@@ -759,7 +753,7 @@ fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
 
     let provider = Arc::new(ClientDataProvider::at(
         &input.channel,
-        &input.locale,
+        &input.display.locale,
         input
             .client
             .clone()
@@ -779,9 +773,9 @@ fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
                 addons: &[],
                 toc: None,
                 channel: &input.channel,
-                viewport_str: &input.viewport,
-                ui_scale: input.ui_scale,
-                locale: &input.locale,
+                viewport_str: &input.display.viewport,
+                ui_scale: input.display.ui_scale,
+                locale: &input.display.locale,
                 seed: default_seed(),
                 font: None,
             },
@@ -800,7 +794,7 @@ fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
         evidence_kind: EvidenceKind::Emulated,
         profile,
         viewport,
-        ui_scale: input.ui_scale,
+        ui_scale: input.display.ui_scale,
         cache_dir: display_path(&cache_dir),
         state_dir: display_path(&state_dir),
         detected_game_roots: roots,
@@ -977,9 +971,9 @@ fn run(input: RunInput) -> Result<RunOutput> {
         addons: &input.addons,
         toc: input.toc.as_deref(),
         channel: &input.channel,
-        viewport_str: &input.viewport,
-        ui_scale: input.ui_scale,
-        locale: &input.locale,
+        viewport_str: &input.display.viewport,
+        ui_scale: input.display.ui_scale,
+        locale: &input.display.locale,
         seed: input.seed,
         font: None,
     })?;

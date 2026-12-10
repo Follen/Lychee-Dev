@@ -79,7 +79,7 @@ pub(super) fn start(input: StartInput) -> Result<StartOutput> {
             "headed window requires the `emulate-gui` feature",
         ));
     }
-    let _ = parse_viewport(&input.viewport)?;
+    let _ = parse_viewport(&input.display.viewport)?;
     resolve_channel(&input.channel).map_err(|e| CliError::args(e.to_string()))?;
     let saved_vars_dir = input
         .saved_vars
@@ -117,9 +117,9 @@ pub(super) fn start(input: StartInput) -> Result<StartOutput> {
         addons: input.addons,
         toc: input.toc,
         channel: input.channel,
-        viewport: input.viewport,
-        ui_scale: input.ui_scale,
-        locale: input.locale,
+        viewport: input.display.viewport,
+        ui_scale: input.display.ui_scale,
+        locale: input.display.locale,
         adapter: input.adapter.unwrap_or(if input.headed {
             AdapterChoice::Auto
         } else {
