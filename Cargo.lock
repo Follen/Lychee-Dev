@@ -2596,6 +2596,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "url",
  "windows-sys 0.61.2",
 ]
@@ -2651,6 +2652,7 @@ dependencies = [
 name = "lychee-emulate"
 version = "4.0.5"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "lychee-core",
  "lychee-lua-vm",

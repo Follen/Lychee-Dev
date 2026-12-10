@@ -209,6 +209,9 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
         }
     };
     drop(s);
+    if callback == Some("OnPlay") {
+        advance_group(state, id, 0.)?;
+    }
     if let Some(script) = callback {
         frame::fire(state, id, script, &[])?;
     }
@@ -271,103 +274,105 @@ pub(crate) fn advance(state: &mut LuaState, dt: f64) -> LuaResult<()> {
         .copied()
         .collect::<Vec<_>>();
     for id in ids {
-        let mut s = sim_mut(state)?;
-        let super::SimState {
-            animation_groups,
-            widgets,
-            ..
-        } = &mut *s;
-        let group = animation_groups.get_mut(&id).unwrap();
-        if !group.playing && !group.pending_finish {
-            continue;
-        }
-        let duration = group.total_duration();
-        let distance = dt * group.speed_multiplier;
-        let moved = if group.reverse {
-            group.elapsed - distance
-        } else {
-            group.elapsed + distance
-        };
-        let at_edge = duration == 0. || moved >= duration || moved < 0.;
-        let finished =
-            group.pending_finish || at_edge && (group.looping == LoopType::None || duration == 0.);
-        if finished {
-            group.elapsed = if group.reverse { 0. } else { duration };
-            group.playing = false;
-            group.paused = false;
-            group.pending_finish = false;
-            group.done = true;
-        } else if at_edge && group.looping == LoopType::Bounce {
-            let phase = moved.rem_euclid(2. * duration);
-            group.reverse = (phase >= duration) != group.reverse;
-            group.elapsed = duration - (phase - duration).abs();
-        } else {
-            group.elapsed = moved.rem_euclid(duration);
-        }
-        let mut offsets = BTreeMap::<u32, f64>::new();
-        for a in &group.animations {
-            let order = offsets.entry(a.order).or_default();
-            *order = order.max(a.total_time());
-        }
-        let mut total = 0.;
-        for offset in offsets.values_mut() {
-            let duration = *offset;
-            *offset = total;
-            total += duration;
-        }
-        let owner = group.owner_frame_id;
-        for a in &mut group.animations {
-            let time = group.elapsed - offsets[&a.order] - a.start_delay;
-            a.elapsed = time.clamp(0., a.duration);
-            if a.anim_type == AnimationType::Alpha && time >= 0. {
-                let target = a
-                    .child_key
-                    .as_ref()
-                    .and_then(|key| widgets.get(owner)?.children_keys.get(key).copied())
-                    .unwrap_or(owner);
-                if let Some(f) = widgets.get_mut(target) {
-                    let old = *group.saved_alphas.entry(target).or_insert(f.alpha);
-                    let fraction = if a.duration == 0. {
-                        1.
-                    } else {
-                        vertex_color::animation_progress(a, time + a.start_delay)
-                    };
-                    f.alpha = if finished && !group.set_to_final_alpha {
-                        old
-                    } else {
-                        (a.from_alpha + (a.to_alpha - a.from_alpha) * fraction) as f32
-                    };
-                    let parent = f.parent_id;
-                    let inherited = parent
-                        .and_then(|p| widgets.get(p))
-                        .map_or(1., |p| p.effective_alpha);
-                    widgets.propagate_effective_alpha(target, inherited);
-                }
+        advance_group(state, id, dt)?;
+    }
+    Ok(())
+}
+fn advance_group(state: &mut LuaState, id: u64, dt: f64) -> LuaResult<()> {
+    let mut s = sim_mut(state)?;
+    let super::SimState {
+        animation_groups,
+        widgets,
+        ..
+    } = &mut *s;
+    let group = animation_groups.get_mut(&id).unwrap();
+    if !group.playing && !group.pending_finish {
+        return Ok(());
+    }
+    let duration = group.total_duration();
+    let distance = dt * group.speed_multiplier;
+    let moved = if group.reverse {
+        group.elapsed - distance
+    } else {
+        group.elapsed + distance
+    };
+    let at_edge = duration == 0. || moved >= duration || moved < 0.;
+    let finished =
+        group.pending_finish || at_edge && (group.looping == LoopType::None || duration == 0.);
+    if finished {
+        group.elapsed = if group.reverse { 0. } else { duration };
+        group.playing = false;
+        group.paused = false;
+        group.pending_finish = false;
+        group.done = true;
+    } else if at_edge && group.looping == LoopType::Bounce {
+        let phase = moved.rem_euclid(2. * duration);
+        group.reverse = (phase >= duration) != group.reverse;
+        group.elapsed = duration - (phase - duration).abs();
+    } else {
+        group.elapsed = moved.rem_euclid(duration);
+    }
+    let mut offsets = BTreeMap::<u32, f64>::new();
+    for a in &group.animations {
+        let order = offsets.entry(a.order).or_default();
+        *order = order.max(a.total_time());
+    }
+    let mut total = 0.;
+    for offset in offsets.values_mut() {
+        let duration = *offset;
+        *offset = total;
+        total += duration;
+    }
+    let owner = group.owner_frame_id;
+    for a in &mut group.animations {
+        let time = group.elapsed - offsets[&a.order] - a.start_delay;
+        a.elapsed = time.clamp(0., a.duration);
+        if a.anim_type == AnimationType::Alpha && time >= 0. {
+            let target = a
+                .child_key
+                .as_ref()
+                .and_then(|key| widgets.get(owner)?.children_keys.get(key).copied())
+                .unwrap_or(owner);
+            if let Some(f) = widgets.get_mut(target) {
+                let old = *group.saved_alphas.entry(target).or_insert(f.alpha);
+                let fraction = if a.duration == 0. {
+                    1.
+                } else {
+                    vertex_color::animation_progress(a, time + a.start_delay)
+                };
+                f.alpha = if finished && !group.set_to_final_alpha {
+                    old
+                } else {
+                    (a.from_alpha + (a.to_alpha - a.from_alpha) * fraction) as f32
+                };
+                let parent = f.parent_id;
+                let inherited = parent
+                    .and_then(|p| widgets.get(p))
+                    .map_or(1., |p| p.effective_alpha);
+                widgets.propagate_effective_alpha(target, inherited);
             }
         }
-        flipbook::apply_group_flipbook_state(&mut s, id);
-        vertex_color::apply_group_vertex_color_state(&mut s, id);
-        path_runtime::apply_group_motion_state(&mut s, id);
-        let mut done = Vec::new();
-        if finished {
-            done.extend(
-                s.anim_frame_to_anim
-                    .iter()
-                    .filter_map(|(frame, (group, index))| {
-                        (*group == id).then_some((*index, *frame))
-                    }),
-            );
-            done.sort_unstable();
-        }
-        drop(s);
-        for (_, child) in done {
-            frame::fire(state, child, "OnFinished", &[])?;
-        }
-        if finished {
-            frame::fire(state, id, "OnFinished", &[])?;
-        } else if at_edge {
-            frame::fire(state, id, "OnLoop", &[])?;
-        }
+    }
+    flipbook::apply_group_flipbook_state(&mut s, id);
+    vertex_color::apply_group_vertex_color_state(&mut s, id);
+    path_runtime::apply_group_motion_state(&mut s, id);
+    let mut done = Vec::new();
+    if finished {
+        done.extend(
+            s.anim_frame_to_anim
+                .iter()
+                .filter_map(|(frame, (group, index))| (*group == id).then_some((*index, *frame))),
+        );
+        done.sort_unstable();
+    }
+    drop(s);
+    for (_, child) in done {
+        frame::fire(state, child, "OnFinished", &[])?;
+    }
+    if finished {
+        frame::fire(state, id, "OnFinished", &[])?;
+    } else if at_edge {
+        frame::fire(state, id, "OnLoop", &[])?;
     }
     Ok(())
 }

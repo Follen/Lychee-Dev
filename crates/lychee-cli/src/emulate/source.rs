@@ -1,3 +1,4 @@
+use lychee_emulate::session::resolve_logical_addon_name;
 use std::{
     collections::{BTreeMap, HashMap},
     fs, io,
@@ -165,8 +166,9 @@ pub(super) struct MountedAddon {
 
 #[derive(Default)]
 pub(super) struct SnapshotSourceLayer {
-    snapshot: Option<SnapshotFile>,
-    blizzard: PathIndex,
+    channel: Option<ChannelSpec>,
+    snapshot: Option<Arc<SnapshotFile>>,
+    blizzard: Arc<PathIndex>,
     addons: Vec<MountedAddon>,
     user_index: PathIndex,
     catalog: OnceLock<Arc<ApiCatalogOverlay>>,
@@ -174,7 +176,10 @@ pub(super) struct SnapshotSourceLayer {
 
 impl SnapshotSourceLayer {
     pub fn open(cache: &Path, spec: &ChannelSpec) -> Result<Self> {
-        let mut layer = Self::default();
+        let mut layer = Self {
+            channel: Some(*spec),
+            ..Self::default()
+        };
         let bytes = match fs::read(cache.join("gc-roots.json")) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(layer),
@@ -217,15 +222,61 @@ impl SnapshotSourceLayer {
                 spec.id.as_str()
             )));
         }
+        let mut index = PathIndex::default();
         for (path, _) in snapshot.iter_files() {
-            layer.blizzard.insert(path);
+            index.insert(path);
         }
-        layer.snapshot = Some(snapshot);
+        layer.blizzard = Arc::new(index);
+        layer.snapshot = Some(Arc::new(snapshot));
         Ok(layer)
     }
 
     pub fn snapshot_commit(&self) -> Option<&str> {
-        self.snapshot.as_ref().map(SnapshotFile::commit)
+        self.snapshot.as_deref().map(SnapshotFile::commit)
+    }
+
+    /// Cache only derived Blizzard metadata. Mounted addon files always come from their sources.
+    pub(super) fn prepared_catalog(
+        &self,
+        cache_dir: &Path,
+        profile: &RuntimeProfile,
+        prepare: bool,
+    ) -> Result<bool> {
+        let Some(commit) = self.snapshot_commit() else {
+            return Ok(false);
+        };
+        let identity = format!(
+            "api-catalog-v1/{}/{}/{}/{}",
+            profile.channel.as_str(),
+            profile.locale,
+            commit,
+            profile.interface_version
+        );
+        let key = blake3::hash(identity.as_bytes());
+        let path = cache_dir.join(format!("catalog-{}.bin", key.to_hex()));
+        if let Ok(bytes) = fs::read(&path)
+            && let Some((digest, payload)) = bytes.split_at_checked(32)
+            && blake3::keyed_hash(key.as_bytes(), payload).as_bytes() == digest
+            && let Ok(catalog) = serde_json::from_slice::<ApiCatalogOverlay>(payload)
+        {
+            self.catalog.get_or_init(|| Arc::new(catalog));
+            return Ok(true);
+        }
+        if !prepare {
+            return Ok(false);
+        }
+        let Some(catalog) = self.api_catalog() else {
+            return Ok(false);
+        };
+        let payload = serde_json::to_vec(catalog.as_ref()).map_err(io::Error::other)?;
+        let digest = blake3::keyed_hash(key.as_bytes(), &payload);
+        let safe = lychee_core::safe_output_path(&path, &lychee_core::detected_game_roots(&path)?)?;
+        lychee_core::replace_output(&safe, |writer| -> io::Result<()> {
+            use std::io::Write;
+            writer.write_all(digest.as_bytes())?;
+            writer.write_all(&payload)
+        })?;
+        Ok(true)
     }
 
     pub fn profile(
@@ -444,21 +495,11 @@ impl SnapshotSourceLayer {
         Ok(())
     }
 
-    #[cfg(all(
-        feature = "emulate-render",
-        windows,
-        target_arch = "x86_64",
-        target_env = "msvc"
-    ))]
     pub fn addon_roots(&self) -> BTreeMap<String, PathBuf> {
         self.addons
             .iter()
             .map(|a| (a.name.clone(), a.root.clone()))
             .collect()
-    }
-
-    pub fn mounts(&self) -> &[MountedAddon] {
-        &self.addons
     }
 
     fn index(&self, origin: SourceOrigin) -> &PathIndex {
@@ -525,57 +566,29 @@ fn toc_files(root: &Path) -> io::Result<Vec<String>> {
     Ok(files)
 }
 
-pub(super) fn resolve_logical_addon_name(
-    addon_dir: &Path,
-    toc_path: &Path,
-) -> std::result::Result<String, String> {
-    let folder = addon_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or("invalid addon folder")?;
-    let stem = toc_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or("invalid TOC basename")?;
-    let stem = stem
-        .rsplit_once(['_', '-'])
-        .filter(|(_, suffix)| {
-            [
-                "Mainline",
-                "Standard",
-                "Mists",
-                "MOP",
-                "Wrath",
-                "Titan",
-                "TBC",
-                "Anniversary",
-                "Vanilla",
-                "Era",
-                "Classic",
-                "Forever",
-                "Camelot",
-            ]
-            .iter()
-            .any(|v| suffix.eq_ignore_ascii_case(v))
-        })
-        .map_or(stem, |(base, _)| base);
-    if stem.eq_ignore_ascii_case(folder) {
-        return Ok(folder.into());
-    }
-    let files = toc_files(addon_dir).map_err(|e| e.to_string())?;
-    if let [only] = files.as_slice()
-        && toc_path.file_name().is_some_and(|n| n == only.as_str())
-        && !stem.is_empty()
-    {
-        return Ok(stem.into());
-    }
-    Err(format!(
-        "ambiguous logical addon name for {}",
-        toc_path.display()
-    ))
-}
-
 impl SourceLayer for SnapshotSourceLayer {
+    fn addon_roots(&self) -> BTreeMap<String, PathBuf> {
+        self.addon_roots()
+    }
+    fn refreshed(&self) -> std::result::Result<Option<Arc<dyn SourceLayer>>, String> {
+        let Some(spec) = &self.channel else {
+            return Ok(None);
+        };
+        let mut source = Self {
+            channel: self.channel,
+            snapshot: self.snapshot.clone(),
+            blizzard: self.blizzard.clone(),
+            catalog: self.catalog.clone(),
+            ..Self::default()
+        };
+        let interface = source.profile(spec, "enUS", None).interface_version;
+        for mount in &self.addons {
+            source
+                .mount(&mount.root, Some(&mount.toc), spec, interface)
+                .map_err(|e| e.message)?;
+        }
+        Ok(Some(Arc::new(source)))
+    }
     fn list_addon_dirs(&self, origin: SourceOrigin) -> Vec<String> {
         self.index(origin).tocs.keys().cloned().collect()
     }

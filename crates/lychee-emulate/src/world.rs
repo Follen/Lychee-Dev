@@ -179,6 +179,11 @@ pub enum AdminAction {
         #[serde(default)]
         args: Vec<serde_json::Value>,
     },
+    Slash {
+        command: String,
+        #[serde(default)]
+        args: String,
+    },
     EvalAddonLua {
         code: String,
     },
@@ -207,6 +212,8 @@ pub enum AdminAction {
 pub struct CoverageSummary {
     pub emulated_apis_called: u64,
     pub unsupported_apis: Vec<String>,
+    #[serde(default)]
+    pub documented_api_gaps: Vec<String>,
     pub encrypted_gaps: Vec<String>,
     pub unsupported_3d_frames: usize,
     pub security_violations: Vec<String>,

@@ -301,7 +301,20 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
     );
     for (name, f) in [
         ("query", query as RustFn),
+        ("globalString", |s| {
+            let key = String::from_stack(s, 1)?;
+            let value = match sim(s)?.data_provider.global_string(&key) {
+                DataLookup::Found { value, .. } => Some(value.to_string()),
+                _ => None,
+            };
+            value.into_stack(s)
+        }),
         ("luaError", lua_error),
+        ("print", |s| {
+            let line = String::from_stack(s, 1)?;
+            sim_mut(s)?.prints.push(line);
+            Ok(0)
+        }),
         ("registerConstants", register_constants),
         ("eventContainerInvoker", |s| {
             let invoker = crate::c_api::timer::function_containers::function_container_data(
@@ -317,6 +330,13 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
     ] {
         table_set_rust_fn(lua.state_mut(), host.gc_ref(), name, f)?;
     }
+    let offline = sim(lua.state_mut())?.boot_mode == crate::BlizzardBootMode::OfflineMinimal;
+    table_set(
+        lua.state_mut(),
+        Val::Table(host.gc_ref()),
+        "offline",
+        Val::Bool(offline),
+    );
     let boot = lua.load_bytes(include_bytes!("globals.lua"), "@engine/globals.lua")?;
     let result = lua.call_function(&boot, &[Val::Table(host.gc_ref())])?;
     registry_set(lua.state_mut(), "engine.globals.host", Val::Nil);

@@ -1151,7 +1151,7 @@ fn read_db2(path: &Path) -> Result<Db2> {
     )?)
 }
 
-fn read_hotfix(path: Option<&Path>) -> Result<Option<hotfix::Cache>> {
+pub(crate) fn read_hotfix(path: Option<&Path>) -> Result<Option<hotfix::Cache>> {
     path.map(|path| {
         Ok(hotfix::parse_dbcache(
             read_flag_file(path, MAX_FILE_BYTES, "--hotfix")?.into(),
@@ -1222,7 +1222,10 @@ impl SchemaPath {
     }
 }
 
-fn validate_hotfix_build(cache: Option<&hotfix::Cache>, version: Option<&str>) -> Result<()> {
+pub(crate) fn validate_hotfix_build(
+    cache: Option<&hotfix::Cache>,
+    version: Option<&str>,
+) -> Result<()> {
     let Some(cache) = cache.filter(|cache| cache.build != 0) else {
         return Ok(());
     };

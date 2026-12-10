@@ -7,6 +7,8 @@ pub(crate) fn is_core_addon(name: &str) -> bool {
         "Blizzard_SharedXMLBase"
             | "Blizzard_SharedXML"
             | "Blizzard_Minimap"
+            // QuestMapFrame is parented by the map canvas before PLAYER_ENTERING_WORLD.
+            | "Blizzard_WorldMap"
             | "Blizzard_Settings"
             | "Blizzard_Settings_Shared"
     )

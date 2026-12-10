@@ -1,5 +1,16 @@
 -- Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/timer_processing.rs, GPL-3.0-only).
 local host=...
+local globals = getmetatable(_G) or {}
+if host.offline and not globals.__index then
+    globals.__index = function(t, key)
+        if type(key) == "string" and key:match("^[A-Z][A-Z0-9_]+$") then
+            local value = host.globalString(key)
+            if value then rawset(t, key, value) end
+            return value
+        end
+    end
+    setmetatable(_G, globals)
+end
 -- FrameXML accepts either a global name or the function itself.
 local call_secure = securecall
 function securecall(target, ...)
@@ -71,6 +82,12 @@ function CreateSecureDelegate(fn)
 end
 local excludedLocations = {}
 function AddSourceLocationExclude(file) excludedLocations[file] = true end
+local stringify = tostring
+function print(...)
+    local parts = {}
+    for i = 1, select("#", ...) do parts[i] = stringify(select(i, ...)) end
+    host.print(table.concat(parts, "\t"))
+end
 function getprinthandler() return print end
 function GetPhysicalScreenSize() return host.query("GetScreenWidth"), host.query("GetScreenHeight") end
 UISpecialFrames = UISpecialFrames or {}

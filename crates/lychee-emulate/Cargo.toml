@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.22"
 blake3 = "1"
 lychee-core = { path = "../lychee-core" }
 lychee-lua-vm = { path = "../lychee-lua-vm" }

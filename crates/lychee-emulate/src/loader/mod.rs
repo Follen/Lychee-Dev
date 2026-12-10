@@ -88,6 +88,14 @@ impl AddonCatalog {
             ..Self::default()
         })
     }
+    pub(crate) fn add(&mut self, addon: Addon) -> LuaResult<()> {
+        let key = addon.name.to_ascii_lowercase();
+        if self.entries.contains_key(&key) {
+            return Err(runtime_error(format!("duplicate addon {}", addon.name)));
+        }
+        self.entries.insert(key, addon);
+        Ok(())
+    }
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &Addon> {
         self.entries.values()
     }
@@ -356,33 +364,7 @@ fn execute_file(
     let result = if canonical.to_ascii_lowercase().ends_with(".xml") {
         let text =
             std::str::from_utf8(&bytes).map_err(|_| runtime_error("invalid XML encoding"))?;
-        let text = crate::xml::preprocess_xml(text.trim_start_matches('\u{feff}'))
-            .map_err(|e| runtime_error(format!("{canonical}: {e}")))?;
-        for range in
-            xml_stream::elements(&text).map_err(|e| runtime_error(format!("{canonical}: {e}")))?
-        {
-            let fragment = xml_stream::expand(&text[range], &*sim(state)?)
-                .map_err(|e| runtime_error(format!("{canonical}: {e}")))?;
-            let el: crate::xml::XmlElement = quick_xml::de::from_str(&fragment)
-                .map_err(|e| runtime_error(format!("{canonical}: {e}")))?;
-            let el = &el;
-            match el {
-                crate::xml::XmlElement::Include(i) | crate::xml::XmlElement::IncludeLower(i) => {
-                    execute_file(state, addon, &canonical, &i.file, private, active)?
-                }
-                crate::xml::XmlElement::Script(script)
-                | crate::xml::XmlElement::ScriptLower(script) => {
-                    if let Some(path) = &script.file {
-                        execute_file(state, addon, &canonical, path, private, active)?;
-                    }
-                    if let Some(body) = &script.inline {
-                        run_chunk(state, addon, &canonical, body.as_bytes(), private)?;
-                    }
-                }
-                _ => template::element(state, el, addon, &canonical, private)?,
-            }
-        }
-        Ok(())
+        execute_xml(state, addon, &canonical, text, private, active)
     } else if canonical.to_ascii_lowercase().ends_with(".lua") {
         run_chunk(state, addon, &canonical, &bytes, private)
     } else {
@@ -425,6 +407,63 @@ fn run_chunk(
     let value = call_function_state(state, chunk, &[name, private])?;
     if let Some(key) = module {
         modules::finish(state, key, value)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn fragment(state: &mut LuaState, xml: &str) -> LuaResult<()> {
+    let addon = Addon {
+        name: "Fragment".into(),
+        path: "Fragment/Fragment.toc".into(),
+        origin: SourceOrigin::Addon,
+        manifest: Manifest::parse(&[], &sim(state)?.profile),
+        status: Status::Loading,
+        bootstrapped: false,
+    };
+    let private = addon_private(state, &addon.name);
+    execute_xml(
+        state,
+        &addon,
+        "Fragment/Fragment.xml",
+        xml,
+        private,
+        &mut BTreeSet::new(),
+    )
+}
+
+fn execute_xml(
+    state: &mut LuaState,
+    addon: &Addon,
+    canonical: &str,
+    text: &str,
+    private: Val,
+    active: &mut BTreeSet<String>,
+) -> LuaResult<()> {
+    let text = crate::xml::preprocess_xml(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| runtime_error(format!("{canonical}: {e}")))?;
+    for range in
+        xml_stream::elements(&text).map_err(|e| runtime_error(format!("{canonical}: {e}")))?
+    {
+        let fragment = xml_stream::expand(&text[range], &*sim(state)?)
+            .map_err(|e| runtime_error(format!("{canonical}: {e}")))?;
+        let el: crate::xml::XmlElement = quick_xml::de::from_str(&fragment)
+            .map_err(|e| runtime_error(format!("{canonical}: {e}")))?;
+        let el = &el;
+        match el {
+            crate::xml::XmlElement::Include(i) | crate::xml::XmlElement::IncludeLower(i) => {
+                execute_file(state, addon, canonical, &i.file, private, active)?
+            }
+            crate::xml::XmlElement::Script(script)
+            | crate::xml::XmlElement::ScriptLower(script) => {
+                if let Some(path) = &script.file {
+                    execute_file(state, addon, canonical, path, private, active)?;
+                }
+                if let Some(body) = &script.inline {
+                    run_chunk(state, addon, canonical, body.as_bytes(), private)?;
+                }
+            }
+            _ => template::element(state, el, addon, canonical, private)?,
+        }
     }
     Ok(())
 }

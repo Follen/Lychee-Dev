@@ -38,6 +38,19 @@ pub struct SpawnedHost {
     _job: Option<OwnedHandle>,
 }
 impl SpawnedHost {
+    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        unsafe {
+            if WaitForSingleObject(self.process.as_raw_handle(), 0)
+                == windows_sys::Win32::Foundation::WAIT_TIMEOUT
+            {
+                return Ok(None);
+            }
+        }
+        self.wait().map(Some)
+    }
+    pub fn terminate(&self) -> io::Result<()> {
+        unsafe { check(TerminateProcess(self.process.as_raw_handle(), 1)) }
+    }
     pub fn wait(&self) -> io::Result<ExitStatus> {
         unsafe {
             if WaitForSingleObject(self.process.as_raw_handle(), INFINITE) != WAIT_OBJECT_0 {

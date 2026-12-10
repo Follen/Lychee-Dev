@@ -4,7 +4,7 @@ use crate::lua_api::{frame, methods::create_string, sim, sim_mut};
 use crate::{HostInputEvent, SourceFamily, layout::char_to_byte_index, widget::Frame};
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 
-fn selection(f: &Frame) -> (usize, usize) {
+pub(crate) fn selection(f: &Frame) -> (usize, usize) {
     let count = f.text.as_deref().unwrap_or_default().chars().count();
     let pos = f.editbox_cursor_pos;
     let (a, b) = f.editbox_highlight_range.unwrap_or((pos, pos));
@@ -170,6 +170,10 @@ pub(super) fn dispatch(
         let val = create_string(state, arg);
         frame::fire(state, id, script, &[val])?;
         if script == "OnKeyDown" {
+            if arg.eq_ignore_ascii_case("TAB") {
+                frame::fire(state, id, "OnTabPressed", &[])?;
+                crate::lua_api::editbox_update::flush(state)?;
+            }
             if arg.eq_ignore_ascii_case("ENTER") {
                 frame::fire(state, id, "OnEnterPressed", &[])?
             }

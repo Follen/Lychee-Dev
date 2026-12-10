@@ -2663,22 +2663,16 @@ fn require_lua_file() {
     assert_eq!(stdout, "42\n");
 }
 
+fn run_with_module(name: &str, source: &str, script: &str) -> (String, String, i32) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(format!("{name}.lua")), source).unwrap();
+    let pattern = dir.path().join("?.lua").to_string_lossy().replace('\\', "/");
+    run_rilua(&format!("package.path = {pattern:?}\n{script}"))
+}
+
 #[test]
 fn require_lua_file_from_path() {
-    // Create a temp directory with a lua file and require it via package.path.
-    let (stdout, stderr, code) = run_rilua(
-        "local dir = os.tmpname() \
-         os.remove(dir) \
-         os.execute('mkdir ' .. dir) \
-         local f = io.open(dir .. '/testmod.lua', 'w') \
-         f:write('local M = {} M.x = 99 return M') \
-         f:close() \
-         package.path = dir .. '/?.lua' \
-         local m = require('testmod') \
-         print(m.x) \
-         os.remove(dir .. '/testmod.lua') \
-         os.execute('rmdir ' .. dir)",
-    );
+    let (stdout, stderr, code) = run_with_module("testmod", "local M = {} M.x = 99 return M", "local m = require('testmod'); print(m.x)");
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout, "99\n");
 }
@@ -2699,56 +2693,15 @@ fn package_loaded_prepopulated() {
 
 #[test]
 fn module_creates_global() {
-    let (stdout, _, code) = run_rilua(
-        "local dir = os.tmpname() \
-         os.remove(dir) \
-         os.execute('mkdir ' .. dir) \
-         local f = io.open(dir .. '/mylib.lua', 'w') \
-         f:write('module(\"mylib\") function greet() return \"hi\" end') \
-         f:close() \
-         package.path = dir .. '/?.lua' \
-         require('mylib') \
-         print(mylib.greet()) \
-         os.remove(dir .. '/mylib.lua') \
-         os.execute('rmdir ' .. dir)",
-    );
-    assert_eq!(code, 0, "stderr: {}", {
-        let (_, stderr, _) = run_rilua(
-            "local dir = os.tmpname() \
-             os.remove(dir) \
-             os.execute('mkdir ' .. dir) \
-             local f = io.open(dir .. '/mylib.lua', 'w') \
-             f:write('module(\"mylib\") function greet() return \"hi\" end') \
-             f:close() \
-             package.path = dir .. '/?.lua' \
-             require('mylib') \
-             print(mylib.greet()) \
-             os.remove(dir .. '/mylib.lua') \
-             os.execute('rmdir ' .. dir)",
-        );
-        stderr
-    });
+    let (stdout, stderr, code) = run_with_module("mylib", "module('mylib'); function greet() return 'hi' end", "require('mylib'); print(mylib.greet())");
+    assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout, "hi\n");
 }
 
 #[test]
 fn module_sets_name_fields() {
-    let (stdout, _, code) = run_rilua(
-        "local dir = os.tmpname() \
-         os.remove(dir) \
-         os.execute('mkdir ' .. dir) \
-         local f = io.open(dir .. '/mymod.lua', 'w') \
-         f:write('module(\"mymod\") -- sets _NAME, _M, _PACKAGE') \
-         f:close() \
-         package.path = dir .. '/?.lua' \
-         require('mymod') \
-         print(mymod._NAME) \
-         print(type(mymod._M)) \
-         print(mymod._PACKAGE) \
-         os.remove(dir .. '/mymod.lua') \
-         os.execute('rmdir ' .. dir)",
-    );
-    assert_eq!(code, 0);
+    let (stdout, stderr, code) = run_with_module("mymod", "module('mymod')", "require('mymod'); print(mymod._NAME); print(type(mymod._M)); print(mymod._PACKAGE)");
+    assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout, "mymod\ntable\n\n");
 }
 

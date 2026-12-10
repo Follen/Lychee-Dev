@@ -4,7 +4,7 @@ mod text;
 mod texture;
 
 use crate::{
-    layout_v2,
+    layout,
     widget::{AttributeValue, Color, DrawLayer, Frame, WidgetType},
     *,
 };
@@ -41,12 +41,12 @@ pub(crate) fn resolve_layout(s: &mut SimState) {
         if let Some(f) = s.widgets.get_mut(id)
             && f.widget_type == WidgetType::FontString
         {
-            layout_v2::measure_font_string(f, s.text_measurer.as_ref());
+            layout::measure_font_string(f, s.text_measurer.as_ref());
         }
     }
-    let mut cache = layout_v2::LayoutCache::default();
+    let mut cache = layout::LayoutCache::default();
     for id in dirty {
-        let layout = layout_v2::compute_frame_rect_cached(
+        let layout = layout::compute_frame_rect_cached(
             &s.widgets,
             id,
             s.viewport.width,
@@ -63,7 +63,7 @@ pub(crate) fn resolve_layout(s: &mut SimState) {
 }
 
 pub(crate) fn screen_rect(s: &SimState, f: &Frame) -> UiRect {
-    layout_v2::apply_scroll_offsets(&s.widgets, f.id, f.layout_rect.unwrap_or_default())
+    layout::apply_scroll_offsets(&s.widgets, f.id, f.layout_rect.unwrap_or_default())
 }
 
 pub(crate) fn clip_rect(s: &SimState, f: &Frame) -> Option<UiRect> {

@@ -847,6 +847,114 @@ fn input_schemas_enforce_argument_groups() {
     }
 }
 
+fn source_files(path: PathBuf) -> Vec<PathBuf> {
+    let mut pending = vec![path];
+    let mut files = Vec::new();
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(entry.path());
+            } else {
+                files.push(entry.path());
+            }
+        }
+    }
+    files
+}
+
+#[test]
+fn emulate_c_api_is_rust_typed_per_family_with_zero_lua_files() {
+    let files = source_files(root().join("crates/lychee-emulate/src/c_api"));
+    let count = |suffix: &str| {
+        files
+            .iter()
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(suffix))
+            })
+            .count()
+    };
+    assert_eq!(count("lua"), 0);
+    assert!(count("rs") >= 150);
+}
+
+#[test]
+fn emulate_legacy_wow_runtime_is_permanently_absent() {
+    let src = root().join("crates/lychee-emulate/src");
+    assert!(!src.join("wow_runtime.lua").exists());
+    for path in source_files(src) {
+        let text = fs::read_to_string(&path).unwrap();
+        for marker in [
+            "attachCatalogTracker",
+            ".__lychee_id",
+            "SessionCore",
+            "FrameNode",
+        ] {
+            assert!(
+                !text.contains(marker),
+                "{} contains {marker}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn emulate_zero_catch_unwind_and_forbidden_crates() {
+    for name in ["lychee-lua-vm", "lychee-emulate", "lychee-emulate-win"] {
+        for path in source_files(root().join("crates").join(name).join("src")) {
+            if path.extension().is_some_and(|ext| ext == "rs") {
+                assert!(
+                    !fs::read_to_string(&path).unwrap().contains("catch_unwind"),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+    }
+    fn check(table: &toml::Table, path: &Path) {
+        for (key, value) in table {
+            if let Some(t) = value.as_table() {
+                if matches!(
+                    key.as_str(),
+                    "dependencies" | "dev-dependencies" | "build-dependencies"
+                ) {
+                    for (alias, spec) in t {
+                        let name = spec
+                            .get("package")
+                            .and_then(toml::Value::as_str)
+                            .unwrap_or(alias);
+                        assert!(
+                            !matches!(name, "iced" | "wgpu" | "cosmic-text")
+                                && !name.starts_with("sim-data"),
+                            "{} depends on {name}",
+                            path.display()
+                        );
+                    }
+                } else {
+                    check(t, path);
+                }
+            }
+        }
+    }
+    let mut manifests = vec![root().join("Cargo.toml")];
+    manifests.extend(
+        source_files(root().join("crates"))
+            .into_iter()
+            .filter(|p| p.file_name().is_some_and(|f| f == "Cargo.toml")),
+    );
+    for path in manifests {
+        check(
+            &fs::read_to_string(&path)
+                .unwrap()
+                .parse::<toml::Table>()
+                .unwrap(),
+            &path,
+        );
+    }
+}
+
 #[test]
 fn emulate_crates_never_depend_on_lychee_live_or_enter_daemon() {
     for rel in [

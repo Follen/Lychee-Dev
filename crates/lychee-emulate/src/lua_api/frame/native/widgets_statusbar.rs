@@ -24,6 +24,9 @@ pub(super) fn set_status_bar_color(state: &mut LuaState) -> LuaResult<u32> {
     let color = crate::widget::Color::new(r, g, b, a);
     let mut sim = borrow_state_mut(state)?;
     let bar_id = statusbar_child_id(&sim, id);
+    if let Some(frame) = sim.widgets.get_mut_visual(id) {
+        frame.statusbar_color = Some(color);
+    }
     if let Some(bar_id) = bar_id
         && let Some(bar) = sim.widgets.get_mut_visual(bar_id)
     {
@@ -39,6 +42,7 @@ pub(super) fn get_status_bar_color(state: &mut LuaState) -> LuaResult<u32> {
     let (r, g, b, a) = bar_id
         .and_then(|bid| sim.widgets.get(bid))
         .and_then(|f| f.vertex_color)
+        .or_else(|| sim.widgets.get(id)?.statusbar_color)
         .map(|c| (c.r as f64, c.g as f64, c.b as f64, c.a as f64))
         .unwrap_or((1.0, 1.0, 1.0, 1.0));
     drop(sim);

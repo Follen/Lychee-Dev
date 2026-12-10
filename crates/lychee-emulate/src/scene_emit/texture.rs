@@ -108,7 +108,7 @@ fn line(s: &SimState, f: &Frame) -> Option<(UiRect, f32)> {
     let point = |a: &LineAnchor| {
         let t = s.widgets.get(a.target_id?)?;
         let r = screen_rect(s, t);
-        let (x, y) = crate::layout_v2::anchor_position(a.point, r.x, r.y, r.width, r.height);
+        let (x, y) = crate::layout::anchor_position(a.point, r.x, r.y, r.width, r.height);
         Some((x + a.x_offset, y - a.y_offset))
     };
     let (x, y) = point(f.line_start.as_ref()?)?;

@@ -49,5 +49,6 @@ windows-sys.workspace = true
 lychee-emulate-win = { path = "../lychee-emulate-win", optional = true }
 
 [dev-dependencies]
+toml = "0.8"
 jsonschema.workspace = true
 tempfile.workspace = true

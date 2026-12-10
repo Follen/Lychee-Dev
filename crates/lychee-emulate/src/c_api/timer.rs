@@ -104,6 +104,7 @@ fn enqueue(
     timer.set_env(Some(env));
     let handle = Val::Userdata(state.gc.alloc_userdata(timer));
     let queue = registry_table_or_create(state, PENDING);
+    crate::lua_api::sim_mut(state)?.pending_timers = true;
     add(state, queue, handle);
     if let Some((_, backing, _)) = container {
         let mut handles = table_get_static(state, backing, "_timerHandles");
@@ -194,6 +195,9 @@ pub(crate) fn advance(state: &mut LuaState) -> LuaResult<()> {
         if !t.cancelled && t.remaining != Some(0) {
             add(state, pending, handle);
         }
+    }
+    if let Val::Table(queue) = pending {
+        crate::lua_api::sim_mut(state)?.pending_timers = !table_get_num(state, queue, 1.).is_nil();
     }
     state.top = top;
     failure.map_or(Ok(()), Err)

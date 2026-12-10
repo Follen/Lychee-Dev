@@ -1,6 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0
 // (iced_app/hit_grid, mouse and mouse_drag, GPL-3.0-only).
-mod keyboard;
+pub(crate) mod keyboard;
 pub(crate) mod mouse;
 use crate::{
     scene_emit::{self, edit_caret, edit_content, screen_rect},

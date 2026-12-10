@@ -24,7 +24,7 @@ mod phase3_boot_tests;
 mod source;
 use lychee_emulate::{
     AdminAction, ApplyReceipt, CoverageSummary, DataProvenance, EmulateSession, RuntimeProfile,
-    SessionConfig, SessionStatus, SourceLayer,
+    SessionConfig, SessionStatus,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -37,6 +37,7 @@ use std::fs;
 ))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 #[cfg(all(
     feature = "emulate-render",
@@ -81,11 +82,11 @@ commands! {
 
     /// Run a deterministic, stdout-only headless WoW UI emulation pass.
     "run" Run(RunInput) -> RunOutput, false, run,
-        "--addon addon --slash /dev", "--addon addon --channel retail --frames 4";
+        "--addon addon --slash /dev", "--addon addon --channel retail --blizzard-ui minimal --frames 4";
 
     /// Start a detached local emulate session listening on a hardened Named Pipe.
     "start" Start(StartInput) -> StartOutput, true, start,
-        "--addon addon --channel retail", "--addon addon --headed --viewport 2560x1440";
+        "--addon addon --channel retail", "--addon addon --blizzard-ui full --headed --viewport 2560x1440";
 
     /// Apply an idempotent transaction batch, slash command, Lua eval, or atomic reload to a session.
     "apply" Apply(ApplyInput) -> ApplyOutput, true, apply,
@@ -175,9 +176,32 @@ struct PrepareOutput {
     ready: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, ValueEnum, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum BlizzardUi {
+    #[default]
+    Full,
+    Core,
+    Minimal,
+}
+
+impl From<BlizzardUi> for lychee_emulate::BlizzardBootMode {
+    fn from(value: BlizzardUi) -> Self {
+        match value {
+            BlizzardUi::Full => Self::FullGame,
+            BlizzardUi::Core => Self::CoreClosure,
+            BlizzardUi::Minimal => Self::OfflineMinimal,
+        }
+    }
+}
+
 #[derive(Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RunInput {
+    /// Blizzard UI startup set. An unbound channel uses the offline minimal UI.
+    #[arg(long,value_enum,default_value_t=BlizzardUi::Full)]
+    #[serde(default)]
+    blizzard_ui: BlizzardUi,
     /// Addon directory or `.toc` file to load (repeatable).
     #[arg(long = "addon", required = true)]
     addons: Vec<PathBuf>,
@@ -241,6 +265,10 @@ struct RunOutput {
 #[derive(Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct StartInput {
+    /// Blizzard UI startup set. An unbound channel uses the offline minimal UI.
+    #[arg(long,value_enum,default_value_t=BlizzardUi::Full)]
+    #[serde(default)]
+    blizzard_ui: BlizzardUi,
     /// Optional explicit session identifier (alphanumeric, `-`, `_`).
     #[arg(long)]
     session: Option<String>,
@@ -735,8 +763,10 @@ fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
     let profile = profile_for_source(&source, &spec, &input.locale, input.client.as_deref());
     let cache_dir = default_emulate_cache_dir()?;
     let state_dir = default_emulate_state_dir()?;
-    fs::create_dir_all(&cache_dir)?;
-    fs::create_dir_all(&state_dir)?;
+    for dir in [&cache_dir, &state_dir] {
+        let safe = lychee_core::safe_output_path(dir, &detected_game_roots(dir)?)?;
+        fs::create_dir_all(safe)?;
+    }
 
     let mut roots: Vec<String> = detected_game_roots(&cache_dir)
         .unwrap_or_default()
@@ -747,6 +777,10 @@ fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
         roots.insert(0, display_path(custom));
     }
     let mut checks = check_windows_runtime();
+    checks.insert(
+        "snapshot_api_catalog".into(),
+        source.prepared_catalog(&cache_dir, &profile, true)?,
+    );
     checks.insert(
         format!("snapshot:{}", spec.id.as_str()),
         source.snapshot_commit().is_some(),
@@ -782,6 +816,10 @@ fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
         }
     }
 
+    if crate::cache::discover_wow_root().is_some() {
+        let provider = ClientDataProvider::new(&input.channel, &input.locale);
+        checks.insert("client_projections".into(), provider.tables().is_ok());
+    }
     let ready = checks.get("d3dcompiler_47.dll").copied().unwrap_or(false)
         && checks.get("icu.dll").copied().unwrap_or(false)
         && checks.get("d3d10warp.dll").copied().unwrap_or(false);
@@ -840,13 +878,16 @@ struct ClientDataProvider {
 
 impl ClientDataProvider {
     fn shared(channel: &str, locale: &str) -> Arc<dyn DataProvider> {
-        Arc::new(Self {
+        Arc::new(Self::new(channel, locale))
+    }
+    fn new(channel: &str, locale: &str) -> Self {
+        Self {
             channel: channel.to_owned(),
             locale: locale.to_owned(),
             loaded: OnceLock::new(),
             items: OnceLock::new(),
             item_spells: OnceLock::new(),
-        })
+        }
     }
 
     fn tables(&self) -> std::result::Result<&ProjectedClientTables, &str> {
@@ -901,9 +942,20 @@ impl ClientDataProvider {
             remote::merge_wow_text_into(&mut keyset, &text);
         }
 
-        let selection = Locale::parse(&self.locale)
-            .map(FileSelection::with_locale)
-            .unwrap_or_default();
+        let locale = Locale::parse(&self.locale).ok();
+        let hotfix_path = locale.map(|locale| {
+            wow_root
+                .join(channel_spec.folder)
+                .join("Cache/ADB")
+                .join(locale.as_str())
+                .join("DBCache.bin")
+        });
+        let hotfix = crate::data::read_hotfix(hotfix_path.as_deref().filter(|path| path.is_file()))
+            .map_err(|error| error.message)?
+            .filter(|cache| {
+                crate::data::validate_hotfix_build(Some(cache), Some(&build_info.version)).is_ok()
+            });
+        let selection = locale.map(FileSelection::with_locale).unwrap_or_default();
         let dbd_dir = cache_dir.join("dbd");
         let build_ver = build_info.version.clone();
 
@@ -947,7 +999,7 @@ impl ClientDataProvider {
                 let Ok(def) = doc.select(Some(layout), Some(&build_ver)) else {
                     continue;
                 };
-                let _ = proj.bind(name, db2, def.clone(), None);
+                let _ = proj.bind(name, db2, def.clone(), hotfix.as_ref());
             }
             Ok(proj)
         })
@@ -967,7 +1019,7 @@ impl ClientDataProvider {
                 };
             }
         };
-        match db.lookup_row(table, id, false) {
+        match db.lookup_row(table, id, true) {
             Row::Found { value, .. } => DataLookup::Found {
                 value,
                 provenance: DataProvenance::ClientDb2,
@@ -986,18 +1038,18 @@ impl ClientDataProvider {
             project_atlas, project_global_colors, project_global_strings, project_spell_core,
         };
         let db = self.load_db(EMULATE_CORE_DBDS)?;
-        let global_colors = project_global_colors(&db, false).ok().map(|rows| {
+        let global_colors = project_global_colors(&db, true).ok().map(|rows| {
             rows.into_iter()
                 .map(|r| (r.base_tag, r.packed_color))
                 .collect::<HashMap<_, _>>()
         });
-        let global_strings = project_global_strings(&db, false).ok().map(|map| {
+        let global_strings = project_global_strings(&db, true).ok().map(|map| {
             map.into_iter()
                 .map(|(k, v)| (k, Arc::<str>::from(v)))
                 .collect::<HashMap<_, _>>()
         });
-        let atlas = project_atlas(&db, false).ok();
-        let (spell_names, spell_secrecy) = match project_spell_core(&db, false) {
+        let atlas = project_atlas(&db, true).ok();
+        let (spell_names, spell_secrecy) = match project_spell_core(&db, true) {
             Ok(core) => (
                 Some(
                     core.names
@@ -1016,7 +1068,7 @@ impl ClientDataProvider {
                 // Fall back to standalone `SpellName` scan when auxiliary spell tables are uncached.
                 let names = db.table("SpellName").ok().and_then(|table| {
                     use arrow::array::Array as _;
-                    let (batch, _) = table.scan(&lychee_data::db2::Scan::default(), false).ok()?;
+                    let (batch, _) = table.scan(&lychee_data::db2::Scan::default(), true).ok()?;
                     let schema = batch.schema();
                     let id_idx = schema.index_of("ID").ok()?;
                     let name_idx = schema.index_of("Name_lang").ok()?;
@@ -1051,7 +1103,7 @@ impl ClientDataProvider {
             }
         };
 
-        let maps = lychee_data::emulate_proj::project_ui_maps(&db, false).ok();
+        let maps = lychee_data::emulate_proj::project_ui_maps(&db, true).ok();
         let mut map_children = BTreeMap::<u32, Vec<u32>>::new();
         if let Some(rows) = &maps {
             for (&id, row) in rows {
@@ -1065,13 +1117,13 @@ impl ClientDataProvider {
             }
         }
         Ok(ProjectedClientTables {
-            item_class_names: lychee_data::emulate_proj::project_item_class_names(&db, false).ok(),
-            model_scenes: lychee_data::emulate_proj::project_model_scenes(&db, false).ok(),
-            fog: lychee_data::emulate_proj::project_fog_of_war(&db, false).ok(),
-            trait_tree_systems: lychee_data::emulate_proj::project_trait_tree_systems(&db, false)
+            item_class_names: lychee_data::emulate_proj::project_item_class_names(&db, true).ok(),
+            model_scenes: lychee_data::emulate_proj::project_model_scenes(&db, true).ok(),
+            fog: lychee_data::emulate_proj::project_fog_of_war(&db, true).ok(),
+            trait_tree_systems: lychee_data::emulate_proj::project_trait_tree_systems(&db, true)
                 .ok(),
-            map_art_ids: lychee_data::emulate_proj::project_map_art_ids(&db, false).ok(),
-            map_art_layers: lychee_data::emulate_proj::project_map_art_layers(&db, false).ok(),
+            map_art_ids: lychee_data::emulate_proj::project_map_art_ids(&db, true).ok(),
+            map_art_layers: lychee_data::emulate_proj::project_map_art_layers(&db, true).ok(),
             maps,
             map_children,
             class_colors: lychee_data::emulate_proj::project_class_colors(&db).ok(),
@@ -1087,11 +1139,11 @@ impl ClientDataProvider {
                 .map(Into::into),
             localized_classes: [false, true]
                 .map(|female| lychee_data::emulate_proj::project_class_names(&db, female).ok()),
-            scripted_effects: lychee_data::emulate_proj::project_scripted_effects(&db, false).ok(),
+            scripted_effects: lychee_data::emulate_proj::project_scripted_effects(&db, true).ok(),
             slices_available: db.table("UiTextureAtlasElementSliceData").is_ok(),
-            quest_ids: lychee_data::emulate_proj::project_quest_ids(&db, false).ok(),
-            spell_icons: lychee_data::emulate_proj::project_spell_icons(&db, false).ok(),
-            quest_maps: lychee_data::emulate_proj::project_quest_ui_map(&db, false).ok(),
+            quest_ids: lychee_data::emulate_proj::project_quest_ids(&db, true).ok(),
+            spell_icons: lychee_data::emulate_proj::project_spell_icons(&db, true).ok(),
+            quest_maps: lychee_data::emulate_proj::project_quest_ui_map(&db, true).ok(),
             global_colors,
             global_strings,
             atlas,
@@ -1201,7 +1253,7 @@ impl DataProvider for ClientDataProvider {
     fn item_use_spell(&self, id: u32) -> DataLookup<u32> {
         let catalog = self.item_spells.get_or_init(|| {
             let db = self.load_db(&["ItemEffect", "ItemXItemEffect"])?;
-            lychee_data::emulate_proj::project_item_use_spells(&db, false, self.channel == "retail")
+            lychee_data::emulate_proj::project_item_use_spells(&db, true, self.channel == "retail")
                 .map_err(|err| err.to_string())
         });
         match catalog {
@@ -1684,6 +1736,7 @@ impl DataProvider for ClientDataProvider {
 }
 
 struct SessionBootArgs<'a> {
+    blizzard_ui: BlizzardUi,
     addons: &'a [PathBuf],
     toc: Option<&'a Path>,
     channel: &'a str,
@@ -1734,7 +1787,7 @@ impl lychee_emulate::TextMeasurer for SessionFonts {
 fn session_text_measurer(
     channel: lychee_core::ChannelId,
     explicit: Option<&Path>,
-) -> Result<Option<Arc<dyn lychee_emulate::TextMeasurer>>> {
+) -> Result<Rc<dyn lychee_emulate::TextMeasurer>> {
     let engine = lychee_emulate_win::DirectWriteTextMeasurer::new().map_err(|e| {
         CliError::new(
             ExitCode::CapabilityOrEnv,
@@ -1742,13 +1795,12 @@ fn session_text_measurer(
         )
     })?;
     // The session port shares this handle across reloads on its owner thread.
-    #[allow(clippy::arc_with_non_send_sync)]
-    let fonts = Arc::new(SessionFonts {
+    let fonts = Rc::new(SessionFonts {
         channel,
         explicit: explicit.map(Path::to_owned),
         engine: engine.into(),
     });
-    Ok(Some(fonts))
+    Ok(fonts)
 }
 
 #[cfg(not(all(
@@ -1760,13 +1812,13 @@ fn session_text_measurer(
 fn session_text_measurer(
     _: lychee_core::ChannelId,
     _: Option<&Path>,
-) -> Result<Option<Arc<dyn lychee_emulate::TextMeasurer>>> {
-    Ok(None)
+) -> Result<Rc<dyn lychee_emulate::TextMeasurer>> {
+    Ok(Rc::new(lychee_emulate::FallbackTextMeasurer))
 }
 
 fn build_session_from_args(
     args: SessionBootArgs<'_>,
-) -> Result<(EmulateSession, source::SnapshotSourceLayer)> {
+) -> Result<(EmulateSession, Arc<source::SnapshotSourceLayer>)> {
     let (viewport_width, viewport_height) = parse_viewport(args.viewport_str)?;
     if !(0.25..=4.0).contains(&args.ui_scale) {
         return Err(CliError::args("--ui-scale must be between 0.25 and 4.0"));
@@ -1774,6 +1826,7 @@ fn build_session_from_args(
     let spec = resolve_channel(args.channel).map_err(|e| CliError::args(e.to_string()))?;
     let mut source = source::SnapshotSourceLayer::open(&crate::cache::cache_root()?, &spec)?;
     let profile = profile_for_source(&source, &spec, args.locale, None);
+    source.prepared_catalog(&default_emulate_cache_dir()?, &profile, false)?;
     for (idx, path) in args.addons.iter().enumerate() {
         source.mount(
             path,
@@ -1792,21 +1845,42 @@ fn build_session_from_args(
     };
     let provider = ClientDataProvider::shared(args.channel, args.locale);
     let measurer = session_text_measurer(spec.id, args.font)?;
-    let mut session = EmulateSession::new(config, Some(provider), measurer)
-        .map_err(|e| CliError::new(ExitCode::Internal, e.to_string()))?;
-    if let Some(catalog) = source.api_catalog() {
-        session
-            .install_api_catalog(catalog)
-            .map_err(|e| CliError::new(ExitCode::Internal, e.to_string()))?;
-    }
-    for addon in source.mounts() {
-        session
-            .load_addon_dir(&addon.root, Some(&addon.toc))
-            .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?;
-    }
-    session
-        .fire_startup_events()
-        .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?;
+    let source = Arc::new(source);
+    #[cfg(all(
+        feature = "emulate-render",
+        windows,
+        target_arch = "x86_64",
+        target_env = "msvc"
+    ))]
+    let intl = Arc::new(lychee_emulate_win::WinIcuIntlProvider);
+    #[cfg(not(all(
+        feature = "emulate-render",
+        windows,
+        target_arch = "x86_64",
+        target_env = "msvc"
+    )))]
+    let intl = Arc::new(lychee_emulate::FallbackIntlProvider);
+    let mut session = EmulateSession::with_ports(
+        config,
+        source.clone(),
+        provider,
+        measurer,
+        intl,
+        args.blizzard_ui.into(),
+        lychee_emulate::BytecodeCachePolicy::Disabled,
+    )
+    .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?;
+    session.fire_startup_events().map_err(|e| {
+        let reason = if source.snapshot_commit().is_none() {
+            format!(
+                "offline_minimal (no local snapshot bound for {}): {e}",
+                args.channel
+            )
+        } else {
+            e.to_string()
+        };
+        CliError::new(ExitCode::ExternalOrBusinessFailure, reason)
+    })?;
     Ok((session, source))
 }
 
@@ -1821,6 +1895,7 @@ fn run(input: RunInput) -> Result<RunOutput> {
     let _restore = RestoreReadOnly(lychee_core::is_read_only_mode());
     lychee_core::set_read_only_mode(true);
     let (mut session, source) = build_session_from_args(SessionBootArgs {
+        blizzard_ui: input.blizzard_ui,
         addons: &input.addons,
         toc: input.toc.as_deref(),
         channel: &input.channel,
@@ -1901,6 +1976,8 @@ struct SessionDescriptor {
 ))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HostLaunchSpec {
+    #[serde(default)]
+    blizzard_ui: BlizzardUi,
     session_id: String,
     addons: Vec<PathBuf>,
     toc: Option<PathBuf>,
@@ -2001,6 +2078,7 @@ fn start(input: StartInput) -> Result<StartOutput> {
     fs::create_dir_all(&state_dir)?;
     let launch_path = state_dir.join(format!("{session_id}.launch.json"));
     let launch = HostLaunchSpec {
+        blizzard_ui: input.blizzard_ui,
         session_id: session_id.clone(),
         addons: input.addons,
         toc: input.toc,
@@ -2046,8 +2124,8 @@ fn start(input: StartInput) -> Result<StartOutput> {
             .map_err(|e| CliError::new(ExitCode::Internal, e.to_string()))?,
     )?;
 
-    // Wait up to 8 seconds for the detached host's hardened Named Pipe to come ready.
-    let deadline = Instant::now() + Duration::from_secs(8);
+    // A bound channel loads the full FrameXML tree before serving requests.
+    let deadline = Instant::now() + Duration::from_secs(120);
     let mut last_err = String::from("timed out waiting for emulate host pipe");
     let status: SessionStatus = loop {
         match ipc::connect(&session_id, spawned.identity) {
@@ -2080,7 +2158,16 @@ fn start(input: StartInput) -> Result<StartOutput> {
             }
             Err(e) => last_err = e.to_string(),
         }
+        if let Some(exit) = spawned.try_wait()? {
+            let _ = fs::remove_file(&desc_path);
+            let _ = fs::remove_file(&launch_path);
+            return Err(CliError::new(
+                ExitCode::ExternalOrBusinessFailure,
+                format!("emulate host exited during startup ({exit})"),
+            ));
+        }
         if Instant::now() >= deadline {
+            spawned.terminate()?;
             let _ = fs::remove_file(&desc_path);
             let _ = fs::remove_file(&launch_path);
             return Err(CliError::new(ExitCode::Pending, last_err));
@@ -2508,7 +2595,7 @@ fn resolve_font_bytes_for_key(
     target_env = "msvc"
 ))]
 fn render_scene_and_write_atomic(
-    scene: &lychee_emulate::FrameScene,
+    session: &EmulateSession,
     status: &SessionStatus,
     addon_roots: &BTreeMap<String, PathBuf>,
     adapter: AdapterChoice,
@@ -2532,8 +2619,12 @@ fn render_scene_and_write_atomic(
         AdapterChoice::Hardware => RendererAdapter::Hardware,
         AdapterChoice::Auto => RendererAdapter::Auto,
     };
-    let size = [scene.physical_viewport.0, scene.physical_viewport.1];
-    let mut renderer = D3D11UiRenderer::new(size, gpu_adapter).map_err(|e| {
+    let size = [status.viewport.0, status.viewport.1];
+    let mut renderer = match adapter {
+        AdapterChoice::Warp => D3D11UiRenderer::new_warp(size),
+        _ => D3D11UiRenderer::new(size, gpu_adapter),
+    }
+    .map_err(|e| {
         CliError::new(
             ExitCode::CapabilityOrEnv,
             format!("failed to create D3D11 renderer: {e}"),
@@ -2542,6 +2633,7 @@ fn render_scene_and_write_atomic(
 
     let mut resolver =
         assets::AssetTextureResolver::new(status.profile.channel, &status.profile.locale);
+    let scene = &resolver.snapshot(session, addon_roots);
     let mut win_scene = to_render_scene(scene);
     resolver.upload_scene(scene, &mut win_scene, addon_roots, &mut renderer)?;
     // Register every referenced font_key in the in-memory DirectWrite collection
@@ -2697,6 +2789,7 @@ fn screenshot(input: ScreenshotInput) -> Result<ScreenshotOutput> {
         ));
     }
     let (mut session, source) = build_session_from_args(SessionBootArgs {
+        blizzard_ui: BlizzardUi::Full,
         addons: &input.addons,
         toc: input.toc.as_deref(),
         channel: &input.channel,
@@ -2728,10 +2821,9 @@ fn screenshot(input: ScreenshotInput) -> Result<ScreenshotOutput> {
     }
 
     let status = session.status();
-    let scene = session.snapshot_scene();
     let addon_roots = source.addon_roots();
     let manifest = render_scene_and_write_atomic(
-        &scene,
+        &session,
         &status,
         &addon_roots,
         input.adapter,
@@ -3167,6 +3259,7 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
         return ExitCode::InvalidInputOrProtocol;
     };
     let Ok((mut session, source)) = build_session_from_args(SessionBootArgs {
+        blizzard_ui: spec.blizzard_ui,
         addons: &spec.addons,
         toc: spec.toc.as_deref(),
         channel: &spec.channel,
@@ -3398,40 +3491,16 @@ fn serve_headed_host(
                     flush_coalesced(&mut session, &mut pending_move, &mut pending_wheel);
                     if let Some(mapped) = from_win_input(other) {
                         had_input = true;
-                        match &mapped {
-                            EmuInput::KeyDown {
-                                key,
-                                ctrl: true,
-                                alt: false,
-                                ..
-                            } if key.eq_ignore_ascii_case("C") => {
-                                if let Some(text) = session.focused_editbox_selected_text() {
-                                    let _ = set_clipboard_text(&text);
-                                }
-                            }
-                            EmuInput::KeyDown {
-                                key,
-                                ctrl: true,
-                                alt: false,
-                                ..
-                            } if key.eq_ignore_ascii_case("X") => {
-                                if let Ok(Some(text)) = session.cut_focused_editbox_selection() {
-                                    let _ = set_clipboard_text(&text);
-                                }
-                            }
-                            EmuInput::KeyDown {
-                                key,
-                                ctrl: true,
-                                alt: false,
-                                ..
-                            } if key.eq_ignore_ascii_case("V") => {
-                                if let Some(text) = get_clipboard_text() {
-                                    let _ = session.paste_into_focused_editbox(&text);
-                                }
-                            }
-                            _ => {
-                                let _ = session.dispatch_input(mapped);
-                            }
+                        let mut clipboard = lychee_emulate::input_dispatch::ClipboardCallbacks {
+                            read: get_clipboard_text,
+                            write: set_clipboard_text,
+                        };
+                        let input = session.dispatch_input_with_clipboard(&mapped, &mut clipboard);
+                        if let Some(caret) = input.ime_caret_rect {
+                            wb.set_ime_caret([
+                                caret.x.round() as i32,
+                                (caret.y + caret.height).round() as i32,
+                            ]);
                         }
                     }
                 }
@@ -3522,7 +3591,7 @@ fn serve_headed_host(
             || last_drawn_caret != Some(caret_visible);
 
         if must_check_scene {
-            let scene = session.snapshot_scene();
+            let scene = resolver.snapshot(&session, &addon_roots);
             let fp = scene.visual_fingerprint();
             let needs_redraw = resolver.generation() != Some(scene.generation)
                 || last_drawn_fp != Some(fp)
@@ -3774,9 +3843,8 @@ fn handle_host_screenshot(
         .and_then(Value::as_str)
         .map(PathBuf::from);
     let status = session.status();
-    let scene = session.snapshot_scene();
     match render_scene_and_write_atomic(
-        &scene,
+        session,
         &status,
         addon_roots,
         adapter,

@@ -120,7 +120,7 @@ fn verify_minimap(env: &mut WowLuaEnv) -> LuaResult<()> {
     let id = {
         let s = env.state.borrow();
         let id = s.widgets.get_id_by_name("Minimap").unwrap();
-        let rect = lychee_emulate::layout_v2::compute_frame_rect(
+        let rect = lychee_emulate::layout::compute_frame_rect(
             &s.widgets,
             id,
             s.viewport.width,

@@ -94,6 +94,12 @@ pub enum SourceReadError {
 
 /// Read-only source layer mounting Layer 0 (`.lycsrc` Blizzard UI) and Layer 1 (`--addon`).
 pub trait SourceLayer: Send + Sync {
+    fn refreshed(&self) -> Result<Option<Arc<dyn SourceLayer>>, String> {
+        Ok(None)
+    }
+    fn addon_roots(&self) -> BTreeMap<String, PathBuf> {
+        BTreeMap::new()
+    }
     fn list_addon_dirs(&self, origin: SourceOrigin) -> Vec<String>;
     fn list_addon_tocs(&self, origin: SourceOrigin, addon_folder: &str) -> Vec<String>;
     fn read_file(&self, origin: SourceOrigin, rel_path: &str) -> Option<Arc<[u8]>>;

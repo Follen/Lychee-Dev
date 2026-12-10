@@ -188,6 +188,7 @@ pub(super) struct AssetTextureResolver {
     list: OnceLock<std::result::Result<HashMap<String, u32>, Failure>>,
     generation: Option<u64>,
     tick: u64,
+    dimensions: std::cell::RefCell<HashMap<String, Option<[u32; 2]>>>,
     slots: HashMap<blake3::Hash, Slot>,
     aliases: HashMap<String, std::result::Result<blake3::Hash, Failure>>,
     placeholder_uploaded: bool,
@@ -206,6 +207,7 @@ impl AssetTextureResolver {
             list: OnceLock::new(),
             generation: None,
             tick: 0,
+            dimensions: Default::default(),
             slots: HashMap::new(),
             aliases: HashMap::new(),
             missing: Vec::new(),
@@ -401,6 +403,64 @@ impl AssetTextureResolver {
             }
         }
         Ok(ids)
+    }
+
+    pub fn snapshot(
+        &mut self,
+        session: &lychee_emulate::EmulateSession,
+        roots: &BTreeMap<String, PathBuf>,
+    ) -> FrameScene {
+        if self.generation != Some(session.generation()) {
+            self.dimensions.get_mut().clear();
+        }
+        struct Lookup<'a> {
+            resolver: &'a AssetTextureResolver,
+            roots: &'a BTreeMap<String, PathBuf>,
+            paths: Vec<String>,
+            slots: HashMap<String, u32>,
+        }
+        impl lychee_emulate::scene_emit::SceneTextureLookup for Lookup<'_> {
+            fn resolve(&mut self, key: &str) -> Option<u32> {
+                Some(*self.slots.entry(key.to_owned()).or_insert_with(|| {
+                    self.paths.push(key.into());
+                    self.paths.len() as u32
+                }))
+            }
+            fn dimensions(&self, slot: u32) -> Option<[u32; 2]> {
+                let key = self.paths.get(slot.checked_sub(1)? as usize)?;
+                *self
+                    .resolver
+                    .dimensions
+                    .borrow_mut()
+                    .entry(key.clone())
+                    .or_insert_with(|| {
+                        let (raw, tga) = self.resolver.read(key, self.roots).ok()?;
+                        if raw.starts_with(b"BLP2") {
+                            let header = inspect_blp2_header(&raw).ok()?;
+                            return Some([header.width, header.height]);
+                        }
+                        let format = if tga {
+                            image::ImageFormat::Tga
+                        } else {
+                            image::guess_format(&raw).ok()?
+                        };
+                        let (w, h) =
+                            image::ImageReader::with_format(std::io::Cursor::new(raw), format)
+                                .into_dimensions()
+                                .ok()?;
+                        Some([w, h])
+                    })
+            }
+        }
+        let mut lookup = Lookup {
+            resolver: self,
+            roots,
+            paths: Vec::new(),
+            slots: HashMap::new(),
+        };
+        let mut scene = session.snapshot_scene_with_resolver(&mut lookup);
+        scene.texture_table = lookup.paths;
+        scene
     }
 
     pub fn upload_scene(

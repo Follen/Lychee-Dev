@@ -193,8 +193,8 @@ pub(crate) fn finish_movement(state: &mut LuaState, id: u64) -> LuaResult<()> {
 pub(super) fn anchor_movement_to_coordinate_root(sim: &mut crate::lua_api::SimState, id: u64) {
     // Read layout without an eager script/rect notification. Retain its
     // position and size when replacing any opposing anchors with one point.
-    let mut cache = crate::layout_v2::LayoutCache::default();
-    let layout = crate::layout_v2::compute_frame_rect_cached(
+    let mut cache = crate::layout::LayoutCache::default();
+    let layout = crate::layout::compute_frame_rect_cached(
         &sim.widgets,
         id,
         sim.viewport.width,
@@ -210,7 +210,7 @@ pub(super) fn anchor_movement_to_coordinate_root(sim: &mut crate::lua_api::SimSt
 pub(super) fn reanchor_resolved_movement(
     sim: &mut crate::lua_api::SimState,
     id: u64,
-    layout: crate::layout_v2::CachedFrameLayout,
+    layout: crate::layout::CachedFrameLayout,
 ) {
     if layout.rect_valid
         && layout.eff_scale.is_finite()

@@ -24,7 +24,6 @@ pub mod world;
 pub mod xml;
 
 pub use input::{HostInputEvent, MouseButton, hit_test_regions};
-pub use layout::{Anchor, AnchorPoint, ComputedFrame, DrawLayer, FrameNode, FrameStrata, WowRect};
 pub use ports::{
     ApiCatalogOverlay, AtlasEntry, AtlasSliceRecord, BytecodeCachePolicy, CVarMetaRecord,
     DataLookup, DataProvenance, DataProvider, FallbackIntlProvider, FallbackTextMeasurer,
@@ -51,7 +50,6 @@ mod c_api;
 mod compat;
 pub use c_api::gameplay::{AccountRegion, EventSchedule, GameplayState, PetBattleQueueState};
 pub mod cvars;
-pub mod layout_v2;
 pub mod loader;
 pub mod lua_api;
 pub mod saved_vars;

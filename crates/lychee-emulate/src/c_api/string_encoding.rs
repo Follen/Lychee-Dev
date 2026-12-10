@@ -281,12 +281,28 @@ fn escape_ascii_characters(input: &[u8], characters: &[u8]) -> Vec<u8> {
 
 use crate::lua_api::encoding::{json_to_lua_value, lua_value_to_json};
 fn register_encoding_util_surface(state: &mut LuaState) -> LuaResult<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     crate::c_api::register_namespace(
         state,
         "C_EncodingUtil",
         &[
             ("SerializeJSON", encoding_util_serialize_json),
             ("DeserializeJSON", encoding_util_deserialize_json),
+            ("EncodeBase64", |s| {
+                let bytes = string_bytes(s, 1).ok_or_else(|| runtime_error("expected string"))?;
+                let text = create_string(s, &STANDARD.encode(bytes));
+                s.push(text);
+                Ok(1)
+            }),
+            ("DecodeBase64", |s| {
+                let bytes = string_bytes(s, 1).ok_or_else(|| runtime_error("expected string"))?;
+                let decoded = STANDARD
+                    .decode(bytes)
+                    .map_err(|_| runtime_error("invalid base64"))?;
+                let text = create_string_bytes(s, &decoded);
+                s.push(text);
+                Ok(1)
+            }),
         ],
     )
 }

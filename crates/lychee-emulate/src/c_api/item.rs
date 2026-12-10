@@ -108,6 +108,25 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             ("GetItemCount", get_item_count),
             ("GetItemIconByID", get_item_icon_by_id),
             ("GetItemNameByID", get_item_name_by_id),
+            ("GetItemInfo", |s| {
+                let info = item_id(s).and_then(|id| {
+                    match sim(s)
+                        .ok()?
+                        .data_provider
+                        .item_tooltip(crate::ItemTooltipQuery::Item(id))
+                    {
+                        DataLookup::Found { value, .. } => Some(value),
+                        _ => None,
+                    }
+                });
+                if let Some(info) = info {
+                    info.name.into_stack(s)?;
+                    info.link.into_stack(s)?;
+                    Ok(2)
+                } else {
+                    Val::Nil.into_stack(s)
+                }
+            }),
             ("GetItemSpell", item_spell),
             ("GetItemInfoInstant", inventory::instant_info),
             ("IsUsableItem", inventory::usable),

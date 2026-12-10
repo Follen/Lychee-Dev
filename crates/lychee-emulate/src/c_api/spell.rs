@@ -91,6 +91,14 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             ("GetSpellLevelLearned", get_spell_level_learned),
             ("GetSpellTexture", get_spell_texture),
             ("GetSpellName", get_spell_name),
+            ("DoesSpellExist", |s| {
+                let id = u32::from_stack(s, 1)?;
+                let exists = matches!(
+                    sim(s)?.data_provider.spell_name(id),
+                    DataLookup::Found { .. }
+                );
+                exists.into_stack(s)
+            }),
             ("RequestLoadSpellData", request_load_spell_data),
         ],
     )?;

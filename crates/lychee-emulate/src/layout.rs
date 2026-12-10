@@ -1,1231 +1,918 @@
-use std::collections::BTreeMap;
+// Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/layout.rs, GPL-3.0-only).
+//! Layout computation helpers for WoW frame positioning.
 
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use std::collections::{HashMap as FxHashMap, HashSet as FxHashSet};
 
-use crate::ports::{TextMeasureRequest, TextMeasurer};
-use crate::scene::{
-    FontOutlineMode, FrameScene, HitRegion, TexAddressMode, TextDrawRun, UiBlendMode, UiRect,
-    Unsupported3dRegion,
-};
+mod layout_line;
+mod layout_render_eligibility;
+mod layout_slider_thumb;
 
-/// WoW 9-point anchor enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-pub enum AnchorPoint {
-    TopLeft,
-    Top,
-    TopRight,
-    Left,
-    Center,
-    Right,
-    BottomLeft,
-    Bottom,
-    BottomRight,
-}
+use crate::UiRect as LayoutRect;
+use crate::widget::{Anchor, AnchorPoint, WidgetRegistry, WidgetType};
+use layout_line::resolve_line_frame_rect;
+pub use layout_render_eligibility::{frame_has_layout_anchor, frame_has_render_layout};
+pub use layout_slider_thumb::{has_sized_slider_thumb_binding, resolved_slider_thumb_rect};
 
-impl AnchorPoint {
-    pub fn from_wow_token(token: &str) -> Self {
-        match token.to_ascii_uppercase().as_str() {
-            "TOPLEFT" => Self::TopLeft,
-            "TOP" => Self::Top,
-            "TOPRIGHT" => Self::TopRight,
-            "LEFT" => Self::Left,
-            "RIGHT" => Self::Right,
-            "BOTTOMLEFT" => Self::BottomLeft,
-            "BOTTOM" => Self::Bottom,
-            "BOTTOMRIGHT" => Self::BottomRight,
-            _ => Self::Center,
-        }
-    }
-
-    pub const fn wow_name(self) -> &'static str {
-        match self {
-            Self::TopLeft => "TOPLEFT",
-            Self::Top => "TOP",
-            Self::TopRight => "TOPRIGHT",
-            Self::Left => "LEFT",
-            Self::Center => "CENTER",
-            Self::Right => "RIGHT",
-            Self::BottomLeft => "BOTTOMLEFT",
-            Self::Bottom => "BOTTOM",
-            Self::BottomRight => "BOTTOMRIGHT",
-        }
-    }
-
-    pub const fn horizontal_fraction(self) -> f32 {
-        match self {
-            Self::TopLeft | Self::Left | Self::BottomLeft => 0.0,
-            Self::Top | Self::Center | Self::Bottom => 0.5,
-            Self::TopRight | Self::Right | Self::BottomRight => 1.0,
-        }
-    }
-
-    /// Fraction in WoW `+Y`-up space: 0.0 = bottom, 0.5 = center, 1.0 = top.
-    pub const fn vertical_fraction_wow(self) -> f32 {
-        match self {
-            Self::BottomLeft | Self::Bottom | Self::BottomRight => 0.0,
-            Self::Left | Self::Center | Self::Right => 0.5,
-            Self::TopLeft | Self::Top | Self::TopRight => 1.0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Anchor {
-    pub point: AnchorPoint,
-    pub relative_to: Option<u64>,
-    pub relative_point: AnchorPoint,
-    pub x: f32,
-    pub y: f32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
-#[repr(u8)]
-pub enum FrameStrata {
-    World = 0,
-    Background = 1,
-    Low = 2,
-    Medium = 3,
-    High = 4,
-    Dialog = 5,
-    Fullscreen = 6,
-    FullscreenDialog = 7,
-    Tooltip = 8,
-    Blizzard = 9,
-}
-
-impl FrameStrata {
-    pub fn from_wow_token(token: &str) -> Self {
-        match token.to_ascii_uppercase().as_str() {
-            "WORLD" => Self::World,
-            "BACKGROUND" => Self::Background,
-            "LOW" => Self::Low,
-            "HIGH" => Self::High,
-            "DIALOG" => Self::Dialog,
-            "FULLSCREEN" => Self::Fullscreen,
-            "FULLSCREEN_DIALOG" => Self::FullscreenDialog,
-            "TOOLTIP" => Self::Tooltip,
-            "BLIZZARD" => Self::Blizzard,
-            _ => Self::Medium,
-        }
-    }
-
-    pub const fn wow_name(self) -> &'static str {
-        match self {
-            Self::World => "WORLD",
-            Self::Background => "BACKGROUND",
-            Self::Low => "LOW",
-            Self::Medium => "MEDIUM",
-            Self::High => "HIGH",
-            Self::Dialog => "DIALOG",
-            Self::Fullscreen => "FULLSCREEN",
-            Self::FullscreenDialog => "FULLSCREEN_DIALOG",
-            Self::Tooltip => "TOOLTIP",
-            Self::Blizzard => "BLIZZARD",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
-#[repr(u8)]
-pub enum DrawLayer {
-    Background = 0,
-    Border = 1,
-    Artwork = 2,
-    Overlay = 3,
-    Highlight = 4,
-}
-
-impl DrawLayer {
-    pub fn from_wow_token(token: &str) -> Self {
-        match token.to_ascii_uppercase().as_str() {
-            "BACKGROUND" => Self::Background,
-            "BORDER" => Self::Border,
-            "OVERLAY" => Self::Overlay,
-            "HIGHLIGHT" => Self::Highlight,
-            _ => Self::Artwork,
-        }
-    }
-
-    pub const fn wow_name(self) -> &'static str {
-        match self {
-            Self::Background => "BACKGROUND",
-            Self::Border => "BORDER",
-            Self::Artwork => "ARTWORK",
-            Self::Overlay => "OVERLAY",
-            Self::Highlight => "HIGHLIGHT",
-        }
-    }
-}
-
-/// Complete deterministic node state for WoW Frames, Buttons, EditBoxes, Sliders,
-/// ScrollFrames, StatusBars, Cooldowns, 3D placeholders, Textures, and FontStrings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FrameNode {
-    pub id: u64,
-    pub creation_seq: u64,
-    pub widget_type: String,
-    pub name: Option<String>,
-    pub parent: Option<u64>,
-    pub children: Vec<u64>,
-    pub regions: Vec<u64>,
-    pub is_region: bool,
-    pub shown: bool,
-    pub alpha: f32,
-    pub scale: f32,
-    pub strata: FrameStrata,
-    pub strata_explicit: bool,
-    pub frame_level: i32,
-    pub frame_level_explicit: bool,
-    pub draw_layer: DrawLayer,
-    pub draw_sublevel: i8,
-    pub explicit_width: Option<f32>,
-    pub explicit_height: Option<f32>,
-    pub anchors: Vec<Anchor>,
-    pub clips_children: bool,
-    pub clamped_to_screen: bool,
-    pub movable: bool,
-    pub enabled: bool,
-    pub mouse_enabled: bool,
-    pub mouse_wheel_enabled: bool,
-    pub keyboard_enabled: bool,
-    pub propagate_keyboard_input: bool,
-    pub hit_rect_insets: [f32; 4],
-    pub drag_buttons: Vec<String>,
-    pub registered_clicks: Vec<String>,
-    pub registered_events: Vec<String>,
-    pub registered_all_events: bool,
-
-    // Texture properties
-    pub texture_path: Option<String>,
-    pub atlas_name: Option<String>,
-    pub color_texture: Option<[f32; 4]>,
-    pub vertex_color: [f32; 4],
-    pub tex_coords: [f32; 4],
-    pub blend_mode: UiBlendMode,
-    pub address_mode: TexAddressMode,
-    pub rotation: f32,
-    pub desaturated: bool,
-    pub mask_textures: Vec<u64>,
-
-    // FontString / EditBox properties
-    pub text: String,
-    pub preedit_text: String,
-    pub preedit_cursor: usize,
-    pub cursor_position: usize,
-    pub highlight_start: usize,
-    pub highlight_end: usize,
-    pub font_key: String,
-    pub font_height: f32,
-    pub font_outline: FontOutlineMode,
-    pub font_monochrome: bool,
-    pub text_color: [f32; 4],
-    pub shadow_offset: [f32; 2],
-    pub shadow_color: [f32; 4],
-    pub justify_h: String,
-    pub justify_v: String,
-    pub word_wrap: bool,
-    pub multi_line: bool,
-    pub auto_focus: bool,
-    pub text_insets: [f32; 4],
-
-    // Slider / StatusBar properties
-    pub orientation: String,
-    pub min_value: f32,
-    pub max_value: f32,
-    pub value: f32,
-    pub value_step: f32,
-    pub obey_step_on_drag: bool,
-    pub thumb_texture: Option<u64>,
-    pub statusbar_texture: Option<String>,
-    pub statusbar_color: [f32; 4],
-
-    // Button state textures
-    pub button_normal_tex: Option<u64>,
-    pub button_pushed_tex: Option<u64>,
-    pub button_highlight_tex: Option<u64>,
-
-    // ScrollFrame properties
-    pub scroll_child: Option<u64>,
-    pub horizontal_scroll: f32,
-    pub vertical_scroll: f32,
-
-    // Backdrop properties
-    pub backdrop_bg: Option<[f32; 4]>,
-    pub backdrop_border: Option<[f32; 4]>,
-    pub backdrop_edge_size: f32,
-
-    // Cooldown properties
-    pub cooldown_start: f64,
-    pub cooldown_duration: f64,
-    pub cooldown_reverse: bool,
-
-    // Active AnimationGroup runtime transforms (reset cleanly on Stop/Finish)
-    pub anim_alpha: f32,
-    pub anim_offset: [f32; 2],
-    pub anim_scale: [f32; 2],
-    pub anim_rotation: f32,
-}
-
-impl FrameNode {
-    pub fn new(id: u64, creation_seq: u64, widget_type: &str, name: Option<String>, parent: Option<u64>) -> Self {
-        let is_region = matches!(widget_type, "Texture" | "MaskTexture" | "FontString");
-        let mouse_enabled = matches!(widget_type, "Button" | "EditBox" | "Slider" | "CheckButton");
-        Self {
-            id,
-            creation_seq,
-            widget_type: widget_type.to_owned(),
-            name,
-            parent,
-            children: Vec::new(),
-            regions: Vec::new(),
-            is_region,
-            shown: true,
-            alpha: 1.0,
-            scale: 1.0,
-            strata: FrameStrata::Medium,
-            strata_explicit: false,
-            frame_level: 1,
-            frame_level_explicit: false,
-            draw_layer: DrawLayer::Artwork,
-            draw_sublevel: 0,
-            explicit_width: None,
-            explicit_height: None,
-            anchors: Vec::new(),
-            clips_children: widget_type == "ScrollFrame",
-            clamped_to_screen: false,
-            movable: false,
-            enabled: true,
-            mouse_enabled,
-            mouse_wheel_enabled: false,
-            keyboard_enabled: widget_type == "EditBox",
-            propagate_keyboard_input: false,
-            hit_rect_insets: [0.0; 4],
-            drag_buttons: Vec::new(),
-            registered_clicks: Vec::new(),
-            registered_events: Vec::new(),
-            registered_all_events: false,
-
-            texture_path: None,
-            atlas_name: None,
-            color_texture: None,
-            vertex_color: [1.0, 1.0, 1.0, 1.0],
-            tex_coords: [0.0, 1.0, 0.0, 1.0],
-            blend_mode: UiBlendMode::Blend,
-            address_mode: TexAddressMode::Clamp,
-            rotation: 0.0,
-            desaturated: false,
-            mask_textures: Vec::new(),
-
-            text: String::new(),
-            preedit_text: String::new(),
-            preedit_cursor: 0,
-            cursor_position: 0,
-            highlight_start: 0,
-            highlight_end: 0,
-            font_key: "Fonts\\FRIZQT__.TTF".to_owned(),
-            font_height: 14.0,
-            font_outline: FontOutlineMode::None,
-            font_monochrome: false,
-            text_color: [1.0, 1.0, 1.0, 1.0],
-            shadow_offset: [0.0, 0.0],
-            shadow_color: [0.0, 0.0, 0.0, 1.0],
-            justify_h: "CENTER".to_owned(),
-            justify_v: "MIDDLE".to_owned(),
-            word_wrap: true,
-            multi_line: false,
-            auto_focus: false,
-            text_insets: [0.0; 4],
-
-            orientation: "HORIZONTAL".to_owned(),
-            min_value: 0.0,
-            max_value: 1.0,
-            value: 0.0,
-            value_step: 0.0,
-            obey_step_on_drag: false,
-            thumb_texture: None,
-            statusbar_texture: None,
-            statusbar_color: [0.25, 0.72, 0.35, 1.0],
-            button_normal_tex: None,
-            button_pushed_tex: None,
-            button_highlight_tex: None,
-
-            scroll_child: None,
-            horizontal_scroll: 0.0,
-            vertical_scroll: 0.0,
-
-            backdrop_bg: None,
-            backdrop_border: None,
-            backdrop_edge_size: 1.0,
-
-            cooldown_start: 0.0,
-            cooldown_duration: 0.0,
-            cooldown_reverse: false,
-
-            anim_alpha: 1.0,
-            anim_offset: [0.0, 0.0],
-            anim_scale: [1.0, 1.0],
-            anim_rotation: 0.0,
-        }
-    }
-
-    pub fn is_3d_unsupported(&self) -> bool {
-        matches!(
-            self.widget_type.as_str(),
-            "Model" | "PlayerModel" | "DressUpModel" | "ModelScene" | "CinematicModel"
-        )
-    }
-}
-
-/// Resolved WoW-space rectangle (`+Y` up, bottom-left origin).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct WowRect {
-    pub left: f32,
-    pub bottom: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-impl WowRect {
-    pub fn right(self) -> f32 {
-        self.left + self.width
-    }
-
-    pub fn top(self) -> f32 {
-        self.bottom + self.height
-    }
-
-    pub fn point(self, anchor: AnchorPoint) -> (f32, f32) {
+/// Offset contributed by the designated scroll-child edge, in screen pixels.
+fn scroll_edge_offset(child: &crate::widget::Frame, parent: &crate::widget::Frame) -> (f32, f32) {
+    if parent.widget_type == WidgetType::ScrollFrame && parent.scroll_child_id == Some(child.id) {
         (
-            self.left + self.width * anchor.horizontal_fraction(),
-            self.bottom + self.height * anchor.vertical_fraction_wow(),
+            parent.scroll_horizontal as f32 * child.effective_scale,
+            parent.scroll_vertical as f32 * child.effective_scale,
         )
-    }
-
-    pub fn to_screen_rect(self, ui_height: f32, ui_scale: f32, snap_pixels: bool) -> UiRect {
-        let mut x = self.left * ui_scale;
-        let mut y = (ui_height - self.top()) * ui_scale;
-        let mut width = self.width.max(0.0) * ui_scale;
-        let mut height = self.height.max(0.0) * ui_scale;
-        if snap_pixels {
-            let x2 = (x + width).round();
-            let y2 = (y + height).round();
-            x = x.round();
-            y = y.round();
-            width = (x2 - x).max(0.0);
-            height = (y2 - y).max(0.0);
-        }
-        UiRect::new(x, y, width, height)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ComputedFrame {
-    pub wow_rect: WowRect,
-    pub screen_rect: UiRect,
-    pub scissor_rect: [i32; 4],
-    pub visible: bool,
-    pub effective_alpha: f32,
-    pub effective_scale: f32,
-    pub effective_strata: FrameStrata,
-    pub effective_level: i32,
-}
-
-pub fn is_node_visible(nodes: &BTreeMap<u64, FrameNode>, id: u64) -> bool {
-    let mut cur = Some(id);
-    let mut depth = 0u32;
-    while let Some(nid) = cur {
-        depth += 1;
-        if depth > 256 {
-            return false;
-        }
-        let Some(node) = nodes.get(&nid) else {
-            return false;
-        };
-        if !node.shown {
-            return false;
-        }
-        cur = node.parent;
-    }
-    true
-}
-
-pub fn effective_alpha(nodes: &BTreeMap<u64, FrameNode>, id: u64) -> f32 {
-    let mut cur = Some(id);
-    let mut alpha = 1.0f32;
-    let mut depth = 0u32;
-    while let Some(nid) = cur {
-        depth += 1;
-        if depth > 256 {
-            break;
-        }
-        let Some(node) = nodes.get(&nid) else {
-            break;
-        };
-        alpha *= (node.alpha * node.anim_alpha).clamp(0.0, 1.0);
-        cur = node.parent;
-    }
-    alpha
-}
-
-pub fn effective_scale(nodes: &BTreeMap<u64, FrameNode>, id: u64, root_ui_scale: f32) -> f32 {
-    let mut cur = Some(id);
-    let mut scale = root_ui_scale;
-    let mut depth = 0u32;
-    while let Some(nid) = cur {
-        depth += 1;
-        if depth > 256 {
-            break;
-        }
-        let Some(node) = nodes.get(&nid) else {
-            break;
-        };
-        if node.parent.is_some() {
-            scale *= node.scale;
-        }
-        cur = node.parent;
-    }
-    scale
-}
-
-pub fn effective_strata(nodes: &BTreeMap<u64, FrameNode>, id: u64) -> FrameStrata {
-    let mut cur = Some(id);
-    let mut depth = 0u32;
-    while let Some(nid) = cur {
-        depth += 1;
-        if depth > 256 {
-            break;
-        }
-        let Some(node) = nodes.get(&nid) else {
-            break;
-        };
-        if node.strata_explicit || node.parent.is_none() {
-            return node.strata;
-        }
-        cur = node.parent;
-    }
-    FrameStrata::Medium
-}
-
-pub fn effective_level(nodes: &BTreeMap<u64, FrameNode>, id: u64) -> i32 {
-    let mut chain = Vec::new();
-    let mut cur = Some(id);
-    while let Some(nid) = cur {
-        if chain.len() > 256 {
-            break;
-        }
-        let Some(node) = nodes.get(&nid) else {
-            break;
-        };
-        chain.push(node);
-        if node.frame_level_explicit || node.parent.is_none() {
-            break;
-        }
-        cur = node.parent;
-    }
-    let mut level = chain.last().map(|n| n.frame_level).unwrap_or(1);
-    for node in chain.iter().rev().skip(1) {
-        if node.frame_level_explicit {
-            level = node.frame_level;
-        } else if !node.is_region {
-            level += 1;
-        }
-    }
-    level
-}
-
-/// WoW UI coordinate scale: `UIParent` virtual height is always `768 / uiScale`.
-/// At `2560x1440` with `uiScale = 1.0`, one WoW UI unit is `1440 / 768 = 1.875` physical pixels.
-pub fn wow_pixels_per_unit(physical_height: u32, ui_scale: f32) -> f32 {
-    (physical_height.max(1) as f32 * ui_scale.max(0.1)) / 768.0
-}
-
-/// Solve deterministic WoW-space layout rects for every frame and region.
-pub fn solve_layout(
-    nodes: &BTreeMap<u64, FrameNode>,
-    ui_parent_id: u64,
-    physical_viewport: (u32, u32),
-    ui_scale: f32,
-    snap_pixels: bool,
-    measurer: &dyn TextMeasurer,
-) -> BTreeMap<u64, ComputedFrame> {
-    let ppu = wow_pixels_per_unit(physical_viewport.1, ui_scale);
-    let ui_width = physical_viewport.0 as f32 / ppu;
-    let ui_height = physical_viewport.1 as f32 / ppu;
-    let root_rect = WowRect {
-        left: 0.0,
-        bottom: 0.0,
-        width: ui_width,
-        height: ui_height,
-    };
-
-    let mut wow_rects: BTreeMap<u64, WowRect> = BTreeMap::new();
-    wow_rects.insert(ui_parent_id, root_rect);
-
-    let mut resolving = Vec::new();
-    for &id in nodes.keys() {
-        resolve_wow_rect(id, ui_parent_id, nodes, &mut wow_rects, &mut resolving, root_rect, measurer);
-    }
-
-    // Second pass: compute clipped scissor rectangles from parent -> child.
-    let full_scissor = [0i32, 0i32, physical_viewport.0 as i32, physical_viewport.1 as i32];
-    let mut scissors: BTreeMap<u64, [i32; 4]> = BTreeMap::new();
-    let mut scissor_visiting = Vec::new();
-    for &id in nodes.keys() {
-        resolve_scissor(
-            id,
-            nodes,
-            &wow_rects,
-            &mut scissors,
-            &mut scissor_visiting,
-            full_scissor,
-            ui_height,
-            ppu,
-            snap_pixels,
-        );
-    }
-
-    let mut out = BTreeMap::new();
-    for &id in nodes.keys() {
-        let wow_rect = wow_rects.get(&id).copied().unwrap_or_default();
-        let screen_rect = wow_rect.to_screen_rect(ui_height, ppu, snap_pixels);
-        let scissor_rect = scissors.get(&id).copied().unwrap_or(full_scissor);
-        out.insert(
-            id,
-            ComputedFrame {
-                wow_rect,
-                screen_rect,
-                scissor_rect,
-                visible: is_node_visible(nodes, id),
-                effective_alpha: effective_alpha(nodes, id),
-                effective_scale: effective_scale(nodes, id, ui_scale),
-                effective_strata: effective_strata(nodes, id),
-                effective_level: effective_level(nodes, id),
-            },
-        );
-    }
-    out
-}
-
-fn resolve_wow_rect(
-    id: u64,
-    ui_parent_id: u64,
-    nodes: &BTreeMap<u64, FrameNode>,
-    cache: &mut BTreeMap<u64, WowRect>,
-    visiting: &mut Vec<u64>,
-    root_rect: WowRect,
-    measurer: &dyn TextMeasurer,
-) -> WowRect {
-    if let Some(&rect) = cache.get(&id) {
-        return rect;
-    }
-    if visiting.contains(&id) {
-        return root_rect;
-    }
-    let Some(node) = nodes.get(&id) else {
-        return root_rect;
-    };
-    visiting.push(id);
-
-    let parent_rect = node
-        .parent
-        .map(|pid| resolve_wow_rect(pid, ui_parent_id, nodes, cache, visiting, root_rect, measurer))
-        .unwrap_or(root_rect);
-
-    let intrinsic_size = if node.widget_type == "FontString" {
-        let m = measurer.measure(&TextMeasureRequest {
-            text: &node.text,
-            font_key: &node.font_key,
-            font_height: node.font_height,
-            max_width: node.explicit_width,
-            word_wrap: node.word_wrap,
-        });
-        (m.width, m.height)
-    } else if node.widget_type == "EditBox" && node.multi_line {
-        let m = measurer.measure(&TextMeasureRequest {
-            text: &node.text,
-            font_key: &node.font_key,
-            font_height: node.font_height,
-            max_width: node.explicit_width,
-            word_wrap: true,
-        });
-        (m.width.max(1.0), m.height.max(node.font_height * 1.25))
     } else {
         (0.0, 0.0)
-    };
+    }
+}
 
-    let mut left_edge: Option<f32> = None;
-    let mut right_edge: Option<f32> = None;
-    let mut center_x: Option<f32> = None;
-    let mut bottom_edge: Option<f32> = None;
-    let mut top_edge: Option<f32> = None;
-    let mut center_y: Option<f32> = None;
-
-    for anchor in &node.anchors {
-        let rel_id = anchor.relative_to.or(node.parent).unwrap_or(ui_parent_id);
-        let rel_rect = if rel_id == id {
-            parent_rect
-        } else {
-            resolve_wow_rect(rel_id, ui_parent_id, nodes, cache, visiting, root_rect, measurer)
+/// Translate presentation geometry without changing logical anchors or layout.
+/// Each designated scroll-child edge contributes once, including nested views.
+pub fn apply_scroll_offsets(
+    registry: &WidgetRegistry,
+    id: u64,
+    mut rect: LayoutRect,
+) -> LayoutRect {
+    let mut current_id = id;
+    while let Some(child) = registry.get(current_id) {
+        let Some(parent) = child.parent_id.and_then(|id| registry.get(id)) else {
+            break;
         };
-        let (rx, ry) = rel_rect.point(anchor.relative_point);
-        let px = rx + anchor.x;
-        let py = ry + anchor.y;
-
-        match anchor.point {
-            AnchorPoint::TopLeft | AnchorPoint::Left | AnchorPoint::BottomLeft => {
-                left_edge = Some(px);
-            }
-            AnchorPoint::TopRight | AnchorPoint::Right | AnchorPoint::BottomRight => {
-                right_edge = Some(px);
-            }
-            AnchorPoint::Top | AnchorPoint::Center | AnchorPoint::Bottom => {
-                if center_x.is_none() {
-                    center_x = Some(px);
-                }
-            }
-        }
-        match anchor.point {
-            AnchorPoint::BottomLeft | AnchorPoint::Bottom | AnchorPoint::BottomRight => {
-                bottom_edge = Some(py);
-            }
-            AnchorPoint::TopLeft | AnchorPoint::Top | AnchorPoint::TopRight => {
-                top_edge = Some(py);
-            }
-            AnchorPoint::Left | AnchorPoint::Center | AnchorPoint::Right => {
-                if center_y.is_none() {
-                    center_y = Some(py);
-                }
-            }
-        }
+        let (x, y) = scroll_edge_offset(child, parent);
+        rect.x -= x;
+        rect.y -= y;
+        current_id = parent.id;
     }
-
-    let (left, width) = match (left_edge, right_edge, center_x) {
-        (Some(l), Some(r), _) => (l, (r - l).max(0.0)),
-        (Some(l), None, _) => {
-            let w = node.explicit_width.unwrap_or(intrinsic_size.0);
-            (l, w.max(0.0))
-        }
-        (None, Some(r), _) => {
-            let w = node.explicit_width.unwrap_or(intrinsic_size.0);
-            (r - w, w.max(0.0))
-        }
-        (None, None, Some(cx)) => {
-            let w = node.explicit_width.unwrap_or(intrinsic_size.0);
-            (cx - w * 0.5, w.max(0.0))
-        }
-        (None, None, None) => {
-            let w = node.explicit_width.unwrap_or_else(|| {
-                if node.anchors.is_empty() && node.parent.is_some() {
-                    parent_rect.width
-                } else {
-                    intrinsic_size.0
-                }
-            });
-            (parent_rect.left, w.max(0.0))
-        }
-    };
-
-    let (bottom, height) = match (bottom_edge, top_edge, center_y) {
-        (Some(b), Some(t), _) => (b, (t - b).max(0.0)),
-        (Some(b), None, _) => {
-            let h = node.explicit_height.unwrap_or(intrinsic_size.1);
-            (b, h.max(0.0))
-        }
-        (None, Some(t), _) => {
-            let h = node.explicit_height.unwrap_or(intrinsic_size.1);
-            (t - h, h.max(0.0))
-        }
-        (None, None, Some(cy)) => {
-            let h = node.explicit_height.unwrap_or(intrinsic_size.1);
-            (cy - h * 0.5, h.max(0.0))
-        }
-        (None, None, None) => {
-            let h = node.explicit_height.unwrap_or_else(|| {
-                if node.anchors.is_empty() && node.parent.is_some() {
-                    parent_rect.height
-                } else {
-                    intrinsic_size.1
-                }
-            });
-            (parent_rect.top() - h, h.max(0.0))
-        }
-    };
-
-    let mut rect = WowRect {
-        left,
-        bottom,
-        width,
-        height,
-    };
-
-    // Apply native ScrollFrame scroll offset when this node is its parent's scrollChild.
-    if let Some(pid) = node.parent
-        && let Some(parent) = nodes.get(&pid)
-        && parent.widget_type == "ScrollFrame"
-        && parent.scroll_child == Some(id)
-    {
-        rect.left -= parent.horizontal_scroll;
-        rect.bottom += parent.vertical_scroll;
-    }
-
-    // Apply active AnimationGroup translation & scale transforms around node center.
-    if node.anim_offset[0] != 0.0 || node.anim_offset[1] != 0.0 {
-        rect.left += node.anim_offset[0];
-        rect.bottom += node.anim_offset[1];
-    }
-    if (node.anim_scale[0] - 1.0).abs() > 1e-5 || (node.anim_scale[1] - 1.0).abs() > 1e-5 {
-        let cx = rect.left + rect.width * 0.5;
-        let cy = rect.bottom + rect.height * 0.5;
-        let nw = (rect.width * node.anim_scale[0]).max(0.0);
-        let nh = (rect.height * node.anim_scale[1]).max(0.0);
-        rect.left = cx - nw * 0.5;
-        rect.bottom = cy - nh * 0.5;
-        rect.width = nw;
-        rect.height = nh;
-    }
-
-    visiting.pop();
-    cache.insert(id, rect);
     rect
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_scissor(
-    id: u64,
-    nodes: &BTreeMap<u64, FrameNode>,
-    wow_rects: &BTreeMap<u64, WowRect>,
-    cache: &mut BTreeMap<u64, [i32; 4]>,
-    visiting: &mut Vec<u64>,
-    full_scissor: [i32; 4],
-    ui_height: f32,
-    ui_scale: f32,
-    snap_pixels: bool,
-) -> [i32; 4] {
-    if let Some(&sc) = cache.get(&id) {
-        return sc;
-    }
-    if visiting.contains(&id) {
-        return full_scissor;
-    }
-    let Some(node) = nodes.get(&id) else {
-        return full_scissor;
-    };
-    visiting.push(id);
+/// Cumulative presentation offsets for one traversal of an unchanged registry.
+/// Descendants reuse their ancestors' offsets rather than walking to the root.
+#[derive(Default)]
+pub struct ScrollOffsetCache {
+    offsets: FxHashMap<u64, (f32, f32)>,
+}
 
-    let mut scissor = full_scissor;
-    if let Some(pid) = node.parent {
-        scissor = resolve_scissor(
-            pid,
-            nodes,
-            wow_rects,
-            cache,
-            visiting,
-            full_scissor,
-            ui_height,
-            ui_scale,
-            snap_pixels,
-        );
-        if let Some(parent) = nodes.get(&pid)
-            && (parent.clips_children || parent.widget_type == "ScrollFrame")
-            && let Some(p_wow) = wow_rects.get(&pid)
-        {
-            let p_screen = p_wow.to_screen_rect(ui_height, ui_scale, snap_pixels);
-            let p_sc = rect_to_scissor(p_screen);
-            scissor = intersect_scissor(scissor, p_sc);
+impl ScrollOffsetCache {
+    pub fn apply(
+        &mut self,
+        registry: &WidgetRegistry,
+        id: u64,
+        mut rect: LayoutRect,
+    ) -> LayoutRect {
+        let mut missing = Vec::new();
+        let mut current_id = id;
+        while !self.offsets.contains_key(&current_id) {
+            let Some(frame) = registry.get(current_id) else {
+                break;
+            };
+            missing.push(current_id);
+            let Some(parent_id) = frame.parent_id else {
+                break;
+            };
+            current_id = parent_id;
         }
+
+        let mut total = self.offsets.get(&current_id).copied().unwrap_or_default();
+        for frame_id in missing.into_iter().rev() {
+            let frame = registry
+                .get(frame_id)
+                .expect("frame collected from registry");
+            if let Some(parent) = frame.parent_id.and_then(|id| registry.get(id)) {
+                let (x, y) = scroll_edge_offset(frame, parent);
+                total.0 += x;
+                total.1 += y;
+            }
+            self.offsets.insert(frame_id, total);
+        }
+        rect.x -= total.0;
+        rect.y -= total.1;
+        rect
+    }
+}
+
+/// Cached layout result: computed rect, validity and effective scale.
+#[derive(Clone, Copy)]
+pub struct CachedFrameLayout {
+    pub rect: LayoutRect,
+    pub rect_valid: bool,
+    pub anchor_invalidated: bool,
+    pub eff_scale: f32,
+}
+
+/// Memoization cache for frame layout computation.
+///
+/// Each frame is computed at most once per cache lifetime; siblings share
+/// the cached parent result instead of redundantly walking the parent chain.
+/// `FxHashMap` keeps the lookup cost low — `u64` frame IDs don't need a
+/// DOS-resistant hash, and the default siphash dominated the layout
+/// profile (~1% of total wall time).
+#[derive(Default)]
+pub struct LayoutCache {
+    resolved: FxHashMap<u64, CachedFrameLayout>,
+    /// Frames whose stored rect was already rewritten during this pass.
+    recomputed: FxHashSet<u64>,
+}
+
+impl LayoutCache {
+    fn get(&self, id: u64) -> Option<CachedFrameLayout> {
+        self.resolved.get(&id).copied()
     }
 
-    visiting.pop();
-    cache.insert(id, scissor);
-    scissor
+    fn insert(&mut self, id: u64, layout: CachedFrameLayout) {
+        self.resolved.insert(id, layout);
+    }
+
+    pub fn remove(&mut self, id: &u64) {
+        self.resolved.remove(id);
+    }
+
+    /// Claim `id` for a stored-rect rewrite in this pass. Rects depend only on
+    /// registry state, never on stored `layout_rect`s, so a second rewrite in
+    /// the same pass would produce the same result.
+    pub fn claim_recompute(&mut self, id: u64) -> bool {
+        self.recomputed.insert(id)
+    }
 }
 
-fn rect_to_scissor(r: UiRect) -> [i32; 4] {
-    let x0 = r.x.floor() as i32;
-    let y0 = r.y.floor() as i32;
-    let x1 = (r.x + r.width).ceil() as i32;
-    let y1 = (r.y + r.height).ceil() as i32;
-    [x0, y0, x1.max(x0), y1.max(y0)]
+/// Resolved edge constraints from multiple anchors.
+struct AnchorEdges {
+    left_x: Option<f32>,
+    right_x: Option<f32>,
+    top_y: Option<f32>,
+    bottom_y: Option<f32>,
+    center_x: Option<f32>,
+    center_y: Option<f32>,
 }
 
-pub fn intersect_scissor(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
-    let left = a[0].max(b[0]);
-    let top = a[1].max(b[1]);
-    let right = a[2].min(b[2]).max(left);
-    let bottom = a[3].min(b[3]).max(top);
-    [left, top, right, bottom]
+/// Resolved anchor targets keyed by the point on the frame being positioned.
+struct AnchorPointTargets([Option<(f32, f32)>; 9]);
+
+/// Resolve each anchor in a multi-anchor frame to edge constraints.
+fn resolve_multi_anchor_edges(
+    registry: &WidgetRegistry,
+    frame: &crate::widget::Frame,
+    parent_rect: LayoutRect,
+    screen_width: f32,
+    screen_height: f32,
+    cache: &mut LayoutCache,
+) -> AnchorEdges {
+    let mut targets = empty_anchor_point_targets();
+
+    for anchor in &frame.anchors {
+        resolve_multi_anchor_target(
+            &mut targets,
+            registry,
+            anchor,
+            parent_rect,
+            frame,
+            crate::UiSize {
+                width: screen_width,
+                height: screen_height,
+            },
+            cache,
+        );
+    }
+
+    anchor_point_targets_to_edges(targets)
 }
 
-/// Emit a frozen, deterministic `FrameScene` from solved layout nodes.
-#[allow(clippy::too_many_arguments)]
-pub fn build_frame_scene(
-    generation: u64,
-    revision: u64,
-    physical_viewport: (u32, u32),
-    ui_scale: f32,
-    nodes: &BTreeMap<u64, FrameNode>,
-    computed: &BTreeMap<u64, ComputedFrame>,
-    focused_editbox: Option<u64>,
-    hovered_frame: Option<u64>,
-    pressed_frame: Option<u64>,
-) -> FrameScene {
-    let ppu = wow_pixels_per_unit(physical_viewport.1, ui_scale);
-    let mut scene = FrameScene::empty(
-        generation,
-        revision,
-        physical_viewport.0,
-        physical_viewport.1,
-        ui_scale,
+fn empty_anchor_point_targets() -> AnchorPointTargets {
+    AnchorPointTargets([None; 9])
+}
+
+fn resolve_multi_anchor_relative_rect(
+    registry: &WidgetRegistry,
+    anchor: &crate::widget::Anchor,
+    parent_rect: LayoutRect,
+    screen_width: f32,
+    screen_height: f32,
+    cache: &mut LayoutCache,
+) -> LayoutRect {
+    if let Some(rel_id) = anchor.relative_to_id {
+        return compute_frame_rect_cached(
+            registry,
+            rel_id as u64,
+            screen_width,
+            screen_height,
+            cache,
+        )
+        .rect;
+    }
+    parent_rect
+}
+
+fn resolve_multi_anchor_target(
+    targets: &mut AnchorPointTargets,
+    registry: &WidgetRegistry,
+    anchor: &crate::widget::Anchor,
+    parent_rect: LayoutRect,
+    frame: &crate::widget::Frame,
+    viewport: crate::UiSize,
+    cache: &mut LayoutCache,
+) {
+    let relative_rect = resolve_multi_anchor_relative_rect(
+        registry,
+        anchor,
+        parent_rect,
+        viewport.width,
+        viewport.height,
+        cache,
+    );
+    let target = resolve_anchor_target(registry, frame, anchor, relative_rect);
+    set_anchor_target(targets, anchor.point, target);
+}
+
+fn resolve_anchor_target(
+    registry: &WidgetRegistry,
+    frame: &crate::widget::Frame,
+    anchor: &crate::widget::Anchor,
+    relative_rect: LayoutRect,
+) -> (f32, f32) {
+    let (anchor_x, anchor_y) = anchor_position(
+        anchor.relative_point,
+        relative_rect.x,
+        relative_rect.y,
+        relative_rect.width,
+        relative_rect.height,
+    );
+    (
+        anchor_x
+            + registry.round_layout_displacement(frame, anchor.x_offset) * frame.effective_scale,
+        anchor_y
+            - registry.round_layout_displacement(frame, anchor.y_offset) * frame.effective_scale,
+    )
+}
+
+fn set_anchor_target(targets: &mut AnchorPointTargets, point: AnchorPoint, target: (f32, f32)) {
+    targets.0[anchor_point_slot(point)] = Some(target);
+}
+
+fn anchor_point_targets_to_edges(targets: AnchorPointTargets) -> AnchorEdges {
+    let target = |point| targets.0[anchor_point_slot(point)];
+
+    AnchorEdges {
+        left_x: target_x(target(AnchorPoint::TopLeft))
+            .or_else(|| target_x(target(AnchorPoint::Left)))
+            .or_else(|| target_x(target(AnchorPoint::BottomLeft))),
+        right_x: target_x(target(AnchorPoint::TopRight))
+            .or_else(|| target_x(target(AnchorPoint::Right)))
+            .or_else(|| target_x(target(AnchorPoint::BottomRight))),
+        top_y: target_y(target(AnchorPoint::TopLeft))
+            .or_else(|| target_y(target(AnchorPoint::Top)))
+            .or_else(|| target_y(target(AnchorPoint::TopRight))),
+        bottom_y: target_y(target(AnchorPoint::BottomLeft))
+            .or_else(|| target_y(target(AnchorPoint::Bottom)))
+            .or_else(|| target_y(target(AnchorPoint::BottomRight))),
+        center_x: target_x(target(AnchorPoint::Top))
+            .or_else(|| target_x(target(AnchorPoint::Center)))
+            .or_else(|| target_x(target(AnchorPoint::Bottom))),
+        center_y: target_y(target(AnchorPoint::Left))
+            .or_else(|| target_y(target(AnchorPoint::Center)))
+            .or_else(|| target_y(target(AnchorPoint::Right))),
+    }
+}
+
+fn anchor_point_slot(point: AnchorPoint) -> usize {
+    match point {
+        AnchorPoint::TopLeft => 0,
+        AnchorPoint::Top => 1,
+        AnchorPoint::TopRight => 2,
+        AnchorPoint::Left => 3,
+        AnchorPoint::Center => 4,
+        AnchorPoint::Right => 5,
+        AnchorPoint::BottomLeft => 6,
+        AnchorPoint::Bottom => 7,
+        AnchorPoint::BottomRight => 8,
+    }
+}
+
+fn target_x(target: Option<(f32, f32)>) -> Option<f32> {
+    target.map(|(x, _)| x)
+}
+
+fn target_y(target: Option<(f32, f32)>) -> Option<f32> {
+    target.map(|(_, y)| y)
+}
+
+fn compute_rect_from_edges(
+    registry: &WidgetRegistry,
+    edges: AnchorEdges,
+    frame: &crate::widget::Frame,
+    parent_rect: LayoutRect,
+    scale: f32,
+) -> LayoutRect {
+    let horizontal = resolve_axis_layout(
+        edges.left_x,
+        edges.right_x,
+        edges.center_x,
+        positive_size(registry.round_layout_dimension(frame, frame.width)),
+        scale,
+        parent_rect.x,
+        parent_rect.width,
+    );
+    let vertical = resolve_axis_layout(
+        edges.top_y,
+        edges.bottom_y,
+        edges.center_y,
+        vertical_layout_size(registry, frame),
+        scale,
+        parent_rect.y,
+        parent_rect.height,
     );
 
-    // Collect visible non-region frames in deterministic WoW draw order:
-    // (strata, frame_level, creation_seq).
-    let mut ordered_frames: Vec<&FrameNode> = nodes
-        .values()
-        .filter(|n| !n.is_region && computed.get(&n.id).is_some_and(|c| c.visible))
-        .collect();
+    rect_from_axis_layouts(horizontal, vertical)
+}
 
-    ordered_frames.sort_by_key(|n| {
-        let c = computed[&n.id];
-        (c.effective_strata, c.effective_level, n.creation_seq)
+fn positive_size(size: f32) -> Option<f32> {
+    (size > 0.0).then_some(size)
+}
+
+fn intrinsic_layout_height(frame: &crate::widget::Frame) -> f32 {
+    let scroll_height = frame
+        .editbox_presentation
+        .as_ref()
+        .and_then(|presentation| presentation.scroll_content_height);
+    frame.height.max(scroll_height.unwrap_or(0.0))
+}
+
+fn vertical_layout_size(registry: &WidgetRegistry, frame: &crate::widget::Frame) -> Option<f32> {
+    let height = registry.round_layout_dimension(frame, intrinsic_layout_height(frame));
+    if frame.fits_simple_html_contents() {
+        return Some(height);
+    }
+    positive_size(height)
+}
+
+fn rect_from_axis_layouts(horizontal: AxisLayout, vertical: AxisLayout) -> LayoutRect {
+    LayoutRect {
+        x: horizontal.position,
+        y: vertical.position,
+        width: horizontal.size,
+        height: vertical.size,
+    }
+}
+
+struct AxisLayout {
+    position: f32,
+    size: f32,
+}
+
+fn resolve_axis_layout(
+    start: Option<f32>,
+    end: Option<f32>,
+    center: Option<f32>,
+    explicit_size: Option<f32>,
+    scale: f32,
+    parent_start: f32,
+    parent_size: f32,
+) -> AxisLayout {
+    let (start, end) = if explicit_size.is_none() {
+        complete_axis_bounds(start, end, center)
+    } else {
+        (start, end)
+    };
+    let (start, end) = normalize_bounds(start, end);
+    let size = resolve_axis_size(start, end, explicit_size.unwrap_or_default(), scale);
+    let position = resolve_axis_position(start, end, center, size, parent_start, parent_size);
+    AxisLayout { position, size }
+}
+
+// An unset dimension can be constrained by an edge and the center as well
+// as by two opposite edges (e.g. ChromieTimeFrame.Title: LEFT and TOP).
+fn complete_axis_bounds(
+    start: Option<f32>,
+    end: Option<f32>,
+    center: Option<f32>,
+) -> (Option<f32>, Option<f32>) {
+    match (start, end, center) {
+        (Some(left), None, Some(mid)) if mid >= left => (Some(left), Some(2.0 * mid - left)),
+        (None, Some(right), Some(mid)) if mid <= right => (Some(2.0 * mid - right), Some(right)),
+        _ => (start, end),
+    }
+}
+
+fn normalize_bounds(start: Option<f32>, end: Option<f32>) -> (Option<f32>, Option<f32>) {
+    match (start, end) {
+        (Some(a), Some(b)) if a > b => (Some(b), Some(a)),
+        _ => (start, end),
+    }
+}
+
+fn resolve_axis_size(start: Option<f32>, end: Option<f32>, explicit_size: f32, scale: f32) -> f32 {
+    match (start, end) {
+        (Some(start), Some(end)) => end - start,
+        _ if explicit_size > 0.0 => explicit_size * scale,
+        _ => 0.0,
+    }
+}
+
+fn resolve_axis_position(
+    start: Option<f32>,
+    end: Option<f32>,
+    center: Option<f32>,
+    size: f32,
+    parent_start: f32,
+    parent_size: f32,
+) -> f32 {
+    start
+        .or_else(|| end.map(|end| end - size))
+        .or_else(|| center.map(|center| center - size / 2.0))
+        .unwrap_or_else(|| parent_start + (parent_size - size) / 2.0)
+}
+
+fn resolve_single_anchor(
+    registry: &WidgetRegistry,
+    frame: &crate::widget::Frame,
+    parent_rect: LayoutRect,
+    eff_scale: f32,
+    screen_width: f32,
+    screen_height: f32,
+    cache: &mut LayoutCache,
+) -> LayoutRect {
+    let anchor = &frame.anchors[0];
+    let width = registry.round_layout_dimension(frame, frame.width) * eff_scale;
+    let height = registry.round_layout_dimension(frame, intrinsic_layout_height(frame)) * eff_scale;
+
+    let relative_rect = anchor.relative_to_id.map_or(parent_rect, |rel_id| {
+        compute_frame_rect_cached(registry, rel_id as u64, screen_width, screen_height, cache).rect
     });
+    let (target_x, target_y) = resolve_anchor_target(registry, frame, anchor, relative_rect);
+    let (frame_x, frame_y) =
+        frame_position_from_anchor(anchor.point, target_x, target_y, width, height);
 
-    for frame in ordered_frames {
-        let cf = computed[&frame.id];
-        let strata_idx = (cf.effective_strata as usize).min(scene.strata_batches.len() - 1);
+    LayoutRect {
+        x: frame_x,
+        y: frame_y,
+        width,
+        height,
+    }
+}
 
-        if frame.is_3d_unsupported() {
-            scene.unsupported_3d.push(Unsupported3dRegion {
-                frame_id: frame.id,
-                name: frame.name.clone(),
-                widget_type: frame.widget_type.clone(),
-                rect: cf.screen_rect,
-            });
-            // Render a subtle deterministic placeholder border so 3D holes are visible in captures.
-            if cf.effective_alpha > 0.001 {
-                scene.strata_batches[strata_idx].push_solid_rect(
-                    cf.screen_rect,
-                    [0.14, 0.10, 0.18, 0.65 * cf.effective_alpha],
-                    UiBlendMode::Blend,
-                    cf.scissor_rect,
-                );
-            }
-        }
+pub fn compute_frame_rect_cached(
+    registry: &WidgetRegistry,
+    id: u64,
+    screen_width: f32,
+    screen_height: f32,
+    cache: &mut LayoutCache,
+) -> CachedFrameLayout {
+    if let Some(cached) = cache.get(id) {
+        return cached;
+    }
+    // The cached sentinel also marks in-progress frames: recursive lookups
+    // return it above, so no separate visiting set is needed.
+    // Break parent/anchor cycles. Real WoW tolerates invalid layout graphs
+    // without recursing forever; the unresolved edge falls back to zero rect
+    // for the recursive leg, then the outer frame result overwrites it.
+    cache.insert(id, missing_frame_layout());
 
-        if frame.mouse_enabled || frame.mouse_wheel_enabled {
-            let [l, r, t, b] = frame.hit_rect_insets;
-            let hit_rect = UiRect::new(
-                cf.screen_rect.x + l * ppu,
-                cf.screen_rect.y + t * ppu,
-                (cf.screen_rect.width - (l + r) * ppu).max(0.0),
-                (cf.screen_rect.height - (t + b) * ppu).max(0.0),
-            );
-            scene.hit_regions.push(HitRegion {
-                frame_id: frame.id,
-                name: frame.name.clone(),
-                widget_type: frame.widget_type.clone(),
-                rect: hit_rect,
-                scissor_rect: cf.scissor_rect,
-                strata: cf.effective_strata as u8,
-                frame_level: cf.effective_level,
-                creation_seq: frame.creation_seq,
-                mouse_enabled: frame.mouse_enabled,
-                mouse_wheel_enabled: frame.mouse_wheel_enabled,
-            });
-        }
+    let result =
+        if id == crate::widget::clamp_geometry::COORDINATE_ROOT as u64 && registry.retail_clamp {
+            coordinate_root_layout(screen_width, screen_height)
+        } else if let Some(frame) = registry.get(id) {
+            resolve_uncached_frame_layout(registry, id, frame, screen_width, screen_height, cache)
+        } else {
+            missing_frame_layout()
+        };
+    cache_layout_result(cache, id, result)
+}
 
-        if cf.effective_alpha <= 0.001 {
-            continue;
-        }
+fn coordinate_root_layout(screen_width: f32, screen_height: f32) -> CachedFrameLayout {
+    CachedFrameLayout {
+        rect: full_screen_rect(screen_width, screen_height),
+        rect_valid: true,
+        anchor_invalidated: false,
+        eff_scale: 1.0,
+    }
+}
 
-        // Emit optional BackdropTemplate background & 1px border.
-        if let Some(bg) = frame.backdrop_bg {
-            let color = [bg[0], bg[1], bg[2], bg[3] * cf.effective_alpha];
-            if color[3] > 0.001 {
-                scene.strata_batches[strata_idx].push_solid_rect(
-                    cf.screen_rect,
-                    color,
-                    UiBlendMode::Blend,
-                    cf.scissor_rect,
-                );
-            }
-        }
-        if let Some(border) = frame.backdrop_border {
-            let color = [border[0], border[1], border[2], border[3] * cf.effective_alpha];
-            let edge = (frame.backdrop_edge_size * ppu).max(1.0);
-            if color[3] > 0.001 && cf.screen_rect.width > 0.0 && cf.screen_rect.height > 0.0 {
-                let r = cf.screen_rect;
-                let batch = &mut scene.strata_batches[strata_idx];
-                batch.push_solid_rect(UiRect::new(r.x, r.y, r.width, edge), color, UiBlendMode::Blend, cf.scissor_rect);
-                batch.push_solid_rect(UiRect::new(r.x, r.y + r.height - edge, r.width, edge), color, UiBlendMode::Blend, cf.scissor_rect);
-                batch.push_solid_rect(UiRect::new(r.x, r.y, edge, r.height), color, UiBlendMode::Blend, cf.scissor_rect);
-                batch.push_solid_rect(UiRect::new(r.x + r.width - edge, r.y, edge, r.height), color, UiBlendMode::Blend, cf.scissor_rect);
-            }
-        }
-
-        // Emit StatusBar proportional fill bar when configured.
-        if frame.widget_type == "StatusBar" {
-            let span = (frame.max_value - frame.min_value).max(f32::EPSILON);
-            let frac = ((frame.value - frame.min_value) / span).clamp(0.0, 1.0);
-            if frac > 0.0 && cf.screen_rect.width > 0.0 && cf.screen_rect.height > 0.0 {
-                let fill_rect = if frame.orientation.eq_ignore_ascii_case("VERTICAL") {
-                    let h = cf.screen_rect.height * frac;
-                    UiRect::new(
-                        cf.screen_rect.x,
-                        cf.screen_rect.y + cf.screen_rect.height - h,
-                        cf.screen_rect.width,
-                        h,
-                    )
-                } else {
-                    UiRect::new(
-                        cf.screen_rect.x,
-                        cf.screen_rect.y,
-                        cf.screen_rect.width * frac,
-                        cf.screen_rect.height,
-                    )
-                };
-                let color = [
-                    frame.statusbar_color[0],
-                    frame.statusbar_color[1],
-                    frame.statusbar_color[2],
-                    frame.statusbar_color[3] * cf.effective_alpha,
-                ];
-                if color[3] > 0.001 {
-                    let tex_srv = frame
-                        .statusbar_texture
-                        .as_deref()
-                        .map(|p| scene.intern_texture(p));
-                    scene.strata_batches[strata_idx].push_quad(
-                        fill_rect,
-                        color,
-                        UiBlendMode::Blend,
-                        cf.scissor_rect,
-                        tex_srv,
-                        [0.0, 1.0, 0.0, 1.0],
-                        0.0,
-                        TexAddressMode::Clamp,
-                        false,
-                    );
-                }
-            }
-        }
-
-        // Emit frame regions ordered by (draw_layer, draw_sublevel, creation_seq).
-        let is_hovered = hovered_frame == Some(frame.id);
-        let is_pressed = pressed_frame == Some(frame.id);
-        let mut frame_regions: Vec<&FrameNode> = frame
-            .regions
-            .iter()
-            .filter_map(|rid| nodes.get(rid))
-            .filter(|r| {
-                if frame.button_highlight_tex == Some(r.id) && !is_hovered {
-                    return false;
-                }
-                if frame.button_pushed_tex == Some(r.id) && !is_pressed {
-                    return false;
-                }
-                if frame.button_normal_tex == Some(r.id)
-                    && is_pressed
-                    && frame.button_pushed_tex.is_some()
-                {
-                    return false;
-                }
-                computed
-                    .get(&r.id)
-                    .is_some_and(|c| c.visible && c.effective_alpha > 0.001)
-            })
-            .collect();
-        frame_regions.sort_by_key(|r| (r.draw_layer, r.draw_sublevel, r.creation_seq));
-
-        for region in frame_regions {
-            let cr = computed[&region.id];
-            if region.widget_type == "Texture" {
-                let (tex_srv_id, base_color) = if let Some(c) = region.color_texture {
-                    (None, c)
-                } else if let Some(ref path) = region.texture_path {
-                    (Some(scene.intern_texture(path)), region.vertex_color)
-                } else {
-                    (None, region.vertex_color)
-                };
-                let color = [
-                    base_color[0],
-                    base_color[1],
-                    base_color[2],
-                    base_color[3] * cr.effective_alpha,
-                ];
-                if color[3] > 0.001 || region.blend_mode == UiBlendMode::Disable {
-                    scene.strata_batches[strata_idx].push_quad(
-                        cr.screen_rect,
-                        color,
-                        region.blend_mode,
-                        cr.scissor_rect,
-                        tex_srv_id,
-                        region.tex_coords,
-                        region.rotation + region.anim_rotation,
-                        region.address_mode,
-                        region.desaturated,
-                    );
-                }
-            } else if region.widget_type == "FontString" && !region.text.is_empty() {
-                let color = [
-                    region.text_color[0],
-                    region.text_color[1],
-                    region.text_color[2],
-                    region.text_color[3] * cr.effective_alpha,
-                ];
-                if color[3] <= 0.001 {
-                    continue;
-                }
-                let has_shadow =
-                    region.shadow_offset[0].abs() > 1e-4 || region.shadow_offset[1].abs() > 1e-4;
-                let shadow_color = if has_shadow {
-                    [
-                        region.shadow_color[0],
-                        region.shadow_color[1],
-                        region.shadow_color[2],
-                        region.shadow_color[3] * cr.effective_alpha,
-                    ]
-                } else {
-                    [0.0, 0.0, 0.0, 0.0]
-                };
-                let shadow_offset = [region.shadow_offset[0] * ppu, -region.shadow_offset[1] * ppu];
-                let has_left = region.anchors.iter().any(|a| {
-                    matches!(
-                        a.point,
-                        AnchorPoint::TopLeft | AnchorPoint::Left | AnchorPoint::BottomLeft
-                    )
-                });
-                let has_right = region.anchors.iter().any(|a| {
-                    matches!(
-                        a.point,
-                        AnchorPoint::TopRight | AnchorPoint::Right | AnchorPoint::BottomRight
-                    )
-                });
-                let constrained_width = region.explicit_width.is_some() || (has_left && has_right);
-                let effective_justify_h = if !constrained_width {
-                    if has_left && !has_right {
-                        "LEFT".to_owned()
-                    } else if has_right && !has_left {
-                        "RIGHT".to_owned()
-                    } else {
-                        region.justify_h.clone()
-                    }
-                } else {
-                    region.justify_h.clone()
-                };
-                let mut text_scissor = cr.scissor_rect;
-                if constrained_width && cr.screen_rect.width > 0.0 {
-                    let clip_left = cr.screen_rect.x.floor() as i32;
-                    let clip_right = (cr.screen_rect.x + cr.screen_rect.width).ceil() as i32;
-                    text_scissor[0] = text_scissor[0].max(clip_left);
-                    text_scissor[2] = text_scissor[2].min(clip_right).max(text_scissor[0]);
-                }
-                let before_run = scene.strata_batches[strata_idx].runs.len();
-                scene.strata_batches[strata_idx].text_runs.push(TextDrawRun {
-                    color_spans: Vec::new(),
-                    before_run,
-                    frame_id: region.id,
-                    rect: cr.screen_rect,
-                    scissor_rect: text_scissor,
-                    text: region.text.clone(),
-                    font_key: region.font_key.clone(),
-                    font_height: region.font_height * ppu,
-                    color,
-                    shadow_offset,
-                    shadow_color,
-                    outline: region.font_outline,
-                    monochrome: region.font_monochrome,
-                    justify_h: effective_justify_h,
-                    justify_v: region.justify_v.clone(),
-                    word_wrap: region.word_wrap && constrained_width,
-                    inline_icons: Vec::new(),
-                });
-            }
-        }
-
-        // Emit EditBox text (including live IME preedit composition if active) and focused caret overlay.
-        if frame.widget_type == "EditBox" {
-            let is_focused = focused_editbox == Some(frame.id);
-            let displayed = if frame.preedit_text.is_empty() {
-                frame.text.clone()
-            } else {
-                let byte_idx = char_to_byte_index(&frame.text, frame.cursor_position);
-                let mut combined = String::with_capacity(frame.text.len() + frame.preedit_text.len());
-                combined.push_str(&frame.text[..byte_idx]);
-                combined.push_str(&frame.preedit_text);
-                combined.push_str(&frame.text[byte_idx..]);
-                combined
-            };
-            let [l, r, t, b] = frame.text_insets;
-            let text_rect = UiRect::new(
-                cf.screen_rect.x + l * ppu,
-                cf.screen_rect.y + t * ppu,
-                (cf.screen_rect.width - (l + r) * ppu).max(0.0),
-                (cf.screen_rect.height - (t + b) * ppu).max(0.0),
-            );
-            let mut edit_scissor = cf.scissor_rect;
-            if text_rect.width > 0.0 && text_rect.height > 0.0 {
-                edit_scissor[0] = edit_scissor[0].max(text_rect.x.floor() as i32);
-                edit_scissor[1] = edit_scissor[1].max(text_rect.y.floor() as i32);
-                edit_scissor[2] = edit_scissor[2]
-                    .min((text_rect.x + text_rect.width).ceil() as i32)
-                    .max(edit_scissor[0]);
-                edit_scissor[3] = edit_scissor[3]
-                    .min((text_rect.y + text_rect.height).ceil() as i32)
-                    .max(edit_scissor[1]);
-            }
-            let color = [
-                frame.text_color[0],
-                frame.text_color[1],
-                frame.text_color[2],
-                frame.text_color[3] * cf.effective_alpha,
-            ];
-            if is_focused && color[3] > 0.001 {
-                let cursor_char = frame.cursor_position + frame.preedit_text.chars().count();
-                scene.focused_editbox = Some(crate::scene::FocusedEditBoxOverlay {
-                    preedit_text: frame.preedit_text.clone(),
-                    preedit_cursor: frame.preedit_text.chars().count(),
-                    caret_rect: None,
-                    frame_id: frame.id,
-                    rect: text_rect,
-                    scissor_rect: edit_scissor,
-                    text: displayed.clone(),
-                    font_key: frame.font_key.clone(),
-                    font_height: frame.font_height * ppu,
-                    multi_line: frame.multi_line,
-                    cursor_char,
-                    highlight_start: frame.highlight_start,
-                    highlight_end: frame.highlight_end,
-                    color,
-                });
-            }
-            if (!frame.text.is_empty() || !frame.preedit_text.is_empty()) && color[3] > 0.001 {
-                let before_run = scene.strata_batches[strata_idx].runs.len();
-                scene.strata_batches[strata_idx].text_runs.push(TextDrawRun {
-                    color_spans: Vec::new(),
-                    before_run,
-                    frame_id: frame.id,
-                    rect: text_rect,
-                    scissor_rect: edit_scissor,
-                    text: displayed,
-                    font_key: frame.font_key.clone(),
-                    font_height: frame.font_height * ppu,
-                    color,
-                    shadow_offset: [0.0, 0.0],
-                    shadow_color: [0.0, 0.0, 0.0, 0.0],
-                    outline: frame.font_outline,
-                    monochrome: frame.font_monochrome,
-                    justify_h: "LEFT".to_owned(),
-                    justify_v: if frame.multi_line { "TOP" } else { "MIDDLE" }.to_owned(),
-                    word_wrap: frame.multi_line,
-                    inline_icons: Vec::new(),
-                });
-            }
-        }
+fn resolve_uncached_frame_layout(
+    registry: &WidgetRegistry,
+    id: u64,
+    frame: &crate::widget::Frame,
+    screen_width: f32,
+    screen_height: f32,
+    cache: &mut LayoutCache,
+) -> CachedFrameLayout {
+    if is_root_screen_frame(frame, id) {
+        return root_frame_layout(frame, screen_width, screen_height);
     }
 
-    scene
+    let parent_rect = resolve_parent_rect(registry, frame, screen_width, screen_height, cache);
+    let scale = frame.effective_scale;
+    let base_rect = resolve_frame_layout_rect(
+        registry,
+        frame,
+        parent_rect,
+        scale,
+        screen_width,
+        screen_height,
+        cache,
+    );
+    let mut rect = apply_frame_layout_adjustments(
+        base_rect,
+        registry,
+        frame,
+        scale,
+        screen_width,
+        screen_height,
+        cache,
+    );
+    maybe_clamp_frame_rect(registry, frame, &mut rect, screen_width, screen_height);
+
+    let (rect_valid, anchor_invalidated) = frame_rect_status(registry, frame, id, cache);
+    CachedFrameLayout {
+        rect,
+        rect_valid,
+        anchor_invalidated,
+        eff_scale: scale,
+    }
+}
+
+fn missing_frame_layout() -> CachedFrameLayout {
+    CachedFrameLayout {
+        rect: LayoutRect::default(),
+        rect_valid: false,
+        anchor_invalidated: true,
+        eff_scale: 1.0,
+    }
+}
+
+fn root_frame_layout(
+    frame: &crate::widget::Frame,
+    screen_width: f32,
+    screen_height: f32,
+) -> CachedFrameLayout {
+    CachedFrameLayout {
+        rect: full_screen_rect(screen_width, screen_height),
+        rect_valid: true,
+        anchor_invalidated: false,
+        eff_scale: frame.effective_scale,
+    }
+}
+
+fn cached_target_rect_status(
+    registry: &WidgetRegistry,
+    target_id: u64,
+    cache: &LayoutCache,
+) -> (bool, bool) {
+    let Some(target) = cache.get(target_id) else {
+        return (false, false);
+    };
+    let anchor_invalidated = registry.is_rect_dirty(target_id) && target.anchor_invalidated;
+    (target.rect_valid && !anchor_invalidated, anchor_invalidated)
+}
+
+fn frame_rect_status(
+    registry: &WidgetRegistry,
+    frame: &crate::widget::Frame,
+    id: u64,
+    cache: &LayoutCache,
+) -> (bool, bool) {
+    if is_root_screen_frame(frame, id) {
+        return (true, false);
+    }
+    let has_layout_anchor = frame_has_layout_anchor(registry, frame, id)
+        || layout_slider_thumb::has_sized_slider_thumb_binding(registry, frame);
+    if !has_layout_anchor {
+        return (false, false);
+    }
+
+    let (has_geometry_source, targets_valid, anchor_invalidated) =
+        read_frame_anchor_target_status(registry, frame, cache);
+    let has_position = !has_single_anchor_without_size(registry, frame);
+    let rect_valid = has_geometry_source && targets_valid && has_position;
+    (rect_valid, anchor_invalidated)
+}
+
+fn read_frame_anchor_target_status(
+    registry: &WidgetRegistry,
+    frame: &crate::widget::Frame,
+    cache: &LayoutCache,
+) -> (bool, bool, bool) {
+    let mut has_geometry_source = false;
+    let mut targets_valid = true;
+    let mut anchor_invalidated = false;
+    if frame.anchors.is_empty() {
+        if let Some(parent_id) = frame.parent_id {
+            has_geometry_source = true;
+            (targets_valid, anchor_invalidated) =
+                cached_target_rect_status(registry, parent_id, cache);
+        }
+    } else {
+        for anchor in &frame.anchors {
+            has_geometry_source = true;
+            let (target_valid, target_invalidated) =
+                frame_anchor_target_rect_status(registry, frame, anchor, cache);
+            targets_valid &= target_valid;
+            anchor_invalidated |= target_invalidated;
+        }
+    }
+    (has_geometry_source, targets_valid, anchor_invalidated)
+}
+
+fn frame_anchor_target_rect_status(
+    registry: &WidgetRegistry,
+    frame: &crate::widget::Frame,
+    anchor: &Anchor,
+    cache: &LayoutCache,
+) -> (bool, bool) {
+    if anchor.relative_to_id.is_none() && anchor.relative_to.is_some() {
+        return (false, false);
+    }
+    let target_id = anchor
+        .relative_to_id
+        .map(|target_id| target_id as u64)
+        .or(frame.parent_id);
+    let Some(target_id) = target_id else {
+        return (true, false);
+    };
+    cached_target_rect_status(registry, target_id, cache)
+}
+
+fn has_single_anchor_without_size(registry: &WidgetRegistry, frame: &crate::widget::Frame) -> bool {
+    // R88az z3 verifies an ordinary zero-size Frame, not a FontString.
+    // INFERRED (R88h108, exact Retail 70783 TextureAndText widget with empty
+    // text): an anchored FontString has coincident edges when its text
+    // extent is zero. The native empty-text geometry result remains unknown.
+    let text_extent = registry.retail_clamp && frame.widget_type == WidgetType::FontString;
+    !text_extent && frame.anchors.len() == 1 && frame.width == 0.0 && frame.height == 0.0
+}
+
+fn cache_layout_result(
+    cache: &mut LayoutCache,
+    id: u64,
+    result: CachedFrameLayout,
+) -> CachedFrameLayout {
+    cache.insert(id, result);
+    result
+}
+
+fn is_root_screen_frame(frame: &crate::widget::Frame, id: u64) -> bool {
+    frame.name.as_deref() == Some("UIParent") || (frame.parent_id.is_none() && id == 1)
+}
+
+fn full_screen_rect(screen_width: f32, screen_height: f32) -> LayoutRect {
+    LayoutRect {
+        x: 0.0,
+        y: 0.0,
+        width: screen_width,
+        height: screen_height,
+    }
+}
+
+fn resolve_parent_rect(
+    registry: &WidgetRegistry,
+    frame: &crate::widget::Frame,
+    screen_width: f32,
+    screen_height: f32,
+    cache: &mut LayoutCache,
+) -> LayoutRect {
+    frame
+        .parent_id
+        .map(|parent_id| {
+            compute_frame_rect_cached(registry, parent_id, screen_width, screen_height, cache).rect
+        })
+        .unwrap_or_else(|| full_screen_rect(screen_width, screen_height))
+}
+
+fn resolve_frame_layout_rect(
+    registry: &WidgetRegistry,
+    frame: &crate::widget::Frame,
+    parent_rect: LayoutRect,
+    scale: f32,
+    screen_width: f32,
+    screen_height: f32,
+    cache: &mut LayoutCache,
+) -> LayoutRect {
+    if frame.anchors.is_empty() {
+        return anchorless_rect(registry, frame, parent_rect, scale);
+    }
+    if frame.anchors.len() >= 2 {
+        let edges = resolve_multi_anchor_edges(
+            registry,
+            frame,
+            parent_rect,
+            screen_width,
+            screen_height,
+            cache,
+        );
+        return compute_rect_from_edges(registry, edges, frame, parent_rect, scale);
+    }
+    resolve_single_anchor(
+        registry,
+        frame,
+        parent_rect,
+        scale,
+        screen_width,
+        screen_height,
+        cache,
+    )
+}
+
+fn anchorless_rect(
+    registry: &WidgetRegistry,
+    frame: &crate::widget::Frame,
+    parent_rect: LayoutRect,
+    scale: f32,
+) -> LayoutRect {
+    if let Some(rect) = layout_slider_thumb::slider_thumb_rect(registry, frame, parent_rect) {
+        return rect;
+    }
+    let width = registry.round_layout_dimension(frame, frame.width) * scale;
+    let height = registry.round_layout_dimension(frame, intrinsic_layout_height(frame)) * scale;
+    if width == 0.0 && height == 0.0 && is_statusbar_bar_child(registry, frame) {
+        return parent_rect;
+    }
+    LayoutRect {
+        x: parent_rect.x,
+        y: parent_rect.y,
+        width,
+        height,
+    }
+}
+
+fn is_statusbar_bar_child(registry: &WidgetRegistry, frame: &crate::widget::Frame) -> bool {
+    let Some(parent_id) = frame.parent_id else {
+        return false;
+    };
+    let Some(parent) = registry.get(parent_id) else {
+        return false;
+    };
+    parent.statusbar_bar_id == Some(frame.id)
+}
+
+fn apply_frame_layout_adjustments(
+    mut rect: LayoutRect,
+    registry: &WidgetRegistry,
+    frame: &crate::widget::Frame,
+    scale: f32,
+    screen_width: f32,
+    screen_height: f32,
+    cache: &mut LayoutCache,
+) -> LayoutRect {
+    rect.x += frame.anim_offset_x;
+    rect.y += frame.anim_offset_y;
+    if let Some(line_rect) =
+        resolve_line_frame_rect(frame, registry, scale, screen_width, screen_height, cache)
+    {
+        return line_rect;
+    }
+    rect
+}
+
+fn maybe_clamp_frame_rect(
+    registry: &WidgetRegistry,
+    frame: &crate::widget::Frame,
+    rect: &mut LayoutRect,
+    screen_width: f32,
+    screen_height: f32,
+) {
+    if frame.effective_screen_clamp(registry.retail_clamp) && rect.width > 0.0 && rect.height > 0.0
+    {
+        clamp_rect_to_screen(
+            registry.retail_clamp,
+            rect,
+            screen_width,
+            screen_height,
+            frame.clamp_rect_insets,
+            frame.effective_scale,
+        );
+    }
+}
+
+pub fn compute_frame_rect(
+    registry: &WidgetRegistry,
+    id: u64,
+    screen_width: f32,
+    screen_height: f32,
+) -> LayoutRect {
+    let mut cache = LayoutCache::default();
+    compute_frame_rect_cached(registry, id, screen_width, screen_height, &mut cache).rect
+}
+
+fn clamp_rect_to_screen(
+    retail: bool,
+    rect: &mut LayoutRect,
+    screen_w: f32,
+    screen_h: f32,
+    (left, right, top, bottom): (f32, f32, f32, f32),
+    effective_scale: f32,
+) {
+    use crate::widget::clamp_geometry::retail_inset_to_public;
+
+    let [left, right, top, bottom] =
+        [left, right, top, bottom].map(|v| if retail { retail_inset_to_public(v) } else { v });
+    let left_edge = -left * effective_scale;
+    let right_edge = screen_w - right * effective_scale;
+    let top_edge = top * effective_scale;
+    let bottom_edge = screen_h + bottom * effective_scale;
+
+    if retail {
+        retail_clamp_rect(rect, left_edge, right_edge, top_edge, bottom_edge);
+    } else {
+        legacy_clamp_horizontal(rect, screen_w, left_edge, right_edge);
+        legacy_clamp_vertical(rect, screen_h, top_edge, bottom_edge);
+    }
+}
+
+fn retail_clamp_rect(rect: &mut LayoutRect, left: f32, right: f32, top: f32, bottom: f32) {
+    // Y grows downward, so the native bottom correction moves y up
+    // and the top correction moves y down.
+    if rect.x < left {
+        rect.x = left;
+    }
+    if rect.y + rect.height > bottom {
+        rect.y = bottom - rect.height;
+    }
+    if rect.x + rect.width > right {
+        rect.x = right - rect.width;
+    }
+    if rect.y < top {
+        rect.y = top;
+    }
+}
+
+fn legacy_clamp_horizontal(rect: &mut LayoutRect, width: f32, left: f32, right: f32) {
+    if rect.width >= width {
+        rect.x = 0.0;
+    } else {
+        if rect.x < left {
+            rect.x = left;
+        }
+        if rect.x + rect.width > right {
+            rect.x = right - rect.width;
+        }
+    }
+}
+
+fn legacy_clamp_vertical(rect: &mut LayoutRect, height: f32, top: f32, bottom: f32) {
+    if rect.height >= height {
+        rect.y = 0.0;
+    } else {
+        // Native checks the bottom boundary before the top boundary.
+        if rect.y + rect.height > bottom {
+            rect.y = bottom - rect.height;
+        }
+        if rect.y < top {
+            rect.y = top;
+        }
+    }
+}
+
+pub fn anchor_position(point: AnchorPoint, x: f32, y: f32, w: f32, h: f32) -> (f32, f32) {
+    match point {
+        AnchorPoint::TopLeft => (x, y),
+        AnchorPoint::Top => (x + w / 2.0, y),
+        AnchorPoint::TopRight => (x + w, y),
+        AnchorPoint::Left => (x, y + h / 2.0),
+        AnchorPoint::Center => (x + w / 2.0, y + h / 2.0),
+        AnchorPoint::Right => (x + w, y + h / 2.0),
+        AnchorPoint::BottomLeft => (x, y + h),
+        AnchorPoint::Bottom => (x + w / 2.0, y + h),
+        AnchorPoint::BottomRight => (x + w, y + h),
+    }
+}
+
+pub fn frame_position_from_anchor(
+    point: AnchorPoint,
+    anchor_x: f32,
+    anchor_y: f32,
+    w: f32,
+    h: f32,
+) -> (f32, f32) {
+    match point {
+        AnchorPoint::TopLeft => (anchor_x, anchor_y),
+        AnchorPoint::Top => (anchor_x - w / 2.0, anchor_y),
+        AnchorPoint::TopRight => (anchor_x - w, anchor_y),
+        AnchorPoint::Left => (anchor_x, anchor_y - h / 2.0),
+        AnchorPoint::Center => (anchor_x - w / 2.0, anchor_y - h / 2.0),
+        AnchorPoint::Right => (anchor_x - w, anchor_y - h / 2.0),
+        AnchorPoint::BottomLeft => (anchor_x, anchor_y - h),
+        AnchorPoint::Bottom => (anchor_x - w / 2.0, anchor_y - h),
+        AnchorPoint::BottomRight => (anchor_x - w, anchor_y - h),
+    }
+}
+
+pub(crate) fn measure_font_string(
+    f: &mut crate::widget::Frame,
+    measurer: &dyn crate::TextMeasurer,
+) {
+    let wrap = f.text_width_is_constrained() && f.width > 0.;
+    let measured = measurer.measure(&crate::TextMeasureRequest {
+        text: f.text.as_deref().unwrap_or_default(),
+        font_key: f.font.as_deref().unwrap_or_default(),
+        font_height: f.font_size,
+        max_width: wrap.then_some(f.width),
+        word_wrap: f.word_wrap && wrap,
+    });
+    if !wrap {
+        f.width = measured.width;
+        f.width_is_text_auto = true;
+    }
+    if f.height <= 0. || f.height_is_text_auto {
+        f.height = measured.height;
+        f.height_is_text_auto = true;
+    }
 }
 
 pub fn char_to_byte_index(s: &str, char_pos: usize) -> usize {

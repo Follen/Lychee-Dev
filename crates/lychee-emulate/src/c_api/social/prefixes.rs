@@ -45,6 +45,7 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
         "C_ChatInfo",
         &[
             ("RegisterAddonMessagePrefix", register_prefix),
+            ("SendAddonMessage", send_message),
             ("IsAddonMessagePrefixRegistered", is_prefix_registered),
             ("GetRegisteredAddonMessagePrefixes", get_registered_prefixes),
         ],
@@ -100,5 +101,33 @@ fn get_registered_prefixes(state: &mut LuaState) -> LuaResult<u32> {
         let prefix = Val::Str(state.gc.intern_string(prefix));
         table_set_num(state, table, (index + 1) as f64, prefix);
     }
+    Ok(1)
+}
+
+fn send_message(state: &mut LuaState) -> LuaResult<u32> {
+    let prefix = read_prefix(state)?;
+    let args = [1, 2, 3].map(|i| stack_val(state, i));
+    if !matches!(args, [Val::Str(_), Val::Str(_), Val::Str(_)]) {
+        return Err(runtime_error("expected prefix, message and channel"));
+    }
+    if borrow_state(state)?
+        .addon_message_prefixes
+        .prefixes
+        .contains(&prefix)
+    {
+        let sender = borrow_state(state)?
+            .world
+            .units
+            .get("player")
+            .map(|u| u.name.clone())
+            .unwrap_or_default();
+        let sender = crate::lua_api::methods::create_string(state, &sender);
+        crate::lua_api::frame::event(
+            state,
+            "CHAT_MSG_ADDON",
+            &[args[0], args[1], args[2], sender],
+        )?;
+    }
+    state.push(Val::Num(0.));
     Ok(1)
 }

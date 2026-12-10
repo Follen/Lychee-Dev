@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub struct StubApiRegistry {
-    rules: BTreeMap<String, Vec<ApiStubRule>>,
+    pub(crate) rules: BTreeMap<String, Vec<ApiStubRule>>,
     pub last_provenance: Option<DataProvenance>,
 }
 impl StubApiRegistry {

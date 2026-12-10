@@ -233,6 +233,27 @@ pub(crate) fn event(state: &mut LuaState, name: &str, args: &[Val]) -> LuaResult
     };
     {
         let mut s = sim_mut(state)?;
+        let seq = s.event_trace.len() as u64 + 1;
+        let time_us = s.clock.now_us;
+        s.event_trace.push(crate::EventRecord {
+            seq,
+            time_us,
+            event: name.into(),
+            args: args
+                .iter()
+                .map(|v| match *v {
+                    _ if lychee_lua_vm::table_security::is_secret_value(state, *v) => {
+                        "<secret>".into()
+                    }
+                    Val::Str(_) => val_to_string(state, *v).unwrap_or_default(),
+                    Val::Num(n) => n.to_string(),
+                    Val::Bool(b) => b.to_string(),
+                    Val::Table(_) => super::encoding::lua_value_to_json(state, *v)
+                        .map_or_else(|| "<table>".into(), |v| v.to_string()),
+                    _ => "nil".into(),
+                })
+                .collect(),
+        });
         match name {
             "PET_BATTLE_OPENING_START" | "PET_BATTLE_OPENING_DONE" => s.pet_battle = true,
             "MERCHANT_SHOW" => s.gameplay.inventory.merchant_open = true,
@@ -396,8 +417,7 @@ fn rect(state: &mut LuaState) -> LuaResult<u32> {
     native::secret_origin::require_geometry_readable(state, index)?;
     let sim = sim(state)?;
     let viewport = sim.viewport;
-    let r =
-        crate::layout_v2::compute_frame_rect(&sim.widgets, index, viewport.width, viewport.height);
+    let r = crate::layout::compute_frame_rect(&sim.widgets, index, viewport.width, viewport.height);
     let scale = if matches!(stack_val(state, 2), Val::Bool(true)) {
         1.0
     } else {

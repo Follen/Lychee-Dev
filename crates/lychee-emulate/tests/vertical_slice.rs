@@ -50,11 +50,7 @@ fn real_lychee_dev_addon_boots_isolates_admin_and_opens_events_page() {
     );
 
     // Click the real "事件" navigation tab using its computed screen rect center.
-    let tab_id: u64 = session
-        .eval_addon_lua("LycheeToolkitWindow.pageTabs.events.__lychee_id")
-        .unwrap()
-        .parse()
-        .expect("tab frame id");
+    let tab_id = session.frame_by_lua_expression("LycheeToolkitWindow.pageTabs.events").unwrap().frame_id;
     let tab_summary = session
         .frame_by_id_or_name(&tab_id.to_string())
         .expect("events tab summary");
@@ -88,11 +84,7 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
     session.step_frames(12).unwrap();
 
     // --- Gate 2: EditBox focus, IME preedit -> commit, backspace, ASCII filter, Enter ---
-    let edit_id: u64 = session
-        .eval_addon_lua("LycheeDevInternal.Workbench.GetPage('events').inputPanel.editBox.__lychee_id")
-        .unwrap()
-        .parse()
-        .expect("editBox id");
+    let edit_id = session.frame_by_lua_expression("LycheeDevInternal.Workbench.GetPage('events').inputPanel.editBox").unwrap().frame_id;
     let edit_rect = session
         .frame_by_id_or_name(&edit_id.to_string())
         .expect("editBox summary")
@@ -181,11 +173,7 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
     );
 
     // --- Gate 1: Button click via real hit-testing ---
-    let btn_id: u64 = session
-        .eval_addon_lua("LycheeDevInternal.Workbench.GetPage('events').monitorButton.__lychee_id")
-        .unwrap()
-        .parse()
-        .expect("monitorButton id");
+    let btn_id = session.frame_by_lua_expression("LycheeDevInternal.Workbench.GetPage('events').monitorButton").unwrap().frame_id;
     let btn_rect = session
         .frame_by_id_or_name(&btn_id.to_string())
         .expect("monitorButton summary")
@@ -824,6 +812,7 @@ fn api_stubs_server_event_flow_and_isolation() {
         "nil"
     );
 
+    session.eval_addon_lua("ORIGINAL_HISTORY = C_MythicPlus.GetRunHistory").unwrap();
     // 3. Sequential returns advance deterministically and clamp on the last entry.
     session
         .apply_actions(&[AdminAction::StubApi {
@@ -850,7 +839,7 @@ fn api_stubs_server_event_flow_and_isolation() {
     assert_eq!(session.eval_addon_lua("type(A_Admin)").unwrap(), "nil");
     assert_eq!(session.eval_addon_lua("type(stubEntries)").unwrap(), "nil");
 
-    // 5. ClearApiStub restores original function and cleans up synthetic namespace.
+    // Clear restores the native function and removes a namespace created solely for a stub.
     session
         .apply_actions(&[AdminAction::ClearApiStub {
             api: Some("C_AuctionHouse.GetBrowseResults".to_owned()),
@@ -867,7 +856,7 @@ fn api_stubs_server_event_flow_and_isolation() {
         session.eval_addon_lua("C_Item.GetItemInfo(19019)").unwrap(),
         "nil"
     );
-    assert_eq!(session.eval_addon_lua("type(C_MythicPlus)").unwrap(), "nil");
+    assert_eq!(session.eval_addon_lua("C_MythicPlus.GetRunHistory == ORIGINAL_HISTORY").unwrap(), "true");
 
     // 6. Invalid API path rejected cleanly.
     let bad = session.apply_actions(&[AdminAction::StubApi {
@@ -941,7 +930,7 @@ fn expanded_c_apis_data_provider_and_catalog_tracking() {
     )
     .unwrap();
 
-    // Install Blizzard catalog overlay (enums, constants, and unimplemented C_QuestLog method).
+    // The catalog describes both native methods and gaps; only native methods are callable.
     let mut overlay = ApiCatalogOverlay::default();
     overlay.enums.insert(
         "QuestTag".to_owned(),
@@ -953,7 +942,7 @@ fn expanded_c_apis_data_provider_and_catalog_tracking() {
     );
     overlay.namespaces.insert(
         "C_QuestLog".to_owned(),
-        vec!["GetNumQuestLogEntries".to_owned()],
+        vec!["GetNumQuestLogEntries".to_owned(), "MissingDocumentedQuery".to_owned()],
     );
     session.install_api_catalog(Arc::new(overlay)).unwrap();
 
@@ -975,14 +964,14 @@ fn expanded_c_apis_data_provider_and_catalog_tracking() {
         local b64 = C_EncodingUtil.EncodeBase64("LycheeDev!")
         assert(C_EncodingUtil.DecodeBase64(b64) == "LycheeDev!", "Base64 roundtrip failed")
 
-        assert(C_StringUtil.StripHyperlinks("|cffff0000|Hspell:133|h[Fireball]|h|r") == "[Fireball]")
+        assert(C_StringUtil.StripHyperlinks("|cffff0000|Hspell:133|h[Fireball]|h|r", false, true) == "[Fireball]")
         assert(C_Spell.GetSpellName(133) == "Fireball")
         assert(C_Spell.DoesSpellExist(133) == true)
         assert(GetSpellInfo(133) == "Fireball")
 
-        assert(C_ChatInfo.RegisterAddonMessagePrefix("LYCHEE") == true)
+        assert(C_ChatInfo.RegisterAddonMessagePrefix("LYCHEE") == 0)
         assert(C_ChatInfo.IsAddonMessagePrefixRegistered("LYCHEE") == true)
-        assert(C_ChatInfo.SendAddonMessage("LYCHEE", "ping", "PARTY") == true)
+        assert(C_ChatInfo.SendAddonMessage("LYCHEE", "ping", "PARTY") == 0)
 
         assert(bit.band(0x0F, 0x36) == 6)
         assert(bit.lshift(1, 4) == 16)
@@ -991,9 +980,10 @@ fn expanded_c_apis_data_provider_and_catalog_tracking() {
         assert(Constants.CharCustomizationConsts.CHAR_CUSTOMIZE_CUSTOM_DISPLAY_OPTION_FIRST == 5)
         assert(TableUtil.Contains({ 3, 5, 7 }, 5) == true)
 
-        -- Calling a documented but unimplemented catalog method logs into coverage without crashing
+        -- The native quest log is empty and documented gaps remain observable.
         local q = C_QuestLog.GetNumQuestLogEntries()
-        assert(q == nil)
+        assert(q == 0)
+        assert(C_QuestLog.MissingDocumentedQuery == nil)
         -- Non-catalog methods stay nil so feature detection works
         assert(C_QuestLog.NonExistentFutureApi == nil)
         return "OK"
@@ -1005,10 +995,10 @@ fn expanded_c_apis_data_provider_and_catalog_tracking() {
 
     let cov = session.coverage();
     assert!(
-        cov.unsupported_apis
-            .contains(&"C_QuestLog.GetNumQuestLogEntries".to_owned()),
-        "expected C_QuestLog.GetNumQuestLogEntries in coverage.unsupported_apis, got {:?}",
-        cov.unsupported_apis
+        cov.documented_api_gaps
+            .contains(&"C_QuestLog.MissingDocumentedQuery".to_owned()),
+        "expected C_QuestLog.MissingDocumentedQuery in coverage.documented_api_gaps, got {:?}",
+        cov.documented_api_gaps
     );
 }
 

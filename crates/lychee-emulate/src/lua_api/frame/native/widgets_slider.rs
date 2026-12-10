@@ -121,7 +121,7 @@ pub(super) fn shared_get_min_max_values(state: &mut LuaState) -> LuaResult<u32> 
 }
 
 pub(super) fn scroll_viewport_size(sim: &crate::lua_api::SimState, id: u64) -> (f32, f32) {
-    let rect = crate::layout_v2::compute_frame_rect(
+    let rect = crate::layout::compute_frame_rect(
         &sim.widgets,
         id,
         sim.viewport.width,

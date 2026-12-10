@@ -43,12 +43,15 @@ pub struct SimState {
     pub widgets: WidgetRegistry,
     pub templates: XmlTemplateStore,
     pub world: WorldState,
+    pub(crate) pending_timers: bool,
     pub clock: ManualClock,
     pub cvars: CVarStorage,
     pub saved_variables: SavedVariables,
     pub stubs: stub_api::StubApiRegistry,
     pub events: EventQueue,
     pub scripts: ScriptRegistry,
+    pub event_trace: Vec<crate::EventRecord>,
+    pub prints: Vec<String>,
     pub lua_errors: Vec<String>,
     pub coverage: CoverageSummary,
     pub source: Arc<dyn SourceLayer>,
@@ -111,9 +114,9 @@ impl SimState {
         if let Some(f) = self.widgets.get_mut(id)
             && f.widget_type == crate::widget::WidgetType::FontString
         {
-            crate::layout_v2::measure_font_string(f, self.text_measurer.as_ref());
+            crate::layout::measure_font_string(f, self.text_measurer.as_ref());
         }
-        let layout = crate::layout_v2::compute_frame_rect_cached(
+        let layout = crate::layout::compute_frame_rect_cached(
             &self.widgets,
             id,
             self.viewport.width,
@@ -171,6 +174,7 @@ impl SimState {
             widgets,
             templates,
             world,
+            pending_timers: false,
             clock: ManualClock::new(),
             cvars,
             saved_variables: Default::default(),
@@ -178,6 +182,8 @@ impl SimState {
             events: EventQueue::new(),
             scripts: ScriptRegistry::new(),
             attribute_owners: Default::default(),
+            prints: Vec::new(),
+            event_trace: Vec::new(),
             lua_errors: Vec::new(),
             coverage: Default::default(),
             source,
