@@ -1874,3 +1874,460 @@ fn swing_range_tracks_the_selected_forever_target() -> LuaResult<()> {
     }
     env.exec("assert(C_SwingTimer.IsTargetWithinSwingRange(1));assert(not pcall(C_SwingTimer.IsTargetWithinSwingRange,4))")
 }
+#[test]
+fn upstream_namespace_behavior_matches_six_products() -> LuaResult<()> {
+    const RETAIL: &[&str] = &["retail"];
+    const FOREVER: &[&str] = &["forever"];
+    const MISTS: &[&str] = &["classic"];
+    const MODERN: &[&str] = &["retail", "forever"];
+    const ALL: &[&str] = &[
+        "retail",
+        "forever",
+        "classic",
+        "titan",
+        "anniversary",
+        "classic-era",
+    ];
+    const NO_WRATH: &[&str] = &["retail", "forever", "classic", "anniversary", "classic-era"];
+    const LEGACY: &[&str] = &["forever", "classic", "titan", "anniversary", "classic-era"];
+    const BARBER: &[&str] = &["retail", "forever", "classic", "titan"];
+    const MARKET: &[&str] = &["retail", "forever", "classic"];
+    let cases = [
+        (
+            "C_AccountInfo",
+            MODERN,
+            "assert(api.GetIDFromBattleNetAccountGUID('BNetAccount-1-2A')==42)",
+        ),
+        ("C_AccountStore", ALL, "assert(api.BeginPurchase(24))"),
+        (
+            "C_AchievementTelemetry",
+            NO_WRATH,
+            "api.LinkAchievementInClub(19)",
+        ),
+        (
+            "C_AlliedRaces",
+            MODERN,
+            "assert(api.GetRaceInfoByID(44).maleName=='Explorer' and api.GetRaceInfoByID(999)==nil)",
+        ),
+        (
+            "C_AnimaDiversion",
+            MODERN,
+            "assert(api.GetTextureKit()=='anima')",
+        ),
+        (
+            "C_ArdenwealdGardening",
+            MODERN,
+            "assert(api.GetGardenData().ready==2)",
+        ),
+        (
+            "C_ArrowCalloutManager",
+            MODERN,
+            "assert(api.ShowCallout({calloutID=7}) and api.IsCalloutActive(7)); api.HideCallout(7); assert(not api.IsCalloutActive(7))",
+        ),
+        ("C_ArtifactRelicForgeUI", MODERN, "assert(api.IsAtForge())"),
+        (
+            "C_AzeriteEmpoweredItem",
+            MODERN,
+            "assert(api.GetAzeriteEmpoweredItemRespecCost()==123)",
+        ),
+        (
+            "C_AzeriteEssence",
+            MODERN,
+            "api.SetPendingActivationEssence(6); assert(api.GetPendingActivationEssence()==6)",
+        ),
+        (
+            "C_BarberShop",
+            BARBER,
+            "api.SetCameraZoomLevel(2); api.ZoomCamera(1); assert(api.GetCurrentCameraZoom()==3)",
+        ),
+        ("C_BlackMarket", MARKET, "assert(api.IsViewOnly())"),
+        ("C_BlizzCon2026", FOREVER, "assert(api.IsActive())"),
+        (
+            "C_Browser",
+            MODERN,
+            "assert(select('#',api.CloseFullscreenBrowser())==0)",
+        ),
+        (
+            "C_CinematicList",
+            RETAIL,
+            "assert(api.GetUICinematicList()[1].title=='Homecoming')",
+        ),
+        (
+            "C_CombatLogInternal",
+            FOREVER,
+            "assert(api.GetCurrentEventInfo()=='record')",
+        ),
+        (
+            "C_ConfigurationWarnings",
+            NO_WRATH,
+            "assert(api.GetConfigurationWarnings()[1]==4); api.SetConfigurationWarningSeen(4); assert(api.GetConfigurationWarningSeen(4) and #api.GetConfigurationWarnings()==0)",
+        ),
+        ("C_CovenantPreview", MODERN, "api.CloseFromUI()"),
+        ("C_Debug", LEGACY, "api.PrintToDebugWindow('diagnostic')"),
+        (
+            "C_DistrictUtils",
+            FOREVER,
+            "assert(api.GetAvailableSuperDistricts()[1].displayName=='West')",
+        ),
+        ("C_EncounterEvents", MODERN, "assert(api.HasEventInfo(12))"),
+        (
+            "C_EncounterWarnings",
+            MODERN,
+            "api.SetWarningsShown(true); assert(api.GetWarningsShown())",
+        ),
+        (
+            "C_EventToastManager",
+            MODERN,
+            "assert(api.GetNextToastToDisplay().title=='Toast'); api.RemoveCurrentToast(); assert(api.GetNextToastToDisplay()==nil)",
+        ),
+        (
+            "C_Flyout",
+            FOREVER,
+            "assert(api.GetNumFlyouts()==1 and api.GetFlyoutID(1)==9)",
+        ),
+        (
+            "C_GenericWidgetDisplay",
+            MODERN,
+            "api.Acknowledge(); api.Close()",
+        ),
+        (
+            "C_Guild",
+            ALL,
+            "assert(api.IsInGuild() and api.GetGuildInfo('player')=='Explorers')",
+        ),
+        (
+            "C_HeirloomInfo",
+            MODERN,
+            "api.SetAllCollectionFilters(false); assert(not api.AreAllCollectionFiltersChecked()); api.SetDefaultFilters(); assert(api.AreAllCollectionFiltersChecked())",
+        ),
+        (
+            "C_HouseExterior",
+            MODERN,
+            "api.SetExteriorDecorHidden(true); assert(api.IsExteriorDecorHidden())",
+        ),
+        (
+            "C_HousingBlueprint",
+            MODERN,
+            "local code=api.ExportBlueprint('42'); assert(api.IsShareCodeValid(code))",
+        ),
+        (
+            "C_HousingCustomizeMode",
+            MODERN,
+            "assert(api.IsHouseExteriorDoorHovered())",
+        ),
+        (
+            "C_HousingExpertMode",
+            MODERN,
+            "api.SetPrecisionSubmode(2); assert(api.GetPrecisionSubmode()==2)",
+        ),
+        (
+            "C_HousingInspectMode",
+            MODERN,
+            "api.EnterInspectMode(); assert(api.IsInInspectMode()); api.ExitInspectMode(); assert(not api.IsInInspectMode())",
+        ),
+        (
+            "C_HousingNeighborhood",
+            MODERN,
+            "assert(api.GetNeighborhoodName()=='West')",
+        ),
+        ("C_InstanceLeaver", MODERN, "assert(api.IsPlayerLeaver())"),
+        (
+            "C_ItemInteraction",
+            MODERN,
+            "assert(api.GetItemInteractionSpellId()==123)",
+        ),
+        (
+            "C_LegendaryCrafting",
+            MODERN,
+            "assert(api.GetRuneforgeModifiers()[1]==9)",
+        ),
+        ("C_LevelLink", MODERN, "assert(api.IsSpellLocked(123))"),
+        (
+            "C_LimitedInput",
+            MODERN,
+            "assert(api.LimitedInputAllowed(1) and not api.LimitedInputAllowed(2))",
+        ),
+        (
+            "C_Login",
+            ALL,
+            "assert(api.IsLoginReady()); local value=api.GetState(); assert(value==7 or value.auroraState==7)",
+        ),
+        ("C_LootFrame", FOREVER, "api.TryAutoLoot()"),
+        (
+            "C_LoreText",
+            MODERN,
+            "local f=CreateFrame('Frame'); local seen; f:RegisterEvent('LORE_TEXT_UPDATED_CAMPAIGN'); f:SetScript('OnEvent',function(_,_,id,rows) seen=id==21 and #rows==0 end); api.RequestLoreTextForCampaignID(21); assert(seen)",
+        ),
+        (
+            "C_MacOptions",
+            NO_WRATH,
+            "api.SetOSShortcutsDisabled(true); assert(api.AreOSShortcutsDisabled())",
+        ),
+        (
+            "C_NameUtil",
+            FOREVER,
+            "assert(api.ReplaceSurnameSeparatorWithLinkSeparator('A B C')=='A-B C')",
+        ),
+        (
+            "C_NeighborhoodInitiative",
+            MODERN,
+            "api.AddTrackedInitiativeTask(27); assert(api.GetTrackedInitiativeTasks().trackedIDs[1]==27)",
+        ),
+        (
+            "C_PerksProgram",
+            MODERN,
+            "assert(api.GetCurrencyAmount()==123)",
+        ),
+        (
+            "C_QuestChoice",
+            MISTS,
+            "assert(api.GetQuestChoiceInfo()==9); api.CloseQuestChoice(); assert(api.GetQuestChoiceInfo()==nil)",
+        ),
+        (
+            "C_QuestHub",
+            MODERN,
+            "assert(api.IsQuestCurrentlyRelatedToHub(21,7))",
+        ),
+        (
+            "C_RealmList",
+            FOREVER,
+            "assert(api.ShouldShowRealmsAsCheatButton())",
+        ),
+        (
+            "C_Reincarnation",
+            FOREVER,
+            "api.StartReincarnation('Player-9','Li','Mage',8); assert(api.IsReincarnating() and select(4,api.GetReincarnatingCharacter())==8)",
+        ),
+        (
+            "C_RemixArtifactUI",
+            MODERN,
+            "assert(api.GetCurrArtifactItemID()==76); api.ClearRemixArtifactItem(); assert(api.GetCurrArtifactItemID()==nil)",
+        ),
+        (
+            "C_ReportSystem",
+            ALL,
+            "local token=api.InitiateReportPlayer('chat'); assert(token==1); api.SendReportPlayer(token,'example')",
+        ),
+        (
+            "C_ScrappingMachineUI",
+            MODERN,
+            "assert(api.GetScrapSpellID()==345)",
+        ),
+        (
+            "C_SocialContractGlue",
+            NO_WRATH,
+            "api.TryUpdateSocialContract()",
+        ),
+        ("C_SpectatingUI", MODERN, "assert(api.IsSpectating())"),
+        (
+            "C_SpellDiminish",
+            MODERN,
+            "assert(api.IsSystemSupported()==retail)",
+        ),
+        (
+            "C_TalkingHead",
+            RETAIL,
+            "api.SetConversationsDeferred(true); assert(api.GetConversationsDeferred())",
+        ),
+        (
+            "C_TimerunningUI",
+            FOREVER,
+            "assert(api.GetActiveTimerunningSeasonID()==7)",
+        ),
+        ("C_TradeInfo", ALL, "api.SetTradeMoney(47)"),
+        (
+            "C_Trainer",
+            FOREVER,
+            "api.SetCategorizeTrainerUI(true); assert(api.GetCategorizeTrainerUI())",
+        ),
+        (
+            "C_Trophy",
+            RETAIL,
+            "assert(api.MonumentGetSelectedTrophyID()==42)",
+        ),
+        (
+            "C_WarbandScene",
+            MODERN,
+            "local id=api.GetRandomEntryID(); assert(api.HasWarbandScene(id) and api.GetWarbandSceneEntry(id).name=='Random Campsite')",
+        ),
+        (
+            "C_Weather",
+            MODERN,
+            "assert(api.GetCurrentWeather().intensity==0.75)",
+        ),
+        (
+            "C_WowTokenUI",
+            FOREVER,
+            "assert(api.ShouldDisplayInAuctionHouse())",
+        ),
+    ];
+    for (channel, interface) in [
+        ("retail", 120107),
+        ("forever", 16001),
+        ("classic", 50504),
+        ("titan", 30403),
+        ("anniversary", 20505),
+        ("classic-era", 11508),
+    ] {
+        let profile = RuntimeProfile::from_channel_alias(
+            channel,
+            "",
+            0,
+            interface,
+            "enUS",
+            AlignmentLevel::InterfaceOnly,
+        )
+        .unwrap();
+        let mut env = WowLuaEnv::new(SimState::new(
+            profile,
+            Arc::new(Files::default()),
+            Arc::new(NullDataProvider),
+            Rc::new(FallbackTextMeasurer),
+            Arc::new(FallbackIntlProvider),
+        )?)?;
+        {
+            let mut state = env.state.borrow_mut();
+            state.bags.insert(0, vec![None]);
+            let g = &mut state.gameplay;
+            g.account_store_begin_purchase_succeeds = true;
+            g.allied_races.entry(44).or_default().male_name = "Explorer".into();
+            g.ui_cinematics.resize_with(1, Default::default);
+            g.ui_cinematics[0].title = Some("Homecoming".into());
+            g.configuration_warnings.resize_with(1, Default::default);
+            g.configuration_warnings[0].warning = 4;
+            g.remix_selection = serde_json::from_value(serde_json::json!({
+                "item": {"itemId":76,"artifactAppearanceId":1,"appearanceModId":2,"altOnTop":false},
+                "treeId":3,"specIndex":1,
+                "art":{"textureKit":"kit","titleName":"theme","uiModelSceneID":5,"spellVisualKitID":6}
+            })).unwrap();
+            g.anima_diversion.texture_kit = "anima".into();
+            g.gardenweald.ready = 2;
+            g.relic_forge_at_forge = true;
+            g.azerite_empowered.respec_cost = 123;
+            g.black_market.interaction_open = true;
+            g.black_market.view_only = true;
+            g.blizzcon.active = true;
+            g.combat_log.entries.push(vec!["record".into()]);
+            g.combat_log.current = Some(0);
+            g.active_player_interactions.insert(46);
+            g.available_super_district_ids.push(9);
+            g.super_district_info_by_id
+                .entry(9)
+                .or_default()
+                .display_name = "West".into();
+            g.encounter_events.entry(12).or_default();
+            g.event_toasts
+                .queue
+                .push_back(serde_json::json!({"title":"Toast"}));
+            g.spell_flyout_order.push(9);
+            g.generic_widget_display.active = Some(4);
+            g.guild.name = Some("Explorers".into());
+            g.housing.exterior_door_hovered = true;
+            g.housing.location.current_neighborhood_name = "West".into();
+            g.mythic_plus_leaver = true;
+            g.item_interaction
+                .get_or_insert_default()
+                .interaction_spell_id = Some(123);
+            g.runeforge_availability.modifier_items.push(9);
+            g.level_link_locked_spells.insert(123);
+            g.limited_input_allowed[1] = true;
+            g.glue_login.aurora_state = 7;
+            g.pending_loot = Some(vec![Some((7, 2))]);
+            g.campaign_lore.entry(21).or_default();
+            g.perks_program.currency_amount = 123;
+            g.quest_choice.get_or_insert_default().id = 9;
+            g.quest_hub_related_quests.entry(7).or_default().insert(21);
+            g.glue_login.realms_cheat_button_visible = true;
+            g.scrapping_selection.spell_id = 345;
+            g.spectating = true;
+            g.active_timerunning_season_id = 7;
+            g.trade_offer.get_or_insert_default();
+            g.monument.saved_id = Some(42);
+            g.weather.intensity = 0.75;
+            g.wow_token.auction_house_feature_enabled = true;
+        }
+        for (name, channels, probe) in cases {
+            let script = if channels.contains(&channel) {
+                format!(
+                    "local retail={}; local api={name}; assert(type(api)=='table' and api.UnimplementedStageThreeMethod==nil); {probe}",
+                    channel == "retail"
+                )
+            } else {
+                format!("assert({name}==nil)")
+            };
+            env.exec(&script)
+                .unwrap_or_else(|error| panic!("{channel} {name}: {error}"));
+        }
+        let s = env.state.borrow();
+        let g = &s.gameplay;
+        assert_eq!(g.last_account_store_purchase_request, Some(24));
+        assert_eq!(g.trade_offer.as_ref().unwrap().money, 47);
+        assert!(g.pending_reports.is_empty());
+        if MODERN.contains(&channel) {
+            assert!(!g.active_player_interactions.contains(&46));
+            assert_eq!(g.generic_widget_display.last_acknowledged, Some(4));
+            assert_eq!(g.generic_widget_display.last_closed, Some(4));
+        }
+        if NO_WRATH.contains(&channel) {
+            assert_eq!(g.achievement_telemetry.len(), 1);
+            assert!(g.social_contract_accepted);
+        }
+        if LEGACY.contains(&channel) {
+            assert_eq!(
+                g.console_output.last().map(String::as_str),
+                Some("diagnostic")
+            );
+        }
+        if channel == "forever" {
+            assert_eq!(s.bags[&0][0], Some((7, 2)));
+            assert!(g.pending_loot.is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_upstream_methods_intercept_and_clear_independently() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec("readWeather=C_Weather.GetCurrentWeather; checkBlueprint=C_HousingBlueprint.IsShareCodeValid")?;
+    for path in [
+        "C_Weather.GetCurrentWeather",
+        "C_HousingBlueprint.IsShareCodeValid",
+    ] {
+        env.apply_stub(AdminAction::StubApi {
+            api: path.into(),
+            returns: vec!["override".into()],
+            sequence: vec![],
+            match_args: None,
+            provenance: DataProvenance::SyntheticSeed,
+        })?;
+    }
+    env.exec("assert(readWeather()=='override' and checkBlueprint('')=='override')")?;
+    env.apply_stub(AdminAction::ClearApiStub {
+        api: Some("C_Weather.GetCurrentWeather".into()),
+    })?;
+    env.exec("assert(type(readWeather())=='table' and checkBlueprint('')=='override')")?;
+    env.apply_stub(AdminAction::ClearApiStub { api: None })?;
+    env.exec("assert(checkBlueprint('')==false)")
+}
+
+#[test]
+fn native_namespace_tree_contains_no_lua_files() {
+    let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/c_api")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                assert!(
+                    !path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("lua")),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+    }
+}

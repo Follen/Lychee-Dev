@@ -6,6 +6,7 @@ use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 
 #[derive(Default)]
 pub struct TokenMarket {
+    pub auction_house_feature_enabled: bool,
     pub enabled: bool,
     pub poll_seconds: u32,
     pub balance_enabled: bool,

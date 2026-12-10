@@ -1,4 +1,69 @@
-use crate::{RuntimeProfile, bridge::table_set_rust_fn_static, lua_api::ensure_namespace};
+mod account_info;
+mod account_store;
+mod achievement_telemetry;
+mod allied_races;
+mod anima_diversion;
+mod ardenweald_gardening;
+mod arrow_callout_manager;
+mod artifact_relic_forge_ui;
+mod azerite_empowered_item;
+mod azerite_essence;
+mod barber_shop;
+mod black_market;
+mod blizz_con2026;
+mod browser;
+mod cinematic_list;
+mod combat_log_internal;
+mod configuration_warnings;
+mod covenant_preview;
+mod debug;
+mod district_utils;
+mod encounter_events;
+mod encounter_warnings;
+mod event_toast_manager;
+mod flyout;
+mod generic_widget_display;
+mod guild;
+mod heirloom_info;
+mod house_exterior;
+mod housing_blueprint;
+mod housing_customize_mode;
+mod housing_expert_mode;
+mod housing_inspect_mode;
+mod housing_neighborhood;
+mod instance_leaver;
+mod item_interaction;
+mod legendary_crafting;
+mod level_link;
+mod limited_input;
+mod login;
+mod loot_frame;
+mod lore_text;
+mod mac_options;
+mod name_util;
+mod neighborhood_initiative;
+mod perks_program;
+mod quest_choice;
+mod quest_hub;
+mod realm_list;
+mod reincarnation;
+mod remix_artifact_ui;
+mod report_system;
+mod scrapping_machine_ui;
+mod social_contract_glue;
+mod spectating_ui;
+mod spell_diminish;
+mod talking_head;
+mod timerunning_ui;
+mod trade_info;
+mod trainer;
+mod trophy;
+mod warband_scene;
+mod weather;
+mod wow_token_ui;
+use crate::{
+    RuntimeProfile, SourceFamily, bridge::table_set_rust_fn_static, lua_api::ensure_namespace,
+};
 use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, RustFn, vm::state::LuaState};
 mod abbreviated_number_formatter;
 mod activities;
@@ -124,6 +189,105 @@ pub(crate) fn register_namespace(
 pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> {
     crate::lua_api::stub_api::install(lua)?;
     let state = lua.state_mut();
+    if profile.source_family.is_mainline_family() {
+        allied_races::install(state)?;
+        anima_diversion::install(state)?;
+        ardenweald_gardening::install(state)?;
+        arrow_callout_manager::install(state)?;
+        artifact_relic_forge_ui::install(state)?;
+        azerite_empowered_item::install(state)?;
+        azerite_essence::install(state)?;
+        browser::install(state)?;
+        covenant_preview::install(state)?;
+        encounter_events::install(state)?;
+        encounter_warnings::install(state)?;
+        event_toast_manager::install(state)?;
+        generic_widget_display::install(state)?;
+        heirloom_info::install(state)?;
+        house_exterior::install(state)?;
+        housing_blueprint::install(state)?;
+        housing_customize_mode::install(state)?;
+        housing_expert_mode::install(state)?;
+        housing_inspect_mode::install(state)?;
+        housing_neighborhood::install(state)?;
+        instance_leaver::install(state)?;
+        item_interaction::install(state)?;
+        legendary_crafting::install(state)?;
+        level_link::install(state)?;
+        limited_input::install(state)?;
+        lore_text::install(state)?;
+        neighborhood_initiative::install(state)?;
+        perks_program::install(state)?;
+        quest_hub::install(state)?;
+        remix_artifact_ui::install(state)?;
+        scrapping_machine_ui::install(state)?;
+        spectating_ui::install(state)?;
+        spell_diminish::install(state)?;
+        warband_scene::install(state)?;
+    }
+    account_store::install(state)?;
+    guild::install(state)?;
+    trade_info::install(state)?;
+    report_system::install(state)?;
+    if profile.source_family != SourceFamily::WrathTitan {
+        achievement_telemetry::install(state)?;
+        configuration_warnings::install(state)?;
+        social_contract_glue::install(state)?;
+        mac_options::install(state)?;
+    }
+    if matches!(
+        profile.source_family,
+        SourceFamily::Mainline
+            | SourceFamily::Forever
+            | SourceFamily::Mists
+            | SourceFamily::WrathTitan
+    ) {
+        barber_shop::install(state)?;
+    }
+    if matches!(
+        profile.source_family,
+        SourceFamily::Mainline | SourceFamily::Forever | SourceFamily::Mists
+    ) {
+        black_market::install(state)?;
+    }
+    if profile.source_family == SourceFamily::Forever {
+        blizz_con2026::install(state)?;
+        combat_log_internal::install(state)?;
+        district_utils::install(state)?;
+        flyout::install(state)?;
+        loot_frame::install(state)?;
+        name_util::install(state)?;
+        realm_list::install(state)?;
+        reincarnation::install(state)?;
+        timerunning_ui::install(state)?;
+        trainer::install(state)?;
+    }
+    if profile.source_family != SourceFamily::Mainline {
+        debug::install(state)?;
+    }
+    login::install(state)?;
+    if profile.source_family == SourceFamily::Forever
+        || (profile.source_family == SourceFamily::Mainline && profile.interface_version >= 120_105)
+    {
+        account_info::install(state)?;
+        weather::install(state)?;
+    }
+    if profile.source_family == SourceFamily::Mists {
+        quest_choice::install(state)?;
+    }
+    if profile.source_family == SourceFamily::Mainline {
+        trophy::install(state)?;
+        cinematic_list::install(state)?;
+        talking_head::install(state)?;
+    }
+    if profile.source_family == SourceFamily::Forever
+        || matches!(
+            profile.channel,
+            lychee_core::ChannelId::Ptr | lychee_core::ChannelId::Ptr2
+        )
+    {
+        wow_token_ui::install(state)?;
+    }
     curve::register(state)?;
     timer::install(state)?;
     date_time::register(state)?;

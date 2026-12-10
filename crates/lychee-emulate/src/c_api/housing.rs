@@ -12,6 +12,28 @@ pub struct PlacementBudget {
 }
 #[derive(Default)]
 pub struct Housing {
+    pub neighborhood_manager: bool,
+    pub room_player_is_in: Option<i32>,
+    pub exterior_door_hovered: bool,
+    pub base_room: Option<i32>,
+    pub base_room_floors: BTreeMap<i32, i32>,
+    pub blueprint_export_availability: i32,
+    pub blueprint_feature_availability: i32,
+    pub blueprint_import_availability: i32,
+    pub exterior_decor_hidden: bool,
+    pub inspect_mode: super::housing_inspect_mode::InspectModeState,
+    pub last_deleted_blueprint_id: Option<String>,
+    pub last_exported_blueprint_id: Option<String>,
+    pub last_exported_room_blueprint_id: Option<String>,
+    pub last_imported_blueprint_code: Option<String>,
+    pub last_imported_room_blueprint_code: Option<String>,
+    pub last_renamed_blueprint: Option<(String, String)>,
+    pub last_requested_blueprint_contents_id: Option<String>,
+    pub location: super::housing_neighborhood::LocationState,
+    pub precision: super::housing_expert_mode::PrecisionState,
+    pub requested_blueprint_collection: bool,
+    pub requested_blueprint_context_contents: bool,
+
     pub inside_owned_house: bool,
     pub inside_owned_plot: bool,
     pub indoor_budget: PlacementBudget,

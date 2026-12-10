@@ -152,7 +152,7 @@ fn seek<const SECURE: bool, const NEWEST: bool>(s: &mut LuaState) -> LuaResult<u
     drop(h);
     ok.into_stack(s)
 }
-fn current_info(s: &mut LuaState) -> LuaResult<u32> {
+pub(super) fn current_info(s: &mut LuaState) -> LuaResult<u32> {
     let h = sim(s)?;
     let log = &h.gameplay.combat_log;
     let row = log.current.and_then(|i| log.entries.get(i)).cloned();
