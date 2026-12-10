@@ -253,6 +253,68 @@ fn install_one_slot(installation: &Path) {
 }
 
 #[test]
+fn disk_repair_converges_from_both_slot_rename_boundaries() {
+    use lychee_live::delivery::ManagedInstallation;
+    use lychee_live::doctor::{
+        Discovery, DoctorRequest, DoctorTarget, Inventory, ProcessImage, doctor,
+    };
+
+    struct Disk<'a>(&'a Path);
+    impl Discovery for Disk<'_> {
+        fn inventory(&self) -> io::Result<Inventory> {
+            Ok(Inventory {
+                installations: vec![self.0.to_owned()],
+                windows: vec![],
+            })
+        }
+        fn verify(&self, _: &WindowIdentity) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn process_alive(&self, _: &WindowIdentity) -> io::Result<bool> {
+            unreachable!()
+        }
+        fn image(&self, _: &WindowIdentity) -> io::Result<ProcessImage> {
+            unreachable!()
+        }
+        fn now_millis(&self) -> u64 {
+            0
+        }
+    }
+
+    for published in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        install_one_slot(&path);
+        let install = ManagedInstallation::new(&path).unwrap();
+        let slot = install.addons().join("Lychee Dev Slot 01");
+        let backup = install.addons().join(".lychee-live-old-Lychee Dev Slot 01");
+        fs::rename(&slot, &backup).unwrap();
+        fs::write(backup.join("Payload.lua"), b"damaged before repair").unwrap();
+        if published {
+            install_one_slot(&path);
+        }
+        let request = DoctorRequest {
+            fix: true,
+            target: Some(DoctorTarget {
+                installation: path.clone(),
+                window: None,
+            }),
+            ..Default::default()
+        };
+        let first = doctor(&Disk(&path), &request);
+        assert_eq!(first.repaired_slots.contains(&1), !published);
+        assert!(install.slots().unwrap().damaged.is_empty());
+        assert!(!backup.exists());
+        assert_eq!(
+            fs::read(slot.join("Payload.lua")).unwrap(),
+            b"LycheeDevSlotEnvelope = nil\n"
+        );
+        let second = doctor(&Disk(&path), &request);
+        assert!(!second.addon_repaired && second.repaired_slots.is_empty());
+    }
+}
+
+#[test]
 fn journal_state_machine_never_replays_a_submitted_or_interrupted_send() {
     let dir = tempfile::tempdir().unwrap();
     let installation = dir.path().join("_retail_");

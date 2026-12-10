@@ -46,6 +46,10 @@ impl FileStamp {
             mtime_nanos,
         })
     }
+
+    fn matches(&self, path: &Path) -> bool {
+        Self::read(path).as_ref() == Some(self)
+    }
 }
 
 struct Lru<K, V> {
@@ -100,10 +104,12 @@ pub(crate) fn open_snapshot_cached(path: &Path) -> lychee_source::Result<Arc<Sna
             return Ok(hit);
         }
         let opened = Arc::new(SnapshotFile::open(path)?);
-        snapshots()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(stamp, Arc::clone(&opened));
+        if stamp.matches(path) {
+            snapshots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(stamp, Arc::clone(&opened));
+        }
         return Ok(opened);
     }
     Ok(Arc::new(SnapshotFile::open(path)?))
@@ -193,17 +199,12 @@ fn dbds() -> &'static Mutex<Lru<FileStamp, Arc<dbd::Document>>> {
     DBDS.get_or_init(|| Mutex::new(Lru::new(MAX_DBDS)))
 }
 
-pub(crate) fn get_dbd(path: &Path) -> Option<(FileStamp, Arc<dbd::Document>)> {
-    let stamp = FileStamp::read(path)?;
-    let doc = dbds()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&stamp)?;
-    Some((stamp, doc))
+pub(crate) fn get_dbd(stamp: &FileStamp) -> Option<Arc<dbd::Document>> {
+    dbds().lock().unwrap_or_else(|e| e.into_inner()).get(stamp)
 }
 
-pub(crate) fn put_dbd(path: &Path, doc: Arc<dbd::Document>) {
-    if let Some(stamp) = FileStamp::read(path) {
+pub(crate) fn put_dbd(path: &Path, before: Option<FileStamp>, doc: Arc<dbd::Document>) {
+    if let Some(stamp) = before.filter(|stamp| stamp.matches(path)) {
         dbds()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -214,20 +215,23 @@ pub(crate) fn put_dbd(path: &Path, doc: Arc<dbd::Document>) {
 type Db2IdMapEntry = (FileStamp, Arc<BTreeMap<String, u32>>);
 static DB2_ID_MAP: OnceLock<Mutex<Option<Db2IdMapEntry>>> = OnceLock::new();
 
-pub(crate) fn get_db2_id_map(csv_path: &Path) -> Option<Arc<BTreeMap<String, u32>>> {
-    let stamp = FileStamp::read(csv_path)?;
+pub(crate) fn get_db2_id_map(stamp: &FileStamp) -> Option<Arc<BTreeMap<String, u32>>> {
     let guard = DB2_ID_MAP
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     guard
         .as_ref()
-        .filter(|(s, _)| s == &stamp)
+        .filter(|(s, _)| s == stamp)
         .map(|(_, map)| Arc::clone(map))
 }
 
-pub(crate) fn put_db2_id_map(csv_path: &Path, map: Arc<BTreeMap<String, u32>>) {
-    if let Some(stamp) = FileStamp::read(csv_path) {
+pub(crate) fn put_db2_id_map(
+    csv_path: &Path,
+    before: Option<FileStamp>,
+    map: Arc<BTreeMap<String, u32>>,
+) {
+    if let Some(stamp) = before.filter(|stamp| stamp.matches(csv_path)) {
         *DB2_ID_MAP
             .get_or_init(|| Mutex::new(None))
             .lock()
@@ -267,29 +271,29 @@ pub(crate) fn describe_detail_json(
     bytes
 }
 
-type WowRootEntry = (Option<String>, Option<PathBuf>);
-static DISCOVERED_WOW_ROOT: OnceLock<Mutex<Option<WowRootEntry>>> = OnceLock::new();
+static DISCOVERED_WOW_ROOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
 pub(crate) fn cached_wow_root(
     env_val: Option<&str>,
     compute: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
-    let key = env_val.map(str::to_owned);
+    // Explicit paths need only an ancestor walk in this request's working directory.
+    if env_val.is_some() {
+        return compute();
+    }
     let slot = DISCOVERED_WOW_ROOT.get_or_init(|| Mutex::new(None));
     {
         let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_env, cached_root)) = guard.as_ref()
-            && cached_env == &key
+        if let Some(cached_root) = guard.as_ref()
+            && cached_root.join(".build.info").is_file()
         {
-            match cached_root {
-                Some(root) if root.join(".build.info").is_file() => return Some(root.clone()),
-                None => return None,
-                Some(_) => {}
-            }
+            return Some(cached_root.clone());
         }
     }
     let found = compute();
-    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, found.clone()));
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone_from(&found);
     found
 }
 
@@ -310,5 +314,55 @@ pub(crate) fn invalidate_all() {
     }
     if let Some(slot) = DISCOVERED_WOW_ROOT.get() {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dbd_replacement_during_parse_is_not_cached_as_the_new_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Actor.dbd");
+        fs::write(&path, "COLUMNS\nuint ID\n\nBUILD 1.2.3.4\n$id$ID<u8>\n").unwrap();
+        let before = FileStamp::read(&path).unwrap();
+        assert!(get_dbd(&before).is_none());
+        let parsed = Arc::new(dbd::parse(&fs::read_to_string(&path).unwrap()).unwrap());
+        fs::write(&path, "COLUMNS\nuint ID\n\nBUILD 1.2.3.40\n$id$ID<u16>\n").unwrap();
+        put_dbd(&path, Some(before), parsed);
+        let after = FileStamp::read(&path).unwrap();
+        assert!(get_dbd(&after).is_none());
+        let fresh = Arc::new(dbd::parse(&fs::read_to_string(&path).unwrap()).unwrap());
+        put_dbd(&path, Some(after.clone()), Arc::clone(&fresh));
+        assert!(Arc::ptr_eq(&get_dbd(&after).unwrap(), &fresh));
+    }
+
+    #[test]
+    fn listfile_replacement_during_parse_is_not_cached_as_the_new_map() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("listfile.csv");
+        fs::write(&path, b"1;dbfilesclient/actor.db2").unwrap();
+        let before = FileStamp::read(&path).unwrap();
+        assert!(get_db2_id_map(&before).is_none());
+        let parsed = Arc::new(BTreeMap::from([("actor".to_owned(), 1)]));
+        fs::write(&path, b"99;dbfilesclient/actor.db2").unwrap();
+        put_db2_id_map(&path, Some(before), parsed);
+        let after = FileStamp::read(&path).unwrap();
+        assert!(get_db2_id_map(&after).is_none());
+        let fresh = Arc::new(BTreeMap::from([("actor".to_owned(), 99)]));
+        put_db2_id_map(&path, Some(after.clone()), Arc::clone(&fresh));
+        assert!(Arc::ptr_eq(&get_db2_id_map(&after).unwrap(), &fresh));
+    }
+
+    #[test]
+    fn discovery_retries_after_a_missing_installation_appears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path();
+        let key = path.to_str();
+        let discover = || path.join(".build.info").is_file().then(|| path.to_owned());
+        assert_eq!(cached_wow_root(key, discover), None);
+        fs::write(path.join(".build.info"), b"build").unwrap();
+        assert_eq!(cached_wow_root(key, discover).as_deref(), Some(path));
     }
 }

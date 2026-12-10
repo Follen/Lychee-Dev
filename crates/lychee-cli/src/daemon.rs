@@ -12,12 +12,9 @@ use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use lychee_core::{ExitCode, replace_output};
@@ -36,6 +33,12 @@ const ENV_KEYS: &[&str] = &[
     "LYCHEEDEV_DBD_DIR",
     "LYCHEEDEV_OFFLINE",
     "LYCHEEDEV_PUBLISH_CONFIG",
+    "LYCHEEDEV_NO_CASC_CACHE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "XDG_DATA_HOME",
+    "HOME",
+    "USERPROFILE",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,7 +57,7 @@ struct DaemonRequest {
     args: Vec<String>,
 }
 
-fn binary_and_env_fingerprint() -> io::Result<(String, String)> {
+fn binary_and_env_fingerprint() -> io::Result<String> {
     let exe = env::current_exe()?.canonicalize()?;
     let meta = fs::metadata(&exe)?;
     let mtime = meta
@@ -62,21 +65,22 @@ fn binary_and_env_fingerprint() -> io::Result<(String, String)> {
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_nanos();
-    let exe_fp = format!("{}:{}:{}", exe.display(), meta.len(), mtime);
     let mut hash = blake3::Hasher::new();
     hash.update(&PROTOCOL_VERSION.to_le_bytes());
-    hash.update(exe_fp.as_bytes());
+    hash.update(&meta.len().to_le_bytes());
+    hash.update(&mtime.to_le_bytes());
+    hash.update(exe.as_os_str().as_encoded_bytes());
     hash.update(&[0]);
     for key in ENV_KEYS {
         hash.update(key.as_bytes());
         hash.update(b"=");
-        if let Ok(val) = env::var(key) {
-            hash.update(val.as_bytes());
+        if let Some(val) = env::var_os(key) {
+            hash.update(&[1]);
+            hash.update(val.as_encoded_bytes());
         }
         hash.update(&[0]);
     }
-    let key = hash.finalize().to_hex()[..16].to_owned();
-    Ok((key, exe_fp))
+    Ok(hash.finalize().to_hex().to_string())
 }
 
 fn daemon_runtime_dir() -> io::Result<PathBuf> {
@@ -308,12 +312,17 @@ fn reject_if_existing(path: &Path) -> io::Result<()> {
 }
 
 fn read_descriptor(path: &Path, expected_fp: &str) -> Option<DaemonDescriptor> {
-    if lychee_core::reject_symlink_or_reparse(path).is_err() {
+    if !lychee_core::reject_symlink_or_reparse(path).ok()?.is_file() {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
+    let bytes = lychee_core::read_bounded(path, 4096).ok()?;
     let desc: DaemonDescriptor = serde_json::from_slice(&bytes).ok()?;
-    if desc.version != PROTOCOL_VERSION || desc.fingerprint != expected_fp || desc.token.len() != 64
+    if desc.version != PROTOCOL_VERSION
+        || desc.fingerprint != expected_fp
+        || desc.token.len() != 64
+        || !desc.token.bytes().all(|b| b.is_ascii_hexdigit())
+        || desc.pid == 0
+        || desc.port == 0
     {
         return None;
     }
@@ -518,8 +527,8 @@ pub(crate) fn try_proxy(args: &[OsString]) -> Option<ExitCode> {
         .map(|s| s.to_str().map(str::to_owned))
         .collect::<Option<_>>()?;
     let cwd = env::current_dir().ok()?;
-    let (key, fp) = binary_and_env_fingerprint().ok()?;
-    let desc_path = descriptor_path(&key).ok()?;
+    let fp = binary_and_env_fingerprint().ok()?;
+    let desc_path = descriptor_path(&fp[..16]).ok()?;
 
     if let Some(desc) = read_descriptor(&desc_path, &fp) {
         match send_request(&desc, &cwd, &str_args) {
@@ -581,15 +590,21 @@ fn flush_proxy_output(code: u8, stdout: &[u8], stderr: &[u8]) -> ExitCode {
 
 static EXEC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+enum Activity {
+    IdleSince(Instant),
+    Serving,
+    Stopping,
+}
+
 /// Serve resident daemon requests until the idle timeout expires.
 pub(crate) fn serve_forever() -> ExitCode {
-    let Ok((key, fp)) = binary_and_env_fingerprint() else {
+    let Ok(fp) = binary_and_env_fingerprint() else {
         return ExitCode::Internal;
     };
-    let Ok(desc_path) = descriptor_path(&key) else {
+    let Ok(desc_path) = descriptor_path(&fp[..16]) else {
         return ExitCode::Internal;
     };
-    let Ok(lock_file_path) = lock_path(&key) else {
+    let Ok(lock_file_path) = lock_path(&fp[..16]) else {
         return ExitCode::Internal;
     };
     if reject_if_existing(&lock_file_path).is_err() || reject_if_existing(&desc_path).is_err() {
@@ -645,50 +660,56 @@ pub(crate) fn serve_forever() -> ExitCode {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&s| (1..=3600).contains(&s))
         .unwrap_or(DEFAULT_IDLE_SECS);
-    let last_activity = std::sync::Arc::new(AtomicU64::new(epoch_secs()));
-    let shutdown = std::sync::Arc::new(AtomicBool::new(false));
+    let activity = Arc::new(Mutex::new(Activity::IdleSince(Instant::now())));
     let _ = env::set_current_dir(env::temp_dir());
 
     // Blocking accept() gives sub-millisecond wakeup latency instead of Windows' 15.6 ms sleep tick.
     // A lightweight watchdog thread nudges the listener via a loopback connect once idle_secs elapses.
-    let watchdog_activity = std::sync::Arc::clone(&last_activity);
-    let watchdog_shutdown = std::sync::Arc::clone(&shutdown);
+    let watchdog_activity = Arc::clone(&activity);
     let wake_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_addr.port());
     thread::spawn(move || {
-        while !watchdog_shutdown.load(Ordering::Relaxed) {
+        loop {
             thread::sleep(Duration::from_secs(1));
-            if epoch_secs().saturating_sub(watchdog_activity.load(Ordering::Relaxed)) >= idle_secs {
-                watchdog_shutdown.store(true, Ordering::Relaxed);
+            let mut state = watchdog_activity.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*state, Activity::IdleSince(idle) if idle.elapsed() >= Duration::from_secs(idle_secs))
+            {
+                *state = Activity::Stopping;
+                drop(state);
                 let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(100));
                 break;
             }
         }
     });
 
-    while !shutdown.load(Ordering::Relaxed) {
+    loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                if shutdown.load(Ordering::Relaxed) {
+                let mut state = activity.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*state, Activity::Stopping) {
                     break;
                 }
+                *state = Activity::Serving;
+                drop(state);
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-                handle_connection(&mut stream, &token, &last_activity);
+                handle_connection(&mut stream, &token);
+                *activity.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Activity::IdleSince(Instant::now());
             }
             Err(_) => {
-                if shutdown.load(Ordering::Relaxed) {
+                if matches!(
+                    *activity.lock().unwrap_or_else(|e| e.into_inner()),
+                    Activity::Stopping
+                ) {
                     break;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
         }
     }
-    shutdown.store(true, Ordering::Relaxed);
     // Remove our descriptor only while still holding lock_file and matching our exact token.
-    if lychee_core::reject_symlink_or_reparse(&desc_path).is_ok()
-        && let Ok(raw) = fs::read(&desc_path)
-        && let Ok(current) = serde_json::from_slice::<DaemonDescriptor>(&raw)
+    if let Some(current) = read_descriptor(&desc_path, &desc.fingerprint)
         && current.pid == std::process::id()
         && constant_time_eq(current.token.as_bytes(), token.as_bytes())
     {
@@ -698,13 +719,7 @@ pub(crate) fn serve_forever() -> ExitCode {
     ExitCode::Complete
 }
 
-fn epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-fn handle_connection(stream: &mut TcpStream, expected_token: &str, last_activity: &AtomicU64) {
+fn handle_connection(stream: &mut TcpStream, expected_token: &str) {
     let mut len_buf = [0u8; 4];
     while stream.read_exact(&mut len_buf).is_ok() {
         let len = u32::from_le_bytes(len_buf) as usize;
@@ -715,7 +730,6 @@ fn handle_connection(stream: &mut TcpStream, expected_token: &str, last_activity
         if stream.read_exact(&mut payload).is_err() {
             break;
         }
-        last_activity.store(epoch_secs(), Ordering::Relaxed);
         let Ok(req) = serde_json::from_slice::<DaemonRequest>(&payload) else {
             break;
         };
@@ -763,7 +777,6 @@ fn handle_connection(stream: &mut TcpStream, expected_token: &str, last_activity
             let _ = env::set_current_dir(env::temp_dir());
             result
         };
-        last_activity.store(epoch_secs(), Ordering::Relaxed);
         let mut header = [0u8; 5];
         header[0] = code.as_u8();
         header[1..5].copy_from_slice(&(stdout.len() as u32).to_le_bytes());
@@ -790,6 +803,71 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn descriptor_requires_a_complete_loopback_endpoint_and_hex_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("descriptor.json");
+        let token = "a".repeat(64);
+        let desc = DaemonDescriptor {
+            version: PROTOCOL_VERSION,
+            pid: 1,
+            port: 4321,
+            token: token.clone(),
+            fingerprint: "fingerprint".into(),
+        };
+        for variant in [
+            DaemonDescriptor {
+                token: "g".repeat(64),
+                ..desc.clone()
+            },
+            DaemonDescriptor {
+                port: 0,
+                ..desc.clone()
+            },
+            DaemonDescriptor {
+                pid: 0,
+                ..desc.clone()
+            },
+        ] {
+            fs::write(&path, serde_json::to_vec(&variant).unwrap()).unwrap();
+            assert!(read_descriptor(&path, &desc.fingerprint).is_none());
+        }
+        fs::write(&path, serde_json::to_vec(&desc).unwrap()).unwrap();
+        assert!(read_descriptor(&path, "other").is_none());
+        assert_eq!(
+            read_descriptor(&path, &desc.fingerprint).unwrap().token,
+            token
+        );
+    }
+
+    #[test]
+    fn daemon_admission_keeps_mutations_and_emulation_local() {
+        for words in [
+            &["cache", "clean"][..],
+            &["source", "sync"],
+            &["live", "run"],
+            &["publish", "execute"],
+            &["emulate", "run"],
+            &["emulate", "status"],
+            &["live", "doctor", "--fix"],
+            &["data", "db2", "--refresh-dbd"],
+            &["source", "export-defs", "--output=defs.lua"],
+        ] {
+            let args: Vec<_> = std::iter::once("lycheedev")
+                .chain(words.iter().copied())
+                .map(OsString::from)
+                .collect();
+            assert!(!is_daemon_allowed_command(&args), "{words:?}");
+        }
+        for words in [["cache", "status"], ["live", "doctor"], ["source", "query"]] {
+            let args: Vec<_> = std::iter::once("lycheedev")
+                .chain(words)
+                .map(OsString::from)
+                .collect();
+            assert!(is_daemon_allowed_command(&args), "{words:?}");
+        }
+    }
 
     #[test]
     fn online_readonly_cache_miss_triggers_direct_fallback() {

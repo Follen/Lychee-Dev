@@ -424,6 +424,16 @@ impl InstallationLease<'_> {
                     let (state, stage) = ready?;
                     if let Some(stage) = stage {
                         self.replace_directory(&slot_name(index), stage)?;
+                    } else {
+                        // A crash after publication leaves a healthy slot and its old backup.
+                        let name = slot_name(index);
+                        let backup = self.install.addons.join(format!(".lychee-live-old-{name}"));
+                        if check_directory(&backup)? {
+                            if !is_managed(&backup, &name)? {
+                                return Err(unmanaged_directory(&backup));
+                            }
+                            fs::remove_dir_all(backup)?;
+                        }
                     }
                     result.record(index, state);
                 }
@@ -506,23 +516,23 @@ impl InstallationLease<'_> {
         }
         // Restore a complete old directory if the process stopped between renames.
         if backup_exists {
-            if fs::read_dir(&backup)?.next().is_none() || !is_managed(&backup, name)? {
+            if !is_managed(&backup, name)? {
                 return Err(unmanaged_directory(&backup));
             }
             if backed_up {
                 fs::remove_dir_all(&backup)?;
             } else {
-                fs::rename(&backup, &destination)?;
+                rename_new_directory(&backup, &destination)?;
                 backed_up = true;
             }
         }
         let mut stage = stage?;
         if backed_up {
-            fs::rename(&destination, &backup)?;
+            rename_new_directory(&destination, &backup)?;
         }
-        if let Err(error) = fs::rename(&stage.path, &destination) {
+        if let Err(error) = rename_new_directory(&stage.path, &destination) {
             if backed_up {
-                fs::rename(&backup, &destination)?;
+                rename_new_directory(&backup, &destination)?;
             }
             return Err(error);
         }
@@ -885,27 +895,87 @@ fn collect_addon_files(
 
 fn is_managed(directory: &Path, name: &str) -> io::Result<bool> {
     if name == ADDON {
-        return check_file(&directory.join(MARKER));
+        return Ok(read_bounded(&directory.join(MARKER), 64)?
+            .is_some_and(|bytes| bytes.len() == 64 && bytes.iter().all(u8::is_ascii_hexdigit)));
     }
-    if fs::read_dir(directory)?.next().is_none() {
-        return Ok(true);
-    }
+    let Some(index) = name
+        .strip_prefix("Lychee Dev Slot ")
+        .and_then(|s| s.parse::<u16>().ok())
+    else {
+        return Ok(false);
+    };
     let toc = read_bounded(&directory.join(format!("{name}.toc")), 4096)?;
-    let loader = read_bounded(&directory.join("Loader.lua"), 4096)?;
+    let marker = format!("## X-Lychee-Slot: {index}");
     Ok(toc.is_some_and(|bytes| {
-        bytes
-            .windows(b"X-Lychee-Slot: ".len())
-            .any(|s| s == b"X-Lychee-Slot: ")
-    }) || loader.is_some_and(|bytes| {
-        bytes
-            .windows(b"ns.SlotRuntime.Receive(".len())
-            .any(|s| s == b"ns.SlotRuntime.Receive(")
-    }))
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .any(|line| line == marker)
+    }) || same_file(
+        &directory.join("Loader.lua"),
+        slot_loader(index)?.as_bytes(),
+    )?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{EMBEDDED_DIGEST, ManagedInstallation};
+
+    #[test]
+    fn marker_must_identify_a_managed_installation() {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let install = ManagedInstallation::new(tmp.path()).unwrap();
+        let addon = install.addons().join(ADDON);
+        fs::create_dir_all(&addon).unwrap();
+        for marker in [b"".as_slice(), b"manual", &[b'z'; 64], &[b'0'; 65]] {
+            fs::write(addon.join(MARKER), marker).unwrap();
+            assert_eq!(install.unmanaged_addon().unwrap(), Some(addon.clone()));
+            assert!(install.lease().is_err());
+            assert!(!addon.join(GUARD).exists());
+        }
+        fs::write(
+            addon.join(MARKER),
+            blake3::hash(b"previous release").to_hex().as_bytes(),
+        )
+        .unwrap();
+        assert!(install.lease().is_ok());
+    }
+
+    #[test]
+    fn repair_collects_a_backup_left_after_publication() {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let install = ManagedInstallation::new(tmp.path()).unwrap();
+        install.install_if_missing().unwrap();
+        let lease = install.lease().unwrap();
+        lease.repair_slots().unwrap();
+        let backup = install
+            .addons()
+            .join(format!(".lychee-live-old-{}", slot_name(1)));
+        fs::create_dir(&backup).unwrap();
+        fs::copy(
+            install.slot_root(1).join("Loader.lua"),
+            backup.join("Loader.lua"),
+        )
+        .unwrap();
+        lease.repair_slots().unwrap();
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn repair_requires_evidence_for_the_specific_slot() {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let install = ManagedInstallation::new(tmp.path()).unwrap();
+        install.install_if_missing().unwrap();
+        let foreign = install.slot_root(1);
+        fs::create_dir(&foreign).unwrap();
+        fs::write(foreign.join("Loader.lua"), slot_loader(2).unwrap()).unwrap();
+        fs::write(foreign.join("notes"), b"manual").unwrap();
+        let result = install.lease().unwrap().repair_slots();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(foreign.join("notes")).unwrap(), b"manual");
+    }
 
     #[test]
     fn compiled_in_payload_digest_matches_addon_and_templates() {

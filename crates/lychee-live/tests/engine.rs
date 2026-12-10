@@ -1375,7 +1375,11 @@ fn doctor_fix_upgrades_outdated_addon_while_preserving_active_connection_and_slo
         .addons()
         .join("Lychee Dev")
         .join(".lycheedev-install.json");
-    fs::write(&marker, b"outdated-digest").unwrap();
+    fs::write(
+        &marker,
+        blake3::hash(b"outdated release").to_hex().as_bytes(),
+    )
+    .unwrap();
     fs::remove_file(env.payload(2).with_file_name("Loader.lua")).unwrap();
     let expected_lock = env.installation().connection_lock().unwrap();
     let expected_journal = fs::read(env.project.join("journal.json")).unwrap();

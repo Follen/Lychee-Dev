@@ -1172,22 +1172,24 @@ pub(crate) fn read_hotfix(path: Option<&Path>) -> Result<Option<hotfix::Cache>> 
 
 async fn cached_db2_file_id_map(cache_dir: &Path) -> Result<Arc<BTreeMap<String, u32>>> {
     let csv_path = remote::ensure_listfile(cache_dir).await?;
-    if let Some(map) = crate::hot_cache::get_db2_id_map(&csv_path) {
+    let stamp = crate::hot_cache::FileStamp::read(&csv_path);
+    if let Some(map) = stamp.as_ref().and_then(crate::hot_cache::get_db2_id_map) {
         return Ok(map);
     }
     let map = Arc::new(remote::db2_file_id_map(cache_dir).await?);
-    crate::hot_cache::put_db2_id_map(&csv_path, Arc::clone(&map));
+    crate::hot_cache::put_db2_id_map(&csv_path, stamp, Arc::clone(&map));
     Ok(map)
 }
 
 fn read_dbd(path: &Path) -> Result<Arc<dbd::Document>> {
-    if let Some((_, doc)) = crate::hot_cache::get_dbd(path) {
+    let stamp = crate::hot_cache::FileStamp::read(path);
+    if let Some(doc) = stamp.as_ref().and_then(crate::hot_cache::get_dbd) {
         return Ok(doc);
     }
     let text = String::from_utf8(read_flag_file(path, 4 << 20, "--dbd")?)
         .map_err(|_| CliError::protocol(format!("{} is not UTF-8 DBD text", display_path(path))))?;
     let doc = Arc::new(dbd::parse(&text)?);
-    crate::hot_cache::put_dbd(path, Arc::clone(&doc));
+    crate::hot_cache::put_dbd(path, stamp, Arc::clone(&doc));
     Ok(doc)
 }
 
