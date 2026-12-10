@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_death_info.rs, GPL-3.0-only).
 use crate::c_api::gameplay::SelfResurrectOption;
+use crate::c_api::source_family;
 use crate::{
     SourceFamily,
     bridge::{FromStack, table_set_rust_fn_static},
@@ -7,7 +8,7 @@ use crate::{
 };
 use lychee_lua_vm::{LuaApiMut, LuaResult, Val, vm::state::LuaState};
 pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
-    let family = sim(state)?.profile.source_family;
+    let family = source_family(state)?;
     if family.is_mainline_family() {
         c_ns!(state, "C_DeathInfo", {
             "GetSelfResurrectOptions" => query_options,
@@ -21,13 +22,11 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
     Ok(())
 }
 pub(super) fn cannot_resurrect(state: &mut LuaState) -> LuaResult<u32> {
-    let blocked = sim(state)?.gameplay.resurrection_blocked;
-    lua_values!(state, Val::Bool(blocked))
+    lua_values!(state, sim(state)?.gameplay.resurrection_blocked)
 }
 
 fn use_option(state: &mut LuaState) -> LuaResult<u32> {
-    let kind = i32::from_stack(state, 1)?;
-    let id = i32::from_stack(state, 2)?;
+    lua_args!(state; kind: i32, id: i32);
     let revived = revive_with_option(&mut *sim_mut(state)?, kind, id);
     if revived {
         crate::lua_api::frame::event(state, "PLAYER_ALIVE", &[])?;
@@ -73,20 +72,13 @@ fn query_options(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn push_option(state: &mut LuaState, option: &SelfResurrectOption) -> Val {
-    let row = lua_obj!(state, {
-        "name" => create_string(state, &option.name),
+    let row = lua_obj!(state, { "name" => &option.name });
+    lua_fields!(state, row, table_set; {
+        "optionType" => option.option_type,
+        "id" => option.id,
+        "priority" => option.priority,
     });
-    for (key, value) in [
-        ("optionType", option.option_type),
-        ("id", option.id),
-        ("priority", option.priority),
-    ] {
-        table_set(state, row, key, Val::Num(f64::from(value)));
-    }
-    lua_fields!(state, row, {
-        "canUse" => Val::Bool(option.can_use),
-        "isLimited" => Val::Bool(option.is_limited),
-    });
+    lua_fields!(state, row, { "canUse" => option.can_use, "isLimited" => option.is_limited });
     row
 }
 

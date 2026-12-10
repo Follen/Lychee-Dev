@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_pet_journal.rs, GPL-3.0-only).
 use super::*;
+use crate::c_api::source_family;
 fn retail_battle_pet_link(state: &mut LuaState) -> LuaResult<u32> {
     let id = String::from_stack(state, 1)?;
     let pet = some_or_return!(
@@ -7,7 +8,7 @@ fn retail_battle_pet_link(state: &mut LuaState) -> LuaResult<u32> {
         Ok(0)
     );
     let link = encode_retail_battle_pet_link(state, &pet);
-    lua_values!(state, create_string(state, &link))
+    lua_values!(state, &link)
 }
 
 fn encode_retail_battle_pet_link(state: &mut LuaState, pet: &PetData) -> String {
@@ -39,7 +40,7 @@ fn forever_battle_pet_link(state: &mut LuaState) -> LuaResult<u32> {
         lua_values!(state, Val::Nil)
     );
     let link = encode_forever_companion_link(&pet);
-    lua_values!(state, create_string(state, &link))
+    lua_values!(state, &link)
 }
 
 fn encode_forever_companion_link(pet: &PetData) -> String {
@@ -71,13 +72,13 @@ fn companion_link_at_index(state: &mut LuaState) -> LuaResult<u32> {
         let [a, r, g, b] = color.to_be_bytes();
         format!("|c{a:02x}{r:02x}{g:02x}{b:02x}|Hnonbattlepet:{species}|h[{name}]|h|r")
     });
-    lua_values!(state, create_string(state, &link))
+    lua_values!(state, &link)
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    if !borrow_state(s)?.profile.source_family.is_mainline_family() {
+    if !source_family(s)?.is_mainline_family() {
         return Ok(());
     }
-    let forever = borrow_state(s)?.profile.source_family == crate::SourceFamily::Forever;
+    let forever = source_family(s)? == crate::SourceFamily::Forever;
     if forever {
         c_ns!(s, "C_PetJournal", {
             "GetBattlePetLink" => forever_battle_pet_link,

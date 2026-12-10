@@ -2,7 +2,8 @@
 //! Weapon enchant snapshots shared by C_Item and the legacy temporary-enchant query.
 
 use crate::bridge::{FromStack, stack_val};
-use crate::lua_api::methods::{create_string, table_set};
+use crate::c_api::source_family;
+use crate::lua_api::methods::create_string;
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::LuaApiMut;
 use lychee_lua_vm::vm::state::LuaState;
@@ -23,7 +24,7 @@ pub struct WeaponEnchant {
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     state.register_function("GetWeaponEnchantInfo", legacy_info)?;
-    if sim(state)?.profile.source_family.is_mainline_family() {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_Item", { "GetWeaponEnchantInfo" => weapon_info })?;
         c_ns!(state, "C_Spell", { "CancelItemTempEnchantment" => cancel_enchant })?;
     }
@@ -63,18 +64,14 @@ fn validate_weapon_slot(value: Val) -> LuaResult<usize> {
 }
 
 fn serialize_enchant(state: &mut LuaState, enchant: &WeaponEnchant) -> Val {
-    let entry = lua_obj!(state, {
-        "hasEnchant" => Val::Bool(true),
+    let entry = lua_obj!(state, { "hasEnchant" => true });
+    lua_fields!(state, entry, table_set; {
+        "enchantType" => enchant.enchant_type,
+        "timeLeft" => enchant.time_left,
+        "charges" => enchant.charges,
+        "enchantID" => enchant.enchant_id,
+        "enchantIconID" => enchant.icon_id,
     });
-    for (key, value) in [
-        ("enchantType", enchant.enchant_type as f64),
-        ("timeLeft", enchant.time_left),
-        ("charges", enchant.charges as f64),
-        ("enchantID", enchant.enchant_id as f64),
-        ("enchantIconID", enchant.icon_id as f64),
-    ] {
-        table_set(state, entry, key, Val::Num(value));
-    }
     entry
 }
 

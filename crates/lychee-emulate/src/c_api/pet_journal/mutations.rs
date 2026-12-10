@@ -9,8 +9,7 @@ pub(super) fn owned_pet_mut<'a>(sim: &'a mut SimState, id: &str) -> Option<&'a m
 }
 
 pub(super) fn set_custom_name(state: &mut LuaState) -> LuaResult<u32> {
-    let id = String::from_stack(state, 1)?;
-    let name = String::from_stack(state, 2)?;
+    lua_args!(state; id: String, name: String);
     let changed = {
         let mut sim = borrow_state_mut(state)?;
         let pet = some_or_return!(owned_pet_mut(&mut sim, &id), Ok(0));
@@ -60,9 +59,7 @@ pub(super) fn is_favorite(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn has_favorites(state: &mut LuaState) -> LuaResult<u32> {
-    let favorite = borrow_state(state)?
-        .gameplay
-        .pets
+    let favorite = super::pets_state(state)?
         .entries
         .iter()
         .any(|p| p.is_collected && p.is_favorite);
@@ -75,9 +72,9 @@ fn filter_slot(state: &LuaState) -> LuaResult<Option<usize>> {
 }
 
 pub(super) fn is_filter_checked(state: &mut LuaState) -> LuaResult<u32> {
-    let sim = borrow_state(state)?;
-    let selected = filter_slot(state)?.is_some_and(|i| sim.gameplay.pets.filters.collection[i]);
-    drop(sim);
+    let pets = super::pets_state(state)?;
+    let selected = filter_slot(state)?.is_some_and(|i| pets.filters.collection[i]);
+    drop(pets);
     selected.into_stack(state)
 }
 
@@ -85,8 +82,8 @@ pub(super) fn set_filter(state: &mut LuaState) -> LuaResult<u32> {
     let index = some_or_return!(filter_slot(state)?, Ok(0));
     let selected = bool::from_stack(state, 2)?;
     let changed = {
-        let mut sim = borrow_state_mut(state)?;
-        let flags = &mut sim.gameplay.pets.filters.collection;
+        let mut pets = super::pets_state_mut(state)?;
+        let flags = &mut pets.filters.collection;
         let changed = flags[index] != selected;
         flags[index] = selected;
         changed
@@ -98,13 +95,13 @@ pub(super) fn set_filter(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn reset_filters(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?.gameplay.pets.filters = PetFilters::default();
+    super::pets_state_mut(state)?.filters = PetFilters::default();
     crate::lua_api::frame::event(state, "PET_JOURNAL_LIST_UPDATE", &[])?;
     Ok(0)
 }
 
 pub(super) fn uses_default_filters(state: &mut LuaState) -> LuaResult<u32> {
-    let default = borrow_state(state)?.gameplay.pets.filters == PetFilters::default();
+    let default = super::pets_state(state)?.filters == PetFilters::default();
     default.into_stack(state)
 }
 
@@ -118,13 +115,13 @@ pub(super) fn selected(flags: &[bool], index: i32) -> bool {
 
 pub(super) fn is_family(state: &mut LuaState) -> LuaResult<u32> {
     let index = i32::from_stack(state, 1)?;
-    let value = selected(&borrow_state(state)?.gameplay.pets.filters.families, index);
+    let value = selected(&super::pets_state(state)?.filters.families, index);
     value.into_stack(state)
 }
 
 pub(super) fn is_source(state: &mut LuaState) -> LuaResult<u32> {
     let index = i32::from_stack(state, 1)?;
-    let value = selected(&borrow_state(state)?.gameplay.pets.filters.sources, index);
+    let value = selected(&super::pets_state(state)?.filters.sources, index);
     value.into_stack(state)
 }
 
@@ -136,8 +133,8 @@ fn update_filter_group(state: &mut LuaState, family: bool, all: bool) -> LuaResu
     };
     let checked = bool::from_stack(state, if all { 1 } else { 2 })?;
     {
-        let mut sim = borrow_state_mut(state)?;
-        let filters = &mut sim.gameplay.pets.filters;
+        let mut pets = super::pets_state_mut(state)?;
+        let filters = &mut pets.filters;
         let flags = if family {
             &mut filters.families
         } else {
@@ -173,14 +170,14 @@ pub(super) fn set_all_sources(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn get_sort(state: &mut LuaState) -> LuaResult<u32> {
-    let parameter = borrow_state(state)?.gameplay.pets.sort_parameter;
+    let parameter = super::pets_state(state)?.sort_parameter;
     parameter.into_stack(state)
 }
 
 pub(super) fn set_sort(state: &mut LuaState) -> LuaResult<u32> {
     let parameter = i32::from_stack(state, 1)?;
     if (0..=4).contains(&parameter) {
-        borrow_state_mut(state)?.gameplay.pets.sort_parameter = parameter;
+        super::pets_state_mut(state)?.sort_parameter = parameter;
         crate::lua_api::frame::event(state, "PET_JOURNAL_LIST_UPDATE", &[])?;
     }
     Ok(0)

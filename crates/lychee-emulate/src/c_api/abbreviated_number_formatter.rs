@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (GPL-3.0-only).
 //! Typed 12.0.5 abbreviated formatters implementing the documented NumericFormatter interface.
+use crate::c_api::source_family;
 mod config;
 mod model;
 
@@ -21,13 +22,12 @@ struct AbbreviatedNumberFormatter {
 pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
     state.register_function("AbbreviateNumbers", abbreviate_number)?;
     state.register_function("AbbreviateLargeNumbers", abbreviate_number)?;
-    if crate::lua_api::sim(state)?
-        .profile
-        .source_family
-        .is_mainline_family()
-    {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_StringUtil", {
-            "CreateAbbreviatedNumberFormatter" => create,
+            "CreateAbbreviatedNumberFormatter" => |state| {
+                let rows = default_rows(state)?;
+                push_formatter(state, AbbreviatedNumberFormatter { rows })
+            },
             "GetDefaultAbbreviationBreakpoints" => get_default_breakpoints,
         })?;
     }
@@ -43,18 +43,21 @@ fn push_formatter(state: &mut LuaState, object: AbbreviatedNumberFormatter) -> L
             "__index",
             Val::Table(metatable),
         );
-        for (name, method) in [
-            ("AddBreakpoint", add_breakpoint as lychee_lua_vm::RustFn),
-            ("FormatNumber", format_number),
-            (
-                "ClearBreakpoints",
-                lua_action!(|state| formatter_mut(state)?.rows.clear()),
-            ),
-            ("Copy", copy),
-            ("GetBreakpoints", get_breakpoints),
-            ("ResetBreakpoints", reset_breakpoints),
-            ("SetBreakpoints", set_breakpoints),
-        ] {
+        for &(name, method) in c_methods! {
+            "AddBreakpoint" => add_breakpoint,
+            "FormatNumber" => format_number,
+            "ClearBreakpoints" => lua_action!(|state| formatter_mut(state)?.rows.clear()),
+            "Copy" => |state| {
+                let copied = formatter(state, stack_val(state, 1))?.clone();
+                push_formatter(state, copied)
+            },
+            "GetBreakpoints" => |state| {
+                let rows = formatter(state, stack_val(state, 1))?.rows.clone();
+                lua_values!(state, config::write_rows(state, &rows)?)
+            },
+            "ResetBreakpoints" => reset_breakpoints,
+            "SetBreakpoints" => set_breakpoints,
+        } {
             table_set_rust_fn_static(state, metatable, name, method)?;
         }
     }
@@ -97,11 +100,6 @@ fn get_default_breakpoints(state: &mut LuaState) -> LuaResult<u32> {
         _ => return Err(runtime_error("locale must be a string or nil")),
     };
     lua_values!(state, config::write_rows(state, &rows)?)
-}
-
-fn create(state: &mut LuaState) -> LuaResult<u32> {
-    let rows = default_rows(state)?;
-    push_formatter(state, AbbreviatedNumberFormatter { rows })
 }
 
 fn formatter(state: &LuaState, value: Val) -> LuaResult<&AbbreviatedNumberFormatter> {
@@ -148,16 +146,6 @@ fn reset_breakpoints(state: &mut LuaState) -> LuaResult<u32> {
     let rows = default_rows(state)?;
     formatter_mut(state)?.rows = rows;
     Ok(0)
-}
-
-fn copy(state: &mut LuaState) -> LuaResult<u32> {
-    let copied = formatter(state, stack_val(state, 1))?.clone();
-    push_formatter(state, copied)
-}
-
-fn get_breakpoints(state: &mut LuaState) -> LuaResult<u32> {
-    let rows = formatter(state, stack_val(state, 1))?.rows.clone();
-    lua_values!(state, config::write_rows(state, &rows)?)
 }
 
 fn format_number(state: &mut LuaState) -> LuaResult<u32> {

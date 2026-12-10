@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_paper_doll_info.rs, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{
     bridge::{FromStack, IntoStack},
     lua_api::methods::*,
@@ -81,7 +82,7 @@ fn cancel_enchantment(s: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    let family = borrow_state(s)?.profile.source_family;
+    let family = source_family(s)?;
     if family != crate::SourceFamily::WrathTitan {
         c_ns!(s, "C_PaperDollInfo", {
             "GetMinItemLevel" => sim_get!(|sim| sim

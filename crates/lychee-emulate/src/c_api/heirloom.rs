@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_heirloom.rs and lua_api/globals/missing_surface/heirloom.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
+use crate::c_api::source_family;
 use crate::lua_api::methods::create_string;
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
@@ -35,16 +36,11 @@ fn get_class_and_spec_filters(state: &mut LuaState) -> LuaResult<u32> {
             sim.gameplay.heirloom_spec_filter,
         )
     };
-    lua_values!(
-        state,
-        Val::Num(class_filter as f64),
-        Val::Num(spec_filter as f64)
-    )
+    lua_values!(state, class_filter, spec_filter)
 }
 
 fn set_class_and_spec_filters(state: &mut LuaState) -> LuaResult<u32> {
-    let class_filter = i32::from_stack(state, 1)?;
-    let spec_filter = i32::from_stack(state, 2)?;
+    lua_args!(state; class_filter: i32, spec_filter: i32);
     {
         let mut sim = sim_mut(state)?;
         sim.gameplay.heirloom_class_filter = class_filter;
@@ -95,17 +91,19 @@ fn c_heirloom_get_heirloom_info(state: &mut LuaState) -> LuaResult<u32> {
     let name = create_string(state, &h.name);
     let equip_loc = create_string(state, &h.equip_loc);
     let source = create_string(state, &h.source);
-    state.push(name);
-    state.push(equip_loc);
-    state.push(Val::Bool(false));
-    state.push(Val::Num(h.icon as f64));
-    state.push(Val::Num(h.upgrade_level as f64));
-    state.push(source);
-    state.push(Val::Bool(false));
-    state.push(Val::Num(h.max_level as f64));
-    state.push(Val::Num(h.min_level as f64));
-    state.push(Val::Num(h.max_level as f64));
-    Ok(10)
+    lua_values!(
+        state,
+        name,
+        equip_loc,
+        false,
+        h.icon,
+        h.upgrade_level,
+        source,
+        false,
+        h.max_level,
+        h.min_level,
+        h.max_level,
+    )
 }
 
 fn c_heirloom_get_num_known_heirlooms(state: &mut LuaState) -> LuaResult<u32> {
@@ -117,7 +115,7 @@ fn c_heirloom_get_num_known_heirlooms(state: &mut LuaState) -> LuaResult<u32> {
             .filter(|heirloom| heirloom_is_collected(&sim, heirloom.item_id))
             .count() as i32
     };
-    lua_values!(state, Val::Num(count as f64))
+    lua_values!(state, count)
 }
 
 fn c_heirloom_get_heirloom_link(state: &mut LuaState) -> LuaResult<u32> {
@@ -211,12 +209,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 .iter()
                 .any(|heirloom| heirloom.item_id == item_id)
         }),
-        "IsPendingHeirloomUpgrade" => sim_get!(|h| {
-            h.gameplay
-                .heirloom_upgrade_targeting
-                .pending_item_id
-                .is_some()
-        }),
+        "IsPendingHeirloomUpgrade" => sim_get!(gameplay.heirloom_upgrade_targeting.pending_item_id.is_some()),
         "UpgradeHeirloom" => upgrade_heirloom,
         "GetHeirloomInfo" => c_heirloom_get_heirloom_info,
         "GetHeirloomMaxUpgradeLevel" => sim_get!(|h, item_id: u32| h
@@ -226,12 +219,12 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         .find(|heirloom| heirloom.item_id == item_id)
         .map(|heirloom| heirloom.upgrade_level)
         .unwrap_or(0) as f64),
-        "GetNumHeirlooms" => sim_get!(|h| h.gameplay.heirlooms.len() as i32 as f64),
+        "GetNumHeirlooms" => sim_get!(gameplay.heirlooms.len() as i32 as f64),
         "GetNumKnownHeirlooms" => c_heirloom_get_num_known_heirlooms,
         "PlayerHasHeirloom" => sim_get!(|h, item_id: u32| { let sim = h; heirloom_is_collected(&sim, item_id) }),
         "GetHeirloomLink" => c_heirloom_get_heirloom_link,
     })?;
-    if sim(state)?.profile.source_family.is_mainline_family() {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_Heirloom", { "SetSearch" => search })?
     }
     Ok(())

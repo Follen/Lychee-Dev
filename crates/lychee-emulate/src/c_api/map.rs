@@ -1,3 +1,4 @@
+use crate::c_api::source_family;
 pub(crate) mod area_poi;
 pub(super) mod highlights;
 mod minimap;
@@ -36,7 +37,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     area_poi::install(state)?;
     highlights::install(state)?;
     minimap::register(state)?;
-    let family = sim(state)?.profile.source_family;
+    let family = source_family(state)?;
     if family.is_mainline_family() {
         navigation::register(state)?;
         vignette::install(state)?;
@@ -46,7 +47,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         super_track::register(state)?;
     }
     c_ns!(state, "C_Map", {
-        "GetFallbackWorldMapID" => sim_get!(|h| h.unit_maps.get("player").copied()),
+        "GetFallbackWorldMapID" => sim_get!(unit_maps.get("player").copied()),
         "GetMapGroupID" => sim_get!(|h, map: u32| h
         .gameplay
         .map_groups
@@ -97,8 +98,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "GetPlayerMapPosition" => |s| {
             use crate::lua_api::methods::{call_function_state, table_get_static};
             use lychee_lua_vm::Val;
-            let map = u32::from_stack(s, 1)?;
-            let token = String::from_stack(s, 2)?;
+            lua_args!(s; map: u32, token: String);
             let host = sim(s)?;
             let position = host.unit_map_positions.get(&(map, token)).copied();
             drop(host);
@@ -176,9 +176,7 @@ fn map_art_layers(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn map_at_position(state: &mut LuaState) -> LuaResult<u32> {
-    let id = u32::from_stack(state, 1)?;
-    let x = f64::from_stack(state, 2)?;
-    let y = f64::from_stack(state, 3)?;
+    lua_args!(state; id: u32, x: f64, y: f64);
     let s = sim(state)?;
     let child = some_or_return!(
         s.gameplay.map_children.get(&id).and_then(|rows| {
@@ -197,8 +195,7 @@ fn map_at_position(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn get_children(s: &mut LuaState) -> LuaResult<u32> {
-    let parent = u32::from_stack(s, 1)?;
-    let kind = Option::<i32>::from_stack(s, 2)?;
+    lua_args!(s; parent: u32, kind: Option<i32>);
     let all = Option::<bool>::from_stack(s, 3)?.unwrap_or(false);
     let h = sim(s)?;
     let data = &*h.data_provider;

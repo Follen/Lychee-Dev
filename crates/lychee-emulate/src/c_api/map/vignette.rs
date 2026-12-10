@@ -42,8 +42,7 @@ fn get_vignette_info(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn get_vignette_position(state: &mut LuaState) -> LuaResult<u32> {
-    let guid = String::from_stack(state, 1)?;
-    let map_id = i32::from_stack(state, 2)?;
+    lua_args!(state; guid: String, map_id: i32);
     let record = borrow_state(state)?.gameplay.vignettes.get(&guid).cloned();
     let record = some_or_return!(record.filter(|record| record.map_id == map_id), Ok(0));
     let factory = state.get_global_val("CreateVector2D");
@@ -98,7 +97,7 @@ fn get_group_size(state: &mut LuaState) -> LuaResult<u32> {
         .get(&guid)
         .and_then(|record| record.group_size);
     if let Some((min, max)) = pair {
-        lua_values!(state, Val::Num(min), Val::Num(max))
+        lua_values!(state, min, max)
     } else {
         Ok(0)
     }

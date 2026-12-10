@@ -90,11 +90,11 @@ fn run_macro(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    for (name, f) in [
-        ("RunMacro", run_macro as RustFn),
-        ("StopMacro", sim_set!(|h| h.gameplay.running_macro = None)),
-        ("PickupMacro", pickup_macro),
-    ] {
+    for &(name, f) in c_methods! {
+        "RunMacro" => run_macro,
+        "StopMacro" => sim_set!(|h| h.gameplay.running_macro = None),
+        "PickupMacro" => pickup_macro,
+    } {
         s.register_function(name, f)?;
     }
     c_ns!(s, "C_Macro", {

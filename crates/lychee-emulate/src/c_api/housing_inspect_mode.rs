@@ -1,5 +1,4 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_housing/inspect_mode.rs, GPL-3.0-only).
-use crate::lua_api::methods::create_string;
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::LuaResult;
 use lychee_lua_vm::vm::state::LuaState;
@@ -31,16 +30,15 @@ fn hovered_decor_guid(state: &LuaState) -> LuaResult<Option<String>> {
         .flatten())
 }
 
-fn get_hovered_decor_guid(state: &mut LuaState) -> LuaResult<u32> {
-    let guid = hovered_decor_guid(state)?.unwrap_or_default();
-    lua_values!(state, create_string(state, &guid))
-}
 c_ns_fns! { install, "C_HousingInspectMode";
     "EnterInspectMode" => |state| set_active(state, true),
     "ExitInspectMode" => |state| set_active(state, false),
-    "IsInInspectMode" => sim_get!(|h| h.gameplay.housing.inspect_mode.active),
+    "IsInInspectMode" => sim_get!(gameplay.housing.inspect_mode.active),
     "IsHoveringDecor" => lua_get!(|state| hovered_decor_guid(state)?.is_some()),
-    "GetHoveredDecorGUID" => get_hovered_decor_guid,
+    "GetHoveredDecorGUID" => |state| {
+        let guid = hovered_decor_guid(state)?.unwrap_or_default();
+        lua_values!(state, &guid)
+    },
 }
 
 use crate::event::Event;

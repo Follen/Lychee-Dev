@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (GPL-3.0-only).
 
+use crate::c_api::source_family;
 use crate::{
     bridge::{FromStack, IntoStack, stack_val, table_set_rust_fn_static},
     lua_api::{methods::*, sim},
@@ -23,7 +24,7 @@ struct Timer {
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     function_containers::register(state)?;
-    if sim(state)?.profile.source_family.is_mainline_family() {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_Timer", { "NewTimedSignalMap" => timed_signal::new_timed_signal_map })?;
     }
     let Val::Table(mt) = create_table(state) else {
@@ -100,7 +101,7 @@ fn enqueue(
         }),
         mt,
     );
-    let Val::Table(env) = create_table_with_fields(state, &[("callback", callback)]) else {
+    let Val::Table(env) = lua_record!(state, { "callback" => callback }) else {
         unreachable!()
     };
     timer.set_env(Some(env));

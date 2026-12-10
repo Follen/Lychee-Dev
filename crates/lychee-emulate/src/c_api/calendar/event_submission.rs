@@ -13,17 +13,13 @@ use super::{
     },
 };
 use crate::SimState;
-use crate::c_api::calendar::native as table_set_rust_fn_static;
 use crate::lua_api::methods::{borrow_state, borrow_state_mut};
 use lychee_lua_vm::LuaResult;
 use lychee_lua_vm::vm::state::LuaState;
 
-pub(super) fn register(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "AddEvent", add_event)?;
-    table_set_rust_fn_static(state, namespace, "UpdateEvent", update_event)
+calendar_api! {
+    "AddEvent" => add_event,
+    "UpdateEvent" => update_event,
 }
 
 /// The record's date and time as civil parts; unset components stay -1. Stored months

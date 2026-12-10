@@ -40,7 +40,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             Ok(0)
         },
         "CancelActiveEditing" => sim_set!(|h| h.gameplay.housing.catalog.pending = None),
-        "IsPlacingNewDecor" => sim_get!(|h| h.gameplay.housing.catalog.pending.is_some()),
+        "IsPlacingNewDecor" => sim_get!(gameplay.housing.catalog.pending.is_some()),
     })
 }
 /// Base catalog identity; never synthesize a variant identifier for this key.

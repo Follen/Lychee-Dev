@@ -29,19 +29,14 @@ fn guid_argument(state: &LuaState, usage: &str) -> LuaResult<Option<Vec<u8>>> {
     }
 }
 
-fn is_bnet_guid(state: &mut LuaState) -> LuaResult<u32> {
-    let text = guid_argument(state, TYPE_USAGE)?;
-    let result = text.as_deref().and_then(parse_bnet_guid).is_some();
-    lua_values!(state, Val::Bool(result))
-}
-
 fn get_bnet_id(state: &mut LuaState) -> LuaResult<u32> {
     let text = guid_argument(state, ID_USAGE)?;
-    let id = text
-        .as_deref()
-        .and_then(parse_bnet_guid)
-        .map(|(_, id)| id as u32);
-    lua_values!(state, id.map_or(Val::Nil, |id| Val::Num(f64::from(id))))
+    lua_values!(
+        state,
+        text.as_deref()
+            .and_then(parse_bnet_guid)
+            .map(|(_, id)| id as u32)
+    )
 }
 
 fn is_local_guid(state: &mut LuaState) -> LuaResult<u32> {
@@ -61,7 +56,7 @@ fn is_local_guid(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         false
     };
-    lua_values!(state, Val::Bool(related))
+    lua_values!(state, related)
 }
 
 fn parse_bnet_guid(text: &[u8]) -> Option<(u64, u64)> {
@@ -95,7 +90,10 @@ fn parse_bnet_guid(text: &[u8]) -> Option<(u64, u64)> {
     Some((decimal, hex))
 }
 c_ns_fns! { install, "C_AccountInfo";
-    "IsGUIDBattleNetAccountType" => is_bnet_guid,
+    "IsGUIDBattleNetAccountType" => |state| {
+        let text = guid_argument(state, TYPE_USAGE)?;
+        lua_values!(state, text.as_deref().and_then(parse_bnet_guid).is_some())
+    },
     "GetIDFromBattleNetAccountGUID" => get_bnet_id,
     "IsGUIDRelatedToLocalAccount" => is_local_guid,
 }

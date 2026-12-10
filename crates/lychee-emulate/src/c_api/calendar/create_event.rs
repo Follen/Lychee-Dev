@@ -5,7 +5,6 @@ use super::{
     editable_access::local_player_guid, editable_time::report_invalid,
 };
 use crate::SimState;
-use crate::c_api::calendar::native as table_set_rust_fn_static;
 use crate::lua_api::frame::event as dispatch_event_now;
 use crate::lua_api::methods::{borrow_state, borrow_state_mut};
 use lychee_lua_vm::vm::state::LuaState;
@@ -17,22 +16,11 @@ const UNSET_DATE: i32 = -1;
 const UNSET_TIME: u32 = u32::MAX;
 const UNSET_TEXTURE: u32 = u32::MAX;
 
-pub(super) fn register(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "CreatePlayerEvent", |state| {
-        create(state, Kind::Player)
-    })?;
-    table_set_rust_fn_static(state, namespace, "CreateGuildSignUpEvent", |state| {
-        create(state, Kind::GuildSignUp)
-    })?;
-    table_set_rust_fn_static(state, namespace, "CreateGuildAnnouncementEvent", |state| {
-        create(state, Kind::GuildAnnouncement)
-    })?;
-    table_set_rust_fn_static(state, namespace, "CreateCommunitySignUpEvent", |state| {
-        create(state, Kind::CommunitySignUp)
-    })
+calendar_api! {
+    "CreatePlayerEvent" => |state| create(state, Kind::Player),
+    "CreateGuildSignUpEvent" => |state| create(state, Kind::GuildSignUp),
+    "CreateGuildAnnouncementEvent" => |state| create(state, Kind::GuildAnnouncement),
+    "CreateCommunitySignUpEvent" => |state| create(state, Kind::CommunitySignUp),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

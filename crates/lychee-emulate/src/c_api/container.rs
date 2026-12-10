@@ -69,8 +69,7 @@ fn total_free(s: &mut LuaState) -> LuaResult<u32> {
     (n as u32).into_stack(s)
 }
 fn bag_item(s: &LuaState) -> LuaResult<Option<(u32, u32)>> {
-    let bag = i32::from_stack(s, 1)?;
-    let slot = u32::from_stack(s, 2)?;
+    lua_args!(s; bag: i32, slot: u32);
     let host = borrow_state(s)?;
     Ok(slot
         .checked_sub(1)
@@ -129,15 +128,12 @@ fn info(s: &mut LuaState) -> LuaResult<u32> {
     let quality = host.gameplay.inventory.item_quality.get(&id).copied();
     let link = item_link(&host, id);
     drop(host);
-    let table = create_table_with_fields(
-        s,
-        &[
-            ("itemID", Val::Num(id.into())),
-            ("stackCount", Val::Num(count.into())),
-            ("isLocked", Val::Bool(locked)),
-            ("isFiltered", Val::Bool(hidden)),
-        ],
-    );
+    let table = lua_record!(s, {
+        "itemID" => Val::Num(id.into()),
+        "stackCount" => Val::Num(count.into()),
+        "isLocked" => locked,
+        "isFiltered" => hidden,
+    });
     if let DataLookup::Found { value, .. } = icon {
         table_set(s, table, "iconFileID", Val::Num(value.into()))
     }
@@ -148,7 +144,7 @@ fn info(s: &mut LuaState) -> LuaResult<u32> {
     {
         lua_fields!(s, table, {
             "quality" => Val::Num(quality.unwrap_or(provider_quality).into()),
-            "hasNoValue" => Val::Bool(price == 0),
+            "hasNoValue" => price == 0,
         });
     } else if let Some(quality) = quality {
         table_set(s, table, "quality", Val::Num(quality.into()));
@@ -177,8 +173,7 @@ pub(crate) fn truthy_argument(state: &LuaState) -> LuaResult<bool> {
 }
 
 fn read(state: &mut LuaState, field: Field) -> LuaResult<u32> {
-    let value = *field(&mut *borrow_state_mut(state)?);
-    lua_values!(state, Val::Bool(value))
+    lua_values!(state, *field(&mut *borrow_state_mut(state)?))
 }
 
 fn write(state: &mut LuaState, field: Field) -> LuaResult<u32> {
@@ -188,8 +183,7 @@ fn write(state: &mut LuaState, field: Field) -> LuaResult<u32> {
 }
 
 fn c_container_set_bag_slot_flag(state: &mut LuaState) -> LuaResult<u32> {
-    let bag = i32::from_stack(state, 1)?;
-    let flag = i32::from_stack(state, 2)?;
+    lua_args!(state; bag: i32, flag: i32);
     let value = matches!(stack_val(state, 3), Val::Bool(true));
     set_bag_slot_flag(state, bag, flag, value)?;
     Ok(0)

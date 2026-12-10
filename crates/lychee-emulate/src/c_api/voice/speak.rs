@@ -13,11 +13,7 @@ pub struct SpeakTextRequest {
 fn speak_text(state: &mut LuaState) -> LuaResult<u32> {
     reject_secret_arguments(state)?;
     let request = read_public_request(state)?;
-    borrow_state_mut(state)?
-        .gameplay
-        .voice
-        .requests
-        .push(request);
+    super::voice_state_mut(state)?.requests.push(request);
     Ok(0)
 }
 

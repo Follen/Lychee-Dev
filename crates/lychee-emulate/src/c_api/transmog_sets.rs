@@ -1,7 +1,10 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_transmog_sets.rs, GPL-3.0-only).
+use crate::c_api::source_family;
 mod catalog;
 use crate::{bridge::stack_val, lua_api::methods::*};
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
+gameplay_view!(sets_state, sets_state_mut: catalog::TransmogSets => wardrobe.sets);
+
 #[derive(Default)]
 pub struct Wardrobe {
     pub sets: catalog::TransmogSets,
@@ -9,11 +12,7 @@ pub struct Wardrobe {
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_Transmog", { "GetAllSetAppearancesByID" => catalog::get_all_set_appearances })?;
-    if borrow_state(state)?
-        .profile
-        .source_family
-        .is_mainline_family()
-    {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_Transmog", {
             "GetSlotForInventoryType" => sim_get!(|host, inv: i32| f64::from(some_or_return!(transmog_slot_for_inventory_type(
                 inv,
@@ -30,9 +29,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "GetAvailableSets" => catalog::get_available,
         "GetSetsFilter" => get_sets_filter,
         "SetSetsFilter" => set_sets_filter,
-        "IsUsingDefaultSetsFilters" => sim_get!(|h| {
-            h.gameplay.wardrobe.filters.values().all(|value| *value)
-        }),
+        "IsUsingDefaultSetsFilters" => sim_get!(gameplay.wardrobe.filters.values().all(|value| *value)),
         "SetDefaultSetsFilters" => sim_set!(|h| h.gameplay.wardrobe.filters.clear()),
         "GetBaseSetID" => catalog::get_base_set_id,
         "GetSetPrimaryAppearances" => catalog::get_primary_appearances,
@@ -60,7 +57,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "SetTransmogSetsClassFilter" => catalog::set_class_filter,
         "GetBaseSetsFilter" => get_filter,
         "SetBaseSetsFilter" => set_filter,
-        "IsUsingDefaultBaseSetsFilters" => sim_get!(|h| h.gameplay.wardrobe.sets.base_filters.is_empty()),
+        "IsUsingDefaultBaseSetsFilters" => sim_get!(gameplay.wardrobe.sets.base_filters.is_empty()),
         "SetDefaultBaseSetsFilters" => reset,
         "GetFilteredBaseSetsCounts" => catalog::filtered_base_set_counts,
         "IsSetVisible" => catalog::is_set_visible,
@@ -89,7 +86,7 @@ fn get_sets_filter(state: &mut LuaState) -> LuaResult<u32> {
         None if (1..=4).contains(&index) => true,
         None => return Ok(0),
     };
-    lua_values!(state, Val::Bool(value))
+    lua_values!(state, value)
 }
 
 fn set_sets_filter(state: &mut LuaState) -> LuaResult<u32> {
@@ -111,12 +108,7 @@ fn get_filter(state: &mut LuaState) -> LuaResult<u32> {
     if !(1..=4).contains(&index) {
         return Ok(0);
     }
-    let checked = borrow_state(state)?
-        .gameplay
-        .wardrobe
-        .sets
-        .base_filter(index);
-    lua_values!(state, Val::Bool(checked))
+    lua_values!(state, sets_state(state)?.base_filter(index))
 }
 
 fn set_filter(state: &mut LuaState) -> LuaResult<u32> {
@@ -131,19 +123,15 @@ fn set_filter(state: &mut LuaState) -> LuaResult<u32> {
             "invalid base set filter index",
         ));
     }
-    let changed = borrow_state_mut(state)?
-        .gameplay
-        .wardrobe
-        .sets
-        .set_base_filter(index, checked);
+    let changed = sets_state_mut(state)?.set_base_filter(index, checked);
     notify_change(state, changed)
 }
 
 fn reset(state: &mut LuaState) -> LuaResult<u32> {
     let changed = {
-        let mut sim = borrow_state_mut(state)?;
-        let changed = !sim.gameplay.wardrobe.sets.base_filters.is_empty();
-        sim.gameplay.wardrobe.sets.base_filters.clear();
+        let mut sets = sets_state_mut(state)?;
+        let changed = !sets.base_filters.is_empty();
+        sets.base_filters.clear();
         changed
     };
     notify_change(state, changed)

@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/c_api/c_date_and_time.rs, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{bridge::stack_val, lua_api::methods::table_get};
 use lychee_lua_vm::{LuaResult, Val, runtime_error, vm::state::LuaState};
 use std::cmp::Ordering;
@@ -21,19 +22,12 @@ const SECONDS_PER_WEEK: i64 = 604_800;
 const DAYS_PER_400_YEARS: i64 = 146_097;
 const UNIX_EPOCH_DAY_OFFSET: i64 = 719_468;
 
-/// INFERRED (R88df): default regional reset schedule; hosts can supply the region's values.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct WeeklyResetSchedule {
-    pub weekday: u8,
-    pub hour: u8,
-}
-
-impl Default for WeeklyResetSchedule {
-    fn default() -> Self {
-        Self {
-            weekday: DEFAULT_RESET_WEEKDAY,
-            hour: DEFAULT_RESET_HOUR,
-        }
+model_defaults! {
+    /// INFERRED (R88df): default regional reset schedule; hosts can supply the region's values.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct WeeklyResetSchedule {
+        pub weekday: u8 = DEFAULT_RESET_WEEKDAY,
+        pub hour: u8 = DEFAULT_RESET_HOUR,
     }
 }
 
@@ -98,18 +92,14 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
                 + optional("min", 0)? * 60
                 + optional("sec", 0)?
         };
-        lua_values!(s, Val::Num(stamp as f64))
+        lua_values!(s, stamp)
     })?;
     crate::bridge::table_set_rust_fn_static(state, state.global, "GetGameTime", |s| {
         let minutes = now(s)?.div_euclid(60).rem_euclid(1440);
-        lua_values!(
-            s,
-            Val::Num((minutes / 60) as f64),
-            Val::Num((minutes % 60) as f64)
-        )
+        lua_values!(s, (minutes / 60) as f64, (minutes % 60) as f64)
     })?;
     c_ns!(state, "C_DateAndTime", { "CompareCalendarTime" => compare_calendar_time })?;
-    let family = crate::lua_api::sim(state)?.profile.source_family;
+    let family = source_family(state)?;
     if family == crate::SourceFamily::Forever {
         c_ns!(state, "C_DateAndTime", {
             "IsDayTime" => |s| {
@@ -156,7 +146,7 @@ fn register_modern_clock(state: &mut LuaState) -> LuaResult<()> {
 fn seconds_until_weekly_reset(state: &mut LuaState) -> LuaResult<u32> {
     let now = now(state)?;
     let start = weekly_reset_timestamp(state)?;
-    lua_values!(state, Val::Num((start + SECONDS_PER_WEEK - now) as f64))
+    lua_values!(state, (start + SECONDS_PER_WEEK - now) as f64)
 }
 
 // INFERRED (R88df): daily resets share the supplied region's reset hour.
@@ -169,7 +159,7 @@ fn seconds_until_daily_reset(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         reset + SECONDS_PER_DAY
     };
-    lua_values!(state, Val::Num((next_reset - now) as f64))
+    lua_values!(state, (next_reset - now) as f64)
 }
 
 fn weekly_reset_timestamp(state: &mut LuaState) -> LuaResult<i64> {
@@ -246,5 +236,5 @@ fn compare_calendar_time(state: &mut LuaState) -> LuaResult<u32> {
         Ordering::Equal => 0.0,
         Ordering::Greater => 1.0,
     };
-    lua_values!(state, Val::Num(comparison))
+    lua_values!(state, comparison)
 }

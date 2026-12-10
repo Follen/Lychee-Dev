@@ -23,7 +23,7 @@ fn read_severity(state: &LuaState) -> LuaResult<u8> {
     }
 }
 c_ns_fns! { install, "C_EncounterWarnings";
-    "IsFeatureAvailable" => sim_get!(|h| h.gameplay.encounter_warning_settings.available),
+    "IsFeatureAvailable" => sim_get!(gameplay.encounter_warning_settings.available),
     "IsFeatureEnabled" => sim_get!(|host| host.gameplay.encounter_warning_settings.available
     && host
         .cvars
@@ -38,18 +38,8 @@ c_ns_fns! { install, "C_EncounterWarnings";
         let value = sim(s)?.gameplay.encounter_warning_settings.sound_kits[i as usize];
         value.into_stack(s)
     },
-    "GetWarningsShown" => sim_get!(|h| h.gameplay.encounter_warning_settings.warnings_shown),
-    "GetPlayCustomSoundsWhenHidden" => sim_get!(|h| {
-        h.gameplay
-            .encounter_warning_settings
-            .play_custom_sounds_when_hidden
-    }),
-    "SetWarningsShown" => sim_set!(|h, value: bool| {
-        h.gameplay.encounter_warning_settings.warnings_shown = value
-    }),
-    "SetPlayCustomSoundsWhenHidden" => sim_set!(|h, value: bool| {
-        h.gameplay
-            .encounter_warning_settings
-            .play_custom_sounds_when_hidden = value
-    }),
+    "GetWarningsShown" => sim_get!(gameplay.encounter_warning_settings.warnings_shown),
+    "GetPlayCustomSoundsWhenHidden" => sim_get!(gameplay.encounter_warning_settings.play_custom_sounds_when_hidden),
+    "SetWarningsShown" => sim_set!(bool => gameplay.encounter_warning_settings.warnings_shown),
+    "SetPlayCustomSoundsWhenHidden" => sim_set!(bool => gameplay.encounter_warning_settings.play_custom_sounds_when_hidden),
 }

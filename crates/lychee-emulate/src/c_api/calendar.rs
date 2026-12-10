@@ -1,5 +1,20 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_calendar.rs, GPL-3.0-only).
 //! Host-supplied Calendar day records and synthetic event-index relations.
+type Namespace = lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>;
+
+macro_rules! calendar_api {
+    ($($name:literal => $callback:expr),+ $(,)?) => {
+        pub(super) fn register(
+            state: &mut lychee_lua_vm::vm::state::LuaState,
+            namespace: super::Namespace,
+        ) -> lychee_lua_vm::LuaResult<()> {
+            $(super::native(state, namespace, $name, $callback)?;)+
+            Ok(())
+        }
+    };
+}
+
+use crate::c_api::source_family;
 mod attendance;
 pub(crate) mod civil;
 mod club;
@@ -34,30 +49,22 @@ mod view_info;
 use crate::bridge::stack_val;
 use crate::c_api::calendar::native as table_set_rust_fn_static;
 use crate::lua_api::ensure_namespace;
-use crate::lua_api::methods::{borrow_state, create_table, table_set};
+use crate::lua_api::methods::create_table;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 use std::collections::HashMap;
 
-/// Host-supplied civil time, independent of the displayed calendar month.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CivilDateTime {
-    pub year: i32,
-    pub month: u8,
-    pub day: u8,
-    pub hour: u8,
-    pub minute: u8,
-}
+gameplay_view!(calendar_state, calendar_state_mut: CalendarState => calendar);
 
-impl Default for CivilDateTime {
-    fn default() -> Self {
-        Self {
-            year: 2026,
-            month: 4,
-            day: 14,
-            hour: 12,
-            minute: 0,
-        }
+model_defaults! {
+    /// Host-supplied civil time, independent of the displayed calendar month.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CivilDateTime {
+        pub year: i32 = 2026,
+        pub month: u8 = 4,
+        pub day: u8 = 14,
+        pub hour: u8 = 12,
+        pub minute: u8,
     }
 }
 
@@ -182,11 +189,8 @@ pub struct CalendarSelection {
 }
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    let family = borrow_state(state)?.profile.source_family;
-    crate::lua_api::sim_mut(state)?
-        .gameplay
-        .calendar
-        .event_types = event_types::default_event_types(family);
+    let family = source_family(state)?;
+    calendar_state_mut(state)?.event_types = event_types::default_event_types(family);
     if family.is_mainline_family() {
         register_modeled_calendar_surface(state)?;
     }
@@ -225,19 +229,13 @@ fn register_modeled_calendar_surface(state: &mut LuaState) -> LuaResult<()> {
     )
 }
 
-fn register_supplemental_surface(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
+fn register_supplemental_surface(state: &mut LuaState, namespace: Namespace) -> LuaResult<()> {
     attendance::register(state, namespace)?;
     invite_directory::register(state, namespace)?;
     supplemental_reads::register(state, namespace)
 }
 
-fn register_editable_surface(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
+fn register_editable_surface(state: &mut LuaState, namespace: Namespace) -> LuaResult<()> {
     editable_reads::register(state, namespace)?;
     editable_status::register(state, namespace)?;
     invite_actions::register(state, namespace)?;
@@ -309,9 +307,7 @@ fn query_event_index_info(state: &mut LuaState) -> LuaResult<u32> {
     let in_range = (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&event_id);
     let represented = event_id.is_finite() && event_id.fract() == 0.0 && in_range;
     let record = if represented {
-        borrow_state(state)?
-            .gameplay
-            .calendar
+        calendar_state(state)?
             .event_indices
             .get(&(event_id as i32))
             .copied()
@@ -334,18 +330,16 @@ fn push_event_index_info(state: &mut LuaState, record: Option<CalendarEventIndex
     };
     let result = create_table(state);
     state.push(result);
-    for (key, value) in [
-        ("offsetMonths", info.offset_months),
-        ("monthDay", info.month_day),
-        ("eventIndex", info.event_index),
-    ] {
-        table_set(state, result, key, Val::Num(f64::from(value)));
-    }
+    lua_fields!(state, result, table_set; {
+        "offsetMonths" => info.offset_months,
+        "monthDay" => info.month_day,
+        "eventIndex" => info.event_index,
+    });
 }
 
 pub(super) fn native(
     state: &mut LuaState,
-    table: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
+    table: Namespace,
     name: &'static str,
     func: lychee_lua_vm::RustFn,
 ) -> LuaResult<()> {

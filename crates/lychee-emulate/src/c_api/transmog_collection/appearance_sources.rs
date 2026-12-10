@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_transmog_collection/appearance_sources.rs, GPL-3.0-only).
 use super::AppearanceSourceInfo;
+use crate::c_api::source_family;
 use crate::{bridge::stack_val, lua_api::methods::*};
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 pub(super) fn source_icon(state: &mut LuaState) -> LuaResult<u32> {
@@ -9,7 +10,7 @@ pub(super) fn source_icon(state: &mut LuaState) -> LuaResult<u32> {
         super::read_source_info(&sim, id)
     };
     let record = some_or_return!(record, Ok(0));
-    lua_values!(state, Val::Num(record.icon as f64))
+    lua_values!(state, record.icon)
 }
 
 pub(super) fn source_item_id(state: &mut LuaState) -> LuaResult<u32> {
@@ -19,8 +20,7 @@ pub(super) fn source_item_id(state: &mut LuaState) -> LuaResult<u32> {
         super::read_source_info(&sim, id)
     };
     let item = record.and_then(|row| parse_item_id(&row.item_link));
-    let item = some_or_return!(item, Ok(0));
-    lua_values!(state, Val::Num(f64::from(item)))
+    lua_values!(state, some_or_return!(item, Ok(0)))
 }
 
 pub(super) fn clear_new_appearance(state: &mut LuaState) -> LuaResult<u32> {
@@ -61,7 +61,7 @@ pub(super) fn is_new_appearance(state: &mut LuaState) -> LuaResult<u32> {
             .is_some_and(|source| source.item_appearance_id == i64::from(visual_id))
     });
     drop(sim);
-    lua_values!(state, Val::Bool(is_new))
+    lua_values!(state, is_new)
 }
 
 pub(crate) fn read_source_id(state: &LuaState) -> LuaResult<i64> {
@@ -90,9 +90,7 @@ fn read_numeric_source_id(value: Val) -> LuaResult<i64> {
 
 fn read_appearance_source_id(state: &LuaState) -> LuaResult<i64> {
     let value = lychee_lua_vm::table_security::unwrap_secret(state, stack_val(state, 1))?;
-    if borrow_state(state)?.profile.source_family != crate::SourceFamily::Mainline
-        || !matches!(value, Val::Str(_))
-    {
+    if source_family(state)? != crate::SourceFamily::Mainline || !matches!(value, Val::Str(_)) {
         return read_numeric_source_id(value);
     }
     // R88h242: Retail receives a numeric string, checks its signed 32-bit
@@ -118,31 +116,17 @@ pub(super) fn get_appearance_source_info(state: &mut LuaState) -> LuaResult<u32>
 
 pub(crate) fn build_source_table(state: &mut LuaState, record: &AppearanceSourceInfo) -> Val {
     let table = create_table(state);
-    for (key, value) in [
-        ("category", record.category as f64),
-        ("itemAppearanceID", record.item_appearance_id as f64),
-        ("icon", record.icon as f64),
-        ("itemSubclass", record.item_subclass as f64),
-    ] {
-        table_set(state, table, key, Val::Num(value));
-    }
-    for (key, value) in [
-        ("canHaveIllusion", record.can_have_illusion),
-        ("isCollected", record.is_collected),
-        (
-            "ignoreModelAttachmentChecksForIllusion",
-            record.ignore_model_attachment_checks_for_illusion,
-        ),
-    ] {
-        table_set(state, table, key, Val::Bool(value));
-    }
-    for (key, value) in [
-        ("itemLink", record.item_link.as_str()),
-        ("transmoglink", record.transmoglink.as_str()),
-    ] {
-        let value = create_string(state, value);
-        table_set(state, table, key, value);
-    }
+    lua_fields!(state, table, table_set; {
+        "category" => record.category,
+        "itemAppearanceID" => record.item_appearance_id,
+        "icon" => record.icon,
+        "itemSubclass" => record.item_subclass,
+        "canHaveIllusion" => record.can_have_illusion,
+        "isCollected" => record.is_collected,
+        "ignoreModelAttachmentChecksForIllusion" => record.ignore_model_attachment_checks_for_illusion,
+        "itemLink" => record.item_link.as_str(),
+        "transmoglink" => record.transmoglink.as_str(),
+    });
     if let Some(source_type) = record.source_type {
         table_set(state, table, "sourceType", Val::Num(source_type as f64));
     }

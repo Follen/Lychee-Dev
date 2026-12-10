@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_trade_info.rs, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{
     bridge::{FromStack, stack_val},
     lua_api::{
@@ -89,10 +90,10 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "SetTradeMoney" => set_money,
         "AddTradeMoney" => add_money,
     })?;
-    if sim(state)?.profile.source_family.is_mainline_family() {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_TradeInfo", {
             "PickupTradeMoney" => pickup,
-            "ShouldShowTradeOfferWarning" => sim_get!(|h| h.gameplay.show_trade_warning),
+            "ShouldShowTradeOfferWarning" => sim_get!(gameplay.show_trade_warning),
         })?;
     }
     Ok(())

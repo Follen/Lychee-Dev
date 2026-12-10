@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_engraving.rs, c_api/engraving_inputs.rs, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{SourceFamily, bridge::FromStack, lua_api::methods::*};
 use lychee_lua_vm::{LuaResult, Val, runtime_error, vm::state::LuaState};
 use std::collections::HashMap;
@@ -30,7 +31,7 @@ pub struct EngravingInputs {
 }
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    let family = borrow_state(state)?.profile.source_family;
+    let family = source_family(state)?;
     if !matches!(
         family,
         SourceFamily::Mists | SourceFamily::ClassicEra | SourceFamily::Anniversary
@@ -47,7 +48,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         s.gameplay.engraving.current_rune.get_or_insert(None);
     }
     c_ns!(state, "C_Engraving", {
-        "GetEngravingModeEnabled" => sim_get!(|h| h.gameplay.engraving.mode_enabled),
+        "GetEngravingModeEnabled" => sim_get!(gameplay.engraving.mode_enabled),
         "SetEngravingModeEnabled" => set_mode_enabled,
         "GetCurrentRuneCast" => get_current_rune,
         "IsInventorySlotEngravable" => is_slot_engravable,
@@ -63,7 +64,7 @@ fn require_supplied<T>(input: Option<T>, query: &str) -> LuaResult<T> {
 fn is_engraving_enabled(state: &mut LuaState) -> LuaResult<u32> {
     let input = borrow_state(state)?.gameplay.engraving.enabled;
     let enabled = if matches!(
-        borrow_state(state)?.profile.source_family,
+        source_family(state)?,
         SourceFamily::ClassicEra | SourceFamily::Anniversary
     ) {
         // Era/Anniversary default: user-decided, not native evidence.
@@ -71,7 +72,7 @@ fn is_engraving_enabled(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         require_supplied(input, "IsEngravingEnabled")?
     };
-    lua_values!(state, Val::Bool(enabled))
+    lua_values!(state, enabled)
 }
 
 fn set_mode_enabled(state: &mut LuaState) -> LuaResult<u32> {
@@ -99,8 +100,7 @@ fn is_slot_engravable(state: &mut LuaState) -> LuaResult<u32> {
         .inventory_eligibility
         .get(&slot)
         .copied();
-    let eligible = require_supplied(input, "IsInventorySlotEngravable")?;
-    lua_values!(state, Val::Bool(eligible))
+    lua_values!(state, require_supplied(input, "IsInventorySlotEngravable")?)
 }
 
 fn is_slot_engravable_by_current_cast(state: &mut LuaState) -> LuaResult<u32> {
@@ -111,8 +111,10 @@ fn is_slot_engravable_by_current_cast(state: &mut LuaState) -> LuaResult<u32> {
         .current_cast_eligibility
         .get(&slot)
         .copied();
-    let eligible = require_supplied(input, "IsInventorySlotEngravableByCurrentRuneCast")?;
-    lua_values!(state, Val::Bool(eligible))
+    lua_values!(
+        state,
+        require_supplied(input, "IsInventorySlotEngravableByCurrentRuneCast")?
+    )
 }
 
 fn get_slot_rune(state: &mut LuaState) -> LuaResult<u32> {
@@ -137,17 +139,15 @@ fn push_optional_rune(state: &mut LuaState, rune: Option<&EngravingData>) -> Lua
 /// Full pinned EngravingData declaration: EngravingInfoDocumentation.lua:329-340.
 fn encode_rune(state: &mut LuaState, rune: &EngravingData) -> Val {
     let row = create_table(state);
-    for (name, value) in [
-        ("skillLineAbilityID", rune.skill_line_ability_id),
-        ("itemEnchantmentID", rune.item_enchantment_id),
-        ("iconTexture", rune.icon_texture),
-        ("equipmentSlot", rune.equipment_slot),
-        ("level", rune.level),
-    ] {
-        table_set(state, row, name, Val::Num(value as f64));
-    }
+    lua_fields!(state, row, table_set; {
+        "skillLineAbilityID" => rune.skill_line_ability_id,
+        "itemEnchantmentID" => rune.item_enchantment_id,
+        "iconTexture" => rune.icon_texture,
+        "equipmentSlot" => rune.equipment_slot,
+        "level" => rune.level,
+    });
     lua_fields!(state, row, {
-        "name" => create_string(state, &rune.name),
+        "name" => &rune.name,
         "learnedAbilitySpellIDs" => lua_array!(state, spell in rune.learned_ability_spell_ids.iter() => Val::Num(*spell as f64)),
     });
     row

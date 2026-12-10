@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/globals/mod.rs, GPL-3.0-only).
+use crate::c_api::source_family;
 pub(crate) mod achievement;
 pub(crate) mod battle_pets;
 use crate::bridge::IntoStack;
@@ -41,18 +42,12 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     achievement::install(state)?;
     battle_pets::install(state)?;
     use lychee_lua_vm::LuaApiMut;
-    state.register_function(
-        "IsWatchingHonorAsXP",
-        sim_get!(|h| h.gameplay.watching_honor),
-    )?;
+    state.register_function("IsWatchingHonorAsXP", sim_get!(gameplay.watching_honor))?;
     state.register_function(
         "CanHearthAndResurrectFromArea",
-        sim_get!(|h| h.gameplay.hearth_and_resurrect),
+        sim_get!(gameplay.hearth_and_resurrect),
     )?;
-    state.register_function(
-        "IsInActiveWorldPVP",
-        sim_get!(|h| h.gameplay.active_world_pvp),
-    )?;
+    state.register_function("IsInActiveWorldPVP", sim_get!(gameplay.active_world_pvp))?;
     state.register_function("GetSpellConfirmationPromptsInfo", |s| {
         let rows = sim(s)?
             .gameplay
@@ -70,17 +65,17 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         );
         v.into_stack(s)
     })?;
-    state.register_function("GetWebTicket", sim_get!(|h| h.gameplay.web_ticket.clone()))?;
+    state.register_function("GetWebTicket", sim_get!(gameplay.web_ticket.clone()))?;
     state.register_function(
         "GetBackgroundLoadingStatus",
-        sim_get!(|h| h.gameplay.background_loading),
+        sim_get!(gameplay.background_loading),
     )?;
-    state.register_function("GetCorruption", sim_get!(|h| h.gameplay.corruption))?;
+    state.register_function("GetCorruption", sim_get!(gameplay.corruption))?;
     state.register_function(
         "IsTutorialFlagged",
         sim_get!(|h, id: u32| h.gameplay.tutorial_flags.contains(&id)),
     )?;
-    state.register_function("IsXPUserDisabled", sim_get!(|h| h.gameplay.xp_disabled))?;
+    state.register_function("IsXPUserDisabled", sim_get!(gameplay.xp_disabled))?;
     state.register_function("RequestGuildPartyState", |s| {
         sim_mut(s)?.gameplay.guild_party_requested = true;
         crate::lua_api::frame::event(s, "GUILD_PARTY_STATE_UPDATED", &[])?;
@@ -106,11 +101,11 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         }),
     })?;
     c_ns!(state, "C_PlayerChoice", {
-        "IsWaitingForPlayerChoiceResponse" => sim_get!(|h| h.gameplay.waiting_player_choice),
+        "IsWaitingForPlayerChoiceResponse" => sim_get!(gameplay.waiting_player_choice),
     })?;
     state.register_function(
         "ResurrectGetOfferer",
-        sim_get!(|h| h.gameplay.resurrect_offerer.clone()),
+        sim_get!(gameplay.resurrect_offerer.clone()),
     )?;
     state.register_function("GetActiveLootRollIDs", |s| {
         let h = sim(s)?;
@@ -144,7 +139,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             let form = sim(s)?.gameplay.alternate_form;
             (form.is_some(), form.unwrap_or_default()).into_stack(s)
         },
-        "GetNativeDisplayID" => sim_get!(|h| h.gameplay.native_display_id),
+        "GetNativeDisplayID" => sim_get!(gameplay.native_display_id),
     })?;
     c_ns!(state, "C_EncounterTimeline", {
         "GetEventHighlightTime" => sim_get!(|h| {
@@ -189,11 +184,11 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             v.into_stack(s)
         },
     })?;
-    state.register_function("GetNetStats", sim_get!(|h| h.gameplay.net_stats))?;
-    c_ns!(state, "C_UI", { "ShouldUIParentAvoidNotch" => sim_get!(|h| h.gameplay.avoid_display_notch) })?;
+    state.register_function("GetNetStats", sim_get!(gameplay.net_stats))?;
+    c_ns!(state, "C_UI", { "ShouldUIParentAvoidNotch" => sim_get!(gameplay.avoid_display_notch) })?;
     state.register_function(
         "GetFileStreamingStatus",
-        sim_get!(|h| h.gameplay.streaming_status),
+        sim_get!(gameplay.streaming_status),
     )?;
     state.register_function("GetActionBarToggles", |s| {
         let h = sim(s)?;
@@ -208,8 +203,8 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         }
         Ok(7)
     })?;
-    c_ns!(state, "C_PlayerInfo", { "IsPlayerNPERestricted" => sim_get!(|h| h.gameplay.npe_restricted) })?;
-    if sim(state)?.profile.source_family.is_mainline_family() {
+    c_ns!(state, "C_PlayerInfo", { "IsPlayerNPERestricted" => sim_get!(gameplay.npe_restricted) })?;
+    if source_family(state)?.is_mainline_family() {
         state.register_function("GetNegativeCorruptionEffectInfo",|s|{let rows=sim(s)?.gameplay.corruption_effects.iter().map(|(name,desc,minimum)|serde_json::json!({"name":name,"description":desc,"minCorruption":minimum})).collect();json_to_lua_value(s,serde_json::Value::Array(rows)).into_stack(s)})?;
 
         c_ns!(state, "C_CraftingOrders", {
@@ -219,14 +214,12 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             },
         })?;
         c_ns!(state, "C_PlayerMentorship", {
-            "GetMentorshipStatus" => sim_get!(|h| h.gameplay.mentorship_status),
+            "GetMentorshipStatus" => sim_get!(gameplay.mentorship_status),
         })?;
     }
     {
         c_ns!(state, "C_MountJournal", {
-            "GetNumMountsNeedingFanfare" => sim_get!(|h| {
-                h.gameplay.companions.pending_fanfare.len() as u32
-            }),
+            "GetNumMountsNeedingFanfare" => sim_get!(gameplay.companions.pending_fanfare.len() as u32),
         })?;
     }
     c_ns!(state, "C_PvP", {
@@ -242,16 +235,10 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 .unwrap_or_default();
             json_to_lua_value(s, serde_json::Value::Array(r)).into_stack(s)
         },
-        "IsActiveBattlefield" => sim_get!(|h| {
-            h.gameplay
-                .group_finder
-                .battlefields
-                .values()
-                .any(|b| b.status == "active")
-        }),
-        "IsMatchConsideredArena" => sim_get!(|h| h.gameplay.arena.considered_arena),
+        "IsActiveBattlefield" => sim_get!(gameplay.group_finder.battlefields.values().any(|b| b.status == "active")),
+        "IsMatchConsideredArena" => sim_get!(gameplay.arena.considered_arena),
         "IsMatchActive" => sim_get!(|h| matches!(h.gameplay.arena.match_state, 1..=4)),
-        "IsMatchComplete" => sim_get!(|h| h.gameplay.arena.match_state == 5),
+        "IsMatchComplete" => sim_get!(gameplay.arena.match_state == 5),
         "RequestCrowdControlSpell" => |s| {
             let token = <String as crate::bridge::FromStack>::from_stack(s, 1)?;
             let h = sim(s)?;
@@ -287,25 +274,23 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         },
     })?;
     c_ns!(state, "C_Commentator", {
-        "IsSpectating" => sim_get!(|h| h.gameplay.spectator_mode != 0),
-        "GetMode" => sim_get!(|h| h.gameplay.spectator_mode),
+        "IsSpectating" => sim_get!(gameplay.spectator_mode != 0),
+        "GetMode" => sim_get!(gameplay.spectator_mode),
         "GetPlayerOverrideName" => sim_get!(|h, name: String| {
             h.gameplay.spectator_names.get(&name).cloned()
         }),
     })?;
-    if sim(state)?.profile.source_family == crate::SourceFamily::Forever {
+    if source_family(state)? == crate::SourceFamily::Forever {
         state.register_function("SetPreferredGamepadInteractTarget", |s| {
             let v = <Option<String> as crate::bridge::FromStack>::from_stack(s, 1)?;
             sim_mut(s)?.gameplay.gamepad_interact_target = v;
             Ok(0)
         })?;
         c_ns!(state, "C_PetInfo", {
-            "IsPetOrderMoveToPending" => sim_get!(|h| h.gameplay.pet_move_pending),
+            "IsPetOrderMoveToPending" => sim_get!(gameplay.pet_move_pending),
         })?;
         c_ns!(state, "C_GamepadUI", {
-            "GetFirstGamepadActionStorageSlotIndex" => sim_get!(|h| {
-                h.gameplay.gamepad_player_slot.unwrap_or(4096)
-            }),
+            "GetFirstGamepadActionStorageSlotIndex" => sim_get!(gameplay.gamepad_player_slot.unwrap_or(4096)),
             "GetFirstGamepadActionBarStorageSlotIndexForActiveStance" => sim_get!(|h| {
                 let g = &h.gameplay;
                 g
@@ -324,14 +309,12 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 let first = sim(s)?.gameplay.gamepad_pet_slot.unwrap_or(1);
                 i.checked_sub(first).is_some_and(|n| n < 8).into_stack(s)
             },
-            "GetFirstGamepadPetActionStorageSlotIndex" => sim_get!(|h| {
-                h.gameplay.gamepad_pet_slot.unwrap_or(1)
-            }),
+            "GetFirstGamepadPetActionStorageSlotIndex" => sim_get!(gameplay.gamepad_pet_slot.unwrap_or(1)),
         })?;
     }
     c_ns!(state, "C_Spell", {
-        "GetTargetSpellID" => sim_get!(|h| h.gameplay.target_spell_id),
-        "TargetSpellChecksItemCondition" => sim_get!(|h| h.gameplay.targeting_item_condition),
+        "GetTargetSpellID" => sim_get!(gameplay.target_spell_id),
+        "TargetSpellChecksItemCondition" => sim_get!(gameplay.targeting_item_condition),
     })?;
     c_ns!(state, "C_PartyInfo", {
         "GetLootMethod" => |s| {
@@ -347,11 +330,11 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             result.into_stack(s)
         },
     })?;
-    if sim(state)?.profile.source_family.is_mainline_family() {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_MawBuffs", { "HasAnyMawBuffs" => sim_get!(|h| !h.gameplay.maw_buffs.is_empty()) })?;
         c_ns!(state, "C_PlayerInfo", {
-            "IsPlayerNPERestricted" => sim_get!(|h| h.gameplay.account.new_player_restricted),
-            "IsTutorialsTabAvailable" => sim_get!(|h| h.gameplay.account.tutorials_tab),
+            "IsPlayerNPERestricted" => sim_get!(gameplay.account.new_player_restricted),
+            "IsTutorialsTabAvailable" => sim_get!(gameplay.account.tutorials_tab),
         })?;
     }
     c_ns!(state, "C_PetBattles", {
@@ -363,20 +346,20 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 .unwrap_or_default()
         }),
         "CanPetSwapIn" => sim_get!(|h, slot: u32| h.gameplay.battle_pet_swap_slots.contains(&slot)),
-        "CanActivePetSwapOut" => sim_get!(|h| h.gameplay.battle_pet_can_swap_out),
+        "CanActivePetSwapOut" => sim_get!(gameplay.battle_pet_can_swap_out),
         "IsTrapAvailable" => |s| {
             let v = sim(s)?.gameplay.battle_pet_trap;
             (v.0, v.1).into_stack(s)
         },
-        "IsSkipAvailable" => sim_get!(|h| h.gameplay.pet_battle_can_skip),
-        "GetBattleState" => sim_get!(|h| h.gameplay.pet_battle_state),
+        "IsSkipAvailable" => sim_get!(gameplay.pet_battle_can_skip),
+        "GetBattleState" => sim_get!(gameplay.pet_battle_state),
         "GetSelectedAction" => |s| {
             let action = sim(s)?.gameplay.pet_battle_action;
             (action.map(|a| a.0), action.and_then(|a| a.1)).into_stack(s)
         },
     })?;
     c_ns!(state, "C_ExternalEventURL", {
-        "CanShow" => sim_get!(|h| h.gameplay.external_event.can_show),
+        "CanShow" => sim_get!(gameplay.external_event.can_show),
         "HasURL" => sim_get!(|sim| {
             let p = &sim.gameplay.external_event;
             if sim.profile.source_family == crate::SourceFamily::Mainline {
@@ -402,9 +385,9 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_TradeSkillUI", { "GetProfessionSkillLineID" => profession_skill_line })?;
     c_ns!(state, "C_PvP", {
         "GetZonePVPInfo" => zone_pvp,
-        "IsInBrawl" => sim_get!(|h| h.gameplay.instance.as_ref().is_some_and(|i| i.brawl)),
+        "IsInBrawl" => sim_get!(gameplay.instance.as_ref().is_some_and(|i| i.brawl)),
     })?;
-    let family = sim(state)?.profile.source_family;
+    let family = source_family(state)?;
     if family.is_mainline_family() {
         c_ns!(state, "C_PvP", {
             "GetHonorRewardInfo" => |s| {
@@ -435,7 +418,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     }
     if family.is_mainline_family() {
         c_ns!(state, "C_PlayerInfo", {
-            "ShouldDisplaySurname" => sim_get!(|h| h.gameplay.display_surname),
+            "ShouldDisplaySurname" => sim_get!(gameplay.display_surname),
         })?;
 
         c_ns!(state, "C_EventScheduler", {
@@ -453,9 +436,9 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             "GetEventZoneName" => sim_get!(|h, id: i32| {
                 h.gameplay.area_pois.get(&id).map(|p| p.name.clone())
             }),
-            "GetActiveContinentName" => sim_get!(|h| h.gameplay.event_continent.clone()),
+            "GetActiveContinentName" => sim_get!(gameplay.event_continent.clone()),
             "RequestEvents" => request_events,
-            "HasData" => sim_get!(|s| s.gameplay.event_schedule.is_some()),
+            "HasData" => sim_get!(gameplay.event_schedule.is_some()),
             "GetOngoingEvents" => get_ongoing_events,
             "GetScheduledEvents" => get_scheduled_events,
         })?;
@@ -465,9 +448,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                     .get("player")
                     .is_some_and(|id| s.gameplay.garrison_maps.contains(id))
             }),
-            "GetLandingPageGarrisonType" => sim_get!(|h| {
-                h.gameplay.garrison_landing_page.selected.unwrap_or(0)
-            }),
+            "GetLandingPageGarrisonType" => sim_get!(gameplay.garrison_landing_page.selected.unwrap_or(0)),
             "IsLandingPageMinimapButtonVisible" => landing_page_minimap_visible,
         })?;
     }
@@ -487,26 +468,18 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         },
     })?;
     c_ns!(state, "C_LFGInfo", {
-        "IsInLFGFollowerDungeon" => sim_get!(|s| s.gameplay.instance_difficulty == Some(208)),
+        "IsInLFGFollowerDungeon" => sim_get!(gameplay.instance_difficulty == Some(208)),
     })?;
     c_ns!(state, "C_PetBattles", { "IsInBattle" => sim_get!(|s| s.pet_battle) })?;
     if family.is_mainline_family() || family == crate::SourceFamily::Mists {
         c_ns!(state, "C_MythicPlus", {
-            "GetOwnedKeystoneLevel" => sim_get!(|s| {
-                s.gameplay
-                    .keystone
-                    .map_or(Val::Nil, |v| Val::Num(v.1.into()))
-            }),
-            "GetOwnedKeystoneChallengeMapID" => sim_get!(|s| {
-                s.gameplay
-                    .keystone
-                    .map_or(Val::Nil, |v| Val::Num(v.0.into()))
-            }),
+            "GetOwnedKeystoneLevel" => sim_get!(gameplay.keystone.map_or(Val::Nil, |v| Val::Num(v.1.into()))),
+            "GetOwnedKeystoneChallengeMapID" => sim_get!(gameplay.keystone.map_or(Val::Nil, |v| Val::Num(v.0.into()))),
         })?;
         c_ns!(state, "C_PetBattles", {
             "GetAllEffectNames" => effect_names,
             "GetAllStates" => pet_states,
-            "IsPlayerNPC" => sim_get!(|h| h.gameplay.pet_battle_opponent_is_npc),
+            "IsPlayerNPC" => sim_get!(gameplay.pet_battle_opponent_is_npc),
             "ShouldShowPetSelect" => sim_get!(|state| {
                 state.gameplay.pet_battle_selection_phase
                     && state.gameplay.pet_battle_local_should_select

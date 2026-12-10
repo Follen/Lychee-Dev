@@ -5,6 +5,8 @@ use crate::{
 };
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 use std::collections::{BTreeMap, BTreeSet};
+gameplay_view!(renown_state: MajorFactions => renown);
+
 #[derive(Default)]
 pub struct MajorFactions {
     pub rows: BTreeMap<i64, MajorFactionData>,
@@ -94,7 +96,10 @@ c_ns_fns! { install, "C_MajorFactions";
     "GetMajorFactionData" => get_major_faction_data,
     "GetRenownLevels" => get_renown_levels,
     "GetMajorFactionIDs" => get_major_faction_ids,
-    "GetCurrentRenownLevel" => get_current_renown_level,
+    "GetCurrentRenownLevel" => |state| {
+        let level = renown_progress(state)?.map_or(0, |(level, _)| level);
+        lua_values!(state, number(i64::from(level)))
+    },
     "HasMaximumRenown" => lua_get!(|state| {
         renown_progress(state)?.is_some_and(|(level, max)| level >= max)
     }),
@@ -110,48 +115,39 @@ c_ns_fns! { install, "C_MajorFactions";
     "GetRenownRewardsForLevel" => get_renown_rewards_for_level,
 }
 fn should_display_as_journey(state: &mut LuaState) -> LuaResult<u32> {
-    let should_display = read_journey_flags(state)?.is_some_and(|(display, _)| display);
-    lua_values!(state, Val::Bool(should_display))
+    lua_values!(
+        state,
+        read_journey_flags(state)?.is_some_and(|(display, _)| display)
+    )
 }
 
 fn should_use_journey_reward_track(state: &mut LuaState) -> LuaResult<u32> {
-    let should_use_track =
-        read_journey_flags(state)?.is_some_and(|(_, use_reward_track)| use_reward_track);
-    lua_values!(state, Val::Bool(should_use_track))
+    lua_values!(
+        state,
+        read_journey_flags(state)?.is_some_and(|(_, use_reward_track)| use_reward_track)
+    )
 }
 
 fn read_journey_flags(state: &LuaState) -> LuaResult<Option<(bool, bool)>> {
     let Ok(faction_id) = i64::from_stack(state, 1) else {
         return Ok(None);
     };
-    Ok(borrow_state(state)?
-        .gameplay
-        .renown
-        .rows
-        .get(&faction_id)
-        .map(|data| {
-            (
-                data.should_display_as_journey,
-                data.should_use_journey_reward_track,
-            )
-        }))
+    Ok(renown_state(state)?.rows.get(&faction_id).map(|data| {
+        (
+            data.should_display_as_journey,
+            data.should_use_journey_reward_track,
+        )
+    }))
 }
 
 fn renown_progress(state: &mut LuaState) -> LuaResult<Option<(i32, i32)>> {
     let Ok(faction_id) = i64::from_stack(state, 1) else {
         return Ok(None);
     };
-    Ok(borrow_state(state)?
-        .gameplay
-        .renown
+    Ok(renown_state(state)?
         .rows
         .get(&faction_id)
         .map(|data| (data.renown_level, data.max_level)))
-}
-
-fn get_current_renown_level(state: &mut LuaState) -> LuaResult<u32> {
-    let level = renown_progress(state)?.map_or(0, |(level, _)| level);
-    lua_values!(state, number(i64::from(level)))
 }
 
 fn get_major_faction_renown_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -171,32 +167,24 @@ fn read_major_faction_renown_info(
     state: &LuaState,
     faction_id: i64,
 ) -> LuaResult<Option<(i32, i32, i32)>> {
-    Ok(borrow_state(state)?
-        .gameplay
-        .renown
-        .rows
-        .get(&faction_id)
-        .map(|data| {
-            (
-                data.renown_level,
-                data.renown_reputation_earned,
-                data.renown_level_threshold,
-            )
-        }))
+    Ok(renown_state(state)?.rows.get(&faction_id).map(|data| {
+        (
+            data.renown_level,
+            data.renown_reputation_earned,
+            data.renown_level_threshold,
+        )
+    }))
 }
 
 fn build_major_faction_renown_info(
     state: &mut LuaState,
     (level, earned, threshold): (i32, i32, i32),
 ) -> Val {
-    create_table_with_fields(
-        state,
-        &[
-            ("renownLevel", number(i64::from(level))),
-            ("renownReputationEarned", number(i64::from(earned))),
-            ("renownLevelThreshold", number(i64::from(threshold))),
-        ],
-    )
+    lua_record!(state, {
+        "renownLevel" => number(i64::from(level)),
+        "renownReputationEarned" => number(i64::from(earned)),
+        "renownLevelThreshold" => number(i64::from(threshold)),
+    })
 }
 
 fn get_major_faction_data(state: &mut LuaState) -> LuaResult<u32> {
@@ -204,12 +192,7 @@ fn get_major_faction_data(state: &mut LuaState) -> LuaResult<u32> {
         return Ok(0);
     };
     let data = some_or_return!(
-        borrow_state(state)?
-            .gameplay
-            .renown
-            .rows
-            .get(&faction_id)
-            .cloned(),
+        renown_state(state)?.rows.get(&faction_id).cloned(),
         lua_values!(state, Val::Nil)
     );
     lua_values!(state, build_major_faction_data_table(state, &data))
@@ -218,9 +201,8 @@ fn get_major_faction_data(state: &mut LuaState) -> LuaResult<u32> {
 fn get_major_faction_ids(state: &mut LuaState) -> LuaResult<u32> {
     let expansion = i32::from_stack(state, 1).ok();
     let mut ids: Vec<i64> = {
-        let s = borrow_state(state)?;
-        s.gameplay
-            .renown
+        let renown = renown_state(state)?;
+        renown
             .rows
             .values()
             .filter(|d| match expansion {
@@ -241,9 +223,7 @@ fn get_renown_levels(state: &mut LuaState) -> LuaResult<u32> {
     let Ok(faction_id) = i64::from_stack(state, 1) else {
         return Ok(0);
     };
-    let levels = borrow_state(state)?
-        .gameplay
-        .renown
+    let levels = renown_state(state)?
         .levels
         .get(&faction_id)
         .cloned()
@@ -271,7 +251,7 @@ fn set_major_faction_descriptive_fields(state: &mut LuaState, table: Val, data: 
     let unlock_description = optional_string_val(state, data.unlock_description.as_ref());
     lua_fields!(state, table, {
         "name" => name,
-        "isUnlocked" => Val::Bool(data.is_unlocked),
+        "isUnlocked" => data.is_unlocked,
         "unlockDescription" => unlock_description,
         "textureKit" => texture_kit,
         "factionFontColor" => create_faction_font_color(state, data),
@@ -316,7 +296,7 @@ fn number(value: i64) -> Val {
 fn create_faction_font_color(state: &mut LuaState, data: &MajorFactionData) -> Val {
     let (r, g, b) = data.faction_font_color;
     let color = create_color_mixin(state, r as f64, g as f64, b as f64);
-    create_table_with_fields(state, &[("color", color)])
+    lua_record!(state, { "color" => color })
 }
 
 fn create_color_mixin(state: &mut LuaState, r: f64, g: f64, b: f64) -> Val {
@@ -333,15 +313,12 @@ fn create_color_mixin(state: &mut LuaState, r: f64, g: f64, b: f64) -> Val {
         &[Val::Num(r), Val::Num(g), Val::Num(b), Val::Num(1.0)],
     ) {
         Ok(color) => color,
-        Err(_) => create_table_with_fields(
-            state,
-            &[
-                ("r", Val::Num(r)),
-                ("g", Val::Num(g)),
-                ("b", Val::Num(b)),
-                ("a", Val::Num(1.0)),
-            ],
-        ),
+        Err(_) => lua_record!(state, {
+            "r" => r,
+            "g" => g,
+            "b" => b,
+            "a" => 1.0,
+        }),
     }
 }
 
@@ -353,16 +330,13 @@ fn optional_string_val(state: &mut LuaState, text: Option<&String>) -> Val {
 }
 
 fn build_renown_level_entry(state: &mut LuaState, level: &RenownLevelInfo) -> Val {
-    create_table_with_fields(
-        state,
-        &[
-            ("factionID", Val::Num(level.faction_id as f64)),
-            ("level", Val::Num(level.level as f64)),
-            ("locked", Val::Bool(level.locked)),
-            ("isMilestone", Val::Bool(level.is_milestone)),
-            ("isCapstone", Val::Bool(level.is_capstone)),
-        ],
-    )
+    lua_record!(state, {
+        "factionID" => level.faction_id,
+        "level" => level.level,
+        "locked" => level.locked,
+        "isMilestone" => level.is_milestone,
+        "isCapstone" => level.is_capstone,
+    })
 }
 
 fn publish_extract_fields(state: &mut LuaState, table: Val, data: &MajorFactionData) {
@@ -370,7 +344,7 @@ fn publish_extract_fields(state: &mut LuaState, table: Val, data: &MajorFactionD
     lua_fields!(state, table, {
         "description" => description,
         "bountySetID" => number(i64::from(data.bounty_set_id)),
-        "useJourneyUnlockToast" => Val::Bool(data.use_journey_unlock_toast),
+        "useJourneyUnlockToast" => data.use_journey_unlock_toast,
     });
     for (key, value) in [
         (
@@ -389,8 +363,8 @@ fn publish_extract_fields(state: &mut LuaState, table: Val, data: &MajorFactionD
         let row = create_table(state);
         crate::c_api::set_table_array(state, highlights, index as i64 + 1, row);
         lua_fields!(state, row, {
-            "title" => create_string(state, &highlight.title),
-            "description" => create_string(state, &highlight.description),
+            "title" => &highlight.title,
+            "description" => &highlight.description,
             "level" => number(i64::from(highlight.level)),
         });
     }
@@ -401,9 +375,7 @@ pub(super) fn get_renown_rewards_for_level(state: &mut LuaState) -> LuaResult<u3
     let key = (faction_id as i64, level as i32);
     // Stored selectors are integers; fractional numbers must not select a nearby pair.
     let rewards = if faction_id == key.0 as f64 && level == key.1 as f64 {
-        borrow_state(state)?
-            .gameplay
-            .renown
+        renown_state(state)?
             .rewards
             .get(&key)
             .cloned()
@@ -428,14 +400,11 @@ fn read_selector(state: &LuaState, index: i32) -> LuaResult<f64> {
 }
 
 fn build_reward_table(state: &mut LuaState, reward: &RenownRewardInfo) -> Val {
-    let row = create_table_with_fields(
-        state,
-        &[
-            ("renownRewardID", Val::Num(reward.renown_reward_id as f64)),
-            ("uiOrder", Val::Num(reward.ui_order as f64)),
-            ("isAccountUnlock", Val::Bool(reward.is_account_unlock)),
-        ],
-    );
+    let row = lua_record!(state, {
+        "renownRewardID" => reward.renown_reward_id,
+        "uiOrder" => reward.ui_order,
+        "isAccountUnlock" => reward.is_account_unlock,
+    });
     set_reward_numbers(state, row, reward);
     set_reward_strings(state, row, reward);
     if borrow_state(state).is_ok_and(|s| s.profile.caps.secret_values_12_0)
@@ -447,41 +416,29 @@ fn build_reward_table(state: &mut LuaState, reward: &RenownRewardInfo) -> Val {
 }
 
 fn set_reward_numbers(state: &mut LuaState, row: Val, reward: &RenownRewardInfo) {
-    for (name, value) in [
-        ("itemID", reward.item_id),
-        ("spellID", reward.spell_id),
-        ("mountID", reward.mount_id),
-        ("transmogID", reward.transmog_id),
-        ("transmogSetID", reward.transmog_set_id),
-        ("titleMaskID", reward.title_mask_id),
-        (
-            "transmogIllusionSourceID",
-            reward.transmog_illusion_source_id,
-        ),
-        ("icon", reward.icon),
-        ("rewardType", reward.reward_type.map(i64::from)),
-    ] {
-        if let Some(value) = value {
-            table_set_static(state, row, name, Val::Num(value as f64));
-        }
-    }
+    lua_fields!(state, row, optional table_set_static; {
+        "itemID" => reward.item_id,
+        "spellID" => reward.spell_id,
+        "mountID" => reward.mount_id,
+        "transmogID" => reward.transmog_id,
+        "transmogSetID" => reward.transmog_set_id,
+        "titleMaskID" => reward.title_mask_id,
+        "transmogIllusionSourceID" => reward.transmog_illusion_source_id,
+        "icon" => reward.icon,
+        "rewardType" => reward.reward_type.map(i64::from),
+    });
 }
 
 fn set_reward_strings(state: &mut LuaState, row: Val, reward: &RenownRewardInfo) {
-    for (name, value) in [
-        ("name", reward.name.as_deref()),
-        ("description", reward.description.as_deref()),
-        ("toastDescription", reward.toast_description.as_deref()),
-    ] {
-        if let Some(value) = value {
-            let text = create_string(state, value);
-            table_set_static(state, row, name, text);
-        }
-    }
+    lua_fields!(state, row, optional table_set_static; {
+        "name" => reward.name.as_deref(),
+        "description" => reward.description.as_deref(),
+        "toastDescription" => reward.toast_description.as_deref(),
+    });
 }
 fn get_progression(state: &mut LuaState) -> LuaResult<u32> {
     let id = i64::from_stack(state, 1)?;
-    let row = borrow_state(state)?.gameplay.renown.rows.get(&id).cloned();
+    let row = renown_state(state)?.rows.get(&id).cloned();
     lua_values!(
         state,
         row.as_ref()
@@ -494,34 +451,27 @@ fn build_progression(state: &mut LuaState, row: &MajorFactionData) -> Val {
         return Val::Nil;
     };
     let num = |n| Val::Num(f64::from(n));
-    create_table_with_fields(
-        state,
-        &[
-            ("renownLevel", num(row.renown_level)),
-            ("renownReputationEarned", num(row.renown_reputation_earned)),
-            ("renownLevelThreshold", num(row.renown_level_threshold)),
-            ("maxLevel", num(row.max_level)),
-            (
-                "previousWeekProgressiveMaxLevel",
-                num(caps.previous_week_max),
-            ),
-            ("currentWeekProgressiveMaxLevel", num(caps.current_week_max)),
-            ("weekNumber", num(caps.week_number)),
-        ],
-    )
+    lua_record!(state, {
+        "renownLevel" => num(row.renown_level),
+        "renownReputationEarned" => num(row.renown_reputation_earned),
+        "renownLevelThreshold" => num(row.renown_level_threshold),
+        "maxLevel" => num(row.max_level),
+        "previousWeekProgressiveMaxLevel" => num(caps.previous_week_max),
+        "currentWeekProgressiveMaxLevel" => num(caps.current_week_max),
+        "weekNumber" => num(caps.week_number),
+    })
 }
 
 fn total_reputation(state: &mut LuaState) -> LuaResult<u32> {
-    let id = i64::from_stack(state, 1)?;
-    let level = i32::from_stack(state, 2)?;
-    let total = borrow_state(state)?
-        .gameplay
-        .renown
-        .rows
-        .get(&id)
-        .and_then(|row| row.progression.as_ref())
-        .and_then(|caps| caps.total_reputation_by_level.get(&level))
-        .copied()
-        .unwrap_or(0);
-    lua_values!(state, Val::Num(f64::from(total)))
+    lua_args!(state; id: i64, level: i32);
+    lua_values!(
+        state,
+        renown_state(state)?
+            .rows
+            .get(&id)
+            .and_then(|row| row.progression.as_ref())
+            .and_then(|caps| caps.total_reputation_by_level.get(&level))
+            .copied()
+            .unwrap_or(0)
+    )
 }

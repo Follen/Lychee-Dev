@@ -1,14 +1,15 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/globals/mod.rs, GPL-3.0-only).
 use crate::bridge::{IntoStack, stack_val};
+use crate::c_api::source_family;
 use crate::lua_api::methods::val_to_string;
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    if sim(state)?.profile.source_family.is_mainline_family() {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_CVar", { "GetCVarInfo" => get_cvar_info })?;
     }
-    if sim(state)?.profile.source_family == crate::SourceFamily::Forever {
+    if source_family(state)? == crate::SourceFamily::Forever {
         c_ns!(state, "C_CVar", {
             "SetTempCVar" => |s| {
                 let name = val_to_string(s, stack_val(s, 1))

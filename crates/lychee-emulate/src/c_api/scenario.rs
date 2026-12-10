@@ -97,13 +97,13 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_Scenario", {
         "GetInfo" => scenario_details,
         "GetStepInfo" => get_step_info,
-        "IsInScenario" => sim_get!(|h| h.gameplay.scenario.in_scenario),
+        "IsInScenario" => sim_get!(gameplay.scenario.in_scenario),
     })?;
     c_ns!(state, "C_ScenarioInfo", {
         "GetScenarioInfo" => get_scenario_info,
         "GetScenarioStepInfo" => get_scenario_step_info,
         "GetScenarioBonusStepRewardQuestID" => get_scenario_bonus_step_reward_quest_id,
-        "IsTieredEntranceScenario" => sim_get!(|h| h.gameplay.scenario.is_tiered_entrance),
+        "IsTieredEntranceScenario" => sim_get!(gameplay.scenario.is_tiered_entrance),
         "GetUnitCriteriaProgressValues" => get_unit_criteria_progress_values,
         "GetDisplayInfo" => get_display_info,
         "GetTieredEntranceActiveSpells" => get_tiered_entrance_active_spells,
@@ -120,17 +120,17 @@ fn get_scenario_info(state: &mut LuaState) -> LuaResult<u32> {
     lua_values!(
         state,
         lua_obj!(state, {
-            "name" => create_string(state, &s.name),
-            "currentStage" => Val::Num(s.current_step as f64),
-            "numStages" => Val::Num(s.num_steps as f64),
-            "scenarioID" => Val::Num(s.scenario_id as f64),
-            "type" => Val::Num(s.scenario_type as f64),
-            "uiTextureKit" => create_string(state, &s.texture_kit),
-            "isComplete" => Val::Bool(false),
-            "flags" => Val::Num(0.0),
-            "money" => Val::Num(0.0),
-            "xp" => Val::Num(0.0),
-            "area" => create_string(state, ""),
+            "name" => &s.name,
+            "currentStage" => s.current_step,
+            "numStages" => s.num_steps,
+            "scenarioID" => s.scenario_id,
+            "type" => s.scenario_type,
+            "uiTextureKit" => &s.texture_kit,
+            "isComplete" => false,
+            "flags" => 0.0,
+            "money" => 0.0,
+            "xp" => 0.0,
+            "area" => "",
         }),
     )
 }
@@ -152,14 +152,14 @@ fn get_scenario_step_info(state: &mut LuaState) -> LuaResult<u32> {
     drop(sim);
     let step = some_or_return!(step, Ok(0));
     let t = lua_obj!(state, {
-        "stepID" => Val::Num(step.step_id as f64),
-        "title" => create_string(state, &step.title),
-        "description" => create_string(state, &step.description),
-        "numCriteria" => Val::Num(step.num_criteria as f64),
-        "isBonusStep" => Val::Bool(step.is_bonus_step),
-        "stepFailed" => Val::Bool(false),
-        "shouldShowBonusObjective" => Val::Bool(false),
-        "isForCurrentStepOnly" => Val::Bool(false),
+        "stepID" => step.step_id,
+        "title" => &step.title,
+        "description" => &step.description,
+        "numCriteria" => step.num_criteria,
+        "isBonusStep" => step.is_bonus_step,
+        "stepFailed" => false,
+        "shouldShowBonusObjective" => false,
+        "isForCurrentStepOnly" => false,
     });
     if let Some(quest_id) = step.bonus_reward_quest_id {
         table_set_static(state, t, "rewardQuestID", Val::Num(quest_id as f64));
@@ -180,7 +180,7 @@ fn get_scenario_bonus_step_reward_quest_id(state: &mut LuaState) -> LuaResult<u3
     drop(sim);
     match quest_id {
         Some(id) => {
-            lua_values!(state, Val::Num(id as f64))
+            lua_values!(state, id)
         }
         None => {
             lua_values!(state, Val::Nil)
@@ -217,8 +217,8 @@ fn create_scenario_icon_row(state: &mut LuaState, icon: ScenarioMapIcon) -> Val 
     let atlas = create_string(state, &icon.atlas);
     let description = create_string(state, &icon.description);
     lua_fields!(state, row, {
-        "x" => Val::Num(icon.x),
-        "y" => Val::Num(icon.y),
+        "x" => icon.x,
+        "y" => icon.y,
         "atlas" => atlas,
         "description" => description,
     });
@@ -295,19 +295,21 @@ fn get_step_info(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn push_empty_step_info(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Nil);
-    state.push(Val::Nil);
-    state.push(Val::Num(0.0));
-    state.push(Val::Bool(false));
-    state.push(Val::Bool(false));
-    state.push(Val::Num(0.0));
-    state.push(Val::Num(0.0));
-    state.push(Val::Num(0.0));
-    state.push(Val::Nil);
-    state.push(Val::Bool(false));
-    state.push(Val::Bool(false));
-    state.push(Val::Nil);
-    Ok(12)
+    lua_values!(
+        state,
+        Val::Nil,
+        Val::Nil,
+        0.0,
+        false,
+        false,
+        0.0,
+        0.0,
+        0.0,
+        Val::Nil,
+        false,
+        false,
+        Val::Nil,
+    )
 }
 
 fn push_scenario_step(state: &mut LuaState, step: &ScenarioStep) {

@@ -18,26 +18,21 @@ pub struct DirectoryEntry {
 }
 
 pub(super) fn register(state: &mut LuaState, ns: GcRef<Table>) -> LuaResult<()> {
-    for (name, f) in [
-        (
-            "AreNamesReady",
-            names_ready as fn(&mut LuaState) -> LuaResult<u32>,
-        ),
-        ("CanAddEvent", can_add),
-        ("CanSendInvite", sim_get!(|h| can_invite(&h))),
-        ("EventInvite", invite),
-        ("MassInviteGuild", guild),
-        ("MassInviteCommunity", community),
-    ] {
+    for &(name, f) in c_methods! {
+        "AreNamesReady" => names_ready,
+        "CanAddEvent" => can_add,
+        "CanSendInvite" => sim_get!(|h| can_invite(&h)),
+        "EventInvite" => invite,
+        "MassInviteGuild" => guild,
+        "MassInviteCommunity" => community,
+    } {
         table_set_rust_fn_static(state, ns, name, f)?;
     }
     Ok(())
 }
 
 fn names_ready(state: &mut LuaState) -> LuaResult<u32> {
-    let ready = borrow_state(state)?
-        .gameplay
-        .calendar
+    let ready = super::calendar_state(state)?
         .context_policy
         .editable
         .as_ref()
@@ -47,7 +42,7 @@ fn names_ready(state: &mut LuaState) -> LuaResult<u32> {
                 .iter()
                 .all(|row| row.name.as_ref().is_some_and(|name| !name.is_empty()))
         });
-    lua_values!(state, Val::Bool(ready))
+    lua_values!(state, ready)
 }
 
 fn can_add(state: &mut LuaState) -> LuaResult<u32> {
@@ -63,7 +58,7 @@ fn can_add(state: &mut LuaState) -> LuaResult<u32> {
                 .as_ref()
                 .is_some_and(|event| event.is_new)
     };
-    lua_values!(state, Val::Bool(allowed))
+    lua_values!(state, allowed)
 }
 
 fn can_invite(host: &SimState) -> bool {
@@ -90,14 +85,8 @@ fn invite(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn guild(state: &mut LuaState) -> LuaResult<u32> {
-    let min = u32::from_stack(state, 1)?;
-    let max = u32::from_stack(state, 2)?;
-    let rank = u32::from_stack(state, 3)?;
-    let club = borrow_state(state)?
-        .gameplay
-        .calendar
-        .context_policy
-        .guild_club_id;
+    lua_args!(state; min: u32, max: u32, rank: u32);
+    let club = super::calendar_state(state)?.context_policy.guild_club_id;
     append_invites(state, |entry| {
         match_filter(entry, club, min, max, Some(rank))
     })

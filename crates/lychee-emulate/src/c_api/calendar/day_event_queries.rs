@@ -3,9 +3,10 @@
 
 use super::validate_supplied_relation_id;
 use super::{civil, count_pending_calendar_invites, day_event_projection::push_day_event};
+use crate::c_api::source_family;
 
 use crate::bridge::stack_val;
-use crate::lua_api::methods::{borrow_state, val_to_string};
+use crate::lua_api::methods::val_to_string;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 
@@ -18,8 +19,8 @@ pub(super) fn query_first_pending_invite(state: &mut LuaState) -> LuaResult<u32>
         .filter(|n| n.is_finite() && *n >= 0.0 && *n <= f64::from(u32::MAX))
         .ok_or_else(|| lychee_lua_vm::runtime_error(USAGE))? as u32;
     let position = {
-        let host = borrow_state(state)?;
-        let shown = host.gameplay.calendar.displayed_month;
+        let calendar = super::calendar_state(state)?;
+        let shown = calendar.displayed_month;
         let month = i64::from(shown.year) * 12 + i64::from(shown.month) - 1 + i64::from(offset);
         let year = month.div_euclid(12) as i32;
         let month = (month.rem_euclid(12) + 1) as u8;
@@ -29,8 +30,7 @@ pub(super) fn query_first_pending_invite(state: &mut LuaState) -> LuaResult<u32>
         {
             None
         } else {
-            host.gameplay
-                .calendar
+            calendar
                 .day_events
                 .get(&(offset, day))
                 .and_then(|rows| rows.iter().position(|row| row.has_pending_invite))
@@ -44,25 +44,23 @@ pub(super) fn query_first_pending_invite(state: &mut LuaState) -> LuaResult<u32>
 
 pub(super) fn query_num_pending_invites(state: &mut LuaState) -> LuaResult<u32> {
     let count = {
-        let host = borrow_state(state)?;
-        count_pending_calendar_invites(&host.gameplay.calendar.day_events)
+        let calendar = super::calendar_state(state)?;
+        count_pending_calendar_invites(&calendar.day_events)
     };
-    lua_values!(state, Val::Num(count as f64))
+    lua_values!(state, count)
 }
 
 pub(super) fn query_num_day_events(state: &mut LuaState) -> LuaResult<u32> {
     let [offset, day] =
         read_required_numbers(state, "GetNumDayEvents", ["monthOffset", "monthDay"])?;
     let count = match represented_day_key(offset, day)? {
-        Some(key) => borrow_state(state)?
-            .gameplay
-            .calendar
+        Some(key) => super::calendar_state(state)?
             .day_events
             .get(&key)
             .map_or(0, Vec::len),
         None => 0,
     };
-    lua_values!(state, Val::Num(count as f64))
+    lua_values!(state, count)
 }
 
 pub(super) fn query_day_event(state: &mut LuaState) -> LuaResult<u32> {
@@ -72,9 +70,8 @@ pub(super) fn query_day_event(state: &mut LuaState) -> LuaResult<u32> {
     // End the host-state borrow before any Lua table/string allocation.
     let record = match (key, index) {
         (Some(key), Some(index)) => {
-            let host = borrow_state(state)?;
-            host.gameplay
-                .calendar
+            let calendar = super::calendar_state(state)?;
+            calendar
                 .day_events
                 .get(&key)
                 .and_then(|rows| rows.get(index))
@@ -91,7 +88,7 @@ fn read_day_event_selectors(state: &LuaState) -> LuaResult<[f64; 3]> {
     let names = ["monthOffset", "monthDay", "index"];
     // INFERRED (R88h237): stock Retail links supply all three fields as decimal
     // strings. Do not relax the existing strict form for mixed inputs or counts.
-    if borrow_state(state)?.profile.source_family == crate::SourceFamily::Mainline
+    if source_family(state)? == crate::SourceFamily::Mainline
         && values.iter().all(|value| matches!(value, Val::Str(_)))
     {
         return parse_link_selectors(state, values, names);

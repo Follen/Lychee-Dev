@@ -9,9 +9,7 @@ use super::{
 use crate::bridge::FromStack;
 use crate::c_api::calendar::native as table_set_rust_fn_static;
 use crate::lua_api::frame::event as dispatch_event_now;
-use crate::lua_api::methods::{
-    borrow_state, call_function_state, create_string, create_table, table_set_static,
-};
+use crate::lua_api::methods::{borrow_state, call_function_state, create_table, table_set_static};
 use lychee_lua_vm::vm::{gc::arena::GcRef, state::LuaState, table::Table};
 use lychee_lua_vm::{LuaResult, Val};
 
@@ -29,21 +27,15 @@ pub struct Details {
 }
 
 pub(super) fn register(state: &mut LuaState, ns: GcRef<Table>) -> LuaResult<()> {
-    for (name, f) in [
-        (
-            "GetDefaultGuildFilter",
-            guild_filter as fn(&mut LuaState) -> LuaResult<u32>,
-        ),
-        ("GetEventInfo", event_info),
-        ("GetGuildEventInfo", guild_info),
-        (
-            "GetNumGuildEvents",
-            sim_get!(|h| guild_rows(&h).count() as f64),
-        ),
-        ("GetMaxCreateDate", max_date),
-        ("GetMinDate", min_date),
-        ("OpenCalendar", open_calendar),
-    ] {
+    for &(name, f) in c_methods! {
+        "GetDefaultGuildFilter" => guild_filter,
+        "GetEventInfo" => event_info,
+        "GetGuildEventInfo" => guild_info,
+        "GetNumGuildEvents" => sim_get!(|h| guild_rows(&h).count() as f64),
+        "GetMaxCreateDate" => max_date,
+        "GetMinDate" => min_date,
+        "OpenCalendar" => open_calendar,
+    } {
         table_set_rust_fn_static(state, ns, name, f)?;
     }
     Ok(())
@@ -58,14 +50,11 @@ fn guild_filter(state: &mut LuaState) -> LuaResult<u32> {
     let max = call_function_state(state, function, &[])?;
     lua_values!(
         state,
-        crate::lua_api::methods::create_table_with_fields(
-            state,
-            &[
-                ("minLevel", Val::Num(1.0)),
-                ("maxLevel", max),
-                ("rank", Val::Num(1.0)),
-            ],
-        ),
+        lua_record!(state, {
+            "minLevel" => 1.0,
+            "maxLevel" => max,
+            "rank" => 1.0,
+        }),
     )
 }
 
@@ -123,18 +112,13 @@ fn publish_event_text(
     row: &CalendarDayEventRecord,
     details: &Details,
 ) {
-    for (key, text) in [
-        ("title", Some(row.title.as_str())),
-        ("description", Some(details.description.as_str())),
-        ("creator", details.creator.as_deref()),
-        ("calendarType", Some(row.calendar_type.as_str())),
-        ("communityName", details.community_name.as_deref()),
-    ] {
-        if let Some(text) = text {
-            let value = create_string(state, text);
-            table_set_static(state, table, key, value);
-        }
-    }
+    lua_fields!(state, table, optional table_set_static; {
+        "title" => Some(row.title.as_str()),
+        "description" => Some(details.description.as_str()),
+        "creator" => details.creator.as_deref(),
+        "calendarType" => Some(row.calendar_type.as_str()),
+        "communityName" => details.community_name.as_deref(),
+    });
 }
 
 fn publish_event_values(
@@ -143,25 +127,21 @@ fn publish_event_values(
     row: &CalendarDayEventRecord,
     details: &Details,
 ) {
-    for (key, number) in [
-        ("eventType", f64::from(row.event_type)),
-        ("repeatOption", f64::from(details.repeat_option)),
-        ("maxSize", f64::from(details.max_size)),
-        ("inviteStatus", f64::from(row.invite_status)),
-        ("inviteType", f64::from(row.invite_type)),
-    ] {
-        table_set_static(state, table, key, Val::Num(number));
-    }
+    lua_fields!(state, table, {
+        "eventType" => row.event_type,
+        "repeatOption" => details.repeat_option,
+        "maxSize" => details.max_size,
+        "inviteStatus" => row.invite_status,
+        "inviteType" => row.invite_type,
+    });
     if let Some(index) = details.texture_index {
         table_set_static(state, table, "textureIndex", Val::Num(f64::from(index)));
     }
-    for (key, value) in [
-        ("isLocked", row.is_locked),
-        ("isAutoApprove", details.is_auto_approve),
-        ("hasPendingInvite", row.has_pending_invite),
-    ] {
-        table_set_static(state, table, key, Val::Bool(value));
-    }
+    lua_fields!(state, table, {
+        "isLocked" => row.is_locked,
+        "isAutoApprove" => details.is_auto_approve,
+        "hasPendingInvite" => row.has_pending_invite,
+    });
 }
 
 fn guild_rows(host: &crate::SimState) -> impl Iterator<Item = &CalendarDayEventRecord> {
@@ -191,27 +171,20 @@ fn guild_info(state: &mut LuaState) -> LuaResult<u32> {
 
 fn publish_guild_fields(state: &mut LuaState, table: Val, row: &CalendarDayEventRecord) {
     let time = &row.start_time;
-    for (key, value) in [
-        ("year", time.year),
-        ("month", f64::from(time.month)),
-        ("monthDay", f64::from(time.month_day)),
-        ("weekday", f64::from(time.weekday)),
-        ("hour", time.hour),
-        ("minute", time.minute),
-        ("eventType", f64::from(row.event_type)),
-        ("texture", f64::from(row.icon_texture.unwrap_or_default())),
-        ("inviteStatus", f64::from(row.invite_status)),
-    ] {
-        table_set_static(state, table, key, Val::Num(value));
-    }
-    for (key, text) in [
-        ("eventID", row.event_id.as_str()),
-        ("title", row.title.as_str()),
-        ("calendarType", row.calendar_type.as_str()),
-    ] {
-        let value = create_string(state, text);
-        table_set_static(state, table, key, value);
-    }
+    lua_fields!(state, table, {
+        "year" => time.year,
+        "month" => time.month,
+        "monthDay" => time.month_day,
+        "weekday" => time.weekday,
+        "hour" => time.hour,
+        "minute" => time.minute,
+        "eventType" => row.event_type,
+        "texture" => f64::from(row.icon_texture.unwrap_or_default()),
+        "inviteStatus" => row.invite_status,
+        "eventID" => row.event_id.as_str(),
+        "title" => row.title.as_str(),
+        "calendarType" => row.calendar_type.as_str(),
+    });
     let club = super::club::club_id_value(state, super::club::parse_record_club_id(&row.club_id));
     table_set_static(state, table, "clubID", club);
 }
@@ -222,7 +195,7 @@ fn min_date(state: &mut LuaState) -> LuaResult<u32> {
     push_date(state, year, month as u8, day as u8)
 }
 fn max_date(state: &mut LuaState) -> LuaResult<u32> {
-    let now = borrow_state(state)?.gameplay.calendar.now;
+    let now = super::calendar_state(state)?.now;
     let year = now.year + 1;
     let month = now.month;
     let last = [
@@ -236,20 +209,14 @@ fn max_date(state: &mut LuaState) -> LuaResult<u32> {
 fn push_date(state: &mut LuaState, year: i32, month: u8, day: u8) -> LuaResult<u32> {
     lua_values!(
         state,
-        crate::lua_api::methods::create_table_with_fields(
-            state,
-            &[
-                ("year", Val::Num(f64::from(year))),
-                ("month", Val::Num(f64::from(month))),
-                ("monthDay", Val::Num(f64::from(day))),
-                (
-                    "weekday",
-                    Val::Num(f64::from(civil::weekday(year, month, day))),
-                ),
-                ("hour", Val::Num(0.0)),
-                ("minute", Val::Num(0.0)),
-            ],
-        ),
+        lua_record!(state, {
+            "year" => year,
+            "month" => month,
+            "monthDay" => day,
+            "weekday" => f64::from(civil::weekday(year, month, day)),
+            "hour" => 0.0,
+            "minute" => 0.0,
+        }),
     )
 }
 fn open_calendar(state: &mut LuaState) -> LuaResult<u32> {

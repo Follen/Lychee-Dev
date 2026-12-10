@@ -1,7 +1,7 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/c_api/c_lfg_list_roles.rs, GPL-3.0-only).
 use crate::{
     bridge::{FromStack, IntoStack, stack_val},
-    lua_api::{encoding::json_to_lua_value, methods::table_get, sim, sim_mut},
+    lua_api::{encoding::json_to_lua_value, methods::table_get, sim},
 };
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 const KEYS: [&str; 3] = ["tank", "healer", "dps"];
@@ -11,14 +11,13 @@ c_ns_fns! { install, "C_LFGListRoles";
     "SetRoles" => set,
 }
 fn get(s: &mut LuaState, saved: bool) -> LuaResult<u32> {
-    let h = sim(s)?;
-    let g = &h.gameplay.group_finder;
+    let g = super::finder_state(s)?;
     let [tank, healer, dps] = if saved {
         g.saved_list_roles
     } else {
         g.list_roles
     };
-    drop(h);
+    drop(g);
     json_to_lua_value(
         s,
         serde_json::json!({"tank":tank,"healer":healer,"dps":dps}),
@@ -43,8 +42,7 @@ fn set(s: &mut LuaState) -> LuaResult<u32> {
         }
     }
     {
-        let mut h = sim_mut(s)?;
-        let g = &mut h.gameplay.group_finder;
+        let g = &mut *super::finder_state_mut(s)?;
         g.list_roles = roles;
         g.saved_list_roles = roles;
     }

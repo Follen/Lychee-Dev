@@ -1,10 +1,10 @@
+use crate::c_api::source_family;
 use crate::{
     bridge::{FromStack, IntoStack, stack_val},
     lua_api::{
         globals::cursor::{Cursor, ItemOrigin},
         methods::{
-            borrow_state, borrow_state_mut, create_table, create_table_with_fields, frame_ref,
-            table_set_num, val_to_string,
+            borrow_state, borrow_state_mut, create_table, frame_ref, table_set_num, val_to_string,
         },
         sim, sim_mut,
     },
@@ -18,7 +18,7 @@ c_ns_fns! { browser, "C_Browser";
 }
 
 pub(super) fn client_scene(s: &mut LuaState) -> LuaResult<()> {
-    if sim(s)?.profile.source_family.is_mainline_family() {
+    if source_family(s)?.is_mainline_family() {
         c_ns!(s, "C_ClientScene", {
             "IsSceneTypeActive" => sim_get!(|host, requested: Option<u32>| {
                 let scenes = &host.gameplay.active_client_scenes;
@@ -26,7 +26,7 @@ pub(super) fn client_scene(s: &mut LuaState) -> LuaResult<()> {
             }),
         })?;
         c_ns!(s, "C_CharacterServicesPublic", {
-            "ShouldSeeControlPopup" => sim_get!(|h| h.gameplay.show_service_popup),
+            "ShouldSeeControlPopup" => sim_get!(gameplay.show_service_popup),
         })?;
     }
     Ok(())
@@ -43,15 +43,12 @@ fn get_cursor_item(state: &mut LuaState) -> LuaResult<u32> {
         _ => None,
     };
     let location = match origin {
-        Some(ItemOrigin::Bag { bag, slot }) => create_table_with_fields(
-            state,
-            &[
-                ("bagID", Val::Num(bag.into())),
-                ("slotIndex", Val::Num(slot.into())),
-            ],
-        ),
+        Some(ItemOrigin::Bag { bag, slot }) => lua_record!(state, {
+            "bagID" => Val::Num(bag.into()),
+            "slotIndex" => Val::Num(slot.into()),
+        }),
         Some(ItemOrigin::Equipped { slot }) => {
-            create_table_with_fields(state, &[("equipmentSlotIndex", Val::Num(slot.into()))])
+            lua_record!(state, { "equipmentSlotIndex" => Val::Num(slot.into()) })
         }
         _ => {
             state.push(Val::Nil);
@@ -164,11 +161,13 @@ fn deactivate(state: &mut LuaState) -> LuaResult<u32> {
 
 fn is_active(state: &mut LuaState) -> LuaResult<u32> {
     let context = read_context(state)?;
-    let active = borrow_state(state)?
-        .gameplay
-        .active_binding_contexts
-        .contains(&context);
-    lua_values!(state, Val::Bool(active))
+    lua_values!(
+        state,
+        borrow_state(state)?
+            .gameplay
+            .active_binding_contexts
+            .contains(&context)
+    )
 }
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_log.rs, GPL-3.0-only).

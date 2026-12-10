@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_voice_chat_login.rs, c_api/c_player_info_guid/player_location.rs, GPL-3.0-only).
 use super::*;
+use crate::c_api::source_family;
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Default, Clone)]
 pub struct ServiceLogin {
@@ -34,20 +35,20 @@ pub(super) fn location_guid(s: &mut LuaState) -> LuaResult<Option<String>> {
 }
 fn using_voice(s: &mut LuaState) -> LuaResult<u32> {
     let guid = location_guid(s)?;
-    let host = borrow_state(s)?;
-    let active = guid.is_some_and(|id| host.gameplay.voice.login.active_guids.contains(&id));
-    drop(host);
-    lua_values!(s, Val::Bool(active))
+    let voice = super::voice_state(s)?;
+    let active = guid.is_some_and(|id| voice.login.active_guids.contains(&id));
+    drop(voice);
+    lua_values!(s, active)
 }
 fn is_channel_join_pending(state: &mut LuaState) -> LuaResult<u32> {
     let key = pending_channel_join_key(state)?;
-    let pending = borrow_state(state)?
-        .gameplay
-        .voice
-        .login
-        .pending_channel_joins
-        .contains(&key);
-    lua_values!(state, Val::Bool(pending))
+    lua_values!(
+        state,
+        super::voice_state(state)?
+            .login
+            .pending_channel_joins
+            .contains(&key)
+    )
 }
 
 fn pending_channel_join_key(
@@ -75,26 +76,15 @@ fn optional_stream_id_arg(state: &mut LuaState, index: i32) -> LuaResult<Option<
     }
 }
 
-fn get_join_club_voice_channel_error(state: &mut LuaState) -> LuaResult<u32> {
-    let club_id = String::from_stack(state, 1)?;
-    let reason = borrow_state(state)?
-        .gameplay
-        .voice
-        .login
-        .join_club_voice_channel_errors
-        .get(&club_id)
-        .copied();
-    lua_values!(
-        state,
-        reason.map_or(Val::Nil, |reason| Val::Num(f64::from(reason)))
-    )
-}
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    if borrow_state(s)?.profile.source_family.is_mainline_family() {
+    if source_family(s)?.is_mainline_family() {
         c_ns!(s, "C_VoiceChat", {
-            "IsLoggedIn" => sim_get!(|h| h.gameplay.voice.login.logged_in),
-            "CanPlayerUseVoiceChat" => sim_get!(|h| h.gameplay.voice.login.can_use_voice_chat),
-            "GetJoinClubVoiceChannelError" => get_join_club_voice_channel_error,
+            "IsLoggedIn" => sim_get!(gameplay.voice.login.logged_in),
+            "CanPlayerUseVoiceChat" => sim_get!(gameplay.voice.login.can_use_voice_chat),
+            "GetJoinClubVoiceChannelError" => sim_get!(|host, club_id: String| {
+                host.gameplay.voice.login.join_club_voice_channel_errors.get(&club_id)
+                    .copied().map(f64::from)
+            }),
             "IsChannelJoinPending" => is_channel_join_pending,
             "IsPlayerUsingVoice" => using_voice,
         })?;

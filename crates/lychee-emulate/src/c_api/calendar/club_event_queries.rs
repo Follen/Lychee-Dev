@@ -4,7 +4,7 @@ use crate::bridge::stack_val;
 use crate::c_api::calendar::day_event_record::{CalendarDayEventRecord, CalendarTimeRecord};
 use crate::c_api::calendar::native as table_set_rust_fn_static;
 use crate::c_api::set_table_array;
-use crate::lua_api::methods::{borrow_state, create_table, table_get, val_to_string};
+use crate::lua_api::methods::{create_table, table_get, val_to_string};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
 
@@ -26,7 +26,7 @@ fn club_calendar_events(state: &mut LuaState) -> LuaResult<u32> {
     let club_id = read_club_id(state)?;
     let start = read_time(state, 2)?;
     let end = read_time(state, 3)?;
-    let records = borrow_state(state)?.gameplay.calendar.club_events.clone();
+    let records = super::calendar_state(state)?.club_events.clone();
     let result = create_table(state);
     for (index, event) in records
         .iter()

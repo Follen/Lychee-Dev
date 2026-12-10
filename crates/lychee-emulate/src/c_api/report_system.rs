@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_report_system.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
+use crate::c_api::source_family;
 use crate::lua_api::methods::create_string_static;
 use crate::lua_api::sim;
 use lychee_lua_vm::vm::state::LuaState;
@@ -85,8 +86,7 @@ fn can_report_player(state: &mut LuaState) -> LuaResult<u32> {
             "playerLocation requires a PlayerLocation table",
         ));
     }
-    let eligible = sim(state)?.gameplay.report_player_eligible;
-    lua_values!(state, Val::Bool(eligible))
+    lua_values!(state, sim(state)?.gameplay.report_player_eligible)
 }
 
 fn minor_categories(state: &mut LuaState) -> LuaResult<u32> {
@@ -105,17 +105,14 @@ fn minor_categories(state: &mut LuaState) -> LuaResult<u32> {
 
 fn requires_screenshot(state: &mut LuaState) -> LuaResult<u32> {
     let key = (u32::from_stack(state, 1)?, u32::from_stack(state, 2)?);
-    let required = sim(state)?
-        .gameplay
-        .report_minor_categories
-        .get(&key)
-        .is_some_and(|policy| policy.screenshot);
-    lua_values!(state, Val::Bool(required))
-}
-
-fn minor_category_string(state: &mut LuaState) -> LuaResult<u32> {
-    let key = minor_key(u32::from_stack(state, 1)?)?;
-    lua_values!(state, create_string_static(state, key))
+    lua_values!(
+        state,
+        sim(state)?
+            .gameplay
+            .report_minor_categories
+            .get(&key)
+            .is_some_and(|policy| policy.screenshot)
+    )
 }
 
 fn minor_key(category: u32) -> LuaResult<&'static str> {
@@ -142,8 +139,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             Ok(1)
         },
         "SendReportPlayer" => |s| {
-            let token = i64::from_stack(s, 1)?;
-            let _comment = Option::<String>::from_stack(s, 2)?;
+            lua_args!(s; token: i64, _comment: Option<String>);
             let mut h = crate::lua_api::sim_mut(s)?;
             if let Some(kind) = h.gameplay.pending_reports.remove(&token) {
                 h.events.push(crate::event::Event {
@@ -157,7 +153,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             Ok(0)
         },
     })?;
-    if !sim(state)?.profile.source_family.is_mainline_family() {
+    if !source_family(state)?.is_mainline_family() {
         return Ok(());
     }
     c_ns!(state, "C_ReportSystem", {
@@ -168,7 +164,10 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             create_string_static(state, category_string(category)?)
         }),
         "GetMinorCategoriesForReportTypeAndMajorCategory" => minor_categories,
-        "GetMinorCategoryString" => minor_category_string,
+        "GetMinorCategoryString" => |state| {
+            let key = minor_key(u32::from_stack(state, 1)?)?;
+            lua_values!(state, create_string_static(state, key))
+        },
         "RequiresScreenshotForReportType" => requires_screenshot,
     })
 }

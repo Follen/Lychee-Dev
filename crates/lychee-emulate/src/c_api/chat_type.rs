@@ -110,7 +110,7 @@ fn is_party_channel_type(state: &mut LuaState) -> LuaResult<u32> {
             "C_ChatInfo.IsPartyChannelType: channelType must be a number",
         ));
     };
-    lua_values!(state, Val::Bool(kind == 2.0 || kind == 3.0))
+    lua_values!(state, kind == 2.0 || kind == 3.0)
 }
 
 fn get_chat_type_index(state: &mut LuaState) -> LuaResult<u32> {
@@ -138,7 +138,7 @@ fn get_chat_type_index(state: &mut LuaState) -> LuaResult<u32> {
             )));
         }
     };
-    lua_values!(state, Val::Num(index as f64))
+    lua_values!(state, index)
 }
 
 fn lookup_fixed_type(name: &str) -> Option<u32> {

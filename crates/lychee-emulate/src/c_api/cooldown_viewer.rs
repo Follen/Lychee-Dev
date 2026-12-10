@@ -11,8 +11,8 @@ c_ns_fns! { install, "C_CooldownViewer";
     "GetValidAlertTypes" => get_valid_alert_types,
     "GetGroupBuffItems" => get_group_buff_items,
     "IsCooldownViewerAvailable" => query_availability,
-    "GetLayoutData" => query_layout_data,
-    "SetLayoutData" => sim_set!(|h, data: String| h.gameplay.cooldown_viewer_layout_data = data),
+    "GetLayoutData" => lua_values!(|state| crate::lua_api::sim(state)?.gameplay.cooldown_viewer_layout_data.clone()),
+    "SetLayoutData" => sim_set!(String => gameplay.cooldown_viewer_layout_data),
 }
 /// One `CooldownViewerCooldown` (CooldownViewerDocumentation.lua).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -48,18 +48,14 @@ fn get_group_buff_items(state: &mut LuaState) -> LuaResult<u32> {
     let array = create_table(state);
     for (index, entry) in entries.iter().enumerate() {
         let row = create_table(state);
-        for (key, value) in [
-            ("spellID", Some(entry.spell_id)),
-            ("flags", Some(entry.flags)),
-        ] {
-            if let Some(value) = value {
-                table_set(state, row, key, Val::Num(f64::from(value)));
-            }
-        }
+        lua_fields!(state, row, optional table_set; {
+            "spellID" => Some(entry.spell_id),
+            "flags" => Some(entry.flags),
+        });
         lua_fields!(state, row, {
-            "iconID" => Val::Num(f64::from(entry.icon_id)),
-            "name" => crate::lua_api::methods::create_string(state, &entry.name),
-            "isKnown" => Val::Bool(entry.is_known),
+            "iconID" => entry.icon_id,
+            "name" => &entry.name,
+            "isKnown" => entry.is_known,
         });
         set_table_array(state, array, index as i64 + 1, row);
     }
@@ -76,19 +72,12 @@ pub struct GroupBuffItem {
     pub is_known: bool,
 }
 
-/// Explicit host availability, not a class/spec eligibility inference.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CooldownViewerAvailability {
-    pub is_available: bool,
-    pub failure_reason: String,
-}
-
-impl Default for CooldownViewerAvailability {
-    fn default() -> Self {
-        Self {
-            is_available: false,
-            failure_reason: "Availability not supplied".to_owned(),
-        }
+model_defaults! {
+    /// Explicit host availability, not a class/spec eligibility inference.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct CooldownViewerAvailability {
+        pub is_available: bool,
+        pub failure_reason: String = "Availability not supplied".to_owned(),
     }
 }
 
@@ -119,9 +108,7 @@ fn get_valid_alert_types(state: &mut LuaState) -> LuaResult<u32> {
         .unwrap_or_default();
     let table = create_table(state);
     state.push(table);
-    for (index, alert) in alerts.iter().enumerate() {
-        set_table_array(state, table, index as i64 + 1, Val::Num(f64::from(*alert)));
-    }
+    lua_fill_array!(state, table, alert in alerts.iter() => *alert);
     Ok(1)
 }
 
@@ -168,38 +155,24 @@ fn publish_cooldown(state: &mut LuaState, cooldown: &CooldownViewerCooldown) -> 
     let linked =
         lua_array!(state, id in cooldown.linked_spell_ids.iter() => Val::Num(f64::from(*id)));
     table_set(state, table, "linkedSpellIDs", linked);
-    for (name, value) in [
-        ("cooldownID", Some(cooldown.cooldown_id)),
-        ("spellID", cooldown.spell_id),
-        ("spellCategoryID", cooldown.spell_category_id),
-        ("overrideSpellID", cooldown.override_spell_id),
-        ("overrideTooltipSpellID", cooldown.override_tooltip_spell_id),
-        ("equipSlot", cooldown.equip_slot),
-        ("buffSlot", cooldown.buff_slot),
-        ("flags", Some(cooldown.flags)),
-        ("category", Some(cooldown.category)),
-    ] {
-        if let Some(value) = value {
-            table_set(state, table, name, Val::Num(f64::from(value)));
-        }
-    }
-    for (name, value) in [
-        ("selfAura", cooldown.self_aura),
-        ("hasAura", cooldown.has_aura),
-        ("charges", cooldown.charges),
-        ("isKnown", cooldown.is_known),
-        ("isInvisible", cooldown.is_invisible),
-    ] {
-        table_set(state, table, name, Val::Bool(value));
-    }
+    lua_fields!(state, table, optional table_set; {
+        "cooldownID" => Some(cooldown.cooldown_id),
+        "spellID" => cooldown.spell_id,
+        "spellCategoryID" => cooldown.spell_category_id,
+        "overrideSpellID" => cooldown.override_spell_id,
+        "overrideTooltipSpellID" => cooldown.override_tooltip_spell_id,
+        "equipSlot" => cooldown.equip_slot,
+        "buffSlot" => cooldown.buff_slot,
+        "flags" => Some(cooldown.flags),
+        "category" => Some(cooldown.category),
+    });
+    lua_fields!(state, table, table_set; {
+        "selfAura" => cooldown.self_aura,
+        "hasAura" => cooldown.has_aura,
+        "charges" => cooldown.charges,
+        "isKnown" => cooldown.is_known,
+        "isInvisible" => cooldown.is_invisible,
+    });
     state.pop();
     table
-}
-
-fn query_layout_data(state: &mut LuaState) -> LuaResult<u32> {
-    let data = borrow_state(state)?
-        .gameplay
-        .cooldown_viewer_layout_data
-        .clone();
-    lua_values!(state, crate::lua_api::methods::create_string(state, &data))
 }

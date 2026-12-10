@@ -66,14 +66,7 @@ pub(super) fn push_category(
         Val::Bool(record.any_stored_entries),
     );
     let children = push_table(state);
-    for (index, id) in record.subcategory_ids.iter().enumerate() {
-        set_table_array(
-            state,
-            children,
-            (index + 1) as i64,
-            Val::Num(f64::from(*id)),
-        );
-    }
+    lua_fill_array!(state, children, id in record.subcategory_ids.iter() => *id);
     attach_child(state, row, "subcategoryIDs", children);
     row
 }
@@ -113,15 +106,11 @@ pub(super) fn push_entry(
     if let Some(item_id) = record.item_id {
         set_number(state, row, "itemID", item_id);
     }
-    for (field, count) in [
-        ("totalNumStored", record.total_num_stored),
-        ("remainingRedeemable", record.remaining_redeemable),
-        ("totalNumPlaced", record.total_num_placed),
-    ] {
-        if let Some(count) = count {
-            table_set_static(state, row, field, Val::Num(f64::from(count)));
-        }
-    }
+    lua_fields!(state, row, optional table_set_static; {
+        "totalNumStored" => record.total_num_stored,
+        "remainingRedeemable" => record.remaining_redeemable,
+        "totalNumPlaced" => record.total_num_placed,
+    });
     set_text(state, row, "name", &record.name);
     table_set_static(
         state,
@@ -138,15 +127,10 @@ pub(super) fn add_entry_presentation(
     presentation: &HousingCatalogEntryPresentation,
 ) {
     set_number(state, row, "iconTexture", presentation.icon_texture);
-    for (field, count) in [
-        ("placementCost", presentation.placement_cost),
-        (
-            "firstAcquisitionBonus",
-            presentation.first_acquisition_bonus,
-        ),
-    ] {
-        table_set_static(state, row, field, Val::Num(f64::from(count)));
-    }
+    lua_fields!(state, row, {
+        "placementCost" => presentation.placement_cost,
+        "firstAcquisitionBonus" => presentation.first_acquisition_bonus,
+    });
     set_text(state, row, "sourceText", &presentation.source_text);
     table_set_static(
         state,

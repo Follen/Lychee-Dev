@@ -1,4 +1,4 @@
-use crate::lua_api::sim;
+use crate::c_api::source_family;
 use lychee_lua_vm::{LuaResult, vm::state::LuaState};
 use std::collections::BTreeMap;
 
@@ -50,21 +50,17 @@ pub struct Housing {
     pub max_level: u32,
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    if !sim(s)?.profile.source_family.is_mainline_family() {
+    if !source_family(s)?.is_mainline_family() {
         return Ok(());
     }
-    if sim(s)?.profile.source_family == crate::SourceFamily::Mainline {
+    if source_family(s)? == crate::SourceFamily::Mainline {
         super::housing_catalog::install(s)?;
         super::dye_color::install(s)?;
         c_ns!(s, "C_HousingLayout", {
-            "GetRoomPlacementBudget" => sim_get!(|h| h.gameplay.housing.room_budget.maximum),
-            "GetSpentPlacementBudget" => sim_get!(|h| h.gameplay.housing.room_budget.spent),
-            "GetHighestOccupiedFloorIndex" => sim_get!(|h| {
-                h.gameplay.housing.occupied_floors.map(|(_, hi)| hi)
-            }),
-            "GetLowestOccupiedFloorIndex" => sim_get!(|h| {
-                h.gameplay.housing.occupied_floors.map(|(lo, _)| lo)
-            }),
+            "GetRoomPlacementBudget" => sim_get!(gameplay.housing.room_budget.maximum),
+            "GetSpentPlacementBudget" => sim_get!(gameplay.housing.room_budget.spent),
+            "GetHighestOccupiedFloorIndex" => sim_get!(gameplay.housing.occupied_floors.map(|(_, hi)| hi)),
+            "GetLowestOccupiedFloorIndex" => sim_get!(gameplay.housing.occupied_floors.map(|(lo, _)| lo)),
         })?;
         c_ns!(s, "C_HousingDecor", {
             "GetMaxPlacementBudget" => sim_get!(|h| placement_budget(&h.gameplay.housing).maximum),
@@ -72,17 +68,17 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         })?;
     }
     c_ns!(s, "C_HouseEditor", {
-        "GetActiveHouseEditorMode" => sim_get!(|h| h.gameplay.housing.editor_mode),
-        "IsHouseEditorActive" => sim_get!(|h| h.gameplay.housing.editor_mode != 0),
+        "GetActiveHouseEditorMode" => sim_get!(gameplay.housing.editor_mode),
+        "IsHouseEditorActive" => sim_get!(gameplay.housing.editor_mode != 0),
     })?;
     c_ns!(s, "C_Housing", {
-        "IsInsideOwnedHouse" => sim_get!(|h| h.gameplay.housing.inside_owned_house),
+        "IsInsideOwnedHouse" => sim_get!(gameplay.housing.inside_owned_house),
         "IsInsideHouseOrPlot" => sim_get!(|h| h.gameplay.housing.inside || h.gameplay.housing.on_plot),
-        "IsInsideHouse" => sim_get!(|h| h.gameplay.housing.inside),
-        "IsHousingServiceEnabled" => sim_get!(|h| h.gameplay.housing.enabled),
-        "HasHousingExpansionAccess" => sim_get!(|h| h.gameplay.housing.access),
-        "GetTrackedHouseGuid" => sim_get!(|h| h.gameplay.housing.tracked_house.clone()),
-        "GetMaxHouseLevel" => sim_get!(|h| h.gameplay.housing.max_level),
+        "IsInsideHouse" => sim_get!(gameplay.housing.inside),
+        "IsHousingServiceEnabled" => sim_get!(gameplay.housing.enabled),
+        "HasHousingExpansionAccess" => sim_get!(gameplay.housing.access),
+        "GetTrackedHouseGuid" => sim_get!(gameplay.housing.tracked_house.clone()),
+        "GetMaxHouseLevel" => sim_get!(gameplay.housing.max_level),
         "GetHouseLevelFavorForLevel" => sim_get!(|h, level: u32| {
             h.gameplay
                 .housing

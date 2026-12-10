@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_action_bar.rs, GPL-3.0-only).
 use super::*;
+use crate::c_api::source_family;
 fn required_spell_label(action_id: u32) -> Option<i32> {
     match action_id {
         1..=12 | 157..=168 => Some(6590),
@@ -44,9 +45,9 @@ fn argument(s: &LuaState, index: i32, min: f64, max: f64) -> LuaResult<f64> {
     })
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    if sim(s)?.profile.source_family.is_mainline_family() {
+    if source_family(s)?.is_mainline_family() {
         c_ns!(s, "C_ActionBar", {
-            "ShouldShowKeyring" => sim_get!(|h| h.gameplay.action_bar.keyring_ui_enabled),
+            "ShouldShowKeyring" => sim_get!(gameplay.action_bar.keyring_ui_enabled),
             "IsInterruptAction" => sim_get!(|host, id: u32| {
                 let bar = &host.gameplay.action_bar;
                 bar.slots.get(&id).is_some_and(|slot|matches!(slot.action,Action::Spell(id) if i32::try_from(id).ok().and_then(|id|bar.spell_labels.get(&id)).is_some_and(|labels|labels.contains(&5901))))

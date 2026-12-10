@@ -61,8 +61,7 @@ fn allowed(state: &mut LuaState) -> LuaResult<u32> {
             ));
         }
     };
-    let allowed = sim(state)?.gameplay.limited_input_allowed[kind];
-    lua_values!(state, Val::Bool(allowed))
+    lua_values!(state, sim(state)?.gameplay.limited_input_allowed[kind])
 }
 c_ns_fns! { limited_input, "C_LimitedInput";
     "LimitedInputAllowed" => allowed,
@@ -71,11 +70,11 @@ c_ns_fns! { limited_input, "C_LimitedInput";
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_spectating_ui.rs, GPL-3.0-only).
 
 c_ns_fns! { spectating_ui, "C_SpectatingUI";
-    "IsSpectating" => sim_get!(|h| h.gameplay.spectating),
+    "IsSpectating" => sim_get!(gameplay.spectating),
 }
 
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_spell_diminish.rs, GPL-3.0-only).
 
 c_ns_fns! { spell_diminish, "C_SpellDiminish";
-    "IsSystemSupported" => sim_get!(|h| h.profile.source_family != crate::SourceFamily::Forever),
+    "IsSystemSupported" => sim_get!(profile.source_family != crate::SourceFamily::Forever),
 }

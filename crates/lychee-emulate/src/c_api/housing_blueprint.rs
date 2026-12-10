@@ -22,7 +22,7 @@ fn is_inside_owned_house_or_plot(state: &mut LuaState) -> LuaResult<u32> {
         let sim = sim(state)?;
         sim.gameplay.housing.inside_owned_house || sim.gameplay.housing.inside_owned_plot
     };
-    lua_values!(state, Val::Bool(is_inside))
+    lua_values!(state, is_inside)
 }
 
 fn export_blueprint(state: &mut LuaState) -> LuaResult<u32> {
@@ -101,7 +101,7 @@ fn can_export_room(state: &mut LuaState) -> LuaResult<u32> {
                 && sim.gameplay.housing.base_room != Some(room)
         })
     });
-    lua_values!(state, Val::Bool(can_export))
+    lua_values!(state, can_export)
 }
 
 fn can_export_type_from_current_location(state: &mut LuaState) -> LuaResult<u32> {
@@ -119,7 +119,7 @@ fn can_export_type_from_current_location(state: &mut LuaState) -> LuaResult<u32>
             _ => false,
         }
     };
-    lua_values!(state, Val::Bool(location_valid))
+    lua_values!(state, location_valid)
 }
 
 fn update_blueprint_string_from_input(state: &mut LuaState) -> LuaResult<u32> {

@@ -1,6 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/quest_map_observations/invasion.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
-use crate::lua_api::methods::{call_function_state, create_string, create_table_with_fields};
+use crate::lua_api::methods::{call_function_state, create_string};
 use crate::lua_api::sim;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -34,16 +34,13 @@ fn invasion_info(state: &mut LuaState) -> LuaResult<u32> {
     let reward = optional_id(details.reward_quest_id);
     lua_values!(
         state,
-        create_table_with_fields(
-            state,
-            &[
-                ("invasionID", Val::Num(f64::from(id))),
-                ("name", name),
-                ("position", position),
-                ("atlasName", atlas),
-                ("rewardQuestID", reward),
-            ],
-        ),
+        lua_record!(state, {
+            "invasionID" => id,
+            "name" => name,
+            "position" => position,
+            "atlasName" => atlas,
+            "rewardQuestID" => reward,
+        }),
     )
 }
 

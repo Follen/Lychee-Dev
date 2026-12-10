@@ -17,7 +17,7 @@ fn are_os_shortcuts_disabled(state: &mut LuaState) -> LuaResult<u32> {
             .as_deref()
             .is_some_and(crate::cvars::CVarStorage::bool_value)
     };
-    lua_values!(state, Val::Bool(requested), Val::Bool(false))
+    lua_values!(state, requested, false)
 }
 
 fn set_os_shortcuts_disabled(state: &mut LuaState) -> LuaResult<u32> {
@@ -31,7 +31,7 @@ fn set_os_shortcuts_disabled(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn permission_not_granted(state: &mut LuaState) -> LuaResult<u32> {
-    lua_values!(state, Val::Bool(false))
+    lua_values!(state, false)
 }
 
 fn open_system_panel(_state: &mut LuaState) -> LuaResult<u32> {

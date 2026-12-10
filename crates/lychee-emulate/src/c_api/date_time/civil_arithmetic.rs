@@ -6,20 +6,17 @@ use super::{
     UNIX_EPOCH_DAY_OFFSET, read_calendar_time, unix_timestamp, weekday_from_unix_day,
 };
 use crate::bridge::stack_val;
-use crate::lua_api::methods::create_table_with_fields;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
 
 const MICROSECONDS_PER_SECOND: i64 = 1_000_000;
 const MAX_EXACT_LUA_INTEGER: f64 = 9_007_199_254_740_991.0;
 
-pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
-    c_ns!(state, "C_DateAndTime", {
-        "GetServerTimeLocal" => lua_get!(|state| super::now(state)? as f64),
-        "GetCalendarTimeFromEpoch" => calendar_from_epoch,
-        "AdjustTimeByDays" => |state| adjust_time(state, SECONDS_PER_DAY),
-        "AdjustTimeByMinutes" => |state| adjust_time(state, SECONDS_PER_MINUTE),
-    })
+c_ns_fns! { register, "C_DateAndTime";
+    "GetServerTimeLocal" => lua_get!(|state| super::now(state)? as f64),
+    "GetCalendarTimeFromEpoch" => calendar_from_epoch,
+    "AdjustTimeByDays" => |state| adjust_time(state, SECONDS_PER_DAY),
+    "AdjustTimeByMinutes" => |state| adjust_time(state, SECONDS_PER_MINUTE),
 }
 
 fn integer_argument(state: &mut LuaState, index: i32, min: f64, max: f64) -> LuaResult<i64> {
@@ -98,17 +95,14 @@ pub(super) fn push_calendar_time(state: &mut LuaState, timestamp: i64) -> LuaRes
     let minute = (seconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
     lua_values!(
         state,
-        create_table_with_fields(
-            state,
-            &[
-                ("year", Val::Num(f64::from(year))),
-                ("month", Val::Num(f64::from(month))),
-                ("monthDay", Val::Num(f64::from(month_day))),
-                ("weekday", Val::Num(f64::from(weekday_from_unix_day(day)))),
-                ("hour", Val::Num(hour as f64)),
-                ("minute", Val::Num(minute as f64)),
-            ],
-        ),
+        lua_record!(state, {
+            "year" => year,
+            "month" => month,
+            "monthDay" => month_day,
+            "weekday" => f64::from(weekday_from_unix_day(day)),
+            "hour" => hour,
+            "minute" => minute,
+        }),
     )
 }
 

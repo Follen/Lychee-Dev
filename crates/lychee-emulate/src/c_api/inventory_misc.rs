@@ -7,8 +7,7 @@ use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_loot.rs, GPL-3.0-only).
 
 fn legacy_loot_mode(state: &mut LuaState) -> LuaResult<u32> {
-    let enabled = sim(state)?.gameplay.legacy_loot_mode;
-    lua_values!(state, Val::Bool(enabled))
+    lua_values!(state, sim(state)?.gameplay.legacy_loot_mode)
 }
 fn roll_duration(state: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(state, 1)?;
@@ -100,7 +99,7 @@ fn is_new_item(state: &mut LuaState) -> LuaResult<u32> {
             .and_then(|row| row.map(|(id, _)| id));
         item.is_some_and(|id| sim.gameplay.new_bag_items.get(&slot) == Some(&id))
     };
-    lua_values!(state, Val::Bool(is_new))
+    lua_values!(state, is_new)
 }
 
 fn remove_new_item(state: &mut LuaState) -> LuaResult<u32> {

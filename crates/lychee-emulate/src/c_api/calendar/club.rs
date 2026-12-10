@@ -1,28 +1,20 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_calendar/club.rs, GPL-3.0-only).
 //! Calendar's optional next community selection.
-use super::editable_access::can_edit;
 use crate::bridge::stack_val;
-use crate::c_api::calendar::native as table_set_rust_fn_static;
-use crate::lua_api::frame::event as dispatch_event_now;
-use crate::lua_api::methods::{borrow_state, borrow_state_mut, call_function_state, create_string};
+use crate::lua_api::methods::{call_function_state, create_string};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
 
 const MAX_EXACT: u64 = 9_007_199_254_740_991;
 const USAGE: &str = "Usage: C_Calendar.SetNextClubId([clubId])";
 
-pub(super) fn register(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "GetNextClubId", get_next_club_id)?;
-    table_set_rust_fn_static(state, namespace, "SetNextClubId", set_next_club_id)?;
-    table_set_rust_fn_static(state, namespace, "EventSetClubId", set_event_club_id)
-}
-
-fn get_next_club_id(state: &mut LuaState) -> LuaResult<u32> {
-    let value = borrow_state(state)?.gameplay.calendar.next_club_id;
-    lua_values!(state, club_id_value(state, value))
+calendar_api! {
+    "GetNextClubId" => |state| {
+        let value = super::calendar_state(state)?.next_club_id;
+        lua_values!(state, club_id_value(state, value))
+    },
+    "SetNextClubId" => set_next_club_id,
+    "EventSetClubId" => set_event_club_id,
 }
 
 pub(super) fn club_id_value(state: &mut LuaState, value: Option<u64>) -> Val {
@@ -50,7 +42,7 @@ fn set_next_club_id(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         Some(read_club_id(state, value, USAGE)?)
     };
-    borrow_state_mut(state)?.gameplay.calendar.next_club_id = id;
+    super::calendar_state_mut(state)?.next_club_id = id;
     Ok(0)
 }
 
@@ -61,29 +53,9 @@ fn set_event_club_id(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         read_club_id(state, value, "Usage: C_Calendar.EventSetClubId([clubId])")?
     };
-    let allowed = {
-        let host = borrow_state(state)?;
-        can_edit(&host)
+    let Some(mut event) = super::editable_access::editable_event(state)? else {
+        return super::editable_time::report_invalid(state, "CALENDAR_ERROR_PERMISSIONS");
     };
-    if !allowed {
-        let message = create_string(state, "CALENDAR_ERROR_PERMISSIONS");
-        dispatch_event_now(state, "CALENDAR_UPDATE_ERROR", &[message])?;
-        borrow_state_mut(state)?
-            .gameplay
-            .calendar
-            .context_policy
-            .action_pending = false;
-        dispatch_event_now(state, "CALENDAR_ACTION_PENDING", &[Val::Bool(false)])?;
-        return Ok(0);
-    }
-    let mut host = borrow_state_mut(state)?;
-    let event = host
-        .gameplay
-        .calendar
-        .context_policy
-        .editable
-        .as_mut()
-        .expect("editable event checked above");
     if event.club_id != Some(id) {
         event.club_id = Some(id);
         event.dirty = true;

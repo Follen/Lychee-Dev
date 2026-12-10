@@ -139,8 +139,8 @@ fn push_spell(state: &mut LuaState, input: &DamageMeterCombatSpell) -> Val {
     }
     set_text(state, row, "creatureName", &input.creature_name);
     lua_fields!(state, row, {
-        "isAvoidable" => Val::Bool(input.is_avoidable),
-        "isDeadly" => Val::Bool(input.is_deadly),
+        "isAvoidable" => input.is_avoidable,
+        "isDeadly" => input.is_deadly,
     });
     let details = push_spell_unit_details(state, &input.combat_spell_details);
     attach_child(state, row, "combatSpellDetails", details);
@@ -156,10 +156,7 @@ fn push_spell_unit_details(state: &mut LuaState, input: &DamageMeterCombatSpellU
     ] {
         set_text(state, row, key, text);
     }
-    lua_fields!(state, row, {
-        "isPet" => Val::Bool(input.is_pet),
-        "isMob" => Val::Bool(input.is_mob),
-    });
+    lua_fields!(state, row, { "isPet" => input.is_pet, "isMob" => input.is_mob });
     set_number(state, row, "amount", input.amount);
     set_number(state, row, "specIconID", input.spec_icon_id as f64);
     row

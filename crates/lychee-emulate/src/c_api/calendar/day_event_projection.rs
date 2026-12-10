@@ -2,7 +2,7 @@
 //! Fresh, rooted Lua snapshots of host-owned Calendar day records.
 
 use super::day_event_record::{CalendarDayEventRecord, CalendarTimeRecord};
-use crate::lua_api::methods::{create_string, create_table, table_set_static};
+use crate::lua_api::methods::{create_table, table_set_static};
 use lychee_lua_vm::Val;
 use lychee_lua_vm::vm::state::LuaState;
 
@@ -22,46 +22,39 @@ pub(super) fn push_day_event(state: &mut LuaState, record: Option<CalendarDayEve
 }
 
 fn publish_string_fields(state: &mut LuaState, table: Val, record: &CalendarDayEventRecord) {
-    for (key, text) in [
-        ("eventID", &record.event_id),
-        ("clubID", &record.club_id),
-        ("title", &record.title),
-        ("calendarType", &record.calendar_type),
-        ("sequenceType", &record.sequence_type),
-        ("modStatus", &record.mod_status),
-        ("invitedBy", &record.invited_by),
-        ("difficultyName", &record.difficulty_name),
-    ] {
-        let value = create_string(state, text);
-        table_set_static(state, table, key, value);
-    }
+    lua_fields!(state, table, {
+        "eventID" => &record.event_id,
+        "clubID" => &record.club_id,
+        "title" => &record.title,
+        "calendarType" => &record.calendar_type,
+        "sequenceType" => &record.sequence_type,
+        "modStatus" => &record.mod_status,
+        "invitedBy" => &record.invited_by,
+        "difficultyName" => &record.difficulty_name,
+    });
 }
 
 fn publish_number_fields(state: &mut LuaState, table: Val, record: &CalendarDayEventRecord) {
-    for (key, value) in [
-        ("eventType", f64::from(record.event_type)),
-        ("inviteStatus", f64::from(record.invite_status)),
-        ("inviteType", f64::from(record.invite_type)),
-        ("difficulty", record.difficulty),
-        ("sequenceIndex", f64::from(record.sequence_index)),
-        ("numSequenceDays", record.num_sequence_days),
-    ] {
-        table_set_static(state, table, key, Val::Num(value));
-    }
+    lua_fields!(state, table, {
+        "eventType" => record.event_type,
+        "inviteStatus" => record.invite_status,
+        "inviteType" => record.invite_type,
+        "difficulty" => record.difficulty,
+        "sequenceIndex" => record.sequence_index,
+        "numSequenceDays" => record.num_sequence_days,
+    });
     if let Some(icon) = record.icon_texture {
         table_set_static(state, table, "iconTexture", Val::Num(f64::from(icon)));
     }
 }
 
 fn publish_boolean_fields(state: &mut LuaState, table: Val, record: &CalendarDayEventRecord) {
-    for (key, value) in [
-        ("isCustomTitle", record.is_custom_title),
-        ("dontDisplayBanner", record.dont_display_banner),
-        ("dontDisplayEnd", record.dont_display_end),
-        ("isLocked", record.is_locked),
-    ] {
-        table_set_static(state, table, key, Val::Bool(value));
-    }
+    lua_fields!(state, table, {
+        "isCustomTitle" => record.is_custom_title,
+        "dontDisplayBanner" => record.dont_display_banner,
+        "dontDisplayEnd" => record.dont_display_end,
+        "isLocked" => record.is_locked,
+    });
 }
 
 pub(super) fn publish_time(
@@ -72,16 +65,14 @@ pub(super) fn publish_time(
 ) {
     let table = create_table(state);
     state.push(table);
-    for (field, value) in [
-        ("monthDay", f64::from(time.month_day)),
-        ("month", f64::from(time.month)),
-        ("weekday", f64::from(time.weekday)),
-        ("year", time.year),
-        ("hour", time.hour),
-        ("minute", time.minute),
-    ] {
-        table_set_static(state, table, field, Val::Num(value));
-    }
+    lua_fields!(state, table, {
+        "monthDay" => time.month_day,
+        "month" => time.month,
+        "weekday" => time.weekday,
+        "year" => time.year,
+        "hour" => time.hour,
+        "minute" => time.minute,
+    });
     table_set_static(state, outer, key, table);
     state.pop();
 }

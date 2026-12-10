@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/globals/mod.rs, GPL-3.0-only).
+use crate::c_api::source_family;
 pub(crate) mod guild;
 mod prefixes;
 use crate::bridge::{FromStack, IntoStack, stack_val};
@@ -8,7 +9,7 @@ use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 pub(crate) use prefixes::AddonMessagePrefixes;
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    if sim(state)?.profile.source_family.is_mainline_family() {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_ClubFinder", {
             "GetRecruitingClubInfoFromClubID" => |s| {
                 let id = String::from_stack(s, 1)?;
@@ -19,12 +20,10 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                     Val::Nil.into_stack(s)
                 }
             },
-            "GetPlayerApplicantLocaleFlags" => sim_get!(|h| h.gameplay.club_locale_flags),
-            "SetPlayerApplicantLocaleFlags" => sim_set!(|h, flags: u32| {
-                h.gameplay.club_locale_flags = flags
-            }),
+            "GetPlayerApplicantLocaleFlags" => sim_get!(gameplay.club_locale_flags),
+            "SetPlayerApplicantLocaleFlags" => sim_set!(u32 => gameplay.club_locale_flags),
         })?;
-        c_ns!(state, "C_Mail", { "IsCommandPending" => sim_get!(|h| h.gameplay.mail_command_pending) })?;
+        c_ns!(state, "C_Mail", { "IsCommandPending" => sim_get!(gameplay.mail_command_pending) })?;
     }
     c_ns!(state, "C_ChatBubbles", { "GetAllChatBubbles" => bubbles })?;
     guild::install(state)?;
@@ -41,10 +40,10 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         }),
     })?;
     c_ns!(state, "C_GuildInfo", {
-        "IsGuildReputationEnabled" => sim_get!(|h| h.gameplay.guild.reputation_enabled),
-        "AreGuildEventsEnabled" => sim_get!(|h| h.gameplay.guild.events_enabled),
+        "IsGuildReputationEnabled" => sim_get!(gameplay.guild.reputation_enabled),
+        "AreGuildEventsEnabled" => sim_get!(gameplay.guild.events_enabled),
     })?;
-    let family = sim(state)?.profile.source_family;
+    let family = source_family(state)?;
     if family.is_mainline_family() || family == crate::SourceFamily::Mists {
         c_ns!(state, "C_PartyInfo", {
             "IsChallengeModeActive" => sim_get!(|s| s.challenge_active),
@@ -148,14 +147,11 @@ fn bubbles(state: &mut LuaState) -> LuaResult<u32> {
     state.push(array);
     for (i, b) in entries.into_iter().enumerate() {
         let row = create_table(state);
-        for (key, text) in [
-            ("message", b.message),
-            ("sender", b.sender),
-            ("chatType", b.chat_type),
-        ] {
-            let v = create_string(state, &text);
-            table_set(state, row, key, v);
-        }
+        lua_fields!(state, row, table_set; {
+            "message" => &b.message,
+            "sender" => &b.sender,
+            "chatType" => &b.chat_type,
+        });
         if let Some(id) = b.frame_id {
             table_set(state, row, "frameID", Val::Num(id as f64));
         }

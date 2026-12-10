@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/startup_service_observations.rs, GPL-3.0-only).
 use super::*;
+use crate::c_api::source_family;
 #[derive(Clone, Debug, Default)]
 pub struct Preference {
     pub active_voice_provider_id: u8,
@@ -33,25 +34,24 @@ fn provider_id(state: &LuaState, index: i32) -> LuaResult<u8> {
 fn select_provider(state: &mut LuaState) -> LuaResult<u32> {
     let id = provider_id(state, 1)?;
     change_provider(state, id)?;
-    lua_values!(state, Val::Bool(true))
+    lua_values!(state, true)
 }
 
 fn restore_provider(state: &mut LuaState) -> LuaResult<u32> {
     let id = {
-        let sim = borrow_state(state)?;
-        let preferences = &sim.gameplay.voice.provider;
+        let voice = super::voice_state(state)?;
+        let preferences = &voice.provider;
         preferences
             .party_voice_provider_id
             .unwrap_or(preferences.preferred_voice_provider_id)
     };
-    let changed = change_provider(state, id)?;
-    lua_values!(state, Val::Bool(changed))
+    lua_values!(state, change_provider(state, id)?)
 }
 
 fn change_provider(state: &mut LuaState, id: u8) -> LuaResult<bool> {
     let changed = {
-        let mut sim = borrow_state_mut(state)?;
-        let provider = &mut sim.gameplay.voice.provider.active_voice_provider_id;
+        let mut voice = super::voice_state_mut(state)?;
+        let provider = &mut voice.provider.active_voice_provider_id;
         let changed = *provider != id;
         *provider = id;
         changed
@@ -66,9 +66,9 @@ fn change_provider(state: &mut LuaState, id: u8) -> LuaResult<bool> {
     Ok(changed)
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    if borrow_state(s)?.profile.source_family.is_mainline_family() {
+    if source_family(s)?.is_mainline_family() {
         c_ns!(s, "C_AccountServices", { "GetPreferredLocales" => preferred_locales })?;
-        c_ns!(s, "C_Discord", { "IsVoiceEnabled" => sim_get!(|h| h.gameplay.discord.voice_enabled) })?;
+        c_ns!(s, "C_Discord", { "IsVoiceEnabled" => sim_get!(gameplay.discord.voice_enabled) })?;
         c_ns!(s, "C_VoiceChat", {
             "GetActiveVoiceProviderID" => sim_get!(|h| {
                 f64::from(h.gameplay.voice.provider.active_voice_provider_id)

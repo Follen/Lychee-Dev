@@ -145,8 +145,7 @@ fn forced_quest_ids(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn quest_line_info(state: &mut LuaState) -> LuaResult<u32> {
-    let quest_id = i32::from_stack(state, 1)?;
-    let map = Option::<i32>::from_stack(state, 2)?;
+    lua_args!(state; quest_id: i32, map: Option<i32>);
     let displayable = Option::<bool>::from_stack(state, 3)?.unwrap_or(false);
     let row = {
         let sim = borrow_state(state)?;
@@ -190,47 +189,35 @@ fn push_offer(state: &mut LuaState, info: &QuestLineProjection) -> Val {
     const SAME_FLOOR: i32 = 2;
     let offer = &info.offer;
     let row = create_table(state);
-    for (key, value) in [
-        ("questLineName", &info.line_name),
-        ("questName", &offer.quest_name),
-    ] {
-        let value = create_string(state, value);
-        table_set_static(state, row, key, value);
-    }
-    for (key, value) in [
-        ("questLineID", f64::from(offer.quest_line_id)),
-        ("questID", f64::from(offer.quest_id)),
-        ("startMapID", f64::from(offer.map_id)),
-        ("x", offer.x),
-        ("y", offer.y),
-        (
-            "floorLocation",
-            f64::from(offer.presentation.floor_location.unwrap_or(SAME_FLOOR)),
-        ),
-    ] {
-        table_set_static(state, row, key, Val::Num(value));
-    }
+    lua_fields!(state, row, {
+        "questLineName" => &info.line_name,
+        "questName" => &offer.quest_name,
+        "questLineID" => offer.quest_line_id,
+        "questID" => offer.quest_id,
+        "startMapID" => offer.map_id,
+        "x" => offer.x,
+        "y" => offer.y,
+        "floorLocation" => f64::from(offer.presentation.floor_location.unwrap_or(SAME_FLOOR)),
+    });
     push_offer_flags(state, row, info);
     row
 }
 
 fn push_offer_flags(state: &mut LuaState, row: Val, info: &QuestLineProjection) {
     let flags = &info.offer.presentation;
-    for (key, value) in [
-        ("isHidden", flags.hidden),
-        ("isLegendary", flags.legendary),
-        ("isLocalStory", flags.local_story),
-        ("isDaily", flags.daily),
-        ("isCampaign", flags.campaign),
-        ("isImportant", flags.important),
-        ("isCombatAllyQuest", flags.combat_ally),
-        ("isMeta", flags.meta),
-        ("isAccountCompleted", info.offer.account_completed),
-        ("inProgress", info.in_progress),
-        ("isQuestStart", true),
-    ] {
-        table_set_static(state, row, key, Val::Bool(value));
-    }
+    lua_fields!(state, row, {
+        "isHidden" => flags.hidden,
+        "isLegendary" => flags.legendary,
+        "isLocalStory" => flags.local_story,
+        "isDaily" => flags.daily,
+        "isCampaign" => flags.campaign,
+        "isImportant" => flags.important,
+        "isCombatAllyQuest" => flags.combat_ally,
+        "isMeta" => flags.meta,
+        "isAccountCompleted" => info.offer.account_completed,
+        "inProgress" => info.in_progress,
+        "isQuestStart" => true,
+    });
 }
 
 fn line_quests(state: &mut LuaState) -> LuaResult<u32> {
@@ -246,8 +233,7 @@ fn line_quests(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn ignores_account_filter(state: &mut LuaState) -> LuaResult<u32> {
-    let map = i32::from_stack(state, 1)?;
-    let line = i32::from_stack(state, 2)?;
+    lua_args!(state; map: i32, line: i32);
     let ignored = {
         let sim = borrow_state(state)?;
         let model = &sim.gameplay.quest_lines;
@@ -256,5 +242,5 @@ fn ignores_account_filter(state: &mut LuaState) -> LuaResult<u32> {
                 offer.map_id == map && offer.quest_line_id == line && offer.ignore_account_filter
             })
     };
-    lua_values!(state, Val::Bool(ignored))
+    lua_values!(state, ignored)
 }

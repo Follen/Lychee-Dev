@@ -8,16 +8,6 @@ pub struct VoiceAudioDevice {
     pub is_system_default: bool,
     pub is_comms_default: bool,
 }
-fn input_devices(state: &mut LuaState) -> LuaResult<u32> {
-    let devices = borrow_state(state)?.gameplay.voice.input_devices.clone();
-    push_devices(state, devices)
-}
-
-fn output_devices(state: &mut LuaState) -> LuaResult<u32> {
-    let devices = borrow_state(state)?.gameplay.voice.output_devices.clone();
-    push_devices(state, devices)
-}
-
 fn push_devices(state: &mut LuaState, devices: Option<Vec<VoiceAudioDevice>>) -> LuaResult<u32> {
     let devices = some_or_return!(devices, lua_values!(state, Val::Nil));
     let list = create_table(state);
@@ -34,20 +24,13 @@ fn push_devices(state: &mut LuaState, devices: Option<Vec<VoiceAudioDevice>>) ->
 }
 
 fn write_device(state: &mut LuaState, row: Val, device: &VoiceAudioDevice) {
-    for (field, value) in [
-        ("deviceID", &device.device_id),
-        ("displayName", &device.display_name),
-    ] {
-        let value = create_string(state, value);
-        table_set(state, row, field, value);
-    }
-    for (field, value) in [
-        ("isActive", device.is_active),
-        ("isSystemDefault", device.is_system_default),
-        ("isCommsDefault", device.is_comms_default),
-    ] {
-        table_set(state, row, field, Val::Bool(value));
-    }
+    lua_fields!(state, row, table_set; {
+        "deviceID" => &device.device_id,
+        "displayName" => &device.display_name,
+        "isActive" => device.is_active,
+        "isSystemDefault" => device.is_system_default,
+        "isCommsDefault" => device.is_comms_default,
+    });
 }
 
 fn select_device(devices: &mut Option<Vec<VoiceAudioDevice>>, id: &str) -> bool {
@@ -66,9 +49,9 @@ fn select_device(devices: &mut Option<Vec<VoiceAudioDevice>>, id: &str) -> bool 
 
 fn set_input_device(state: &mut LuaState) -> LuaResult<u32> {
     let id = String::from_stack(state, 1)?;
-    let mut sim = borrow_state_mut(state)?;
-    if select_device(&mut sim.gameplay.voice.input_devices, &id) {
-        drop(sim);
+    let mut voice = super::voice_state_mut(state)?;
+    if select_device(&mut voice.input_devices, &id) {
+        drop(voice);
         super::settings::write_cvar(state, "VoiceInputDevice", id)?;
         crate::lua_api::frame::event(state, "VOICE_CHAT_ACTIVE_INPUT_DEVICE_UPDATED", &[])?;
     }
@@ -77,26 +60,23 @@ fn set_input_device(state: &mut LuaState) -> LuaResult<u32> {
 
 fn set_output_device(state: &mut LuaState) -> LuaResult<u32> {
     let id = String::from_stack(state, 1)?;
-    let mut sim = borrow_state_mut(state)?;
-    if select_device(&mut sim.gameplay.voice.output_devices, &id) {
-        drop(sim);
+    let mut voice = super::voice_state_mut(state)?;
+    if select_device(&mut voice.output_devices, &id) {
+        drop(voice);
         super::settings::write_cvar(state, "VoiceOutputDevice", id)?;
         crate::lua_api::frame::event(state, "VOICE_CHAT_ACTIVE_OUTPUT_DEVICE_UPDATED", &[])?;
     }
     Ok(0)
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    if !borrow_state(state)?
-        .profile
-        .source_family
-        .is_mainline_family()
-    {
-        return Ok(());
-    }
-    c_ns!(state, "C_VoiceChat", {
-        "GetAvailableInputDevices" => input_devices,
-        "GetAvailableOutputDevices" => output_devices,
-        "SetInputDevice" => set_input_device,
-        "SetOutputDevice" => set_output_device,
-    })
+c_ns_fns! { install, "C_VoiceChat", when |family| family.is_mainline_family();
+    "GetAvailableInputDevices" => |state| {
+        let devices = super::voice_state(state)?.input_devices.clone();
+        push_devices(state, devices)
+    },
+    "GetAvailableOutputDevices" => |state| {
+        let devices = super::voice_state(state)?.output_devices.clone();
+        push_devices(state, devices)
+    },
+    "SetInputDevice" => set_input_device,
+    "SetOutputDevice" => set_output_device,
 }

@@ -3,31 +3,19 @@
 use super::{
     CalendarEventIndexInfo, CalendarSelection, DisplayedMonth, civil, push_event_index_info,
 };
+use crate::c_api::source_family;
 
-use crate::c_api::calendar::native as table_set_rust_fn_static;
 use crate::lua_api::frame::event as dispatch_event_now;
-use crate::lua_api::methods::{borrow_state, borrow_state_mut, create_string};
+use crate::lua_api::methods::{borrow_state, create_string};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
 
-pub(super) fn register(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "GetEventIndex", |state| {
-        get_selection(state, false)
-    })?;
-    table_set_rust_fn_static(state, namespace, "ContextMenuGetEventIndex", |state| {
-        get_selection(state, true)
-    })?;
-    table_set_rust_fn_static(state, namespace, "OpenEvent", open_event)?;
-    table_set_rust_fn_static(state, namespace, "ContextMenuSelectEvent", select_context)?;
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "CloseEvent",
-        sim_set!(|h| h.gameplay.calendar.opened_selection = None),
-    )
+calendar_api! {
+    "GetEventIndex" => |state| get_selection(state, false),
+    "ContextMenuGetEventIndex" => |state| get_selection(state, true),
+    "OpenEvent" => open_event,
+    "ContextMenuSelectEvent" => select_context,
+    "CloseEvent" => sim_set!(|h| h.gameplay.calendar.opened_selection = None),
 }
 
 fn month_number(month: DisplayedMonth) -> i64 {
@@ -64,17 +52,15 @@ fn find_selection(
     name: &str,
 ) -> LuaResult<Option<(CalendarSelection, String)>> {
     let (offset, day, index) = read_position(state, name)?;
-    let host = borrow_state(state)?;
-    Ok(host
-        .gameplay
-        .calendar
+    let calendar = super::calendar_state(state)?;
+    Ok(calendar
         .day_events
         .get(&(offset, day))
         .and_then(|rows| rows.get(index))
         .map(|row| {
             let selection = CalendarSelection {
                 event_id: row.event_id.clone(),
-                month: month_number(host.gameplay.calendar.displayed_month) + i64::from(offset),
+                month: month_number(calendar.displayed_month) + i64::from(offset),
                 month_day: day,
             };
             (selection, row.calendar_type.clone())
@@ -86,18 +72,18 @@ fn open_event(state: &mut LuaState) -> LuaResult<u32> {
         state.push(Val::Bool(false));
         return Ok(1);
     };
-    borrow_state_mut(state)?.gameplay.calendar.opened_selection = Some(selection);
+    super::calendar_state_mut(state)?.opened_selection = Some(selection);
     // R88h237 verifies the receiver and payload; local emission timing is INFERRED.
-    if borrow_state(state)?.profile.source_family == crate::SourceFamily::Mainline {
+    if source_family(state)? == crate::SourceFamily::Mainline {
         let kind = create_string(state, &calendar_type);
         dispatch_event_now(state, "CALENDAR_OPEN_EVENT", &[kind])?;
     }
-    lua_values!(state, Val::Bool(true))
+    lua_values!(state, true)
 }
 
 fn select_context(state: &mut LuaState) -> LuaResult<u32> {
     if let Some((selection, _)) = find_selection(state, "ContextMenuSelectEvent")? {
-        borrow_state_mut(state)?.gameplay.calendar.context_selection = Some(selection);
+        super::calendar_state_mut(state)?.context_selection = Some(selection);
     }
     Ok(0)
 }

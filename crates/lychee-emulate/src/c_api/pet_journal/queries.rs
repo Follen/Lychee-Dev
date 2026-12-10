@@ -26,16 +26,10 @@ pub(super) fn pet_get_num_pet_sources(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(super) fn pet_get_num_collected_info(state: &mut LuaState) -> LuaResult<u32> {
     let _ = i32::from_stack(state, 1)?;
-    let st = borrow_state(state)?;
-    let total = st.gameplay.pets.entries.len() as i32;
-    let collected = st
-        .gameplay
-        .pets
-        .entries
-        .iter()
-        .filter(|pet| pet.is_collected)
-        .count() as i32;
-    drop(st);
+    let pets = super::pets_state(state)?;
+    let total = pets.entries.len() as i32;
+    let collected = pets.entries.iter().filter(|pet| pet.is_collected).count() as i32;
+    drop(pets);
     (collected, total).into_stack(state)
 }
 
@@ -51,62 +45,66 @@ fn push_pet_info_by_index(state: &mut LuaState, pet: &PetData) -> u32 {
     };
     let name = create_string(state, &pet.name);
     let custom_name = custom_name_val(state, pet);
-    state.push(pet_id);
-    state.push(Val::Num(pet.species_id as f64));
-    state.push(Val::Bool(pet.is_collected));
-    state.push(custom_name);
-    state.push(Val::Num(pet.level as f64));
-    state.push(Val::Bool(pet.is_favorite));
-    state.push(Val::Bool(false));
-    state.push(name);
-    state.push(Val::Num(pet.icon as f64));
-    state.push(Val::Num(f64::from(pet.pet_type_index())));
-    10
+    lua_push_values!(
+        state,
+        pet_id,
+        pet.species_id,
+        pet.is_collected,
+        custom_name,
+        pet.level,
+        pet.is_favorite,
+        false,
+        name,
+        pet.icon,
+        pet.pet_type_index(),
+    )
 }
 
 fn push_pet_info_by_pet_id(state: &mut LuaState, pet: &PetData) -> u32 {
     let name = create_string(state, &pet.name);
     let empty = create_string_static(state, "");
     let custom_name = custom_name_val(state, pet);
-    state.push(Val::Num(pet.species_id as f64));
-    state.push(custom_name);
-    state.push(Val::Num(pet.level as f64));
-    state.push(Val::Num(PET_XP));
-    state.push(Val::Num(PET_MAX_XP));
-    state.push(
+    lua_push_values!(
+        state,
+        pet.species_id,
+        custom_name,
+        pet.level,
+        PET_XP,
+        PET_MAX_XP,
         pet.journal_display_id()
             .map_or(Val::Nil, |id| Val::Num(f64::from(id))),
-    );
-    state.push(Val::Bool(pet.is_favorite));
-    state.push(name);
-    state.push(Val::Num(pet.icon as f64));
-    state.push(Val::Num(f64::from(pet.pet_type_index())));
-    state.push(Val::Num(pet.species_id as f64));
-    state.push(empty);
-    state.push(empty);
-    state.push(Val::Bool(false));
-    state.push(Val::Bool(pet.quality > 0));
-    state.push(Val::Bool(false));
-    state.push(Val::Bool(false));
-    17
+        pet.is_favorite,
+        name,
+        pet.icon,
+        pet.pet_type_index(),
+        pet.species_id,
+        empty,
+        empty,
+        false,
+        pet.quality > 0,
+        false,
+        false,
+    )
 }
 
 fn push_pet_info_by_species_id(state: &mut LuaState, pet: &PetData) -> u32 {
     let name = create_string(state, &pet.name);
     let empty = create_string_static(state, "");
-    state.push(name);
-    state.push(Val::Num(pet.icon as f64));
-    state.push(Val::Num(f64::from(pet.pet_type_index())));
-    state.push(Val::Num(pet.species_id as f64));
-    state.push(empty);
-    state.push(empty);
-    state.push(Val::Bool(false));
-    state.push(Val::Bool(pet.quality > 0));
-    state.push(Val::Bool(false));
-    state.push(Val::Bool(false));
-    state.push(Val::Bool(true));
-    state.push(Val::Num(pet.species_id as f64));
-    12
+    lua_push_values!(
+        state,
+        name,
+        pet.icon,
+        pet.pet_type_index(),
+        pet.species_id,
+        empty,
+        empty,
+        false,
+        pet.quality > 0,
+        false,
+        false,
+        true,
+        pet.species_id,
+    )
 }
 
 fn find_pet_by_index(state: &LuaState, index: i32) -> Option<PetData> {
@@ -187,10 +185,5 @@ pub(super) fn pet_get_stats(state: &mut LuaState) -> LuaResult<u32> {
     let pet = some_or_return!(find_pet_by_stack_arg(state, 1), Ok(0));
 
     let (max_health, attack, speed, rarity) = pet_stats(&pet);
-    state.push(Val::Num(max_health as f64));
-    state.push(Val::Num(max_health as f64));
-    state.push(Val::Num(attack as f64));
-    state.push(Val::Num(speed as f64));
-    state.push(Val::Num(rarity as f64));
-    Ok(5)
+    lua_values!(state, max_health, max_health, attack, speed, rarity)
 }

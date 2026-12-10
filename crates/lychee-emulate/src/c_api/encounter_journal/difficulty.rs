@@ -3,15 +3,16 @@ use super::*;
 pub(crate) fn get_base_difficulty_id(state: &mut LuaState) -> LuaResult<u32> {
     // INFERRED (Retail 12.1.5.70688, R88gb): identity mapping outside 233 and 250.
     let difficulty_id = i32::from_stack(state, 1)? as i16;
-    let base_difficulty_id = base_difficulty_id(i32::from(difficulty_id));
-    lua_values!(state, Val::Num(f64::from(base_difficulty_id)))
+    lua_values!(state, base_difficulty_id(i32::from(difficulty_id)))
 }
 
 pub(super) fn instance_has_difficulty_id(state: &mut LuaState) -> LuaResult<u32> {
     // INFERRED (Retail 12.1.5.70688 / Forever 1.60.1.70707, R88gb): no instance argument.
     let difficulty_id = i32::from_stack(state, 1)?;
-    let has_difficulty_id = selected_instance_has_difficulty(state, difficulty_id)?;
-    lua_values!(state, Val::Bool(has_difficulty_id))
+    lua_values!(
+        state,
+        selected_instance_has_difficulty(state, difficulty_id)?
+    )
 }
 
 pub(crate) fn ej_is_valid_instance_difficulty(state: &mut LuaState) -> LuaResult<u32> {
@@ -21,8 +22,10 @@ pub(crate) fn ej_is_valid_instance_difficulty(state: &mut LuaState) -> LuaResult
     let base_id = base_difficulty_id(difficulty_id);
     let mask = selected_instance_mask(state)?;
     let mask_matches = (1..=63).contains(&base_id) && mask & (1_u64 << (base_id - 1)) != 0;
-    let is_valid = mask_matches && selected_instance_has_difficulty(state, difficulty_id)?;
-    lua_values!(state, Val::Bool(is_valid))
+    lua_values!(
+        state,
+        mask_matches && selected_instance_has_difficulty(state, difficulty_id)?
+    )
 }
 
 fn base_difficulty_id(difficulty_id: i32) -> i32 {

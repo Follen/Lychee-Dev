@@ -57,7 +57,7 @@ pub(crate) fn new_timed_signal_map(state: &mut LuaState) -> LuaResult<u32> {
     let metatable = metatable(state)?;
     let fields = create_table(state);
     let Val::Table(environment) =
-        create_table_with_fields(state, &[("fields", fields), ("callback", callback)])
+        lua_record!(state, { "fields" => fields, "callback" => callback })
     else {
         unreachable!()
     };
@@ -266,7 +266,7 @@ fn get_next_signal(state: &mut LuaState) -> LuaResult<u32> {
             .map(|(key, deadline)| (*key, deadline.time))
     };
     if let Some((key, time)) = next {
-        lua_values!(state, Val::Num(key as f64), Val::Num(time))
+        lua_values!(state, key, time)
     } else {
         lua_values!(state, Val::Nil)
     }
@@ -278,7 +278,7 @@ fn get_signal_count(state: &mut LuaState) -> LuaResult<u32> {
         let mut sim = sim_mut(state)?;
         map_state(state, &mut sim, id)?.signals.len()
     };
-    lua_values!(state, Val::Num(count as f64))
+    lua_values!(state, count)
 }
 
 fn get_signal_time(state: &mut LuaState) -> LuaResult<u32> {
@@ -301,7 +301,7 @@ fn has_signal(state: &mut LuaState) -> LuaResult<u32> {
         let mut sim = sim_mut(state)?;
         map_state(state, &mut sim, id)?.signals.contains_key(&key)
     };
-    lua_values!(state, Val::Bool(present))
+    lua_values!(state, present)
 }
 
 fn signal_after(state: &mut LuaState) -> LuaResult<u32> {

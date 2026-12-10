@@ -3,16 +3,13 @@
 //! Preserve the simulator's existing normalized-input color arithmetic.
 
 use crate::bridge::{FromStack, stack_val};
+use crate::c_api::source_family;
 use crate::lua_api::methods::{create_string, table_get_static, val_to_string};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 
 pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
-    if crate::lua_api::sim(state)?
-        .profile
-        .source_family
-        .is_mainline_family()
-    {
+    if source_family(state)?.is_mainline_family() {
         // Retail and Forever ColorUtilDocumentation.lua:11,30,51,70.
         c_ns!(state, "C_ColorUtil", {
             "ConvertHSLToHSV" => hsl_to_hsv,
@@ -23,8 +20,14 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
     }
     // ColorUtilDocumentation.lua: Retail 91,107,124; Mists 87,102,118.
     c_ns!(state, "C_ColorUtil", {
-        "GenerateTextColorCode" => generate_color_code,
-        "WrapTextInColor" => wrap_text_color,
+        "GenerateTextColorCode" => |state| {
+            let code = color_code(state, stack_val(state, 1))?;
+            lua_values!(state, &code)
+        },
+        "WrapTextInColor" => |state| {
+            let code = color_code(state, stack_val(state, 2))?;
+            wrap_text(state, &code)
+        },
         "WrapTextInColorCode" => wrap_text_code,
     })
 }
@@ -47,16 +50,6 @@ fn color_byte(state: &mut LuaState, color: Val, field: &'static str) -> u8 {
         .as_number()
         .unwrap_or(1.0);
     (channel * 255.0).floor() as u8
-}
-
-fn generate_color_code(state: &mut LuaState) -> LuaResult<u32> {
-    let code = color_code(state, stack_val(state, 1))?;
-    lua_values!(state, create_string(state, &code))
-}
-
-fn wrap_text_color(state: &mut LuaState) -> LuaResult<u32> {
-    let code = color_code(state, stack_val(state, 2))?;
-    wrap_text(state, &code)
 }
 
 fn wrap_text_code(state: &mut LuaState) -> LuaResult<u32> {
@@ -87,7 +80,7 @@ fn read_normalized_color(state: &mut LuaState) -> LuaResult<(f64, f64, f64)> {
 }
 
 fn push_color(state: &mut LuaState, (first, second, third): (f64, f64, f64)) -> LuaResult<u32> {
-    lua_values!(state, Val::Num(first), Val::Num(second), Val::Num(third))
+    lua_values!(state, first, second, third)
 }
 
 fn hsl_to_hsv(state: &mut LuaState) -> LuaResult<u32> {
@@ -160,9 +153,7 @@ fn rgb_to_hsv(state: &mut LuaState) -> LuaResult<u32> {
 
 use crate::DataLookup;
 use crate::bridge::IntoStack;
-use crate::lua_api::methods::{
-    call_function_state, create_table, create_table_with_fields, table_set_num,
-};
+use crate::lua_api::methods::{call_function_state, create_table, table_set_num};
 use crate::lua_api::sim;
 use lychee_lua_vm::runtime_error;
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
@@ -199,18 +190,15 @@ fn get_colors(state: &mut LuaState) -> LuaResult<u32> {
     state.push(list);
     for (i, (tag, color)) in rows.into_iter().enumerate() {
         let [a, r, g, b] = color.to_be_bytes().map(|c| f64::from(f32::from(c) / 255.));
-        let c = create_table_with_fields(
-            state,
-            &[
-                ("r", Val::Num(r)),
-                ("g", Val::Num(g)),
-                ("b", Val::Num(b)),
-                ("a", Val::Num(a)),
-            ],
-        );
+        let c = lua_record!(state, {
+            "r" => r,
+            "g" => g,
+            "b" => b,
+            "a" => a,
+        });
         call_function_state(state, mix, &[c, mixin])?;
         let tag = create_string(state, &tag);
-        let row = create_table_with_fields(state, &[("baseTag", tag), ("color", c)]);
+        let row = lua_record!(state, { "baseTag" => tag, "color" => c });
         table_set_num(state, listref, (i + 1) as f64, row);
     }
     Ok(1)
@@ -221,15 +209,12 @@ pub(super) fn make_color(state: &mut LuaState, rgba: [f64; 4]) -> LuaResult<Val>
     if !create.is_nil() {
         return call_function_state(state, create, &rgba.map(Val::Num));
     }
-    Ok(create_table_with_fields(
-        state,
-        &[
-            ("r", Val::Num(rgba[0])),
-            ("g", Val::Num(rgba[1])),
-            ("b", Val::Num(rgba[2])),
-            ("a", Val::Num(rgba[3])),
-        ],
-    ))
+    Ok(lua_record!(state, {
+        "r" => rgba[0],
+        "g" => rgba[1],
+        "b" => rgba[2],
+        "a" => rgba[3],
+    }))
 }
 fn class_color(state: &mut LuaState) -> LuaResult<u32> {
     let class = String::from_stack(state, 1)?.to_ascii_uppercase();
@@ -377,14 +362,11 @@ fn override_info(state: &mut LuaState) -> LuaResult<u32> {
     let [_, r, g, b] = packed.to_be_bytes().map(|v| f64::from(v) / 255.0);
     let color = make_color(state, [r, g, b, 1.])?;
     let label = create_string(state, &format!("{packed:08x}"));
-    create_table_with_fields(
-        state,
-        &[
-            ("overrideType", Val::Num(id.into())),
-            ("overrideColor", color),
-            ("overrideColorString", label),
-        ],
-    )
+    lua_record!(state, {
+        "overrideType" => Val::Num(id.into()),
+        "overrideColor" => color,
+        "overrideColorString" => label,
+    })
     .into_stack(state)
 }
 

@@ -1,8 +1,9 @@
+use crate::c_api::source_family;
 mod items;
 pub(super) mod storage;
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/guild_bank_capability.rs, lua_api/globals/bank_storage_verbs.rs, GPL-3.0-only).
 use crate::{bridge::FromStack, lua_api::methods::*};
-use lychee_lua_vm::{LuaApiMut, LuaResult, RustFn, Val, vm::state::LuaState};
+use lychee_lua_vm::{LuaApiMut, LuaResult, Val, vm::state::LuaState};
 #[derive(Debug, Clone, Default)]
 pub struct GuildBankRankPermissions {
     pub money_per_day: i64,
@@ -10,9 +11,7 @@ pub struct GuildBankRankPermissions {
     pub tab_stacks_per_day: [i32; 6],
 }
 fn set_guild_bank_tab_permissions(state: &mut LuaState) -> LuaResult<u32> {
-    let tab = u32::from_stack(state, 1)?;
-    let permission = u32::from_stack(state, 2)?;
-    let enabled = bool::from_stack(state, 3)?;
+    lua_args!(state; tab: u32, permission: u32, enabled: bool);
     if !(1..=3).contains(&permission) {
         return Err(lychee_lua_vm::runtime_error(
             "invalid guild bank permission index",
@@ -107,18 +106,12 @@ fn guild_bank_tab_permissions(state: &mut LuaState) -> LuaResult<u32> {
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     storage::install(s)?;
     items::install(s)?;
-    if borrow_state(s)?.profile.source_family.is_mainline_family() {
-        for (name, f) in [
-            (
-                "GetGuildBankTabPermissions",
-                guild_bank_tab_permissions as RustFn,
-            ),
-            ("SetGuildBankTabPermissions", set_guild_bank_tab_permissions),
-            (
-                "SetGuildBankTabItemWithdraw",
-                set_guild_bank_tab_item_withdraw,
-            ),
-        ] {
+    if source_family(s)?.is_mainline_family() {
+        for &(name, f) in c_methods! {
+            "GetGuildBankTabPermissions" => guild_bank_tab_permissions,
+            "SetGuildBankTabPermissions" => set_guild_bank_tab_permissions,
+            "SetGuildBankTabItemWithdraw" => set_guild_bank_tab_item_withdraw,
+        } {
             s.register_function(name, f)?;
         }
     }

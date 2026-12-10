@@ -7,7 +7,7 @@ pub struct Loadout {
 }
 const CAPACITY: usize = 40;
 c_ns_fns! { install, "C_ClassTalents";
-    "CanCreateNewConfig" => sim_get!(|h| h.gameplay.talents.configs.len() < CAPACITY),
+    "CanCreateNewConfig" => sim_get!(gameplay.talents.configs.len() < CAPACITY),
     "RequestNewConfig" => request,
     "ImportLoadout" => import,
     "IsConfigPopulated" => sim_get!(|h, id: i32| h.gameplay.talents.configs.contains_key(&id)),
@@ -23,8 +23,7 @@ c_ns_fns! { install, "C_ClassTalents";
 }
 fn stage(state: &mut LuaState, source: i32, name: String, loadout: Loadout) -> LuaResult<bool> {
     let id = {
-        let host = borrow_state(state)?;
-        let t = &host.gameplay.talents;
+        let t = &*super::talents_state(state)?;
         if t.pending_reply.is_some()
             || name.trim().is_empty()
             || t.active_config_id != Some(source)
@@ -44,8 +43,7 @@ fn stage(state: &mut LuaState, source: i32, name: String, loadout: Loadout) -> L
         id
     };
     crate::c_api::timer::next_frame(state, publish, "talent config created")?;
-    let mut host = borrow_state_mut(state)?;
-    let t = &mut host.gameplay.talents;
+    let t = &mut *super::talents_state_mut(state)?;
     t.configs.insert(
         id,
         TalentConfig {
@@ -66,9 +64,7 @@ fn request(s: &mut LuaState) -> LuaResult<u32> {
     let Some(active) = active(s)? else {
         return false.into_stack(s);
     };
-    let loadout = borrow_state(s)?
-        .gameplay
-        .talents
+    let loadout = super::talents_state(s)?
         .working
         .clone()
         .unwrap_or(active.loadout);
@@ -83,8 +79,7 @@ fn import(s: &mut LuaState) -> LuaResult<u32> {
 }
 fn publish(s: &mut LuaState) -> LuaResult<u32> {
     let data = {
-        let mut host = borrow_state_mut(s)?;
-        let t = &mut host.gameplay.talents;
+        let t = &mut *super::talents_state_mut(s)?;
         t.pending_reply
             .take()
             .and_then(|id| t.configs.get(&id))
@@ -104,16 +99,14 @@ fn publish(s: &mut LuaState) -> LuaResult<u32> {
         if let Some(id) = tree {
             crate::c_api::set_table_array(s, trees, 1, Val::Num(id.into()))
         }
-        for (k, v) in [
-            ("ID", Val::Num(id.into())),
-            ("id", Val::Num(id.into())),
-            ("name", label),
-            ("usesSharedActionBars", Val::Bool(shared)),
-            ("treeIDs", trees),
-            ("type", Val::Num(1.)),
-        ] {
-            table_set(s, info, k, v);
-        }
+        lua_fields!(s, info, table_set; {
+            "ID" => Val::Num(id.into()),
+            "id" => Val::Num(id.into()),
+            "name" => label,
+            "usesSharedActionBars" => shared,
+            "treeIDs" => trees,
+            "type" => 1.,
+        });
         crate::lua_api::frame::event(s, "TRAIT_CONFIG_CREATED", &[info])?;
     }
     Ok(0)
@@ -124,8 +117,7 @@ fn edit_saved_loadout(
     edit: impl FnOnce(&mut TalentConfig),
 ) -> LuaResult<bool> {
     {
-        let mut host = borrow_state_mut(s)?;
-        let t = &mut host.gameplay.talents;
+        let t = &mut *super::talents_state_mut(s)?;
         if t.pending_reply == Some(id) {
             return Ok(false);
         }
@@ -139,10 +131,9 @@ fn edit_saved_loadout(
 }
 fn delete(s: &mut LuaState) -> LuaResult<u32> {
     let id = i32::from_stack(s, 1)?;
-    let mut host = borrow_state_mut(s)?;
-    let t = &mut host.gameplay.talents;
+    let mut t = super::talents_state_mut(s)?;
     if t.pending_reply == Some(id) || !t.configs.get(&id).is_some_and(|c| c.personal) {
-        drop(host);
+        drop(t);
         return false.into_stack(s);
     }
     t.configs.remove(&id);
@@ -155,7 +146,7 @@ fn delete(s: &mut LuaState) -> LuaResult<u32> {
             .map(|(&id, _)| id);
         t.working = None;
     }
-    drop(host);
+    drop(t);
     crate::lua_api::frame::event(s, "TRAIT_CONFIG_DELETED", &[Val::Num(id.into())])?;
     true.into_stack(s)
 }

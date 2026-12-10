@@ -12,6 +12,8 @@ mod illusion_info;
 pub use illusion_info::IllusionInfo;
 mod hyperlinks;
 mod illusions;
+gameplay_view!(collection_state, collection_state_mut: TransmogCollection => transmog);
+
 c_ns_fns! { install, "C_TransmogCollection";
     "IsSpellItemEnchantmentHiddenVisual" => sim_get!(|h, id: u32| {
         h.gameplay.transmog.hidden.contains(&id)
@@ -38,7 +40,7 @@ c_ns_fns! { install, "C_TransmogCollection";
             .remove(&id)
             .ok_or_else(|| missing_set(id))?
     }),
-    "GetNumMaxCustomSets" => sim_get!(|h| h.gameplay.transmog.sets.max_sets as f64),
+    "GetNumMaxCustomSets" => sim_get!(gameplay.transmog.sets.max_sets as f64),
     "IsValidCustomSetName" => lua_get!(|state, name: String| valid_name(&name)),
     "GetCustomSetHyperlinkFromItemTransmogInfoList" => hyperlinks::encode,
     "GetItemTransmogInfoListFromCustomSetHyperlink" => hyperlinks::decode,
@@ -105,12 +107,11 @@ pub(crate) fn read_source_info(s: &crate::SimState, id: i64) -> Option<Appearanc
 }
 fn get_inspect_transmog(state: &mut LuaState) -> LuaResult<u32> {
     let items = {
-        let sim = borrow_state(state)?;
-        sim.gameplay
-            .transmog
+        let transmog = collection_state(state)?;
+        transmog
             .inspected_guid
             .as_ref()
-            .and_then(|guid| sim.gameplay.transmog.inspect_items.get(guid))
+            .and_then(|guid| transmog.inspect_items.get(guid))
             .cloned()
     };
     let Some(items) = items else { return Ok(0) };
@@ -161,15 +162,14 @@ fn read_items(state: &mut LuaState, index: i32) -> LuaResult<Vec<ItemTransmogInf
 }
 
 fn new_custom_set(state: &mut LuaState) -> LuaResult<u32> {
-    let name = String::from_stack(state, 1)?;
-    let icon = i32::from_stack(state, 2)?;
+    lua_args!(state; name: String, icon: i32);
     if !valid_name(&name) {
         return Err(lychee_lua_vm::runtime_error("invalid custom set name"));
     }
     let items = read_items(state, 3)?;
     let id = {
-        let mut sim = borrow_state_mut(state)?;
-        let sets = &mut sim.gameplay.transmog.sets;
+        let mut transmog = collection_state_mut(state)?;
+        let sets = &mut transmog.sets;
         if sets.records.len() >= sets.max_sets {
             return Err(lychee_lua_vm::runtime_error("custom set capacity reached"));
         }
@@ -181,13 +181,11 @@ fn new_custom_set(state: &mut LuaState) -> LuaResult<u32> {
         sets.last_id = id;
         id
     };
-    lua_values!(state, Val::Num(id as f64))
+    lua_values!(state, id)
 }
 
 fn get_custom_sets(state: &mut LuaState) -> LuaResult<u32> {
-    let ids: Vec<_> = borrow_state(state)?
-        .gameplay
-        .transmog
+    let ids: Vec<_> = collection_state(state)?
         .sets
         .records
         .keys()
@@ -198,23 +196,19 @@ fn get_custom_sets(state: &mut LuaState) -> LuaResult<u32> {
 
 fn get_custom_set_info(state: &mut LuaState) -> LuaResult<u32> {
     let id = i32::from_stack(state, 1)?;
-    let info = borrow_state(state)?
-        .gameplay
-        .transmog
+    let info = collection_state(state)?
         .sets
         .records
         .get(&id)
         .map(|record| (record.name.clone(), record.icon));
     let (name, icon) = some_or_return!(info, Ok(0));
     let name = create_string(state, &name);
-    lua_values!(state, name, Val::Num(icon as f64))
+    lua_values!(state, name, icon)
 }
 
 fn get_custom_set_items(state: &mut LuaState) -> LuaResult<u32> {
     let id = i32::from_stack(state, 1)?;
-    let items = borrow_state(state)?
-        .gameplay
-        .transmog
+    let items = collection_state(state)?
         .sets
         .records
         .get(&id)
@@ -224,19 +218,11 @@ fn get_custom_set_items(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn build_items(state: &mut LuaState, items: &[ItemTransmogInfo]) -> Val {
-    let array = create_table(state);
-    let Val::Table(table) = array else {
-        unreachable!()
-    };
-    for (index, item) in items.iter().enumerate() {
-        let row = lua_obj!(state, {
-            "appearanceID" => Val::Num(item.appearance_id as f64),
-            "secondaryAppearanceID" => Val::Num(item.secondary_appearance_id as f64),
-            "illusionID" => Val::Num(item.illusion_id as f64),
-        });
-        table_set_num(state, table, (index + 1) as f64, row);
-    }
-    array
+    lua_array!(state, item in items.iter() => lua_obj!(state, {
+        "appearanceID" => item.appearance_id,
+        "secondaryAppearanceID" => item.secondary_appearance_id,
+        "illusionID" => item.illusion_id,
+    }))
 }
 
 fn missing_set(id: i32) -> lychee_lua_vm::LuaError {
@@ -246,9 +232,7 @@ fn missing_set(id: i32) -> lychee_lua_vm::LuaError {
 fn modify_custom_set(state: &mut LuaState) -> LuaResult<u32> {
     let id = i32::from_stack(state, 1)?;
     let items = read_items(state, 2)?;
-    borrow_state_mut(state)?
-        .gameplay
-        .transmog
+    collection_state_mut(state)?
         .sets
         .records
         .get_mut(&id)
@@ -258,14 +242,11 @@ fn modify_custom_set(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn rename_custom_set(state: &mut LuaState) -> LuaResult<u32> {
-    let id = i32::from_stack(state, 1)?;
-    let name = String::from_stack(state, 2)?;
+    lua_args!(state; id: i32, name: String);
     if !valid_name(&name) {
         return Err(lychee_lua_vm::runtime_error("invalid custom set name"));
     }
-    borrow_state_mut(state)?
-        .gameplay
-        .transmog
+    collection_state_mut(state)?
         .sets
         .records
         .get_mut(&id)
@@ -281,19 +262,19 @@ fn set_all_collection_filters(state: &mut LuaState) -> LuaResult<u32> {
             "SetAllCollectionTypeFilters requires a boolean",
         ));
     };
-    let mut sim = borrow_state_mut(state)?;
-    sim.gameplay.transmog.collected_shown = checked;
-    sim.gameplay.transmog.uncollected_shown = checked;
+    let mut transmog = collection_state_mut(state)?;
+    transmog.collected_shown = checked;
+    transmog.uncollected_shown = checked;
     Ok(0)
 }
 
 fn source_filters_checked(state: &mut LuaState) -> LuaResult<u32> {
     // Same supported source range as the existing SetAllSourceTypeFilters.
     let checked = {
-        let sim = borrow_state(state)?;
-        (1..=7).all(|source| sim.gameplay.transmog.source_types.contains(&source))
+        let transmog = collection_state(state)?;
+        (1..=7).all(|source| transmog.source_types.contains(&source))
     };
-    lua_values!(state, Val::Bool(checked))
+    lua_values!(state, checked)
 }
 
 fn can_collect_source(state: &mut LuaState) -> LuaResult<u32> {
@@ -309,5 +290,5 @@ fn can_collect_source(state: &mut LuaState) -> LuaResult<u32> {
             .copied()
             .unwrap_or(false);
     drop(host);
-    lua_values!(state, Val::Bool(has_data), Val::Bool(can_collect))
+    lua_values!(state, has_data, can_collect)
 }

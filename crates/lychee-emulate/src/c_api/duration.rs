@@ -11,21 +11,13 @@ use lychee_lua_vm::{
     vm::{state::LuaState, value::Userdata},
 };
 
-#[derive(Clone, Copy)]
-struct Timing {
-    start: f64,
-    base: f64,
-    rate: f64,
-    secret: bool,
-}
-impl Default for Timing {
-    fn default() -> Self {
-        Self {
-            start: 0.,
-            base: 0.,
-            rate: 1.,
-            secret: false,
-        }
+model_defaults! {
+    #[derive(Clone, Copy)]
+    struct Timing {
+        start: f64 = 0.,
+        base: f64 = 0.,
+        rate: f64 = 1.,
+        secret: bool,
     }
 }
 impl Timing {
@@ -162,10 +154,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     let mt = create_table(s);
     let Val::Table(id) = mt else { unreachable!() };
     registry_set(s, "duration.methods", mt);
-    lua_fields!(s, mt, {
-        "__index" => mt,
-        "__metatable" => Val::Bool(false),
-    });
+    lua_fields!(s, mt, { "__index" => mt, "__metatable" => false });
     let methods: &[(&str, RustFn)] = &[
         ("SetTimeFromStart", |s| set(s, Endpoint::Start)),
         ("SetTimeFromEnd", |s| set(s, Endpoint::End)),
@@ -229,7 +218,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     }
     c_ns!(s, "C_DurationUtil", {
         "CreateDuration" => |s| push(s, Timing::default()),
-        "GetCurrentTime" => sim_get!(|h| h.clock.seconds()),
+        "GetCurrentTime" => sim_get!(clock.seconds()),
     })
 }
 fn reset(s: &mut LuaState, defaults: bool) -> LuaResult<u32> {

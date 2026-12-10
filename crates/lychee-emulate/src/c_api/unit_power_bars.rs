@@ -47,11 +47,10 @@ pub struct BarTexture {
     pub color: [f64; 4],
 }
 
-const QUERIES: &[(&str, RustFn)] = &[
-    ("UnitPowerBarTimerInfo", |s| {
+const QUERIES: &[(&str, RustFn)] = c_methods! {
+    "UnitPowerBarTimerInfo" => |s| {
         use crate::bridge::IntoStack;
-        let unit = String::from_stack(s, 1)?;
-        let index = u32::from_stack(s, 2)?;
+        lua_args!(s; unit: String, index: u32);
         let h = borrow_state(s)?;
         let bars = &h.gameplay.unit_power_bars;
         let row = bars
@@ -65,23 +64,20 @@ const QUERIES: &[(&str, RustFn)] = &[
             Some(t) => t.into_stack(s),
             None => Ok(0),
         }
-    }),
-    ("GetUnitPowerBarInfo", info_for_unit),
-    (
-        "GetUnitPowerBarInfoByID",
-        lua_call!(|state, id: u32| push_info(state, Some(id))),
-    ),
-    ("GetUnitPowerBarStrings", strings_for_unit),
-    (
-        "GetUnitPowerBarStringsByID",
-        lua_call!(|state, id: u32| push_strings(state, Some(id))),
-    ),
-    ("GetUnitPowerBarTextureInfo", texture_for_unit),
-    (
-        "GetUnitPowerBarTextureInfoByID",
-        lua_call!(|state, id: u32| push_texture(state, Some(id))),
-    ),
-];
+    },
+    "GetUnitPowerBarInfo" => |state| {
+        let id = unit_id(state, None)?;
+        push_info(state, id)
+    },
+    "GetUnitPowerBarInfoByID" => lua_call!(|state, id: u32| push_info(state, Some(id))),
+    "GetUnitPowerBarStrings" => |state| {
+        let id = unit_id(state, None)?;
+        push_strings(state, id)
+    },
+    "GetUnitPowerBarStringsByID" => lua_call!(|state, id: u32| push_strings(state, Some(id))),
+    "GetUnitPowerBarTextureInfo" => texture_for_unit,
+    "GetUnitPowerBarTextureInfoByID" => lua_call!(|state, id: u32| push_texture(state, Some(id))),
+};
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     for &(name, handler) in QUERIES {
@@ -117,11 +113,6 @@ fn read_bar(state: &LuaState, id: Option<u32>) -> LuaResult<Option<PowerBar>> {
     Ok(id
         .and_then(|id| sim.gameplay.unit_power_bars.bars.get(&id))
         .cloned())
-}
-
-fn info_for_unit(state: &mut LuaState) -> LuaResult<u32> {
-    let id = unit_id(state, None)?;
-    push_info(state, id)
 }
 
 fn push_info(state: &mut LuaState, id: Option<u32>) -> LuaResult<u32> {
@@ -161,11 +152,6 @@ fn boolean_fields(bar: &PowerBar) -> [(&'static str, bool); 12] {
         ("animateNumbers", bar.animate_numbers),
         ("attachTooltipToBar", bar.attach_tooltip_to_bar),
     ]
-}
-
-fn strings_for_unit(state: &mut LuaState) -> LuaResult<u32> {
-    let id = unit_id(state, None)?;
-    push_strings(state, id)
 }
 
 fn push_strings(state: &mut LuaState, id: Option<u32>) -> LuaResult<u32> {

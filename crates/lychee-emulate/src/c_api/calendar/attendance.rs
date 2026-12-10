@@ -16,37 +16,18 @@ const TENTATIVE: i32 = 8;
 const SIGNUP: i32 = 1;
 
 pub(super) fn register(state: &mut LuaState, ns: GcRef<Table>) -> LuaResult<()> {
-    for (name, f) in [
-        (
-            "ContextMenuEventSignUp",
-            (|state| respond(state, true, Some(SIGNED_UP))) as fn(&mut LuaState) -> LuaResult<u32>,
-        ),
-        ("ContextMenuInviteAvailable", |state| {
-            respond(state, true, Some(AVAILABLE))
-        }),
-        ("ContextMenuInviteDecline", |state| {
-            respond(state, true, Some(DECLINED))
-        }),
-        ("ContextMenuInviteRemove", |state| {
-            respond(state, true, None)
-        }),
-        ("ContextMenuInviteTentative", |state| {
-            respond(state, true, Some(TENTATIVE))
-        }),
-        ("EventAvailable", |state| {
-            respond(state, false, Some(AVAILABLE))
-        }),
-        ("EventDecline", |state| {
-            respond(state, false, Some(DECLINED))
-        }),
-        ("EventTentative", |state| {
-            respond(state, false, Some(TENTATIVE))
-        }),
-        ("EventSignUp", |state| {
-            respond(state, false, Some(SIGNED_UP))
-        }),
-        ("IsEventOpen", event_open),
-    ] {
+    for &(name, f) in c_methods! {
+        "ContextMenuEventSignUp" => |state| respond(state, true, Some(SIGNED_UP)),
+        "ContextMenuInviteAvailable" => |state| respond(state, true, Some(AVAILABLE)),
+        "ContextMenuInviteDecline" => |state| respond(state, true, Some(DECLINED)),
+        "ContextMenuInviteRemove" => |state| respond(state, true, None),
+        "ContextMenuInviteTentative" => |state| respond(state, true, Some(TENTATIVE)),
+        "EventAvailable" => |state| respond(state, false, Some(AVAILABLE)),
+        "EventDecline" => |state| respond(state, false, Some(DECLINED)),
+        "EventTentative" => |state| respond(state, false, Some(TENTATIVE)),
+        "EventSignUp" => |state| respond(state, false, Some(SIGNED_UP)),
+        "IsEventOpen" => event_open,
+    } {
         table_set_rust_fn_static(state, ns, name, f)?;
     }
     Ok(())
@@ -122,5 +103,5 @@ fn event_open(state: &mut LuaState) -> LuaResult<u32> {
                 .as_ref()
                 .is_some_and(|event| event.is_new)
     };
-    lua_values!(state, Val::Bool(open))
+    lua_values!(state, open)
 }

@@ -29,17 +29,6 @@ fn read_submode(state: &mut LuaState) -> LuaResult<i32> {
         .ok_or_else(|| runtime_error("invalid HousingPrecisionSubmode"))
 }
 
-fn precision_submode(state: &mut LuaState) -> LuaResult<u32> {
-    let active = sim(state)?.gameplay.housing.precision.active;
-    lua_values!(state, active.map_or(Val::Nil, |id| Val::Num(f64::from(id))))
-}
-
-fn precision_restriction(state: &mut LuaState) -> LuaResult<u32> {
-    let submode = read_submode(state)?;
-    let value = sim(state)?.gameplay.housing.precision.restriction(submode);
-    lua_values!(state, Val::Num(f64::from(value)))
-}
-
 fn set_precision_submode(state: &mut LuaState) -> LuaResult<u32> {
     let submode = read_submode(state)?;
     let changed = {
@@ -60,8 +49,14 @@ fn set_precision_submode(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 c_ns_fns! { install, "C_HousingExpertMode";
-    "GetPrecisionSubmode" => precision_submode,
-    "GetPrecisionSubmodeRestriction" => precision_restriction,
+    "GetPrecisionSubmode" => sim_get!(gameplay.housing.precision.active.map(f64::from)),
+    "GetPrecisionSubmodeRestriction" => |state| {
+        let submode = read_submode(state)?;
+        lua_values!(
+            state,
+            sim(state)?.gameplay.housing.precision.restriction(submode)
+        )
+    },
     "SetPrecisionSubmode" => set_precision_submode,
 }
 

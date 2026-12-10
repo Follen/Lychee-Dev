@@ -5,6 +5,8 @@ use crate::{
 };
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 use std::collections::BTreeMap;
+gameplay_view!(talents_state, talents_state_mut: Talents => talents);
+
 #[derive(Default, Clone)]
 pub struct TalentConfig {
     pub loadout: configs::Loadout,
@@ -37,8 +39,7 @@ pub struct Talents {
     pub edit_restricted: bool,
 }
 fn active(state: &LuaState) -> LuaResult<Option<TalentConfig>> {
-    let host = borrow_state(state)?;
-    let t = &host.gameplay.talents;
+    let t = &*talents_state(state)?;
     Ok(t.active_config_id
         .and_then(|id| t.configs.get(&id))
         .cloned())
@@ -51,11 +52,8 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     configs::install(state)?;
     c_ns!(state, "C_Traits", {
         "GetTreeInfo" => |s| {
-            let config = i32::from_stack(s, 1)?;
-            let id = u32::from_stack(s, 2)?;
-            let row = borrow_state(s)?
-                .gameplay
-                .talents
+            lua_args!(s; config: i32, id: u32);
+            let row = talents_state(s)?
                 .tree_info
                 .get(&(config, id))
                 .cloned()
@@ -64,8 +62,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         },
         "GetConfigIDByTreeID" => |s| {
             let id = u32::from_stack(s, 1)?;
-            let host = borrow_state(s)?;
-            let t = &host.gameplay.talents;
+            let t = talents_state(s)?;
             let matches = |cfg: &TalentConfig| {
                 t.tree_by_spec.get(&cfg.spec) == Some(&id)
                     || t.tree_info.contains_key(&(cfg.id, id))
@@ -76,13 +73,13 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 .filter(|cfg| matches(cfg))
                 .or_else(|| t.configs.values().find(|cfg| matches(cfg)))
                 .map(|cfg| cfg.id);
-            drop(host);
+            drop(t);
             config.into_stack(s)
         },
     })?;
     c_ns!(state, "C_ClassTalents", {
         "GetConfigIDsBySpecID" => c_class_talents_get_config_ids_by_spec_id,
-        "GetActiveConfigID" => sim_get!(|h| h.gameplay.talents.active_config_id),
+        "GetActiveConfigID" => sim_get!(gameplay.talents.active_config_id),
         "GetLastSelectedSavedConfigID" => sim_get!(|h, spec: u32| {
             h.gameplay
                 .talents
@@ -100,17 +97,26 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "SwitchToSpecializationByIndex" => |s| switch_spec(s, select_index(s)?),
         "CanEditTalents" => c_class_talents_can_edit_talents,
         "CanChangeTalents" => c_class_talents_can_change_talents,
-        "GetHasStarterBuild" => sim_get!(|h| h.gameplay.talents.has_starter_build),
+        "GetHasStarterBuild" => sim_get!(gameplay.talents.has_starter_build),
         "IsStarterBuildActive" => c_class_talents_is_starter_build_active,
         "GetStarterBuildActive" => c_class_talents_is_starter_build_active,
-        "SetStarterBuildActive" => c_class_talents_set_starter_build_active,
+        "SetStarterBuildActive" => lua_call!(|state, is_active: bool| {
+            talents_state_mut(state)?.is_starter_build_active = is_active;
+            lua_values!(state, true)
+        }),
         "GetNextStarterBuildPurchase" => c_class_talents_get_next_starter_build_purchase,
         "HasUnspentTalentPoints" => lua_get!(|state| {
             active(state)?.is_some_and(|c| c.available_points > 0)
         }),
-        "HasUnspentHeroTalentPoints" => c_class_talents_has_unspent_hero_talent_points,
+        "HasUnspentHeroTalentPoints" => |state| {
+            let n = active(state)?.map_or(0, |c| c.hero_points);
+            (n > 0, n).into_stack(state)
+        },
         "InitializeViewLoadout" => c_class_talents_initialize_view_loadout,
-        "LoadConfig" => c_class_talents_load_config,
+        "LoadConfig" => lua_call!(|state, id: i32| {
+            let result = activate_config(state, id)?;
+            (result, Val::Nil, Val::Nil).into_stack(state)
+        }),
         "GetHeroTalentSpecsForClassSpec" => c_class_talents_get_hero_talent_specs_for_class_spec,
         "GetActiveHeroTalentSpec" => lua_get!(|state| active(state)?.and_then(|c| c.hero_subtree)),
     })
@@ -122,19 +128,15 @@ fn c_class_talents_update_last_selected_saved_config_id(state: &mut LuaState) ->
         Val::Num(value) => Some(value as i32),
         _ => None,
     };
-    let mut sim = borrow_state_mut(state)?;
+    let mut talents = talents_state_mut(state)?;
     match config_id {
         Some(config_id) => {
-            sim.gameplay
-                .talents
+            talents
                 .last_selected_config_id_by_spec_id
                 .insert(spec_id, config_id);
         }
         None => {
-            sim.gameplay
-                .talents
-                .last_selected_config_id_by_spec_id
-                .remove(&spec_id);
+            talents.last_selected_config_id_by_spec_id.remove(&spec_id);
         }
     }
     Ok(0)
@@ -169,26 +171,12 @@ fn c_class_talents_can_change_talents(state: &mut LuaState) -> LuaResult<u32> {
     Ok(3)
 }
 fn c_class_talents_is_starter_build_active(state: &mut LuaState) -> LuaResult<u32> {
-    let is_active = borrow_state(state)?
-        .gameplay
-        .talents
-        .is_starter_build_active;
-    lua_values!(state, Val::Bool(is_active))
-}
-fn c_class_talents_set_starter_build_active(state: &mut LuaState) -> LuaResult<u32> {
-    let is_active = bool::from_stack(state, 1)?;
-    borrow_state_mut(state)?
-        .gameplay
-        .talents
-        .is_starter_build_active = is_active;
-    lua_values!(state, Val::Bool(true))
+    lua_values!(state, talents_state(state)?.is_starter_build_active)
 }
 fn c_class_talents_get_config_ids_by_spec_id(state: &mut LuaState) -> LuaResult<u32> {
     let spec = u32::from_stack(state, 1)?;
-    let pending = borrow_state(state)?.gameplay.talents.pending_reply;
-    let list: Vec<_> = borrow_state(state)?
-        .gameplay
-        .talents
+    let pending = talents_state(state)?.pending_reply;
+    let list: Vec<_> = talents_state(state)?
         .configs
         .iter()
         .filter(|(id, c)| c.spec == spec && pending != Some(**id))
@@ -198,15 +186,9 @@ fn c_class_talents_get_config_ids_by_spec_id(state: &mut LuaState) -> LuaResult<
     array.into_stack(state)
 }
 fn c_class_talents_initialize_view_loadout(state: &mut LuaState) -> LuaResult<u32> {
-    let spec = u32::from_stack(state, 1)?;
-    let _level = u32::from_stack(state, 2)?;
-    borrow_state_mut(state)?.gameplay.talents.view_spec = Some(spec);
+    lua_args!(state; spec: u32, _level: u32);
+    talents_state_mut(state)?.view_spec = Some(spec);
     true.into_stack(state)
-}
-fn c_class_talents_load_config(state: &mut LuaState) -> LuaResult<u32> {
-    let id = i32::from_stack(state, 1)?;
-    let result = activate_config(state, id)?;
-    (result, Val::Nil, Val::Nil).into_stack(state)
 }
 fn activate_config(state: &mut LuaState, id: i32) -> LuaResult<i32> {
     let mut host = borrow_state_mut(state)?;
@@ -233,15 +215,8 @@ fn activate_config(state: &mut LuaState, id: i32) -> LuaResult<i32> {
     }
     Ok(result)
 }
-fn c_class_talents_has_unspent_hero_talent_points(state: &mut LuaState) -> LuaResult<u32> {
-    let n = active(state)?.map_or(0, |c| c.hero_points);
-    (n > 0, n).into_stack(state)
-}
 fn c_class_talents_get_next_starter_build_purchase(state: &mut LuaState) -> LuaResult<u32> {
-    let selected = borrow_state(state)?
-        .gameplay
-        .talents
-        .is_starter_build_active;
+    let selected = talents_state(state)?.is_starter_build_active;
     let ids = active(state)?
         .filter(|_| selected)
         .and_then(|c| c.next_purchase);
@@ -294,8 +269,7 @@ fn select_index(s: &LuaState) -> LuaResult<Selector> {
 }
 fn switch_loadout(s: &mut LuaState, selector: Selector) -> LuaResult<u32> {
     let id = {
-        let sim = borrow_state(s)?;
-        let t = &sim.gameplay.talents;
+        let t = &*talents_state(s)?;
         find_id(
             selector,
             t.configs

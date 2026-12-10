@@ -7,6 +7,8 @@ use lychee_lua_vm::runtime_error;
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+gameplay_view!(weekly_state, weekly_state_mut: WeeklyRewards => weekly);
+
 const LOSSELESS_NUMBER_MAX: u64 = 9_007_199_254_740_991;
 use super::set_table_array;
 #[derive(Default, Debug)]
@@ -132,7 +134,7 @@ pub struct GreatVaultActivityReward {
 }
 c_ns_fns! { install, "C_WeeklyRewards";
     "AreRewardsForCurrentRewardPeriod" => current_period,
-    "HasInteraction" => sim_get!(|h| h.gameplay.weekly.season.interacting),
+    "HasInteraction" => sim_get!(gameplay.weekly.season.interacting),
     "ClaimReward" => claim_reward,
     "OnUIInteract" => interact,
     "CloseInteraction" => sim_set!(|h| h.gameplay.weekly.season.interacting = false),
@@ -150,28 +152,28 @@ c_ns_fns! { install, "C_WeeklyRewards";
     "GetItemHyperlink" => item_hyperlink,
     "GetSortedProgressForActivity" => progress,
     "GetActivities" => get_activities,
-    "HasAvailableRewards" => sim_get!(|h| h.gameplay.weekly.has_rewards),
-    "CanClaimRewards" => sim_get!(|h| h.gameplay.weekly.can_claim),
+    "HasAvailableRewards" => sim_get!(gameplay.weekly.has_rewards),
+    "CanClaimRewards" => sim_get!(gameplay.weekly.can_claim),
 }
 fn current_period(state: &mut LuaState) -> LuaResult<u32> {
     let value = {
-        let sim = borrow_state(state)?;
-        let vault = &sim.gameplay.weekly.season;
+        let weekly = weekly_state(state)?;
+        let vault = &weekly.season;
         vault.current_period.is_some() && vault.reward_period == vault.current_period
     };
-    lua_values!(state, Val::Bool(value))
+    lua_values!(state, value)
 }
 
 fn interact(state: &mut LuaState) -> LuaResult<u32> {
-    let mut sim = borrow_state_mut(state)?;
-    sim.gameplay.weekly.season.interacting = sim.gameplay.weekly.season.vault_access;
+    let mut weekly = weekly_state_mut(state)?;
+    weekly.season.interacting = weekly.season.vault_access;
     Ok(0)
 }
 
 fn dungeon_runs(state: &mut LuaState) -> LuaResult<u32> {
     let counts = {
-        let sim = borrow_state(state)?;
-        let row = &sim.gameplay.weekly.season.dungeon_runs;
+        let weekly = weekly_state(state)?;
+        let row = &weekly.season.dungeon_runs;
         [row.heroic, row.mythic, row.mythic_plus]
     };
     for count in counts {
@@ -182,9 +184,7 @@ fn dungeon_runs(state: &mut LuaState) -> LuaResult<u32> {
 
 fn difficulty(state: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(state, 1)?;
-    let found = borrow_state(state)?
-        .gameplay
-        .weekly
+    let found = weekly_state(state)?
         .season
         .tiers
         .iter()
@@ -192,7 +192,7 @@ fn difficulty(state: &mut LuaState) -> LuaResult<u32> {
         .map(|row| row.difficulty_id);
     match found {
         Some(id) => {
-            lua_values!(state, Val::Num(f64::from(id)))
+            lua_values!(state, id)
         }
         None => Ok(0),
     }
@@ -218,13 +218,8 @@ fn find_increase(tiers: &[Tier], id: u32, level: u32) -> Option<Option<(u32, Rew
 }
 
 fn next_increase(state: &mut LuaState) -> LuaResult<u32> {
-    let id = u32::from_stack(state, 1)?;
-    let level = u32::from_stack(state, 2)?;
-    let next = find_increase(
-        &borrow_state(state)?.gameplay.weekly.season.tiers,
-        id,
-        level,
-    );
+    lua_args!(state; id: u32, level: u32);
+    let next = find_increase(&weekly_state(state)?.season.tiers, id, level);
     state.push(Val::Bool(next.is_some()));
     let result = next.flatten().map_or([Val::Nil; 3], |(id, row)| {
         [
@@ -240,11 +235,8 @@ fn next_increase(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn activity_encounters(state: &mut LuaState) -> LuaResult<u32> {
-    let kind = u32::from_stack(state, 1)?;
-    let index = u32::from_stack(state, 2)?;
-    let rows = borrow_state(state)?
-        .gameplay
-        .weekly
+    lua_args!(state; kind: u32, index: u32);
+    let rows = weekly_state(state)?
         .season
         .encounters
         .iter()
@@ -264,22 +256,18 @@ fn activity_encounters(state: &mut LuaState) -> LuaResult<u32> {
 fn encounter_table(state: &mut LuaState, row: Encounter) -> Val {
     let result = create_table(state);
     state.push(result);
-    for (key, value) in [
-        ("encounterID", row.encounter_id),
-        ("bestDifficulty", row.best_difficulty),
-        ("uiOrder", row.ui_order),
-        ("instanceID", row.instance_id),
-    ] {
-        table_set(state, result, key, Val::Num(f64::from(value)));
-    }
+    lua_fields!(state, result, table_set; {
+        "encounterID" => row.encounter_id,
+        "bestDifficulty" => row.best_difficulty,
+        "uiOrder" => row.ui_order,
+        "instanceID" => row.instance_id,
+    });
     result
 }
 
 fn example_links(state: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(state, 1)?;
-    let links = borrow_state(state)?
-        .gameplay
-        .weekly
+    let links = weekly_state(state)?
         .season
         .examples
         .iter()
@@ -295,24 +283,15 @@ fn example_links(state: &mut LuaState) -> LuaResult<u32> {
 
 fn claim_reward(state: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(state, 1)?;
-    let mut sim = borrow_state_mut(state)?;
-    if sim.gameplay.weekly.can_claim
-        && sim
-            .gameplay
-            .weekly
-            .season
-            .claimable_reward_ids
-            .contains(&id)
-    {
-        sim.gameplay.weekly.season.last_claim_request = Some(id);
+    let mut weekly = weekly_state_mut(state)?;
+    if weekly.can_claim && weekly.season.claimable_reward_ids.contains(&id) {
+        weekly.season.last_claim_request = Some(id);
     }
     Ok(0)
 }
 pub(crate) fn get_activities(state: &mut LuaState) -> LuaResult<u32> {
     let filter_type = Option::<f64>::from_stack(state, 1)?.map(|value| value as i32);
-    let activities = borrow_state(state)?
-        .gameplay
-        .weekly
+    let activities = weekly_state(state)?
         .activities
         .iter()
         .filter(|activity| filter_type.is_none_or(|expected| activity.activity_type == expected))
@@ -331,17 +310,15 @@ pub(crate) fn get_activities(state: &mut LuaState) -> LuaResult<u32> {
 fn activity_table(state: &mut LuaState, activity: &GreatVaultActivity) -> Val {
     let row = create_table(state);
     state.push(row);
-    for (key, value) in [
-        ("type", f64::from(activity.activity_type)),
-        ("index", f64::from(activity.index)),
-        ("threshold", f64::from(activity.threshold)),
-        ("progress", f64::from(activity.progress)),
-        ("level", f64::from(activity.level)),
-        ("id", f64::from(activity.id)),
-        ("activityTierID", f64::from(activity.activity_tier_id)),
-    ] {
-        table_set(state, row, key, Val::Num(value));
-    }
+    lua_fields!(state, row, table_set; {
+        "type" => activity.activity_type,
+        "index" => activity.index,
+        "threshold" => activity.threshold,
+        "progress" => activity.progress,
+        "level" => activity.level,
+        "id" => activity.id,
+        "activityTierID" => activity.activity_tier_id,
+    });
     if let Some(format) = &activity.raid_string {
         let text = create_string(state, format);
         table_set(state, row, "raidString", text);
@@ -359,9 +336,9 @@ fn activity_rewards(state: &mut LuaState, rewards: &[GreatVaultActivityReward]) 
         let row = create_table(state);
         state.push(row);
         lua_fields!(state, row, {
-            "type" => Val::Num(f64::from(reward.reward_type)),
-            "id" => Val::Num(f64::from(reward.id)),
-            "quantity" => Val::Num(f64::from(reward.quantity)),
+            "type" => reward.reward_type,
+            "id" => reward.id,
+            "quantity" => reward.quantity,
         });
         if let Some(id) = reward.item_db_id {
             let value = if id <= 9_007_199_254_740_991 {
@@ -408,9 +385,9 @@ fn push_progress_rows(state: &mut LuaState, rows: Vec<(u32, u32, u64)>) -> u32 {
         let row = create_table(state);
         state.push(row);
         lua_fields!(state, row, {
-            "activityTierID" => Val::Num(f64::from(id)),
-            "difficulty" => Val::Num(f64::from(difficulty)),
-            "numPoints" => Val::Num(points as f64),
+            "activityTierID" => id,
+            "difficulty" => difficulty,
+            "numPoints" => points,
         });
         set_table_array(state, result, index as i64 + 1, row);
         state.pop();
@@ -438,10 +415,9 @@ fn progress(state: &mut LuaState) -> LuaResult<u32> {
         ));
     };
     let rows = {
-        let sim = borrow_state(state)?;
+        let weekly = weekly_state(state)?;
         sort_progress(
-            sim.gameplay
-                .weekly
+            weekly
                 .progress
                 .get(&(kind as i32))
                 .map(Vec::as_slice)
@@ -487,14 +463,9 @@ fn parse_encoded_key(text: &str) -> Option<u64> {
 fn item_hyperlink(state: &mut LuaState) -> LuaResult<u32> {
     let value = lychee_lua_vm::table_security::unwrap_secret(state, stack_val(state, 1))?;
     let key = parse_lossless_key(state, value, "C_WeeklyRewards.GetItemHyperlink")?;
-    let link = borrow_state(state)?
-        .gameplay
-        .weekly
-        .links
-        .get(&key)
-        .cloned();
+    let link = weekly_state(state)?.links.get(&key).cloned();
     if let Some(link) = link {
-        lua_values!(state, create_string(state, &link))
+        lua_values!(state, &link)
     } else {
         Ok(0)
     }

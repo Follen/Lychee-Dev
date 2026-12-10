@@ -1,8 +1,7 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_weather.rs, GPL-3.0-only).
-use crate::lua_api::methods::create_table_with_fields;
 use crate::lua_api::sim;
+use lychee_lua_vm::LuaResult;
 use lychee_lua_vm::vm::state::LuaState;
-use lychee_lua_vm::{LuaResult, Val};
 
 #[derive(Clone, Copy, Default)]
 pub struct WeatherState {
@@ -14,13 +13,10 @@ fn get_current_weather(state: &mut LuaState) -> LuaResult<u32> {
     let weather = sim(state)?.gameplay.weather;
     lua_values!(
         state,
-        create_table_with_fields(
-            state,
-            &[
-                ("type", Val::Num(f64::from(weather.weather_type))),
-                ("intensity", Val::Num(weather.intensity)),
-            ],
-        ),
+        lua_record!(state, {
+            "type" => weather.weather_type,
+            "intensity" => weather.intensity,
+        }),
     )
 }
 c_ns_fns! { install, "C_Weather";

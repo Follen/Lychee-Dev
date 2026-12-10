@@ -1,6 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (world_loot_object, GPL-3.0-only).
 use crate::bridge::{FromStack, stack_val, table_set_rust_fn_static};
-use crate::lua_api::methods::{borrow_state, borrow_state_mut, create_table_with_fields};
+use crate::lua_api::methods::{borrow_state, borrow_state_mut};
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 use std::collections::BTreeMap;
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -25,8 +25,15 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "DoesSlotMatchInventoryType" => lua_get!(|state, slot: i32, inventory: i32| {
             matches!((slot, inventory), (212 | 213, 31) | (216 | 217, 32))
         }),
-        "GetWorldLootObjectDistanceSquared" => distance,
-        "GetWorldLootObjectInfo" => info,
+        "GetWorldLootObjectDistanceSquared" => lua_call!(|state, unit: String| {
+            let value = by_unit(&borrow_state(state)?.gameplay.world_loot_objects, &unit)
+                .map(|o| o.distance_squared);
+            lua_values!(state, value.map_or(Val::Nil, Val::Num))
+        }),
+        "GetWorldLootObjectInfo" => lua_call!(|state, unit: String| {
+            let obj = by_unit(&borrow_state(state)?.gameplay.world_loot_objects, &unit).cloned();
+            push_info(state, obj)
+        }),
         "GetWorldLootObjectInfoByGUID" => info_guid,
         "IsWorldLootObject" => is_object,
         "IsWorldLootObjectByGUID" => sim_get!(|h, guid: String| {
@@ -39,33 +46,19 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
 fn by_unit<'a>(store: &'a WorldLootObjects, unit: &str) -> Option<&'a WorldLootObject> {
     store.objects.values().find(|obj| obj.unit_token == unit)
 }
-fn distance(state: &mut LuaState) -> LuaResult<u32> {
-    let unit = String::from_stack(state, 1)?;
-    let value = by_unit(&borrow_state(state)?.gameplay.world_loot_objects, &unit)
-        .map(|o| o.distance_squared);
-    lua_values!(state, value.map_or(Val::Nil, Val::Num))
-}
 fn push_info(state: &mut LuaState, obj: Option<WorldLootObject>) -> LuaResult<u32> {
     if let Some(obj) = obj {
         lua_values!(
             state,
-            create_table_with_fields(
-                state,
-                &[
-                    ("inventoryType", Val::Num(obj.inventory_type as f64)),
-                    ("atMaxQuality", Val::Bool(obj.at_max_quality)),
-                    ("isUpgrade", Val::Bool(obj.is_upgrade)),
-                ],
-            ),
+            lua_record!(state, {
+                "inventoryType" => obj.inventory_type,
+                "atMaxQuality" => obj.at_max_quality,
+                "isUpgrade" => obj.is_upgrade,
+            }),
         )
     } else {
         Ok(0)
     }
-}
-fn info(state: &mut LuaState) -> LuaResult<u32> {
-    let unit = String::from_stack(state, 1)?;
-    let obj = by_unit(&borrow_state(state)?.gameplay.world_loot_objects, &unit).cloned();
-    push_info(state, obj)
 }
 fn info_guid(state: &mut LuaState) -> LuaResult<u32> {
     let guid = String::from_stack(state, 1)?;
@@ -87,14 +80,18 @@ fn object_exists(state: &mut LuaState) -> LuaResult<u32> {
 
 fn is_object(state: &mut LuaState) -> LuaResult<u32> {
     let unit = String::from_stack(state, 1)?;
-    let found = by_unit(&borrow_state(state)?.gameplay.world_loot_objects, &unit).is_some();
-    lua_values!(state, Val::Bool(found))
+    lua_values!(
+        state,
+        by_unit(&borrow_state(state)?.gameplay.world_loot_objects, &unit).is_some()
+    )
 }
 fn in_range(state: &mut LuaState) -> LuaResult<u32> {
     let unit = String::from_stack(state, 1)?;
-    let found = by_unit(&borrow_state(state)?.gameplay.world_loot_objects, &unit)
-        .is_some_and(|o| o.in_range);
-    lua_values!(state, Val::Bool(found))
+    lua_values!(
+        state,
+        by_unit(&borrow_state(state)?.gameplay.world_loot_objects, &unit)
+            .is_some_and(|o| o.in_range)
+    )
 }
 fn click(state: &mut LuaState) -> LuaResult<u32> {
     let unit = String::from_stack(state, 1)?;

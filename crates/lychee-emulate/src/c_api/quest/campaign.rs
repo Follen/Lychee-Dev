@@ -67,7 +67,9 @@ c_ns_fns! { install, "C_CampaignInfo";
         )
     }),
     "GetCampaignChapterInfo" => get_chapter_info,
-    "GetCurrentChapterID" => get_current_chapter_id,
+    "GetCurrentChapterID" => sim_get!(|host, id: i32| {
+        host.gameplay.campaigns.current_campaign_chapters.get(&id).copied().map(f64::from)
+    }),
     "GetFailureReason" => get_failure_reason,
 }
 fn get_chapter_ids(state: &mut LuaState) -> LuaResult<u32> {
@@ -115,23 +117,9 @@ fn get_chapter_info(state: &mut LuaState) -> LuaResult<u32> {
     lua_fields!(state, result, {
         "name" => name,
         "description" => description,
-        "rewardQuestID" => Val::Num(f64::from(info.reward_quest_id)),
+        "rewardQuestID" => info.reward_quest_id,
     });
     lua_values!(state, result)
-}
-
-fn get_current_chapter_id(state: &mut LuaState) -> LuaResult<u32> {
-    let id = i32::from_stack(state, 1)?;
-    let chapter = borrow_state(state)?
-        .gameplay
-        .campaigns
-        .current_campaign_chapters
-        .get(&id)
-        .copied();
-    lua_values!(
-        state,
-        chapter.map_or(Val::Nil, |id| Val::Num(f64::from(id)))
-    )
 }
 
 fn get_failure_reason(state: &mut LuaState) -> LuaResult<u32> {
@@ -143,9 +131,7 @@ fn get_failure_reason(state: &mut LuaState) -> LuaResult<u32> {
         .get(&id)
         .cloned();
     let reason = some_or_return!(reason, lua_values!(state, Val::Nil));
-    let result = lua_obj!(state, {
-        "text" => create_string(state, &reason.text),
-    });
+    let result = lua_obj!(state, { "text" => &reason.text });
     if let Some(id) = reason.quest_id {
         table_set(state, result, "questID", Val::Num(f64::from(id)));
     }

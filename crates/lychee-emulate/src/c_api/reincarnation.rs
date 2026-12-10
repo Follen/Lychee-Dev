@@ -66,7 +66,7 @@ fn get_character(state: &mut LuaState) -> LuaResult<u32> {
 c_ns_fns! { install, "C_Reincarnation";
     "StartReincarnation" => start_reincarnation,
     "GetReincarnatingCharacter" => get_character,
-    "IsReincarnating" => sim_get!(|h| h.gameplay.reincarnation.active),
+    "IsReincarnating" => sim_get!(gameplay.reincarnation.active),
 }
 
 impl ReincarnationState {

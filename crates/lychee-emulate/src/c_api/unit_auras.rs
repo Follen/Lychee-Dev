@@ -1,6 +1,7 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/globals/mod.rs, GPL-3.0-only).
 use crate::DataLookup;
 use crate::bridge::{FromStack, IntoStack, stack_val};
+use crate::c_api::source_family;
 use crate::lua_api::encoding::json_to_lua_value;
 use crate::lua_api::methods::{
     create_string, create_table, table_set, table_set_num, val_to_string,
@@ -18,7 +19,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     private::install(state)?;
     control::install(state)?;
     c_ns!(state, "C_PlayerInfo", { "GUIDIsPlayer" => guid_is_player })?;
-    let family = sim(state)?.profile.source_family;
+    let family = source_family(state)?;
     if family.is_mainline_family() {
         c_ns!(state, "C_UnitAuras", {
             "SetPrivateWarningTextAnchor" => warning::set_anchor,
@@ -65,7 +66,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "SetNamePlateSize" => sim_set!(|h, width: f64, height: f64| {
             h.gameplay.nameplate_size = (width, height)
         }),
-        "GetNamePlateSize" => sim_get!(|h| h.gameplay.nameplate_size),
+        "GetNamePlateSize" => sim_get!(gameplay.nameplate_size),
         "GetNamePlateForUnit" => get_name_plate_for_unit,
         "GetNamePlates" => get_name_plates,
     })?;

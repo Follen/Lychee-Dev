@@ -1,3 +1,4 @@
+use crate::c_api::source_family;
 use crate::{
     bridge::{FromStack, IntoStack, stack_val, table_set_rust_fn_static},
     lua_api::{methods::*, sim},
@@ -212,7 +213,7 @@ fn format_seconds(s: &mut LuaState, zero: bool) -> LuaResult<u32> {
     publish(s, result, secret)
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    if !sim(s)?.profile.source_family.is_mainline_family() {
+    if !source_family(s)?.is_mainline_family() {
         return Ok(());
     }
     let mt = lychee_lua_vm::stdlib::new_metatable(s, "SecondsFormatter")?;

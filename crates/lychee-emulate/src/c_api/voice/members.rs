@@ -5,12 +5,9 @@ use lychee_lua_vm::table_security::{
     wrap_host_secret_bool, wrap_host_secret_number, wrap_host_secret_string,
 };
 fn member(state: &LuaState) -> LuaResult<Option<VoiceMember>> {
-    let id = i32::from_stack(state, 1)?;
-    let channel = i32::from_stack(state, 2)?;
-    let sim = borrow_state(state)?;
-    Ok(sim
-        .gameplay
-        .voice
+    lua_args!(state; id: i32, channel: i32);
+    let voice = super::voice_state(state)?;
+    Ok(voice
         .channels
         .iter()
         .find(|row| row.channel_id == channel)
@@ -23,10 +20,8 @@ fn lookup_id(
     channel: i32,
     predicate: impl Fn(&VoiceMember) -> bool,
 ) -> LuaResult<Option<i32>> {
-    let sim = borrow_state(state)?;
-    Ok(sim
-        .gameplay
-        .voice
+    let voice = super::voice_state(state)?;
+    Ok(voice
         .channels
         .iter()
         .find(|row| row.channel_id == channel)
@@ -46,7 +41,7 @@ fn publish_number(state: &mut LuaState, number: Option<f64>, restricted: bool) -
 }
 
 fn publish_string(state: &mut LuaState, text: Option<String>) -> LuaResult<u32> {
-    let restricted = borrow_state(state)?.gameplay.voice.messaging_lockdown;
+    let restricted = super::voice_state(state)?.messaging_lockdown;
     lua_values!(
         state,
         match text {
@@ -57,34 +52,15 @@ fn publish_string(state: &mut LuaState, text: Option<String>) -> LuaResult<u32> 
     )
 }
 
-fn get_guid(state: &mut LuaState) -> LuaResult<u32> {
-    let guid = member(state)?
-        .map(|member| member.guid)
-        .ok_or_else(|| runtime_error("Unknown voice member"))?;
-    publish_string(state, Some(guid))
-}
-
-fn get_name(state: &mut LuaState) -> LuaResult<u32> {
-    let name = member(state)?.map(|member| member.name);
-    publish_string(state, name)
-}
-
 fn get_id(state: &mut LuaState) -> LuaResult<u32> {
-    let channel = i32::from_stack(state, 1)?;
-    let guid = String::from_stack(state, 2)?;
+    lua_args!(state; channel: i32, guid: String);
     let id = lookup_id(state, channel, |member| member.guid == guid)?.map(f64::from);
-    let restricted = borrow_state(state)?.gameplay.voice.messaging_lockdown;
+    let restricted = super::voice_state(state)?.messaging_lockdown;
     publish_number(state, id, restricted)
 }
 
-fn local_id(state: &mut LuaState) -> LuaResult<u32> {
-    let channel = i32::from_stack(state, 1)?;
-    let id = lookup_id(state, channel, |member| member.is_local_player)?.map(f64::from);
-    publish_number(state, id, false)
-}
-
 fn is_silenced(state: &mut LuaState) -> LuaResult<u32> {
-    let restricted = borrow_state(state)?.gameplay.voice.messaging_lockdown;
+    let restricted = super::voice_state(state)?.messaging_lockdown;
     lua_values!(
         state,
         match member(state)? {
@@ -97,7 +73,7 @@ fn is_silenced(state: &mut LuaState) -> LuaResult<u32> {
 
 fn get_info(state: &mut LuaState) -> LuaResult<u32> {
     let member = some_or_return!(member(state)?, lua_values!(state, Val::Nil));
-    let restricted = borrow_state(state)?.gameplay.voice.messaging_lockdown;
+    let restricted = super::voice_state(state)?.messaging_lockdown;
     let row = create_table(state);
     state.push(row);
     if restricted {
@@ -134,9 +110,7 @@ fn by_location(state: &mut LuaState) -> LuaResult<Option<VoiceMember>> {
     let Some(guid) = super::login::location_guid(state)? else {
         return Ok(None);
     };
-    Ok(borrow_state(state)?
-        .gameplay
-        .voice
+    Ok(super::voice_state(state)?
         .channels
         .iter()
         .flat_map(|channel| &channel.members)
@@ -144,19 +118,14 @@ fn by_location(state: &mut LuaState) -> LuaResult<Option<VoiceMember>> {
         .cloned())
 }
 
-fn get_volume(state: &mut LuaState) -> LuaResult<u32> {
-    let volume = by_location(state)?.map(|member| member.volume);
-    publish_number(state, volume, false)
-}
-
 fn update_members(
     state: &mut LuaState,
     guid: &str,
     mut update: impl FnMut(&mut VoiceMember) -> bool,
 ) -> LuaResult<Vec<(i32, i32)>> {
-    let mut sim = borrow_state_mut(state)?;
+    let mut voice = super::voice_state_mut(state)?;
     let mut changed = Vec::new();
-    for channel in &mut sim.gameplay.voice.channels {
+    for channel in &mut voice.channels {
         for member in &mut channel.members {
             if member.guid == guid && update(member) {
                 changed.push((member.member_id, channel.channel_id));
@@ -204,7 +173,7 @@ fn set_volume(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn volume_changed(state: &mut LuaState, member: i32, channel: i32, volume: f64) -> LuaResult<()> {
-    let restricted = borrow_state(state)?.gameplay.voice.messaging_lockdown;
+    let restricted = super::voice_state(state)?.messaging_lockdown;
     let values = [f64::from(member), f64::from(channel), volume];
     let args = values.map(|value| {
         let value = if restricted {
@@ -219,30 +188,35 @@ fn volume_changed(state: &mut LuaState, member: i32, channel: i32, volume: f64) 
     state.top -= args.len();
     result
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    if !borrow_state(state)?
-        .profile
-        .source_family
-        .is_mainline_family()
-    {
-        return Ok(());
-    }
-    c_ns!(state, "C_VoiceChat", {
-        "GetMemberGUID" => get_guid,
-        "GetMemberID" => get_id,
-        "GetMemberInfo" => get_info,
-        "GetMemberName" => get_name,
-        "GetLocalPlayerMemberID" => local_id,
-        "IsMemberLocalPlayer" => lua_get!(|state| {
-            member(state)?.is_some_and(|member| member.is_local_player)
-        }),
-        "IsMemberSilenced" => is_silenced,
-        "GetMemberVolume" => get_volume,
-        "SetMemberVolume" => set_volume,
-        "IsMemberMuted" => lua_get!(|state| {
-            by_location(state)?
-                .map_or(Val::Nil, |member| Val::Bool(member.is_muted_for_me))
-        }),
-        "ToggleMemberMuted" => toggle_mute,
-    })
+c_ns_fns! { install, "C_VoiceChat", when |family| family.is_mainline_family();
+    "GetMemberGUID" => |state| {
+        let guid = member(state)?
+            .map(|member| member.guid)
+            .ok_or_else(|| runtime_error("Unknown voice member"))?;
+        publish_string(state, Some(guid))
+    },
+    "GetMemberID" => get_id,
+    "GetMemberInfo" => get_info,
+    "GetMemberName" => |state| {
+        let name = member(state)?.map(|member| member.name);
+        publish_string(state, name)
+    },
+    "GetLocalPlayerMemberID" => lua_call!(|state, channel: i32| {
+        let id = lookup_id(state, channel, |member| member.is_local_player)?.map(f64::from);
+        publish_number(state, id, false)
+    }),
+    "IsMemberLocalPlayer" => lua_get!(|state| {
+        member(state)?.is_some_and(|member| member.is_local_player)
+    }),
+    "IsMemberSilenced" => is_silenced,
+    "GetMemberVolume" => |state| {
+        let volume = by_location(state)?.map(|member| member.volume);
+        publish_number(state, volume, false)
+    },
+    "SetMemberVolume" => set_volume,
+    "IsMemberMuted" => lua_get!(|state| {
+        by_location(state)?
+            .map_or(Val::Nil, |member| Val::Bool(member.is_muted_for_me))
+    }),
+    "ToggleMemberMuted" => toggle_mute,
 }

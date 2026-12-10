@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_tts_settings.rs and c_api/c_tts_settings.lua, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{
     SimState,
     bridge::{FromStack, IntoStack, stack_val},
@@ -21,49 +22,37 @@ pub struct Channel {
     zone_channel_id: i32,
     channel_type: i32,
 }
-#[derive(Debug, Clone)]
-pub struct Preferences {
-    rate: f64,
-    volume: f64,
-    voices: [Voice; 2],
-    settings: [bool; 5],
-    chat: BTreeSet<String>,
-    channels: BTreeSet<Channel>,
-    keys: BTreeSet<String>,
-}
-impl Default for Preferences {
-    fn default() -> Self {
-        Self {
-            rate: 0.,
-            volume: 100.,
-            voices: [Voice::Id(0), Voice::Id(1)],
-            settings: [true, true, true, true, false],
-            chat: [
-                "EMOTE",
-                "SYSTEM",
-                "WHISPER",
-                "SAY",
-                "YELL",
-                "PARTY_LEADER",
-                "PARTY",
-                "OFFICER",
-                "GUILD",
-                "GUILD_ACHIEVEMENT",
-                "ACHIEVEMENT",
-                "RAID_LEADER",
-                "RAID",
-                "RAID_WARNING",
-                "INSTANCE_CHAT_LEADER",
-                "INSTANCE_CHAT",
-                "BN_WHISPER",
-                "PING",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-            channels: Default::default(),
-            keys: Default::default(),
-        }
+const DEFAULT_CHAT_TYPES: [&str; 18] = [
+    "EMOTE",
+    "SYSTEM",
+    "WHISPER",
+    "SAY",
+    "YELL",
+    "PARTY_LEADER",
+    "PARTY",
+    "OFFICER",
+    "GUILD",
+    "GUILD_ACHIEVEMENT",
+    "ACHIEVEMENT",
+    "RAID_LEADER",
+    "RAID",
+    "RAID_WARNING",
+    "INSTANCE_CHAT_LEADER",
+    "INSTANCE_CHAT",
+    "BN_WHISPER",
+    "PING",
+];
+
+model_defaults! {
+    #[derive(Debug, Clone)]
+    pub struct Preferences {
+        rate: f64 = 0.,
+        volume: f64 = 100.,
+        voices: [Voice; 2] = [Voice::Id(0), Voice::Id(1)],
+        settings: [bool; 5] = [true, true, true, true, false],
+        chat: BTreeSet<String> = DEFAULT_CHAT_TYPES.into_iter().map(str::to_owned).collect(),
+        channels: BTreeSet<Channel>,
+        keys: BTreeSet<String>,
     }
 }
 #[derive(Debug, Default, Clone)]
@@ -189,8 +178,7 @@ fn embedded_language(message: &str) -> Option<i32> {
     })
 }
 fn should_override(s: &mut LuaState) -> LuaResult<u32> {
-    let lang = i32::from_stack(s, 1)?;
-    let message = String::from_stack(s, 2)?;
+    lua_args!(s; lang: i32, message: String);
     let lang = if lang == 297 {
         embedded_language(&message).unwrap_or_default()
     } else {
@@ -262,13 +250,13 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             let v = value(s, 2)?;
             edit(s, |p| set(&mut p.keys, key, v))
         },
-        "GetCharacterSettingsSaved" => sim_get!(|h| h.gameplay.tts.character_saved),
+        "GetCharacterSettingsSaved" => sim_get!(gameplay.tts.character_saved),
         "MarkCharacterSettingsSaved" => sim_set!(|h| h.gameplay.tts.character_saved = true),
         "SetDefaultSettings" => |s| {
             edit(s, |p| *p = Preferences::default())
         },
     })?;
-    if borrow_state(s)?.profile.source_family.is_mainline_family() {
+    if source_family(s)?.is_mainline_family() {
         c_ns!(s, "C_TTSSettings", { "ShouldOverrideMessage" => should_override })?;
     }
     Ok(())

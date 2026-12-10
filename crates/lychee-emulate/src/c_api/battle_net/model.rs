@@ -124,19 +124,13 @@ pub struct PlayerBattleNetInfo {
     pub is_real_id_enabled: bool,
     pub is_appear_offline: bool,
 }
-#[derive(Debug, Clone)]
-pub struct BattleNetConnectionState {
-    /// INFERRED: false represents the native excluded connection mode.
-    pub features_enabled: bool,
-    /// INFERRED host-supplied connection/service availability.
-    pub connected: bool,
-}
-impl Default for BattleNetConnectionState {
-    fn default() -> Self {
-        Self {
-            features_enabled: true,
-            connected: false,
-        }
+model_defaults! {
+    #[derive(Debug, Clone)]
+    pub struct BattleNetConnectionState {
+        /// INFERRED: false represents the native excluded connection mode.
+        pub features_enabled: bool = true,
+        /// INFERRED host-supplied connection/service availability.
+        pub connected: bool,
     }
 }
 
@@ -157,22 +151,13 @@ pub struct BattleNet {
     pub features: AccountFeatures,
 }
 
-#[derive(Debug)]
-pub struct AccountFeatures {
-    pub friend_tags: bool,
-    pub title_friend_custom_names: bool,
-    pub title_friends: bool,
-    pub friends_list_enabled: bool,
-    pub friends_list_supported: bool,
-}
-impl Default for AccountFeatures {
-    fn default() -> Self {
-        Self {
-            friend_tags: true,
-            title_friend_custom_names: true,
-            title_friends: true,
-            friends_list_enabled: true,
-            friends_list_supported: true,
-        }
+model_defaults! {
+    #[derive(Debug)]
+    pub struct AccountFeatures {
+        pub friend_tags: bool = true,
+        pub title_friend_custom_names: bool = true,
+        pub title_friends: bool = true,
+        pub friends_list_enabled: bool = true,
+        pub friends_list_supported: bool = true,
     }
 }

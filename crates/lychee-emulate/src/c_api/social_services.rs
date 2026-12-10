@@ -1,3 +1,4 @@
+use crate::c_api::source_family;
 use crate::{
     bridge::IntoStack,
     lua_api::{encoding::json_to_lua_value, frame::event, sim, sim_mut},
@@ -16,7 +17,7 @@ pub struct Services {
     pub raf_system_info: Option<serde_json::Value>,
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    if !sim(s)?.profile.source_family.is_mainline_family() {
+    if !source_family(s)?.is_mainline_family() {
         return Ok(());
     }
     c_ns!(s, "C_SocialUI", {
@@ -27,8 +28,8 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             .is_some_and(crate::cvars::CVarStorage::bool_value)),
     })?;
     c_ns!(s, "C_PhotoSharing", {
-        "IsAuthorized" => sim_get!(|h| h.gameplay.social_services.photo_authorized),
-        "IsEnabled" => sim_get!(|h| h.gameplay.social_services.photo_enabled),
+        "IsAuthorized" => sim_get!(gameplay.social_services.photo_authorized),
+        "IsEnabled" => sim_get!(gameplay.social_services.photo_enabled),
         "GetStatus" => sim_get!(|h| {
             let g = &h.gameplay.social_services;
             if !g.photo_enabled { 0 } else if g.photo_authorized { 2 } else { 1 }
@@ -45,9 +46,9 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         },
     })?;
     c_ns!(s, "C_RecruitAFriend", {
-        "IsSystemEnabled" => sim_get!(|h| h.gameplay.social_services.recruiting_enabled),
-        "IsSystemSupported" => sim_get!(|h| h.gameplay.social_services.recruiting_supported),
-        "IsRecruitingEnabled" => sim_get!(|h| h.gameplay.social_services.recruiting_enabled),
+        "IsSystemEnabled" => sim_get!(gameplay.social_services.recruiting_enabled),
+        "IsSystemSupported" => sim_get!(gameplay.social_services.recruiting_supported),
+        "IsRecruitingEnabled" => sim_get!(gameplay.social_services.recruiting_enabled),
         "GetRecruitInfo" => |s| {
             let recruit = sim(s)?.gameplay.social_services.recruit.clone();
             let present = recruit.is_some();

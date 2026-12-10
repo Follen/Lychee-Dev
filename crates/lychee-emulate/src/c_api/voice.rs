@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (lua_api/globals/missing_surface/voice_chat.rs and c_api/c_voice_chat_settings/forever.rs, GPL-3.0-only).
+use crate::c_api::source_family;
 mod bindings;
 mod capture;
 mod channels;
@@ -14,6 +15,8 @@ use crate::{
     lua_api::methods::*,
 };
 use lychee_lua_vm::{LuaResult, Val, runtime_error, vm::state::LuaState};
+gameplay_view!(voice_state, voice_state_mut: VoiceState => voice);
+
 #[derive(Debug, Default, Clone)]
 pub struct VoiceChannel {
     pub channel_id: i32,
@@ -42,72 +45,38 @@ pub struct VoiceMember {
     pub is_muted_for_all: bool,
     pub is_silenced: bool,
 }
-#[derive(Debug, Clone)]
-pub struct VoiceState {
-    pub transcription_allowed: bool,
-    pub transcribing: bool,
-    pub speak_for_me_active: bool,
-    pub can_access_settings: Option<bool>,
-    pub input_devices: Option<Vec<devices::VoiceAudioDevice>>,
-    pub output_devices: Option<Vec<devices::VoiceAudioDevice>>,
-    pub stop_count: u64,
-    pub requests: Vec<speak::SpeakTextRequest>,
-    pub provider: provider::Preference,
-    pub session: capture::VoiceSession,
-    pub using: bool,
-    pub connecting: bool,
-    pub messaging_lockdown: bool,
-    pub connection_ready: bool,
-    pub login: login::ServiceLogin,
-    pub speak_for_me: bool,
-    pub microphone_volume: f32,
-    pub output_volume: f32,
-    pub muted: bool,
-    pub deafened: bool,
-    pub talking: bool,
-    pub enabled: bool,
-    pub channels: Vec<VoiceChannel>,
-    pub active_channel_id: Option<i32>,
-    pub connection_status: i32,
-    pub master_volume_scale: f64,
-    pub is_parental_disabled: bool,
-    pub remote_tts_voices: Vec<(i32, String)>,
-    pub local_tts_voices: Vec<(i32, String)>,
-}
-
-impl Default for VoiceState {
-    fn default() -> Self {
-        Self {
-            transcription_allowed: false,
-            transcribing: false,
-            speak_for_me_active: false,
-            can_access_settings: Default::default(),
-            input_devices: Default::default(),
-            output_devices: Default::default(),
-            stop_count: Default::default(),
-            requests: Default::default(),
-            provider: Default::default(),
-            session: Default::default(),
-            using: false,
-            connecting: false,
-            messaging_lockdown: false,
-            connection_ready: false,
-            login: Default::default(),
-            speak_for_me: false,
-            microphone_volume: 1.0,
-            output_volume: 1.0,
-            muted: false,
-            deafened: false,
-            talking: false,
-            enabled: true,
-            channels: Vec::new(),
-            active_channel_id: None,
-            connection_status: 2,
-            master_volume_scale: 1.0,
-            is_parental_disabled: false,
-            remote_tts_voices: Vec::new(),
-            local_tts_voices: Vec::new(),
-        }
+model_defaults! {
+    #[derive(Debug, Clone)]
+    pub struct VoiceState {
+        pub transcription_allowed: bool,
+        pub transcribing: bool,
+        pub speak_for_me_active: bool,
+        pub can_access_settings: Option<bool>,
+        pub input_devices: Option<Vec<devices::VoiceAudioDevice>>,
+        pub output_devices: Option<Vec<devices::VoiceAudioDevice>>,
+        pub stop_count: u64,
+        pub requests: Vec<speak::SpeakTextRequest>,
+        pub provider: provider::Preference,
+        pub session: capture::VoiceSession,
+        pub using: bool,
+        pub connecting: bool,
+        pub messaging_lockdown: bool,
+        pub connection_ready: bool,
+        pub login: login::ServiceLogin,
+        pub speak_for_me: bool,
+        pub microphone_volume: f32 = 1.0,
+        pub output_volume: f32 = 1.0,
+        pub muted: bool,
+        pub deafened: bool,
+        pub talking: bool,
+        pub enabled: bool = true,
+        pub channels: Vec<VoiceChannel>,
+        pub active_channel_id: Option<i32>,
+        pub connection_status: i32 = 2,
+        pub master_volume_scale: f64 = 1.0,
+        pub is_parental_disabled: bool,
+        pub remote_tts_voices: Vec<(i32, String)>,
+        pub local_tts_voices: Vec<(i32, String)>,
     }
 }
 
@@ -115,10 +84,10 @@ fn build_channel_table(state: &mut LuaState, channel_id: i32) -> Option<Val> {
     let vc = borrow_state(state).ok()?.gameplay.voice.clone();
     let ch = vc.channels.iter().find(|c| c.channel_id == channel_id)?;
     let tbl = lua_obj!(state, {
-        "channelID" => Val::Num(ch.channel_id as f64),
-        "channelType" => Val::Num(ch.channel_type as f64),
+        "channelID" => ch.channel_id,
+        "channelType" => ch.channel_type,
         "channelName" => { let s = state.gc.intern_string(ch.name.as_bytes()); Val::Str(s) },
-        "numMembers" => Val::Num(ch.members.len() as f64),
+        "numMembers" => ch.members.len(),
     });
     if borrow_state(state).is_ok_and(|host| host.profile.source_family.is_mainline_family()) {
         project_forever_voice_channel(state, tbl, ch, vc.active_channel_id);
@@ -127,7 +96,7 @@ fn build_channel_table(state: &mut LuaState, channel_id: i32) -> Option<Val> {
 }
 
 fn get_active_channel_id(state: &mut LuaState) -> LuaResult<u32> {
-    let id = borrow_state(state)?.gameplay.voice.active_channel_id;
+    let id = voice_state(state)?.active_channel_id;
     match id {
         Some(n) => state.push(Val::Num(n as f64)),
         None => state.push(Val::Nil),
@@ -137,11 +106,10 @@ fn get_active_channel_id(state: &mut LuaState) -> LuaResult<u32> {
 
 fn get_active_channel_type(state: &mut LuaState) -> LuaResult<u32> {
     let channel_type = {
-        let sim = borrow_state(state)?;
-        let active_channel_id = sim.gameplay.voice.active_channel_id;
+        let voice = voice_state(state)?;
+        let active_channel_id = voice.active_channel_id;
         active_channel_id.and_then(|channel_id| {
-            sim.gameplay
-                .voice
+            voice
                 .channels
                 .iter()
                 .find(|channel| channel.channel_id == channel_id)
@@ -167,9 +135,7 @@ fn get_channel(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn get_channels(state: &mut LuaState) -> LuaResult<u32> {
-    let ids: Vec<i32> = borrow_state(state)?
-        .gameplay
-        .voice
+    let ids: Vec<i32> = voice_state(state)?
         .channels
         .iter()
         .map(|c| c.channel_id)
@@ -184,37 +150,22 @@ fn get_channels(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn get_output_volume(state: &mut LuaState) -> LuaResult<u32> {
-    let vol = f64::from(borrow_state(state)?.gameplay.voice.output_volume);
+    let vol = f64::from(voice_state(state)?.output_volume);
     let value =
         if borrow_state(state).is_ok_and(|host| host.profile.source_family.is_mainline_family()) {
             (vol * 100.0).round()
         } else {
             vol
         };
-    lua_values!(state, Val::Num(value))
-}
-
-fn get_num_members(state: &mut LuaState) -> LuaResult<u32> {
-    let channel_id = i32::from_stack(state, 1)?;
-    let count = borrow_state(state)?
-        .gameplay
-        .voice
-        .channels
-        .iter()
-        .find(|c| c.channel_id == channel_id)
-        .map(|c| c.members.len())
-        .unwrap_or(0);
-    lua_values!(state, Val::Num(count as f64))
+    lua_values!(state, value)
 }
 
 fn is_muted(state: &mut LuaState) -> LuaResult<u32> {
-    let v = borrow_state(state)?.gameplay.voice.muted;
-    lua_values!(state, Val::Bool(v))
+    lua_values!(state, voice_state(state)?.muted)
 }
 
 fn is_parental_disabled(state: &mut LuaState) -> LuaResult<u32> {
-    let v = borrow_state(state)?.gameplay.voice.is_parental_disabled;
-    lua_values!(state, Val::Bool(v))
+    lua_values!(state, voice_state(state)?.is_parental_disabled)
 }
 
 pub(crate) fn project_forever_voice_channel(
@@ -238,10 +189,10 @@ pub(crate) fn project_forever_voice_channel(
 
 fn project_member(state: &mut LuaState, entry: Val, member: &VoiceMember) {
     lua_fields!(state, entry, {
-        "name" => create_string(state, &member.name),
-        "memberID" => Val::Num(f64::from(member.member_id)),
-        "isActive" => Val::Bool(true),
-        "isSpeaking" => Val::Bool(member.is_active_speaker),
+        "name" => &member.name,
+        "memberID" => member.member_id,
+        "isActive" => true,
+        "isSpeaking" => member.is_active_speaker,
     });
 }
 fn set_master_volume_scale(state: &mut LuaState) -> LuaResult<u32> {
@@ -253,33 +204,19 @@ fn set_master_volume_scale(state: &mut LuaState) -> LuaResult<u32> {
             ));
         }
     };
-    borrow_state_mut(state)?.gameplay.voice.master_volume_scale = scale;
+    voice_state_mut(state)?.master_volume_scale = scale;
     Ok(0)
 }
 pub(crate) fn get_tts_voices(state: &mut LuaState) -> LuaResult<u32> {
-    let voices = borrow_state(state)?.gameplay.voice.local_tts_voices.clone();
-    push_voices(state, &voices)
-}
-
-fn get_remote_tts_voices(state: &mut LuaState) -> LuaResult<u32> {
-    let voices = borrow_state(state)?
-        .gameplay
-        .voice
-        .remote_tts_voices
-        .clone();
+    let voices = voice_state(state)?.local_tts_voices.clone();
     push_voices(state, &voices)
 }
 
 fn push_voices(state: &mut LuaState, voices: &[(i32, String)]) -> LuaResult<u32> {
-    let list = create_table(state);
-    for (index, (voice_id, name)) in voices.iter().enumerate() {
-        let entry = lua_obj!(state, {
-            "voiceID" => Val::Num(f64::from(*voice_id)),
-            "name" => create_string(state, name),
-        });
-        set_table_array(state, list, index as i64 + 1, entry);
-    }
-    lua_values!(state, list)
+    lua_values!(
+        state,
+        lua_array!(state, (voice_id, name) in voices.iter() => lua_obj!(state, { "voiceID" => *voice_id, "name" => name }))
+    )
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     bindings::install(state)?;
@@ -292,41 +229,41 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     devices::install(state)?;
     speak::install(state)?;
     c_ns!(state, "C_VoiceChat", {
-        "IsSpeakForMeActive" => sim_get!(|h| h.gameplay.voice.speak_for_me_active),
+        "IsSpeakForMeActive" => sim_get!(gameplay.voice.speak_for_me_active),
     })?;
-    if borrow_state(state)?
-        .profile
-        .source_family
-        .is_mainline_family()
-    {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_VoiceChat", {
-            "IsVoiceChatConnected" => sim_get!(|h| h.gameplay.voice.connection_ready),
+            "IsVoiceChatConnected" => sim_get!(gameplay.voice.connection_ready),
         })?;
     }
-    if borrow_state(state)?.profile.source_family == crate::SourceFamily::Forever {
-        borrow_state_mut(state)?.gameplay.voice.enabled = false;
+    if source_family(state)? == crate::SourceFamily::Forever {
+        voice_state_mut(state)?.enabled = false;
     }
     c_ns!(state, "C_VoiceChat", {
         "GetActiveChannelID" => get_active_channel_id,
         "GetActiveChannelType" => get_active_channel_type,
         "GetChannel" => get_channel,
         "GetChannels" => get_channels,
-        "GetCurrentVoiceChatConnectionStatusCode" => sim_get!(|h| {
-            h.gameplay.voice.connection_status as f64
-        }),
-        "GetMasterVolumeScale" => sim_get!(|h| h.gameplay.voice.master_volume_scale),
-        "GetMicrophoneVolume" => sim_get!(|h| h.gameplay.voice.microphone_volume as f64),
+        "GetCurrentVoiceChatConnectionStatusCode" => sim_get!(gameplay.voice.connection_status as f64),
+        "GetMasterVolumeScale" => sim_get!(gameplay.voice.master_volume_scale),
+        "GetMicrophoneVolume" => sim_get!(gameplay.voice.microphone_volume as f64),
         "GetOutputVolume" => get_output_volume,
-        "GetNumActiveChannels" => sim_get!(|h| h.gameplay.voice.channels.len() as f64),
-        "GetNumMembers" => get_num_members,
-        "IsDeafened" => sim_get!(|h| h.gameplay.voice.deafened),
-        "IsEnabled" => sim_get!(|h| h.gameplay.voice.enabled),
+        "GetNumActiveChannels" => sim_get!(gameplay.voice.channels.len() as f64),
+        "GetNumMembers" => sim_get!(|host, channel_id: i32| {
+            host.gameplay.voice.channels.iter().find(|channel| channel.channel_id == channel_id)
+                .map_or(0, |channel| channel.members.len()) as f64
+        }),
+        "IsDeafened" => sim_get!(gameplay.voice.deafened),
+        "IsEnabled" => sim_get!(gameplay.voice.enabled),
         "IsMuted" => is_muted,
         "IsParentalDisabled" => is_parental_disabled,
-        "IsTalking" => sim_get!(|h| h.gameplay.voice.talking),
-        "IsTranscriptionAllowed" => sim_get!(|h| h.gameplay.voice.transcription_allowed),
+        "IsTalking" => sim_get!(gameplay.voice.talking),
+        "IsTranscriptionAllowed" => sim_get!(gameplay.voice.transcription_allowed),
         "GetTtsVoices" => get_tts_voices,
-        "GetRemoteTtsVoices" => get_remote_tts_voices,
+        "GetRemoteTtsVoices" => |state| {
+            let voices = voice_state(state)?.remote_tts_voices.clone();
+            push_voices(state, &voices)
+        },
         "SetMasterVolumeScale" => set_master_volume_scale,
     })
 }

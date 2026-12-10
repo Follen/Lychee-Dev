@@ -30,9 +30,9 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
                 .pending_redemption = None;
             true.into_stack(s)
         },
-        "GetTokenCount" => sim_get!(|h| h.gameplay.wow_token.owned),
-        "GetPriceLockDuration" => sim_get!(|h| h.gameplay.wow_token.price_lock_duration),
-        "GetRemainingGameTime" => sim_get!(|h| h.gameplay.wow_token.remaining_game_time),
+        "GetTokenCount" => sim_get!(gameplay.wow_token.owned),
+        "GetPriceLockDuration" => sim_get!(gameplay.wow_token.price_lock_duration),
+        "GetRemainingGameTime" => sim_get!(gameplay.wow_token.remaining_game_time),
         "IsRedemptionStillValid" => sim_get!(|host| {
             let market = &host.gameplay.wow_token;
             market.pending_redemption.is_some() && market.owned > 0
@@ -47,7 +47,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             let p = sim(s)?.gameplay.wow_token.price;
             (p, p).into_stack(s)
         },
-        "GetGuaranteedPrice" => sim_get!(|h| h.gameplay.wow_token.guaranteed_price),
+        "GetGuaranteedPrice" => sim_get!(gameplay.wow_token.guaranteed_price),
         "GetNumListedAuctionableTokens" => |s| {
             let n = sim(s)?.gameplay.wow_token.listings.len();
             (n as u32).into_stack(s)

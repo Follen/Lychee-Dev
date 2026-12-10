@@ -16,76 +16,62 @@ const MAX_SEARCH_SECTIONS: usize = 5000;
 pub(super) fn ej_set_search(state: &mut LuaState) -> LuaResult<u32> {
     let text = String::from_stack(state, 1).unwrap_or_default();
     let results = compute_search_results(&text, &*catalog(state)?);
-    let mut sim = borrow_state_mut(state)?;
-    sim.gameplay.encounters.search_text = text;
-    sim.gameplay.encounters.search_finished = true;
-    sim.gameplay.encounters.search_results = results;
+    let mut encounters = super::journal_state_mut(state)?;
+    encounters.search_text = text;
+    encounters.search_finished = true;
+    encounters.search_results = results;
     Ok(0)
 }
 
 pub(super) fn ej_clear_search(state: &mut LuaState) -> LuaResult<u32> {
-    let mut sim = borrow_state_mut(state)?;
-    sim.gameplay.encounters.search_text.clear();
-    sim.gameplay.encounters.search_results.clear();
-    sim.gameplay.encounters.search_finished = true;
+    let mut encounters = super::journal_state_mut(state)?;
+    encounters.search_text.clear();
+    encounters.search_results.clear();
+    encounters.search_finished = true;
     Ok(0)
 }
 
 pub(super) fn ej_end_search(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?.gameplay.encounters.search_finished = true;
+    super::journal_state_mut(state)?.search_finished = true;
     Ok(0)
 }
 
 pub(super) fn ej_get_search_size(state: &mut LuaState) -> LuaResult<u32> {
-    let n = borrow_state(state)?
-        .gameplay
-        .encounters
-        .search_results
-        .len();
-    lua_values!(state, Val::Num(n as f64))
+    lua_values!(state, super::journal_state(state)?.search_results.len())
 }
 
 pub(super) fn ej_get_search_progress(state: &mut LuaState) -> LuaResult<u32> {
-    let n = borrow_state(state)?
-        .gameplay
-        .encounters
-        .search_results
-        .len();
-    lua_values!(state, Val::Num(n as f64))
+    lua_values!(state, super::journal_state(state)?.search_results.len())
 }
 
 pub(super) fn ej_get_num_search_results(state: &mut LuaState) -> LuaResult<u32> {
-    let n = borrow_state(state)?
-        .gameplay
-        .encounters
-        .search_results
-        .len();
-    lua_values!(state, Val::Num(n as f64))
+    lua_values!(state, super::journal_state(state)?.search_results.len())
 }
 
 pub(super) fn ej_get_search_result(state: &mut LuaState) -> LuaResult<u32> {
     let index = u32::from_stack(state, 1).unwrap_or(0) as usize;
     let result = {
-        let sim = borrow_state(state)?;
-        if index == 0 || index > sim.gameplay.encounters.search_results.len() {
+        let encounters = super::journal_state(state)?;
+        if index == 0 || index > encounters.search_results.len() {
             return Ok(0);
         }
-        sim.gameplay.encounters.search_results[index - 1].clone()
+        encounters.search_results[index - 1].clone()
     };
     let link = create_string(state, &result.item_link);
-    state.push(Val::Num(result.id as f64));
-    state.push(Val::Num(result.kind as f64));
-    state.push(Val::Num(result.difficulty_id as f64));
-    state.push(Val::Num(result.instance_id as f64));
-    state.push(Val::Num(result.encounter_id as f64));
-    state.push(link);
-    state.push(Val::Num(result.icon as f64));
-    Ok(7)
+    lua_values!(
+        state,
+        result.id,
+        result.kind,
+        result.difficulty_id,
+        result.instance_id,
+        result.encounter_id,
+        link,
+        result.icon,
+    )
 }
 
 pub(super) fn ej_is_search_finished(state: &mut LuaState) -> LuaResult<u32> {
-    let finished = borrow_state(state)?.gameplay.encounters.search_finished;
-    lua_values!(state, Val::Bool(finished))
+    lua_values!(state, super::journal_state(state)?.search_finished)
 }
 
 fn compute_search_results(query: &str, catalog: &catalog::Catalog) -> Vec<SearchResult> {

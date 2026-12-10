@@ -4,33 +4,14 @@ use super::{
     civil, push_event_index_info,
     selection::{context_row, resolve_selection},
 };
-use crate::c_api::calendar::native as table_set_rust_fn_static;
 use crate::lua_api::methods::{borrow_state, create_string};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
 
-pub(super) fn register(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "GetGuildEventSelectionInfo",
-        guild_event_selection,
-    )?;
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "ContextMenuEventClipboard",
-        sim_get!(|h| h.gameplay.calendar.clipboard.is_some()),
-    )?;
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "ContextMenuEventGetCalendarType",
-        context_calendar_type,
-    )
+calendar_api! {
+    "GetGuildEventSelectionInfo" => guild_event_selection,
+    "ContextMenuEventClipboard" => sim_get!(gameplay.calendar.clipboard.is_some()),
+    "ContextMenuEventGetCalendarType" => context_calendar_type,
 }
 
 fn guild_event_selection(state: &mut LuaState) -> LuaResult<u32> {

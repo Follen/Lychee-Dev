@@ -93,8 +93,8 @@ fn set_unlocked_ability(sim: &mut SimState, slot: usize, index: usize, ability: 
 
 fn get_loadout(state: &mut LuaState) -> LuaResult<u32> {
     let pet = {
-        let sim = borrow_state(state)?;
-        loadout_slot(state)?.and_then(|slot| sim.gameplay.pets.loadout[slot].clone())
+        let pets = super::pets_state(state)?;
+        loadout_slot(state)?.and_then(|slot| pets.loadout[slot].clone())
     };
     let (id, abilities) = match pet {
         Some(pet) => (create_string(state, &pet.id), pet.abilities),
@@ -110,16 +110,12 @@ fn get_loadout(state: &mut LuaState) -> LuaResult<u32> {
 
 fn team_average_level(state: &mut LuaState) -> LuaResult<u32> {
     let (total, count) = {
-        let sim = borrow_state(state)?;
-        sim.gameplay
-            .pets
-            .loadout
+        let pets = super::pets_state(state)?;
+        pets.loadout
             .iter()
             .flatten()
             .filter_map(|slot| {
-                sim.gameplay
-                    .pets
-                    .entries
+                pets.entries
                     .iter()
                     .find(|p| p.is_collected && p.pet_id == slot.id)
             })

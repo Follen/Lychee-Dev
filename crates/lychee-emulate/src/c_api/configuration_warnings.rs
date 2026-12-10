@@ -29,13 +29,15 @@ fn read_warning_id(value: Val, index: usize) -> LuaResult<u32> {
 
 fn get_warning_seen(state: &mut LuaState) -> LuaResult<u32> {
     let warning = read_warning_id(stack_val(state, 1), 1)?;
-    let seen = sim(state)?
-        .gameplay
-        .configuration_warnings
-        .iter()
-        .find(|entry| entry.warning == warning)
-        .is_some_and(|entry| entry.seen);
-    lua_values!(state, Val::Bool(seen))
+    lua_values!(
+        state,
+        sim(state)?
+            .gameplay
+            .configuration_warnings
+            .iter()
+            .find(|entry| entry.warning == warning)
+            .is_some_and(|entry| entry.seen)
+    )
 }
 
 fn get_warnings(state: &mut LuaState) -> LuaResult<u32> {

@@ -1,11 +1,12 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (lua_api/globals/real/specialization_legacy.rs, c_api/c_spec.rs, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{
     DataLookup,
     bridge::{FromStack, IntoStack},
     lua_api::methods::*,
 };
 use lychee_core::emulate::SpecializationRecord;
-use lychee_lua_vm::{LuaApiMut, LuaResult, RustFn, Val, vm::state::LuaState};
+use lychee_lua_vm::{LuaApiMut, LuaResult, Val, vm::state::LuaState};
 use std::sync::Arc;
 pub(crate) const CLASS_FILES: &[&str] = &[
     "WARRIOR",
@@ -100,8 +101,7 @@ fn info(s: &mut LuaState) -> LuaResult<u32> {
     Ok(10)
 }
 fn by_class(s: &mut LuaState) -> LuaResult<u32> {
-    let class = u32::from_stack(s, 1)?;
-    let index = u32::from_stack(s, 2)?;
+    lua_args!(s; class: u32, index: u32);
     let rows = catalog(s)?;
     let row = some_or_return!(by_index(&rows, class, index), Ok(0));
     write_identity(s, row, false);
@@ -133,22 +133,12 @@ fn count(s: &mut LuaState) -> LuaResult<u32> {
     let n = catalog(s)?.iter().filter(|v| v.class_id == class).count();
     (n as u32).into_stack(s)
 }
-fn num_for_class(s: &mut LuaState) -> LuaResult<u32> {
-    let class = u32::from_stack(s, 1)?;
-    let n = catalog(s)?.iter().filter(|v| v.class_id == class).count();
-    (n as u32).into_stack(s)
-}
 fn spec_ids(s: &mut LuaState) -> LuaResult<u32> {
     let class = Option::<u32>::from_stack(s, 1)?.unwrap_or(class_id(s)?);
     let rows = catalog(s)?;
     let array =
         lua_array!(s, v in rows.iter().filter(|v| v.class_id == class) => Val::Num(v.id.into()));
     array.into_stack(s)
-}
-fn spec_role(s: &mut LuaState) -> LuaResult<u32> {
-    let index = u32::from_stack(s, 1)?;
-    let rows = catalog(s)?;
-    by_index(&rows, class_id(s)?, index).map(role).into_stack(s)
 }
 fn active_spec(s: &mut LuaState) -> LuaResult<u32> {
     current(s)?.into_stack(s)
@@ -162,9 +152,7 @@ fn mastery(s: &mut LuaState) -> LuaResult<u32> {
         .or_else(|| active.and_then(|active| by_index(&rows, class, active)));
     let array = create_table(s);
     if let Some(row) = selected {
-        for (i, id) in row.mastery_spells.iter().enumerate() {
-            super::set_table_array(s, array, i as i64 + 1, Val::Num((*id).into()));
-        }
+        lua_fill_array!(s, array, id in row.mastery_spells.iter() => Val::Num((*id).into()));
     }
     array.into_stack(s)
 }
@@ -178,7 +166,7 @@ pub(crate) fn selected_classes(family: crate::SourceFamily) -> &'static [u32] {
     }
 }
 fn all_class_ids(s: &mut LuaState) -> LuaResult<u32> {
-    let ids = selected_classes(borrow_state(s)?.profile.source_family);
+    let ids = selected_classes(source_family(s)?);
     let out = lua_array!(s, id in ids.iter().copied() => Val::Num(id.into()));
     out.into_stack(s)
 }
@@ -188,22 +176,26 @@ fn c_spec_is_spec_selection_enabled(state: &mut LuaState) -> LuaResult<u32> {
     if !matches!(class_id, Val::Num(_)) {
         return Err(lychee_lua_vm::runtime_error("class ID must be a number"));
     }
-    let enabled = borrow_state(state)?.gameplay.talents.spec_selection_enabled;
-    lua_values!(state, Val::Bool(enabled))
+    lua_values!(
+        state,
+        borrow_state(state)?.gameplay.talents.spec_selection_enabled
+    )
 }
 
 fn c_spec_has_player_earned_a_talent_point(state: &mut LuaState) -> LuaResult<u32> {
     // Supplied lifetime history, not an inference from level or current ranks.
-    let has_earned = borrow_state(state)?
-        .gameplay
-        .talents
-        .has_earned_talent_point;
-    lua_values!(state, Val::Bool(has_earned))
+    lua_values!(
+        state,
+        borrow_state(state)?
+            .gameplay
+            .talents
+            .has_earned_talent_point
+    )
 }
 pub(super) mod pvp;
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     pvp::install(s)?;
-    s.register_function("GetLootSpecialization", sim_get!(|h| h.gameplay.loot_spec))?;
+    s.register_function("GetLootSpecialization", sim_get!(gameplay.loot_spec))?;
     s.register_function("SetLootSpecialization", |s| {
         let id = u32::from_stack(s, 1)?;
         let changed = {
@@ -218,14 +210,17 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         }
         Ok(0)
     })?;
-    for (name, f) in [
-        ("GetNumSpecializations", count as RustFn),
-        ("GetSpecialization", active_spec),
-        ("GetSpecializationInfo", info),
-        ("GetSpecializationInfoByID", by_id),
-        ("GetSpecializationInfoForClassID", by_class),
-        ("GetSpecializationRole", spec_role),
-    ] {
+    for &(name, f) in c_methods! {
+        "GetNumSpecializations" => count,
+        "GetSpecialization" => active_spec,
+        "GetSpecializationInfo" => info,
+        "GetSpecializationInfoByID" => by_id,
+        "GetSpecializationInfoForClassID" => by_class,
+        "GetSpecializationRole" => lua_call!(|s, index: u32| {
+            let rows = catalog(s)?;
+            by_index(&rows, class_id(s)?, index).map(role).into_stack(s)
+        }),
+    } {
         s.register_function(name, f)?;
     }
     c_ns!(s, "C_SpecializationInfo", {
@@ -241,8 +236,11 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         }),
         "IsSpecSelectionEnabled" => c_spec_is_spec_selection_enabled,
         "HasPlayerEarnedATalentPoint" => c_spec_has_player_earned_a_talent_point,
-        "GetActiveSpecGroup" => sim_get!(|h| h.gameplay.talents.active_group.saturating_add(1)),
+        "GetActiveSpecGroup" => sim_get!(gameplay.talents.active_group.saturating_add(1)),
         "GetSpecIDs" => spec_ids,
-        "GetNumSpecializationsForClassID" => num_for_class,
+        "GetNumSpecializationsForClassID" => lua_call!(|s, class: u32| {
+            let n = catalog(s)?.iter().filter(|v| v.class_id == class).count();
+            (n as u32).into_stack(s)
+        }),
     })
 }

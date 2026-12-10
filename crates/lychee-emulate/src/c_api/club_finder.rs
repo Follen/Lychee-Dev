@@ -40,38 +40,25 @@ pub struct Listing {
     pub emblem: i32,
     pub tabard: BTreeMap<String, u32>,
 }
-#[derive(Debug)]
-pub struct Finder {
-    pub applicant: u32,
-    pub recruitment: u32,
-    pub locale: u32,
-    pub disabled_reason: i32,
-    pub matching: [Vec<Listing>; 2],
-    pub pending: [Vec<Listing>; 2],
-    pub postings: BTreeMap<String, Posting>,
-    pub subscribed_postings: BTreeMap<String, u32>,
-    pub application_status: BTreeMap<String, i32>,
+model_defaults! {
+    #[derive(Debug)]
+    pub struct Finder {
+        pub applicant: u32 = 1 << 18,
+        pub recruitment: u32,
+        pub locale: u32,
+        pub disabled_reason: i32,
+        pub matching: [Vec<Listing>; 2],
+        pub pending: [Vec<Listing>; 2],
+        pub postings: BTreeMap<String, Posting>,
+        pub subscribed_postings: BTreeMap<String, u32>,
+        pub application_status: BTreeMap<String, i32>,
+    }
 }
 #[derive(Default, Clone, Debug)]
 pub struct Posting {
     pub id: u32,
     pub guild: bool,
     pub listing: Listing,
-}
-impl Default for Finder {
-    fn default() -> Self {
-        Self {
-            applicant: 1 << 18,
-            recruitment: 0,
-            locale: 0,
-            disabled_reason: 0,
-            matching: Default::default(),
-            pending: Default::default(),
-            postings: Default::default(),
-            subscribed_postings: Default::default(),
-            application_status: Default::default(),
-        }
-    }
 }
 fn settings(s: &mut LuaState, applicant: bool) -> LuaResult<u32> {
     let host = borrow_state(s)?;
@@ -89,8 +76,7 @@ fn settings(s: &mut LuaState, applicant: bool) -> LuaResult<u32> {
     row.into_stack(s)
 }
 fn toggle(s: &mut LuaState, applicant: bool) -> LuaResult<u32> {
-    let idx = u32::from_stack(s, 1)?;
-    let enabled = bool::from_stack(s, 2)?;
+    lua_args!(s; idx: u32, enabled: bool);
     let bit = some_or_return!(1u32.checked_shl(idx), Ok(0));
     let mut host = borrow_state_mut(s)?;
     let f = &mut host.gameplay.finder;
@@ -108,32 +94,23 @@ fn toggle(s: &mut LuaState, applicant: bool) -> LuaResult<u32> {
 }
 fn listing(s: &mut LuaState, card: Listing, kind: usize) -> Val {
     let row = create_table(s);
-    for (key, v) in [
-        ("clubFinderGUID", card.guid),
-        ("name", card.name),
-        ("comment", card.comment),
-        ("guildLeader", card.leader),
-    ] {
-        let value = create_string(s, &v);
-        table_set(s, row, key, value);
-    }
-    for (key, v) in [
-        ("numActiveMembers", f64::from(card.members)),
-        ("recruitmentFlags", card.flags.into()),
-        ("clubType", (kind + 1) as f64),
-        ("emblemInfo", card.emblem.into()),
-    ] {
-        table_set(s, row, key, Val::Num(v));
-    }
+    lua_fields!(s, row, table_set; {
+        "clubFinderGUID" => &card.guid,
+        "name" => &card.name,
+        "comment" => &card.comment,
+        "guildLeader" => &card.leader,
+        "numActiveMembers" => card.members,
+        "recruitmentFlags" => card.flags,
+        "clubType" => (kind + 1) as f64,
+        "emblemInfo" => card.emblem,
+    });
     lua_fields!(s, row, {
-        "isReported" => Val::Bool(card.reported),
-        "isCrossFaction" => Val::Bool(card.cross_faction),
+        "isReported" => card.reported,
+        "isCrossFaction" => card.cross_faction,
     });
     let spec = create_table(s);
     table_set(s, row, "recruitingSpecIds", spec);
-    for (i, id) in card.spec_ids.into_iter().enumerate() {
-        super::set_table_array(s, spec, i as i64 + 1, Val::Num(id.into()));
-    }
+    lua_fill_array!(s, spec, id in card.spec_ids => Val::Num(id.into()));
     let tabard = create_table(s);
     table_set(s, row, "tabardInfo", tabard);
     for (key, v) in card.tabard {
@@ -197,8 +174,8 @@ c_ns_fns! { install, "C_ClubFinder";
     "GetPlayerApplicantSettings" => |s| settings(s, true),
     "SetRecruitmentSettings" => |s| toggle(s, false),
     "SetPlayerApplicantSettings" => |s| toggle(s, true),
-    "SetAllRecruitmentSettings" => sim_set!(|h, v: u32| h.gameplay.finder.recruitment = v),
-    "SetRecruitmentLocale" => sim_set!(|h, v: u32| h.gameplay.finder.locale = v),
+    "SetAllRecruitmentSettings" => sim_set!(u32 => gameplay.finder.recruitment),
+    "SetRecruitmentLocale" => sim_set!(u32 => gameplay.finder.locale),
     "IsListingEnabledFromFlags" => lua_get!(|s, mask: u32| mask & (1 << 12) != 0),
     "GetFocusIndexFromFlag" => lua_get!(|s, mask: u32| {
         STYLES
@@ -207,8 +184,8 @@ c_ns_fns! { install, "C_ClubFinder";
             .map(|v| v.0)
             .unwrap_or_default()
     }),
-    "GetClubFinderDisableReason" => sim_get!(|h| h.gameplay.finder.disabled_reason),
-    "IsEnabled" => sim_get!(|h| h.gameplay.finder.disabled_reason == 0),
+    "GetClubFinderDisableReason" => sim_get!(gameplay.finder.disabled_reason),
+    "IsEnabled" => sim_get!(gameplay.finder.disabled_reason == 0),
     "GetClubTypeFromFinderGUID" => sim_get!(|host, guid: String| {
         let f = &host.gameplay.finder;
         (0..2)

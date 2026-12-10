@@ -1,6 +1,7 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/globals/mod.rs, GPL-3.0-only).
 use crate::DataLookup;
 use crate::bridge::{IntoStack, stack_val};
+use crate::c_api::source_family;
 use crate::lua_api::encoding::json_to_lua_value;
 use crate::lua_api::methods::val_to_string;
 use crate::lua_api::{sim, sim_mut};
@@ -21,7 +22,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     })?;
     c_ns!(state, "C_ModelInfo", { "GetModelSceneInfoByID" => model_scene_info })?;
     c_ns!(state, "C_SettingsUtil", { "OpenSettingsPanel" => open_settings })?;
-    if sim(state)?.profile.source_family.is_mainline_family() {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_Widget", { "IsWidget" => is_widget })?;
         c_ns!(state, "C_SettingsUtil", {
             "NotifySettingsLoaded" => lua_action!(|state| {

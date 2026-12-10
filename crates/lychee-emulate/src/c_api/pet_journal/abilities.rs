@@ -50,9 +50,7 @@ fn fill_array(state: &mut LuaState, table: Val, values: impl ExactSizeIterator<I
         .get(table_ref)
         .map_or(0, |t| t.array_slice().len());
     let new_len = values.len();
-    for (index, value) in values.enumerate() {
-        set_table_array(state, table, index as i64 + 1, Val::Num(f64::from(value)));
-    }
+    lua_fill_array!(state, table, value in values => value);
     for index in new_len..old_len {
         set_table_array(state, table, index as i64 + 1, Val::Nil);
     }
@@ -70,10 +68,7 @@ fn get_ability_list_table(state: &mut LuaState) -> LuaResult<u32> {
     for (index, &(ability_id, level)) in abilities.iter().enumerate() {
         let row = create_table(state);
         state.push(row);
-        lua_fields!(state, row, {
-            "abilityID" => Val::Num(f64::from(ability_id)),
-            "level" => Val::Num(f64::from(level)),
-        });
+        lua_fields!(state, row, { "abilityID" => ability_id, "level" => level });
         set_table_array(state, result, index as i64 + 1, row);
         state.pop();
     }
@@ -85,10 +80,5 @@ fn get_ability_info(state: &mut LuaState) -> LuaResult<u32> {
     let catalog = catalog(&*borrow_state(state)?);
     let ability = some_or_return!(catalog.as_ref().and_then(|c| c.abilities.get(&id)), Ok(0));
     let name = create_string(state, &ability.name);
-    lua_values!(
-        state,
-        name,
-        Val::Num(f64::from(ability.icon)),
-        Val::Num(f64::from(ability.pet_type))
-    )
+    lua_values!(state, name, ability.icon, ability.pet_type)
 }

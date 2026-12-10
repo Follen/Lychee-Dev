@@ -1,6 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/video_window.rs and video_texture_capability.rs, GPL-3.0-only).
-use crate::bridge::FromStack;
-use crate::lua_api::methods::{create_string, create_table, table_set_num};
+use crate::c_api::source_family;
+use crate::lua_api::methods::{create_table, table_set_num};
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
@@ -18,10 +18,7 @@ fn current_dimensions(state: &LuaState) -> LuaResult<(f32, f32)> {
 }
 
 fn make_size(state: &mut LuaState, width: f32, height: f32) -> Val {
-    lua_obj!(state, {
-        "x" => Val::Num(f64::from(width)),
-        "y" => Val::Num(f64::from(height)),
-    })
+    lua_obj!(state, { "x" => width, "y" => height })
 }
 
 fn current_size(state: &mut LuaState) -> LuaResult<u32> {
@@ -73,24 +70,18 @@ impl Default for VideoOptions {
 }
 fn adapter_info(state: &mut LuaState) -> LuaResult<u32> {
     let adapters = sim(state)?.gameplay.video_options.adapters.clone();
-    let results = create_table(state);
-    let Val::Table(results) = results else {
-        unreachable!("create_table returns a table")
-    };
-    for (index, adapter) in adapters.iter().enumerate() {
-        let entry = lua_obj!(state, {
-            "name" => create_string(state, &adapter.name),
-            "isLowPower" => Val::Bool(adapter.is_low_power),
-            "isExternal" => Val::Bool(adapter.is_external),
-        });
-        table_set_num(state, results, (index + 1) as f64, entry);
-    }
-    lua_values!(state, Val::Table(results))
+    lua_values!(
+        state,
+        lua_array!(state, adapter in adapters.iter() => lua_obj!(state, {
+            "name" => &adapter.name,
+            "isLowPower" => adapter.is_low_power,
+            "isExternal" => adapter.is_external,
+        }))
+    )
 }
 
 fn set_size(state: &mut LuaState) -> LuaResult<u32> {
-    let width = f32::from_stack(state, 1)?;
-    let height = f32::from_stack(state, 2)?;
+    lua_args!(state; width: f32, height: f32);
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return Err(runtime_error(
             "window dimensions must be finite and positive",
@@ -106,19 +97,19 @@ fn set_size(state: &mut LuaState) -> LuaResult<u32> {
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_VideoOptions", {
-        "IsSpellVisualDensitySystemSupported" => sim_get!(|h| h.gameplay.video_options.spell_density),
+        "IsSpellVisualDensitySystemSupported" => sim_get!(gameplay.video_options.spell_density),
         "GetCurrentGameWindowSize" => current_size,
         "GetDefaultGameWindowSize" => current_size,
         "GetGameWindowSizes" => available_sizes,
         "SetGameWindowSize" => set_size,
         "GetGxAdapterInfo" => adapter_info,
     })?;
-    if sim(state)?.profile.source_family == crate::SourceFamily::Forever {
+    if source_family(state)? == crate::SourceFamily::Forever {
         c_ns!(state, "C_VideoOptions", {
-            "IsLinearEnabledOnStart" => sim_get!(|h| h.gameplay.video_options.linear),
+            "IsLinearEnabledOnStart" => sim_get!(gameplay.video_options.linear),
             "IsOutlineModeSupported" => sim_get!(|h| !h.gameplay.video_options.outline_disabled),
-            "IsPBRWaterSupported" => sim_get!(|h| h.gameplay.video_options.pbr_water),
-            "IsSecondaryLightingSupported" => sim_get!(|h| h.gameplay.video_options.secondary_lighting),
+            "IsPBRWaterSupported" => sim_get!(gameplay.video_options.pbr_water),
+            "IsSecondaryLightingSupported" => sim_get!(gameplay.video_options.secondary_lighting),
             "AreHighResTexturesAvailable" => sim_const!(false),
         })?;
     }

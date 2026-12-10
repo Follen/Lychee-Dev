@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_guild_info and real/guild_logo, GPL-3.0-only).
+use crate::c_api::source_family;
 pub(crate) mod preferences;
 use crate::{
     bridge::{FromStack, IntoStack},
@@ -22,7 +23,7 @@ pub struct GuildChallenge {
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     preferences::install(s)?;
-    if sim(s)?.profile.source_family.is_mainline_family() {
+    if source_family(s)?.is_mainline_family() {
         c_ns!(s, "C_AccountServices", {
             "GetPreferredDatacenterLocalities" => |s| {
                 let host = sim(s)?;
@@ -42,10 +43,10 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             },
         })?;
     }
-    c_ns!(s, "C_GuildInfo", { "GetMOTD" => sim_get!(|h| h.gameplay.guild.motd.clone()) })?;
+    c_ns!(s, "C_GuildInfo", { "GetMOTD" => sim_get!(gameplay.guild.motd.clone()) })?;
     s.register_function(
         "GetNumGuildChallenges",
-        sim_get!(|h| h.gameplay.guild.challenges.len() as u32),
+        sim_get!(gameplay.guild.challenges.len() as u32),
     )?;
     s.register_function("GetGuildChallengeInfo", |s| {
         let id = i32::from_stack(s, 1)?;
@@ -70,13 +71,13 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     )?;
     s.register_function(
         "GetTabardCreationCost",
-        sim_get!(|h| h.gameplay.guild.tabard_cost.unwrap_or(100_000)),
+        sim_get!(gameplay.guild.tabard_cost.unwrap_or(100_000)),
     )?;
     s.register_function(
         "GetGuildRenameRequired",
-        sim_get!(|h| h.gameplay.guild.rename_required),
+        sim_get!(gameplay.guild.rename_required),
     )?;
-    if sim(s)?.profile.source_family.is_classic_family() {
+    if source_family(s)?.is_classic_family() {
         s.register_function(
             "GetGuildRosterSelection",
             sim_get!(|host| {

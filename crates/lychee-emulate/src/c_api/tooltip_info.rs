@@ -1,14 +1,15 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (GPL-3.0-only).
 
+use crate::c_api::source_family;
 mod comparison;
 use crate::{
     DataLookup, ItemTooltipQuery,
-    bridge::{FromStack, IntoStack},
+    bridge::IntoStack,
     lua_api::{encoding::json_to_lua_value, sim},
 };
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    if sim(s)?.profile.source_family.is_mainline_family() {
+    if source_family(s)?.is_mainline_family() {
         comparison::install(s)?;
         c_ns!(s, "C_TooltipInfo", {
             "GetItemByID" => lua_call!(|s, id: u32| publish(s, ItemTooltipQuery::Item(id))),
@@ -16,7 +17,9 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             "GetHeirloomByItemID" => lua_call!(|s, id: u32| publish(s, ItemTooltipQuery::Heirloom(id))),
             "GetBagItem" => bag_item,
             "GetInventoryItem" => inventory_item,
-            "GetTradeSkillItem" => trade_skill,
+            "GetTradeSkillItem" => lua_call!(|s, recipe: u32, reagent: Option<u32>| {
+                publish(s, ItemTooltipQuery::TradeSkill { recipe, reagent })
+            }),
         })?;
     }
     Ok(())
@@ -38,14 +41,8 @@ fn publish(state: &mut LuaState, query: ItemTooltipQuery) -> LuaResult<u32> {
     }
     json_to_lua_value(state, tooltip).into_stack(state)
 }
-fn trade_skill(s: &mut LuaState) -> LuaResult<u32> {
-    let recipe = u32::from_stack(s, 1)?;
-    let reagent = Option::<u32>::from_stack(s, 2)?;
-    publish(s, ItemTooltipQuery::TradeSkill { recipe, reagent })
-}
 fn bag_item(s: &mut LuaState) -> LuaResult<u32> {
-    let bag = i32::from_stack(s, 1)?;
-    let slot = u32::from_stack(s, 2)?;
+    lua_args!(s; bag: i32, slot: u32);
     let id = sim(s)?
         .bags
         .get(&bag)
@@ -57,8 +54,7 @@ fn bag_item(s: &mut LuaState) -> LuaResult<u32> {
     }
 }
 fn inventory_item(s: &mut LuaState) -> LuaResult<u32> {
-    let unit = String::from_stack(s, 1)?;
-    let slot = u32::from_stack(s, 2)?;
+    lua_args!(s; unit: String, slot: u32);
     let id = sim(s)?
         .equipment
         .get(&unit)

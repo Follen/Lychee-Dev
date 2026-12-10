@@ -1,6 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_loot_journal.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
-use crate::lua_api::methods::{create_string, create_table_with_fields};
+use crate::lua_api::methods::create_string;
 use crate::lua_api::sim;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -29,8 +29,7 @@ pub struct ItemSetItem {
 }
 
 fn get_item_sets(state: &mut LuaState) -> LuaResult<u32> {
-    let class_id = Option::<u32>::from_stack(state, 1)?;
-    let spec_id = Option::<u32>::from_stack(state, 2)?;
+    lua_args!(state; class_id: Option<u32>, spec_id: Option<u32>);
     let catalog = sim(state)?.gameplay.item_set_catalog.clone();
     let rows = catalog
         .sets
@@ -65,25 +64,19 @@ fn get_item_set_items(state: &mut LuaState) -> LuaResult<u32> {
 
 fn item_set_table(state: &mut LuaState, set: &ItemSet) -> Val {
     let name = create_string(state, &set.name);
-    create_table_with_fields(
-        state,
-        &[
-            ("setID", number(set.set_id)),
-            ("name", name),
-            ("itemLevel", number(set.item_level)),
-        ],
-    )
+    lua_record!(state, {
+        "setID" => number(set.set_id),
+        "name" => name,
+        "itemLevel" => number(set.item_level),
+    })
 }
 
 fn item_table(state: &mut LuaState, item: &ItemSetItem) -> Val {
-    create_table_with_fields(
-        state,
-        &[
-            ("itemID", number(item.item_id)),
-            ("icon", number(item.icon)),
-            ("invType", number(item.inv_type)),
-        ],
-    )
+    lua_record!(state, {
+        "itemID" => number(item.item_id),
+        "icon" => number(item.icon),
+        "invType" => number(item.inv_type),
+    })
 }
 
 fn push_sequence(state: &mut LuaState, rows: Vec<Val>) -> LuaResult<u32> {

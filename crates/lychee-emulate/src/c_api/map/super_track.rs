@@ -2,6 +2,7 @@
 //! Supplied SuperTrack targets. Priority order is inferred pending R88dw evidence.
 
 /// INFERRED, R88ff (native evidence pending): supplied engine navigation data.
+use crate::c_api::source_family;
 #[derive(Debug, Clone, Copy)]
 pub struct NavigationTarget {
     /// INFERRED, R88ff (native evidence pending): value reported by the target.
@@ -50,40 +51,28 @@ use crate::lua_api::{
     sim as borrow_state, sim_mut as borrow_state_mut,
 };
 use lychee_lua_vm::{LuaResult, RustFn, Val, vm::state::LuaState};
-const METHODS: &[(&str, RustFn)] = &[
-    ("GetSuperTrackedItemName", item_name),
-    ("GetSuperTrackedQuestID", quest_id),
-    ("GetSuperTrackedContent", content),
-    ("GetSuperTrackedMapPin", map_pin),
-    ("GetSuperTrackedVignette", vignette),
-    (
-        "IsSuperTrackingAnything",
-        sim_get!(|host| host
-            .super_track
-            .highest_priority(host.profile.source_family)
-            .is_some()),
-    ),
-    (
-        "IsSuperTrackingQuest",
-        sim_get!(|h| h.super_track.quest_tracking),
-    ),
-    (
-        "IsSuperTrackingContent",
-        sim_get!(|h| h.super_track.content_tracking),
-    ),
-    (
-        "IsSuperTrackingMapPin",
-        sim_get!(|h| h.super_track.map_pin_tracking),
-    ),
-    ("IsSuperTrackingCorpse", corpse),
-    ("SetSuperTrackedQuestID", set_quest),
-    ("SetSuperTrackedContent", set_content),
-    ("ClearSuperTrackedContent", clear_content),
-    ("ClearSuperTrackedMapPin", clear_map_pin),
-    ("ClearAllSuperTracked", clear_all),
-    ("SetSuperTrackedUserWaypoint", set_user_waypoint),
-    ("IsSuperTrackingUserWaypoint", is_user_waypoint),
-];
+const METHODS: &[(&str, RustFn)] = c_methods! {
+    "GetSuperTrackedItemName" => item_name,
+    "GetSuperTrackedQuestID" => quest_id,
+    "GetSuperTrackedContent" => content,
+    "GetSuperTrackedMapPin" => map_pin,
+    "GetSuperTrackedVignette" => vignette,
+    "IsSuperTrackingAnything" => sim_get!(|host| host
+    .super_track
+    .highest_priority(host.profile.source_family)
+    .is_some()),
+    "IsSuperTrackingQuest" => sim_get!(super_track.quest_tracking),
+    "IsSuperTrackingContent" => sim_get!(super_track.content_tracking),
+    "IsSuperTrackingMapPin" => sim_get!(super_track.map_pin_tracking),
+    "IsSuperTrackingCorpse" => corpse,
+    "SetSuperTrackedQuestID" => set_quest,
+    "SetSuperTrackedContent" => set_content,
+    "ClearSuperTrackedContent" => clear_content,
+    "ClearSuperTrackedMapPin" => clear_map_pin,
+    "ClearAllSuperTracked" => clear_all,
+    "SetSuperTrackedUserWaypoint" => set_user_waypoint,
+    "IsSuperTrackingUserWaypoint" => is_user_waypoint,
+};
 
 const MAP_PIN_USAGE: &str = "Usage: C_SuperTrack.SetSuperTrackedMapPin(type, typeID)";
 const VIGNETTE_USAGE: &str = "Usage: C_SuperTrack.SetSuperTrackedVignette(vignetteGUID)";
@@ -96,11 +85,7 @@ const USER_WAYPOINT_SET_USAGE: &str =
 
 pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
     crate::c_api::register_namespace(state, "C_SuperTrack", METHODS)?;
-    if borrow_state(state)?
-        .profile
-        .source_family
-        .is_mainline_family()
-    {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_SuperTrack", {
             "SetSuperTrackedMapPin" => set_map_pin,
             "SetSuperTrackedVignette" => set_vignette,
@@ -176,12 +161,12 @@ fn item_name(state: &mut LuaState) -> LuaResult<u32> {
 fn quest_id(state: &mut LuaState) -> LuaResult<u32> {
     let quest = borrow_state(state)?.super_track.quest_id;
     // Documented-optional representation, not established native sentinel parity.
-    lua_values!(state, quest.map_or(Val::Nil, |id| Val::Num(f64::from(id))))
+    lua_values!(state, quest)
 }
 
 fn push_pair(state: &mut LuaState, pair: Option<(i32, i32)>) -> LuaResult<u32> {
     let Some((kind, id)) = pair else { return Ok(0) };
-    lua_values!(state, Val::Num(f64::from(kind)), Val::Num(f64::from(id)))
+    lua_values!(state, kind, id)
 }
 
 fn content(state: &mut LuaState) -> LuaResult<u32> {
@@ -211,7 +196,7 @@ fn map_pin(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn vignette(state: &mut LuaState) -> LuaResult<u32> {
-    let product = borrow_state(state)?.profile.source_family;
+    let product = source_family(state)?;
     let guid = borrow_state(state)?
         .super_track
         .vignette
@@ -225,8 +210,7 @@ fn vignette(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn corpse(state: &mut LuaState) -> LuaResult<u32> {
-    let is_tracking = borrow_state(state)?.super_track.corpse;
-    lua_values!(state, Val::Bool(is_tracking))
+    lua_values!(state, borrow_state(state)?.super_track.corpse)
 }
 
 /// Pre-existing simulator dispatch of SUPER_TRACKING_CHANGED; the native named-event
@@ -238,7 +222,7 @@ fn publish_change(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn set_quest(state: &mut LuaState) -> LuaResult<u32> {
-    let product = borrow_state(state)?.profile.source_family;
+    let product = source_family(state)?;
     // R88j.8 verifies parsing and the changed-result path, but not sufficient
     // conditions across all validator routes. Keep existing ID acceptance.
     let id = if product == SourceFamily::Mainline {
@@ -267,7 +251,7 @@ fn set_quest(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn set_map_pin(state: &mut LuaState) -> LuaResult<u32> {
-    let product = borrow_state(state)?.profile.source_family;
+    let product = source_family(state)?;
     let kind = read_map_pin_kind(state)?;
     let id = read_required_id(state, 2, MAP_PIN_USAGE)?;
     let selection = (kind, id);
@@ -306,7 +290,7 @@ fn map_pin_has_supplied_row(sim: &crate::lua_api::SimState, kind: i32, id: i32) 
 }
 
 fn set_vignette(state: &mut LuaState) -> LuaResult<u32> {
-    let product = borrow_state(state)?.profile.source_family;
+    let product = source_family(state)?;
     let value = read_argument(state, 1, VIGNETTE_USAGE)?;
     let text = match value {
         Val::Num(number) => number.to_string(),

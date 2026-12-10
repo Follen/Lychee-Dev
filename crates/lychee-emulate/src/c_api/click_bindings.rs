@@ -3,8 +3,8 @@ use crate::{
     bridge::stack_val,
     c_api::set_table_array,
     lua_api::methods::{
-        borrow_state, borrow_state_mut, create_string, create_table, create_table_with_fields,
-        table_get_static, val_to_string,
+        borrow_state, borrow_state_mut, create_string, create_table, table_get_static,
+        val_to_string,
     },
 };
 use lychee_lua_vm::{LuaResult, Val, runtime_error, vm::state::LuaState};
@@ -18,7 +18,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         "GetProfileInfo" => copy_profile,
         "SetProfileByInfo" => replace_profile,
         "ResetCurrentProfile" => reset_profile,
-        "GetTutorialShown" => sim_get!(|h| h.gameplay.click_binding_tutorial_shown),
+        "GetTutorialShown" => sim_get!(gameplay.click_binding_tutorial_shown),
         "SetTutorialShown" => set_tutorial_shown,
     })
 }
@@ -98,15 +98,12 @@ fn copy_profile(state: &mut LuaState) -> LuaResult<u32> {
     state.push(list);
     for (index, info) in profile.iter().enumerate() {
         let button = create_string(state, &info.button);
-        let row = create_table_with_fields(
-            state,
-            &[
-                ("type", Val::Num(info.binding_type)),
-                ("actionID", Val::Num(info.action_id)),
-                ("button", button),
-                ("modifiers", Val::Num(info.modifiers)),
-            ],
-        );
+        let row = lua_record!(state, {
+            "type" => info.binding_type,
+            "actionID" => info.action_id,
+            "button" => button,
+            "modifiers" => info.modifiers,
+        });
         set_table_array(state, list, (index + 1) as i64, row);
     }
     Ok(1)

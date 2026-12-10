@@ -51,7 +51,7 @@ fn has_warband_scene(state: &mut LuaState) -> LuaResult<u32> {
             .map(|entry| entry.is_collected)
             .unwrap_or(false)
     };
-    lua_values!(state, Val::Bool(has))
+    lua_values!(state, has)
 }
 
 fn is_favorite(state: &mut LuaState) -> LuaResult<u32> {
@@ -67,7 +67,7 @@ fn is_favorite(state: &mut LuaState) -> LuaResult<u32> {
             .map(|entry| entry.is_favorite)
             .unwrap_or(false)
     };
-    lua_values!(state, Val::Bool(favorite))
+    lua_values!(state, favorite)
 }
 
 fn search_warband_scene_entries(state: &mut LuaState) -> LuaResult<u32> {
@@ -142,15 +142,15 @@ fn entry_to_table(state: &mut LuaState, entry: &WarbandSceneData) -> Val {
     let source = create_string(state, &entry.source);
     let texture_kit = create_string(state, &entry.texture_kit);
     lua_fields!(state, table, {
-        "warbandSceneID" => Val::Num(entry.warband_scene_id as f64),
+        "warbandSceneID" => entry.warband_scene_id,
         "name" => name,
         "description" => description,
         "source" => source,
-        "quality" => Val::Num(entry.quality as f64),
+        "quality" => entry.quality,
         "textureKit" => texture_kit,
-        "isFavorite" => Val::Bool(entry.is_favorite),
-        "hasFanfare" => Val::Bool(entry.has_fanfare),
-        "sourceType" => Val::Num(entry.source_type as f64),
+        "isFavorite" => entry.is_favorite,
+        "hasFanfare" => entry.has_fanfare,
+        "sourceType" => entry.source_type,
     });
     table
 }

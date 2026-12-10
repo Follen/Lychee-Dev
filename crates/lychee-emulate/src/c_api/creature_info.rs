@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (lua_api/globals/missing_surface/creature_info.rs and c_api/c_creature_info.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
+use crate::c_api::source_family;
 use crate::lua_api::methods::{create_string, create_table, create_table_with_capacity};
 use crate::lua_api::sim;
 use lychee_lua_vm::vm::state::LuaState;
@@ -13,7 +14,7 @@ const CREATURE_FACTION_INFO_HASH_FIELDS: usize = 2;
 fn c_creature_info_get_class_info(state: &mut LuaState) -> LuaResult<u32> {
     let index = i32::from_stack(state, 1)?;
     let (class_label, class_file, class_id) = some_or_return!(
-        class_info(sim(state)?.profile.source_family, index),
+        class_info(source_family(state)?, index),
         lua_values!(state, Val::Nil)
     );
     let info = create_table_with_capacity(state, CREATURE_CLASS_INFO_HASH_FIELDS);
@@ -22,7 +23,7 @@ fn c_creature_info_get_class_info(state: &mut LuaState) -> LuaResult<u32> {
     lua_fields!(state, info, {
         "className" => class_name,
         "classFile" => class_file,
-        "classID" => Val::Num(class_id as f64),
+        "classID" => class_id,
     });
     lua_values!(state, info)
 }
@@ -43,7 +44,7 @@ fn c_creature_info_get_race_info(state: &mut LuaState) -> LuaResult<u32> {
     lua_fields!(state, info, {
         "raceName" => race_name,
         "clientFileString" => client_file,
-        "raceID" => Val::Num(race_id as f64),
+        "raceID" => race_id,
     });
     lua_values!(state, info)
 }
@@ -84,9 +85,9 @@ fn c_creature_info_get_creature_type_info(state: &mut LuaState) -> LuaResult<u32
     };
     let info = create_table_with_capacity(state, CREATURE_TYPE_INFO_HASH_FIELDS);
     lua_fields!(state, info, {
-        "name" => create_string(state, creature_type_name),
-        "id" => Val::Num(f64::from(creature_type_id)),
-        "creatureTypeID" => Val::Num(creature_type_id as f64),
+        "name" => creature_type_name,
+        "id" => creature_type_id,
+        "creatureTypeID" => creature_type_id,
     });
     lua_values!(state, info)
 }
@@ -173,7 +174,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "GetCreatureFamilyInfo" => sim_noop!(),
         "GetFactionInfo" => c_creature_info_get_faction_info,
     })?;
-    if sim(state)?.profile.source_family.is_mainline_family() {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_CreatureInfo", { "GetCreatureID" => get_creature_id })?;
     }
     Ok(())

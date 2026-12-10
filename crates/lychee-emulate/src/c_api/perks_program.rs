@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_perks_program.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
+use crate::c_api::source_family;
 use crate::lua_api::sim;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -52,8 +53,10 @@ fn vendor_item_id(item: &serde_json::Value) -> Option<u32> {
 }
 
 fn dragged_item(state: &mut LuaState) -> LuaResult<u32> {
-    let id = sim(state)?.gameplay.perks_program.dragged_item.unwrap_or(0);
-    lua_values!(state, Val::Num(f64::from(id)))
+    lua_values!(
+        state,
+        sim(state)?.gameplay.perks_program.dragged_item.unwrap_or(0)
+    )
 }
 
 fn read_vendor_item_ids(state: &mut LuaState) -> LuaResult<u32> {
@@ -110,7 +113,7 @@ fn request_pending_chest_rewards(state: &mut LuaState) -> LuaResult<u32> {
     if !client_available {
         return Ok(0);
     }
-    if sim(state)?.profile.source_family == crate::SourceFamily::Forever && !feature_enabled {
+    if source_family(state)? == crate::SourceFamily::Forever && !feature_enabled {
         return Ok(0);
     }
 
@@ -136,7 +139,7 @@ fn push_json_sequence(state: &mut LuaState, values: &[serde_json::Value]) -> Lua
 c_ns_fns! { install, "C_PerksProgram";
     "GetAvailableVendorItemIDs" => read_vendor_item_ids,
     "GetVendorItemInfo" => find_vendor_item_info,
-    "GetCurrencyAmount" => sim_get!(|h| h.gameplay.perks_program.currency_amount as f64),
+    "GetCurrencyAmount" => sim_get!(gameplay.perks_program.currency_amount as f64),
     "GetPendingChestRewards" => read_pending_chest_rewards,
     "RequestPendingChestRewards" => request_pending_chest_rewards,
     "GetFrozenPerksVendorItemInfo" => frozen_item_info,

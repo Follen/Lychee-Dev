@@ -23,19 +23,19 @@ fn set_exterior_hidden(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 c_ns_fns! { house_exterior, "C_HouseExterior";
-    "IsExteriorDecorHidden" => sim_get!(|h| h.gameplay.housing.exterior_decor_hidden),
+    "IsExteriorDecorHidden" => sim_get!(gameplay.housing.exterior_decor_hidden),
     "SetExteriorDecorHidden" => set_exterior_hidden,
 }
 
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_housing/exterior.rs, GPL-3.0-only).
 c_ns_fns! { housing_customize_mode, "C_HousingCustomizeMode";
-    "IsHouseExteriorDoorHovered" => sim_get!(|h| h.gameplay.housing.exterior_door_hovered),
+    "IsHouseExteriorDoorHovered" => sim_get!(gameplay.housing.exterior_door_hovered),
 }
 
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_instance_leaver.rs, GPL-3.0-only).
 
 c_ns_fns! { instance_leaver, "C_InstanceLeaver";
-    "IsPlayerLeaver" => sim_get!(|h| h.gameplay.mythic_plus_leaver),
+    "IsPlayerLeaver" => sim_get!(gameplay.mythic_plus_leaver),
 }
 
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_neighborhood_initiative.rs, GPL-3.0-only).
@@ -53,7 +53,7 @@ fn get_task_reward_scaling(state: &mut LuaState) -> LuaResult<u32> {
         .get(&id)
         .copied()
         .unwrap_or(1.0);
-    lua_values!(state, Val::Num((num_items * scale).floor()))
+    lua_values!(state, (num_items * scale).floor())
 }
 
 fn task_id(state: &LuaState) -> LuaResult<i32> {
@@ -103,28 +103,28 @@ c_ns_fns! { neighborhood_initiative, "C_NeighborhoodInitiative";
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_quest_hub.rs, GPL-3.0-only).
 
 fn is_quest_currently_related_to_hub(state: &mut LuaState) -> LuaResult<u32> {
-    use crate::bridge::FromStack;
-    let quest_id = i32::from_stack(state, 1)?;
-    let hub_area_poi_id = i32::from_stack(state, 2)?;
-    let related = sim(state)?
-        .gameplay
-        .quest_hub_related_quests
-        .get(&hub_area_poi_id)
-        .is_some_and(|quests| quests.contains(&quest_id));
-    lua_values!(state, Val::Bool(related))
+    lua_args!(state; quest_id: i32, hub_area_poi_id: i32);
+    lua_values!(
+        state,
+        sim(state)?
+            .gameplay
+            .quest_hub_related_quests
+            .get(&hub_area_poi_id)
+            .is_some_and(|quests| quests.contains(&quest_id))
+    )
 }
 
 fn is_area_poi_currently_related_to_hub(state: &mut LuaState) -> LuaResult<u32> {
-    use crate::bridge::FromStack;
-    let area_poi_id = i32::from_stack(state, 1)?;
-    let hub_area_poi_id = i32::from_stack(state, 2)?;
+    lua_args!(state; area_poi_id: i32, hub_area_poi_id: i32);
 
-    let related = sim(state)?
-        .gameplay
-        .quest_hub_related_area_pois
-        .get(&hub_area_poi_id)
-        .is_some_and(|pois| pois.contains(&area_poi_id));
-    lua_values!(state, Val::Bool(related))
+    lua_values!(
+        state,
+        sim(state)?
+            .gameplay
+            .quest_hub_related_area_pois
+            .get(&hub_area_poi_id)
+            .is_some_and(|pois| pois.contains(&area_poi_id))
+    )
 }
 
 fn get_dragonriding_races_for_area_poi(state: &mut LuaState) -> LuaResult<u32> {
@@ -172,5 +172,5 @@ c_ns_fns! { quest_hub, "C_QuestHub";
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_login.rs, GPL-3.0-only).
 
 c_ns_fns! { realm_list, "C_RealmList";
-    "ShouldShowRealmsAsCheatButton" => sim_get!(|h| h.gameplay.glue_login.realms_cheat_button_visible),
+    "ShouldShowRealmsAsCheatButton" => sim_get!(gameplay.glue_login.realms_cheat_button_visible),
 }

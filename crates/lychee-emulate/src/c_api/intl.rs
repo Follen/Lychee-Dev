@@ -23,8 +23,7 @@ fn locale(state: &mut LuaState) -> LuaResult<u32> {
     locale.into_stack(state)
 }
 fn format_number(state: &mut LuaState) -> LuaResult<u32> {
-    let value = f64::from_stack(state, 1)?;
-    let style = i32::from_stack(state, 2)?;
+    lua_args!(state; value: f64, style: i32);
     let result = {
         let s = sim(state)?;
         let locale = &s.profile.locale;
@@ -39,9 +38,7 @@ fn format_number(state: &mut LuaState) -> LuaResult<u32> {
         .into_stack(state)
 }
 fn compare(state: &mut LuaState) -> LuaResult<u32> {
-    let a = String::from_stack(state, 1)?;
-    let b = String::from_stack(state, 2)?;
-    let strength = i32::from_stack(state, 3)?;
+    lua_args!(state; a: String, b: String, strength: i32);
     if strength != 2 {
         return Err(runtime_error(
             "only default tertiary collation is available",

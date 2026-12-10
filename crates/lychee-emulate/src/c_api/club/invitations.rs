@@ -2,7 +2,7 @@
 //! Supplied incoming invitations, separate from outgoing invitations and membership.
 use super::build_member_info;
 use super::model::Member;
-use crate::lua_api::methods::{borrow_state, create_string, create_table, table_set};
+use crate::lua_api::methods::create_table;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 
@@ -30,7 +30,7 @@ pub struct SelfInvitation {
 /// The documented initialized-clubs query projects only supplied active-player rows.
 /// Initialization failure semantics and service refresh/events are not inferred.
 pub(super) fn get_invitations_for_self(state: &mut LuaState) -> LuaResult<u32> {
-    let invitations = borrow_state(state)?.gameplay.clubs.self_invitations.clone();
+    let invitations = super::clubs_state(state)?.self_invitations.clone();
     lua_values!(
         state,
         lua_array!(state, invitation in invitations.iter() => build_invitation(state, invitation)),
@@ -38,9 +38,7 @@ pub(super) fn get_invitations_for_self(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn build_invitation(state: &mut LuaState, invitation: &SelfInvitation) -> Val {
-    let row = lua_obj!(state, {
-        "invitationId" => create_string(state, &invitation.id),
-    });
+    let row = lua_obj!(state, { "invitationId" => &invitation.id });
     let club = build_invited_club(state, &invitation.club);
     lua_fields!(state, row, {
         "club" => club,
@@ -52,18 +50,12 @@ pub(super) fn build_invitation(state: &mut LuaState, invitation: &SelfInvitation
 
 pub(super) fn build_invited_club(state: &mut LuaState, club: &InvitedClub) -> Val {
     let table = create_table(state);
-    for (field, text) in [
-        ("clubId", &club.id),
-        ("name", &club.name),
-        ("description", &club.description),
-        ("broadcast", &club.broadcast),
-    ] {
-        let value = create_string(state, text);
-        table_set(state, table, field, value);
-    }
-    lua_fields!(state, table, {
-        "clubType" => Val::Num(club.club_type as f64),
-        "avatarId" => Val::Num(club.avatar_id as f64),
+    lua_fields!(state, table, table_set; {
+        "clubId" => &club.id,
+        "name" => &club.name,
+        "description" => &club.description,
+        "broadcast" => &club.broadcast,
     });
+    lua_fields!(state, table, { "clubType" => club.club_type, "avatarId" => club.avatar_id });
     table
 }

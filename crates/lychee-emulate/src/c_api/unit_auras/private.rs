@@ -152,8 +152,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             if !lychee_lua_vm::api::state_is_secure(s) {
                 return Ok(0);
             }
-            let unit = String::from_stack(s, 1)?;
-            let id = u32::from_stack(s, 2)?;
+            lua_args!(s; unit: String, id: u32);
             let record = borrow_state(s)?
                 .gameplay
                 .private_auras
@@ -227,7 +226,7 @@ fn add(state: &mut LuaState) -> LuaResult<u32> {
     };
     let payload = publish_record(state, id, &record)?;
     dispatch(state, ADDED_CALLBACK, payload)?;
-    lua_values!(state, Val::Num(id as f64))
+    lua_values!(state, id)
 }
 
 fn remove(state: &mut LuaState) -> LuaResult<u32> {
@@ -290,25 +289,20 @@ fn publish_record(state: &mut LuaState, id: u64, record: &AnchorRecord) -> LuaRe
     state.push(dto);
     let unit = create_string(state, &record.unit_token);
     lua_fields!(state, dto, {
-        "anchorID" => Val::Num(id as f64),
+        "anchorID" => id,
         "unitToken" => unit,
-        "auraIndex" => Val::Num(record.aura_index),
+        "auraIndex" => record.aura_index,
         "parent" => parent,
     });
-    for (name, value) in [
-        ("showCooldownFrame", record.show_cooldown_frame),
-        ("showCooldownEdge", record.show_cooldown_edge),
-        ("showCountdownNumbers", record.show_countdown_numbers),
-        ("showDispelIcon", record.show_dispel_icon),
-        ("isContainer", record.is_container),
-    ] {
-        table_set(state, dto, name, Val::Bool(value));
-    }
+    lua_fields!(state, dto, table_set; {
+        "showCooldownFrame" => record.show_cooldown_frame,
+        "showCooldownEdge" => record.show_cooldown_edge,
+        "showCountdownNumbers" => record.show_countdown_numbers,
+        "showDispelIcon" => record.show_dispel_icon,
+        "isContainer" => record.is_container,
+    });
     if let Some(icon) = &record.icon {
-        lua_fields!(state, dto, {
-            "iconWidth" => Val::Num(icon.width),
-            "iconHeight" => Val::Num(icon.height),
-        });
+        lua_fields!(state, dto, { "iconWidth" => icon.width, "iconHeight" => icon.height });
         if let Some(scale) = icon.border_scale {
             table_set(state, dto, "borderScale", Val::Num(scale));
         }

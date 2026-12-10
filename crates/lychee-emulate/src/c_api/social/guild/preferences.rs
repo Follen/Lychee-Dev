@@ -12,21 +12,16 @@ pub struct PreferredPlay {
     // Enum values are not published in the pinned docs; only the host supplies this.
     pub status: Option<u32>,
 }
-pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    if !borrow_state(s)?.profile.source_family.is_mainline_family() {
-        return Ok(());
-    }
-    c_ns!(s, "C_GuildInfo", {
-        "GetPreferredPlaySettings" => read,
-        "RequestPreferredPlaySettings" => request,
-        "SetPreferredPlaySettings" => update,
-        "GetPreferredPlaySettingsFeatures" => sim_get!(|host| {
-            (
-                host.gameplay.guild.locale_changes,
-                host.gameplay.guild.datacenter_changes,
-            )
-        }),
-    })
+c_ns_fns! { install, "C_GuildInfo", when |family| family.is_mainline_family();
+    "GetPreferredPlaySettings" => read,
+    "RequestPreferredPlaySettings" => request,
+    "SetPreferredPlaySettings" => update,
+    "GetPreferredPlaySettingsFeatures" => sim_get!(|host| {
+        (
+            host.gameplay.guild.locale_changes,
+            host.gameplay.guild.datacenter_changes,
+        )
+    }),
 }
 fn read(state: &mut LuaState) -> LuaResult<u32> {
     let input = borrow_state(state)?.gameplay.guild.preferences;
@@ -56,7 +51,7 @@ fn request(state: &mut LuaState) -> LuaResult<u32> {
     if started {
         publish(state, input)?;
     }
-    lua_values!(state, Val::Bool(started))
+    lua_values!(state, started)
 }
 
 fn can_change(sim: &SimState) -> bool {
@@ -115,7 +110,7 @@ fn update(state: &mut LuaState) -> LuaResult<u32> {
     if started {
         publish(state, input)?;
     }
-    lua_values!(state, Val::Bool(started))
+    lua_values!(state, started)
 }
 
 fn publish(state: &mut LuaState, input: PreferredPlay) -> LuaResult<()> {

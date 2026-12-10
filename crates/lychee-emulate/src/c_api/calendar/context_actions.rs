@@ -14,19 +14,15 @@ use super::{
     },
 };
 use crate::SimState;
-use crate::c_api::calendar::native as table_set_rust_fn_static;
 use crate::lua_api::methods::{borrow_state, borrow_state_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, runtime_error};
 
-pub(super) fn register(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "ContextMenuEventCopy", copy)?;
-    table_set_rust_fn_static(state, namespace, "ContextMenuEventPaste", paste)?;
-    table_set_rust_fn_static(state, namespace, "ContextMenuEventRemove", remove_context)?;
-    table_set_rust_fn_static(state, namespace, "RemoveEvent", remove_own_invite)
+calendar_api! {
+    "ContextMenuEventCopy" => copy,
+    "ContextMenuEventPaste" => paste,
+    "ContextMenuEventRemove" => remove_context,
+    "RemoveEvent" => remove_own_invite,
 }
 
 /// WM41-A evaluates edit permission twice; a second denial would clear the clipboard.
@@ -41,7 +37,7 @@ fn copy(state: &mut LuaState) -> LuaResult<u32> {
         None => Ok(0),
         Some(None) => report_invalid(state, "CALENDAR_ERROR_PERMISSIONS"),
         Some(Some(row)) => {
-            borrow_state_mut(state)?.gameplay.calendar.clipboard = Some(row);
+            super::calendar_state_mut(state)?.clipboard = Some(row);
             Ok(0)
         }
     }

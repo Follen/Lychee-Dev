@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/secure_transfer.rs, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::lua_api::methods::{call_function_state, create_string, table_set_static};
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
@@ -12,12 +13,7 @@ pub struct SecureTransferInputs {
 }
 
 pub(crate) fn should_show_trade_offer_warning(state: &mut LuaState) -> LuaResult<u32> {
-    let show_warning = sim(state)?.gameplay.show_trade_warning;
-    lua_values!(state, Val::Bool(show_warning))
-}
-fn get_trade_partner(state: &mut LuaState) -> LuaResult<u32> {
-    let partner = sim(state)?.gameplay.trade_partner.clone();
-    push_optional_string(state, partner)
+    lua_values!(state, sim(state)?.gameplay.show_trade_warning)
 }
 fn push_optional_string(state: &mut LuaState, value: Option<String>) -> LuaResult<u32> {
     lua_values!(
@@ -28,22 +24,6 @@ fn push_optional_string(state: &mut LuaState, value: Option<String>) -> LuaResul
         }
     )
 }
-fn get_housing_purchase_cost(state: &mut LuaState) -> LuaResult<u32> {
-    push_housing_input(state, "purchase cost", |input| input.housing_purchase_cost)
-}
-
-fn get_housing_purchase_quantity(state: &mut LuaState) -> LuaResult<u32> {
-    push_housing_input(state, "purchase quantity", |input| {
-        input.housing_purchase_quantity
-    })
-}
-
-fn get_housing_vc_purchase_product_id(state: &mut LuaState) -> LuaResult<u32> {
-    push_housing_input(state, "virtual-currency product ID", |input| {
-        input.housing_vc_purchase_product_id
-    })
-}
-
 fn push_housing_input(
     state: &mut LuaState,
     field: &str,
@@ -55,7 +35,7 @@ fn push_housing_input(
         .as_ref()
         .and_then(select)
         .ok_or_else(|| runtime_error(format!("secure transfer {field} is unavailable")))?;
-    lua_values!(state, Val::Num(value))
+    lua_values!(state, value)
 }
 
 fn complete_housing_vc_purchase(state: &mut LuaState) -> LuaResult<u32> {
@@ -198,20 +178,27 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "Cancel" => |state| call_host_global(state, "CancelTrade"),
         "CompleteHousingPurchase" => |state| call_catalog_shop(state, "ConfirmHousingPurchase"),
         "CompleteHousingVCPurchase" => complete_housing_vc_purchase,
-        "GetHousingPurchaseCost" => get_housing_purchase_cost,
-        "GetHousingPurchaseQuantity" => get_housing_purchase_quantity,
-        "GetHousingVCPurchaseProductID" => get_housing_vc_purchase_product_id,
-        "GetTradePartner" => get_trade_partner,
+        "GetHousingPurchaseCost" => |state| push_housing_input(state, "purchase cost", |input| input.housing_purchase_cost),
+        "GetHousingPurchaseQuantity" => |state| push_housing_input(state, "purchase quantity", |input| {
+            input.housing_purchase_quantity
+        }),
+        "GetHousingVCPurchaseProductID" => |state| push_housing_input(state, "virtual-currency product ID", |input| {
+            input.housing_vc_purchase_product_id
+        }),
+        "GetTradePartner" => |state| {
+            let partner = sim(state)?.gameplay.trade_partner.clone();
+            push_optional_string(state, partner)
+        },
         "SendMail" => |state| call_host_global(state, "SendMailFrame_SendMail"),
         "ShouldShowTradeOfferWarning" => should_show_trade_offer_warning,
     })?;
-    if sim(state)?.profile.source_family == crate::SourceFamily::Mainline {
+    if source_family(state)? == crate::SourceFamily::Mainline {
         c_ns!(state, "C_SecureTransfer", { "GetMailInfo" => get_mail_send_info })
     } else {
         c_ns!(state, "C_SecureTransfer", {
             "GetMailSendInfo" => get_mail_send_info,
             "GetMailReceiveInfo" => get_mail_receive_info,
-            "ShouldShowTradeRMTWarning" => sim_get!(|h| h.gameplay.show_trade_rmt_warning),
+            "ShouldShowTradeRMTWarning" => sim_get!(gameplay.show_trade_rmt_warning),
             "TakeMailMoney" => take_mail_money,
         })
     }

@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_achievement_info_relations and real/achievement_ui_access, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{
     SourceFamily,
     bridge::{FromStack, IntoStack},
@@ -82,7 +83,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             None => Ok(0),
         }
     })?;
-    if sim(s)?.profile.source_family == SourceFamily::Anniversary {
+    if source_family(s)? == SourceFamily::Anniversary {
         // The TBC achievement panel calls the legacy global. Its micro menu
         // implements the same refresh inside the stock UpdateMicroButtons.
         s.register_function("AchievementMicroButton_Update", |s| {
@@ -112,7 +113,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
         },
     })?;
-    if sim(s)?.profile.source_family == SourceFamily::Mainline {
+    if source_family(s)? == SourceFamily::Mainline {
         c_ns!(s, "C_AchievementInfo", {
             "IsGuildAchievement" => sim_get!(|h, id: i32| h.gameplay.achievements.guild.contains(&id)),
         })?;

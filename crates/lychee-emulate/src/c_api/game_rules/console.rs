@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_console and real/console_presentation, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{
     SimState,
     bridge::{FromStack, IntoStack},
@@ -27,7 +28,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     s.register_function("ConsoleGetColorFromType", color)?;
     s.register_function(
         "ConsoleGetFontHeight",
-        sim_get!(|h| h.gameplay.console.font_height),
+        sim_get!(gameplay.console.font_height),
     )?;
     s.register_function("ConsoleSetFontHeight", |s| {
         let h = f64::from_stack(s, 1)?;
@@ -42,7 +43,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         }
         Ok(0)
     })?;
-    if sim(s)?.profile.source_family.is_mainline_family() {
+    if source_family(s)?.is_mainline_family() {
         s.register_function("ConsoleExec", execute)?;
         s.register_function("ConsolePrintAllMatchingCommands", print_matching)?;
     }

@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_black_market.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
+use crate::c_api::source_family;
 use crate::lua_api::frame::event;
 use crate::lua_api::methods::create_string;
 use crate::lua_api::{sim, sim_mut};
@@ -64,7 +65,7 @@ fn request_items(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn item_place_bid(state: &mut LuaState) -> LuaResult<u32> {
-    let forever = sim(state)?.profile.source_family == crate::SourceFamily::Forever;
+    let forever = source_family(state)? == crate::SourceFamily::Forever;
     if !accepts_bid_requests(&sim(state)?.gameplay.black_market, forever) {
         return Ok(0);
     }
@@ -139,7 +140,7 @@ fn is_view_only(state: &mut LuaState) -> LuaResult<u32> {
         }
         market.view_only
     };
-    lua_values!(state, Val::Bool(view_only))
+    lua_values!(state, view_only)
 }
 
 fn get_num_items(state: &mut LuaState) -> LuaResult<u32> {
@@ -150,7 +151,7 @@ fn get_num_items(state: &mut LuaState) -> LuaResult<u32> {
         }
         market.items.len()
     };
-    lua_values!(state, Val::Num(item_count as f64))
+    lua_values!(state, item_count)
 }
 
 fn get_hot_item(state: &mut LuaState) -> LuaResult<u32> {

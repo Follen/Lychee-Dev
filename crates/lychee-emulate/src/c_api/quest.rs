@@ -1,3 +1,4 @@
+use crate::c_api::source_family;
 pub(crate) mod campaign;
 pub(crate) mod line;
 pub(crate) mod log;
@@ -14,7 +15,7 @@ use lychee_lua_vm::LuaResult;
 use lychee_lua_vm::vm::state::LuaState;
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_QuestLog", {
-        "GetMaxNumQuests" => sim_get!(|h| h.gameplay.quest_log.capacity.unwrap_or(25)),
+        "GetMaxNumQuests" => sim_get!(gameplay.quest_log.capacity.unwrap_or(25)),
     })?;
     c_ns!(state, "C_TaskQuest", {
         "GetQuestsOnMap" => |s| {
@@ -77,11 +78,11 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     )?;
     state.register_function(
         "GetNumQuestWatches",
-        sim_get!(|h| h.gameplay.quest_log.watches.len() as u32),
+        sim_get!(gameplay.quest_log.watches.len() as u32),
     )?;
     state.register_function(
         "GetNumAutoQuestPopUps",
-        sim_get!(|h| h.gameplay.quest_log.auto_popups.len() as u32),
+        sim_get!(gameplay.quest_log.auto_popups.len() as u32),
     )?;
     state.register_function("GetAutoQuestPopUp", |s| {
         let index = u32::from_stack(s, 1)?;
@@ -143,8 +144,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 .map(|(id, _)| *id)
         }),
         "GetPoiInfo" => |s| {
-            let map = u32::from_stack(s, 1)?;
-            let poi = u32::from_stack(s, 2)?;
+            lua_args!(s; map: u32, poi: u32);
             let v = sim(s)?
                 .gameplay
                 .quest_log
@@ -158,7 +158,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "GetAvailableQuests" => get_available_quests,
         "GetActiveQuests" => get_active_quests,
     })?;
-    if sim(state)?.profile.source_family.is_mainline_family() {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_QuestLog", {
             "GetQuestLogPortraitGiver" => portrait::get_portrait,
             "GetNumQuestLogEntries" => log::count,
@@ -177,9 +177,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                     .get(&kind)
                     .is_some_and(|ids| ids.contains(&id))
             }),
-            "GetCollectableSourceTrackingEnabled" => sim_get!(|h| {
-                h.gameplay.collectable_source_tracking_enabled
-            }),
+            "GetCollectableSourceTrackingEnabled" => sim_get!(gameplay.collectable_source_tracking_enabled),
         })?;
     }
     c_ns!(state, "C_QuestLog", { "RequestLoadQuestByID" => request_load_quest_by_id })?;

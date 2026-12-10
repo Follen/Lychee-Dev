@@ -50,7 +50,7 @@ pub fn register_c_string_util(state: &mut LuaState) -> LuaResult<()> {
 fn strip_loose_file_textures(state: &mut LuaState) -> LuaResult<u32> {
     let text = String::from_stack(state, 1)?;
     let stripped = hyperlinks::strip_loose_file_textures(&text);
-    lua_values!(state, create_string(state, &stripped))
+    lua_values!(state, &stripped)
 }
 
 pub fn c_string_util_escape_quoted_codes(state: &mut LuaState) -> LuaResult<u32> {
@@ -59,7 +59,7 @@ pub fn c_string_util_escape_quoted_codes(state: &mut LuaState) -> LuaResult<u32>
         lua_values!(state, Val::Nil)
     );
     let escaped = input.replace('|', "||");
-    lua_values!(state, create_string(state, &escaped))
+    lua_values!(state, &escaped)
 }
 
 pub fn c_string_util_escape_lua_format_string(state: &mut LuaState) -> LuaResult<u32> {
@@ -121,7 +121,7 @@ fn c_string_util_truncate_when_zero(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         format!("{integer:.0}")
     };
-    lua_values!(state, create_string(state, &text))
+    lua_values!(state, &text)
 }
 
 fn c_string_util_strip_hyperlinks(state: &mut LuaState) -> LuaResult<u32> {
@@ -140,7 +140,7 @@ fn c_string_util_strip_hyperlinks(state: &mut LuaState) -> LuaResult<u32> {
         maintain_textures: enabled(6),
     };
     let stripped = hyperlinks::strip_hyperlinks(&text, &options);
-    lua_values!(state, create_string(state, &stripped))
+    lua_values!(state, &stripped)
 }
 
 fn truncate_ascii_space_runs(input: &[u8], max_spaces: usize) -> Vec<u8> {
@@ -182,7 +182,7 @@ fn format_integer(state: &mut LuaState, round: fn(f64) -> f64) -> LuaResult<u32>
     } else {
         format!("{rounded:.0}")
     };
-    lua_values!(state, create_string(state, &text))
+    lua_values!(state, &text)
 }
 
 fn transform_string_bytes(state: &mut LuaState, transform: fn(&[u8]) -> Vec<u8>) -> LuaResult<u32> {

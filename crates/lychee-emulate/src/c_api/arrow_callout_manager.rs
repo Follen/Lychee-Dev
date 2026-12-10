@@ -38,7 +38,7 @@ fn show_callout(state: &mut LuaState) -> LuaResult<u32> {
         .active
         .insert(callout_id, info);
     event(state, "SHOW_ARROW_CALLOUT", &[payload])?;
-    lua_values!(state, Val::Bool(true))
+    lua_values!(state, true)
 }
 
 fn hide_callout(state: &mut LuaState) -> LuaResult<u32> {
@@ -85,7 +85,7 @@ fn is_callout_active(state: &mut LuaState) -> LuaResult<u32> {
             .contains_key(&id),
         None => false,
     };
-    lua_values!(state, Val::Bool(active))
+    lua_values!(state, active)
 }
 
 fn is_callout_acknowledged(state: &mut LuaState) -> LuaResult<u32> {
@@ -100,7 +100,7 @@ fn is_callout_acknowledged(state: &mut LuaState) -> LuaResult<u32> {
         }
         None => false,
     };
-    lua_values!(state, Val::Bool(acknowledged))
+    lua_values!(state, acknowledged)
 }
 
 fn sync_acknowledged_from_cvar(state: &mut LuaState) -> LuaResult<()> {

@@ -19,18 +19,18 @@ pub(super) fn get_loot_info_by_index(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn instance_has_loot(state: &mut LuaState) -> LuaResult<u32> {
-    let instance_id = borrow_state(state)?.gameplay.encounters.current_instance;
+    let instance_id = super::journal_state(state)?.current_instance;
     let data = catalog(state)?;
-    let has_loot = data
-        .encounters_for_instance(instance_id)
-        .iter()
-        .any(|e| !data.loot_for_encounter(e.id).is_empty());
-    lua_values!(state, Val::Bool(has_loot))
+    lua_values!(
+        state,
+        data.encounters_for_instance(instance_id)
+            .iter()
+            .any(|e| !data.loot_for_encounter(e.id).is_empty())
+    )
 }
 
 pub(super) fn ej_get_num_loot(state: &mut LuaState) -> LuaResult<u32> {
-    let count = selected_loot(state)?.len();
-    lua_values!(state, Val::Num(count as f64))
+    lua_values!(state, selected_loot(state)?.len())
 }
 
 pub(super) fn ej_get_loot_info_by_index_global(state: &mut LuaState) -> LuaResult<u32> {
@@ -39,25 +39,18 @@ pub(super) fn ej_get_loot_info_by_index_global(state: &mut LuaState) -> LuaResul
 
 pub(super) fn ej_get_loot_filter(state: &mut LuaState) -> LuaResult<u32> {
     let (class_filter, spec_filter) = {
-        let sim = borrow_state(state)?;
-        (
-            sim.gameplay.encounters.class_filter,
-            sim.gameplay.encounters.spec_filter,
-        )
+        let encounters = super::journal_state(state)?;
+        (encounters.class_filter, encounters.spec_filter)
     };
-    lua_values!(
-        state,
-        Val::Num(class_filter as f64),
-        Val::Num(spec_filter as f64)
-    )
+    lua_values!(state, class_filter, spec_filter)
 }
 
 pub(super) fn ej_set_loot_filter(state: &mut LuaState) -> LuaResult<u32> {
     let class_filter = loot_filter_arg_or_zero(state, 1);
     let spec_filter = loot_filter_arg_or_zero(state, 2);
-    let mut sim = borrow_state_mut(state)?;
-    sim.gameplay.encounters.class_filter = class_filter;
-    sim.gameplay.encounters.spec_filter = spec_filter;
+    let mut encounters = super::journal_state_mut(state)?;
+    encounters.class_filter = class_filter;
+    encounters.spec_filter = spec_filter;
     Ok(0)
 }
 
@@ -72,9 +65,9 @@ fn loot_filter_arg_or_zero(state: &LuaState, index: i32) -> u32 {
 }
 
 pub(super) fn ej_reset_loot_filter(state: &mut LuaState) -> LuaResult<u32> {
-    let mut sim = borrow_state_mut(state)?;
-    sim.gameplay.encounters.class_filter = 0;
-    sim.gameplay.encounters.spec_filter = 0;
+    let mut encounters = super::journal_state_mut(state)?;
+    encounters.class_filter = 0;
+    encounters.spec_filter = 0;
     Ok(0)
 }
 
@@ -100,24 +93,24 @@ pub(super) fn ej_get_inv_type_sort_order(state: &mut LuaState) -> LuaResult<u32>
         15 | 23 | 25 | 28 => 17,      // ranged/holdable/relic
         _ => 99,
     };
-    lua_values!(state, Val::Num(order as f64))
+    lua_values!(state, order)
 }
 
 pub(super) fn ej_get_num_encounters_for_loot_by_index(state: &mut LuaState) -> LuaResult<u32> {
-    lua_values!(state, Val::Num(1.0))
+    lua_values!(state, 1.0)
 }
 
 pub(super) fn ej_is_loot_list_out_of_date(state: &mut LuaState) -> LuaResult<u32> {
-    lua_values!(state, Val::Bool(false))
+    lua_values!(state, false)
 }
 
 fn publish_loot_display_flags(state: &mut LuaState, table: Val) {
     lua_fields!(state, table, {
-        "displayAsPerPlayerLoot" => Val::Bool(false),
-        "displayAsExtremelyRare" => Val::Bool(false),
-        "displayAsVeryRare" => Val::Bool(false),
-        "handError" => Val::Bool(false),
-        "weaponTypeError" => Val::Bool(false),
+        "displayAsPerPlayerLoot" => false,
+        "displayAsExtremelyRare" => false,
+        "displayAsVeryRare" => false,
+        "handError" => false,
+        "weaponTypeError" => false,
         "displaySeasonID" => Val::Nil,
     });
 }

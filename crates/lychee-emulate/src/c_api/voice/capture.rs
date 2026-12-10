@@ -19,8 +19,7 @@ fn activate(state: &mut LuaState) -> LuaResult<u32> {
 
 fn activate_channel(state: &mut LuaState, channel: i32) -> LuaResult<()> {
     let previous = {
-        let mut sim = borrow_state_mut(state)?;
-        let voice = &mut sim.gameplay.voice;
+        let voice = &mut *super::voice_state_mut(state)?;
         if voice.active_channel_id == Some(channel)
             || !voice.channels.iter().any(|row| row.channel_id == channel)
         {
@@ -45,7 +44,7 @@ fn activate_channel(state: &mut LuaState, channel: i32) -> LuaResult<()> {
 
 fn deactivate(state: &mut LuaState) -> LuaResult<u32> {
     let channel = i32::from_stack(state, 1)?;
-    if borrow_state(state)?.gameplay.voice.active_channel_id == Some(channel) {
+    if super::voice_state(state)?.active_channel_id == Some(channel) {
         clear_active_channel(state)?;
     }
     Ok(0)
@@ -53,9 +52,9 @@ fn deactivate(state: &mut LuaState) -> LuaResult<u32> {
 
 fn clear_active_channel(state: &mut LuaState) -> LuaResult<()> {
     let old = {
-        let mut sim = borrow_state_mut(state)?;
-        sim.gameplay.voice.using = false;
-        sim.gameplay.voice.active_channel_id.take()
+        let mut voice = super::voice_state_mut(state)?;
+        voice.using = false;
+        voice.active_channel_id.take()
     };
     if let Some(channel) = old {
         dispatch_event_now(
@@ -70,9 +69,7 @@ fn clear_active_channel(state: &mut LuaState) -> LuaResult<()> {
 fn join_by_type(state: &mut LuaState) -> LuaResult<u32> {
     let kind = i32::from_stack(state, 1)?;
     let activate = Option::<bool>::from_stack(state, 2)?.unwrap_or(false);
-    let channel = borrow_state(state)?
-        .gameplay
-        .voice
+    let channel = super::voice_state(state)?
         .channels
         .iter()
         .find(|row| row.channel_type == kind)
@@ -82,9 +79,7 @@ fn join_by_type(state: &mut LuaState) -> LuaResult<u32> {
             activate_channel(state, channel)?;
         }
     } else {
-        borrow_state_mut(state)?
-            .gameplay
-            .voice
+        super::voice_state_mut(state)?
             .login
             .pending_channel_joins
             .insert((kind, None, None));
@@ -95,8 +90,7 @@ fn join_by_type(state: &mut LuaState) -> LuaResult<u32> {
 fn login(state: &mut LuaState) -> LuaResult<u32> {
     let _channel_type = Option::<i32>::from_stack(state, 1)?;
     let status = {
-        let mut sim = borrow_state_mut(state)?;
-        let voice = &mut sim.gameplay.voice;
+        let voice = &mut *super::voice_state_mut(state)?;
         if !voice.enabled {
             DISABLED
         } else if voice.login.logged_in {
@@ -106,14 +100,12 @@ fn login(state: &mut LuaState) -> LuaResult<u32> {
             OPERATION_PENDING
         }
     };
-    lua_values!(state, Val::Num(status))
+    lua_values!(state, status)
 }
 
 fn begin_capture(state: &mut LuaState) -> LuaResult<u32> {
     let listens = bool::from_stack(state, 1)?;
-    let previous = borrow_state_mut(state)?
-        .gameplay
-        .voice
+    let previous = super::voice_state_mut(state)?
         .session
         .capture_listens_to_local_user
         .replace(listens);
@@ -125,9 +117,7 @@ fn begin_capture(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn end_capture(state: &mut LuaState) -> LuaResult<u32> {
-    let previous = borrow_state_mut(state)?
-        .gameplay
-        .voice
+    let previous = super::voice_state_mut(state)?
         .session
         .capture_listens_to_local_user
         .take();
@@ -137,24 +127,15 @@ fn end_capture(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    if !borrow_state(state)?
-        .profile
-        .source_family
-        .is_mainline_family()
-    {
-        return Ok(());
-    }
-    c_ns!(state, "C_VoiceChat", {
-        "DeactivateChannel" => deactivate,
-        "RequestJoinChannelByChannelType" => join_by_type,
-        "Login" => login,
-        "ShouldDiscoverChannels" => sim_get!(|h| h.gameplay.voice.session.discovery_pending),
-        "MarkChannelsDiscovered" => sim_set!(|h| h.gameplay.voice.session.discovery_pending = false),
-        "IsSilenced" => sim_get!(|h| h.gameplay.voice.session.silenced),
-        "IsParentalMuted" => sim_get!(|h| h.gameplay.voice.session.parental_muted),
-        "ActivateChannel" => activate,
-        "BeginLocalCapture" => begin_capture,
-        "EndLocalCapture" => end_capture,
-    })
+c_ns_fns! { install, "C_VoiceChat", when |family| family.is_mainline_family();
+    "DeactivateChannel" => deactivate,
+    "RequestJoinChannelByChannelType" => join_by_type,
+    "Login" => login,
+    "ShouldDiscoverChannels" => sim_get!(gameplay.voice.session.discovery_pending),
+    "MarkChannelsDiscovered" => sim_set!(|h| h.gameplay.voice.session.discovery_pending = false),
+    "IsSilenced" => sim_get!(gameplay.voice.session.silenced),
+    "IsParentalMuted" => sim_get!(gameplay.voice.session.parental_muted),
+    "ActivateChannel" => activate,
+    "BeginLocalCapture" => begin_capture,
+    "EndLocalCapture" => end_capture,
 }

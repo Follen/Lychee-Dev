@@ -33,8 +33,7 @@ c_ns_fns! { install, "C_CombatAudioAlert";
             .unwrap_or_default()
     }),
     "SetThrottle" => |s| {
-        let id = i32::from_stack(s, 1)?;
-        let value = f64::from_stack(s, 2)?;
+        lua_args!(s; id: i32, value: f64);
         sim_mut(s)?
             .gameplay
             .combat_audio
@@ -51,8 +50,7 @@ c_ns_fns! { install, "C_CombatAudioAlert";
         h.gameplay.combat_audio.spec_settings.get(&key).copied().unwrap_or_default()
     }),
     "SetSpecSetting" => |s| {
-        let setting = i32::from_stack(s, 1)?;
-        let value = f64::from_stack(s, 2)?;
+        lua_args!(s; setting: i32, value: f64);
         let mut h = sim_mut(s)?;
         let key = (h.gameplay.talents.active_spec, setting);
         h.gameplay.combat_audio.spec_settings.insert(key, value);
@@ -60,8 +58,7 @@ c_ns_fns! { install, "C_CombatAudioAlert";
         true.into_stack(s)
     },
     "SpeakText" => |s| {
-        let text = String::from_stack(s, 1)?;
-        let category = i32::from_stack(s, 2)?;
+        lua_args!(s; text: String, category: i32);
         let overlap = Option::<bool>::from_stack(s, 3)?.unwrap_or(true);
         let mut h = sim_mut(s)?;
         let audio = &mut h.gameplay.combat_audio;
@@ -104,8 +101,8 @@ c_ns_fns! { install, "C_CombatAudioAlert";
         drop(h);
         removed.into_stack(s)
     },
-    "GetSpeakerSpeed" => sim_get!(|h| h.gameplay.combat_audio.speed),
-    "SetSpeakerSpeed" => sim_set!(|h, speed: f64| h.gameplay.combat_audio.speed = speed),
+    "GetSpeakerSpeed" => sim_get!(gameplay.combat_audio.speed),
+    "SetSpeakerSpeed" => sim_set!(f64 => gameplay.combat_audio.speed),
     "GetFormatSetting" => |s| {
         let key = (i32::from_stack(s, 1)?, i32::from_stack(s, 2)?);
         let v = sim(s)?

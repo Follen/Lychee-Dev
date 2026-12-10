@@ -1,22 +1,13 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_calendar/editable_title.rs, GPL-3.0-only).
 //! Local title edits on the supplied editable Calendar event.
-use super::editable_access::can_edit;
+use super::editable_access::editable_event;
 use crate::bridge::stack_val;
-use crate::c_api::calendar::native as table_set_rust_fn_static;
-use crate::lua_api::methods::{borrow_state, borrow_state_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
 
-pub(super) fn register(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "EventSetTitle", |state| {
-        set_text(state, true)
-    })?;
-    table_set_rust_fn_static(state, namespace, "EventSetDescription", |state| {
-        set_text(state, false)
-    })
+calendar_api! {
+    "EventSetTitle" => |state| set_text(state, true),
+    "EventSetDescription" => |state| set_text(state, false),
 }
 
 fn set_text(state: &mut LuaState, title: bool) -> LuaResult<u32> {
@@ -39,19 +30,7 @@ fn set_text(state: &mut LuaState, title: bool) -> LuaResult<u32> {
         .next()
         .unwrap_or_default()
         .to_vec();
-    let allowed = {
-        let host = borrow_state(state)?;
-        can_edit(&host)
-    };
-    if allowed {
-        let mut host = borrow_state_mut(state)?;
-        let event = host
-            .gameplay
-            .calendar
-            .context_policy
-            .editable
-            .as_mut()
-            .expect("editable event checked above");
+    if let Some(mut event) = editable_event(state)? {
         let field = if title {
             &mut event.title
         } else {

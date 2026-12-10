@@ -3,26 +3,16 @@ use crate::{
     bridge::FromStack,
     lua_api::{sim, sim_mut},
 };
-use lychee_lua_vm::Val;
 use lychee_lua_vm::{LuaResult, vm::state::LuaState};
 use std::collections::{BTreeMap, BTreeSet};
-#[derive(Debug, Clone)]
-pub struct Filters {
-    collected: bool,
-    pub(super) search: String,
-    uncollected: bool,
-    blocked_sources: BTreeSet<i32>,
-    pub item_sources: BTreeMap<u32, i32>,
-}
-impl Default for Filters {
-    fn default() -> Self {
-        Self {
-            collected: true,
-            search: String::new(),
-            uncollected: true,
-            blocked_sources: BTreeSet::new(),
-            item_sources: BTreeMap::new(),
-        }
+model_defaults! {
+    #[derive(Debug, Clone)]
+    pub struct Filters {
+        collected: bool = true,
+        pub(super) search: String,
+        uncollected: bool = true,
+        blocked_sources: BTreeSet<i32>,
+        pub item_sources: BTreeMap<u32, i32>,
     }
 }
 impl Filters {
@@ -53,11 +43,7 @@ impl Filters {
     }
 }
 fn query(state: &mut LuaState, read: impl FnOnce(&Filters) -> bool) -> LuaResult<u32> {
-    let result = read(&sim(state)?.gameplay.heirloom_filters);
-    lua_values!(state, Val::Bool(result))
-}
-fn is_default(state: &mut LuaState) -> LuaResult<u32> {
-    query(state, |f| f.all_collections() && f.all_sources())
+    lua_values!(state, read(&sim(state)?.gameplay.heirloom_filters))
 }
 fn set_all_collection(state: &mut LuaState) -> LuaResult<u32> {
     let enabled = bool::from_stack(state, 1)?;
@@ -74,18 +60,14 @@ fn set_defaults(state: &mut LuaState) -> LuaResult<u32> {
     filters.blocked_sources.clear();
     Ok(0)
 }
-fn is_source_valid(state: &mut LuaState) -> LuaResult<u32> {
-    let source = i32::from_stack(state, 1)?;
-    query(state, |f| f.item_sources.values().any(|id| *id == source))
-}
 c_ns_fns! { install, "C_HeirloomInfo";
     "AreAllCollectionFiltersChecked" => |state| query(state, Filters::all_collections),
     "AreAllSourceFiltersChecked" => |state| query(state, Filters::all_sources),
-    "IsUsingDefaultFilters" => is_default,
+    "IsUsingDefaultFilters" => |state| query(state, |f| f.all_collections() && f.all_sources()),
     "SetAllCollectionFilters" => set_all_collection,
     "SetAllSourceFilters" => sim_set!(|h, enabled: bool| h.gameplay.heirloom_filters.set_sources(enabled)),
     "SetDefaultFilters" => set_defaults,
-    "IsHeirloomSourceValid" => is_source_valid,
+    "IsHeirloomSourceValid" => lua_call!(|state, source: i32| query(state, |f| f.item_sources.values().any(|id| *id == source))),
 }
 
 pub(super) fn get_collected(state: &mut LuaState) -> LuaResult<u32> {
@@ -109,8 +91,7 @@ pub(super) fn get_source(state: &mut LuaState) -> LuaResult<u32> {
     query(state, |f| !f.blocked_sources.contains(&source))
 }
 pub(super) fn set_source(state: &mut LuaState) -> LuaResult<u32> {
-    let source = i32::from_stack(state, 1)?;
-    let enabled = bool::from_stack(state, 2)?;
+    lua_args!(state; source: i32, enabled: bool);
     let mut host = sim_mut(state)?;
     let filters = &mut host.gameplay.heirloom_filters;
     if !filters.item_sources.values().any(|id| *id == source) {

@@ -41,10 +41,8 @@ pub struct Battleground {
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     s.register_function("GetWorldPVPQueueStatus", |s| {
         let i = u32::from_stack(s, 1)?;
-        let h = sim(s)?;
-        let q = h
-            .gameplay
-            .group_finder
+        let group_finder = super::finder_state(s)?;
+        let q = group_finder
             .world_queues
             .get(&i)
             .cloned()
@@ -52,23 +50,23 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
                 status: "none".into(),
                 ..Default::default()
             });
-        drop(h);
+        drop(group_finder);
         (q.status, q.map_name, q.id, q.expires).into_stack(s)?;
         (q.average_wait, q.queued_time, q.suspended).into_stack(s)?;
         Ok(7)
     })?;
     s.register_function(
         "GetNumBattlegroundTypes",
-        sim_get!(|h| h.gameplay.group_finder.battleground_types.len() as u32),
+        sim_get!(gameplay.group_finder.battleground_types.len() as u32),
     )?;
     s.register_function("GetBattlegroundInfo", |s| {
         let i = u32::from_stack(s, 1)?;
-        let h = sim(s)?;
+        let group_finder = super::finder_state(s)?;
         let r = i
             .checked_sub(1)
-            .and_then(|i| h.gameplay.group_finder.battleground_types.get(i as usize))
+            .and_then(|i| group_finder.battleground_types.get(i as usize))
             .cloned();
-        drop(h);
+        drop(group_finder);
         let Some(r) = r else { return Ok(0) };
         (r.name, r.can_enter, r.holiday, r.random).into_stack(s)?;
         (r.id, r.description, r.map, r.players).into_stack(s)?;
@@ -87,7 +85,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     )?;
     s.register_function(
         "GetNumBattlefieldFlagPositions",
-        sim_get!(|h| h.gameplay.group_finder.battlefield_flags.len() as u32),
+        sim_get!(gameplay.group_finder.battlefield_flags.len() as u32),
     )?;
     s.register_function("GetBattlefieldFlagPosition", |s| {
         let i = u32::from_stack(s, 1)?;
@@ -116,9 +114,9 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     )?;
     s.register_function("GetBattlefieldStatus", |s| {
         let index = u32::from_stack(s, 1)?;
-        let h = sim(s)?;
-        let row = h.gameplay.group_finder.battlefields.get(&index).cloned();
-        drop(h);
+        let group_finder = super::finder_state(s)?;
+        let row = group_finder.battlefields.get(&index).cloned();
+        drop(group_finder);
         let r = row.unwrap_or_else(|| Battlefield {
             status: "none".into(),
             eligible: true,
@@ -150,7 +148,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     )?;
     s.register_function(
         "GetNumBattlegroundEntries",
-        sim_get!(|h| h.gameplay.group_finder.battlefields.len() as u32),
+        sim_get!(gameplay.group_finder.battlefields.len() as u32),
     )?;
     s.register_function(
         "GetLFGRoles",
@@ -206,9 +204,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
                 &s.gc.string_arena,
             );
         }
-        let ids: Vec<u32> = sim(s)?
-            .gameplay
-            .group_finder
+        let ids: Vec<u32> = super::finder_state(s)?
             .queues
             .iter()
             .filter_map(|(&(c, id), q)| (c == cat && q.queued).then_some(id).flatten())
@@ -225,9 +221,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             g.active_listing.is_some() && g.censored_active_entry
         }),
         "GetApplications" => |s| {
-            let ids: Vec<_> = sim(s)?
-                .gameplay
-                .group_finder
+            let ids: Vec<_> = super::finder_state(s)?
                 .applications
                 .keys()
                 .copied()
@@ -236,32 +230,26 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         },
         "GetAvailableCategories" => |s| {
             let filters = Option::<u32>::from_stack(s, 1)?.unwrap_or_default();
-            let h = sim(s)?;
-            let ids: Vec<_> = h
-                .gameplay
-                .group_finder
+            let group_finder = super::finder_state(s)?;
+            let ids: Vec<_> = group_finder
                 .available_categories
                 .iter()
                 .filter(|(_, flags)| filters == 0 || **flags & filters != 0)
                 .map(|(id, _)| *id)
                 .collect();
-            drop(h);
+            drop(group_finder);
             json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
         },
         "IsPlayerAuthenticatedForLFG" => |s| {
             let cat = Option::<u32>::from_stack(s, 1)?.unwrap_or_default();
-            let allowed = sim(s)?
-                .gameplay
-                .group_finder
+            let allowed = super::finder_state(s)?
                 .authenticated_categories
                 .contains(&cat);
             allowed.into_stack(s)
         },
-        "HasActiveEntryInfo" => sim_get!(|h| h.gameplay.group_finder.active_listing.is_some()),
+        "HasActiveEntryInfo" => sim_get!(gameplay.group_finder.active_listing.is_some()),
         "GetActiveEntryInfo" => |s| {
-            let v = sim(s)?
-                .gameplay
-                .group_finder
+            let v = super::finder_state(s)?
                 .active_listing
                 .clone()
                 .unwrap_or_default();
@@ -272,8 +260,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
 fn choice_table<const KIND: u8>(s: &mut LuaState) -> LuaResult<u32> {
     use crate::lua_api::methods::{create_table, table_set_num};
     use lychee_lua_vm::Val;
-    let h = sim(s)?;
-    let g = &h.gameplay.group_finder;
+    let g = super::finder_state(s)?;
     let rows: Vec<_> = match KIND {
         0 => g
             .collapsed_dungeons
@@ -291,7 +278,7 @@ fn choice_table<const KIND: u8>(s: &mut LuaState) -> LuaResult<u32> {
             .map(|(&i, &v)| (i, Val::Num(v.into())))
             .collect(),
     };
-    drop(h);
+    drop(g);
     let Val::Table(t) = create_table(s) else {
         unreachable!()
     };

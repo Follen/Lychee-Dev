@@ -71,52 +71,34 @@ fn by_index(state: &mut LuaState) -> LuaResult<u32> {
     push_row(state, row)
 }
 
-fn by_id(state: &mut LuaState) -> LuaResult<u32> {
-    let id = i32::from_stack(state, 1)?;
-    let row = skill_rows(&*borrow_state(state)?)
-        .iter()
-        .find(|row| row.id == id)
-        .cloned();
-    push_row(state, row)
-}
-
 fn push_row(state: &mut LuaState, row: Option<SkillLine>) -> LuaResult<u32> {
     let row = some_or_return!(row, lua_values!(state, Val::Nil));
     let table = create_table(state);
-    for (key, value) in [
-        ("name", row.name.as_str()),
-        ("description", row.description.as_str()),
-    ] {
-        let text = create_string(state, value);
-        table_set_static(state, table, key, text);
-    }
-    for (key, value) in [
-        ("isHeader", row.header),
-        ("isCollapsed", row.collapsed),
-        ("isAbandonable", row.abandonable),
-    ] {
-        table_set_static(state, table, key, Val::Bool(value));
-    }
+    lua_fields!(state, table, {
+        "name" => row.name.as_str(),
+        "description" => row.description.as_str(),
+        "isHeader" => row.header,
+        "isCollapsed" => row.collapsed,
+        "isAbandonable" => row.abandonable,
+    });
     set_numbers(state, table, &row);
     lua_values!(state, table)
 }
 
 fn set_numbers(state: &mut LuaState, table: Val, row: &SkillLine) {
-    for (key, value) in [
-        ("skillID", row.id),
-        ("rank", row.rank),
-        ("tempPoints", row.temp_points),
-        ("modifier", row.modifier),
-        ("maxRank", row.max_rank),
-        ("stepCost", row.step_cost),
-        ("rankCost", row.rank_cost),
-        ("minLevel", row.min_level),
-        ("costType", row.cost_type),
-        ("parentSkillLineID", row.parent_id),
-        ("skillLineCategoryID", row.category_id),
-    ] {
-        table_set_static(state, table, key, Val::Num(f64::from(value)));
-    }
+    lua_fields!(state, table, {
+        "skillID" => row.id,
+        "rank" => row.rank,
+        "tempPoints" => row.temp_points,
+        "modifier" => row.modifier,
+        "maxRank" => row.max_rank,
+        "stepCost" => row.step_cost,
+        "rankCost" => row.rank_cost,
+        "minLevel" => row.min_level,
+        "costType" => row.cost_type,
+        "parentSkillLineID" => row.parent_id,
+        "skillLineCategoryID" => row.category_id,
+    });
 }
 
 fn set_collapsed(state: &mut LuaState, collapsed: bool) -> LuaResult<u32> {
@@ -167,7 +149,13 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             index.map_or(0, |i| i + 1) as f64
         }),
         "GetSkillLineInfo" => by_index,
-        "GetSkillLineInfoByID" => by_id,
+        "GetSkillLineInfoByID" => lua_call!(|state, id: i32| {
+            let row = skill_rows(&*borrow_state(state)?)
+                .iter()
+                .find(|row| row.id == id)
+                .cloned();
+            push_row(state, row)
+        }),
         "SetSelectedSkill" => select,
     })
 }

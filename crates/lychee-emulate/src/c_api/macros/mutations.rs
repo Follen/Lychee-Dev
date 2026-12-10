@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (lua_api/globals/real/macro_mutations.rs, GPL-3.0-only).
 use super::*;
+use crate::c_api::source_family;
 use crate::{
     bridge::FromStack, c_api::spell::action_bar::Action, lua_api::globals::cursor::Cursor,
 };
@@ -40,7 +41,7 @@ pub(crate) fn edit_macro(state: &mut LuaState) -> LuaResult<u32> {
     let new_body = stack_string(state, 4);
     update_macro_record(state, slot, new_name, new_icon, new_body)?;
     notify_macro_action_slots(state, (slot + 1) as u32)?;
-    lua_values!(state, Val::Num((slot + 1) as f64))
+    lua_values!(state, (slot + 1) as f64)
 }
 
 fn update_macro_record(
@@ -102,7 +103,7 @@ pub(crate) fn get_macro_index_by_name(state: &mut LuaState) -> LuaResult<u32> {
             .position(|entry| !entry.name.is_empty() && entry.name == name)
             .map_or(0, |slot| slot + 1)
     };
-    lua_values!(state, Val::Num(index as f64))
+    lua_values!(state, index)
 }
 
 // INFERRED R88h121: the original icon picker supplies a file data ID or path.
@@ -140,7 +141,7 @@ pub(crate) fn create_macro(state: &mut LuaState) -> LuaResult<u32> {
         sim.gameplay.macros[slot] = MacroInfo { name, icon, body };
         slot + 1
     };
-    lua_values!(state, Val::Num(id as f64))
+    lua_values!(state, id)
 }
 
 /// Compact the affected tab and preserve references to surviving macros.
@@ -175,7 +176,7 @@ pub(crate) fn delete_macro(state: &mut LuaState) -> LuaResult<u32> {
 
 fn notify_macro_deleted(state: &mut LuaState, cleared: &mut [u32]) -> LuaResult<()> {
     // VERIFIED R88h220: Retail emits individual slot changes, then UPDATE_MACROS.
-    if borrow_state(state)?.profile.source_family == crate::SourceFamily::Mainline {
+    if source_family(state)? == crate::SourceFamily::Mainline {
         dispatch_macro_slot_changes(state, cleared)?;
         crate::lua_api::frame::event(state, "UPDATE_MACROS", &[])?;
     }
@@ -220,12 +221,12 @@ fn remap_macro_references(sim: &mut crate::lua_api::SimState, deleted: u32, end:
 }
 
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    for (name, f) in [
-        ("CreateMacro", create_macro as RustFn),
-        ("EditMacro", edit_macro),
-        ("DeleteMacro", delete_macro),
-        ("GetMacroIndexByName", get_macro_index_by_name),
-    ] {
+    for &(name, f) in c_methods! {
+        "CreateMacro" => create_macro,
+        "EditMacro" => edit_macro,
+        "DeleteMacro" => delete_macro,
+        "GetMacroIndexByName" => get_macro_index_by_name,
+    } {
         s.register_function(name, f)?;
     }
     Ok(())

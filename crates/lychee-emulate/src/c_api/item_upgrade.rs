@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/item_upgrade_eligibility.rs, item_upgrade_preview.rs and item_spell/c_container.rs, GPL-3.0-only).
 use crate::bridge::{FromStack, stack_val};
+use crate::c_api::source_family;
 use crate::lua_api::methods::create_string;
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
@@ -52,15 +53,11 @@ fn can_upgrade(state: &mut LuaState) -> LuaResult<u32> {
         .item_id(&s)
         .is_some_and(|id| s.gameplay.upgrades.eligible.get(&slot) == Some(&id));
     drop(s);
-    lua_values!(state, Val::Bool(eligible))
-}
-fn select(state: &mut LuaState) -> LuaResult<u32> {
-    let slot = ItemSlot::read(state, stack_val(state, 1));
-    set_selected(state, slot)
+    lua_values!(state, eligible)
 }
 fn set_selected(state: &mut LuaState, slot: Option<ItemSlot>) -> LuaResult<u32> {
     sim_mut(state)?.gameplay.upgrades.selected = slot;
-    if sim(state)?.profile.source_family.is_mainline_family() {
+    if source_family(state)?.is_mainline_family() {
         crate::lua_api::frame::event(state, "ITEM_UPGRADE_MASTER_SET_ITEM", &[])?;
     }
     Ok(0)
@@ -101,11 +98,7 @@ fn item_info(state: &mut LuaState) -> LuaResult<u32> {
 }
 fn current_level(state: &mut LuaState) -> LuaResult<u32> {
     let preview = some_or_return!(selected_preview(state)?, Ok(0));
-    lua_values!(
-        state,
-        Val::Num(f64::from(preview.current_item_level)),
-        Val::Bool(preview.is_pvp_item_level),
-    )
+    lua_values!(state, preview.current_item_level, preview.is_pvp_item_level)
 }
 fn effect(state: &mut LuaState) -> LuaResult<u32> {
     let index = u32::from_stack(state, 1)?;
@@ -125,25 +118,26 @@ fn pvp_levels(state: &mut LuaState) -> LuaResult<u32> {
         selected_preview(state)?.and_then(|preview| preview.pvp_levels),
         Ok(0)
     );
-    lua_values!(
-        state,
-        Val::Num(f64::from(current)),
-        Val::Num(f64::from(upgraded))
-    )
+    lua_values!(state, current, upgraded)
 }
 fn is_bound(state: &mut LuaState) -> LuaResult<u32> {
-    let bound = selected_preview(state)?.is_some_and(|preview| preview.is_bound);
-    lua_values!(state, Val::Bool(bound))
+    lua_values!(
+        state,
+        selected_preview(state)?.is_some_and(|preview| preview.is_bound)
+    )
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_ItemUpgrade", {
-        "SetItemUpgradeFromLocation" => select,
+        "SetItemUpgradeFromLocation" => |state| {
+            let slot = ItemSlot::read(state, stack_val(state, 1));
+            set_selected(state, slot)
+        },
         "ClearItemUpgrade" => |state| set_selected(state, None),
     })?;
-    if sim(state)?.profile.source_family != crate::SourceFamily::WrathTitan {
+    if source_family(state)? != crate::SourceFamily::WrathTitan {
         c_ns!(state, "C_ItemUpgrade", { "CanUpgradeItem" => can_upgrade })?;
     }
-    if sim(state)?.profile.source_family.is_mainline_family() {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_ItemUpgrade", {
             "CloseItemUpgrade" => close,
             "GetItemUpgradeItemInfo" => item_info,

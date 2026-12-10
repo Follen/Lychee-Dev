@@ -199,57 +199,36 @@ pub(super) struct ClubMetadata {
     pub social_queueing: Option<bool>,
 }
 
-#[derive(Clone, Debug)]
-pub struct ClubState {
-    /// Supplied incoming invitations for the active player; no rows by default.
-    pub self_invitations: Vec<super::invitations::SelfInvitation>,
-    pub clubs: BTreeMap<String, Club>,
-    pub(super) metadata: BTreeMap<String, ClubMetadata>,
-    /// INFERRED host inputs for RequiresClubsInitialized / HasRestrictions.
-    /// Restrictions deny mutations without events; queries remain available.
-    pub initialized: bool,
-    pub restriction_reason: u8,
-    /// INFERRED host input: clubs whose account currently cannot use chat.
-    pub account_muted_club_ids: BTreeSet<String>,
-    /// INFERRED R88fq: club types the client allows in community flows.
-    pub allowed_club_types: BTreeSet<i32>,
-    /// Downloaded avatar ID to file ID mappings, indexed by club type.
-    pub avatars: BTreeMap<i32, BTreeMap<u32, u32>>,
-    /// Club streams currently focused by Communities.
-    pub focused_streams: BTreeSet<(String, u64)>,
-    /// INFERRED: transport subscriptions suspended by UnfocusAllStreams(true).
-    pub unsubscribed_streams: BTreeSet<(String, u64)>,
-    /// The stream whose view marker advances while focused.
-    pub auto_advance_stream: Option<(String, u64)>,
-    /// The single desired club presence subscription (R88h125).
-    pub presence_subscription: Option<String>,
-    /// INFERRED: presence subscription most recently flushed to the host transport.
-    pub flushed_presence_subscription: Option<String>,
-    next_id: u64,
-    pub(crate) guild_message_authors: BTreeMap<String, Member>,
-    pub(crate) guild_seed_author_ids: Vec<String>,
-}
-
-impl Default for ClubState {
-    fn default() -> Self {
-        Self {
-            self_invitations: Vec::new(),
-            clubs: BTreeMap::new(),
-            metadata: BTreeMap::new(),
-            initialized: true,
-            restriction_reason: 0,
-            account_muted_club_ids: BTreeSet::new(),
-            allowed_club_types: default_allowed_club_types(),
-            avatars: BTreeMap::new(),
-            focused_streams: BTreeSet::new(),
-            unsubscribed_streams: BTreeSet::new(),
-            auto_advance_stream: None,
-            presence_subscription: None,
-            flushed_presence_subscription: None,
-            next_id: 0,
-            guild_message_authors: BTreeMap::new(),
-            guild_seed_author_ids: Vec::new(),
-        }
+model_defaults! {
+    #[derive(Clone, Debug)]
+    pub struct ClubState {
+        /// Supplied incoming invitations for the active player; no rows by default.
+        pub self_invitations: Vec<super::invitations::SelfInvitation>,
+        pub clubs: BTreeMap<String, Club>,
+        pub(super) metadata: BTreeMap<String, ClubMetadata>,
+        /// INFERRED host inputs for RequiresClubsInitialized / HasRestrictions.
+        /// Restrictions deny mutations without events; queries remain available.
+        pub initialized: bool = true,
+        pub restriction_reason: u8,
+        /// INFERRED host input: clubs whose account currently cannot use chat.
+        pub account_muted_club_ids: BTreeSet<String>,
+        /// INFERRED R88fq: club types the client allows in community flows.
+        pub allowed_club_types: BTreeSet<i32> = default_allowed_club_types(),
+        /// Downloaded avatar ID to file ID mappings, indexed by club type.
+        pub avatars: BTreeMap<i32, BTreeMap<u32, u32>>,
+        /// Club streams currently focused by Communities.
+        pub focused_streams: BTreeSet<(String, u64)>,
+        /// INFERRED: transport subscriptions suspended by UnfocusAllStreams(true).
+        pub unsubscribed_streams: BTreeSet<(String, u64)>,
+        /// The stream whose view marker advances while focused.
+        pub auto_advance_stream: Option<(String, u64)>,
+        /// The single desired club presence subscription (R88h125).
+        pub presence_subscription: Option<String>,
+        /// INFERRED: presence subscription most recently flushed to the host transport.
+        pub flushed_presence_subscription: Option<String>,
+        next_id: u64,
+        pub(crate) guild_message_authors: BTreeMap<String, Member>,
+        pub(crate) guild_seed_author_ids: Vec<String>,
     }
 }
 

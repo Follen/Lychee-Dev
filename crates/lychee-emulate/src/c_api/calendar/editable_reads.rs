@@ -3,69 +3,26 @@
 use super::{
     CalendarInviteRecord, CalendarTextureRecord, civil, club, day_event_projection::publish_time,
 };
-use crate::c_api::calendar::native as table_set_rust_fn_static;
 use crate::c_api::set_table_array;
-use crate::lua_api::methods::{borrow_state, create_string, create_table, table_set_static};
+use crate::lua_api::methods::{create_string, create_table, table_set_static};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
 
-pub(super) fn register(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "EventHaveSettingsChanged",
-        sim_get!(|h| h
-            .gameplay
-            .calendar
-            .context_policy
-            .editable
-            .as_ref()
-            .is_some_and(|event| event.dirty)),
-    )?;
-    table_set_rust_fn_static(state, namespace, "EventGetSelectedInvite", selected_invite)?;
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "EventGetInviteSortCriterion",
-        invite_sort_criterion,
-    )?;
-    table_set_rust_fn_static(state, namespace, "EventGetInvite", invite)?;
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "GetNumInvites",
-        sim_get!(|h| h
-            .gameplay
-            .calendar
-            .context_policy
-            .editable
-            .as_ref()
-            .map_or(0, |event| event.invites.len()) as f64),
-    )?;
-    table_set_rust_fn_static(state, namespace, "EventGetCalendarType", calendar_type)?;
-    table_set_rust_fn_static(state, namespace, "EventGetClubId", event_club_id)?;
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "EventGetInviteResponseTime",
-        invite_response_time,
-    )?;
-    table_set_rust_fn_static(state, namespace, "EventGetTextures", event_textures)?;
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "EventHasPendingInvite",
-        has_pending_invite,
-    )
+calendar_api! {
+    "EventHaveSettingsChanged" => sim_get!(gameplay.calendar.context_policy.editable.as_ref().is_some_and(|event| event.dirty)),
+    "EventGetSelectedInvite" => selected_invite,
+    "EventGetInviteSortCriterion" => invite_sort_criterion,
+    "EventGetInvite" => invite,
+    "GetNumInvites" => sim_get!(gameplay.calendar.context_policy.editable.as_ref().map_or(0, |event| event.invites.len()) as f64),
+    "EventGetCalendarType" => calendar_type,
+    "EventGetClubId" => event_club_id,
+    "EventGetInviteResponseTime" => invite_response_time,
+    "EventGetTextures" => event_textures,
+    "EventHasPendingInvite" => has_pending_invite,
 }
 
 fn calendar_type(state: &mut LuaState) -> LuaResult<u32> {
-    let flags = borrow_state(state)?
-        .gameplay
-        .calendar
+    let flags = super::calendar_state(state)?
         .context_policy
         .editable
         .as_ref()
@@ -100,9 +57,7 @@ fn calendar_type(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn event_club_id(state: &mut LuaState) -> LuaResult<u32> {
-    let id = borrow_state(state)?
-        .gameplay
-        .calendar
+    let id = super::calendar_state(state)?
         .context_policy
         .editable
         .as_ref()
@@ -112,31 +67,24 @@ fn event_club_id(state: &mut LuaState) -> LuaResult<u32> {
 
 fn has_pending_invite(state: &mut LuaState) -> LuaResult<u32> {
     let pending = {
-        let host = borrow_state(state)?;
-        host.gameplay
-            .calendar
+        let calendar = super::calendar_state(state)?;
+        calendar
             .context_policy
             .editable
             .as_ref()
-            .is_some_and(|event| {
-                host.gameplay
-                    .calendar
-                    .pending_invite_event_ids
-                    .contains(&event.event_id)
-            })
+            .is_some_and(|event| calendar.pending_invite_event_ids.contains(&event.event_id))
     };
-    lua_values!(state, Val::Bool(pending))
+    lua_values!(state, pending)
 }
 
 fn invite_response_time(state: &mut LuaState) -> LuaResult<u32> {
     const USAGE: &str = "Usage: local time = C_Calendar.EventGetInviteResponseTime(eventIndex)";
     let index = read_invite_index(state, USAGE)?;
     let time = {
-        let host = borrow_state(state)?;
+        let calendar = super::calendar_state(state)?;
         index
             .and_then(|index| {
-                host.gameplay
-                    .calendar
+                calendar
                     .context_policy
                     .editable
                     .as_ref()
@@ -159,10 +107,10 @@ fn event_textures(state: &mut LuaState) -> LuaResult<u32> {
         .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 5.0)
         .ok_or_else(|| runtime_error(USAGE))? as u8;
     let rows = {
-        let host = borrow_state(state)?;
+        let calendar = super::calendar_state(state)?;
         match kind {
-            0 => host.gameplay.calendar.texture_lists[0].clone(),
-            1 | 5 => host.gameplay.calendar.texture_lists[1].clone(),
+            0 => calendar.texture_lists[0].clone(),
+            1 | 5 => calendar.texture_lists[1].clone(),
             _ => Vec::new(),
         }
     };
@@ -178,14 +126,12 @@ fn push_texture(state: &mut LuaState, array: Val, index: usize, record: &Calenda
     let table = create_table(state);
     state.push(table);
     set_text(state, table, "title", &record.title);
-    for (key, value) in [
-        ("iconTexture", f64::from(record.icon_texture)),
-        ("expansionLevel", f64::from(record.expansion_level)),
-        ("difficultyId", f64::from(record.difficulty_id)),
-        ("mapId", f64::from(record.map_id)),
-    ] {
-        table_set_static(state, table, key, Val::Num(value));
-    }
+    lua_fields!(state, table, {
+        "iconTexture" => record.icon_texture,
+        "expansionLevel" => record.expansion_level,
+        "difficultyId" => record.difficulty_id,
+        "mapId" => record.map_id,
+    });
     table_set_static(state, table, "isLfr", Val::Bool(record.is_lfr));
     set_table_array(state, array, index as i64 + 1, table);
     state.pop();
@@ -193,36 +139,27 @@ fn push_texture(state: &mut LuaState, array: Val, index: usize, record: &Calenda
 
 fn selected_invite(state: &mut LuaState) -> LuaResult<u32> {
     let selected = {
-        let host = borrow_state(state)?;
-        host.gameplay
-            .calendar
-            .context_policy
-            .editable
-            .as_ref()
-            .map(|event| {
-                event
-                    .selected_invite_id
-                    .as_ref()
-                    .and_then(|id| {
-                        event
-                            .invites
-                            .iter()
-                            .position(|invite| &invite.invite_id == id)
-                    })
-                    .map_or(0, |index| index + 1)
-            })
+        let calendar = super::calendar_state(state)?;
+        calendar.context_policy.editable.as_ref().map(|event| {
+            event
+                .selected_invite_id
+                .as_ref()
+                .and_then(|id| {
+                    event
+                        .invites
+                        .iter()
+                        .position(|invite| &invite.invite_id == id)
+                })
+                .map_or(0, |index| index + 1)
+        })
     };
-    lua_values!(
-        state,
-        selected.map_or(Val::Nil, |index| Val::Num(index as f64))
-    )
+    lua_values!(state, selected)
 }
 
 fn invite_sort_criterion(state: &mut LuaState) -> LuaResult<u32> {
     let (criterion, reverse) = {
-        let host = borrow_state(state)?;
-        host.gameplay
-            .calendar
+        let calendar = super::calendar_state(state)?;
+        calendar
             .context_policy
             .editable
             .as_ref()
@@ -230,18 +167,17 @@ fn invite_sort_criterion(state: &mut LuaState) -> LuaResult<u32> {
             .unwrap_or_default()
     };
     let text = create_string(state, &criterion);
-    lua_values!(state, text, Val::Bool(reverse))
+    lua_values!(state, text, reverse)
 }
 
 fn invite(state: &mut LuaState) -> LuaResult<u32> {
     const USAGE: &str = "Usage: local info = C_Calendar.EventGetInvite(eventIndex)";
     let index = read_invite_index(state, USAGE)?;
     let record = {
-        let host = borrow_state(state)?;
+        let calendar = super::calendar_state(state)?;
         index
             .and_then(|index| {
-                host.gameplay
-                    .calendar
+                calendar
                     .context_policy
                     .editable
                     .as_ref()
@@ -282,9 +218,9 @@ fn push_invite(state: &mut LuaState, record: &CalendarInviteRecord) {
     set_text(state, table, "notes", &record.notes);
     set_text(state, table, "guid", &record.guid);
     lua_fields!(state, table, {
-        "level" => Val::Num(record.level),
-        "inviteIsMine" => Val::Bool(record.invite_is_mine),
-        "type" => Val::Num(f64::from(record.invite_type)),
+        "level" => record.level,
+        "inviteIsMine" => record.invite_is_mine,
+        "type" => record.invite_type,
     });
     if let Some(status) = record.invite_status {
         table_set_static(state, table, "inviteStatus", Val::Num(f64::from(status)));

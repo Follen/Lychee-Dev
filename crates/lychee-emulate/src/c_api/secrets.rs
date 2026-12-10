@@ -13,19 +13,14 @@ pub struct Secrecy {
     pub hidden_unit_guids: std::collections::BTreeSet<String>,
     pub owned_unit_guids: std::collections::BTreeSet<String>,
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    if !sim(state)?.profile.source_family.is_mainline_family() {
-        return Ok(());
-    }
-    c_ns!(state, "C_Secrets", {
-        "HasSecretRestrictions" => sim_get!(|h| h.profile.caps.secret_values_12_0),
-        "ShouldUnitSpellCastingBeSecret" => casting,
-        "ShouldUnitStatsBeSecret" => sim_get!(|h| h.gameplay.secrecy.stats),
-        "ShouldCooldownsBeSecret" => sim_get!(|h| h.gameplay.secrecy.cooldowns),
-        "ShouldAurasBeSecret" => sim_get!(|h| h.gameplay.secrecy.auras),
-        "ShouldUnitIdentityBeSecret" => identity,
-        "GetSpellAuraSecrecy" => aura,
-    })
+c_ns_fns! { install, "C_Secrets", when |family| family.is_mainline_family();
+    "HasSecretRestrictions" => sim_get!(profile.caps.secret_values_12_0),
+    "ShouldUnitSpellCastingBeSecret" => casting,
+    "ShouldUnitStatsBeSecret" => sim_get!(gameplay.secrecy.stats),
+    "ShouldCooldownsBeSecret" => sim_get!(gameplay.secrecy.cooldowns),
+    "ShouldAurasBeSecret" => sim_get!(gameplay.secrecy.auras),
+    "ShouldUnitIdentityBeSecret" => identity,
+    "GetSpellAuraSecrecy" => aura,
 }
 const SHOULD_UNIT_SPELL_CASTING_BE_SECRET_USAGE: &str =
     "Usage: local isSpellCastingSecret = C_Secrets.ShouldUnitSpellCastingBeSecret(unit)";

@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (lua_api/globals/missing_surface/tutorial.rs and c_api/forever_tutorial_and_names.rs, GPL-3.0-only).
 use crate::bridge::{FromStack, stack_val};
+use crate::c_api::source_family;
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
@@ -27,8 +28,7 @@ pub(crate) fn set_tutorial_flag(state: &mut LuaState) -> LuaResult<u32> {
 }
 fn seen(state: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(state, 1)?;
-    let seen = sim(state)?.gameplay.tutorial_flags.contains(&id);
-    lua_values!(state, Val::Bool(seen))
+    lua_values!(state, sim(state)?.gameplay.tutorial_flags.contains(&id))
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_Tutorial", {
@@ -39,7 +39,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "GetTutorialStatus" => seen,
         "SetTutorialFlag" => set_tutorial_flag,
     })?;
-    if sim(state)?.profile.source_family == crate::SourceFamily::Forever {
+    if source_family(state)? == crate::SourceFamily::Forever {
         c_ns!(state, "C_Tutorial", {
             "SendTutorialStartButtonTelem" => sim_set!(|h, skip: bool| {
                 h.gameplay.tutorial_start_choices.push(skip)

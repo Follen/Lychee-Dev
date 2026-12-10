@@ -15,9 +15,7 @@ pub struct Region {
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     c_ns!(s, "C_Map", {
         "GetMapHighlightInfoAtPosition" => |s| {
-            let map = u32::from_stack(s, 1)?;
-            let x = f64::from_stack(s, 2)?;
-            let y = f64::from_stack(s, 3)?;
+            lua_args!(s; map: u32, x: f64, y: f64);
             let h = sim(s)?;
             let distance = |r: &Region| {
                 let dx = (r.x.start() + r.x.end()) * 0.5 - x;

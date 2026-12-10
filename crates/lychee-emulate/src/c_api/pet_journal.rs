@@ -12,6 +12,8 @@ mod loadout;
 mod mutations;
 mod queries;
 mod summon;
+gameplay_view!(pets_state, pets_state_mut: PetJournal => pets);
+
 #[derive(Debug, Clone)]
 pub struct PetData {
     pub pet_id: String,
@@ -109,10 +111,10 @@ fn set_search_filter(state: &mut LuaState) -> LuaResult<u32> {
         .ok_or_else(|| lychee_lua_vm::runtime_error("expected a search string"))?
         .trim()
         .to_lowercase();
-    let mut host = borrow_state_mut(state)?;
-    if host.gameplay.pets.search != search {
-        host.gameplay.pets.search = search;
-        drop(host);
+    let mut pets = pets_state_mut(state)?;
+    if pets.search != search {
+        pets.search = search;
+        drop(pets);
         crate::lua_api::frame::event(state, "PET_JOURNAL_LIST_UPDATE", &[])?
     }
     Ok(0)
@@ -123,7 +125,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     loadout::install(state)?;
     c_ns!(state, "C_PetJournal", {
         "GetNumPetsNeedingFanfare" => |s| {
-            let n = crate::lua_api::sim(s)?.gameplay.pets.pending_fanfare.len() as u32;
+            let n = pets_state(s)?.pending_fanfare.len() as u32;
             crate::bridge::IntoStack::into_stack(n, s)
         },
         "GetNumPets" => queries::pet_get_num_pets,
@@ -184,11 +186,9 @@ fn sort_pets(pets: &mut [&PetData], parameter: i32) {
 fn owned_pet_string(state: &mut LuaState) -> LuaResult<u32> {
     let species = u32::from_stack(state, 1)?;
     let (count, limit) = {
-        let sim = borrow_state(state)?;
-        let &limit = some_or_return!(sim.gameplay.pets.species_limits.get(&species), Ok(0));
-        let count = sim
-            .gameplay
-            .pets
+        let pets = pets_state(state)?;
+        let &limit = some_or_return!(pets.species_limits.get(&species), Ok(0));
+        let count = pets
             .entries
             .iter()
             .filter(|p| p.species_id == species && p.is_collected)
@@ -201,7 +201,7 @@ fn owned_pet_string(state: &mut LuaState) -> LuaResult<u32> {
     let text = template
         .replacen("%d", &count.to_string(), 1)
         .replacen("%d", &limit.to_string(), 1);
-    lua_values!(state, create_string(state, &text))
+    lua_values!(state, &text)
 }
 
 fn is_currently_summoned(state: &mut LuaState) -> LuaResult<u32> {
@@ -209,16 +209,15 @@ fn is_currently_summoned(state: &mut LuaState) -> LuaResult<u32> {
     let pet_guid = val_to_string(state, value).ok_or_else(|| {
         lychee_lua_vm::runtime_error("C_PetJournal.IsCurrentlySummoned requires a petID")
     })?;
-    let is_summoned =
-        borrow_state(state)?.gameplay.pets.summoned.as_deref() == Some(pet_guid.as_str());
-    lua_values!(state, lychee_lua_vm::Val::Bool(is_summoned))
+    lua_values!(
+        state,
+        pets_state(state)?.summoned.as_deref() == Some(pet_guid.as_str())
+    )
 }
 
 fn get_owned_pet_ids(state: &mut LuaState) -> LuaResult<u32> {
     use crate::lua_api::methods::create_string;
-    let ids = borrow_state(state)?
-        .gameplay
-        .pets
+    let ids = pets_state(state)?
         .entries
         .iter()
         .filter(|pet| pet.is_collected)
@@ -291,15 +290,13 @@ fn encode_species_fields(state: &mut LuaState, info: Val, pet: &PetData) {
         let empty = create_string_static(state, "");
         table_set(state, info, field, empty);
     }
-    for (field, value) in [
-        ("speciesID", f64::from(pet.species_id)),
-        ("displayID", f64::from(pet.species_id)),
-        ("creatureID", f64::from(pet.species_id)),
-        ("icon", f64::from(pet.icon)),
-        ("petType", f64::from(pet.pet_type_index())),
-    ] {
-        table_set(state, info, field, Val::Num(value));
-    }
+    lua_fields!(state, info, table_set; {
+        "speciesID" => pet.species_id,
+        "displayID" => pet.species_id,
+        "creatureID" => pet.species_id,
+        "icon" => pet.icon,
+        "petType" => f64::from(pet.pet_type_index()),
+    });
     encode_species_flags(state, info, pet);
 }
 
@@ -322,13 +319,11 @@ fn encode_species_flags(state: &mut LuaState, info: Val, pet: &PetData) {
 fn encode_owned_fields(state: &mut LuaState, info: Val, pet: &PetData) {
     let custom_name = custom_name_val(state, pet);
     table_set(state, info, "customName", custom_name);
-    for (field, value) in [
-        ("petLevel", f64::from(pet.level)),
-        ("xp", PET_XP),
-        ("maxXP", PET_MAX_XP),
-    ] {
-        table_set(state, info, field, Val::Num(value));
-    }
+    lua_fields!(state, info, table_set; {
+        "petLevel" => pet.level,
+        "xp" => PET_XP,
+        "maxXP" => PET_MAX_XP,
+    });
     table_set(state, info, "isFavorite", Val::Bool(pet.is_favorite));
     // INFERRED: only owned, non-wild pets are modeled.
     table_set(state, info, "isWild", Val::Bool(false));
@@ -362,13 +357,7 @@ fn pickup_pet(s: &mut LuaState) -> LuaResult<u32> {
 }
 fn pickup_random_pet(s: &mut LuaState) -> LuaResult<u32> {
     use crate::lua_api::globals::cursor::{Cursor, place};
-    if borrow_state(s)?
-        .gameplay
-        .pets
-        .entries
-        .iter()
-        .any(|p| p.is_collected)
-    {
+    if pets_state(s)?.entries.iter().any(|p| p.is_collected) {
         place(
             s,
             Some(Cursor::Spell {

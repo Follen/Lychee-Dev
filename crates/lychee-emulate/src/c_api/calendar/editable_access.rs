@@ -1,7 +1,9 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_calendar/editable_access.rs, GPL-3.0-only).
 //! Local authority for edits to the separately supplied Calendar event.
-use super::existing_guid_for_unit;
+use super::{CalendarEditableAccess, existing_guid_for_unit};
 use crate::SimState;
+use lychee_lua_vm::{LuaResult, vm::state::LuaState};
+use std::cell::RefMut;
 
 pub(super) fn can_edit(host: &SimState) -> bool {
     let policy = &host.gameplay.calendar.context_policy;
@@ -12,6 +14,18 @@ pub(super) fn can_edit(host: &SimState) -> bool {
             has_local_authority(host)
         }
     })
+}
+
+pub(super) fn editable_event(
+    state: &LuaState,
+) -> LuaResult<Option<RefMut<'_, CalendarEditableAccess>>> {
+    let permitted = can_edit(&*crate::lua_api::sim(state)?);
+    if permitted {
+        let calendar = super::calendar_state_mut(state)?;
+        Ok(RefMut::filter_map(calendar, |c| c.context_policy.editable.as_mut()).ok())
+    } else {
+        Ok(None)
+    }
 }
 
 /// INFERRED: native self-invites require nonzero GUID type bits. Every valid GUID kind

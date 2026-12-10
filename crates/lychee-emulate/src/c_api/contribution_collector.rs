@@ -1,13 +1,13 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_contribution_collector.rs, GPL-3.0-only).
-use super::set_table_array;
 use crate::bridge::FromStack;
 use crate::lua_api::methods::{
     call_function_state, create_string, create_table_with_capacity, table_set_static,
 };
-use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 use std::collections::HashMap;
+gameplay_view!(collectors_state, collectors_state_mut: ContributionCollectorState => contribution_collectors);
+
 #[derive(serde::Deserialize, Clone, Debug, Default)]
 pub struct ContributionCollectorState {
     collectors: Vec<Collector>,
@@ -66,20 +66,16 @@ struct Appearance {
 
 fn collectors_for_map(state: &mut LuaState) -> LuaResult<u32> {
     let map_id = i32::from_stack(state, 1)?;
-    let records = sim(state)?
-        .gameplay
-        .contribution_collectors
+    let records = collectors_state(state)?
         .collectors
         .iter()
         .filter(|record| record.map_id == map_id)
         .cloned()
         .collect::<Vec<_>>();
-    let result = create_table_with_capacity(state, records.len());
-    for (index, record) in records.iter().enumerate() {
-        let value = collector_map_info(state, record)?;
-        set_table_array(state, result, (index + 1) as i64, value);
-    }
-    lua_values!(state, result)
+    lua_values!(
+        state,
+        lua_array!(state, capacity records.len(); record in records.iter() => collector_map_info(state, record)?)
+    )
 }
 
 fn collector_map_info(state: &mut LuaState, record: &Collector) -> LuaResult<Val> {
@@ -88,10 +84,10 @@ fn collector_map_info(state: &mut LuaState, record: &Collector) -> LuaResult<Val
     let position = call_function_state(state, factory, &[Val::Num(record.x), Val::Num(record.y)])?;
     let info = create_table_with_capacity(state, 5);
     lua_fields!(state, info, {
-        "areaPoiID" => Val::Num(f64::from(record.area_poi_id)),
-        "collectorCreatureID" => Val::Num(f64::from(record.creature_id)),
-        "name" => create_string(state, &record.name),
-        "atlasName" => create_string(state, &record.atlas_name),
+        "areaPoiID" => record.area_poi_id,
+        "collectorCreatureID" => record.creature_id,
+        "name" => &record.name,
+        "atlasName" => &record.atlas_name,
         "position" => position,
     });
     Ok(info)
@@ -99,9 +95,7 @@ fn collector_map_info(state: &mut LuaState, record: &Collector) -> LuaResult<Val
 
 fn managed_contributions(state: &mut LuaState) -> LuaResult<u32> {
     let creature_id = u32::from_stack(state, 1)?;
-    let ids = sim(state)?
-        .gameplay
-        .contribution_collectors
+    let ids = collectors_state(state)?
         .collectors
         .iter()
         .find(|record| record.creature_id == creature_id)
@@ -113,47 +107,19 @@ fn managed_contributions(state: &mut LuaState) -> LuaResult<u32> {
     Ok(ids.len() as u32)
 }
 
-fn contribution_name(state: &mut LuaState) -> LuaResult<u32> {
-    let id = u32::from_stack(state, 1)?;
-    let name = sim(state)?
-        .gameplay
-        .contribution_collectors
-        .contributions
-        .get(&id)
-        .map(|value| value.name.clone())
-        .unwrap_or_default();
-    lua_values!(state, create_string(state, &name))
-}
-
-fn contribution_description(state: &mut LuaState) -> LuaResult<u32> {
-    let id = u32::from_stack(state, 1)?;
-    let description = sim(state)?
-        .gameplay
-        .contribution_collectors
-        .contributions
-        .get(&id)
-        .map(|value| value.details.description.clone())
-        .unwrap_or_default();
-    lua_values!(state, create_string(state, &description))
-}
-
 fn reward_quest_id(state: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(state, 1)?;
-    let quest_id = sim(state)?
-        .gameplay
-        .contribution_collectors
-        .contributions
-        .get(&id)
-        .map_or(0, |value| value.details.reward_quest_id);
-    lua_values!(state, Val::Num(f64::from(quest_id)))
+    lua_values!(
+        state,
+        collectors_state(state)?
+            .contributions
+            .get(&id)
+            .map_or(0, |value| value.details.reward_quest_id)
+    )
 }
 
 fn active_contributions(state: &mut LuaState) -> LuaResult<u32> {
-    let ids = sim(state)?
-        .gameplay
-        .contribution_collectors
-        .active_contributions
-        .clone();
+    let ids = collectors_state(state)?.active_contributions.clone();
     for id in &ids {
         state.push(Val::Num(f64::from(*id)));
     }
@@ -164,9 +130,7 @@ fn required_currency(state: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(state, 1)?;
     let cost = contribution_cost(state, id, |value| value.required_currency)?;
     if let Some((currency_id, amount)) = cost {
-        state.push(Val::Num(f64::from(currency_id)));
-        state.push(Val::Num(amount));
-        return Ok(2);
+        return lua_values!(state, currency_id, amount);
     }
     Ok(0)
 }
@@ -175,9 +139,7 @@ fn required_item(state: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(state, 1)?;
     let cost = contribution_cost(state, id, |value| value.required_item)?;
     if let Some((item_id, count)) = cost {
-        state.push(Val::Num(f64::from(item_id)));
-        state.push(Val::Num(f64::from(count)));
-        return Ok(2);
+        return lua_values!(state, item_id, count);
     }
     Ok(0)
 }
@@ -187,9 +149,7 @@ fn contribution_cost<T: Copy>(
     id: u32,
     select: impl FnOnce(&ContributionDetails) -> Option<T>,
 ) -> LuaResult<Option<T>> {
-    Ok(sim(state)?
-        .gameplay
-        .contribution_collectors
+    Ok(collectors_state(state)?
         .contributions
         .get(&id)
         .and_then(|value| select(&value.details)))
@@ -198,12 +158,10 @@ fn contribution_cost<T: Copy>(
 fn contribution_atlases(state: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(state, 1)?;
     let atlases = contribution_values(state, id, |value| value.atlases.clone())?;
-    let table = create_table_with_capacity(state, atlases.len());
-    for (index, atlas) in atlases.iter().enumerate() {
-        let atlas = create_string(state, atlas);
-        set_table_array(state, table, (index + 1) as i64, atlas);
-    }
-    lua_values!(state, table)
+    lua_values!(
+        state,
+        lua_array!(state, capacity atlases.len(); atlas in atlases.iter() => atlas)
+    )
 }
 
 fn contribution_buffs(state: &mut LuaState) -> LuaResult<u32> {
@@ -223,9 +181,7 @@ fn contribution_values<T>(
 where
     T: Default,
 {
-    Ok(sim(state)?
-        .gameplay
-        .contribution_collectors
+    Ok(collectors_state(state)?
         .contributions
         .get(&id)
         .map(|value| select(&value.details))
@@ -234,30 +190,23 @@ where
 
 fn contribution_state(state: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(state, 1)?;
-    let value = sim(state)?
-        .gameplay
-        .contribution_collectors
-        .contributions
-        .get(&id)
-        .cloned();
+    let value = collectors_state(state)?.contributions.get(&id).cloned();
     if let Some(value) = value {
         lua_values!(
             state,
-            Val::Num(f64::from(value.state)),
-            Val::Num(value.amount),
+            value.state,
+            value.amount,
             value.next_state_time.map(Val::Num).unwrap_or(Val::Nil),
-            Val::Num(value.start_time),
+            value.start_time,
         )
     } else {
-        lua_values!(state, Val::Num(0.0), Val::Num(0.0), Val::Nil, Val::Num(0.0))
+        lua_values!(state, 0.0, 0.0, Val::Nil, 0.0)
     }
 }
 
 fn contribution_appearance(state: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(state, 1)?;
-    let appearance = sim(state)?
-        .gameplay
-        .contribution_collectors
+    let appearance = collectors_state(state)?
         .contributions
         .get(&id)
         .and_then(|value| value.appearance.clone());
@@ -294,8 +243,8 @@ fn set_appearance_color(state: &mut LuaState, table: Val, appearance: &Appearanc
 
 fn set_appearance_details(state: &mut LuaState, table: Val, appearance: &Appearance) {
     lua_fields!(state, table, {
-        "tooltipLine" => create_string(state, &appearance.tooltip_line),
-        "tooltipUseTimeRemaining" => Val::Bool(appearance.use_time_remaining),
+        "tooltipLine" => &appearance.tooltip_line,
+        "tooltipUseTimeRemaining" => appearance.use_time_remaining,
     });
     set_appearance_atlas(state, table, "statusBarAtlas", &appearance.status_bar_atlas);
     set_appearance_atlas(state, table, "borderAtlas", &appearance.border_atlas);
@@ -312,8 +261,7 @@ const CONTRIBUTION_SUCCESS: i32 = 0;
 
 fn contribute(state: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(state, 1)?;
-    let mut sim = sim_mut(state)?;
-    let collectors = &mut sim.gameplay.contribution_collectors;
+    let collectors = &mut *collectors_state_mut(state)?;
     let can_contribute = collectors
         .contributions
         .get(&id)
@@ -329,8 +277,10 @@ c_ns_fns! { install, "C_ContributionCollector";
     "Close" => lua_action!(|state| super::player_interaction_manager::close(state, 41)?),
     "GetContributionCollectorsForMap" => collectors_for_map,
     "GetManagedContributionsForCreatureID" => managed_contributions,
-    "GetName" => contribution_name,
-    "GetDescription" => contribution_description,
+    "GetName" => lua_values!(|state, id: u32| collectors_state(state)?.contributions.get(&id)
+        .map(|value| value.name.clone()).unwrap_or_default()),
+    "GetDescription" => lua_values!(|state, id: u32| collectors_state(state)?.contributions.get(&id)
+        .map(|value| value.details.description.clone()).unwrap_or_default()),
     "GetState" => contribution_state,
     "GetContributionResult" => sim_get!(|h, id: u32| f64::from(h
     .gameplay

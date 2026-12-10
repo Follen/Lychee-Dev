@@ -3,7 +3,7 @@ use crate::{
     bridge::FromStack,
     c_api::gameplay::ActiveLossOfControlData,
     lua_api::{
-        methods::{create_string, create_table, table_set},
+        methods::{create_table, table_set},
         sim,
     },
 };
@@ -39,8 +39,7 @@ pub(crate) fn query_player_data(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(crate) fn query_unit_data(state: &mut LuaState) -> LuaResult<u32> {
-    let unit = String::from_stack(state, 1)?;
-    let index = i32::from_stack(state, 2)?;
+    lua_args!(state; unit: String, index: i32);
     push_entry(state, &unit, index)
 }
 
@@ -54,12 +53,14 @@ pub(crate) fn query_unit_count(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn push_count(state: &mut LuaState, unit: &str) -> LuaResult<u32> {
-    let count = sim(state)?
-        .gameplay
-        .active_loss_of_control
-        .get(unit)
-        .map_or(0, Vec::len);
-    lua_values!(state, Val::Num(count as f64))
+    lua_values!(
+        state,
+        sim(state)?
+            .gameplay
+            .active_loss_of_control
+            .get(unit)
+            .map_or(0, Vec::len)
+    )
 }
 
 fn read_entry(
@@ -84,13 +85,10 @@ fn push_entry(state: &mut LuaState, unit: &str, index: i32) -> LuaResult<u32> {
         lua_values!(state, Val::Nil)
     );
     let data = create_table(state);
-    for (key, text) in [
-        ("locType", &entry.loc_type),
-        ("displayText", &entry.display_text),
-    ] {
-        let value = create_string(state, text);
-        table_set(state, data, key, value);
-    }
+    lua_fields!(state, data, table_set; {
+        "locType" => &entry.loc_type,
+        "displayText" => &entry.display_text,
+    });
     for (key, value) in numeric_fields(&entry) {
         table_set(state, data, key, value.map_or(Val::Nil, Val::Num));
     }

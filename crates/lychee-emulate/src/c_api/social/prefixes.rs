@@ -6,7 +6,7 @@
 //! and 512-prefix client limits; current native boundary behavior is unmeasured.
 
 use crate::bridge::stack_val;
-use crate::lua_api::methods::{borrow_state, borrow_state_mut, create_table, table_set_num};
+use crate::lua_api::methods::{borrow_state, borrow_state_mut, create_table};
 use lychee_lua_vm::table_security::unwrap_secret;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
@@ -39,13 +39,11 @@ impl AddonMessagePrefixes {
     }
 }
 
-pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
-    c_ns!(state, "C_ChatInfo", {
-        "RegisterAddonMessagePrefix" => register_prefix,
-        "SendAddonMessage" => send_message,
-        "IsAddonMessagePrefixRegistered" => is_prefix_registered,
-        "GetRegisteredAddonMessagePrefixes" => get_registered_prefixes,
-    })
+c_ns_fns! { register, "C_ChatInfo";
+    "RegisterAddonMessagePrefix" => register_prefix,
+    "SendAddonMessage" => send_message,
+    "IsAddonMessagePrefixRegistered" => is_prefix_registered,
+    "GetRegisteredAddonMessagePrefixes" => get_registered_prefixes,
 }
 
 fn read_prefix(state: &LuaState) -> LuaResult<Vec<u8>> {
@@ -69,32 +67,30 @@ fn read_prefix(state: &LuaState) -> LuaResult<Vec<u8>> {
 
 fn register_prefix(state: &mut LuaState) -> LuaResult<u32> {
     let prefix = read_prefix(state)?;
-    let result = borrow_state_mut(state)?
-        .addon_message_prefixes
-        .register(prefix);
-    lua_values!(state, Val::Num(f64::from(result)))
+    lua_values!(
+        state,
+        borrow_state_mut(state)?
+            .addon_message_prefixes
+            .register(prefix)
+    )
 }
 
 fn is_prefix_registered(state: &mut LuaState) -> LuaResult<u32> {
     let prefix = read_prefix(state)?;
-    let registered = borrow_state(state)?
-        .addon_message_prefixes
-        .prefixes
-        .contains(&prefix);
-    lua_values!(state, Val::Bool(registered))
+    lua_values!(
+        state,
+        borrow_state(state)?
+            .addon_message_prefixes
+            .prefixes
+            .contains(&prefix)
+    )
 }
 
 fn get_registered_prefixes(state: &mut LuaState) -> LuaResult<u32> {
     let prefixes = borrow_state(state)?.addon_message_prefixes.prefixes.clone();
     let array = create_table(state);
     state.push(array);
-    let Val::Table(table) = array else {
-        unreachable!()
-    };
-    for (index, prefix) in prefixes.iter().enumerate() {
-        let prefix = Val::Str(state.gc.intern_string(prefix));
-        table_set_num(state, table, (index + 1) as f64, prefix);
-    }
+    lua_fill_array!(state, array, prefix in prefixes.iter() => Val::Str(state.gc.intern_string(prefix)));
     Ok(1)
 }
 
@@ -122,5 +118,5 @@ fn send_message(state: &mut LuaState) -> LuaResult<u32> {
             &[args[0], args[1], args[2], sender],
         )?;
     }
-    lua_values!(state, Val::Num(0.))
+    lua_values!(state, 0.)
 }

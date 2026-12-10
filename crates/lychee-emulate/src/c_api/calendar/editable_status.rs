@@ -1,12 +1,10 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_calendar/editable_status.rs, GPL-3.0-only).
 //! Status options for an invite in the editable Calendar event.
 use super::{editable_access::has_local_authority, editable_reads::read_invite_index};
-use crate::c_api::calendar::native as table_set_rust_fn_static;
 use crate::c_api::set_table_array;
-use crate::lua_api::frame::event as dispatch_event_now;
-use crate::lua_api::methods::{borrow_state, borrow_state_mut, create_string, create_table};
+use crate::lua_api::methods::{borrow_state, create_table};
+use lychee_lua_vm::LuaResult;
 use lychee_lua_vm::vm::state::LuaState;
-use lychee_lua_vm::{LuaResult, Val};
 
 const OPTIONS: [(i32, &str); 6] = [
     (1, "CALENDAR_STATUS_ACCEPTED"),
@@ -17,11 +15,8 @@ const OPTIONS: [(i32, &str); 6] = [
     (8, "CALENDAR_STATUS_TENTATIVE"),
 ];
 
-pub(super) fn register(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "EventGetStatusOptions", status_options)
+calendar_api! {
+    "EventGetStatusOptions" => status_options,
 }
 
 enum Selection {
@@ -50,14 +45,7 @@ fn status_options(state: &mut LuaState) -> LuaResult<u32> {
         }
     };
     if matches!(selection, Selection::Denied) {
-        let message = create_string(state, "CALENDAR_ERROR_PERMISSIONS");
-        dispatch_event_now(state, "CALENDAR_UPDATE_ERROR", &[message])?;
-        borrow_state_mut(state)?
-            .gameplay
-            .calendar
-            .context_policy
-            .action_pending = false;
-        dispatch_event_now(state, "CALENDAR_ACTION_PENDING", &[Val::Bool(false)])?;
+        super::editable_time::report_invalid(state, "CALENDAR_ERROR_PERMISSIONS")?;
     }
     let array = create_table(state);
     state.push(array);
@@ -69,10 +57,7 @@ fn status_options(state: &mut LuaState) -> LuaResult<u32> {
             }
             let row = create_table(state);
             state.push(row);
-            lua_fields!(state, row, {
-                "status" => Val::Num(f64::from(value)),
-                "statusString" => create_string(state, name),
-            });
+            lua_fields!(state, row, { "status" => value, "statusString" => name });
             set_table_array(state, array, index, row);
             state.pop();
             index += 1;

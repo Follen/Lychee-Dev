@@ -1,3 +1,4 @@
+use crate::c_api::source_family;
 use crate::{
     bridge::{FromStack, IntoStack},
     lua_api::{frame, sim, sim_mut},
@@ -48,16 +49,16 @@ pub struct Mirror {
     pub spell: u32,
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    if sim(s)?.profile.source_family.is_mainline_family() {
+    if source_family(s)?.is_mainline_family() {
         c_ns!(s, "C_InstanceEncounter", { "IsEncounterInProgress" => sim_get!(|h| h.encounter_active) })?;
         c_ns!(s, "C_SeasonInfo", {
-            "GetCurrentDisplaySeasonExpansion" => sim_get!(|h| h.gameplay.display_season_expansion),
-            "GetCurrentDisplaySeasonID" => sim_get!(|h| h.gameplay.display_season_id),
+            "GetCurrentDisplaySeasonExpansion" => sim_get!(gameplay.display_season_expansion),
+            "GetCurrentDisplaySeasonID" => sim_get!(gameplay.display_season_id),
         })?;
     }
     s.register_function(
         "GetNumSavedWorldBosses",
-        sim_get!(|h| h.gameplay.instance_timers.saved_bosses.len() as u32),
+        sim_get!(gameplay.instance_timers.saved_bosses.len() as u32),
     )?;
     s.register_function("GetSavedWorldBossInfo", |s| {
         let index = u32::from_stack(s, 1)?;
@@ -74,7 +75,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     })?;
     s.register_function(
         "GetNumSavedInstances",
-        sim_get!(|h| h.gameplay.instance_timers.saved.len() as u32),
+        sim_get!(gameplay.instance_timers.saved.len() as u32),
     )?;
     s.register_function("GetSavedInstanceInfo", |s| {
         let index = u32::from_stack(s, 1)?;
@@ -169,6 +170,6 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
                 )
             },
         )),
-        "IsCrossFactionParty" => sim_get!(|h| h.gameplay.group.cross_faction),
+        "IsCrossFactionParty" => sim_get!(gameplay.group.cross_faction),
     })
 }

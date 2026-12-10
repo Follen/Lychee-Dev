@@ -194,10 +194,7 @@ fn unpacked(state: &mut LuaState) -> LuaResult<u32> {
 }
 fn point(state: &mut LuaState, (x, y): (f64, Sample)) -> LuaResult<Val> {
     let value = y.publish(state)?;
-    Ok(create_table_with_fields(
-        state,
-        &[("x", Val::Num(x)), ("y", value)],
-    ))
+    Ok(lua_record!(state, { "x" => x, "y" => value }))
 }
 fn get_point(state: &mut LuaState) -> LuaResult<u32> {
     let i = u32::from_stack(state, 2)?;
@@ -308,10 +305,7 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
         let Val::Table(t) = methods else {
             unreachable!()
         };
-        lua_fields!(state, val, {
-            "methods" => methods,
-            "__metatable" => Val::Bool(false),
-        });
+        lua_fields!(state, val, { "methods" => methods, "__metatable" => false });
         table_set_rust_fn_static(state, mt, "__tostring", |s| {
             let curve = curve(s)?;
             let prefix = if curve.color {
@@ -344,13 +338,13 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
             table_set_rust_fn_static(state, t, name, func)?;
         }
         if color {
-            for (name, func) in [
-                ("EvaluateUnpacked", unpacked as RustFn),
-                ("GetPoint", get_point),
-                ("GetPoints", get_points),
-                ("SetPoints", set_points),
-                ("RemovePoint", remove_point),
-            ] {
+            for &(name, func) in c_methods! {
+                "EvaluateUnpacked" => unpacked,
+                "GetPoint" => get_point,
+                "GetPoints" => get_points,
+                "SetPoints" => set_points,
+                "RemovePoint" => remove_point,
+            } {
                 table_set_rust_fn_static(state, t, name, func)?;
             }
         }

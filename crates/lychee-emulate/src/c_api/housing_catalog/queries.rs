@@ -9,14 +9,16 @@ use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 pub(super) fn destroyable_instance_count(state: &mut LuaState) -> LuaResult<u32> {
     let selector = read_selector(state)?;
     let id = read_variant_id(state, selector)?;
-    let count = borrow_state(state)?
-        .gameplay
-        .housing
-        .catalog
-        .variants
-        .get(&id)
-        .map_or(0, |record| record.destroyable_instance_count);
-    lua_values!(state, Val::Num(f64::from(count)))
+    lua_values!(
+        state,
+        borrow_state(state)?
+            .gameplay
+            .housing
+            .catalog
+            .variants
+            .get(&id)
+            .map_or(0, |record| record.destroyable_instance_count)
+    )
 }
 
 pub(super) fn entry_info_by_item(state: &mut LuaState) -> LuaResult<u32> {

@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_ping_texture_kits.rs, c_ping_cooldown, GPL-3.0-only).
 use super::set_table_array;
+use crate::c_api::source_family;
 use crate::{bridge::stack_val, lua_api::methods::*};
 use lychee_lua_vm::{LuaResult, Val, runtime_error, vm::state::LuaState};
 const INVALID_PING_TYPE: &str =
@@ -24,11 +25,7 @@ pub struct PingDefaultOption {
     pub ui_texture_kit_id: String,
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    if borrow_state(state)?
-        .profile
-        .source_family
-        .is_mainline_family()
-    {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_PingSecure", {
             "CreateFrame" => create_radial,
             "SetPingRadialWheelCreatedCallback" => |s| {
@@ -56,7 +53,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         })?;
     }
     c_ns!(state, "C_Ping", {
-        "IsPingSystemEnabled" => sim_get!(|h| h.gameplay.ping.enabled),
+        "IsPingSystemEnabled" => sim_get!(gameplay.ping.enabled),
         "GetTextureKitForType" => query_texture_kit,
         "GetDefaultPingOptions" => get_default_ping_options,
         "GetCooldownInfo" => get_cooldown_info,
@@ -77,7 +74,7 @@ fn query_texture_kit(state: &mut LuaState) -> LuaResult<u32> {
                 "unmapped ping type {kind}: host-supplied mapping required"
             ))
         })?;
-    lua_values!(state, create_string(state, &kit))
+    lua_values!(state, &kit)
 }
 
 fn read_ping_type(value: Val) -> LuaResult<i32> {
@@ -98,9 +95,9 @@ fn get_default_ping_options(state: &mut LuaState) -> LuaResult<u32> {
     for (index, row) in rows.iter().enumerate() {
         let option = create_table_with_capacity(state, 3);
         lua_fields!(state, option, {
-            "type" => Val::Num(f64::from(row.ping_type)),
-            "orderIndex" => Val::Num(f64::from(row.order_index)),
-            "uiTextureKitID" => create_string(state, &row.ui_texture_kit_id),
+            "type" => row.ping_type,
+            "orderIndex" => row.order_index,
+            "uiTextureKitID" => &row.ui_texture_kit_id,
         });
         set_table_array(state, options, index as i64 + 1, option);
     }
@@ -112,8 +109,8 @@ fn get_cooldown_info(state: &mut LuaState) -> LuaResult<u32> {
     let info = create_table(state);
     state.push(info);
     lua_fields!(state, info, {
-        "startTimeMs" => Val::Num(f64::from(interval.start_time_ms)),
-        "endTimeMs" => Val::Num(f64::from(interval.end_time_ms)),
+        "startTimeMs" => interval.start_time_ms,
+        "endTimeMs" => interval.end_time_ms,
     });
     Ok(1)
 }

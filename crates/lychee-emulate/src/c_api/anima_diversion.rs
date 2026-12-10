@@ -36,25 +36,17 @@ pub struct AnimaDiversionCostInfo {
     pub quantity: i64,
 }
 
-fn get_nodes(state: &mut LuaState) -> LuaResult<u32> {
-    let nodes = sim(state)?.gameplay.anima_diversion.nodes.clone();
-    lua_values!(
-        state,
-        lua_array!(state, node in nodes => anima_node_table(state, node))
-    )
-}
-
 fn anima_node_table(state: &mut LuaState, node: AnimaDiversionNodeInfo) -> Val {
     let entry = create_table(state);
     let name = create_string(state, &node.name);
     let description = create_string(state, &node.description);
     lua_fields!(state, entry, {
-        "talentID" => Val::Num(node.talent_id as f64),
+        "talentID" => node.talent_id,
         "name" => name,
         "description" => description,
-        "currencyID" => Val::Num(node.currency_id as f64),
-        "icon" => Val::Num(node.icon as f64),
-        "state" => Val::Num(node.state as f64),
+        "currencyID" => node.currency_id,
+        "icon" => node.icon,
+        "state" => node.state,
     });
     let position = node_position_table(state, &node);
     let costs = node_costs_table(state, node.costs);
@@ -67,8 +59,8 @@ fn anima_node_table(state: &mut LuaState, node: AnimaDiversionNodeInfo) -> Val {
 
 fn node_position_table(state: &mut LuaState, node: &AnimaDiversionNodeInfo) -> Val {
     lua_obj!(state, {
-        "x" => Val::Num(node.normalized_position_x),
-        "y" => Val::Num(node.normalized_position_y),
+        "x" => node.normalized_position_x,
+        "y" => node.normalized_position_y,
     })
 }
 
@@ -77,27 +69,13 @@ fn node_costs_table(state: &mut LuaState, costs: Vec<AnimaDiversionCostInfo>) ->
 }
 
 fn node_cost_table(state: &mut LuaState, cost: AnimaDiversionCostInfo) -> Val {
-    lua_obj!(state, {
-        "currencyID" => Val::Num(cost.currency_id as f64),
-        "quantity" => Val::Num(cost.quantity as f64),
-    })
+    lua_obj!(state, { "currencyID" => cost.currency_id, "quantity" => cost.quantity })
 }
 
 fn get_origin_position(state: &mut LuaState) -> LuaResult<u32> {
     let origin = sim(state)?.gameplay.anima_diversion.origin_position;
     let (x, y) = some_or_return!(origin, lua_values!(state, Val::Nil));
-    lua_values!(
-        state,
-        lua_obj!(state, {
-            "x" => Val::Num(x),
-            "y" => Val::Num(y),
-        })
-    )
-}
-
-fn get_texture_kit(state: &mut LuaState) -> LuaResult<u32> {
-    let kit = sim(state)?.gameplay.anima_diversion.texture_kit.clone();
-    lua_values!(state, create_string(state, &kit))
+    lua_values!(state, lua_obj!(state, { "x" => x, "y" => y }))
 }
 
 fn open_ui(state: &mut LuaState) -> LuaResult<u32> {
@@ -133,10 +111,16 @@ fn select_anima_node(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 c_ns_fns! { install, "C_AnimaDiversion";
-    "GetAnimaDiversionNodes" => get_nodes,
+    "GetAnimaDiversionNodes" => |state| {
+        let nodes = sim(state)?.gameplay.anima_diversion.nodes.clone();
+        lua_values!(
+            state,
+            lua_array!(state, node in nodes => anima_node_table(state, node))
+        )
+    },
     "GetOriginPosition" => get_origin_position,
-    "GetReinforceProgress" => sim_get!(|h| h.gameplay.anima_diversion.reinforce_progress),
-    "GetTextureKit" => get_texture_kit,
+    "GetReinforceProgress" => sim_get!(gameplay.anima_diversion.reinforce_progress),
+    "GetTextureKit" => lua_values!(|state| crate::lua_api::sim(state)?.gameplay.anima_diversion.texture_kit.clone()),
     "OpenAnimaDiversionUI" => open_ui,
     "SelectAnimaNode" => select_anima_node,
     "CloseUI" => sim_set!(|h| {

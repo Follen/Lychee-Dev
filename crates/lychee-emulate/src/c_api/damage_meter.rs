@@ -2,6 +2,7 @@
 //! Explicit DamageMeter inputs and independent out-of-combat query snapshots.
 //! Combat publication is blocked until field-level secrecy has a modeled contract.
 
+use crate::c_api::source_family;
 use std::collections::HashMap;
 
 use crate::bridge::FromStack;
@@ -10,6 +11,8 @@ use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 
 mod snapshot;
+
+gameplay_view!(meter_state: DamageMeterInput => damage_meter);
 
 const CURRENT_SESSION_TYPE: i32 = 1;
 
@@ -149,17 +152,16 @@ impl DamageMeterSourceKey {
 }
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    if !borrow_state(state)?
-        .profile
-        .source_family
-        .is_mainline_family()
-    {
+    if !source_family(state)?.is_mainline_family() {
         return Ok(());
     }
     let functions: &[(&str, lychee_lua_vm::RustFn)] = &[
         ("IsDamageMeterAvailable", is_available),
         ("GetAvailableCombatSessions", available_sessions),
-        ("GetCurrentCombatSessionID", current_session_id),
+        (
+            "GetCurrentCombatSessionID",
+            lua_values!(|state| meter_state(state)?.bound_session_id(CURRENT_SESSION_TYPE)),
+        ),
         ("GetCombatSessionFromID", session_from_id),
         ("GetCombatSessionFromType", session_from_type),
         ("GetCombatSessionSourceFromID", source_from_id),
@@ -175,11 +177,8 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
 
 fn is_available(state: &mut LuaState) -> LuaResult<u32> {
     let (available, reason) = {
-        let sim = borrow_state(state)?;
-        (
-            sim.gameplay.damage_meter.available,
-            sim.gameplay.damage_meter.failure_reason.clone(),
-        )
+        let damage_meter = meter_state(state)?;
+        (damage_meter.available, damage_meter.failure_reason.clone())
     };
     state.push(Val::Bool(available));
     let reason = create_string(state, &reason);
@@ -188,28 +187,15 @@ fn is_available(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn available_sessions(state: &mut LuaState) -> LuaResult<u32> {
-    let entries = borrow_state(state)?
-        .gameplay
-        .damage_meter
-        .available_sessions
-        .clone();
+    let entries = meter_state(state)?.available_sessions.clone();
     snapshot::push_available_sessions(state, &entries);
     Ok(1)
-}
-
-fn current_session_id(state: &mut LuaState) -> LuaResult<u32> {
-    let id = borrow_state(state)?
-        .gameplay
-        .damage_meter
-        .bound_session_id(CURRENT_SESSION_TYPE);
-    lua_values!(state, id.map_or(Val::Nil, |id| Val::Num(id as f64)))
 }
 
 fn duration_seconds(state: &mut LuaState) -> LuaResult<u32> {
     let session_type = i32::from_stack(state, 1)?;
     let duration = {
-        let sim = borrow_state(state)?;
-        let input = &sim.gameplay.damage_meter;
+        let input = &*meter_state(state)?;
         let id = input.bound_session_id(session_type);
         input
             .available_sessions
@@ -234,26 +220,21 @@ fn require_out_of_combat(state: &LuaState) -> LuaResult<()> {
 
 fn session_from_id(state: &mut LuaState) -> LuaResult<u32> {
     require_out_of_combat(state)?;
-    let id = i64::from_stack(state, 1)?;
-    let meter = i32::from_stack(state, 2)?;
+    lua_args!(state; id: i64, meter: i32);
     push_session(state, Some(id), meter)
 }
 
 fn session_from_type(state: &mut LuaState) -> LuaResult<u32> {
     require_out_of_combat(state)?;
-    let session_type = i32::from_stack(state, 1)?;
-    let meter = i32::from_stack(state, 2)?;
-    let id = borrow_state(state)?
-        .gameplay
-        .damage_meter
-        .bound_session_id(session_type);
+    lua_args!(state; session_type: i32, meter: i32);
+    let id = meter_state(state)?.bound_session_id(session_type);
     push_session(state, id, meter)
 }
 
 fn push_session(state: &mut LuaState, id: Option<i64>, meter: i32) -> LuaResult<u32> {
     let input = {
-        let sim = borrow_state(state)?;
-        id.and_then(|id| sim.gameplay.damage_meter.sessions.get(&(id, meter)))
+        let damage_meter = meter_state(state)?;
+        id.and_then(|id| damage_meter.sessions.get(&(id, meter)))
             .cloned()
     };
     // Missing-selector empty wrappers are simulator policy, not stored records.
@@ -263,21 +244,16 @@ fn push_session(state: &mut LuaState, id: Option<i64>, meter: i32) -> LuaResult<
 
 fn source_from_id(state: &mut LuaState) -> LuaResult<u32> {
     require_out_of_combat(state)?;
-    let id = i64::from_stack(state, 1)?;
-    let meter = i32::from_stack(state, 2)?;
+    lua_args!(state; id: i64, meter: i32);
     let selector = DamageMeterSourceKey::from_arguments(state)?;
     push_source(state, Some(id), meter, &selector)
 }
 
 fn source_from_type(state: &mut LuaState) -> LuaResult<u32> {
     require_out_of_combat(state)?;
-    let session_type = i32::from_stack(state, 1)?;
-    let meter = i32::from_stack(state, 2)?;
+    lua_args!(state; session_type: i32, meter: i32);
     let selector = DamageMeterSourceKey::from_arguments(state)?;
-    let id = borrow_state(state)?
-        .gameplay
-        .damage_meter
-        .bound_session_id(session_type);
+    let id = meter_state(state)?.bound_session_id(session_type);
     push_source(state, id, meter, &selector)
 }
 
@@ -287,9 +263,7 @@ fn push_source(
     meter: i32,
     selector: &DamageMeterSourceKey,
 ) -> LuaResult<u32> {
-    let input = borrow_state(state)?
-        .gameplay
-        .damage_meter
+    let input = meter_state(state)?
         .find_source_details(id, meter, selector)
         .cloned();
     snapshot::push_source_details(state, &input.unwrap_or_default());

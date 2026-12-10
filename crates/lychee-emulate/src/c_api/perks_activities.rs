@@ -1,5 +1,4 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/perks_activities, GPL-3.0-only).
-use crate::c_api::set_table_array;
 use crate::lua_api::methods::{
     borrow_state, borrow_state_mut, create_string, create_table, table_set_static,
 };
@@ -24,7 +23,14 @@ const METHODS: &[Method] = &[
     ("GetPerksActivitiesPendingCompletion", pending),
     ("GetPerksActivityChatLink", chat_link),
     ("GetPerksActivityInfo", activity),
-    ("GetPerksUIThemePrefix", theme),
+    (
+        "GetPerksUIThemePrefix",
+        lua_values!(|state| crate::lua_api::sim(state)?
+            .gameplay
+            .perks
+            .theme_prefix
+            .clone()),
+    ),
     ("GetTrackedPerksActivities", tracked),
     ("RemoveTrackedPerksActivity", |state| {
         mutate_tracking(state, false)
@@ -109,12 +115,7 @@ fn chat_link(state: &mut LuaState) -> LuaResult<u32> {
         .find(|row| row.id == id)
         .map(|row| row.chat_link.clone())
         .unwrap_or_default();
-    lua_values!(state, create_string(state, &link))
-}
-
-fn theme(state: &mut LuaState) -> LuaResult<u32> {
-    let text = borrow_state(state)?.gameplay.perks.theme_prefix.clone();
-    lua_values!(state, create_string(state, &text))
+    lua_values!(state, &link)
 }
 
 fn tracked(state: &mut LuaState) -> LuaResult<u32> {
@@ -167,10 +168,7 @@ fn rooted_table(state: &mut LuaState, fill: impl FnOnce(&mut LuaState, Val)) -> 
 
 fn array<T>(state: &mut LuaState, items: &[T], encode: impl Fn(&mut LuaState, &T) -> Val) -> Val {
     rooted_table(state, |state, table| {
-        for (idx, item) in items.iter().enumerate() {
-            let value = encode(state, item);
-            set_table_array(state, table, idx as i64 + 1, value);
-        }
+        lua_fill_array!(state, table, item in items.iter() => encode(state, item));
     })
 }
 

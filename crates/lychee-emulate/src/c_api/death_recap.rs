@@ -109,8 +109,10 @@ fn has_recap_events(state: &mut LuaState) -> LuaResult<u32> {
         state,
         "Usage: local hasEvents = C_DeathRecap.HasRecapEvents([recapID])",
     )?;
-    let found = find_recap(&borrow_state(state)?.gameplay.death_recaps, id).is_some();
-    lua_values!(state, Val::Bool(found))
+    lua_values!(
+        state,
+        find_recap(&borrow_state(state)?.gameplay.death_recaps, id).is_some()
+    )
 }
 
 fn get_recap_link(state: &mut LuaState) -> LuaResult<u32> {
@@ -150,9 +152,7 @@ fn get_recap_events(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn recap_event_table(state: &mut LuaState, event: &DeathRecapEventInfo) -> Val {
-    let item = lua_obj!(state, {
-        "currentHP" => Val::Num(event.current_hp as f64),
-    });
+    let item = lua_obj!(state, { "currentHP" => event.current_hp });
     if let Some(amount) = event.amount {
         table_set(state, item, "amount", Val::Num(amount as f64));
         // INFERRED (R88h141): the thin host damage record supplies no spell.
@@ -185,7 +185,7 @@ fn get_recap_max_health(state: &mut LuaState) -> LuaResult<u32> {
         // INFERRED: omitted recap selects the newest; missing recap returns zero.
         entry.map_or(0, |entry| entry.max_health)
     };
-    lua_values!(state, Val::Num(maximum as f64))
+    lua_values!(state, maximum)
 }
 
 fn c_death_recap_get_killing_blows(state: &mut LuaState) -> LuaResult<u32> {
@@ -211,8 +211,8 @@ fn c_death_recap_get_most_recent_death_recap(state: &mut LuaState) -> LuaResult<
             lua_values!(
                 state,
                 lua_obj!(state, {
-                    "recapID" => Val::Num(recap.recap_id as f64),
-                    "zoneName" => create_string(state, &recap.zone_name),
+                    "recapID" => recap.recap_id,
+                    "zoneName" => &recap.zone_name,
                     "killingBlows" => lua_array!(state, blow in recap.killing_blows.iter() => push_killing_blow_table(state, blow)),
                 }),
             )
@@ -222,10 +222,10 @@ fn c_death_recap_get_most_recent_death_recap(state: &mut LuaState) -> LuaResult<
 
 fn push_killing_blow_table(state: &mut LuaState, blow: &KillingBlowInfo) -> Val {
     lua_obj!(state, {
-        "spellID" => Val::Num(blow.spell_id as f64),
-        "abilityName" => create_string(state, &blow.ability_name),
-        "casterName" => create_string(state, &blow.caster_name),
-        "amount" => Val::Num(blow.amount as f64),
-        "isOverkill" => Val::Bool(blow.is_overkill),
+        "spellID" => blow.spell_id,
+        "abilityName" => &blow.ability_name,
+        "casterName" => &blow.caster_name,
+        "amount" => blow.amount,
+        "isOverkill" => blow.is_overkill,
     })
 }

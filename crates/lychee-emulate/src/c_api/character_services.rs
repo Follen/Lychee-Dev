@@ -1,3 +1,4 @@
+use crate::c_api::source_family;
 use crate::{
     bridge::{FromStack, IntoStack},
     lua_api::{encoding::json_to_lua_value, sim},
@@ -55,18 +56,16 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             json_to_lua_value(s, serde_json::Value::Array(rows)).into_stack(s)
         },
     })?;
-    if !sim(s)?.profile.source_family.is_mainline_family() {
+    if !source_family(s)?.is_mainline_family() {
         return Ok(());
     }
     c_ns!(s, "C_ClassTrial", {
-        "IsClassTrialCharacter" => sim_get!(|h| h.gameplay.services.trial_logout.is_some()),
-        "GetClassTrialLogoutTimeSeconds" => sim_get!(|h| {
-            h.gameplay.services.trial_logout.unwrap_or_default()
-        }),
+        "IsClassTrialCharacter" => sim_get!(gameplay.services.trial_logout.is_some()),
+        "GetClassTrialLogoutTimeSeconds" => sim_get!(gameplay.services.trial_logout.unwrap_or_default()),
     })?;
     c_ns!(s, "C_CharacterServices", {
-        "GetActiveCharacterUpgradeBoostType" => sim_get!(|h| h.gameplay.services.active_upgrade_type),
-        "GetActiveClassTrialBoostType" => sim_get!(|h| h.gameplay.services.active_trial_type),
+        "GetActiveCharacterUpgradeBoostType" => sim_get!(gameplay.services.active_upgrade_type),
+        "GetActiveClassTrialBoostType" => sim_get!(gameplay.services.active_trial_type),
         "HasRequiredBoostForClassTrial" => |s| {
             if !lychee_lua_vm::api::state_is_secure(s) {
                 return Ok(0);

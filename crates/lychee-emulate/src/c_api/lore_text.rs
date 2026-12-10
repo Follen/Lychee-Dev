@@ -1,8 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_lore_text.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
-use crate::c_api::set_table_array;
 use crate::lua_api::frame::event;
-use crate::lua_api::methods::{create_string, create_table};
 use crate::lua_api::sim;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -27,15 +25,7 @@ fn request_lore(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn build_lore_rows(state: &mut LuaState, entries: Vec<LoreTextEntry>) -> Val {
-    let rows = create_table(state);
-    for (index, entry) in entries.into_iter().enumerate() {
-        let row = lua_obj!(state, {
-            "text" => create_string(state, &entry.text),
-            "isHeader" => Val::Bool(entry.is_header),
-        });
-        set_table_array(state, rows, index as i64 + 1, row);
-    }
-    rows
+    lua_array!(state, entry in entries => lua_obj!(state, { "text" => &entry.text, "isHeader" => entry.is_header }))
 }
 c_ns_fns! { install, "C_LoreText";
     "RequestLoreTextForCampaignID" => request_lore,

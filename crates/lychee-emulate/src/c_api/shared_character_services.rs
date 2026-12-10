@@ -21,20 +21,20 @@ fn get_upgrade_distributions(state: &mut LuaState) -> LuaResult<u32> {
         .clone();
     let result = create_table(state);
     for (boost_type, amount) in distributions {
-        let row = lua_obj!(state, {
-            "amount" => Val::Num(f64::from(amount)),
-        });
+        let row = lua_obj!(state, { "amount" => amount });
         set_table_array(state, result, i64::from(boost_type), row);
     }
     lua_values!(state, result)
 }
 
 fn has_free_promotional_upgrade(state: &mut LuaState) -> LuaResult<u32> {
-    let available = sim(state)?
-        .gameplay
-        .shared_character_services
-        .has_free_promotional_upgrade;
-    lua_values!(state, Val::Bool(available))
+    lua_values!(
+        state,
+        sim(state)?
+            .gameplay
+            .shared_character_services
+            .has_free_promotional_upgrade
+    )
 }
 
 fn set_promotional_popup_seen(state: &mut LuaState) -> LuaResult<u32> {
@@ -53,10 +53,12 @@ const UPGRADE_POPUP: &str = "seenCharacterUpgradePopup";
 const TRIAL_POPUP: &str = "seenExpansionTrialPopup";
 
 fn read_seen(state: &mut LuaState, key: &str) -> LuaResult<u32> {
-    let value = read_cvar(state, key)?
-        .and_then(|s| s.parse::<i32>().ok())
-        .ok_or_else(|| lychee_lua_vm::runtime_error("invalid popup expansion CVar"))?;
-    lua_values!(state, Val::Num(f64::from(value)))
+    lua_values!(
+        state,
+        read_cvar(state, key)?
+            .and_then(|s| s.parse::<i32>().ok())
+            .ok_or_else(|| lychee_lua_vm::runtime_error("invalid popup expansion CVar"))?
+    )
 }
 
 fn write_seen(state: &mut LuaState, key: &str) -> LuaResult<u32> {

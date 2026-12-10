@@ -1,5 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_item_interaction.rs, GPL-3.0-only).
-use crate::lua_api::methods::{create_string, create_table, table_set};
+use crate::lua_api::methods::create_table;
 use crate::lua_api::sim;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -75,43 +75,28 @@ fn get_info(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn publish_text(state: &mut LuaState, table: Val, info: &ItemInteractionInfo) {
-    for (key, value) in [
-        ("textureKit", Some(&info.texture_kit)),
-        ("titleText", Some(&info.title_text)),
-        ("tutorialText", Some(&info.tutorial_text)),
-        ("buttonText", Some(&info.button_text)),
-        ("description", info.description.as_ref()),
-        ("buttonTooltip", info.button_tooltip.as_ref()),
-        (
-            "confirmationDescription",
-            info.confirmation_description.as_ref(),
-        ),
-        ("slotTooltip", info.slot_tooltip.as_ref()),
-    ] {
-        if let Some(value) = value {
-            let value = create_string(state, value);
-            table_set(state, table, key, value);
-        }
-    }
+    lua_fields!(state, table, optional table_set; {
+        "textureKit" => Some(&info.texture_kit),
+        "titleText" => Some(&info.title_text),
+        "tutorialText" => Some(&info.tutorial_text),
+        "buttonText" => Some(&info.button_text),
+        "description" => info.description.as_ref(),
+        "buttonTooltip" => info.button_tooltip.as_ref(),
+        "confirmationDescription" => info.confirmation_description.as_ref(),
+        "slotTooltip" => info.slot_tooltip.as_ref(),
+    });
 }
 
 fn publish_numbers(state: &mut LuaState, table: Val, info: &ItemInteractionInfo) {
-    for (key, value) in [
-        ("openSoundKitID", Some(f64::from(info.open_sound_kit_id))),
-        ("closeSoundKitID", Some(f64::from(info.close_sound_kit_id))),
-        ("interactionType", Some(f64::from(info.interaction_type))),
-        ("flags", Some(f64::from(info.flags))),
-        ("cost", info.cost),
-        ("currencyTypeId", info.currency_type_id.map(f64::from)),
-        (
-            "dropInSlotSoundKitId",
-            info.drop_in_slot_sound_kit_id.map(f64::from),
-        ),
-    ] {
-        if let Some(value) = value {
-            table_set(state, table, key, Val::Num(value));
-        }
-    }
+    lua_fields!(state, table, optional table_set; {
+        "openSoundKitID" => Some(f64::from(info.open_sound_kit_id)),
+        "closeSoundKitID" => Some(f64::from(info.close_sound_kit_id)),
+        "interactionType" => Some(f64::from(info.interaction_type)),
+        "flags" => Some(f64::from(info.flags)),
+        "cost" => info.cost,
+        "currencyTypeId" => info.currency_type_id.map(f64::from),
+        "dropInSlotSoundKitId" => info.drop_in_slot_sound_kit_id.map(f64::from),
+    });
 }
 
 fn interaction_spell(state: &mut LuaState) -> LuaResult<u32> {
@@ -123,7 +108,7 @@ fn interaction_spell(state: &mut LuaState) -> LuaResult<u32> {
         .ok_or_else(|| {
             lychee_lua_vm::runtime_error("item interaction spell observation unavailable")
         })?;
-    lua_values!(state, Val::Num(f64::from(id)))
+    lua_values!(state, id)
 }
 c_ns_fns! { install, "C_ItemInteraction";
     "GetItemInteractionInfo" => get_info,

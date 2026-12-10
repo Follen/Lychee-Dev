@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_voice_chat_settings.rs, GPL-3.0-only).
 use super::*;
+use crate::c_api::source_family;
 const MODE_CVAR: &str = "VoiceCommunicationMode";
 const VAD_CVAR: &str = "VoiceVADSensitivity";
 const VOICE_MAX_VALUE: f64 = 100.;
@@ -16,21 +17,16 @@ pub(super) fn write_cvar(s: &LuaState, key: &str, value: String) -> LuaResult<()
     Ok(())
 }
 fn query_settings_access(state: &mut LuaState) -> LuaResult<u32> {
-    let access = borrow_state(state)?.gameplay.voice.can_access_settings;
+    let access = super::voice_state(state)?.can_access_settings;
     let access = access.ok_or_else(|| {
         runtime_error("C_VoiceChat.CanAccessSettings: settings access has not been supplied")
     })?;
-    lua_values!(state, Val::Bool(access))
-}
-
-fn input_volume(state: &mut LuaState) -> LuaResult<u32> {
-    let volume = f64::from(borrow_state(state)?.gameplay.voice.microphone_volume);
-    lua_values!(state, Val::Num((volume * VOICE_MAX_VALUE).round()))
+    lua_values!(state, access)
 }
 
 fn set_input_volume(state: &mut LuaState) -> LuaResult<u32> {
     let volume = read_slider_value(state)?;
-    borrow_state_mut(state)?.gameplay.voice.microphone_volume = (volume / VOICE_MAX_VALUE) as f32;
+    super::voice_state_mut(state)?.microphone_volume = (volume / VOICE_MAX_VALUE) as f32;
     write_cvar(state, "VoiceInputVolume", volume.to_string())?;
     Ok(0)
 }
@@ -76,49 +72,42 @@ fn set_communication_mode(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn apply_muted(state: &mut LuaState, muted: bool) -> LuaResult<u32> {
-    let mut sim = borrow_state_mut(state)?;
-    if sim.gameplay.voice.muted != muted {
-        sim.gameplay.voice.muted = muted;
-        drop(sim);
+    let mut voice = super::voice_state_mut(state)?;
+    if voice.muted != muted {
+        voice.muted = muted;
+        drop(voice);
         crate::lua_api::frame::event(state, "VOICE_CHAT_MUTED_CHANGED", &[Val::Bool(muted)])?;
     }
     Ok(0)
 }
 
 fn apply_deafened(state: &mut LuaState, deafened: bool) -> LuaResult<u32> {
-    let mut sim = borrow_state_mut(state)?;
-    if sim.gameplay.voice.deafened != deafened {
-        sim.gameplay.voice.deafened = deafened;
-        drop(sim);
+    let mut voice = super::voice_state_mut(state)?;
+    if voice.deafened != deafened {
+        voice.deafened = deafened;
+        drop(voice);
         crate::lua_api::frame::event(state, "VOICE_CHAT_DEAFENED_CHANGED", &[Val::Bool(deafened)])?;
     }
     Ok(0)
 }
 
-fn toggle_muted(state: &mut LuaState) -> LuaResult<u32> {
-    let muted = borrow_state(state)?.gameplay.voice.muted;
-    apply_muted(state, !muted)
-}
-
-fn toggle_deafened(state: &mut LuaState) -> LuaResult<u32> {
-    let deafened = borrow_state(state)?.gameplay.voice.deafened;
-    apply_deafened(state, !deafened)
-}
-
 fn set_output_volume(state: &mut LuaState) -> LuaResult<u32> {
     let volume = read_slider_value(state)?;
-    let mut sim = borrow_state_mut(state)?;
-    sim.gameplay.voice.output_volume = (volume / VOICE_MAX_VALUE) as f32;
-    drop(sim);
+    let mut voice = super::voice_state_mut(state)?;
+    voice.output_volume = (volume / VOICE_MAX_VALUE) as f32;
+    drop(voice);
     write_cvar(state, "VoiceOutputVolume", volume.to_string())?;
     Ok(0)
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     c_ns!(s, "C_VoiceChat", { "CanAccessSettings" => query_settings_access })?;
-    if borrow_state(s)?.profile.source_family.is_mainline_family() {
+    if source_family(s)?.is_mainline_family() {
         c_ns!(s, "C_VoiceChat", {
             "SetOutputVolume" => set_output_volume,
-            "GetInputVolume" => input_volume,
+            "GetInputVolume" => |state| {
+                let volume = f64::from(super::voice_state(state)?.microphone_volume);
+                lua_values!(state, (volume * VOICE_MAX_VALUE).round())
+            },
             "SetInputVolume" => set_input_volume,
             "GetVADSensitivity" => |state| query_numeric_cvar(state, VAD_CVAR),
             "SetVADSensitivity" => set_vad_sensitivity,
@@ -126,8 +115,14 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             "SetCommunicationMode" => set_communication_mode,
             "SetMuted" => |state| apply_muted(state, bool::from_stack(state, 1)?),
             "SetDeafened" => |state| apply_deafened(state, bool::from_stack(state, 1)?),
-            "ToggleMuted" => toggle_muted,
-            "ToggleDeafened" => toggle_deafened,
+            "ToggleMuted" => |state| {
+                let muted = super::voice_state(state)?.muted;
+                apply_muted(state, !muted)
+            },
+            "ToggleDeafened" => |state| {
+                let deafened = super::voice_state(state)?.deafened;
+                apply_deafened(state, !deafened)
+            },
         })?;
     }
     Ok(())

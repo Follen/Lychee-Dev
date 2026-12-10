@@ -7,7 +7,7 @@ use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_artifact_relic_forge_ui.rs, GPL-3.0-only).
 
 c_ns_fns! { artifact_relic_forge_ui, "C_ArtifactRelicForgeUI";
-    "IsAtForge" => sim_get!(|h| h.gameplay.relic_forge_at_forge),
+    "IsAtForge" => sim_get!(gameplay.relic_forge_at_forge),
 }
 
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_player_interaction_manager.rs, GPL-3.0-only).
@@ -49,7 +49,7 @@ fn is_spell_locked(state: &mut LuaState) -> LuaResult<u32> {
         Some(id) => sim(state)?.gameplay.level_link_locked_spells.contains(&id),
         None => false,
     };
-    lua_values!(state, Val::Bool(locked))
+    lua_values!(state, locked)
 }
 
 fn spell_id(state: &LuaState) -> Option<i32> {

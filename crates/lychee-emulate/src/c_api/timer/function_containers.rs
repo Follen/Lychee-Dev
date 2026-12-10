@@ -92,10 +92,7 @@ fn create_callback(state: &mut LuaState) -> LuaResult<u32> {
     let backing = create_table(state);
     let fields = create_table(state);
     table_set(state, backing, FIELDS, fields);
-    lua_fields!(state, backing, {
-        "_callback" => callback,
-        "_cancelled" => Val::Bool(false),
-    });
+    lua_fields!(state, backing, { "_callback" => callback, "_cancelled" => false });
     let objects = bridge_member(state, "objects");
     state.settable(objects, object, backing)?;
     Ok(1)
@@ -165,7 +162,7 @@ fn equals(state: &mut LuaState) -> LuaResult<u32> {
     let b = stack_val(state, 2);
     let a = function_container_data(state, a).map(|(_, backing, _)| backing);
     let b = function_container_data(state, b).map(|(_, backing, _)| backing);
-    lua_values!(state, Val::Bool(a.is_some() && a == b))
+    lua_values!(state, a.is_some() && a == b)
 }
 
 fn cancel(state: &mut LuaState) -> LuaResult<u32> {

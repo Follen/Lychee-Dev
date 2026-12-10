@@ -22,9 +22,7 @@ fn is_category_number(number: f64) -> bool {
 pub(super) fn get_illusions(state: &mut LuaState) -> LuaResult<u32> {
     let category = read_category(state)?;
     // Snapshot only selected primitive records; release the host borrow before VM allocation.
-    let records: Vec<_> = borrow_state(state)?
-        .gameplay
-        .transmog
+    let records: Vec<_> = super::collection_state(state)?
         .illusions
         .iter()
         .filter(|record| category.is_none_or(|category| record.category == category))

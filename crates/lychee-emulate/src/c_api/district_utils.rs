@@ -60,8 +60,8 @@ fn set_super_district_identity_fields(state: &mut LuaState, table: Val, info: &S
 
 fn set_super_district_access_fields(state: &mut LuaState, table: Val, info: &SuperDistrictInfo) {
     lua_fields!(state, table, {
-        "disallowLogin" => Val::Bool(info.disallow_login),
-        "noRealmsAvailable" => Val::Bool(info.no_realms_available),
+        "disallowLogin" => info.disallow_login,
+        "noRealmsAvailable" => info.no_realms_available,
     });
 }
 

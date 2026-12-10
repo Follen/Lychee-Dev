@@ -2,6 +2,8 @@
 use crate::{bridge::FromStack, lua_api::methods::*};
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 use std::collections::HashMap;
+gameplay_view!(discord_state, discord_state_mut: DiscordState => discord);
+
 #[derive(Debug, Clone, Default)]
 pub struct DiscordChannel {
     pub name: String,
@@ -29,11 +31,8 @@ pub struct DiscordState {
     pub servers: Vec<DiscordServer>,
 }
 fn get_discord_channel_name(state: &mut LuaState) -> LuaResult<u32> {
-    let server_index = i32::from_stack(state, 1)?;
-    let channel_index = i32::from_stack(state, 2)?;
-    let name = borrow_state(state)?
-        .gameplay
-        .discord
+    lua_args!(state; server_index: i32, channel_index: i32);
+    let name = discord_state(state)?
         .channel_name(server_index, channel_index)
         .unwrap_or_default()
         .to_string();
@@ -42,7 +41,7 @@ fn get_discord_channel_name(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn get_discord_user_id(state: &mut LuaState) -> LuaResult<u32> {
-    let user_id = borrow_state(state)?.gameplay.discord.user_id.clone();
+    let user_id = discord_state(state)?.user_id.clone();
     push_optional_string(state, Some(user_id.as_deref().unwrap_or_default()));
     Ok(1)
 }
@@ -54,9 +53,7 @@ fn get_discord_user_name(state: &mut LuaState) -> LuaResult<u32> {
         _ => Option::<String>::from_stack(state, 1)?.unwrap_or_default(),
     };
     // INFERRED: unknown users yield an empty name; the return is non-nilable.
-    let name = borrow_state(state)?
-        .gameplay
-        .discord
+    let name = discord_state(state)?
         .user_names
         .get(&user_id)
         .cloned()
@@ -66,7 +63,7 @@ fn get_discord_user_name(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn get_guild_link_status(state: &mut LuaState) -> LuaResult<u32> {
-    let link = borrow_state(state)?.gameplay.discord.guild_link.clone();
+    let link = discord_state(state)?.guild_link.clone();
     let (server, channel) = link.clone().unwrap_or_default();
     state.push(Val::Bool(link.is_some()));
     push_optional_string(state, Some(&channel));
@@ -74,34 +71,9 @@ fn get_guild_link_status(state: &mut LuaState) -> LuaResult<u32> {
     Ok(3)
 }
 
-fn get_num_discord_channels(state: &mut LuaState) -> LuaResult<u32> {
-    let server_index = i32::from_stack(state, 1)?;
-    let count = borrow_state(state)?
-        .gameplay
-        .discord
-        .server(server_index)
-        .map(|server| server.channels.len());
-    lua_values!(
-        state,
-        Val::Num(count.unwrap_or(0) as f64),
-        Val::Bool(count.is_some())
-    )
-}
-
-fn get_server_linkable_channels(state: &mut LuaState) -> LuaResult<u32> {
-    let server_index = i32::from_stack(state, 1)?;
-    let channels = borrow_state(state)?
-        .gameplay
-        .discord
-        .linkable_channel_names(server_index);
-    lua_values!(state, string_array_table(state, &channels))
-}
-
 fn get_server_name(state: &mut LuaState) -> LuaResult<u32> {
     let server_index = i32::from_stack(state, 1)?;
-    let name = borrow_state(state)?
-        .gameplay
-        .discord
+    let name = discord_state(state)?
         .server_name(server_index)
         .map(str::to_string);
     push_optional_string(state, name.as_deref());
@@ -109,10 +81,8 @@ fn get_server_name(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn guild_link(state: &mut LuaState) -> LuaResult<u32> {
-    let server_index = i32::from_stack(state, 1)?;
-    let channel_index = i32::from_stack(state, 2)?;
-    let mut sim = borrow_state_mut(state)?;
-    let discord = &mut sim.gameplay.discord;
+    lua_args!(state; server_index: i32, channel_index: i32);
+    let discord = &mut *discord_state_mut(state)?;
     let server = discord.server_name(server_index).map(str::to_string);
     let channel = discord
         .channel_name(server_index, channel_index)
@@ -144,52 +114,51 @@ fn string_array_table(state: &mut LuaState, values: &[String]) -> Val {
     }
     Val::Table(table_ref)
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    if !borrow_state(state)?
-        .profile
-        .source_family
-        .is_mainline_family()
-    {
-        return Ok(());
-    }
-    c_ns!(state, "C_Discord", {
-        "Authorize" => sim_set!(|h| h.gameplay.discord.oauth_authorized = true),
-        "GetDiscordChannelName" => get_discord_channel_name,
-        "GetDiscordUserID" => get_discord_user_id,
-        "GetDiscordUserName" => get_discord_user_name,
-        "GetDisplayNameType" => sim_get!(|h| f64::from(h.gameplay.discord.display_name_type)),
-        "GetGuildLinkStatus" => get_guild_link_status,
-        "GetNumDiscordChannels" => get_num_discord_channels,
-        "GetNumDiscordServers" => sim_get!(|h| h.gameplay.discord.servers.len() as f64),
-        "GetServerLinkableChannels" => get_server_linkable_channels,
-        "GetServerName" => get_server_name,
-        "GuildLink" => guild_link,
-        "GuildUnlink" => sim_set!(|h| h.gameplay.discord.guild_link = None),
-        "IsEnabled" => sim_get!(|host| host
-        .cvars
-        .get(
-            &host.world,
-            host.data_provider.as_ref(),
-            "discordClientEnabled",
-        )
-        .is_some_and(|v| crate::cvars::CVarStorage::bool_value(&v))),
-        "IsGuildChannelLinked" => sim_get!(|h| h.gameplay.discord.guild_link.is_some()),
-        "IsGuildSettingSet" => sim_get!(|h, setting: i32| {
-            h.gameplay
-                .discord
-                .guild_settings
-                .get(&setting)
-                .copied()
-                .unwrap_or(false)
-        }),
-        "IsUserOAuthed" => sim_get!(|h| h.gameplay.discord.oauth_authorized),
-        "RefreshAuth" => sim_set!(|h| h.gameplay.discord.auth_refresh_requested = true),
-        "SetGuildSetting" => sim_set!(|h, setting: i32, enabled: bool| {
-            h.gameplay.discord.guild_settings.insert(setting, enabled)
-        }),
-        "UpdateDiscordServers" => sim_set!(|h| h.gameplay.discord.server_update_requested = true),
-        "UpdateGuildLobby" => sim_set!(|h| h.gameplay.discord.guild_lobby_update_requested = true),
-    })
+c_ns_fns! { install, "C_Discord", when |family| family.is_mainline_family();
+    "Authorize" => sim_set!(|h| h.gameplay.discord.oauth_authorized = true),
+    "GetDiscordChannelName" => get_discord_channel_name,
+    "GetDiscordUserID" => get_discord_user_id,
+    "GetDiscordUserName" => get_discord_user_name,
+    "GetDisplayNameType" => sim_get!(|h| f64::from(h.gameplay.discord.display_name_type)),
+    "GetGuildLinkStatus" => get_guild_link_status,
+    "GetNumDiscordChannels" => lua_call!(|state, server_index: i32| {
+        let count = discord_state(state)?
+            .server(server_index)
+            .map(|server| server.channels.len());
+        lua_values!(state, count.unwrap_or(0) as f64, count.is_some())
+    }),
+    "GetNumDiscordServers" => sim_get!(gameplay.discord.servers.len() as f64),
+    "GetServerLinkableChannels" => lua_call!(|state, server_index: i32| {
+        let channels = discord_state(state)?.linkable_channel_names(server_index);
+        lua_values!(state, string_array_table(state, &channels))
+    }),
+    "GetServerName" => get_server_name,
+    "GuildLink" => guild_link,
+    "GuildUnlink" => sim_set!(|h| h.gameplay.discord.guild_link = None),
+    "IsEnabled" => sim_get!(|host| host
+    .cvars
+    .get(
+        &host.world,
+        host.data_provider.as_ref(),
+        "discordClientEnabled",
+    )
+    .is_some_and(|v| crate::cvars::CVarStorage::bool_value(&v))),
+    "IsGuildChannelLinked" => sim_get!(gameplay.discord.guild_link.is_some()),
+    "IsGuildSettingSet" => sim_get!(|h, setting: i32| {
+        h.gameplay
+            .discord
+            .guild_settings
+            .get(&setting)
+            .copied()
+            .unwrap_or(false)
+    }),
+    "IsUserOAuthed" => sim_get!(gameplay.discord.oauth_authorized),
+    "RefreshAuth" => sim_set!(|h| h.gameplay.discord.auth_refresh_requested = true),
+    "SetGuildSetting" => sim_set!(|h, setting: i32, enabled: bool| {
+        h.gameplay.discord.guild_settings.insert(setting, enabled)
+    }),
+    "UpdateDiscordServers" => sim_set!(|h| h.gameplay.discord.server_update_requested = true),
+    "UpdateGuildLobby" => sim_set!(|h| h.gameplay.discord.guild_lobby_update_requested = true),
 }
 
 impl DiscordState {

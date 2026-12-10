@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_minimap_tracking, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{
     bridge::{FromStack, IntoStack, stack_val, table_set_rust_fn_static},
     lua_api::{frame, methods::*, sim, sim_mut},
@@ -6,7 +7,7 @@ use crate::{
 use lychee_lua_vm::{LuaResult, Val, table_security, vm::state::LuaState};
 pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_Minimap", {
-        "ShouldUseHybridMinimap" => sim_get!(|h| h.gameplay.hybrid_minimap),
+        "ShouldUseHybridMinimap" => sim_get!(gameplay.hybrid_minimap),
         "GetNumTrackingTypes" => |s| {
             let n = sim(s)?.gameplay.minimap_tracking.len();
             (n as f64).into_stack(s)
@@ -15,9 +16,9 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
         "GetTrackingFilter" => filter,
         "SetTracking" => set,
         "ClearAllTracking" => clear,
-        "GetViewRadius" => sim_get!(|h| h.gameplay.minimap_radius.unwrap_or(200.0)),
+        "GetViewRadius" => sim_get!(gameplay.minimap_radius.unwrap_or(200.0)),
     })?;
-    if !sim(state)?.profile.source_family.is_mainline_family() {
+    if !source_family(state)?.is_mainline_family() {
         table_set_rust_fn_static(state, state.global, "GetTrackingTexture", texture)?;
     }
     Ok(())
@@ -46,16 +47,13 @@ fn info(state: &mut LuaState) -> LuaResult<u32> {
     };
     let name = create_string(state, &r.name);
     let kind = create_string(state, &r.kind);
-    create_table_with_fields(
-        state,
-        &[
-            ("name", name),
-            ("type", kind),
-            ("subType", Val::Num(r.subtype.into())),
-            ("texture", Val::Num(r.texture.into())),
-            ("active", Val::Bool(mask & r.mask != 0)),
-        ],
-    )
+    lua_record!(state, {
+        "name" => name,
+        "type" => kind,
+        "subType" => Val::Num(r.subtype.into()),
+        "texture" => Val::Num(r.texture.into()),
+        "active" => mask & r.mask != 0,
+    })
     .into_stack(state)
 }
 fn filter(state: &mut LuaState) -> LuaResult<u32> {
@@ -66,13 +64,10 @@ fn filter(state: &mut LuaState) -> LuaResult<u32> {
         .or_else(|| (!s.profile.source_family.is_mainline_family()).then_some((0, 0)));
     drop(s);
     let t = if let Some((filter, spell)) = pair {
-        create_table_with_fields(
-            state,
-            &[
-                ("filterID", Val::Num(filter.into())),
-                ("spellID", Val::Num(spell.into())),
-            ],
-        )
+        lua_record!(state, {
+            "filterID" => Val::Num(filter.into()),
+            "spellID" => Val::Num(spell.into()),
+        })
     } else {
         create_table(state)
     };

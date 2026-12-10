@@ -9,9 +9,7 @@ pub struct EncounterJournalMapEncounter {
 }
 pub(super) fn get_encounters_on_map(state: &mut LuaState) -> LuaResult<u32> {
     let map_id = u32::from_stack(state, 1)?;
-    let rows = borrow_state(state)?
-        .gameplay
-        .encounters
+    let rows = super::journal_state(state)?
         .map_encounters
         .get(&map_id)
         .cloned()
@@ -24,20 +22,20 @@ pub(super) fn get_encounters_on_map(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(super) fn is_encounter_complete(state: &mut LuaState) -> LuaResult<u32> {
     let encounter_id = u32::from_stack(state, 1)?;
-    let completed = borrow_state(state)?
-        .gameplay
-        .encounters
-        .map_encounters
-        .values()
-        .flatten()
-        .any(|row| row.encounter_id == encounter_id && row.completed);
-    lua_values!(state, Val::Bool(completed))
+    lua_values!(
+        state,
+        super::journal_state(state)?
+            .map_encounters
+            .values()
+            .flatten()
+            .any(|row| row.encounter_id == encounter_id && row.completed)
+    )
 }
 
 fn encounter_map_info(state: &mut LuaState, row: &EncounterJournalMapEncounter) -> Val {
     lua_obj!(state, {
-        "encounterID" => Val::Num(f64::from(row.encounter_id)),
-        "mapX" => Val::Num(row.map_x),
-        "mapY" => Val::Num(row.map_y),
+        "encounterID" => row.encounter_id,
+        "mapX" => row.map_x,
+        "mapY" => row.map_y,
     })
 }

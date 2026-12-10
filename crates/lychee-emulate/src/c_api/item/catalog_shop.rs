@@ -122,7 +122,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             read_flag(s, |store| store.region_locked)
         },
     })?;
-    c_ns!(s, "C_StorePublic", { "IsEnabled" => sim_get!(|h| h.gameplay.store.available) })?;
+    c_ns!(s, "C_StorePublic", { "IsEnabled" => sim_get!(gameplay.store.available) })?;
     c_ns!(s, "C_CatalogShop", {
         "HasNewProducts" => sim_get!(|h| !h.gameplay.store.new_product_ids.is_empty()),
         "GetNewProducts" => |s| {
@@ -168,17 +168,12 @@ fn push_category(state: &mut LuaState, input: &CatalogShopCategoryInfo) {
     let row = create_table(state);
     state.push(row);
     table_set_static(state, row, "ID", Val::Num(f64::from(input.id)));
-    for (key, text) in [
-        ("displayName", &input.display_name),
-        ("iconTexture", &input.icon_texture),
-        ("linkTag", &input.link_tag),
-    ] {
-        let value = create_string(state, text);
-        table_set_static(state, row, key, value);
-    }
     lua_fields!(state, row, {
-        "isDisabled" => Val::Bool(input.is_disabled),
-        "showPersistentRefundButton" => Val::Bool(input.show_persistent_refund_button),
+        "displayName" => &input.display_name,
+        "iconTexture" => &input.icon_texture,
+        "linkTag" => &input.link_tag,
+        "isDisabled" => input.is_disabled,
+        "showPersistentRefundButton" => input.show_persistent_refund_button,
     });
 }
 

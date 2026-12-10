@@ -1,16 +1,16 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{
     bridge::FromStack,
     lua_api::methods::{create_string, create_table, table_set, table_set_num},
 };
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    let weapon_options =
-        if crate::lua_api::sim(state)?.profile.source_family == crate::SourceFamily::Forever {
-            "GetOptionsForSlot"
-        } else {
-            "GetWeaponOptionsForSlot"
-        };
+    let weapon_options = if source_family(state)? == crate::SourceFamily::Forever {
+        "GetOptionsForSlot"
+    } else {
+        "GetWeaponOptionsForSlot"
+    };
     crate::c_api::register_namespace(
         state,
         "C_TransmogOutfitInfo",
@@ -137,12 +137,12 @@ fn read_slot(state: &LuaState) -> LuaResult<i32> {
 
 fn is_weapon(state: &mut LuaState) -> LuaResult<u32> {
     let slot = read_slot(state)?;
-    lua_values!(state, Val::Bool(slot >= 12))
+    lua_values!(state, slot >= 12)
 }
 
 fn has_secondary(state: &mut LuaState) -> LuaResult<u32> {
     let slot = read_slot(state)?;
-    lua_values!(state, Val::Bool(matches!(slot, 1 | 2)))
+    lua_values!(state, matches!(slot, 1 | 2))
 }
 
 fn weapon_options(slot: i32) -> &'static [(i32, &'static str)] {
@@ -164,17 +164,13 @@ fn get_weapon_options(state: &mut LuaState) -> LuaResult<u32> {
     for (index, (option, name)) in weapon_options(slot).iter().enumerate() {
         let row = create_table(state);
         let name = create_string(state, name);
-        let option_field =
-            if crate::lua_api::sim(state)?.profile.source_family == crate::SourceFamily::Forever {
-                "type"
-            } else {
-                "weaponOption"
-            };
+        let option_field = if source_family(state)? == crate::SourceFamily::Forever {
+            "type"
+        } else {
+            "weaponOption"
+        };
         table_set(state, row, option_field, Val::Num(*option as f64));
-        lua_fields!(state, row, {
-            "name" => name,
-            "enabled" => Val::Bool(true),
-        });
+        lua_fields!(state, row, { "name" => name, "enabled" => true });
         table_set_num(state, table, (index + 1) as f64, row);
     }
     lua_values!(state, array, Val::Nil)
@@ -206,8 +202,8 @@ fn get_collection(state: &mut LuaState) -> LuaResult<u32> {
         state,
         lua_obj!(state, {
             "name" => create_string(state, collection_name(category)),
-            "isWeapon" => Val::Bool(slot >= 12),
-            "canHaveIllusions" => Val::Bool(matches!(option, 1 | 2 | 7)),
+            "isWeapon" => slot >= 12,
+            "canHaveIllusions" => matches!(option, 1 | 2 | 7),
         }),
     )
 }
@@ -274,7 +270,7 @@ fn build_group(state: &mut LuaState, position: i32, split: bool, hunter: bool) -
         }
     }
     lua_fields!(state, group, {
-        "position" => Val::Num(position as f64),
+        "position" => position,
         "appearanceSlotInfo" => appearances,
         "illusionSlotInfo" => illusions,
     });
@@ -286,11 +282,11 @@ fn build_slot(state: &mut LuaState, slot: usize, kind: i32) -> Val {
     let row = create_table(state);
     let name = create_string(state, definition.name);
     lua_fields!(state, row, {
-        "slot" => Val::Num(slot as f64),
-        "type" => Val::Num(kind as f64),
-        "collectionType" => Val::Num(definition.category as f64),
+        "slot" => slot,
+        "type" => kind,
+        "collectionType" => definition.category,
         "slotName" => name,
-        "isSecondary" => Val::Bool(slot == 2),
+        "isSecondary" => slot == 2,
     });
     row
 }
@@ -308,7 +304,7 @@ fn get_all_locations(state: &mut LuaState) -> LuaResult<u32> {
     // both sides before a later split toggle. Retail gates ranged by class.
     // Forever's Wardrobe.lua builds a RANGEDSLOT button for every class;
     // TransmogOutfitConstantsDocumentation.lua:123 names WeaponRanged = 14.
-    let ranged = crate::lua_api::sim(state)?.profile.source_family == crate::SourceFamily::Forever
+    let ranged = source_family(state)? == crate::SourceFamily::Forever
         || crate::lua_api::sim(state)?
             .world
             .units

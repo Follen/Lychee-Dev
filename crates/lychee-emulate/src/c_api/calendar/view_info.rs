@@ -1,17 +1,13 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_calendar/view_info.rs, GPL-3.0-only).
 //! Holiday and raid views of supplied calendar day rows.
 use super::{civil, day_event_projection::publish_time, day_event_record::CalendarDayEventRecord};
-use crate::c_api::calendar::native as table_set_rust_fn_static;
-use crate::lua_api::methods::{borrow_state, create_string, create_table, table_set_static};
+use crate::lua_api::methods::{create_string, create_table, table_set_static};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
 
-pub(super) fn register(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "GetHolidayInfo", holiday_info)?;
-    table_set_rust_fn_static(state, namespace, "GetRaidInfo", raid_info)
+calendar_api! {
+    "GetHolidayInfo" => holiday_info,
+    "GetRaidInfo" => raid_info,
 }
 
 fn read_row(state: &mut LuaState, method: &str) -> LuaResult<Option<CalendarDayEventRecord>> {
@@ -36,17 +32,15 @@ fn read_row(state: &mut LuaState, method: &str) -> LuaResult<Option<CalendarDayE
         return Ok(None);
     }
     let day = day as u32 + 1;
-    let host = borrow_state(state)?;
-    let shown = host.gameplay.calendar.displayed_month;
+    let calendar = super::calendar_state(state)?;
+    let shown = calendar.displayed_month;
     let month = i64::from(shown.year) * 12 + i64::from(shown.month) - 1 + i64::from(offset);
     let year = month.div_euclid(12) as i32;
     let month = (month.rem_euclid(12) + 1) as u8;
     if day > u32::from(civil::days_in_month(year, month)) {
         return Ok(None);
     }
-    Ok(host
-        .gameplay
-        .calendar
+    Ok(calendar
         .day_events
         .get(&(offset, day))
         .and_then(|rows| rows.get(index as usize))
@@ -89,10 +83,7 @@ fn raid_info(state: &mut LuaState) -> LuaResult<u32> {
     state.push(table);
     set_text(state, table, "name", row.raid_name.as_deref().unwrap_or(""));
     set_text(state, table, "calendarType", &row.calendar_type);
-    lua_fields!(state, table, {
-        "raidID" => Val::Num(f64::from(row.raid_id)),
-        "difficulty" => Val::Num(row.difficulty),
-    });
+    lua_fields!(state, table, { "raidID" => row.raid_id, "difficulty" => row.difficulty });
     if !row.difficulty_name.is_empty() {
         set_text(state, table, "difficultyName", &row.difficulty_name);
     }

@@ -2,19 +2,14 @@
 //! Local date edits on the supplied editable Calendar event.
 use super::{
     civil::numeric_argument,
-    editable_access::can_edit,
+    editable_access::editable_event,
     editable_time::{read_component, report_invalid},
 };
-use crate::c_api::calendar::native as table_set_rust_fn_static;
-use crate::lua_api::methods::{borrow_state, borrow_state_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, runtime_error};
 
-pub(super) fn register(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "EventSetDate", set_date)
+calendar_api! {
+    "EventSetDate" => set_date,
 }
 
 fn set_date(state: &mut LuaState) -> LuaResult<u32> {
@@ -23,19 +18,7 @@ fn set_date(state: &mut LuaState) -> LuaResult<u32> {
     let day = read_index(state, 2, USAGE)?;
     let year = read_component(state, 3, USAGE)?.wrapping_sub(2000) as i32;
     let year = if year >= 2000 { year - 2000 } else { year };
-    let permitted = {
-        let host = borrow_state(state)?;
-        can_edit(&host)
-    };
-    if permitted {
-        let mut host = borrow_state_mut(state)?;
-        let event = host
-            .gameplay
-            .calendar
-            .context_policy
-            .editable
-            .as_mut()
-            .expect("editable event checked above");
+    if let Some(mut event) = editable_event(state)? {
         if event.date != Some((month, day, year)) {
             event.dirty = true;
         }

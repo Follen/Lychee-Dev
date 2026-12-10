@@ -1,7 +1,8 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (lua_api/globals/real/macro_getters.rs, c_api/c_macro.rs, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{bridge::stack_val, lua_api::methods::*};
 use lychee_lua_vm::{
-    LuaApiMut, LuaResult, RustFn, Val, runtime_error,
+    LuaApiMut, LuaResult, Val, runtime_error,
     table_security::{TableAccess, check_table_access, unwrap_secret},
     vm::state::LuaState,
 };
@@ -93,7 +94,7 @@ pub(crate) fn macro_at_one_based_id(rows: &[MacroInfo], id: u32) -> Option<&Macr
 
 fn get_num_macros(state: &mut LuaState) -> LuaResult<u32> {
     let (account, character) = macro_counts(&borrow_state(state)?.gameplay.macros);
-    lua_values!(state, Val::Num(account as f64), Val::Num(character as f64))
+    lua_values!(state, account, character)
 }
 
 fn get_macro_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -154,30 +155,6 @@ fn select_string<'a>(rows: &'a [MacroInfo], bytes: &[u8]) -> Option<&'a MacroInf
 
 fn by_index(rows: &[MacroInfo], number: f64) -> Option<&MacroInfo> {
     rows.get(index(number)?).filter(|row| is_occupied(row))
-}
-
-fn get_loose_spell_icons(state: &mut LuaState) -> LuaResult<u32> {
-    append_icons(state, "GetLooseMacroIcons", |sim| {
-        IconEntries::Loose(sim.gameplay.macro_icons.loose_spells.clone())
-    })
-}
-
-fn get_loose_item_icons(state: &mut LuaState) -> LuaResult<u32> {
-    append_icons(state, "GetLooseMacroItemIcons", |sim| {
-        IconEntries::Loose(sim.gameplay.macro_icons.loose_items.clone())
-    })
-}
-
-fn get_spell_icons(state: &mut LuaState) -> LuaResult<u32> {
-    append_icons(state, "GetMacroIcons", |sim| {
-        IconEntries::Catalog(sim.gameplay.macro_icons.spells.clone())
-    })
-}
-
-fn get_item_icons(state: &mut LuaState) -> LuaResult<u32> {
-    append_icons(state, "GetMacroItemIcons", |sim| {
-        IconEntries::Catalog(sim.gameplay.macro_icons.items.clone())
-    })
 }
 
 fn append_icons(
@@ -265,27 +242,37 @@ fn get_selected_macro_icon(state: &mut LuaState) -> LuaResult<u32> {
             .and_then(|row| resolved_macro_icon_in(&sim.gameplay.macro_icons, &row.icon))
             .unwrap_or(QUESTION_MARK_ICON)
     };
-    lua_values!(state, Val::Num(f64::from(icon)))
+    lua_values!(state, icon)
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    for (name, f) in [
-        ("GetNumMacros", get_num_macros as RustFn),
-        ("GetMacroInfo", get_macro_info),
-        ("GetMacroBody", get_macro_body),
-        ("GetLooseMacroIcons", get_loose_spell_icons),
-        ("GetLooseMacroItemIcons", get_loose_item_icons),
-        ("GetMacroIcons", get_spell_icons),
-        ("GetMacroItemIcons", get_item_icons),
-    ] {
+    for &(name, f) in c_methods! {
+        "GetNumMacros" => get_num_macros,
+        "GetMacroInfo" => get_macro_info,
+        "GetMacroBody" => get_macro_body,
+        "GetLooseMacroIcons" => |state| {
+            append_icons(state, "GetLooseMacroIcons", |sim| {
+                IconEntries::Loose(sim.gameplay.macro_icons.loose_spells.clone())
+            })
+        },
+        "GetLooseMacroItemIcons" => |state| {
+            append_icons(state, "GetLooseMacroItemIcons", |sim| {
+                IconEntries::Loose(sim.gameplay.macro_icons.loose_items.clone())
+            })
+        },
+        "GetMacroIcons" => |state| append_icons(state, "GetMacroIcons", |sim| {
+            IconEntries::Catalog(sim.gameplay.macro_icons.spells.clone())
+        }),
+        "GetMacroItemIcons" => |state| {
+            append_icons(state, "GetMacroItemIcons", |sim| {
+                IconEntries::Catalog(sim.gameplay.macro_icons.items.clone())
+            })
+        },
+    } {
         state.register_function(name, f)?;
     }
     execution::install(state)?;
     mutations::install(state)?;
-    if borrow_state(state)?
-        .profile
-        .source_family
-        .is_mainline_family()
-    {
+    if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_Macro", {
             "GetNumMacros" => get_num_macros,
             "GetMacroName" => get_macro_name,

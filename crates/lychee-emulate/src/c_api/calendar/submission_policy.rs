@@ -7,7 +7,6 @@ use super::civil::days_in_month;
 use super::editable_time::report_invalid;
 use crate::SimState;
 use crate::lua_api::frame::event as dispatch_event_now;
-use crate::lua_api::methods::borrow_state_mut;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 use std::cmp::Ordering;
@@ -34,9 +33,7 @@ pub(super) fn finish(state: &mut LuaState, outcome: Outcome) -> LuaResult<u32> {
         Outcome::Ignore => Ok(0),
         Outcome::Error(key) => report_invalid(state, key),
         Outcome::Request => {
-            borrow_state_mut(state)?
-                .gameplay
-                .calendar
+            super::calendar_state_mut(state)?
                 .context_policy
                 .action_pending = true;
             dispatch_event_now(state, "CALENDAR_ACTION_PENDING", &[Val::Bool(true)])?;

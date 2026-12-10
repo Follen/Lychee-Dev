@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_area_poi_info, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{
     bridge::{FromStack, IntoStack, stack_val, table_set_rust_fn_static},
     lua_api::methods::*,
@@ -37,7 +38,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         "GetAreaPOISecondsLeft" => c_area_poi_info_get_area_poi_seconds_left,
         "GetAreaPOIForMap" => c_area_poi_info_get_area_poi_for_map,
     })?;
-    if borrow_state(s)?.profile.source_family.is_mainline_family() {
+    if source_family(s)?.is_mainline_family() {
         c_ns!(s, "C_AreaPoiInfo", {
             "IsAreaPOITimed" => |s| {
                 let id = i32::from_stack(s, 1)?;
@@ -80,8 +81,7 @@ fn c_area_poi_info_get_area_poi_seconds_left(state: &mut LuaState) -> LuaResult<
         .area_pois
         .get(&area_poi_id)
         .and_then(|p| p.seconds_left);
-    let seconds = some_or_return!(seconds, Ok(0));
-    lua_values!(state, Val::Num(seconds as f64))
+    lua_values!(state, some_or_return!(seconds, Ok(0)))
 }
 
 fn c_area_poi_info_get_area_poi_for_map(state: &mut LuaState) -> LuaResult<u32> {
@@ -110,10 +110,7 @@ fn push_area_poi_info_table(state: &mut LuaState, poi: &AreaPoiInfo) -> LuaResul
     table_set_static(state, t, "name", name);
     let position = create_table(state);
     table_set_static(state, t, "position", position);
-    lua_fields!(state, position, {
-        "x" => Val::Num(poi.position.0),
-        "y" => Val::Num(poi.position.1),
-    });
+    lua_fields!(state, position, { "x" => poi.position.0, "y" => poi.position.1 });
     let Val::Table(position_ref) = position else {
         unreachable!("create_table must return table");
     };
@@ -122,22 +119,22 @@ fn push_area_poi_info_table(state: &mut LuaState, poi: &AreaPoiInfo) -> LuaResul
     table_set_static(state, t, "areaPoiID", Val::Num(poi.area_poi_id as f64));
     push_optional_number(state, t, "uiMapID", poi.ui_map_id);
     lua_fields!(state, t, {
-        "isCurrentEvent" => Val::Bool(poi.is_current_event),
-        "shouldGlow" => Val::Bool(poi.should_glow),
+        "isCurrentEvent" => poi.is_current_event,
+        "shouldGlow" => poi.should_glow,
     });
-    if borrow_state(state)?.profile.source_family == crate::SourceFamily::Mainline
+    if source_family(state)? == crate::SourceFamily::Mainline
         && borrow_state(state)?.profile.interface_version >= 120005
     {
         lua_fields!(state, t, {
-            "isSuppressible" => Val::Bool(poi.is_suppressible),
-            "isLocked" => Val::Bool(poi.is_locked),
+            "isSuppressible" => poi.is_suppressible,
+            "isLocked" => poi.is_locked,
         });
     }
     lua_fields!(state, t, {
-        "highlightVignettesOnHover" => Val::Bool(false),
-        "highlightWorldQuestsOnHover" => Val::Bool(false),
-        "isAlwaysOnFlightmap" => Val::Bool(false),
-        "isPrimaryMapForPOI" => Val::Bool(true),
+        "highlightVignettesOnHover" => false,
+        "highlightWorldQuestsOnHover" => false,
+        "isAlwaysOnFlightmap" => false,
+        "isPrimaryMapForPOI" => true,
     });
 
     push_optional_string(state, t, "atlasName", poi.atlas_name.as_deref());
@@ -177,5 +174,5 @@ fn area_poi_position_get_xy(state: &mut LuaState) -> LuaResult<u32> {
         Val::Num(value) => value,
         _ => 0.0,
     };
-    lua_values!(state, Val::Num(x), Val::Num(y))
+    lua_values!(state, x, y)
 }

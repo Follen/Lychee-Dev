@@ -2,16 +2,12 @@
 //! Local type edits on the supplied editable Calendar event.
 use super::{civil::numeric_argument, editable_access::can_edit};
 use crate::bridge::stack_val;
-use crate::c_api::calendar::native as table_set_rust_fn_static;
 use crate::lua_api::methods::borrow_state_mut;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
 
-pub(super) fn register(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "EventSetType", set_type)
+calendar_api! {
+    "EventSetType" => set_type,
 }
 
 fn set_type(state: &mut LuaState) -> LuaResult<u32> {

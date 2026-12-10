@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (GPL-3.0-only).
 use super::set_table_array;
+use crate::c_api::source_family;
 use crate::{bridge::FromStack, lua_api::methods::*};
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 /// Disabled and empty by default: inferred simulator policy, not native evidence.
@@ -71,7 +72,7 @@ pub struct RecentAllyInteractionContextData {
 }
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    let family = borrow_state(state)?.profile.source_family;
+    let family = source_family(state)?;
     if !family.is_mainline_family() {
         return Ok(());
     }
@@ -88,9 +89,9 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "IsInteractionCategoryFilterSupportedForCurrentGameType" => sim_get!(|h, filter: u32| {
             h.gameplay.recent_allies.category_filters.contains(&filter)
         }),
-        "IsRecentAllyByFullName" => is_recent_ally_by_full_name,
-        "GetRecentAllyByGUID" => get_recent_ally_by_guid,
-        "GetRecentAllyByFullName" => get_recent_ally_by_full_name,
+        "IsRecentAllyByFullName" => |state| query_recent_ally_identity(state, |character| &character.full_name),
+        "GetRecentAllyByGUID" => |state| push_recent_ally(state, |character| &character.guid),
+        "GetRecentAllyByFullName" => |state| push_recent_ally(state, |character| &character.full_name),
         "CanSetRecentAllyNote" => is_recent_ally_by_guid,
         "SetRecentAllyNote" => set_recent_ally_note,
         "IsRecentAllyPinned" => lua_get!(|state| lookup_ally(state, |character| &character.guid)?
@@ -101,17 +102,9 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "IsRecentAllyByGUID" => is_recent_ally_by_guid,
         "GetRecentAllies" => get_recent_allies,
         "SearchRecentAllies" => search_recent_allies,
-        "IsSystemEnabled" => sim_get!(|h| h.gameplay.recent_allies.enabled),
+        "IsSystemEnabled" => sim_get!(gameplay.recent_allies.enabled),
     })
 }
-fn get_recent_ally_by_guid(state: &mut LuaState) -> LuaResult<u32> {
-    push_recent_ally(state, |character| &character.guid)
-}
-
-fn get_recent_ally_by_full_name(state: &mut LuaState) -> LuaResult<u32> {
-    push_recent_ally(state, |character| &character.full_name)
-}
-
 fn lookup_ally(
     state: &LuaState,
     identity: fn(&RecentAllyCharacterData) -> &str,
@@ -143,8 +136,7 @@ fn push_recent_ally(
 }
 
 fn set_recent_ally_pinned(state: &mut LuaState) -> LuaResult<u32> {
-    let guid = String::from_stack(state, 1)?;
-    let pinned = bool::from_stack(state, 2)?;
+    lua_args!(state; guid: String, pinned: bool);
     if update_pin(
         &mut borrow_state_mut(state)?.gameplay.recent_allies,
         &guid,
@@ -181,8 +173,7 @@ fn update_pin(input: &mut RecentAlliesInput, guid: &str, pinned: bool) -> bool {
 }
 
 fn set_recent_ally_note(state: &mut LuaState) -> LuaResult<u32> {
-    let guid = String::from_stack(state, 1)?;
-    let note = String::from_stack(state, 2)?;
+    lua_args!(state; guid: String, note: String);
     let changed = {
         let mut sim = borrow_state_mut(state)?;
         if !sim.gameplay.recent_allies.enabled {
@@ -224,10 +215,6 @@ fn is_recent_ally_by_guid(state: &mut LuaState) -> LuaResult<u32> {
     query_recent_ally_identity(state, |character| &character.guid)
 }
 
-fn is_recent_ally_by_full_name(state: &mut LuaState) -> LuaResult<u32> {
-    query_recent_ally_identity(state, |character| &character.full_name)
-}
-
 fn query_recent_ally_identity(
     state: &mut LuaState,
     identity: fn(&RecentAllyCharacterData) -> &str,
@@ -244,7 +231,7 @@ fn query_recent_ally_identity(
                 .iter()
                 .any(|ally| identity(&ally.character_data) == value)
     };
-    lua_values!(state, Val::Bool(found))
+    lua_values!(state, found)
 }
 
 fn get_recent_allies(state: &mut LuaState) -> LuaResult<u32> {
@@ -397,18 +384,13 @@ fn push_ally_table(state: &mut LuaState, ally: &RecentAllyData) -> Val {
 
 fn push_state_table(state: &mut LuaState, input: &RecentAllyStateData) -> Val {
     let row = push_snapshot_table(state);
-    for (key, value) in [
-        ("isOnline", input.is_online),
-        ("isDND", input.is_dnd),
-        ("isAFK", input.is_afk),
-        ("isConvertedLegacyFriend", input.is_converted_legacy_friend),
-        (
-            "friendRequestSentThisSession",
-            input.friend_request_sent_this_session,
-        ),
-    ] {
-        table_set_static(state, row, key, Val::Bool(value));
-    }
+    lua_fields!(state, row, {
+        "isOnline" => input.is_online,
+        "isDND" => input.is_dnd,
+        "isAFK" => input.is_afk,
+        "isConvertedLegacyFriend" => input.is_converted_legacy_friend,
+        "friendRequestSentThisSession" => input.friend_request_sent_this_session,
+    });
     set_optional_number(state, row, "pinExpirationDate", input.pin_expiration_date);
     set_optional_string(
         state,
@@ -429,14 +411,12 @@ fn push_character_table(state: &mut LuaState, input: &RecentAllyCharacterData) -
     ] {
         set_optional_string(state, row, key, Some(value));
     }
-    for (key, value) in [
-        ("level", input.level),
-        ("classID", input.class_id),
-        ("raceID", input.race_id),
-        ("sex", input.sex),
-    ] {
-        table_set_static(state, row, key, Val::Num(value as f64));
-    }
+    lua_fields!(state, row, {
+        "level" => input.level,
+        "classID" => input.class_id,
+        "raceID" => input.race_id,
+        "sex" => input.sex,
+    });
     row
 }
 
@@ -456,8 +436,8 @@ fn push_interaction_data_table(state: &mut LuaState, input: &RecentAllyInteracti
 fn push_interaction_table(state: &mut LuaState, input: &RecentAllyInteraction) -> Val {
     let row = push_snapshot_table(state);
     lua_fields!(state, row, {
-        "type" => Val::Num(input.interaction_type as f64),
-        "timestamp" => Val::Num(input.timestamp as f64),
+        "type" => input.interaction_type,
+        "timestamp" => input.timestamp,
     });
     set_optional_string(state, row, "description", Some(&input.description));
     let context = push_context_table(state, &input.context_data);

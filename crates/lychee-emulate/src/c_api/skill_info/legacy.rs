@@ -68,18 +68,12 @@ fn push_skill(state: &mut LuaState, skill: &Skill) {
 }
 
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    for (name, f) in [
-        (
-            "GetNumSkillLines",
-            sim_get!(|h| h.gameplay.skills.legacy.len() as f64) as lychee_lua_vm::RustFn,
-        ),
-        (
-            "GetSelectedSkill",
-            sim_get!(|h| h.gameplay.skills.selected_legacy as f64),
-        ),
-        ("SetSelectedSkill", set_selected_skill),
-        ("GetSkillLineInfo", get_skill_line_info),
-    ] {
+    for &(name, f) in c_methods! {
+        "GetNumSkillLines" => sim_get!(gameplay.skills.legacy.len() as f64),
+        "GetSelectedSkill" => sim_get!(gameplay.skills.selected_legacy as f64),
+        "SetSelectedSkill" => set_selected_skill,
+        "GetSkillLineInfo" => get_skill_line_info,
+    } {
         s.register_function(name, f)?;
     }
     Ok(())

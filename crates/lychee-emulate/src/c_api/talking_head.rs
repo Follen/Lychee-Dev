@@ -95,10 +95,10 @@ fn push_optional_string(state: &mut LuaState, value: Option<&str>) {
     state.push(value);
 }
 c_ns_fns! { install, "C_TalkingHead";
-    "GetConversationsDeferred" => sim_get!(|h| h.gameplay.talking_head.conversations_deferred),
+    "GetConversationsDeferred" => sim_get!(gameplay.talking_head.conversations_deferred),
     "GetCurrentLineAnimationInfo" => get_current_line_animation_info,
     "GetCurrentLineInfo" => get_current_line_info,
     "IgnoreCurrentTalkingHead" => sim_set!(|h| h.gameplay.talking_head.ignored = true),
-    "IsCurrentTalkingHeadIgnored" => sim_get!(|h| h.gameplay.talking_head.ignored),
+    "IsCurrentTalkingHeadIgnored" => sim_get!(gameplay.talking_head.ignored),
     "SetConversationsDeferred" => set_conversations_deferred,
 }

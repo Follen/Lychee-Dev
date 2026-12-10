@@ -1,3 +1,4 @@
+use crate::c_api::source_family;
 use crate::lua_api::{encoding::json_to_lua_value, frame::event, sim};
 use lychee_lua_vm::{LuaResult, vm::state::LuaState};
 use serde::Serialize;
@@ -15,9 +16,9 @@ pub struct Calling {
 }
 
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    if sim(s)?.profile.source_family.is_mainline_family() {
+    if source_family(s)?.is_mainline_family() {
         c_ns!(s, "C_CovenantCallings", {
-            "AreCallingsUnlocked" => sim_get!(|h| h.gameplay.covenant_callings.is_some()),
+            "AreCallingsUnlocked" => sim_get!(gameplay.covenant_callings.is_some()),
             "RequestCallings" => |s| {
                 let rows = serde_json::json!(
                     sim(s)?

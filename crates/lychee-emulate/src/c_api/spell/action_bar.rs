@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_action_bar_queries and globals/inventory_verbs, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{
     DataLookup,
     bridge::{FromStack, IntoStack, stack_val},
@@ -83,16 +84,16 @@ impl Default for ActionBar {
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     caps::install(s)?;
-    for (name, method) in [
-        ("GetActionInfo", info as lychee_lua_vm::RustFn),
-        ("HasAction", has),
-        ("GetActionTexture", texture),
-        ("IsCurrentAction", current),
-        ("IsUsableAction", usable),
-        ("ActionHasRange", range_required),
-        ("IsActionInRange", in_range),
-        ("GetActionBarPage", page),
-    ] {
+    for &(name, method) in c_methods! {
+        "GetActionInfo" => info,
+        "HasAction" => has,
+        "GetActionTexture" => texture,
+        "IsCurrentAction" => current,
+        "IsUsableAction" => usable,
+        "ActionHasRange" => range_required,
+        "IsActionInRange" => in_range,
+        "GetActionBarPage" => page,
+    } {
         s.register_function(name, method)?;
     }
     {
@@ -159,15 +160,15 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             "FindSpellActionButtons" => spell_slots,
         })?;
     }
-    if sim(s)?.profile.source_family.is_mainline_family() {
+    if source_family(s)?.is_mainline_family() {
         c_ns!(s, "C_ActionBar", {
             "GetActionAutocast" => autocast,
             "HasRangeRequirements" => range_required,
             "IsActionInRange" => in_range,
         })?;
         c_ns!(s, "C_AssistedCombat", {
-            "GetActionSpell" => sim_get!(|h| h.gameplay.action_bar.assisted.spell),
-            "GetNextCastSpell" => sim_get!(|h| h.gameplay.action_bar.assisted.next),
+            "GetActionSpell" => sim_get!(gameplay.action_bar.assisted.spell),
+            "GetNextCastSpell" => sim_get!(gameplay.action_bar.assisted.next),
             "GetRotationSpells" => |s| {
                 let ids = sim(s)?.gameplay.action_bar.assisted.rotation.clone();
                 json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
@@ -307,8 +308,8 @@ fn in_range(s: &mut LuaState) -> LuaResult<u32> {
 }
 fn spell_slots(s: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(s, 1)?;
-    let gamepad = sim(s)?.profile.source_family == crate::SourceFamily::Forever
-        && stack_val(s, 2) == Val::Num(2.0);
+    let gamepad =
+        source_family(s)? == crate::SourceFamily::Forever && stack_val(s, 2) == Val::Num(2.0);
     let slots = sim(s)?
         .gameplay
         .action_bar

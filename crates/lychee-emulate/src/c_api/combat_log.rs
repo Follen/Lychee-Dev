@@ -44,7 +44,7 @@ c_ns_fns! { install, "C_CombatLog";
         Ok(0)
     },
     "RefilterEntries" => lua_action!(|s| frame::event(s, "COMBAT_LOG_REFILTER_ENTRIES", &[])?),
-    "GetMessageLimit" => sim_get!(|h| h.gameplay.combat_log.message_limit.unwrap_or(300)),
+    "GetMessageLimit" => sim_get!(gameplay.combat_log.message_limit.unwrap_or(300)),
     "SetMessageLimit" => |s| {
         let v = u32::from_stack(s, 1)?;
         sim_mut(s)?.gameplay.combat_log.message_limit = Some(v);
@@ -59,7 +59,7 @@ c_ns_fns! { install, "C_CombatLog";
     "SeekToPreviousEntry" => seek::<false, false>,
     "GetCurrentEntryInfo" => current_info,
     "ShouldShowCurrentEntry" => should_show::<false>,
-    "GetEntryCount" => sim_get!(|h| h.gameplay.combat_log.entries.len() as u32),
+    "GetEntryCount" => sim_get!(gameplay.combat_log.entries.len() as u32),
     "GetCurrentEventInfo" => current_info,
     "ClearEntries" => |s| {
         let mut h = sim_mut(s)?;

@@ -3,7 +3,7 @@ use crate::{
     bridge::{FromStack, IntoStack},
     lua_api::{methods::create_string, sim, sim_mut},
 };
-use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, RustFn, Val, vm::state::LuaState};
+use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, Val, vm::state::LuaState};
 use std::collections::BTreeMap;
 #[derive(Default)]
 pub struct QuestLog {
@@ -130,23 +130,17 @@ fn push_legacy_completion_flag(state: &mut LuaState, is_complete: bool) {
     }
 }
 pub(crate) fn install_legacy(lua: &mut Lua) -> LuaResult<()> {
-    for (name, function) in [
-        ("GetNumQuestLogEntries", count as RustFn),
-        ("GetQuestLogTitle", title),
-        (
-            "GetQuestLogSelection",
-            sim_get!(|state| {
-                let log = &state.gameplay.quest_log;
-                quest_index(log, log.selected).unwrap_or(0) as u32
-            }),
-        ),
-        (
-            "GetQuestLogSelectedID",
-            sim_get!(|h| h.gameplay.quest_log.selected.unwrap_or(0)),
-        ),
-        ("GetQuestLogIndexByID", by_id),
-        ("SelectQuestLogEntry", select),
-    ] {
+    for &(name, function) in c_methods! {
+        "GetNumQuestLogEntries" => count,
+        "GetQuestLogTitle" => title,
+        "GetQuestLogSelection" => sim_get!(|state| {
+            let log = &state.gameplay.quest_log;
+            quest_index(log, log.selected).unwrap_or(0) as u32
+        }),
+        "GetQuestLogSelectedID" => sim_get!(gameplay.quest_log.selected.unwrap_or(0)),
+        "GetQuestLogIndexByID" => by_id,
+        "SelectQuestLogEntry" => select,
+    } {
         lua.register_function(name, function)?;
     }
     Ok(())

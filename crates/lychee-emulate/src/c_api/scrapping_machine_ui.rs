@@ -1,7 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_scrapping_machine.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
 use crate::lua_api::frame::event;
-use crate::lua_api::methods::create_string;
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -43,27 +42,14 @@ fn pending_item_location(state: &mut LuaState) -> LuaResult<u32> {
     if let Some((bag, slot, _)) = location {
         lua_values!(
             state,
-            crate::lua_api::methods::create_table_with_fields(
-                state,
-                &[
-                    ("bagID", Val::Num(bag.into())),
-                    ("slotIndex", Val::Num(slot.into())),
-                ],
-            ),
+            lua_record!(state, {
+                "bagID" => Val::Num(bag.into()),
+                "slotIndex" => Val::Num(slot.into()),
+            }),
         )
     } else {
         Ok(0)
     }
-}
-
-fn machine_name(state: &mut LuaState) -> LuaResult<u32> {
-    let name = sim(state)?.gameplay.scrapping_machine_name.clone();
-    lua_values!(state, create_string(state, &name))
-}
-
-fn get_spell(state: &mut LuaState) -> LuaResult<u32> {
-    let id = sim(state)?.gameplay.scrapping_selection.spell_id;
-    lua_values!(state, Val::Num(id.into()))
 }
 
 fn remove_index(state: &mut LuaState, index: u32) -> LuaResult<u32> {
@@ -109,9 +95,12 @@ c_ns_fns! { install, "C_ScrappingMachineUI";
     "CloseScrappingMachine" => remove_all,
     "RemoveAllScrapItems" => remove_all,
     "HasScrappableItems" => sim_get!(|h| !h.gameplay.scrapping_selection.slots.is_empty()),
-    "GetScrappingMachineName" => machine_name,
+    "GetScrappingMachineName" => lua_values!(|state| crate::lua_api::sim(state)?.gameplay.scrapping_machine_name.clone()),
     "GetCurrentPendingScrapItemLocationByIndex" => pending_item_location,
-    "GetScrapSpellID" => get_spell,
+    "GetScrapSpellID" => |state| {
+        let id = sim(state)?.gameplay.scrapping_selection.spell_id;
+        lua_values!(state, Val::Num(id.into()))
+    },
     "RemoveItemToScrap" => lua_call!(|state, index: u32| remove_index(state, index)),
     "ScrapItems" => scrap_items,
     "RemoveCurrentScrappingItem" => remove_current,

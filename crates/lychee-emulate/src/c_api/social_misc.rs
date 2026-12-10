@@ -30,7 +30,7 @@ fn info(s: &mut LuaState) -> LuaResult<u32> {
 }
 c_ns_fns! { guild, "C_Guild";
     "GetGuildInfo" => info,
-    "IsInGuild" => sim_get!(|h| h.gameplay.guild.name.is_some()),
+    "IsInGuild" => sim_get!(gameplay.guild.name.is_some()),
 }
 
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/forever_tutorial_and_names.rs, GPL-3.0-only).
@@ -39,13 +39,11 @@ pub(super) const SURNAME_SEPARATOR: &str = " ";
 
 pub(super) const LINK_SEPARATOR: &str = "-";
 
-fn link_name(state: &mut LuaState) -> LuaResult<u32> {
-    let full_name = String::from_stack(state, 1)?;
-    let link_name = full_name.replacen(SURNAME_SEPARATOR, LINK_SEPARATOR, 1);
-    lua_values!(state, create_string(state, &link_name))
-}
 c_ns_fns! { name_util, "C_NameUtil";
-    "ReplaceSurnameSeparatorWithLinkSeparator" => link_name,
+    "ReplaceSurnameSeparatorWithLinkSeparator" => lua_call!(|state, full_name: String| {
+        let link_name = full_name.replacen(SURNAME_SEPARATOR, LINK_SEPARATOR, 1);
+        lua_values!(state, &link_name)
+    }),
 }
 
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_social_contract_glue.rs, GPL-3.0-only).
@@ -78,17 +76,15 @@ fn c_social_get_friend_info(state: &mut LuaState) -> LuaResult<u32> {
     lua_values!(state, push_friend_info_table(state, &friend))
 }
 
-fn c_social_get_friends(state: &mut LuaState) -> LuaResult<u32> {
-    let friends = sim(state)?.gameplay.friends.list.clone();
-    lua_values!(
-        state,
-        lua_array!(state, friend in friends.iter() => push_friend_info_table(state, friend)),
-    )
-}
-
 c_ns_fns! { social_friends, "C_Social";
     "GetFriendInfo" => c_social_get_friend_info,
-    "GetFriends" => c_social_get_friends,
+    "GetFriends" => |state| {
+        let friends = sim(state)?.gameplay.friends.list.clone();
+        lua_values!(
+            state,
+            lua_array!(state, friend in friends.iter() => push_friend_info_table(state, friend)),
+        )
+    },
 }
 
 fn push_friend_info_table(state: &mut LuaState, friend: &super::friend_list::SocialFriend) -> Val {
@@ -102,15 +98,15 @@ fn push_friend_info_table(state: &mut LuaState, friend: &super::friend_list::Soc
 
     lua_fields!(state, t, {
         "name" => name,
-        "level" => Val::Num(friend.level as f64),
+        "level" => friend.level,
         "area" => area,
         "className" => class_name,
         "notes" => note,
-        "connected" => Val::Bool(friend.is_online),
+        "connected" => friend.is_online,
         "guid" => guid,
-        "afk" => Val::Bool(false),
-        "dnd" => Val::Bool(false),
-        "rafLinkType" => Val::Num(0.0),
+        "afk" => false,
+        "dnd" => false,
+        "rafLinkType" => 0.0,
     });
 
     t

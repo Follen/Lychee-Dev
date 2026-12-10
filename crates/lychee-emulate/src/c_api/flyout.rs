@@ -33,7 +33,7 @@ fn flyout_id(state: &mut LuaState) -> LuaResult<u32> {
             .copied()
     };
     let Some(id) = id else { return Ok(0) };
-    lua_values!(state, Val::Num(f64::from(id)))
+    lua_values!(state, id)
 }
 
 fn flyout_texture(state: &mut LuaState) -> LuaResult<u32> {
@@ -43,8 +43,7 @@ fn flyout_texture(state: &mut LuaState) -> LuaResult<u32> {
         .spell_flyouts
         .get(&id)
         .and_then(|info| info.texture_id);
-    let texture_id = some_or_return!(texture_id, Ok(0));
-    lua_values!(state, Val::Num(f64::from(texture_id)))
+    lua_values!(state, some_or_return!(texture_id, Ok(0)))
 }
 
 fn flyout_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -54,17 +53,16 @@ fn flyout_info(state: &mut LuaState) -> LuaResult<u32> {
     let row = create_table(state);
     state.push(row);
     lua_fields!(state, row, {
-        "name" => create_string(state, &info.name),
-        "description" => create_string(state, &info.description),
-        "numSlots" => Val::Num(info.slots.len() as f64),
-        "isKnown" => Val::Bool(info.is_known),
+        "name" => &info.name,
+        "description" => &info.description,
+        "numSlots" => info.slots.len(),
+        "isKnown" => info.is_known,
     });
     Ok(1)
 }
 
 fn flyout_slot_info(state: &mut LuaState) -> LuaResult<u32> {
-    let id = u32::from_stack(state, 1)?;
-    let index = u32::from_stack(state, 2)?;
+    lua_args!(state; id: u32, index: u32);
     let slot = {
         let sim = sim(state)?;
         sim.gameplay
@@ -86,9 +84,9 @@ fn push_slot(state: &mut LuaState, slot: SpellFlyoutSlot) {
     let row = create_table(state);
     state.push(row);
     lua_fields!(state, row, {
-        "spellID" => Val::Num(f64::from(slot.spell_id)),
-        "overrideSpellID" => Val::Num(f64::from(slot.override_spell_id)),
-        "isKnown" => Val::Bool(slot.is_known),
+        "spellID" => slot.spell_id,
+        "overrideSpellID" => slot.override_spell_id,
+        "isKnown" => slot.is_known,
     });
     if let Some(name) = slot.spell_name {
         let name = create_string(state, &name);
@@ -100,8 +98,7 @@ fn push_slot(state: &mut LuaState, slot: SpellFlyoutSlot) {
 }
 c_ns_fns! { install, "C_Flyout";
     "FlyoutHasSpell" => |s| {
-        let id = u32::from_stack(s, 1)?;
-        let spell = u32::from_stack(s, 2)?;
+        lua_args!(s; id: u32, spell: u32);
         let has = sim(s)?
             .gameplay
             .spell_flyouts
@@ -118,5 +115,5 @@ c_ns_fns! { install, "C_Flyout";
     "GetFlyoutInfo" => flyout_info,
     "GetFlyoutSlotInfo" => flyout_slot_info,
     "GetFlyoutTexture" => flyout_texture,
-    "GetNumFlyouts" => sim_get!(|h| h.gameplay.spell_flyout_order.len() as f64),
+    "GetNumFlyouts" => sim_get!(gameplay.spell_flyout_order.len() as f64),
 }

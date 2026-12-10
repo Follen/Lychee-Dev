@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_transmog_sets/catalog.rs, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{
     bridge::{FromStack, stack_val},
     lua_api::methods::*,
@@ -56,6 +57,10 @@ pub struct TransmogSetInfo {
 }
 
 impl TransmogSets {
+    fn entry(&self, id: i32) -> Option<&TransmogSetInfo> {
+        self.entries.iter().find(|entry| entry.set_id == id)
+    }
+
     pub(super) fn base_filter(&self, index: i32) -> bool {
         !self.base_filters.contains(&index)
     }
@@ -132,7 +137,7 @@ impl TransmogSets {
     }
 }
 pub(super) fn get_camera_ids(state: &mut LuaState) -> LuaResult<u32> {
-    let (details, transmog) = borrow_state(state)?.gameplay.wardrobe.sets.camera_ids;
+    let (details, transmog) = super::sets_state(state)?.camera_ids;
     for id in [details, transmog] {
         state.push(id.map_or(Val::Nil, |id| Val::Num(f64::from(id))));
     }
@@ -140,9 +145,8 @@ pub(super) fn get_camera_ids(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn new_sources_for_set(state: &LuaState, id: i32) -> LuaResult<Option<BTreeSet<i64>>> {
-    let sim = borrow_state(state)?;
-    let catalog = &sim.gameplay.wardrobe.sets;
-    let Some(entry) = catalog.entries.iter().find(|entry| entry.set_id == id) else {
+    let catalog = &*super::sets_state(state)?;
+    let Some(entry) = catalog.entry(id) else {
         return Ok(None);
     };
     Ok(Some(
@@ -161,16 +165,17 @@ pub(super) fn get_set_new_sources(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(super) fn set_has_new_sources(state: &mut LuaState) -> LuaResult<u32> {
     let id = read_relation_id(state, "SetHasNewSources")?;
-    let result = new_sources_for_set(state, id)?.is_some_and(|sources| !sources.is_empty());
-    lua_values!(state, Val::Bool(result))
+    lua_values!(
+        state,
+        new_sources_for_set(state, id)?.is_some_and(|sources| !sources.is_empty())
+    )
 }
 
 pub(super) fn set_has_new_sources_for_slot(state: &mut LuaState) -> LuaResult<u32> {
     let id = read_relation_id(state, "SetHasNewSourcesForSlot")?;
     let slot = i32::from_stack(state, 2)?;
     let result = {
-        let sim = borrow_state(state)?;
-        let catalog = &sim.gameplay.wardrobe.sets;
+        let catalog = &*super::sets_state(state)?;
         catalog
             .slot_sources
             .get(&(id, slot))
@@ -180,14 +185,13 @@ pub(super) fn set_has_new_sources_for_slot(state: &mut LuaState) -> LuaResult<u3
                     .any(|source| catalog.new_sources.contains(source))
             })
     };
-    lua_values!(state, Val::Bool(result))
+    lua_values!(state, result)
 }
 
 pub(super) fn clear_set_new_sources_for_slot(state: &mut LuaState) -> LuaResult<u32> {
     let id = read_relation_id(state, "ClearSetNewSourcesForSlot")?;
     let slot = i32::from_stack(state, 2)?;
-    let mut sim = borrow_state_mut(state)?;
-    let catalog = &mut sim.gameplay.wardrobe.sets;
+    let catalog = &mut *super::sets_state_mut(state)?;
     if let Some(sources) = catalog.slot_sources.get(&(id, slot)) {
         for source in sources {
             catalog.new_sources.remove(source);
@@ -199,8 +203,8 @@ pub(super) fn clear_set_new_sources_for_slot(state: &mut LuaState) -> LuaResult<
 pub(super) fn get_is_favorite(state: &mut LuaState) -> LuaResult<u32> {
     let id = read_relation_id(state, "GetIsFavorite")?;
     let favorite = {
-        let sim = borrow_state(state)?;
-        let entries = &sim.gameplay.wardrobe.sets.entries;
+        let sets = super::sets_state(state)?;
+        let entries = &sets.entries;
         let entry = some_or_return!(entries.iter().find(|entry| entry.set_id == id), Ok(0));
         let base = entry.base_set_id.unwrap_or(id);
         let group = entries
@@ -208,25 +212,20 @@ pub(super) fn get_is_favorite(state: &mut LuaState) -> LuaResult<u32> {
             .any(|member| member.base_set_id.unwrap_or(member.set_id) == base && member.favorite);
         (entry.favorite, group)
     };
-    lua_values!(state, Val::Bool(favorite.0), Val::Bool(favorite.1))
+    lua_values!(state, favorite.0, favorite.1)
 }
 
 pub(super) fn set_is_favorite(state: &mut LuaState) -> LuaResult<u32> {
     let id = read_relation_id(state, "SetIsFavorite")?;
     let favorite = bool::from_stack(state, 2)?;
-    let mut sim = borrow_state_mut(state)?;
+    let mut sets = super::sets_state_mut(state)?;
     let entry = some_or_return!(
-        sim.gameplay
-            .wardrobe
-            .sets
-            .entries
-            .iter_mut()
-            .find(|entry| entry.set_id == id),
+        sets.entries.iter_mut().find(|entry| entry.set_id == id),
         Ok(0)
     );
     if entry.favorite != favorite {
         entry.favorite = favorite;
-        drop(sim);
+        drop(sets);
         crate::lua_api::frame::event(state, "TRANSMOG_SETS_UPDATE_FAVORITE", &[])?;
     }
     Ok(0)
@@ -244,24 +243,18 @@ pub(super) fn get_valid_class_for_set(state: &mut LuaState) -> LuaResult<u32> {
     let class = {
         let sim = borrow_state(state)?;
         let current = player_class_index(&sim);
-        sim.gameplay
-            .wardrobe
-            .sets
-            .entries
-            .iter()
-            .find(|entry| entry.set_id == id)
-            .and_then(|entry| {
-                if matches_class(entry, current) {
-                    Some(current)
-                } else {
-                    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
-                        .iter()
-                        .copied()
-                        .find(|&class| matches_class(entry, class))
-                }
-            })
+        sim.gameplay.wardrobe.sets.entry(id).and_then(|entry| {
+            if matches_class(entry, current) {
+                Some(current)
+            } else {
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+                    .iter()
+                    .copied()
+                    .find(|&class| matches_class(entry, class))
+            }
+        })
     };
-    lua_values!(state, class.map_or(Val::Nil, |id| Val::Num(f64::from(id))))
+    lua_values!(state, class)
 }
 
 pub(super) fn get_class_filter(state: &mut LuaState) -> LuaResult<u32> {
@@ -273,7 +266,7 @@ pub(super) fn get_class_filter(state: &mut LuaState) -> LuaResult<u32> {
             .class_filter
             .unwrap_or(player_class_index(&sim))
     };
-    lua_values!(state, Val::Num(f64::from(class)))
+    lua_values!(state, class)
 }
 
 pub(super) fn set_class_filter(state: &mut LuaState) -> LuaResult<u32> {
@@ -288,7 +281,7 @@ pub(super) fn set_class_filter(state: &mut LuaState) -> LuaResult<u32> {
         let previous = sim.gameplay.wardrobe.sets.class_filter.replace(class);
         previous.unwrap_or(player_class_index(&sim)) != class
     };
-    if changed && borrow_state(state)?.profile.source_family == crate::SourceFamily::Mainline {
+    if changed && source_family(state)? == crate::SourceFamily::Mainline {
         // INFERRED R88h243: the original Wardrobe invalidates its set list on this event.
         // TransmogSharedDocumentation.lua:72–81 defines TransmogSearchType.BaseSets.
         const BASE_SETS: f64 = 2.0;
@@ -298,21 +291,11 @@ pub(super) fn set_class_filter(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn get_latest_source(state: &mut LuaState) -> LuaResult<u32> {
-    let latest = borrow_state(state)?
-        .gameplay
-        .wardrobe
-        .sets
-        .latest_source
-        .unwrap_or(0);
-    lua_values!(state, Val::Num(f64::from(latest)))
+    lua_values!(state, super::sets_state(state)?.latest_source.unwrap_or(0))
 }
 
 pub(super) fn clear_latest_source(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?
-        .gameplay
-        .wardrobe
-        .sets
-        .latest_source = None;
+    super::sets_state_mut(state)?.latest_source = None;
     Ok(0)
 }
 
@@ -330,7 +313,7 @@ fn read_relation_id(state: &LuaState, api: &str) -> LuaResult<i32> {
 }
 
 fn read_wardrobe_set_id(state: &LuaState, api: &str) -> LuaResult<i32> {
-    if borrow_state(state)?.profile.source_family == crate::SourceFamily::Mainline {
+    if source_family(state)? == crate::SourceFamily::Mainline {
         return read_relation_id(state, api);
     }
     i32::from_stack(state, 1)
@@ -343,12 +326,8 @@ fn push_relation_ids(state: &mut LuaState, ids: impl IntoIterator<Item = i64>) -
 pub(super) fn all_source_ids(state: &mut LuaState) -> LuaResult<u32> {
     let id = read_relation_id(state, "GetAllSourceIDs")?;
     let sources = {
-        let sim = borrow_state(state)?;
-        let catalog = &sim.gameplay.wardrobe.sets;
-        let entry = some_or_return!(
-            catalog.entries.iter().find(|entry| entry.set_id == id),
-            Ok(0)
-        );
+        let catalog = &*super::sets_state(state)?;
+        let entry = some_or_return!(catalog.entry(id), Ok(0));
         catalog
             .source_ids(entry)
             .collect::<std::collections::BTreeSet<_>>()
@@ -359,8 +338,7 @@ pub(super) fn all_source_ids(state: &mut LuaState) -> LuaResult<u32> {
 pub(super) fn sets_containing_source(state: &mut LuaState) -> LuaResult<u32> {
     let source = i64::from(read_relation_id(state, "GetSetsContainingSourceID")?);
     let sets = {
-        let sim = borrow_state(state)?;
-        let catalog = &sim.gameplay.wardrobe.sets;
+        let catalog = &*super::sets_state(state)?;
         catalog
             .entries
             .iter()
@@ -375,41 +353,25 @@ pub(super) fn sets_containing_source(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn set_array(state: &mut LuaState, entries: &[TransmogSetInfo]) -> Val {
-    let array = create_table(state);
-    let Val::Table(table) = array else {
-        unreachable!()
-    };
-    for (index, entry) in entries.iter().enumerate() {
-        let row = build_set_info(state, entry);
-        table_set_num(state, table, (index + 1) as f64, row);
-    }
-    Val::Table(table)
+    lua_array!(state, entry in entries => build_set_info(state, entry))
 }
 
 pub(super) fn get_all_sets(state: &mut LuaState) -> LuaResult<u32> {
-    let entries = borrow_state(state)?.gameplay.wardrobe.sets.entries.clone();
+    let entries = super::sets_state(state)?.entries.clone();
     lua_values!(state, set_array(state, &entries))
 }
 
 pub(super) fn get_base_sets(state: &mut LuaState) -> LuaResult<u32> {
     let entries = {
-        let sim = borrow_state(state)?;
-        sim.gameplay
-            .wardrobe
-            .sets
-            .visible_base_sets()
-            .cloned()
-            .collect::<Vec<_>>()
+        let sets = super::sets_state(state)?;
+        sets.visible_base_sets().cloned().collect::<Vec<_>>()
     };
     lua_values!(state, set_array(state, &entries))
 }
 
 pub(super) fn get_usable_sets(state: &mut LuaState) -> LuaResult<u32> {
     // INFERRED (R88cs pending): the shared UI defines usable sets as complete sets.
-    let entries = borrow_state(state)?
-        .gameplay
-        .wardrobe
-        .sets
+    let entries = super::sets_state(state)?
         .entries
         .iter()
         .filter(|entry| is_usable_set(entry))
@@ -420,62 +382,44 @@ pub(super) fn get_usable_sets(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(super) fn get_base_set_id(state: &mut LuaState) -> LuaResult<u32> {
     let id = read_wardrobe_set_id(state, "GetBaseSetID")?;
-    let base_id = borrow_state(state)?
-        .gameplay
-        .wardrobe
-        .sets
-        .entries
-        .iter()
-        .find(|entry| entry.set_id == id)
-        .map(|entry| entry.base_set_id.unwrap_or(entry.set_id))
-        .unwrap_or(0);
-    lua_values!(state, Val::Num(base_id as f64))
+    lua_values!(
+        state,
+        super::sets_state(state)?
+            .entry(id)
+            .map(|entry| entry.base_set_id.unwrap_or(entry.set_id))
+            .unwrap_or(0)
+    )
 }
 
 pub(super) fn get_primary_appearances(state: &mut LuaState) -> LuaResult<u32> {
     let id = read_wardrobe_set_id(state, "GetSetPrimaryAppearances")?;
-    let appearances = borrow_state(state)?
-        .gameplay
-        .wardrobe
-        .sets
-        .entries
-        .iter()
-        .find(|entry| entry.set_id == id)
+    let appearances = super::sets_state(state)?
+        .entry(id)
         .map(|entry| entry.primary_appearances.clone())
         .unwrap_or_default();
-    let array = create_table(state);
-    let Val::Table(table) = array else {
-        unreachable!()
-    };
-    for (index, appearance) in appearances.iter().enumerate() {
-        let row = lua_obj!(state, {
-            "appearanceID" => Val::Num(appearance.appearance_id as f64),
-            "collected" => Val::Bool(appearance.collected),
-        });
-        table_set_num(state, table, (index + 1) as f64, row);
-    }
-    lua_values!(state, Val::Table(table))
+    lua_values!(
+        state,
+        lua_array!(state, appearance in appearances.iter() => lua_obj!(state, {
+            "appearanceID" => appearance.appearance_id,
+            "collected" => appearance.collected,
+        }))
+    )
 }
 
 pub(super) fn is_base_set_collected(state: &mut LuaState) -> LuaResult<u32> {
     let id: i32 = crate::bridge::FromStack::from_stack(state, 1)?;
-    let collected = borrow_state(state)?
-        .gameplay
-        .wardrobe
-        .sets
-        .entries
-        .iter()
-        .any(|entry| (entry.set_id == id || entry.base_set_id == Some(id)) && entry.collected);
-    lua_values!(state, Val::Bool(collected))
+    lua_values!(
+        state,
+        super::sets_state(state)?
+            .entries
+            .iter()
+            .any(|entry| (entry.set_id == id || entry.base_set_id == Some(id)) && entry.collected)
+    )
 }
 
 pub(super) fn get_sources_for_slot(state: &mut LuaState) -> LuaResult<u32> {
-    let set_id: i32 = crate::bridge::FromStack::from_stack(state, 1)?;
-    let slot: i32 = crate::bridge::FromStack::from_stack(state, 2)?;
-    let ids = borrow_state(state)?
-        .gameplay
-        .wardrobe
-        .sets
+    lua_args!(state; set_id: i32, slot: i32);
+    let ids = super::sets_state(state)?
         .slot_sources
         .get(&(set_id, slot))
         .cloned()
@@ -489,15 +433,10 @@ pub(super) fn get_sources_for_slot(state: &mut LuaState) -> LuaResult<u32> {
             })
             .collect::<Vec<_>>()
     };
-    let array = create_table(state);
-    let Val::Table(table) = array else {
-        unreachable!()
-    };
-    for (index, (id, source)) in sources.iter().enumerate() {
-        let row = build_slot_source(state, *id, source);
-        table_set_num(state, table, (index + 1) as f64, row);
-    }
-    lua_values!(state, Val::Table(table))
+    lua_values!(
+        state,
+        lua_array!(state, (id, source) in sources.iter() => build_slot_source(state, *id, source))
+    )
 }
 
 fn build_slot_source(
@@ -508,10 +447,7 @@ fn build_slot_source(
     let row =
         crate::c_api::transmog_collection::appearance_sources::build_source_table(state, source);
     // AppearanceSourceDocumentation.lua declares both selectors for this array.
-    lua_fields!(state, row, {
-        "sourceID" => Val::Num(id as f64),
-        "visualID" => Val::Num(source.item_appearance_id as f64),
-    });
+    lua_fields!(state, row, { "sourceID" => id, "visualID" => source.item_appearance_id });
     row
 }
 
@@ -550,78 +486,55 @@ fn is_available(entry: &TransmogSetInfo) -> bool {
 }
 
 pub(super) fn has_any_valid(state: &mut LuaState) -> LuaResult<u32> {
-    let valid = borrow_state(state)?
-        .gameplay
-        .wardrobe
-        .sets
-        .entries
-        .iter()
-        .any(|entry| entry.valid_for_character);
-    lua_values!(state, Val::Bool(valid))
+    lua_values!(
+        state,
+        super::sets_state(state)?
+            .entries
+            .iter()
+            .any(|entry| entry.valid_for_character)
+    )
 }
 
 pub(super) fn has_available(state: &mut LuaState) -> LuaResult<u32> {
     // INFERRED: availability ignores UI filters, so a zero-result filter does
     // not hide the controls needed to recover the player's available sets.
-    let available = borrow_state(state)?
-        .gameplay
-        .wardrobe
-        .sets
-        .entries
-        .iter()
-        .any(is_available);
-    lua_values!(state, Val::Bool(available))
+    lua_values!(
+        state,
+        super::sets_state(state)?.entries.iter().any(is_available)
+    )
 }
 
 fn build_set_info(state: &mut LuaState, entry: &TransmogSetInfo) -> Val {
     let row = create_table(state);
-    for (key, value) in [
-        ("setID", entry.set_id),
-        ("expansionID", entry.expansion_id),
-        ("patchID", entry.patch_id),
-        ("uiOrder", entry.ui_order),
-        ("classMask", entry.class_mask),
-    ] {
-        table_set(state, row, key, Val::Num(value as f64));
-    }
-    for (key, value) in [
-        ("hiddenUntilCollected", entry.hidden_until_collected),
-        ("collected", entry.collected),
-        ("favorite", entry.favorite),
-        ("limitedTimeSet", entry.limited_time_set),
-        ("validForCharacter", entry.valid_for_character),
-        ("grantAsPrecedingVariant", entry.grant_as_preceding_variant),
-    ] {
-        table_set(state, row, key, Val::Bool(value));
-    }
+    lua_fields!(state, row, table_set; {
+        "setID" => entry.set_id,
+        "expansionID" => entry.expansion_id,
+        "patchID" => entry.patch_id,
+        "uiOrder" => entry.ui_order,
+        "classMask" => entry.class_mask,
+        "hiddenUntilCollected" => entry.hidden_until_collected,
+        "collected" => entry.collected,
+        "favorite" => entry.favorite,
+        "limitedTimeSet" => entry.limited_time_set,
+        "validForCharacter" => entry.valid_for_character,
+        "grantAsPrecedingVariant" => entry.grant_as_preceding_variant,
+    });
     let name = create_string(state, &entry.name);
     table_set(state, row, "name", name);
     if let Some(id) = entry.base_set_id {
         table_set(state, row, "baseSetID", Val::Num(id as f64));
     }
-    for (key, value) in [
-        ("description", &entry.description),
-        ("label", &entry.label),
-        ("requiredFaction", &entry.required_faction),
-    ] {
-        if let Some(value) = value {
-            let value = create_string(state, value);
-            table_set(state, row, key, value);
-        }
-    }
+    lua_fields!(state, row, optional table_set; {
+        "description" => &entry.description,
+        "label" => &entry.label,
+        "requiredFaction" => &entry.required_faction,
+    });
     row
 }
 
 pub(super) fn get_info(state: &mut LuaState) -> LuaResult<u32> {
     let id = read_wardrobe_set_id(state, "GetSetInfo")?;
-    let entry = borrow_state(state)?
-        .gameplay
-        .wardrobe
-        .sets
-        .entries
-        .iter()
-        .find(|e| e.set_id == id)
-        .cloned();
+    let entry = super::sets_state(state)?.entry(id).cloned();
     match entry {
         Some(entry) => {
             let row = build_set_info(state, &entry);
@@ -634,10 +547,7 @@ pub(super) fn get_info(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(super) fn get_variants(state: &mut LuaState) -> LuaResult<u32> {
     let id: i32 = crate::bridge::FromStack::from_stack(state, 1)?;
-    let entries: Vec<_> = borrow_state(state)?
-        .gameplay
-        .wardrobe
-        .sets
+    let entries: Vec<_> = super::sets_state(state)?
         .entries
         .iter()
         .filter(|e| e.base_set_id == Some(id) && e.set_id != id)
@@ -645,10 +555,7 @@ pub(super) fn get_variants(state: &mut LuaState) -> LuaResult<u32> {
         .collect();
     let array = create_table(state);
     state.push(array);
-    for (index, entry) in entries.iter().enumerate() {
-        let row = build_set_info(state, entry);
-        crate::c_api::set_table_array(state, array, index as i64 + 1, row);
-    }
+    lua_fill_array!(state, array, entry in entries.iter() => build_set_info(state, entry));
     Ok(1)
 }
 
@@ -663,46 +570,34 @@ fn is_usable_set(entry: &TransmogSetInfo) -> bool {
 }
 
 pub(super) fn has_usable_sets(state: &mut LuaState) -> LuaResult<u32> {
-    let usable = borrow_state(state)?
-        .gameplay
-        .wardrobe
-        .sets
-        .entries
-        .iter()
-        .any(is_usable_set);
-    lua_values!(state, Val::Bool(usable))
+    lua_values!(
+        state,
+        super::sets_state(state)?.entries.iter().any(is_usable_set)
+    )
 }
 
 pub(super) fn filtered_base_set_counts(state: &mut LuaState) -> LuaResult<u32> {
     let (collected, total) = {
-        let sim = borrow_state(state)?;
-        sim.gameplay
-            .wardrobe
-            .sets
-            .visible_base_sets()
+        let sets = super::sets_state(state)?;
+        sets.visible_base_sets()
             .fold((0, 0), |(collected, total), entry| {
                 (collected + usize::from(entry.collected), total + 1)
             })
     };
-    lua_values!(state, Val::Num(collected as f64), Val::Num(total as f64))
+    lua_values!(state, collected, total)
 }
 
 pub(super) fn is_set_visible(state: &mut LuaState) -> LuaResult<u32> {
     let id = read_relation_id(state, "IsSetVisible")?;
     let visible = {
-        let sim = borrow_state(state)?;
-        let catalog = &sim.gameplay.wardrobe.sets;
-        catalog
-            .entries
-            .iter()
-            .find(|entry| entry.set_id == id)
-            .is_some_and(|entry| {
-                let base = entry.base_set_id.unwrap_or(entry.set_id);
-                catalog.is_visible_for_class(entry)
-                    && catalog.visible_base_sets().any(|row| row.set_id == base)
-            })
+        let catalog = &*super::sets_state(state)?;
+        catalog.entry(id).is_some_and(|entry| {
+            let base = entry.base_set_id.unwrap_or(entry.set_id);
+            catalog.is_visible_for_class(entry)
+                && catalog.visible_base_sets().any(|row| row.set_id == base)
+        })
     };
-    lua_values!(state, Val::Bool(visible))
+    lua_values!(state, visible)
 }
 
 pub(super) fn full_base_set_counts(state: &mut LuaState) -> LuaResult<u32> {
@@ -715,18 +610,15 @@ pub(super) fn valid_base_set_counts(state: &mut LuaState) -> LuaResult<u32> {
 
 fn base_set_counts(state: &mut LuaState, valid_only: bool) -> LuaResult<u32> {
     let (collected, total) = {
-        let sim = borrow_state(state)?;
-        sim.gameplay
-            .wardrobe
-            .sets
-            .entries
+        let sets = super::sets_state(state)?;
+        sets.entries
             .iter()
             .filter(|entry| is_base_set(entry) && (!valid_only || entry.valid_for_character))
             .fold((0, 0), |(collected, total), entry| {
                 (collected + usize::from(entry.collected), total + 1)
             })
     };
-    lua_values!(state, Val::Num(collected as f64), Val::Num(total as f64))
+    lua_values!(state, collected, total)
 }
 fn player_class_index(sim: &crate::SimState) -> i32 {
     const CLASSES: [&str; 13] = [
@@ -753,27 +645,17 @@ fn player_class_index(sim: &crate::SimState) -> i32 {
 
 pub(super) fn get_all_set_appearances(state: &mut LuaState) -> LuaResult<u32> {
     let id: i32 = crate::bridge::FromStack::from_stack(state, 1)?;
-    let items = borrow_state(state)?
-        .gameplay
-        .wardrobe
-        .sets
-        .entries
-        .iter()
-        .find(|entry| entry.set_id == id)
+    let items = super::sets_state(state)?
+        .entry(id)
         .map(|entry| entry.appearances.clone())
         .unwrap_or_default();
-    let array = create_table(state);
-    let Val::Table(table) = array else {
-        unreachable!()
-    };
-    for (index, item) in items.iter().enumerate() {
-        let row = lua_obj!(state, {
-            "itemID" => Val::Num(item.item_id as f64),
-            "itemModifiedAppearanceID" => Val::Num(item.item_modified_appearance_id as f64),
-            "invSlot" => Val::Num(item.inventory_slot as f64),
-            "invType" => create_string(state, &item.inventory_type),
-        });
-        table_set_num(state, table, (index + 1) as f64, row);
-    }
-    lua_values!(state, Val::Table(table))
+    lua_values!(
+        state,
+        lua_array!(state, item in items.iter() => lua_obj!(state, {
+            "itemID" => item.item_id,
+            "itemModifiedAppearanceID" => item.item_modified_appearance_id,
+            "invSlot" => item.inventory_slot,
+            "invType" => &item.inventory_type,
+        }))
+    )
 }

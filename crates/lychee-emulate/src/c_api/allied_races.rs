@@ -1,8 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_allied_races.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
-use crate::lua_api::methods::{
-    call_function_state, create_string, create_table, create_table_with_fields,
-};
+use crate::lua_api::methods::{call_function_state, create_string, create_table};
 use crate::lua_api::sim;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -66,22 +64,19 @@ fn build_allied_race_info_table(state: &mut LuaState, info: &AlliedRaceInfo) -> 
     let crest_atlas = create_string(state, &info.crest_atlas);
     let model_background_atlas = create_string(state, &info.model_background_atlas);
     let achievement_ids = build_achievement_id_sequence(state, &info.achievement_ids);
-    create_table_with_fields(
-        state,
-        &[
-            ("raceID", Val::Num(info.race_id as f64)),
-            ("maleModelID", Val::Num(info.male_model_id as f64)),
-            ("femaleModelID", Val::Num(info.female_model_id as f64)),
-            ("achievementIds", achievement_ids),
-            ("maleName", male_name),
-            ("femaleName", female_name),
-            ("description", description),
-            ("raceFileString", race_file_string),
-            ("crestAtlas", crest_atlas),
-            ("modelBackgroundAtlas", model_background_atlas),
-            ("bannerColor", banner_color),
-        ],
-    )
+    lua_record!(state, {
+        "raceID" => info.race_id,
+        "maleModelID" => info.male_model_id,
+        "femaleModelID" => info.female_model_id,
+        "achievementIds" => achievement_ids,
+        "maleName" => male_name,
+        "femaleName" => female_name,
+        "description" => description,
+        "raceFileString" => race_file_string,
+        "crestAtlas" => crest_atlas,
+        "modelBackgroundAtlas" => model_background_atlas,
+        "bannerColor" => banner_color,
+    })
 }
 
 fn build_racial_ability_sequence(
@@ -98,7 +93,7 @@ fn build_racial_ability_entry(state: &mut LuaState, ability: &AlliedRaceRacialAb
     lua_fields!(state, entry, {
         "name" => name,
         "description" => description,
-        "icon" => Val::Num(ability.icon as f64),
+        "icon" => ability.icon,
     });
     entry
 }
@@ -133,15 +128,12 @@ pub(crate) fn create_color_mixin(state: &mut LuaState, r: f64, g: f64, b: f64) -
 }
 
 fn fallback_color_table(state: &mut LuaState, r: f64, g: f64, b: f64) -> Val {
-    create_table_with_fields(
-        state,
-        &[
-            ("r", Val::Num(r)),
-            ("g", Val::Num(g)),
-            ("b", Val::Num(b)),
-            ("a", Val::Num(1.0)),
-        ],
-    )
+    lua_record!(state, {
+        "r" => r,
+        "g" => g,
+        "b" => b,
+        "a" => 1.0,
+    })
 }
 c_ns_fns! { install, "C_AlliedRaces";
     "GetRaceInfoByID" => get_race_info_by_id,

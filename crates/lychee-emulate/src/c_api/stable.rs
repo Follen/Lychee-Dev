@@ -62,49 +62,44 @@ fn list(s: &mut LuaState, active: bool) -> LuaResult<u32> {
     drop(h);
     json_to_lua_value(s, rows).into_stack(s)
 }
-pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    if !sim(s)?.profile.source_family.is_mainline_family() {
-        return Ok(());
-    }
-    c_ns!(s, "C_StableInfo", {
-        "GetAvailablePetSpecInfos" => |s| {
-            let rows = serde_json::json!(sim(s)?.gameplay.stable.specs);
-            json_to_lua_value(s, rows).into_stack(s)
-        },
-        "GetActivePetList" => |s| list(s, true),
-        "GetStabledPetList" => |s| list(s, false),
-        "GetNumActivePets" => sim_get!(|h| h.gameplay.stable.active.len() as u32),
-        "GetNumStablePets" => sim_get!(|h| h.gameplay.stable.stabled.len() as u32),
-        "GetStablePetInfo" => |s| {
-            let slot = u32::from_stack(s, 1)?;
-            let h = sim(s)?;
-            let st = &h.gameplay.stable;
-            let value =
-                serde_json::json!(st.active.get(&slot).or_else(|| st.stabled.get(&slot)));
-            drop(h);
-            json_to_lua_value(s, value).into_stack(s)
-        },
-        "GetStablePetFoodTypes" => |s| {
-            let slot = u32::from_stack(s, 1)?;
-            let h = sim(s)?;
-            let st = &h.gameplay.stable;
-            let food = st
-                .active
-                .get(&slot)
-                .or_else(|| st.stabled.get(&slot))
-                .map(|p| p.food.as_slice())
-                .unwrap_or_default();
-            let value = serde_json::json!(food);
-            drop(h);
-            json_to_lua_value(s, value).into_stack(s)
-        },
-        "GetNumStableSlots" => sim_get!(|h| h.gameplay.stable.slots),
-        "GetNextStableSlotCost" => sim_get!(|h| h.gameplay.stable.slot_cost),
-        "IsAtStableMaster" => sim_get!(|h| h.gameplay.stable.at_master),
-        "IsBonusPetSlotAvailable" => sim_get!(|h| h.gameplay.stable.bonus),
-        "IsPetFavorite" => sim_get!(|h, slot: u32| {
-            let st = &h.gameplay.stable;
-            st.active.get(&slot).or_else(|| st.stabled.get(&slot)).is_some_and(|p| p.is_favorite)
-        }),
-    })
+c_ns_fns! { install, "C_StableInfo", when |family| family.is_mainline_family();
+    "GetAvailablePetSpecInfos" => |s| {
+        let rows = serde_json::json!(sim(s)?.gameplay.stable.specs);
+        json_to_lua_value(s, rows).into_stack(s)
+    },
+    "GetActivePetList" => |s| list(s, true),
+    "GetStabledPetList" => |s| list(s, false),
+    "GetNumActivePets" => sim_get!(gameplay.stable.active.len() as u32),
+    "GetNumStablePets" => sim_get!(gameplay.stable.stabled.len() as u32),
+    "GetStablePetInfo" => |s| {
+        let slot = u32::from_stack(s, 1)?;
+        let h = sim(s)?;
+        let st = &h.gameplay.stable;
+        let value =
+            serde_json::json!(st.active.get(&slot).or_else(|| st.stabled.get(&slot)));
+        drop(h);
+        json_to_lua_value(s, value).into_stack(s)
+    },
+    "GetStablePetFoodTypes" => |s| {
+        let slot = u32::from_stack(s, 1)?;
+        let h = sim(s)?;
+        let st = &h.gameplay.stable;
+        let food = st
+            .active
+            .get(&slot)
+            .or_else(|| st.stabled.get(&slot))
+            .map(|p| p.food.as_slice())
+            .unwrap_or_default();
+        let value = serde_json::json!(food);
+        drop(h);
+        json_to_lua_value(s, value).into_stack(s)
+    },
+    "GetNumStableSlots" => sim_get!(gameplay.stable.slots),
+    "GetNextStableSlotCost" => sim_get!(gameplay.stable.slot_cost),
+    "IsAtStableMaster" => sim_get!(gameplay.stable.at_master),
+    "IsBonusPetSlotAvailable" => sim_get!(gameplay.stable.bonus),
+    "IsPetFavorite" => sim_get!(|h, slot: u32| {
+        let st = &h.gameplay.stable;
+        st.active.get(&slot).or_else(|| st.stabled.get(&slot)).is_some_and(|p| p.is_favorite)
+    }),
 }

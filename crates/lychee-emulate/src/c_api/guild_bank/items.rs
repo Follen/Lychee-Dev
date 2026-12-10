@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (lua_api/globals/bank_storage_verbs.rs, lua_api/globals/real/guild_bank_withdrawal.rs, GPL-3.0-only).
 use super::*;
+use crate::c_api::source_family;
 use crate::{
     DataLookup,
     bridge::IntoStack,
@@ -166,21 +167,6 @@ fn pickup(s: &mut LuaState) -> LuaResult<u32> {
     event(s, "GUILDBANKBAGSLOTS_CHANGED", &[])?;
     Ok(0)
 }
-fn get_num_bank_slots(state: &mut LuaState) -> LuaResult<u32> {
-    let slots = borrow_state(state)?.gameplay.bank.purchased_bag_slots;
-    lua_values!(
-        state,
-        Val::Num(slots as f64),
-        Val::Bool(slots >= MAX_BANK_BAG_SLOTS)
-    )
-}
-
-fn get_bank_slot_cost(state: &mut LuaState) -> LuaResult<u32> {
-    let purchased_slots = i32::from_stack(state, 1).unwrap_or(0);
-    let cost = 1_000 * (i64::from(purchased_slots) + 1);
-    lua_values!(state, Val::Num(cost as f64))
-}
-
 fn purchase_slot(state: &mut LuaState) -> LuaResult<u32> {
     let mut sim = borrow_state_mut(state)?;
     sim.gameplay.bank.purchased_bag_slots =
@@ -196,36 +182,35 @@ fn bank_button_id_to_inv_slot_id(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         button_id
     };
-    lua_values!(state, Val::Num(inv_slot_id as f64))
+    lua_values!(state, inv_slot_id)
 }
 
 fn bank_bag_inventory_slot_id(button_id: i32) -> i32 {
     68i32.saturating_add(button_id)
 }
 
-fn get_guild_tabard_files(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Num(180159.0));
-    state.push(Val::Num(180158.0));
-    state.push(Val::Nil);
-    state.push(Val::Nil);
-    state.push(Val::Nil);
-    state.push(Val::Nil);
-    Ok(6)
-}
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    for (name, f) in [
-        ("GetGuildBankItemInfo", get_info as RustFn),
-        ("GetGuildBankItemLink", get_link),
-        ("PickupGuildBankItem", pickup),
-        ("GetGuildTabardFiles", get_guild_tabard_files),
-        ("GetNumBankSlots", get_num_bank_slots),
-        ("GetBankSlotCost", get_bank_slot_cost),
-        ("PurchaseSlot", purchase_slot),
-        ("BankButtonIDToInvSlotID", bank_button_id_to_inv_slot_id),
-    ] {
+    for &(name, f) in c_methods! {
+        "GetGuildBankItemInfo" => get_info,
+        "GetGuildBankItemLink" => get_link,
+        "PickupGuildBankItem" => pickup,
+        "GetGuildTabardFiles" => lua_values!(|state|
+            180159.0, 180158.0, Val::Nil, Val::Nil, Val::Nil, Val::Nil
+        ),
+        "GetNumBankSlots" => |state| {
+            let slots = borrow_state(state)?.gameplay.bank.purchased_bag_slots;
+            lua_values!(state, slots, slots >= MAX_BANK_BAG_SLOTS)
+        },
+        "GetBankSlotCost" => |state| {
+            let purchased_slots = i32::from_stack(state, 1).unwrap_or(0);
+            lua_values!(state, 1_000 * (i64::from(purchased_slots) + 1))
+        },
+        "PurchaseSlot" => purchase_slot,
+        "BankButtonIDToInvSlotID" => bank_button_id_to_inv_slot_id,
+    } {
         s.register_function(name, f)?;
     }
-    if borrow_state(s)?.profile.source_family.is_mainline_family() {
+    if source_family(s)?.is_mainline_family() {
         s.register_function("SplitGuildBankItem", split)?;
         s.register_function("AutoStoreGuildBankItem", store)?;
     }

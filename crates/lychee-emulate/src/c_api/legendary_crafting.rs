@@ -143,18 +143,6 @@ fn modifiers(state: &mut LuaState) -> LuaResult<u32> {
     push_ids(state, ids)
 }
 
-fn is_legendary(state: &mut LuaState) -> LuaResult<u32> {
-    item_matches(state, |a| &a.legendary_items)
-}
-
-fn is_max_level(state: &mut LuaState) -> LuaResult<u32> {
-    item_matches(state, |a| &a.max_level_items)
-}
-
-fn is_base_item(state: &mut LuaState) -> LuaResult<u32> {
-    item_matches(state, |a| &a.base_items)
-}
-
 fn item_matches(
     state: &mut LuaState,
     ids: impl Fn(&RuneforgeAvailability) -> &[u32],
@@ -164,7 +152,7 @@ fn item_matches(
         let sim = sim(state)?;
         id.is_some_and(|id| ids(&sim.gameplay.runeforge_availability).contains(&id))
     };
-    lua_values!(state, Val::Bool(matched))
+    lua_values!(state, matched)
 }
 
 fn owned_item_id(state: &mut LuaState, index: i32) -> LuaResult<Option<u32>> {
@@ -235,11 +223,6 @@ fn lookup_upgrade(state: &mut LuaState) -> LuaResult<Option<Vec<CurrencyCost>>> 
     Ok(offer.map(|offer| offer.costs.clone()))
 }
 
-fn upgrade_cost(state: &mut LuaState) -> LuaResult<u32> {
-    let costs = lookup_upgrade(state)?.ok_or_else(|| missing_observation("upgrade offer"))?;
-    push_record(state, costs)
-}
-
 fn lookup_power(state: &mut LuaState) -> LuaResult<RuneforgePower> {
     let id = u32::from_stack(state, 1)?;
     sim(state)?
@@ -251,26 +234,26 @@ fn lookup_power(state: &mut LuaState) -> LuaResult<RuneforgePower> {
         .ok_or_else(|| missing_observation("power"))
 }
 
-fn power_info(state: &mut LuaState) -> LuaResult<u32> {
-    let power = lookup_power(state)?;
-    push_record(state, power)
-}
-
-fn power_slots(state: &mut LuaState) -> LuaResult<u32> {
-    let power = lookup_power(state)?;
-    push_record(state, power.slots)
-}
 c_ns_fns! { install, "C_LegendaryCrafting";
     "GetRuneforgeLegendaryCurrencies" => currencies,
-    "IsRuneforgeLegendary" => is_legendary,
-    "IsRuneforgeLegendaryMaxLevel" => is_max_level,
-    "IsValidRuneforgeBaseItem" => is_base_item,
+    "IsRuneforgeLegendary" => |state| item_matches(state, |a| &a.legendary_items),
+    "IsRuneforgeLegendaryMaxLevel" => |state| item_matches(state, |a| &a.max_level_items),
+    "IsValidRuneforgeBaseItem" => |state| item_matches(state, |a| &a.base_items),
     "GetRuneforgeLegendaryCost" => base_cost,
-    "GetRuneforgeLegendaryUpgradeCost" => upgrade_cost,
+    "GetRuneforgeLegendaryUpgradeCost" => |state| {
+        let costs = lookup_upgrade(state)?.ok_or_else(|| missing_observation("upgrade offer"))?;
+        push_record(state, costs)
+    },
     "IsUpgradeItemValidForRuneforgeLegendary" => lua_get!(|state| lookup_upgrade(state)?.is_some()),
     "CloseRuneforgeInteraction" => close_runeforge_interaction,
     "GetRuneforgePowersByClassSpecAndCovenant" => get_runeforge_powers,
     "GetRuneforgeModifiers" => modifiers,
-    "GetRuneforgePowerInfo" => power_info,
-    "GetRuneforgePowerSlots" => power_slots,
+    "GetRuneforgePowerInfo" => |state| {
+        let power = lookup_power(state)?;
+        push_record(state, power)
+    },
+    "GetRuneforgePowerSlots" => |state| {
+        let power = lookup_power(state)?;
+        push_record(state, power.slots)
+    },
 }

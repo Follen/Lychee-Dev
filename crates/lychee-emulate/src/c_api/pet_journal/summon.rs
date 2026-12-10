@@ -1,10 +1,11 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_pet_journal/summon.rs, GPL-3.0-only).
 use super::*;
+use crate::c_api::source_family;
 pub(super) fn find_pet_id_by_name(state: &mut LuaState) -> LuaResult<u32> {
     let name = String::from_stack(state, 1)?;
     let matched = {
-        let sim = borrow_state(state)?;
-        match_pet_name(&sim.gameplay.pets.entries, &name)
+        let pets = super::pets_state(state)?;
+        match_pet_name(&pets.entries, &name)
     };
     let (species, guid) = some_or_return!(matched, Ok(0));
     state.push(Val::Num(f64::from(species)));
@@ -36,23 +37,18 @@ fn owns_pet(state: &LuaState, guid: &str) -> bool {
 
 pub(super) fn is_summonable(state: &mut LuaState) -> LuaResult<u32> {
     let guid = String::from_stack(state, 1)?;
-    let available = owns_pet(state, &guid);
-    lua_values!(state, Val::Bool(available))
+    lua_values!(state, owns_pet(state, &guid))
 }
 
 pub(super) fn summoned_guid(state: &mut LuaState) -> LuaResult<u32> {
-    let guid = borrow_state(state)?.gameplay.pets.summoned.clone();
-    lua_values!(
-        state,
-        guid.as_deref()
-            .map_or(Val::Nil, |guid| create_string(state, guid))
-    )
+    let guid = super::pets_state(state)?.summoned.clone();
+    lua_values!(state, guid.as_deref())
 }
 
 pub(super) fn summon_pet(state: &mut LuaState) -> LuaResult<u32> {
     let guid = String::from_stack(state, 1)?;
     // INFERRED R88h231: the Retail Journal and dismiss slash command repeat the active GUID.
-    let toggle_active = borrow_state(state)?.profile.source_family == crate::SourceFamily::Mainline;
+    let toggle_active = source_family(state)? == crate::SourceFamily::Mainline;
     request_owned_pet(state, guid, toggle_active)?;
     Ok(0)
 }
@@ -65,17 +61,15 @@ pub(super) fn request_owned_pet(
     if !owns_pet(state, &guid) {
         return Ok(false);
     }
-    let dismiss = toggle_active
-        && borrow_state(state)?.gameplay.pets.summoned.as_deref() == Some(guid.as_str());
+    let dismiss =
+        toggle_active && super::pets_state(state)?.summoned.as_deref() == Some(guid.as_str());
     change_pet(state, if dismiss { None } else { Some(guid) })?;
     Ok(true)
 }
 
 pub(super) fn summon_random_pet(state: &mut LuaState) -> LuaResult<u32> {
     let favorites = Option::<bool>::from_stack(state, 1)?.unwrap_or(false);
-    let candidates: Vec<_> = borrow_state(state)?
-        .gameplay
-        .pets
+    let candidates: Vec<_> = super::pets_state(state)?
         .entries
         .iter()
         .filter(|pet| pet.is_collected && (!favorites || pet.is_favorite))
@@ -103,7 +97,7 @@ fn choose_random_pet(state: &mut LuaState, candidates: &[String]) -> LuaResult<O
 
 pub(super) fn dismiss_pet(state: &mut LuaState) -> LuaResult<u32> {
     let guid = Option::<String>::from_stack(state, 1)?;
-    let active = borrow_state(state)?.gameplay.pets.summoned.clone();
+    let active = super::pets_state(state)?.summoned.clone();
     if guid.is_none() || guid == active {
         change_pet(state, None)?;
     }
@@ -112,8 +106,8 @@ pub(super) fn dismiss_pet(state: &mut LuaState) -> LuaResult<u32> {
 
 fn change_pet(state: &mut LuaState, next: Option<String>) -> LuaResult<()> {
     {
-        let mut sim = borrow_state_mut(state)?;
-        let active = &mut sim.gameplay.pets.summoned;
+        let mut pets = super::pets_state_mut(state)?;
+        let active = &mut pets.summoned;
         if *active == next {
             return Ok(());
         }

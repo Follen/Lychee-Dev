@@ -5,7 +5,7 @@ use super::{CalendarInviteRecord, editable_access::can_edit, editable_reads::rea
 use crate::bridge::FromStack;
 use crate::c_api::calendar::native as table_set_rust_fn_static;
 use crate::lua_api::frame::event as dispatch_event_now;
-use crate::lua_api::methods::{borrow_state, borrow_state_mut};
+use crate::lua_api::methods::borrow_state_mut;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
 
@@ -25,23 +25,24 @@ pub(super) fn register(
     })?;
     table_set_rust_fn_static(state, ns, "EventSetInviteStatus", set_status)?;
     table_set_rust_fn_static(state, ns, "EventRemoveInvite", remove_invite)?;
-    table_set_rust_fn_static(state, ns, "EventRemoveInviteByGuid", remove_by_guid)
+    table_set_rust_fn_static(
+        state,
+        ns,
+        "EventRemoveInviteByGuid",
+        lua_call!(|state, guid: String| remove_matching(state, |_, row| row.guid == guid)),
+    )
 }
 
 fn action_pending(state: &mut LuaState) -> LuaResult<u32> {
-    let pending = borrow_state(state)?
-        .gameplay
-        .calendar
-        .context_policy
-        .action_pending;
-    lua_values!(state, Val::Bool(pending))
+    lua_values!(
+        state,
+        super::calendar_state(state)?.context_policy.action_pending
+    )
 }
 
 fn select_invite(state: &mut LuaState) -> LuaResult<u32> {
     let index = read_invite_index(state, "EventSelectInvite(inviteIndex)")?;
-    if let Some(event) = borrow_state_mut(state)?
-        .gameplay
-        .calendar
+    if let Some(event) = super::calendar_state_mut(state)?
         .context_policy
         .editable
         .as_mut()
@@ -54,17 +55,13 @@ fn select_invite(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn sort_invites(state: &mut LuaState) -> LuaResult<u32> {
-    let criterion = String::from_stack(state, 1)?;
-    let reverse = bool::from_stack(state, 2)?;
+    lua_args!(state; criterion: String, reverse: bool);
     if !matches!(criterion.as_str(), "name" | "class" | "status") {
         return Err(runtime_error("EventSortInvites: invalid criterion"));
     }
     {
-        let mut host = borrow_state_mut(state)?;
-        let event = some_or_return!(
-            host.gameplay.calendar.context_policy.editable.as_mut(),
-            Ok(0)
-        );
+        let mut calendar = super::calendar_state_mut(state)?;
+        let event = some_or_return!(calendar.context_policy.editable.as_mut(), Ok(0));
         event
             .invites
             .sort_by(|a, b| compare_invites(a, b, &criterion, reverse));
@@ -134,11 +131,6 @@ fn edit_invite(
 fn remove_invite(state: &mut LuaState) -> LuaResult<u32> {
     let index = read_invite_index(state, "EventRemoveInvite(inviteIndex)")?;
     remove_matching(state, |i, _| Some(i) == index)
-}
-
-fn remove_by_guid(state: &mut LuaState) -> LuaResult<u32> {
-    let guid = String::from_stack(state, 1)?;
-    remove_matching(state, |_, row| row.guid == guid)
 }
 
 fn remove_matching(

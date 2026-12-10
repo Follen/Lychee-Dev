@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/globals/mod.rs, GPL-3.0-only).
+use crate::c_api::source_family;
 pub(crate) mod console;
 use crate::bridge::{FromStack, IntoStack};
 use crate::lua_api::encoding::json_to_lua_value;
@@ -15,29 +16,29 @@ pub struct GamepadDevice {
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     console::install(state)?;
-    state.register_function("IsUsingGamepad", sim_get!(|h| h.gameplay.using_gamepad))?;
+    state.register_function("IsUsingGamepad", sim_get!(gameplay.using_gamepad))?;
     let kiosk = crate::lua_api::ensure_namespace(state, "Kiosk")?;
     crate::bridge::table_set_rust_fn_static(
         state,
         kiosk,
         "IsEnabled",
-        sim_get!(|h| h.gameplay.kiosk_enabled),
+        sim_get!(gameplay.kiosk_enabled),
     )?;
     crate::bridge::table_set_rust_fn_static(
         state,
         kiosk,
         "IsCompetitiveModeEnabled",
-        sim_get!(|h| h.gameplay.kiosk_competitive),
+        sim_get!(gameplay.kiosk_competitive),
     )?;
     c_ns!(state, "C_GameRules", {
-        "IsAccountKeyBindingsEnabled" => sim_get!(|h| h.gameplay.account.key_bindings_enabled),
+        "IsAccountKeyBindingsEnabled" => sim_get!(gameplay.account.key_bindings_enabled),
         "IsSelfFoundAllowed" => sim_get!(|h| h
         .gameplay
         .game_rules
         .get("22")
         .is_some_and(|v| v.integer != 0 || (v.number != 0. && !v.number.is_nan()))),
         "IsHardcoreActive" => sim_get!(|s| s.hardcore_realm),
-        "GetActiveGameMode" => game_mode,
+        "GetActiveGameMode" => |state| mode_id(state)?.into_stack(state),
         "IsStandard" => lua_get!(|s| mode_id(s)? == 1),
         "IsWoWHack" => lua_get!(|s| mode_id(s)? == 3),
         "IsPlunderstorm" => lua_get!(|s| mode_id(s)? == 2),
@@ -122,7 +123,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_RestrictedActions", {
         "GetAddOnRestrictionState" => restriction_state,
         "IsAddOnRestrictionActive" => lua_get!(|state| restriction(state)?),
-        "InCombatLockdown" => sim_get!(|h| h.world.in_combat),
+        "InCombatLockdown" => sim_get!(world.in_combat),
     })?;
     if sim(state)?.modules_enabled() {
         c_ns!(state, "C_RestrictedActions", { "CheckAllowProtectedFunctions" => check_protected })?;
@@ -261,9 +262,6 @@ fn check_protected(state: &mut LuaState) -> LuaResult<u32> {
     allowed.into_stack(state)
 }
 
-fn game_mode(state: &mut LuaState) -> LuaResult<u32> {
-    mode_id(state)?.into_stack(state)
-}
 fn mode_id(state: &LuaState) -> LuaResult<i32> {
     Ok(sim(state)?.gameplay.game_mode.unwrap_or(1))
 }
@@ -287,7 +285,7 @@ fn rule(state: &mut LuaState) -> LuaResult<Option<crate::c_api::gameplay::GameRu
 }
 fn rule_active(state: &mut LuaState) -> LuaResult<u32> {
     let value = rule(state)?;
-    let forever = sim(state)?.profile.source_family == crate::SourceFamily::Forever;
+    let forever = source_family(state)? == crate::SourceFamily::Forever;
     value
         .is_some_and(|v| !forever || v.integer != 0 || (v.number != 0. && !v.number.is_nan()))
         .into_stack(state)

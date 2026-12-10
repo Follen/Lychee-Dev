@@ -185,6 +185,11 @@ pub(crate) fn register_namespace(
     }
     Ok(())
 }
+
+fn source_family(state: &LuaState) -> LuaResult<SourceFamily> {
+    Ok(crate::lua_api::sim(state)?.profile.source_family)
+}
+
 pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> {
     crate::lua_api::stub_api::install(lua)?;
     let state = lua.state_mut();

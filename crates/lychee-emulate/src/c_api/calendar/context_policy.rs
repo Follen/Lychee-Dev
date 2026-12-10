@@ -3,20 +3,14 @@
 use super::existing_guid_for_unit;
 use super::{CalendarContextPolicy, civil, day_event_record::CalendarDayEventRecord};
 use crate::SimState;
-use crate::c_api::calendar::native as table_set_rust_fn_static;
 use crate::lua_api::methods::borrow_state;
 use lychee_lua_vm::vm::state::LuaState;
-use lychee_lua_vm::{LuaResult, Val, runtime_error};
+use lychee_lua_vm::{LuaResult, runtime_error};
 
-pub(super) fn register(
-    state: &mut LuaState,
-    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
-) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "ContextMenuEventCanEdit", can_edit)?;
-    table_set_rust_fn_static(state, namespace, "ContextMenuEventCanRemove", can_remove)?;
-    table_set_rust_fn_static(state, namespace, "ContextMenuEventCanComplain", |state| {
-        query(state, "CanComplain", complaint_allowed)
-    })
+calendar_api! {
+    "ContextMenuEventCanEdit" => |state| query(state, "CanEdit", |host, row| can_modify(host, row, false)),
+    "ContextMenuEventCanRemove" => |state| query(state, "CanRemove", |host, row| can_modify(host, row, true)),
+    "ContextMenuEventCanComplain" => |state| query(state, "CanComplain", complaint_allowed),
 }
 
 fn read_coordinates(state: &mut LuaState, name: &str) -> LuaResult<Option<(i32, u32, usize)>> {
@@ -72,15 +66,9 @@ fn query(
             })
             .is_some_and(|row| decide(&host, row))
     };
-    lua_values!(state, Val::Bool(answer))
+    lua_values!(state, answer)
 }
 
-fn can_edit(state: &mut LuaState) -> LuaResult<u32> {
-    query(state, "CanEdit", |host, row| can_modify(host, row, false))
-}
-fn can_remove(state: &mut LuaState) -> LuaResult<u32> {
-    query(state, "CanRemove", |host, row| can_modify(host, row, true))
-}
 pub(super) fn can_modify(host: &SimState, row: &CalendarDayEventRecord, removal: bool) -> bool {
     if row.category_flags & 0xc40 == 0 {
         return row.invite_role_markers & 0x6 != 0;

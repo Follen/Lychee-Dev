@@ -22,12 +22,7 @@ pub struct RequiredCurrency {
     pub required_amount: u32,
 }
 c_ns_fns! { install, "C_QuestOffer";
-    "GetHideRequiredItems" => sim_get!(|h| {
-        h.gameplay
-            .quest_offer
-            .as_ref()
-            .is_some_and(|o| o.hide_required_items)
-    }),
+    "GetHideRequiredItems" => sim_get!(gameplay.quest_offer.as_ref().is_some_and(|o| o.hide_required_items)),
     "GetQuestRequiredCurrencyInfo" => |s| {
         let index = Option::<u32>::from_stack(s, 1)?.and_then(|i| i.checked_sub(1));
         let sim = sim(s)?;

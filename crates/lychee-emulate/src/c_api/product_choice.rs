@@ -1,3 +1,4 @@
+use crate::c_api::source_family;
 use crate::{
     bridge::{FromStack, IntoStack},
     lua_api::{encoding::json_to_lua_value, frame::event, sim, sim_mut},
@@ -61,8 +62,7 @@ fn products(s: &mut LuaState) -> LuaResult<u32> {
     json_to_lua_value(s, rows).into_stack(s)
 }
 fn select(s: &mut LuaState) -> LuaResult<u32> {
-    let id = u32::from_stack(s, 1)?;
-    let product = u32::from_stack(s, 2)?;
+    lua_args!(s; id: u32, product: u32);
     let mut state = sim_mut(s)?;
     let entitlements = &mut state.gameplay.product_choices;
     let index = entitlements.choices.iter().position(|c| {
@@ -79,7 +79,7 @@ fn select(s: &mut LuaState) -> LuaResult<u32> {
     index.is_some().into_stack(s)
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    if sim(s)?.profile.source_family.is_classic_family() {
+    if source_family(s)?.is_classic_family() {
         c_ns!(s, "C_ProductChoice", {
             "GetChoices" => choices,
             "GetNumSuppressed" => |s| {

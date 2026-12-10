@@ -23,19 +23,6 @@ pub struct MonumentTrophy {
 
 pub const MATCH_CONDITION_SUCCESS: i32 = 57;
 
-fn count(state: &mut LuaState) -> LuaResult<u32> {
-    let count = sim(state)?.gameplay.monument.trophies.len();
-    lua_values!(state, Val::Num(count as f64))
-}
-
-fn selected(state: &mut LuaState) -> LuaResult<u32> {
-    let selected = sim(state)?.gameplay.monument.saved_id;
-    lua_values!(
-        state,
-        selected.map_or(Val::Nil, |id| Val::Num(f64::from(id)))
-    )
-}
-
 fn info_by_index(state: &mut LuaState) -> LuaResult<u32> {
     let index = i32::from_stack(state, 1)?;
     let row = {
@@ -47,9 +34,7 @@ fn info_by_index(state: &mut LuaState) -> LuaResult<u32> {
             .cloned()
     };
     let Some(row) = row else {
-        state.push(Val::Num(0.0));
-        state.push(Val::Num(f64::from(MATCH_CONDITION_SUCCESS)));
-        return Ok(2);
+        return lua_values!(state, 0.0, MATCH_CONDITION_SUCCESS);
     };
     state.push(Val::Num(f64::from(row.id)));
     state.push(Val::Num(f64::from(row.lock_code)));
@@ -105,8 +90,8 @@ c_ns_fns! { install, "C_Trophy";
     "MonumentLoadSelectedTrophyID" => lua_action!(|state| {
         event(state, "GARRISON_MONUMENT_SELECTED_TROPHY_ID_LOADED", &[])?
     }),
-    "MonumentGetCount" => count,
-    "MonumentGetSelectedTrophyID" => selected,
+    "MonumentGetCount" => lua_values!(|state| sim(state)?.gameplay.monument.trophies.len()),
+    "MonumentGetSelectedTrophyID" => sim_get!(gameplay.monument.saved_id),
     "MonumentGetTrophyInfoByIndex" => info_by_index,
     "MonumentChangeAppearanceToTrophyID" => change_preview,
     "MonumentSaveSelection" => save_selection,

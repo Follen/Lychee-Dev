@@ -44,10 +44,10 @@ pub struct Widget {
 }
 
 c_ns_fns! { install, "C_UIWidgetManager";
-    "GetTopCenterWidgetSetID" => sim_get!(|h| h.gameplay.widget_sets.top_center),
-    "GetBelowMinimapWidgetSetID" => sim_get!(|h| h.gameplay.widget_sets.below_minimap),
-    "GetPowerBarWidgetSetID" => sim_get!(|h| h.gameplay.widget_sets.power_bar),
-    "GetObjectiveTrackerWidgetSetID" => sim_get!(|h| h.gameplay.widget_sets.objective_tracker),
+    "GetTopCenterWidgetSetID" => sim_get!(gameplay.widget_sets.top_center),
+    "GetBelowMinimapWidgetSetID" => sim_get!(gameplay.widget_sets.below_minimap),
+    "GetPowerBarWidgetSetID" => sim_get!(gameplay.widget_sets.power_bar),
+    "GetObjectiveTrackerWidgetSetID" => sim_get!(gameplay.widget_sets.objective_tracker),
     "GetWidgetSetInfo" => |s| {
         let id = u32::from_stack(s, 1)?;
         let value = serde_json::json!(sim(s)?.gameplay.widget_sets.sets.get(&id));

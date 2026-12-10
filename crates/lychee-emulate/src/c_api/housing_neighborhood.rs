@@ -1,5 +1,4 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_housing/location.rs, GPL-3.0-only).
-use crate::lua_api::methods::create_string;
 use crate::lua_api::sim;
 use lychee_lua_vm::LuaResult;
 use lychee_lua_vm::vm::state::LuaState;
@@ -19,7 +18,7 @@ fn current_neighborhood_name(state: &mut LuaState) -> LuaResult<u32> {
         .location
         .current_neighborhood_name
         .clone();
-    lua_values!(state, create_string(state, &name))
+    lua_values!(state, &name)
 }
 c_ns_fns! { install, "C_HousingNeighborhood";
     "IsNeighborhoodManager" => |s| {

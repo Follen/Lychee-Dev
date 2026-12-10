@@ -1,4 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/item_spell/c_equipment_set.rs, GPL-3.0-only).
+use crate::c_api::source_family;
 use crate::{
     SimState,
     bridge::{FromStack, stack_val},
@@ -6,6 +7,8 @@ use crate::{
 };
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 use std::collections::{BTreeMap, HashMap, HashSet};
+gameplay_view!(equipment_state, equipment_state_mut: EquipmentManagerState => equipment_manager);
+
 #[derive(Debug, Clone)]
 pub struct EquipmentSet {
     /// Stable id assigned by `CreateEquipmentSet` and used as the
@@ -52,11 +55,7 @@ pub struct EquipmentManagerState {
     pub last_used_set_id: Option<i32>,
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    if crate::lua_api::methods::borrow_state(state)?
-        .profile
-        .source_family
-        .is_classic_family()
-    {
+    if source_family(state)?.is_classic_family() {
         use lychee_lua_vm::LuaApiMut;
         state.set_global_val("MAX_EQUIPMENT_SETS_PER_PLAYER", Val::Num(10.))?;
     }
@@ -69,8 +68,14 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "UseEquipmentSet" => lua_get!(|state, set_id: i32| use_equipment_set_by_id(state, set_id)?),
         "PickupEquipmentSet" => c_pickup_equipment_set,
         "GetEquipmentSetID" => c_get_equipment_set_id,
-        "GetEquipmentSetIDs" => c_get_equipment_set_ids,
-        "GetNumEquipmentSets" => sim_get!(|h| h.gameplay.equipment_manager.sets.len() as f64),
+        "GetEquipmentSetIDs" => |state| {
+            let ids: Vec<i32> = equipment_state(state)?.sets.iter().map(|s| s.id).collect();
+            lua_values!(
+                state,
+                lua_array!(state, id in ids.iter() => Val::Num(*id as f64))
+            )
+        },
+        "GetNumEquipmentSets" => sim_get!(gameplay.equipment_manager.sets.len() as f64),
         "GetEquipmentSetInfo" => c_get_equipment_set_info,
         "GetEquipmentSetAssignedSpec" => c_get_equipment_set_assigned_spec,
         "GetEquipmentSetForSpec" => c_get_equipment_set_for_spec,
@@ -180,14 +185,8 @@ fn c_modify_equipment_set(state: &mut LuaState) -> LuaResult<u32> {
     let new_icon = val_to_optional_string(state, stack_val(state, 3));
     let mut changed = false;
     {
-        let mut sim = borrow_state_mut(state)?;
-        if let Some(set) = sim
-            .gameplay
-            .equipment_manager
-            .sets
-            .iter_mut()
-            .find(|s| s.id == set_id)
-        {
+        let mut equipment_manager = equipment_state_mut(state)?;
+        if let Some(set) = equipment_manager.sets.iter_mut().find(|s| s.id == set_id) {
             set.name = new_name;
             if let Some(icon) = new_icon {
                 set.icon = icon;
@@ -205,16 +204,13 @@ fn c_delete_equipment_set(state: &mut LuaState) -> LuaResult<u32> {
     let set_id = i32::from_stack(state, 1)?;
     let mut removed = false;
     {
-        let mut sim = borrow_state_mut(state)?;
-        let before = sim.gameplay.equipment_manager.sets.len();
-        sim.gameplay
-            .equipment_manager
-            .sets
-            .retain(|s| s.id != set_id);
-        if sim.gameplay.equipment_manager.sets.len() != before {
+        let mut equipment_manager = equipment_state_mut(state)?;
+        let before = equipment_manager.sets.len();
+        equipment_manager.sets.retain(|s| s.id != set_id);
+        if equipment_manager.sets.len() != before {
             removed = true;
-            if sim.gameplay.equipment_manager.last_used_set_id == Some(set_id) {
-                sim.gameplay.equipment_manager.last_used_set_id = None;
+            if equipment_manager.last_used_set_id == Some(set_id) {
+                equipment_manager.last_used_set_id = None;
             }
         }
     }
@@ -275,33 +271,17 @@ pub(crate) fn use_equipment_set_by_id(state: &mut LuaState, set_id: i32) -> LuaR
 
 fn c_get_equipment_set_id(state: &mut LuaState) -> LuaResult<u32> {
     let name = some_or_return!(val_to_string(state, stack_val(state, 1)), Ok(0));
-    let id = borrow_state(state)?
-        .gameplay
-        .equipment_manager
+    let id = equipment_state(state)?
         .sets
         .iter()
         .find(|s| s.name == name)
         .map(|s| s.id);
     match id {
         Some(id) => {
-            lua_values!(state, Val::Num(id as f64))
+            lua_values!(state, id)
         }
         None => Ok(0),
     }
-}
-
-fn c_get_equipment_set_ids(state: &mut LuaState) -> LuaResult<u32> {
-    let ids: Vec<i32> = borrow_state(state)?
-        .gameplay
-        .equipment_manager
-        .sets
-        .iter()
-        .map(|s| s.id)
-        .collect();
-    lua_values!(
-        state,
-        lua_array!(state, id in ids.iter() => Val::Num(*id as f64))
-    )
 }
 
 fn c_get_equipment_set_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -344,16 +324,14 @@ fn push_equipment_set_info(state: &mut LuaState, info: &EquipmentSetInfo) {
 
 fn c_get_equipment_set_assigned_spec(state: &mut LuaState) -> LuaResult<u32> {
     let set_id = i32::from_stack(state, 1)?;
-    let spec = borrow_state(state)?
-        .gameplay
-        .equipment_manager
+    let spec = equipment_state(state)?
         .sets
         .iter()
         .find(|s| s.id == set_id)
         .and_then(|s| s.spec_index);
     match spec {
         Some(idx) => {
-            lua_values!(state, Val::Num(idx as f64))
+            lua_values!(state, idx)
         }
         None => Ok(0),
     }
@@ -361,40 +339,32 @@ fn c_get_equipment_set_assigned_spec(state: &mut LuaState) -> LuaResult<u32> {
 
 fn c_get_equipment_set_for_spec(state: &mut LuaState) -> LuaResult<u32> {
     let spec_index = i32::from_stack(state, 1)?;
-    let id = borrow_state(state)?
-        .gameplay
-        .equipment_manager
+    let id = equipment_state(state)?
         .sets
         .iter()
         .find(|s| s.spec_index == Some(spec_index))
         .map(|s| s.id);
     match id {
         Some(id) => {
-            lua_values!(state, Val::Num(id as f64))
+            lua_values!(state, id)
         }
         None => Ok(0),
     }
 }
 
 fn c_assign_spec_to_equipment_set(state: &mut LuaState) -> LuaResult<u32> {
-    let set_id = i32::from_stack(state, 1)?;
-    let spec_index = i32::from_stack(state, 2)?;
+    lua_args!(state; set_id: i32, spec_index: i32);
     let mut changed = false;
     {
-        let mut sim = borrow_state_mut(state)?;
+        let mut equipment_manager = equipment_state_mut(state)?;
         // Each spec can only own one set — clear conflicts first.
-        for s in sim.gameplay.equipment_manager.sets.iter_mut() {
+        for s in equipment_manager.sets.iter_mut() {
             if s.id != set_id && s.spec_index == Some(spec_index) {
                 s.spec_index = None;
                 changed = true;
             }
         }
-        if let Some(set) = sim
-            .gameplay
-            .equipment_manager
-            .sets
-            .iter_mut()
-            .find(|s| s.id == set_id)
+        if let Some(set) = equipment_manager.sets.iter_mut().find(|s| s.id == set_id)
             && set.spec_index != Some(spec_index)
         {
             set.spec_index = Some(spec_index);
@@ -411,13 +381,8 @@ fn c_unassign_equipment_set_spec(state: &mut LuaState) -> LuaResult<u32> {
     let set_id = i32::from_stack(state, 1)?;
     let mut changed = false;
     {
-        let mut sim = borrow_state_mut(state)?;
-        if let Some(set) = sim
-            .gameplay
-            .equipment_manager
-            .sets
-            .iter_mut()
-            .find(|s| s.id == set_id)
+        let mut equipment_manager = equipment_state_mut(state)?;
+        if let Some(set) = equipment_manager.sets.iter_mut().find(|s| s.id == set_id)
             && set.spec_index.take().is_some()
         {
             changed = true;
@@ -435,8 +400,8 @@ where
 {
     let id = i32::from_stack(state, 1)?;
     let rows = {
-        let sim = borrow_state(state)?;
-        let sets = &sim.gameplay.equipment_manager.sets;
+        let equipment_manager = equipment_state(state)?;
+        let sets = &equipment_manager.sets;
         let Some(set) = sets.iter().find(|set| set.id == id) else {
             return Ok(0);
         };
@@ -450,9 +415,7 @@ where
 }
 
 fn is_slot_pending_save_ignored(state: &LuaState, slot: i32) -> LuaResult<bool> {
-    Ok(borrow_state(state)?
-        .gameplay
-        .equipment_manager
+    Ok(equipment_state(state)?
         .ignored_slots_pending_save
         .contains(&slot))
 }
@@ -470,13 +433,7 @@ fn fire_event(s: &mut LuaState, name: &str, args: Vec<Val>) -> LuaResult<()> {
 }
 fn c_pickup_equipment_set(s: &mut LuaState) -> LuaResult<u32> {
     let id = i32::from_stack(s, 1)?;
-    if borrow_state(s)?
-        .gameplay
-        .equipment_manager
-        .sets
-        .iter()
-        .any(|set| set.id == id)
-    {
+    if equipment_state(s)?.sets.iter().any(|set| set.id == id) {
         use crate::lua_api::globals::cursor::{Cursor, place};
         place(s, Some(Cursor::EquipmentSet(id)))?;
     }

@@ -13,8 +13,8 @@ c_ns_fns! { install, "C_AzeriteEmpoweredItem";
     "IsAzeriteEmpoweredItemByID" => sim_get!(|h, id: i32| {
         h.gameplay.azerite_empowered.empowered_items.contains(&id)
     }),
-    "GetAzeriteEmpoweredItemRespecCost" => sim_get!(|h| h.gameplay.azerite_empowered.respec_cost as f64),
-    "IsHeartOfAzerothEquipped" => sim_get!(|h| h.gameplay.azerite_empowered.heart_equipped),
+    "GetAzeriteEmpoweredItemRespecCost" => sim_get!(gameplay.azerite_empowered.respec_cost as f64),
+    "IsHeartOfAzerothEquipped" => sim_get!(gameplay.azerite_empowered.heart_equipped),
     "IsPowerAvailableForSpec" => sim_get!(|h, power_id: i32, spec_id: i32| {
         h.gameplay
             .azerite_empowered

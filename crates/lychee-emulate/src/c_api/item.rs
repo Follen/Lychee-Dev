@@ -1,3 +1,4 @@
+use crate::c_api::source_family;
 pub(crate) mod catalog_shop;
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/globals/mod.rs, GPL-3.0-only).
 use crate::DataLookup;
@@ -19,9 +20,9 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             let id = h.equipment.get("player").and_then(|eq| eq.get(&17));
             id.is_some_and(|id| h.gameplay.inventory.weapon_items.contains(id))
         }),
-        "IsRangedSlotShown" => sim_get!(|h| h.profile.source_family != crate::SourceFamily::Mainline),
+        "IsRangedSlotShown" => sim_get!(profile.source_family != crate::SourceFamily::Mainline),
     })?;
-    let family = sim(state)?.profile.source_family;
+    let family = source_family(state)?;
     c_ns!(state, "C_CurrencyInfo", {
         "GetCurrencyInfo" => get_currency_info,
         "GetCurrencyListSize" => |s| 0_u32.into_stack(s),
@@ -35,7 +36,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     })?;
     if family.is_mainline_family() {
         c_ns!(state, "C_PaperDollInfo", {
-            "AmmoNeeded" => sim_get!(|h| h.gameplay.inventory.ammo_required),
+            "AmmoNeeded" => sim_get!(gameplay.inventory.ammo_required),
         })?;
     }
     if family.is_mainline_family() {
@@ -132,8 +133,7 @@ fn is_toy_usable(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(crate) fn get_container_item_id(state: &mut LuaState) -> LuaResult<u32> {
     let s = sim(state)?;
-    let bag = i32::from_stack(state, 1)?;
-    let slot = u32::from_stack(state, 2)?;
+    lua_args!(state; bag: i32, slot: u32);
     let id = slot
         .checked_sub(1)
         .and_then(|n| s.bags.get(&bag)?.get(n as usize)?.as_ref())
