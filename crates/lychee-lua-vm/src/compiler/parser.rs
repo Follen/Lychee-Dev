@@ -498,18 +498,23 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_loop_body(&mut self, opener: &Token, open_line: u32) -> LuaResult<(Block, u32)> {
+        self.expect(&Token::Do)?;
+        self.loop_depth += 1;
+        let body = self.parse_block()?;
+        self.loop_depth -= 1;
+        let end_line = self.span.line;
+        self.check_match(&Token::End, opener, open_line)?;
+        Ok((body, end_line))
+    }
+
     fn parse_while(&mut self, span: Span) -> LuaResult<Stat> {
         // while expr do block end
         self.advance()?; // consume 'while'
         let open_line = span.line;
 
         let condition = self.parse_expr()?;
-        self.expect(&Token::Do)?;
-        self.loop_depth += 1;
-        let body = self.parse_block()?;
-        self.loop_depth -= 1;
-        let end_line = self.span.line;
-        self.check_match(&Token::End, &Token::While, open_line)?;
+        let (body, end_line) = self.parse_loop_body(&Token::While, open_line)?;
 
         Ok(Stat::While {
             condition,
@@ -565,12 +570,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        self.expect(&Token::Do)?;
-        self.loop_depth += 1;
-        let body = self.parse_block()?;
-        self.loop_depth -= 1;
-        let end_line = self.span.line;
-        self.check_match(&Token::End, &Token::For, open_line)?;
+        let (body, end_line) = self.parse_loop_body(&Token::For, open_line)?;
 
         Ok(Stat::NumericFor {
             name,
@@ -602,12 +602,7 @@ impl<'a> Parser<'a> {
         self.expect(&Token::In)?;
         let iter_line = self.span.line;
         let iterators = self.parse_expr_list()?;
-        self.expect(&Token::Do)?;
-        self.loop_depth += 1;
-        let body = self.parse_block()?;
-        self.loop_depth -= 1;
-        let end_line = self.span.line;
-        self.check_match(&Token::End, &Token::For, open_line)?;
+        let (body, end_line) = self.parse_loop_body(&Token::For, open_line)?;
 
         Ok(Stat::GenericFor {
             names,
@@ -826,46 +821,30 @@ impl<'a> Parser<'a> {
     fn parse_simple_expr(&mut self) -> LuaResult<Expr> {
         let span = self.span;
         match &self.current {
-            Token::Number(_) => {
-                let (tok, _) = self.advance()?;
-                if let Token::Number(n) = tok {
-                    Ok(Expr::Number(n, span))
-                } else {
-                    Err(self.syntax_error("unexpected token"))
-                }
-            }
-            Token::Str(_) => {
-                let (tok, _) = self.advance()?;
-                if let Token::Str(s) = tok {
-                    Ok(Expr::Str(s, span))
-                } else {
-                    Err(self.syntax_error("unexpected token"))
-                }
-            }
-            Token::Nil => {
-                self.advance()?;
-                Ok(Expr::Nil(span))
-            }
-            Token::True => {
-                self.advance()?;
-                Ok(Expr::True(span))
-            }
-            Token::False => {
-                self.advance()?;
-                Ok(Expr::False(span))
-            }
-            Token::Dots => {
-                self.advance()?;
-                Ok(Expr::VarArg(span))
-            }
-            Token::Function => {
-                self.advance()?; // consume 'function'
-                let body = self.parse_func_body(span)?;
-                Ok(Expr::FuncDef { body, span })
-            }
-            Token::Char(b'{') => self.parse_table_ctor(),
-            _ => self.parse_suffixed_expr(),
+            Token::Char(b'{') => return self.parse_table_ctor(),
+            Token::Number(_)
+            | Token::Str(_)
+            | Token::Nil
+            | Token::True
+            | Token::False
+            | Token::Dots
+            | Token::Function => {}
+            _ => return self.parse_suffixed_expr(),
         }
+        let (token, _) = self.advance()?;
+        Ok(match token {
+            Token::Number(n) => Expr::Number(n, span),
+            Token::Str(s) => Expr::Str(s, span),
+            Token::Nil => Expr::Nil(span),
+            Token::True => Expr::True(span),
+            Token::False => Expr::False(span),
+            Token::Dots => Expr::VarArg(span),
+            Token::Function => Expr::FuncDef {
+                body: self.parse_func_body(span)?,
+                span,
+            },
+            _ => return Err(self.syntax_error("unexpected token")),
+        })
     }
 
     /// Parse primary expression with suffix chain (calls, indexing, fields).

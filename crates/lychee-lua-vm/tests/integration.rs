@@ -2,6 +2,10 @@
 
 #![allow(clippy::expect_used)]
 
+#[macro_use]
+#[path = "helpers/cases.rs"]
+mod cases;
+
 #[path = "helpers/chunk.rs"]
 mod chunk;
 use chunk::run_chunk as run_rilua;
@@ -35,28 +39,48 @@ mod table_security_stdlib;
 #[path = "helpers/table_security_vm.rs"]
 mod table_security_vm;
 
-// ---------------------------------------------------------------------------
+fn output(source: &str) -> String {
+    let (stdout, stderr, code) = run_rilua(source);
+    assert_eq!(code, 0, "{stderr}");
+    stdout
+}
+
+fn failure(source: &str) -> String {
+    let (_, stderr, code) = run_rilua(source);
+    assert_ne!(code, 0);
+    stderr
+}
+
+fn expect_output(source: &str, expected: &str) {
+    assert_eq!(output(source), expected);
+}
+
+fn expect_trimmed(source: &str, expected: &str) {
+    assert_eq!(output(source).trim(), expected);
+}
+
+fn expect_failure_contains(source: &str, expected: &str) {
+    let stderr = failure(source);
+    assert!(stderr.contains(expected), "{stderr}");
+}
+
+fn expect_output_contains(source: &str, expected: &str) {
+    let stdout = output(source);
+    assert!(stdout.contains(expected), "{stdout}");
+}
+
+fn expect_error_output(source: &str, prefix: &str, fragment: &str) {
+    let stdout = output(source);
+    assert!(stdout.starts_with(prefix), "{stdout}");
+    assert!(stdout.contains(fragment), "{stdout}");
+}
+
 // print tests
-// ---------------------------------------------------------------------------
 
-#[test]
-fn print_number() {
-    let (stdout, _, code) = run_rilua("print(42)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\n");
-}
-
-#[test]
-fn print_string() {
-    let (stdout, _, code) = run_rilua("print(\"hello\")");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "hello\n");
-}
-
-#[test]
-fn lua51_unknown_short_string_escapes_execute() {
-    let (stdout, stderr, code) = run_rilua(
-        r#"
+test_cases! { expect_output;
+    print_number => "print(42)", "42\n";
+    print_string => "print(\"hello\")", "hello\n";
+    lua51_unknown_short_string_escapes_execute => r#"
         local pattern = "([^\.]*)\.([^\.]*)\.([^\.]*)"
         assert(pattern == "([^.]*).([^.]*).([^.]*)")
         local _, _, major, minor, patch = string.find("1.2.3", pattern)
@@ -64,407 +88,115 @@ fn lua51_unknown_short_string_escapes_execute() {
         assert('\s+\z \?' == 's+z ?')
         assert("\65\066\x43\u0044" == "ABCD")
         print(pattern)
-        "#,
-    );
-    assert_eq!(code, 0, "{stderr}");
-    assert_eq!(stdout, "([^.]*).([^.]*).([^.]*)\n");
-}
-
-#[test]
-fn print_multiple() {
-    let (stdout, _, code) = run_rilua("print(1, 2, 3)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\t2\t3\n");
-}
-
-#[test]
-fn print_nil() {
-    let (stdout, _, code) = run_rilua("print(nil)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "nil\n");
-}
-
-#[test]
-fn print_bool() {
-    let (stdout, _, code) = run_rilua("print(true, false)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\tfalse\n");
-}
-
-#[test]
-fn print_no_args() {
-    let (stdout, _, code) = run_rilua("print()");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "\n");
-}
-
-#[test]
-fn named_arg_parameter_in_vararg_function_keeps_parameter_binding() {
-    let (stdout, _, code) = run_rilua(
-        r##"
+        "#, "([^.]*).([^.]*).([^.]*)\n";
+    print_multiple => "print(1, 2, 3)", "1\t2\t3\n";
+    print_nil => "print(nil)", "nil\n";
+    print_bool => "print(true, false)", "true\tfalse\n";
+    print_no_args => "print()", "\n";
+    named_arg_parameter_in_vararg_function_keeps_parameter_binding => r##"
         local function check(arg, argIndex, ...)
             print(arg, argIndex, select("#", ...), select(1, ...))
         end
         check("value", 7, "function")
-        "##,
-    );
+        "##, "value\t7\t1\tfunction\n";
 
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "value\t7\t1\tfunction\n");
+    // Variable and expression tests
+    variable_assignment => "x = 42 print(x)", "42\n";
+    arithmetic_print => "print(1 + 2)", "3\n";
+    string_variable => "x = \"world\" print(\"hello\", x)", "hello\tworld\n";
+    multiple_assignments => "a = 1 b = 2 print(a + b)", "3\n";
+    print_negative_number => "print(-5)", "-5\n";
+    print_float => "print(3.14)", "3.14\n";
 }
 
-// ---------------------------------------------------------------------------
-// Variable and expression tests
-// ---------------------------------------------------------------------------
-
-#[test]
-fn variable_assignment() {
-    let (stdout, _, code) = run_rilua("x = 42 print(x)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\n");
-}
-
-#[test]
-fn arithmetic_print() {
-    let (stdout, _, code) = run_rilua("print(1 + 2)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3\n");
-}
-
-#[test]
-fn string_variable() {
-    let (stdout, _, code) = run_rilua("x = \"world\" print(\"hello\", x)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "hello\tworld\n");
-}
-
-#[test]
-fn multiple_assignments() {
-    let (stdout, _, code) = run_rilua("a = 1 b = 2 print(a + b)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3\n");
-}
-
-#[test]
-fn print_negative_number() {
-    let (stdout, _, code) = run_rilua("print(-5)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "-5\n");
-}
-
-#[test]
-fn print_float() {
-    let (stdout, _, code) = run_rilua("print(3.14)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3.14\n");
-}
-
-// ---------------------------------------------------------------------------
 // Error handling tests
-// ---------------------------------------------------------------------------
 
 #[test]
 fn syntax_error() {
-    let (_, stderr, code) = run_rilua("if then");
-    assert_ne!(code, 0);
+    let stderr = failure("if then");
     assert!(!stderr.is_empty(), "syntax error should produce stderr");
 }
 
-// ---------------------------------------------------------------------------
-// Phase 4: stdlib functions
-// ---------------------------------------------------------------------------
+// Stdlib functions
 
-#[test]
-fn type_function() {
-    let (stdout, _, code) =
-        run_rilua("print(type(1), type('s'), type(nil), type(true), type({}), type(print))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "number\tstring\tnil\tboolean\ttable\tfunction\n");
+test_cases! { expect_output;
+    type_function =>
+        "print(type(1), type('s'), type(nil), type(true), type({}), type(print))", "number\tstring\tnil\tboolean\ttable\tfunction\n";
+    tostring_function => "print(tostring(42), tostring(nil), tostring(true))", "42\tnil\ttrue\n";
+    tonumber_function => "print(tonumber('42'), tonumber('ff', 16))", "42\t255\n";
+    assert_function_success => "print(assert(42, 'msg'))", "42\tmsg\n";
 }
 
-#[test]
-fn tostring_function() {
-    let (stdout, _, code) = run_rilua("print(tostring(42), tostring(nil), tostring(true))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\tnil\ttrue\n");
+test_cases! { expect_failure_contains;
+    assert_function_failure => "assert(false, 'test failed')", "test failed";
+    error_function => "error('boom')", "boom";
 }
 
-#[test]
-fn tonumber_function() {
-    let (stdout, _, code) = run_rilua("print(tonumber('42'), tonumber('ff', 16))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\t255\n");
+test_cases! { expect_output;
+    pcall_success => "print(pcall(function() return 1, 2, 3 end))", "true\t1\t2\t3\n";
 }
 
-#[test]
-fn assert_function_success() {
-    let (stdout, _, code) = run_rilua("print(assert(42, 'msg'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\tmsg\n");
+test_cases! { expect_error_output;
+    pcall_error => "print(pcall(function() error('boom') end))", "false\t", "boom";
+    xpcall_with_handler =>
+        "print(xpcall(function() error('boom') end, function(e) return 'caught: ' .. e end))", "false\t", "caught:";
 }
 
-#[test]
-fn assert_function_failure() {
-    let (_, stderr, code) = run_rilua("assert(false, 'test failed')");
-    assert_ne!(code, 0);
-    assert!(stderr.contains("test failed"));
-}
+test_cases! { expect_output;
+    select_count => "print(select('#', 1, 2, 3))", "3\n";
+    select_range => "print(select(2, 'a', 'b', 'c'))", "b\tc\n";
+    unpack_function => "print(unpack({10, 20, 30}))", "10\t20\t30\n";
+    rawget_rawset_rawequal =>
+        "local t = {}; rawset(t, 'x', 42); print(rawget(t, 'x'), rawequal(1, 1), rawequal(1, 2))", "42\ttrue\tfalse\n";
 
-#[test]
-fn error_function() {
-    let (_, stderr, code) = run_rilua("error('boom')");
-    assert_ne!(code, 0);
-    assert!(stderr.contains("boom"));
-}
-
-#[test]
-fn pcall_success() {
-    let (stdout, _, code) = run_rilua("print(pcall(function() return 1, 2, 3 end))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\t1\t2\t3\n");
-}
-
-#[test]
-fn pcall_error() {
-    let (stdout, _, code) = run_rilua("print(pcall(function() error('boom') end))");
-    assert_eq!(code, 0);
-    assert!(stdout.starts_with("false\t"));
-    assert!(stdout.contains("boom"));
-}
-
-#[test]
-fn xpcall_with_handler() {
-    let (stdout, _, code) = run_rilua(
-        "print(xpcall(function() error('boom') end, function(e) return 'caught: ' .. e end))",
-    );
-    assert_eq!(code, 0);
-    assert!(stdout.starts_with("false\t"));
-    assert!(stdout.contains("caught:"));
-}
-
-#[test]
-fn select_count() {
-    let (stdout, _, code) = run_rilua("print(select('#', 1, 2, 3))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3\n");
-}
-
-#[test]
-fn select_range() {
-    let (stdout, _, code) = run_rilua("print(select(2, 'a', 'b', 'c'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "b\tc\n");
-}
-
-#[test]
-fn unpack_function() {
-    let (stdout, _, code) = run_rilua("print(unpack({10, 20, 30}))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "10\t20\t30\n");
-}
-
-#[test]
-fn rawget_rawset_rawequal() {
-    let (stdout, _, code) = run_rilua(
-        "local t = {}; rawset(t, 'x', 42); print(rawget(t, 'x'), rawequal(1, 1), rawequal(1, 2))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\ttrue\tfalse\n");
-}
-
-// ---------------------------------------------------------------------------
-// Phase 4: metamethods
-// ---------------------------------------------------------------------------
-
-#[test]
-fn metamethod_add() {
-    let (stdout, _, code) = run_rilua(
-        "local t = setmetatable({}, {__add = function(a,b) return 42 end}); print(t + 1)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\n");
-}
-
-#[test]
-fn metamethod_index_function() {
-    let (stdout, _, code) = run_rilua(
-        "local t = setmetatable({}, {__index = function(t,k) return k end}); print(t.hello)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "hello\n");
-}
-
-#[test]
-fn metamethod_index_table() {
-    let (stdout, _, code) = run_rilua(
-        "local base = {x = 10}; local t = setmetatable({}, {__index = base}); print(t.x)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "10\n");
-}
-
-#[test]
-fn metamethod_newindex() {
-    let (stdout, _, code) = run_rilua(
-        "local log = {}; local t = setmetatable({}, {__newindex = function(t,k,v) log[k] = v end}); t.x = 42; print(rawget(t, 'x'), log.x)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "nil\t42\n");
-}
-
-#[test]
-fn plain_table_new_slot_assignment_rawsets_without_metatable() {
-    let (stdout, _, code) = run_rilua("local t = {}; t.x = 42; print(rawget(t, 'x'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\n");
-}
-
-#[test]
-fn metamethod_call() {
-    let (stdout, _, code) = run_rilua(
-        "local t = setmetatable({}, {__call = function(self, a, b) return a + b end}); print(t(3, 4))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "7\n");
-}
-
-#[test]
-fn metamethod_tostring() {
-    let (stdout, _, code) = run_rilua(
-        "local t = setmetatable({}, {__tostring = function(self) return 'mytable' end}); print(tostring(t))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "mytable\n");
-}
-
-#[test]
-fn metamethod_len_table_ignores() {
+    // Metamethods
+    metamethod_add => "local t = setmetatable({}, {__add = function(a,b) return 42 end}); print(t + 1)", "42\n";
+    metamethod_index_function =>
+        "local t = setmetatable({}, {__index = function(t,k) return k end}); print(t.hello)", "hello\n";
+    metamethod_index_table => "local base = {x = 10}; local t = setmetatable({}, {__index = base}); print(t.x)", "10\n";
+    metamethod_newindex =>
+        "local log = {}; local t = setmetatable({}, {__newindex = function(t,k,v) log[k] = v end}); t.x = 42; print(rawget(t, 'x'), log.x)", "nil\t42\n";
+    plain_table_new_slot_assignment_rawsets_without_metatable =>
+        "local t = {}; t.x = 42; print(rawget(t, 'x'))", "42\n";
+    metamethod_call =>
+        "local t = setmetatable({}, {__call = function(self, a, b) return a + b end}); print(t(3, 4))", "7\n";
+    metamethod_tostring =>
+        "local t = setmetatable({}, {__tostring = function(self) return 'mytable' end}); print(tostring(t))", "mytable\n";
     // In Lua 5.1.1, __len is NOT called for tables (only for userdata).
     // Tables always use raw length.
-    let (stdout, _, code) = run_rilua(
-        "local t = setmetatable({1, 2, 3}, {__len = function(self) return 99 end}); print(#t)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3\n"); // Raw length, not 99.
-}
-
-#[test]
-fn metamethod_unm() {
-    let (stdout, _, code) = run_rilua(
-        "local t = setmetatable({}, {__unm = function(self) return 'negated' end}); print(-t)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "negated\n");
-}
-
-#[test]
-fn metamethod_concat() {
-    let (stdout, _, code) = run_rilua(
-        "local t = setmetatable({}, {__concat = function(a,b) return 'joined' end}); print(t .. 'x')",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "joined\n");
-}
-
-#[test]
-fn metamethod_eq() {
-    let (stdout, _, code) = run_rilua(
-        "local mt = {__eq = function(a,b) return true end}; local a = setmetatable({}, mt); local b = setmetatable({}, mt); print(a == b, a == {})",
-    );
-    assert_eq!(code, 0);
+    // Raw length, not 99.
+    metamethod_len_table_ignores =>
+        "local t = setmetatable({1, 2, 3}, {__len = function(self) return 99 end}); print(#t)", "3\n";
+    metamethod_unm =>
+        "local t = setmetatable({}, {__unm = function(self) return 'negated' end}); print(-t)", "negated\n";
+    metamethod_concat =>
+        "local t = setmetatable({}, {__concat = function(a,b) return 'joined' end}); print(t .. 'x')", "joined\n";
     // a == b uses shared __eq, returns true. a == {} has no shared __eq, returns false.
-    assert_eq!(stdout, "true\tfalse\n");
+    metamethod_eq =>
+        "local mt = {__eq = function(a,b) return true end}; local a = setmetatable({}, mt); local b = setmetatable({}, mt); print(a == b, a == {})", "true\tfalse\n";
+    metamethod_lt_le =>
+        "local mt = {__lt = function(a,b) return true end, __le = function(a,b) return true end}; local a = setmetatable({}, mt); local b = setmetatable({}, mt); print(a < b, a <= b)", "true\ttrue\n";
+    setmetatable_getmetatable =>
+        "local mt = {}; local t = setmetatable({}, mt); print(getmetatable(t) == mt)", "true\n";
+    metatable_protection =>
+        "local t = setmetatable({}, {__metatable = 'protected'}); print(getmetatable(t)); print(pcall(setmetatable, t, {}))", "protected\nfalse\tcannot change a protected metatable\n";
 }
 
-#[test]
-fn metamethod_lt_le() {
-    let (stdout, _, code) = run_rilua(
-        "local mt = {__lt = function(a,b) return true end, __le = function(a,b) return true end}; local a = setmetatable({}, mt); local b = setmetatable({}, mt); print(a < b, a <= b)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\ttrue\n");
+test_cases! { expect_error_output;
+    pcall_nested =>
+        "print(pcall(function() return pcall(function() error('inner') end) end))", "true\tfalse\t", "inner";
 }
 
-#[test]
-fn setmetatable_getmetatable() {
-    let (stdout, _, code) =
-        run_rilua("local mt = {}; local t = setmetatable({}, mt); print(getmetatable(t) == mt)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
+// Globals, iterators, loading, environments
 
-#[test]
-fn metatable_protection() {
-    let (stdout, _, code) = run_rilua(
-        "local t = setmetatable({}, {__metatable = 'protected'}); print(getmetatable(t)); print(pcall(setmetatable, t, {}))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(
-        stdout,
-        "protected\nfalse\tcannot change a protected metatable\n"
-    );
-}
-
-#[test]
-fn pcall_nested() {
-    let (stdout, _, code) =
-        run_rilua("print(pcall(function() return pcall(function() error('inner') end) end))");
-    assert_eq!(code, 0);
-    assert!(stdout.starts_with("true\tfalse\t"));
-    assert!(stdout.contains("inner"));
-}
-
-// ---------------------------------------------------------------------------
-// Phase 5a: globals, iterators, loading, environments
-// ---------------------------------------------------------------------------
-
-#[test]
-fn version_global() {
-    let (stdout, _, code) = run_rilua("print(_VERSION)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "Lua 5.1\n");
-}
-
-#[test]
-fn g_global_is_table() {
-    let (stdout, _, code) = run_rilua("print(type(_G))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
-
-#[test]
-fn g_self_referential() {
-    let (stdout, _, code) = run_rilua("print(_G == _G)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn g_contains_print() {
-    let (stdout, _, code) = run_rilua("print(_G.print == print)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn next_basic() {
-    let (stdout, _, code) = run_rilua("local k, v = next({a=1}) print(k, v)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "a\t1\n");
-}
-
-#[test]
-fn next_nil_at_end() {
-    let (stdout, _, code) = run_rilua("local t = {a=1} local k = next(t) print(next(t, k))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "nil\n");
-}
-
-#[test]
-fn next_empty_table() {
-    let (stdout, _, code) = run_rilua("print(next({}))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "nil\n");
+test_cases! { expect_output;
+    version_global => "print(_VERSION)", "Lua 5.1\n";
+    g_global_is_table => "print(type(_G))", "table\n";
+    g_self_referential => "print(_G == _G)", "true\n";
+    g_contains_print => "print(_G.print == print)", "true\n";
+    next_basic => "local k, v = next({a=1}) print(k, v)", "a\t1\n";
+    next_nil_at_end => "local t = {a=1} local k = next(t) print(next(t, k))", "nil\n";
+    next_empty_table => "print(next({}))", "nil\n";
 }
 
 #[test]
@@ -485,86 +217,38 @@ print(table.concat(out, ","))
     assert_eq!(stdout, "general,profiles,plugins\n");
 }
 
-#[test]
-fn pairs_iteration() {
-    let (stdout, _, code) = run_rilua(
-        "local sum = 0; for k, v in pairs({a=1, b=2, c=3}) do sum = sum + v end; print(sum)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "6\n");
-}
-
-#[test]
-fn ipairs_basic() {
-    let (stdout, _, code) = run_rilua("for i, v in ipairs({10, 20, 30}) do print(i, v) end");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\t10\n2\t20\n3\t30\n");
-}
-
-#[test]
-fn ipairs_stops_at_nil() {
-    let (stdout, _, code) = run_rilua(
-        "local t = {1, 2, nil, 4}; local count = 0; for i, v in ipairs(t) do count = count + 1 end; print(count)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "2\n");
-}
-
-#[test]
-fn loadstring_success() {
-    let (stdout, _, code) = run_rilua("local f = loadstring('return 1+2') print(f())");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3\n");
-}
-
-#[test]
-fn loadstring_error() {
-    let (stdout, _, code) = run_rilua("local f, err = loadstring('if then') print(f, type(err))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "nil\tstring\n");
+test_cases! { expect_output;
+    pairs_iteration => "local sum = 0; for k, v in pairs({a=1, b=2, c=3}) do sum = sum + v end; print(sum)", "6\n";
+    ipairs_basic => "for i, v in ipairs({10, 20, 30}) do print(i, v) end", "1\t10\n2\t20\n3\t30\n";
+    ipairs_stops_at_nil =>
+        "local t = {1, 2, nil, 4}; local count = 0; for i, v in ipairs(t) do count = count + 1 end; print(count)", "2\n";
+    loadstring_success => "local f = loadstring('return 1+2') print(f())", "3\n";
+    loadstring_error => "local f, err = loadstring('if then') print(f, type(err))", "nil\tstring\n";
 }
 
 #[test]
 fn loadstring_with_name() {
-    let (stdout, _, code) = run_rilua(
+    let stdout = output(
         "local f, err = loadstring('error(\"test\")', 'mychunk') local ok, msg = pcall(f) print(msg)",
     );
-    assert_eq!(code, 0);
     assert!(stdout.contains("mychunk"));
     assert!(stdout.contains("test"));
 }
 
-#[test]
-fn loadstring_returns_function() {
-    let (stdout, _, code) = run_rilua("local f = loadstring('return 42') print(type(f), f())");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "function\t42\n");
+test_cases! { expect_output;
+    loadstring_returns_function => "local f = loadstring('return 42') print(type(f), f())", "function\t42\n";
 }
 
-#[test]
-fn loadstring_break_outside_loop() {
+test_cases! { expect_output_contains;
     // Bug #22: loadstring("break label") should report "no loop to break"
     // with source formatted as [string "..."].
-    let (stdout, _, code) = run_rilua("local f, err = loadstring('break label') print(err)");
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("[string \"break label\"]:1: no loop to break near 'label'"),
-        "got: {stdout}"
-    );
+    loadstring_break_outside_loop =>
+        "local f, err = loadstring('break label') print(err)", "[string \"break label\"]:1: no loop to break near 'label'";
 }
 
-#[test]
-fn collectgarbage_count() {
-    let (stdout, _, code) = run_rilua("print(type(collectgarbage('count')))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "number\n");
-}
-
-#[test]
-fn collectgarbage_collect() {
-    let (stdout, _, code) = run_rilua("collectgarbage() print('ok')");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "ok\n");
+test_cases! { expect_output;
+    collectgarbage_count => "print(type(collectgarbage('count')))", "number\n";
+    collectgarbage_collect => "collectgarbage() print('ok')", "ok\n";
 }
 
 #[test]
@@ -583,121 +267,34 @@ fn collectgarbage_step() {
     assert_eq!(stdout, "true\n");
 }
 
-#[test]
-fn getfenv_level_zero() {
-    let (stdout, _, code) = run_rilua("print(getfenv(0) == _G)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn setfenv_level_zero() {
-    let (stdout, _, code) = run_rilua(
-        "local env = setmetatable({print=print}, {__index=_G}) setfenv(0, env) print('ok')",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "ok\n");
-}
-
-#[test]
-fn setfenv_function() {
-    let (stdout, _, code) = run_rilua(
-        "local f = function() return x end local env = {x = 42} setfenv(f, env) print(f())",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\n");
-}
-
-#[test]
-fn getfenv_returns_table() {
-    let (stdout, _, code) = run_rilua("print(type(getfenv(1)))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
-
-#[test]
-fn newproxy_basic() {
-    let (stdout, _, code) = run_rilua("local p = newproxy() print(type(p))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "userdata\n");
-}
-
-#[test]
-fn newproxy_false() {
-    let (stdout, _, code) = run_rilua("local p = newproxy(false) print(type(p))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "userdata\n");
-}
-
-#[test]
-fn newproxy_with_metatable() {
-    let (stdout, _, code) = run_rilua("local p = newproxy(true) print(type(getmetatable(p)))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
-
-#[test]
-fn newproxy_tostring_metamethod() {
-    let (stdout, _, code) = run_rilua(
-        "local p = newproxy(true) \
+test_cases! { expect_output;
+    getfenv_level_zero => "print(getfenv(0) == _G)", "true\n";
+    setfenv_level_zero => "local env = setmetatable({print=print}, {__index=_G}) setfenv(0, env) print('ok')", "ok\n";
+    setfenv_function => "local f = function() return x end local env = {x = 42} setfenv(f, env) print(f())", "42\n";
+    getfenv_returns_table => "print(type(getfenv(1)))", "table\n";
+    newproxy_basic => "local p = newproxy() print(type(p))", "userdata\n";
+    newproxy_false => "local p = newproxy(false) print(type(p))", "userdata\n";
+    newproxy_with_metatable => "local p = newproxy(true) print(type(getmetatable(p)))", "table\n";
+    newproxy_tostring_metamethod => "local p = newproxy(true) \
          local mt = getmetatable(p) \
          mt.__tostring = function() return 'proxy!' end \
-         print(tostring(p))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "proxy!\n");
-}
-
-#[test]
-fn newproxy_index_metamethod() {
-    let (stdout, _, code) = run_rilua(
-        "local p = newproxy(true) \
+         print(tostring(p))", "proxy!\n";
+    newproxy_index_metamethod => "local p = newproxy(true) \
          local mt = getmetatable(p) \
          mt.__index = function(_, k) return k .. '!' end \
-         print(p.hello)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "hello!\n");
-}
-
-#[test]
-fn newproxy_shared_metatable() {
-    let (stdout, _, code) = run_rilua(
-        "local p1 = newproxy(true) \
+         print(p.hello)", "hello!\n";
+    newproxy_shared_metatable => "local p1 = newproxy(true) \
          getmetatable(p1).__index = function(_, k) return 42 end \
          local p2 = newproxy(p1) \
-         print(p2.x)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\n");
-}
-
-#[test]
-fn newproxy_type_is_userdata() {
-    let (stdout, _, code) = run_rilua(
-        "print(type(newproxy())) \
+         print(p2.x)", "42\n";
+    newproxy_type_is_userdata => "print(type(newproxy())) \
          print(type(newproxy(true))) \
-         print(type(newproxy(false)))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "userdata\nuserdata\nuserdata\n");
-}
-
-#[test]
-fn load_function() {
-    let (stdout, _, code) = run_rilua(
-        "local i = 0 local chunks = {'ret', 'urn ', '42'} local f = load(function() i = i + 1 return chunks[i] end) print(f())",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\n");
-}
-
-#[test]
-fn load_function_streaming_char_at_a_time() {
+         print(type(newproxy(false)))", "userdata\nuserdata\nuserdata\n";
+    load_function =>
+        "local i = 0 local chunks = {'ret', 'urn ', '42'} local f = load(function() i = i + 1 return chunks[i] end) print(f())", "42\n";
     // Character-at-a-time reader with global assignment (based on calls.lua).
     // Tests that streaming works for multi-statement code with upvalues.
-    let (stdout, _, code) = run_rilua(
-        r#"
+    load_function_streaming_char_at_a_time => r#"
         x = "x = 10 + 23; local a = function () x = 'hi' end; return 'done'"
         local i = 0
         function read1(x)
@@ -711,18 +308,10 @@ fn load_function_streaming_char_at_a_time() {
         assert(a() == "done" and _G.x == 33)
         assert(debug.getinfo(a).source == "modname")
         print("ok")
-        "#,
-    );
-    assert_eq!(code, 0, "streaming char-at-a-time load should succeed");
-    assert_eq!(stdout, "ok\n");
-}
-
-#[test]
-fn load_function_streaming_syntax_error_stops_early() {
+        "#, "ok\n";
     // PUC-Rio calls.lua line 250: reader is called lazily, so a syntax
     // error at character 2 means i == 2, not the full string length.
-    let (stdout, _, code) = run_rilua(
-        r#"
+    load_function_streaming_syntax_error_stops_early => r#"
         local i = 0
         function read1(x)
           return function ()
@@ -734,31 +323,15 @@ fn load_function_streaming_syntax_error_stops_early() {
         local a, b = load(read1("*a = 123"))
         assert(not a and type(b) == "string" and i == 2)
         print("ok")
-        "#,
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "ok\n");
-}
-
-#[test]
-fn load_function_reader_error_propagates() {
+        "#, "ok\n";
     // PUC-Rio calls.lua line 252: reader that errors should return nil + message.
-    let (stdout, _, code) = run_rilua(
-        r#"
+    load_function_reader_error_propagates => r#"
         local a, b = load(function () error("hhi") end)
         assert(not a and string.find(b, "hhi"))
         print("ok")
-        "#,
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "ok\n");
-}
-
-#[test]
-fn load_function_streaming_nested_functions() {
+        "#, "ok\n";
     // PUC-Rio calls.lua line 266: nested function definitions via streaming reader.
-    let (stdout, _, code) = run_rilua(
-        r#"
+    load_function_streaming_nested_functions => r#"
         local i = 0
         function read1(x)
           return function ()
@@ -779,532 +352,111 @@ fn load_function_streaming_nested_functions() {
         local a = assert(load(read1(x)))
         assert(a()(2)(3)(10) == 15)
         print("ok")
-        "#,
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "ok\n");
-}
-
-#[test]
-fn load_function_empty_reader() {
+        "#, "ok\n";
     // Reader that returns nil immediately should produce an empty chunk.
-    let (stdout, _, code) = run_rilua("local f = load(function() return nil end) print(type(f))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "function\n");
+    load_function_empty_reader => "local f = load(function() return nil end) print(type(f))", "function\n";
+
+    // string library tests
+    string_len => "print(string.len('hello'))", "5\n";
+    string_len_empty => "print(string.len(''))", "0\n";
+    string_byte_single => "print(string.byte('A'))", "65\n";
+    string_byte_range => "print(string.byte('abc', 1, 3))", "97\t98\t99\n";
+    string_char => "print(string.char(72, 101))", "He\n";
+    string_sub => "print(string.sub('hello', 2, 4))", "ell\n";
+    string_sub_negative => "print(string.sub('hello', -3))", "llo\n";
+    string_rep => "print(string.rep('ab', 3))", "ababab\n";
+    string_rep_zero => "print(string.rep('ab', 0))", "\n";
+    string_reverse => "print(string.reverse('hello'))", "olleh\n";
+    string_lower => "print(string.lower('Hello World'))", "hello world\n";
+    string_upper => "print(string.upper('Hello World'))", "HELLO WORLD\n";
+    string_format_basic => "print(string.format('%d %s', 42, 'hi'))", "42 hi\n";
+    string_format_hex => "print(string.format('%x', 255))", "ff\n";
+    string_format_float => "print(string.format('%f', 3.14))", "3.140000\n";
+    string_format_quoted => r#"print(string.format('%q', 'hello "world"'))"#, "\"hello \\\"world\\\"\"\n";
+    string_format_percent => "print(string.format('100%%'))", "100%\n";
+    string_find_plain => "print(string.find('hello world', 'world'))", "7\t11\n";
+    string_find_pattern => "print(string.find('hello123', '%d+'))", "6\t8\n";
+    string_find_not_found => "print(string.find('hello', 'xyz'))", "nil\n";
+    string_match_captures => "print(string.match('2024-01-15', '(%d+)-(%d+)-(%d+)'))", "2024\t01\t15\n";
+    string_match_no_capture => "print(string.match('hello', '%a+'))", "hello\n";
+    string_gmatch_iteration =>
+        "local t = {} for w in string.gmatch('hello world foo', '%a+') do t[#t+1] = w end print(t[1], t[2], t[3])", "hello\tworld\tfoo\n";
+    string_gsub_basic => "print(string.gsub('hello', 'l', 'L'))", "heLLo\t2\n";
+    string_gsub_with_limit => "print(string.gsub('hello', 'l', 'L', 1))", "heLlo\t1\n";
+    string_gsub_pattern => "print(string.gsub('abc123', '%d', '*'))", "abc***\t3\n";
+    string_method_upper => "print(('hello'):upper())", "HELLO\n";
+    string_method_len => "print(('abc'):len())", "3\n";
+    string_method_sub => "print(('hello'):sub(1, 3))", "hel\n";
+    string_method_rep => "print(('ab'):rep(3))", "ababab\n";
+    string_method_reverse => "print(('hello'):reverse())", "olleh\n";
+    string_method_find => "print(('hello world'):find('world'))", "7\t11\n";
+    string_method_format => "print(string.format('%s=%d', 'x', 10))", "x=10\n";
+    string_method_gsub => "print(('aaa'):gsub('a', 'b'))", "bbb\t3\n";
+    string_method_byte => "print(('ABC'):byte(1, 3))", "65\t66\t67\n";
+    string_method_lower => "print(('HELLO'):lower())", "hello\n";
+    string_find_with_captures => "print(string.find('hello world', '(w%a+)'))", "7\t11\tworld\n";
+    string_format_g => "print(string.format('%g', 100000))", "100000\n";
+    string_format_g_scientific => "print(string.format('%g', 1e10))", "1e+10\n";
+    string_gsub_function_replacement =>
+        "print(string.gsub('abc', '%a', function(c) return string.upper(c) end))", "ABC\t3\n";
+    string_gsub_table_replacement => "local t = {a='A', b='B'} print(string.gsub('aXb', '%a', t))", "AXB\t3\n";
+    string_find_anchor => "print(string.find('hello', '^hel'))", "1\t3\n";
+    string_find_anchor_no_match => "print(string.find('hello', '^llo'))", "nil\n";
+    string_match_empty_capture => "print(string.match('hello', '()h'))", "1\n";
+    string_global_type => "print(type(string))", "table\n";
+    string_global_has_functions => "print(type(string.len), type(string.format))", "function\tfunction\n";
+
+    // table library tests
+    table_global_type => "print(type(table))", "table\n";
+    table_global_has_functions =>
+        "print(type(table.concat), type(table.insert), type(table.sort))", "function\tfunction\tfunction\n";
+
+    // -- table.concat --
+    table_concat_basic => "print(table.concat({1, 2, 3}, ', '))", "1, 2, 3\n";
+    table_concat_strings => "print(table.concat({'a', 'b', 'c'}))", "abc\n";
+    table_concat_default_sep => "print(table.concat({'x', 'y', 'z'}))", "xyz\n";
+    table_concat_range => "print(table.concat({'a', 'b', 'c', 'd'}, '-', 2, 3))", "b-c\n";
+    table_concat_empty => "print(table.concat({}, ', '))", "\n";
+    table_concat_single => "print(table.concat({'only'}, ', '))", "only\n";
+    table_concat_numbers => "print(table.concat({10, 20, 30}, '+'))", "10+20+30\n";
 }
 
-// ---------------------------------------------------------------------------
-// string library tests
-// ---------------------------------------------------------------------------
-
-#[test]
-fn string_len() {
-    let (stdout, _, code) = run_rilua("print(string.len('hello'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "5\n");
-}
-
-#[test]
-fn string_len_empty() {
-    let (stdout, _, code) = run_rilua("print(string.len(''))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "0\n");
-}
-
-#[test]
-fn string_byte_single() {
-    let (stdout, _, code) = run_rilua("print(string.byte('A'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "65\n");
-}
-
-#[test]
-fn string_byte_range() {
-    let (stdout, _, code) = run_rilua("print(string.byte('abc', 1, 3))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "97\t98\t99\n");
-}
-
-#[test]
-fn string_char() {
-    let (stdout, _, code) = run_rilua("print(string.char(72, 101))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "He\n");
-}
-
-#[test]
-fn string_sub() {
-    let (stdout, _, code) = run_rilua("print(string.sub('hello', 2, 4))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "ell\n");
-}
-
-#[test]
-fn string_sub_negative() {
-    let (stdout, _, code) = run_rilua("print(string.sub('hello', -3))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "llo\n");
-}
-
-#[test]
-fn string_rep() {
-    let (stdout, _, code) = run_rilua("print(string.rep('ab', 3))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "ababab\n");
-}
-
-#[test]
-fn string_rep_zero() {
-    let (stdout, _, code) = run_rilua("print(string.rep('ab', 0))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "\n");
-}
-
-#[test]
-fn string_reverse() {
-    let (stdout, _, code) = run_rilua("print(string.reverse('hello'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "olleh\n");
-}
-
-#[test]
-fn string_lower() {
-    let (stdout, _, code) = run_rilua("print(string.lower('Hello World'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "hello world\n");
-}
-
-#[test]
-fn string_upper() {
-    let (stdout, _, code) = run_rilua("print(string.upper('Hello World'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "HELLO WORLD\n");
-}
-
-#[test]
-fn string_format_basic() {
-    let (stdout, _, code) = run_rilua("print(string.format('%d %s', 42, 'hi'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42 hi\n");
-}
-
-#[test]
-fn string_format_hex() {
-    let (stdout, _, code) = run_rilua("print(string.format('%x', 255))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "ff\n");
-}
-
-#[test]
-fn string_format_float() {
-    let (stdout, _, code) = run_rilua("print(string.format('%f', 3.14))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3.140000\n");
-}
-
-#[test]
-fn string_format_quoted() {
-    let (stdout, _, code) = run_rilua(r#"print(string.format('%q', 'hello "world"'))"#);
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "\"hello \\\"world\\\"\"\n");
-}
-
-#[test]
-fn string_format_percent() {
-    let (stdout, _, code) = run_rilua("print(string.format('100%%'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "100%\n");
-}
-
-#[test]
-fn string_find_plain() {
-    let (stdout, _, code) = run_rilua("print(string.find('hello world', 'world'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "7\t11\n");
-}
-
-#[test]
-fn string_find_pattern() {
-    let (stdout, _, code) = run_rilua("print(string.find('hello123', '%d+'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "6\t8\n");
-}
-
-#[test]
-fn string_find_not_found() {
-    let (stdout, _, code) = run_rilua("print(string.find('hello', 'xyz'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "nil\n");
-}
-
-#[test]
-fn string_match_captures() {
-    let (stdout, _, code) = run_rilua("print(string.match('2024-01-15', '(%d+)-(%d+)-(%d+)'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "2024\t01\t15\n");
-}
-
-#[test]
-fn string_match_no_capture() {
-    let (stdout, _, code) = run_rilua("print(string.match('hello', '%a+'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "hello\n");
-}
-
-#[test]
-fn string_gmatch_iteration() {
-    let (stdout, _, code) = run_rilua(
-        "local t = {} for w in string.gmatch('hello world foo', '%a+') do t[#t+1] = w end print(t[1], t[2], t[3])",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "hello\tworld\tfoo\n");
-}
-
-#[test]
-fn string_gsub_basic() {
-    let (stdout, _, code) = run_rilua("print(string.gsub('hello', 'l', 'L'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "heLLo\t2\n");
-}
-
-#[test]
-fn string_gsub_with_limit() {
-    let (stdout, _, code) = run_rilua("print(string.gsub('hello', 'l', 'L', 1))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "heLlo\t1\n");
-}
-
-#[test]
-fn string_gsub_pattern() {
-    let (stdout, _, code) = run_rilua("print(string.gsub('abc123', '%d', '*'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "abc***\t3\n");
-}
-
-#[test]
-fn string_method_upper() {
-    let (stdout, _, code) = run_rilua("print(('hello'):upper())");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "HELLO\n");
-}
-
-#[test]
-fn string_method_len() {
-    let (stdout, _, code) = run_rilua("print(('abc'):len())");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3\n");
-}
-
-#[test]
-fn string_method_sub() {
-    let (stdout, _, code) = run_rilua("print(('hello'):sub(1, 3))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "hel\n");
-}
-
-#[test]
-fn string_method_rep() {
-    let (stdout, _, code) = run_rilua("print(('ab'):rep(3))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "ababab\n");
-}
-
-#[test]
-fn string_method_reverse() {
-    let (stdout, _, code) = run_rilua("print(('hello'):reverse())");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "olleh\n");
-}
-
-#[test]
-fn string_method_find() {
-    let (stdout, _, code) = run_rilua("print(('hello world'):find('world'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "7\t11\n");
-}
-
-#[test]
-fn string_method_format() {
-    let (stdout, _, code) = run_rilua("print(string.format('%s=%d', 'x', 10))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "x=10\n");
-}
-
-#[test]
-fn string_method_gsub() {
-    let (stdout, _, code) = run_rilua("print(('aaa'):gsub('a', 'b'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "bbb\t3\n");
-}
-
-#[test]
-fn string_method_byte() {
-    let (stdout, _, code) = run_rilua("print(('ABC'):byte(1, 3))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "65\t66\t67\n");
-}
-
-#[test]
-fn string_method_lower() {
-    let (stdout, _, code) = run_rilua("print(('HELLO'):lower())");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "hello\n");
-}
-
-#[test]
-fn string_find_with_captures() {
-    let (stdout, _, code) = run_rilua("print(string.find('hello world', '(w%a+)'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "7\t11\tworld\n");
-}
-
-#[test]
-fn string_format_g() {
-    let (stdout, _, code) = run_rilua("print(string.format('%g', 100000))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "100000\n");
-}
-
-#[test]
-fn string_format_g_scientific() {
-    let (stdout, _, code) = run_rilua("print(string.format('%g', 1e10))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1e+10\n");
-}
-
-#[test]
-fn string_gsub_function_replacement() {
-    let (stdout, _, code) =
-        run_rilua("print(string.gsub('abc', '%a', function(c) return string.upper(c) end))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "ABC\t3\n");
-}
-
-#[test]
-fn string_gsub_table_replacement() {
-    let (stdout, _, code) =
-        run_rilua("local t = {a='A', b='B'} print(string.gsub('aXb', '%a', t))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "AXB\t3\n");
-}
-
-#[test]
-fn string_find_anchor() {
-    let (stdout, _, code) = run_rilua("print(string.find('hello', '^hel'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\t3\n");
-}
-
-#[test]
-fn string_find_anchor_no_match() {
-    let (stdout, _, code) = run_rilua("print(string.find('hello', '^llo'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "nil\n");
-}
-
-#[test]
-fn string_match_empty_capture() {
-    let (stdout, _, code) = run_rilua("print(string.match('hello', '()h'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\n");
-}
-
-#[test]
-fn string_global_type() {
-    let (stdout, _, code) = run_rilua("print(type(string))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
-
-#[test]
-fn string_global_has_functions() {
-    let (stdout, _, code) = run_rilua("print(type(string.len), type(string.format))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "function\tfunction\n");
-}
-
-// ---------------------------------------------------------------------------
-// table library tests
-// ---------------------------------------------------------------------------
-
-#[test]
-fn table_global_type() {
-    let (stdout, _, code) = run_rilua("print(type(table))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
-
-#[test]
-fn table_global_has_functions() {
-    let (stdout, _, code) =
-        run_rilua("print(type(table.concat), type(table.insert), type(table.sort))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "function\tfunction\tfunction\n");
-}
-
-// -- table.concat --
-
-#[test]
-fn table_concat_basic() {
-    let (stdout, _, code) = run_rilua("print(table.concat({1, 2, 3}, ', '))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1, 2, 3\n");
-}
-
-#[test]
-fn table_concat_strings() {
-    let (stdout, _, code) = run_rilua("print(table.concat({'a', 'b', 'c'}))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "abc\n");
-}
-
-#[test]
-fn table_concat_default_sep() {
-    let (stdout, _, code) = run_rilua("print(table.concat({'x', 'y', 'z'}))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "xyz\n");
-}
-
-#[test]
-fn table_concat_range() {
-    let (stdout, _, code) = run_rilua("print(table.concat({'a', 'b', 'c', 'd'}, '-', 2, 3))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "b-c\n");
-}
-
-#[test]
-fn table_concat_empty() {
-    let (stdout, _, code) = run_rilua("print(table.concat({}, ', '))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "\n");
-}
-
-#[test]
-fn table_concat_single() {
-    let (stdout, _, code) = run_rilua("print(table.concat({'only'}, ', '))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "only\n");
-}
-
-#[test]
-fn table_concat_numbers() {
-    let (stdout, _, code) = run_rilua("print(table.concat({10, 20, 30}, '+'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "10+20+30\n");
-}
-
-#[test]
-fn table_concat_error_non_string() {
-    let (_, stderr, code) = run_rilua("table.concat({1, true, 3}, ', ')");
-    assert_ne!(code, 0);
-    assert!(
-        stderr.contains("table contains non-strings"),
-        "stderr: {stderr}"
-    );
+test_cases! { expect_failure_contains;
+    table_concat_error_non_string => "table.concat({1, true, 3}, ', ')", "table contains non-strings";
 }
 
 // -- table.insert --
 
-#[test]
-fn table_insert_append() {
-    let (stdout, _, code) =
-        run_rilua("local t = {1, 2, 3}; table.insert(t, 4); print(t[1], t[2], t[3], t[4])");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\t2\t3\t4\n");
+test_cases! { expect_output;
+    table_insert_append => "local t = {1, 2, 3}; table.insert(t, 4); print(t[1], t[2], t[3], t[4])", "1\t2\t3\t4\n";
+    table_insert_at_position =>
+        "local t = {1, 2, 3}; table.insert(t, 2, 99); print(t[1], t[2], t[3], t[4])", "1\t99\t2\t3\n";
+    table_insert_at_start =>
+        "local t = {1, 2, 3}; table.insert(t, 1, 0); print(t[1], t[2], t[3], t[4])", "0\t1\t2\t3\n";
 }
 
-#[test]
-fn table_insert_at_position() {
-    let (stdout, _, code) =
-        run_rilua("local t = {1, 2, 3}; table.insert(t, 2, 99); print(t[1], t[2], t[3], t[4])");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\t99\t2\t3\n");
-}
-
-#[test]
-fn table_insert_at_start() {
-    let (stdout, _, code) =
-        run_rilua("local t = {1, 2, 3}; table.insert(t, 1, 0); print(t[1], t[2], t[3], t[4])");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "0\t1\t2\t3\n");
-}
-
-#[test]
-fn table_insert_wrong_args() {
-    let (_, stderr, code) = run_rilua("table.insert({})");
-    assert_ne!(code, 0);
-    assert!(
-        stderr.contains("wrong number of arguments to 'insert'"),
-        "stderr: {stderr}"
-    );
+test_cases! { expect_failure_contains;
+    table_insert_wrong_args => "table.insert({})", "wrong number of arguments to 'insert'";
 }
 
 // -- table.remove --
 
-#[test]
-fn table_remove_last() {
-    let (stdout, _, code) =
-        run_rilua("local t = {1, 2, 3}; local v = table.remove(t); print(v, #t, t[1], t[2])");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3\t2\t1\t2\n");
-}
-
-#[test]
-fn table_remove_at_position() {
-    let (stdout, _, code) =
-        run_rilua("local t = {1, 2, 3}; local v = table.remove(t, 2); print(v, #t, t[1], t[2])");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "2\t2\t1\t3\n");
-}
-
-#[test]
-fn table_remove_empty() {
+test_cases! { expect_output;
+    table_remove_last => "local t = {1, 2, 3}; local v = table.remove(t); print(v, #t, t[1], t[2])", "3\t2\t1\t2\n";
+    table_remove_at_position =>
+        "local t = {1, 2, 3}; local v = table.remove(t, 2); print(v, #t, t[1], t[2])", "2\t2\t1\t3\n";
     // table.remove on empty table returns nothing.
-    let (stdout, _, code) = run_rilua("local t = {}; print(table.remove(t))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "\n");
-}
+    table_remove_empty => "local t = {}; print(table.remove(t))", "\n";
+    table_remove_return_value => "local t = {'a', 'b', 'c'}; print(table.remove(t, 1))", "a\n";
 
-#[test]
-fn table_remove_return_value() {
-    let (stdout, _, code) = run_rilua("local t = {'a', 'b', 'c'}; print(table.remove(t, 1))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "a\n");
-}
-
-// -- table.sort --
-
-#[test]
-fn table_sort_numbers() {
-    let (stdout, _, code) = run_rilua(
-        "local t = {3, 1, 4, 1, 5, 9, 2, 6}; table.sort(t); print(table.concat(t, ', '))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1, 1, 2, 3, 4, 5, 6, 9\n");
-}
-
-#[test]
-fn table_sort_strings() {
-    let (stdout, _, code) = run_rilua(
-        "local t = {'banana', 'apple', 'cherry'}; table.sort(t); print(table.concat(t, ', '))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "apple, banana, cherry\n");
-}
-
-#[test]
-fn table_sort_custom_comparator() {
-    let (stdout, _, code) = run_rilua(
-        "local t = {3, 1, 4, 1, 5}; table.sort(t, function(a, b) return a > b end); print(table.concat(t, ', '))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "5, 4, 3, 1, 1\n");
-}
-
-#[test]
-fn table_sort_custom_comparator_grouped_duplicates() {
-    let (stdout, _, code) = run_rilua(
-        r#"
+    // -- table.sort --
+    table_sort_numbers =>
+        "local t = {3, 1, 4, 1, 5, 9, 2, 6}; table.sort(t); print(table.concat(t, ', '))", "1, 1, 2, 3, 4, 5, 6, 9\n";
+    table_sort_strings =>
+        "local t = {'banana', 'apple', 'cherry'}; table.sort(t); print(table.concat(t, ', '))", "apple, banana, cherry\n";
+    table_sort_custom_comparator =>
+        "local t = {3, 1, 4, 1, 5}; table.sort(t, function(a, b) return a > b end); print(table.concat(t, ', '))", "5, 4, 3, 1, 1\n";
+    table_sort_custom_comparator_grouped_duplicates => r#"
         local t = {29, 11, 24, 14, 20, 33, 12, 22, 31, 13}
         table.sort(t, function(a, b)
             local am = a % 10
@@ -1315,496 +467,140 @@ fn table_sort_custom_comparator_grouped_duplicates() {
             return am < bm
         end)
         print(table.concat(t, ", "))
-        "#,
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "20, 11, 31, 12, 22, 13, 33, 14, 24, 29\n");
-}
+        "#, "20, 11, 31, 12, 22, 13, 33, 14, 24, 29\n";
+    table_sort_empty => "local t = {}; table.sort(t); print(#t)", "0\n";
+    table_sort_single => "local t = {42}; table.sort(t); print(t[1])", "42\n";
+    table_sort_already_sorted =>
+        "local t = {1, 2, 3, 4, 5}; table.sort(t); print(table.concat(t, ', '))", "1, 2, 3, 4, 5\n";
+    table_sort_reverse_sorted =>
+        "local t = {5, 4, 3, 2, 1}; table.sort(t); print(table.concat(t, ', '))", "1, 2, 3, 4, 5\n";
 
-#[test]
-fn table_sort_empty() {
-    let (stdout, _, code) = run_rilua("local t = {}; table.sort(t); print(#t)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "0\n");
-}
+    // -- table.maxn --
+    table_maxn_basic => "print(table.maxn({1, 2, 3}))", "3\n";
+    table_maxn_empty => "print(table.maxn({}))", "0\n";
+    table_maxn_float_keys => "local t = {}; t[1] = 'a'; t[3.5] = 'b'; t[100] = 'c'; print(table.maxn(t))", "100\n";
 
-#[test]
-fn table_sort_single() {
-    let (stdout, _, code) = run_rilua("local t = {42}; table.sort(t); print(t[1])");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\n");
-}
-
-#[test]
-fn table_sort_already_sorted() {
-    let (stdout, _, code) =
-        run_rilua("local t = {1, 2, 3, 4, 5}; table.sort(t); print(table.concat(t, ', '))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1, 2, 3, 4, 5\n");
-}
-
-#[test]
-fn table_sort_reverse_sorted() {
-    let (stdout, _, code) =
-        run_rilua("local t = {5, 4, 3, 2, 1}; table.sort(t); print(table.concat(t, ', '))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1, 2, 3, 4, 5\n");
-}
-
-// -- table.maxn --
-
-#[test]
-fn table_maxn_basic() {
-    let (stdout, _, code) = run_rilua("print(table.maxn({1, 2, 3}))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3\n");
-}
-
-#[test]
-fn table_maxn_empty() {
-    let (stdout, _, code) = run_rilua("print(table.maxn({}))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "0\n");
-}
-
-#[test]
-fn table_maxn_float_keys() {
-    let (stdout, _, code) =
-        run_rilua("local t = {}; t[1] = 'a'; t[3.5] = 'b'; t[100] = 'c'; print(table.maxn(t))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "100\n");
-}
-
-// -- table.getn --
-
-#[test]
-fn table_getn_basic() {
-    let (stdout, _, code) = run_rilua("print(table.getn({10, 20, 30}))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3\n");
+    // -- table.getn --
+    table_getn_basic => "print(table.getn({10, 20, 30}))", "3\n";
 }
 
 // -- table.setn --
 
-#[test]
-fn table_setn_error() {
-    let (_, stderr, code) = run_rilua("table.setn({}, 5)");
-    assert_ne!(code, 0);
-    assert!(stderr.contains("'setn' is obsolete"), "stderr: {stderr}");
+test_cases! { expect_failure_contains;
+    table_setn_error => "table.setn({}, 5)", "'setn' is obsolete";
 }
 
 // -- table.foreach / foreachi --
 
-#[test]
-fn table_foreachi_basic() {
-    let (stdout, _, code) = run_rilua(
-        "local r = '' table.foreachi({10, 20, 30}, function(i, v) r = r .. i .. '=' .. v .. ' ' end) print(r)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1=10 2=20 3=30 \n");
-}
-
-#[test]
-fn table_foreachi_early_return() {
-    let (stdout, _, code) = run_rilua(
-        "local v = table.foreachi({10, 20, 30}, function(i, v) if v == 20 then return 'found' end end) print(v)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "found\n");
-}
-
-#[test]
-fn table_foreach_basic() {
+test_cases! { expect_output;
+    table_foreachi_basic =>
+        "local r = '' table.foreachi({10, 20, 30}, function(i, v) r = r .. i .. '=' .. v .. ' ' end) print(r)", "1=10 2=20 3=30 \n";
+    table_foreachi_early_return =>
+        "local v = table.foreachi({10, 20, 30}, function(i, v) if v == 20 then return 'found' end end) print(v)", "found\n";
     // foreach iterates all keys -- order is not guaranteed for hash part,
     // so test with only integer keys where order matches foreachi.
-    let (stdout, _, code) = run_rilua(
-        "local sum = 0 table.foreach({10, 20, 30}, function(k, v) sum = sum + v end) print(sum)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "60\n");
-}
+    table_foreach_basic =>
+        "local sum = 0 table.foreach({10, 20, 30}, function(k, v) sum = sum + v end) print(sum)", "60\n";
+    table_foreach_early_return =>
+        "local v = table.foreach({a=1, b=2}, function(k, v) if v == 1 then return k end end) print(type(v))", "string\n";
 
-#[test]
-fn table_foreach_early_return() {
-    let (stdout, _, code) = run_rilua(
-        "local v = table.foreach({a=1, b=2}, function(k, v) if v == 1 then return k end end) print(type(v))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "string\n");
-}
+    // math library tests
+    math_global_type => "print(type(math))", "table\n";
+    math_global_has_functions =>
+        "print(type(math.sin), type(math.cos), type(math.random))", "function\tfunction\tfunction\n";
 
-// ---------------------------------------------------------------------------
-// math library tests
-// ---------------------------------------------------------------------------
+    // -- constants --
+    math_pi => "print(math.pi)", "3.1415926535898\n";
+    math_huge => "print(math.huge)", "inf\n";
+    math_huge_comparisons => "print(math.huge > 10e30, -math.huge < -10e30)", "true\ttrue\n";
 
-#[test]
-fn math_global_type() {
-    let (stdout, _, code) = run_rilua("print(type(math))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
+    // -- abs, floor, ceil --
+    math_abs_positive => "print(math.abs(5))", "5\n";
+    math_abs_negative => "print(math.abs(-10))", "10\n";
+    math_floor_basic => "print(math.floor(4.5))", "4\n";
+    math_ceil_basic => "print(math.ceil(4.5))", "5\n";
+    math_floor_negative => "print(math.floor(-2.3))", "-3\n";
+    math_ceil_negative => "print(math.ceil(-2.3))", "-2\n";
 
-#[test]
-fn math_global_has_functions() {
-    let (stdout, _, code) = run_rilua("print(type(math.sin), type(math.cos), type(math.random))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "function\tfunction\tfunction\n");
-}
+    // -- trig --
+    math_sin_zero => "print(math.sin(0))", "0\n";
+    math_cos_zero => "print(math.cos(0))", "1\n";
+    math_tan_identity => "local x = math.pi/4; print(math.abs(math.tan(x) - 1) < 1e-10)", "true\n";
+    math_asin_acos_atan =>
+        "local eq = function(a,b) return math.abs(a-b) < 1e-10 end; print(eq(math.asin(1), math.pi/2), eq(math.acos(0), math.pi/2), eq(math.atan(1), math.pi/4))", "true\ttrue\ttrue\n";
+    math_atan2_basic => "print(math.abs(math.atan2(1, 0) - math.pi/2) < 1e-10)", "true\n";
 
-// -- constants --
+    // -- hyperbolic --
+    math_sinh_cosh_tanh_identity =>
+        "local x = 3.5; print(math.abs(math.tanh(x) - math.sinh(x)/math.cosh(x)) < 1e-10)", "true\n";
 
-#[test]
-fn math_pi() {
-    let (stdout, _, code) = run_rilua("print(math.pi)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3.1415926535898\n");
-}
+    // -- exp, log, log10, sqrt, pow --
+    math_exp_zero => "print(math.exp(0))", "1\n";
+    math_log_one => "print(math.log(1))", "0\n";
+    math_log10_identity => "print(math.abs(math.log10(2) - math.log(2)/math.log(10)) < 1e-10)", "true\n";
+    math_sqrt_basic => "print(math.sqrt(16))", "4\n";
+    math_pow_basic => "print(math.pow(2, 10))", "1024\n";
 
-#[test]
-fn math_huge() {
-    let (stdout, _, code) = run_rilua("print(math.huge)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "inf\n");
-}
+    // -- deg, rad --
+    math_deg_rad =>
+        "local eq = function(a,b) return math.abs(a-b) < 1e-10 end; print(eq(math.deg(math.pi/2), 90), eq(math.rad(90), math.pi/2))", "true\ttrue\n";
 
-#[test]
-fn math_huge_comparisons() {
-    let (stdout, _, code) = run_rilua("print(math.huge > 10e30, -math.huge < -10e30)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\ttrue\n");
-}
+    // -- fmod, mod alias --
+    math_fmod_basic => "print(math.fmod(10, 3))", "1\n";
+    math_mod_alias => "print(math.mod(10, 3))", "1\n";
 
-// -- abs, floor, ceil --
+    // -- modf --
+    math_modf_positive => "local a, b = math.modf(3.5); print(a, b)", "3\t0.5\n";
+    math_modf_negative => "local a, b = math.modf(-3.5); print(a, b)", "-3\t-0.5\n";
 
-#[test]
-fn math_abs_positive() {
-    let (stdout, _, code) = run_rilua("print(math.abs(5))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "5\n");
-}
+    // -- frexp, ldexp --
+    math_frexp_basic => "local v, e = math.frexp(8); print(v, e)", "0.5\t4\n";
+    math_frexp_ldexp_roundtrip =>
+        "local v, e = math.frexp(math.pi); print(math.abs(math.ldexp(v, e) - math.pi) < 1e-10)", "true\n";
+    math_ldexp_basic => "print(math.ldexp(0.5, 4))", "8\n";
 
-#[test]
-fn math_abs_negative() {
-    let (stdout, _, code) = run_rilua("print(math.abs(-10))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "10\n");
-}
+    // -- min, max --
+    math_min_basic => "print(math.min(3, 1, 4, 1, 5))", "1\n";
+    math_max_basic => "print(math.max(3, 1, 4, 1, 5))", "5\n";
+    math_min_single => "print(math.min(42))", "42\n";
+    math_max_single => "print(math.max(42))", "42\n";
+    math_min_negative => "print(math.min(-5, -2, -8))", "-8\n";
 
-#[test]
-fn math_floor_basic() {
-    let (stdout, _, code) = run_rilua("print(math.floor(4.5))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "4\n");
-}
+    // -- random --
+    math_random_no_args_range => "math.randomseed(42); local r = math.random(); print(r >= 0 and r < 1)", "true\n";
+    math_random_one_arg_range =>
+        "math.randomseed(42); local ok = true; for i=1,100 do local r = math.random(5); if r < 1 or r > 5 then ok = false end end; print(ok)", "true\n";
+    math_random_two_arg_range =>
+        "math.randomseed(42); local ok = true; for i=1,100 do local r = math.random(-10, 10); if r < -10 or r > 10 then ok = false end end; print(ok)", "true\n";
+    math_randomseed_deterministic =>
+        "math.randomseed(123); local a = math.random(); math.randomseed(123); local b = math.random(); print(a == b)", "true\n";
 
-#[test]
-fn math_ceil_basic() {
-    let (stdout, _, code) = run_rilua("print(math.ceil(4.5))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "5\n");
-}
-
-#[test]
-fn math_floor_negative() {
-    let (stdout, _, code) = run_rilua("print(math.floor(-2.3))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "-3\n");
-}
-
-#[test]
-fn math_ceil_negative() {
-    let (stdout, _, code) = run_rilua("print(math.ceil(-2.3))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "-2\n");
-}
-
-// -- trig --
-
-#[test]
-fn math_sin_zero() {
-    let (stdout, _, code) = run_rilua("print(math.sin(0))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "0\n");
-}
-
-#[test]
-fn math_cos_zero() {
-    let (stdout, _, code) = run_rilua("print(math.cos(0))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\n");
-}
-
-#[test]
-fn math_tan_identity() {
-    let (stdout, _, code) =
-        run_rilua("local x = math.pi/4; print(math.abs(math.tan(x) - 1) < 1e-10)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn math_asin_acos_atan() {
-    let (stdout, _, code) = run_rilua(
-        "local eq = function(a,b) return math.abs(a-b) < 1e-10 end; print(eq(math.asin(1), math.pi/2), eq(math.acos(0), math.pi/2), eq(math.atan(1), math.pi/4))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\ttrue\ttrue\n");
-}
-
-#[test]
-fn math_atan2_basic() {
-    let (stdout, _, code) = run_rilua("print(math.abs(math.atan2(1, 0) - math.pi/2) < 1e-10)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-// -- hyperbolic --
-
-#[test]
-fn math_sinh_cosh_tanh_identity() {
-    let (stdout, _, code) = run_rilua(
-        "local x = 3.5; print(math.abs(math.tanh(x) - math.sinh(x)/math.cosh(x)) < 1e-10)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-// -- exp, log, log10, sqrt, pow --
-
-#[test]
-fn math_exp_zero() {
-    let (stdout, _, code) = run_rilua("print(math.exp(0))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\n");
-}
-
-#[test]
-fn math_log_one() {
-    let (stdout, _, code) = run_rilua("print(math.log(1))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "0\n");
-}
-
-#[test]
-fn math_log10_identity() {
-    let (stdout, _, code) =
-        run_rilua("print(math.abs(math.log10(2) - math.log(2)/math.log(10)) < 1e-10)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn math_sqrt_basic() {
-    let (stdout, _, code) = run_rilua("print(math.sqrt(16))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "4\n");
-}
-
-#[test]
-fn math_pow_basic() {
-    let (stdout, _, code) = run_rilua("print(math.pow(2, 10))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1024\n");
-}
-
-// -- deg, rad --
-
-#[test]
-fn math_deg_rad() {
-    let (stdout, _, code) = run_rilua(
-        "local eq = function(a,b) return math.abs(a-b) < 1e-10 end; print(eq(math.deg(math.pi/2), 90), eq(math.rad(90), math.pi/2))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\ttrue\n");
-}
-
-// -- fmod, mod alias --
-
-#[test]
-fn math_fmod_basic() {
-    let (stdout, _, code) = run_rilua("print(math.fmod(10, 3))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\n");
-}
-
-#[test]
-fn math_mod_alias() {
-    let (stdout, _, code) = run_rilua("print(math.mod(10, 3))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\n");
-}
-
-// -- modf --
-
-#[test]
-fn math_modf_positive() {
-    let (stdout, _, code) = run_rilua("local a, b = math.modf(3.5); print(a, b)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3\t0.5\n");
-}
-
-#[test]
-fn math_modf_negative() {
-    let (stdout, _, code) = run_rilua("local a, b = math.modf(-3.5); print(a, b)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "-3\t-0.5\n");
-}
-
-// -- frexp, ldexp --
-
-#[test]
-fn math_frexp_basic() {
-    let (stdout, _, code) = run_rilua("local v, e = math.frexp(8); print(v, e)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "0.5\t4\n");
-}
-
-#[test]
-fn math_frexp_ldexp_roundtrip() {
-    let (stdout, _, code) = run_rilua(
-        "local v, e = math.frexp(math.pi); print(math.abs(math.ldexp(v, e) - math.pi) < 1e-10)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn math_ldexp_basic() {
-    let (stdout, _, code) = run_rilua("print(math.ldexp(0.5, 4))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "8\n");
-}
-
-// -- min, max --
-
-#[test]
-fn math_min_basic() {
-    let (stdout, _, code) = run_rilua("print(math.min(3, 1, 4, 1, 5))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\n");
-}
-
-#[test]
-fn math_max_basic() {
-    let (stdout, _, code) = run_rilua("print(math.max(3, 1, 4, 1, 5))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "5\n");
-}
-
-#[test]
-fn math_min_single() {
-    let (stdout, _, code) = run_rilua("print(math.min(42))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\n");
-}
-
-#[test]
-fn math_max_single() {
-    let (stdout, _, code) = run_rilua("print(math.max(42))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\n");
-}
-
-#[test]
-fn math_min_negative() {
-    let (stdout, _, code) = run_rilua("print(math.min(-5, -2, -8))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "-8\n");
-}
-
-// -- random --
-
-#[test]
-fn math_random_no_args_range() {
-    let (stdout, _, code) =
-        run_rilua("math.randomseed(42); local r = math.random(); print(r >= 0 and r < 1)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn math_random_one_arg_range() {
-    let (stdout, _, code) = run_rilua(
-        "math.randomseed(42); local ok = true; for i=1,100 do local r = math.random(5); if r < 1 or r > 5 then ok = false end end; print(ok)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn math_random_two_arg_range() {
-    let (stdout, _, code) = run_rilua(
-        "math.randomseed(42); local ok = true; for i=1,100 do local r = math.random(-10, 10); if r < -10 or r > 10 then ok = false end end; print(ok)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn math_randomseed_deterministic() {
-    let (stdout, _, code) = run_rilua(
-        "math.randomseed(123); local a = math.random(); math.randomseed(123); local b = math.random(); print(a == b)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-// -- pythagorean identity (integration test from PUC-Rio suite) --
-
-#[test]
-fn math_pythagorean_identity() {
-    let (stdout, _, code) = run_rilua(
-        "local eq = function(a,b) return math.abs(a-b) < 1e-10 end; print(eq(math.sin(-9.8)^2 + math.cos(-9.8)^2, 1))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
+    // -- pythagorean identity (integration test from PUC-Rio suite) --
+    math_pythagorean_identity =>
+        "local eq = function(a,b) return math.abs(a-b) < 1e-10 end; print(eq(math.sin(-9.8)^2 + math.cos(-9.8)^2, 1))", "true\n";
 }
 
 // -- error cases --
 
-#[test]
-fn math_abs_no_args() {
-    let (_, stderr, code) = run_rilua("math.abs()");
-    assert_ne!(code, 0);
-    assert!(stderr.contains("number expected"), "stderr: {stderr}");
+test_cases! { expect_failure_contains;
+    math_abs_no_args => "math.abs()", "number expected";
+    math_random_empty_interval => "math.random(0)", "interval is empty";
+    math_random_wrong_args => "math.random(1, 2, 3)", "wrong number of arguments";
 }
 
-#[test]
-fn math_random_empty_interval() {
-    let (_, stderr, code) = run_rilua("math.random(0)");
-    assert_ne!(code, 0);
-    assert!(stderr.contains("interval is empty"), "stderr: {stderr}");
-}
-
-#[test]
-fn math_random_wrong_args() {
-    let (_, stderr, code) = run_rilua("math.random(1, 2, 3)");
-    assert_ne!(code, 0);
-    assert!(
-        stderr.contains("wrong number of arguments"),
-        "stderr: {stderr}"
-    );
-}
-
-// =========================================================================
 // OS library
-// =========================================================================
 
-#[test]
-fn os_global_is_table() {
-    let (stdout, _, code) = run_rilua("print(type(os))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "table");
+test_cases! { expect_trimmed;
+    os_global_is_table => "print(type(os))", "table";
 }
 
 #[test]
 fn os_functions_exist() {
-    let (stdout, _, code) = run_rilua(
+    let stdout = output(
         "print(type(os.clock), type(os.date), type(os.difftime), type(os.execute), \
          type(os.exit), type(os.getenv), type(os.remove), type(os.rename), \
          type(os.setlocale), type(os.time), type(os.tmpname))",
     );
-    assert_eq!(code, 0);
     let parts: Vec<&str> = stdout.trim().split('\t').collect();
     assert_eq!(parts.len(), 11);
     for p in &parts {
@@ -1812,98 +608,31 @@ fn os_functions_exist() {
     }
 }
 
-#[test]
-fn os_clock_returns_number() {
-    let (stdout, _, code) = run_rilua("print(type(os.clock()))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "number");
-}
-
-#[test]
-fn os_clock_nonnegative() {
-    let (stdout, _, code) = run_rilua("assert(os.clock() >= 0) print('ok')");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "ok");
-}
-
-#[test]
-fn os_time_returns_number() {
-    let (stdout, _, code) = run_rilua("print(type(os.time()))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "number");
-}
-
-#[test]
-fn os_time_reasonable_value() {
+test_cases! { expect_trimmed;
+    os_clock_returns_number => "print(type(os.clock()))", "number";
+    os_clock_nonnegative => "assert(os.clock() >= 0) print('ok')", "ok";
+    os_time_returns_number => "print(type(os.time()))", "number";
     // After 2024-01-01 00:00:00 UTC (1704067200).
-    let (stdout, _, code) = run_rilua("assert(os.time() > 1704067200) print('ok')");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "ok");
+    os_time_reasonable_value => "assert(os.time() > 1704067200) print('ok')", "ok";
+    os_time_with_table => "local t = os.time({year=2000, month=1, day=1, hour=0, min=0, sec=0}) \
+         print(type(t))", "number";
 }
 
-#[test]
-fn os_time_with_table() {
-    let (stdout, _, code) = run_rilua(
-        "local t = os.time({year=2000, month=1, day=1, hour=0, min=0, sec=0}) \
-         print(type(t))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "number");
+test_cases! { expect_failure_contains;
+    os_time_table_missing_required_field => "os.time({year=2000, month=1})", "missing in date table";
 }
 
-#[test]
-fn os_time_table_missing_required_field() {
-    let (_, stderr, code) = run_rilua("os.time({year=2000, month=1})");
-    assert_ne!(code, 0);
-    assert!(stderr.contains("missing in date table"), "stderr: {stderr}");
-}
-
-#[test]
-fn os_date_default_format() {
+test_cases! { expect_trimmed;
     // Default format is "%c", returns a non-empty string.
-    let (stdout, _, code) = run_rilua("local d = os.date() assert(#d > 0) print('ok')");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "ok");
-}
-
-#[test]
-fn os_date_star_t_returns_table() {
-    let (stdout, _, code) = run_rilua("print(type(os.date('*t')))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "table");
-}
-
-#[test]
-fn os_date_star_t_fields() {
-    let (stdout, _, code) = run_rilua(
-        "local d = os.date('!*t', 0) \
-         print(d.year, d.month, d.day, d.hour, d.min, d.sec)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "1970\t1\t1\t0\t0\t0");
-}
-
-#[test]
-fn os_date_star_t_wday_yday() {
+    os_date_default_format => "local d = os.date() assert(#d > 0) print('ok')", "ok";
+    os_date_star_t_returns_table => "print(type(os.date('*t')))", "table";
+    os_date_star_t_fields => "local d = os.date('!*t', 0) \
+         print(d.year, d.month, d.day, d.hour, d.min, d.sec)", "1970\t1\t1\t0\t0\t0";
     // 1970-01-01 is a Thursday: wday=5 (1=Sunday), yday=1.
-    let (stdout, _, code) = run_rilua("local d = os.date('!*t', 0) print(d.wday, d.yday)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "5\t1");
-}
-
-#[test]
-fn os_date_utc_format() {
+    os_date_star_t_wday_yday => "local d = os.date('!*t', 0) print(d.wday, d.yday)", "5\t1";
     // "!" prefix forces UTC.
-    let (stdout, _, code) = run_rilua("print(os.date('!%Y-%m-%d', 0))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "1970-01-01");
-}
-
-#[test]
-fn os_date_strftime_format() {
-    let (stdout, _, code) = run_rilua("print(os.date('!%H:%M:%S', 3661))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "01:01:01");
+    os_date_utc_format => "print(os.date('!%Y-%m-%d', 0))", "1970-01-01";
+    os_date_strftime_format => "print(os.date('!%H:%M:%S', 3661))", "01:01:01";
 }
 
 #[test]
@@ -1920,26 +649,11 @@ fn os_date_time_roundtrip() {
     assert_eq!(stdout.trim(), "ok");
 }
 
-#[test]
-fn os_difftime_basic() {
-    let (stdout, _, code) = run_rilua("print(os.difftime(100, 50))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "50");
-}
-
-#[test]
-fn os_difftime_default_t2() {
-    let (stdout, _, code) = run_rilua("print(os.difftime(100))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "100");
-}
-
-#[test]
-fn os_execute_no_args() {
+test_cases! { expect_trimmed;
+    os_difftime_basic => "print(os.difftime(100, 50))", "50";
+    os_difftime_default_t2 => "print(os.difftime(100))", "100";
     // No args: returns non-zero if shell available.
-    let (stdout, _, code) = run_rilua("assert(os.execute() ~= 0) print('ok')");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "ok");
+    os_execute_no_args => "assert(os.execute() ~= 0) print('ok')", "ok";
 }
 
 #[test]
@@ -1960,125 +674,53 @@ fn os_execute_false_command() {
     assert_eq!(stdout.trim(), "ok");
 }
 
-#[test]
-fn os_getenv_path() {
+test_cases! { expect_trimmed;
     // PATH is always set on POSIX systems.
-    let (stdout, _, code) = run_rilua("assert(os.getenv('PATH') ~= nil) print('ok')");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "ok");
-}
-
-#[test]
-fn os_getenv_nonexistent() {
-    let (stdout, _, code) = run_rilua("print(type(os.getenv('RILUA_NONEXISTENT_VAR_12345')))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "nil");
-}
-
-#[test]
-fn os_remove_nonexistent() {
-    let (stdout, _, code) = run_rilua(
-        "local ok, err, code = os.remove('/tmp/rilua_nonexistent_test_file') \
-         print(type(ok), type(err), type(code))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "nil\tstring\tnumber");
-}
-
-#[test]
-fn os_rename_nonexistent() {
-    let (stdout, _, code) = run_rilua(
-        "local ok, err, code = os.rename('/tmp/rilua_nonexistent_1', '/tmp/rilua_nonexistent_2') \
-         print(type(ok), type(err), type(code))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "nil\tstring\tnumber");
-}
-
-#[test]
-fn os_tmpname_returns_string() {
-    let (stdout, _, code) = run_rilua(
-        "local name = os.tmpname() \
+    os_getenv_path => "assert(os.getenv('PATH') ~= nil) print('ok')", "ok";
+    os_getenv_nonexistent => "print(type(os.getenv('RILUA_NONEXISTENT_VAR_12345')))", "nil";
+    os_remove_nonexistent => "local ok, err, code = os.remove('/tmp/rilua_nonexistent_test_file') \
+         print(type(ok), type(err), type(code))", "nil\tstring\tnumber";
+    os_rename_nonexistent => "local ok, err, code = os.rename('/tmp/rilua_nonexistent_1', '/tmp/rilua_nonexistent_2') \
+         print(type(ok), type(err), type(code))", "nil\tstring\tnumber";
+    os_tmpname_returns_string => "local name = os.tmpname() \
          print(type(name)) \
-         os.remove(name)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "string");
+         os.remove(name)", "string";
 }
 
 #[test]
 fn os_tmpname_is_absolute() {
-    let (stdout, _, code) = run_rilua(
+    let stdout = output(
         "local name = os.tmpname() \
          print(name) \
          os.remove(name)",
     );
-    assert_eq!(code, 0);
     assert!(std::path::Path::new(stdout.trim()).is_absolute());
 }
 
-#[test]
-fn os_setlocale_query() {
+test_cases! { expect_trimmed;
     // Query current locale (nil first arg).
-    let (stdout, _, code) = run_rilua("print(type(os.setlocale(nil)))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "string");
-}
-
-#[test]
-fn os_setlocale_c() {
-    let (stdout, _, code) = run_rilua("print(os.setlocale('C'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "C");
-}
-
-#[test]
-fn os_setlocale_invalid() {
-    let (stdout, _, code) = run_rilua("print(os.setlocale('invalid_locale_xyz'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "nil");
-}
-
-#[test]
-fn os_setlocale_category() {
-    let (stdout, _, code) = run_rilua("print(os.setlocale('C', 'numeric'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "C");
-}
-
-#[test]
-fn os_remove_and_rename_file() {
-    let (stdout, _, code) = run_rilua(
-        "local name = os.tmpname() \
+    os_setlocale_query => "print(type(os.setlocale(nil)))", "string";
+    os_setlocale_c => "print(os.setlocale('C'))", "C";
+    os_setlocale_invalid => "print(os.setlocale('invalid_locale_xyz'))", "nil";
+    os_setlocale_category => "print(os.setlocale('C', 'numeric'))", "C";
+    os_remove_and_rename_file => "local name = os.tmpname() \
          os.execute('echo hello > ' .. name) \
          local name2 = name .. '.renamed' \
          assert(os.rename(name, name2)) \
          assert(os.remove(name2)) \
-         print('ok')",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "ok");
-}
+         print('ok')", "ok";
 
-// ---------------------------------------------------------------------------
-// I/O library tests
-// ---------------------------------------------------------------------------
-
-#[test]
-fn io_global_is_table() {
-    let (stdout, _, code) = run_rilua("print(type(io))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "table");
+    // I/O library tests
+    io_global_is_table => "print(type(io))", "table";
 }
 
 #[test]
 fn io_functions_exist() {
-    let (stdout, _, code) = run_rilua(
+    let stdout = output(
         "print(type(io.close), type(io.flush), type(io.input), type(io.lines), \
          type(io.open), type(io.output), type(io.popen), type(io.read), \
          type(io.tmpfile), type(io.type), type(io.write))",
     );
-    assert_eq!(code, 0);
     let parts: Vec<&str> = stdout.trim().split('\t').collect();
     assert_eq!(parts.len(), 11);
     for p in &parts {
@@ -2086,45 +728,17 @@ fn io_functions_exist() {
     }
 }
 
-#[test]
-fn io_type_stdin() {
-    let (stdout, _, code) = run_rilua("print(io.type(io.stdin))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "file");
-}
-
-#[test]
-fn io_type_stdout() {
-    let (stdout, _, code) = run_rilua("print(io.type(io.stdout))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "file");
-}
-
-#[test]
-fn io_type_stderr() {
-    let (stdout, _, code) = run_rilua("print(io.type(io.stderr))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "file");
-}
-
-#[test]
-fn io_type_not_file() {
-    let (stdout, _, code) = run_rilua("print(io.type('not a file'))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "nil");
-}
-
-#[test]
-fn io_type_nil() {
-    let (stdout, _, code) = run_rilua("print(io.type(42))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "nil");
+test_cases! { expect_trimmed;
+    io_type_stdin => "print(io.type(io.stdin))", "file";
+    io_type_stdout => "print(io.type(io.stdout))", "file";
+    io_type_stderr => "print(io.type(io.stderr))", "file";
+    io_type_not_file => "print(io.type('not a file'))", "nil";
+    io_type_nil => "print(io.type(42))", "nil";
 }
 
 #[test]
 fn io_tostring_stdin() {
-    let (stdout, _, code) = run_rilua("print(tostring(io.stdin))");
-    assert_eq!(code, 0);
+    let stdout = output("print(tostring(io.stdin))");
     assert!(
         stdout.trim().starts_with("file (0x"),
         "got: {}",
@@ -2132,52 +746,37 @@ fn io_tostring_stdin() {
     );
 }
 
-#[test]
-fn io_open_read_close() {
-    let (stdout, _, code) = run_rilua(
-        "local name = os.tmpname() \
+test_cases! { expect_trimmed;
+    io_open_read_close => "local name = os.tmpname() \
          local f = io.open(name, 'w') \
          f:write('hello world\\n') \
          f:close() \
          local f = io.open(name, 'r') \
          print(f:read('*l')) \
          f:close() \
-         os.remove(name)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "hello world");
+         os.remove(name)", "hello world";
 }
 
 #[test]
 fn io_open_nonexistent() {
-    let (stdout, _, code) = run_rilua(
+    let stdout = output(
         "local f, msg = io.open('/tmp/__rilua_nonexistent__', 'r') \
          print(f) \
          print(type(msg))",
     );
-    assert_eq!(code, 0);
     let lines: Vec<&str> = stdout.trim().lines().collect();
     assert_eq!(lines[0], "nil");
     assert_eq!(lines[1], "string");
 }
 
-#[test]
-fn io_write_string() {
-    let (stdout, _, code) = run_rilua("io.write('hello') io.write(' world\\n')");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "hello world\n");
-}
-
-#[test]
-fn io_write_number() {
-    let (stdout, _, code) = run_rilua("io.write(42)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42");
+test_cases! { expect_output;
+    io_write_string => "io.write('hello') io.write(' world\\n')", "hello world\n";
+    io_write_number => "io.write(42)", "42";
 }
 
 #[test]
 fn io_read_line() {
-    let (stdout, _, code) = run_rilua(
+    let stdout = output(
         "local name = os.tmpname() \
          local f = io.open(name, 'w') \
          f:write('line1\\nline2\\n') \
@@ -2188,16 +787,14 @@ fn io_read_line() {
          f:close() \
          os.remove(name)",
     );
-    assert_eq!(code, 0);
     let lines: Vec<&str> = stdout.trim().lines().collect();
     assert_eq!(lines[0], "line1");
     assert_eq!(lines[1], "line2");
 }
 
-#[test]
-fn io_read_all() {
-    let (stdout, _, code) = run_rilua(
-        "local name = os.tmpname() \
+test_cases! { expect_trimmed;
+    // "abc\ndef\n" = 8 bytes
+    io_read_all => "local name = os.tmpname() \
          local f = io.open(name, 'w') \
          f:write('abc\\ndef\\n') \
          f:close() \
@@ -2205,15 +802,12 @@ fn io_read_all() {
          local s = f:read('*a') \
          print(#s) \
          f:close() \
-         os.remove(name)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "8"); // "abc\ndef\n" = 8 bytes
+         os.remove(name)", "8";
 }
 
 #[test]
 fn io_read_number() {
-    let (stdout, _, code) = run_rilua(
+    let stdout = output(
         "local name = os.tmpname() \
          local f = io.open(name, 'w') \
          f:write('3.14 42\\n') \
@@ -2224,7 +818,6 @@ fn io_read_number() {
          f:close() \
          os.remove(name)",
     );
-    assert_eq!(code, 0);
     let lines: Vec<&str> = stdout.trim().lines().collect();
     assert_eq!(lines[0], "3.14");
     assert_eq!(lines[1], "42");
@@ -2232,7 +825,7 @@ fn io_read_number() {
 
 #[test]
 fn io_read_n_bytes() {
-    let (stdout, _, code) = run_rilua(
+    let stdout = output(
         "local name = os.tmpname() \
          local f = io.open(name, 'w') \
          f:write('hello world') \
@@ -2243,16 +836,13 @@ fn io_read_n_bytes() {
          f:close() \
          os.remove(name)",
     );
-    assert_eq!(code, 0);
     let lines: Vec<&str> = stdout.trim().lines().collect();
     assert_eq!(lines[0], "hello");
     assert_eq!(lines[1], " world");
 }
 
-#[test]
-fn io_lines_file() {
-    let (stdout, _, code) = run_rilua(
-        "local name = os.tmpname() \
+test_cases! { expect_trimmed;
+    io_lines_file => "local name = os.tmpname() \
          local f = io.open(name, 'w') \
          f:write('a\\nb\\nc\\n') \
          f:close() \
@@ -2260,16 +850,8 @@ fn io_lines_file() {
          for line in io.lines(name) do \
              result[#result + 1] = line \
          end \
-         print(table.concat(result, ','))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "a,b,c");
-}
-
-#[test]
-fn io_file_lines() {
-    let (stdout, _, code) = run_rilua(
-        "local name = os.tmpname() \
+         print(table.concat(result, ','))", "a,b,c";
+    io_file_lines => "local name = os.tmpname() \
          local f = io.open(name, 'w') \
          f:write('x\\ny\\n') \
          f:close() \
@@ -2280,16 +862,8 @@ fn io_file_lines() {
          end \
          f:close() \
          print(table.concat(result, ',')) \
-         os.remove(name)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "x,y");
-}
-
-#[test]
-fn io_seek() {
-    let (stdout, _, code) = run_rilua(
-        "local name = os.tmpname() \
+         os.remove(name)", "x,y";
+    io_seek => "local name = os.tmpname() \
          local f = io.open(name, 'w') \
          f:write('hello world') \
          f:close() \
@@ -2297,358 +871,150 @@ fn io_seek() {
          f:seek('set', 6) \
          print(f:read('*l')) \
          f:close() \
-         os.remove(name)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "world");
-}
-
-#[test]
-fn io_seek_returns_position() {
-    let (stdout, _, code) = run_rilua(
-        "local f = io.tmpfile() \
+         os.remove(name)", "world";
+    io_seek_returns_position => "local f = io.tmpfile() \
          f:write('hello') \
          print(f:seek('cur')) \
-         f:close()",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "5");
-}
-
-#[test]
-fn io_setvbuf_modes() {
-    let (stdout, _, code) = run_rilua(
-        "local f = io.tmpfile() \
+         f:close()", "5";
+    io_setvbuf_modes => "local f = io.tmpfile() \
          assert(f:setvbuf('no')) \
          assert(f:setvbuf('line')) \
          assert(f:setvbuf('full')) \
          f:close() \
-         print('ok')",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "ok");
-}
-
-#[test]
-fn io_tmpfile() {
-    let (stdout, _, code) = run_rilua(
-        "local f = io.tmpfile() \
+         print('ok')", "ok";
+    io_tmpfile => "local f = io.tmpfile() \
          f:write('test data\\n') \
          f:seek('set') \
          print(f:read('*l')) \
-         f:close()",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "test data");
-}
-
-#[test]
-fn io_popen_echo() {
-    let (stdout, _, code) = run_rilua(
-        "local f = io.popen('echo hello') \
+         f:close()", "test data";
+    io_popen_echo => "local f = io.popen('echo hello') \
          print(f:read('*l')) \
-         f:close()",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "hello");
+         f:close()", "hello";
 }
 
 #[test]
 fn io_input_output_get() {
-    let (stdout, _, code) = run_rilua(
+    let stdout = output(
         "print(io.type(io.input())) \
          print(io.type(io.output()))",
     );
-    assert_eq!(code, 0);
     let lines: Vec<&str> = stdout.trim().lines().collect();
     assert_eq!(lines[0], "file");
     assert_eq!(lines[1], "file");
 }
 
-#[test]
-fn io_input_set() {
-    let (stdout, _, code) = run_rilua(
-        "local name = os.tmpname() \
+test_cases! { expect_trimmed;
+    io_input_set => "local name = os.tmpname() \
          local f = io.open(name, 'w') \
          f:write('from file\\n') \
          f:close() \
          io.input(name) \
          print(io.read()) \
          io.close(io.input()) \
-         os.remove(name)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "from file");
-}
-
-#[test]
-fn io_type_closed_file() {
-    let (stdout, _, code) = run_rilua(
-        "local f = io.tmpfile() \
+         os.remove(name)", "from file";
+    io_type_closed_file => "local f = io.tmpfile() \
          f:close() \
-         print(io.type(f))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "closed file");
-}
-
-#[test]
-fn io_close_returns_true() {
-    let (stdout, _, code) = run_rilua(
-        "local f = io.tmpfile() \
+         print(io.type(f))", "closed file";
+    io_close_returns_true => "local f = io.tmpfile() \
          local r = f:close() \
-         print(r)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "true");
+         print(r)", "true";
 }
 
-#[test]
-fn io_flush_default() {
-    let (stdout, _, code) = run_rilua("io.write('hello') io.flush() io.write(' world\\n')");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "hello world\n");
+test_cases! { expect_output;
+    io_flush_default => "io.write('hello') io.flush() io.write(' world\\n')", "hello world\n";
 }
 
-#[test]
-fn io_read_eof_returns_nil() {
-    let (stdout, _, code) = run_rilua(
-        "local name = os.tmpname() \
+test_cases! { expect_trimmed;
+    io_read_eof_returns_nil => "local name = os.tmpname() \
          local f = io.open(name, 'w') \
          f:close() \
          local f = io.open(name, 'r') \
          print(f:read('*l')) \
          f:close() \
-         os.remove(name)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "nil");
-}
-
-#[test]
-fn io_read_all_empty() {
-    let (stdout, _, code) = run_rilua(
-        "local name = os.tmpname() \
+         os.remove(name)", "nil";
+    io_read_all_empty => "local name = os.tmpname() \
          local f = io.open(name, 'w') \
          f:close() \
          local f = io.open(name, 'r') \
          local s = f:read('*a') \
          print(#s) \
          f:close() \
-         os.remove(name)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "0");
+         os.remove(name)", "0";
 }
 
-// ---------------------------------------------------------------------------
 // package library tests
-// ---------------------------------------------------------------------------
 
-#[test]
-fn package_table_exists() {
-    let (stdout, _, code) = run_rilua("print(type(package))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
-
-#[test]
-fn package_loaded_is_table() {
-    let (stdout, _, code) = run_rilua("print(type(package.loaded))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
-
-#[test]
-fn package_preload_is_table() {
-    let (stdout, _, code) = run_rilua("print(type(package.preload))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
-
-#[test]
-fn package_loaders_is_table() {
-    let (stdout, _, code) = run_rilua("print(type(package.loaders))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
-
-#[test]
-fn package_loaders_count() {
-    let (stdout, _, code) = run_rilua(
-        "local count = 0 \
+test_cases! { expect_output;
+    package_table_exists => "print(type(package))", "table\n";
+    package_loaded_is_table => "print(type(package.loaded))", "table\n";
+    package_preload_is_table => "print(type(package.preload))", "table\n";
+    package_loaders_is_table => "print(type(package.loaders))", "table\n";
+    package_loaders_count => "local count = 0 \
          for i = 1, 100 do \
            if package.loaders[i] then count = count + 1 else break end \
          end \
-         print(count)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "4\n");
-}
-
-#[test]
-fn package_path_is_string() {
-    let (stdout, _, code) = run_rilua("print(type(package.path))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "string\n");
-}
-
-#[test]
-fn package_cpath_is_string() {
-    let (stdout, _, code) = run_rilua("print(type(package.cpath))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "string\n");
+         print(count)", "4\n";
+    package_path_is_string => "print(type(package.path))", "string\n";
+    package_cpath_is_string => "print(type(package.cpath))", "string\n";
 }
 
 #[test]
 fn package_config_value() {
-    let (stdout, _, code) = run_rilua("print(package.config)");
-    assert_eq!(code, 0);
+    let stdout = output("print(package.config)");
     assert_eq!(
         stdout,
         format!("{}\n;\n?\n!\n-\n\n", std::path::MAIN_SEPARATOR)
     );
 }
 
-#[test]
-fn require_returns_string_lib() {
-    let (stdout, _, code) = run_rilua("print(require('string') == string)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn require_returns_math_lib() {
-    let (stdout, _, code) = run_rilua("print(require('math') == math)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn require_returns_table_lib() {
-    let (stdout, _, code) = run_rilua("print(require('table') == table)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn require_returns_os_lib() {
-    let (stdout, _, code) = run_rilua("print(require('os') == os)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn require_returns_io_lib() {
-    let (stdout, _, code) = run_rilua("print(require('io') == io)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn require_returns_package_lib() {
-    let (stdout, _, code) = run_rilua("print(require('package') == package)");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn require_caching() {
-    let (stdout, _, code) = run_rilua(
-        "local a = require('string') \
+test_cases! { expect_output;
+    require_returns_string_lib => "print(require('string') == string)", "true\n";
+    require_returns_math_lib => "print(require('math') == math)", "true\n";
+    require_returns_table_lib => "print(require('table') == table)", "true\n";
+    require_returns_os_lib => "print(require('os') == os)", "true\n";
+    require_returns_io_lib => "print(require('io') == io)", "true\n";
+    require_returns_package_lib => "print(require('package') == package)", "true\n";
+    require_caching => "local a = require('string') \
          local b = require('string') \
-         print(a == b)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
+         print(a == b)", "true\n";
 }
 
-#[test]
-fn require_not_found_error() {
-    let (_, stderr, code) = run_rilua("require('nonexistent_module_xyz')");
-    assert_ne!(code, 0);
-    assert!(stderr.contains("module 'nonexistent_module_xyz' not found"));
+test_cases! { expect_failure_contains;
+    require_not_found_error => "require('nonexistent_module_xyz')", "module 'nonexistent_module_xyz' not found";
 }
 
 #[test]
 fn require_not_found_error_has_search_details() {
-    let (_, stderr, code) = run_rilua("require('nonexistent_module_xyz')");
-    assert_ne!(code, 0);
+    let stderr = failure("require('nonexistent_module_xyz')");
     assert!(stderr.contains("no field package.preload"));
     assert!(stderr.contains("no file"));
 }
 
-#[test]
-fn package_preload_custom_loader() {
-    let (stdout, _, code) = run_rilua(
-        "package.preload['mymod'] = function(name) \
+test_cases! { expect_output;
+    package_preload_custom_loader => "package.preload['mymod'] = function(name) \
            local t = {} \
            t.greeting = 'hello from ' .. name \
            return t \
          end \
          local m = require('mymod') \
-         print(m.greeting)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "hello from mymod\n");
-}
-
-#[test]
-fn package_preload_module_cached() {
-    let (stdout, _, code) = run_rilua(
-        "local count = 0 \
+         print(m.greeting)", "hello from mymod\n";
+    package_preload_module_cached => "local count = 0 \
          package.preload['counter'] = function() \
            count = count + 1 \
            return count \
          end \
          local a = require('counter') \
          local b = require('counter') \
-         print(a, b, a == b)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\t1\ttrue\n");
-}
-
-#[test]
-fn require_function_is_global() {
-    let (stdout, _, code) = run_rilua("print(type(require))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "function\n");
-}
-
-#[test]
-fn module_function_is_global() {
-    let (stdout, _, code) = run_rilua("print(type(module))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "function\n");
-}
-
-#[test]
-fn package_loadlib_returns_nil() {
-    let (stdout, _, code) = run_rilua(
-        "local f, err, kind = package.loadlib('foo', 'bar') \
-         print(f, kind)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "nil\tabsent\n");
-}
-
-#[test]
-fn package_seeall_enables_globals() {
-    let (stdout, _, code) = run_rilua(
-        "local t = {} \
+         print(a, b, a == b)", "1\t1\ttrue\n";
+    require_function_is_global => "print(type(require))", "function\n";
+    module_function_is_global => "print(type(module))", "function\n";
+    package_loadlib_returns_nil => "local f, err, kind = package.loadlib('foo', 'bar') \
+         print(f, kind)", "nil\tabsent\n";
+    package_seeall_enables_globals => "local t = {} \
          package.seeall(t) \
-         print(t.type('hello'))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "string\n");
-}
-
-#[test]
-fn require_lua_file() {
+         print(t.type('hello'))", "string\n";
     // Create a temp Lua file, load via preload + dofile, and require it.
-    let (stdout, stderr, code) = run_rilua(
-        "local name = os.tmpname() \
+    require_lua_file => "local name = os.tmpname() \
          local f = io.open(name, 'w') \
          f:write('local M = {} M.value = 42 return M') \
          f:close() \
@@ -2657,110 +1023,77 @@ fn require_lua_file() {
          end \
          local m = require('tmpmod') \
          print(m.value) \
-         os.remove(name)",
-    );
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "42\n");
+         os.remove(name)", "42\n";
 }
 
 fn run_with_module(name: &str, source: &str, script: &str) -> (String, String, i32) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(format!("{name}.lua")), source).unwrap();
-    let pattern = dir.path().join("?.lua").to_string_lossy().replace('\\', "/");
+    let pattern = dir
+        .path()
+        .join("?.lua")
+        .to_string_lossy()
+        .replace('\\', "/");
     run_rilua(&format!("package.path = {pattern:?}\n{script}"))
 }
 
 #[test]
 fn require_lua_file_from_path() {
-    let (stdout, stderr, code) = run_with_module("testmod", "local M = {} M.x = 99 return M", "local m = require('testmod'); print(m.x)");
+    let (stdout, stderr, code) = run_with_module(
+        "testmod",
+        "local M = {} M.x = 99 return M",
+        "local m = require('testmod'); print(m.x)",
+    );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout, "99\n");
 }
 
-#[test]
-fn package_loaded_prepopulated() {
-    let (stdout, _, code) = run_rilua(
-        "print(package.loaded.string == string, \
+test_cases! { expect_output;
+    package_loaded_prepopulated => "print(package.loaded.string == string, \
          package.loaded.math == math, \
          package.loaded.table == table, \
          package.loaded.os == os, \
          package.loaded.io == io, \
-         package.loaded.package == package)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\ttrue\ttrue\ttrue\ttrue\ttrue\n");
+         package.loaded.package == package)", "true\ttrue\ttrue\ttrue\ttrue\ttrue\n";
 }
 
 #[test]
 fn module_creates_global() {
-    let (stdout, stderr, code) = run_with_module("mylib", "module('mylib'); function greet() return 'hi' end", "require('mylib'); print(mylib.greet())");
+    let (stdout, stderr, code) = run_with_module(
+        "mylib",
+        "module('mylib'); function greet() return 'hi' end",
+        "require('mylib'); print(mylib.greet())",
+    );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout, "hi\n");
 }
 
 #[test]
 fn module_sets_name_fields() {
-    let (stdout, stderr, code) = run_with_module("mymod", "module('mymod')", "require('mymod'); print(mymod._NAME); print(type(mymod._M)); print(mymod._PACKAGE)");
+    let (stdout, stderr, code) = run_with_module(
+        "mymod",
+        "module('mymod')",
+        "require('mymod'); print(mymod._NAME); print(type(mymod._M)); print(mymod._PACKAGE)",
+    );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout, "mymod\ntable\n\n");
 }
 
-#[test]
-fn require_returns_true_when_no_return_value() {
-    let (stdout, _, code) = run_rilua(
-        "package.preload['noreturn'] = function() end \
+test_cases! { expect_output;
+    require_returns_true_when_no_return_value => "package.preload['noreturn'] = function() end \
          local r = require('noreturn') \
-         print(r)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
+         print(r)", "true\n";
 
-// ---------------------------------------------------------------------------
-// Coroutine library tests
-// ---------------------------------------------------------------------------
-
-#[test]
-fn coroutine_table_exists() {
-    let (stdout, _, code) = run_rilua("print(type(coroutine))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
-
-#[test]
-fn coroutine_create_returns_thread() {
-    let (stdout, _, code) =
-        run_rilua("local co = coroutine.create(function() end) print(type(co))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "thread\n");
-}
-
-#[test]
-fn coroutine_simple_resume_return() {
-    let (stdout, _, code) = run_rilua(
-        "local co = coroutine.create(function() return 42 end) \
+    // Coroutine library tests
+    coroutine_table_exists => "print(type(coroutine))", "table\n";
+    coroutine_create_returns_thread => "local co = coroutine.create(function() end) print(type(co))", "thread\n";
+    coroutine_simple_resume_return => "local co = coroutine.create(function() return 42 end) \
          local ok, val = coroutine.resume(co) \
-         print(ok, val)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\t42\n");
-}
-
-#[test]
-fn coroutine_resume_with_args() {
-    let (stdout, _, code) = run_rilua(
-        "local co = coroutine.create(function(a, b) return a + b end) \
+         print(ok, val)", "true\t42\n";
+    coroutine_resume_with_args => "local co = coroutine.create(function(a, b) return a + b end) \
          local ok, val = coroutine.resume(co, 10, 20) \
-         print(ok, val)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\t30\n");
-}
-
-#[test]
-fn coroutine_yield_basic() {
-    let (stdout, _, code) = run_rilua(
-        "local co = coroutine.create(function() \
+         print(ok, val)", "true\t30\n";
+    coroutine_yield_basic => "local co = coroutine.create(function() \
            coroutine.yield(1) \
            coroutine.yield(2) \
            return 3 \
@@ -2770,206 +1103,79 @@ fn coroutine_yield_basic() {
          local ok3, v3 = coroutine.resume(co) \
          print(ok1, v1) \
          print(ok2, v2) \
-         print(ok3, v3)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\t1\ntrue\t2\ntrue\t3\n");
-}
-
-#[test]
-fn coroutine_yield_multiple_values() {
-    let (stdout, _, code) = run_rilua(
-        "local co = coroutine.create(function() \
+         print(ok3, v3)", "true\t1\ntrue\t2\ntrue\t3\n";
+    coroutine_yield_multiple_values => "local co = coroutine.create(function() \
            coroutine.yield(10, 20, 30) \
          end) \
          local ok, a, b, c = coroutine.resume(co) \
-         print(ok, a, b, c)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\t10\t20\t30\n");
-}
-
-#[test]
-fn coroutine_resume_passes_values_to_yield() {
-    let (stdout, _, code) = run_rilua(
-        "local co = coroutine.create(function() \
+         print(ok, a, b, c)", "true\t10\t20\t30\n";
+    coroutine_resume_passes_values_to_yield => "local co = coroutine.create(function() \
            local x = coroutine.yield() \
            return x * 2 \
          end) \
          coroutine.resume(co) \
          local ok, val = coroutine.resume(co, 21) \
-         print(ok, val)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\t42\n");
-}
-
-#[test]
-fn coroutine_status_initial() {
-    let (stdout, _, code) = run_rilua(
-        "local co = coroutine.create(function() end) \
-         print(coroutine.status(co))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "suspended\n");
-}
-
-#[test]
-fn coroutine_status_dead() {
-    let (stdout, _, code) = run_rilua(
-        "local co = coroutine.create(function() end) \
+         print(ok, val)", "true\t42\n";
+    coroutine_status_initial => "local co = coroutine.create(function() end) \
+         print(coroutine.status(co))", "suspended\n";
+    coroutine_status_dead => "local co = coroutine.create(function() end) \
          coroutine.resume(co) \
-         print(coroutine.status(co))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "dead\n");
-}
-
-#[test]
-fn coroutine_status_suspended() {
-    let (stdout, _, code) = run_rilua(
-        "local co = coroutine.create(function() coroutine.yield() end) \
+         print(coroutine.status(co))", "dead\n";
+    coroutine_status_suspended => "local co = coroutine.create(function() coroutine.yield() end) \
          coroutine.resume(co) \
-         print(coroutine.status(co))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "suspended\n");
-}
-
-#[test]
-fn coroutine_status_running() {
-    let (stdout, _, code) = run_rilua(
-        "local co \
+         print(coroutine.status(co))", "suspended\n";
+    coroutine_status_running => "local co \
          co = coroutine.create(function() print(coroutine.status(co)) end) \
-         coroutine.resume(co)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "running\n");
-}
-
-#[test]
-fn coroutine_resume_dead_fails() {
-    let (stdout, _, code) = run_rilua(
-        "local co = coroutine.create(function() end) \
+         coroutine.resume(co)", "running\n";
+    coroutine_resume_dead_fails => "local co = coroutine.create(function() end) \
          coroutine.resume(co) \
          local ok, msg = coroutine.resume(co) \
-         print(ok, msg)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "false\tcannot resume dead coroutine\n");
-}
-
-#[test]
-fn coroutine_error_in_body() {
-    let (stdout, _, code) = run_rilua(
-        "local co = coroutine.create(function() error('oops') end) \
+         print(ok, msg)", "false\tcannot resume dead coroutine\n";
+    coroutine_error_in_body => "local co = coroutine.create(function() error('oops') end) \
          local ok, msg = coroutine.resume(co) \
          print(ok) \
-         print(type(msg))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "false\nstring\n");
-}
-
-#[test]
-fn coroutine_wrap_basic() {
-    let (stdout, _, code) = run_rilua(
-        "local f = coroutine.wrap(function() \
+         print(type(msg))", "false\nstring\n";
+    coroutine_wrap_basic => "local f = coroutine.wrap(function() \
            coroutine.yield(1) \
            coroutine.yield(2) \
            return 3 \
          end) \
          print(f()) \
          print(f()) \
-         print(f())",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\n2\n3\n");
-}
-
-#[test]
-fn coroutine_wrap_with_args() {
-    let (stdout, _, code) = run_rilua(
-        "local f = coroutine.wrap(function(a) \
+         print(f())", "1\n2\n3\n";
+    coroutine_wrap_with_args => "local f = coroutine.wrap(function(a) \
            return a + 1 \
          end) \
-         print(f(10))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "11\n");
+         print(f(10))", "11\n";
 }
 
-#[test]
-fn coroutine_wrap_error_propagates() {
-    let (_, stderr, code) = run_rilua(
-        "local f = coroutine.wrap(function() error('wrapped error') end) \
-         f()",
-    );
-    assert_ne!(code, 0);
-    assert!(stderr.contains("wrapped error"), "stderr: {stderr}");
+test_cases! { expect_failure_contains;
+    coroutine_wrap_error_propagates => "local f = coroutine.wrap(function() error('wrapped error') end) \
+         f()", "wrapped error";
 }
 
-#[test]
-fn coroutine_running_main_thread() {
-    let (stdout, _, code) = run_rilua("print(coroutine.running())");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "\n"); // nil prints as empty line
-}
-
-#[test]
-fn coroutine_running_inside_coroutine() {
-    let (stdout, _, code) = run_rilua(
-        "local co \
+test_cases! { expect_output;
+    // nil prints as empty line
+    coroutine_running_main_thread => "print(coroutine.running())", "\n";
+    coroutine_running_inside_coroutine => "local co \
          co = coroutine.create(function() \
            print(coroutine.running() == co) \
          end) \
-         coroutine.resume(co)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn coroutine_yield_no_values() {
-    let (stdout, _, code) = run_rilua(
-        "local co = coroutine.create(function() \
+         coroutine.resume(co)", "true\n";
+    coroutine_yield_no_values => "local co = coroutine.create(function() \
            coroutine.yield() \
            return 'done' \
          end) \
          local ok1 = coroutine.resume(co) \
          local ok2, val = coroutine.resume(co) \
-         print(ok1, ok2, val)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\ttrue\tdone\n");
-}
-
-#[test]
-fn coroutine_return_multiple_values() {
-    let (stdout, _, code) = run_rilua(
-        "local co = coroutine.create(function() return 1, 2, 3 end) \
+         print(ok1, ok2, val)", "true\ttrue\tdone\n";
+    coroutine_return_multiple_values => "local co = coroutine.create(function() return 1, 2, 3 end) \
          local ok, a, b, c = coroutine.resume(co) \
-         print(ok, a, b, c)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\t1\t2\t3\n");
-}
-
-#[test]
-fn coroutine_no_return_value() {
-    let (stdout, _, code) = run_rilua(
-        "local co = coroutine.create(function() end) \
+         print(ok, a, b, c)", "true\t1\t2\t3\n";
+    coroutine_no_return_value => "local co = coroutine.create(function() end) \
          local ok = coroutine.resume(co) \
-         print(ok)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn coroutine_producer_consumer() {
-    let (stdout, _, code) = run_rilua(
-        "local producer = coroutine.create(function() \
+         print(ok)", "true\n";
+    coroutine_producer_consumer => "local producer = coroutine.create(function() \
            for i = 1, 3 do coroutine.yield(i) end \
          end) \
          local results = {} \
@@ -2978,400 +1184,121 @@ fn coroutine_producer_consumer() {
            if not ok or val == nil then break end \
            results[#results + 1] = val \
          end \
-         print(table.concat(results, ','))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1,2,3\n");
-}
-
-#[test]
-fn coroutine_yield_across_pcall_boundary() {
-    let (stdout, _, code) = run_rilua(
-        "local co = coroutine.create(function() \
+         print(table.concat(results, ','))", "1,2,3\n";
+    // pcall catches the yield boundary error, coroutine returns normally
+    coroutine_yield_across_pcall_boundary => "local co = coroutine.create(function() \
            pcall(function() coroutine.yield() end) \
          end) \
          local ok, msg = coroutine.resume(co) \
          print(ok) \
-         print(coroutine.status(co))",
-    );
-    assert_eq!(code, 0);
-    // pcall catches the yield boundary error, coroutine returns normally
-    assert_eq!(stdout, "true\ndead\n");
-}
-
-#[test]
-fn coroutine_require_loaded() {
-    let (stdout, _, code) = run_rilua("print(type(package.loaded.coroutine))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
-
-#[test]
-fn coroutine_functions_exist() {
-    let (stdout, _, code) = run_rilua(
-        "print(type(coroutine.create)) \
+         print(coroutine.status(co))", "true\ndead\n";
+    coroutine_require_loaded => "print(type(package.loaded.coroutine))", "table\n";
+    coroutine_functions_exist => "print(type(coroutine.create)) \
          print(type(coroutine.resume)) \
          print(type(coroutine.yield)) \
          print(type(coroutine.wrap)) \
          print(type(coroutine.status)) \
-         print(type(coroutine.running))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(
-        stdout,
-        "function\nfunction\nfunction\nfunction\nfunction\nfunction\n"
-    );
-}
+         print(type(coroutine.running))", "function\nfunction\nfunction\nfunction\nfunction\nfunction\n";
 
-// ---------------------------------------------------------------------------
-// Debug library tests
-// ---------------------------------------------------------------------------
-
-#[test]
-fn debug_table_exists() {
-    let (stdout, _, code) = run_rilua("print(type(debug))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
-
-#[test]
-fn debug_functions_exist() {
-    let (stdout, _, code) = run_rilua(
-        "local names = {'debug','getfenv','gethook','getinfo','getlocal',\
+    // Debug library tests
+    debug_table_exists => "print(type(debug))", "table\n";
+    debug_functions_exist => "local names = {'debug','getfenv','gethook','getinfo','getlocal',\
          'getmetatable','getregistry','getupvalue','setfenv','sethook',\
          'setlocal','setmetatable','setupvalue','traceback'} \
-         for _, n in ipairs(names) do print(type(debug[n])) end",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(
-        stdout,
-        "function\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\n"
-    );
-}
-
-#[test]
-fn debug_getregistry_returns_table() {
-    let (stdout, _, code) = run_rilua("print(type(debug.getregistry()))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
-
-#[test]
-fn debug_getmetatable_returns_raw_metatable() {
-    let (stdout, _, code) = run_rilua(
-        "local t = {} \
+         for _, n in ipairs(names) do print(type(debug[n])) end", "function\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\nfunction\n";
+    debug_getregistry_returns_table => "print(type(debug.getregistry()))", "table\n";
+    debug_getmetatable_returns_raw_metatable => "local t = {} \
          local mt = {__metatable = 'hidden'} \
          setmetatable(t, mt) \
          print(getmetatable(t)) \
-         print(debug.getmetatable(t) == mt)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "hidden\ntrue\n");
-}
-
-#[test]
-fn debug_getmetatable_nil_when_none() {
-    let (stdout, _, code) = run_rilua("print(debug.getmetatable({}))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "nil\n");
-}
-
-#[test]
-fn debug_setmetatable_on_table() {
-    let (stdout, _, code) = run_rilua(
-        "local t = {} \
+         print(debug.getmetatable(t) == mt)", "hidden\ntrue\n";
+    debug_getmetatable_nil_when_none => "print(debug.getmetatable({}))", "nil\n";
+    debug_setmetatable_on_table => "local t = {} \
          local mt = {__tostring = function() return 'custom' end} \
          debug.setmetatable(t, mt) \
-         print(tostring(t))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "custom\n");
-}
-
-#[test]
-fn debug_setmetatable_on_number() {
+         print(tostring(t))", "custom\n";
     // Setting a type metatable on numbers: arithmetic between two numbers
     // uses the fast path and doesn't invoke metamethods (PUC-Rio behavior).
     // But __tostring will work because tostring always checks metatables.
-    let (stdout, _, code) = run_rilua(
-        "debug.setmetatable(0, {__tostring = function(n) return 'num:' .. n end}) \
+    debug_setmetatable_on_number => "debug.setmetatable(0, {__tostring = function(n) return 'num:' .. n end}) \
          print(tostring(42)) \
-         debug.setmetatable(0, nil)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "num:42\n");
-}
-
-#[test]
-fn debug_getfenv_returns_env() {
-    let (stdout, _, code) = run_rilua(
-        "local function f() end \
-         print(debug.getfenv(f) == _G)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn debug_setfenv_changes_env() {
-    let (stdout, _, code) = run_rilua(
-        "local function f() return x end \
+         debug.setmetatable(0, nil)", "num:42\n";
+    debug_getfenv_returns_env => "local function f() end \
+         print(debug.getfenv(f) == _G)", "true\n";
+    debug_setfenv_changes_env => "local function f() return x end \
          local env = {x = 42} \
          setmetatable(env, {__index = _G}) \
          debug.setfenv(f, env) \
-         print(f())",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\n");
-}
-
-#[test]
-fn debug_getinfo_what_s() {
-    let (stdout, _, code) = run_rilua(
-        "local info = debug.getinfo(1, 'S') \
+         print(f())", "42\n";
+    debug_getinfo_what_s => "local info = debug.getinfo(1, 'S') \
          print(info.what) \
          print(type(info.source)) \
-         print(type(info.short_src))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "main\nstring\nstring\n");
-}
-
-#[test]
-fn debug_getinfo_level_0() {
-    let (stdout, _, code) = run_rilua(
-        "local info = debug.getinfo(1, 'S') \
-         print(info.what)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "main\n");
-}
-
-#[test]
-fn debug_getinfo_function_arg() {
-    let (stdout, _, code) = run_rilua(
-        "local function foo() end \
+         print(type(info.short_src))", "main\nstring\nstring\n";
+    debug_getinfo_level_0 => "local info = debug.getinfo(1, 'S') \
+         print(info.what)", "main\n";
+    // "Lua" because line_defined != 0
+    debug_getinfo_function_arg => "local function foo() end \
          local info = debug.getinfo(foo, 'S') \
          print(info.what) \
-         print(info.linedefined)",
-    );
-    assert_eq!(code, 0);
-    // "Lua" because line_defined != 0
-    assert_eq!(stdout, "Lua\n1\n");
-}
-
-#[test]
-fn debug_getinfo_c_function() {
-    let (stdout, _, code) = run_rilua(
-        "local info = debug.getinfo(print, 'S') \
+         print(info.linedefined)", "Lua\n1\n";
+    debug_getinfo_c_function => "local info = debug.getinfo(print, 'S') \
          print(info.what) \
-         print(info.source)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "C\n=[C]\n");
-}
-
-#[test]
-fn debug_getinfo_what_u() {
-    let (stdout, _, code) = run_rilua(
-        "local x = 1 \
+         print(info.source)", "C\n=[C]\n";
+    debug_getinfo_what_u => "local x = 1 \
          local function f() return x end \
          local info = debug.getinfo(f, 'u') \
-         print(info.nups)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\n");
-}
-
-#[test]
-fn debug_getinfo_what_n() {
-    let (stdout, _, code) = run_rilua(
-        "local info = debug.getinfo(print, 'n') \
-         print(info.name)",
-    );
-    assert_eq!(code, 0);
+         print(info.nups)", "1\n";
     // RustClosure carries its registered name
-    assert_eq!(stdout, "print\n");
-}
-
-#[test]
-fn debug_getinfo_invalid_level() {
-    let (stdout, _, code) = run_rilua("print(debug.getinfo(100))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "nil\n");
-}
-
-#[test]
-fn debug_getinfo_what_l() {
-    let (stdout, _, code) = run_rilua(
-        "local info = debug.getinfo(1, 'l') \
-         print(type(info.currentline))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "number\n");
-}
-
-#[test]
-fn debug_getinfo_what_f() {
-    let (stdout, _, code) = run_rilua(
-        "local function foo() end \
+    debug_getinfo_what_n => "local info = debug.getinfo(print, 'n') \
+         print(info.name)", "print\n";
+    debug_getinfo_invalid_level => "print(debug.getinfo(100))", "nil\n";
+    debug_getinfo_what_l => "local info = debug.getinfo(1, 'l') \
+         print(type(info.currentline))", "number\n";
+    debug_getinfo_what_f => "local function foo() end \
          local info = debug.getinfo(foo, 'f') \
-         print(info.func == foo)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn debug_getlocal_name_and_value() {
-    let (stdout, _, code) = run_rilua(
-        "local x = 42 \
+         print(info.func == foo)", "true\n";
+    debug_getlocal_name_and_value => "local x = 42 \
          local name, val = debug.getlocal(1, 1) \
-         print(name, val)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "x\t42\n");
-}
-
-#[test]
-fn debug_getlocal_out_of_range() {
-    let (stdout, _, code) = run_rilua(
-        "local x = 1 \
-         print(debug.getlocal(1, 99))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "nil\n");
-}
-
-#[test]
-fn debug_setlocal_changes_value() {
-    let (stdout, _, code) = run_rilua(
-        "local x = 10 \
+         print(name, val)", "x\t42\n";
+    debug_getlocal_out_of_range => "local x = 1 \
+         print(debug.getlocal(1, 99))", "nil\n";
+    debug_setlocal_changes_value => "local x = 10 \
          local function f() \
            local y = 20 \
            debug.setlocal(1, 1, 99) \
            print(y) \
          end \
-         f()",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "99\n");
-}
-
-#[test]
-fn debug_getupvalue_name_and_value() {
-    let (stdout, _, code) = run_rilua(
-        "local x = 42 \
+         f()", "99\n";
+    debug_getupvalue_name_and_value => "local x = 42 \
          local function f() return x end \
          local name, val = debug.getupvalue(f, 1) \
-         print(name, val)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "x\t42\n");
-}
-
-#[test]
-fn debug_getupvalue_out_of_range() {
-    let (stdout, _, code) = run_rilua(
-        "local function f() end \
-         print(debug.getupvalue(f, 99))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "\n"); // returns nothing, print prints empty line
-}
-
-#[test]
-fn debug_setupvalue_changes_value() {
-    let (stdout, _, code) = run_rilua(
-        "local x = 10 \
+         print(name, val)", "x\t42\n";
+    // returns nothing, print prints empty line
+    debug_getupvalue_out_of_range => "local function f() end \
+         print(debug.getupvalue(f, 99))", "\n";
+    debug_setupvalue_changes_value => "local x = 10 \
          local function f() return x end \
          debug.setupvalue(f, 1, 99) \
-         print(f())",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "99\n");
-}
-
-#[test]
-fn debug_gethook_returns_nil_stub() {
-    let (stdout, _, code) = run_rilua(
-        "local a, b, c = debug.gethook() \
-         print(a, b, c)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "nil\t\t0\n");
-}
-
-#[test]
-fn debug_traceback_returns_string() {
-    let (stdout, _, code) = run_rilua("print(type(debug.traceback()))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "string\n");
-}
-
-#[test]
-fn debug_traceback_has_stack_traceback_header() {
-    let (stdout, _, code) = run_rilua(
-        "local tb = debug.traceback() \
-         print(tb:find('stack traceback:') ~= nil)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\n");
-}
-
-#[test]
-fn debug_traceback_with_message() {
-    let (stdout, _, code) = run_rilua(
-        "local tb = debug.traceback('hello') \
-         print(tb:sub(1, 5))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "hello\n");
-}
-
-#[test]
-fn debug_traceback_number_as_message() {
+         print(f())", "99\n";
+    debug_gethook_returns_nil_stub => "local a, b, c = debug.gethook() \
+         print(a, b, c)", "nil\t\t0\n";
+    debug_traceback_returns_string => "print(type(debug.traceback()))", "string\n";
+    debug_traceback_has_stack_traceback_header => "local tb = debug.traceback() \
+         print(tb:find('stack traceback:') ~= nil)", "true\n";
+    debug_traceback_with_message => "local tb = debug.traceback('hello') \
+         print(tb:sub(1, 5))", "hello\n";
     // Numbers are treated as string messages in PUC-Rio (lua_isstring returns
     // true for numbers). The number is used as a message prefix.
-    let (stdout, _, code) = run_rilua(
-        "local tb = debug.traceback(42) \
-         print(tb:sub(1, 2))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "42\n");
-}
-
-#[test]
-fn debug_traceback_nil_returns_nil() {
+    debug_traceback_number_as_message => "local tb = debug.traceback(42) \
+         print(tb:sub(1, 2))", "42\n";
     // nil is non-string/non-number: returned as-is (PUC-Rio behavior)
-    let (stdout, _, code) = run_rilua("print(debug.traceback(nil))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "nil\n");
-}
-
-#[test]
-fn debug_require_loaded() {
-    let (stdout, _, code) = run_rilua("print(type(package.loaded.debug))");
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "table\n");
-}
-
-#[test]
-fn debug_getinfo_in_pcall() {
+    debug_traceback_nil_returns_nil => "print(debug.traceback(nil))", "nil\n";
+    debug_require_loaded => "print(type(package.loaded.debug))", "table\n";
     // Level 1 from getinfo inside pcall points to pcall (C), level 2 is main
-    let (stdout, _, code) = run_rilua(
-        "local ok, info = pcall(debug.getinfo, 2, 'S') \
+    debug_getinfo_in_pcall => "local ok, info = pcall(debug.getinfo, 2, 'S') \
          print(ok) \
-         print(info.what)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "true\nmain\n");
-}
-
-#[test]
-fn debug_getinfo_survives_gc_during_dumped_chunk_execution() {
-    let (stdout, stderr, code) = run_rilua(
-        r#"
+         print(info.what)", "true\nmain\n";
+    debug_getinfo_survives_gc_during_dumped_chunk_execution => r#"
         collectgarbage("setpause", 190)
         collectgarbage("setstepmul", 180)
         for i = 1, 20000 do
@@ -3404,36 +1331,18 @@ fn debug_getinfo_survives_gc_during_dumped_chunk_execution() {
         local dumped = string.dump(chunk)
         chunk = assert(loadstring(dumped))
         chunk()
-        "#,
-    );
+        "#, "f\tlocal\nx\tfield\nxixi\nLua\t\ttrue\ttrue\n";
 
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "f\tlocal\nx\tfield\nxixi\nLua\t\ttrue\ttrue\n");
-}
-
-// ---------------------------------------------------------------------------
-// string.dump / binary chunk round-trip tests (Phase 9b)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn string_dump_roundtrip() {
-    let (stdout, stderr, code) = run_rilua(
-        r"
+    // string.dump / binary chunk round-trip tests (Phase 9b)
+    string_dump_roundtrip => r"
         local f = function() return 42 end
         local s = string.dump(f)
         local g = loadstring(s)
         print(g())
-        ",
-    );
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "42\n");
-}
-
-#[test]
-fn string_dump_upvalues() {
+        ", "42\n";
     // Upvalues are reset in the loaded copy (PUC-Rio behavior).
-    let (stdout, stderr, code) = run_rilua(
-        r"
+    // The upvalue x is lost in the dump; accessing it returns nil.
+    string_dump_upvalues => r"
         local x = 10
         local f = function() return x end
         local s = string.dump(f)
@@ -3442,17 +1351,8 @@ fn string_dump_upvalues() {
         -- The loaded function has no upvalue binding, so x is nil
         -- Actually in Lua 5.1, the upvalue gets reset to nil
         print(type(g()))
-        ",
-    );
-    assert_eq!(code, 0, "stderr: {stderr}");
-    // The upvalue x is lost in the dump; accessing it returns nil.
-    assert_eq!(stdout, "nil\n");
-}
-
-#[test]
-fn string_dump_nested() {
-    let (stdout, stderr, code) = run_rilua(
-        r#"
+        ", "nil\n";
+    string_dump_nested => r#"
         local f = function()
             local inner = function() return "nested" end
             return inner()
@@ -3460,24 +1360,13 @@ fn string_dump_nested() {
         local s = string.dump(f)
         local g = loadstring(s)
         print(g())
-        "#,
-    );
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "nested\n");
-}
-
-#[test]
-fn string_dump_vararg() {
-    let (stdout, stderr, code) = run_rilua(
-        r##"
+        "#, "nested\n";
+    string_dump_vararg => r##"
         local f = function(...) return select("#", ...) end
         local s = string.dump(f)
         local g = loadstring(s)
         print(g(1, 2, 3))
-        "##,
-    );
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "3\n");
+        "##, "3\n";
 }
 
 #[test]
@@ -3510,10 +1399,8 @@ fn string_dump_error_rust_closure() {
     );
 }
 
-#[test]
-fn string_dump_with_constants() {
-    let (stdout, stderr, code) = run_rilua(
-        r#"
+test_cases! { expect_output;
+    string_dump_with_constants => r#"
         local f = function()
             local a = nil
             local b = true
@@ -3525,41 +1412,22 @@ fn string_dump_with_constants() {
         local s = string.dump(f)
         local g = loadstring(s)
         print(g())
-        "#,
-    );
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "nil\ttrue\tfalse\t3.14\thello\n");
-}
-
-#[test]
-fn string_dump_signature_check() {
+        "#, "nil\ttrue\tfalse\t3.14\thello\n";
     // Verify dump output starts with \27Lua signature.
-    let (stdout, stderr, code) = run_rilua(
-        r"
+    // \27 = 27, L = 76, u = 117, a = 97
+    string_dump_signature_check => r"
         local f = function() end
         local s = string.dump(f)
         print(string.byte(s, 1), string.byte(s, 2), string.byte(s, 3), string.byte(s, 4))
-        ",
-    );
-    assert_eq!(code, 0, "stderr: {stderr}");
-    // \27 = 27, L = 76, u = 117, a = 97
-    assert_eq!(stdout, "27\t76\t117\t97\n");
-}
-
-#[test]
-fn loadstring_binary_chunk() {
+        ", "27\t76\t117\t97\n";
     // Load a binary chunk produced by string.dump.
-    let (stdout, stderr, code) = run_rilua(
-        r#"
+    loadstring_binary_chunk => r#"
         local code = "return 1 + 2"
         local f1 = assert(loadstring(code))
         local dumped = string.dump(f1)
         local f2 = assert(loadstring(dumped))
         print(f2())
-        "#,
-    );
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "3\n");
+        "#, "3\n";
 }
 
 #[test]
@@ -3592,20 +1460,12 @@ fn binary_loadfile() {
     assert_eq!(stdout, "from binary\n");
 }
 
-// ---------------------------------------------------------------------------
 // Error message formatting tests (Phase 9c)
-// ---------------------------------------------------------------------------
 
-#[test]
-fn error_msg_call_local() {
+test_cases! { expect_output_contains;
     // Define local inside the pcall callback so it stays as a local, not an upvalue.
-    let (stdout, _, code) =
-        run_rilua("local ok, msg = pcall(function() local x = 1; x() end); print(msg)");
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("attempt to call local 'x' (a number value)"),
-        "got: {stdout}"
-    );
+    error_msg_call_local =>
+        "local ok, msg = pcall(function() local x = 1; x() end); print(msg)", "attempt to call local 'x' (a number value)";
 }
 
 #[test]
@@ -3635,159 +1495,46 @@ fn assert_missing_global_name(source: &str, name: &str) {
     );
 }
 
-#[test]
-fn error_msg_name_supplied_future_loop_repro() {
-    assert_missing_global_name(
-        "MissingForGeneratorRepro.field(); for index, value in ipairs({}) do end",
-        "MissingForGeneratorRepro",
-    );
+test_cases! { assert_missing_global_name;
+    error_msg_name_supplied_future_loop_repro =>
+        "MissingForGeneratorRepro.field(); for index, value in ipairs({}) do end", "MissingForGeneratorRepro";
+    error_msg_name_future_loop =>
+        "C_DefinitelyAbsentForProbe.LogErrorMessage('x'); for i,h in ipairs({}) do h() end", "C_DefinitelyAbsentForProbe";
+    error_msg_name_future_loop_in_closure =>
+        "local handlers = {}; local function f() C_DefinitelyAbsentForProbe.LogErrorMessage('x'); for i,h in ipairs(handlers) do h() end end; f()", "C_DefinitelyAbsentForProbe";
+    error_msg_name_future_loop_after_formatted_locals =>
+        "local handlers = {}; local function f(message) local stack, locals = 'stack', 'locals'; local formatted = string.format('Lua Error: %s', message); if true then C_DefinitelyAbsentForProbe.LogErrorMessage(formatted) end; if #handlers > 0 then for i,h in ipairs(handlers) do pcall(h,message,stack,locals) end end end; f('x')", "C_DefinitelyAbsentForProbe";
+    error_msg_name_future_numeric_loop => "MissingGlobal.field(); for i = 1, 2 do end", "MissingGlobal";
+    error_msg_name_control_no_loop =>
+        "C_DefinitelyAbsentForProbe.LogErrorMessage('x')", "C_DefinitelyAbsentForProbe";
+    error_msg_name_control_preceding_loop =>
+        "for k,v in pairs({}) do end; C_DefinitelyAbsentForProbe.LogErrorMessage('x')", "C_DefinitelyAbsentForProbe";
+    error_msg_name_control_preceding_loop_with_local =>
+        "local t = {}; for k,v in pairs(t) do end; C_DefinitelyAbsentForProbe.LogErrorMessage('x')", "C_DefinitelyAbsentForProbe";
+    error_msg_name_control_preceding_loop_in_closure =>
+        "local f = function() for k,v in pairs({}) do end; C_DefinitelyAbsentForProbe.LogErrorMessage('x') end; f()", "C_DefinitelyAbsentForProbe";
 }
 
-#[test]
-fn error_msg_name_future_loop() {
-    assert_missing_global_name(
-        "C_DefinitelyAbsentForProbe.LogErrorMessage('x'); for i,h in ipairs({}) do h() end",
-        "C_DefinitelyAbsentForProbe",
-    );
-}
-
-#[test]
-fn error_msg_name_future_loop_in_closure() {
-    assert_missing_global_name(
-        "local handlers = {}; local function f() C_DefinitelyAbsentForProbe.LogErrorMessage('x'); for i,h in ipairs(handlers) do h() end end; f()",
-        "C_DefinitelyAbsentForProbe",
-    );
-}
-
-#[test]
-fn error_msg_name_future_loop_after_formatted_locals() {
-    assert_missing_global_name(
-        "local handlers = {}; local function f(message) local stack, locals = 'stack', 'locals'; local formatted = string.format('Lua Error: %s', message); if true then C_DefinitelyAbsentForProbe.LogErrorMessage(formatted) end; if #handlers > 0 then for i,h in ipairs(handlers) do pcall(h,message,stack,locals) end end end; f('x')",
-        "C_DefinitelyAbsentForProbe",
-    );
-}
-
-#[test]
-fn error_msg_name_future_numeric_loop() {
-    assert_missing_global_name(
-        "MissingGlobal.field(); for i = 1, 2 do end",
-        "MissingGlobal",
-    );
-}
-
-#[test]
-fn error_msg_name_control_no_loop() {
-    assert_missing_global_name(
-        "C_DefinitelyAbsentForProbe.LogErrorMessage('x')",
-        "C_DefinitelyAbsentForProbe",
-    );
-}
-
-#[test]
-fn error_msg_name_control_preceding_loop() {
-    assert_missing_global_name(
-        "for k,v in pairs({}) do end; C_DefinitelyAbsentForProbe.LogErrorMessage('x')",
-        "C_DefinitelyAbsentForProbe",
-    );
-}
-
-#[test]
-fn error_msg_name_control_preceding_loop_with_local() {
-    assert_missing_global_name(
-        "local t = {}; for k,v in pairs(t) do end; C_DefinitelyAbsentForProbe.LogErrorMessage('x')",
-        "C_DefinitelyAbsentForProbe",
-    );
-}
-
-#[test]
-fn error_msg_name_control_preceding_loop_in_closure() {
-    assert_missing_global_name(
-        "local f = function() for k,v in pairs({}) do end; C_DefinitelyAbsentForProbe.LogErrorMessage('x') end; f()",
-        "C_DefinitelyAbsentForProbe",
-    );
-}
-
-#[test]
-fn error_msg_arith_local() {
-    let (stdout, _, code) = run_rilua(
-        "local ok, msg = pcall(function() local x = 'hello'; return x + 1 end); print(msg)",
-    );
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("attempt to perform arithmetic on local 'x' (a string value)"),
-        "got: {stdout}"
-    );
-}
-
-#[test]
-fn error_msg_index_local() {
-    let (stdout, _, code) =
-        run_rilua("local ok, msg = pcall(function() local x = nil; return x.y end); print(msg)");
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("attempt to index local 'x' (a nil value)"),
-        "got: {stdout}"
-    );
-}
-
-#[test]
-fn error_msg_concat_local() {
-    let (stdout, _, code) = run_rilua(
-        "local ok, msg = pcall(function() local x = {}; return 'a' .. x end); print(msg)",
-    );
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("attempt to concatenate local 'x' (a table value)"),
-        "got: {stdout}"
-    );
-}
-
-#[test]
-fn error_msg_len_local() {
-    let (stdout, _, code) =
-        run_rilua("local ok, msg = pcall(function() local x = true; return #x end); print(msg)");
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("attempt to get length of local 'x' (a boolean value)"),
-        "got: {stdout}"
-    );
-}
-
-#[test]
-fn error_msg_call_upvalue() {
-    let (stdout, _, code) = run_rilua(
-        "local x = 1; local ok, msg = pcall(function() return (function() x() end)() end); print(msg)",
-    );
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("attempt to call upvalue 'x' (a number value)"),
-        "got: {stdout}"
-    );
-}
-
-#[test]
-fn error_msg_call_field() {
-    let (stdout, _, code) =
-        run_rilua("local t = {x = 1}; local ok, msg = pcall(function() t.x() end); print(msg)");
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("attempt to call field 'x' (a number value)"),
-        "got: {stdout}"
-    );
-}
-
-#[test]
-fn error_msg_compare_types() {
-    let (stdout, _, code) =
-        run_rilua("local ok, msg = pcall(function() return {} < 1 end); print(msg)");
-    assert_eq!(code, 0);
-    assert!(stdout.contains("attempt to compare"), "got: {stdout}");
+test_cases! { expect_output_contains;
+    error_msg_arith_local =>
+        "local ok, msg = pcall(function() local x = 'hello'; return x + 1 end); print(msg)", "attempt to perform arithmetic on local 'x' (a string value)";
+    error_msg_index_local =>
+        "local ok, msg = pcall(function() local x = nil; return x.y end); print(msg)", "attempt to index local 'x' (a nil value)";
+    error_msg_concat_local =>
+        "local ok, msg = pcall(function() local x = {}; return 'a' .. x end); print(msg)", "attempt to concatenate local 'x' (a table value)";
+    error_msg_len_local =>
+        "local ok, msg = pcall(function() local x = true; return #x end); print(msg)", "attempt to get length of local 'x' (a boolean value)";
+    error_msg_call_upvalue =>
+        "local x = 1; local ok, msg = pcall(function() return (function() x() end)() end); print(msg)", "attempt to call upvalue 'x' (a number value)";
+    error_msg_call_field =>
+        "local t = {x = 1}; local ok, msg = pcall(function() t.x() end); print(msg)", "attempt to call field 'x' (a number value)";
+    error_msg_compare_types =>
+        "local ok, msg = pcall(function() return {} < 1 end); print(msg)", "attempt to compare";
 }
 
 #[test]
 fn traceback_in_stderr() {
-    let (_, stderr, code) = run_rilua("error('boom')");
-    assert_ne!(code, 0);
+    let stderr = failure("error('boom')");
     assert!(stderr.contains("stack traceback:"), "got: {stderr}");
     assert!(stderr.contains("[C]: in function 'error'"), "got: {stderr}");
     assert!(stderr.contains("in main chunk"), "got: {stderr}");
@@ -3795,10 +1542,9 @@ fn traceback_in_stderr() {
 
 #[test]
 fn traceback_nested_functions() {
-    let (_, stderr, code) = run_rilua(
+    let stderr = failure(
         "function a() error('nested') end; function b() a() end; function c() b() end; c()",
     );
-    assert_ne!(code, 0);
     assert!(stderr.contains("stack traceback:"), "got: {stderr}");
     assert!(stderr.contains("in function 'a'"), "got: {stderr}");
     assert!(stderr.contains("in function 'b'"), "got: {stderr}");
@@ -3807,8 +1553,7 @@ fn traceback_nested_functions() {
 
 #[test]
 fn traceback_type_error() {
-    let (_, stderr, code) = run_rilua("function foo() local x = nil; return x + 1 end; foo()");
-    assert_ne!(code, 0);
+    let stderr = failure("function foo() local x = nil; return x + 1 end; foo()");
     assert!(stderr.contains("stack traceback:"), "got: {stderr}");
     assert!(
         stderr.contains("attempt to perform arithmetic on local 'x' (a nil value)"),
@@ -3819,41 +1564,23 @@ fn traceback_type_error() {
 
 // -- Bug #18 regression: while-true-if-break loop --
 
-#[test]
-fn while_true_if_break_comparison() {
+test_cases! { expect_output;
     // Bug #18: while true do ... if cond then break end end
     // The false-branch JMP of the comparison was patched to itself
     // (self-loop), causing an infinite loop.
-    let (stdout, _, code) = run_rilua(
-        "local i = 0 \
+    while_true_if_break_comparison => "local i = 0 \
          while true do \
            i = i + 1 \
            if i > 3 then break end \
          end \
-         print(i)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "4\n");
-}
-
-#[test]
-fn while_true_if_break_equality() {
-    let (stdout, _, code) = run_rilua(
-        "local j = 0 \
+         print(i)", "4\n";
+    while_true_if_break_equality => "local j = 0 \
          while true do \
            j = j + 1 \
            if j == 5 then break end \
          end \
-         print(j)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "5\n");
-}
-
-#[test]
-fn while_true_if_break_nested() {
-    let (stdout, _, code) = run_rilua(
-        "local a, b = 0, 0 \
+         print(j)", "5\n";
+    while_true_if_break_nested => "local a, b = 0, 0 \
          while true do \
            a = a + 1 \
            local inner = 0 \
@@ -3864,87 +1591,41 @@ fn while_true_if_break_nested() {
            b = b + inner \
            if a > 2 then break end \
          end \
-         print(a, b)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3\t9\n");
-}
-
-#[test]
-fn while_true_if_break_complex_condition() {
-    let (stdout, _, code) = run_rilua(
-        "local k = 0 \
+         print(a, b)", "3\t9\n";
+    while_true_if_break_complex_condition => "local k = 0 \
          while true do \
            k = k + 1 \
            if k > 2 and k < 10 then break end \
          end \
-         print(k)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3\n");
-}
+         print(k)", "3\n";
 
-// -- Bug #17 regression: parenthesized multi-return truncation --
-
-#[test]
-fn paren_truncates_call_return() {
+    // -- Bug #17 regression: parenthesized multi-return truncation --
     // Bug #17: (f()) should return exactly 1 value
-    let (stdout, _, code) = run_rilua(
-        "function f() return 1, 2, 3 end \
+    paren_truncates_call_return => "function f() return 1, 2, 3 end \
          local a, b, c = (f()) \
          assert(a == 1 and b == nil and c == nil) \
-         print(a, b, c)",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\tnil\tnil\n");
-}
-
-#[test]
-fn paren_truncates_in_table_ctor() {
-    let (stdout, _, code) = run_rilua(
-        "function f() return 1, 2, 3 end \
+         print(a, b, c)", "1\tnil\tnil\n";
+    paren_truncates_in_table_ctor => "function f() return 1, 2, 3 end \
          local t = {(f())} \
-         print(#t, t[1], t[2])",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "1\t1\tnil\n");
-}
-
-#[test]
-fn paren_truncates_in_call_args() {
-    let (stdout, _, code) = run_rilua(
-        "function f() return 1, 2, 3 end \
+         print(#t, t[1], t[2])", "1\t1\tnil\n";
+    paren_truncates_in_call_args => "function f() return 1, 2, 3 end \
          local function count(...) return select('#', ...) end \
-         print(count(f()), count((f())))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "3\t1\n");
-}
-
-#[test]
-fn paren_truncates_vararg() {
-    let (stdout, _, code) = run_rilua(
-        "local function vtest(...) return (...) end \
-         print(vtest(10, 20, 30))",
-    );
-    assert_eq!(code, 0);
-    assert_eq!(stdout, "10\n");
+         print(count(f()), count((f())))", "3\t1\n";
+    paren_truncates_vararg => "local function vtest(...) return (...) end \
+         print(vtest(10, 20, 30))", "10\n";
 }
 
 #[test]
 fn paren_call_as_statement_is_syntax_error() {
     // (f()) as a statement should be a syntax error, matching PUC-Rio
-    let (_, stderr, code) = run_rilua("(print(1))");
-    assert_ne!(code, 0);
+    let stderr = failure("(print(1))");
     assert!(
         stderr.contains("'=' expected") || stderr.contains("syntax error"),
         "got: {stderr}"
     );
 }
 
-// ---------------------------------------------------------------------------
 // Bug #19: Repeat-until upvalue scoping
-// ---------------------------------------------------------------------------
 
 #[test]
 fn repeat_until_upvalue_scoping() {
@@ -4070,9 +1751,7 @@ print("PASSED")
     assert!(stdout.contains("PASSED"), "stdout: {stdout}");
 }
 
-// ---------------------------------------------------------------------------
 // Semicolons: Lua 5.1 rejects standalone semicolons
-// ---------------------------------------------------------------------------
 
 #[test]
 fn semicolons_rejected_as_empty_statements() {
@@ -4098,24 +1777,14 @@ fn return_double_semicolon_rejected() {
     assert!(stderr.contains("'<eof>' expected"), "stderr: {stderr}");
 }
 
-// ---------------------------------------------------------------------------
 // Error message formatting: tokens quoted with '...' in near context
-// ---------------------------------------------------------------------------
 
-#[test]
-fn eof_token_quoted_in_error_messages() {
+test_cases! { expect_output_contains;
     // '<eof>' should be quoted as "'<eof>'" in error messages
-    let (stdout, _, code) = run_rilua(r#"print(loadstring("repeat until 1; a"))"#);
-    assert_eq!(code, 0);
-    assert!(
-        stdout.contains("near '<eof>'"),
-        "stdout should contain quoted <eof>: {stdout}"
-    );
+    eof_token_quoted_in_error_messages => r#"print(loadstring("repeat until 1; a"))"#, "near '<eof>'";
 }
 
-// ---------------------------------------------------------------------------
 // Ambiguous syntax: function call on new line
-// ---------------------------------------------------------------------------
 
 #[test]
 fn ambiguous_syntax_function_call_new_line() {

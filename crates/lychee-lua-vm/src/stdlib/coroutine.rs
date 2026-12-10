@@ -22,7 +22,7 @@
 
 use crate::error::{LuaError, LuaResult, RuntimeError};
 use crate::vm::callinfo::LUA_MULTRET;
-use crate::vm::closure::{Closure, RustClosure, Upvalue};
+use crate::vm::closure::{Closure, RustClosure};
 use crate::vm::execute::{self, CallResult};
 use crate::vm::gc::arena::GcRef;
 use crate::vm::state::{LuaState, LuaThread, ThreadStatus};
@@ -79,8 +79,7 @@ pub fn co_create(state: &mut LuaState) -> LuaResult<u32> {
     let thread = LuaThread::new(func_val, state.global);
     let thread_ref = state.gc.alloc_thread(thread);
 
-    state.push(Val::Thread(thread_ref));
-    Ok(1)
+    state.push_result(Val::Thread(thread_ref))
 }
 
 // coroutine.resume(co, ...)
@@ -133,36 +132,6 @@ pub fn co_resume(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-/// Closes ALL open upvalues from the current thread and returns pairs
-/// of `(upvalue_ref, stack_index)` for later reopening.
-///
-/// In rilua's swap model, the active thread's stack is about to be saved
-/// and another thread's stack loaded. ANY open upvalue pointing into the
-/// current stack would read from the wrong thread after the swap. We
-/// close them all, capturing their current values into `Closed` state.
-///
-/// The returned pairs allow `load_thread_by_ref` to reopen the upvalues
-/// when this thread becomes active again.
-///
-/// Must be called BEFORE `save_thread_state` while the thread's stack
-/// is still active in `state.stack`.
-fn close_thread_upvalues(state: &mut LuaState) -> Vec<(GcRef<Upvalue>, usize)> {
-    let mut suspended = Vec::new();
-    for &uv_ref in &state.open_upvalues {
-        if let Some(uv) = state.gc.upvalues.get(uv_ref)
-            && let Some(idx) = uv.stack_index()
-        {
-            suspended.push((uv_ref, idx));
-        }
-    }
-    for &(uv_ref, _) in &suspended {
-        if let Some(uv) = state.gc.upvalues.get_mut(uv_ref) {
-            uv.close(&state.stack);
-        }
-    }
-    suspended
-}
-
 /// Core resume logic shared by `coroutine.resume` and `coroutine.wrap`.
 ///
 /// Returns `Ok(results)` on success/yield, `Err(error_val)` on error.
@@ -210,7 +179,7 @@ pub(crate) fn auxresume(
     if let Some(parent) = saved_current_thread.and_then(|r| state.gc.threads.get_mut(r)) {
         parent.status = ThreadStatus::Normal;
     }
-    let resumer_suspended = close_thread_upvalues(state);
+    let resumer_suspended = state.park_upvalues();
 
     // Save the resumer's state onto saved_threads so the GC can
     // traverse it during coroutine execution. Without this, the
@@ -227,85 +196,7 @@ pub(crate) fn auxresume(
     // Track which thread is active.
     state.current_thread = Some(co_ref);
 
-    // Transfer arguments to the coroutine's stack.
-    if co_status == ThreadStatus::Initial {
-        // First resume: push args after the function (they become function args).
-        for &val in args {
-            state.push(val);
-        }
-    } else {
-        // Resuming from yield: the yield's CI is still on the call stack.
-        // Push resume args as the "return values" of yield.
-        // The yielded values area starts at state.base. Replace with resume args.
-        for (i, &val) in args.iter().enumerate() {
-            state.stack_set(state.base + i, val);
-        }
-        state.top = state.base + args.len();
-    }
-
-    // Execute the coroutine.
-    let exec_result = if co_status == ThreadStatus::Initial {
-        // First resume: call the function at stack[0].
-        // Use precall+execute directly (not call_function) so n_ccalls stays 0.
-        // This allows yield within the coroutine body.
-        let func_idx = 0;
-        (|| -> LuaResult<()> {
-            match state.precall(func_idx, LUA_MULTRET)? {
-                CallResult::Lua => execute::execute(state),
-                CallResult::Rust => Ok(()),
-            }
-        })()
-    } else if state.yielded_in_hook {
-        // Resuming from a hook yield: the execute loop yielded directly
-        // at a hook dispatch point (via yield_on_hook). No Rust/Lua hook
-        // function was called, so there's no CI to pop with poscall.
-        // Just restore base and continue execution from the saved PC.
-        state.base = state.call_stack[state.ci].base;
-        if state.top < state.base {
-            state.top = state.base;
-        }
-        state.yielded_in_hook = false;
-
-        (|| -> LuaResult<()> {
-            while state.ci > 0 {
-                execute::execute(state)?;
-            }
-            Ok(())
-        })()
-    } else {
-        // Resuming from yield: the coroutine was suspended inside a Rust
-        // function (yield). We need to complete the interrupted call.
-        //
-        // In PUC-Rio, resume() calls poscall for the interrupted C function,
-        // then luaV_execute(L, ci - base_ci). The nexeccalls parameter makes
-        // PUC-Rio's flat loop process ALL remaining CI levels.
-        //
-        // In rilua's recursive model, each execute() handles one function
-        // level. When yield unwound the Rust call stack, the nested
-        // execute() frames were lost. We must loop, calling execute() for
-        // each CI level until the coroutine's base function completes
-        // (ci == 0) or a new yield occurs.
-        //
-        // The resume args are at state.base..state.top. poscall reads from
-        // first_result and places results at the caller's expected position.
-        let first_result = state.base;
-
-        // Continue execution from where we left off.
-        // Loop to handle all CI levels that were active when yield happened.
-        // ci[0] is the sentinel base CI — execute only runs for ci > 0.
-        // Each execute() handles one function level (OP_RETURN pops the CI).
-        // When ci reaches 0, the coroutine's function has returned normally.
-        (|| -> LuaResult<()> {
-            if state.poscall(first_result)? {
-                state.top = state.call_stack[state.ci].top;
-            }
-            while state.ci > 0 {
-                execute::execute(state)?;
-            }
-            Ok(())
-        })()
-    };
-
+    let exec_result = run_resumed_thread(state, co_status, args);
     let context_ended = !matches!(exec_result, Err(LuaError::Yield(_)));
     state.pop_secret_resumer(context_ended);
 
@@ -313,72 +204,63 @@ pub(crate) fn auxresume(
         parent.status = ThreadStatus::Running;
     }
 
-    // Determine outcome and collect results.
-    match exec_result {
-        Ok(()) => {
-            // Coroutine returned normally. Collect return values.
-            // After execute returns from OP_RETURN at the top level,
-            // results are at the coroutine's stack base area.
-            let mut results = Vec::new();
-            let ci_func = state.call_stack[state.ci].func;
-            for i in ci_func..state.top {
-                results.push(state.stack_get(i));
-            }
-
-            // Save coroutine state back (dead) and restore resumer.
-            // Pop is safe: we push exactly once before execute, pop once after.
-            let Some(resumer) = state.saved_threads.pop() else {
-                let r = state
-                    .gc
-                    .intern_string_static(b"internal error: missing resumer state");
-                return Err(Val::Str(r));
-            };
-            state.save_and_restore_by_ref(co_ref, ThreadStatus::Dead, resumer);
-            state.current_thread = saved_current_thread;
-            Ok(results)
+    let results = |start| (start..state.top).map(|i| state.stack_get(i)).collect();
+    let (status, result) = match exec_result {
+        Ok(()) => (
+            ThreadStatus::Dead,
+            Ok(results(state.call_stack[state.ci].func)),
+        ),
+        Err(LuaError::Yield(count)) => {
+            let start = state.top.saturating_sub(count as usize);
+            (ThreadStatus::Suspended, Ok(results(start)))
         }
-        Err(LuaError::Yield(n_results)) => {
-            // Coroutine yielded. Collect yielded values.
-            // The values are the top n_results on the stack.
-            let mut results = Vec::new();
-            let start = state.top.saturating_sub(n_results as usize);
-            for i in start..state.top {
-                results.push(state.stack_get(i));
-            }
+        Err(err) => (
+            ThreadStatus::Dead,
+            Err(super::take_error_object(state, &err)),
+        ),
+    };
+    let resumer = state.saved_threads.pop().ok_or_else(|| {
+        Val::Str(
+            state
+                .gc
+                .intern_string_static(b"internal error: missing resumer state"),
+        )
+    })?;
+    state.save_and_restore_by_ref(co_ref, status, resumer);
+    state.current_thread = saved_current_thread;
+    result
+}
 
-            // Save coroutine state as suspended and restore resumer.
-            // Pop is safe: we push exactly once before execute, pop once after.
-            let Some(resumer) = state.saved_threads.pop() else {
-                let r = state
-                    .gc
-                    .intern_string_static(b"internal error: missing resumer state");
-                return Err(Val::Str(r));
-            };
-            state.save_and_restore_by_ref(co_ref, ThreadStatus::Suspended, resumer);
-            state.current_thread = saved_current_thread;
-            Ok(results)
+/// Run an initial call without crossing a Rust yield boundary, or rebuild the
+/// suspended chain of Lua frames after a yield unwound the dispatch loop.
+fn run_resumed_thread(state: &mut LuaState, status: ThreadStatus, args: &[Val]) -> LuaResult<()> {
+    if status == ThreadStatus::Initial {
+        for &value in args {
+            state.push(value);
         }
-        Err(err) => {
-            // Coroutine errored. Preserve the error value as-is.
-            // PUC-Rio: lua_xmove(co, L, 1) moves the error value directly.
-            let error_val = state.error_object.take().unwrap_or_else(|| {
-                let r = state.gc.intern_string(err.to_string().as_bytes());
-                Val::Str(r)
-            });
-
-            // Save coroutine state as dead and restore resumer.
-            // Pop is safe: we push exactly once before execute, pop once after.
-            let Some(resumer) = state.saved_threads.pop() else {
-                let r = state
-                    .gc
-                    .intern_string_static(b"internal error: missing resumer state");
-                return Err(Val::Str(r));
-            };
-            state.save_and_restore_by_ref(co_ref, ThreadStatus::Dead, resumer);
-            state.current_thread = saved_current_thread;
-            Err(error_val)
-        }
+        return match state.precall(0, LUA_MULTRET)? {
+            CallResult::Lua => execute::execute(state),
+            CallResult::Rust => Ok(()),
+        };
     }
+
+    for (i, &value) in args.iter().enumerate() {
+        state.stack_set(state.base + i, value);
+    }
+    state.top = state.base + args.len();
+    if state.yielded_in_hook {
+        // A dispatch hook yields without opening a call frame.
+        state.base = state.call_stack[state.ci].base;
+        state.top = state.top.max(state.base);
+        state.yielded_in_hook = false;
+    } else if state.poscall(state.base)? {
+        state.top = state.call_stack[state.ci].top;
+    }
+
+    while state.ci > 0 {
+        execute::execute(state)?;
+    }
+    Ok(())
 }
 
 // coroutine.yield(...)
@@ -450,8 +332,7 @@ pub fn co_wrap(state: &mut LuaState) -> LuaResult<u32> {
     wrapper.upvalues.push(Val::Thread(thread_ref));
     let closure_ref = state.gc.alloc_closure(Closure::Rust(wrapper));
 
-    state.push(Val::Function(closure_ref));
-    Ok(1)
+    state.push_result(Val::Function(closure_ref))
 }
 
 /// The wrapped coroutine resume function (upvalue[0] = thread).
@@ -572,8 +453,7 @@ pub fn co_status(state: &mut LuaState) -> LuaResult<u32> {
     };
 
     let s = state.gc.intern_string_static(status_str);
-    state.push(Val::Str(s));
-    Ok(1)
+    state.push_result(Val::Str(s))
 }
 
 // coroutine.running()
@@ -583,10 +463,7 @@ pub fn co_status(state: &mut LuaState) -> LuaResult<u32> {
 /// Reference: `luaB_corunning` in `lbaselib.c`.
 pub fn co_running(state: &mut LuaState) -> LuaResult<u32> {
     match state.current_thread {
-        Some(co_ref) => {
-            state.push(Val::Thread(co_ref));
-            Ok(1)
-        }
+        Some(co_ref) => state.push_result(Val::Thread(co_ref)),
         None => {
             // Main thread: return nothing (nil).
             Ok(0)

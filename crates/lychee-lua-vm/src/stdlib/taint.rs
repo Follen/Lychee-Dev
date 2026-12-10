@@ -116,8 +116,7 @@ fn set_global_fn(
 // debug.isglobalindex()
 
 fn isglobalindex(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Bool(state.is_syntactic_global_lookup()));
-    Ok(1)
+    state.push_result(Val::Bool(state.is_syntactic_global_lookup()))
 }
 
 // debug.setobjecttaint(func, taint)
@@ -245,8 +244,7 @@ fn getstacktaint(state: &mut LuaState) -> LuaResult<u32> {
     match taint {
         Some(name) => {
             let s = state.gc.intern_string(name.as_bytes());
-            state.push(Val::Str(s));
-            Ok(1)
+            state.push_result(Val::Str(s))
         }
         None => Ok(0),
     }
@@ -291,8 +289,7 @@ fn issecure(state: &mut LuaState) -> LuaResult<u32> {
     // propagate it through `CallInfo::new`, so checking just the current
     // frame would miss a tainted caller.
     let secure = crate::api::state_is_secure(state);
-    state.push(Val::Bool(secure));
-    Ok(1)
+    state.push_result(Val::Bool(secure))
 }
 
 // issecurevariable(table, key)
@@ -318,10 +315,7 @@ fn issecurevariable(state: &mut LuaState) -> LuaResult<u32> {
         .and_then(|table| table.slot_taint(key_val, &state.gc.string_arena))
         .map(str::to_owned);
     match taint {
-        None => {
-            state.push(Val::Bool(true));
-            Ok(1)
-        }
+        None => state.push_result(Val::Bool(true)),
         Some(addon_name) => {
             let s = state.gc.intern_string(addon_name.as_bytes());
             state.push(Val::Bool(false));
@@ -570,6 +564,7 @@ fn recover_post_callback(state: &mut LuaState, ci: usize, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{decode_string, set_args, string_val};
 
     use crate::stdlib::{StdLib, open_libs_selective};
     use crate::{Lua, LuaApiMut};
@@ -579,33 +574,6 @@ mod tests {
         open_libs_selective(&mut state, StdLib::BASE | StdLib::DEBUG)
             .expect("failed to open stdlib with taint api");
         state
-    }
-
-    fn string_val(state: &mut LuaState, value: &str) -> Val {
-        Val::Str(state.gc.intern_string(value.as_bytes()))
-    }
-
-    fn decode_string(state: &LuaState, value: Val) -> String {
-        match value {
-            Val::Str(string_ref) => state
-                .gc
-                .string_arena
-                .get(string_ref)
-                .map(|s| String::from_utf8_lossy(s.data()).into_owned())
-                .expect("missing string ref"),
-            other => panic!("expected string, got {other:?}"),
-        }
-    }
-
-    fn set_args(state: &mut LuaState, args: &[Val]) {
-        state.base = 0;
-        state.call_stack[state.ci].base = 0;
-        state.top = 0;
-        state.ensure_stack(args.len());
-        for (idx, arg) in args.iter().enumerate() {
-            state.stack_set(idx, *arg);
-        }
-        state.top = args.len();
     }
 
     fn assert_table_has_function(

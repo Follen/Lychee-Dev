@@ -1,14 +1,12 @@
 //! Dense 1-based array and power-of-two hash table with Brent's collision
 //! resolution. The hash part searches backwards from `last_free` for free nodes.
 
-use crate::error::{LuaError, LuaResult, RuntimeError};
+use crate::error::{LuaResult, runtime_error};
 
 use super::gc::arena::{Arena, GcRef};
 use super::gc::trace::Trace;
 use super::string::LuaString;
 use super::value::Val;
-
-// Node (hash part entry)
 
 /// A single node in the hash part of a table.
 ///
@@ -99,17 +97,6 @@ const MAXBITS: u8 = 26;
 
 /// Maximum array part size: `2^MAXBITS`.
 const MAXASIZE: usize = 1 << MAXBITS;
-
-/// Create a runtime error with the given message.
-fn runtime_error(msg: &str) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: msg.into(),
-        level: 0,
-        traceback: Vec::new(),
-    })
-}
-
-// Table
 
 /// A Lua table with array + hash parts.
 ///
@@ -682,8 +669,6 @@ impl Table {
         Ok(())
     }
 
-    // Hash position computation
-
     /// Compute the main (home) position for a key in the hash part.
     ///
     /// Returns the bucket index where this key should ideally reside.
@@ -707,8 +692,6 @@ impl Table {
         }
     }
 
-    // Free position scanning
-
     /// Scan backward from `last_free` to find a free node.
     ///
     /// A node is free if its key is nil. Returns `None` when no free
@@ -723,8 +706,6 @@ impl Table {
         None
     }
 
-    // Get operations
-
     /// Look up an integer key, checking array part first.
     ///
     /// This is the fast path for integer-keyed access. Uses the unsigned
@@ -738,28 +719,8 @@ impl Table {
             return self.array[idx as usize];
         }
 
-        // Hash part lookup for out-of-range integer keys.
-        if self.nodes.is_empty() {
-            return Val::Nil;
-        }
-
-        let nk = key as f64;
-        let mp = hash_mod(hash_number(nk), self.hash_size());
-        let mut cur = Some(mp);
-        while let Some(i) = cur {
-            let node = &self.nodes[i as usize];
-            // Exact float comparison: Lua requires integer keys stored as
-            // f64 to match precisely (same bit pattern via hash_number).
-            #[allow(clippy::float_cmp)]
-            if let Val::Num(n) = node.key
-                && n == nk
-            {
-                return node.value;
-            }
-            cur = node.next;
-        }
-
-        Val::Nil
+        self.integer_node(key)
+            .map_or(Val::Nil, |i| self.nodes[i].value)
     }
 
     /// Update an existing integer-keyed slot without going through generic key dispatch.
@@ -775,26 +736,36 @@ impl Table {
             return true;
         }
 
-        if self.nodes.is_empty() {
-            return false;
+        if let Some(i) = self.integer_node(key) {
+            self.nodes[i].value = value;
+            return true;
         }
-
-        let nk = key as f64;
-        let mp = hash_mod(hash_number(nk), self.hash_size());
-        let mut cur = Some(mp);
-        while let Some(i) = cur {
-            let node = &mut self.nodes[i as usize];
-            #[allow(clippy::float_cmp)]
-            if let Val::Num(n) = node.key
-                && n == nk
-            {
-                node.value = value;
-                return true;
-            }
-            cur = node.next;
-        }
-
         false
+    }
+
+    #[inline]
+    fn integer_node(&self, key: i64) -> Option<usize> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let n = key as f64;
+        let home = hash_mod(hash_number(n), self.hash_size());
+        self.find_node(
+            home as usize,
+            |k| matches!(k, Val::Num(value) if value == n),
+        )
+    }
+
+    /// Search from a nonempty hash part's home bucket. Nil-valued nodes retain their keys.
+    #[inline]
+    fn find_node(&self, mut index: usize, matches: impl Fn(Val) -> bool) -> Option<usize> {
+        loop {
+            let node = &self.nodes[index];
+            if matches(node.key) {
+                return Some(index);
+            }
+            index = node.next? as usize;
+        }
     }
 
     /// Swap two existing integer-keyed array entries in place.
@@ -874,27 +845,20 @@ impl Table {
         }
     }
 
-    /// Walk the hash chain for a generic key.
     #[inline]
-    fn get_hash(&self, key: Val, strings: &Arena<LuaString>) -> Val {
+    fn hash_node(&self, key: Val, strings: &Arena<LuaString>) -> Option<usize> {
         if self.nodes.is_empty() {
-            return Val::Nil;
+            return None;
         }
-
-        let mp = self.main_position(&key, strings);
-        let mut cur = Some(mp);
-        while let Some(i) = cur {
-            let node = &self.nodes[i as usize];
-            if node.key == key {
-                return node.value;
-            }
-            cur = node.next;
-        }
-
-        Val::Nil
+        let home = self.main_position(&key, strings) as usize;
+        self.find_node(home, |k| k == key)
     }
 
-    // Length operator (#)
+    #[inline]
+    fn get_hash(&self, key: Val, strings: &Arena<LuaString>) -> Val {
+        self.hash_node(key, strings)
+            .map_or(Val::Nil, |i| self.nodes[i].value)
+    }
 
     /// Compute the table length (the `#` operator).
     ///
@@ -926,7 +890,6 @@ impl Table {
 
         // Case 2: Array is fully populated (or empty).
         if self.nodes.is_empty() {
-            // No hash part — return array size.
             return j;
         }
 
@@ -973,8 +936,6 @@ impl Table {
         i - 1
     }
 
-    // Table traversal (next)
-
     /// Find the next key-value pair after `key` in the table.
     ///
     /// Returns `Some((next_key, next_value))` or `None` if no more entries.
@@ -993,7 +954,6 @@ impl Table {
         // sentinel (usize::MAX wraps to 0).
         let start = idx.wrapping_add(1);
 
-        // Scan array part from start onward.
         if start < self.array.len() {
             for (i, &val) in self.array.iter().enumerate().skip(start) {
                 if !val.is_nil() {
@@ -1002,12 +962,7 @@ impl Table {
             }
         }
 
-        // Scan hash part. Compute starting hash index.
-        let hash_start = if start >= self.array.len() {
-            start.wrapping_sub(self.array.len())
-        } else {
-            0
-        };
+        let hash_start = start.saturating_sub(self.array.len());
 
         for node in self.nodes.iter().skip(hash_start) {
             if !node.value.is_nil() {
@@ -1034,7 +989,6 @@ impl Table {
             return Ok(usize::MAX);
         }
 
-        // Try array index.
         if let Val::Num(n) = key
             && let Some(k) = number_to_int_key(n)
         {
@@ -1044,22 +998,10 @@ impl Table {
             }
         }
 
-        // Search hash part.
-        if !self.nodes.is_empty() {
-            let mp = self.main_position(&key, strings);
-            let mut cur = Some(mp);
-            while let Some(i) = cur {
-                if self.nodes[i as usize].key == key {
-                    return Ok(i as usize + self.array.len());
-                }
-                cur = self.nodes[i as usize].next;
-            }
-        }
-
-        Err(runtime_error("invalid key to 'next'"))
+        self.hash_node(key, strings)
+            .map(|i| i + self.array.len())
+            .ok_or_else(|| runtime_error("invalid key to 'next'"))
     }
-
-    // Set operations
 
     /// Set a key-value pair in the table (raw, no metamethods).
     ///
@@ -1111,14 +1053,12 @@ impl Table {
         strings: &Arena<LuaString>,
         allow_rehash: bool,
     ) -> LuaResult<usize> {
-        // Validate key.
         match key {
             Val::Nil => return Err(runtime_error("table index is nil")),
             Val::Num(n) if n.is_nan() => return Err(runtime_error("table index is NaN")),
             _ => {}
         }
 
-        // Try array part for integer keys.
         if let Val::Num(n) = key
             && let Some(k) = number_to_int_key(n)
         {
@@ -1129,7 +1069,8 @@ impl Table {
             }
         }
 
-        if self.update_existing_hash_slot(key, value, strings) {
+        if let Some(i) = self.hash_node(key, strings) {
+            self.nodes[i].value = value;
             return Ok(0);
         }
 
@@ -1165,28 +1106,6 @@ impl Table {
             }
             Err(e) => Err(e),
         }
-    }
-
-    fn update_existing_hash_slot(
-        &mut self,
-        key: Val,
-        value: Val,
-        strings: &Arena<LuaString>,
-    ) -> bool {
-        if self.nodes.is_empty() {
-            return false;
-        }
-
-        let mp = self.main_position(&key, strings);
-        let mut cur = Some(mp);
-        while let Some(i) = cur {
-            if self.nodes[i as usize].key == key {
-                self.nodes[i as usize].value = value;
-                return true;
-            }
-            cur = self.nodes[i as usize].next;
-        }
-        false
     }
 
     fn insert_first_hash_node(&mut self, key: Val, value: Val, strings: &Arena<LuaString>) -> bool {
@@ -1286,17 +1205,11 @@ impl Table {
             // Repoint the chain: predecessor -> free (instead of -> mp).
             self.nodes[prev as usize].next = Some(free);
 
-            // Copy the displaced occupant to the free slot.
-            let occ_key = self.nodes[mp as usize].key;
-            let occ_val = self.nodes[mp as usize].value;
-            let occ_next = self.nodes[mp as usize].next;
-            self.nodes[free as usize].key = occ_key;
-            self.nodes[free as usize].value = occ_val;
-            self.nodes[free as usize].next = occ_next;
-
-            // Clear mp and place the new key there.
-            self.nodes[mp as usize] = Node::empty();
-            self.nodes[mp as usize].key = key;
+            self.nodes[free as usize] = self.nodes[mp as usize];
+            self.nodes[mp as usize] = Node {
+                key,
+                ..Node::empty()
+            };
             Ok(mp)
         }
     }
@@ -1408,7 +1321,6 @@ mod tests {
         let strings_arena = Arena::new();
         let mut t = Table::with_sizes(10, 0);
 
-        // Set integer keys in array range.
         t.raw_set(Val::Num(1.0), Val::Num(100.0), &strings_arena)
             .ok();
         t.raw_set(Val::Num(5.0), Val::Num(500.0), &strings_arena)
@@ -1416,12 +1328,10 @@ mod tests {
         t.raw_set(Val::Num(10.0), Val::Num(1000.0), &strings_arena)
             .ok();
 
-        // Get via integer path.
         assert_eq!(t.get_int(1), Val::Num(100.0));
         assert_eq!(t.get_int(5), Val::Num(500.0));
         assert_eq!(t.get_int(10), Val::Num(1000.0));
 
-        // Unset keys return nil.
         assert_eq!(t.get_int(2), Val::Nil);
         assert_eq!(t.get_int(0), Val::Nil);
         assert_eq!(t.get_int(-1), Val::Nil);
@@ -1763,17 +1673,14 @@ mod tests {
 
     #[test]
     fn hash_collision_resolved() {
-        // Create a small hash (size 2) so collisions are guaranteed.
         let strings_arena = Arena::new();
         let mut t = Table::with_sizes(0, 2);
 
-        // Insert two keys. With size-2 hash, collisions are likely.
         t.raw_set(Val::Num(1.0), Val::Num(10.0), &strings_arena)
             .ok();
         t.raw_set(Val::Num(2.0), Val::Num(20.0), &strings_arena)
             .ok();
 
-        // Both should be retrievable.
         assert_eq!(t.get(Val::Num(1.0), &strings_arena), Val::Num(10.0));
         assert_eq!(t.get(Val::Num(2.0), &strings_arena), Val::Num(20.0));
     }
@@ -1785,7 +1692,6 @@ mod tests {
 
         let mut t = Table::with_sizes(0, 8);
 
-        // Insert several different key types.
         let key_s = intern_str(&mut strings_arena, &mut str_table, b"name");
         t.raw_set(Val::Str(key_s), Val::Num(1.0), &strings_arena)
             .ok();
@@ -1807,14 +1713,12 @@ mod tests {
         let strings_arena = Arena::new();
         let mut t = Table::with_sizes(0, 4);
 
-        // Fill all 4 slots.
         for i in 0..4 {
             let key = Val::Num(f64::from(i));
             t.raw_set(key, Val::Num(f64::from(i * 10)), &strings_arena)
                 .ok();
         }
 
-        // All should be retrievable.
         for i in 0..4 {
             let key = Val::Num(f64::from(i));
             assert_eq!(t.get(key, &strings_arena), Val::Num(f64::from(i * 10)));
@@ -1826,7 +1730,6 @@ mod tests {
         let strings_arena = Arena::new();
         let mut t = Table::with_sizes(0, 2);
 
-        // Fill both slots.
         t.raw_set(Val::Num(1.0), Val::Num(10.0), &strings_arena)
             .ok();
         t.raw_set(Val::Num(2.0), Val::Num(20.0), &strings_arena)
@@ -1847,7 +1750,6 @@ mod tests {
         let strings_arena = Arena::new();
         let mut t = Table::with_sizes(5, 0);
 
-        // Array-range key works fine.
         t.raw_set(Val::Num(1.0), Val::Num(10.0), &strings_arena)
             .ok();
 
@@ -1911,17 +1813,14 @@ mod tests {
         let mut t = Table::with_sizes(3, 4);
         let key_name = intern_str(&mut strings_arena, &mut str_table, b"name");
 
-        // Array keys.
         t.raw_set(Val::Num(1.0), Val::Num(100.0), &strings_arena)
             .ok();
         t.raw_set(Val::Num(2.0), Val::Num(200.0), &strings_arena)
             .ok();
 
-        // Hash key (string).
         t.raw_set(Val::Str(key_name), Val::Num(999.0), &strings_arena)
             .ok();
 
-        // Hash key (out-of-range integer).
         t.raw_set(Val::Num(10.0), Val::Num(1000.0), &strings_arena)
             .ok();
 
@@ -1978,7 +1877,6 @@ mod tests {
         t.raw_set(Val::Num(5.0), Val::Num(50.0), &strings_arena)
             .ok();
 
-        // All values should be retrievable.
         for i in 1..=5 {
             assert_eq!(
                 t.get(Val::Num(f64::from(i)), &strings_arena),
@@ -1995,7 +1893,6 @@ mod tests {
         let mut str_table = StringTable::new();
         let mut t = Table::new();
 
-        // Insert some integer keys and some string keys.
         for i in 1..=8 {
             t.raw_set(
                 Val::Num(f64::from(i)),
@@ -2011,7 +1908,6 @@ mod tests {
         t.raw_set(Val::Str(key_b), Val::Bool(false), &strings_arena)
             .ok();
 
-        // Verify all values.
         for i in 1..=8 {
             assert_eq!(
                 t.get(Val::Num(f64::from(i)), &strings_arena),
@@ -2069,7 +1965,6 @@ mod tests {
 
     #[test]
     fn many_inserts_grow_correctly() {
-        // Stress test: insert 100 entries into an empty table.
         let strings_arena = Arena::new();
         let mut t = Table::new();
 
@@ -2145,7 +2040,6 @@ mod tests {
             .ok();
         t.raw_set(Val::Num(3.0), Val::Bool(true), &strings_arena)
             .ok();
-        // Slots 4 and 5 are nil.
         assert_eq!(t.len(&strings_arena), 3);
     }
 
@@ -2199,7 +2093,6 @@ mod tests {
         t.raw_set(Val::Num(3.0), Val::Num(30.0), &strings_arena)
             .ok();
 
-        // Start iteration.
         let Ok(Some((k1, v1))) = t.next(Val::Nil, &strings_arena) else {
             unreachable!("should have first entry");
         };
@@ -2218,7 +2111,6 @@ mod tests {
         assert_eq!(k3, Val::Num(3.0));
         assert_eq!(v3, Val::Num(30.0));
 
-        // No more entries.
         let Ok(None) = t.next(k3, &strings_arena) else {
             unreachable!("should be end of iteration");
         };
@@ -2226,7 +2118,6 @@ mod tests {
 
     #[test]
     fn next_collects_all_entries() {
-        // Verify next() visits all entries in a mixed table.
         let mut strings_arena = Arena::new();
         let mut str_table = StringTable::new();
         let mut t = Table::new();
@@ -2239,7 +2130,6 @@ mod tests {
         t.raw_set(Val::Str(key_a), Val::Bool(true), &strings_arena)
             .ok();
 
-        // Collect all entries via next().
         let mut entries = Vec::new();
         let mut key = Val::Nil;
         loop {
@@ -2253,7 +2143,6 @@ mod tests {
             key = k;
         }
 
-        // Should have exactly 3 entries.
         assert_eq!(entries.len(), 3);
 
         // Array entries come first.
@@ -2270,7 +2159,6 @@ mod tests {
         t.raw_set(Val::Num(1.0), Val::Num(10.0), &strings_arena)
             .ok();
 
-        // Key 999.0 is not in the table.
         let result = t.next(Val::Num(999.0), &strings_arena);
         assert!(result.is_err());
     }
@@ -2366,7 +2254,6 @@ mod tests {
             table.raw_set(Val::Str(r), Val::Bool(true), &arena).ok();
         }
 
-        // Verify all live entries are still accessible.
         let val = table.get_str(assert_ref, &arena);
         assert!(!val.is_nil(), "assert lost after new_key with stale keys");
         for (name, r) in &live_refs {

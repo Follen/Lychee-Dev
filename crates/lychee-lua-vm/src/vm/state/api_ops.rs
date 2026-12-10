@@ -3,7 +3,7 @@
 use crate::error::{LuaError, LuaResult, RuntimeError};
 use crate::table_security::{
     BOOLEAN_TEST, checked_order_operand, checked_secret_equality, checked_secret_table_read,
-    checked_truthiness,
+    checked_truthiness, table_wraps_contents, wrap_contents_result,
 };
 use crate::vm::value::append_lua_number_bytes;
 
@@ -28,47 +28,28 @@ impl LuaState {
         let mut contents_secret = false;
         for _ in 0..MAXTAGLOOP {
             current = checked_secret_table_read(self, current, None)?;
-            if let Val::Table(table_ref) = current {
-                contents_secret |= crate::table_security::table_wraps_contents(self, table_ref);
-                let result = self
+            let method = if let Val::Table(r) = current {
+                contents_secret |= table_wraps_contents(self, r);
+                let value = self
                     .gc
                     .tables
-                    .get(table_ref)
+                    .get(r)
                     .map_or(Val::Nil, |table| table.get(key, &self.gc.string_arena));
-                if !result.is_nil() {
-                    return Ok(crate::table_security::wrap_contents_result(
-                        self,
-                        result,
-                        contents_secret,
-                    ));
+                if !value.is_nil() {
+                    return Ok(wrap_contents_result(self, value, contents_secret));
                 }
-
-                match lookup_table_tm(self, table_ref, TMS::Index)? {
-                    None => return Ok(Val::Nil),
-                    Some(tm_val) if matches!(tm_val, Val::Function(_)) => {
-                        let result = self.call_tm_two_args(tm_val, current, key)?;
-                        return Ok(crate::table_security::wrap_contents_result(
-                            self,
-                            result,
-                            contents_secret,
-                        ));
-                    }
-                    Some(tm_val) => current = tm_val,
-                }
+                let Some(method) = lookup_table_tm(self, r, TMS::Index)? else {
+                    return Ok(Val::Nil);
+                };
+                method
             } else {
-                match lookup_tm(self, current, TMS::Index) {
-                    None => return Err(index_error(current)),
-                    Some(method) if matches!(method, Val::Function(_)) => {
-                        let result = self.call_tm_two_args(method, current, key)?;
-                        return Ok(crate::table_security::wrap_contents_result(
-                            self,
-                            result,
-                            contents_secret,
-                        ));
-                    }
-                    Some(index) => current = index,
-                }
+                lookup_tm(self, current, TMS::Index).ok_or_else(|| index_error(current))?
+            };
+            if matches!(method, Val::Function(_)) {
+                let value = self.call_tm_two_args(method, current, key)?;
+                return Ok(wrap_contents_result(self, value, contents_secret));
             }
+            current = method;
         }
 
         Err(loop_error("gettable"))
@@ -82,38 +63,26 @@ impl LuaState {
     pub fn settable(&mut self, t: Val, key: Val, value: Val) -> LuaResult<()> {
         let mut current = t;
         for _ in 0..MAXTAGLOOP {
-            if let Val::Table(table_ref) = current {
+            let method = if let Val::Table(r) = current {
                 let existing = self
                     .gc
                     .tables
-                    .get(table_ref)
+                    .get(r)
                     .map_or(Val::Nil, |table| table.get(key, &self.gc.string_arena));
                 if !existing.is_nil() {
-                    self.raw_set_api_table(table_ref, key, value)?;
-                    return Ok(());
+                    return self.raw_set_api_table(r, key, value);
                 }
-
-                match lookup_table_tm(self, table_ref, TMS::NewIndex)? {
-                    None => {
-                        self.raw_set_api_table(table_ref, key, value)?;
-                        return Ok(());
-                    }
-                    Some(tm_val) if matches!(tm_val, Val::Function(_)) => {
-                        self.call_tm_three_args(tm_val, current, key, value)?;
-                        return Ok(());
-                    }
-                    Some(tm_val) => current = tm_val,
-                }
+                let Some(method) = lookup_table_tm(self, r, TMS::NewIndex)? else {
+                    return self.raw_set_api_table(r, key, value);
+                };
+                method
             } else {
-                match lookup_tm(self, current, TMS::NewIndex) {
-                    None => return Err(index_error(current)),
-                    Some(tm_val) if matches!(tm_val, Val::Function(_)) => {
-                        self.call_tm_three_args(tm_val, current, key, value)?;
-                        return Ok(());
-                    }
-                    Some(tm_val) => current = tm_val,
-                }
+                lookup_tm(self, current, TMS::NewIndex).ok_or_else(|| index_error(current))?
+            };
+            if matches!(method, Val::Function(_)) {
+                return self.call_tm_three_args(method, current, key, value);
             }
+            current = method;
         }
 
         Err(loop_error("settable"))

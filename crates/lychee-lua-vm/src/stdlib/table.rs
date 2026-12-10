@@ -4,7 +4,7 @@
 
 use super::{arg, bad_argument, nargs};
 use crate::error::LuaResult;
-use crate::table_security::{BOOLEAN_TEST, checked_truthiness};
+use crate::table_security::{BOOLEAN_TEST, TableAccess, check_table_access, checked_truthiness};
 use crate::vm::gc::arena::GcRef;
 use crate::vm::metatable::{TMS, gettmbyobj, val_raw_equal};
 use crate::vm::state::LuaState;
@@ -15,12 +15,7 @@ use crate::vm::value::Val;
 fn check_table(state: &LuaState, name: &str, n: usize) -> LuaResult<GcRef<Table>> {
     match arg(state, n) {
         Val::Table(r) => {
-            crate::table_security::check_table_access(
-                state,
-                r,
-                None,
-                crate::table_security::TableAccess::Index,
-            )?;
+            check_table_access(state, r, None, TableAccess::Index)?;
             Ok(r)
         }
         _ => Err(bad_argument(name, n + 1, "table expected")),
@@ -31,12 +26,7 @@ fn check_table(state: &LuaState, name: &str, n: usize) -> LuaResult<GcRef<Table>
 
 /// Raw get by integer key.
 fn get_raw(state: &mut LuaState, tref: GcRef<Table>, idx: i64) -> LuaResult<Val> {
-    crate::table_security::check_table_access(
-        state,
-        tref,
-        None,
-        crate::table_security::TableAccess::Index,
-    )?;
+    check_table_access(state, tref, None, TableAccess::Index)?;
     let value = state
         .gc
         .tables
@@ -48,12 +38,7 @@ fn get_raw(state: &mut LuaState, tref: GcRef<Table>, idx: i64) -> LuaResult<Val>
 
 /// Raw set by numeric key.
 fn set_raw(state: &mut LuaState, tref: GcRef<Table>, idx: i64, val: Val) -> LuaResult<()> {
-    crate::table_security::check_table_access(
-        state,
-        tref,
-        None,
-        crate::table_security::TableAccess::IndexedAssignment,
-    )?;
+    check_table_access(state, tref, None, TableAccess::IndexedAssignment)?;
     crate::vm::execute::ensure_table_not_frozen(state, tref)?;
     let val = crate::table_security::wrap_table_value(state, tref, val);
     let strings = &state.gc.string_arena;
@@ -78,12 +63,7 @@ fn swap_sort_values(
     right_idx: i64,
     right_val: Val,
 ) -> LuaResult<()> {
-    crate::table_security::check_table_access(
-        state,
-        tref,
-        None,
-        crate::table_security::TableAccess::IndexedAssignment,
-    )?;
+    check_table_access(state, tref, None, TableAccess::IndexedAssignment)?;
     crate::vm::execute::ensure_table_not_frozen(state, tref)?;
     if left_idx == right_idx {
         return Ok(());
@@ -111,12 +91,7 @@ fn swap_sort_values(
 
 /// Get the length of a table (#t).
 fn table_len(state: &LuaState, tref: GcRef<Table>) -> LuaResult<usize> {
-    crate::table_security::check_table_access(
-        state,
-        tref,
-        None,
-        crate::table_security::TableAccess::GetLength,
-    )?;
+    check_table_access(state, tref, None, TableAccess::GetLength)?;
     Ok(state
         .gc
         .tables
@@ -130,9 +105,7 @@ pub fn tab_getn(state: &mut LuaState) -> LuaResult<u32> {
     let tref = check_table(state, "getn", 0)?;
     let n = table_len(state, tref)?;
     #[allow(clippy::cast_precision_loss)]
-    state.stack_set(state.base, Val::Num(n as f64));
-    state.top = state.base + 1;
-    Ok(1)
+    state.replace_args_with(Val::Num(n as f64))
 }
 
 // table.setn -> error (obsolete)
@@ -172,9 +145,7 @@ pub fn tab_maxn(state: &mut LuaState) -> LuaResult<u32> {
         }
     }
 
-    state.stack_set(state.base, Val::Num(max));
-    state.top = state.base + 1;
-    Ok(1)
+    state.replace_args_with(Val::Num(max))
 }
 
 // table.concat(table [, sep [, i [, j]]])
@@ -241,9 +212,7 @@ pub fn tab_concat(state: &mut LuaState) -> LuaResult<u32> {
     }
 
     let str_ref = state.gc.intern_string(&result);
-    state.stack_set(state.base, Val::Str(str_ref));
-    state.top = state.base + 1;
-    Ok(1)
+    state.replace_args_with(Val::Str(str_ref))
 }
 
 // table.insert(table, [pos,] value)
@@ -323,9 +292,7 @@ pub fn tab_remove(state: &mut LuaState) -> LuaResult<u32> {
     // Write barrier: table was mutated.
     state.gc.barrier_back(tref);
 
-    state.stack_set(state.base, removed);
-    state.top = state.base + 1;
-    Ok(1)
+    state.replace_args_with(removed)
 }
 
 // table.foreach(table, f) -- deprecated
@@ -339,12 +306,7 @@ pub fn tab_foreach(state: &mut LuaState) -> LuaResult<u32> {
     // Iterate all keys via raw next, rechecking after each user callback.
     let mut key = Val::Nil;
     loop {
-        crate::table_security::check_table_access(
-            state,
-            tref,
-            Some(key),
-            crate::table_security::TableAccess::Iterate,
-        )?;
+        check_table_access(state, tref, Some(key), TableAccess::Iterate)?;
         let next = {
             let t = state
                 .gc

@@ -18,8 +18,7 @@ use crate::platform::{
 #[inline]
 #[allow(clippy::unnecessary_wraps)]
 fn push_true(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Bool(true));
-    Ok(1)
+    state.push_result(Val::Bool(true))
 }
 
 /// Pushes nil, error message, errno -- the PUC-Rio `os_pushresult` failure
@@ -47,8 +46,7 @@ pub fn os_clock(state: &mut LuaState) -> LuaResult<u32> {
     let ticks = unsafe { clock() };
     #[allow(clippy::cast_precision_loss, clippy::cast_lossless)]
     let secs = ticks as f64 / CLOCKS_PER_SEC;
-    state.push(Val::Num(secs));
-    Ok(1)
+    state.push_result(Val::Num(secs))
 }
 
 // Date table field extraction helpers
@@ -225,8 +223,7 @@ pub fn os_date(state: &mut LuaState) -> LuaResult<u32> {
 
     let result_str = &buf[..n];
     let val = Val::Str(state.gc.intern_string(result_str));
-    state.push(val);
-    Ok(1)
+    state.push_result(val)
 }
 
 /// Creates and returns a date table with 9 fields from a `struct tm`.
@@ -268,8 +265,7 @@ fn os_date_table(state: &mut LuaState, tm: &Tm) -> LuaResult<u32> {
         t.raw_set(k, v, &state.gc.string_arena)?;
     }
 
-    state.push(Val::Table(table));
-    Ok(1)
+    state.push_result(Val::Table(table))
 }
 
 // os.difftime(t1 [, t2])
@@ -285,8 +281,7 @@ pub fn os_difftime(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         0.0
     };
-    state.push(Val::Num(t1 - t2));
-    Ok(1)
+    state.push_result(Val::Num(t1 - t2))
 }
 
 // os.execute([command])
@@ -411,8 +406,7 @@ pub fn os_tmpname(state: &mut LuaState) -> LuaResult<u32> {
     let name =
         c_tmpname().ok_or_else(|| crate::runtime_error("unable to generate a unique filename"))?;
     let s = state.gc.intern_string(&name);
-    state.push(Val::Str(s));
-    Ok(1)
+    state.push_result(Val::Str(s))
 }
 
 // os.setlocale([locale [, category]])

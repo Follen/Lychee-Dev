@@ -129,7 +129,10 @@ fn instruction_budget_counts_dispatches_across_calls_and_coroutines() -> LuaResu
 
 #[test]
 fn vm_sources_do_not_catch_panics() -> std::io::Result<()> {
-    let mut directories = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut directories = vec![root.join("src"), root.join("tests")];
+    // This check also scans its own source.
+    const FORBIDDEN: &str = concat!("catch_", "unwind");
     while let Some(directory) = directories.pop() {
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
@@ -138,7 +141,7 @@ fn vm_sources_do_not_catch_panics() -> std::io::Result<()> {
                 directories.push(path);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 assert!(
-                    !std::fs::read_to_string(&path)?.contains("catch_unwind"),
+                    !std::fs::read_to_string(&path)?.contains(FORBIDDEN),
                     "{}",
                     path.display()
                 );

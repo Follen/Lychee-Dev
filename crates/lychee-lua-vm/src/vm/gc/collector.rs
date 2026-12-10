@@ -16,8 +16,6 @@ use crate::vm::table::Table;
 use crate::vm::value::{Userdata, Val};
 use crate::{LuaError, LuaResult};
 
-// GrayItem: typed gray-list entry
-
 /// A GC-managed object that needs traversal (has internal references).
 ///
 /// Only tables, closures, and threads have complex internal structure
@@ -48,8 +46,6 @@ pub enum PropagateResult {
     Empty,
 }
 
-// GcPhase: incremental GC state machine
-
 /// Phase of the incremental GC cycle.
 ///
 /// The collector advances through these phases in order:
@@ -73,8 +69,6 @@ pub enum GcPhase {
     /// Running `__gc` metamethods on dead userdata.
     Finalize,
 }
-
-// SweepCursor: tracks incremental sweep position
 
 /// Tracks position within the incremental sweep phase.
 ///
@@ -139,8 +133,6 @@ pub const EST_USERDATA_SIZE: usize = 48;
 /// Estimated size of a thread object (bytes).
 pub const EST_THREAD_SIZE: usize = 256;
 
-// GcState: collection pacing fields (stored in Gc)
-
 /// GC pacing and collection state.
 pub struct GcState {
     /// Objects marked but not yet traversed.
@@ -187,6 +179,24 @@ pub struct GcState {
     pub max_bytes: usize,
 }
 
+struct SweepBatch {
+    dead: Color,
+    new_white: Color,
+    start: u32,
+}
+
+impl SweepBatch {
+    fn sweep<T>(
+        &self,
+        arena: &mut super::arena::Arena<T>,
+        object_size: usize,
+    ) -> (usize, u32, bool) {
+        let (freed, next, done) =
+            arena.sweep_partial(self.dead, self.new_white, self.start, GCSWEEPMAX);
+        (freed as usize * object_size, next, done)
+    }
+}
+
 impl GcState {
     pub fn new() -> Self {
         Self {
@@ -213,6 +223,11 @@ impl GcState {
             alloc_limit: usize::MAX,
             max_bytes: 0,
         }
+    }
+
+    fn track_freed(&mut self, bytes: usize) {
+        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        self.estimate = self.estimate.saturating_sub(bytes);
     }
 
     /// Tracks an allocation: adds `size` to `total_bytes` and updates
@@ -258,8 +273,6 @@ fn collect_table_hash_mark_values(
         }
     });
 }
-
-// Gc: marking methods
 
 impl Gc {
     /// Marks a Val if it is a collectable (GC-managed) type.
@@ -410,7 +423,6 @@ impl Gc {
             return;
         }
 
-        // Extract metadata in a single borrow.
         let (metatable, weak_keys, weak_values) = {
             let Some(table) = self.tables.get(r) else {
                 return;
@@ -470,7 +482,6 @@ impl Gc {
         let Some(mt) = self.tables.get(mt_ref) else {
             return (false, false);
         };
-        // Look up "__mode" in the metatable.
         if let Some(mode_str_ref) = self.find_interned_string(b"__mode") {
             let mode_val = mt.get(Val::Str(mode_str_ref), &self.string_arena);
             if let Val::Str(s) = mode_val
@@ -495,7 +506,6 @@ impl Gc {
                 return Some(*r);
             }
         }
-        // Scan the string arena for a match.
         for (r, ls, _) in &self.string_arena {
             if ls.data() == name {
                 return Some(r);
@@ -510,7 +520,6 @@ impl Gc {
     /// - Cloning the ProtoRef (cheap refcount bump) and walking it directly
     /// - Accessing upvalue refs and inline upvals by index
     fn traverse_closure(&mut self, r: GcRef<Closure>) {
-        // Extract what we need with minimal cloning.
         enum ClosureData {
             Lua {
                 env: GcRef<Table>,
@@ -549,7 +558,6 @@ impl Gc {
                 proto,
             } => {
                 self.mark_table(env);
-                // Mark upvalue refs by index.
                 for i in 0..upvalue_count {
                     let uv_ref = self.closures.get(r).and_then(|cl| match cl {
                         Closure::Lua(lc) => lc.upvalues.get(i).copied(),
@@ -566,7 +574,6 @@ impl Gc {
                 if let Some(env) = env {
                     self.mark_table(env);
                 }
-                // Mark inline upvals by index.
                 for i in 0..upvalue_count {
                     let val = self.closures.get(r).and_then(|cl| match cl {
                         Closure::Rust(rc) => rc.upvalues.get(i).copied(),
@@ -602,7 +609,6 @@ impl Gc {
     }
 
     fn trace_thread_roots(&mut self, r: GcRef<LuaThread>) {
-        // Extract scalar metadata in one borrow.
         let (stack_top, open_uv_len, suspended_uv_len, thread_global, hook_func) = {
             if let Some(thread) = self.threads.get(r) {
                 (
@@ -630,7 +636,6 @@ impl Gc {
             }
         }
 
-        // Mark open upvalues by index.
         for i in 0..open_uv_len {
             let uv_ref = self.threads.get(r).map(|t| t.open_upvalues[i]);
             if let Some(uv_ref) = uv_ref {
@@ -638,7 +643,6 @@ impl Gc {
             }
         }
 
-        // Mark suspended upvalues by index.
         for i in 0..suspended_uv_len {
             let uv_ref = self.threads.get(r).map(|t| t.suspended_upvals[i].0);
             if let Some(uv_ref) = uv_ref {
@@ -771,7 +775,6 @@ impl Gc {
             }
         }
 
-        // Propagate anything new.
         self.propagate_all();
 
         // Separate dead userdata with __gc metamethods.
@@ -791,13 +794,11 @@ impl Gc {
         // Set estimate: reachable memory minus dead userdata size.
         self.gc_state.estimate = self.gc_state.total_bytes.saturating_sub(ud_size);
 
-        // Prepare sweep cursor: start with string arena.
         self.gc_state.sweep_cursor = SweepCursor {
             arena_index: 0,
             slot_position: 0,
         };
 
-        // Transition to SweepString phase.
         self.gc_state.phase = GcPhase::SweepString;
     }
 
@@ -826,7 +827,6 @@ impl Gc {
             if ud.finalized() {
                 continue; // already finalized
             }
-            // Check for __gc metamethod.
             if let Some(mt_ref) = ud.metatable()
                 && self.has_gc_metamethod(mt_ref)
             {
@@ -943,43 +943,28 @@ impl Gc {
 
         // Second pass: clear dead non-string entries.
         for table_ref in weak_refs {
-            let (weak_keys, weak_values) = {
-                if let Some(table) = self.tables.get(table_ref) {
-                    self.check_weak_mode(table.metatable())
-                } else {
-                    continue;
-                }
+            let Some(table) = self.tables.get(table_ref) else {
+                continue;
             };
-
+            let (weak_keys, weak_values) = self.check_weak_mode(table.metatable());
             if !weak_keys && !weak_values {
                 continue;
             }
-
-            let dead_array_indices: Vec<usize> = if weak_values {
-                if let Some(table) = self.tables.get(table_ref) {
-                    table
-                        .array_slice()
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, val)| self.is_dead_collectable(**val, other_white, false))
-                        .map(|(i, _)| i)
-                        .collect()
-                } else {
-                    continue;
-                }
+            let dead_array_indices: Vec<_> = if weak_values {
+                table
+                    .array_slice()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, val)| self.is_dead_collectable(**val, other_white, false))
+                    .map(|(i, _)| i)
+                    .collect()
             } else {
                 Vec::new()
             };
-
-            let dead_hash_indices: Vec<usize> = {
-                if let Some(table) = self.tables.get(table_ref) {
-                    table.find_dead_hash_entries(weak_keys, weak_values, |val, is_key| {
-                        self.is_dead_collectable(val, other_white, is_key)
-                    })
-                } else {
-                    continue;
-                }
-            };
+            let dead_hash_indices =
+                table.find_dead_hash_entries(weak_keys, weak_values, |val, is_key| {
+                    self.is_dead_collectable(val, other_white, is_key)
+                });
 
             if let Some(table) = self.tables.get_mut(table_ref) {
                 for idx in &dead_array_indices {
@@ -1028,15 +1013,13 @@ impl Gc {
         let new_white = self.current_white;
         let start = self.gc_state.sweep_cursor.slot_position;
 
-        let (freed, next_pos, is_done) = self
-            .string_arena
-            .sweep_partial(dead, new_white, start, GCSWEEPMAX);
-
-        let freed_bytes = freed as usize * EST_STRING_SIZE;
-        // PUC-Rio decrements totalbytes inside freeobj(); we must do the same
-        // so that threshold/debt calculations in the step loop are correct.
-        self.gc_state.total_bytes = self.gc_state.total_bytes.saturating_sub(freed_bytes);
-        self.gc_state.estimate = self.gc_state.estimate.saturating_sub(freed_bytes);
+        let batch = SweepBatch {
+            dead,
+            new_white,
+            start,
+        };
+        let (freed_bytes, next_pos, is_done) = batch.sweep(&mut self.string_arena, EST_STRING_SIZE);
+        self.gc_state.track_freed(freed_bytes);
 
         if is_done {
             // Done sweeping strings. Clean up intern table and move to Sweep phase.
@@ -1064,52 +1047,25 @@ impl Gc {
         let arena_idx = self.gc_state.sweep_cursor.arena_index;
         let start = self.gc_state.sweep_cursor.slot_position;
 
-        let (freed, est_size, next_pos, is_arena_done) = match arena_idx {
-            0 => {
-                let (f, np, done) = self
-                    .tables
-                    .sweep_partial(dead, new_white, start, GCSWEEPMAX);
-                (f, EST_TABLE_SIZE, np, done)
-            }
-            1 => {
-                let (f, np, done) = self
-                    .closures
-                    .sweep_partial(dead, new_white, start, GCSWEEPMAX);
-                (f, EST_CLOSURE_SIZE, np, done)
-            }
-            2 => {
-                let (f, np, done) = self
-                    .upvalues
-                    .sweep_partial(dead, new_white, start, GCSWEEPMAX);
-                (f, EST_UPVALUE_SIZE, np, done)
-            }
-            3 => {
-                let (f, np, done) = self
-                    .userdata
-                    .sweep_partial(dead, new_white, start, GCSWEEPMAX);
-                (f, EST_USERDATA_SIZE, np, done)
-            }
-            _ => {
-                // Arena 4 = threads (last one)
-                let (f, np, done) = self
-                    .threads
-                    .sweep_partial(dead, new_white, start, GCSWEEPMAX);
-                (f, EST_THREAD_SIZE, np, done)
-            }
+        let batch = SweepBatch {
+            dead,
+            new_white,
+            start,
         };
-
-        let freed_bytes = freed as usize * est_size;
-        // PUC-Rio decrements totalbytes inside freeobj(); we must do the same
-        // so that threshold/debt calculations in the step loop are correct.
-        self.gc_state.total_bytes = self.gc_state.total_bytes.saturating_sub(freed_bytes);
-        self.gc_state.estimate = self.gc_state.estimate.saturating_sub(freed_bytes);
+        let (freed_bytes, next_pos, is_arena_done) = match arena_idx {
+            0 => batch.sweep(&mut self.tables, EST_TABLE_SIZE),
+            1 => batch.sweep(&mut self.closures, EST_CLOSURE_SIZE),
+            2 => batch.sweep(&mut self.upvalues, EST_UPVALUE_SIZE),
+            3 => batch.sweep(&mut self.userdata, EST_USERDATA_SIZE),
+            _ => batch.sweep(&mut self.threads, EST_THREAD_SIZE),
+        };
+        self.gc_state.track_freed(freed_bytes);
 
         if is_arena_done {
             if arena_idx >= 4 {
                 // All arenas swept. Transition to Finalize.
                 self.gc_state.phase = GcPhase::Finalize;
             } else {
-                // Move to next arena.
                 self.gc_state.sweep_cursor.arena_index = arena_idx + 1;
                 self.gc_state.sweep_cursor.slot_position = 0;
             }
@@ -1207,8 +1163,6 @@ impl Gc {
     }
 }
 
-// LuaState: incremental GC control
-
 impl LuaState {
     /// Performs one incremental GC step, returning the work cost.
     ///
@@ -1236,7 +1190,6 @@ impl LuaState {
     fn gc_singlestep_inner(&mut self) -> LuaResult<usize> {
         let result = match self.gc.gc_state.phase {
             GcPhase::Pause => {
-                // Start a new collection cycle.
                 self.gc.gc_state.gray.clear();
                 self.gc.gc_state.grayagain.clear();
                 self.gc.gc_state.weak_tables.clear();
@@ -1260,7 +1213,6 @@ impl LuaState {
                         self.gc.mark_gc_roots();
                         self.mark_cached_state_strings();
                         self.gc.atomic();
-                        // atomic() sets phase to SweepString.
                         0
                     }
                 }
@@ -1377,7 +1329,6 @@ impl LuaState {
         self.mark_roots();
         self.gc.gc_state.phase = GcPhase::Propagate;
 
-        // Drive the state machine to completion.
         while self.gc.gc_state.phase != GcPhase::Pause {
             self.gc_singlestep_inner()?;
         }
@@ -1400,7 +1351,6 @@ impl LuaState {
             return Ok(false);
         };
 
-        // Find the __gc metamethod.
         let gc_fn = {
             let mt_ref = self
                 .gc
@@ -1502,7 +1452,6 @@ impl LuaState {
     }
 
     pub fn gc_step_auto(&mut self) -> LuaResult<()> {
-        // Accumulate debt.
         self.gc.gc_state.gc_debt +=
             self.gc.gc_state.total_bytes as i64 - self.gc.gc_state.gc_threshold as i64;
 

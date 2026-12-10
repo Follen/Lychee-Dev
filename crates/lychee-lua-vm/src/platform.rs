@@ -1,31 +1,45 @@
-//! Centralized platform abstraction layer.
-//!
-//! Libc FFI bindings that cannot be replaced live here so that consumer
-//! modules (`io.rs`, `os.rs`, `execute.rs`) stay platform-agnostic.
-//! Platform differences are hidden behind safe wrapper functions with
-//! `#[cfg(target_os)]` dispatch.
-//!
-//! Where possible, C functions are replaced with Rust std equivalents:
-//! - `time(NULL)` -> `current_time()` via `SystemTime`
-//! - `errno`/`strerror` -> `std::io::Error::last_os_error()` (in consumers)
-//! - `mkstemp`/`tmpnam` -> `c_tmpname()` via `File::create_new()`
-//! - `isatty` -> `std::io::IsTerminal` (in `rilua.rs` binary)
-//!
-//! On WASM (`target_arch = "wasm32"`), all C FFI is replaced with
-//! pure-Rust stubs. Core VM functions (`strtod`, `localeconv`, `strcoll`)
-//! use ASCII-only equivalents. Stdlib I/O and OS functions return errors.
-//!
-//! Remaining FFI on native targets (locale, broken-down time, FILE*
-//! streams) has no Rust std equivalent and must stay as C bindings.
-//!
-//! Reference: PUC-Rio's `luaconf.h` for the equivalent C approach.
-
-// Opaque C FILE type
+//! Native libc bindings for FILE streams, locale and broken-down time.
+//! On Wasm, core VM functions use ASCII rules and unavailable OS services return errors.
 
 /// Opaque C `FILE` type -- never instantiated, only used as `*mut`.
 pub(crate) enum LibcFile {}
 
-// Portable C functions (identical on all native platforms)
+// Native FILE operations and their Wasm failure values share one signature.
+macro_rules! libc_with_fallback {
+    ($($name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)? => $fallback:expr;)+) => {
+        #[cfg(not(target_arch = "wasm32"))]
+        #[allow(unsafe_code)]
+        unsafe extern "C" {
+            $(pub(crate) fn $name($($arg: $ty),*) $(-> $ret)?;)+
+        }
+        $(
+            #[cfg(target_arch = "wasm32")]
+            #[allow(unsafe_code)]
+            pub(crate) unsafe fn $name($(_: $ty),*) $(-> $ret)? { $fallback }
+        )+
+    };
+}
+
+libc_with_fallback! {
+    fopen(filename: *const u8, mode: *const u8) -> *mut LibcFile => std::ptr::null_mut();
+    fclose(file: *mut LibcFile) -> i32 => -1;
+    fflush(file: *mut LibcFile) -> i32 => -1;
+    fread(ptr: *mut u8, size: usize, nmemb: usize, stream: *mut LibcFile) -> usize => 0;
+    fwrite(ptr: *const u8, size: usize, nmemb: usize, stream: *mut LibcFile) -> usize => 0;
+    fgets(s: *mut u8, n: i32, stream: *mut LibcFile) -> *mut u8 => std::ptr::null_mut();
+    fseek(stream: *mut LibcFile, offset: i64, whence: i32) -> i32 => -1;
+    ftell(stream: *mut LibcFile) -> i64 => -1;
+    ferror(stream: *mut LibcFile) -> i32 => 1;
+    clearerr(stream: *mut LibcFile) => ();
+    getc(stream: *mut LibcFile) -> i32 => -1;
+    ungetc(c: i32, stream: *mut LibcFile) -> i32 => -1;
+    setvbuf(stream: *mut LibcFile, buf: *mut u8, mode: i32, size: usize) -> i32 => -1;
+    tmpfile() -> *mut LibcFile => std::ptr::null_mut();
+    clock() -> ClockT => 0;
+    mktime(tm: *mut Tm) -> TimeT => -1;
+    strftime(s: *mut u8, max: usize, format: *const u8, tm: *const Tm) -> usize => 0;
+    setlocale(category: i32, locale: *const u8) -> *const u8 => std::ptr::null();
+}
 
 // On MSVC, `fprintf`/`fscanf` are inline functions in headers since VS2015.
 // The non-inline definitions live in `legacy_stdio_definitions.lib`.
@@ -35,23 +49,6 @@ pub(crate) enum LibcFile {}
 #[cfg_attr(target_env = "msvc", link(name = "ucrt"))]
 #[cfg_attr(target_env = "msvc", link(name = "legacy_stdio_definitions"))]
 unsafe extern "C" {
-    pub(crate) fn fopen(filename: *const u8, mode: *const u8) -> *mut LibcFile;
-    pub(crate) fn fclose(file: *mut LibcFile) -> i32;
-    pub(crate) fn fflush(file: *mut LibcFile) -> i32;
-    pub(crate) fn fread(ptr: *mut u8, size: usize, nmemb: usize, stream: *mut LibcFile) -> usize;
-    pub(crate) fn fwrite(ptr: *const u8, size: usize, nmemb: usize, stream: *mut LibcFile)
-    -> usize;
-    pub(crate) fn fgets(s: *mut u8, n: i32, stream: *mut LibcFile) -> *mut u8;
-    pub(crate) fn fseek(stream: *mut LibcFile, offset: i64, whence: i32) -> i32;
-    pub(crate) fn ftell(stream: *mut LibcFile) -> i64;
-    pub(crate) fn ferror(stream: *mut LibcFile) -> i32;
-    pub(crate) fn clearerr(stream: *mut LibcFile);
-    #[allow(dead_code)]
-    pub(crate) fn feof(stream: *mut LibcFile) -> i32;
-    pub(crate) fn getc(stream: *mut LibcFile) -> i32;
-    pub(crate) fn ungetc(c: i32, stream: *mut LibcFile) -> i32;
-    pub(crate) fn setvbuf(stream: *mut LibcFile, buf: *mut u8, mode: i32, size: usize) -> i32;
-    pub(crate) fn tmpfile() -> *mut LibcFile;
     pub(crate) fn fscanf(stream: *mut LibcFile, format: *const u8, ...) -> i32;
     pub(crate) fn fprintf(stream: *mut LibcFile, format: *const u8, ...) -> i32;
     pub(crate) fn strlen(s: *const core::ffi::c_char) -> usize;
@@ -60,13 +57,6 @@ unsafe extern "C" {
     pub(crate) fn strtod(nptr: *const u8, endptr: *mut *mut u8) -> f64;
     pub(crate) fn localeconv() -> *const LConv;
     pub(crate) fn strcoll(s1: *const u8, s2: *const u8) -> i32;
-
-    // Time functions (clock, mktime, strftime, setlocale still need FFI;
-    // time(NULL) replaced by current_time() using SystemTime)
-    pub(crate) fn clock() -> ClockT;
-    pub(crate) fn mktime(tm: *mut Tm) -> TimeT;
-    pub(crate) fn strftime(s: *mut u8, max: usize, format: *const u8, tm: *const Tm) -> usize;
-    pub(crate) fn setlocale(category: i32, locale: *const u8) -> *const u8;
 
     // Character classification and case conversion (ctype.h).
     // Used by string.lower, string.upper, and pattern matching.
@@ -93,84 +83,8 @@ unsafe extern "C" {
 /// they replace, so call sites don't need `#[cfg]`-gated `unsafe` blocks.
 #[cfg(target_arch = "wasm32")]
 #[allow(unsafe_code)]
-pub(crate) mod wasm_stubs {
+mod wasm_stubs {
     use super::*;
-
-    // -- FILE* stream operations (all return error / null / 0) --
-
-    pub(crate) unsafe fn fopen(_filename: *const u8, _mode: *const u8) -> *mut LibcFile {
-        std::ptr::null_mut()
-    }
-
-    pub(crate) unsafe fn fclose(_file: *mut LibcFile) -> i32 {
-        -1
-    }
-
-    pub(crate) unsafe fn fflush(_file: *mut LibcFile) -> i32 {
-        -1
-    }
-
-    pub(crate) unsafe fn fread(
-        _ptr: *mut u8,
-        _size: usize,
-        _nmemb: usize,
-        _stream: *mut LibcFile,
-    ) -> usize {
-        0
-    }
-
-    pub(crate) unsafe fn fwrite(
-        _ptr: *const u8,
-        _size: usize,
-        _nmemb: usize,
-        _stream: *mut LibcFile,
-    ) -> usize {
-        0
-    }
-
-    pub(crate) unsafe fn fgets(_s: *mut u8, _n: i32, _stream: *mut LibcFile) -> *mut u8 {
-        std::ptr::null_mut()
-    }
-
-    pub(crate) unsafe fn fseek(_stream: *mut LibcFile, _offset: i64, _whence: i32) -> i32 {
-        -1
-    }
-
-    pub(crate) unsafe fn ftell(_stream: *mut LibcFile) -> i64 {
-        -1
-    }
-
-    pub(crate) unsafe fn ferror(_stream: *mut LibcFile) -> i32 {
-        1
-    }
-
-    pub(crate) unsafe fn clearerr(_stream: *mut LibcFile) {}
-
-    #[allow(dead_code)]
-    pub(crate) unsafe fn feof(_stream: *mut LibcFile) -> i32 {
-        1
-    }
-
-    pub(crate) unsafe fn getc(_stream: *mut LibcFile) -> i32 {
-        -1 // EOF
-    }
-
-    pub(crate) unsafe fn ungetc(_c: i32, _stream: *mut LibcFile) -> i32 {
-        -1 // EOF
-    }
-
-    pub(crate) unsafe fn setvbuf(
-        _stream: *mut LibcFile,
-        _buf: *mut u8,
-        _mode: i32,
-        _size: usize,
-    ) -> i32 {
-        -1
-    }
-
-    pub(crate) unsafe fn tmpfile() -> *mut LibcFile {
-        std::ptr::null_mut()
-    }
 
     pub(crate) unsafe fn strlen(s: *const u8) -> usize {
         if s.is_null() {
@@ -278,97 +192,34 @@ pub(crate) mod wasm_stubs {
         }
     }
 
-    // -- Time / locale (return errors or zero) --
-
-    pub(crate) unsafe fn clock() -> ClockT {
-        0
+    // C promotes its unsigned-char arguments to int. Wasm uses the ASCII locale.
+    macro_rules! ascii_ctype {
+        ($($name:ident => $method:ident;)+) => {
+            $(
+                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                pub(crate) unsafe fn $name(c: i32) -> i32 {
+                    i32::from((c as u8).$method())
+                }
+            )+
+        };
     }
-
-    pub(crate) unsafe fn mktime(_tm: *mut Tm) -> TimeT {
-        -1
-    }
-
-    pub(crate) unsafe fn strftime(
-        _s: *mut u8,
-        _max: usize,
-        _format: *const u8,
-        _tm: *const Tm,
-    ) -> usize {
-        0
-    }
-
-    pub(crate) unsafe fn setlocale(_category: i32, _locale: *const u8) -> *const u8 {
-        std::ptr::null()
-    }
-
-    // -- Character classification (ASCII-only on WASM) --
-    // The C ctype functions take an `int` (unsigned char promoted).
-    // We truncate to u8 and use Rust's ASCII methods.
-
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    pub(crate) unsafe fn isalpha(c: i32) -> i32 {
-        i32::from((c as u8).is_ascii_alphabetic())
-    }
-
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    pub(crate) unsafe fn iscntrl(c: i32) -> i32 {
-        i32::from((c as u8).is_ascii_control())
-    }
-
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    pub(crate) unsafe fn isdigit(c: i32) -> i32 {
-        i32::from((c as u8).is_ascii_digit())
-    }
-
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    pub(crate) unsafe fn islower(c: i32) -> i32 {
-        i32::from((c as u8).is_ascii_lowercase())
-    }
-
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    pub(crate) unsafe fn ispunct(c: i32) -> i32 {
-        i32::from((c as u8).is_ascii_punctuation())
-    }
-
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    pub(crate) unsafe fn isspace(c: i32) -> i32 {
-        i32::from((c as u8).is_ascii_whitespace())
-    }
-
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    pub(crate) unsafe fn isupper(c: i32) -> i32 {
-        i32::from((c as u8).is_ascii_uppercase())
-    }
-
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    pub(crate) unsafe fn isalnum(c: i32) -> i32 {
-        i32::from((c as u8).is_ascii_alphanumeric())
-    }
-
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    pub(crate) unsafe fn isxdigit(c: i32) -> i32 {
-        i32::from((c as u8).is_ascii_hexdigit())
-    }
-
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    pub(crate) unsafe fn tolower(c: i32) -> i32 {
-        i32::from((c as u8).to_ascii_lowercase())
-    }
-
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    pub(crate) unsafe fn toupper(c: i32) -> i32 {
-        i32::from((c as u8).to_ascii_uppercase())
+    ascii_ctype! {
+        isalpha => is_ascii_alphabetic;
+        iscntrl => is_ascii_control;
+        isdigit => is_ascii_digit;
+        islower => is_ascii_lowercase;
+        ispunct => is_ascii_punctuation;
+        isspace => is_ascii_whitespace;
+        isupper => is_ascii_uppercase;
+        isalnum => is_ascii_alphanumeric;
+        isxdigit => is_ascii_hexdigit;
+        tolower => to_ascii_lowercase;
+        toupper => to_ascii_uppercase;
     }
 }
 
-// Re-export WASM stubs as if they were the extern functions.
 #[cfg(target_arch = "wasm32")]
-pub(crate) use wasm_stubs::{
-    clearerr, clock, fclose, ferror, fflush, fgets, fopen, fread, fseek, ftell, fwrite, getc,
-    isalnum, isalpha, iscntrl, isdigit, islower, ispunct, isspace, isupper, isxdigit, localeconv,
-    mktime, setlocale, setvbuf, strcoll, strftime, strlen, strtod, tmpfile, tolower, toupper,
-    ungetc,
-};
+pub(crate) use wasm_stubs::*;
 
 // fprintf/fscanf wrappers for number I/O
 //
@@ -552,65 +403,29 @@ unsafe extern "C" {
     fn __acrt_iob_func(index: u32) -> *mut LibcFile;
 }
 
-/// Returns a pointer to C `stdin`.
-#[allow(unsafe_code)]
-pub(crate) fn c_stdin() -> *mut LibcFile {
-    #[cfg(target_arch = "wasm32")]
-    {
-        std::ptr::null_mut()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    unsafe {
-        #[cfg(not(target_os = "windows"))]
-        {
-            stdin
+macro_rules! standard_stream {
+    ($name:ident, $posix:ident, $index:literal) => {
+        #[allow(unsafe_code)]
+        pub(crate) fn $name() -> *mut LibcFile {
+            #[cfg(target_arch = "wasm32")]
+            {
+                std::ptr::null_mut()
+            }
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
+            unsafe {
+                $posix
+            }
+            #[cfg(target_os = "windows")]
+            unsafe {
+                __acrt_iob_func($index)
+            }
         }
-        #[cfg(target_os = "windows")]
-        {
-            __acrt_iob_func(0)
-        }
-    }
+    };
 }
 
-/// Returns a pointer to C `stdout`.
-#[allow(unsafe_code)]
-pub(crate) fn c_stdout() -> *mut LibcFile {
-    #[cfg(target_arch = "wasm32")]
-    {
-        std::ptr::null_mut()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    unsafe {
-        #[cfg(not(target_os = "windows"))]
-        {
-            stdout
-        }
-        #[cfg(target_os = "windows")]
-        {
-            __acrt_iob_func(1)
-        }
-    }
-}
-
-/// Returns a pointer to C `stderr`.
-#[allow(unsafe_code)]
-pub(crate) fn c_stderr() -> *mut LibcFile {
-    #[cfg(target_arch = "wasm32")]
-    {
-        std::ptr::null_mut()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    unsafe {
-        #[cfg(not(target_os = "windows"))]
-        {
-            stderr
-        }
-        #[cfg(target_os = "windows")]
-        {
-            __acrt_iob_func(2)
-        }
-    }
-}
+standard_stream!(c_stdin, stdin, 0);
+standard_stream!(c_stdout, stdout, 1);
+standard_stream!(c_stderr, stderr, 2);
 
 // popen / pclose
 

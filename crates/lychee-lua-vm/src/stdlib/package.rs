@@ -86,8 +86,6 @@ fn get_package_table(state: &LuaState) -> LuaResult<GcRef<Table>> {
     }
 }
 
-// Table field helpers
-
 /// Gets a named field from a GC table.
 ///
 /// Uses `intern_string` to look up the key (idempotent if already interned).
@@ -112,8 +110,6 @@ fn set_field(state: &mut LuaState, table_ref: GcRef<Table>, key: &str, val: Val)
     table.raw_set(Val::Str(key_ref), val, &state.gc.string_arena)?;
     Ok(())
 }
-
-// find_or_create_table (luaL_findtable equivalent)
 
 /// Walks a dot-separated path through nested tables starting from `root`,
 /// creating intermediate tables as needed. Returns the final table ref.
@@ -145,7 +141,6 @@ fn find_or_create_table(
                 current = t;
             }
             Val::Nil => {
-                // Create a new intermediate table.
                 let new_table = state.gc.alloc_table(Table::new());
                 let table = state
                     .gc
@@ -165,8 +160,6 @@ fn find_or_create_table(
 
     Ok(current)
 }
-
-// Path searching
 
 /// Reads an environment variable, applies `;;` -> default expansion,
 /// and stores the result in `package[field]`.
@@ -212,7 +205,6 @@ fn set_path(
 ///
 /// Matches PUC-Rio's `findfile`/`pushnexttemplate` from `loadlib.c`.
 fn search_path(path: &str, name: &str) -> (Option<String>, String) {
-    // Replace dots with directory separators in the module name.
     let name = name.replace('.', LUA_DIRSEP);
     let mut errors = String::new();
 
@@ -240,8 +232,6 @@ fn search_path(path: &str, name: &str) -> (Option<String>, String) {
     (None, errors)
 }
 
-// Loaders
-
 /// Loader 1: preload loader.
 ///
 /// Looks up `package.preload[name]`. If found, pushes the function.
@@ -252,7 +242,6 @@ fn loader_preload(state: &mut LuaState) -> LuaResult<u32> {
     let name = check_string(state, "loader_preload", 0)?;
     let pkg = get_package_table(state)?;
 
-    // Get package.preload table.
     let preload_val = get_field(state, pkg, "preload");
     let Val::Table(preload) = preload_val else {
         return Err(crate::runtime_error(
@@ -260,7 +249,6 @@ fn loader_preload(state: &mut LuaState) -> LuaResult<u32> {
         ));
     };
 
-    // Look up preload[name].
     let key_ref = state.gc.intern_string(name.as_bytes());
     let val = {
         let table = state
@@ -282,6 +270,26 @@ fn loader_preload(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
+fn search_package_path(
+    state: &mut LuaState,
+    field: &str,
+    name: &str,
+) -> LuaResult<(Option<String>, String)> {
+    let pkg = get_package_table(state)?;
+    let Val::Str(key) = get_field(state, pkg, field) else {
+        return Err(crate::runtime_error(format!(
+            "'package.{field}' must be a string"
+        )));
+    };
+    let path = state
+        .gc
+        .string_arena
+        .get(key)
+        .map(|s| String::from_utf8_lossy(s.data()))
+        .unwrap_or_default();
+    Ok(search_path(&path, name))
+}
+
 /// Loader 2: Lua file loader.
 ///
 /// Searches `package.path` for a Lua file, compiles and returns it.
@@ -289,28 +297,8 @@ fn loader_preload(state: &mut LuaState) -> LuaResult<u32> {
 /// Matches PUC-Rio's `loader_Lua` from `loadlib.c`.
 fn loader_lua(state: &mut LuaState) -> LuaResult<u32> {
     let name = check_string(state, "loader_lua", 0)?;
-    let pkg = get_package_table(state)?;
-
-    // Get package.path.
-    let path_val = get_field(state, pkg, "path");
-    let path = match path_val {
-        Val::Str(r) => state
-            .gc
-            .string_arena
-            .get(r)
-            .map(|s| String::from_utf8_lossy(s.data()).to_string())
-            .unwrap_or_default(),
-        _ => {
-            return Err(crate::runtime_error(
-                "'package.path' must be a string".to_string(),
-            ));
-        }
-    };
-
-    let (found, errors) = search_path(&path, &name);
-
+    let (found, errors) = search_package_path(state, "path", &name)?;
     let Some(filename) = found else {
-        // Not found: push error string.
         let msg = state.gc.intern_string(errors.as_bytes());
         state.push(Val::Str(msg));
         return Ok(1);
@@ -331,8 +319,7 @@ fn loader_lua(state: &mut LuaState) -> LuaResult<u32> {
         Ok(proto) => {
             let lua_cl = crate::prepared_closure(state, proto);
             let closure_ref = state.gc.alloc_closure(Closure::Lua(lua_cl));
-            state.push(Val::Function(closure_ref));
-            Ok(1)
+            state.push_result(Val::Function(closure_ref))
         }
         Err(e) => Err(crate::runtime_error(format!(
             "error loading module '{name}' from file '{filename}':\n\t{e}"
@@ -345,33 +332,14 @@ fn loader_lua(state: &mut LuaState) -> LuaResult<u32> {
 /// Reference: `loader_C` in `loadlib.c`.
 fn loader_c(state: &mut LuaState) -> LuaResult<u32> {
     let name = check_string(state, "loader_c", 0)?;
-    let pkg = get_package_table(state)?;
-
-    let cpath_val = get_field(state, pkg, "cpath");
-    let cpath = match cpath_val {
-        Val::Str(r) => state
-            .gc
-            .string_arena
-            .get(r)
-            .map(|s| String::from_utf8_lossy(s.data()).to_string())
-            .unwrap_or_default(),
-        _ => {
-            return Err(crate::runtime_error(
-                "'package.cpath' must be a string".to_string(),
-            ));
-        }
-    };
-
-    let (found, errors) = search_path(&cpath, &name);
-    if found.is_some() {
-        let msg = format!("\n\tnative modules not enabled (cannot load '{name}')");
-        let msg_ref = state.gc.intern_string(msg.as_bytes());
-        state.push(Val::Str(msg_ref));
+    let (found, errors) = search_package_path(state, "cpath", &name)?;
+    let message = if found.is_some() {
+        format!("\n\tnative modules not enabled (cannot load '{name}')")
     } else {
-        let msg = state.gc.intern_string(errors.as_bytes());
-        state.push(Val::Str(msg));
-    }
-    Ok(1)
+        errors
+    };
+    let message = state.gc.intern_string(message.as_bytes());
+    state.push_result(Val::Str(message))
 }
 
 /// Search for the root library of a dotted module name and report lookup failures.
@@ -383,35 +351,15 @@ fn loader_croot(state: &mut LuaState) -> LuaResult<u32> {
     };
     let root = &name[..dot_pos];
 
-    let pkg = get_package_table(state)?;
-    let cpath_val = get_field(state, pkg, "cpath");
-    let cpath = match cpath_val {
-        Val::Str(r) => state
-            .gc
-            .string_arena
-            .get(r)
-            .map(|s| String::from_utf8_lossy(s.data()).to_string())
-            .unwrap_or_default(),
-        _ => {
-            return Err(crate::runtime_error(
-                "'package.cpath' must be a string".to_string(),
-            ));
-        }
-    };
-
-    let (found, errors) = search_path(&cpath, root);
-    if found.is_some() {
-        let msg = format!("\n\tno module '{name}' in native root file");
-        let msg_ref = state.gc.intern_string(msg.as_bytes());
-        state.push(Val::Str(msg_ref));
+    let (found, errors) = search_package_path(state, "cpath", root)?;
+    let message = if found.is_some() {
+        format!("\n\tno module '{name}' in native root file")
     } else {
-        let msg = state.gc.intern_string(errors.as_bytes());
-        state.push(Val::Str(msg));
-    }
-    Ok(1)
+        errors
+    };
+    let message = state.gc.intern_string(message.as_bytes());
+    state.push_result(Val::Str(message))
 }
-
-// require
 
 /// Implements Lua's `require(modname)`.
 ///
@@ -422,7 +370,6 @@ pub fn ll_require(state: &mut LuaState) -> LuaResult<u32> {
     let name = check_string(state, "require", 0)?;
     let pkg = get_package_table(state)?;
 
-    // 1. Get package.loaded table.
     let loaded_val = get_field(state, pkg, "loaded");
     let Val::Table(loaded) = loaded_val else {
         return Err(crate::runtime_error(
@@ -430,7 +377,6 @@ pub fn ll_require(state: &mut LuaState) -> LuaResult<u32> {
         ));
     };
 
-    // 2. Check if already loaded.
     let name_key = state.gc.intern_string(name.as_bytes());
     let cached = {
         let loaded_t = state
@@ -452,7 +398,6 @@ pub fn ll_require(state: &mut LuaState) -> LuaResult<u32> {
         return Ok(1);
     }
 
-    // 3. Get loaders table.
     let loaders_val = get_field(state, pkg, "loaders");
     let Val::Table(loaders) = loaders_val else {
         return Err(crate::runtime_error(
@@ -475,7 +420,6 @@ pub fn ll_require(state: &mut LuaState) -> LuaResult<u32> {
         )?;
     }
 
-    // 5. Iterate loaders.
     let mut error_msg = String::new();
     let found_loader;
     let mut i = 1;
@@ -505,7 +449,6 @@ pub fn ll_require(state: &mut LuaState) -> LuaResult<u32> {
             )));
         }
 
-        // Call the loader with the module name.
         let call_base = state.top;
         state.ensure_stack(call_base + 3);
         state.stack_set(call_base, loader_val);
@@ -521,18 +464,16 @@ pub fn ll_require(state: &mut LuaState) -> LuaResult<u32> {
         if let Val::Function(_) = result {
             found_loader = result;
             break;
-        } else if let Val::Str(r) = result {
-            // Accumulate error message.
-            if let Some(s) = state.gc.string_arena.get(r) {
-                error_msg.push_str(&String::from_utf8_lossy(s.data()));
-            }
+        } else if let Val::Str(r) = result
+            && let Some(s) = state.gc.string_arena.get(r)
+        {
+            error_msg.push_str(&String::from_utf8_lossy(s.data()));
         }
         // Otherwise skip (PUC-Rio: lua_pop(L, 1)).
 
         i += 1;
     }
 
-    // 6. Call the found loader with the module name.
     let call_base = state.top;
     state.ensure_stack(call_base + 3);
     state.stack_set(call_base, found_loader);
@@ -583,8 +524,6 @@ pub fn ll_require(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// module
-
 /// Implements Lua's `module(name, ...)`.
 ///
 /// Creates/finds a table for the module, initializes `_M`, `_NAME`, `_PACKAGE`
@@ -599,7 +538,6 @@ pub fn ll_module(state: &mut LuaState) -> LuaResult<u32> {
     let name = check_string(state, "module", 0)?;
     let pkg = get_package_table(state)?;
 
-    // Get package.loaded table.
     let loaded_val = get_field(state, pkg, "loaded");
     let Val::Table(loaded) = loaded_val else {
         return Err(crate::runtime_error(
@@ -607,7 +545,6 @@ pub fn ll_module(state: &mut LuaState) -> LuaResult<u32> {
         ));
     };
 
-    // Check if module is already in package.loaded.
     let name_key = state.gc.intern_string(name.as_bytes());
     let existing = {
         let loaded_t = state
@@ -621,9 +558,7 @@ pub fn ll_module(state: &mut LuaState) -> LuaResult<u32> {
     let module_table = if let Val::Table(t) = existing {
         t
     } else {
-        // Create the module table in the global namespace.
         let t = find_or_create_table(state, state.global, &name)?;
-        // Store in package.loaded.
         let name_key = state.gc.intern_string(name.as_bytes());
         let loaded_t = state
             .gc
@@ -694,8 +629,6 @@ pub fn ll_module(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-// package.seeall
-
 /// Implements `package.seeall(module)`.
 ///
 /// Sets `module`'s metatable `__index` to `_G`, so global lookups work
@@ -711,7 +644,6 @@ pub fn ll_seeall(state: &mut LuaState) -> LuaResult<u32> {
         return Err(bad_argument("package.seeall", 1, "table expected"));
     };
 
-    // Get or create metatable for the module table.
     let mt = {
         let t = state
             .gc
@@ -734,7 +666,6 @@ pub fn ll_seeall(state: &mut LuaState) -> LuaResult<u32> {
         mt
     };
 
-    // Set __index = _G.
     let index_key = state.gc.intern_string_static(b"__index");
     let global = state.global;
     let mt_table = state
@@ -750,8 +681,6 @@ pub fn ll_seeall(state: &mut LuaState) -> LuaResult<u32> {
 
     Ok(0)
 }
-
-// package.loadlib
 
 /// Implements `package.loadlib(path, init)`.
 ///
@@ -859,7 +788,6 @@ pub fn open_package_lib(state: &mut LuaState) -> LuaResult<()> {
 
     set_field(state, pkg_table, "loaders", Val::Table(loaders_table))?;
 
-    // Set paths.
     set_path(state, pkg_table, "path", "LUA_PATH", LUA_PATH_DEFAULT)?;
     set_path(state, pkg_table, "cpath", "LUA_CPATH", LUA_CPATH_DEFAULT)?;
 
@@ -872,7 +800,6 @@ pub fn open_package_lib(state: &mut LuaState) -> LuaResult<()> {
     // Create package.loaded table and store in registry as "_LOADED".
     let loaded_table = state.gc.alloc_table(Table::new());
     set_field(state, pkg_table, "loaded", Val::Table(loaded_table))?;
-    // Also put in registry.
     {
         let key_ref = state.gc.intern_string_static(LOADED_KEY.as_bytes());
         let registry = state.registry;
@@ -888,7 +815,6 @@ pub fn open_package_lib(state: &mut LuaState) -> LuaResult<()> {
         )?;
     }
 
-    // Create package.preload table.
     let preload_table = state.gc.alloc_table(Table::new());
     set_field(state, pkg_table, "preload", Val::Table(preload_table))?;
 
@@ -896,7 +822,6 @@ pub fn open_package_lib(state: &mut LuaState) -> LuaResult<()> {
     register_global_fn_with_upvalues(state, "require", ll_require, vec![pkg_val])?;
     register_global_fn_with_upvalues(state, "module", ll_module, vec![pkg_val])?;
 
-    // Register package as global.
     super::register_global_val(state, "package", pkg_val)?;
 
     // Pre-populate package.loaded with already-opened libraries.

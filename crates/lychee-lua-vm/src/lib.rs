@@ -546,6 +546,41 @@ fn populate_slot_debug_name(state: &LuaState, proto: &mut Proto, slot_idx: usize
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::{LuaApi, LuaState, Val};
+
+    pub(crate) fn string_val(state: &mut LuaState, value: &str) -> Val {
+        Val::Str(state.gc.intern_string(value.as_bytes()))
+    }
+
+    pub(crate) fn decode_bytes(lua: &impl LuaApi, value: Val) -> &[u8] {
+        let Val::Str(key) = value else {
+            panic!("expected string, got {value:?}")
+        };
+        lua.state()
+            .gc
+            .string_arena
+            .get(key)
+            .expect("missing string ref")
+            .data()
+    }
+
+    pub(crate) fn decode_string(lua: &impl LuaApi, value: Val) -> String {
+        String::from_utf8_lossy(decode_bytes(lua, value)).into_owned()
+    }
+
+    pub(crate) fn set_args(state: &mut LuaState, args: &[Val]) {
+        state.base = 0;
+        state.call_stack[state.ci].base = 0;
+        state.top = 0;
+        state.ensure_stack(args.len());
+        for &arg in args {
+            state.push(arg);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

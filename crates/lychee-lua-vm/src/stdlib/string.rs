@@ -2,29 +2,11 @@
 //!
 //! Reference: `lstrlib.c` in PUC-Rio Lua 5.1.1.
 
-use super::{arg, bad_argument, check_args, nargs};
+use super::{arg, bad_argument, check_args, check_string, nargs};
 use crate::error::{LuaError, LuaResult};
 use crate::table_security::{BOOLEAN_TEST, checked_truthiness, is_secret_value};
 use crate::vm::state::LuaState;
 use crate::vm::value::{Userdata, Val};
-
-/// Extracts a string argument as bytes. Returns the byte slice data as a Vec.
-fn check_string(state: &LuaState, name: &str, n: usize) -> LuaResult<Vec<u8>> {
-    let val = arg(state, n);
-    match val {
-        Val::Str(r) => state
-            .gc
-            .string_arena
-            .get(r)
-            .map(|s| s.data().to_vec())
-            .ok_or_else(|| bad_argument(name, n + 1, "string expected")),
-        Val::Num(_) => {
-            // Lua coerces numbers to strings for string functions.
-            Ok(format!("{val}").into_bytes())
-        }
-        _ => Err(bad_argument(name, n + 1, "string expected")),
-    }
-}
 
 /// Extracts a numeric argument, coercing strings to numbers.
 /// Matches PUC-Rio's `luaL_checknumber` behavior.
@@ -37,11 +19,12 @@ fn check_number(state: &LuaState, name: &str, n: usize) -> LuaResult<f64> {
                 .gc
                 .string_arena
                 .get(r)
-                .map(|s| s.data().to_vec())
+                .map(|s| s.data())
                 .unwrap_or_default();
-            let text = String::from_utf8_lossy(&data);
-            crate::vm::execute::str_to_number(&data)
-                .ok_or_else(|| bad_argument(name, n + 1, &format!("number expected, got '{text}'")))
+            crate::vm::execute::str_to_number(data).ok_or_else(|| {
+                let text = String::from_utf8_lossy(data);
+                bad_argument(name, n + 1, &format!("number expected, got '{text}'"))
+            })
         }
         _ => Err(bad_argument(name, n + 1, "number expected")),
     }
@@ -69,19 +52,14 @@ fn posrelat(pos: i64, len: usize) -> i64 {
     if pos >= 0 { pos } else { pos + len as i64 + 1 }
 }
 
-// string.len
-
 /// `string.len(s)` -- Returns the length of a string.
 pub fn str_len(state: &mut LuaState) -> LuaResult<u32> {
     check_args("string.len", state, 1)?;
     let s = check_string(state, "string.len", 0)?;
     #[allow(clippy::cast_precision_loss)]
     let len = s.len() as f64;
-    state.push(Val::Num(len));
-    Ok(1)
+    state.push_result(Val::Num(len))
 }
-
-// string.byte
 
 /// `string.byte(s [, i [, j]])` -- Returns byte values of characters.
 pub fn str_byte(state: &mut LuaState) -> LuaResult<u32> {
@@ -109,8 +87,6 @@ pub fn str_byte(state: &mut LuaState) -> LuaResult<u32> {
     Ok(n as u32)
 }
 
-// string.char
-
 /// `string.char(...)` -- Returns a string of characters from byte values.
 pub fn str_char(state: &mut LuaState) -> LuaResult<u32> {
     let n = nargs(state);
@@ -128,11 +104,8 @@ pub fn str_char(state: &mut LuaState) -> LuaResult<u32> {
     }
 
     let r = state.gc.intern_string(&buf);
-    state.push(Val::Str(r));
-    Ok(1)
+    state.push_result(Val::Str(r))
 }
-
-// string.sub
 
 /// `string.sub(s, i [, j])` -- Returns a substring.
 pub fn str_sub(state: &mut LuaState) -> LuaResult<u32> {
@@ -156,8 +129,6 @@ pub fn str_sub(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(1)
 }
-
-// string.rep
 
 /// PUC-Rio 32-bit limit: ~4GB. Use same limit for cross-platform consistency.
 const MAX_STRING_SIZE: usize = (u32::MAX - 2) as usize;
@@ -190,8 +161,6 @@ pub fn str_rep(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// string.reverse
-
 /// `string.reverse(s)` -- Returns the string reversed.
 pub fn str_reverse(state: &mut LuaState) -> LuaResult<u32> {
     check_args("string.reverse", state, 1)?;
@@ -199,11 +168,8 @@ pub fn str_reverse(state: &mut LuaState) -> LuaResult<u32> {
     let mut reversed = s;
     reversed.reverse();
     let r = state.gc.intern_string(&reversed);
-    state.push(Val::Str(r));
-    Ok(1)
+    state.push_result(Val::Str(r))
 }
-
-// string.lower
 
 /// `string.lower(s)` -- Returns the string with all uppercase letters lowered.
 /// Uses libc `tolower` for locale-aware conversion (matching PUC-Rio).
@@ -216,11 +182,8 @@ pub fn str_lower(state: &mut LuaState) -> LuaResult<u32> {
         .map(|&c| unsafe { tolower(i32::from(c)) as u8 })
         .collect();
     let r = state.gc.intern_string(&lowered);
-    state.push(Val::Str(r));
-    Ok(1)
+    state.push_result(Val::Str(r))
 }
-
-// string.upper
 
 /// `string.upper(s)` -- Returns the string with all lowercase letters raised.
 /// Uses libc `toupper` for locale-aware conversion (matching PUC-Rio).
@@ -233,11 +196,8 @@ pub fn str_upper(state: &mut LuaState) -> LuaResult<u32> {
         .map(|&c| unsafe { toupper(i32::from(c)) as u8 })
         .collect();
     let r = state.gc.intern_string(&uppered);
-    state.push(Val::Str(r));
-    Ok(1)
+    state.push_result(Val::Str(r))
 }
-
-// string.format
 
 /// Maximum number of captures for pattern matching.
 const LUA_MAXCAPTURES: usize = 32;
@@ -271,129 +231,36 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
             ));
         }
 
-        // %% escape.
         if fmt[i] == b'%' {
             result.push(b'%');
             i += 1;
             continue;
         }
 
-        // Parse flags.
-        let spec_start = i - 1;
-        while i < fmt.len() && b"-+ #0".contains(&fmt[i]) {
-            i += 1;
-        }
-
-        // Parse width.
-        while i < fmt.len() && fmt[i].is_ascii_digit() {
-            i += 1;
-        }
-
-        // Parse precision.
-        if i < fmt.len() && fmt[i] == b'.' {
-            i += 1;
-            while i < fmt.len() && fmt[i].is_ascii_digit() {
-                i += 1;
-            }
-        }
-
-        if i >= fmt.len() {
-            return Err(bad_argument("string.format", 1, "invalid format string"));
-        }
-
-        let spec_char = fmt[i];
-        let spec = &fmt[spec_start..=i];
-        i += 1;
-
-        match spec_char {
-            b'd' | b'i' => {
-                let val = arg(state, arg_idx);
-                arg_idx += 1;
+        let spec = FormatSpec::parse(&fmt, &mut i)?;
+        let val = arg(state, arg_idx);
+        arg_idx += 1;
+        match spec.conversion {
+            b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'f' | b'e' | b'E' | b'g' | b'G' => {
                 let n = coerce_to_number_err(state, val, "string.format", arg_idx)?;
-                #[allow(clippy::cast_possible_truncation)]
-                let int_val = n as i64;
-                let formatted = format_with_spec(spec, &FormatArg::Int(int_val));
-                result.extend_from_slice(formatted.as_bytes());
-            }
-            b'u' => {
-                let val = arg(state, arg_idx);
-                arg_idx += 1;
-                let n = coerce_to_number_err(state, val, "string.format", arg_idx)?;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let uint_val = n as u64;
-                let formatted = format_with_spec(spec, &FormatArg::Uint(uint_val));
-                result.extend_from_slice(formatted.as_bytes());
-            }
-            b'o' => {
-                let val = arg(state, arg_idx);
-                arg_idx += 1;
-                let n = coerce_to_number_err(state, val, "string.format", arg_idx)?;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let uint_val = n as u64;
-                let formatted = format_with_spec(spec, &FormatArg::Oct(uint_val));
-                result.extend_from_slice(formatted.as_bytes());
-            }
-            b'x' | b'X' => {
-                let val = arg(state, arg_idx);
-                arg_idx += 1;
-                let n = coerce_to_number_err(state, val, "string.format", arg_idx)?;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let uint_val = n as u64;
-                let formatted = if spec_char == b'x' {
-                    format_with_spec(spec, &FormatArg::Hex(uint_val))
-                } else {
-                    format_with_spec(spec, &FormatArg::HexUpper(uint_val))
-                };
-                result.extend_from_slice(formatted.as_bytes());
-            }
-            b'f' | b'e' | b'E' | b'g' | b'G' => {
-                let val = arg(state, arg_idx);
-                arg_idx += 1;
-                let n = coerce_to_number_err(state, val, "string.format", arg_idx)?;
-                let formatted = format_with_spec(spec, &FormatArg::Float(n));
-                result.extend_from_slice(formatted.as_bytes());
+                result.extend_from_slice(spec.number(n).as_bytes());
             }
             b'c' => {
-                let val = arg(state, arg_idx);
-                arg_idx += 1;
                 let n = coerce_to_number_err(state, val, "string.format", arg_idx)?;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let ch = (n as u32 & 0xFF) as u8;
-                result.push(ch);
+                result.push((n as u32 & 0xff) as u8);
             }
             b's' => {
-                let val = arg(state, arg_idx);
-                arg_idx += 1;
                 if append_secret_format_string(state, val, &mut result, arg_idx)? {
                     continue;
                 }
-                // Lua strings are byte arrays, not UTF-8. We must work
-                // with raw bytes to avoid replacing high bytes with the
-                // UTF-8 replacement character (U+FFFD).
-                let s_bytes: Vec<u8> = match val {
-                    Val::Str(r) => state
-                        .gc
-                        .string_arena
-                        .get(r)
-                        .map(|s| s.data().to_vec())
-                        .unwrap_or_default(),
-                    Val::Nil => b"nil".to_vec(),
-                    Val::Bool(b) => {
-                        if b {
-                            b"true".to_vec()
-                        } else {
-                            b"false".to_vec()
-                        }
-                    }
-                    _ => format!("{val}").into_bytes(),
-                };
-                let formatted = format_string_with_spec_bytes(spec, &s_bytes);
-                result.extend_from_slice(&formatted);
+                if let Val::Str(r) = val {
+                    let bytes = state.gc.string_arena.get(r).map_or(&[][..], |s| s.data());
+                    spec.append_string(bytes, &mut result);
+                } else {
+                    spec.append_string(val.to_string().as_bytes(), &mut result);
+                }
             }
             b'q' => {
-                // %q: quoted string (adds quotes and escapes special chars).
-                let val = arg(state, arg_idx);
-                arg_idx += 1;
                 let Val::Str(r) = val else {
                     return Err(bad_argument("string.format", arg_idx, "string expected"));
                 };
@@ -401,10 +268,10 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
                     .gc
                     .string_arena
                     .get(r)
-                    .map(|s| s.data().to_vec())
+                    .map(|s| s.data())
                     .unwrap_or_default();
                 result.push(b'"');
-                for &byte in &s {
+                for &byte in s {
                     match byte {
                         b'\\' => result.extend_from_slice(b"\\\\"),
                         b'"' => result.extend_from_slice(b"\\\""),
@@ -425,7 +292,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
                 return Err(bad_argument(
                     "string.format",
                     1,
-                    &format!("invalid option '%{}'", char::from(spec_char)),
+                    &format!("invalid option '%{}'", char::from(spec.conversion)),
                 ));
             }
         }
@@ -437,8 +304,7 @@ pub fn str_format(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         Val::Str(r)
     };
-    state.push(output);
-    Ok(1)
+    state.push_result(output)
 }
 
 /// Opaque `%s` operation: copy VM-private string bytes without exposing a Lua
@@ -498,112 +364,135 @@ fn coerce_to_number_err(state: &LuaState, val: Val, name: &str, arg_n: usize) ->
     }
 }
 
-/// Format argument types for the spec formatter.
-enum FormatArg {
-    Int(i64),
-    Uint(u64),
-    Oct(u64),
-    Hex(u64),
-    HexUpper(u64),
-    Float(f64),
+struct FormatSpec<'a> {
+    flags: &'a [u8],
+    width: usize,
+    precision: Option<usize>,
+    conversion: u8,
 }
 
-/// Formats a value using a C-style format specifier.
-///
-/// We parse the spec manually to extract flags, width, precision, then
-/// use Rust's formatting to approximate C printf behavior.
-fn format_with_spec(spec: &[u8], arg: &FormatArg) -> String {
-    let spec_str = String::from_utf8_lossy(spec);
-
-    // Parse flags, width, precision from spec like "%-10.3f"
-    let mut flags = String::new();
-    let mut width: Option<usize> = None;
-    let mut precision: Option<usize> = None;
-
-    let chars: Vec<char> = spec_str.chars().collect();
-    let mut idx = 1; // Skip '%'
-
-    // Parse flags.
-    while idx < chars.len() && "-+ #0".contains(chars[idx]) {
-        flags.push(chars[idx]);
-        idx += 1;
-    }
-
-    // Parse width.
-    let width_start = idx;
-    while idx < chars.len() && chars[idx].is_ascii_digit() {
-        idx += 1;
-    }
-    if idx > width_start {
-        width = chars[width_start..idx]
-            .iter()
-            .collect::<String>()
-            .parse()
-            .ok();
-    }
-
-    // Parse precision.
-    if idx < chars.len() && chars[idx] == '.' {
-        idx += 1;
-        let prec_start = idx;
-        while idx < chars.len() && chars[idx].is_ascii_digit() {
-            idx += 1;
+impl<'a> FormatSpec<'a> {
+    fn parse(fmt: &'a [u8], pos: &mut usize) -> LuaResult<Self> {
+        let start = *pos;
+        while fmt.get(*pos).is_some_and(|b| b"-+ #0".contains(b)) {
+            *pos += 1;
         }
-        precision = if idx > prec_start {
-            chars[prec_start..idx]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .ok()
-        } else {
-            Some(0)
-        };
-    }
-
-    let left_align = flags.contains('-');
-    let pad_zero = flags.contains('0') && !left_align;
-    let plus_sign = flags.contains('+');
-    let space_sign = flags.contains(' ');
-    let alt = flags.contains('#');
-    let w = width.unwrap_or(0);
-
-    match *arg {
-        FormatArg::Int(n) => {
-            let sign = if n < 0 {
-                "-"
-            } else if plus_sign {
-                "+"
-            } else if space_sign {
-                " "
+        let flags = &fmt[start..*pos];
+        let width = Self::decimal(fmt, pos).unwrap_or(0);
+        let precision = if fmt.get(*pos) == Some(&b'.') {
+            *pos += 1;
+            if fmt.get(*pos).is_some_and(u8::is_ascii_digit) {
+                Self::decimal(fmt, pos)
             } else {
-                ""
+                Some(0)
+            }
+        } else {
+            None
+        };
+        let conversion = *fmt
+            .get(*pos)
+            .ok_or_else(|| bad_argument("string.format", 1, "invalid format string"))?;
+        *pos += 1;
+        Ok(Self {
+            flags,
+            width,
+            precision,
+            conversion,
+        })
+    }
+
+    fn decimal(fmt: &[u8], pos: &mut usize) -> Option<usize> {
+        let start = *pos;
+        while fmt.get(*pos).is_some_and(u8::is_ascii_digit) {
+            *pos += 1;
+        }
+        std::str::from_utf8(&fmt[start..*pos]).ok()?.parse().ok()
+    }
+
+    fn sign(&self, negative: bool) -> &'static str {
+        if negative {
+            "-"
+        } else if self.flags.contains(&b'+') {
+            "+"
+        } else if self.flags.contains(&b' ') {
+            " "
+        } else {
+            ""
+        }
+    }
+
+    fn number(&self, n: f64) -> String {
+        let alt = self.flags.contains(&b'#');
+        let unsigned = n as u64;
+        let (prefix, digits) = match self.conversion {
+            b'd' | b'i' => {
+                let integer = n as i64;
+                (self.sign(integer < 0), integer.unsigned_abs().to_string())
+            }
+            b'u' => ("", unsigned.to_string()),
+            b'o' => (
+                if alt && unsigned != 0 { "0" } else { "" },
+                format!("{unsigned:o}"),
+            ),
+            b'x' => (if alt { "0x" } else { "" }, format!("{unsigned:x}")),
+            b'X' => (if alt { "0X" } else { "" }, format!("{unsigned:X}")),
+            _ => return self.float(n),
+        };
+        self.pad_number(prefix, &digits, true)
+    }
+
+    fn pad_number(&self, sign: &str, digits: &str, allow_zero: bool) -> String {
+        pad_number(
+            sign,
+            digits,
+            self.width,
+            self.flags.contains(&b'-'),
+            allow_zero && self.flags.contains(&b'0'),
+        )
+    }
+
+    fn float(&self, n: f64) -> String {
+        if !n.is_finite() {
+            let upper = self.conversion.is_ascii_uppercase();
+            let digits = match (n.is_nan(), upper) {
+                (true, true) => "NAN",
+                (true, false) => "nan",
+                (false, true) => "INF",
+                (false, false) => "inf",
             };
-            let abs = n.unsigned_abs();
-            let digits = format!("{abs}");
-            pad_number(sign, &digits, w, left_align, pad_zero)
+            return self.pad_number(self.sign(n.is_sign_negative()), digits, false);
         }
-        FormatArg::Uint(n) => {
-            let digits = format!("{n}");
-            pad_number("", &digits, w, left_align, pad_zero)
+        let prec = self.precision.unwrap_or(6);
+        let formatted = match self.conversion {
+            b'f' => format!("{n:.prec$}"),
+            b'e' => normalize_exponent_sign(&format!("{n:.prec$e}")),
+            b'E' => normalize_exponent_sign(&format!("{n:.prec$E}")),
+            _ => format_g(n, prec.max(1), self.conversion == b'G'),
+        };
+        // The Lua comparison treats negative zero as nonnegative for the optional sign.
+        let sign = if n >= 0.0 { self.sign(false) } else { "" };
+        if sign.is_empty() && formatted.len() >= self.width {
+            return formatted;
         }
-        FormatArg::Oct(n) => {
-            let digits = format!("{n:o}");
-            let prefix = if alt && n != 0 { "0" } else { "" };
-            pad_number(prefix, &digits, w, left_align, pad_zero)
+        if sign.is_empty()
+            && let Some(digits) = formatted.strip_prefix('-')
+        {
+            return self.pad_number("-", digits, true);
         }
-        FormatArg::Hex(n) => {
-            let digits = format!("{n:x}");
-            let prefix = if alt { "0x" } else { "" };
-            pad_number(prefix, &digits, w, left_align, pad_zero)
+        self.pad_number(sign, &formatted, true)
+    }
+
+    fn append_string(&self, bytes: &[u8], out: &mut Vec<u8>) {
+        let len = bytes.len().min(self.precision.unwrap_or(usize::MAX));
+        let padding = self.width.saturating_sub(len);
+        let left_align = self.flags.contains(&b'-');
+        if !left_align {
+            out.resize(out.len() + padding, b' ');
         }
-        FormatArg::HexUpper(n) => {
-            let digits = format!("{n:X}");
-            let prefix = if alt { "0X" } else { "" };
-            pad_number(prefix, &digits, w, left_align, pad_zero)
+        out.extend_from_slice(&bytes[..len]);
+        if left_align {
+            out.resize(out.len() + padding, b' ');
         }
-        FormatArg::Float(n) => format_float(
-            n, &chars, w, precision, left_align, pad_zero, plus_sign, space_sign,
-        ),
     }
 }
 
@@ -631,7 +520,6 @@ fn normalize_exponent_sign(s: &str) -> String {
         let (before, exp_part) = s.split_at(e_pos);
         let e_char = &exp_part[..1];
         let exp_digits = &exp_part[1..];
-        // Separate sign and digits.
         let (sign, digits) = if let Some(rest) = exp_digits.strip_prefix('-') {
             ("-", rest)
         } else if let Some(rest) = exp_digits.strip_prefix('+') {
@@ -650,136 +538,8 @@ fn normalize_exponent_sign(s: &str) -> String {
     }
 }
 
-/// Formats a float value with the given spec.
-///
-/// The parameter count mirrors PUC-Rio's format spec fields: value, spec chars,
-/// width, precision, and four boolean flags. Grouping into a struct would add
-/// indirection without reducing complexity since this is the only call site.
-#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
-fn format_float(
-    n: f64,
-    chars: &[char],
-    width: usize,
-    precision: Option<usize>,
-    left_align: bool,
-    pad_zero: bool,
-    plus_sign: bool,
-    space_sign: bool,
-) -> String {
-    let spec_char = chars[chars.len() - 1];
-    let prec = precision.unwrap_or(6);
-
-    // Handle NaN and infinity specially to match C printf behavior.
-    if n.is_nan() || n.is_infinite() {
-        let upper = matches!(spec_char, 'E' | 'G');
-        let mut formatted = if n.is_nan() {
-            if upper {
-                "nan".to_uppercase()
-            } else {
-                "nan".to_string()
-            }
-        } else if upper {
-            "inf".to_uppercase()
-        } else {
-            "inf".to_string()
-        };
-        // Sign handling.
-        if n.is_sign_negative() {
-            formatted.insert(0, '-');
-        } else if plus_sign {
-            formatted.insert(0, '+');
-        } else if space_sign {
-            formatted.insert(0, ' ');
-        }
-        // Pad to width.
-        if formatted.len() >= width {
-            return formatted;
-        }
-        let padding = width - formatted.len();
-        return if left_align {
-            format!("{formatted}{:padding$}", "")
-        } else {
-            format!("{:>padding$}{formatted}", "")
-        };
-    }
-
-    let mut formatted = match spec_char {
-        'f' => format!("{n:.prec$}"),
-        'e' => normalize_exponent_sign(&format!("{n:.prec$e}")),
-        'E' => normalize_exponent_sign(&format!("{n:.prec$E}")),
-        'g' | 'G' => {
-            // %g: use %e if exponent < -4 or >= precision, else %f.
-            // Remove trailing zeros from fractional part.
-            let effective_prec = if prec == 0 { 1 } else { prec };
-            format_g(n, effective_prec, spec_char == 'G')
-        }
-        _ => format!("{n}"),
-    };
-
-    // Add sign if needed.
-    if n >= 0.0 && !n.is_nan() {
-        if plus_sign {
-            formatted.insert(0, '+');
-        } else if space_sign {
-            formatted.insert(0, ' ');
-        }
-    }
-
-    // Pad to width.
-    if formatted.len() >= width {
-        formatted
-    } else {
-        let padding = width - formatted.len();
-        if left_align {
-            format!("{formatted}{:padding$}", "")
-        } else if pad_zero {
-            // Insert zeros after sign.
-            if formatted.starts_with('-')
-                || formatted.starts_with('+')
-                || formatted.starts_with(' ')
-            {
-                let (sign, rest) = formatted.split_at(1);
-                format!("{sign}{:0>padding$}{rest}", "")
-            } else {
-                format!("{:0>padding$}{formatted}", "")
-            }
-        } else {
-            format!("{:>padding$}{formatted}", "")
-        }
-    }
-}
-
-/// Format a float using %g/%G rules.
+/// Format a finite float using %g/%G rules.
 fn format_g(n: f64, prec: usize, upper: bool) -> String {
-    // Special cases: NaN and infinity are handled by format_float's sign logic,
-    // but we need to handle them here for standalone %g calls.
-    if n.is_nan() {
-        // Match C printf: lowercase, with sign.
-        return if upper {
-            if n.is_sign_negative() {
-                "-NAN".to_string()
-            } else {
-                "NAN".to_string()
-            }
-        } else if n.is_sign_negative() {
-            "-nan".to_string()
-        } else {
-            "nan".to_string()
-        };
-    }
-    if n.is_infinite() {
-        return if upper {
-            if n < 0.0 {
-                "-INF".to_string()
-            } else {
-                "INF".to_string()
-            }
-        } else if n < 0.0 {
-            "-inf".to_string()
-        } else {
-            "inf".to_string()
-        };
-    }
     if n == 0.0 {
         // Preserve negative zero.
         return if n.is_sign_negative() {
@@ -790,11 +550,7 @@ fn format_g(n: f64, prec: usize, upper: bool) -> String {
     }
 
     // Use scientific notation to determine which format to use.
-    let exp = if n == 0.0 {
-        0
-    } else {
-        n.abs().log10().floor() as i32
-    };
+    let exp = n.abs().log10().floor() as i32;
 
     if exp < -4 || exp >= prec as i32 {
         // Use %e format, then strip trailing zeros.
@@ -830,81 +586,12 @@ fn strip_trailing_zeros_fixed(s: &str) -> String {
 /// Strip trailing zeros from a scientific notation number.
 /// Also normalizes the exponent to always include a sign (C printf compat).
 fn strip_trailing_zeros_scientific(s: &str) -> String {
-    // Split at 'e' or 'E'.
     if let Some(e_pos) = s.find(['e', 'E']) {
         let (mantissa, exp_part) = s.split_at(e_pos);
         let trimmed = strip_trailing_zeros_fixed(mantissa);
-        // Recombine with normalized exponent sign.
         normalize_exponent_sign(&format!("{trimmed}{exp_part}"))
     } else {
         s.to_string()
-    }
-}
-
-/// Format a string with width/precision from a `%s` specifier.
-/// Lua strings are byte arrays; we must avoid any UTF-8 conversion so that
-/// raw bytes (like 0xed) pass through unchanged.
-fn format_string_with_spec_bytes(spec: &[u8], s: &[u8]) -> Vec<u8> {
-    let mut idx = 1; // Skip '%'.
-
-    let mut left_align = false;
-    while idx < spec.len() && b"-+ #0".contains(&spec[idx]) {
-        if spec[idx] == b'-' {
-            left_align = true;
-        }
-        idx += 1;
-    }
-
-    let mut width: Option<usize> = None;
-    let width_start = idx;
-    while idx < spec.len() && spec[idx].is_ascii_digit() {
-        idx += 1;
-    }
-    if idx > width_start {
-        width = std::str::from_utf8(&spec[width_start..idx])
-            .ok()
-            .and_then(|s| s.parse().ok());
-    }
-
-    let precision = if idx < spec.len() && spec[idx] == b'.' {
-        idx += 1;
-        let prec_start = idx;
-        while idx < spec.len() && spec[idx].is_ascii_digit() {
-            idx += 1;
-        }
-        if idx > prec_start {
-            std::str::from_utf8(&spec[prec_start..idx])
-                .ok()
-                .and_then(|s| s.parse().ok())
-        } else {
-            Some(0)
-        }
-    } else {
-        None
-    };
-
-    // Apply precision (truncate string at byte level).
-    let truncated = if let Some(prec) = precision {
-        if prec < s.len() { &s[..prec] } else { s }
-    } else {
-        s
-    };
-
-    // Apply width.
-    let w = width.unwrap_or(0);
-    if truncated.len() >= w {
-        truncated.to_vec()
-    } else {
-        let padding = w - truncated.len();
-        let mut out = Vec::with_capacity(w);
-        if left_align {
-            out.extend_from_slice(truncated);
-            out.resize(out.len() + padding, b' ');
-        } else {
-            out.resize(padding, b' ');
-            out.extend_from_slice(truncated);
-        }
-        out
     }
 }
 
@@ -1025,7 +712,6 @@ impl<'a> MatchState<'a> {
             match self.pat[pat_pos] {
                 b'(' => {
                     if pat_pos + 1 < self.pat.len() && self.pat[pat_pos + 1] == b')' {
-                        // Position capture.
                         return self.match_position_capture(src_pos, pat_pos);
                     }
                     return self.match_open_capture(src_pos, pat_pos);
@@ -1034,7 +720,6 @@ impl<'a> MatchState<'a> {
                     return self.match_close_capture(src_pos, pat_pos);
                 }
                 b'$' if pat_pos + 1 >= self.pat.len() => {
-                    // End anchor.
                     return Ok(if src_pos == self.src.len() {
                         Some(src_pos)
                     } else {
@@ -1044,7 +729,6 @@ impl<'a> MatchState<'a> {
                 _ => {}
             }
 
-            // Check for class followed by quantifier.
             let (class_end, quantifier) = self.get_quantifier(pat_pos);
 
             match quantifier {
@@ -1074,7 +758,6 @@ impl<'a> MatchState<'a> {
                     pat_pos = class_end + 1;
                 }
                 Quantifier::None => {
-                    // No quantifier. Single match.
                     if pat_pos < self.pat.len()
                         && self.pat[pat_pos] == b'%'
                         && pat_pos + 1 < self.pat.len()
@@ -1168,7 +851,6 @@ impl<'a> MatchState<'a> {
                 }
             }
             b'[' => {
-                // Bracket class.
                 let (matches, _end) = self.matchbracketclass(ch, pat_pos);
                 matches
             }
@@ -1201,7 +883,6 @@ impl<'a> MatchState<'a> {
                 }
                 pos += 1;
             } else if pos + 2 < ec && self.pat[pos + 1] == b'-' {
-                // Range a-z.
                 if ch >= self.pat[pos] && ch <= self.pat[pos + 2] {
                     matched = true;
                 }
@@ -1248,7 +929,6 @@ impl<'a> MatchState<'a> {
             }
             b'[' => {
                 let mut pos = pat_pos + 1;
-                // Handle ^.
                 if pos < self.pat.len() && self.pat[pos] == b'^' {
                     pos += 1;
                 }
@@ -1320,7 +1000,6 @@ impl<'a> MatchState<'a> {
 
     /// Closes the most recent open capture.
     fn match_close_capture(&mut self, src_pos: usize, pat_pos: usize) -> LuaResult<Option<usize>> {
-        // Find the most recent unfinished capture.
         let cap_idx = self.find_open_capture()?;
         let start = self.captures[cap_idx].start;
         self.captures[cap_idx].len = CaptureLen::Finished(src_pos - start);
@@ -1425,8 +1104,6 @@ impl<'a> MatchState<'a> {
     }
 }
 
-// string.find
-
 /// `string.find(s, pattern [, init [, plain]])` -- Find first match.
 ///
 /// Returns start and end indices (1-based) plus captures, or nil.
@@ -1442,7 +1119,6 @@ pub fn str_find(state: &mut LuaState) -> LuaResult<u32> {
     let plain = checked_truthiness(state, plain_val, BOOLEAN_TEST, None)?;
 
     if plain {
-        // Plain string search.
         if let Some(pos) = find_plain(&s[init..], &pat) {
             let start = init + pos + 1; // 1-based.
             let end = start + pat.len() - 1;
@@ -1453,11 +1129,9 @@ pub fn str_find(state: &mut LuaState) -> LuaResult<u32> {
             }
             Ok(2)
         } else {
-            state.push(Val::Nil);
-            Ok(1)
+            state.push_result(Val::Nil)
         }
     } else {
-        // Pattern search.
         let anchor = !pat.is_empty() && pat[0] == b'^';
         let pat_start = usize::from(anchor);
         let pattern = &pat[pat_start..];
@@ -1471,7 +1145,6 @@ pub fn str_find(state: &mut LuaState) -> LuaResult<u32> {
                     state.push(Val::Num((pos + 1) as f64));
                     state.push(Val::Num(end_pos as f64));
                 }
-                // Push captures.
                 let n_caps = push_captures(state, &ms, &s)?;
                 return Ok(2 + n_caps);
             }
@@ -1480,8 +1153,7 @@ pub fn str_find(state: &mut LuaState) -> LuaResult<u32> {
                 break;
             }
         }
-        state.push(Val::Nil);
-        Ok(1)
+        state.push_result(Val::Nil)
     }
 }
 
@@ -1519,8 +1191,6 @@ fn push_captures(state: &mut LuaState, ms: &MatchState<'_>, src: &[u8]) -> LuaRe
     Ok(n as u32)
 }
 
-// string.match
-
 /// `string.match(s, pattern [, init])` -- Extract captures from first match.
 pub fn str_match(state: &mut LuaState) -> LuaResult<u32> {
     check_args("string.match", state, 2)?;
@@ -1552,11 +1222,8 @@ pub fn str_match(state: &mut LuaState) -> LuaResult<u32> {
             break;
         }
     }
-    state.push(Val::Nil);
-    Ok(1)
+    state.push_result(Val::Nil)
 }
-
-// string.gmatch
 
 /// `string.gmatch(s, pattern)` -- Returns an iterator for all matches.
 ///
@@ -1574,13 +1241,11 @@ pub fn str_gmatch(state: &mut LuaState) -> LuaResult<u32> {
         env: None,
     });
     let closure_ref = state.gc.alloc_closure(closure);
-    state.push(Val::Function(closure_ref));
-    Ok(1)
+    state.push_result(Val::Function(closure_ref))
 }
 
 /// Iterator function for gmatch. Upvalues: [source_string, pattern, position].
 fn gmatch_aux(state: &mut LuaState) -> LuaResult<u32> {
-    // Read upvalues from the closure.
     let func_idx = state.call_stack[state.ci].func;
     let func_val = state.stack_get(func_idx);
     let Val::Function(closure_ref) = func_val else {
@@ -1640,7 +1305,6 @@ fn gmatch_aux(state: &mut LuaState) -> LuaResult<u32> {
             // for empty matches to avoid infinite loops.
             let new_pos = if end_pos == pos { end_pos + 1 } else { end_pos };
 
-            // Update the upvalue in the closure.
             if let Some(cl) = state.gc.closures.get_mut(closure_ref)
                 && let crate::vm::closure::Closure::Rust(rc) = cl
             {
@@ -1664,8 +1328,6 @@ fn gmatch_aux(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(0)
 }
-
-// string.gsub
 
 /// `string.gsub(s, pattern, repl [, n])` -- Global substitution.
 ///
@@ -1693,7 +1355,6 @@ pub fn str_gsub(state: &mut LuaState) -> LuaResult<u32> {
         if let Some(end_pos) = match_result {
             count += 1;
 
-            // Get the replacement.
             let replacement = get_gsub_replacement(state, &ms, &s, pos, end_pos, repl_val)?;
             result.extend_from_slice(&replacement);
 
@@ -1718,7 +1379,6 @@ pub fn str_gsub(state: &mut LuaState) -> LuaResult<u32> {
         }
     }
 
-    // Append remaining unmatched portion.
     if pos <= s.len() {
         result.extend_from_slice(&s[pos..]);
     }
@@ -1891,8 +1551,6 @@ fn val_to_replacement(
     }
 }
 
-// string.dump (stub)
-
 /// `string.dump(function)` -- Serializes a function to a binary string.
 ///
 /// Stub: not yet implemented (requires bytecode serialization).
@@ -1904,7 +1562,6 @@ pub fn str_dump(state: &mut LuaState) -> LuaResult<u32> {
         return Err(bad_argument("string.dump", 1, "function expected"));
     };
 
-    // Get the Proto from the closure (must be a Lua closure).
     let proto = {
         let Some(closure) = state.gc.closures.get(closure_ref) else {
             return Err(crate::runtime_error("unable to dump given function"));
@@ -1922,40 +1579,19 @@ pub fn str_dump(state: &mut LuaState) -> LuaResult<u32> {
     // Dump with the string arena (patched Proto from a live closure).
     let bytes = crate::vm::dump::dump(&proto, Some(&state.gc.string_arena), false);
 
-    // Intern the result bytes as a Lua string.
     let str_ref = state.gc.intern_string(&bytes);
-    state.push(Val::Str(str_ref));
-    Ok(1)
+    state.push_result(Val::Str(str_ref))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{decode_bytes, decode_string, set_args, string_val};
 
     use crate::vm::table::Table;
 
-    fn string_val(state: &mut LuaState, value: &str) -> Val {
-        Val::Str(state.gc.intern_string(value.as_bytes()))
-    }
-
     fn bytes_val(state: &mut LuaState, value: &[u8]) -> Val {
         Val::Str(state.gc.intern_string(value))
-    }
-
-    fn decode_bytes(state: &LuaState, value: Val) -> Vec<u8> {
-        match value {
-            Val::Str(string_ref) => state
-                .gc
-                .string_arena
-                .get(string_ref)
-                .map(|s| s.data().to_vec())
-                .expect("missing string ref"),
-            other => panic!("expected string, got {other:?}"),
-        }
-    }
-
-    fn decode_string(state: &LuaState, value: Val) -> String {
-        String::from_utf8_lossy(&decode_bytes(state, value)).into_owned()
     }
 
     fn runtime_message(err: LuaError) -> String {
@@ -1963,17 +1599,6 @@ mod tests {
             LuaError::Runtime(err) => err.message,
             other => panic!("expected runtime error, got {other:?}"),
         }
-    }
-
-    fn set_args(state: &mut LuaState, args: &[Val]) {
-        state.base = 0;
-        state.call_stack[state.ci].base = 0;
-        state.top = 0;
-        state.ensure_stack(args.len());
-        for (idx, arg) in args.iter().enumerate() {
-            state.stack_set(idx, *arg);
-        }
-        state.top = args.len();
     }
 
     #[test]

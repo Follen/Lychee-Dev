@@ -14,45 +14,11 @@ pub static REHASH_FRAME_BACKED: AtomicU64 = AtomicU64::new(0);
 pub static REHASH_NONFRAME: AtomicU64 = AtomicU64::new(0);
 /// Histogram by old hash size (power of 2) when new_hash_size == 0.
 /// Helps distinguish "first hash entry" (old=0) from "array promotion" (old>0).
-pub static REHASH_TO_ZERO_FROM: [AtomicU64; 16] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+pub static REHASH_TO_ZERO_FROM: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 /// Histogram buckets by new hash size (power of 2): index i = size 2^i.
 /// Index 0 captures resizes to size 0 (array-only tables).
-pub static REHASH_NEW_SIZE_BUCKETS: [AtomicU64; 16] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+pub static REHASH_NEW_SIZE_BUCKETS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 pub type RehashCallsite = (&'static str, u32, u32);
 static CALLSITES: OnceLock<Mutex<HashMap<RehashCallsite, u64>>> = OnceLock::new();

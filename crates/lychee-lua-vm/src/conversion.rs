@@ -179,15 +179,13 @@ impl_integer_from_lua!(i8, i16, i32, i64, u8, u16, u32, u64, isize, usize);
 
 impl IntoLua for String {
     fn into_lua<L: LuaApiMut>(self, lua: &mut L) -> LuaResult<Val> {
-        let r = lua.state_mut().gc.intern_string(self.as_bytes());
-        Ok(Val::Str(r))
+        self.as_bytes().into_lua(lua)
     }
 }
 
 impl IntoLua for &str {
     fn into_lua<L: LuaApiMut>(self, lua: &mut L) -> LuaResult<Val> {
-        let r = lua.state_mut().gc.intern_string(self.as_bytes());
-        Ok(Val::Str(r))
+        self.as_bytes().into_lua(lua)
     }
 }
 
@@ -198,37 +196,27 @@ impl IntoLua for &[u8] {
     }
 }
 
+fn string_bytes<L: LuaApi>(val: Val, lua: &L) -> LuaResult<&[u8]> {
+    let Val::Str(r) = val else {
+        return Err(conversion_error("string", val.type_name()));
+    };
+    lua.state()
+        .gc
+        .string_arena
+        .get(r)
+        .map(|s| s.data())
+        .ok_or_else(|| conversion_error("string", "collected string"))
+}
+
 impl FromLua for String {
     fn from_lua<L: LuaApi>(val: Val, lua: &L) -> LuaResult<Self> {
-        match val {
-            Val::Str(r) => {
-                let s = lua
-                    .state()
-                    .gc
-                    .string_arena
-                    .get(r)
-                    .ok_or_else(|| conversion_error("string", "collected string"))?;
-                Ok(Self::from_utf8_lossy(s.data()).into_owned())
-            }
-            _ => Err(conversion_error("string", val.type_name())),
-        }
+        Ok(Self::from_utf8_lossy(string_bytes(val, lua)?).into_owned())
     }
 }
 
 impl FromLua for Vec<u8> {
     fn from_lua<L: LuaApi>(val: Val, lua: &L) -> LuaResult<Self> {
-        match val {
-            Val::Str(r) => {
-                let s = lua
-                    .state()
-                    .gc
-                    .string_arena
-                    .get(r)
-                    .ok_or_else(|| conversion_error("string", "collected string"))?;
-                Ok(s.data().to_vec())
-            }
-            _ => Err(conversion_error("string", val.type_name())),
-        }
+        Ok(string_bytes(val, lua)?.to_vec())
     }
 }
 
@@ -254,65 +242,29 @@ impl<T: FromLua> FromLua for Option<T> {
 
 // Handle types <-> Val
 
-impl IntoLua for Table {
-    fn into_lua<L: LuaApiMut>(self, _lua: &mut L) -> LuaResult<Val> {
-        Ok(Val::Table(self.gc_ref()))
-    }
-}
-
-impl FromLua for Table {
-    fn from_lua<L: LuaApi>(val: Val, _lua: &L) -> LuaResult<Self> {
-        match val {
-            Val::Table(r) => Ok(Self(r)),
-            _ => Err(conversion_error("table", val.type_name())),
+macro_rules! handle_conversion {
+    ($handle:ident, $variant:ident, $expected:literal) => {
+        impl IntoLua for $handle {
+            fn into_lua<L: LuaApiMut>(self, _lua: &mut L) -> LuaResult<Val> {
+                Ok(Val::$variant(self.gc_ref()))
+            }
         }
-    }
-}
 
-impl IntoLua for Function {
-    fn into_lua<L: LuaApiMut>(self, _lua: &mut L) -> LuaResult<Val> {
-        Ok(Val::Function(self.gc_ref()))
-    }
-}
-
-impl FromLua for Function {
-    fn from_lua<L: LuaApi>(val: Val, _lua: &L) -> LuaResult<Self> {
-        match val {
-            Val::Function(r) => Ok(Self(r)),
-            _ => Err(conversion_error("function", val.type_name())),
+        impl FromLua for $handle {
+            fn from_lua<L: LuaApi>(val: Val, _lua: &L) -> LuaResult<Self> {
+                match val {
+                    Val::$variant(r) => Ok(Self(r)),
+                    _ => Err(conversion_error($expected, val.type_name())),
+                }
+            }
         }
-    }
+    };
 }
 
-impl IntoLua for Thread {
-    fn into_lua<L: LuaApiMut>(self, _lua: &mut L) -> LuaResult<Val> {
-        Ok(Val::Thread(self.gc_ref()))
-    }
-}
-
-impl FromLua for Thread {
-    fn from_lua<L: LuaApi>(val: Val, _lua: &L) -> LuaResult<Self> {
-        match val {
-            Val::Thread(r) => Ok(Self(r)),
-            _ => Err(conversion_error("thread", val.type_name())),
-        }
-    }
-}
-
-impl IntoLua for AnyUserData {
-    fn into_lua<L: LuaApiMut>(self, _lua: &mut L) -> LuaResult<Val> {
-        Ok(Val::Userdata(self.gc_ref()))
-    }
-}
-
-impl FromLua for AnyUserData {
-    fn from_lua<L: LuaApi>(val: Val, _lua: &L) -> LuaResult<Self> {
-        match val {
-            Val::Userdata(r) => Ok(Self(r)),
-            _ => Err(conversion_error("userdata", val.type_name())),
-        }
-    }
-}
+handle_conversion!(Table, Table, "table");
+handle_conversion!(Thread, Thread, "thread");
+handle_conversion!(Function, Function, "function");
+handle_conversion!(AnyUserData, Userdata, "userdata");
 
 // Vec<Val> passthrough for Multi traits
 

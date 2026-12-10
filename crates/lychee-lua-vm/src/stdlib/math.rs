@@ -23,9 +23,7 @@ fn check_int(state: &LuaState, name: &str, n: usize) -> LuaResult<i32> {
 #[inline]
 #[allow(clippy::unnecessary_wraps)]
 fn push_num(state: &mut LuaState, n: f64) -> LuaResult<u32> {
-    state.stack_set(state.base, Val::Num(n));
-    state.top = state.base + 1;
-    Ok(1)
+    state.replace_args_with(Val::Num(n))
 }
 
 // Single-argument math functions
@@ -120,38 +118,29 @@ pub fn math_frexp(state: &mut LuaState) -> LuaResult<u32> {
     Ok(2)
 }
 
-// Variadic functions
-
-/// `math.min(x, ...)` -- returns the minimum of its arguments.
-pub fn math_min(state: &mut LuaState) -> LuaResult<u32> {
+fn extremum(state: &mut LuaState, name: &str, better: impl Fn(f64, f64) -> bool) -> LuaResult<u32> {
     let n = nargs(state);
     if n == 0 {
-        return Err(bad_argument("min", 1, "number expected"));
+        return Err(bad_argument(name, 1, "number expected"));
     }
-    let mut dmin = check_number(state, "min", 0)?;
+    let mut best = check_number(state, name, 0)?;
     for i in 1..n {
-        let d = check_number(state, "min", i)?;
-        if d < dmin {
-            dmin = d;
+        let candidate = check_number(state, name, i)?;
+        if better(candidate, best) {
+            best = candidate;
         }
     }
-    push_num(state, dmin)
+    push_num(state, best)
 }
 
-/// `math.max(x, ...)` -- returns the maximum of its arguments.
+/// Return the minimum argument, preserving Lua's comparison order for NaN.
+pub fn math_min(state: &mut LuaState) -> LuaResult<u32> {
+    extremum(state, "min", |a, b| a < b)
+}
+
+/// Return the maximum argument, preserving Lua's comparison order for NaN.
 pub fn math_max(state: &mut LuaState) -> LuaResult<u32> {
-    let n = nargs(state);
-    if n == 0 {
-        return Err(bad_argument("max", 1, "number expected"));
-    }
-    let mut dmax = check_number(state, "max", 0)?;
-    for i in 1..n {
-        let d = check_number(state, "max", i)?;
-        if d > dmax {
-            dmax = d;
-        }
-    }
-    push_num(state, dmax)
+    extremum(state, "max", |a, b| a > b)
 }
 
 // Random number generation

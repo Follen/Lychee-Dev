@@ -24,6 +24,60 @@ use crate::vm::value::{Userdata, Val};
 
 use crate::vm::execute::coerce_to_number;
 
+/// A protected Rust-to-Lua call must restore the caller's frame after an error.
+#[derive(Clone, Copy)]
+struct ProtectedFrame {
+    ci: usize,
+    n_ccalls: u16,
+    call_depth: u16,
+}
+
+impl ProtectedFrame {
+    fn save(state: &LuaState) -> Self {
+        Self {
+            ci: state.ci,
+            n_ccalls: state.n_ccalls,
+            call_depth: state.call_depth,
+        }
+    }
+
+    fn restore(self, state: &mut LuaState) {
+        state.ci = self.ci;
+        state.base = state.call_stack[self.ci].base;
+        state.n_ccalls = self.n_ccalls;
+        state.call_depth = self.call_depth;
+        if state.ci < crate::vm::state::MAXCALLS {
+            state.ci_overflow = false;
+        }
+    }
+
+    fn restore_reader(self, state: &mut LuaState, top: usize) {
+        state.close_upvalues(top);
+        self.restore(state);
+        state.top = top;
+    }
+}
+
+fn take_error_object(state: &mut LuaState, error: &LuaError) -> Val {
+    state
+        .error_object
+        .take()
+        .unwrap_or_else(|| Val::Str(state.gc.intern_string(error.to_string().as_bytes())))
+}
+
+impl LuaState {
+    fn push_result(&mut self, value: Val) -> LuaResult<u32> {
+        self.push(value);
+        Ok(1)
+    }
+
+    fn replace_args_with(&mut self, value: Val) -> LuaResult<u32> {
+        self.stack_set(self.base, value);
+        self.top = self.base + 1;
+        Ok(1)
+    }
+}
+
 /// Number of arguments passed to the current function.
 #[inline]
 fn nargs(state: &LuaState) -> usize {
@@ -59,13 +113,8 @@ fn check_args(name: &str, state: &LuaState, min: usize) -> LuaResult<()> {
 
 /// Extracts a number argument, coercing strings like `luaL_checknumber`.
 fn check_number(state: &LuaState, name: &str, n: usize) -> LuaResult<f64> {
-    let val = arg(state, n);
-    match val {
-        Val::Num(v) => Ok(v),
-        Val::Str(_) => coerce_to_number(val, &state.gc)
-            .ok_or_else(|| bad_argument(name, n + 1, "number expected")),
-        _ => Err(bad_argument(name, n + 1, "number expected")),
-    }
+    coerce_to_number(arg(state, n), &state.gc)
+        .ok_or_else(|| bad_argument(name, n + 1, "number expected"))
 }
 
 /// Extracts a string argument as bytes.

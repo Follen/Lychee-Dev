@@ -386,8 +386,6 @@ impl Default for Gc {
     }
 }
 
-// ThreadStatus
-
 /// Status of a coroutine thread.
 ///
 /// Maps to PUC-Rio's thread status values:
@@ -410,8 +408,6 @@ pub enum ThreadStatus {
     /// Finished execution (returned) or errored. Cannot be resumed.
     Dead,
 }
-
-// HookState -- per-thread debug hook state
 
 /// Per-thread hook state, shared between `LuaState` and `LuaThread`.
 ///
@@ -481,8 +477,6 @@ fn cache_hook_mask_names(gc: &mut Gc) -> [GcRef<LuaString>; HOOK_MASK_NAMES.len(
 fn cache_debug_info_field_names(gc: &mut Gc) -> [GcRef<LuaString>; DEBUG_INFO_FIELD_NAMES.len()] {
     DEBUG_INFO_FIELD_NAMES.map(|name| gc.intern_string(name.as_bytes()))
 }
-
-// LuaThread (coroutine)
 
 #[derive(Clone, Copy)]
 pub(crate) enum GettableOrigin {
@@ -581,12 +575,8 @@ impl LuaThread {
 }
 
 impl Trace for LuaThread {
-    fn trace(&self) {
-        // Phase 7: mark all Val references in the stack, open upvalues, etc.
-    }
+    fn trace(&self) {}
 }
-
-// LuaState
 
 /// The main VM state.
 ///
@@ -764,11 +754,9 @@ impl LuaState {
         let hook_mask_names = cache_hook_mask_names(&mut gc);
         let debug_info_field_names = cache_debug_info_field_names(&mut gc);
 
-        // Allocate global and registry tables.
         let global = gc.alloc_table(Table::new());
         let registry = gc.alloc_table(Table::new());
 
-        // Initialize value stack: BASIC_STACK_SIZE slots, all nil.
         let stack = vec![Val::Nil; BASIC_STACK_SIZE];
 
         // Initial CallInfo: func=0, base=1 (slot 0 holds the "entry" function).
@@ -1065,42 +1053,48 @@ impl LuaState {
             self.syntactic_global_lookup = thread.syntactic_global_lookup;
             self.yielded_in_hook = thread.yielded_in_hook;
 
-            // Reopen upvalues that were closed on suspension.
-            // Write their captured values back to the stack slots and
-            // mark them as Open again so the running function and its
-            // closures share the same variable through the stack.
             let suspended = std::mem::take(&mut thread.suspended_upvals);
-            for (uv_ref, idx) in &suspended {
-                if let Some(uv) = self.gc.upvalues.get(*uv_ref)
-                    && let crate::vm::closure::UpvalueState::Closed { value } = uv.state
-                    && *idx < self.stack.len()
-                {
-                    self.stack[*idx] = value;
-                }
-                if let Some(uv) = self.gc.upvalues.get_mut(*uv_ref) {
-                    uv.state = crate::vm::closure::UpvalueState::Open { stack_index: *idx };
-                }
-                // Re-add to open_upvalues list if not already present.
-                if !self.open_upvalues.contains(uv_ref) {
-                    self.open_upvalues.push(*uv_ref);
-                }
-            }
-            // Re-sort open_upvalues by stack index descending.
-            self.open_upvalues.sort_by(|a, b| {
-                let a_idx = self
-                    .gc
-                    .upvalues
-                    .get(*a)
-                    .and_then(super::closure::Upvalue::stack_index)
-                    .unwrap_or(0);
-                let b_idx = self
-                    .gc
-                    .upvalues
-                    .get(*b)
-                    .and_then(super::closure::Upvalue::stack_index)
-                    .unwrap_or(0);
-                b_idx.cmp(&a_idx)
+            self.reopen_upvalues(suspended);
+            self.open_upvalues.sort_by_key(|r| {
+                let index = self.gc.upvalues.get(*r).and_then(Upvalue::stack_index);
+                std::cmp::Reverse(index.unwrap_or(0))
             });
+        }
+    }
+
+    /// Capture open slots before their owner's stack is swapped out. The slot
+    /// numbers let the thread reconnect closures to those slots on resume.
+    pub(crate) fn park_upvalues(&mut self) -> Vec<(GcRef<Upvalue>, usize)> {
+        let suspended: Vec<_> = self
+            .open_upvalues
+            .iter()
+            .filter_map(|&r| {
+                let index = self.gc.upvalues.get(r)?.stack_index()?;
+                Some((r, index))
+            })
+            .collect();
+        for &(r, _) in &suspended {
+            if let Some(upvalue) = self.gc.upvalues.get_mut(r) {
+                upvalue.close(&self.stack);
+            }
+        }
+        suspended
+    }
+
+    fn reopen_upvalues(&mut self, suspended: Vec<(GcRef<Upvalue>, usize)>) {
+        use super::closure::UpvalueState;
+        for (r, index) in suspended {
+            if let Some(upvalue) = self.gc.upvalues.get_mut(r) {
+                if let UpvalueState::Closed { value } = upvalue.state
+                    && let Some(slot) = self.stack.get_mut(index)
+                {
+                    *slot = value;
+                }
+                upvalue.state = UpvalueState::Open { stack_index: index };
+            }
+            if !self.open_upvalues.contains(&r) {
+                self.open_upvalues.push(r);
+            }
         }
     }
 
@@ -1116,28 +1110,8 @@ impl LuaState {
         co_status: ThreadStatus,
         resumer: LuaThread,
     ) {
-        // Close open upvalues before the stack swap.
-        //
-        // In rilua's swap model, the coroutine's stack is about to be saved
-        // to the GC arena and the resumer's stack loaded. Open upvalues
-        // pointing into the coroutine's stack would then read from the
-        // wrong stack. We close them (capturing values) and record their
-        // original stack indices so they can be reopened on resume.
-        let mut suspended = Vec::new();
-        for &uv_ref in &self.open_upvalues {
-            if let Some(uv) = self.gc.upvalues.get(uv_ref)
-                && let Some(idx) = uv.stack_index()
-            {
-                suspended.push((uv_ref, idx));
-            }
-        }
-        for &(uv_ref, _) in &suspended {
-            if let Some(uv) = self.gc.upvalues.get_mut(uv_ref) {
-                uv.close(&self.stack);
-            }
-        }
+        let suspended = self.park_upvalues();
 
-        // Save current state into the coroutine.
         if let Some(co_thread) = self.gc.threads.get_mut(co_ref) {
             co_thread.stack = std::mem::take(&mut self.stack);
             co_thread.base = self.base;
@@ -1157,7 +1131,6 @@ impl LuaState {
             co_thread.status = co_status;
         }
 
-        // Restore resumer's state.
         self.stack = resumer.stack;
         self.base = resumer.base;
         self.top = resumer.top;
@@ -1173,24 +1146,7 @@ impl LuaState {
         self.syntactic_global_lookup = resumer.syntactic_global_lookup;
         self.yielded_in_hook = resumer.yielded_in_hook;
 
-        // Reopen the resumer's suspended upvalues. These were closed before
-        // the stack swap to prevent cross-thread reads. Now that the
-        // resumer's stack is active again, write the captured values back
-        // to the stack slots and mark the upvalues as Open.
-        for (uv_ref, idx) in resumer.suspended_upvals {
-            if let Some(uv) = self.gc.upvalues.get(uv_ref)
-                && let crate::vm::closure::UpvalueState::Closed { value } = uv.state
-                && idx < self.stack.len()
-            {
-                self.stack[idx] = value;
-            }
-            if let Some(uv) = self.gc.upvalues.get_mut(uv_ref) {
-                uv.state = crate::vm::closure::UpvalueState::Open { stack_index: idx };
-            }
-            if !self.open_upvalues.contains(&uv_ref) {
-                self.open_upvalues.push(uv_ref);
-            }
-        }
+        self.reopen_upvalues(resumer.suspended_upvals);
     }
 }
 
@@ -1205,6 +1161,7 @@ mod tests {
     use crate::{Function, Lua, LuaResult};
 
     use super::*;
+    use crate::test_support::decode_string;
 
     fn string_key(state: &mut LuaState, name: &str) -> Val {
         Val::Str(state.gc.intern_string(name.as_bytes()))
@@ -1212,18 +1169,6 @@ mod tests {
 
     fn string_value(state: &mut LuaState, value: &str) -> Val {
         Val::Str(state.gc.intern_string(value.as_bytes()))
-    }
-
-    fn decode_string(state: &LuaState, value: Val) -> String {
-        match value {
-            Val::Str(string_ref) => state
-                .gc
-                .string_arena
-                .get(string_ref)
-                .map(|s| String::from_utf8_lossy(s.data()).into_owned())
-                .expect("missing string ref"),
-            other => panic!("expected string, got {other:?}"),
-        }
     }
 
     fn raw_set_named(
@@ -1710,7 +1655,6 @@ mod tests {
             .table_raw_set(&t, Val::Num(1.0), Val::Num(100.0))
             .ok();
 
-        // Test immutable operations with &LuaState
         let state_ref = &lua.state;
         let count = state_ref.gc_count();
         assert!(count > 0);

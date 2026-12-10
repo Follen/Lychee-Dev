@@ -3,7 +3,7 @@
 use crate::compiler::codegen::int2fb;
 use crate::error::{LuaError, LuaResult};
 use crate::table_security::{BOOLEAN_TEST, checked_truthiness};
-use crate::vm::closure::{Closure, RustClosure};
+use crate::vm::closure::{Closure, RustClosure, RustFn};
 use crate::vm::execute::fb2int;
 use crate::vm::gc::arena::GcRef;
 use crate::vm::instructions::{Instruction, OpMode};
@@ -12,15 +12,9 @@ use crate::vm::table::Table;
 use crate::vm::value::{Userdata, Val};
 
 use super::coroutine;
-use super::{arg_error, type_error};
+use super::{arg, arg_error, type_error};
 
-// Helper: create a runtime error without proto/pc context
-
-fn rt_error(msg: &str) -> LuaError {
-    crate::runtime_error(msg)
-}
-
-// T.testC mini-interpreter
+use crate::runtime_error as rt_error;
 
 /// Implements `T.testC(prog, ...)` — a string-based mini-interpreter that
 /// simulates C API operations on the Lua stack.
@@ -38,33 +32,15 @@ pub fn t_testc(state: &mut LuaState) -> LuaResult<u32> {
         return Err(rt_error("testC: missing program string"));
     }
 
-    // Check if first arg is a remote state (userdata).
-    let first = state.stack_get(state.base);
-    if let Val::Userdata(ud_ref) = first {
-        // Remote state mode: T.testC(L, prog)
-        return testc_remote(state, ud_ref);
+    if let Val::Userdata(remote) = arg(state, 0) {
+        return testc_remote(state, remote);
     }
-
-    // Normal mode: first arg is the program string.
     let prog = get_string(state, state.base)?;
-
-    // Get the calling closure's environment for E pseudo-index.
-    let caller_func_idx = state.call_stack[state.ci].func;
-    let caller_closure_ref = match state.stack_get(caller_func_idx) {
+    let caller = match state.stack_get(state.call_stack[state.ci].func) {
         Val::Function(r) => Some(r),
         _ => None,
     };
-
-    // The program string is at base+0. Extra args start at base+1.
-    // In PUC-Rio, luaL_checkstring pops/reads the string, and testC
-    // indices start at 1 for the first extra arg. We keep base at
-    // base+0 (the program string), so testC index 1 = base+1.
-    // But for stack operations, we need to track an "effective base"
-    // that skips the program string.
-    let tc_base = state.base; // testC index 0 = program string
-    // testC index 1 = tc_base + 1 = first extra arg
-
-    run_testc_program(state, &prog, tc_base, caller_closure_ref)
+    run_testc_program(state, &prog, state.base, caller)
 }
 
 /// Check if a SpecialIndex points to a valid (in-range) stack position.
@@ -72,11 +48,7 @@ pub fn t_testc(state: &mut LuaState) -> LuaResult<u32> {
 fn is_valid_index(state: &LuaState, tc_base: usize, si: &SpecialIndex) -> bool {
     match si {
         SpecialIndex::Stack(i) => {
-            if let Some(pos) = resolve_index(state, tc_base, *i) {
-                pos < state.top
-            } else {
-                false
-            }
+            resolve_index(state, tc_base, *i).is_some_and(|pos| pos < state.top)
         }
         _ => true, // G/E/R/U are always valid
     }
@@ -89,16 +61,8 @@ fn is_valid_index(state: &LuaState, tc_base: usize, si: &SpecialIndex) -> bool {
 /// Negative indices count back from `state.top`.
 fn resolve_index(state: &LuaState, tc_base: usize, idx: i32) -> Option<usize> {
     match idx.cmp(&0) {
-        std::cmp::Ordering::Greater => {
-            // PUC-Rio: positive index i maps to L->base + (i - 1).
-            // tc_base == state.base, so pos = tc_base + idx - 1.
-            let pos = tc_base + (idx as usize - 1);
-            Some(pos)
-        }
-        std::cmp::Ordering::Less => {
-            let pos = state.top as i64 + i64::from(idx);
-            if pos >= 0 { Some(pos as usize) } else { None }
-        }
+        std::cmp::Ordering::Greater => Some(tc_base + (idx as usize - 1)),
+        std::cmp::Ordering::Less => state.top.checked_sub(idx.unsigned_abs() as usize),
         std::cmp::Ordering::Equal => None,
     }
 }
@@ -111,6 +75,14 @@ enum SpecialIndex {
     Upvalue(usize),
 }
 
+fn caller_env(state: &LuaState, caller: Option<GcRef<Closure>>) -> GcRef<Table> {
+    match caller.and_then(|r| state.gc.closures.get(r)) {
+        Some(Closure::Lua(cl)) => cl.env,
+        Some(Closure::Rust(cl)) => cl.env.unwrap_or(state.global),
+        None => state.global,
+    }
+}
+
 /// Get the value at a special index.
 fn get_special(
     state: &LuaState,
@@ -119,38 +91,13 @@ fn get_special(
     caller_closure_ref: Option<GcRef<Closure>>,
 ) -> Val {
     match idx {
-        SpecialIndex::Stack(i) => {
-            if let Some(pos) = resolve_index(state, tc_base, *i) {
-                if pos < state.top {
-                    state.stack_get(pos)
-                } else {
-                    Val::Nil
-                }
-            } else {
-                Val::Nil
-            }
-        }
-        SpecialIndex::Global => Val::Table(state.global),
-        SpecialIndex::Env => {
-            if let Some(cr) = caller_closure_ref {
-                if let Some(cl) = state.gc.closures.get(cr) {
-                    match cl {
-                        Closure::Lua(lc) => Val::Table(lc.env),
-                        Closure::Rust(rc) => Val::Table(rc.env.unwrap_or(state.global)),
-                    }
-                } else {
-                    Val::Table(state.global)
-                }
-            } else {
-                Val::Table(state.global)
-            }
-        }
+        SpecialIndex::Stack(i) => resolve_index(state, tc_base, *i)
+            .filter(|&pos| pos < state.top)
+            .map_or(Val::Nil, |pos| state.stack_get(pos)),
+        SpecialIndex::Global | SpecialIndex::Upvalue(0) => Val::Table(state.global),
+        SpecialIndex::Env => Val::Table(caller_env(state, caller_closure_ref)),
         SpecialIndex::Registry => Val::Table(state.registry),
         SpecialIndex::Upvalue(n) => {
-            // PUC-Rio: U0 = globals, U1 = first upvalue (index 0), etc.
-            if *n == 0 {
-                return Val::Table(state.global);
-            }
             let idx = *n - 1;
             if let Some(cr) = caller_closure_ref
                 && let Some(Closure::Rust(rc)) = state.gc.closures.get(cr)
@@ -189,7 +136,7 @@ fn set_special(
                 }
             }
         }
-        SpecialIndex::Global => {
+        SpecialIndex::Global | SpecialIndex::Upvalue(0) => {
             if let Val::Table(t) = val {
                 state.global = t;
             }
@@ -198,13 +145,6 @@ fn set_special(
             // Can't replace registry
         }
         SpecialIndex::Upvalue(n) => {
-            // PUC-Rio: U0 = globals (set global table), U1 = first upvalue
-            if *n == 0 {
-                if let Val::Table(t) = val {
-                    state.global = t;
-                }
-                return;
-            }
             let idx = *n - 1;
             if let Some(cr) = caller_closure_ref
                 && let Some(Closure::Rust(rc)) = state.gc.closures.get_mut(cr)
@@ -218,28 +158,19 @@ fn set_special(
 
 /// Get a Lua string value from a stack position as a Rust String.
 fn get_string(state: &LuaState, pos: usize) -> LuaResult<String> {
-    match state.stack_get(pos) {
-        Val::Str(r) => state
-            .gc
-            .string_arena
-            .get(r)
-            .map(|s| String::from_utf8_lossy(s.data()).to_string())
-            .ok_or_else(|| rt_error("invalid string")),
-        _ => Err(rt_error("string expected")),
-    }
+    Ok(String::from_utf8_lossy(string_bytes(state, pos)?).into_owned())
 }
 
-/// Get bytes from a Lua string value.
-fn get_string_bytes(state: &LuaState, pos: usize) -> LuaResult<Vec<u8>> {
-    match state.stack_get(pos) {
-        Val::Str(r) => state
-            .gc
-            .string_arena
-            .get(r)
-            .map(|s| s.data().to_vec())
-            .ok_or_else(|| rt_error("invalid string")),
-        _ => Err(rt_error("string expected")),
-    }
+fn string_bytes(state: &LuaState, pos: usize) -> LuaResult<&[u8]> {
+    let Val::Str(string) = state.stack_get(pos) else {
+        return Err(rt_error("string expected"));
+    };
+    state
+        .gc
+        .string_arena
+        .get(string)
+        .map(|s| s.data())
+        .ok_or_else(|| rt_error("invalid string"))
 }
 
 /// Load a file for testC's `loadfile` command.
@@ -259,75 +190,30 @@ fn is_delimit(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | ',' | ';')
 }
 
-/// Split program into tokens on PUC-Rio delimiters. Returns a `Vec<&str>`
-/// of non-empty tokens.
-fn tokenize_testc(prog: &str) -> Vec<&str> {
-    prog.split(is_delimit).filter(|s| !s.is_empty()).collect()
-}
-
-/// Consume the next token from the iterator, matching PUC-Rio's `getnum_aux`.
-/// If the token is `.`, pops the top stack value and converts to i32.
-/// Otherwise parses as an integer with support for leading `-`.
-fn next_num(tokens: &mut &[&str], state: &mut LuaState) -> i32 {
-    let tok = if tokens.is_empty() {
-        "0"
+fn numeric_operand(token: &str, state: &mut LuaState) -> i32 {
+    if token == "." {
+        state.pop().as_number().unwrap_or(0.0) as i32
     } else {
-        let t = tokens[0];
-        *tokens = &tokens[1..];
-        t
-    };
-    if tok == "." {
-        let val = state.pop();
-        match val {
-            Val::Num(n) => n as i32,
-            _ => 0,
-        }
-    } else {
-        tok.parse().unwrap_or(0)
+        token.parse().unwrap_or(0)
     }
 }
 
-/// Consume the next token as a name (string).
-fn next_name<'a>(tokens: &mut &[&'a str]) -> &'a str {
-    if tokens.is_empty() {
-        ""
-    } else {
-        let t = tokens[0];
-        *tokens = &tokens[1..];
-        t
-    }
+fn next_num<'a>(tokens: &mut impl Iterator<Item = &'a str>, state: &mut LuaState) -> i32 {
+    numeric_operand(tokens.next().unwrap_or_default(), state)
 }
 
-/// Consume the next token as an index (PUC-Rio's `getindex_aux`).
-/// Handles G, E, R, U<n>, `.` (pop from stack), and plain integers.
-fn next_index(tokens: &mut &[&str], state: &mut LuaState) -> SpecialIndex {
-    let tok = if tokens.is_empty() {
-        "0"
-    } else {
-        let t = tokens[0];
-        *tokens = &tokens[1..];
-        t
-    };
-    match tok {
+fn next_index<'a>(
+    tokens: &mut impl Iterator<Item = &'a str>,
+    state: &mut LuaState,
+) -> SpecialIndex {
+    match tokens.next().unwrap_or_default() {
         "G" => SpecialIndex::Global,
         "E" => SpecialIndex::Env,
         "R" => SpecialIndex::Registry,
-        _ if tok.starts_with('U') => {
-            if let Ok(n) = tok[1..].parse::<usize>() {
-                SpecialIndex::Upvalue(n)
-            } else {
-                SpecialIndex::Stack(0)
-            }
-        }
-        "." => {
-            let val = state.pop();
-            let n = match val {
-                Val::Num(n) => n as i32,
-                _ => 0,
-            };
-            SpecialIndex::Stack(n)
-        }
-        _ => SpecialIndex::Stack(tok.parse().unwrap_or(0)),
+        token if token.starts_with('U') => token[1..]
+            .parse()
+            .map_or(SpecialIndex::Stack(0), SpecialIndex::Upvalue),
+        token => SpecialIndex::Stack(numeric_operand(token, state)),
     }
 }
 
@@ -357,15 +243,8 @@ fn run_testc_program(
     tc_base: usize,
     caller_closure_ref: Option<GcRef<Closure>>,
 ) -> LuaResult<u32> {
-    let all_tokens = tokenize_testc(prog);
-    let mut tokens: &[&str] = &all_tokens;
-
-    loop {
-        let cmd = next_name(&mut tokens);
-        if cmd.is_empty() {
-            break;
-        }
-
+    let mut tokens = prog.split(is_delimit).filter(|s| !s.is_empty());
+    while let Some(cmd) = tokens.next() {
         match cmd {
             // --- Stack push operations ---
             "pushnum" => {
@@ -380,7 +259,7 @@ fn run_testc_program(
                 state.push(Val::Nil);
             }
             "pushstring" => {
-                let s = next_name(&mut tokens);
+                let s = tokens.next().unwrap_or_default();
                 let sr = state.gc.intern_string(s.as_bytes());
                 state.push(Val::Str(sr));
             }
@@ -397,18 +276,7 @@ fn run_testc_program(
                 }
                 upvalues.reverse();
 
-                let env = if let Some(cr) = caller_closure_ref {
-                    if let Some(cl) = state.gc.closures.get(cr) {
-                        match cl {
-                            Closure::Lua(lc) => Some(lc.env),
-                            Closure::Rust(rc) => rc.env.or(Some(state.global)),
-                        }
-                    } else {
-                        Some(state.global)
-                    }
-                } else {
-                    Some(state.global)
-                };
+                let env = Some(caller_env(state, caller_closure_ref));
 
                 let closure = Closure::Rust(RustClosure {
                     func: t_testc,
@@ -455,11 +323,7 @@ fn run_testc_program(
             }
             "pop" => {
                 let n = next_num(&mut tokens, state) as usize;
-                let new_top = if state.top >= n {
-                    state.top - n
-                } else {
-                    tc_base
-                };
+                let new_top = state.top.checked_sub(n).unwrap_or(tc_base);
                 state.top = new_top;
             }
             "remove" => {
@@ -624,20 +488,13 @@ fn run_testc_program(
             }
             "type" => {
                 let idx = next_num(&mut tokens, state);
-                if let Some(pos) = resolve_index(state, tc_base, idx) {
-                    if pos < state.top {
-                        let val = state.stack_get(pos);
-                        let name = val.type_name();
-                        let s = state.gc.intern_string(name.as_bytes());
-                        state.push(Val::Str(s));
-                    } else {
-                        let s = state.gc.intern_string(b"no value");
-                        state.push(Val::Str(s));
-                    }
-                } else {
-                    let s = state.gc.intern_string(b"nil");
-                    state.push(Val::Str(s));
-                }
+                let name = match resolve_index(state, tc_base, idx) {
+                    Some(pos) if pos < state.top => state.stack_get(pos).type_name(),
+                    Some(_) => "no value",
+                    None => "nil",
+                };
+                let string = state.gc.intern_string(name.as_bytes());
+                state.push(Val::Str(string));
             }
             "newuserdata" => {
                 let size = next_num(&mut tokens, state) as usize;
@@ -753,11 +610,7 @@ fn run_testc_program(
                     Val::Userdata(r) => state.gc.userdata.get(r).and_then(Userdata::metatable),
                     _ => None,
                 };
-                if let Some(mt_ref) = mt {
-                    state.push(Val::Table(mt_ref));
-                } else {
-                    state.push(Val::Nil);
-                }
+                state.push(mt.map_or(Val::Nil, Val::Table));
             }
 
             // --- Call operations ---
@@ -768,63 +621,21 @@ fn run_testc_program(
                 let func_pos = state.top - nargs as usize - 1;
                 state.call_function(func_pos, nresults)?;
             }
-            "call" => {
+            "call" | "pcall" => {
                 let nargs = next_num(&mut tokens, state);
                 let nresults = next_num(&mut tokens, state);
                 let func_pos = state.top - nargs as usize - 1;
 
-                let saved_ci = state.ci;
-                let saved_n_ccalls = state.n_ccalls;
-                let saved_call_depth = state.call_depth;
+                let frame = super::ProtectedFrame::save(state);
                 state.error_object = None;
 
                 match state.call_function(func_pos, nresults) {
+                    Ok(()) if cmd == "pcall" => state.push(Val::Num(0.0)),
                     Ok(()) => {}
                     Err(err) => {
-                        state.ci = saved_ci;
-                        state.base = state.call_stack[state.ci].base;
-                        state.n_ccalls = saved_n_ccalls;
-                        state.call_depth = saved_call_depth;
-                        if state.ci < crate::vm::state::MAXCALLS {
-                            state.ci_overflow = false;
-                        }
+                        frame.restore(state);
                         state.close_upvalues(func_pos);
-                        let error_val = state.error_object.take().unwrap_or_else(|| {
-                            let r = state.gc.intern_string(err.to_string().as_bytes());
-                            Val::Str(r)
-                        });
-                        state.top = func_pos;
-                        state.push(error_val);
-                    }
-                }
-            }
-            "pcall" => {
-                let nargs = next_num(&mut tokens, state);
-                let nresults = next_num(&mut tokens, state);
-                let func_pos = state.top - nargs as usize - 1;
-
-                let saved_ci = state.ci;
-                let saved_n_ccalls = state.n_ccalls;
-                let saved_call_depth = state.call_depth;
-                state.error_object = None;
-
-                match state.call_function(func_pos, nresults) {
-                    Ok(()) => {
-                        state.push(Val::Num(0.0));
-                    }
-                    Err(err) => {
-                        state.ci = saved_ci;
-                        state.base = state.call_stack[state.ci].base;
-                        state.n_ccalls = saved_n_ccalls;
-                        state.call_depth = saved_call_depth;
-                        if state.ci < crate::vm::state::MAXCALLS {
-                            state.ci_overflow = false;
-                        }
-                        state.close_upvalues(func_pos);
-                        let error_val = state.error_object.take().unwrap_or_else(|| {
-                            let r = state.gc.intern_string(err.to_string().as_bytes());
-                            Val::Str(r)
-                        });
+                        let error_val = super::take_error_object(state, &err);
                         state.top = func_pos;
                         state.push(error_val);
                     }
@@ -834,7 +645,7 @@ fn run_testc_program(
                 let idx = next_num(&mut tokens, state);
                 let pos = resolve_index(state, tc_base, idx).unwrap_or(tc_base);
                 if pos < state.top {
-                    let source = get_string_bytes(state, pos)?;
+                    let source = string_bytes(state, pos)?.to_vec();
                     let name = String::from_utf8_lossy(&source).to_string();
                     let chunk_name = format!("={name}");
                     push_test_chunk(state, &source, &chunk_name);
@@ -864,7 +675,6 @@ fn run_testc_program(
                 }
             }
 
-            // --- Getn ---
             "getn" => {
                 let si = next_index(&mut tokens, state);
                 let val = get_special(state, tc_base, &si, caller_closure_ref);
@@ -877,14 +687,9 @@ fn run_testc_program(
                 state.push(Val::Num(len as f64));
             }
 
-            // --- Return ---
             "return" => {
                 let n = next_num(&mut tokens, state) as usize;
-                let start = if state.top >= n {
-                    state.top - n
-                } else {
-                    tc_base
-                };
+                let start = state.top.checked_sub(n).unwrap_or(tc_base);
                 let actual = state.top - start;
                 for i in 0..actual {
                     let v = state.stack_get(start + i);
@@ -895,7 +700,7 @@ fn run_testc_program(
             }
 
             _ => {
-                return Err(rt_error(&format!("unknown testC instruction: {cmd}")));
+                return Err(rt_error(format!("unknown testC instruction: {cmd}")));
             }
         }
     }
@@ -906,34 +711,17 @@ fn run_testc_program(
 
 /// Handle `T.testC(L, prog)` — run testC on a remote state.
 fn testc_remote(state: &mut LuaState, ud_ref: GcRef<Userdata>) -> LuaResult<u32> {
-    // Get the program string (second argument).
     if state.base + 1 >= state.top {
         return Err(rt_error("testC: missing program string for remote state"));
     }
     let prog = get_string(state, state.base + 1)?;
 
-    // Get the remote state from the userdata.
-    let remote_ptr = state
-        .gc
-        .userdata
-        .get(ud_ref)
-        .and_then(|ud| ud.downcast_ref::<RemoteState>())
-        .map(|rs| rs.ptr)
-        .ok_or_else(|| rt_error("testC: invalid remote state"))?;
-
-    // Safety: we trust that the pointer is valid (created by T.newstate).
-    #[allow(unsafe_code)]
-    let remote = unsafe { &mut *remote_ptr };
-
-    // Run the program on the remote state.
+    let remote = remote_state(state, ud_ref, "testC")?;
     run_testc_program(remote, &prog, remote.base, None)?;
 
-    // No results returned to the calling state.
     state.top = state.base;
     Ok(0)
 }
-
-// Test userdata type (for T.newuserdata / T.objsize)
 
 /// Data stored inside test userdata created by `T.newuserdata`.
 /// Stores the requested size and allocates that many bytes so the GC
@@ -962,34 +750,18 @@ fn create_test_userdata(state: &mut LuaState, size: usize) -> GcRef<Userdata> {
     state.gc.alloc_userdata(ud)
 }
 
-// T.newuserdata(size)
-
 /// Creates a new userdata with the given byte size.
 pub fn t_newuserdata(state: &mut LuaState) -> LuaResult<u32> {
-    let size: usize = if state.base < state.top {
-        match state.stack_get(state.base) {
-            Val::Num(n) => n as usize,
-            _ => 0,
-        }
-    } else {
-        0
-    };
+    let size: usize = arg(state, 0).as_number().unwrap_or(0.0) as usize;
 
     let ud_ref = create_test_userdata(state, size);
     // Userdata inherits environment from global (default behavior).
-    state.push(Val::Userdata(ud_ref));
-    Ok(1)
+    state.push_result(Val::Userdata(ud_ref))
 }
-
-// T.udataval(ud)
 
 /// Returns the unique integer ID associated with a userdata.
 pub fn t_udataval(state: &mut LuaState) -> LuaResult<u32> {
-    if state.base >= state.top {
-        return Err(type_error(state, 0, "userdata"));
-    }
-    let val = state.stack_get(state.base);
-    let Val::Userdata(r) = val else {
+    let Val::Userdata(r) = arg(state, 0) else {
         return Err(type_error(state, 0, "userdata"));
     };
     let id = state
@@ -998,25 +770,15 @@ pub fn t_udataval(state: &mut LuaState) -> LuaResult<u32> {
         .get(r)
         .and_then(|ud| ud.downcast_ref::<TestUserdata>())
         .map_or(0, |tu| tu.id);
-    state.push(Val::Num(id as f64));
-    Ok(1)
+    state.push_result(Val::Num(id as f64))
 }
-
-// T.pushuserdata(id)
 
 /// Finds or creates userdata by its integer ID.
 ///
 /// Scans the userdata arena for a `TestUserdata` with matching ID.
 /// If not found, creates a new one with that ID.
 pub fn t_pushuserdata(state: &mut LuaState) -> LuaResult<u32> {
-    let id: usize = if state.base < state.top {
-        match state.stack_get(state.base) {
-            Val::Num(n) => n as usize,
-            _ => 0,
-        }
-    } else {
-        0
-    };
+    let id: usize = arg(state, 0).as_number().unwrap_or(0.0) as usize;
 
     // Scan the arena for existing userdata with this ID.
     let existing: Option<GcRef<Userdata>> = state
@@ -1034,209 +796,95 @@ pub fn t_pushuserdata(state: &mut LuaState) -> LuaResult<u32> {
         return Ok(1);
     }
 
-    // Create a new one with this ID.
     let ud = Userdata::new(Box::new(TestUserdata {
         size: 0,
         id,
         _data: Vec::new(),
     }));
     let ud_ref = state.gc.alloc_userdata(ud);
-    state.push(Val::Userdata(ud_ref));
-    Ok(1)
+    state.push_result(Val::Userdata(ud_ref))
 }
-
-// T.ref(obj), T.unref(key), T.getref(key)
 
 /// Constant for nil reference (PUC-Rio's LUA_REFNIL = -1).
 const LUA_REFNIL: i32 = -1;
 
-/// Stores a value in the registry and returns an integer key.
-/// Matches PUC-Rio's `luaL_ref`.
-pub fn t_ref(state: &mut LuaState) -> LuaResult<u32> {
-    let val = if state.base < state.top {
-        state.stack_get(state.base)
-    } else {
-        Val::Nil
-    };
-
-    if val.is_nil() {
-        state.push(Val::Num(f64::from(LUA_REFNIL)));
-        return Ok(1);
-    }
-
-    // Implementation of luaL_ref: use registry["n"] as the next free slot.
-    // If registry[free] exists, use it as the next free pointer.
-    let registry = state.registry;
-    let n_key = state.gc.intern_string(b"n");
-
-    // Get current "n" from registry.
-    let current_n = state
+fn registry_get(state: &LuaState, key: Val) -> Val {
+    state
         .gc
         .tables
-        .get(registry)
-        .map_or(Val::Nil, |t| t.get(Val::Str(n_key), &state.gc.string_arena));
-
-    // Check free list: registry[0] points to first free slot.
-    let zero_key = Val::Num(0.0);
-    let free_ref = state
-        .gc
-        .tables
-        .get(registry)
-        .map_or(Val::Nil, |t| t.get(zero_key, &state.gc.string_arena));
-
-    let ref_key: i32;
-    if let Val::Num(free_n) = free_ref {
-        let free_idx = free_n as i32;
-        if free_idx > 0 {
-            // Reuse free slot. Get the next free from registry[free_idx].
-            let next_free = state.gc.tables.get(registry).map_or(Val::Nil, |t| {
-                t.get(Val::Num(f64::from(free_idx)), &state.gc.string_arena)
-            });
-            // Update free list head.
-            if let Some(t) = state.gc.tables.get_mut(registry) {
-                t.raw_set(zero_key, next_free, &state.gc.string_arena)?;
-            }
-            ref_key = free_idx;
-        } else {
-            // No free slots, extend.
-            let n = match current_n {
-                Val::Num(x) => x as i32,
-                _ => 0,
-            };
-            ref_key = n + 1;
-            if let Some(t) = state.gc.tables.get_mut(registry) {
-                t.raw_set(
-                    Val::Str(n_key),
-                    Val::Num(f64::from(ref_key)),
-                    &state.gc.string_arena,
-                )?;
-            }
-        }
-    } else {
-        // First ref ever.
-        let n = match current_n {
-            Val::Num(x) => x as i32,
-            _ => 0,
-        };
-        ref_key = n + 1;
-        if let Some(t) = state.gc.tables.get_mut(registry) {
-            t.raw_set(
-                Val::Str(n_key),
-                Val::Num(f64::from(ref_key)),
-                &state.gc.string_arena,
-            )?;
-        }
-    }
-
-    // Store the value.
-    if let Some(t) = state.gc.tables.get_mut(registry) {
-        t.raw_set(Val::Num(f64::from(ref_key)), val, &state.gc.string_arena)?;
-    }
-
-    state.push(Val::Num(f64::from(ref_key)));
-    Ok(1)
+        .get(state.registry)
+        .map_or(Val::Nil, |t| t.get(key, &state.gc.string_arena))
 }
 
-/// Removes a registry entry. Matches PUC-Rio's `luaL_unref`.
-pub fn t_unref(state: &mut LuaState) -> LuaResult<u32> {
-    let key: i32 = if state.base < state.top {
-        match state.stack_get(state.base) {
-            Val::Num(n) => n as i32,
-            _ => return Ok(0),
-        }
+fn registry_set(state: &mut LuaState, key: Val, val: Val) -> LuaResult<()> {
+    if let Some(t) = state.gc.tables.get_mut(state.registry) {
+        t.raw_set(key, val, &state.gc.string_arena)?;
+    }
+    Ok(())
+}
+
+/// Store a value under a reusable integer reference, matching luaL_ref.
+pub fn t_ref(state: &mut LuaState) -> LuaResult<u32> {
+    let value = arg(state, 0);
+    let key = if value.is_nil() {
+        Val::Num(f64::from(LUA_REFNIL))
     } else {
-        return Ok(0);
+        let count_key = Val::Str(state.gc.intern_string(b"n"));
+        let head = Val::Num(0.0);
+        let free = registry_get(state, head).as_number().unwrap_or(0.0) as i32;
+        let key = if free > 0 {
+            let key = Val::Num(f64::from(free));
+            let next = registry_get(state, key);
+            registry_set(state, head, next)?;
+            key
+        } else {
+            let count = registry_get(state, count_key).as_number().unwrap_or(0.0) as i32;
+            let key = Val::Num(f64::from(count + 1));
+            registry_set(state, count_key, key)?;
+            key
+        };
+        registry_set(state, key, value)?;
+        key
     };
+    state.push_result(key)
+}
 
-    if key <= 0 {
-        return Ok(0); // LUA_REFNIL and LUA_NOREF are no-ops.
+/// Return a positive reference to the registry free list.
+pub fn t_unref(state: &mut LuaState) -> LuaResult<u32> {
+    let index = arg(state, 0).as_number().unwrap_or(0.0) as i32;
+    if index > 0 {
+        let key = Val::Num(f64::from(index));
+        let head = Val::Num(0.0);
+        let next = registry_get(state, head);
+        registry_set(state, key, next)?;
+        registry_set(state, head, key)?;
     }
-
-    let registry = state.registry;
-    let zero_key = Val::Num(0.0);
-
-    // Get current free list head.
-    let current_free = state
-        .gc
-        .tables
-        .get(registry)
-        .map_or(Val::Nil, |t| t.get(zero_key, &state.gc.string_arena));
-
-    // Point this slot to the current free list head.
-    if let Some(t) = state.gc.tables.get_mut(registry) {
-        t.raw_set(
-            Val::Num(f64::from(key)),
-            current_free,
-            &state.gc.string_arena,
-        )?;
-    }
-
-    // Update free list head to point to this slot.
-    if let Some(t) = state.gc.tables.get_mut(registry) {
-        t.raw_set(zero_key, Val::Num(f64::from(key)), &state.gc.string_arena)?;
-    }
-
     Ok(0)
 }
 
 /// Gets a value from the registry by key.
 pub fn t_getref(state: &mut LuaState) -> LuaResult<u32> {
-    let key: i32 = if state.base < state.top {
-        if let Val::Num(n) = state.stack_get(state.base) {
-            n as i32
-        } else {
-            state.push(Val::Nil);
-            return Ok(1);
-        }
-    } else {
-        state.push(Val::Nil);
-        return Ok(1);
+    let index = arg(state, 0).as_number().map(|n| n as i32);
+    let value = match index {
+        Some(index) if index != LUA_REFNIL => registry_get(state, Val::Num(f64::from(index))),
+        _ => Val::Nil,
     };
-
-    if key == LUA_REFNIL {
-        state.push(Val::Nil);
-        return Ok(1);
-    }
-
-    let registry = state.registry;
-    let val = state.gc.tables.get(registry).map_or(Val::Nil, |t| {
-        t.get(Val::Num(f64::from(key)), &state.gc.string_arena)
-    });
-
-    state.push(val);
-    Ok(1)
+    state.push_result(value)
 }
-
-// T.upvalue(f, n [, val])
 
 /// Gets or sets an upvalue of a closure.
 ///
 /// With 2 args: returns the current value of upvalue n (1-based).
 /// With 3 args: sets upvalue n to val and returns the old value.
 pub fn t_upvalue(state: &mut LuaState) -> LuaResult<u32> {
-    if state.base >= state.top {
-        return Err(arg_error(state, 1, "function expected"));
-    }
-    let func_val = state.stack_get(state.base);
-    let Val::Function(func_ref) = func_val else {
+    let Val::Function(func_ref) = arg(state, 0) else {
         return Err(arg_error(state, 1, "function expected"));
     };
 
-    let n: usize = if state.base + 1 < state.top {
-        match state.stack_get(state.base + 1) {
-            Val::Num(x) => x as usize,
-            _ => 1,
-        }
-    } else {
-        1
-    };
+    let n: usize = arg(state, 1).as_number().unwrap_or(1.0) as usize;
 
     let has_new_val = state.base + 2 < state.top;
-    let new_val = if has_new_val {
-        state.stack_get(state.base + 2)
-    } else {
-        Val::Nil
-    };
+    let new_val = arg(state, 2);
 
     // Get the upvalue. n is 1-based.
     let cl = state
@@ -1273,7 +921,6 @@ pub fn t_upvalue(state: &mut LuaState) -> LuaResult<u32> {
             let old_val = rc.upvalues[idx];
 
             if has_new_val {
-                // Need mutable access.
                 let _ = cl;
                 if let Some(Closure::Rust(rc)) = state.gc.closures.get_mut(func_ref) {
                     rc.upvalues[idx] = new_val;
@@ -1286,15 +933,11 @@ pub fn t_upvalue(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// T.checkmemory()
-
 /// No-op GC consistency check stub.
 pub fn t_checkmemory(state: &mut LuaState) -> LuaResult<u32> {
     let _ = state;
     Ok(0)
 }
-
-// T.gsub(s, p, r)
 
 /// Simple string substitution (equivalent to PUC-Rio's `luaL_gsub`).
 ///
@@ -1305,45 +948,27 @@ pub fn t_gsub(state: &mut LuaState) -> LuaResult<u32> {
     let p = get_string(state, state.base + 1)?;
     let r = get_string(state, state.base + 2)?;
 
-    let result = if p.is_empty() {
-        s
-    } else {
-        let mut out = String::new();
-        let mut rest = s.as_str();
-        while let Some(pos) = rest.find(&p) {
-            out.push_str(&rest[..pos]);
-            out.push_str(&r);
-            rest = &rest[pos + p.len()..];
-        }
-        out.push_str(rest);
-        out
-    };
+    let result = if p.is_empty() { s } else { s.replace(&p, &r) };
 
     let sr = state.gc.intern_string(result.as_bytes());
-    state.push(Val::Str(sr));
-    Ok(1)
+    state.push_result(Val::Str(sr))
 }
-
-// T.doonnewstack(code)
 
 /// Runs Lua code in a new coroutine thread.
 ///
 /// Creates a new coroutine, loads the code string into it, and resumes it.
 /// Returns the status (0 = success).
 pub fn t_doonnewstack(state: &mut LuaState) -> LuaResult<u32> {
-    let code = get_string_bytes(state, state.base)?;
+    let code = string_bytes(state, state.base)?;
 
-    // Compile the code.
-    match crate::compile_or_undump(&code, "=doonnewstack") {
+    match crate::compile_or_undump(code, "=doonnewstack") {
         Ok(proto) => {
             let cr = crate::loaded_function(state, proto);
             let func_val = Val::Function(cr);
 
-            // Create coroutine thread with the function.
             let thread = crate::vm::state::LuaThread::new(func_val, state.global);
             let co_ref = state.gc.alloc_thread(thread);
 
-            // Resume the coroutine.
             match coroutine::auxresume(state, co_ref, &[]) {
                 Ok(_) => {
                     state.push(Val::Num(0.0));
@@ -1366,51 +991,86 @@ pub fn t_doonnewstack(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// Remote state support: T.newstate, T.closestate, T.doremote, T.loadlib
+/// The host userdata owns its remote VM until closed or collected.
+struct RemoteState(Option<Box<LuaState>>);
 
-/// Data stored in the userdata wrapping a remote LuaState.
-struct RemoteState {
-    ptr: *mut LuaState,
+fn remote_arg(state: &LuaState, name: &str) -> LuaResult<GcRef<Userdata>> {
+    if state.base >= state.top {
+        return Err(rt_error(format!("{name}: missing state argument")));
+    }
+    match arg(state, 0) {
+        Val::Userdata(r) => Ok(r),
+        _ => Err(rt_error(format!("{name}: userdata expected"))),
+    }
 }
 
-// RemoteState must be Send for the Mutex-wrapped global state.
-// The pointer is only accessed from a single thread at a time.
-#[allow(unsafe_code)]
-unsafe impl Send for RemoteState {}
+fn remote_handle<'a>(
+    state: &'a mut LuaState,
+    handle: GcRef<Userdata>,
+    name: &str,
+) -> LuaResult<&'a mut RemoteState> {
+    state
+        .gc
+        .userdata
+        .get_mut(handle)
+        .and_then(Userdata::downcast_mut::<RemoteState>)
+        .ok_or_else(|| rt_error(format!("{name}: invalid remote state")))
+}
+
+fn remote_state<'a>(
+    state: &'a mut LuaState,
+    handle: GcRef<Userdata>,
+    name: &str,
+) -> LuaResult<&'a mut LuaState> {
+    remote_handle(state, handle, name)?
+        .0
+        .as_deref_mut()
+        .ok_or_else(|| rt_error(format!("{name}: invalid remote state")))
+}
 
 /// Creates a new independent Lua state, returned as a userdata.
 pub fn t_newstate(state: &mut LuaState) -> LuaResult<u32> {
-    let new_state = Box::new(LuaState::new());
-    let ptr = Box::into_raw(new_state);
-    let ud = Userdata::new(Box::new(RemoteState { ptr }));
-    let ud_ref = state.gc.alloc_userdata(ud);
-    state.push(Val::Userdata(ud_ref));
-    Ok(1)
+    let remote = RemoteState(Some(Box::default()));
+    let handle = state.gc.alloc_userdata(Userdata::new(Box::new(remote)));
+    state.push_result(Val::Userdata(handle))
 }
 
-/// Closes a state created by `T.newstate`.
+/// Closes a state created by T.newstate.
 pub fn t_closestate(state: &mut LuaState) -> LuaResult<u32> {
-    if state.base >= state.top {
-        return Err(rt_error("closestate: missing state argument"));
-    }
-    let val = state.stack_get(state.base);
-    let Val::Userdata(ud_ref) = val else {
-        return Err(rt_error("closestate: userdata expected"));
-    };
-    let ptr = state
-        .gc
-        .userdata
-        .get(ud_ref)
-        .and_then(|ud| ud.downcast_ref::<RemoteState>())
-        .map(|rs| rs.ptr)
+    let handle = remote_arg(state, "closestate")?;
+    remote_handle(state, handle, "closestate")?
+        .0
+        .take()
         .ok_or_else(|| rt_error("closestate: invalid remote state"))?;
-
-    // Safety: we created this pointer in t_newstate.
-    #[allow(unsafe_code)]
-    unsafe {
-        drop(Box::from_raw(ptr));
-    }
     Ok(0)
+}
+
+fn run_remote(remote: &mut LuaState, proto: crate::ProtoRef) -> LuaResult<std::ops::Range<usize>> {
+    let closure = crate::loaded_function(remote, proto);
+    let func_pos = remote.top;
+    remote.push(Val::Function(closure));
+    let saved_ci = remote.ci;
+    let saved_base = remote.base;
+    if let Err(err) = remote.call_function(func_pos, -1) {
+        // Close captures before reusing the remote stack.
+        remote.close_upvalues(func_pos);
+        remote.ci = saved_ci;
+        remote.base = saved_base;
+        if remote.ci < crate::vm::state::MAXCALLS {
+            remote.ci_overflow = false;
+        }
+        remote.top = func_pos;
+        return Err(err);
+    }
+    Ok(func_pos..remote.top)
+}
+
+fn push_remote_error(state: &mut LuaState, code: i32, err: &LuaError) -> LuaResult<u32> {
+    state.push(Val::Nil);
+    state.push(Val::Num(f64::from(code)));
+    let message = state.gc.intern_string(err.to_string().as_bytes());
+    state.push(Val::Str(message));
+    Ok(3)
 }
 
 /// Executes code in a remote state and returns results as strings.
@@ -1418,144 +1078,64 @@ pub fn t_doremote(state: &mut LuaState) -> LuaResult<u32> {
     if state.base + 1 >= state.top {
         return Err(rt_error("doremote: missing arguments"));
     }
-
-    let ud_val = state.stack_get(state.base);
-    let Val::Userdata(ud_ref) = ud_val else {
-        return Err(rt_error("doremote: userdata expected"));
+    let handle = remote_arg(state, "doremote")?;
+    let chunk = crate::compile_or_undump(string_bytes(state, state.base + 1)?, "=doremote");
+    let remote = remote_state(state, handle, "doremote")?;
+    let proto = match chunk {
+        Ok(proto) => proto,
+        Err(err) => return push_remote_error(state, 3, &err),
     };
-
-    let code = get_string_bytes(state, state.base + 1)?;
-
-    let remote_ptr = state
-        .gc
-        .userdata
-        .get(ud_ref)
-        .and_then(|ud| ud.downcast_ref::<RemoteState>())
-        .map(|rs| rs.ptr)
-        .ok_or_else(|| rt_error("doremote: invalid remote state"))?;
-
-    // Safety: pointer created by t_newstate.
-    #[allow(unsafe_code)]
-    let remote = unsafe { &mut *remote_ptr };
-
-    // Compile and run in the remote state.
-    match crate::compile_or_undump(&code, "=doremote") {
-        Ok(proto) => {
-            let cr = crate::loaded_function(remote, proto);
-
-            let func_pos = remote.top;
-            remote.ensure_stack(func_pos + 1);
-            remote.stack_set(func_pos, Val::Function(cr));
-            remote.top = func_pos + 1;
-
-            let saved_ci = remote.ci;
-            let saved_base = remote.base;
-            match remote.call_function(func_pos, -1) {
-                Ok(()) => {
-                    // Collect results from remote state and return as strings.
-                    let n_results = remote.top - func_pos;
-                    for i in 0..n_results {
-                        let v = remote.stack_get(func_pos + i);
-                        let s = match v {
-                            Val::Str(r) => remote
-                                .gc
-                                .string_arena
-                                .get(r)
-                                .map(|s| s.data().to_vec())
-                                .unwrap_or_default(),
-                            Val::Bool(true) => b"true".to_vec(),
-                            Val::Bool(false) => b"false".to_vec(),
-                            Val::Nil => b"nil".to_vec(),
-                            _ => format!("{v}").into_bytes(),
-                        };
-                        let sr = state.gc.intern_string(&s);
-                        state.push(Val::Str(sr));
-                    }
-                    remote.top = func_pos;
-                    Ok(n_results as u32)
-                }
-                Err(err) => {
-                    // Error: close captures before reusing the remote stack.
-                    remote.close_upvalues(func_pos);
-                    remote.ci = saved_ci;
-                    remote.base = saved_base;
-                    if remote.ci < crate::vm::state::MAXCALLS {
-                        remote.ci_overflow = false;
-                    }
-                    remote.top = func_pos;
-                    state.push(Val::Nil);
-                    let code = match &err {
-                        LuaError::Syntax(_) => 3,
-                        _ => 2,
-                    };
-                    state.push(Val::Num(f64::from(code)));
-                    let msg = state.gc.intern_string(err.to_string().as_bytes());
-                    state.push(Val::Str(msg));
-                    Ok(3)
-                }
-            }
+    let results = match run_remote(remote, proto) {
+        Ok(results) => results,
+        Err(err) => {
+            let code = if matches!(err, LuaError::Syntax(_)) {
+                3
+            } else {
+                2
+            };
+            return push_remote_error(state, code, &err);
         }
-        Err(e) => {
-            state.push(Val::Nil);
-            state.push(Val::Num(3.0)); // syntax error
-            let msg = state.gc.intern_string(e.to_string().as_bytes());
-            state.push(Val::Str(msg));
-            Ok(3)
-        }
+    };
+    // Keep results rooted on the remote stack while copying into the host.
+    let count = results.len();
+    let start = results.start;
+    for i in results {
+        let remote = remote_state(state, handle, "doremote")?;
+        let bytes = match remote.stack_get(i) {
+            Val::Str(r) => remote
+                .gc
+                .string_arena
+                .get(r)
+                .map(|s| s.data().to_vec())
+                .unwrap_or_default(),
+            value => value.to_string().into_bytes(),
+        };
+        let value = state.gc.intern_string(&bytes);
+        state.push(Val::Str(value));
     }
+    remote_state(state, handle, "doremote")?.top = start;
+    Ok(count as u32)
 }
 
-/// Loads standard libraries into a remote state.
-///
-/// Registers global functions that open each standard library:
-/// `baselibopen`, `strlibopen`, `tablibopen`, `iolibopen`, `mathlibopen`,
-/// `dblibopen`, `packageopen`.
+/// Registers standard library opener functions in a remote state.
 pub fn t_loadlib(state: &mut LuaState) -> LuaResult<u32> {
-    if state.base >= state.top {
-        return Err(rt_error("loadlib: missing state argument"));
-    }
-
-    let ud_val = state.stack_get(state.base);
-    let Val::Userdata(ud_ref) = ud_val else {
-        return Err(rt_error("loadlib: userdata expected"));
-    };
-
-    let remote_ptr = state
-        .gc
-        .userdata
-        .get(ud_ref)
-        .and_then(|ud| ud.downcast_ref::<RemoteState>())
-        .map(|rs| rs.ptr)
-        .ok_or_else(|| rt_error("loadlib: invalid remote state"))?;
-
-    #[allow(unsafe_code)]
-    let remote = unsafe { &mut *remote_ptr };
-
-    // Register library opener functions as globals.
-    #[allow(clippy::type_complexity)]
-    let openers: &[(&str, fn(&mut LuaState) -> LuaResult<u32>)] = &[
+    use super::StdLib;
+    let handle = remote_arg(state, "loadlib")?;
+    let remote = remote_state(state, handle, "loadlib")?;
+    let openers: &[(&str, RustFn)] = &[
         ("baselibopen", lib_open_base),
-        ("strlibopen", lib_open_string),
-        ("tablibopen", lib_open_table),
-        ("iolibopen", lib_open_io),
-        ("mathlibopen", lib_open_math),
-        ("dblibopen", lib_open_debug),
+        ("strlibopen", |s| {
+            lib_open_named(s, StdLib::STRING, b"string")
+        }),
+        ("tablibopen", |s| lib_open_named(s, StdLib::TABLE, b"table")),
+        ("iolibopen", |s| lib_open_named(s, StdLib::IO, b"io")),
+        ("mathlibopen", |s| lib_open_named(s, StdLib::MATH, b"math")),
+        ("dblibopen", |s| lib_open_named(s, StdLib::DEBUG, b"debug")),
         ("packageopen", lib_open_package),
     ];
-
-    for &(name, func) in openers {
-        let closure = Closure::Rust(RustClosure::new(func, name));
-        let cr = remote.gc.alloc_closure(closure);
-        let key = remote.gc.intern_string(name.as_bytes());
-        if let Some(t) = remote.gc.tables.get_mut(remote.global) {
-            t.raw_set(Val::Str(key), Val::Function(cr), &remote.gc.string_arena)?;
-        }
-    }
-
+    super::register_functions(remote, remote.global, openers)?;
     Ok(0)
 }
-
-// Library opener functions for remote states.
 
 /// Sets `package.loaded[name] = val` in the given state. PUC-Rio's
 /// `luaL_register` does this automatically via `luaI_openlib`. We need
@@ -1578,8 +1158,7 @@ fn lib_open_base(state: &mut LuaState) -> LuaResult<u32> {
     crate::stdlib::open_libs_selective(state, StdLib::BASE)?;
     let g = Val::Table(state.global);
     set_package_loaded(state, b"_G", g);
-    state.push(g);
-    Ok(1)
+    state.push_result(g)
 }
 
 fn lib_open_named(state: &mut LuaState, lib: crate::stdlib::StdLib, name: &[u8]) -> LuaResult<u32> {
@@ -1591,28 +1170,7 @@ fn lib_open_named(state: &mut LuaState, lib: crate::stdlib::StdLib, name: &[u8])
         .get(state.global)
         .map_or(Val::Nil, |t| t.get(Val::Str(key), &state.gc.string_arena));
     set_package_loaded(state, name, val);
-    state.push(val);
-    Ok(1)
-}
-
-fn lib_open_string(state: &mut LuaState) -> LuaResult<u32> {
-    lib_open_named(state, crate::stdlib::StdLib::STRING, b"string")
-}
-
-fn lib_open_table(state: &mut LuaState) -> LuaResult<u32> {
-    lib_open_named(state, crate::stdlib::StdLib::TABLE, b"table")
-}
-
-fn lib_open_io(state: &mut LuaState) -> LuaResult<u32> {
-    lib_open_named(state, crate::stdlib::StdLib::IO, b"io")
-}
-
-fn lib_open_math(state: &mut LuaState) -> LuaResult<u32> {
-    lib_open_named(state, crate::stdlib::StdLib::MATH, b"math")
-}
-
-fn lib_open_debug(state: &mut LuaState) -> LuaResult<u32> {
-    lib_open_named(state, crate::stdlib::StdLib::DEBUG, b"debug")
+    state.push_result(val)
 }
 
 fn lib_open_package(state: &mut LuaState) -> LuaResult<u32> {
@@ -1624,11 +1182,8 @@ fn lib_open_package(state: &mut LuaState) -> LuaResult<u32> {
         .tables
         .get(state.global)
         .map_or(Val::Nil, |t| t.get(Val::Str(key), &state.gc.string_arena));
-    state.push(val);
-    Ok(1)
+    state.push_result(val)
 }
-
-// T.totalmem([limit])
 
 /// Gets or sets the memory allocation limit.
 ///
@@ -1657,10 +1212,6 @@ pub fn t_totalmem(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-// Existing functions (unchanged)
-
-// T.querytab(t [, i])
-
 /// Inspects a table's internal structure.
 ///
 /// With one argument: returns (array_size, hash_size, last_free_index).
@@ -1670,25 +1221,12 @@ pub fn t_totalmem(state: &mut LuaState) -> LuaResult<u32> {
 ///
 /// Matches PUC-Rio's `table_query` from `ltests.c`.
 pub fn t_querytab(state: &mut LuaState) -> LuaResult<u32> {
-    let arg0 = if state.base < state.top {
-        state.stack_get(state.base)
-    } else {
-        return Err(type_error(state, 0, "table"));
-    };
-
-    let Val::Table(table_ref) = arg0 else {
+    let Val::Table(table_ref) = arg(state, 0) else {
         return Err(type_error(state, 0, "table"));
     };
 
     // Optional second argument: index, default -1.
-    let i: i32 = if state.base + 1 < state.top {
-        match state.stack_get(state.base + 1) {
-            Val::Num(n) => n as i32,
-            _ => -1,
-        }
-    } else {
-        -1
-    };
+    let i: i32 = arg(state, 1).as_number().unwrap_or(-1.0) as i32;
 
     // Extract all table data before any mutable borrows.
     let (asize, hsize, last_free, array_val, node_info) = {
@@ -1724,7 +1262,6 @@ pub fn t_querytab(state: &mut LuaState) -> LuaResult<u32> {
     state.ensure_stack(3);
 
     if i == -1 {
-        // Return (array_size, hash_size, last_free).
         state.stack_set(state.base, Val::Num(asize as f64));
         state.stack_set(state.base + 1, Val::Num(f64::from(hsize)));
         state.stack_set(state.base + 2, Val::Num(f64::from(last_free)));
@@ -1756,8 +1293,6 @@ pub fn t_querytab(state: &mut LuaState) -> LuaResult<u32> {
     state.top = state.base + 3;
     Ok(3)
 }
-
-// T.hash(key [, table])
 
 /// Returns a string's hash value (1 arg) or the main position index of
 /// a key in a table's hash part (2 args).
@@ -1798,22 +1333,12 @@ pub fn t_hash(state: &mut LuaState) -> LuaResult<u32> {
         f64::from(hash)
     };
 
-    state.stack_set(state.base, Val::Num(result));
-    state.top = state.base + 1;
-    Ok(1)
+    state.replace_args_with(Val::Num(result))
 }
-
-// T.int2fb(n)
 
 /// Converts an integer to float-byte encoding and back.
 pub fn t_int2fb(state: &mut LuaState) -> LuaResult<u32> {
-    let arg0 = if state.base < state.top {
-        state.stack_get(state.base)
-    } else {
-        return Err(type_error(state, 0, "number"));
-    };
-
-    let Val::Num(n) = arg0 else {
+    let Val::Num(n) = arg(state, 0) else {
         return Err(type_error(state, 0, "number"));
     };
 
@@ -1828,57 +1353,23 @@ pub fn t_int2fb(state: &mut LuaState) -> LuaResult<u32> {
     Ok(2)
 }
 
-// T.log2(n)
-
-/// PUC-Rio's luaO_log2: integer log base 2 using a lookup table.
+/// PUC-Rio's luaO_log2: floor of log base 2, or -1 for zero.
 pub fn t_log2(state: &mut LuaState) -> LuaResult<u32> {
-    let arg0 = if state.base < state.top {
-        state.stack_get(state.base)
-    } else {
-        return Err(type_error(state, 0, "number"));
-    };
-
-    let Val::Num(n) = arg0 else {
+    let Val::Num(n) = arg(state, 0) else {
         return Err(type_error(state, 0, "number"));
     };
 
     let result = lua_o_log2(n as u32);
-    state.stack_set(state.base, Val::Num(f64::from(result)));
-    state.top = state.base + 1;
-    Ok(1)
+    state.replace_args_with(Val::Num(f64::from(result)))
 }
 
-fn lua_o_log2(mut x: u32) -> i32 {
-    #[rustfmt::skip]
-    const LOG_2: [u8; 256] = [
-        0,1,2,2,3,3,3,3,4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,
-        6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,
-        7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,
-        7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,
-        8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,
-        8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,
-        8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,
-        8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,
-    ];
-    let mut l: i32 = -1;
-    while x >= 256 {
-        l += 8;
-        x >>= 8;
-    }
-    l + i32::from(LOG_2[x as usize])
+fn lua_o_log2(x: u32) -> i32 {
+    31 - x.leading_zeros() as i32
 }
-
-// T.listcode(f)
 
 /// Disassembles a Lua function's bytecode into a table.
 pub fn t_listcode(state: &mut LuaState) -> LuaResult<u32> {
-    let arg0 = if state.base < state.top {
-        state.stack_get(state.base)
-    } else {
-        return Err(arg_error(state, 1, "Lua function expected"));
-    };
-
-    let Val::Function(func_ref) = arg0 else {
+    let Val::Function(func_ref) = arg(state, 0) else {
         return Err(arg_error(state, 1, "Lua function expected"));
     };
 
@@ -1930,9 +1421,7 @@ pub fn t_listcode(state: &mut LuaState) -> LuaResult<u32> {
         }
     }
 
-    state.stack_set(state.base, Val::Table(result_table));
-    state.top = state.base + 1;
-    Ok(1)
+    state.replace_args_with(Val::Table(result_table))
 }
 
 fn buildop(instr: Instruction, line: u32, pc: usize) -> String {
@@ -1957,50 +1446,18 @@ fn buildop(instr: Instruction, line: u32, pc: usize) -> String {
     }
 }
 
-// T.setyhook([mask [, count]])
-
 /// Sets a yield-on-hook on the current thread.
 pub fn t_setyhook(state: &mut LuaState) -> LuaResult<u32> {
-    let arg0 = if state.base < state.top {
-        state.stack_get(state.base)
-    } else {
-        state.hook.hook_mask = 0;
-        state.hook.yield_on_hook = false;
-        return Ok(0);
-    };
-
+    let arg0 = arg(state, 0);
     if arg0.is_nil() {
         state.hook.hook_mask = 0;
         state.hook.yield_on_hook = false;
         return Ok(0);
     }
 
-    let mask_str = match arg0 {
-        Val::Str(r) => state
-            .gc
-            .string_arena
-            .get(r)
-            .map(|s| String::from_utf8_lossy(s.data()).to_string())
-            .unwrap_or_default(),
-        _ => String::new(),
-    };
-
-    let count: i32 = if state.base + 1 < state.top {
-        match state.stack_get(state.base + 1) {
-            Val::Num(n) => n as i32,
-            _ => 0,
-        }
-    } else {
-        0
-    };
-
-    let mut mask: u8 = 0;
-    for ch in mask_str.chars() {
-        if ch == 'l' {
-            mask |= MASK_LINE;
-        }
-    }
-
+    let line_hook = matches!(arg0, Val::Str(r) if state.gc.string_arena.get(r).is_some_and(|s| s.data().contains(&b'l')));
+    let count = arg(state, 1).as_number().unwrap_or(0.0) as i32;
+    let mut mask = if line_hook { MASK_LINE } else { 0 };
     if count > 0 {
         mask |= MASK_COUNT;
     }
@@ -2013,17 +1470,9 @@ pub fn t_setyhook(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-// T.resume(thread)
-
 /// Resumes a coroutine thread with no arguments.
 pub fn t_resume(state: &mut LuaState) -> LuaResult<u32> {
-    let arg0 = if state.base < state.top {
-        state.stack_get(state.base)
-    } else {
-        return Err(type_error(state, 0, "thread"));
-    };
-
-    let Val::Thread(co_ref) = arg0 else {
+    let Val::Thread(co_ref) = arg(state, 0) else {
         return Err(type_error(state, 0, "thread"));
     };
 
@@ -2044,38 +1493,20 @@ pub fn t_resume(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-// T.d2s(number) -> string (8 bytes, native endian)
-
 /// Converts an f64 to its 8-byte native-endian binary representation.
 pub fn t_d2s(state: &mut LuaState) -> LuaResult<u32> {
-    let arg0 = if state.base < state.top {
-        state.stack_get(state.base)
-    } else {
-        return Err(type_error(state, 0, "number"));
-    };
-
-    let Val::Num(n) = arg0 else {
+    let Val::Num(n) = arg(state, 0) else {
         return Err(type_error(state, 0, "number"));
     };
 
     let bytes = n.to_ne_bytes();
     let s = state.gc.intern_string(&bytes);
-    state.stack_set(state.base, Val::Str(s));
-    state.top = state.base + 1;
-    Ok(1)
+    state.replace_args_with(Val::Str(s))
 }
-
-// T.s2d(string) -> number
 
 /// Converts an 8-byte native-endian binary string back to an f64.
 pub fn t_s2d(state: &mut LuaState) -> LuaResult<u32> {
-    let arg0 = if state.base < state.top {
-        state.stack_get(state.base)
-    } else {
-        return Err(type_error(state, 0, "string"));
-    };
-
-    let Val::Str(str_ref) = arg0 else {
+    let Val::Str(str_ref) = arg(state, 0) else {
         return Err(type_error(state, 0, "string"));
     };
 
@@ -2094,15 +1525,33 @@ pub fn t_s2d(state: &mut LuaState) -> LuaResult<u32> {
     buf.copy_from_slice(&data[..8]);
     let n = f64::from_ne_bytes(buf);
 
-    state.stack_set(state.base, Val::Num(n));
-    state.top = state.base + 1;
-    Ok(1)
+    state.replace_args_with(Val::Num(n))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vm::instructions::OpCode;
+
+    #[test]
+    fn remote_state_is_released_on_close_or_collection() -> LuaResult<()> {
+        use std::sync::Arc;
+        for close in [false, true] {
+            let mut host = LuaState::new();
+            t_newstate(&mut host)?;
+            let handle = remote_arg(&host, "test")?;
+            let marker = Arc::new(());
+            remote_state(&mut host, handle, "test")?.set_app_data(marker.clone());
+            if close {
+                t_closestate(&mut host)?;
+                assert_eq!(Arc::strong_count(&marker), 1);
+            }
+            host.pop();
+            host.full_gc()?;
+            assert_eq!(Arc::strong_count(&marker), 1);
+        }
+        Ok(())
+    }
 
     #[test]
     fn log2_values() {

@@ -216,14 +216,12 @@ fn get_global_slot_key(state: &LuaState, slot_idx: usize) -> Option<Val> {
 /// Uses libc `strtod` for locale-aware decimal parsing. Supports hex
 /// (`0x`/`0X` prefix) via `strtoul`, and leading/trailing whitespace.
 pub(crate) fn str_to_number(data: &[u8]) -> Option<f64> {
-    // Skip leading whitespace.
     let start = data.iter().position(|&b| !b.is_ascii_whitespace())?;
     let trimmed = &data[start..];
     if trimmed.is_empty() {
         return None;
     }
 
-    // Use strtod (locale-aware).
     let (result, consumed) = libc_strtod(trimmed)?;
 
     // Check for hex constant: strtod may have stopped at 'x'/'X'.
@@ -246,7 +244,6 @@ pub(crate) fn str_to_number(data: &[u8]) -> Option<f64> {
         return Some(sign * val as f64);
     }
 
-    // Check that remaining characters are only whitespace.
     if rest.iter().all(u8::is_ascii_whitespace) {
         Some(result)
     } else {
@@ -375,8 +372,6 @@ pub(crate) fn fb2int(x: u32) -> u32 {
     if e == 0 { x } else { ((x & 7) + 8) << (e - 1) }
 }
 
-// Call machinery
-
 /// Result of `precall`: what should the caller do next?
 pub enum CallResult {
     /// The called function is a Lua function. The caller should enter
@@ -494,7 +489,6 @@ impl LuaState {
         let saved_ci = self.ci;
         let saved_ci_top = self.call_stack[saved_ci].top;
 
-        // Ensure minimum stack for the hook call.
         self.ensure_stack_len(self.top + LUA_MINSTACK);
         self.call_stack[self.ci].top = self.top + LUA_MINSTACK;
 
@@ -576,7 +570,6 @@ impl LuaState {
         let closure_ref = if let Val::Function(r) = func_val {
             r
         } else {
-            // Try __call metamethod.
             let tm = get_tm_for_val(&self.gc, func_val, TMS::Call);
             match tm {
                 Some(tm_val @ Val::Function(r)) => {
@@ -592,7 +585,6 @@ impl LuaState {
                     r
                 }
                 _ => {
-                    // Try to resolve the variable name from the caller frame.
                     let ci = &self.call_stack[self.ci];
                     let caller_func = self.stack_get(ci.func);
                     let err = if let Val::Function(r) = caller_func {
@@ -652,7 +644,6 @@ impl LuaState {
                 }
                 self.top = ci_top;
 
-                // Push new CallInfo.
                 let mut ci = CallInfo::new(func_idx, new_base, ci_top, num_results);
                 ci.is_lua = true;
                 ci.taint = closure_taint;
@@ -691,10 +682,8 @@ impl LuaState {
                     self.callhook(HookEvent::Call, -1)?;
                 }
 
-                // Execute the Rust function.
                 let n_results = func(self)?;
 
-                // Move results into place.
                 let first_result = self.top - n_results as usize;
                 self.poscall(first_result)?;
 
@@ -727,15 +716,12 @@ impl LuaState {
 
         self.transfer_return_values(first_result)?;
 
-        // Pop the current CallInfo.
         let ci_func = self.call_stack[self.ci].func;
         let wanted = self.call_stack[self.ci].num_results;
         self.pop_ci();
 
-        // Restore caller's base.
         self.base = self.call_stack[self.ci].base;
 
-        // Move results to where the function was.
         if wanted == LUA_MULTRET {
             let count = self.top.saturating_sub(first_result);
             if count > 0 && first_result != ci_func {
@@ -787,7 +773,6 @@ impl LuaState {
     fn adjust_varargs(&mut self, proto: &Proto, nargs: usize) -> usize {
         let num_params = proto.num_params as usize;
 
-        // Pad with nil if actual < num_params.
         let mut actual = nargs;
         while actual < num_params {
             self.push(Val::Nil);
@@ -847,7 +832,6 @@ impl LuaState {
     /// (descending). If an upvalue for this index already exists,
     /// it is reused.
     pub fn find_upvalue(&mut self, stack_index: usize) -> super::gc::arena::GcRef<Upvalue> {
-        // Search for existing open upvalue at this stack index.
         for &uv_ref in &self.open_upvalues {
             if let Some(uv) = self.gc.upvalues.get(uv_ref)
                 && let Some(idx) = uv.stack_index()
@@ -952,11 +936,9 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
     let mut nexeccalls: u32 = 1;
 
     loop {
-        // Cache values from current frame.
         let ci_func = state.call_stack[state.ci].func;
         let mut base = state.base;
 
-        // Get the current closure and proto.
         let Val::Function(closure_ref) = state.stack_get(ci_func) else {
             return Err(runtime_error_simple("not a function"));
         };
@@ -977,7 +959,6 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
 
         let mut pc = state.call_stack[state.ci].saved_pc;
 
-        // Inner dispatch loop for this frame.
         loop {
             if pc >= proto.code.len() {
                 return Err(runtime_error(&proto, pc, "bytecode overrun"));
@@ -1076,7 +1057,6 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
             let a = instr.a() as usize;
             let ra = base + a;
 
-            // Debug tracing (compile-time enabled).
             if option_env!("LUA_DEBUG_VM").is_some() {
                 eprintln!(
                     "  [{pc:>4}] {op:<12} A={a} B={} C={} (base={base}, top={})",
@@ -1348,7 +1328,6 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                             state.stack_set(ra, Val::Num(len));
                         }
                         _ => {
-                            // Try __len metamethod for other types.
                             let tm = get_tm_for_val(&state.gc, b_val, TMS::Len);
                             if let Some(tm_val) = tm {
                                 state.call_stack[state.ci].saved_pc = pc;
@@ -1395,7 +1374,6 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                     )? {
                         equal
                     } else if val_equal(b_val, c_val, &state.gc) {
-                        // Raw-equal succeeded.
                         true
                     } else if std::mem::discriminant(&b_val) != std::mem::discriminant(&c_val) {
                         // Different types are never equal (no metamethod).
@@ -1601,7 +1579,6 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                 }
 
                 OpCode::TForLoop => {
-                    // Generic for: call iterator function.
                     let cb = ra + 3;
                     // Set up: R(A+3) = R(A), R(A+4) = R(A+1), R(A+5) = R(A+2)
                     state.stack_set(cb + 2, state.stack_get(ra + 2));
@@ -1609,13 +1586,11 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                     state.stack_set(cb, state.stack_get(ra));
                     state.top = cb + 3;
 
-                    // Save pc before call.
                     state.call_stack[state.ci].saved_pc = pc;
 
                     let c = instr.c() as i32;
                     state.invoke_frame(cb, c, None)?;
 
-                    // Restore top to frame top.
                     state.top = state.call_stack[state.ci].top;
 
                     // Check: if R(A+3) is not nil, continue loop.
@@ -1624,7 +1599,6 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                     if !control.is_nil() {
                         // Save control variable: R(A+2) = R(A+3)
                         state.stack_set(ra + 2, control);
-                        // Jump back.
                         let jump_instr = Instruction::from_raw(proto.code[pc]);
                         pc = ((pc as i64) + i64::from(jump_instr.sbx())) as usize;
                     }
@@ -1642,7 +1616,6 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
 
                     let num_results = c as i32 - 1;
 
-                    // Save our pc before the call.
                     state.call_stack[state.ci].saved_pc = pc;
 
                     match state.precall(ra, num_results)? {
@@ -1674,7 +1647,6 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                         state.top = ra + b as usize;
                     }
 
-                    // Save pc before the call (matches PUC-Rio).
                     state.call_stack[state.ci].saved_pc = pc;
 
                     // PUC-Rio calls precall FIRST, then only does the
@@ -1692,7 +1664,6 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                             // Close upvalues at the old base.
                             state.close_upvalues(state.call_stack[prev_ci].base);
 
-                            // Adjust previous frame's base.
                             let base_offset = state.call_stack[state.ci].base - new_func;
                             state.call_stack[prev_ci].base = old_func + base_offset;
                             state.base = state.call_stack[prev_ci].base;
@@ -1703,7 +1674,6 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                             state.top = old_func + (state.top - new_func);
                             state.call_stack[prev_ci].top = state.top;
 
-                            // Update saved_pc from the new frame.
                             state.call_stack[prev_ci].saved_pc =
                                 state.call_stack[state.ci].saved_pc;
                             state.call_stack[prev_ci].taint = state.call_stack[state.ci]
@@ -1726,7 +1696,6 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                             // MULTRET. Matches PUC-Rio: case PCRC just
                             // refreshes base and continues.
                             base = state.call_stack[state.ci].base;
-                            // Continue executing in the current frame.
                             continue;
                         }
                     }
@@ -1822,14 +1791,12 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
 
                         match pseudo.opcode() {
                             OpCode::Move => {
-                                // Capture local from current frame.
                                 let local_reg = pseudo.b() as usize;
                                 let stack_slot = base + local_reg;
                                 let uv_ref = state.find_upvalue(stack_slot);
                                 new_cl.upvalues.push(uv_ref);
                             }
                             OpCode::GetUpval => {
-                                // Share parent's upvalue.
                                 let parent_uv_idx = pseudo.b() as usize;
                                 let cl = state
                                     .gc
@@ -1881,7 +1848,6 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                         (b - 1) as usize
                     };
 
-                    // Ensure stack space.
                     state.ensure_stack(ra + wanted);
 
                     for i in 0..wanted {
@@ -2006,22 +1972,19 @@ mod tests {
     use crate::vm::string::LuaString;
     use crate::vm::table::Table;
 
-    /// Helper: create a LuaState with a proto loaded as the current function.
     fn setup_state(proto: Proto) -> LuaState {
         let mut state = LuaState::new();
-        let proto_rc = ProtoRef::new(proto);
-        let env = state.global;
+        install_proto(&mut state, proto);
+        state
+    }
 
-        let cl = LuaClosure::new(proto_rc, env);
-        let cl_ref = state.gc.alloc_closure(Closure::Lua(cl));
-
-        // Place closure at stack[0], set up frame.
-        state.stack_set(0, Val::Function(cl_ref));
+    fn install_proto(state: &mut LuaState, proto: Proto) {
+        let closure = LuaClosure::new(ProtoRef::new(proto), state.global);
+        let function = state.gc.alloc_closure(Closure::Lua(closure));
+        state.stack_set(0, Val::Function(function));
         state.base = 1;
         state.top = 1;
         state.call_stack[0] = CallInfo::new(0, 1, 41, LUA_MULTRET);
-
-        state
     }
 
     /// Helper: create a minimal proto with given instructions.
@@ -2313,14 +2276,7 @@ mod tests {
             Instruction::abc(OpCode::NewTable, 1, 0, 5).raw(), // R(1) = hash-hint 5 → 8 slots
             Instruction::abc(OpCode::Return, 0, 1, 0).raw(),
         ];
-        let proto_rc = ProtoRef::new(make_proto(code, vec![]));
-        let env = state.global;
-        let cl = LuaClosure::new(proto_rc, env);
-        let cl_ref = state.gc.alloc_closure(Closure::Lua(cl));
-        state.stack_set(0, Val::Function(cl_ref));
-        state.base = 1;
-        state.top = 1;
-        state.call_stack[0] = CallInfo::new(0, 1, 41, LUA_MULTRET);
+        install_proto(&mut state, make_proto(code, vec![]));
 
         execute(&mut state).ok();
 
@@ -2355,14 +2311,7 @@ mod tests {
         ];
         let constants = vec![Val::Str(key_ref), Val::Num(42.0)];
 
-        let proto_rc = ProtoRef::new(make_proto(code, constants));
-        let env = state.global;
-        let cl = LuaClosure::new(proto_rc, env);
-        let cl_ref = state.gc.alloc_closure(Closure::Lua(cl));
-        state.stack_set(0, Val::Function(cl_ref));
-        state.base = 1;
-        state.top = 1;
-        state.call_stack[0] = CallInfo::new(0, 1, 41, LUA_MULTRET);
+        install_proto(&mut state, make_proto(code, constants));
 
         execute(&mut state).ok();
         assert_eq!(state.stack_get(state.base + 1), Val::Num(42.0));
@@ -2381,14 +2330,7 @@ mod tests {
         ];
         let constants = vec![Val::Num(10.0), Val::Num(20.0), Val::Num(30.0)];
 
-        let proto_rc = ProtoRef::new(make_proto(code, constants));
-        let env = state.global;
-        let cl = LuaClosure::new(proto_rc, env);
-        let cl_ref = state.gc.alloc_closure(Closure::Lua(cl));
-        state.stack_set(0, Val::Function(cl_ref));
-        state.base = 1;
-        state.top = 1;
-        state.call_stack[0] = CallInfo::new(0, 1, 41, LUA_MULTRET);
+        install_proto(&mut state, make_proto(code, constants));
 
         execute(&mut state).ok();
         let Val::Table(table_ref) = state.stack_get(state.base) else {
@@ -2413,14 +2355,7 @@ mod tests {
         ];
         let constants = vec![Val::Str(key_ref), Val::Num(99.0)];
 
-        let proto_rc = ProtoRef::new(make_proto(code, constants));
-        let env = state.global;
-        let cl = LuaClosure::new(proto_rc, env);
-        let cl_ref = state.gc.alloc_closure(Closure::Lua(cl));
-        state.stack_set(0, Val::Function(cl_ref));
-        state.base = 1;
-        state.top = 1;
-        state.call_stack[0] = CallInfo::new(0, 1, 41, LUA_MULTRET);
+        install_proto(&mut state, make_proto(code, constants));
 
         execute(&mut state).ok();
         assert_eq!(state.stack_get(state.base + 1), Val::Num(99.0));
@@ -2709,14 +2644,7 @@ mod tests {
         ];
         let constants = vec![Val::Str(key_ref)];
 
-        let proto_rc = ProtoRef::new(make_proto(code, constants));
-        let env = state.global;
-        let cl = LuaClosure::new(proto_rc, env);
-        let cl_ref = state.gc.alloc_closure(Closure::Lua(cl));
-        state.stack_set(0, Val::Function(cl_ref));
-        state.base = 1;
-        state.top = 1;
-        state.call_stack[0] = CallInfo::new(0, 1, 41, LUA_MULTRET);
+        install_proto(&mut state, make_proto(code, constants));
 
         execute(&mut state).ok();
         assert_eq!(state.stack_get(state.base), Val::Num(77.0));
@@ -2769,14 +2697,7 @@ mod tests {
         ];
         let constants = vec![Val::Str(key_ref)];
 
-        let proto_rc = ProtoRef::new(make_proto(code, constants));
-        let env = state.global;
-        let cl = LuaClosure::new(proto_rc, env);
-        let cl_ref = state.gc.alloc_closure(Closure::Lua(cl));
-        state.stack_set(0, Val::Function(cl_ref));
-        state.base = 1;
-        state.top = 1;
-        state.call_stack[0] = CallInfo::new(0, 1, 41, LUA_MULTRET);
+        install_proto(&mut state, make_proto(code, constants));
 
         execute(&mut state).ok();
         assert_eq!(state.stack_get(state.base), Val::Num(42.0));
@@ -2794,14 +2715,7 @@ mod tests {
         ];
         let constants = vec![Val::Str(s_ref)];
 
-        let proto_rc = ProtoRef::new(make_proto(code, constants));
-        let env = state.global;
-        let cl = LuaClosure::new(proto_rc, env);
-        let cl_ref = state.gc.alloc_closure(Closure::Lua(cl));
-        state.stack_set(0, Val::Function(cl_ref));
-        state.base = 1;
-        state.top = 1;
-        state.call_stack[0] = CallInfo::new(0, 1, 41, LUA_MULTRET);
+        install_proto(&mut state, make_proto(code, constants));
 
         execute(&mut state).ok();
         assert_eq!(state.stack_get(state.base + 1), Val::Num(5.0));

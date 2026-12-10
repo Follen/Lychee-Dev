@@ -4,6 +4,7 @@ use super::{arg, bad_argument, nargs};
 use std::fmt::Write as _;
 
 use crate::error::LuaResult;
+use crate::table_security::{TableAccess, check_table_access};
 use crate::vm::callinfo::CallInfo;
 use crate::vm::closure::Closure;
 use crate::vm::debug_info;
@@ -429,8 +430,7 @@ fn get_local_name_raw(
 }
 
 pub fn db_getregistry(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Table(state.registry));
-    Ok(1)
+    state.push_result(Val::Table(state.registry))
 }
 
 pub fn db_getmetatable(state: &mut LuaState) -> LuaResult<u32> {
@@ -439,12 +439,7 @@ pub fn db_getmetatable(state: &mut LuaState) -> LuaResult<u32> {
     }
     let val = arg(state, 0);
     if let Val::Table(table_ref) = val {
-        crate::table_security::check_table_access(
-            state,
-            table_ref,
-            None,
-            crate::table_security::TableAccess::Index,
-        )?;
+        check_table_access(state, table_ref, None, TableAccess::Index)?;
     }
     let mt = match val {
         Val::Table(r) => state.gc.tables.get(r).and_then(Table::metatable),
@@ -472,12 +467,7 @@ pub fn db_setmetatable(state: &mut LuaState) -> LuaResult<u32> {
     let obj = arg(state, 0);
     let mt_val = arg(state, 1);
     if let Val::Table(table_ref) = obj {
-        crate::table_security::check_table_access(
-            state,
-            table_ref,
-            None,
-            crate::table_security::TableAccess::Index,
-        )?;
+        check_table_access(state, table_ref, None, TableAccess::Index)?;
     }
 
     let mt_ref = match mt_val {
@@ -508,8 +498,7 @@ pub fn db_setmetatable(state: &mut LuaState) -> LuaResult<u32> {
             state.gc.type_metatables[tag] = mt_ref;
         }
     }
-    state.push(Val::Bool(true));
-    Ok(1)
+    state.push_result(Val::Bool(true))
 }
 
 pub fn db_getfenv(state: &mut LuaState) -> LuaResult<u32> {
@@ -540,8 +529,7 @@ pub fn db_getfenv(state: &mut LuaState) -> LuaResult<u32> {
         }
         _ => Some(state.global),
     };
-    state.push(Val::Table(env.unwrap_or(state.global)));
-    Ok(1)
+    state.push_result(Val::Table(env.unwrap_or(state.global)))
 }
 
 pub fn db_setfenv(state: &mut LuaState) -> LuaResult<u32> {
@@ -588,8 +576,7 @@ pub fn db_setfenv(state: &mut LuaState) -> LuaResult<u32> {
             ));
         }
     }
-    state.push(obj);
-    Ok(1)
+    state.push_result(obj)
 }
 
 /// Extracted closure metadata for `getinfo`, avoiding borrow conflicts.
@@ -693,7 +680,6 @@ pub fn db_getinfo(state: &mut LuaState) -> LuaResult<u32> {
 
             match resolved {
                 Some(StackLevel::Real(target)) => {
-                    // Get the function from the correct thread's stack.
                     let func = if let Some(cr) = co_ref {
                         state.gc.threads.get(cr).map_or(Val::Nil, |t| {
                             let idx = t.call_stack[target].func;
@@ -790,7 +776,6 @@ pub fn db_getinfo(state: &mut LuaState) -> LuaResult<u32> {
         }
 
         if options.contains('n') {
-            // Use getfuncname to resolve the name from the calling instruction.
             let (name, namewhat) = if let Some(ci) = ci_idx {
                 if ci > 0 {
                     debug_info::getfuncname(state, ci, &state.gc.string_arena).map_or_else(
@@ -852,8 +837,7 @@ pub fn db_getinfo(state: &mut LuaState) -> LuaResult<u32> {
         }
     }
 
-    state.push(Val::Table(result_table));
-    Ok(1)
+    state.push_result(Val::Table(result_table))
 }
 
 /// Fills a result table with tail call placeholder info.
@@ -895,16 +879,8 @@ fn set_table_str(
     key: DebugInfoField,
     value: &str,
 ) -> LuaResult<()> {
-    let k = state.debug_info_field_key(key);
-    let v = intern_debug_info_value(state, value);
-    let t = state
-        .gc
-        .tables
-        .get_mut(table_ref)
-        .ok_or_else(|| crate::runtime_error("table not found"))?;
-    t.raw_set(Val::Str(k), Val::Str(v), &state.gc.string_arena)?;
-    state.gc.barrier_back(table_ref);
-    Ok(())
+    let string = intern_debug_info_value(state, value);
+    set_table_val(state, table_ref, key, Val::Str(string))
 }
 
 fn intern_debug_info_value(state: &mut LuaState, value: &str) -> GcRef<LuaString> {
@@ -935,15 +911,7 @@ fn set_table_int(
     key: DebugInfoField,
     value: i64,
 ) -> LuaResult<()> {
-    let k = state.debug_info_field_key(key);
-    let t = state
-        .gc
-        .tables
-        .get_mut(table_ref)
-        .ok_or_else(|| crate::runtime_error("table not found"))?;
-    t.raw_set(Val::Str(k), Val::Num(value as f64), &state.gc.string_arena)?;
-    state.gc.barrier_back(table_ref);
-    Ok(())
+    set_table_val(state, table_ref, key, Val::Num(value as f64))
 }
 
 /// Helper: set an arbitrary Val field in a table.
@@ -1119,8 +1087,7 @@ pub fn db_setupvalue(state: &mut LuaState) -> LuaResult<u32> {
     }
 
     let name_ref = state.gc.intern_string(uv_name.as_bytes());
-    state.push(Val::Str(name_ref));
-    Ok(1)
+    state.push_result(Val::Str(name_ref))
 }
 
 pub fn db_gethook(state: &mut LuaState) -> LuaResult<u32> {
@@ -1129,7 +1096,6 @@ pub fn db_gethook(state: &mut LuaState) -> LuaResult<u32> {
             (hook.hook_func, hook.hook_mask, hook.base_hook_count)
         });
 
-    // Push the hook function (or nil).
     if hook_func.is_nil() || hook_mask == 0 {
         state.push(Val::Nil);
     } else {
@@ -1138,7 +1104,6 @@ pub fn db_gethook(state: &mut LuaState) -> LuaResult<u32> {
 
     state.push(state.hook_mask_string(hook_mask));
 
-    // Push the count.
     #[allow(clippy::cast_precision_loss)]
     state.push(Val::Num(f64::from(base_hook_count)));
 
@@ -1152,7 +1117,6 @@ pub fn db_sethook(state: &mut LuaState) -> LuaResult<u32> {
     let (mask, count) = if hook_arg.is_nil() {
         (0, 0)
     } else {
-        // Parse mask string.
         let mask_bytes = match arg(state, arg_offset + 1) {
             Val::Str(r) => state
                 .gc
@@ -1162,7 +1126,6 @@ pub fn db_sethook(state: &mut LuaState) -> LuaResult<u32> {
             _ => return Err(bad_argument("sethook", arg_offset + 2, "string expected")),
         };
 
-        // Parse optional count.
         #[allow(clippy::cast_possible_truncation)]
         let count = if nargs(state) > arg_offset + 2 {
             match arg(state, arg_offset + 2) {
@@ -1173,7 +1136,6 @@ pub fn db_sethook(state: &mut LuaState) -> LuaResult<u32> {
             0
         };
 
-        // Validate that hook is a function.
         if !matches!(hook_arg, Val::Function(_)) {
             return Err(bad_argument("sethook", arg_offset + 1, "function expected"));
         }
@@ -1198,7 +1160,6 @@ pub fn db_debug(state: &mut LuaState) -> LuaResult<u32> {
 pub fn db_traceback(state: &mut LuaState) -> LuaResult<u32> {
     let arg_offset = get_thread_offset(state);
 
-    // Level argument (arg_offset + 1).
     #[allow(clippy::cast_possible_truncation)]
     let start_level = if nargs(state) > arg_offset + 1 {
         match arg(state, arg_offset + 1) {
@@ -1262,33 +1223,20 @@ pub fn db_traceback(state: &mut LuaState) -> LuaResult<u32> {
     };
 
     let result_ref = state.gc.intern_string(result.as_bytes());
-    state.push(Val::Str(result_ref));
-    Ok(1)
+    state.push_result(Val::Str(result_ref))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::decode_string;
 
     use crate::Lua;
-    use crate::api::{LuaApi, LuaApiMut};
+    use crate::api::LuaApiMut;
     use crate::stdlib::StdLib;
 
     fn new_lua() -> Lua {
         Lua::new_with(StdLib::BASE | StdLib::DEBUG).expect("failed to create Lua state")
-    }
-
-    fn decode_string(lua: &Lua, value: Val) -> String {
-        match value {
-            Val::Str(string_ref) => lua
-                .state()
-                .gc
-                .string_arena
-                .get(string_ref)
-                .map(|s| String::from_utf8_lossy(s.data()).into_owned())
-                .expect("missing string ref"),
-            other => panic!("expected string, got {other:?}"),
-        }
     }
 
     fn global_bool(lua: &mut Lua, name: &str) -> bool {

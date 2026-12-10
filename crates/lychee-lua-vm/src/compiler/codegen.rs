@@ -6,7 +6,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::error::{LuaError, LuaResult, SyntaxError};
 
-use super::ast::Block;
+use super::ast::{Block, Expr};
 use super::lexer::Lexer;
 use super::parser;
 
@@ -55,7 +55,6 @@ impl Hasher for ConstantHasher {
 /// Maps directly to PUC-Rio's `expkind` enum. The expression kind determines
 /// how `info` and `aux` are interpreted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum ExprKind {
     /// No value (void expression).
     Void,
@@ -145,8 +144,6 @@ impl ExprContext {
     }
 }
 
-// UpvalDesc
-
 /// Describes how an upvalue is captured from a parent scope.
 #[derive(Debug, Clone)]
 pub(crate) struct UpvalDesc {
@@ -159,12 +156,9 @@ pub(crate) struct UpvalDesc {
     pub name: String,
 }
 
-// BlockContext
-
 /// Tracks a lexical block scope during compilation.
 ///
 /// Maps to PUC-Rio's `BlockCnt`.
-#[allow(dead_code)] // Fields used in chunk 2i (full code generation)
 struct BlockContext {
     /// Number of active locals when this block was entered.
     num_active_vars: u8,
@@ -175,8 +169,6 @@ struct BlockContext {
     /// Linked list of pending break jumps.
     break_list: i32,
 }
-
-// FuncState
 
 /// Key for constant pool deduplication hash map.
 /// Uses bitwise equality for numbers (NaN != NaN, +0.0 != -0.0).
@@ -206,7 +198,6 @@ impl ConstantKey {
 ///
 /// Maps to PUC-Rio's `FuncState`. One `FuncState` exists per function
 /// being compiled; they form a stack via the `Compiler` struct.
-#[allow(dead_code)] // Fields used in chunk 2i (full code generation)
 pub(crate) struct FuncState {
     /// The prototype being built.
     pub proto: Proto,
@@ -259,8 +250,6 @@ impl FuncState {
     }
 }
 
-// Compiler
-
 /// Top-level compiler state: manages the function state stack.
 pub struct Compiler {
     /// Stack of function states (innermost is last).
@@ -271,7 +260,6 @@ pub struct Compiler {
     pub(crate) current_line: u32,
 }
 
-#[allow(dead_code)] // Methods used in chunk 2i (full code generation)
 impl Compiler {
     /// Creates a new compiler for the given source.
     fn new(source_name: &str) -> Self {
@@ -741,7 +729,6 @@ impl Compiler {
         index: u8,
     ) -> LuaResult<u8> {
         let fs = &mut self.func_states[fs_idx];
-        // Check for duplicate
         for (i, uv) in fs.upvalues.iter().enumerate() {
             if uv.in_stack == in_stack && uv.index == index {
                 #[allow(clippy::cast_possible_truncation)]
@@ -764,17 +751,14 @@ impl Compiler {
 
     /// Resolves a variable name: local, upvalue, or global.
     pub(crate) fn resolve_var(&mut self, name: &str) -> LuaResult<ExprContext> {
-        // 1. Search locals in current function
         if let Some(reg) = self.search_local(name) {
             return Ok(ExprContext::new(ExprKind::Local, i32::from(reg)));
         }
 
-        // 2. Search upvalues in current function
         if let Some(idx) = self.search_upvalue(name) {
             return Ok(ExprContext::new(ExprKind::Upval, i32::from(idx)));
         }
 
-        // 3. Search parent functions (build upvalue chain)
         let current_idx = self.func_states.len() - 1;
         if current_idx > 0
             && let Some(uv_idx) = self.resolve_var_aux(current_idx, name)?
@@ -782,7 +766,6 @@ impl Compiler {
             return Ok(ExprContext::new(ExprKind::Upval, i32::from(uv_idx)));
         }
 
-        // 4. Global: add name to constants, return Global kind
         let k = self.string_constant(name.as_bytes())?;
         Ok(ExprContext {
             kind: ExprKind::Global,
@@ -803,7 +786,6 @@ impl Compiler {
 
         let parent_idx = fs_idx - 1;
 
-        // Search parent's locals
         let parent_fs = &self.func_states[parent_idx];
         for i in (0..parent_fs.num_active_vars).rev() {
             let var_idx = parent_fs.active_vars[i as usize];
@@ -817,18 +799,15 @@ impl Compiler {
             }
         }
 
-        // Search parent's upvalues
         let parent_fs = &self.func_states[parent_idx];
         for (i, uv) in parent_fs.upvalues.iter().enumerate() {
             if uv.name == name {
-                // Found in parent's upvalues: chain it
                 #[allow(clippy::cast_possible_truncation)]
                 let uv_idx = self.add_upvalue(fs_idx, name, false, i as u8)?;
                 return Ok(Some(uv_idx));
             }
         }
 
-        // Recurse to grandparent
         if let Some(parent_uv) = self.resolve_var_aux(parent_idx, name)? {
             let uv_idx = self.add_upvalue(fs_idx, name, false, parent_uv)?;
             return Ok(Some(uv_idx));
@@ -920,7 +899,6 @@ impl Compiler {
             // Reset free register to match active vars (PUC-Rio: lparser.c:305)
             self.fs_mut().free_reg = self.fs().num_active_vars;
             if block.has_upval {
-                // Emit OP_CLOSE to close upvalues
                 let level = u32::from(block.num_active_vars);
                 self.emit_abc(OpCode::Close, level, 0, 0, self.current_line);
             }
@@ -965,7 +943,6 @@ impl Compiler {
                         let instr = Instruction::from_raw(fs.proto.code[bl as usize]);
                         let next_offset = instr.sbx();
                         if next_offset == NO_JUMP {
-                            // Patch this jump to point to jump_pc
                             let offset = jump_pc - bl - 1;
                             let mut patched = instr;
                             patched.set_sbx(offset);
@@ -1051,7 +1028,6 @@ impl Compiler {
                 return Ok(e.info as u32);
             }
             if e.info as u32 >= u32::from(self.fs().num_active_vars) {
-                // Reuse temporary register
                 self.exp2reg(e, e.info as u32, line);
                 return Ok(e.info as u32);
             }
@@ -1127,7 +1103,6 @@ impl Compiler {
                 self.emit_abx(OpCode::LoadK, reg, k, line);
             }
             ExprKind::Relocable => {
-                // Patch the A field of the relocable instruction
                 let mut instr = self.get_instruction(e.info as usize);
                 instr.set_a(reg);
                 self.set_instruction(e.info as usize, instr);
@@ -1190,7 +1165,6 @@ impl Compiler {
             }
             _ => {}
         }
-        // Fall through: place in register
         let reg = self.exp2anyreg(e, line)?;
         Ok(reg)
     }
@@ -1266,7 +1240,6 @@ impl Compiler {
             }
             _ => self.jumponcond(e, false, line)?,
         };
-        // Insert the jump into the false list
         let mut f = e.f;
         self.concat_jumps(&mut f, pc);
         e.f = f;
@@ -1287,7 +1260,6 @@ impl Compiler {
             ExprKind::Jmp => e.info,
             _ => self.jumponcond(e, true, line)?,
         };
-        // Insert the jump into the true list
         let mut t = e.t;
         self.concat_jumps(&mut t, pc);
         e.t = t;
@@ -1426,18 +1398,8 @@ impl Compiler {
             OpCode::Add => v1 + v2,
             OpCode::Sub => v1 - v2,
             OpCode::Mul => v1 * v2,
-            OpCode::Div => {
-                if v2 == 0.0 {
-                    return false;
-                }
-                v1 / v2
-            }
-            OpCode::Mod => {
-                if v2 == 0.0 {
-                    return false;
-                }
-                (v1 / v2).floor().mul_add(-v2, v1)
-            }
+            OpCode::Div if v2 != 0.0 => v1 / v2,
+            OpCode::Mod if v2 != 0.0 => (v1 / v2).floor().mul_add(-v2, v1),
             OpCode::Pow => v1.powf(v2),
             OpCode::Unm => -v1,
             _ => return false,
@@ -1462,31 +1424,21 @@ impl Compiler {
         if Self::const_fold(op, e1, e2) {
             return Ok(());
         }
-        if op == OpCode::Concat {
-            // Concat is special: operands must be in consecutive registers
-            self.exp2nextreg(e2, line)?;
-            self.exp2anyreg(e1, line)?;
-        }
-        let (b, c) = if op == OpCode::Unm || op == OpCode::Not || op == OpCode::Len {
-            // Unary ops: B = operand, C = 0
-            let b = self.exp2anyreg(e1, line)?;
-            (b, 0)
-        } else if op == OpCode::Concat {
-            let b = e1.info as u32;
-            let c = e2.info as u32;
-            self.free_expr(e2);
-            self.free_expr(e1);
-            (b, c)
-        } else {
-            // Binary ops: both can be RK
-            let c = self.exp2rk(e2, line)?;
-            let b = self.exp2rk(e1, line)?;
-            (b, c)
+        let (b, c) = match op {
+            OpCode::Unm | OpCode::Not | OpCode::Len => (self.exp2anyreg(e1, line)?, 0),
+            OpCode::Concat => {
+                // CONCAT requires consecutive registers.
+                self.exp2nextreg(e2, line)?;
+                self.exp2anyreg(e1, line)?;
+                (e1.info as u32, e2.info as u32)
+            }
+            _ => {
+                let c = self.exp2rk(e2, line)?;
+                (self.exp2rk(e1, line)?, c)
+            }
         };
-        if op != OpCode::Concat {
-            self.free_expr(e2);
-            self.free_expr(e1);
-        }
+        self.free_expr(e2);
+        self.free_expr(e1);
         e1.info = self.emit_abc(op, 0, b, c, line) as i32;
         e1.kind = ExprKind::Relocable;
         Ok(())
@@ -1583,7 +1535,6 @@ impl Compiler {
             }
             super::ast::BinOp::Concat => {
                 self.exp2val(e2, line);
-                // Check if we can merge with an existing CONCAT
                 if e2.kind == ExprKind::Relocable {
                     let instr = self.get_instruction(e2.info as usize);
                     if instr.opcode() == OpCode::Concat {
@@ -1672,7 +1623,6 @@ impl Compiler {
             }
             _ => {} // Void — no-op
         }
-        // Swap true and false lists
         std::mem::swap(&mut e.t, &mut e.f);
         // PUC-Rio: removevalues on both lists after swap.
         // Converts TESTSET -> TEST so negated expressions don't carry
@@ -1736,7 +1686,6 @@ pub fn compile_with_lexer(lexer: Lexer<'_>, name: &str) -> LuaResult<ProtoRef> {
     let block = parser::parse_with_lexer(lexer)?;
     let mut compiler = Compiler::new(name);
 
-    // Main chunk: vararg function with 0 params
     compiler.fs_mut().proto.is_vararg = 2; // VARARG_ISVARARG
     compiler.fs_mut().proto.num_params = 0;
 
@@ -1758,7 +1707,6 @@ fn compile_block_scoped(compiler: &mut Compiler, block: &Block) -> LuaResult<()>
 fn compile_block(compiler: &mut Compiler, block: &Block) -> LuaResult<()> {
     for stat in block {
         compile_stat(compiler, stat)?;
-        // After each statement, free temporary registers
         compiler.fs_mut().free_reg = compiler.fs().num_active_vars;
     }
     Ok(())
@@ -1870,11 +1818,10 @@ fn compile_stat(compiler: &mut Compiler, stat: &super::ast::Stat) -> LuaResult<(
 
 fn compile_assign(
     compiler: &mut Compiler,
-    targets: &[super::ast::Expr],
-    values: &[super::ast::Expr],
+    targets: &[Expr],
+    values: &[Expr],
     line: u32,
 ) -> LuaResult<()> {
-    // Compile all targets to get their variable locations.
     let mut target_exprs: Vec<ExprContext> = Vec::with_capacity(targets.len());
     for target in targets {
         let e = compile_expr(compiler, target)?;
@@ -1904,12 +1851,10 @@ fn compile_assign(
             let mut conflict = false;
             for target_expr in &mut target_exprs[..i] {
                 if target_expr.kind == ExprKind::Indexed {
-                    // Check if table register matches the local.
                     if target_expr.info == local_reg {
                         conflict = true;
                         target_expr.info = extra;
                     }
-                    // Check if key is a register (not constant) that matches.
                     let aux = target_expr.aux;
                     if aux & 256 == 0 && aux == local_reg {
                         conflict = true;
@@ -1967,7 +1912,7 @@ fn compile_assign(
 fn compile_local_decl(
     compiler: &mut Compiler,
     names: &[String],
-    values: &[super::ast::Expr],
+    values: &[Expr],
     line: u32,
 ) -> LuaResult<()> {
     let nvars = names.len();
@@ -1992,7 +1937,7 @@ fn compile_local_decl(
 
 fn compile_while(
     compiler: &mut Compiler,
-    condition: &super::ast::Expr,
+    condition: &Expr,
     body: &Block,
     _line: u32,
     end_line: u32,
@@ -2020,7 +1965,7 @@ fn compile_while(
 fn compile_repeat(
     compiler: &mut Compiler,
     body: &Block,
-    condition: &super::ast::Expr,
+    condition: &Expr,
     line: u32,
 ) -> LuaResult<()> {
     let repeat_init = compiler.get_label();
@@ -2069,7 +2014,6 @@ fn compile_repeat(
         // Leave scope block (emits CLOSE for scope variables).
         compiler.leave_block();
 
-        // Jump back to repeat_init.
         let loop_back = compiler.emit_jump(line);
         compiler.patch_list(loop_back as i32, repeat_init);
     } else {
@@ -2085,7 +2029,7 @@ fn compile_repeat(
 #[allow(clippy::too_many_lines)]
 fn compile_if(
     compiler: &mut Compiler,
-    conditions: &[super::ast::Expr],
+    conditions: &[Expr],
     bodies: &[Block],
     else_body: Option<&Block>,
     end_line: u32,
@@ -2101,7 +2045,6 @@ fn compile_if(
 
     compile_block_scoped(compiler, &bodies[0])?;
 
-    // Process elseif clauses
     for i in 1..conditions.len() {
         // PUC-Rio: luaK_jump uses lastline, which is the last consumed token
         // from the previous block. compiler.current_line approximates this.
@@ -2116,7 +2059,6 @@ fn compile_if(
         compile_block_scoped(compiler, &bodies[i])?;
     }
 
-    // Else clause
     if let Some(else_block) = else_body {
         let jmp = compiler.emit_jump(compiler.current_line) as i32;
         compiler.concat_jumps(&mut escape_list, jmp);
@@ -2140,9 +2082,9 @@ fn compile_if(
 fn compile_numeric_for(
     compiler: &mut Compiler,
     name: &str,
-    start: &super::ast::Expr,
-    stop: &super::ast::Expr,
-    step: Option<&super::ast::Expr>,
+    start: &Expr,
+    stop: &Expr,
+    step: Option<&Expr>,
     body: &Block,
     line: u32,
     end_line: u32,
@@ -2157,38 +2099,22 @@ fn compile_numeric_for(
     compiler.new_local(name)?;
 
     // Compile start, stop, step expressions into consecutive registers
-    let mut e = compile_expr(compiler, start)?;
-    compiler.exp2nextreg(&mut e, line)?;
-    let mut e = compile_expr(compiler, stop)?;
-    compiler.exp2nextreg(&mut e, line)?;
-    if let Some(step_expr) = step {
-        let mut e = compile_expr(compiler, step_expr)?;
+    for expr in [start, stop].into_iter().chain(step) {
+        let mut e = compile_expr(compiler, expr)?;
         compiler.exp2nextreg(&mut e, line)?;
-    } else {
-        // Default step = 1
+    }
+    if step.is_none() {
         let k = compiler.number_constant(1.0)?;
         let reg = u32::from(compiler.fs().free_reg);
         compiler.emit_abx(OpCode::LoadK, reg, k, line);
         compiler.reserve_regs(1)?;
     }
 
-    // Activate the 3 control variables
     compiler.activate_locals(3);
 
-    // FORPREP: init and jump to condition check
     let prep = compiler.emit_asbx(OpCode::ForPrep, base, NO_JUMP, line);
 
-    // Inner block for user variable
-    compiler.enter_block(false);
-    compiler.activate_locals(1); // user variable
-    compiler.reserve_regs(1)?;
-
-    compile_block(compiler, body)?;
-
-    compiler.leave_block();
-
-    // Patch FORPREP to jump here (the FORLOOP instruction)
-    compiler.patch_to_here(prep as i32);
+    compile_for_body(compiler, body, 1, prep)?;
 
     // FORLOOP: increment and loop
     // PUC-Rio: FORLOOP uses lastline, which is the line of the `end` keyword
@@ -2201,10 +2127,26 @@ fn compile_numeric_for(
     Ok(())
 }
 
+/// Both for-loops jump over a body whose iteration variables occupy a fresh scope.
+fn compile_for_body(
+    compiler: &mut Compiler,
+    body: &Block,
+    nvars: u32,
+    prep: usize,
+) -> LuaResult<()> {
+    compiler.enter_block(false);
+    compiler.activate_locals(nvars);
+    compiler.reserve_regs(nvars)?;
+    compile_block(compiler, body)?;
+    compiler.leave_block();
+    compiler.patch_to_here(prep as i32);
+    Ok(())
+}
+
 fn compile_generic_for(
     compiler: &mut Compiler,
     names: &[String],
-    iterators: &[super::ast::Expr],
+    iterators: &[Expr],
     body: &Block,
     line: u32,
     iter_line: u32,
@@ -2213,12 +2155,10 @@ fn compile_generic_for(
     compiler.enter_block(true); // loop scope (breakable)
     let base = u32::from(compiler.fs().free_reg);
 
-    // 3 hidden control variables
     compiler.new_local("(for generator)")?;
     compiler.new_local("(for state)")?;
     compiler.new_local("(for control)")?;
 
-    // User-declared variables
     for name in names {
         compiler.new_local(name)?;
     }
@@ -2230,33 +2170,18 @@ fn compile_generic_for(
     compiler.check_stack(3)?;
     compiler.activate_locals(3); // control vars
 
-    // JMP over the loop body to TFORLOOP
     let prep = compiler.emit_jump(line);
 
-    // Inner block for declared variables
-    compiler.enter_block(false);
-    let nvars = names.len();
-    #[allow(clippy::cast_possible_truncation)]
-    compiler.activate_locals(nvars as u32);
-    #[allow(clippy::cast_possible_truncation)]
-    compiler.reserve_regs(nvars as u32)?;
-
-    compile_block(compiler, body)?;
-
-    compiler.leave_block();
-
-    // Patch prep JMP to point to TFORLOOP
-    compiler.patch_to_here(prep as i32);
+    let nvars = names.len() as u32;
+    compile_for_body(compiler, body, nvars, prep)?;
 
     // PUC-Rio: luaK_fixline(fs, line) -- tag TFORLOOP with the iterator
     // expression line, not the `for` keyword line.
     #[allow(clippy::cast_possible_truncation)]
-    let endfor = compiler.emit_abc(OpCode::TForLoop, base, 0, nvars as u32, iter_line);
-    // JMP back to the beginning of the loop body
+    compiler.emit_abc(OpCode::TForLoop, base, 0, nvars, iter_line);
     let loop_jmp = compiler.emit_jump(iter_line);
     compiler.patch_jump(loop_jmp, prep + 1);
 
-    let _ = endfor;
     compiler.leave_block();
     compiler.current_line = end_line;
     Ok(())
@@ -2270,29 +2195,16 @@ fn compile_func_decl(
 ) -> LuaResult<()> {
     let need_self = name.method.is_some();
 
-    // Resolve the function name to a variable target
     let mut var = compiler.resolve_var(&name.parts[0])?;
-
-    // Handle dotted path: a.b.c -> index chain
-    for part in &name.parts[1..] {
+    for field in name.parts[1..].iter().chain(&name.method) {
         compiler.exp2anyreg(&mut var, line)?;
-        let k = compiler.string_constant(part.as_bytes())?;
+        let k = compiler.string_constant(field.as_bytes())?;
         let mut key = ExprContext::new(ExprKind::K, k as i32);
         compiler.set_indexed(&mut var, &mut key, line)?;
     }
 
-    // Handle method: a.b:c -> index + self
-    if let Some(method) = &name.method {
-        compiler.exp2anyreg(&mut var, line)?;
-        let k = compiler.string_constant(method.as_bytes())?;
-        let mut key = ExprContext::new(ExprKind::K, k as i32);
-        compiler.set_indexed(&mut var, &mut key, line)?;
-    }
-
-    // Compile function body
     let mut func_e = compile_funcbody(compiler, body, need_self, line)?;
 
-    // Store function to the variable
     compiler.storevar(&var, &mut func_e, line)?;
     Ok(())
 }
@@ -2314,11 +2226,7 @@ fn compile_local_func(
     Ok(())
 }
 
-fn compile_return(
-    compiler: &mut Compiler,
-    values: &[super::ast::Expr],
-    line: u32,
-) -> LuaResult<()> {
+fn compile_return(compiler: &mut Compiler, values: &[Expr], line: u32) -> LuaResult<()> {
     if values.is_empty() {
         compiler.emit_abc(OpCode::Return, 0, 1, 0, line);
     } else if values.len() == 1 {
@@ -2341,19 +2249,15 @@ fn compile_return(
             compiler.emit_abc(OpCode::Return, first, 2, 0, line);
         }
     } else {
-        // Multiple return values
         let base = u32::from(compiler.fs().free_reg);
         for (i, expr) in values.iter().enumerate() {
             let mut e = compile_expr(compiler, expr)?;
-            if i == values.len() - 1 {
-                // Last expression: check for multi-return
-                if e.kind == ExprKind::Call || e.kind == ExprKind::VarArg {
-                    compiler.set_multret(&mut e);
-                    let first = u32::from(compiler.fs().num_active_vars);
-                    // 0 means multi-ret
-                    compiler.emit_abc(OpCode::Return, first, 0, 0, line);
-                    return Ok(());
-                }
+            if i == values.len() - 1 && matches!(e.kind, ExprKind::Call | ExprKind::VarArg) {
+                compiler.set_multret(&mut e);
+                let first = u32::from(compiler.fs().num_active_vars);
+                // 0 means multi-ret
+                compiler.emit_abc(OpCode::Return, first, 0, 0, line);
+                return Ok(());
             }
             compiler.exp2nextreg(&mut e, line)?;
         }
@@ -2363,11 +2267,7 @@ fn compile_return(
     Ok(())
 }
 
-fn compile_expr_stat(
-    compiler: &mut Compiler,
-    expr: &super::ast::Expr,
-    _line: u32,
-) -> LuaResult<()> {
+fn compile_expr_stat(compiler: &mut Compiler, expr: &Expr, _line: u32) -> LuaResult<()> {
     let e = compile_expr(compiler, expr)?;
     if e.kind == ExprKind::Call {
         // Function call as statement: set result count to 0
@@ -2381,14 +2281,13 @@ fn compile_expr_stat(
 /// Compiles an expression list. Returns (count, last_expression).
 fn compile_exprlist(
     compiler: &mut Compiler,
-    exprs: &[super::ast::Expr],
+    exprs: &[Expr],
     line: u32,
 ) -> LuaResult<(usize, ExprContext)> {
     if exprs.is_empty() {
         return Ok((0, ExprContext::void()));
     }
 
-    // Compile all but the last expression into registers
     for expr in &exprs[..exprs.len() - 1] {
         let mut e = compile_expr(compiler, expr)?;
         compiler.exp2nextreg(&mut e, line)?;
@@ -2417,7 +2316,6 @@ fn adjust_assign(
             // More expressions than variables — set to 1 result
             compiler.set_one_ret(last);
         } else if is_call {
-            // CALL: set C = needed + 1
             let mut instr = compiler.get_instruction(last.info as usize);
             instr.set_c((needed + 1) as u32);
             compiler.set_instruction(last.info as usize, instr);
@@ -2443,7 +2341,6 @@ fn adjust_assign(
             compiler.exp2nextreg(last, line)?;
         }
         if extra > 0 {
-            // Pad with nils
             let reg = u32::from(compiler.fs().free_reg);
             #[allow(clippy::cast_possible_truncation)]
             compiler.reserve_regs(extra as u32)?;
@@ -2465,13 +2362,11 @@ fn compile_funcbody(
     compiler.enter_function();
     compiler.fs_mut().proto.line_defined = line;
 
-    // Add 'self' parameter if needed
     if need_self {
         compiler.new_local("self")?;
         compiler.activate_locals(1);
     }
 
-    // Add parameters
     for param in &body.params {
         compiler.new_local(param)?;
     }
@@ -2480,7 +2375,6 @@ fn compile_funcbody(
         compiler.activate_locals(body.params.len() as u32);
     }
 
-    // Set function metadata
     #[allow(clippy::cast_possible_truncation)]
     {
         let num_params = body.params.len() as u8 + u8::from(need_self);
@@ -2501,7 +2395,6 @@ fn compile_funcbody(
     let nactvar = u32::from(compiler.fs().num_active_vars);
     compiler.reserve_regs(nactvar)?;
 
-    // Compile body
     compile_block(compiler, &body.body)?;
 
     // PUC-Rio: f->lastlinedefined = ls->linenumber (line of `end` keyword)
@@ -2512,12 +2405,10 @@ fn compile_funcbody(
 
     let (proto, child_upvalues) = compiler.finish_function();
 
-    // Add proto as a child of the current function
     let parent_fs = compiler.fs_mut();
     let proto_idx = parent_fs.proto.protos.len();
     parent_fs.proto.protos.push(ProtoRef::new(proto));
 
-    // Emit CLOSURE instruction
     #[allow(clippy::cast_possible_truncation)]
     let pc = compiler.emit_abx(OpCode::Closure, 0, proto_idx as u32, line);
 
@@ -2539,8 +2430,7 @@ fn compile_funcbody(
 }
 
 /// Compiles an expression, returning its ExprContext.
-fn compile_expr(compiler: &mut Compiler, expr: &super::ast::Expr) -> LuaResult<ExprContext> {
-    use super::ast::Expr;
+fn compile_expr(compiler: &mut Compiler, expr: &Expr) -> LuaResult<ExprContext> {
     let line = expr.span().line;
     compiler.current_line = line;
 
@@ -2638,34 +2528,28 @@ fn compile_expr(compiler: &mut Compiler, expr: &super::ast::Expr) -> LuaResult<E
 fn compile_funcargs(
     compiler: &mut Compiler,
     func: &mut ExprContext,
-    args: &[super::ast::Expr],
+    args: &[Expr],
     line: u32,
 ) -> LuaResult<()> {
     let base = func.info as u32;
 
-    if args.is_empty() {
-        // No arguments
-    } else {
-        for (i, arg) in args.iter().enumerate() {
-            let mut e = compile_expr(compiler, arg)?;
-            if i == args.len() - 1 {
-                // Last argument: check for multi-return
-                if e.kind == ExprKind::Call || e.kind == ExprKind::VarArg {
-                    compiler.set_multret(&mut e);
-                    // nparams = LUA_MULTRET
-                    let pc = compiler.emit_abc(OpCode::Call, base, 0, 2, line);
-                    func.info = pc as i32;
-                    func.kind = ExprKind::Call;
-                    compiler.fs_mut().free_reg = (base + 1) as u8;
-                    return Ok(());
-                }
-            }
+    let mut multret = false;
+    for (index, arg) in args.iter().enumerate() {
+        let mut e = compile_expr(compiler, arg)?;
+        if index + 1 == args.len() && matches!(e.kind, ExprKind::Call | ExprKind::VarArg) {
+            compiler.set_multret(&mut e);
+            multret = true;
+        } else {
             compiler.exp2nextreg(&mut e, line)?;
         }
     }
-
-    let nparams = u32::from(compiler.fs().free_reg) - (base + 1);
-    let pc = compiler.emit_abc(OpCode::Call, base, nparams + 1, 2, line);
+    // A zero B operand takes all results of the last argument.
+    let b = if multret {
+        0
+    } else {
+        u32::from(compiler.fs().free_reg) - base
+    };
+    let pc = compiler.emit_abc(OpCode::Call, base, b, 2, line);
     func.info = pc as i32;
     func.kind = ExprKind::Call;
     compiler.fs_mut().free_reg = (base + 1) as u8;
@@ -2699,7 +2583,6 @@ fn compile_table_ctor(
     for (i, field) in fields.iter().enumerate() {
         match field {
             TableField::ValueField { value, .. } => {
-                // Array/list field
                 na += 1;
                 tostore += 1;
 
@@ -2735,7 +2618,6 @@ fn compile_table_ctor(
                 compiler.free_expr(&key_e);
             }
             TableField::IndexField { key, value, .. } => {
-                // Hash field: [key] = value
                 nh += 1;
                 let mut key_e = compile_expr(compiler, key)?;
                 let key_rk = compiler.exp2rk(&mut key_e, line)?;
@@ -2748,7 +2630,6 @@ fn compile_table_ctor(
         }
     }
 
-    // Flush remaining array fields
     if tostore > 0 {
         compiler.code_setlist(table_reg, na, tostore, line);
     }
@@ -2765,12 +2646,10 @@ fn compile_table_ctor(
 
 /// Returns true if an expression can produce multiple return values
 /// (function call or vararg). Matches PUC-Rio's `hasmultret` macro.
-fn is_multret_expr(expr: &super::ast::Expr) -> bool {
+fn is_multret_expr(expr: &Expr) -> bool {
     matches!(
         expr,
-        super::ast::Expr::Call { .. }
-            | super::ast::Expr::MethodCall { .. }
-            | super::ast::Expr::VarArg(..)
+        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::VarArg(..)
     )
 }
 
@@ -2810,7 +2689,6 @@ mod tests {
         let proto = compile(b"", "test").unwrap();
         assert_eq!(proto.num_params, 0);
         assert_eq!(proto.is_vararg, 2);
-        // Should have at least the final RETURN
         assert!(!proto.code.is_empty());
     }
 
@@ -2978,7 +2856,6 @@ mod tests {
     #[test]
     fn discharge_local_to_different_reg() {
         let mut compiler = Compiler::new("test");
-        // Local in register 0
         compiler.new_local("x").unwrap();
         compiler.activate_locals(1);
         compiler.fs_mut().free_reg = 1;
@@ -3001,7 +2878,6 @@ mod tests {
         let proto = compile(b"return 42", "test").unwrap();
         // Should have: LOADK, RETURN (from return stmt), RETURN (from finish)
         assert!(proto.code.len() >= 2);
-        // Check constant pool has 42.0
         assert!(
             proto
                 .constants
@@ -3049,11 +2925,45 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn compile_local_decl() {
-        let proto = compile(b"local x = 42", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::LoadK));
+    macro_rules! compiles_with {
+        ($($name:ident => $source:literal, [$($op:ident),+];)+) => {
+            $(
+                #[test]
+                fn $name() {
+                    let actual = opcodes(&compile($source, "test").unwrap());
+                    for required in [$(OpCode::$op),+] {
+                        assert!(actual.contains(&required), "missing {required} in {actual:?}");
+                    }
+                }
+            )+
+        };
+    }
+
+    compiles_with! {
+        compile_local_decl => b"local x = 42", [LoadK];
+        compile_global_assign => b"x = 1", [SetGlobal];
+        compile_local_assign => b"local x; x = 1", [LoadK];
+        compile_while_loop => b"local x = true; while x do x = false end", [Jmp];
+        compile_repeat_until => b"local x = 0; repeat x = x + 1 until x", [Add];
+        compile_numeric_for => b"for i = 1, 10 do end", [ForPrep, ForLoop];
+        compile_generic_for => b"for k, v in next, t do end", [TForLoop, Jmp];
+        compile_break => b"while true do break end", [Jmp];
+        compile_arithmetic => b"local a; return a + 2", [Add];
+        compile_comparison => b"return 1 < 2", [Lt];
+        compile_concat => b"return 'a' .. 'b'", [Concat];
+        compile_unary_neg => b"local x = 1; return -x", [Unm];
+        compile_unary_not => b"return not true", [LoadBool];
+        compile_unary_len => b"local x = {}; return #x", [Len];
+        compile_function_call => b"print(42)", [GetGlobal, Call];
+        compile_method_call => b"local t = {}; t:foo(1)", [OpSelf, Call];
+        compile_named_function => b"function f(x) return x end", [Closure, SetGlobal];
+        compile_empty_table => b"return {}", [NewTable];
+        compile_array_table => b"return {1, 2, 3}", [NewTable, SetList];
+        compile_hash_table => b"return {x = 1, y = 2}", [NewTable, SetTable];
+        compile_index_table => b"return {[1] = 'a'}", [NewTable, SetTable];
+        compile_table_field_access => b"local t = {}; return t.x", [GetTable];
+        compile_table_index_access => b"local t = {}; return t[1]", [GetTable];
+        compile_single_global_assign => b"x = 42", [SetGlobal];
     }
 
     #[test]
@@ -3067,22 +2977,6 @@ mod tests {
     }
 
     #[test]
-    fn compile_global_assign() {
-        let proto = compile(b"x = 1", "test").unwrap();
-        let ops = opcodes(&proto);
-        // Assignment to a global: SETGLOBAL
-        assert!(ops.contains(&OpCode::SetGlobal));
-    }
-
-    #[test]
-    fn compile_local_assign() {
-        let proto = compile(b"local x; x = 1", "test").unwrap();
-        let ops = opcodes(&proto);
-        // Assignment to a local: LOADK into the local's register (MOVE or direct LOADK)
-        assert!(ops.contains(&OpCode::LoadK));
-    }
-
-    #[test]
     fn compile_do_block() {
         // 'do' block creates a scope; locals inside are freed
         let proto = compile(b"do local x = 1 end; return", "test").unwrap();
@@ -3090,26 +2984,9 @@ mod tests {
     }
 
     #[test]
-    fn compile_while_loop() {
-        let proto = compile(b"local x = true; while x do x = false end", "test").unwrap();
-        let ops = opcodes(&proto);
-        // Should contain a JMP (back edge of while loop)
-        assert!(ops.contains(&OpCode::Jmp));
-    }
-
-    #[test]
-    fn compile_repeat_until() {
-        let proto = compile(b"local x = 0; repeat x = x + 1 until x", "test").unwrap();
-        let ops = opcodes(&proto);
-        // Repeat-until has a conditional jump and arithmetic
-        assert!(ops.contains(&OpCode::Add));
-    }
-
-    #[test]
     fn compile_if_then() {
         let proto = compile(b"local x = true; if x then return 1 end", "test").unwrap();
         let ops = opcodes(&proto);
-        // If generates TEST + JMP
         assert!(
             ops.contains(&OpCode::Test) || ops.contains(&OpCode::Jmp),
             "if-then should generate control flow"
@@ -3130,87 +3007,17 @@ mod tests {
     }
 
     #[test]
-    fn compile_numeric_for() {
-        let proto = compile(b"for i = 1, 10 do end", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::ForPrep));
-        assert!(ops.contains(&OpCode::ForLoop));
-    }
-
-    #[test]
     fn compile_numeric_for_with_step() {
         let proto = compile(b"for i = 1, 10, 2 do end", "test").unwrap();
         let ops = opcodes(&proto);
         assert!(ops.contains(&OpCode::ForPrep));
         assert!(ops.contains(&OpCode::ForLoop));
-        // Step value 2 should be in constants
         assert!(
             proto
                 .constants
                 .iter()
                 .any(|v| matches!(v, Val::Num(n) if n == &2.0))
         );
-    }
-
-    #[test]
-    fn compile_generic_for() {
-        let proto = compile(b"for k, v in next, t do end", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::TForLoop));
-        assert!(ops.contains(&OpCode::Jmp));
-    }
-
-    #[test]
-    fn compile_break() {
-        let proto = compile(b"while true do break end", "test").unwrap();
-        let ops = opcodes(&proto);
-        // Break emits a JMP that gets patched to loop exit
-        assert!(ops.contains(&OpCode::Jmp));
-    }
-
-    #[test]
-    fn compile_arithmetic() {
-        // 1 + 2 is constant-folded to 3, so use a local to prevent folding.
-        let proto = compile(b"local a; return a + 2", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::Add));
-    }
-
-    #[test]
-    fn compile_comparison() {
-        let proto = compile(b"return 1 < 2", "test").unwrap();
-        let ops = opcodes(&proto);
-        // Comparisons emit EQ/LT/LE + JMP + LoadBool pair
-        assert!(ops.contains(&OpCode::Lt));
-    }
-
-    #[test]
-    fn compile_concat() {
-        let proto = compile(b"return 'a' .. 'b'", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::Concat));
-    }
-
-    #[test]
-    fn compile_unary_neg() {
-        let proto = compile(b"local x = 1; return -x", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::Unm));
-    }
-
-    #[test]
-    fn compile_unary_not() {
-        let proto = compile(b"return not true", "test").unwrap();
-        let ops = opcodes(&proto);
-        // 'not true' is constant-folded to false at compile time
-        assert!(ops.contains(&OpCode::LoadBool));
-    }
-
-    #[test]
-    fn compile_unary_len() {
-        let proto = compile(b"local x = {}; return #x", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::Len));
     }
 
     #[test]
@@ -3252,27 +3059,10 @@ mod tests {
     }
 
     #[test]
-    fn compile_function_call() {
-        let proto = compile(b"print(42)", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::GetGlobal));
-        assert!(ops.contains(&OpCode::Call));
-    }
-
-    #[test]
-    fn compile_method_call() {
-        let proto = compile(b"local t = {}; t:foo(1)", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::OpSelf));
-        assert!(ops.contains(&OpCode::Call));
-    }
-
-    #[test]
     fn compile_function_def() {
         let proto = compile(b"local f = function(x) return x end", "test").unwrap();
         let ops = opcodes(&proto);
         assert!(ops.contains(&OpCode::Closure));
-        // Should have a child proto
         assert_eq!(proto.protos.len(), 1);
         let child = &proto.protos[0];
         assert_eq!(child.num_params, 1);
@@ -3289,63 +3079,10 @@ mod tests {
     }
 
     #[test]
-    fn compile_named_function() {
-        let proto = compile(b"function f(x) return x end", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::Closure));
-        assert!(ops.contains(&OpCode::SetGlobal));
-    }
-
-    #[test]
     fn compile_vararg_function() {
         let proto = compile(b"local f = function(...) return ... end", "test").unwrap();
         let child = &proto.protos[0];
         assert!(child.is_vararg & 2 != 0); // VARARG_ISVARARG
-    }
-
-    #[test]
-    fn compile_empty_table() {
-        let proto = compile(b"return {}", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::NewTable));
-    }
-
-    #[test]
-    fn compile_array_table() {
-        let proto = compile(b"return {1, 2, 3}", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::NewTable));
-        assert!(ops.contains(&OpCode::SetList));
-    }
-
-    #[test]
-    fn compile_hash_table() {
-        let proto = compile(b"return {x = 1, y = 2}", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::NewTable));
-        assert!(ops.contains(&OpCode::SetTable));
-    }
-
-    #[test]
-    fn compile_index_table() {
-        let proto = compile(b"return {[1] = 'a'}", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::NewTable));
-        assert!(ops.contains(&OpCode::SetTable));
-    }
-
-    #[test]
-    fn compile_table_field_access() {
-        let proto = compile(b"local t = {}; return t.x", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::GetTable));
-    }
-
-    #[test]
-    fn compile_table_index_access() {
-        let proto = compile(b"local t = {}; return t[1]", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::GetTable));
     }
 
     #[test]
@@ -3394,14 +3131,6 @@ mod tests {
                 break;
             }
         }
-    }
-
-    #[test]
-    fn compile_single_global_assign() {
-        // Single global assignment
-        let proto = compile(b"x = 42", "test").unwrap();
-        let ops = opcodes(&proto);
-        assert!(ops.contains(&OpCode::SetGlobal));
     }
 
     #[test]
