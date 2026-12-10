@@ -4,8 +4,8 @@ Formal verification runs the TLC model checker over every TLA+ specification in 
 
 ## Sub-features
 
-- `formal-specs` verifies all 14 TLA+ models (`AtomicIndexPublish`, `CacheLifecycleGC`, `DdBackupSharePipeline`, `HotfixMerge`, `LiveInputClockFreshness`, `LiveV2Protocol`, `MemoryIpcSnapshot`, `PathContainment`, `PublishAuthSession`, `PublishDeleteLifecycle`, `PublishIdempotency`, `PublishUploadStages`, `SecretFlowSoundness`, `SourceContextLookup`) with zero invariant or action-property violations.
-- `formal-mutations` injects 88 targeted model-level defects into temporary copies of `formal/*.tla` and confirms TLC fails with the expected invariant or action property name. `TypeOK` boilerplate invariants are checked during clean runs and do not have dedicated negative mutations.
+- `formal-specs` verifies all 15 TLA+ models (`AtomicIndexPublish`, `BlackboxIconLifecycle`, `CacheLifecycleGC`, `DdBackupSharePipeline`, `HotfixMerge`, `LiveInputClockFreshness`, `LiveV2Protocol`, `MemoryIpcSnapshot`, `PathContainment`, `PublishAuthSession`, `PublishDeleteLifecycle`, `PublishIdempotency`, `PublishUploadStages`, `SecretFlowSoundness`, `SourceContextLookup`) with zero invariant or action-property violations.
+- `formal-mutations` injects 95 targeted model-level defects into temporary copies of `formal/*.tla` and confirms TLC fails with the expected invariant or action property name. `TypeOK` boilerplate invariants are checked during clean runs and do not have dedicated negative mutations.
 
 ## How to get to it (user POV)
 
@@ -17,10 +17,10 @@ Preconditions:
 
 - Java (`java`) is on `PATH` and `doctor` reports `java_present: true`.
 - `tla2tools.jar` exists at `%LOCALAPPDATA%\lycheedev\tools\tla2tools.jar` or `%LOCALAPPDATA%\wewe\tools\tla2tools.jar` (or is passed via `-TlaJar`), and `doctor` reports `tla_jar: true`.
-- Sync baseline audited at `af8626d2` (`fix(publish): resolve DD submission evidence after merging local media URLs`, based on `8bcf216c`).
+- Sync baseline audited at `7efcc2c6` merged with `main` (`269f2485`).
 
-- **Run all TLA+ specs and negative mutations.** Execute `pwsh -NoProfile -File .agents/skills/verify-lycheedev/scripts/verify-lycheedev.ps1 drive-formal -ProofDir $ProofDir` (add `-TlaJar <path>` if needed). On a clean codebase, exit code is `0` and stdout prints `[PASS] formal-verification | specs=14 mutations=88`.
-- **Inspect proof.** Read `$ProofDir/formal-verification.json`. Confirm `exit_code: 0`, `specs_passed: 14`, `mutations_caught: 88`, distinct state counts in `spec_lines`, and every mutation line in `mutation_lines`.
+- **Run all TLA+ specs and negative mutations.** Execute `pwsh -NoProfile -File .agents/skills/verify-lycheedev/scripts/verify-lycheedev.ps1 drive-formal -ProofDir $ProofDir` (add `-TlaJar <path>` if needed). On a clean codebase, exit code is `0` and stdout prints `[PASS] formal-verification | specs=15 mutations=95`.
+- **Inspect proof.** Read `$ProofDir/formal-verification.json`. Confirm `exit_code: 0`, `specs_passed: 15`, `mutations_caught: 95`, distinct state counts in `spec_lines`, and every mutation line in `mutation_lines`.
 
 ## Gotchas
 

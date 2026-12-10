@@ -3,6 +3,7 @@ use std::future::pending;
 use std::io::Cursor;
 use std::sync::Mutex;
 
+use lychee_publish::platforms::blackbox::Blackbox;
 use lychee_publish::platforms::cos::{CosSigningInput, sign_v5};
 use lychee_publish::platforms::curseforge::CurseForge;
 use lychee_publish::session::{SessionCipher, SessionStore, StoredSession};
@@ -99,6 +100,37 @@ proptest! {
         failure_persistence: None,
         ..ProptestConfig::with_cases(64)
     })]
+
+    #[test]
+    fn blackbox_icon_plans_require_heybox_hosted_urls(
+        host in "[a-z][a-z0-9-]{0,20}", folder in "[a-zA-Z0-9_-]{1,24}", file in "[a-z0-9_-]{1,32}"
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        let platform = Blackbox::from_session_provider("42", "http://127.0.0.1:9", || panic!("offline plan requested credentials")).unwrap();
+        let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for (origin, valid) in [(format!("{host}.example"), false), ("wow.max-c.com".to_owned(), true)] {
+            let url = format!("https://{origin}/wow/img/{folder}/{file}.png");
+            for (action, resource, metadata) in [
+                (Action::Create, Resource::Plugin, json!({"mode":"ORIGINAL","pluginName":"Plugin","pluginSummary":"Addon","type":1,
+                    "versionName":"1","categoryIds":[1],"gameVersionIds":[23],"packageUrl":"https://cdn.example/package.zip","iconUrl":url})),
+                (Action::Update, Resource::Project, json!({"name":"Same", "logoUrl":url})),
+            ] {
+                let mut req = request(action);
+                req.platform = PlatformId::Blackbox;
+                req.target = Target { project:"73".into(), resource, id:(action == Action::Update).then(|| "73".into()) };
+                req.metadata = metadata;
+                let result = runtime.block_on(engine.run(PlanMode::Plan, &req));
+                if valid {
+                    prop_assert!(matches!(result, Ok(Run::Plan(_))));
+                } else {
+                    prop_assert!(matches!(result, Err(PublishError::Input(_))));
+                }
+                prop_assert!(!journal.exists());
+            }
+        }
+    }
 
     #[test]
     fn cos_signatures_are_invariant_under_header_and_query_permutations(

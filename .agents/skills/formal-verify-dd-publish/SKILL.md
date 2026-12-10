@@ -37,13 +37,13 @@ Check whether your diff touches any of these files or functions. If it does, run
 - `crates/lychee-publish/src/journal.rs`: `SubmissionEvidence::Resolved`
 - `crates/lychee-cli/src/publish/backup_pack.rs`: `backup_pack`
 
-**Sync baseline:** `af8626d2` (`fix(publish): resolve DD submission evidence after merging local media URLs`, based on `8bcf216c`). Move this baseline forward only after confirming that `formal/DdBackupSharePipeline.tla` and the proptests still faithfully describe the code at the new commit.
+**Sync baseline:** `7efcc2c6` (`fix(publish): keep dd_share journal alias and verify media on DD upload paths`, merged with `main` `269f2485`). Move this baseline forward only after confirming that `formal/DdBackupSharePipeline.tla` and the proptests still faithfully describe the code at the new commit.
 
 ## Run the checks
 
 Prerequisites: `java` on `PATH` and `tla2tools.jar` in `%LOCALAPPDATA%\lycheedev\tools\tla2tools.jar` (or pass `-TlaJar <path>`).
 
-1. **Full TLA+ suite plus negative mutation proofs (14 specs, 88 mutations):**
+1. **Full TLA+ suite plus negative mutation proofs (15 specs, 95 mutations):**
    ```powershell
    pwsh -NoProfile -File scripts/verify-formal.ps1
    ```

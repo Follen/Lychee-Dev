@@ -187,6 +187,15 @@ impl Journal {
         Ok(())
     }
 
+    pub(crate) fn remember_blackbox_logo(&self, id: &str, url: &str) -> Result<(), PublishError> {
+        if self.write(id, "blackbox-logo", &url)?
+            || self.read::<String>(id, "blackbox-logo")?.as_deref() == Some(url)
+        {
+            return Ok(());
+        }
+        Err(invalid_record())
+    }
+
     pub(crate) fn remember_newbee_file(
         &self,
         id: &str,
