@@ -2,8 +2,8 @@
 //! GC-managed object with [`Flag::Frozen`].
 //!
 //! Intended use: call once at the end of bootstrap on `_G` / `__secureenv`
-//! so the mark phase can short-circuit over the stable-root trees. The
-//! walk does not allocate arenas, mutate values, or trigger GC.
+//! to keep its tables, closures, upvalues and userdata alive. The collector
+//! traces their outgoing references each cycle.
 //!
 //! Frozen entries remain frozen until explicitly cleared or freed. The
 //! flag survives `sweep` only when the entry itself survives — once a

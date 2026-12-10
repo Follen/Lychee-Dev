@@ -1,7 +1,7 @@
 //! Incremental tri-color mark/sweep collection (Lua 5.1, `lgc.c`).
 //! The atomic phase revisits mutable stacks, separates finalizers and flips
-//! the live white before sweeping. Table writes requeue the parent and
-//! upvalue writes mark the child to preserve the tri-color invariant.
+//! the live white before sweeping. Mutable borrows queue marked parents
+//! for another traversal before the white flip.
 
 use smallvec::SmallVec;
 
@@ -263,10 +263,6 @@ fn collect_table_hash_mark_values(
 
 impl Gc {
     /// Marks a Val if it is a collectable (GC-managed) type.
-    ///
-    /// Frozen entries are short-circuited: they stay alive via the sweep
-    /// path regardless of mark colour, so there's no need to move them
-    /// onto the gray list or recurse through them.
     #[inline]
     pub fn mark_value(&mut self, val: Val) {
         match val {
@@ -282,7 +278,7 @@ impl Gc {
     /// Marks a string (directly to black -- strings have no children).
     #[inline]
     fn mark_string(&mut self, r: GcRef<LuaString>) {
-        self.string_arena.mark_white_unfrozen(r, Color::Black);
+        self.string_arena.mark_white(r, Color::Black);
     }
 
     /// Marks a table: white -> gray, added to gray list for traversal.
@@ -296,7 +292,7 @@ impl Gc {
     /// Marks a closure: white -> gray, added to gray list.
     #[inline]
     fn mark_closure(&mut self, r: GcRef<Closure>) {
-        if self.closures.mark_white_unfrozen(r, Color::Gray) {
+        if self.closures.mark_white(r, Color::Gray) {
             self.gc_state.gray.push(GrayItem::Closure(r));
         }
     }
@@ -304,16 +300,20 @@ impl Gc {
     /// Marks a thread: white -> gray, added to gray list.
     #[inline]
     fn mark_thread(&mut self, r: GcRef<LuaThread>) {
-        if self.threads.mark_white_unfrozen(r, Color::Gray) {
+        if self.threads.mark_white(r, Color::Gray) {
             self.gc_state.gray.push(GrayItem::Thread(r));
         }
     }
 
     /// Marks a userdata: marks metatable and env, then goes black.
     fn mark_userdata(&mut self, r: GcRef<Userdata>) {
-        if !self.userdata.mark_white_unfrozen(r, Color::Black) {
+        if !self.userdata.mark_white(r, Color::Black) {
             return;
         }
+        self.trace_userdata(r);
+    }
+
+    fn trace_userdata(&mut self, r: GcRef<Userdata>) {
         let (mt, env, secret) = {
             if let Some(ud) = self.userdata.get(r) {
                 (ud.metatable(), ud.env(), ud.secret_value())
@@ -335,9 +335,13 @@ impl Gc {
     /// Marks an upvalue: if closed, marks the stored value.
     #[inline]
     fn mark_upvalue(&mut self, r: GcRef<Upvalue>) {
-        if !self.upvalues.mark_white_unfrozen(r, Color::Black) {
+        if !self.upvalues.mark_white(r, Color::Black) {
             return;
         }
+        self.trace_upvalue(r);
+    }
+
+    fn trace_upvalue(&mut self, r: GcRef<Upvalue>) {
         let closed_val = {
             if let Some(uv) = self.upvalues.get(r) {
                 match &uv.state {
@@ -355,6 +359,27 @@ impl Gc {
 
     /// Marks GC-internal roots: type metatables, tm_names, type names, static intern cache.
     fn mark_gc_roots(&mut self) {
+        for i in 0..self.tables.roots.len() {
+            let table = self.tables.roots[i];
+            if self.tables.mark_white(table, Color::Gray) {
+                self.gc_state.gray.push(GrayItem::Table(table));
+            }
+        }
+        for i in 0..self.closures.roots.len() {
+            self.mark_closure(self.closures.roots[i]);
+        }
+        for i in 0..self.upvalues.roots.len() {
+            self.mark_upvalue(self.upvalues.roots[i]);
+        }
+        for i in 0..self.userdata.roots.len() {
+            self.mark_userdata(self.userdata.roots[i]);
+        }
+        for i in 0..self.threads.roots.len() {
+            self.mark_thread(self.threads.roots[i]);
+        }
+        for i in 0..self.string_arena.roots.len() {
+            self.mark_string(self.string_arena.roots[i]);
+        }
         for r in self.type_metatables.into_iter().flatten() {
             self.mark_table(r);
         }
@@ -365,7 +390,7 @@ impl Gc {
             self.mark_string(r);
         }
         for &r in self.static_intern_cache.values() {
-            self.string_arena.mark_white_unfrozen(r, Color::Black);
+            self.string_arena.mark_white(r, Color::Black);
         }
     }
 
@@ -377,14 +402,10 @@ impl Gc {
     /// Each Val is Copy, so we extract one at a time and release the table
     /// borrow before calling mark_value.
     ///
-    /// Tables flagged with [`Flag::SkipTraverse`] or [`Flag::Frozen`] are
-    /// marked black but their children (metatable, array, hash) are not
-    /// walked. For `SkipTraverse` the caller is responsible for
-    /// independently keeping those children alive (typically via
-    /// [`Flag::Pinned`] on each child); for `Frozen` the freeze walk
-    /// already transitively pinned every reachable descendant.
+    /// Only SkipTraverse opts out of tracing children. Frozen parents can
+    /// still contain strings, threads and mutable closure captures.
     fn traverse_table(&mut self, r: GcRef<Table>) {
-        if self.tables.is_skip_traverse_or_frozen(r) {
+        if self.tables.is_skip_traverse(r) {
             self.tables.set_color(r, Color::Black);
             return;
         }
@@ -576,6 +597,11 @@ impl Gc {
     /// thread's stack and upvalue lists. Each Val/GcRef is Copy, so we
     /// extract one at a time via re-borrow per iteration.
     fn traverse_thread(&mut self, r: GcRef<LuaThread>) {
+        self.trace_thread_roots(r);
+        self.gc_state.grayagain.push(GrayItem::Thread(r));
+    }
+
+    fn trace_thread_roots(&mut self, r: GcRef<LuaThread>) {
         // Extract scalar metadata in one borrow.
         let (stack_top, open_uv_len, suspended_uv_len, thread_global, hook_func) = {
             if let Some(thread) = self.threads.get(r) {
@@ -620,7 +646,9 @@ impl Gc {
             }
         }
 
-        self.gc_state.grayagain.push(GrayItem::Thread(r));
+        if let Some(error) = self.threads.get(r).and_then(|thread| thread.error_object) {
+            self.mark_value(error);
+        }
     }
 
     /// Propagates one gray object, returning the estimated work (bytes traversed).
@@ -702,45 +730,31 @@ impl Gc {
     /// 5. Clears dead entries from weak tables
     /// 6. Sets up sweep cursor and estimate
     fn atomic(&mut self) {
+        // A shared metatable's __mode may have changed without a write to
+        // the weak table itself. Recompute strong edges before clearing it.
+        for table in std::mem::take(&mut self.gc_state.weak_tables) {
+            if self.tables.color(table) == Some(Color::Black) {
+                self.traverse_table(table);
+            }
+        }
+        for table in self.tables.modified.take().unwrap_or_default() {
+            self.traverse_table(table);
+        }
+        for closure in self.closures.modified.take().unwrap_or_default() {
+            self.traverse_closure(closure);
+        }
+        for upvalue in self.upvalues.modified.take().unwrap_or_default() {
+            self.upvalues.set_color(upvalue, Color::Black);
+            self.trace_upvalue(upvalue);
+        }
+        for userdata in self.userdata.modified.take().unwrap_or_default() {
+            self.userdata.set_color(userdata, Color::Black);
+            self.trace_userdata(userdata);
+        }
         let grayagain = std::mem::take(&mut self.gc_state.grayagain);
         for item in grayagain {
             match item {
-                GrayItem::Thread(r) => {
-                    // Extract scalar metadata, then use indexed access
-                    // (same pattern as traverse_thread).
-                    let (stack_top, open_uv_len, suspended_uv_len, thread_global) = {
-                        if let Some(thread) = self.threads.get(r) {
-                            (
-                                thread.top.min(thread.stack.len()),
-                                thread.open_upvalues.len(),
-                                thread.suspended_upvals.len(),
-                                thread.global,
-                            )
-                        } else {
-                            continue;
-                        }
-                    };
-                    self.threads.set_color(r, Color::Black);
-                    self.mark_table(thread_global);
-                    for i in 0..stack_top {
-                        let val = self.threads.get(r).map(|t| t.stack[i]);
-                        if let Some(val) = val {
-                            self.mark_value(val);
-                        }
-                    }
-                    for i in 0..open_uv_len {
-                        let uv_ref = self.threads.get(r).map(|t| t.open_upvalues[i]);
-                        if let Some(uv_ref) = uv_ref {
-                            self.mark_upvalue(uv_ref);
-                        }
-                    }
-                    for i in 0..suspended_uv_len {
-                        let uv_ref = self.threads.get(r).map(|t| t.suspended_upvals[i].0);
-                        if let Some(uv_ref) = uv_ref {
-                            self.mark_upvalue(uv_ref);
-                        }
-                    }
-                }
+                GrayItem::Thread(r) => self.trace_thread_roots(r),
                 GrayItem::Table(r) => {
                     self.tables.set_color(r, Color::Gray);
                     self.traverse_table(r);
@@ -1210,6 +1224,16 @@ impl LuaState {
     ///
     /// Reference: `singlestep()` in `lgc.c`.
     pub fn gc_singlestep(&mut self) -> LuaResult<usize> {
+        if self.gc.gc_state.gc_running {
+            return Ok(0);
+        }
+        self.gc.gc_state.gc_running = true;
+        let result = self.gc_singlestep_inner();
+        self.gc.gc_state.gc_running = false;
+        result
+    }
+
+    fn gc_singlestep_inner(&mut self) -> LuaResult<usize> {
         let result = match self.gc.gc_state.phase {
             GcPhase::Pause => {
                 // Start a new collection cycle.
@@ -1233,6 +1257,8 @@ impl LuaState {
                         // Re-traverse main thread during atomic (PUC-Rio
                         // re-marks the running thread in atomic()).
                         self.mark_main_thread_roots();
+                        self.gc.mark_gc_roots();
+                        self.mark_cached_state_strings();
                         self.gc.atomic();
                         // atomic() sets phase to SweepString.
                         0
@@ -1274,7 +1300,7 @@ impl LuaState {
 
         let result = (|| {
             loop {
-                let cost = self.gc_singlestep()?;
+                let cost = self.gc_singlestep_inner()?;
                 budget -= cost as i64;
                 if self.gc.gc_state.phase == GcPhase::Pause {
                     self.gc.update_threshold();
@@ -1341,9 +1367,7 @@ impl LuaState {
         while self.gc.gc_state.phase != GcPhase::Pause
             && self.gc.gc_state.phase != GcPhase::Propagate
         {
-            self.gc.gc_state.gc_running = false;
-            self.gc_singlestep()?;
-            self.gc.gc_state.gc_running = true;
+            self.gc_singlestep_inner()?;
         }
 
         // Now run a complete fresh cycle: mark -> propagate -> atomic -> sweep -> finalize.
@@ -1355,9 +1379,7 @@ impl LuaState {
 
         // Drive the state machine to completion.
         while self.gc.gc_state.phase != GcPhase::Pause {
-            self.gc.gc_state.gc_running = false;
-            self.gc_singlestep()?;
-            self.gc.gc_state.gc_running = true;
+            self.gc_singlestep_inner()?;
         }
 
         self.gc.update_threshold();
@@ -1497,6 +1519,10 @@ impl LuaState {
     /// happens when `MainThread` is popped from the gray list during
     /// the propagation phase, ensuring its cost is properly accounted.
     fn mark_roots(&mut self) {
+        self.gc.tables.modified = Some(Vec::new());
+        self.gc.closures.modified = Some(Vec::new());
+        self.gc.upvalues.modified = Some(Vec::new());
+        self.gc.userdata.modified = Some(Vec::new());
         // Push main thread onto gray list for deferred traversal.
         // This matches PUC-Rio's `markobject(g, g->mainthread)`.
         self.gc.gc_state.gray.push(GrayItem::MainThread);
@@ -1523,6 +1549,7 @@ impl LuaState {
             self.gc.mark_value(Val::Str(field));
         }
         if let Some(runtime) = self.global_slots.as_ref() {
+            self.gc.mark_table(runtime.root_global);
             for &value in &runtime.values {
                 self.gc.mark_value(value);
             }
@@ -1556,6 +1583,11 @@ impl LuaState {
             }
         }
 
+        self.gc.mark_table(self.global);
+        self.gc.mark_table(self.registry);
+        if let Some(thread) = self.current_thread {
+            self.gc.mark_thread(thread);
+        }
         for &value in &self.stack[..self.top] {
             self.gc.mark_value(value);
         }
@@ -1570,6 +1602,7 @@ impl LuaState {
 
         // Nested resume parks the caller outside the thread arena.
         for saved in &self.saved_threads {
+            self.gc.mark_table(saved.global);
             for &value in saved.stack.iter().take(saved.top) {
                 self.gc.mark_value(value);
             }

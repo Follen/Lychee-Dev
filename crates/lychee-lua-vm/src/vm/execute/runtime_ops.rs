@@ -332,7 +332,7 @@ fn val_to_string_bytes(val: Val, gc: &Gc, buffer: &mut Vec<u8>) {
 /// Propagate the current call frame's taint to a table slot.
 ///
 /// Called after every raw table write when `state.taint_mode` is active.
-/// Only writes taint when the current frame is tainted (`Some`). Secure
+/// Only writes taint when the active call chain is tainted (`Some`). Secure
 /// frames (taint = `None`) do not clear existing taint — that is handled
 /// separately by explicit `clear_slot_taint_str` calls.
 ///
@@ -343,7 +343,11 @@ pub(crate) fn propagate_slot_taint(state: &mut LuaState, table_ref: GcRef<Table>
     if !state.taint_mode {
         return;
     }
-    let Some(taint) = state.call_stack[state.ci].taint.as_deref() else {
+    let Some(taint) = state.call_stack[..=state.ci]
+        .iter()
+        .rev()
+        .find_map(|ci| ci.taint.as_deref())
+    else {
         return;
     };
     let Some(table) = state.gc.tables.get_mut(table_ref) else {
@@ -366,25 +370,29 @@ pub(crate) fn propagate_slot_taint(state: &mut LuaState, table_ref: GcRef<Table>
 
 /// A secure frame inherits the first tainted slot it reads.
 pub(crate) fn propagate_slot_read_taint(state: &mut LuaState, table_ref: GcRef<Table>, key: Val) {
-    if !state.taint_mode || state.call_stack[state.ci].taint.is_some() {
+    propagate_slot_read_to(state, table_ref, key, state.ci);
+}
+
+pub(crate) fn propagate_native_slot_read(
+    state: &mut LuaState,
+    table: GcRef<Table>,
+    key: Val,
+    value: Val,
+) {
+    if !value.is_nil() {
+        propagate_slot_read_to(state, table, key, state.ci.saturating_sub(1));
+    }
+}
+
+fn propagate_slot_read_to(state: &mut LuaState, table_ref: GcRef<Table>, key: Val, depth: usize) {
+    if !state.taint_mode || state.call_stack[depth].taint.is_some() {
         return;
     }
     let Some(table) = state.gc.tables.get(table_ref) else {
         return;
     };
-    let taint = match key {
-        Val::Str(r) => state
-            .gc
-            .string_arena
-            .get(r)
-            .and_then(|s| table.get_slot_taint_str(s.data())),
-        Val::Num(n) => {
-            super::super::table::number_to_int_key(n).and_then(|k| table.get_slot_taint_int(k))
-        }
-        _ => None,
-    };
-    if let Some(taint) = taint {
-        state.call_stack[state.ci].taint = Some(taint.to_owned());
+    if let Some(taint) = table.slot_taint(key, &state.gc.string_arena) {
+        state.call_stack[depth].taint = Some(taint.to_owned());
     }
 }
 
@@ -584,7 +592,7 @@ fn handle_table_settable(
 /// the metamethod may legitimately redirect writes to a mutable
 /// shadow table.
 #[inline]
-pub(super) fn ensure_table_not_frozen(state: &LuaState, table_ref: GcRef<Table>) -> LuaResult<()> {
+pub(crate) fn ensure_table_not_frozen(state: &LuaState, table_ref: GcRef<Table>) -> LuaResult<()> {
     if state.gc.tables.is_frozen(table_ref) {
         return Err(runtime_error_simple("attempt to modify a frozen table"));
     }

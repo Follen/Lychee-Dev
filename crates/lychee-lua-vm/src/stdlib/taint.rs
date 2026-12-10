@@ -8,7 +8,7 @@ use crate::vm::callinfo::LUA_MULTRET;
 use crate::vm::closure::{Closure, RustClosure};
 use crate::vm::gc::arena::GcRef;
 use crate::vm::state::LuaState;
-use crate::vm::table::Table;
+use crate::vm::table::{Table, number_to_int_key};
 use crate::vm::value::Val;
 
 /// Register all taint API functions on the Lua state.
@@ -42,19 +42,6 @@ fn decode_taint_name(state: &LuaState, value: Val) -> Option<String> {
         .string_arena
         .get(string_ref)
         .map(|lua_string| String::from_utf8_lossy(lua_string.data()).into_owned())
-}
-
-fn numeric_slot_index(value: f64) -> Option<i64> {
-    if !value.is_finite() {
-        return None;
-    }
-
-    let whole = value.trunc();
-    if (value - whole).abs() > f64::EPSILON {
-        return None;
-    }
-
-    format!("{whole:.0}").parse().ok()
 }
 
 fn register_debug_functions(state: &mut LuaState) -> LuaResult<()> {
@@ -315,32 +302,21 @@ fn issecurevariable(state: &mut LuaState) -> LuaResult<u32> {
     let table_val = state.stack_get(state.base);
     let key_val = state.stack_get(state.base + 1);
 
-    let Val::Table(table_ref) = table_val else {
-        state.push(Val::Bool(true));
-        return Ok(1);
-    };
-
-    let taint = match key_val {
-        Val::Str(s) => {
-            let bytes = state.gc.string_arena.get(s).map(|ls| ls.data().to_vec());
-            bytes.and_then(|b| {
-                state
-                    .gc
-                    .tables
-                    .get(table_ref)
-                    .and_then(|t| t.get_slot_taint_str(&b).map(str::to_string))
-            })
+    let (table_ref, key_val) = match table_val {
+        Val::Table(table) => (table, key_val),
+        Val::Str(_) => (state.global, table_val),
+        _ => {
+            state.push(Val::Bool(true));
+            return Ok(1);
         }
-        Val::Num(n) => numeric_slot_index(n).and_then(|index| {
-            state
-                .gc
-                .tables
-                .get(table_ref)
-                .and_then(|t| t.get_slot_taint_int(index).map(str::to_string))
-        }),
-        _ => None,
     };
 
+    let taint = state
+        .gc
+        .tables
+        .get(table_ref)
+        .and_then(|table| table.slot_taint(key_val, &state.gc.string_arena))
+        .map(str::to_owned);
     match taint {
         None => {
             state.push(Val::Bool(true));
@@ -363,23 +339,9 @@ fn securecall(state: &mut LuaState) -> LuaResult<u32> {
         return Ok(0);
     }
 
-    // Security queries inspect ancestors, so suspend the entire caller chain.
-    // The callee still receives its own closure stamp through precall.
-    let saved_taints: Vec<_> = state.call_stack[..=state.ci]
-        .iter_mut()
-        .map(|frame| frame.taint.take())
-        .collect();
-
     let func_pos = state.base;
-    let result = state.call_function(func_pos, LUA_MULTRET);
-    let n_results = state.top.saturating_sub(func_pos) as u32;
-
-    for (frame, taint) in state.call_stack.iter_mut().zip(saved_taints) {
-        frame.taint = taint;
-    }
-
-    result?;
-    Ok(n_results)
+    with_suspended_taints(state, |state| state.call_function(func_pos, LUA_MULTRET))?;
+    Ok(state.top.saturating_sub(func_pos) as u32)
 }
 
 /// Call the function at `func_idx` with `taint` as the only visible stack taint.
@@ -395,11 +357,20 @@ pub fn call_with_stack_taint(
     num_results: i32,
     taint: Option<String>,
 ) -> LuaResult<()> {
+    with_suspended_taints(state, |state| {
+        state.call_function_with_taint(func_idx, num_results, taint)
+    })
+}
+
+fn with_suspended_taints(
+    state: &mut LuaState,
+    call: impl FnOnce(&mut LuaState) -> LuaResult<()>,
+) -> LuaResult<()> {
     let saved_taints: Vec<_> = state.call_stack[..=state.ci]
         .iter_mut()
         .map(|frame| frame.taint.take())
         .collect();
-    let result = state.call_function_with_taint(func_idx, num_results, taint);
+    let result = call(state);
     for (frame, taint) in state.call_stack.iter_mut().zip(saved_taints) {
         frame.taint = taint;
     }
@@ -410,8 +381,8 @@ pub fn call_with_stack_taint(
 
 fn forceinsecure(state: &mut LuaState) -> LuaResult<u32> {
     ensure_runtime_tables(state)?;
-    if let Some(ci) = state.call_stack.get_mut(state.ci) {
-        ci.taint = Some(String::new());
+    if crate::api::state_is_secure(state) {
+        state.call_stack[state.ci.saturating_sub(1)].taint = Some(String::new());
     }
     Ok(0)
 }
@@ -420,9 +391,86 @@ fn forceinsecure(state: &mut LuaState) -> LuaResult<u32> {
 
 fn hooksecurefunc(state: &mut LuaState) -> LuaResult<u32> {
     ensure_runtime_tables(state)?;
-    // TODO: full implementation needs wrapping original + hook
-    // For now, no-op stub matching WoW's permissive behavior
+    let first = state.stack_get(state.base);
+    let (table, key, hook) = match first {
+        Val::Table(table) => (
+            table,
+            state.stack_get(state.base + 1),
+            state.stack_get(state.base + 2),
+        ),
+        _ => (state.global, first, state.stack_get(state.base + 1)),
+    };
+    if !matches!((key, hook), (Val::Str(_), Val::Function(_))) {
+        return Err(runtime_error(
+            "hooksecurefunc expects a function name and a hook",
+        ));
+    }
+    crate::table_security::check_table_access(
+        state,
+        table,
+        Some(key),
+        crate::table_security::TableAccess::IndexedAssignment,
+    )?;
+    if state.gc.tables.is_frozen(table) {
+        return Err(runtime_error("attempt to modify a frozen table"));
+    }
+    let original = state
+        .gc
+        .tables
+        .get(table)
+        .ok_or_else(|| runtime_error("hook table missing"))?
+        .get(key, &state.gc.string_arena);
+    if !matches!(original, Val::Function(_)) {
+        return Err(runtime_error("hook target must be a function"));
+    }
+    let registration = crate::api::stack_taint_origin(state).map(str::to_owned);
+    let origin = registration.map_or(Val::Nil, |name| {
+        Val::Str(state.gc.intern_string(name.as_bytes()))
+    });
+    let mut wrapper = RustClosure::new(run_post_hook, "hooksecurefunc wrapper");
+    wrapper.upvalues.extend([original, hook, origin]);
+    let wrapper = Val::Function(state.gc.alloc_closure(Closure::Rust(wrapper)));
+    state
+        .gc
+        .tables
+        .get_mut(table)
+        .ok_or_else(|| runtime_error("hook table missing"))?
+        .raw_set(key, wrapper, &state.gc.string_arena)?;
     Ok(0)
+}
+
+fn run_post_hook(state: &mut LuaState) -> LuaResult<u32> {
+    let Val::Function(wrapper) = state.stack_get(state.call_stack[state.ci].func) else {
+        return Err(runtime_error("hook wrapper missing"));
+    };
+    let Some(Closure::Rust(wrapper)) = state.gc.closures.get(wrapper) else {
+        return Err(runtime_error("hook wrapper missing"));
+    };
+    let [original, hook, origin] = wrapper.upvalues[..] else {
+        return Err(runtime_error("hook wrapper captures missing"));
+    };
+    let args = state.base..state.top;
+    let results = state.top;
+    state.push(original);
+    for i in args.clone() {
+        state.push(state.stack_get(i));
+    }
+    state.call_function(results, LUA_MULTRET)?;
+    let hook_base = state.top;
+    let ci = state.ci;
+    // Leave both the incoming arguments and the original results on the GC stack.
+    state.push(hook);
+    for i in args {
+        state.push(state.stack_get(i));
+    }
+    let saved_origin = state.call_stack[ci].taint.take();
+    state.call_stack[ci].taint = decode_taint_name(state, origin).or_else(|| saved_origin.clone());
+    if state.call_function(hook_base, 0).is_err() {
+        recover_post_callback(state, ci, hook_base);
+    }
+    state.call_stack[ci].taint = saved_origin;
+    state.top = hook_base;
+    Ok((hook_base - results) as u32)
 }
 
 // secureexecuterange(table, callback, ...)
@@ -435,19 +483,27 @@ fn secureexecuterange(state: &mut LuaState) -> LuaResult<u32> {
         return Ok(0);
     };
 
-    let extra_args = (state.base + 2..state.top)
-        .map(|idx| state.stack_get(idx))
-        .collect::<Vec<_>>();
+    let extra = state.base + 2..state.top;
+    let snapshot = state.top;
     let entries = collect_secure_range_entries(state, table_ref)?;
-
     for (key, value) in entries {
-        let mut args = Vec::with_capacity(2 + extra_args.len());
-        args.push(key);
-        args.push(value);
-        args.extend(extra_args.iter().copied());
-        let _ = call_secure_range_callback(state, callback, &args);
+        state.push(key);
+        state.push(value);
     }
-
+    let call_base = state.top;
+    for i in (snapshot..call_base).step_by(2) {
+        state.push(callback);
+        state.push(state.stack_get(i));
+        state.push(state.stack_get(i + 1));
+        for arg in extra.clone() {
+            state.push(state.stack_get(arg));
+        }
+        let ci = state.ci;
+        if with_suspended_taints(state, |state| state.call_function(call_base, 0)).is_err() {
+            recover_post_callback(state, ci, call_base);
+        }
+    }
+    state.top = snapshot;
     Ok(0)
 }
 
@@ -495,53 +551,20 @@ fn is_array_prefix_key(key: Val, prefix_len: usize) -> bool {
         return false;
     };
 
-    let Some(index) = numeric_slot_index(number) else {
+    let Some(index) = number_to_int_key(number) else {
         return false;
     };
 
     index >= 1 && index <= prefix_len as i64
 }
 
-fn call_secure_range_callback(state: &mut LuaState, callback: Val, args: &[Val]) -> LuaResult<()> {
-    let call_base = state.top;
-    let saved_base = state.base;
-    let saved_ci = state.ci;
-    let saved_n_ccalls = state.n_ccalls;
-    let saved_call_depth = state.call_depth;
-    let saved_taint = state
-        .call_stack
-        .get(state.ci)
-        .and_then(|ci| ci.taint.clone());
-
-    state.ensure_stack(1 + args.len());
-    state.stack_set(call_base, callback);
-    for (offset, arg) in args.iter().copied().enumerate() {
-        state.stack_set(call_base + 1 + offset, arg);
-    }
-    state.top = call_base + 1 + args.len();
-
-    if let Some(ci) = state.call_stack.get_mut(state.ci) {
-        ci.taint = None;
-    }
-
-    let result = state.call_function(call_base, 0);
-    if result.is_err() {
-        state.ci = saved_ci;
-        state.base = saved_base;
-        state.n_ccalls = saved_n_ccalls;
-        state.call_depth = saved_call_depth;
-        if state.ci < crate::vm::state::MAXCALLS {
-            state.ci_overflow = false;
-        }
-        state.close_upvalues(call_base);
-        state.error_object = None;
-    }
-
-    state.top = call_base;
-    if let Some(ci) = state.call_stack.get_mut(state.ci) {
-        ci.taint = saved_taint;
-    }
-    result
+fn recover_post_callback(state: &mut LuaState, ci: usize, base: usize) {
+    state.close_upvalues(base);
+    state.ci = ci;
+    state.base = state.call_stack[ci].base;
+    state.top = base;
+    state.ci_overflow = ci >= crate::vm::state::MAXCALLS;
+    state.error_object = None;
 }
 
 #[cfg(test)]
@@ -1017,14 +1040,9 @@ mod tests {
     }
 
     #[test]
-    fn permissive_taint_stub_functions_remain_noops() {
+    fn invalid_hook_arguments_are_rejected() {
         let mut state = new_state_with_taint_api();
-        assert_eq!(
-            hooksecurefunc(&mut state).expect("hooksecurefunc failed"),
-            0
-        );
-        assert_eq!(forceinsecure(&mut state).expect("forceinsecure failed"), 0);
-        assert_eq!(state.call_stack[state.ci].taint.as_deref(), Some(""));
+        assert!(hooksecurefunc(&mut state).is_err());
     }
 
     #[test]

@@ -627,6 +627,7 @@ pub fn lua_rawget(state: &mut LuaState) -> LuaResult<u32> {
         .tables
         .get(table_ref)
         .map_or(Val::Nil, |t| t.get(key, &state.gc.string_arena));
+    execute::propagate_native_slot_read(state, table_ref, key, result);
     state.push(result);
     Ok(1)
 }
@@ -669,6 +670,8 @@ pub fn lua_rawset(state: &mut LuaState) -> LuaResult<u32> {
     table.raw_set(key, value, &state.gc.string_arena)?;
     // Write barrier: table was mutated.
     state.gc.barrier_back(table_ref);
+
+    execute::propagate_slot_taint(state, table_ref, key);
 
     // Return the table.
     state.push(table_val);
@@ -807,6 +810,7 @@ pub fn lua_unpack(state: &mut LuaState) -> LuaResult<u32> {
             .tables
             .get(table_ref)
             .map_or(Val::Nil, |t| t.get(key, &state.gc.string_arena));
+        execute::propagate_native_slot_read(state, table_ref, key, val);
         state.push(val);
     }
 
@@ -844,6 +848,7 @@ pub fn lua_next(state: &mut LuaState) -> LuaResult<u32> {
         .next(key, &state.gc.string_arena)?;
 
     if let Some((k, v)) = result {
+        execute::propagate_native_slot_read(state, table_ref, k, v);
         state.push(k);
         state.push(v);
         Ok(2)
@@ -921,6 +926,7 @@ fn ipairs_aux(state: &mut LuaState) -> LuaResult<u32> {
     if val.is_nil() {
         Ok(0)
     } else {
+        execute::propagate_native_slot_read(state, table_ref, key, val);
         state.push(Val::Num(next_idx));
         state.push(val);
         Ok(2)
@@ -1396,6 +1402,10 @@ fn collectgarbage_dispatch(state: &mut LuaState, opt: &str) -> LuaResult<u32> {
             Ok(2)
         }
         "step" => {
+            if state.gc.gc_state.gc_running {
+                state.push(Val::Bool(false));
+                return Ok(1);
+            }
             // Perform incremental GC work. The argument (data) controls how
             // much work: `(data << 10)` bytes worth of allocation are simulated.
             // Returns true if a full cycle completed.

@@ -30,18 +30,20 @@ fn check_table(state: &LuaState, name: &str, n: usize) -> LuaResult<GcRef<Table>
 // Raw table access helpers
 
 /// Raw get by integer key.
-fn get_raw(state: &LuaState, tref: GcRef<Table>, idx: i64) -> LuaResult<Val> {
+fn get_raw(state: &mut LuaState, tref: GcRef<Table>, idx: i64) -> LuaResult<Val> {
     crate::table_security::check_table_access(
         state,
         tref,
         None,
         crate::table_security::TableAccess::Index,
     )?;
-    Ok(state
+    let value = state
         .gc
         .tables
         .get(tref)
-        .map_or(Val::Nil, |t| t.get_int(idx)))
+        .map_or(Val::Nil, |t| t.get_int(idx));
+    crate::vm::execute::propagate_native_slot_read(state, tref, Val::Num(idx as f64), value);
+    Ok(value)
 }
 
 /// Raw set by numeric key.
@@ -52,6 +54,7 @@ fn set_raw(state: &mut LuaState, tref: GcRef<Table>, idx: i64, val: Val) -> LuaR
         None,
         crate::table_security::TableAccess::IndexedAssignment,
     )?;
+    crate::vm::execute::ensure_table_not_frozen(state, tref)?;
     let val = crate::table_security::wrap_table_value(state, tref, val);
     let strings = &state.gc.string_arena;
     let t = state
@@ -60,7 +63,10 @@ fn set_raw(state: &mut LuaState, tref: GcRef<Table>, idx: i64, val: Val) -> LuaR
         .get_mut(tref)
         .ok_or_else(|| crate::runtime_error("table not found"))?;
     #[allow(clippy::cast_precision_loss)]
-    t.raw_set(Val::Num(idx as f64), val, strings)
+    let key = Val::Num(idx as f64);
+    t.raw_set(key, val, strings)?;
+    crate::vm::execute::propagate_slot_taint(state, tref, key);
+    Ok(())
 }
 
 /// Swap two integer-keyed slots for `table.sort`, using an array fast path when possible.
@@ -78,14 +84,12 @@ fn swap_sort_values(
         None,
         crate::table_security::TableAccess::IndexedAssignment,
     )?;
-    if state.gc.tables.get(tref).is_some_and(Table::is_read_only) {
-        return Err(crate::runtime_error("attempt to modify a read-only table"));
-    }
+    crate::vm::execute::ensure_table_not_frozen(state, tref)?;
     if left_idx == right_idx {
         return Ok(());
     }
 
-    {
+    if !state.taint_mode {
         let table = state
             .gc
             .tables
@@ -350,6 +354,7 @@ pub fn tab_foreach(state: &mut LuaState) -> LuaResult<u32> {
             t.next(key, &state.gc.string_arena)?
         };
         let Some((k, v)) = next else { break };
+        crate::vm::execute::propagate_native_slot_read(state, tref, k, v);
 
         // Call f(key, value).
         let call_base = state.top;

@@ -206,10 +206,11 @@ pub(crate) fn auxresume(
     // read from the wrong data after the coroutine's stack is loaded.
     // The suspended pairs are stored on the resumer so they can be reopened
     // when control returns to this thread.
-    let resumer_suspended = close_thread_upvalues(state);
-
-    // Save the identity of the calling thread (for nested resume tracking).
     let saved_current_thread = state.current_thread;
+    if let Some(parent) = saved_current_thread.and_then(|r| state.gc.threads.get_mut(r)) {
+        parent.status = ThreadStatus::Normal;
+    }
+    let resumer_suspended = close_thread_upvalues(state);
 
     // Save the resumer's state onto saved_threads so the GC can
     // traverse it during coroutine execution. Without this, the
@@ -307,6 +308,10 @@ pub(crate) fn auxresume(
 
     let context_ended = !matches!(exec_result, Err(LuaError::Yield(_)));
     state.pop_secret_resumer(context_ended);
+
+    if let Some(parent) = saved_current_thread.and_then(|r| state.gc.threads.get_mut(r)) {
+        parent.status = ThreadStatus::Running;
+    }
 
     // Determine outcome and collect results.
     match exec_result {

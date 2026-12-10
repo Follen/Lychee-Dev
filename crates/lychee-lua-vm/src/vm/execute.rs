@@ -5,10 +5,12 @@ mod runtime_ops;
 use crate::error::{LuaError, LuaResult, RuntimeError};
 
 use self::runtime_ops::{
-    call_bin_tm, call_tm_res, ensure_table_not_frozen, get_tm_for_val, propagate_slot_read_taint,
-    val_equal, val_less_equal, val_less_than, vm_concat, vm_gettable, vm_settable,
+    call_bin_tm, call_tm_res, get_tm_for_val, propagate_slot_read_taint, val_equal, val_less_equal,
+    val_less_than, vm_concat, vm_gettable, vm_settable,
 };
-pub(crate) use self::runtime_ops::{get_where, l_strcmp};
+pub(crate) use self::runtime_ops::{
+    ensure_table_not_frozen, get_where, l_strcmp, propagate_native_slot_read, propagate_slot_taint,
+};
 use super::callinfo::{CallInfo, LUA_MULTRET};
 use super::closure::{Closure, LuaClosure, Upvalue};
 use super::debug_info;
@@ -489,7 +491,8 @@ impl LuaState {
 
         // Save top and ci.top (hook may modify the stack).
         let saved_top = self.top;
-        let saved_ci_top = self.call_stack[self.ci].top;
+        let saved_ci = self.ci;
+        let saved_ci_top = self.call_stack[saved_ci].top;
 
         // Ensure minimum stack for the hook call.
         self.ensure_stack_len(self.top + LUA_MINSTACK);
@@ -513,8 +516,10 @@ impl LuaState {
 
         // Restore state (PUC-Rio: L->allowhook = 1, restore top/ci.top).
         self.hook.allow_hook = true;
-        self.call_stack[self.ci].top = saved_ci_top;
-        self.top = saved_top;
+        self.call_stack[saved_ci].top = saved_ci_top;
+        if result.is_ok() {
+            self.top = saved_top;
+        }
 
         result
     }
@@ -711,11 +716,11 @@ impl LuaState {
         // first_result is saved/restored as an offset.
         if self.hook.hook_mask & MASK_RET != 0 {
             let fr_offset = first_result;
-            let _ = self.callhook(HookEvent::Return, -1);
+            self.callhook(HookEvent::Return, -1)?;
             // Handle tail return hooks (PUC-Rio: callrethooks lines 335-336).
             let tail_calls = self.call_stack[self.ci].tail_calls;
             for _ in 0..tail_calls {
-                let _ = self.callhook(HookEvent::TailReturn, -1);
+                self.callhook(HookEvent::TailReturn, -1)?;
             }
             first_result = fr_offset;
         }
@@ -1951,6 +1956,11 @@ fn write_setlist_array_values(
     count: usize,
 ) -> LuaResult<()> {
     ensure_table_not_frozen(state, table_ref)?;
+    if state.taint_mode {
+        for i in 1..=count {
+            propagate_slot_taint(state, table_ref, Val::Num((offset + i) as f64));
+        }
+    }
     if crate::table_security::is_secret_table(state, Val::Table(table_ref)) {
         for i in 1..=count {
             let value =

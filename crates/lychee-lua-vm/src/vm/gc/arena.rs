@@ -185,6 +185,10 @@ pub struct Arena<T> {
     flags: Vec<u8>,
     free_head: Option<u32>,
     len: u32,
+    // Root handles are added only when a keep-alive flag first changes.
+    pub(super) roots: Vec<GcRef<T>>,
+    // Active only during incremental propagation for objects with mutable edges.
+    pub(super) modified: Option<Vec<GcRef<T>>>,
 }
 
 impl<T> Arena<T> {
@@ -196,6 +200,8 @@ impl<T> Arena<T> {
             flags: Vec::new(),
             free_head: None,
             len: 0,
+            roots: Vec::new(),
+            modified: None,
         }
     }
 
@@ -283,6 +289,12 @@ impl<T> Arena<T> {
         if entry.generation != r.generation {
             return None;
         }
+        if let Some(queue) = &mut self.modified
+            && self.colors[r.index as usize] == COLOR_BLACK
+        {
+            self.colors[r.index as usize] = COLOR_GRAY;
+            queue.push(r);
+        }
         match &mut entry.state {
             EntryState::Occupied { value } => Some(value),
             EntryState::Free { .. } => None,
@@ -312,6 +324,9 @@ impl<T> Arena<T> {
         self.free_head = Some(r.index);
         self.len -= 1;
         self.colors[r.index as usize] = COLOR_FREE;
+        if self.flags[r.index as usize] & (FLAG_FROZEN | FLAG_PINNED) != 0 {
+            self.roots.retain(|root| *root != r);
+        }
         self.flags[r.index as usize] = 0;
 
         match old_state {
@@ -362,14 +377,22 @@ impl<T> Arena<T> {
     /// frozen entries, and non-white entries are left unchanged.
     #[inline]
     pub fn mark_white_unfrozen(&mut self, r: GcRef<T>, new_color: Color) -> bool {
+        self.mark_white_except(r, new_color, FLAG_FROZEN)
+    }
+
+    #[inline]
+    pub(super) fn mark_white(&mut self, r: GcRef<T>, new_color: Color) -> bool {
+        self.mark_white_except(r, new_color, 0)
+    }
+
+    #[inline]
+    fn mark_white_except(&mut self, r: GcRef<T>, new_color: Color, excluded_flags: u8) -> bool {
         let Some(index) = self.occupied_index(r) else {
             return false;
         };
-        let color = self.colors[index];
-        if self.flags[index] & flag_mask(Flag::Frozen) != 0 {
-            return false;
-        }
-        if !matches!(byte_to_color(color), Some(color) if color.is_white()) {
+        if self.flags[index] & excluded_flags != 0
+            || !matches!(self.colors[index], COLOR_WHITE0 | COLOR_WHITE1)
+        {
             return false;
         }
 
@@ -399,6 +422,9 @@ impl<T> Arena<T> {
         let Some(index) = self.occupied_index(r) else {
             return false;
         };
+        if f != Flag::SkipTraverse && self.flags[index] & (FLAG_FROZEN | FLAG_PINNED) == 0 {
+            self.roots.push(r);
+        }
         self.flags[index] |= flag_mask(f);
         true
     }
@@ -410,7 +436,11 @@ impl<T> Arena<T> {
         let Some(index) = self.occupied_index(r) else {
             return false;
         };
+        let was_root = self.flags[index] & (FLAG_FROZEN | FLAG_PINNED) != 0;
         self.flags[index] &= !flag_mask(f);
+        if was_root && self.flags[index] & (FLAG_FROZEN | FLAG_PINNED) == 0 {
+            self.roots.retain(|root| *root != r);
+        }
         true
     }
 

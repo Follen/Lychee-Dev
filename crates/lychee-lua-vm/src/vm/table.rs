@@ -70,8 +70,8 @@ fn hash_mod(hash: u32, size: u32) -> u32 {
 /// Returns `None` for non-integers, NaN, infinity, and values outside
 /// i64 range.
 #[inline]
-pub(super) fn number_to_int_key(n: f64) -> Option<i64> {
-    if !n.is_finite() {
+pub(crate) fn number_to_int_key(n: f64) -> Option<i64> {
+    if !n.is_finite() || n >= -(i64::MIN as f64) {
         return None;
     }
     let k = n as i64;
@@ -281,6 +281,14 @@ impl Table {
             .integers
             .get(&key)
             .map(std::string::String::as_str)
+    }
+
+    pub(crate) fn slot_taint(&self, key: Val, strings: &Arena<LuaString>) -> Option<&str> {
+        match key {
+            Val::Str(r) => self.get_slot_taint_str(strings.get(r)?.data()),
+            Val::Num(n) => self.get_slot_taint_int(number_to_int_key(n)?),
+            _ => None,
+        }
     }
 
     /// Set the taint tag for a string key.
