@@ -670,6 +670,27 @@ try {
                 Repl = "AbortPackCleanup ==`n    /\ packPhase \in {`"staging`", `"verified_zip`"}`n    /\ packPhase' = `"aborted`"`n    /\ tmpExists' = TRUE"
                 Expect = "PackTempCleanedOnExit"
                 ExpectedExit = 13
+            },
+            @{
+                Name = "DdBackupSharePipeline"
+                Desc = "claim resolved evidence before media_grant merges display_img_files (PR #41 mixed-media bug)"
+                Find = "ClaimResolvedSwapEvidence ==`n    /\ sharePhase = `"swap_built`"`n    /\ mediaGranted = TRUE"
+                Repl = "ClaimResolvedSwapEvidence ==`n    /\ sharePhase = `"swap_built`"`n    /\ TRUE"
+                Expect = "MediaEvidenceMatchesSubmittedForm"
+            },
+            @{
+                Name = "DdBackupSharePipeline"
+                Desc = "upload media bytes before claiming resolved evidence in journal"
+                Find = "UploadMediaBytes ==`n    /\ sharePhase = `"swap_claimed`""
+                Repl = "UploadMediaBytes ==`n    /\ sharePhase \in {`"swap_built`", `"swap_claimed`"}"
+                Expect = "MediaUploadedAfterClaimBeforeWrite"
+            },
+            @{
+                Name = "DdBackupSharePipeline"
+                Desc = "verify share swap when readback still echoes urls_only instead of merged media URLs"
+                Find = "VerifySwapReadback ==`n    /\ sharePhase = `"swap_submitted`"`n    /\ activeBackup = claimEvidence`n    /\ remoteComponents = claimEvidence`n    /\ remoteMedia = claimMedia"
+                Repl = "VerifySwapReadback ==`n    /\ sharePhase = `"swap_submitted`"`n    /\ activeBackup = claimEvidence`n    /\ remoteComponents = claimEvidence`n    /\ TRUE"
+                Expect = "VerifiedSwapRequiresMatchingRemoteComponents"
             }
         )
 

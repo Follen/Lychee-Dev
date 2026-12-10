@@ -15,39 +15,41 @@ Each rule below is checked exhaustively across all reachable interleavings in `f
 2. **PackPublishedOnlyAfterSelfVerify** — An output DD backup ZIP is atomically published only after output path containment passes, `backup_bundle` self-verifies the outer ZIP and inner MD5/size digests, and the staging temp file is removed. *Harm prevented:* uploading malformed or half-written backup archives.
 3. **NoStaleComponentOnBackupSwap** — Swapping `backup_sn` to a new backup (or rebuilding from backup) never submits the previous backup's component lists, unstripped selector helper keys (`*_ids`, `*_names`), or an invalid multi-account WA binding. *Harm prevented:* `DD code 1201: 分享参数异常` rejections or silent component corruption.
 4. **CrossGameAndRetailScopeSafe** — Backup swaps require the target backup's `game_type` to match the share's `target.project`, and non-retail shares (such as `game_type = 7` 无限服) never submit `retail_ui_config`. *Harm prevented:* cross-flavor backup corruption and `1201` errors on non-retail servers.
-5. **ResolvedEvidenceClaimedBeforeSwapWrite** — When a share rebuilds from backup, the resolved component evidence (`SubmissionEvidence::DdShare`) is persisted in the journal claim before `POST /share/create` or `POST /share/modify` is sent. *Harm prevented:* crash recovery losing what components were actually submitted.
-6. **VerifiedSwapRequiresMatchingRemoteComponents** — A share swap settles `Verified` only when remote readback confirms both the new `backup_sn` and the matching resolved component selections, with the new backup reference-guarded against deletion. *Harm prevented:* false-positive `Verified` states when DD still serves stale components.
-7. **PackTempCleanedOnExit** (action property) — Both successful publish and aborted packing leave no staging temp file behind. *Harm prevented:* orphaned temporary ZIP files in the output directory.
+5. **ResolvedEvidenceClaimedBeforeSwapWrite** — When a share rebuilds from backup or resolves local media uploads, the resolved evidence (`SubmissionEvidence::Resolved`) is persisted in the journal claim before media PUTs and `POST /share/create` or `POST /share/modify` are sent. *Harm prevented:* crash recovery losing what components or uploaded media URLs were actually submitted.
+6. **MediaEvidenceMatchesSubmittedForm** — When local image files (`logo_file`, `detail_img_files`, `display_img_files`) are combined with URLs or uploaded alone, `media_grant` assembles the final merged URL list before `resolve_submission_evidence` hashes and claims it. *Harm prevented:* permanent `Pending`/`Unknown` readback deadlock when DD returns the merged URL array.
+7. **MediaUploadedAfterClaimBeforeWrite** — Local media byte PUTs run strictly after the journal claim is persisted and strictly before `POST /{resource}/{verb}` fires. *Harm prevented:* unjournaled remote uploads or publishing URLs before media bytes exist.
+8. **VerifiedSwapRequiresMatchingRemoteComponents** — A share swap settles `Verified` only when remote readback confirms the new `backup_sn`, matching resolved component selections, and matching final media URLs, with the new backup reference-guarded against deletion. *Harm prevented:* false-positive `Verified` states when DD still serves stale components or stale URL-only images.
+9. **PackTempCleanedOnExit** (action property) — Both successful publish and aborted packing leave no staging temp file behind. *Harm prevented:* orphaned temporary ZIP files in the output directory.
 
 ## Tools and why
 
-- **TLA+ / TLC (`formal/DdBackupSharePipeline.tla`, `.cfg`, `scripts/verify-formal.ps1`):** Checks every reachable ordering of packing, self-verification, backup swap, journal claim, partial readback, convergence, and cleanup (44 distinct states, 8 targeted negative mutations proving every rule fails on a broken transition).
-- **Rust `proptest` (`crates/lychee-publish/tests/formal_invariants.rs`):** Executes the real `pack_dd_backup` and `PublishEngine::run(PlanMode::Plan)` functions across generated addon/material/font/WTF names, all 6 WoW product lines, multi-byte CJK labels up to and past the 14-char DD limit, game-root containment, and deterministic ZIP byte equality.
+- **TLA+ / TLC (`formal/DdBackupSharePipeline.tla`, `.cfg`, `scripts/verify-formal.ps1`):** Checks every reachable ordering of packing, self-verification, backup swap, media grants, journal claim, media PUTs, partial/stale-media readback, convergence, and cleanup (11 targeted negative mutations proving every rule fails on a broken transition).
+- **Rust `proptest` (`crates/lychee-publish/tests/formal_invariants.rs`):** Executes the real `pack_dd_backup`, `Dd`, and `PublishEngine` code across generated addon/material/font/WTF names, all 6 WoW product lines, multi-byte CJK labels, game-root containment, deterministic ZIP equality, and mixed remote URL + local image uploads across `Share`, `Plugin`, and `WeakAura`.
 
 ## Coverage record
 
 Check whether your diff touches any of these files or functions. If it does, run the checks below before claiming done.
 
 - `crates/lychee-publish/src/platforms/dd_backup.rs`: `scan_dd_backup_root`, `pack_dd_backup`, `backup_bundle`, `game_type_for_product`
-- `crates/lychee-publish/src/platforms/dd_share.rs`: `ShareFormMode::for_patch`, `validate_share_patch`, `build_share_form`, `resolved_evidence`, `selection_diff`
-- `crates/lychee-publish/src/platforms/dd.rs`: `Dd::validate`, `Dd::evidence`, `Dd::submit`, `Dd::preflight_online`, `Dd::verify_with_diagnostic`, `Dd::readback_delete`, `Dd::backup_references`
+- `crates/lychee-publish/src/platforms/dd_share.rs`: `ShareFormMode::for_patch`, `validate_share_patch`, `build_share_form`, `resolved_selections`, `selection_diff`
+- `crates/lychee-publish/src/platforms/dd.rs`: `Dd::validate`, `Dd::evidence`, `Dd::submit`, `resolve_submission_evidence`, `Dd::preflight_online`, `Dd::verify_with_diagnostic`, `Dd::readback_delete`, `Dd::backup_references`
 - `crates/lychee-publish/src/engine.rs`: `PublishEngine::outcome`, `load_bounded_artifact`
-- `crates/lychee-publish/src/journal.rs`: `SubmissionEvidence::DdShare`
+- `crates/lychee-publish/src/journal.rs`: `SubmissionEvidence::Resolved`
 - `crates/lychee-cli/src/publish/backup_pack.rs`: `backup_pack`
 
-**Sync baseline:** `d12cf6ac` (`fix(publish,cli): add DD backup-pack, share backup-swap rebuild, and delete readback fix`, rebased onto `7178aab8`). Move this baseline forward only after confirming that `formal/DdBackupSharePipeline.tla` and the proptests still faithfully describe the code at the new commit.
+**Sync baseline:** `af8626d2` (`fix(publish): resolve DD submission evidence after merging local media URLs`, based on `8bcf216c`). Move this baseline forward only after confirming that `formal/DdBackupSharePipeline.tla` and the proptests still faithfully describe the code at the new commit.
 
 ## Run the checks
 
 Prerequisites: `java` on `PATH` and `tla2tools.jar` in `%LOCALAPPDATA%\lycheedev\tools\tla2tools.jar` (or pass `-TlaJar <path>`).
 
-1. **Full TLA+ suite plus negative mutation proofs (14 specs, 85 mutations):**
+1. **Full TLA+ suite plus negative mutation proofs (14 specs, 88 mutations):**
    ```powershell
    pwsh -NoProfile -File scripts/verify-formal.ps1
    ```
-2. **Real-code Rust property tests (64 generated cases per property):**
+2. **Real-code Rust property tests:**
    ```powershell
-   cargo test -p lychee-publish --test formal_invariants dd_backup_pack_is_deterministic_outside_game_root_and_passes_upload_plan
+   cargo test -p lychee-publish --test formal_invariants dd_
    ```
 3. **Read and visualize every TLA+ run with `/statechart`:**
    Use the `/statechart` skill on `formal/DdBackupSharePipeline.tla` with `formal/DdBackupSharePipeline.cfg`. When TLC finds a violation, `/statechart` gives the shortest bug path in plain words. When TLC passes, `/statechart` draws the complete state graph.
