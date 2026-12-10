@@ -26,7 +26,7 @@ if (-not $TlaJar -or -not (Test-Path $TlaJar)) {
     throw "tla2tools.jar not found. Install it to $env:LOCALAPPDATA\lycheedev\tools\tla2tools.jar or pass -TlaJar <path>."
 }
 
-$TmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("lychee-tlc-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+$TmpRoot = Join-Path (Join-Path $RepoRoot ".tmp") ("lychee-tlc-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $TmpRoot | Out-Null
 
 try {
@@ -39,7 +39,7 @@ try {
         $cfg = Join-Path $FormalDir "$base.cfg"
         if (-not (Test-Path $cfg)) { throw "Missing config $cfg" }
         $meta = Join-Path $TmpRoot "clean-$base"
-        $out = & java -XX:+UseParallelGC -cp $TlaJar tlc2.TLC -workers auto -metadir $meta -config $cfg $spec.FullName 2>&1
+        $out = & java "-Djava.io.tmpdir=$TmpRoot" -XX:+UseParallelGC -cp $TlaJar tlc2.TLC -workers auto -metadir $meta -config $cfg $spec.FullName 2>&1
         $code = $LASTEXITCODE
         $distinctLine = ($out | Select-String "distinct states found" | Select-Object -Last 1).Line
         if ($code -ne 0) {
@@ -49,6 +49,7 @@ try {
         Write-Host ("[PASS] {0,-24} | {1}" -f $base, $distinctLine)
     }
 
+    $mutIndex = 0
     if (-not $SkipMutations) {
         Write-Host "`n=== Running Negative Mutation Proofs (each must report its expected violation) ==="
         $mutations = @(
@@ -665,6 +666,388 @@ try {
                 Expect = "RegressedFrameNeverAccepted"
             },
             @{
+                Name = "CacheLifecycleGC"
+                Desc = "emulate cache clean deletes durable state/emulate"
+                Find = '[] kind = "delete_emulate" -> {"emulate_cache"}'
+                Repl = '[] kind = "delete_emulate" -> {"emulate_cache", "state/emulate"}'
+                Expect = "StateNeverTouched"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "retry of committed request_id commits a second time"
+                Find = "RetrySamePayload(r, p) ==`n    /\ reqState[r] \in {`"committed`", `"acked`"}`n    /\ p = reqPayload[r]`n    /\ reqState' = [reqState EXCEPT ![r] = `"acked`"]`n    /\ UNCHANGED <<hostId, generation, revision, reqPayload, reqExpectedRev, commitCount,"
+                Repl = "RetrySamePayload(r, p) ==`n    /\ reqState[r] \in {`"committed`", `"acked`"}`n    /\ p = reqPayload[r]`n    /\ reqState' = [reqState EXCEPT ![r] = `"acked`"]`n    /\ commitCount' = [commitCount EXCEPT ![r] = IF @ < 2 THEN @ + 1 ELSE @]`n    /\ UNCHANGED <<hostId, generation, revision, reqPayload, reqExpectedRev,"
+                Expect = "AtMostOnceCommit"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "emit ACK before request has committed"
+                Find = "AckCommitted(r) ==`n    /\ reqState[r] = `"committed`""
+                Repl = "AckCommitted(r) ==`n    /\ reqState[r] \in {`"intent`", `"committed`"}"
+                Expect = "NoAckWithoutCommit"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "commit stale if_revision without CAS rejection"
+                Find = "    /\ reqExpectedRev[r] = revision`n    /\ revision < MaxRev`n    /\ revision' = revision + 1`n    /\ reqState' = [reqState EXCEPT ![r] = `"committed`"]`n    /\ commitCount' = [commitCount EXCEPT ![r] = @ + 1]`n    /\ UNCHANGED <<hostId, generation, reqPayload, reqExpectedRev, ackedWithoutCommit,`n                   staleApplyCommitted, reloadFailedBumpedGen, pngRev, manifestRev, manifestPngMatch>>"
+                Repl = "    /\ revision < MaxRev`n    /\ revision' = revision + 1`n    /\ reqState' = [reqState EXCEPT ![r] = `"committed`"]`n    /\ commitCount' = [commitCount EXCEPT ![r] = @ + 1]`n    /\ staleApplyCommitted' = (reqExpectedRev[r] # revision)`n    /\ UNCHANGED <<hostId, generation, reqPayload, reqExpectedRev, ackedWithoutCommit,`n                   reloadFailedBumpedGen, pngRev, manifestRev, manifestPngMatch>>"
+                Expect = "StaleRevisionRejected"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "failed hot reload bumps generation"
+                Find = "HotReloadFail ==`n    /\ UNCHANGED protocol"
+                Repl = "HotReloadFail ==`n    /\ generation < MaxGen`n    /\ generation' = generation + 1`n    /\ reloadFailedBumpedGen' = TRUE`n    /\ UNCHANGED <<hostId, revision, reqState, reqPayload, reqExpectedRev, commitCount, ackedWithoutCommit, staleApplyCommitted, pngRev, manifestRev, manifestPngMatch>>"
+                Expect = "HotReloadAtomicSwap"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "publish screenshot manifest before PNG bytes commit"
+                Find = "PublishScreenshotManifest ==`n    /\ pngRev > 0`n    /\ manifestRev' = pngRev`n    /\ manifestPngMatch' = (pngRev > 0)"
+                Repl = "PublishScreenshotManifest ==`n    /\ revision > 0`n    /\ manifestRev' = revision`n    /\ manifestPngMatch' = (pngRev = revision)"
+                Expect = "ScreenshotManifestNeverTorn"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "overwrite PNG at reused path without clearing stale manifest"
+                Find = "WriteScreenshotPng ==`n    /\ revision > 0`n    /\ pngRev' = revision`n    /\ manifestRev' = 0`n    /\ UNCHANGED <<hostId, generation, revision, reqState, reqPayload, reqExpectedRev, commitCount,`n                   ackedWithoutCommit, staleApplyCommitted, reloadFailedBumpedGen,`n                   manifestPngMatch>>"
+                Repl = "WriteScreenshotPng ==`n    /\ revision > 0`n    /\ pngRev' = revision`n    /\ UNCHANGED <<hostId, generation, revision, reqState, reqPayload, reqExpectedRev, commitCount,`n                   ackedWithoutCommit, staleApplyCommitted, reloadFailedBumpedGen,`n                   manifestRev, manifestPngMatch>>"
+                Expect = "ScreenshotManifestNeverTorn"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "publish candidate XML and widget stores during failed reload"
+                Find = "/\ activeStores' = activeStores"
+                Repl = "/\ activeStores' = Owners(candidate)"
+                Expect = "FailedReloadZeroLeakage"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "publish a read-only cache miss"
+                Find = 'IF ~hit /\ policy = "ReadWrite"'
+                Repl = 'IF ~hit /\ policy # "Disabled"'
+                Expect = "ReadOnlyRunZeroDiskWrites"
+            },
+            @{
+                Name = "EmulateSession"
+                Desc = "mark a failed on-demand execution as loaded"
+                Find = "lodLoaded' = ok"
+                Repl = "lodLoaded' = TRUE"
+                Expect = "FailedLodNeverMarkedLoaded"
+            },
+            @{
+                Name = "RenderPipelineState"
+                Desc = "serve cached HitGrid without checking hitEpoch"
+                Find = "LET cacheHit == cacheValid /\ cacheEpoch = hitEpoch /\ cacheViewport = viewport IN"
+                Repl = "LET cacheHit == cacheValid /\ cacheViewport = viewport IN"
+                Expect = "NoStaleHitGrid"
+            },
+            @{
+                Name = "RenderPipelineState"
+                Desc = "resolve only direct dirty roots without dependent BFS closure"
+                Find = "LET visited == IF rectDirty[1] THEN {1, 2}"
+                Repl = "LET visited == IF rectDirty[1] THEN {1}"
+                Expect = "DirtyLayoutClosureComplete"
+            },
+            @{
+                Name = "RenderPipelineState"
+                Desc = "user texture upload forgets to clear colliding GPU text atlas page"
+                Find = "atlasIds' = IF id \in atlasIds THEN {} ELSE atlasIds"
+                Repl = "atlasIds' = atlasIds"
+                Expect = "AtlasPageNoIdCollision"
+            },
+            @{
+                Name = "RenderPipelineState"
+                Desc = "skip Wow.exe blend promotion for semi-transparent AlphaKey"
+                Find = 'LET promoted == IF ~opaque /\ mode \in {"Disable", "AlphaKey"} THEN "Blend" ELSE mode IN'
+                Repl = 'LET promoted == IF ~opaque /\ mode = "Disable" THEN "Blend" ELSE mode IN'
+                Expect = "BlendPromotionExact"
+            },
+            @{
+                Name = "RenderPipelineState"
+                Desc = "run fullscreen post-process pass even when CVar config is identity"
+                Find = "postPassRan' = ~isIdentity"
+                Repl = "postPassRan' = TRUE"
+                Expect = "PostProcessBypassWhenIdentity"
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "wtf_write_leak"
+                Find = 'LET dest == writeTarget IN'
+                Repl = 'LET dest == IF wtfBound THEN "game" ELSE writeTarget IN'
+                Expect = "NeverWriteToGameWtf"
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "headless_run_writes_on_reload"
+                Find = 'CanFlush == mode = "start" /\ safeStoreBound'
+                Repl = 'CanFlush == (mode = "start" \/ phase = "reloading") /\ safeStoreBound'
+                Expect = "HeadlessRunNeverWrites"
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "non_atomic_partial_commit"
+                Find = 'phase \in Saving /\ stagingTmp = "synced"'
+                Repl = 'phase \in Saving /\ stagingTmp \in {"partial", "synced"}'
+                Expect = "AtomicWriteNoTornFile"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "crash_overwrites_committed_file"
+                Find = 'UNCHANGED <<bindings, disks, writeTarget, memState, savedImage>>'
+                Repl = "safeDisk' = savedImage /\ UNCHANGED <<bindings, wtfDisk, writeTarget, memState, savedImage>>"
+                Expect = "AtomicWriteNoTornFile"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "reload_drops_captured_mem"
+                Find = "memState' = savedImage`n    /\ phase' = `"reloaded`""
+                Repl = "memState' = `"empty`"`n    /\ phase' = `"reloaded`""
+                Expect = "ReloadPreservesInMemoryState"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "wtf_overrides_safe_store"
+                Find = 'THEN safeDisk ELSE savedImage IN'
+                Repl = 'THEN (IF wtfBound THEN wtfDisk ELSE safeDisk) ELSE savedImage IN'
+                Expect = "PrecedenceSafeOverWtf"
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "symlink_store_bypass"
+                Find = 'Admits(target) == target = "safe"'
+                Repl = 'Admits(target) == target \in {"safe", "linked"}'
+                Expect = "NeverWriteToGameWtf"
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "invalid_staging_state"
+                Find = "stagingTmp' = `"synced`""
+                Repl = "stagingTmp' = `"syncing`""
+                Expect = "TypeOK"
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "reload_clones_stale_image"
+                Find = "savedImage' = memState`n    /\ phase' = `"reloading`""
+                Repl = "savedImage' = savedImage`n    /\ phase' = `"reloading`""
+                Expect = "ReloadPreservesInMemoryState"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "EmulateCacheCoherence"
+                Desc = 'stale_oncelock_across_reload'
+                Find = 'memory'' = IF kind = "projection" THEN None ELSE memory'
+                Repl = 'memory'' = memory'
+                Expect = "NoStaleCacheHit"
+            },
+            @{
+                Name = "EmulateCacheCoherence"
+                Desc = 'ignore the projection hotfix signature'
+                Find = 'FileMatches == fileKey = source'
+                Repl = 'FileMatches == fileKey.build = source.build /\ fileKey.content = source.content'
+                Expect = "NoStaleCacheHit"
+            },
+            @{
+                Name = "EmulateCacheCoherence"
+                Desc = 'write a temp on a headless cache miss'
+                Find = 'memory # None /\ mode \in {"prepare", "start"}'
+                Repl = 'memory # None /\ mode \in Modes'
+                Expect = "HeadlessRunNeverWritesCache"
+            },
+            @{
+                Name = "EmulateCacheCoherence"
+                Desc = 'rename before the writer has synced'
+                Find = "Publish ==`n    /\ tmp = `"synced`""
+                Repl = "Publish ==`n    /\ tmp # `"none`""
+                Expect = "AtomicCachePublish"
+            },
+            @{
+                Name = "EmulateCacheCoherence"
+                Desc = 'accept a checksum mismatch'
+                Find = 'AcceptFile == form = "complete"'
+                Repl = 'AcceptFile == form \in {"complete","badDigest"}'
+                Expect = "CorruptCacheSafeFallback"
+            },
+            @{
+                Name = "EmulateCacheCoherence"
+                Desc = 'seed a new VM with its predecessor closure'
+                Find = 'THEN "empty" ELSE kind'
+                Repl = 'THEN "empty" ELSE "closure"'
+                Expect = "CrossGenerationNoLiveValueLeak"
+            },
+            @{
+                Name = "EmulateCacheCoherence"
+                Desc = 'publish under the current key after a source change'
+                Find = 'fileKey'' = staged /\ fileBytes'' = staged'
+                Repl = 'fileKey'' = source /\ fileBytes'' = staged'
+                Expect = "NoStaleCacheHit"
+            },
+            @{
+                Name = "EmulateCacheCoherence"
+                Desc = 'omit the edited content from the pack lookup'
+                Find = 'kind = "projection" \/ memory = source'
+                Repl = 'kind = "projection" \/ (memory.build = source.build /\ memory.hotfix = source.hotfix)'
+                Expect = "NoStaleCacheHit"
+            },
+            @{
+                Name = "EmulateCacheCoherence"
+                Desc = 'record an unrecognised temp state'
+                Find = 'tmp'' = "synced"'
+                Repl = 'tmp'' = "flushing"'
+                Expect = "TypeOK"
+            },
+            @{
+                Name = "IncrementalLayoutConvergence"
+                Desc = 'skip reverse anchor dependents'
+                Find = 'ParentKids(i) \cup AnchorKids(i) : i \in front'
+                Repl = 'ParentKids(i) : i \in front'
+                Expect = "NoStaleVisibleRect"
+            },
+            @{
+                Name = "IncrementalLayoutConvergence"
+                Desc = 'restore roots only on viewport resize'
+                Find = 'IF allCleared THEN Visible ELSE'
+                Repl = 'IF allCleared THEN dirty \cap Visible ELSE'
+                Expect = "NoStaleVisibleRect"
+            },
+            @{
+                Name = "IncrementalLayoutConvergence"
+                Desc = 'omit the in-progress sentinel'
+                Find = 'Compute(dep, visiting \cup {i}, fuel - 1)'
+                Repl = 'Compute(dep, visiting, fuel - 1)'
+                Expect = "CycleAlwaysTerminates"
+            },
+            @{
+                Name = "IncrementalLayoutConvergence"
+                Desc = 'store the first overflow ID in the dense arena'
+                Find = 'IF id \in Dense THEN slots'
+                Repl = 'IF id \in Ids THEN slots'
+                Expect = "SlotNeverAliased"
+            },
+            @{
+                Name = "IncrementalLayoutConvergence"
+                Desc = 'rewind the allocation counter after retirement'
+                Find = 'retired'' = retired \cup {i} /\ UNCHANGED <<slice, lastId, born, geometry>>'
+                Repl = 'retired'' = retired \cup {i} /\ lastId'' = lastId - 1 /\ UNCHANGED <<slice, born, geometry>>'
+                Expect = "SlotNeverAliased"
+            },
+            @{
+                Name = "IncrementalLayoutConvergence"
+                Desc = 'leave a delivered callback queued'
+                Find = 'queued'' = queued \ {i}'
+                Repl = 'queued'' = queued'
+                Expect = "SizeChangeFiresOncePerChange"
+            },
+            @{
+                Name = "IncrementalLayoutConvergence"
+                Desc = 'queue unchanged widths'
+                Find = 'queued'' = queued \cup changed'
+                Repl = 'queued'' = queued \cup Work'
+                Expect = "SizeChangeFiresOncePerChange"
+            },
+            @{
+                Name = "IncrementalLayoutConvergence"
+                Desc = 'store an invalid allocator counter'
+                Find = 'lastId'' = id /\ born'''
+                Repl = 'lastId'' = 4 /\ born'''
+                Expect = "TypeOK"
+            },
+            @{
+                Name = "AudioRingLifecycle"
+                Desc = 'block the UI sender on a full channel'
+                Find = 'returned'' = TRUE'
+                Repl = 'returned'' = space'
+                Expect = "UiThreadNeverBlocks"
+            },
+            @{
+                Name = "AudioRingLifecycle"
+                Desc = 'omit voice eviction when full'
+                Find = 'IF ok THEN AppendVoice(voices,loading) ELSE voices'
+                Repl = 'IF ok THEN Append(voices,loading) ELSE voices'
+                Expect = "VoiceCountBounded"
+            },
+            @{
+                Name = "AudioRingLifecycle"
+                Desc = 'evict the newest active voice'
+                Find = 'IF ok THEN AppendVoice(voices,loading) ELSE voices'
+                Repl = 'IF ok THEN Append(IF Len(voices) = MaxVoices THEN SubSeq(voices,1,MaxVoices-1) ELSE voices,loading) ELSE voices'
+                Expect = "VoiceCountBounded"
+            },
+            @{
+                Name = "AudioRingLifecycle"
+                Desc = 'allow a stopped decoder to finish'
+                Find = 'IF cmd = 0 \/ loading = -cmd THEN 0 ELSE loading'
+                Repl = 'IF cmd = 0 THEN 0 ELSE loading'
+                Expect = "StoppedHandleNeverMixes"
+            },
+            @{
+                Name = "AudioRingLifecycle"
+                Desc = 'keep the stopped mixer voice'
+                Find = 'cmd < 0 -> Without(voices,-cmd)'
+                Repl = 'cmd < 0 -> voices'
+                Expect = "StoppedHandleNeverMixes"
+            },
+            @{
+                Name = "AudioRingLifecycle"
+                Desc = 'refill an in-queue PCM buffer'
+                Find = 'ring[cursor] \in {"prepared","done"}'
+                Repl = 'ring[cursor] \in {"prepared","done","queued"}'
+                Expect = "NoUseAfterFreeWaveHdr"
+            },
+            @{
+                Name = "AudioRingLifecycle"
+                Desc = 'free buffers after failed unprepare'
+                Find = 'retained'' = keepRing'
+                Repl = 'retained'' = FALSE'
+                Expect = "NoUseAfterFreeWaveHdr"
+            },
+            @{
+                Name = "AudioRingLifecycle"
+                Desc = 'omit the successful waveOutClose'
+                Find = 'deviceOpen'' = ~ok'
+                Repl = 'deviceOpen'' = TRUE'
+                Expect = "NoHandleLeakOnShutdown"
+            },
+            @{
+                Name = "AudioRingLifecycle"
+                Desc = 'advance the ring cursor past slot three'
+                Find = '(cursor % 3) + 1'
+                Repl = '(cursor % 3) + 4'
+                Expect = "TypeOK"
+            },
+            @{
+                Name = "AudioRingLifecycle"
+                Desc = "disable sending altogether when Full"
+                Find = 'IN /\ ~joined'
+                Repl = 'IN /\ ~joined /\ space'
+                Expect = "UiThreadNeverBlocks"
+            },
+            @{
+                Name = "EmulateCacheCoherence"
+                Desc = "reuse content-identical immutable bytes from another build or hotfix"
+                Find = 'kind = "projection" \/ memory = source'
+                Repl = 'kind = "projection" \/ memory.content = source.content'
+                Expect = "NoStaleCacheHit"
+            },
+            @{
+                Name = "EmulateCacheCoherence"
+                Desc = "reuse a projection path after an undetected dependency edit"
+                Find = 'FileMatches == fileKey = source'
+                Repl = 'FileMatches == fileKey.build = source.build /\ fileKey.hotfix = source.hotfix'
+                Expect = "NoStaleCacheHit"
+            },
+            @{
+                Name = "IncrementalLayoutConvergence"
+                Desc = "overwrite the last live allocation with a new frame"
+                Find = 'LET id == lastId + 1 IN'
+                Repl = 'LET id == IF lastId = 0 THEN 1 ELSE lastId IN'
+                Expect = "SlotNeverAliased"
+            },
+            @{
                 Name = "DdBackupSharePipeline"
                 Desc = "pack backup writes inside protected game root"
                 Find = "RejectUnsafePackOutput ==`n    /\ packPhase = `"idle`"`n    /\ packPhase' = `"aborted`"`n    /\ outputSafe' = FALSE`n    /\ tmpExists' = FALSE`n    /\ UNCHANGED <<bundleChecked, gameRootTouched, shareGame, backupGame,"
@@ -745,7 +1128,6 @@ try {
         )
 
         # Normalize line endings on match so LF/CRLF never causes false misses
-        $mutIndex = 0
         foreach ($m in $mutations) {
             $mutIndex++
             $origTla = Join-Path $FormalDir "$($m.Name).tla"
@@ -774,7 +1156,7 @@ try {
             Copy-Item $origCfg $mutCfg
 
             $meta = Join-Path $dir "meta"
-            $out = & java -XX:+UseParallelGC -cp $TlaJar tlc2.TLC -workers auto -metadir $meta -config $mutCfg $mutTla 2>&1
+            $out = & java "-Djava.io.tmpdir=$TmpRoot" -XX:+UseParallelGC -cp $TlaJar tlc2.TLC -workers auto -metadir $meta -config $mutCfg $mutTla 2>&1
             $code = $LASTEXITCODE
             $joined = $out -join "`n"
             $expectedExit = $m.ExpectedExit ?? 12
@@ -791,7 +1173,12 @@ try {
         }
     }
 
-    Write-Host "`nAll TLA+ specs and negative mutation proofs succeeded."
+    Write-Host "`n$($specs.Count) clean models passed, $([int]$mutIndex) negative mutations caught."
 } finally {
-    if (Test-Path $TmpRoot) { Remove-Item -Recurse -Force $TmpRoot -ErrorAction SilentlyContinue }
+    $scratch = (Resolve-Path -LiteralPath $TmpRoot).Path
+    if ((Split-Path $scratch -Parent) -ne (Join-Path $RepoRoot ".tmp") -or
+        (Split-Path $scratch -Leaf) -notmatch '^lychee-tlc-[0-9a-f]{8}$') {
+        throw "Unexpected TLC scratch path $scratch"
+    }
+    Remove-Item -LiteralPath $scratch -Recurse -Force
 }

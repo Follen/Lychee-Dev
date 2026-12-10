@@ -1,0 +1,69 @@
+// Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_transmog_collection/hyperlinks.rs, GPL-3.0-only).
+//! Reversible custom-set list serialization, without inventing a shared native codec.
+
+use crate::bridge::FromStack;
+use crate::lua_api::methods::create_string;
+use lychee_lua_vm::LuaResult;
+use lychee_lua_vm::vm::state::LuaState;
+
+use super::ItemTransmogInfo;
+
+// Blizzard_SharedXML/LinkUtil.lua distinguishes the custom-set route from transmogset.
+const CUSTOM_SET_PREFIX: &str = "|Hcustomset:";
+
+pub(super) fn encode(state: &mut LuaState) -> LuaResult<u32> {
+    let items = super::read_items(state, 1)?;
+    if items.is_empty() {
+        return Ok(0);
+    }
+    // INFERRED wire layout: count followed by ordered appearance/secondary/
+    // illusion triples. The API docs do not specify the native hyperlink codec;
+    // this roundtrip contract does not claim interoperability with native links.
+    let mut payload = format!("{CUSTOM_SET_PREFIX}{}", items.len());
+    for item in items {
+        payload.push_str(&format!(
+            ":{}:{}:{}",
+            item.appearance_id, item.secondary_appearance_id, item.illusion_id
+        ));
+    }
+    lua_values!(
+        state,
+        create_string(state, &format!("{payload}|h[Custom Set]|h"))
+    )
+}
+
+pub(super) fn decode(state: &mut LuaState) -> LuaResult<u32> {
+    let link = String::from_stack(state, 1)?;
+    let items = some_or_return!(parse_link(&link), Ok(0));
+    lua_values!(state, super::build_items(state, &items))
+}
+
+fn parse_link(link: &str) -> Option<Vec<ItemTransmogInfo>> {
+    let (_, payload) = link.split_once(CUSTOM_SET_PREFIX)?;
+    let (payload, _) = payload.split_once("|h")?;
+    let mut fields = payload.split(':');
+    let count = fields.next()?.parse::<usize>().ok()?;
+    let numbers: Vec<i32> = fields
+        .map(str::parse::<i32>)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    if count == 0
+        || numbers.len() / 3 != count
+        || !numbers.len().is_multiple_of(3)
+        || numbers.iter().any(|id| *id < 0)
+    {
+        return None;
+    }
+    Some(
+        numbers
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|row| ItemTransmogInfo {
+                appearance_id: row[0],
+                secondary_appearance_id: row[1],
+                illusion_id: row[2],
+            })
+            .collect(),
+    )
+}

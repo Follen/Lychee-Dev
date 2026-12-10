@@ -60,8 +60,9 @@ pub enum ImageFormat {
     Rgba,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Storage {
+/// Pixel encoding identified by the BLP2 encoding and alpha fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blp2Encoding {
     Palette,
     Bgra,
     Dxt1,
@@ -69,38 +70,88 @@ enum Storage {
     Dxt5,
 }
 
-/// Decode a bounded mip from a BLP2 paletted, BGRA, or DXT texture.
-pub fn decode_blp2(raw: &[u8], options: &TextureOptions) -> Result<Texture> {
-    if !raw.starts_with(b"BLP2") || raw.len() < 148 {
+/// Dimensions and number of populated entries in the on-disk mip directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Blp2Header {
+    pub width: u32,
+    pub height: u32,
+    pub encoding: Blp2Encoding,
+    /// Known from the directory, or from a base-only 20-byte prefix.
+    /// A mipmapped prefix alone does not specify how many levels were stored.
+    pub mip_count: Option<u8>,
+}
+
+/// Inspect the fixed header and directory without reading any pixel data.
+pub fn inspect_blp2_header(raw: &[u8]) -> Result<Blp2Header> {
+    if !raw.starts_with(b"BLP2") || raw.len() < 20 {
         return Err(Error::Invalid("BLP2 header"));
     }
     if u32(raw, 4)? != 1 {
         return Err(Error::Unsupported("BLP2 type"));
     }
-    let (encoding, alpha, mode) = (raw[8], raw[9], raw[10]);
-    let storage = match (encoding, alpha, mode) {
-        (1, 0 | 1 | 4 | 8, _) => Storage::Palette,
-        (2, 0 | 1, 0) => Storage::Dxt1,
-        (2, 0 | 4 | 8, 1) => Storage::Dxt3,
-        (2, 8, 7) => Storage::Dxt5,
-        (3, 0 | 8, _) => Storage::Bgra,
+    let encoding = match (raw[8], raw[9], raw[10]) {
+        (1, 0 | 1 | 4 | 8, _) => Blp2Encoding::Palette,
+        (2, 0 | 1, 0) => Blp2Encoding::Dxt1,
+        (2, 0 | 4 | 8, 1) => Blp2Encoding::Dxt3,
+        (2, 8, 7) => Blp2Encoding::Dxt5,
+        (3, 0 | 8, _) => Blp2Encoding::Bgra,
         _ => return Err(Error::Unsupported("BLP2 storage")),
     };
-    let header = if storage == Storage::Palette {
+    let width = u32(raw, 12)?;
+    let height = u32(raw, 16)?;
+    if width == 0 || height == 0 {
+        return Err(Error::Invalid("BLP2 dimensions or mipmap"));
+    }
+    let mip_count = raw
+        .get(84..148)
+        .map(|sizes| {
+            sizes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .take(mip_directory_slots(raw, width, height))
+                .filter(|size| **size != [0; 4])
+                .count() as u8
+        })
+        .or_else(|| (raw[11] == 0).then_some(1));
+    Ok(Blp2Header {
+        width,
+        height,
+        encoding,
+        mip_count,
+    })
+}
+
+// Some addon textures list the same base image for the entire logical mip
+// chain. Upload the one stored level; partial overlaps still go through validation.
+fn mip_directory_slots(raw: &[u8], width: u32, height: u32) -> usize {
+    let levels = width.max(height).ilog2() as usize + 1;
+    if !(2..=16).contains(&levels) || raw[11] == 0 {
+        return 16;
+    }
+    let repeated = [20, 84].into_iter().all(|start| {
+        let slots = raw[start..start + 64].as_chunks::<4>().0;
+        slots[0] != [0; 4]
+            && slots[1..levels].iter().all(|slot| slot == &slots[0])
+            && slots[levels..].iter().all(|slot| *slot == [0; 4])
+    });
+    if repeated { 1 } else { 16 }
+}
+
+fn mip_spans(raw: &[u8], info: &Blp2Header) -> Result<[std::ops::Range<usize>; 16]> {
+    let header = if info.encoding == Blp2Encoding::Palette {
         1172
     } else {
         148
     };
-    let base_width = u32(raw, 12)?;
-    let base_height = u32(raw, 16)?;
-    if base_width == 0 || base_height == 0 || raw.len() < header || options.mipmap >= 16 {
-        return Err(Error::Invalid("BLP2 dimensions or mipmap"));
+    if raw.len() < header {
+        return Err(Error::Invalid("BLP2 header"));
     }
     let mut spans = [const { 0..0 }; 16];
-    for i in 0..spans.len() {
+    for i in 0..mip_directory_slots(raw, info.width, info.height) {
         let start = u32(raw, 20 + i * 4)? as usize;
         let size = u32(raw, 84 + i * 4)? as usize;
-        if start == 0 && size == 0 {
+        if size == 0 && (start == 0 || start == raw.len()) {
             continue;
         }
         let span = range(start, size, raw.len())?;
@@ -114,8 +165,118 @@ pub fn decode_blp2(raw: &[u8], options: &TextureOptions) -> Result<Texture> {
         }
         spans[i] = span;
     }
-    let width = (base_width >> options.mipmap).max(1);
-    let height = (base_height >> options.mipmap).max(1);
+    Ok(spans)
+}
+
+/// Texture format of the byte slices returned for GPU upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blp2GpuFormat {
+    Bc1Srgb,
+    Bc2Srgb,
+    Bc3Srgb,
+    Rgba8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blp2GpuMip {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blp2GpuPayload {
+    pub format: Blp2GpuFormat,
+    pub width: u32,
+    pub height: u32,
+    pub mips: Vec<Blp2GpuMip>,
+}
+
+/// Retain the contiguous, GPU-representable BC levels up to the first 1×1 mip.
+/// Paletted and BGRA images use decoded RGBA pixels for the base level.
+pub fn extract_blp2_gpu_payload(raw: &[u8]) -> Result<Blp2GpuPayload> {
+    let header = inspect_blp2_header(raw)?;
+    let (format, block_bytes) = match header.encoding {
+        Blp2Encoding::Dxt1 => (Blp2GpuFormat::Bc1Srgb, 8),
+        Blp2Encoding::Dxt3 => (Blp2GpuFormat::Bc2Srgb, 16),
+        Blp2Encoding::Dxt5 => (Blp2GpuFormat::Bc3Srgb, 16),
+        Blp2Encoding::Bgra | Blp2Encoding::Palette => {
+            let Texture {
+                width,
+                height,
+                rgba,
+            } = decode_blp2(raw, &TextureOptions::default())?;
+            return Ok(Blp2GpuPayload {
+                format: Blp2GpuFormat::Rgba8,
+                width,
+                height,
+                mips: vec![Blp2GpuMip {
+                    width,
+                    height,
+                    bytes: rgba,
+                }],
+            });
+        }
+    };
+    let spans = mip_spans(raw, &header)?;
+    if spans[0].is_empty() {
+        return Err(Error::Invalid("BLP2 base mip"));
+    }
+    let mut mips = Vec::with_capacity(usize::from(header.mip_count.unwrap_or(1)));
+    let max_level = header.width.max(header.height).ilog2() as usize;
+    let mut full_blocks = true;
+    for (level, span) in spans
+        .into_iter()
+        .enumerate()
+        .filter(|(_, span)| !span.is_empty())
+    {
+        let width = (header.width >> level).max(1);
+        let height = (header.height >> level).max(1);
+        let blocks = product(width.div_ceil(4) as usize, height.div_ceil(4) as usize)?;
+        if span.len() != product(blocks, block_bytes)? {
+            // Legacy rectangular BC textures can store sub-block tails by pixel area.
+            // These bytes are valid in the file, but cannot form a GPU mip at this size.
+            let tail_blocks = product(width as usize, height as usize)?.div_ceil(16);
+            if level == 0
+                || !width.is_power_of_two()
+                || !height.is_power_of_two()
+                || width.min(height) >= 4
+                || span.len() != product(tail_blocks, block_bytes)?
+            {
+                return Err(Error::Invalid("BLP2 mip length"));
+            }
+            full_blocks = false;
+        }
+        // Some exporters append another block after 1×1. Validate the stored
+        // extent above, but a GPU texture cannot contain this extra level.
+        if !full_blocks || level > max_level {
+            continue;
+        }
+        mips.push(Blp2GpuMip {
+            width,
+            height,
+            bytes: raw[span].to_vec(),
+        });
+    }
+    Ok(Blp2GpuPayload {
+        format,
+        width: header.width,
+        height: header.height,
+        mips,
+    })
+}
+
+/// Decode a bounded mip from a BLP2 paletted, BGRA, or DXT texture.
+pub fn decode_blp2(raw: &[u8], options: &TextureOptions) -> Result<Texture> {
+    let header = inspect_blp2_header(raw)?;
+    if options.mipmap >= 16 {
+        return Err(Error::Invalid("BLP2 dimensions or mipmap"));
+    }
+    let storage = header.encoding;
+    let alpha = raw[9];
+    let spans = mip_spans(raw, &header)?;
+    let width = (header.width >> options.mipmap).max(1);
+    let height = (header.height >> options.mipmap).max(1);
     let pixels = product(width as usize, height as usize)?;
     if pixels > options.max_pixels.min(64 << 20) {
         return Err(Error::Limit("BLP2 pixels"));
@@ -123,10 +284,10 @@ pub fn decode_blp2(raw: &[u8], options: &TextureOptions) -> Result<Texture> {
     let data = &raw[spans[usize::from(options.mipmap)].clone()];
     let blocks = product(width.div_ceil(4) as usize, height.div_ceil(4) as usize)?;
     let expected = match storage {
-        Storage::Palette => pixels + (pixels * usize::from(alpha)).div_ceil(8),
-        Storage::Bgra => pixels * 4,
-        Storage::Dxt1 => blocks * 8,
-        Storage::Dxt3 | Storage::Dxt5 => blocks * 16,
+        Blp2Encoding::Palette => pixels + (pixels * usize::from(alpha)).div_ceil(8),
+        Blp2Encoding::Bgra => pixels * 4,
+        Blp2Encoding::Dxt1 => blocks * 8,
+        Blp2Encoding::Dxt3 | Blp2Encoding::Dxt5 => blocks * 16,
     };
     if data.len() != expected {
         return Err(Error::Invalid("BLP2 mip length"));
@@ -143,7 +304,7 @@ pub fn decode_blp2(raw: &[u8], options: &TextureOptions) -> Result<Texture> {
         [channel, channel, channel, 255]
     };
     match storage {
-        Storage::Palette => {
+        Blp2Encoding::Palette => {
             let (indices, alpha_data) = data.split_at(pixels);
             for (i, (dst, &index)) in rgba
                 .as_chunks_mut::<4>()
@@ -164,7 +325,7 @@ pub fn decode_blp2(raw: &[u8], options: &TextureOptions) -> Result<Texture> {
                 *dst = select([raw[palette + 2], raw[palette + 1], raw[palette], a]);
             }
         }
-        Storage::Bgra => {
+        Blp2Encoding::Bgra => {
             let convert = |dst: &mut [u8], src: &[u8]| {
                 for (dst, src) in dst
                     .as_chunks_mut::<4>()
@@ -184,7 +345,7 @@ pub fn decode_blp2(raw: &[u8], options: &TextureOptions) -> Result<Texture> {
             }
         }
         _ => {
-            let stride = if storage == Storage::Dxt1 { 8 } else { 16 };
+            let stride = if storage == Blp2Encoding::Dxt1 { 8 } else { 16 };
             let cols = width.div_ceil(4) as usize;
             let row_bytes = width as usize * 4;
             let band = |dst: &mut [u8], src: &[u8]| -> Result<()> {
@@ -239,7 +400,7 @@ fn rgb565(color: u16) -> [u8; 4] {
     ]
 }
 
-fn dxt(data: &[u8], storage: Storage, alpha_depth: u8) -> Result<[[u8; 4]; 16]> {
+fn dxt(data: &[u8], storage: Blp2Encoding, alpha_depth: u8) -> Result<[[u8; 4]; 16]> {
     let color = &data[data.len() - 8..];
     let a = u16::from_le_bytes(array(color, 0)?);
     let b = u16::from_le_bytes(array(color, 2)?);
@@ -247,7 +408,7 @@ fn dxt(data: &[u8], storage: Storage, alpha_depth: u8) -> Result<[[u8; 4]; 16]> 
     let mix = |x: u8, y: u8, weight: u16, denominator: u16| {
         ((u16::from(x) * (denominator - weight) + u16::from(y) * weight) / denominator) as u8
     };
-    let three_colors = storage == Storage::Dxt1 && a <= b;
+    let three_colors = storage == Blp2Encoding::Dxt1 && a <= b;
     let [first, second, third, fourth] = &mut palette;
     *third = std::array::from_fn(|i| mix(first[i], second[i], 1, if three_colors { 2 } else { 3 }));
     if !three_colors {
@@ -257,11 +418,11 @@ fn dxt(data: &[u8], storage: Storage, alpha_depth: u8) -> Result<[[u8; 4]; 16]> 
     }
     let indices = u32(color, 4)?;
     let mut result = std::array::from_fn(|i| palette[((indices >> (i * 2)) & 3) as usize]);
-    if storage == Storage::Dxt3 {
+    if storage == Blp2Encoding::Dxt3 {
         for (i, pixel) in result.iter_mut().enumerate() {
             pixel[3] = ((data[i / 2] >> (4 * (i % 2))) & 15) * 17;
         }
-    } else if storage == Storage::Dxt5 {
+    } else if storage == Blp2Encoding::Dxt5 {
         let mut alpha = [data[0], data[1], 0, 0, 0, 0, 0, 255];
         let n = if alpha[0] > alpha[1] { 7 } else { 5 };
         for i in 1..n {

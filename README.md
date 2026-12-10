@@ -4,8 +4,9 @@ Lychee Dev helps addon authors work with World of Warcraft client data, UI sourc
 and a local Lua workbench.
 
 The Rust CLI covers pinned UI source, local and CDN game data, texture and video
-exports, Live v2 workbench operations, and add-on publishing. Use
-`--no-default-features` when building or installing to omit publishing.
+exports, offline Windows 2D UI emulation (`emulate`), Live v2 workbench operations,
+and add-on publishing. Use `--no-default-features` when building or installing to
+omit publishing and emulation, or select `--features emulate|emulate-render|emulate-gui`.
 
 ## Build or install
 
@@ -40,11 +41,12 @@ pair as `--build-key <hex> --cdn-key <hex>` with `--cdn` to replay that build.
 ## Local storage
 
 On Windows, `LYCHEEDEV_HOME` defaults to `%LOCALAPPDATA%\lycheedev`.
-Its `cache/` holds rebuildable downloads and indexes. Its `state/live/` and
-`state/publish/` hold workbench and publication records outside the game tree.
+Its `cache/` holds rebuildable downloads and indexes. Its `state/live/`,
+`state/publish/`, and `state/emulate/` hold workbench, publication, and emulator
+session records outside the game tree.
 `LYCHEEDEV_CACHE_DIR` can point to a separate cache directory.
 
 `cache status` shows sizes and active roots. `cache prune` frees unreachable
 snapshot and CDN objects. `cache clean --scope dbd` clears cached table
 definitions. Other scopes are `cdn`, `snapshots`, `mirrors`, `listfile`,
-`tact`, and `all`. CDN cleanup preserves routing information.
+`tact`, `emulate`, and `all`. CDN cleanup preserves routing information.

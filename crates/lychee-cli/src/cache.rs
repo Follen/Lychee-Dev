@@ -70,6 +70,7 @@ enum Scope {
     Dbd,
     Listfile,
     Tact,
+    Emulate,
     Wago,
     All,
 }
@@ -584,6 +585,7 @@ fn clean(input: CleanInput) -> Result<Changes> {
         (Scope::Listfile, "listfile"),
         (Scope::Dbd, "dbd"),
         (Scope::Tact, "tact"),
+        (Scope::Emulate, "emulate"),
         (Scope::Wago, "wago"),
     ] {
         if matches!(input.scope, Scope::All) || input.scope == selected {

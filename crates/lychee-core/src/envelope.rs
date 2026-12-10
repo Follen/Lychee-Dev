@@ -32,6 +32,17 @@ impl ExitCode {
     }
 }
 
+/// Provenance of evidence returned by a Lychee Dev command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    Static,
+    BuildData,
+    Emulated,
+    LiveObserved,
+    Publish,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum ResultSchema {
     #[serde(rename = "lycheedev.result.v2")]

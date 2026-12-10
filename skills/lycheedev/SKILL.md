@@ -67,6 +67,14 @@ lycheedev data online-hotfix SpellName --build 1.60.1.71346 --locale enUS --deco
 # Asset export (resolves CASC path via managed listfile; enforces game-root guard)
 lycheedev asset export --product 正式服 --path interface/icons/inv_misc_questionmark.blp --output icon.png
 
+# Offline Windows 2D UI emulation (`evidence_kind = "emulated"`, never substitutes for `live`)
+lycheedev emulate inspect --kind doctor
+lycheedev emulate inspect --kind actions
+lycheedev emulate start --addon ./addon --headed --watch --fstack --audio --import-wtf "D:/Game/World of Warcraft/_retail_/WTF" --saved-vars ./sandbox/saved --scenario raid-demo
+lycheedev emulate run --addon ./addon --channel retail --viewport 2560x1440 --ui-scale 1.0 --slash /dev
+lycheedev emulate screenshot --addon ./addon --slash /dev --out ./dev.png
+lycheedev emulate visual-diff --reference ./ref.png --candidate ./cand.png --heatmap ./diff.png
+
 # Local Live v2 workbench & addon publishing
 lycheedev live doctor --installation "D:/Game/World of Warcraft/_retail_"
 lycheedev publish backup-pack --platform dd --product 无限服 --scan-only
@@ -106,7 +114,7 @@ unqualified table names to `effective`.
 
 Use `cache status` for file counts, bytes and registered roots, `cache prune`
 to discard unreachable snapshots and CDN objects, and `cache clean --scope
-<cdn|snapshots|mirrors|dbd|listfile|tact|wago|all>` to clear a selected scope.
+<cdn|snapshots|mirrors|dbd|listfile|tact|emulate|wago|all>` to clear a selected scope.
 
 Wago queries include all builds and locales by default. Use `--product`,
 `--client` or `--cdn` to resolve a build, or pass a full `--build a.b.c.d`
@@ -115,8 +123,17 @@ payloads. Each query reads up to two pages by default. Pass the returned
 `next_page` to `--page` to continue. Offline replay requires the same
 provider search, starting page and page count.
 
+## Evidence Routing (Never Conflate Domains)
+
+- `source` (`static`): fast cross-channel API/taint/secret/flow static checks (no game client needed).
+- `data` / `asset` (`build_data`): authoritative DB2/SQL/Hotfix/CASC facts for a pinned build.
+- `emulate` (`emulated`): deterministic offline Lua 5.1/Elune UI runtime, `A_Admin` scenarios, and D3D11/DirectWrite 2D screenshots. Keep `emulate` results distinct from real `Wow.exe` behavior.
+- `live` (`live_observed`): authoritative in-client behavior, protected UI, combat lockdown, and real WoW rendering.
+- `publish` (`publish`): external release packaging and upload.
+
 ## Safety boundaries
 
+- `--import-wtf` reads account and character settings without writing to WoW installations. Use `--saved-vars` for sandbox output.
 - Keep inspection offline when the task only needs command or product metadata.
 - Use the returned safe destination for exports. Keep output outside game
   installations and use the managed addon path for installation changes.

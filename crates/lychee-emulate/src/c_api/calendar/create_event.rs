@@ -1,0 +1,146 @@
+// Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_calendar/create_event.rs, GPL-3.0-only).
+//! Local creation of a new editable Calendar event (Retail 70688 WM40).
+use super::{
+    CalendarEditableAccess, CalendarInviteRecord, club::parse_record_club_id,
+    editable_access::local_player_guid, editable_time::report_invalid,
+};
+use crate::SimState;
+use crate::c_api::calendar::native as table_set_rust_fn_static;
+use crate::lua_api::frame::event as dispatch_event_now;
+use crate::lua_api::methods::{borrow_state, borrow_state_mut};
+use lychee_lua_vm::vm::state::LuaState;
+use lychee_lua_vm::{LuaResult, Val};
+
+/// Native -1 marks every unset date component.
+const UNSET_DATE: i32 = -1;
+/// Native -1 in the model's unsigned 32-bit time components.
+const UNSET_TIME: u32 = u32::MAX;
+const UNSET_TEXTURE: u32 = u32::MAX;
+
+pub(super) fn register(
+    state: &mut LuaState,
+    namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
+) -> LuaResult<()> {
+    table_set_rust_fn_static(state, namespace, "CreatePlayerEvent", |state| {
+        create(state, Kind::Player)
+    })?;
+    table_set_rust_fn_static(state, namespace, "CreateGuildSignUpEvent", |state| {
+        create(state, Kind::GuildSignUp)
+    })?;
+    table_set_rust_fn_static(state, namespace, "CreateGuildAnnouncementEvent", |state| {
+        create(state, Kind::GuildAnnouncement)
+    })?;
+    table_set_rust_fn_static(state, namespace, "CreateCommunitySignUpEvent", |state| {
+        create(state, Kind::CommunitySignUp)
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Player,
+    GuildSignUp,
+    GuildAnnouncement,
+    CommunitySignUp,
+}
+
+impl Kind {
+    fn flags(self) -> u32 {
+        match self {
+            Kind::Player => 0x1,
+            Kind::GuildSignUp => 0xc00,
+            Kind::GuildAnnouncement => 0x40,
+            Kind::CommunitySignUp => 0x400,
+        }
+    }
+
+    fn self_invite_type(self) -> Option<i32> {
+        match self {
+            Kind::Player => Some(0),
+            Kind::GuildSignUp | Kind::CommunitySignUp => Some(1),
+            Kind::GuildAnnouncement => None,
+        }
+    }
+
+    fn requires_guild(self) -> bool {
+        matches!(self, Kind::GuildSignUp | Kind::GuildAnnouncement)
+    }
+}
+
+fn create(state: &mut LuaState, kind: Kind) -> LuaResult<u32> {
+    let guild_club_id = if kind.requires_guild() {
+        let id = find_guild_club_id(&*borrow_state(state)?);
+        let Some(id) = id else {
+            return report_invalid(state, "ERR_GUILD_PLAYER_NOT_IN_GUILD");
+        };
+        Some(id)
+    } else {
+        None
+    };
+    {
+        let mut host = borrow_state_mut(state)?;
+        let record = new_record(&host, kind, guild_club_id);
+        host.gameplay.calendar.context_policy.editable = Some(record);
+        host.gameplay.calendar.opened_selection = None;
+    }
+    if kind == Kind::Player {
+        dispatch_event_now(state, "CALENDAR_UPDATE_INVITE_LIST", &[Val::Bool(true)])?;
+    }
+    Ok(0)
+}
+
+/// The first kind-2 club record supplies the guild association. A record whose ID is
+/// not a numeric club ID (the legacy roster's simulator key) supplies none.
+pub(super) fn find_guild_club_id(host: &SimState) -> Option<u64> {
+    host.gameplay
+        .clubs
+        .clubs
+        .values()
+        .find(|club| club.club_type == 2)
+        .and_then(|club| parse_record_club_id(&club.id))
+}
+
+fn new_record(host: &SimState, kind: Kind, guild_club_id: Option<u64>) -> CalendarEditableAccess {
+    let player = local_player_guid(host);
+    let invites = kind
+        .self_invite_type()
+        .zip(player.as_deref())
+        .map(|(invite_type, guid)| self_invite(host, guid, invite_type))
+        .into_iter()
+        .collect();
+    // WM40: player/community creation leaves clubId UNKNOWN, so it stays absent. Guild
+    // assignment marks the record dirty only when the prior value differs; that prior is
+    // UNKNOWN, and the simulator treats the absent prior as different.
+    let club_id = guild_club_id;
+    CalendarEditableAccess {
+        event_id: "0".into(),
+        category_flags: kind.flags(),
+        creator_identity: player.unwrap_or_default(),
+        date: Some((UNSET_DATE, UNSET_DATE, UNSET_DATE)),
+        time: Some((UNSET_TIME, UNSET_TIME)),
+        texture_id: Some(UNSET_TEXTURE),
+        invites,
+        club_id,
+        dirty: club_id.is_some(),
+        is_new: true,
+        ..Default::default()
+    }
+}
+
+fn self_invite(host: &SimState, guid: &str, invite_type: i32) -> CalendarInviteRecord {
+    let player = host.world.units.get("player");
+    let level = player.map_or(0, |p| p.level as u8);
+    CalendarInviteRecord {
+        invite_id: "0".into(),
+        // INFERRED Forever: the simulator knows its local creator's name.
+        name: player
+            .filter(|_| host.profile.source_family == crate::SourceFamily::Forever)
+            .map(|p| p.name.clone()),
+        level: f64::from(level),
+        invite_status: Some(3),
+        mod_status: Some("CREATOR".into()),
+        invite_is_mine: true,
+        invite_type,
+        guid: guid.into(),
+        ..Default::default()
+    }
+}

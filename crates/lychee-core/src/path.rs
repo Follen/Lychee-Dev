@@ -195,6 +195,16 @@ pub fn default_publish_journal_dir() -> io::Result<PathBuf> {
     Ok(lycheedev_state_root()?.join("publish"))
 }
 
+/// Directory for rebuildable emulate caches (projections, compiled indices).
+pub fn default_emulate_cache_dir() -> io::Result<PathBuf> {
+    Ok(lycheedev_cache_root()?.join("emulate"))
+}
+
+/// Directory for durable emulate session state, journals, and SavedVariables.
+pub fn default_emulate_state_dir() -> io::Result<PathBuf> {
+    Ok(lycheedev_state_root()?.join("emulate"))
+}
+
 #[derive(Debug)]
 pub enum PathSafetyError {
     InvalidPath(PathBuf),

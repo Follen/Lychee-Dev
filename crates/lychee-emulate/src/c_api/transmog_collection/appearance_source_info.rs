@@ -1,0 +1,14 @@
+// Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_transmog_collection/appearance_source_info.rs, GPL-3.0-only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppearanceSourceInfo {
+    pub category: i32,
+    pub item_appearance_id: i64,
+    pub can_have_illusion: bool,
+    pub icon: i64,
+    pub is_collected: bool,
+    pub item_link: String,
+    pub transmoglink: String,
+    pub source_type: Option<i32>,
+    pub item_subclass: i32,
+    pub ignore_model_attachment_checks_for_illusion: bool,
+}

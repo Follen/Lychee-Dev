@@ -1087,6 +1087,24 @@ impl SnapshotFile {
         self.digest
     }
 
+    /// Number of files in this revision.
+    pub fn file_count(&self) -> usize {
+        self.files().len()
+    }
+
+    /// Borrow original paths and contents in normalized path order.
+    pub fn iter_files(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.files()
+            .iter()
+            .map(|file| (file.path.as_str(), file.bytes.as_slice()))
+    }
+
+    /// Return the first archived spelling matching the path, ignoring ASCII case.
+    pub fn lookup_case_insensitive(&self, path: &str) -> Option<(&str, &[u8])> {
+        self.iter_files()
+            .find(|(name, _)| name.eq_ignore_ascii_case(path))
+    }
+
     /// Retrieve the original bytes of one file by normalized path.
     pub fn file(&self, path: &str) -> Option<&[u8]> {
         let files = self.content().files.as_slice();
@@ -1270,6 +1288,29 @@ mod index_validation {
         builder
             .into_inner()
             .map_err(|error| invalid(error.to_string()))
+    }
+
+    #[test]
+    fn files_expose_original_paths_and_bytes_without_folding_unicode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        let snapshot = Snapshot::build(
+            "files",
+            vec![
+                ("Addon/É.lua".into(), b"-- two".to_vec()),
+                ("Addon/A.lua".into(), b"-- one".to_vec()),
+            ],
+        )
+        .unwrap();
+        snapshot.publish(&path).unwrap();
+        let index = SnapshotFile::open(&path).unwrap();
+        let first = ("Addon/A.lua", b"-- one".as_slice());
+        let second = ("Addon/É.lua", b"-- two".as_slice());
+        assert_eq!(index.file_count(), 2);
+        assert_eq!(index.iter_files().collect::<Vec<_>>(), [first, second]);
+        assert_eq!(index.lookup_case_insensitive("ADDON/a.LUA"), Some(first));
+        assert_eq!(index.lookup_case_insensitive("addon/É.LUA"), Some(second));
+        assert_eq!(index.lookup_case_insensitive("addon/é.LUA"), None);
     }
 
     #[test]

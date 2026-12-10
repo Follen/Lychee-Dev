@@ -7,6 +7,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::data::{AssetCommand, DataCommand};
+#[cfg(feature = "emulate")]
+use crate::emulate::EmulateCommand;
 use crate::live::LiveCommand;
 #[cfg(feature = "publish")]
 use crate::publish::PublishCommand;
@@ -322,6 +324,8 @@ const CONTRACTS: &[&[Contract]] = &[
     LiveCommand::CONTRACTS,
     #[cfg(feature = "publish")]
     PublishCommand::CONTRACTS,
+    #[cfg(feature = "emulate")]
+    EmulateCommand::CONTRACTS,
 ];
 
 fn contracts() -> impl Iterator<Item = &'static Contract> {

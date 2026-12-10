@@ -1,0 +1,24 @@
+COLUMNS
+int ID
+string LuaConstantName?
+int Color?
+
+LAYOUT DBC8A3BB
+$noninline,id$ID<32>
+LuaConstantName
+Color<32>
+
+LAYOUT 2566517B
+$noninline,id$ID<32>
+LuaConstantName
+Color<32>
+
+LAYOUT 70FE4450
+$noninline,id$ID<32>
+LuaConstantName
+Color<32>
+
+LAYOUT 760E0516
+$noninline,id$ID<32>
+LuaConstantName
+Color<32>

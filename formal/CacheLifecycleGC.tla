@@ -17,10 +17,10 @@ Readers == 1..MaxReaders
 Snapshots == {"snap"}
 Builds == {"buildA", "buildB"}
 Blobs == {"shared", "onlyA", "onlyB"}
-AuxCache == {"dbd"}
+AuxCache == {"dbd", "emulate_cache"}
 ValidationCache == {"validation_exports"}
 Cache == Snapshots \cup Builds \cup Blobs \cup AuxCache \cup ValidationCache
-StatePaths == {"state/live/hash", "state/publish"}
+StatePaths == {"state/live/hash", "state/publish", "state/emulate"}
 Lock == "cache/lockFile"
 Paths == Cache \cup StatePaths \cup {Lock}
 
@@ -33,12 +33,13 @@ vars == <<disk, stateImage, readers, registryKnown, sourceRoots, cdnRoots, regis
 roots == sourceRoots \cup cdnRoots
 Present == {p \in Cache : disk[p] # 0}
 lockFilePresent == disk[Lock] # 0
-CleanPhases == {"delete_snapshots", "delete_cdn", "delete_dbd", "delete_all"}
+CleanPhases == {"delete_snapshots", "delete_cdn", "delete_dbd", "delete_emulate", "delete_all"}
 \* Reflects crates/lychee-cli/src/cache.rs clean(Scope::All), covering CDN, snapshots,
-\* mirrors, listfile, dbd, tact, globalstrings, and validation-exports*.
+\* mirrors, listfile, dbd, tact, globalstrings, emulate, and validation-exports*.
 Scope(kind) == CASE kind = "delete_snapshots" -> Snapshots
                  [] kind = "delete_cdn" -> Builds \cup Blobs
-                 [] kind = "delete_dbd" -> AuxCache
+                 [] kind = "delete_dbd" -> {"dbd"}
+                 [] kind = "delete_emulate" -> {"emulate_cache"}
                  [] OTHER -> Cache
 PrunePhases == {"scan", "sweep", "error"}
 

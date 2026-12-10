@@ -1,0 +1,19 @@
+[package]
+name = "lychee-lua-vm"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+authors = ["Daniel S. Reichenbach <daniel@kogito.network>"]
+description = "Embeddable Lua 5.1.1 interpreter for the World of Warcraft addon variant"
+
+[features]
+send = []
+rehash-stats = []
+intern-stats = []
+
+[dependencies]
+smallvec = "1"
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

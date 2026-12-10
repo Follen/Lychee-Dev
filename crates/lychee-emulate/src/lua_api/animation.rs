@@ -1,0 +1,236 @@
+// Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/animation.rs, GPL-3.0-only).
+//! Minimal animation state used by the current rilua-side create methods.
+
+use crate::fx_hash::FxHashMap;
+
+macro_rules! animation_types {
+    ($($kind:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum AnimationType { $($kind,)+ Animation }
+
+        impl AnimationType {
+            pub fn parse(s: &str) -> Self {
+                $(if s.eq_ignore_ascii_case(stringify!($kind)) { return Self::$kind; })+
+                Self::Animation
+            }
+
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $(Self::$kind => stringify!($kind),)+
+                    Self::Animation => "Animation",
+                }
+            }
+        }
+    };
+}
+
+animation_types! {
+    Alpha, Translation, Scale, Rotation, LineTranslation, LineScale, Path, FlipBook,
+    VertexColor, TextureCoordTranslation, RadialProgress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopType {
+    None,
+    Repeat,
+    Bounce,
+}
+
+impl LoopType {
+    pub fn parse(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("REPEAT") {
+            Self::Repeat
+        } else if s.eq_ignore_ascii_case("BOUNCE") {
+            Self::Bounce
+        } else {
+            Self::None
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ControlPointState {
+    pub frame_id: u64,
+    pub order: u32,
+    pub offset: [f64; 2],
+}
+
+#[derive(Debug, Clone)]
+pub struct AnimState {
+    pub anim_type: AnimationType,
+    pub name: Option<String>,
+    pub child_key: Option<String>,
+    pub order: u32,
+    pub duration: f64,
+    pub start_delay: f64,
+    pub end_delay: f64,
+    pub elapsed: f64,
+    pub from_alpha: f64,
+    pub to_alpha: f64,
+    /// RadialProgress sweep endpoints; INFERRED defaults cover the full circle.
+    pub from_percent: f64,
+    pub to_percent: f64,
+    /// INFERRED opaque-white defaults; endpoint aliasing/default parity is unknown.
+    pub start_color: [f64; 4],
+    pub end_color: [f64; 4],
+    /// Supplied transform state; neutral defaults are simulator policy.
+    pub translation_offset: [f64; 2],
+    pub scale: [f64; 2],
+    pub scale_from: [f64; 2],
+    pub scale_to: [f64; 2],
+    pub rotation_degrees: f64,
+    pub origin_point: String,
+    pub origin_offset: [f64; 2],
+    pub smoothing: String,
+    pub curve: String,
+    pub control_points: Vec<ControlPointState>,
+    pub flipbook_rows: u32,
+    pub flipbook_columns: u32,
+    pub flipbook_frames: u32,
+    pub flipbook_frame_width: f64,
+    pub flipbook_frame_height: f64,
+    pub scripts: FxHashMap<String, ()>,
+}
+
+impl AnimState {
+    pub fn new(anim_type: AnimationType) -> Self {
+        Self {
+            anim_type,
+            name: None,
+            child_key: None,
+            order: 1,
+            duration: 0.0,
+            start_delay: 0.0,
+            end_delay: 0.0,
+            elapsed: 0.0,
+            from_alpha: 0.0,
+            to_alpha: 1.0,
+            from_percent: 0.0,
+            to_percent: 1.0,
+            start_color: [1.0; 4],
+            end_color: [1.0; 4],
+            translation_offset: [0.0; 2],
+            scale: [1.0; 2],
+            scale_from: [1.0; 2],
+            scale_to: [1.0; 2],
+            rotation_degrees: 0.0,
+            origin_point: "CENTER".to_string(),
+            origin_offset: [0.0; 2],
+            smoothing: "NONE".to_string(),
+            curve: "NONE".to_string(),
+            control_points: Vec::new(),
+            flipbook_rows: 0,
+            flipbook_columns: 0,
+            flipbook_frames: 0,
+            flipbook_frame_width: 0.0,
+            flipbook_frame_height: 0.0,
+            scripts: FxHashMap::default(),
+        }
+    }
+
+    pub fn ordered_control_points(&self) -> Vec<&ControlPointState> {
+        let mut points: Vec<_> = self.control_points.iter().collect();
+        points.sort_by_key(|point| point.order);
+        points
+    }
+
+    pub fn total_time(&self) -> f64 {
+        self.start_delay + self.duration + self.end_delay
+    }
+}
+
+/// A scale about a pivot moves the top left by a fraction of the original
+/// rectangle plus a fixed offset in frame units. Both survive layout changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AnimationScale {
+    pub local_scale: f32,
+    pub factors: [f32; 2],
+    pub origin_shift: [f32; 2],
+    pub offset_shift: [f32; 2],
+}
+
+#[derive(Debug, Clone)]
+pub struct AnimGroupState {
+    pub owner_frame_id: u64,
+    pub frame_id: Option<u64>,
+    pub name: Option<String>,
+    pub playing: bool,
+    pub paused: bool,
+    pub done: bool,
+    pub pending_finish: bool,
+    pub reverse: bool,
+    pub elapsed: f64,
+    pub looping: LoopType,
+    pub speed_multiplier: f64,
+    pub set_to_final_alpha: bool,
+    pub animations: Vec<AnimState>,
+    pub scripts: FxHashMap<String, ()>,
+    /// Properties touched by this group, with their pre-play values for restoration.
+    pub(super) targets: FxHashMap<u64, super::animation_runtime::TargetPlayback>,
+}
+
+impl AnimGroupState {
+    pub fn new(owner_frame_id: u64) -> Self {
+        Self {
+            owner_frame_id,
+            frame_id: None,
+            name: None,
+            playing: false,
+            paused: false,
+            done: false,
+            pending_finish: false,
+            reverse: false,
+            elapsed: 0.0,
+            looping: LoopType::None,
+            speed_multiplier: 1.0,
+            set_to_final_alpha: false,
+            animations: Vec::new(),
+            scripts: FxHashMap::default(),
+            targets: FxHashMap::default(),
+        }
+    }
+
+    pub fn has_visual_effects(&self) -> bool {
+        !self.animations.is_empty()
+    }
+
+    /// True when every animation is a plain `Animation`, which changes
+    /// nothing on screen; addons use such groups as OnLoop/OnFinished timers.
+    pub fn is_timer_only(&self) -> bool {
+        self.animations
+            .iter()
+            .all(|animation| animation.anim_type == AnimationType::Animation)
+    }
+
+    /// Length of one pass: animations sharing an order run in parallel,
+    /// orders run in sequence.
+    pub fn total_duration(&self) -> f64 {
+        let mut duration_by_order = std::collections::BTreeMap::<u32, f64>::new();
+        for animation in &self.animations {
+            let total_time = animation.total_time();
+            duration_by_order
+                .entry(animation.order)
+                .and_modify(|current| *current = current.max(total_time))
+                .or_insert(total_time);
+        }
+        duration_by_order.into_values().sum()
+    }
+
+    /// Real time until playback reaches the next loop or finish boundary,
+    /// where OnLoop/OnFinished fire. `None` when playback is frozen.
+    pub fn time_to_next_boundary(&self) -> Option<std::time::Duration> {
+        if self.pending_finish {
+            return Some(std::time::Duration::ZERO);
+        }
+        if self.speed_multiplier <= 0.0 {
+            return None;
+        }
+        let remaining = if self.reverse {
+            self.elapsed
+        } else {
+            self.total_duration() - self.elapsed
+        };
+        let real_seconds = remaining.max(0.0) / self.speed_multiplier;
+        Some(std::time::Duration::from_secs_f64(real_seconds))
+    }
+}

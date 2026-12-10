@@ -56,6 +56,8 @@ mod cache;
 mod daemon;
 mod data;
 mod describe;
+#[cfg(feature = "emulate")]
+mod emulate;
 mod error;
 mod hot_cache;
 mod live;
@@ -118,6 +120,9 @@ enum Command {
     /// Prepare or publish addon releases.
     #[cfg(feature = "publish")]
     Publish(publish::PublishCommand),
+    /// Emulate WoW 2D UI addons offline (headless or native Windows workbench).
+    #[cfg(feature = "emulate")]
+    Emulate(emulate::EmulateCommand),
 }
 
 #[derive(Args, Deserialize, JsonSchema)]
@@ -155,6 +160,10 @@ fn main() -> ProcessExitCode {
         return ProcessExitCode::from(daemon::serve_forever().as_u8());
     }
     let args: Vec<_> = env::args_os().collect();
+    #[cfg(feature = "emulate")]
+    if args.get(1).and_then(|s| s.to_str()) == Some("__emulate-host-serve") {
+        return ProcessExitCode::from(emulate::serve_host_args(&args[2..]).as_u8());
+    }
     if env::var("LYCHEEDEV_DAEMON_WAIT")
         .ok()
         .is_none_or(|v| v.trim() != "1")
@@ -321,6 +330,8 @@ fn execute(command: Command) -> ExitCode {
         Command::Live(command) => command.execute(),
         #[cfg(feature = "publish")]
         Command::Publish(command) => command.execute(),
+        #[cfg(feature = "emulate")]
+        Command::Emulate(command) => command.execute(),
     }
 }
 
