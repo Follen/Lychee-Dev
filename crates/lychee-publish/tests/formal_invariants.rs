@@ -713,10 +713,11 @@ proptest! {
     /// Mirrors `DdBackupSharePipeline.tla` (`MediaEvidenceMatchesSubmittedForm`,
     /// `MediaUploadedAfterClaimBeforeWrite`, `VerifiedSwapRequiresMatchingRemoteComponents`):
     /// mixing remote image URLs with local image files resolves final URLs before journal claim,
-    /// rejects stale URL-only readback, and settles Verified once merged URLs land.
+    /// rejects stale URL-only readback across Share, Plugin (metadata & archive), and WeakAura
+    /// (update & upload), and settles Verified once merged URLs land.
     #[test]
     fn dd_mixed_media_resolved_evidence_matches_merged_and_rejects_stale(
-        resource_idx in 0usize..3,
+        resource_idx in 0usize..5,
         existing_count in 0usize..=4,
         file_count in 1usize..=4,
         seed in "[a-z0-9]{3,6}",
@@ -744,10 +745,28 @@ proptest! {
                 .map(|i| format!("https://uires.w.163.com/img/img/{seed}-keep-{i}"))
                 .collect();
 
-            let (resource, urls_key, files_key) = match resource_idx {
-                0 => (Resource::Share, "display_imgs", "display_img_files"),
-                1 => (Resource::Plugin, "detail_imgs", "detail_img_files"),
-                _ => (Resource::WeakAura, "display_imgs", "display_img_files"),
+            let zip_bytes = {
+                let mut cursor = Cursor::new(Vec::new());
+                {
+                    let mut writer = ZipWriter::new(&mut cursor);
+                    writer.start_file("Demo/Demo.toc", SimpleFileOptions::default()).unwrap();
+                    use std::io::Write;
+                    writer.write_all(b"## Interface: 16001\n## Title: Demo\n").unwrap();
+                    writer.finish().unwrap();
+                }
+                cursor.into_inner()
+            };
+            let zip_path = dir.path().join("addon.zip");
+            fs::write(&zip_path, &zip_bytes).unwrap();
+            let wa_path = dir.path().join("aura.txt");
+            fs::write(&wa_path, "!WA:2!PropBody").unwrap();
+
+            let (resource, action, target_id, artifact, urls_key, files_key) = match resource_idx {
+                0 => (Resource::Share, Action::Update, Some("item-1".into()), None, "display_imgs", "display_img_files"),
+                1 => (Resource::Plugin, Action::Update, Some("item-1".into()), None, "detail_imgs", "detail_img_files"),
+                2 => (Resource::WeakAura, Action::Update, Some("item-1".into()), None, "display_imgs", "display_img_files"),
+                3 => (Resource::Plugin, Action::Upload, None, Some(zip_path.clone()), "detail_imgs", "detail_img_files"),
+                _ => (Resource::WeakAura, Action::Upload, None, Some(wa_path.clone()), "display_imgs", "display_img_files"),
             };
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -764,22 +783,45 @@ proptest! {
             let base_srv = base.clone();
             let existing_srv = existing_urls.clone();
             let seed_srv = seed.clone();
+            let zip_srv = zip_bytes.clone();
 
             let server_task = tokio::spawn(async move {
                 while let Ok((mut stream, _)) = listener.accept().await {
                     let (path, body) = read_http_request(&mut stream).await;
                     let route = path.split('?').next().unwrap_or("");
+                    if route == "/files/addon.zip" {
+                        use tokio::io::AsyncWriteExt;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            zip_srv.len()
+                        );
+                        stream.write_all(head.as_bytes()).await.unwrap();
+                        stream.write_all(&zip_srv).await.unwrap();
+                        let _ = stream.shutdown().await;
+                        continue;
+                    }
                     let payload = match route {
                         "/file/upload" => {
-                            let n = grant_srv.fetch_add(1, Ordering::SeqCst);
-                            json!({
-                                "code": 0,
-                                "result": {
-                                    "url": format!("{base_srv}/put/{n}"),
-                                    "d_url": format!("{base_srv}/media/{seed_srv}/{n}.png")
-                                }
-                            })
+                            if path.contains("file_type=a19-ui-media") {
+                                let n = grant_srv.fetch_add(1, Ordering::SeqCst);
+                                json!({
+                                    "code": 0,
+                                    "result": {
+                                        "url": format!("{base_srv}/put/{n}"),
+                                        "d_url": format!("{base_srv}/media/{seed_srv}/{n}.png")
+                                    }
+                                })
+                            } else {
+                                json!({
+                                    "code": 0,
+                                    "result": {
+                                        "url": format!("{base_srv}/put-addon"),
+                                        "d_url": format!("{base_srv}/files/addon.zip")
+                                    }
+                                })
+                            }
                         }
+                        "/put-addon" => json!({}),
                         p if p.starts_with("/put/") => {
                             put_srv.fetch_add(1, Ordering::SeqCst);
                             json!({})
@@ -798,6 +840,7 @@ proptest! {
                             "code": 0,
                             "result": [{"sn": "item-1", "audit_state": "pass"}]
                         }),
+                        "/addon/addon_list" | "/wa/list" => json!({"code": 0, "result": []}),
                         "/share/detail" => {
                             let imgs = if stale_srv.load(Ordering::SeqCst) {
                                 existing_srv.clone()
@@ -840,7 +883,7 @@ proptest! {
                                         "sn": "v1",
                                         "version": "1.0.0",
                                         "release_type": 1,
-                                        "file_path": "https://uires.w.163.com/files/addon.zip"
+                                        "file_path": format!("{base_srv}/files/addon.zip")
                                     }
                                 }
                             })
@@ -851,7 +894,13 @@ proptest! {
                             } else {
                                 sub_srv.lock().unwrap().clone()
                             };
-                            let ver = if sub_srv.lock().unwrap().is_empty() { "1" } else { "2" };
+                            let ver = if action == Action::Upload
+                                || sub_srv.lock().unwrap().is_empty()
+                            {
+                                "1"
+                            } else {
+                                "2"
+                            };
                             json!({
                                 "code": 0,
                                 "result": {
@@ -865,7 +914,7 @@ proptest! {
                                 }
                             })
                         }
-                        "/share/modify" | "/addon/modify" | "/wa/modify" => {
+                        "/share/modify" | "/addon/modify" | "/addon/create" | "/wa/modify" | "/wa/create" => {
                             let parsed: Value = serde_json::from_slice(&body).unwrap();
                             let urls: Vec<String> = parsed[urls_key]
                                 .as_array()
@@ -892,19 +941,30 @@ proptest! {
                 meta.insert(urls_key.into(), json!(existing_urls));
             }
             meta.insert(files_key.into(), json!(file_paths));
-            if resource == Resource::WeakAura {
-                meta.insert("version".into(), json!("2"));
+            match (resource, action) {
+                (Resource::Plugin, Action::Upload) => {
+                    meta.insert("name".into(), json!("PropPlugin"));
+                    meta.insert("version".into(), json!("1.0.0"));
+                }
+                (Resource::WeakAura, Action::Upload) => {
+                    meta.insert("name".into(), json!("PropWa"));
+                    meta.insert("version".into(), json!("1"));
+                }
+                (Resource::WeakAura, Action::Update) => {
+                    meta.insert("version".into(), json!("2"));
+                }
+                _ => {}
             }
             let req = PublishRequest {
                 op_id: format!("op-prop-{seed}-{resource_idx}"),
                 platform: PlatformId::Dd,
-                action: Action::Update,
+                action,
                 target: Target {
                     project: "7".into(),
                     resource,
-                    id: Some("item-1".into()),
+                    id: target_id,
                 },
-                artifact: None,
+                artifact,
                 backup_output: None,
                 metadata: Value::Object(meta),
             };

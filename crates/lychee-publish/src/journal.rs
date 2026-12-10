@@ -24,6 +24,7 @@ pub(crate) enum SubmissionClaim {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SubmissionEvidence {
     Baseline(Vec<String>),
+    #[serde(alias = "dd_share")]
     Resolved {
         baseline: Option<Vec<String>>,
         evidence: String,

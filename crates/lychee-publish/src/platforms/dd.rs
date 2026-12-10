@@ -1501,8 +1501,7 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         }
         let planned_evidence = submission.operation().evidence.as_deref();
         let resolved_evidence = if share_rebuilt
-            || (!resolved_media_keys.is_empty()
-                && planned_evidence.is_some_and(|e| e.starts_with('{')))
+            || (!resolved_media_keys.is_empty() && planned_evidence.is_some())
         {
             Some(resolve_submission_evidence(
                 resource,
@@ -2318,9 +2317,12 @@ fn resolve_submission_evidence(
     extra_fields: &[&str],
     include_share_selections: bool,
 ) -> Result<String, PublishError> {
-    let mut saved: Value =
-        serde_json::from_str(planned.ok_or_else(|| input("missing DD submission evidence"))?)
-            .map_err(|_| input("invalid DD submission evidence"))?;
+    let raw = planned.ok_or_else(|| input("missing DD submission evidence"))?;
+    let mut saved: Value = if raw.starts_with('{') {
+        serde_json::from_str(raw).map_err(|_| input("invalid DD submission evidence"))?
+    } else {
+        json!({"identity": raw, "fields": []})
+    };
     let mut keys = BTreeSet::new();
     for k in saved["fields"]
         .as_array()
@@ -2365,6 +2367,28 @@ fn resolve_submission_evidence(
     Ok(saved.to_string())
 }
 
+fn matches_identity(op: &Operation, expected: &str, fields: &Value) -> bool {
+    let Some(mut identity) = metadata_projection(fields) else {
+        return false;
+    };
+    if http::fingerprint(&identity) == expected {
+        return true;
+    }
+    if op.target.resource == Resource::WeakAura
+        && op.action == Action::Upload
+        && let Ok(version) = wa_version(&identity["version"], op.action)
+    {
+        // Legacy journals fingerprinted "1.0", while the DD form now sends "1".
+        for spelling in [version.clone(), format!("{version}.0")] {
+            identity["version"] = json!(spelling);
+            if http::fingerprint(&identity) == expected {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn evidence_diff(op: &Operation, fields: &Value) -> Result<(), Vec<String>> {
     let Some(evidence) = op.evidence.as_deref() else {
         return if op.artifact.is_some() {
@@ -2374,29 +2398,20 @@ fn evidence_diff(op: &Operation, fields: &Value) -> Result<(), Vec<String>> {
         };
     };
     if !evidence.starts_with('{') {
-        let Some(mut identity) = metadata_projection(fields) else {
-            return Err(vec!["name".into(), "version".into()]);
+        return if matches_identity(op, evidence, fields) {
+            Ok(())
+        } else {
+            Err(vec!["name".into(), "version".into()])
         };
-        if http::fingerprint(&identity) == evidence {
-            return Ok(());
-        }
-        if op.target.resource == Resource::WeakAura
-            && op.action == Action::Upload
-            && let Ok(version) = wa_version(&identity["version"], op.action)
-        {
-            // Legacy journals fingerprinted "1.0", while the DD form now sends "1".
-            for spelling in [version.clone(), format!("{version}.0")] {
-                identity["version"] = json!(spelling);
-                if http::fingerprint(&identity) == evidence {
-                    return Ok(());
-                }
-            }
-        }
-        return Err(vec!["name".into(), "version".into()]);
     }
     let Ok(saved) = serde_json::from_str::<Value>(evidence) else {
         return Err(vec!["evidence".into()]);
     };
+    if let Some(expected_identity) = saved.get("identity").and_then(Value::as_str)
+        && !matches_identity(op, expected_identity, fields)
+    {
+        return Err(vec!["name".into(), "version".into()]);
+    }
     let Some(keys) = saved["fields"].as_array() else {
         return Err(vec!["evidence".into()]);
     };
@@ -4802,5 +4817,293 @@ mod tests {
         ]);
         let settled_files_only = engine.status(&files_only_share.op_id).await.unwrap();
         assert_eq!(settled_files_only.operation.state, State::Verified);
+    }
+
+    #[tokio::test]
+    async fn dd_legacy_dd_share_journal_claim_survives_status_and_resume() {
+        let dir = tempdir().unwrap();
+        let state = Arc::new(Mutex::new(json!({
+            "stale": true,
+            "detail": {
+                "sn": "sh-legacy",
+                "game_type": 7,
+                "is_owner": true,
+                "audit_state": "pass",
+                "backup_sn": "b1",
+                "title": "Before",
+                "brief_desc": "Brief",
+                "desc": "Desc",
+                "display_imgs": ["https://uires.w.163.com/img/img/keep"],
+                "need_buy": 0,
+                "material": {"items": [{"name": "Icons", "desc": ""}], "inner_version": {"Icons": 1}},
+                "wtf": {"accounts": [{"name": "A", "servers": [{"name": "S", "items": ["Role"]}]}]}
+            }
+        })));
+        let state_ref = Arc::clone(&state);
+        let server = Server::start(move |req, _| match req.path.split('?').next().unwrap() {
+            "/backup/detail" => result(json!({
+                "sn": "b2",
+                "game_type": 7,
+                "is_owner": true,
+                "material": {"items": [{"name": "Buttons", "desc": ""}]},
+                "wtf": {"accounts": [{"name": "A", "servers": [{"name": "S", "items": ["Role"]}]}]}
+            })),
+            "/share/list" => result(json!([{"sn": "sh-legacy", "audit_state": "pass"}])),
+            "/share/detail" => result(state_ref.lock().unwrap()["detail"].clone()),
+            "/share/modify" => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let mut s = state_ref.lock().unwrap();
+                if s["stale"] == false {
+                    let mut detail = body;
+                    detail["sn"] = json!("sh-legacy");
+                    detail["game_type"] = json!(7);
+                    detail["is_owner"] = json!(true);
+                    detail["audit_state"] = json!("pass");
+                    s["detail"] = detail;
+                }
+                result(json!({"sn": "sh-legacy"}))
+            }
+            route => panic!("unexpected DD route: {route}"),
+        })
+        .await;
+
+        let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
+        let journal = dir.path().join("journal");
+        let engine = PublishEngine::new(&dd, &journal, &[]).unwrap();
+
+        let mut req = request(
+            Resource::Share,
+            Action::Update,
+            Some("sh-legacy"),
+            json!({"backup_sn": "b2", "title": "After"}),
+        );
+        req.op_id = "op-legacy-dd-share-key".into();
+        req.target.project = "7".into();
+        let Run::Execute(out) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
+            panic!("expected execute");
+        };
+        assert_eq!(out.operation.state, State::Unknown);
+
+        // Rewrite submitted.json to the PR #41 (`dd_share`) tag spelling and verify recovery works.
+        let submitted_path = std::fs::read_dir(&journal)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path().join("submitted.json"))
+            .find(|p| p.is_file())
+            .unwrap();
+        let raw = std::fs::read_to_string(&submitted_path).unwrap();
+        assert!(raw.contains("\"resolved\""));
+        let legacy = raw.replacen("\"resolved\"", "\"dd_share\"", 1);
+        std::fs::write(&submitted_path, legacy).unwrap();
+
+        // Still Unknown while stale readback persists (must not reject journal).
+        assert_eq!(
+            engine.status(&req.op_id).await.unwrap().operation.state,
+            State::Unknown
+        );
+
+        // Once remote converges, resume settles Verified and subsequent status stays readable.
+        {
+            let mut s = state.lock().unwrap();
+            s["detail"]["backup_sn"] = json!("b2");
+            s["detail"]["title"] = json!("After");
+            s["detail"]["material"] = json!({"items": [{"name": "Buttons", "desc": ""}], "inner_version": {"Buttons": 1}});
+        }
+        assert_eq!(
+            engine.resume(&req.op_id).await.unwrap().operation.state,
+            State::Verified
+        );
+        assert_eq!(
+            engine.status(&req.op_id).await.unwrap().operation.state,
+            State::Verified
+        );
+    }
+
+    #[tokio::test]
+    async fn dd_upload_paths_verify_resolved_media_with_identity_and_artifact() {
+        let dir = tempdir().unwrap();
+        let zip_bytes = crate::fixture::archive();
+        let zip_ref = zip_bytes.clone();
+        let zip = dir.path().join("addon.zip");
+        let wa_file = dir.path().join("aura.txt");
+        let img = dir.path().join("preview.png");
+        let logo = dir.path().join("logo.png");
+        std::fs::write(&zip, &zip_bytes).unwrap();
+        std::fs::write(&wa_file, "!WA:2!UploadMediaTest").unwrap();
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\npreview").unwrap();
+        std::fs::write(&logo, b"\x89PNG\r\n\x1a\nlogo").unwrap();
+
+        let state = Arc::new(Mutex::new(json!({
+            "stale_media": true,
+            "plugin_detail": {
+                "sn": "pl-up",
+                "name": "UploadPlugin",
+                "game_type": 7,
+                "is_owner": true,
+                "logo": "https://uires.w.163.com/img/img/old-logo",
+                "detail_imgs": ["https://uires.w.163.com/img/img/keep"],
+                "latest_version": {
+                    "sn": "ver-1",
+                    "version": "1.0.0",
+                    "release_type": 1,
+                    "file_path": ""
+                }
+            },
+            "wa_detail": {
+                "sn": "wa-up",
+                "name": "UploadWa",
+                "game_type": 7,
+                "is_owner": true,
+                "version": "1",
+                "content": "!WA:2!UploadMediaTest",
+                "display_imgs": ["https://uires.w.163.com/img/img/keep"]
+            }
+        })));
+        let state_ref = Arc::clone(&state);
+        let grant_seq = AtomicUsize::new(0);
+        let server = Server::start(move |req, base| {
+            let route = req.path.split('?').next().unwrap();
+            match route {
+                "/file/upload" => {
+                    if req.path.contains("file_type=a19-ui-media") {
+                        let n = grant_seq.fetch_add(1, Ordering::SeqCst);
+                        result(json!({
+                            "url": format!("{base}/put-media/{n}"),
+                            "d_url": format!("{base}/media/{n}.png")
+                        }))
+                    } else {
+                        result(json!({
+                            "url": format!("{base}/put-addon"),
+                            "d_url": format!("{base}/files/addon.zip")
+                        }))
+                    }
+                }
+                "/put-addon" => Response::bytes(200, vec![]),
+                p if p.starts_with("/put-media/") => Response::bytes(200, vec![]),
+                "/files/addon.zip" => Response::bytes(200, zip_ref.clone()),
+                "/addon/addon_list" => result(json!([])),
+                "/wa/list" => result(json!([])),
+                "/addon/create" | "/addon/modify" => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    let mut s = state_ref.lock().unwrap();
+                    let mut detail = json!({
+                        "sn": "pl-up",
+                        "name": body["name"],
+                        "game_type": 7,
+                        "is_owner": true,
+                        "logo": body["logo"],
+                        "detail_imgs": body["detail_imgs"],
+                        "latest_version": {
+                            "sn": "ver-2",
+                            "version": body["version"],
+                            "release_type": 1,
+                            "file_path": format!("{base}/files/addon.zip")
+                        }
+                    });
+                    if s["stale_media"] == true {
+                        detail["detail_imgs"] = json!(["https://uires.w.163.com/img/img/keep"]);
+                    }
+                    s["plugin_detail"] = detail;
+                    s["plugin_expected_imgs"] = body["detail_imgs"].clone();
+                    result(json!({"sn": "pl-up"}))
+                }
+                "/addon/detail_v2" => result(state_ref.lock().unwrap()["plugin_detail"].clone()),
+                "/wa/create" => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    let mut s = state_ref.lock().unwrap();
+                    let mut detail = json!({
+                        "sn": "wa-up",
+                        "name": body["name"],
+                        "game_type": 7,
+                        "is_owner": true,
+                        "version": body["version"],
+                        "content": body["content"],
+                        "display_imgs": body["display_imgs"]
+                    });
+                    if s["stale_media"] == true {
+                        detail["display_imgs"] = json!(["https://uires.w.163.com/img/img/keep"]);
+                    }
+                    s["wa_detail"] = detail;
+                    s["wa_expected_imgs"] = body["display_imgs"].clone();
+                    result(json!({"sn": "wa-up"}))
+                }
+                "/wa/detail" => result(state_ref.lock().unwrap()["wa_detail"].clone()),
+                route => panic!("unexpected DD route: {route}"),
+            }
+        })
+        .await;
+
+        let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
+        let engine = PublishEngine::new(&dd, &dir.path().join("journal"), &[]).unwrap();
+
+        // 1-3: Plugin Create, Plugin Upload, and Plugin Update (with archive) all reject stale images
+        // even when name, version, and hosted ZIP bytes match, then verify once merged URLs land.
+        for (op_id, action, id, version) in [
+            ("op-plugin-create-media", Action::Create, None, "1.0.0"),
+            ("op-plugin-upload-media", Action::Upload, None, "1.1.0"),
+            (
+                "op-plugin-update-archive-media",
+                Action::Update,
+                Some("pl-up"),
+                "1.2.0",
+            ),
+        ] {
+            state.lock().unwrap()["stale_media"] = json!(true);
+            let mut req = request(
+                Resource::Plugin,
+                action,
+                id,
+                json!({
+                    "name": "UploadPlugin",
+                    "version": version,
+                    "logo_file": logo.to_str().unwrap(),
+                    "detail_imgs": ["https://uires.w.163.com/img/img/keep"],
+                    "detail_img_files": [img.to_str().unwrap()]
+                }),
+            );
+            req.op_id = op_id.into();
+            req.target.project = "7".into();
+            req.artifact = Some(zip.clone());
+            let Run::Execute(out) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
+                panic!("expected execute");
+            };
+            assert_eq!(out.operation.state, State::Unknown, "{op_id}");
+
+            {
+                let mut s = state.lock().unwrap();
+                s["stale_media"] = json!(false);
+                s["plugin_detail"]["detail_imgs"] = s["plugin_expected_imgs"].clone();
+            }
+            let settled = engine.status(&req.op_id).await.unwrap();
+            assert_eq!(settled.operation.state, State::Verified, "{op_id}");
+        }
+
+        // 4: WeakAura Upload also requires resolved media URLs alongside identity and content bytes.
+        state.lock().unwrap()["stale_media"] = json!(true);
+        let mut wa_upload = request(
+            Resource::WeakAura,
+            Action::Upload,
+            None,
+            json!({
+                "name": "UploadWa",
+                "version": "1",
+                "display_imgs": ["https://uires.w.163.com/img/img/keep"],
+                "display_img_files": [img.to_str().unwrap()]
+            }),
+        );
+        wa_upload.op_id = "op-wa-upload-media".into();
+        wa_upload.target.project = "7".into();
+        wa_upload.artifact = Some(wa_file);
+        let Run::Execute(out) = engine.run(PlanMode::Execute, &wa_upload).await.unwrap() else {
+            panic!("expected execute");
+        };
+        assert_eq!(out.operation.state, State::Unknown);
+        {
+            let mut s = state.lock().unwrap();
+            s["stale_media"] = json!(false);
+            s["wa_detail"]["display_imgs"] = s["wa_expected_imgs"].clone();
+        }
+        let settled_wa = engine.status(&wa_upload.op_id).await.unwrap();
+        assert_eq!(settled_wa.operation.state, State::Verified);
     }
 }
