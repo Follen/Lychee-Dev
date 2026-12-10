@@ -530,9 +530,8 @@ const VARIANTS: &[Variant] = &[
         resource: Resource::Backup,
         actions: &[Action::Upload],
         artifact: "backup ZIP with manifest.json",
-        description: "DD backup upload. metadata is ignored; manifest.json inside the ZIP \
-            supplies the name and game type.",
-        schema: || json!({"type": "object"}),
+        description: "Use publish backup-pack to generate manifest.json plus one ZIP per nonempty component. The manifest supplies game_type, name, item identities, ZIP sizes and MD5 digests. The request accepts empty metadata.",
+        schema: dd_backup_schema,
         example: || json!({}),
     },
     Variant {
@@ -549,9 +548,9 @@ const VARIANTS: &[Variant] = &[
         resource: Resource::Share,
         actions: &[Action::Update],
         artifact: "none",
-        description: "Edit fields on the existing share selected by target.id.",
+        description: "Swap backup_sn to select all components from that backup, or specify selector arrays to choose a subset. An empty array clears that group. On the same backup, omitted groups keep their selection.",
         schema: || dd_share_schema(true),
-        example: || json!({"title":"Updated raid UI"}),
+        example: || json!({"backup_sn":"82","material_names":["Icons"],"font_names":[]}),
     },
     Variant {
         platform: PlatformId::Blackbox,
@@ -776,6 +775,20 @@ fn blackbox_game_version_schema() -> Value {
         {"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._-]+$","not":{"pattern":r"\.\."}}]})
 }
 
+fn dd_backup_schema() -> Value {
+    let mut manifest = inline::<crate::platforms::dd::backup::DdBackupManifest>();
+    // Generated from Interface/Icons/demo.txt containing the two bytes "DD".
+    manifest["examples"] = json!([{
+        "game_type":7,"name":"Raid UI",
+        "known_addon":{"items":[],"md5":"","size":0},
+        "unknown_addon":{"items":[],"md5":"","size":0,"dir_md5":{}},
+        "material":{"items":[{"name":"Icons","desc":""}],"size":130,"md5":"fd61929c8ff91a74bfe1b55d61b959c3","dir_md5":{"Icons":"630de6ec754bffd4967f5b527e2bee62"}},
+        "font":{"items":[],"md5":"","size":0,"dir_md5":{}},
+        "wtf":{"accounts":[],"md5":"","size":0}
+    }]);
+    json!({"type":"object","x-artifact-files":{"manifest.json":manifest}})
+}
+
 fn dd_share_schema(update: bool) -> Value {
     let mut schema = json!({"type":"object","minProperties":1,
     "not":{"anyOf":[{"required":["sn"]},{"required":["share_sn"]}]},
@@ -784,6 +797,74 @@ fn dd_share_schema(update: bool) -> Value {
         "display_img_files":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","pattern":NON_BLANK}},
         "need_buy":{"enum":[0,1,"0","1",true,false]}
     }});
+    use crate::platforms::dd::{DD_SHARE_WRITABLE_FIELDS, share::GROUPS};
+    let selectors =
+        json!({"type":"array","uniqueItems":true,"items":{"type":"string","pattern":NON_BLANK}});
+    let props = schema["properties"]
+        .as_object_mut()
+        .expect("share schema has properties");
+    for &field in DD_SHARE_WRITABLE_FIELDS {
+        props.entry(field).or_insert_with(|| match field {
+            "jump_room" | "sync_room" | "need_anchor_vip" | "with_associate" => {
+                json!({"type":"boolean"})
+            }
+            "vip_levels"
+            | "detail_imgs"
+            | "category_ids"
+            | "second_category_ids" => json!({"type":"array"}),
+            "associated_acts" => json!({"type":"array","items":{"type":"object","properties":{"sn":{"type":"string","pattern":NON_BLANK},"act_type":{"enum":["addon","share","wa"]}},"required":["sn","act_type"]}}),
+            "price_fen" => json!({"type":"integer","minimum":0}),
+            "name"|"description"|"html_desc"|"update_desc"|"channel_id"|"channel_type"|"room_id"|"creation_statement"|"buy_life_type"|"share_code_life_type"|"video_url"|"remark" => json!({"type":"string"}),
+            "scope" => json!({"enum":["private","public"]}),
+            _ => json!({}),
+        });
+    }
+    props.insert(
+        "detail_img_files".into(),
+        json!({"type":"array","maxItems":8,"items":{"type":"string","pattern":NON_BLANK}}),
+    );
+    let mut conflicts = Vec::new();
+    for group in &GROUPS {
+        props.insert(group.name.into(),json!({"type":["object","null"],"properties":{"items":{"type":"array"},"inner_version":{"type":"object"}}}));
+        let mut ids = selectors.clone();
+        if group.name == "known_addon" {
+            ids["items"] = json!({"oneOf":[{"type":"integer","minimum":0},{"type":"string","pattern":NON_BLANK}]});
+        }
+        ids["description"] = json!(format!(
+            "Select {} items from backup detail by unique identity. An empty array clears this group.",
+            group.name
+        ));
+        props.insert(group.selector.into(), ids);
+        let mut updates = selectors.clone();
+        updates["description"] = json!("Increment inner_version for these selected items.");
+        props.insert(group.updates.into(), updates);
+        conflicts.extend([
+            json!({"required":[group.name,group.selector]}),
+            json!({"required":[group.name,group.updates]}),
+        ]);
+    }
+    props.insert(
+        "wtf".into(),
+        json!({"type":["object","null"],"properties":{"accounts":{"type":"array"}}}),
+    );
+    let mut roles = selectors.clone();
+    roles["description"] = json!(
+        "Select WTF roles by account/server/name, backup-bound wtf_ hash, or unambiguous role id."
+    );
+    props.insert("wtf_role_ids".into(), roles);
+    conflicts.push(json!({"required":["wtf","wtf_role_ids"]}));
+    props.insert("retail_ui_config".into(),json!({
+        "description":"Retail (10001) layouts. Use account/name or em_/cd_ selectors. Select one default among at most five edit layouts and at most one cooldown per spec_tag. Null clears layouts.",
+        "type":["object","null"],"properties":{
+            "edit_mode_selectors":{"type":"array","uniqueItems":true,"maxItems":5,"items":selectors["items"]},
+            "cool_down_selectors":selectors,"default_edit_mode_selector":{"type":"string","pattern":NON_BLANK},
+            "enable_dd_setup_wizard":{"type":"boolean"},"edit_mode":{"type":"object"},"cool_down":{"type":"object"}
+        }
+    }));
+    schema["not"]["anyOf"]
+        .as_array_mut()
+        .expect("share exclusion list")
+        .extend(conflicts);
     for key in ["backup_sn", "title", "brief_desc", "desc"] {
         schema["properties"][key] = json!({"type":"string","pattern":NON_BLANK});
     }

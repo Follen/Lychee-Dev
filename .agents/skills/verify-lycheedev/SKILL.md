@@ -65,6 +65,13 @@ Drive mapped features through the helper script or direct `lycheedev.exe` comman
   Pass `-Journal <dir>` when checking a non-default session store.
 - **Publishing lifecycle (offline plan + live authenticated E2E)** ([features/publish-lifecycle.md](./features/publish-lifecycle.md)):
   Follow the feature recipe. Always test offline `publish plan` first. For live remote tests, create private disposable resources, verify readback via `publish status`, test backup reference guards before share delete, and delete every test item afterwards.
+- **DD backup packing and share publishing** ([features/dd-backup-share.md](./features/dd-backup-share.md)):
+  ```powershell
+  pwsh -NoProfile -File .agents/skills/verify-lycheedev/scripts/verify-lycheedev.ps1 drive-dd-pack `
+    -Binary target/debug/lycheedev.exe `
+    -WorkDir $WorkDir `
+    -ProofDir $ProofDir
+  ```
 - **TLA+ formal verification and negative mutation proofs** ([features/formal-verification.md](./features/formal-verification.md)):
   ```powershell
   pwsh -NoProfile -File .agents/skills/verify-lycheedev/scripts/verify-lycheedev.ps1 drive-formal `
@@ -94,5 +101,5 @@ For live remote tests, verify every created plugin, WeakAura, share, and backup 
 
 ## Helpers
 
-- [scripts/verify-lycheedev.ps1](./scripts/verify-lycheedev.ps1) implements `doctor`, `drive-contracts`, `drive-auth`, `drive-formal`, and `cleanup`.
+- [scripts/verify-lycheedev.ps1](./scripts/verify-lycheedev.ps1) implements `doctor`, `drive-contracts`, `drive-auth`, `drive-dd-pack`, `drive-formal`, and `cleanup`.
 - [features/README.md](./features/README.md) indexes all user-facing feature recipes.

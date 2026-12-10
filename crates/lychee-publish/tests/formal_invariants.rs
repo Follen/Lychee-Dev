@@ -249,6 +249,118 @@ proptest! {
         }
         prop_assert!(!local_state.try_exists().unwrap());
     }
+    #[test]
+    fn dd_backup_pack_is_deterministic_outside_game_root_and_passes_upload_plan(
+        addon in "[A-Za-z][A-Za-z0-9_]{1,12}",
+        material in "[A-Za-z][A-Za-z0-9_]{1,12}",
+        font in "[A-Za-z][A-Za-z0-9_]{1,10}",
+        role in "[A-Za-z][A-Za-z0-9_]{1,10}",
+        label_len in 1..=14usize,
+        game_idx in 0..6usize,
+    ) {
+        use lychee_publish::platforms::dd::backup::{DdBackupPackSpec, game_type_for_product, pack_dd_backup};
+        use lychee_publish::platforms::dd::{Dd, DdSigner, SignedRequest};
+        use lychee_core::ProductCatalog;
+
+        prop_assume!(!material.eq_ignore_ascii_case("AddOns"));
+        let product = ProductCatalog::ALL.products[game_idx];
+        let game_type = game_type_for_product(product.id);
+        let dir = tempfile::tempdir().unwrap();
+        let wow_root = dir.path().join("World of Warcraft");
+        let flavor_root = wow_root.join(product.folder);
+        let addon_dir = flavor_root.join("Interface").join("AddOns").join(&addon);
+        let mat_dir = flavor_root.join("Interface").join(&material);
+        let fonts_dir = flavor_root.join("Fonts");
+        let role_dir = flavor_root.join("WTF").join("Account").join("ACC#1").join("Realm").join(&role);
+        fs::create_dir_all(&addon_dir).unwrap();
+        fs::create_dir_all(&mat_dir).unwrap();
+        fs::create_dir_all(&fonts_dir).unwrap();
+        fs::create_dir_all(&role_dir).unwrap();
+        fs::write(addon_dir.join(format!("{addon}.toc")), b"## Title: Test\n").unwrap();
+        fs::write(mat_dir.join("tex.tga"), b"mat").unwrap();
+        fs::write(fonts_dir.join(format!("{font}.ttf")), b"ttf").unwrap();
+        fs::write(role_dir.join("layout.txt"), b"wtf").unwrap();
+
+        let label: String = "荔".repeat(label_len);
+        let out_inside_flavor = flavor_root.join("backup.zip");
+        let out_inside_parent = wow_root.join("backup.zip");
+        for forbidden in [out_inside_flavor, out_inside_parent] {
+            let bad = DdBackupPackSpec {
+                root: flavor_root.clone(),
+                game_type,
+                name: Some(label.clone()),
+                output: forbidden.clone(),
+                all: true,
+                ..Default::default()
+            };
+            prop_assert!(matches!(pack_dd_backup(&bad, &[]), Err(PublishError::Input(_))));
+            prop_assert!(!forbidden.exists());
+        }
+
+        let too_long = DdBackupPackSpec {
+            root: flavor_root.clone(),
+            game_type,
+            name: Some("荔".repeat(15)),
+            output: dir.path().join("out/too-long.zip"),
+            all: true,
+            ..Default::default()
+        };
+        prop_assert!(matches!(pack_dd_backup(&too_long, &[]), Err(PublishError::Input(_))));
+        prop_assert!(!too_long.output.exists());
+
+        let out_a = dir.path().join("out/a.zip");
+        let out_b = dir.path().join("out/b.zip");
+        let spec_a = DdBackupPackSpec {
+            root: flavor_root.clone(),
+            game_type,
+            name: Some(label.clone()),
+            output: out_a.clone(),
+            all: true,
+            ..Default::default()
+        };
+        let spec_b = DdBackupPackSpec {
+            output: out_b.clone(),
+            ..spec_a
+        };
+        let spec_a = DdBackupPackSpec {
+            root: flavor_root,
+            game_type,
+            name: Some(label),
+            output: out_a.clone(),
+            all: true,
+            ..Default::default()
+        };
+        let rep_a = pack_dd_backup(&spec_a, &[]).unwrap();
+        let rep_b = pack_dd_backup(&spec_b, &[]).unwrap();
+        prop_assert_eq!(&rep_a.archive_blake3, &rep_b.archive_blake3);
+        prop_assert_eq!(fs::read(&out_a).unwrap(), fs::read(&out_b).unwrap());
+
+        struct NoopSigner;
+        impl DdSigner for NoopSigner {
+            fn sign(&self, _: &url::Url, _: Option<&[u8]>) -> Result<SignedRequest, PublishError> {
+                panic!("plan must not sign")
+            }
+        }
+        let dd = Dd::with_endpoint("fixture", "http://127.0.0.1:1", NoopSigner).unwrap();
+        let journal = dir.path().join("journal");
+        let engine = PublishEngine::new(&dd, &journal, &[]).unwrap();
+        let req = PublishRequest {
+            op_id: "dd-pack-plan".into(),
+            platform: PlatformId::Dd,
+            action: Action::Upload,
+            target: Target {
+                project: game_type.to_string(),
+                resource: Resource::Backup,
+                id: None,
+            },
+            artifact: Some(out_a),
+            backup_output: None,
+            metadata: json!({}),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        prop_assert!(matches!(rt.block_on(engine.run(PlanMode::Plan, &req)), Ok(Run::Plan(_))));
+        prop_assert!(!journal.exists());
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

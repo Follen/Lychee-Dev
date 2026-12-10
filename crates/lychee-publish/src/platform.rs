@@ -227,9 +227,9 @@ pub struct Operation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub(crate) struct BackupComponentDigest {
-    pub(crate) size: u64,
-    pub(crate) md5: String,
+pub struct BackupComponentDigest {
+    pub size: u64,
+    pub md5: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

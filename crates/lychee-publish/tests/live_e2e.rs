@@ -369,170 +369,288 @@ async fn live_e2e_dd_private_backup_and_disposable_plugin() {
     let _ = plugin_outcome_ok;
 }
 
+async fn verified_dd_write<P: lychee_publish::PublishPlatform>(
+    engine: &PublishEngine<'_, P>,
+    request: &PublishRequest,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let preflight = engine.preflight_online(request).await?;
+    if !preflight.ok {
+        return Err(format!("{} preflight: {:?}", request.op_id, preflight.checks).into());
+    }
+    let Run::Execute(mut outcome) = engine.run(PlanMode::Execute, request).await? else {
+        return Err("expected DD execute".into());
+    };
+    for _ in 0..12 {
+        if !matches!(outcome.operation.state, State::Submitted | State::Unknown) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        outcome = engine.status(&request.op_id).await?;
+    }
+    if outcome.operation.state == State::Verified {
+        return Ok(outcome
+            .receipt
+            .ok_or("missing verified DD receipt")?
+            .remote_id);
+    }
+    Err(format!(
+        "{}: {:?}, {:?}",
+        request.op_id, outcome.operation.state, outcome.diagnostic
+    )
+    .into())
+}
+
+async fn dd_share_lifecycle<P: lychee_publish::PublishPlatform>(
+    engine: &PublishEngine<'_, P>,
+    dir: &std::path::Path,
+    prefix: &str,
+    second: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let request = |step: &str, resource, action, id, artifact, metadata| PublishRequest {
+        op_id: format!("op-{prefix}-{step}"),
+        platform: PlatformId::Dd,
+        action,
+        target: Target {
+            project: "7".into(),
+            resource,
+            id,
+        },
+        artifact,
+        backup_output: None,
+        metadata,
+    };
+    let pack = |label: &str,
+                version: &str,
+                addon: &str,
+                materials: &[&str],
+                font: &str,
+                role: &str|
+     -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let root = dir.join(version).join("_forever_");
+        let addon_dir = root.join("Interface").join("AddOns").join(addon);
+        std::fs::create_dir_all(&addon_dir)?;
+        std::fs::write(
+            addon_dir.join(format!("{addon}.toc")),
+            format!("## Interface: 16001\n## Title: {addon}\nmain.lua\n"),
+        )?;
+        std::fs::write(addon_dir.join("main.lua"), format!("-- {label} {version}\n"))?;
+        for name in materials {
+            let material = root.join("Interface").join(name);
+            std::fs::create_dir_all(&material)?;
+            std::fs::write(material.join("fixture.txt"), format!("{label} {version}"))?;
+        }
+        let fonts_dir = root.join("Fonts");
+        std::fs::create_dir_all(&fonts_dir)?;
+        std::fs::write(fonts_dir.join(font), format!("font-{label}-{version}"))?;
+        let wtf_dir = root.join("WTF");
+        let sv_dir = wtf_dir.join("Account").join("E2EACC#1").join("SavedVariables");
+        let role_dir = wtf_dir
+            .join("Account")
+            .join("E2EACC#1")
+            .join("白银之手")
+            .join(role);
+        std::fs::create_dir_all(&sv_dir)?;
+        std::fs::create_dir_all(&role_dir)?;
+        std::fs::write(wtf_dir.join("Config.wtf"), "SET portal \"CN\"\n")?;
+        std::fs::write(sv_dir.join("Test.lua"), "TestDB = {}\n")?;
+        std::fs::write(role_dir.join("layout-local.txt"), format!("role={role}\n"))?;
+        let spec = dd::backup::DdBackupPackSpec {
+            root,
+            game_type: 7,
+            name: Some(label.into()),
+            output: dir.join(format!("{version}.zip")),
+            all: true,
+            ..Default::default()
+        };
+        Ok(dd::backup::pack_dd_backup(&spec, &[])?.output)
+    };
+    let backup_v1 = request(
+        "backup-1",
+        Resource::Backup,
+        Action::Upload,
+        None,
+        Some(pack(
+            prefix,
+            "v1",
+            "LycheeE2EAddonV1",
+            &["Textures"],
+            "DemoV1.ttf",
+            "RoleV1",
+        )?),
+        json!({}),
+    );
+    let original_backup = verified_dd_write(engine, &backup_v1).await?;
+    let create = request(
+        "share",
+        Resource::Share,
+        Action::Create,
+        None,
+        None,
+        json!({
+            "backup_sn": original_backup,
+            "title": format!("{prefix}-share"),
+            "brief_desc": "Disposable forever layout test",
+            "desc": "<p>Disposable DD forever layout</p>",
+            "scope": "private",
+            "creation_statement": "original",
+            "share_code_life_type": "seven_day",
+            "display_imgs": ["https://uires.w.163.com/img/img/C39CL4Wk42OAht4jAub5OI2pFJsENTQh"],
+            "unknown_addon_ids": ["LycheeE2EAddonV1"],
+            "material_names": ["Textures"],
+            "font_names": ["DemoV1.ttf"],
+            "wtf_role_ids": ["E2EACC#1/白银之手/RoleV1"]
+        }),
+    );
+    let share = verified_dd_write(engine, &create).await?;
+    if !matches!(
+        engine.delete(&backup_v1.op_id).await,
+        Err(lychee_publish::PublishError::Rejected(message)) if message.contains("backup has a public share")
+    ) {
+        return Err("expected reference guard on backup v1".into());
+    }
+    let backup_v2 = request(
+        "backup-2",
+        Resource::Backup,
+        Action::Upload,
+        None,
+        Some(pack(
+            second,
+            "v2",
+            "LycheeE2EAddonV2",
+            &["Icons", "Buttons"],
+            "DemoV2.ttf",
+            "RoleV2",
+        )?),
+        json!({}),
+    );
+    let replacement = verified_dd_write(engine, &backup_v2).await?;
+    if original_backup == replacement {
+        return Err("DD did not create a second backup".into());
+    }
+    // Issue #39 exact minimal update shape: swap backup_sn + text fields + need_buy=false.
+    let swap = request(
+        "swap",
+        Resource::Share,
+        Action::Update,
+        Some(share.clone()),
+        None,
+        json!({
+            "backup_sn": replacement,
+            "title": format!("{prefix}-share-v2"),
+            "brief_desc": "Updated forever layout test",
+            "desc": "<p>Updated DD forever layout</p>",
+            "display_imgs": ["https://uires.w.163.com/img/img/C39CL4Wk42OAht4jAub5OI2pFJsENTQh"],
+            "need_buy": false
+        }),
+    );
+    verified_dd_write(engine, &swap).await?;
+    let select = request(
+        "select",
+        Resource::Share,
+        Action::Update,
+        Some(share),
+        None,
+        json!({
+            "unknown_addon_ids": ["LycheeE2EAddonV2"],
+            "unknown_addon_update_ids": ["LycheeE2EAddonV2"],
+            "material_names": ["Icons"],
+            "material_update_names": ["Icons"],
+            "font_names": ["DemoV2.ttf"],
+            "wtf_role_ids": ["E2EACC#1/白银之手/RoleV2"]
+        }),
+    );
+    verified_dd_write(engine, &select).await?;
+    if !matches!(
+        engine.delete(&backup_v2.op_id).await,
+        Err(lychee_publish::PublishError::Rejected(message)) if message.contains("backup has a public share")
+    ) {
+        return Err("expected reference guard on backup v2".into());
+    }
+    for op in [&select, &backup_v1, &backup_v2] {
+        let deleted = engine.delete(&op.op_id).await?;
+        if deleted.operation.state != State::Deleted {
+            return Err(format!("{} deletion: {:?}", op.op_id, deleted.operation.state).into());
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "opt-in live E2E test; requires LYCHEEDEV_LIVE_E2E=1"]
 async fn live_e2e_dd_backup_and_share() {
-    let prefix = require_live_opt_in();
+    let token = require_live_opt_in();
     let recorder = record_cassettes(true).expect("cassette recorder");
     let dd = open_dd_live().await;
     let dir = tempdir().unwrap();
     let journal = dir.path().join("journal");
     let engine = PublishEngine::new(&dd, &journal, &[]).unwrap();
-
-    // 1. Create private DD Backup (prerequisite for Share).
-    let backup_path = dir.path().join("backup.zip");
-    std::fs::write(&backup_path, minimal_dd_backup_zip(&prefix)).unwrap();
-    let backup_req = PublishRequest {
-        op_id: format!("op-{prefix}-bk"),
-        platform: PlatformId::Dd,
-        action: Action::Upload,
-        target: Target {
-            project: "2".into(),
-            resource: Resource::Backup,
-            id: None,
-        },
-        artifact: Some(backup_path),
-        backup_output: None,
-        metadata: json!({"name": prefix}),
-    };
-    let bk_res = engine.run(PlanMode::Execute, &backup_req).await;
-    println!("DD Backup (for Share) result: {bk_res:?}");
-    let backup_sn = match &bk_res {
-        Ok(Run::Execute(out)) if out.operation.state == State::Verified => {
-            out.receipt.as_ref().map(|r| r.remote_id.clone())
-        }
-        _ => None,
-    };
-
-    // 2. Create Share referencing backup_sn -> verify backup delete is blocked -> Update Share -> Delete Share -> Delete Backup.
-    let mut share_created_ok = false;
-    let mut share_update_not_422 = false;
-    let mut backup_blocked_while_shared = false;
-    if let Some(ref bk_sn) = backup_sn {
-        let share_title = format!("{prefix}-share");
-        let share_req = PublishRequest {
-            op_id: format!("op-{prefix}-share-create"),
-            platform: PlatformId::Dd,
-            action: Action::Create,
-            target: Target {
-                project: "2".into(),
-                resource: Resource::Share,
-                id: None,
-            },
-            artifact: None,
-            backup_output: None,
-            metadata: json!({
-                "backup_sn": bk_sn,
-                "title": share_title,
-                "brief_desc": "Synthetic E2E share (auto-deleted)",
-                "desc": "<p>Synthetic E2E share line1</p>\n<p>line2</p>",
-                "display_imgs": ["https://uires.w.163.com/img/img/C39CL4Wk42OAht4jAub5OI2pFJsENTQh"],
-                "scope": "private",
-                "creation_statement": "original",
-                "buy_life_type": "seven_day",
-                "share_code_life_type": "seven_day",
-                "channel_id": "",
-                "channel_type": "",
-                "room_id": "",
-                "jump_room": false,
-                "sync_room": false,
-                "update_desc": "",
-                "need_anchor_vip": false,
-                "need_buy": 0,
-                "price_fen": 0,
-                "material": {
-                    "items": [{"name": "Textures", "desc": ""}],
-                    "inner_version": {"Textures": 1}
-                }
-            }),
-        };
-        let preflight = engine.preflight_online(&share_req).await.unwrap();
-        println!("DD Share preflight: {preflight:?}");
-        assert!(preflight.ok, "DD share preflight failed: {preflight:?}");
-
-        let share_res = engine.run(PlanMode::Execute, &share_req).await;
-        println!("DD Share create result: {share_res:?}");
-        if let Ok(Run::Execute(ref out)) = share_res {
-            let status_after = engine.status(&share_req.op_id).await;
-            println!("DD Share status after create: {status_after:?}");
-            let share_sn = status_after
-                .as_ref()
-                .ok()
-                .and_then(|s| s.receipt.as_ref())
-                .or(out.receipt.as_ref())
-                .map(|r| r.remote_id.clone());
-            let share_sn = match share_sn {
-                Some(id) => Some(id),
-                None => engine
-                    .sweep_orphans(&prefix, true)
-                    .await
-                    .ok()
-                    .and_then(|r| {
-                        r.matched
-                            .into_iter()
-                            .find(|c| c.resource == Resource::Share)
-                            .map(|c| c.remote_id)
-                    }),
-            };
-            if let Some(ref s_sn) = share_sn {
-                share_created_ok = true;
-                // Verify deleting the backing Backup is rejected while Share still references it!
-                let blocked = engine.delete(&backup_req.op_id).await;
-                println!("DD Backup delete while shared (must be rejected): {blocked:?}");
-                backup_blocked_while_shared =
-                    matches!(blocked, Err(lychee_publish::PublishError::Rejected(_)));
-
-                // Update Share to prove DD_SHARE_WRITABLE_FIELDS allowlist avoids HTTP 422 on /share/modify!
-                let share_update = PublishRequest {
-                    op_id: format!("op-{prefix}-share-update"),
-                    platform: PlatformId::Dd,
-                    action: Action::Update,
-                    target: Target {
-                        project: "2".into(),
-                        resource: Resource::Share,
-                        id: Some(s_sn.clone()),
-                    },
-                    artifact: None,
-                    backup_output: None,
-                    metadata: json!({
-                        "title": format!("{prefix}-share-v2"),
-                        "desc": "line1\nline2\nupdated"
-                    }),
-                };
-                let updated = engine.run(PlanMode::Execute, &share_update).await;
-                println!("DD Share update result: {updated:?}");
-                if let Ok(Run::Execute(ref upd)) = updated {
-                    share_update_not_422 = upd.operation.state != State::Rejected;
-                }
-            }
+    // The other live tests use hex tags; reserve disjoint labels within DD's 14-character limit.
+    let suffix = &token[token.len() - 2..];
+    let prefix = format!("{E2E_SWEEP_PREFIX}s{suffix}");
+    let second = format!("{E2E_SWEEP_PREFIX}t{suffix}");
+    for label in [&prefix, &second] {
+        assert!(
+            engine
+                .sweep_orphans(label, true)
+                .await
+                .unwrap()
+                .matched
+                .is_empty(),
+            "E2E prefix already in use"
+        );
+    }
+    let flow = dd_share_lifecycle(&engine, dir.path(), &prefix, &second).await;
+    let mut cleanup = vec![];
+    for label in [&prefix, &second] {
+        match engine.sweep_orphans(label, false).await {
+            Ok(report) if report.failed.is_empty() => {}
+            other => cleanup.push(format!("{label} sweep: {other:?}")),
         }
     }
-
-    // Guaranteed Teardown + Sweeper (deletes Share before Backup!) + Finalizer check.
-    let sweep = engine.sweep_orphans(&prefix, false).await.unwrap();
-    println!("DD Share+Backup sweep result: {sweep:?}");
-    let verify_clean = engine.sweep_orphans(&prefix, true).await.unwrap();
+    if flow.is_err() {
+        // A finished upload whose rename failed has an authoritative receipt but no prefix.
+        match lychee_publish::PublishPlatform::catalog(&dd, Some(Resource::Backup), None).await {
+            Ok(catalog) => {
+                for step in ["backup-1", "backup-2"] {
+                    let op = format!("op-{prefix}-{step}");
+                    if let Ok(status) = engine.status(&op).await
+                        && let Some(receipt) = status.receipt
+                        && catalog.items.iter().any(|v| v["sn"] == receipt.remote_id)
+                    {
+                        match engine.delete(&op).await {
+                            Ok(outcome) if outcome.operation.state == State::Deleted => {}
+                            other => cleanup.push(format!("{op} receipt cleanup: {other:?}")),
+                        }
+                    }
+                }
+            }
+            Err(error) => cleanup.push(format!("backup receipt check: {error}")),
+        }
+    }
+    for label in [&prefix, &second] {
+        match engine.sweep_orphans(label, true).await {
+            Ok(report) if report.matched.is_empty() => {}
+            Ok(report) => {
+                write_leak_manifest(label, "dd-share", &report);
+                cleanup.push(format!(
+                    "{label} has {} remaining resources",
+                    report.matched.len()
+                ));
+            }
+            Err(error) => cleanup.push(format!("{label} cleanup readback: {error}")),
+        }
+    }
     let entries = recorder.snapshot();
     record_cassettes(false);
     export_cassettes_if_requested("dd_share_live_e2e", &entries);
-
-    if !verify_clean.matched.is_empty() || !sweep.failed.is_empty() {
-        write_leak_manifest(&prefix, "dd-share", &verify_clean);
+    if !cleanup.is_empty() {
+        let retained = dir.keep();
         panic!(
-            "DD Share+Backup E2E left remote traces! matched={:?} failed={:?}",
-            verify_clean.matched, sweep.failed
+            "DD cleanup failed: {cleanup:?}; journal retained under {}",
+            retained.display()
         );
     }
-    assert!(backup_sn.is_some(), "DD backup creation failed: {bk_res:?}");
-    assert!(share_created_ok, "DD share was not created");
-    assert!(
-        backup_blocked_while_shared,
-        "DD backup delete should be blocked while referenced by share"
-    );
-    assert!(
-        share_update_not_422,
-        "DD /share/modify was rejected (check cassette)"
-    );
+    flow.expect("DD backup and share lifecycle");
 }
 
 #[tokio::test]

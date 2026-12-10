@@ -1,14 +1,20 @@
 //! NetEase DD publishing, QR login, and readback for the selected author.
+#[path = "dd_backup.rs"]
+pub mod backup;
 #[path = "dd_nep.rs"]
 pub mod nep;
+#[path = "dd_share.rs"]
+pub(crate) mod share;
+use backup::{backup_bundle, backup_components_match, backup_projection};
+use share::ShareFormMode;
 
 use crate::session::{DdSessionCookieName, QrPollState, StoredSession};
 use reqwest::header::HeaderMap;
 use serde_json::Map;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::{Cursor, Read};
+use std::collections::{BTreeSet, HashSet};
 
+#[cfg(test)]
 use md5::{Digest, Md5};
 use reqwest::Method;
 use reqwest::header::{HeaderName, HeaderValue};
@@ -21,7 +27,7 @@ use super::archive;
 use super::http::{self, Http, identifier, input, number, positive, protocol, required_id};
 use crate::journal::SubmissionEvidence;
 use crate::metadata::{Fields, non_blank};
-use crate::platform::BackupComponentDigest;
+
 use crate::{
     Action, Artifact, CatalogReport, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX, Operation,
     PlatformId, PreflightCheck, PreflightReport, ProblemDetail, PublishError, PublishPlatform,
@@ -30,7 +36,6 @@ use crate::{
 };
 
 pub const ORIGIN: &str = "https://uiapi.w.163.com";
-const BACKUP_GROUPS: [&str; 5] = ["known_addon", "unknown_addon", "wtf", "material", "font"];
 const STORAGE_HOSTS: &[&str] = &[
     "a19-ui-res.s3v2.nie.netease.com",
     "a19-ui-media.s3v2.nie.netease.com",
@@ -151,8 +156,10 @@ const DD_WA_WRITABLE_FIELDS: &[&str] = &[
     "is_open",
     "open",
 ];
-const DD_SHARE_WRITABLE_FIELDS: &[&str] = &[
+pub(crate) const DD_SHARE_WRITABLE_FIELDS: &[&str] = &[
     "backup_sn",
+    "with_associate",
+    "associated_acts",
     "title",
     "name",
     "brief_desc",
@@ -996,7 +1003,7 @@ impl<S: DdSigner> Dd<S> {
         submission: &Submission<'_>,
         archive: &Artifact,
     ) -> Result<Receipt, PublishError> {
-        let backup = backup_bundle(archive)?;
+        let backup = backup_bundle(archive.bytes())?;
         submission.claim_with_evidence(SubmissionEvidence::BackupComponents(backup.components))?;
         let mut pre_create = backup.manifest.clone();
         if let Some(obj) = pre_create.as_object_mut() {
@@ -1079,8 +1086,11 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                 if request.action != Action::Upload {
                     return Err(input("DD backup publishing requires a new backup upload"));
                 }
-                let bundle =
-                    backup_bundle(artifact.ok_or_else(|| input("missing DD backup artifact"))?)?;
+                let bundle = backup_bundle(
+                    artifact
+                        .ok_or_else(|| input("missing DD backup artifact"))?
+                        .bytes(),
+                )?;
                 if !matches_game(&bundle.manifest, &request.target.project) {
                     return Err(input("DD backup manifest differs from selected game type"));
                 }
@@ -1161,6 +1171,7 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                     return Err(input("DD shares use backup_sn with create or update"));
                 }
                 let mut fields = object(metadata)?.clone();
+                share::validate_share_patch(&fields, &request.target.project)?;
                 validate_share_fields(&fields, !update)?;
                 share_selections(&mut fields)?;
                 if let Some(paid) = fields.get("need_buy") {
@@ -1187,7 +1198,7 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
 
     fn evidence(&self, request: &PublishRequest, artifact: Option<&Artifact>) -> Option<String> {
         if request.target.resource == Resource::Backup {
-            let projection = backup_projection(&backup_bundle(artifact?).ok()?.manifest)?;
+            let projection = backup_projection(&backup_bundle(artifact?.bytes()).ok()?.manifest)?;
             return Some(http::fingerprint(if projection["name"] == "" {
                 &projection["groups"]
             } else {
@@ -1198,6 +1209,7 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         for key in ["logo_file", "detail_img_files", "display_img_files"] {
             fields.remove(key);
         }
+        let mut selections = None;
         match request.target.resource {
             Resource::Plugin => {
                 project_latest(&mut fields);
@@ -1236,17 +1248,13 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                 }
             }
             Resource::Share => {
+                if request.target.project != "10001" {
+                    fields.remove("retail_ui_config");
+                }
+                selections = Some(share::take_selector_evidence(&mut fields));
                 share_selections(&mut fields).ok()?;
-                if let Some(v) = fields.get_mut("need_buy") {
-                    *v = json!(share_price_flag(v).ok()?);
-                }
-                for key in SHARE_GROUPS {
-                    if let Some(v) = fields.get_mut(key) {
-                        *v = normalize_share_group(v)?;
-                    }
-                }
-                if let Some(v) = fields.get_mut("wtf") {
-                    *v = normalize_share_wtf(v)?;
+                for (key, value) in &mut fields {
+                    *value = share::literal_value(key, value)?;
                 }
             }
             _ => return None,
@@ -1254,7 +1262,11 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         fields.remove("game_type");
         normalize_text_fields(&mut fields);
         let keys = fields.keys().collect::<Vec<_>>();
-        Some(json!({"fields":keys,"hash": http::fingerprint(&json!(fields))}).to_string())
+        let mut evidence = json!({"fields":keys,"hash": http::fingerprint(&json!(fields))});
+        if let Some(selectors) = selections {
+            evidence["selections"] = json!(selectors);
+        }
+        Some(evidence.to_string())
     }
 
     async fn submit(
@@ -1315,7 +1327,33 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
             (Map::new(), None)
         };
         let prior_version = fields.get("version").cloned();
-        fields.extend(patch.clone());
+        let mut resolved_evidence = None;
+        if resource == Resource::Share {
+            let current = sn.map(|_| fields.clone());
+            fields.extend(patch.clone());
+            let backup_sn = fields
+                .get("backup_sn")
+                .and_then(Value::as_str)
+                .ok_or_else(|| input("missing DD backup_sn"))?;
+            let backup = self.detail(Resource::Backup, game, backup_sn).await?;
+            share::build_share_form(
+                current.as_ref(),
+                &backup,
+                patch,
+                game.parse().map_err(|_| input("invalid DD game_type"))?,
+                &mut fields,
+            )?;
+            if ShareFormMode::for_patch(current.as_ref(), patch) == ShareFormMode::RebuildFromBackup
+                || patch.get("retail_ui_config").is_some_and(Value::is_null)
+            {
+                resolved_evidence = Some(share::resolved_evidence(
+                    submission.operation().evidence.as_deref(),
+                    &fields,
+                )?);
+            }
+        } else {
+            fields.extend(patch.clone());
+        }
         let mut grant = None;
         let mut media_uploads = Vec::new();
         if let Some(raw_logo) = fields.remove("logo_file").filter(|v| !v.is_null()) {
@@ -1436,7 +1474,6 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                 }
             }
             Resource::Share => {
-                share_form(&mut fields)?;
                 fields.remove("game_type");
             }
             _ => return Err(input("unsupported DD resource")),
@@ -1469,12 +1506,20 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                 .iter()
                 .map(resource_id)
                 .collect::<Result<Vec<_>, _>>()?;
-            submission.claim_with_evidence(SubmissionEvidence::Baseline(ids.clone()))?;
             Some(ids)
         } else {
-            submission.claim()?;
             None
         };
+        if let Some(evidence) = &resolved_evidence {
+            submission.claim_with_evidence(SubmissionEvidence::DdShare {
+                baseline: baseline.clone(),
+                evidence: evidence.clone(),
+            })?;
+        } else if let Some(ids) = &baseline {
+            submission.claim_with_evidence(SubmissionEvidence::Baseline(ids.clone()))?;
+        } else {
+            submission.claim()?;
+        }
         if let Some((url, bytes)) = grant {
             self.put(url, bytes).await?;
         }
@@ -1506,6 +1551,9 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         if let Some(ids) = baseline {
             let mut operation = submission.operation().clone();
             operation.finalizing = true;
+            if resolved_evidence.is_some() {
+                operation.evidence = resolved_evidence;
+            }
             if let Some(receipt) = self.correlate(&operation, &ids).await? {
                 return Ok(receipt);
             }
@@ -1575,6 +1623,7 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         });
         ok &= game_found;
 
+        let mut current = None;
         if let Some(sn) = request.target.id.as_deref() {
             let detail = self
                 .detail(request.target.resource, &request.target.project, sn)
@@ -1599,25 +1648,70 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                 },
             });
             ok &= owner_ok && game_ok;
-        } else if request.target.resource == Resource::Share
-            && let Some(backup_sn) = request.metadata.get("backup_sn").and_then(Value::as_str)
-        {
-            let exists = self
-                .backup_rows()
-                .await?
-                .iter()
-                .any(|row| identifier(&row["sn"]).as_deref() == Some(backup_sn));
+            current = Some(detail);
+        }
+        if request.target.resource == Resource::Share {
+            let current = current.as_ref().and_then(Value::as_object);
+            let patch = object(&request.metadata)?;
+            let mut fields = current
+                .map(|v| project_writable_detail(Resource::Share, v))
+                .unwrap_or_default();
+            fields.extend(patch.clone());
+            let sn = fields
+                .get("backup_sn")
+                .and_then(Value::as_str)
+                .ok_or_else(|| input("missing DD backup_sn"))?;
+            let (backup_check, form) = match self
+                .detail(Resource::Backup, &request.target.project, sn)
+                .await
+            {
+                Ok(backup) => {
+                    let game_ok = matches_game(&backup, &request.target.project);
+                    let owned = match backup["is_owner"].as_bool() {
+                        Some(owned) => owned,
+                        None => self
+                            .backup_rows()
+                            .await?
+                            .iter()
+                            .any(|row| identifier(&row["sn"]).as_deref() == Some(sn)),
+                    };
+                    let check = PreflightCheck {
+                        name: "dd_share_backup".into(),
+                        ok: game_ok && owned,
+                        detail: format!(
+                            "DD backup {sn}: owned={owned}, matches target game={game_ok}"
+                        ),
+                    };
+                    let form = share::build_share_form(
+                        current,
+                        &backup,
+                        patch,
+                        game_id.ok_or_else(|| input("invalid DD game type"))?,
+                        &mut fields,
+                    );
+                    (check, form)
+                }
+                Err(error @ (PublishError::Rejected(_) | PublishError::Protocol(_))) => (
+                    PreflightCheck {
+                        name: "dd_share_backup".into(),
+                        ok: false,
+                        detail: error.to_string(),
+                    },
+                    Err(input("DD share form requires a readable backup detail")),
+                ),
+                Err(error) => return Err(error),
+            };
+            ok &= backup_check.ok && form.is_ok();
+            checks.push(backup_check);
             checks.push(PreflightCheck {
-                name: "dd_share_backup".into(),
-                ok: exists,
-                detail: if exists {
-                    format!("DD backup {backup_sn} exists in owned backups")
-                } else {
-                    format!("DD backup {backup_sn} was not found in /backup/list")
-                },
+                name: "dd_share_form".into(),
+                ok: form.is_ok(),
+                detail: form.map_or_else(
+                    |e| e.to_string(),
+                    |()| "DD share form validated against backup detail".into(),
+                ),
             });
-            ok &= exists;
-        } else {
+        } else if current.is_none() {
             let rows = self
                 .author_rows(request.target.resource, &request.target.project)
                 .await?;
@@ -1913,40 +2007,11 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         if present {
             return Ok(Readback::Pending);
         }
-        if operation.target.resource == Resource::Backup {
-            let (raw, _) = self
-                .raw_call("/backup/detail", &[("sn", &receipt.remote_id)], None)
-                .await?;
-            if !backup_detail_absent(&raw, &receipt.remote_id) {
-                return Ok(Readback::Pending);
-            }
-        }
+        // Live DD keeps `/backup/detail` readable as an immutable snapshot after `/backup/delete`;
+        // complete `/backup/list` absence (validated by `backup_rows()` total/uniqueness checks)
+        // is DD's authoritative deletion proof.
         Ok(Readback::Deleted)
     }
-}
-
-fn backup_detail_absent(raw: &http::RawResponse, id: &str) -> bool {
-    let value = raw.json().unwrap_or(Value::Null);
-    let detail = &value["result"];
-    if raw.status == 404 {
-        return detail.is_null();
-    }
-    if !(200..300).contains(&raw.status) {
-        return false;
-    }
-    if detail.is_null() {
-        let message = value["msg"].as_str().unwrap_or("").trim();
-        let code = value["code"]
-            .as_i64()
-            .or_else(|| value["code"].as_str()?.parse().ok());
-        return code == Some(404)
-            || (code.is_some_and(|code| !matches!(code, 0 | 401 | 403 | 409))
-                && (message.eq_ignore_ascii_case("backup not found")
-                    || matches!(message, "备份不存在" | "备份已删除")));
-    }
-    number(&value["code"]) == Some(0)
-        && identifier(&detail["sn"]).as_deref() == Some(id)
-        && detail["deleted"] == true
 }
 
 fn wa_code(artifact: &Artifact) -> Result<&str, PublishError> {
@@ -2113,55 +2178,60 @@ fn share_form(fields: &mut Map<String, Value>) -> Result<(), PublishError> {
     validate_share_fields(fields, true)?;
     let paid = fields
         .get("need_buy")
+        .filter(|v| !v.is_null())
         .map(share_price_flag)
         .transpose()?
         .unwrap_or(0);
     fields.insert("need_buy".into(), json!(paid));
-    for key in ["channel_id", "channel_type", "room_id", "update_desc"] {
-        fields.entry(key).or_insert_with(|| json!(""));
-    }
-    for key in ["jump_room", "sync_room"] {
-        fields.entry(key).or_insert_with(|| json!(false));
+    for (key, default) in [
+        ("channel_id", json!("")),
+        ("channel_type", json!("")),
+        ("room_id", json!("")),
+        ("update_desc", json!("")),
+        ("scope", json!("public")),
+        ("price_fen", json!(0)),
+        ("buy_life_type", json!("seven_day")),
+        ("vip_levels", json!([])),
+        ("jump_room", json!(false)),
+        ("sync_room", json!(false)),
+        ("need_anchor_vip", json!(false)),
+        ("with_associate", json!(false)),
+    ] {
+        if fields.get(key).is_none_or(Value::is_null) {
+            fields.insert(key.into(), default);
+        }
     }
     for key in SHARE_GROUPS.into_iter().chain(["wtf"]) {
         fields.entry(key).or_insert_with(|| json!({}));
     }
-    share_selections(fields)
+    share_selections(fields)?;
+    if share::selected_account(&fields["wtf"]).is_none()
+        && ["known_wa", "unknown_wa"].iter().any(|g| {
+            fields[*g]["items"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        })
+    {
+        return Err(input("DD WA selection requires one WTF account"));
+    }
+    Ok(())
 }
 
 fn share_selections(fields: &mut Map<String, Value>) -> Result<(), PublishError> {
-    if fields.get("wtf").is_some_and(Value::is_null) {
-        fields.insert("wtf".into(), json!({}));
-    }
-    for key in SHARE_GROUPS {
-        let Some(group) = fields.get_mut(key) else {
+    for key in SHARE_GROUPS.into_iter().chain(["wtf"]) {
+        let Some(v) = fields.get_mut(key) else {
             continue;
         };
-        if group.is_null() {
-            *group = json!({});
+        let projection = if key == "wtf" {
+            normalize_share_wtf(v)
+        } else {
+            normalize_share_group(v)
         }
-        let group = group
-            .as_object_mut()
-            .ok_or_else(|| input("invalid DD share component"))?;
-        if !group.entry("items").or_insert_with(|| json!([])).is_array()
-            || !group
-                .entry("inner_version")
-                .or_insert_with(|| json!({}))
-                .is_object()
-        {
-            return Err(input("invalid DD share items or inner_version"));
-        }
-    }
-    if let Some(wtf) = fields.get_mut("wtf") {
-        let group = wtf
-            .as_object_mut()
-            .ok_or_else(|| input("invalid DD share wtf selection"))?;
-        if !group
-            .entry("accounts")
-            .or_insert_with(|| json!([]))
-            .is_array()
-        {
-            return Err(input("invalid DD share wtf accounts"));
+        .ok_or_else(|| input(&format!("invalid DD share {key} selection")))?;
+        if let (Some(obj), Value::Object(normalized)) = (v.as_object_mut(), &projection) {
+            obj.extend(normalized.clone());
+        } else {
+            *v = projection;
         }
     }
     if fields.get("retail_ui_config").is_some_and(Value::is_null) {
@@ -2260,7 +2330,7 @@ fn evidence_diff(op: &Operation, fields: &Value) -> Result<(), Vec<String>> {
         return Err(vec!["evidence".into()]);
     };
     let mut projection = Map::new();
-    let mut missing = Vec::new();
+    let mut missing = share::selection_diff(&saved, fields);
     for key in keys {
         let Some(key) = key.as_str() else {
             return Err(vec!["evidence".into()]);
@@ -2284,9 +2354,7 @@ fn evidence_diff(op: &Operation, fields: &Value) -> Result<(), Vec<String>> {
                     (Resource::WeakAura, "version") => {
                         wa_version(v, op.action).ok().map(Value::String)
                     }
-                    (Resource::Share, "need_buy") => share_price_flag(v).ok().map(Value::from),
-                    (Resource::Share, k) if SHARE_GROUPS.contains(&k) => normalize_share_group(v),
-                    (Resource::Share, "wtf") => normalize_share_wtf(v),
+                    (Resource::Share, key) => share::literal_value(key, v),
                     _ => Some(v.clone()),
                 }
             }
@@ -2424,129 +2492,6 @@ fn same_query(original: &Url, signed: &Url) -> bool {
         received.sort_unstable();
         expected == received
     })
-}
-
-struct BackupBundle {
-    manifest: Value,
-    groups: Vec<(&'static str, Vec<u8>)>,
-    components: BTreeMap<String, BackupComponentDigest>,
-}
-
-fn backup_bundle(artifact: &Artifact) -> Result<BackupBundle, PublishError> {
-    archive::check(artifact)?;
-    let invalid = || input("invalid DD backup manifest or component archive");
-    let mut zip = zip::ZipArchive::new(Cursor::new(artifact.bytes())).map_err(|_| invalid())?;
-    let manifest = {
-        let mut raw = Vec::new();
-        zip.by_name("manifest.json")
-            .map_err(|_| invalid())?
-            .take(1024 * 1024 + 1)
-            .read_to_end(&mut raw)
-            .map_err(|_| invalid())?;
-        if raw.len() > 1024 * 1024 {
-            return Err(invalid());
-        }
-        serde_json::from_slice::<Value>(&raw).map_err(|_| invalid())?
-    };
-    if manifest["name"]
-        .as_str()
-        .is_some_and(|name| name.chars().count() > 14)
-    {
-        return Err(input("DD backup name exceeds 14 characters"));
-    }
-    if game_type(&manifest).is_none() || backup_projection(&manifest).is_none() {
-        return Err(invalid());
-    }
-    let mut groups = Vec::new();
-    let mut components = BTreeMap::new();
-    let mut remaining = 300 * 1024 * 1024;
-    for group in BACKUP_GROUPS {
-        let spec = manifest
-            .get(group)
-            .filter(|item| item.is_object())
-            .ok_or_else(invalid)?;
-        let size = number(&spec["size"]).ok_or_else(invalid)?;
-        if size == 0 {
-            components.insert(
-                group.into(),
-                BackupComponentDigest {
-                    size,
-                    md5: String::new(),
-                },
-            );
-            continue;
-        }
-        if size > remaining {
-            return Err(invalid());
-        }
-        remaining -= size;
-        let mut bytes = Vec::new();
-        zip.by_name(&format!("{group}.zip"))
-            .map_err(|_| invalid())?
-            .take(size + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| invalid())?;
-        let md5 = hex::encode(Md5::digest(&bytes));
-        if bytes.len() as u64 != size
-            || spec["md5"]
-                .as_str()
-                .is_none_or(|hash| !hash.eq_ignore_ascii_case(&md5))
-        {
-            return Err(invalid());
-        }
-        archive::check_bytes(&bytes)?;
-        components.insert(group.into(), BackupComponentDigest { size, md5 });
-        groups.push((group, bytes));
-    }
-    if groups.is_empty() || zip.len() != groups.len() + 1 {
-        return Err(invalid());
-    }
-    Ok(BackupBundle {
-        manifest,
-        groups,
-        components,
-    })
-}
-
-fn backup_components_match(
-    value: &Value,
-    components: Option<&BTreeMap<String, BackupComponentDigest>>,
-) -> bool {
-    BACKUP_GROUPS.into_iter().all(|group| {
-        let reported = &value[group];
-        let expected = components.and_then(|components| components.get(group));
-        reported
-            .get("size")
-            .is_none_or(|size| expected.is_some_and(|expected| number(size) == Some(expected.size)))
-            && reported.get("md5").is_none_or(|md5| {
-                expected.is_some_and(|expected| {
-                    md5.as_str()
-                        .is_some_and(|md5| md5.eq_ignore_ascii_case(&expected.md5))
-                })
-            })
-    })
-}
-
-fn backup_projection(value: &Value) -> Option<Value> {
-    let mut groups = serde_json::Map::new();
-    for group in BACKUP_GROUPS {
-        let key = if group == "wtf" { "accounts" } else { "items" };
-        let entries = match value.get(group) {
-            None | Some(Value::Null) => Vec::new(),
-            Some(group_obj) => match group_obj.get(key) {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(items)) => items.clone(),
-                _ => return None,
-            },
-        };
-        groups.insert(group.into(), Value::Array(entries));
-    }
-    let name = match value.get("name") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(name)) => name.as_str(),
-        _ => return None,
-    };
-    Some(json!({"groups": groups, "name": name}))
 }
 
 fn signed_request(
@@ -3397,14 +3342,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn share_swap_preflights_without_writes_and_detects_stale_selections_on_readback() {
+        let detail = Arc::new(Mutex::new(
+            json!({"sn":"share","game_type":10001,"backup_sn":"old","title":"T","desc":"D",
+            "brief_desc":"B","display_imgs":["url"],"material":{"items":[{"name":"Old"}],"inner_version":{"Old":1}}}),
+        ));
+        let state = detail.clone();
+        let server = Server::start(move |req, _| match req.path.split('?').next().unwrap() {
+            "/game_type/list" => result(json!({"list":[{"game_type":10001}]})),
+            "/share/detail" => result(state.lock().unwrap().clone()),
+            "/share/list" => result(json!({"shares":[{"sn":"share","audit_state":"ready"}]})),
+            "/backup/list" => result(json!({"list":[{"sn":"new"},{"sn":"wrong"}]})),
+            "/backup/detail" if req.path.contains("wrong") => {
+                result(json!({"sn":"wrong","game_type":7}))
+            }
+            "/backup/detail" if req.path.contains("missing") => result(Value::Null),
+            "/backup/detail" => {
+                assert!(req.path.contains("sn=new"));
+                result(json!({"sn":"new","game_type":10001,
+                    "material":{"items":[{"name":"Icons"},{"name":"Buttons"}]}}))
+            }
+            "/share/modify" => {
+                let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(
+                    body["material"],
+                    json!({
+                        "items":[{"name":"Icons"}], "inner_version":{"Buttons":1,"Icons":2}
+                    })
+                );
+                assert!(body.get("material_names").is_none());
+                assert!(body.get("material_update_names").is_none());
+                body["sn"] = json!("share");
+                body["game_type"] = json!(10001);
+                // DD acknowledged the title and backup change but kept the old component.
+                body["material"] = json!({"items":[{"name":"Old"}],"inner_version":{"Old":1}});
+                *state.lock().unwrap() = body;
+                result(json!({"sn":"share"}))
+            }
+            other => panic!("unexpected DD path {other}"),
+        })
+        .await;
+        let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
+        let tmp = tempdir().unwrap();
+        let journal = tmp.path().join("journal");
+        let engine = PublishEngine::new(&dd, &journal, &[]).unwrap();
+        for (action, id) in [(Action::Create, None), (Action::Update, Some("share"))] {
+            for (sn, ok) in [("new", true), ("wrong", false), ("missing", false)] {
+                let req = request(
+                    Resource::Share,
+                    action,
+                    id,
+                    json!({"backup_sn":sn,"title":"Changed","brief_desc":"B","desc":"D","display_imgs":["url"],"material_names":["Icons"]}),
+                );
+                let report = engine.preflight_online(&req).await.unwrap();
+                assert_eq!(report.ok, ok);
+                for name in ["dd_share_backup", "dd_share_form"] {
+                    assert_eq!(
+                        report.checks.iter().find(|c| c.name == name).unwrap().ok,
+                        ok
+                    );
+                }
+            }
+        }
+        assert!(!journal.exists());
+        assert!(server.calls().iter().all(|r| r.method == "GET"));
+        let req = request(
+            Resource::Share,
+            Action::Update,
+            Some("share"),
+            json!({"backup_sn":"new","title":"Changed","material_names":["Icons"],"material_update_names":["Icons"]}),
+        );
+        let planned: Value = serde_json::from_str(&dd.evidence(&req, None).unwrap()).unwrap();
+        assert_eq!(planned["fields"], json!(["backup_sn", "title"]));
+        assert_eq!(planned["selections"]["material_names"], json!(["Icons"]));
+        let Run::Execute(out) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
+            panic!()
+        };
+        assert_ne!(out.operation.state, State::Verified);
+        {
+            let mut d = detail.lock().unwrap();
+            d["material"] =
+                json!({"items":[{"name":"Icons"}],"inner_version":{"Buttons":1,"Icons":2}});
+            d["title"] = json!("Stale title");
+        }
+        assert_ne!(
+            engine.status(&req.op_id).await.unwrap().operation.state,
+            State::Verified
+        );
+        detail.lock().unwrap()["title"] = json!("Changed");
+        assert_eq!(
+            engine.status(&req.op_id).await.unwrap().operation.state,
+            State::Verified
+        );
+        assert_eq!(server.count("POST", "/share/modify"), 1);
+    }
+
+    #[tokio::test]
     async fn dd_share_modify_readback_and_delete_after_review() {
         let reviewing = Arc::new(AtomicBool::new(true));
         let pending = reviewing.clone();
         let state = Mutex::new(
-            json!({"sn":"share","game_type":10001,"backup_sn":"backup","title":"Before","brief_desc":"brief","desc":"desc","display_imgs":["https://test.invalid/image"],"need_buy":0,"known_wa":{"items":[{"uid":"kept"}],"inner_version":{}}}),
+            json!({"sn":"share","game_type":10001,"backup_sn":"backup","title":"Before","brief_desc":"brief","desc":"desc","display_imgs":["https://test.invalid/image"],"need_buy":0,"wtf":{"accounts":[{"name":"A","servers":[]}]},"known_wa":{"items":[{"uid":"kept"}],"inner_version":{}}}),
         );
         let deleted = AtomicBool::new(false);
         let server=Server::start(move |req,_|match req.path.split('?').next().unwrap() {
+            "/backup/detail"=>result(json!({"sn":"backup","game_type":10001})),
             "/share/detail"=>result(state.lock().unwrap().clone()),
             "/share/modify"=>{
                 let mut body:Value=serde_json::from_slice(&req.body).unwrap();
@@ -3722,6 +3764,9 @@ mod tests {
                 };
                 result(json!({"shares":rows}))
             }
+            "/backup/detail" => result(
+                json!({"sn":"backup","game_type":10001,"material":{"items":[{"name":"Icons"}]}}),
+            ),
             "/share/create" => {
                 let mut body: Value = serde_json::from_slice(&req.body).unwrap();
                 assert!(
@@ -3816,12 +3861,6 @@ mod tests {
                         deleted.store(true, Ordering::SeqCst);
                         result(Value::Null)
                     }
-                    "/backup/detail"
-                        if deleted.load(Ordering::SeqCst)
-                            && !remote_matches.load(Ordering::SeqCst) =>
-                    {
-                        Response::bytes(404, vec![])
-                    }
                     "/backup/detail" => {
                         let mut detail = manifest.clone();
                         detail["sn"] = json!("backup");
@@ -3833,7 +3872,11 @@ mod tests {
                         }
                         result(detail)
                     }
-                    "/backup/list" if deleted.load(Ordering::SeqCst) => result(json!([])),
+                    "/backup/list"
+                        if deleted.load(Ordering::SeqCst) && !remote_matches.load(Ordering::SeqCst) =>
+                    {
+                        result(json!([]))
+                    }
                     "/backup/list" => result(json!([{"sn":"backup"}])),
                     route => panic!("unexpected backup call {route}"),
                 })

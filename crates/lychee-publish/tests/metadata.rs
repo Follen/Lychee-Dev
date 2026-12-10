@@ -651,3 +651,66 @@ async fn modus_upload_identifies_corrupt_archive_and_invalid_toc_entries() {
         Run::Plan(_)
     ));
 }
+#[test]
+fn dd_manifest_and_share_selectors_are_published_with_request_examples() {
+    use lychee_publish::platforms::dd::backup::DdBackupManifest;
+    let variants = published_variants();
+    let schema = |resource, action| {
+        &variants
+            .iter()
+            .find(|(p, r, a, _)| *p == PlatformId::Dd && *r == resource && a.contains(&action))
+            .unwrap()
+            .3
+    };
+    let upload = schema(Resource::Backup, Action::Upload);
+    assert_eq!(upload["examples"], json!([{}]));
+    let manifest = &upload["x-artifact-files"]["manifest.json"];
+    let example: DdBackupManifest =
+        serde_json::from_value(manifest["examples"][0].clone()).unwrap();
+    assert_eq!(example.material.items[0].name, "Icons");
+    assert_eq!(example.game_type, 7);
+    assert!(
+        manifest["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("wtf"))
+    );
+    for action in [Action::Create, Action::Update] {
+        let schema = schema(Resource::Share, action);
+        for key in [
+            "backup_sn",
+            "known_addon_ids",
+            "unknown_addon_ids",
+            "wtf_role_ids",
+            "material_names",
+            "font_names",
+            "known_wa_ids",
+            "unknown_wa_ids",
+            "known_addon_update_ids",
+            "unknown_addon_update_ids",
+            "material_update_names",
+            "font_update_names",
+            "known_wa_update_ids",
+            "unknown_wa_update_ids",
+            "known_addon",
+            "unknown_addon",
+            "known_wa",
+            "unknown_wa",
+            "material",
+            "font",
+            "wtf",
+            "retail_ui_config",
+            "associated_acts",
+            "with_associate",
+        ] {
+            assert!(schema["properties"][key].is_object(), "{key}");
+        }
+        assert_eq!(
+            schema["properties"]["retail_ui_config"]["properties"]["edit_mode_selectors"]["maxItems"],
+            5
+        );
+    }
+    let update = schema(Resource::Share, Action::Update);
+    assert!(update["examples"][0]["backup_sn"].is_string());
+    assert!(update["examples"][0]["material_names"].is_array());
+}
