@@ -2287,6 +2287,226 @@ fn upstream_namespace_behavior_matches_six_products() -> LuaResult<()> {
 }
 
 #[test]
+fn final_upstream_namespaces_obey_profile_and_stub_contracts() -> LuaResult<()> {
+    use lychee_emulate::SourceFamily::{Forever, Mainline, WrathTitan};
+    for (channel, interface) in [
+        ("retail", 120107),
+        ("forever", 16001),
+        ("classic", 50504),
+        ("titan", 30403),
+        ("anniversary", 20505),
+        ("classic-era", 11508),
+    ] {
+        let profile = RuntimeProfile::from_channel_alias(
+            channel,
+            "",
+            0,
+            interface,
+            "enUS",
+            AlignmentLevel::InterfaceOnly,
+        )
+        .unwrap();
+        let family = profile.source_family;
+        let modern = family.is_mainline_family();
+        let mut env = WowLuaEnv::new(SimState::new(
+            profile,
+            Arc::new(Files::default()),
+            Arc::new(NullDataProvider),
+            Rc::new(FallbackTextMeasurer),
+            Arc::new(FallbackIntlProvider),
+        )?)?;
+        {
+            let mut sim = env.state.borrow_mut();
+            sim.bags.insert(0, vec![Some((127, 1))]);
+            let g = &mut sim.gameplay;
+            g.auction_replicate_items.push(Default::default());
+            g.character_create_background_model = 32;
+            g.chromie_campaigns.push(Default::default());
+            g.chromie_campaigns[0].id = 19;
+            g.chromie_time_eligible = true;
+            g.contribution_collectors=serde_json::from_value(serde_json::json!({
+                "collectors":[],"contributions":{},"active_contributions":[17],"last_contribution_request":null
+            })).unwrap();
+            g.heirlooms.push(Default::default());
+            g.heirlooms[0].item_id = 127;
+            g.invasions.insert(3, 177);
+            g.islands_queue.weekly_quest_id = Some(321);
+            g.loot_rolls.insert(17, 35.);
+            g.item_set_catalog.sets.push(Default::default());
+            g.item_set_catalog.sets[0].set_id = 39;
+            g.new_bag_items.insert((0, 1), 127);
+            g.profession_spec_inputs.tab_states.insert(8, 3);
+            g.completed_encounters.push(Default::default());
+            g.completed_encounters[0].map_id = 2;
+            g.completed_encounters[0].completed_encounter_ids.push(19);
+            g.show_trade_warning = true;
+            g.soulbind_view = serde_json::from_value(serde_json::json!({"activeId":31})).unwrap();
+            g.shared_character_services.has_free_promotional_upgrade = true;
+        }
+        env.exec("C_FriendList.AddFriend('Lea')")?;
+        for (ns, method, present, probe) in [
+            (
+                "C_AuctionHouse",
+                "GetNumReplicateItems",
+                true,
+                "assert(f()==1)",
+            ),
+            (
+                "C_BehavioralMessaging",
+                "SendNotificationReceipt",
+                modern,
+                "f(8,2,3)",
+            ),
+            (
+                "C_CharacterCreation",
+                "GetCreateBackgroundModel",
+                modern,
+                "assert(f()==32)",
+            ),
+            (
+                "C_ChromieTime",
+                "GetChromieTimeExpansionOption",
+                modern,
+                "C_ChromieTime.SelectChromieTimeOption(19); assert(f(19).alreadyOn)",
+            ),
+            (
+                "C_ContributionCollector",
+                "GetActive",
+                modern,
+                "assert(f()==17)",
+            ),
+            (
+                "C_CreatureInfo",
+                "GetCreatureTypeInfo",
+                true,
+                "assert(f(7).name=='Humanoid')",
+            ),
+            (
+                "C_Heirloom",
+                "IsItemHeirloom",
+                true,
+                "assert(f(127) and not f(1))",
+            ),
+            (
+                "C_InvasionInfo",
+                "GetInvasionForUiMapID",
+                modern,
+                "assert(f(3)==177 and f(0)==nil)",
+            ),
+            (
+                "C_IslandsQueue",
+                "GetIslandsWeeklyQuestID",
+                modern,
+                "assert(f()==321)",
+            ),
+            ("C_ItemUpgrade", "ClearItemUpgrade", true, "f()"),
+            (
+                "C_Loot",
+                "GetLootRollDuration",
+                modern,
+                "assert(f(17)==35 and f(1)==nil)",
+            ),
+            (
+                "C_LootJournal",
+                "GetItemSets",
+                modern,
+                "assert(f()[1].setID==39)",
+            ),
+            (
+                "C_NewItems",
+                "IsNewItem",
+                true,
+                "assert(f(0,1)); C_NewItems.RemoveNewItem(0,1); assert(not f(0,1))",
+            ),
+            (
+                "C_ProfSpecs",
+                "GetStateForTab",
+                modern,
+                "assert(f(8,1)==3 and f(9,1)==0)",
+            ),
+            (
+                "C_RaidLocks",
+                "IsEncounterComplete",
+                modern,
+                "assert(f(2,19) and not f(2,20))",
+            ),
+            (
+                "C_SecureTransfer",
+                "ShouldShowTradeOfferWarning",
+                modern,
+                "assert(f()==true)",
+            ),
+            (
+                "C_SharedCharacterServices",
+                "HasFreePromotionalUpgrade",
+                family == Mainline,
+                "assert(f())",
+            ),
+            (
+                "C_Social",
+                "GetFriendInfo",
+                true,
+                "assert(f(1).name=='Lea' and f(0)==nil)",
+            ),
+            (
+                "C_Soulbinds",
+                "GetActiveSoulbindID",
+                true,
+                "assert(f()==31)",
+            ),
+            (
+                "C_Tutorial",
+                "HasSeenTutorial",
+                true,
+                "C_Tutorial.AcknowledgeTutorial(12); assert(f(12))",
+            ),
+            (
+                "C_VideoOptions",
+                "GetCurrentGameWindowSize",
+                modern,
+                "assert(f().x==1920); C_VideoOptions.SetGameWindowSize(800,600); assert(f().y==600)",
+            ),
+        ] {
+            if !present {
+                env.exec(&format!("assert({ns}==nil)"))
+                    .unwrap_or_else(|e| panic!("{channel} {ns}: {e}"));
+                continue;
+            }
+            let path = format!("{ns}.{method}");
+            env.exec(&format!(
+                "stageFourProbe={path}; local f=stageFourProbe; {probe}"
+            ))
+            .unwrap_or_else(|e| panic!("{channel} {path}: {e}"));
+            let result = env.apply_stub(AdminAction::StubApi {
+                api: path.clone(),
+                returns: vec!["intercepted".into()],
+                sequence: vec![],
+                match_args: None,
+                provenance: DataProvenance::SyntheticSeed,
+            });
+            if ns == "C_SecureTransfer" {
+                assert!(result.is_err());
+                env.exec("assert(stageFourProbe()==true)")?;
+            } else {
+                result?;
+                env.exec("assert(stageFourProbe()=='intercepted')")?;
+                env.apply_stub(AdminAction::ClearApiStub { api: Some(path) })?;
+            }
+        }
+        assert_eq!(
+            env.state
+                .borrow()
+                .gameplay
+                .behavioral_messaging_receipts
+                .len(),
+            usize::from(modern)
+        );
+        env.exec(&format!("assert((C_ItemUpgrade.CanUpgradeItem ~= nil)=={});assert((C_Tutorial.SendTutorialStartButtonTelem ~= nil)=={})",family!=WrathTitan,family==Forever))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn cached_upstream_methods_intercept_and_clear_independently() -> LuaResult<()> {
     let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
     env.exec("readWeather=C_Weather.GetCurrentWeather; checkBlueprint=C_HousingBlueprint.IsShareCodeValid")?;
@@ -2309,6 +2529,84 @@ fn cached_upstream_methods_intercept_and_clear_independently() -> LuaResult<()> 
     env.exec("assert(type(readWeather())=='table' and checkBlueprint('')=='override')")?;
     env.apply_stub(AdminAction::ClearApiStub { api: None })?;
     env.exec("assert(checkBlueprint('')==false)")
+}
+
+// Runtime union of the namespaces registered by Rust in Osso/wow-ui-sim@41075c91.
+#[test]
+fn pinned_rust_namespaces_have_callable_members_across_the_six_products() -> LuaResult<()> {
+    use lychee_lua_vm::{LuaApiMut, Val};
+    use std::collections::BTreeSet;
+    let pinned: BTreeSet<_> = include_str!("fixtures/upstream-rust-namespaces.txt")
+        .lines()
+        .collect();
+    assert_eq!(pinned.len(), 248);
+    let mut found = BTreeSet::new();
+    for (channel, interface) in [
+        ("retail", 120107),
+        ("forever", 16001),
+        ("classic", 50504),
+        ("titan", 30403),
+        ("anniversary", 20505),
+        ("classic-era", 11508),
+    ] {
+        let profile = RuntimeProfile::from_channel_alias(
+            channel,
+            "",
+            0,
+            interface,
+            "enUS",
+            AlignmentLevel::InterfaceOnly,
+        )
+        .unwrap();
+        let mut files = Files::default();
+        files.add(
+            "Blizzard_ParityFixture",
+            "Blizzard_ParityFixture.toc",
+            "probe.lua [LoadIntoEnvironment secure]",
+        );
+        files.add(
+            "Blizzard_ParityFixture",
+            "probe.lua",
+            r#"
+            assert(type(C_CombatLogSecure.GetEntryCount()) == 'number')
+            assert(type(C_StoreSecure.GetCurrentRealmCategory()) == 'number')
+            assert(type(C_SecureTransfer.ShouldShowTradeOfferWarning()) == 'boolean')
+        "#,
+        );
+        let mut env = WowLuaEnv::new(SimState::new(
+            profile,
+            Arc::new(files),
+            Arc::new(NullDataProvider),
+            Rc::new(FallbackTextMeasurer),
+            Arc::new(FallbackIntlProvider),
+        )?)?;
+        if channel == "retail" {
+            env.load_addon("Blizzard_ParityFixture")?;
+            assert!(env.state.borrow().lua_errors.is_empty());
+            found.extend(["C_CombatLogSecure", "C_StoreSecure", "C_SecureTransfer"]);
+        }
+        env.exec(
+            r#"function hasNativeNamespaceMember(ns)
+            local t=rawget(_G,ns)
+            if type(t)~="table" then return false end
+            for k,v in next,t do if type(v)=="function" then return true end end
+            return false
+        end"#,
+        )?;
+        for &ns in &pinned {
+            env.exec(&format!(
+                "nativeNamespacePresent=hasNativeNamespaceMember('{ns}')"
+            ))?;
+            if env.lua.state_mut().get_global_val("nativeNamespacePresent") == Val::Bool(true) {
+                found.insert(ns);
+            }
+        }
+    }
+    assert_eq!(
+        pinned.difference(&found).collect::<Vec<_>>(),
+        Vec::<&&str>::new()
+    );
+    Ok(())
 }
 
 #[test]

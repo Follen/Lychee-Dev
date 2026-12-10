@@ -24,7 +24,7 @@ pub(crate) mod guild_roster;
 pub(crate) mod honor;
 pub(crate) mod instance;
 pub(crate) mod inventory;
-mod languages;
+pub(crate) mod languages;
 mod locale_info;
 mod math;
 pub(crate) mod merchant;

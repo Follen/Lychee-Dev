@@ -772,7 +772,7 @@ fn api_stubs_server_event_flow_and_isolation() {
         )
         .unwrap();
 
-    // 1. Stub a non-existent C_* namespace method + fire matching server event.
+    // Override a native auction read and fire the matching server event.
     let receipt = session
         .apply_actions(&[
             AdminAction::StubApi {
@@ -857,15 +857,15 @@ fn api_stubs_server_event_flow_and_isolation() {
     assert_eq!(session.eval_addon_lua("type(A_Admin)").unwrap(), "nil");
     assert_eq!(session.eval_addon_lua("type(stubEntries)").unwrap(), "nil");
 
-    // Clear restores the native function and removes a namespace created solely for a stub.
+    // Clearing the override restores the native auction results.
     session
         .apply_actions(&[AdminAction::ClearApiStub {
             api: Some("C_AuctionHouse.GetBrowseResults".to_owned()),
         }])
         .unwrap();
     assert_eq!(
-        session.eval_addon_lua("type(C_AuctionHouse)").unwrap(),
-        "nil"
+        session.eval_addon_lua("return #C_AuctionHouse.GetBrowseResults()").unwrap(),
+        "0"
     );
     session
         .apply_actions(&[AdminAction::ClearApiStub { api: None }])
@@ -875,6 +875,14 @@ fn api_stubs_server_event_flow_and_isolation() {
         "nil"
     );
     assert_eq!(session.eval_addon_lua("C_MythicPlus.GetRunHistory == ORIGINAL_HISTORY").unwrap(), "true");
+
+    session.apply_actions(&[AdminAction::StubApi {
+        api: "C_FixtureOnly.Read".to_owned(), returns: vec![1.into()], sequence: vec![],
+        match_args: None, provenance: DataProvenance::SyntheticSeed,
+    }]).unwrap();
+    assert_eq!(session.eval_addon_lua("C_FixtureOnly.Read()").unwrap(), "1");
+    session.apply_actions(&[AdminAction::ClearApiStub {api:Some("C_FixtureOnly.Read".into())}]).unwrap();
+    assert_eq!(session.eval_addon_lua("type(C_FixtureOnly)").unwrap(), "nil");
 
     // 6. Invalid API path rejected cleanly.
     let bad = session.apply_actions(&[AdminAction::StubApi {

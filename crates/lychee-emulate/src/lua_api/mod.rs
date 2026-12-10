@@ -173,6 +173,12 @@ impl SimState {
             _ => 1429,
         };
         let catalog = source.api_catalog().unwrap_or_default();
+        let gameplay = crate::GameplayState {
+            video_options: crate::c_api::video_options::VideoOptions::for_family(
+                profile.source_family,
+            ),
+            ..Default::default()
+        };
         Ok(Self {
             boot_mode,
             catalog,
@@ -200,7 +206,7 @@ impl SimState {
             intl_provider,
             cache_policy: BytecodeCachePolicy::Disabled,
             chunks: Default::default(),
-            gameplay: Default::default(),
+            gameplay,
             started: false,
             boot_error: None,
             addons,

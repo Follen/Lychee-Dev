@@ -20,3 +20,17 @@ fn is_interacting_with_npc_of_type(state: &mut LuaState) -> LuaResult<u32> {
     state.push(lychee_lua_vm::Val::Bool(is_interacting));
     Ok(1)
 }
+pub(super) fn close(state: &mut LuaState, id: i32) -> LuaResult<()> {
+    let active = crate::lua_api::sim_mut(state)?
+        .gameplay
+        .active_player_interactions
+        .remove(&id);
+    if active {
+        crate::lua_api::frame::event(
+            state,
+            "PLAYER_INTERACTION_MANAGER_FRAME_HIDE",
+            &[lychee_lua_vm::Val::Num(f64::from(id))],
+        )?;
+    }
+    Ok(())
+}

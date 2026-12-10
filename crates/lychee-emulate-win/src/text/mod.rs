@@ -85,6 +85,7 @@ pub struct TextEngine {
     metrics_cache: RefCell<HashMap<TextCacheKey, TextMetrics>>,
     raster_cache: RefCell<HashMap<TextCacheKey, Arc<GlyphAtlas>>>,
     scratch: RefCell<Option<ScratchSurface>>,
+    fallback: Option<IDWriteFontFallback>,
     crisp_params: IDWriteRenderingParams,
     loader: IDWriteInMemoryFontFileLoader,
     factory: IDWriteFactory5,
@@ -97,6 +98,8 @@ pub struct TextMetrics {
     pub advance: f32,
     pub width: f32,
     pub height: f32,
+    pub ink_top: f32,
+    pub ink_bottom: f32,
     pub lines: u32,
     pub baseline: f32,
 }
@@ -159,13 +162,13 @@ impl TextEngine {
             factory.RegisterFontFileLoader(&loader)?;
             let crisp_params = factory
                 .CreateCustomRenderingParams(
-                    1.8,
+                    1.0,
                     0.0,
                     0.0,
                     0.0,
                     DWRITE_PIXEL_GEOMETRY_FLAT,
                     DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
-                    DWRITE_GRID_FIT_MODE_ENABLED,
+                    DWRITE_GRID_FIT_MODE_DISABLED,
                 )?
                 .cast()?;
             Ok(Self {
@@ -173,6 +176,7 @@ impl TextEngine {
                 metrics_cache: RefCell::new(HashMap::new()),
                 raster_cache: RefCell::new(HashMap::new()),
                 scratch: RefCell::new(None),
+                fallback: None,
                 crisp_params,
                 loader,
                 factory,
@@ -182,7 +186,7 @@ impl TextEngine {
             })
         }
     }
-    pub fn load_font(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
+    fn font_collection(&self, bytes: &[u8]) -> Result<(Vec<u16>, IDWriteFontCollection1)> {
         let size = bytes
             .len()
             .try_into()
@@ -203,11 +207,38 @@ impl TextEngine {
             let names = collection.GetFontFamily(0)?.GetFamilyNames()?;
             let mut family = vec![0; names.GetStringLength(0)? as usize + 1];
             names.GetString(0, &mut family)?;
-            self.fonts.insert(key.to_owned(), (family, collection));
-            self.metrics_cache.borrow_mut().clear();
-            self.raster_cache.borrow_mut().clear();
-            Ok(())
+            Ok((family, collection))
         }
+    }
+    pub fn load_font(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
+        let font = self.font_collection(bytes)?;
+        self.fonts.insert(key.to_owned(), font);
+        self.metrics_cache.get_mut().clear();
+        self.raster_cache.get_mut().clear();
+        Ok(())
+    }
+    pub fn set_fallback_font(&mut self, bytes: &[u8]) -> Result<()> {
+        let (family, collection) = self.font_collection(bytes)?;
+        unsafe {
+            let builder = self.factory.CreateFontFallbackBuilder()?;
+            let base: IDWriteFontCollection = collection.cast()?;
+            builder.AddMapping(
+                &[DWRITE_UNICODE_RANGE {
+                    first: 0,
+                    last: 0x10ffff,
+                }],
+                &[family.as_ptr()],
+                &base,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                1.,
+            )?;
+            builder.AddMappings(&self.factory.GetSystemFontFallback()?)?;
+            self.fallback = Some(builder.CreateFontFallback()?);
+        }
+        self.metrics_cache.get_mut().clear();
+        self.raster_cache.get_mut().clear();
+        Ok(())
     }
     fn layout(&self, run: &TextDrawRun) -> Result<(IDWriteTextLayout, TextMetrics)> {
         let (family, collection) = self
@@ -234,6 +265,11 @@ impl TextEngine {
                 run.size,
                 w!("zh-CN"),
             )?;
+            if let Some(fallback) = &self.fallback {
+                format
+                    .cast::<IDWriteTextFormat1>()?
+                    .SetFontFallback(fallback)?;
+            }
             let wrapping = if run.word_wrap {
                 DWRITE_WORD_WRAPPING_WRAP
             } else {
@@ -283,12 +319,17 @@ impl TextEngine {
                 // FontString spacing separates baselines. The last line has no following gap.
                 m.height -= run.line_spacing;
             }
+            let box_height = m.height.max(1.);
+            layout.SetMaxHeight(box_height)?;
+            let over = layout.GetOverhangMetrics()?;
             Ok((
                 layout,
                 TextMetrics {
                     advance: m.widthIncludingTrailingWhitespace,
                     width: m.width,
                     height: m.height,
+                    ink_top: -over.top,
+                    ink_bottom: box_height + over.bottom,
                     lines: m.lineCount,
                     baseline,
                 },
@@ -333,8 +374,6 @@ impl TextEngine {
             FontOutline::ThickOutline => 2,
         };
         unsafe {
-            // Tighten the layout box so overhangs are relative to the actual ink.
-            layout.SetMaxHeight(m.height.max(1.))?;
             let over = layout.GetOverhangMetrics()?;
             let pad = radius as f32 + 1.;
             // Overhangs are signed distances from the layout box, including alignment.
@@ -491,6 +530,7 @@ impl TextEngine {
 }
 impl Drop for TextEngine {
     fn drop(&mut self) {
+        self.fallback = None;
         self.fonts.clear();
         unsafe {
             let _ = self.factory.UnregisterFontFileLoader(&self.loader);
@@ -544,6 +584,10 @@ impl DirectWriteTextMeasurer {
 
     pub fn load_font_bytes(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
         self.engine.load_font(key, bytes)
+    }
+
+    pub fn set_fallback_font(&mut self, bytes: &[u8]) -> Result<()> {
+        self.engine.set_fallback_font(bytes)
     }
 
     pub fn has_font(&self, key: &str) -> bool {

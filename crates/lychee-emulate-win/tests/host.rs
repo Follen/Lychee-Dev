@@ -104,6 +104,57 @@ fn painted_lines(atlas: &lychee_emulate_win::text::GlyphAtlas) -> Vec<(i32, i32)
 }
 
 #[test]
+fn cjk_fallback_matches_the_selected_face_across_both_glyphs() {
+    let mut engine = TextEngine::new().unwrap();
+    let fonts = PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("Fonts");
+    let Ok(chinese) = fs::read(fonts.join("msyh.ttc")) else {
+        return;
+    };
+    let addon_font = std::env::var_os("LYCHEEDEV_WOW_ROOT")
+        .map(PathBuf::from)
+        .and_then(|root| {
+            fs::read(root.join("_retail_/Interface/AddOns/EllesmereUI/media/fonts/Expressway.TTF"))
+                .ok()
+        });
+    let latin = addon_font.unwrap_or_else(|| fs::read(fonts.join("arial.ttf")).unwrap());
+    engine.load_font("ui", &latin).unwrap();
+    engine.load_font("chinese", &chinese).unwrap();
+    engine.set_fallback_font(&chinese).unwrap();
+    let r = run("常规");
+    let fallback = engine.rasterize(&r).unwrap();
+    let direct = engine
+        .rasterize(&TextDrawRun {
+            font_key: "chinese".into(),
+            ..r.clone()
+        })
+        .unwrap();
+    let ink = |a: &lychee_emulate_win::text::GlyphAtlas| {
+        a.coverage
+            .chunks_exact(a.size[0] as usize)
+            .filter(|row| row.iter().any(|&x| x != 0))
+            .map(<[u8]>::to_vec)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ink(&fallback), ink(&direct));
+    let split =
+        (engine.measure_text(&r).unwrap().advance / 2. - fallback.offset[0]).round() as usize;
+    let bounds = [0..split, split..fallback.size[0] as usize].map(|cols| {
+        let mut rows = fallback
+            .coverage
+            .chunks_exact(fallback.size[0] as usize)
+            .enumerate()
+            .filter(|(_, row)| row[cols.clone()].iter().any(|&p| p > 32))
+            .map(|(i, _)| i);
+        let first = rows.next().unwrap();
+        (first, rows.next_back().unwrap_or(first))
+    });
+    assert!(
+        bounds[0].0.abs_diff(bounds[1].0) <= 1 && bounds[0].1.abs_diff(bounds[1].1) <= 1,
+        "{bounds:?}"
+    );
+}
+
+#[test]
 fn multiline_alignment_and_spacing_move_the_rasterized_lines() {
     use lychee_emulate::widget::TextJustify::{Center, Left, Right};
     let mut engine = TextEngine::new().unwrap();
@@ -179,17 +230,26 @@ fn warp_preserves_directwrite_coverage_per_pixel() {
     let atlas = engine.rasterize(&r).unwrap();
     let x = (r.origin[0] + atlas.offset[0]).round() as usize;
     let y = (r.origin[1] + atlas.offset[1]).round() as usize;
-    gpu.render(&FrameScene {
-        text: vec![r],
-        ..Default::default()
-    })
-    .unwrap();
-    let output = gpu.readback_rgba8().unwrap();
     let width = atlas.size[0] as usize;
     assert!(atlas.coverage.iter().any(|v| (64..=192).contains(v)));
-    for (i, &alpha) in atlas.coverage.iter().enumerate() {
-        let actual = output[4 * ((y + i / width) * 128 + x + i % width) + 3];
-        assert_eq!(actual, alpha, "coverage at atlas pixel {i}");
+    for white in [true, false] {
+        let tint = if white { 1. } else { 0. };
+        r.color = [tint, tint, tint, 1.];
+        gpu.render(&FrameScene {
+            text: vec![r.clone()],
+            clear: [0.; 4],
+            ..Default::default()
+        })
+        .unwrap();
+        let output = gpu.readback_rgba8().unwrap();
+        for (i, &coverage) in atlas.coverage.iter().enumerate() {
+            let offset = 4 * ((y + i / width) * 128 + x + i % width);
+            if white {
+                assert!(output[offset].abs_diff(coverage) <= 1, "sRGB at {i}");
+            } else {
+                assert_eq!(output[offset + 3], coverage, "black alpha at {i}");
+            }
+        }
     }
 }
 

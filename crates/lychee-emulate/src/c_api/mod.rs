@@ -164,6 +164,28 @@ mod world_loot;
 mod wow_token;
 mod zone_ability;
 
+mod auction_house;
+mod behavioral_messaging;
+mod character_creation;
+mod chromie_time;
+mod contribution_collector;
+mod creature_info;
+mod heirloom;
+mod invasion_info;
+mod islands_queue;
+mod item_upgrade;
+mod loot;
+mod loot_journal;
+mod new_items;
+mod prof_specs;
+mod raid_locks;
+mod secure_transfer;
+mod shared_character_services;
+mod social_friends;
+mod soulbinds;
+mod tutorial;
+pub(crate) mod video_options;
+
 pub(crate) fn set_table_array(
     state: &mut LuaState,
     table: lychee_lua_vm::Val,
@@ -190,6 +212,18 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
     crate::lua_api::stub_api::install(lua)?;
     let state = lua.state_mut();
     if profile.source_family.is_mainline_family() {
+        behavioral_messaging::install(state)?;
+        chromie_time::install(state)?;
+        loot::install(state)?;
+        loot_journal::install(state)?;
+        raid_locks::install(state)?;
+        invasion_info::install(state)?;
+        islands_queue::install(state)?;
+        contribution_collector::install(state)?;
+        character_creation::install(state)?;
+        video_options::install(state)?;
+        secure_transfer::install(state)?;
+        prof_specs::install(state)?;
         allied_races::install(state)?;
         anima_diversion::install(state)?;
         ardenweald_gardening::install(state)?;
@@ -224,6 +258,17 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
         spectating_ui::install(state)?;
         spell_diminish::install(state)?;
         warband_scene::install(state)?;
+    }
+    soulbinds::install(state)?;
+    social_friends::install(state)?;
+    tutorial::install(state)?;
+    auction_house::install(state)?;
+    new_items::install(state)?;
+    creature_info::install(state)?;
+    heirloom::install(state)?;
+    item_upgrade::install(state)?;
+    if profile.source_family == crate::SourceFamily::Mainline {
+        shared_character_services::install(state)?;
     }
     account_store::install(state)?;
     guild::install(state)?;

@@ -141,7 +141,7 @@ pub fn align_text_runs_with_renderer(
             dst_idx += 1;
             if let Ok(m) = renderer.measure_text(run) {
                 let y = if t.justify_v.eq_ignore_ascii_case("MIDDLE") {
-                    t.rect.y + (t.rect.height - m.height) * 0.5
+                    t.rect.y + (t.rect.height - (m.ink_top + m.ink_bottom)) * 0.5
                 } else if t.justify_v.eq_ignore_ascii_case("BOTTOM") {
                     t.rect.y + (t.rect.height - m.height)
                 } else {
@@ -415,6 +415,61 @@ mod tests {
     use lychee_emulate::{
         FontOutlineMode, FrameScene, SceneInlineIcon, TextDrawRun, UiBlendMode, UiRect,
     };
+
+    #[test]
+    fn middle_centers_painted_button_labels() {
+        use crate::render::D3D11UiRenderer;
+        let mut gpu = D3D11UiRenderer::new_warp([160, 64]).unwrap();
+        let font_dir = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("Fonts");
+        let Ok(font) = std::fs::read(font_dir.join("msyh.ttc")) else {
+            return;
+        };
+        gpu.load_font("cn", &font).unwrap();
+        let rect = UiRect::new(8., 10., 144., 40.);
+        for label in ["解锁全部插件", "关闭", "确定"] {
+            let mut src = FrameScene::empty(1, 1, 160, 64, 1.);
+            src.strata_batches[0].text_runs.push(TextDrawRun {
+                color_spans: vec![],
+                before_run: 0,
+                frame_id: 1,
+                rect,
+                scissor_rect: [0, 0, 160, 64],
+                text: label.into(),
+                font_key: "cn".into(),
+                font_height: 18.,
+                line_spacing: 0.,
+                color: [1.; 4],
+                shadow_offset: [0.; 2],
+                shadow_color: [0.; 4],
+                outline: FontOutlineMode::None,
+                monochrome: false,
+                justify_h: "CENTER".into(),
+                justify_v: "MIDDLE".into(),
+                word_wrap: false,
+                inline_icons: vec![],
+            });
+            let mut scene = to_render_scene(&src);
+            scene.clear = [0.; 4];
+            align_text_runs_with_renderer(&src, &mut scene, &gpu);
+            gpu.render(&scene).unwrap();
+            let pixels = gpu.readback_rgba8().unwrap();
+            let mut painted = pixels
+                .as_chunks::<{ 160 * 4 }>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.as_chunks::<4>().0.iter().any(|px| px[0] > 32))
+                .map(|(y, _)| y);
+            let top = painted.next().unwrap();
+            let bottom = painted.next_back().unwrap_or(top);
+            let top_pad = top as i32 - 10;
+            let bottom_pad = 49 - bottom as i32;
+            assert!(
+                top_pad.abs_diff(bottom_pad) <= 1,
+                "{label}: ink {top}..{bottom}, padding {top_pad}/{bottom_pad}"
+            );
+        }
+    }
 
     #[test]
     fn interleaves_text_and_icons_with_quads_across_strata() {

@@ -91,7 +91,9 @@ float4 sample_base(Pixel p) {
     if (resources & GLYPH_COVERAGE) {
         float2 size = float2(width, height);
         int2 pixel = clamp(floor(uv * size), round(p.uv_rect.xy * size), round(p.uv_rect.zw * size) - 1);
-        return float4(1, 1, 1, base_texture.Load(int3(pixel, 0)).r);
+        float c = base_texture.Load(int3(pixel, 0)).r;
+        float alpha = lerp(c, decode_srgb(c.xxx).r, dot(p.tint.rgb, REC709));
+        return float4(1, 1, 1, alpha);
     }
     // Compute derivatives before wrapping so tile seams do not select a coarser mip.
     float2 texels = span * float2(width, height);

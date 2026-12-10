@@ -22,20 +22,24 @@ fn auto_loot(s: &mut LuaState) -> LuaResult<u32> {
             else {
                 continue;
             };
-            let Some((bag, empty)) = host
+            let Some((bag, index, empty)) = host
                 .bags
                 .iter_mut()
                 .filter(|(id, _)| (0..=4).contains(*id))
                 .find_map(|(id, slots)| {
                     slots
                         .iter_mut()
-                        .find(|place| place.is_none())
-                        .map(|place| (*id, place))
+                        .enumerate()
+                        .find(|(_, place)| place.is_none())
+                        .map(|(index, place)| (*id, index, place))
                 })
             else {
                 break;
             };
             *empty = Some(item);
+            host.gameplay
+                .new_bag_items
+                .insert((bag, index as i32 + 1), item.0);
             host.gameplay.pending_loot.as_mut().unwrap()[slot] = None;
             bag
         };

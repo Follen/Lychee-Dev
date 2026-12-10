@@ -1859,12 +1859,17 @@ fn session_text_measurer(
     explicit: Option<&Path>,
     addon_roots: BTreeMap<String, PathBuf>,
 ) -> Result<Rc<dyn lychee_emulate::TextMeasurer>> {
-    let engine = lychee_emulate_win::DirectWriteTextMeasurer::new().map_err(|e| {
+    let mut engine = lychee_emulate_win::DirectWriteTextMeasurer::new().map_err(|e| {
         CliError::new(
             ExitCode::CapabilityOrEnv,
             format!("DirectWrite initialization failed: {e}"),
         )
     })?;
+    if let Some(bytes) = fallback_font_bytes(channel) {
+        engine
+            .set_fallback_font(&bytes)
+            .map_err(fallback_font_error)?;
+    }
     // The session port shares this handle across reloads on its owner thread.
     let fonts = Rc::new(SessionFonts {
         channel,
@@ -2565,6 +2570,90 @@ fn known_casc_font_fdid(lower_filename: &str) -> Option<u32> {
     target_arch = "x86_64",
     target_env = "msvc"
 ))]
+fn client_font_bytes(channel: lychee_core::ChannelId, basenames: &[&str]) -> Option<Vec<u8>> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut game_roots = Vec::new();
+    if let Some(discovered) = crate::cache::discover_wow_root() {
+        game_roots.push(discovered);
+    }
+    for root in detected_game_roots(&cwd).unwrap_or_default() {
+        if !game_roots.contains(&root) {
+            game_roots.push(root);
+        }
+    }
+    let flavor_dir_name = wow_flavor_folder(channel);
+    for root in &game_roots {
+        for dir in [root.join(flavor_dir_name).join("Fonts"), root.join("Fonts")] {
+            for name in basenames {
+                if let Some(path) = find_file_case_insensitive(&dir, name)
+                    && let Ok(bytes) = fs::read(path)
+                {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    let channel_spec = resolve_channel(channel.as_str()).ok()?;
+    for name in basenames {
+        let Some(fdid) = known_casc_font_fdid(&name.to_ascii_lowercase()) else {
+            continue;
+        };
+        for root in &game_roots {
+            if let Ok(local) = lychee_data::casc::Local::open(root, channel_spec.cdn)
+                && let Ok(build_cfg) = local.build_config()
+                && let Ok(bytes) = crate::run(async move {
+                    let data = lychee_data::casc::Data::open(
+                        local,
+                        &build_cfg,
+                        lychee_data::tact::Keyset::default(),
+                        512 << 20,
+                    )
+                    .await?;
+                    Ok(data
+                        .file(fdid, lychee_data::casc::FileSelection::default())
+                        .await?)
+                })
+                && !bytes.is_empty()
+            {
+                return Some(bytes.to_vec());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+fn fallback_font_bytes(channel: lychee_core::ChannelId) -> Option<Vec<u8>> {
+    client_font_bytes(channel, &["ARHei.ttf", "ARKai_T.ttf"]).or_else(|| {
+        let windows = std::env::var_os("WINDIR")?;
+        fs::read(PathBuf::from(windows).join("Fonts/msyh.ttc")).ok()
+    })
+}
+
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+fn fallback_font_error(error: impl std::fmt::Display) -> CliError {
+    CliError::new(
+        ExitCode::CapabilityOrEnv,
+        format!("DirectWrite fallback font: {error}"),
+    )
+}
+
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn resolve_font_bytes_for_key(
     font_key: &str,
     channel: lychee_core::ChannelId,
@@ -2614,65 +2703,9 @@ fn resolve_font_bytes_for_key(
         .filter(|s| !s.is_empty())
         .unwrap_or("FRIZQT__.TTF");
 
-    // 2. Local WoW client `<wow_root>/<flavor>/Fonts/<basename>` override (identical to Wow.exe priority)
-    //    and 3. local WoW CASC archive fallback (`fonts/<basename>`).
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut game_roots = Vec::new();
-    if let Some(discovered) = crate::cache::discover_wow_root() {
-        game_roots.push(discovered);
-    }
-    for root in detected_game_roots(&cwd).unwrap_or_default() {
-        if !game_roots.contains(&root) {
-            game_roots.push(root);
-        }
-    }
-    let flavor_dir_name = wow_flavor_folder(channel);
-    for root in &game_roots {
-        let fonts_dir = root.join(flavor_dir_name).join("Fonts");
-        if fonts_dir.is_dir()
-            && let Some(found) = find_file_case_insensitive(&fonts_dir, basename)
-            && let Ok(bytes) = fs::read(&found)
-        {
-            let hash = blake3::hash(&bytes).to_hex().to_string();
-            return Ok((bytes, hash));
-        }
-        // Also check direct root/Fonts in case root already points at `_retail_`.
-        let direct_fonts = root.join("Fonts");
-        if direct_fonts.is_dir()
-            && let Some(found) = find_file_case_insensitive(&direct_fonts, basename)
-            && let Ok(bytes) = fs::read(&found)
-        {
-            let hash = blake3::hash(&bytes).to_hex().to_string();
-            return Ok((bytes, hash));
-        }
-    }
-
-    // 3. Try local WoW CASC archive if product maps to an installed flavor.
-    if let Ok(channel_spec) = resolve_channel(channel.as_str())
-        && let Some(fdid) = known_casc_font_fdid(&basename.to_ascii_lowercase())
-    {
-        for root in &game_roots {
-            if let Ok(local) = lychee_data::casc::Local::open(root, channel_spec.cdn)
-                && let Ok(build_cfg) = local.build_config()
-                && let Ok(bytes) = crate::run(async move {
-                    let data = lychee_data::casc::Data::open(
-                        local,
-                        &build_cfg,
-                        lychee_data::tact::Keyset::default(),
-                        512 << 20,
-                    )
-                    .await?;
-                    Ok(data
-                        .file(fdid, lychee_data::casc::FileSelection::default())
-                        .await?)
-                })
-                && !bytes.is_empty()
-            {
-                let vec = bytes.to_vec();
-                let hash = blake3::hash(&vec).to_hex().to_string();
-                return Ok((vec, hash));
-            }
-        }
+    if let Some(bytes) = client_font_bytes(channel, &[basename]) {
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        return Ok((bytes, hash));
     }
 
     // 4. Fallback to Windows system fonts when no local WoW client is configured/present.
@@ -2746,6 +2779,12 @@ fn render_scene_and_write_atomic(
     // using real WoW client `<flavor>/Fonts/` or CASC TTF first, then system fallback.
     let mut loaded_keys = std::collections::BTreeSet::new();
     let mut font_hasher = blake3::Hasher::new();
+    if let Some(bytes) = fallback_font_bytes(status.profile.channel) {
+        renderer
+            .set_fallback_font(&bytes)
+            .map_err(fallback_font_error)?;
+        font_hasher.update(blake3::hash(&bytes).as_bytes());
+    }
     for tr in &win_scene.text {
         if loaded_keys.insert(tr.font_key.clone()) {
             let (font_bytes, single_hash) = resolve_font_bytes_for_key(
@@ -3506,6 +3545,12 @@ fn serve_headed_host(
     let Ok(mut wb) = Workbench::new(&title, [w, h], 0, gpu_adapter, true) else {
         return ExitCode::CapabilityOrEnv;
     };
+    if let Some(bytes) = fallback_font_bytes(session.channel())
+        && let Err(e) = wb.renderer_mut().set_fallback_font(&bytes)
+    {
+        eprintln!("{}", fallback_font_error(e).message);
+        return ExitCode::CapabilityOrEnv;
+    }
     let initial_canvas = wb.canvas_size();
     if initial_canvas[0] > 0 && initial_canvas[1] > 0 {
         session.set_viewport(initial_canvas[0], initial_canvas[1]);

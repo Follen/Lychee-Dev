@@ -230,11 +230,17 @@ impl D3D11UiRenderer {
         }
         Ok(())
     }
-    pub fn load_font(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
+    fn text_engine(&mut self) -> Result<&mut TextEngine> {
         if self.text.is_none() {
             self.text = Some(TextEngine::new()?);
         }
-        self.text.as_mut().ok_or(E_POINTER)?.load_font(key, bytes)
+        self.text.as_mut().ok_or_else(|| E_POINTER.into())
+    }
+    pub fn set_fallback_font(&mut self, bytes: &[u8]) -> Result<()> {
+        self.text_engine()?.set_fallback_font(bytes)
+    }
+    pub fn load_font(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.text_engine()?.load_font(key, bytes)
     }
     pub fn measure_text(&self, run: &TextDrawRun) -> Result<crate::text::TextMetrics> {
         self.text
