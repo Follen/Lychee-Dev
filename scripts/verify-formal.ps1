@@ -53,6 +53,56 @@ try {
         Write-Host "`n=== Running Negative Mutation Proofs (each must report its expected violation) ==="
         $mutations = @(
             @{
+                Name = "BlackboxIconLifecycle"
+                Desc = "send an external URL in the module form"
+                Find = 'submittedLogo'' = FormLogo'
+                Repl = 'submittedLogo'' = "external"'
+                Expect = "ExternalIconNeverSubmitted"
+            },
+            @{
+                Name = "BlackboxIconLifecycle"
+                Desc = "accept both a local file and a URL"
+                Find = 'ValidInput == source # "both"'
+                Repl = 'ValidInput == TRUE'
+                Expect = "AmbiguousInputRejectedLocally"
+            },
+            @{
+                Name = "BlackboxIconLifecycle"
+                Desc = "continue submission after a failed image PUT"
+                Find = 'THEN phase = "recorded" ELSE phase'
+                Repl = 'THEN phase \in {"recorded", "failed"} ELSE phase'
+                Expect = "FailedImageUploadBlocksSubmit"
+            },
+            @{
+                Name = "BlackboxIconLifecycle"
+                Desc = "repeat the COS upload before recording its URL"
+                Find = 'phase = "claimed" /\ source = "local"'
+                Repl = 'phase \in {"claimed", "uploaded"} /\ source = "local"'
+                Expect = "NoDuplicateUploadOrSubmit"
+            },
+            @{
+                Name = "BlackboxIconLifecycle"
+                Desc = "verify unchanged fields without local icon evidence"
+                Find = 'THEN LocalMatch ELSE remoteLogo'
+                Repl = 'THEN TRUE ELSE remoteLogo'
+                Expect = "LocalIconVerifyRequiresUploadedMatch"
+            },
+            @{
+                Name = "BlackboxIconLifecycle"
+                Desc = "claim an update with an external inherited logo"
+                Find = 'claimed'' = UsableOriginal'
+                Repl = 'claimed'' = TRUE'
+                Expect = "PoisonedLegacyModuleNeverClaimedWithoutIcon"
+            },
+            @{
+                Name = "BlackboxIconLifecycle"
+                Desc = "reopen a rejected operation"
+                Find = 'Next == Validate'
+                Repl = 'Next == (phase = "rejected" /\ Stop("input")) \/ Validate'
+                Expect = "RejectionIsTerminal"
+                ExpectedExit = 13
+            },
+            @{
                 Name = "LiveV2Protocol"
                 Desc = "allow retrying an uncertain intent (replay bug)"
                 Find = "NoInFlightOp ==`n    \A x \in Ops : intentState[x] \notin {`"waiting`", `"sending`", `"submitted`", `"uncertain`"}"

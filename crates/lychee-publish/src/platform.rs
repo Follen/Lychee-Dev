@@ -224,6 +224,8 @@ pub struct Operation {
     pub(crate) receipt_conflict: Option<ReceiptConflict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) newbee_file: Option<crate::platforms::newbee::PluginFileEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) blackbox_logo: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -687,6 +689,11 @@ impl Submission<'_> {
     ) -> Result<(), PublishError> {
         self.journal
             .remember_backup_rename_failure(&self.operation.op_id, groups_hash)
+    }
+
+    pub(crate) fn remember_blackbox_logo(&self, url: &str) -> Result<(), PublishError> {
+        self.journal
+            .remember_blackbox_logo(&self.operation.op_id, url)
     }
 
     pub(crate) fn remember_receipt_conflict(

@@ -54,13 +54,13 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
         let mut operation = plan.operation;
         // Only an operation written to the journal is persisted.
         operation.state = State::Persisted;
-        let id = &operation.op_id;
+        let id = &request.op_id;
         let is_new = self.journal.operation(id)?.is_none();
         if is_new {
             self.platform.preflight(request)?;
             self.journal.persist(&operation)?;
         }
-        self.require_original_input(&operation)?;
+        self.bind_original_input(&mut operation)?;
         let Some(lease) = self.journal.try_lease(id)? else {
             return self.original(id).map(Run::Execute);
         };
@@ -421,6 +421,7 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
             backup_rename_unconfirmed: None,
             receipt_conflict: None,
             newbee_file: None,
+            blackbox_logo: None,
         };
         Ok((
             Plan {
@@ -432,14 +433,14 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
         ))
     }
 
-    fn require_original_input(&self, expected: &Operation) -> Result<(), PublishError> {
-        let mut original = self
+    fn bind_original_input(&self, expected: &mut Operation) -> Result<(), PublishError> {
+        let original = self
             .journal
             .operation(&expected.op_id)?
             .ok_or_else(invalid_record)?;
         // The request and artifact hashes bind the input even when a newer adapter
         // collects additional readback fields for new operations.
-        original.evidence.clone_from(&expected.evidence);
+        expected.evidence.clone_from(&original.evidence);
         if original != *expected {
             return Err(PublishError::Selection(
                 "operation ID is bound to different original input".into(),
@@ -479,6 +480,14 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
         } else {
             None
         };
+        if operation.platform == PlatformId::Blackbox
+            && matches!(
+                operation.target.resource,
+                crate::Resource::Plugin | crate::Resource::Project
+            )
+        {
+            operation.blackbox_logo = self.journal.read(id, "blackbox-logo")?;
+        }
         operation.state = match settled {
             Some(Readback::Verified(verified))
                 if submitted && receipt.as_ref() == Some(&verified) =>

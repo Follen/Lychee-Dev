@@ -601,17 +601,22 @@ const VARIANTS: &[Variant] = &[
         resource: Resource::Plugin,
         actions: &[Action::Create],
         artifact: "ZIP archive or metadata.packageUrl",
-        description: "Submit a new plugin. Modified plugins require HTTPS proofUrls.",
+        description: "Submit a new plugin with either iconFile or a Heybox-hosted iconUrl. Modified plugins require 1 to 10 authorization images across proofFiles and proofUrls.",
         schema: || {
-            json!({"type":"object","required":["mode","pluginName","pluginSummary","iconUrl","type","versionName","categoryIds","gameVersionIds"],
+            json!({"type":"object","required":["mode","pluginName","pluginSummary","type","versionName","categoryIds","gameVersionIds"],
             "properties":{"mode":{"enum":["ORIGINAL","MODIFIED"]},"pluginName":{"type":"string","maxLength":24},"pluginSummary":{"type":"string","maxLength":80},
-            "iconUrl":{"type":"string","format":"uri"},"packageUrl":{"type":"string","format":"uri"},"type":{"type":"integer","minimum":1,"maximum":3},
+            "iconFile":blackbox_local_image_schema(),"iconUrl":blackbox_image_url_schema(),"packageUrl":{"type":"string","format":"uri"},"type":{"type":"integer","minimum":1,"maximum":3},
             "versionName":{"type":"string","pattern":NON_BLANK},"categoryIds":{"type":"array","minItems":1},"gameVersionIds":{"type":"array","minItems":1,"items":blackbox_game_version_schema()},
-            "proofUrls":{"type":"array","items":{"type":"string","format":"uri"}}},
-            "if":{"properties":{"mode":{"const":"MODIFIED"}}},"then":{"required":["proofUrls"],"properties":{"proofUrls":{"minItems":1}}}})
+            "proofUrls":{"type":"array","maxItems":10,"items":blackbox_image_url_schema()},
+            "proofFiles":{"type":"array","maxItems":10,"items":blackbox_local_image_schema()}},
+            "oneOf":[{"required":["iconUrl"]},{"required":["iconFile"]}],
+            "if":{"properties":{"mode":{"const":"MODIFIED"}}},
+            "then":{"anyOf":[{"required":["proofFiles"],"properties":{"proofFiles":{"minItems":1}}},
+                             {"required":["proofUrls"],"properties":{"proofUrls":{"minItems":1}}}]},
+            "else":{"properties":{"proofFiles":{"maxItems":0},"proofUrls":{"maxItems":0}}}})
         },
         example: || {
-            json!({"mode":"ORIGINAL","pluginName":"Raid frames","pluginSummary":"Shows raid frames","iconUrl":"https://example.org/icon.png","type":1,
+            json!({"mode":"ORIGINAL","pluginName":"Raid frames","pluginSummary":"Shows raid frames","iconUrl":"https://wow.max-c.com/wow/img/example-icon.png","type":1,
             "versionName":"1.0","categoryIds":[1],"gameVersionIds":[23],"packageUrl":"https://example.org/plugin.zip"})
         },
     },
@@ -620,10 +625,12 @@ const VARIANTS: &[Variant] = &[
         resource: Resource::Project,
         actions: &[Action::Update],
         artifact: "none",
-        description: "Update the module whose ID matches both target.project and target.id.",
+        description: "Update the module whose ID matches both target.project and target.id. Supply logoFile or a Heybox-hosted logoUrl to replace an external icon.",
         schema: || {
             json!({"type":"object","required":["name"],"properties":{"name":{"type":"string","pattern":NON_BLANK},"type":{"enum":[1,9]},
-            "desc":{"type":"string"},"official":{"type":"string"},"officialUrl":{"type":"string"},"logoUrl":{"type":"string"},"categoryIds":{"type":"array"}}})
+            "desc":{"type":"string"},"official":{"type":"string"},"officialUrl":{"type":"string"},"logoUrl":blackbox_image_url_schema(),"logoFile":blackbox_local_image_schema(),
+            "categoryIds":{"type":"array"},"coreFolders":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]}},
+            "not":{"required":["logoUrl","logoFile"]}})
         },
         example: || json!({"name":"Raid frames"}),
     },
@@ -768,6 +775,15 @@ fn dd_resource_schema(update: bool) -> Value {
     }
     schema["not"] = json!({"anyOf":[{"required":["sn"]},{"required":["share_sn"]}]});
     schema
+}
+
+fn blackbox_image_url_schema() -> Value {
+    json!({"type":"string","format":"uri","pattern":r"^https://wow\.max-c\.com/wow/img/[^?#]+$",
+        "description":"Heybox-uploaded image URL under https://wow.max-c.com/wow/img/..."})
+}
+
+fn blackbox_local_image_schema() -> Value {
+    json!({"type":"string","pattern":NON_BLANK,"description":"Local PNG, JPEG, GIF or WebP path (up to 10 MiB), automatically uploaded to Blackbox COS."})
 }
 
 fn blackbox_game_version_schema() -> Value {
