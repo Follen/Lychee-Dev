@@ -295,6 +295,7 @@ fn all_commands_have_valid_schemas() {
             "publish auth-login",
             "publish auth-logout",
             "publish auth-status",
+            "publish backup-pack",
             "publish catalog",
             "publish delete",
             "publish plan",
@@ -351,6 +352,7 @@ fn all_commands_have_valid_schemas() {
                     | "source sync"
                     | "publish auth-login"
                     | "publish auth-logout"
+                    | "publish backup-pack"
                     | "publish delete"
                     | "publish run"
                     | "publish status"

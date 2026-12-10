@@ -1,8 +1,10 @@
 mod auth;
+mod backup_pack;
 use auth::{
     AuthListInput, AuthLoginInput, AuthLogoutInput, AuthStatusInput, auth_list, auth_login,
     auth_logout, auth_status,
 };
+use backup_pack::{BackupPackInput, BackupPackOutput, backup_pack, spec_schema};
 use clap::{Args, ValueEnum};
 use lychee_core::ExitCode;
 use lychee_publish::{
@@ -50,6 +52,11 @@ commands! {
         "--request release.json --config auth.json",
         "--request release.json --config auth.json --sessions sessions",
         request_schemas;
+    /// Scan local DD backup components or pack a verified ZIP for publish run.
+    "backup-pack" BackupPack(BackupPackInput) -> BackupPackOutput, true, backup_pack,
+        "--platform dd --product forever --scan-only",
+        "--root _forever_ --all --output backup.zip",
+        spec_schema;
     /// Query read-only platform catalogs (game versions, categories, and author-owned items) without journal writes.
     "catalog" Catalog(CatalogInput) -> CatalogReport, false, catalog,
         "--platform blackbox",

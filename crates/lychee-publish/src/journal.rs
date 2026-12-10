@@ -24,6 +24,10 @@ pub(crate) enum SubmissionClaim {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SubmissionEvidence {
     Baseline(Vec<String>),
+    DdShare {
+        baseline: Option<Vec<String>>,
+        evidence: String,
+    },
     BackupComponents(BTreeMap<String, BackupComponentDigest>),
 }
 
@@ -135,7 +139,13 @@ impl Journal {
         id: &str,
         evidence: Option<SubmissionEvidence>,
     ) -> Result<(), PublishError> {
-        if let Some(SubmissionEvidence::Baseline(ids)) = &evidence
+        if let Some(
+            SubmissionEvidence::Baseline(ids)
+            | SubmissionEvidence::DdShare {
+                baseline: Some(ids),
+                ..
+            },
+        ) = &evidence
             && !ids.iter().all(|id| valid_id(id))
         {
             return Err(invalid_record());

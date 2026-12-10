@@ -1143,3 +1143,126 @@ fn publish_catalog_rejects_conflicting_platform_and_config_flags_without_creatin
     );
     assert!(!root.join("journal").exists());
 }
+#[test]
+fn dd_backup_pack_scans_selected_product_and_packs_for_offline_publish_plan() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    let flavor = dir.join("WoW/_forever_");
+    for file in [
+        "Interface/AddOns/Alpha/main.lua",
+        "Interface/Icons/raid.tga",
+        "Fonts/Raid.ttf",
+        "WTF/Account/Test/Realm/Role/macros.txt",
+    ] {
+        let path = flavor.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"synthetic").unwrap();
+    }
+    let scan = data(
+        dir,
+        &[
+            "publish",
+            "backup-pack",
+            "--platform",
+            "dd",
+            "--client",
+            "WoW",
+            "--product",
+            "无限服",
+            "--scan-only",
+        ],
+    );
+    assert_eq!(scan["kind"], "scan");
+    assert_eq!(scan["addons"], json!(["Alpha"]));
+    assert_eq!(
+        scan["wtf_accounts"][0]["roles"][0]["selector"],
+        "Test/Realm/Role"
+    );
+    let packed = data(
+        dir,
+        &[
+            "publish",
+            "backup-pack",
+            "--root",
+            "WoW/_forever_",
+            "--known-addon",
+            "Alpha",
+            "--font",
+            "Raid.ttf",
+            "--wtf-role",
+            "Test/Realm/Role",
+            "--output",
+            "pack.zip",
+            "--name",
+            "测试",
+        ],
+    );
+    assert_eq!(packed["kind"], "packed");
+    assert_eq!(packed["manifest"]["game_type"], 7);
+    assert_eq!(
+        packed["manifest"]["known_addon"]["items"][0]["dirs"],
+        json!(["Alpha"])
+    );
+    assert_eq!(packed["manifest"]["material"]["size"], 0);
+    assert_eq!(
+        packed["manifest"]["wtf"]["accounts"][0]["servers"][0]["items"],
+        json!(["Role"])
+    );
+    fs::write(dir.join("request.json"),json!({"platform":"dd","action":"upload","op_id":"dd-offline","target":{"resource":"backup","project":"7"},"artifact":"pack.zip","metadata":{}}).to_string()).unwrap();
+    fs::write(dir.join("dd.json"), r#"{"platform":"dd","author":"1"}"#).unwrap();
+    let plan = data(
+        dir,
+        &[
+            "publish",
+            "plan",
+            "--request",
+            "request.json",
+            "--config",
+            "dd.json",
+            "--journal",
+            "never-write",
+        ],
+    );
+    assert_eq!(plan["operation"]["state"], "planned");
+    assert_eq!(
+        plan["operation"]["artifact"]["blake3"],
+        packed["archive_blake3"]
+    );
+    assert!(!dir.join("never-write").exists());
+    let contract = cli(dir, &["describe", "publish", "backup-pack"], 0);
+    assert!(contract["data"]["file_schemas"]["spec"]["properties"]["wtf_accounts"].is_object());
+    let spec =
+        json!({"root":"WoW/_forever_","output":"spec.zip","name":"测试","game_type":7,"all":true});
+    fs::write(dir.join("spec.json"), spec.to_string()).unwrap();
+    let from_file = data(dir, &["publish", "backup-pack", "--spec", "spec.json"]);
+    assert_eq!(
+        from_file["manifest"]["unknown_addon"]["items"],
+        json!(["Alpha"])
+    );
+    cli(
+        dir,
+        &["publish", "backup-pack", "--spec", "spec.json", "--all"],
+        2,
+    );
+    assert!(!dir.join("WoW/inside.zip").exists());
+    let invalid = cli(
+        dir,
+        &[
+            "publish",
+            "backup-pack",
+            "--root",
+            "WoW/_forever_",
+            "--all",
+            "--output",
+            "WoW/inside.zip",
+        ],
+        4,
+    );
+    assert!(
+        invalid["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("game")
+    );
+    assert!(!dir.join("WoW/inside.zip").exists());
+}
