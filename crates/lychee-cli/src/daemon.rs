@@ -782,6 +782,13 @@ fn handle_connection(stream: &mut TcpStream, expected_token: &str, last_activity
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn online_hotfix_runs_in_the_caller() {
+        let args =
+            ["lycheedev", "data", "online-hotfix", "SpellName"].map(std::ffi::OsString::from);
+        assert!(!super::is_daemon_allowed_command(&args));
+    }
+
     use super::*;
 
     #[test]

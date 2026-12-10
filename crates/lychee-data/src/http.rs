@@ -33,10 +33,47 @@ impl HttpClient {
         max: usize,
         attempts: usize,
     ) -> Result<Bytes> {
+        self.get_bytes_with_accept(url, None, max, attempts).await
+    }
+
+    pub(crate) async fn get_bytes_with_accept(
+        &self,
+        url: &str,
+        accept: Option<&str>,
+        max: usize,
+        attempts: usize,
+    ) -> Result<Bytes> {
+        let mut budget = usize::MAX;
+        self.get_bytes_in_window(url, accept, max, attempts, &mut budget)
+            .await
+    }
+
+    /// Charge partial responses as well as successful pages to the caller's window.
+    pub(crate) async fn get_bytes_in_window(
+        &self,
+        url: &str,
+        accept: Option<&str>,
+        max: usize,
+        attempts: usize,
+        budget: &mut usize,
+    ) -> Result<Bytes> {
         let mut remaining = attempts.saturating_sub(1);
         let mut delay = Duration::from_millis(150);
         loop {
-            match self.get_bytes(url, max).await {
+            let mut request = self.request(url)?;
+            if let Some(value) = accept {
+                request = request.header(reqwest::header::ACCEPT, value);
+            }
+            let result = async {
+                let response = request.send().await?.error_for_status()?;
+                let limit = max.min(*budget);
+                let mut available = limit;
+                let body = read_body_counted(response, &mut available).await;
+                *budget -= limit - available;
+                body
+            }
+            .await;
+            match result {
                 Err(Error::Http(error)) if remaining > 0 && transient(&error) => {
                     remaining -= 1;
                     tokio::time::sleep(delay).await;
@@ -148,33 +185,40 @@ pub(crate) fn remember_host_error(last: &mut Error, error: Error) {
 }
 
 pub(crate) async fn read_body_bounded(
+    response: reqwest::Response,
+    mut max: usize,
+) -> Result<Bytes> {
+    read_body_counted(response, &mut max).await
+}
+
+async fn read_body_counted(
     mut response: reqwest::Response,
-    max: usize,
+    available: &mut usize,
 ) -> Result<Bytes> {
     let content_length = response.content_length();
-    if content_length.is_some_and(|len| len > max as u64) {
+    if content_length.is_some_and(|len| len > *available as u64) {
         return Err(Error::Limit("HTTP response bytes"));
     }
     let Some(first) = response.chunk().await? else {
         return Ok(Bytes::new());
     };
-    if first.len() > max {
-        return Err(Error::Limit("HTTP response bytes"));
-    }
+    let mut charge = |len: usize| -> Result<()> {
+        *available = available
+            .checked_sub(len)
+            .ok_or(Error::Limit("HTTP response bytes"))?;
+        Ok(())
+    };
+    charge(first.len())?;
     let Some(second) = response.chunk().await? else {
         return Ok(first);
     };
-    if second.len() > max - first.len() {
-        return Err(Error::Limit("HTTP response bytes"));
-    }
+    charge(second.len())?;
     let hint = content_length.unwrap_or_default() as usize;
     let mut bytes = Vec::with_capacity(hint.max(first.len() + second.len()));
     bytes.extend_from_slice(&first);
     bytes.extend_from_slice(&second);
     while let Some(chunk) = response.chunk().await? {
-        if chunk.len() > max - bytes.len() {
-            return Err(Error::Limit("HTTP response bytes"));
-        }
+        charge(chunk.len())?;
         bytes.extend_from_slice(&chunk);
     }
     Ok(Bytes::from(bytes))
@@ -187,6 +231,40 @@ mod tests {
         io::{BufRead, BufReader, Write},
         net::TcpListener,
     };
+
+    #[tokio::test]
+    async fn a_partial_body_counts_toward_the_window_after_retry() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/hotfixes", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (length, body) in [(4, "ab"), (5, "abcde")] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _headers: Vec<_> = BufReader::new(&stream)
+                    .lines()
+                    .map_while(std::result::Result::ok)
+                    .take_while(|s| !s.is_empty())
+                    .collect();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+                if body.len() != length {
+                    stream.flush().unwrap();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+        let http = HttpClient::new(Duration::from_secs(1), Duration::from_secs(2)).unwrap();
+        let mut budget = 6;
+        assert!(matches!(
+            http.get_bytes_in_window(&url, Some("text/html"), 6, 2, &mut budget)
+                .await,
+            Err(Error::Limit(_))
+        ));
+        assert_eq!(budget, 4);
+        server.join().unwrap();
+    }
 
     #[tokio::test]
     async fn retries_transient_responses_and_preserves_permanent_errors_and_limits() {

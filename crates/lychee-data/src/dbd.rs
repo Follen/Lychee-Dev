@@ -174,6 +174,29 @@ pub struct Document {
 }
 
 impl Document {
+    /// Resolve a trailing build number only when one explicit version owns it.
+    pub fn select_explicit_build_number(
+        &self,
+        build_number: u32,
+    ) -> Result<([u32; 4], &Definition)> {
+        let mut found = None;
+        for variant in &self.variants {
+            for build in variant.builds.iter().flat_map(|&(low, high)| [low, high]) {
+                if build[3] == build_number {
+                    let candidate = (build, &variant.definition);
+                    if found.is_some_and(|previous| previous != candidate) {
+                        return Err(Error::Invalid("ambiguous DBD build"));
+                    }
+                    found = Some(candidate);
+                }
+            }
+        }
+        let (build, definition) =
+            found.ok_or_else(|| Error::Missing(format!("explicit DBD build {build_number}")))?;
+        definition.validate()?;
+        Ok((build, definition))
+    }
+
     /// Choose an explicit matching layout first, falling back to an exact build or range.
     pub fn select(&self, layout: Option<u32>, build: Option<&str>) -> Result<&Definition> {
         if let Some(layout) = layout {
@@ -212,7 +235,7 @@ impl Document {
     }
 }
 
-fn parse_build(text: &str) -> Result<Build> {
+pub(crate) fn parse_build(text: &str) -> Result<Build> {
     let mut build = [0; 4];
     let mut parts = text.trim().split('.');
     for n in &mut build {
