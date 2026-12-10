@@ -212,3 +212,49 @@ pub(super) fn set_text_scale(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(0)
 }
+
+pub(super) fn can_word_wrap(state: &mut LuaState) -> LuaResult<u32> {
+    let id = readable_font_string(state)?;
+    let word_wrap = borrow_state(state)?
+        .widgets
+        .get(id)
+        .map(|frame| frame.word_wrap)
+        .unwrap_or(true);
+    state.push(Val::Bool(word_wrap));
+    Ok(1)
+}
+
+pub(super) fn set_non_space_wrap(state: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id_from_stack(state, 1)?;
+    let enabled = matches!(stack_val(state, 2), Val::Bool(true));
+    if let Some(frame) = borrow_state_mut(state)?.widgets.get_mut_visual(id) {
+        frame.attributes.insert(
+            "__non_space_wrap".into(),
+            crate::widget::AttributeValue::Boolean(enabled),
+        );
+    }
+    Ok(0)
+}
+
+pub(super) fn can_non_space_wrap(state: &mut LuaState) -> LuaResult<u32> {
+    let id = readable_font_string(state)?;
+    let enabled = borrow_state(state)?
+        .widgets
+        .get(id)
+        .and_then(|frame| frame.attributes.get("__non_space_wrap"))
+        .is_some_and(|value| matches!(value, crate::widget::AttributeValue::Boolean(true)));
+    state.push(Val::Bool(enabled));
+    Ok(1)
+}
+
+fn readable_font_string(state: &LuaState) -> LuaResult<u64> {
+    let id = frame_id_from_stack(state, 1)?;
+    if borrow_state(state)?
+        .widgets
+        .get(id)
+        .is_some_and(|f| f.forbidden)
+    {
+        return Err(lychee_lua_vm::runtime_error("forbidden font string"));
+    }
+    Ok(id)
+}

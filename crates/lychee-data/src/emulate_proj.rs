@@ -1,4 +1,5 @@
 //! Native projections over the selected client's locale, DB2 definitions and hotfix capture.
+mod journal;
 use crate::{
     Error, Result,
     db2::{Db2, Scan, Table},
@@ -7,6 +8,7 @@ use crate::{
 };
 use arrow::array::{Array, Float64Array, Int64Array, ListArray, StringArray, UInt64Array};
 use arrow::record_batch::RecordBatch;
+pub use journal::project_encounter_journal;
 use std::collections::{BTreeMap, HashMap};
 
 /// Origin of a value exposed to an emulated API.
@@ -307,6 +309,452 @@ pub fn project_global_strings(
         }
     }
     Ok(strings)
+}
+
+/// Read the localized class names and their stable uppercase class tokens.
+pub fn project_class_names(db: &ProjectionDb, female: bool) -> Result<BTreeMap<String, String>> {
+    let variant = if female {
+        "Name_female_lang"
+    } else {
+        "Name_male_lang"
+    };
+    let table = db.table("ChrClasses")?;
+    let column = if table.definition().column(variant).is_some() {
+        variant
+    } else {
+        "Name_lang"
+    };
+    let rows = db.scan("ChrClasses", &["Filename", "Name_lang", column], false)?;
+    let mut names = BTreeMap::new();
+    for row in rows.iter() {
+        let token = row.text("Filename")?;
+        let variant = row.text(column)?;
+        if !token.is_empty() {
+            names.insert(
+                token.to_ascii_uppercase(),
+                if variant.is_empty() {
+                    row.text("Name_lang")?
+                } else {
+                    variant
+                }
+                .into(),
+            );
+        }
+    }
+    Ok(names)
+}
+
+pub fn project_pet_abilities(db: &ProjectionDb) -> Result<lychee_core::emulate::PetAbilityCatalog> {
+    use lychee_core::emulate::{PetAbilityCatalog, PetAbilityRecord};
+    let mut catalog = PetAbilityCatalog::default();
+    let rows = db.scan(
+        "BattlePetAbility",
+        &["ID", "Name_lang", "IconFileDataID", "PetTypeEnum"],
+        false,
+    )?;
+    for row in rows.iter() {
+        catalog.abilities.insert(
+            row.num("ID")?,
+            PetAbilityRecord {
+                name: row.text("Name_lang")?.into(),
+                icon: row.num("IconFileDataID")?,
+                pet_type: row.num::<i32>("PetTypeEnum")? + 1,
+            },
+        );
+    }
+    let links = db.scan(
+        "BattlePetSpeciesXAbility",
+        &[
+            "ID",
+            "BattlePetSpeciesID",
+            "RequiredLevel",
+            "SlotEnum",
+            "BattlePetAbilityID",
+        ],
+        false,
+    )?;
+    let mut ordered = Vec::new();
+    for row in links.iter() {
+        let ability = row.num("BattlePetAbilityID")?;
+        if catalog.abilities.contains_key(&ability) {
+            ordered.push((
+                row.num::<u32>("BattlePetSpeciesID")?,
+                row.num::<u32>("RequiredLevel")?,
+                row.num::<u32>("SlotEnum")?,
+                row.num::<u32>("ID")?,
+                ability,
+            ));
+        }
+    }
+    ordered.sort_unstable();
+    for (species, level, _, _, ability) in ordered {
+        catalog
+            .species
+            .entry(species)
+            .or_default()
+            .push((ability, level));
+    }
+    Ok(catalog)
+}
+
+pub fn project_map_difficulties(
+    db: &ProjectionDb,
+) -> Result<std::collections::BTreeMap<u32, Vec<i32>>> {
+    let rows = db.scan("MapDifficulty", &["MapID", "DifficultyID"], false)?;
+    let mut result = std::collections::BTreeMap::<u32, Vec<i32>>::new();
+    for row in rows.iter() {
+        result
+            .entry(row.num("MapID")?)
+            .or_default()
+            .push(row.num("DifficultyID")?);
+    }
+    Ok(result)
+}
+
+pub fn project_specializations(
+    db: &ProjectionDb,
+) -> Result<Vec<lychee_core::emulate::SpecializationRecord>> {
+    let rows = db.scan(
+        "ChrSpecialization",
+        &[
+            "ID",
+            "ClassID",
+            "OrderIndex",
+            "Name_lang",
+            "FemaleName_lang",
+            "Description_lang",
+            "SpellIconFileID",
+            "PrimaryStatPriority",
+            "MasterySpellID_0",
+            "MasterySpellID_1",
+            "Role",
+        ],
+        false,
+    )?;
+    let mut specs = Vec::new();
+    for row in rows.iter() {
+        let class_id = row.num("ClassID")?;
+        if class_id == 0 {
+            continue;
+        }
+        specs.push(lychee_core::emulate::SpecializationRecord {
+            id: row.num("ID")?,
+            class_id,
+            order: row.num("OrderIndex")?,
+            name: row.text("Name_lang")?.into(),
+            female_name: row.text("FemaleName_lang")?.into(),
+            description: row.text("Description_lang")?.into(),
+            icon: row.num("SpellIconFileID")?,
+            primary_stat: row.num("PrimaryStatPriority")?,
+            mastery_spells: [row.num("MasterySpellID_0")?, row.num("MasterySpellID_1")?]
+                .into_iter()
+                .filter(|&id| id != 0)
+                .collect(),
+            role: row.num("Role")?,
+        });
+    }
+    specs.sort_by_key(|s| (s.class_id, s.order, s.id));
+    Ok(specs)
+}
+
+pub fn project_class_colors(db: &ProjectionDb) -> Result<BTreeMap<String, [u8; 3]>> {
+    let rows = db.scan(
+        "ChrClasses",
+        &["Filename", "ClassColorR", "ClassColorG", "ClassColorB"],
+        false,
+    )?;
+    rows.iter()
+        .map(|row| {
+            Ok((
+                row.text("Filename")?.to_ascii_uppercase(),
+                [
+                    row.num("ClassColorR")?,
+                    row.num("ClassColorG")?,
+                    row.num("ClassColorB")?,
+                ],
+            ))
+        })
+        .collect()
+}
+
+pub fn project_ui_maps(
+    db: &ProjectionDb,
+    effective: bool,
+) -> Result<BTreeMap<u32, serde_json::Value>> {
+    let rows = db.scan(
+        "UiMap",
+        &["ID", "Name_lang", "Type", "ParentUiMapID", "Flags"],
+        effective,
+    )?;
+    let mut maps = BTreeMap::new();
+    for row in rows.iter() {
+        let id: u32 = row.num("ID")?;
+        maps.insert(id, serde_json::json!({"mapID":id,"name":row.text("Name_lang")?,
+            "mapType":row.int("Type")?, "parentMapID":row.int("ParentUiMapID")?, "flags":row.bits("Flags")?}));
+    }
+    Ok(maps)
+}
+
+/// UiModelScene members are linked by scene ID and ordered by row ID.
+pub fn project_model_scenes(
+    db: &ProjectionDb,
+    effective: bool,
+) -> Result<BTreeMap<u32, lychee_core::emulate::ModelSceneRecord>> {
+    fn members(db: &ProjectionDb, table: &str, effective: bool) -> Result<BTreeMap<u32, Vec<u32>>> {
+        let rows = db.scan(table, &["ID", "UiModelSceneID"], effective)?;
+        let mut parents = BTreeMap::<u32, Vec<u32>>::new();
+        for row in rows.iter() {
+            parents
+                .entry(row.num("UiModelSceneID")?)
+                .or_default()
+                .push(row.num("ID")?);
+        }
+        for ids in parents.values_mut() {
+            ids.sort_unstable();
+        }
+        Ok(parents)
+    }
+    let mut actors = members(db, "UiModelSceneActor", effective)?;
+    let mut cameras = members(db, "UiModelSceneCamera", effective)?;
+    db.scan("UiModelScene", &["ID", "UiSystemType"], effective)?
+        .iter()
+        .map(|r| {
+            let id: u32 = r.num("ID")?;
+            Ok((
+                id,
+                lychee_core::emulate::ModelSceneRecord {
+                    scene_type: r.num("UiSystemType")?,
+                    cameras: cameras.remove(&id).unwrap_or_default(),
+                    actors: actors.remove(&id).unwrap_or_default(),
+                },
+            ))
+        })
+        .collect()
+}
+/// Default-phase map art relationships in source record order.
+pub fn project_map_art_ids(db: &ProjectionDb, effective: bool) -> Result<BTreeMap<u32, u32>> {
+    let rows = db.scan(
+        "UiMapXMapArt",
+        &["ID", "PhaseID", "UiMapID", "UiMapArtID"],
+        effective,
+    )?;
+    let mut out = BTreeMap::new();
+    for row in rows.ordered(db.table("UiMapXMapArt")?)? {
+        if row.int("PhaseID")? == 0 {
+            out.entry(row.num("UiMapID")?)
+                .or_insert(row.num("UiMapArtID")?);
+        }
+    }
+    Ok(out)
+}
+/// Layers are sorted by the client's layer index, independently of DB2 row order.
+pub fn project_map_art_layers(
+    db: &ProjectionDb,
+    effective: bool,
+) -> Result<BTreeMap<u32, serde_json::Value>> {
+    let layers = db.scan(
+        "UiMapArtStyleLayer",
+        &[
+            "ID",
+            "UiMapArtStyleID",
+            "LayerIndex",
+            "LayerWidth",
+            "LayerHeight",
+            "TileWidth",
+            "TileHeight",
+            "MinScale",
+            "MaxScale",
+            "AdditionalZoomSteps",
+        ],
+        effective,
+    )?;
+    let mut styles = BTreeMap::<u32, BTreeMap<i64, serde_json::Value>>::new();
+    for row in layers.iter() {
+        styles
+            .entry(row.num("UiMapArtStyleID")?)
+            .or_default()
+            .insert(
+                row.int("LayerIndex")?,
+                serde_json::json!({
+                    "layerWidth":row.int("LayerWidth")?,"layerHeight":row.int("LayerHeight")?,
+                    "tileWidth":row.int("TileWidth")?,"tileHeight":row.int("TileHeight")?,
+                    "minScale":row.float("MinScale")?,"maxScale":row.float("MaxScale")?,
+                    "additionalZoomSteps":row.int("AdditionalZoomSteps")?
+                }),
+            );
+    }
+    let arts = db.scan("UiMapArt", &["ID", "UiMapArtStyleID"], effective)?;
+    let mut by_art = BTreeMap::new();
+    for art in arts.iter() {
+        let style: u32 = art.num("UiMapArtStyleID")?;
+        if let Some(layers) = styles.get(&style) {
+            by_art.insert(
+                art.num("ID")?,
+                serde_json::Value::Array(layers.values().cloned().collect()),
+            );
+        }
+    }
+    Ok(by_art)
+}
+/// Resolve the use-spell effect from either an inline item relationship or a cross-reference table.
+pub fn project_item_use_spells(
+    db: &ProjectionDb,
+    effective: bool,
+    retail: bool,
+) -> Result<BTreeMap<u32, u32>> {
+    let names = ["ID", "LegacySlotIndex", "SpellID", "TriggerType"];
+    let mut inline = names.to_vec();
+    inline.push("ParentItemID");
+    let (rows, links) = if let Ok(rows) = db.scan("ItemEffect", &inline, effective) {
+        (rows, None)
+    } else {
+        let rows = db.scan("ItemEffect", &names, effective)?;
+        let refs = db.scan("ItemXItemEffect", &["ItemID", "ItemEffectID"], effective)?;
+        let mut links = BTreeMap::<u32, Vec<u32>>::new();
+        for row in refs.iter() {
+            links
+                .entry(row.num("ItemEffectID")?)
+                .or_default()
+                .push(row.num("ItemID")?);
+        }
+        (rows, Some(links))
+    };
+    let mut by_item = BTreeMap::<u32, Vec<(i64, u32, i64, i64)>>::new();
+    for row in rows.iter() {
+        let effect = row.num("ID")?;
+        let data = (
+            row.int("LegacySlotIndex")?,
+            effect,
+            row.int("TriggerType")?,
+            row.int("SpellID")?,
+        );
+        if let Some(links) = &links {
+            for id in links.get(&effect).into_iter().flatten() {
+                by_item.entry(*id).or_default().push(data);
+            }
+        } else {
+            by_item
+                .entry(row.num("ParentItemID")?)
+                .or_default()
+                .push(data);
+        }
+    }
+    let mut result = BTreeMap::new();
+    for (item, mut effects) in by_item {
+        effects.sort_unstable();
+        if retail
+            && (effects.iter().any(|e| !(0..5).contains(&e.0))
+                || effects.windows(2).any(|p| p[0].0 == p[1].0))
+        {
+            continue;
+        }
+        if let Some((_, _, _, spell)) = effects.iter().find(|e| e.2 == 0 && e.3 > 0)
+            && let Ok(spell) = u32::try_from(*spell)
+        {
+            result.insert(item, spell);
+        }
+    }
+    Ok(result)
+}
+/// Include every quest, even when the client has no point-of-interest row for it.
+pub fn project_quest_ids(
+    db: &ProjectionDb,
+    effective: bool,
+) -> Result<std::collections::BTreeSet<u32>> {
+    db.scan("QuestV2", &["ID"], effective)?
+        .iter()
+        .map(|row| row.num("ID"))
+        .collect()
+}
+/// Resolve the first base-difficulty icon without requiring unrelated spell effect or power tables.
+pub fn project_spell_icons(db: &ProjectionDb, effective: bool) -> Result<BTreeMap<u32, u32>> {
+    let mut icons = BTreeMap::new();
+    let rows = db.scan(
+        "SpellMisc",
+        &["ID", "SpellID", "DifficultyID", "SpellIconFileDataID"],
+        effective,
+    )?;
+    for row in rows.ordered(db.table("SpellMisc")?)? {
+        if row.int("DifficultyID")? == 0 {
+            icons
+                .entry(row.num("SpellID")?)
+                .or_insert(row.num("SpellIconFileDataID")?);
+        }
+    }
+    Ok(icons)
+}
+/// Project the client's scripted UI effects in Lua units (seconds and unit percentages).
+pub fn project_scripted_effects(db: &ProjectionDb, effective: bool) -> Result<serde_json::Value> {
+    const FIELDS: &[(&str, &str, f64, bool)] = &[
+        ("ID", "id", 1., false),
+        ("Visual", "visual", 1., false),
+        ("VisualScale", "visualScale", 100., false),
+        ("Duration", "duration", 1000., false),
+        ("Trajectory", "trajectory", 1., false),
+        ("YawRadians", "yawRadians", 1., false),
+        ("PitchRadians", "pitchRadians", 1., false),
+        ("RollRadians", "rollRadians", 1., false),
+        ("OffsetX", "offsetX", 1., false),
+        ("OffsetY", "offsetY", 1., false),
+        ("OffsetZ", "offsetZ", 1., false),
+        ("Animation", "animation", 1., false),
+        ("AnimationSpeed", "animationSpeed", 1., false),
+        ("Alpha", "alpha", 100., false),
+        ("StartBehavior", "startBehavior", 1., true),
+        ("StartSoundKitID", "startSoundKitID", 1., true),
+        ("FinishEffectID", "finishEffectID", 1., true),
+        ("FinishBehavior", "finishBehavior", 1., true),
+        ("FinishSoundKitID", "finishSoundKitID", 1., true),
+        ("StartAlphaFade", "startAlphaFade", 100., true),
+        (
+            "StartAlphaFadeDuration",
+            "startAlphaFadeDuration",
+            1000.,
+            true,
+        ),
+        ("EndAlphaFade", "endAlphaFade", 100., true),
+        ("EndAlphaFadeDuration", "endAlphaFadeDuration", 1000., true),
+        ("AnimationStartOffset", "animationStartOffset", 1000., true),
+        ("LoopingSoundKitID", "loopingSoundKitID", 1., true),
+        ("ParticleOverrideScale", "particleOverrideScale", 100., true),
+    ];
+    let table = db.table("UIScriptedAnimationEffect")?;
+    let fields: Vec<_> = FIELDS
+        .iter()
+        .filter(|(name, _, _, optional)| !optional || table.definition().column(name).is_some())
+        .collect();
+    let mut columns: Vec<_> = fields.iter().map(|f| f.0).collect();
+    columns.push("Flags");
+    let rows = db.scan("UIScriptedAnimationEffect", &columns, effective)?;
+    let mut effects = Vec::new();
+    for row in rows.ordered(table)? {
+        let mut effect = serde_json::Map::new();
+        for &&(field, key, scale, optional) in &fields {
+            let value = if matches!(
+                field,
+                "YawRadians"
+                    | "PitchRadians"
+                    | "RollRadians"
+                    | "OffsetX"
+                    | "OffsetY"
+                    | "OffsetZ"
+                    | "AnimationSpeed"
+            ) {
+                f64::from(row.float(field)?)
+            } else {
+                row.int(field)? as f64
+            };
+            if !optional || value != 0. {
+                effect.insert(key.into(), (value / scale).into());
+            }
+        }
+        effect.insert(
+            "useTargetAsSource".into(),
+            (row.bits("Flags")? & 1 != 0).into(),
+        );
+        effects.push(serde_json::Value::Object(effect));
+    }
+    Ok(effects.into())
 }
 
 /// Choose the first nonzero turn-in map per quest, falling back to its first nonzero map.
@@ -874,6 +1322,103 @@ pub fn project_atlas(db: &ProjectionDb, effective: bool) -> Result<Atlas> {
     for (name, element, double, member) in aliases {
         if !double || !has_1x.contains(&element) {
             result.members.entry(name).or_insert(member);
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Default)]
+pub struct ItemClassNames {
+    pub classes: BTreeMap<u32, String>,
+    pub subclasses: BTreeMap<(u32, u32), String>,
+}
+pub fn project_item_class_names(db: &ProjectionDb, effective: bool) -> Result<ItemClassNames> {
+    let mut names = ItemClassNames::default();
+    let (classes, key) = match db.scan("ItemClass", &["ClassID", "ClassName_lang"], effective) {
+        Ok(rows) => (rows, "ClassID"),
+        Err(_) => (
+            db.scan("ItemClass", &["ID", "ClassName_lang"], effective)?,
+            "ID",
+        ),
+    };
+    for r in classes.iter() {
+        names
+            .classes
+            .insert(r.num(key)?, r.text("ClassName_lang")?.to_owned());
+    }
+    let subclasses = db.scan(
+        "ItemSubClass",
+        &["ClassID", "SubClassID", "DisplayName_lang"],
+        effective,
+    )?;
+    for r in subclasses.iter() {
+        names.subclasses.insert(
+            (r.num("ClassID")?, r.num("SubClassID")?),
+            r.text("DisplayName_lang")?.to_owned(),
+        );
+    }
+    Ok(names)
+}
+
+/// Non-zero system memberships of the client's trait trees.
+pub fn project_trait_tree_systems(
+    db: &ProjectionDb,
+    effective: bool,
+) -> Result<BTreeMap<u32, u32>> {
+    let trees = db.scan("TraitTree", &["ID", "TraitSystemID"], effective)?;
+    let mut systems = BTreeMap::new();
+    for row in trees.iter() {
+        let system: u32 = row.num("TraitSystemID")?;
+        if system != 0 {
+            systems.insert(row.num("ID")?, system);
+        }
+    }
+    Ok(systems)
+}
+
+#[derive(Default)]
+pub struct FogOfWarProjection {
+    pub by_map: BTreeMap<u32, u32>,
+    pub info: BTreeMap<u32, lychee_core::emulate::FogOfWarInfo>,
+}
+/// Join map membership, visualization and atlas element names for this client.
+pub fn project_fog_of_war(db: &ProjectionDb, effective: bool) -> Result<FogOfWarProjection> {
+    let elements = db.scan("UiTextureAtlasElement", &["ID", "Name"], effective)?;
+    let mut names = BTreeMap::new();
+    for r in elements.iter() {
+        names.insert(r.num::<u32>("ID")?, r.text("Name")?.to_owned());
+    }
+    let vis = db.scan(
+        "UiMapFogOfWarVisualization",
+        &["ID", "BackgroundAtlasID", "MaskAtlasID", "MaskScalar"],
+        effective,
+    )?;
+    let mut assets = BTreeMap::new();
+    for r in vis.iter() {
+        assets.insert(
+            r.num::<u32>("ID")?,
+            lychee_core::emulate::FogOfWarInfo {
+                background_atlas: names.get(&r.num("BackgroundAtlasID")?).cloned(),
+                mask_atlas: names.get(&r.num("MaskAtlasID")?).cloned(),
+                mask_scalar: r.float("MaskScalar")?,
+            },
+        );
+    }
+    let maps = db.scan(
+        "UiMapFogOfWar",
+        &["ID", "UiMapID", "UiMapFogOfWarVisID"],
+        effective,
+    )?;
+    let mut result = FogOfWarProjection::default();
+    for r in maps.iter() {
+        let id = r.num("ID")?;
+        let map = r.num("UiMapID")?;
+        let vis: u32 = r.num("UiMapFogOfWarVisID")?;
+        if id != 0 && map != 0 && vis != 0 {
+            result.by_map.insert(map, id);
+            if let Some(visual) = assets.get(&vis) {
+                result.info.insert(id, visual.clone());
+            }
         }
     }
     Ok(result)

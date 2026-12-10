@@ -140,7 +140,7 @@ fn apply_texture(
         t.set_all_points.unwrap_or(false),
     )?;
     if let Some(block) = &t.key_values {
-        keys(state, obj, block, ctx);
+        keys(state, obj, block, ctx)?;
     }
     apply_mixin(state, obj, ctx, t.mixin.as_deref())?;
     let tint = t
@@ -234,7 +234,7 @@ fn apply_text(
         t.set_all_points.unwrap_or(false),
     )?;
     if let Some(block) = &t.key_values {
-        keys(state, obj, block, ctx);
+        keys(state, obj, block, ctx)?;
     }
     apply_mixin(state, obj, ctx, t.mixin.as_deref())?;
     let text = t

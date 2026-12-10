@@ -88,7 +88,7 @@ fn apply_group(
                 continue;
             }
             KeyValues(k) => {
-                keys(state, obj, k, ctx);
+                keys(state, obj, k, ctx)?;
                 continue;
             }
             Unknown => continue,
@@ -210,7 +210,7 @@ fn apply_group(
                 }
             }
             if let Some(k) = &xml.key_values {
-                keys(state, animation, k, ctx);
+                keys(state, animation, k, ctx)?;
             }
             if let Some(sc) = &xml.scripts {
                 bind_scripts(state, animation, sc, ctx)?;

@@ -580,6 +580,21 @@ impl SourceLayer for SnapshotSourceLayer {
         self.index(origin).tocs.keys().cloned().collect()
     }
     fn list_addon_tocs(&self, origin: SourceOrigin, folder: &str) -> Vec<String> {
+        if origin == SourceOrigin::Addon {
+            return self
+                .addons
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(folder))
+                .and_then(|a| {
+                    Some(format!(
+                        "{ADDONS}{}/{}",
+                        a.name,
+                        a.toc.file_name()?.to_str()?
+                    ))
+                })
+                .into_iter()
+                .collect();
+        }
         self.index(origin).tocs(folder)
     }
     fn read_file(&self, origin: SourceOrigin, path: &str) -> Option<Arc<[u8]>> {
@@ -646,20 +661,41 @@ impl SourceLayer for SnapshotSourceLayer {
                     } else {
                         &mut overlay.constants
                     };
-                    let fields = groups.entry(rec.name).or_default();
+                    if rec.kind == ApiKind::Enumeration {
+                        let meta: BTreeMap<_, _> = ["NumValues", "MinValue", "MaxValue"]
+                            .into_iter()
+                            .filter_map(|key| {
+                                rec.attributes.get(key).map(|v| (key.to_owned(), v.clone()))
+                            })
+                            .collect();
+                        if !meta.is_empty() {
+                            groups.insert(format!("{}Meta", rec.name), meta);
+                        }
+                    }
+                    // Documentation groups can carry a product suffix which the game omits.
+                    let name = ["_RetailAndClassic", "_Mainline", "_Retail", "_Camelot"]
+                        .iter()
+                        .find_map(|suffix| rec.name.strip_suffix(suffix))
+                        .unwrap_or(&rec.name);
+                    let fields = groups.entry(name.to_owned()).or_default();
                     for field in rec.fields {
                         if let Some(v) = field.enum_value.or(field.default) {
                             fields.insert(field.name, v);
                         }
                     }
                 }
-                ApiKind::Function => {
-                    if let Some(ns) = rec.namespace
-                        && ns.starts_with("C_")
-                    {
-                        overlay.namespaces.entry(ns).or_default().push(rec.name);
-                    }
+                ApiKind::Event => {
+                    overlay.events.insert(rec.name);
                 }
+                ApiKind::Function => match rec.namespace {
+                    Some(ns) if ns.starts_with("C_") => {
+                        overlay.namespaces.entry(ns).or_default().push(rec.name)
+                    }
+                    None => {
+                        overlay.global_functions.insert(rec.name);
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }

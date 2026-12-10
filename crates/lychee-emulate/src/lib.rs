@@ -47,6 +47,9 @@ pub use world::{
     AdminAction, ApiStubRule, AuraRecord, CoverageSummary, ManualClock, UnitRecord, WorldState,
 };
 
+mod c_api;
+mod compat;
+pub use c_api::gameplay::{AccountRegion, EventSchedule, GameplayState, PetBattleQueueState};
 pub mod cvars;
 pub mod layout_v2;
 pub mod loader;

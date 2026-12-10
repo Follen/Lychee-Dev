@@ -17,7 +17,7 @@ pub(super) fn desaturate_hierarchy(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-pub(super) fn collect_descendants(
+pub(crate) fn collect_descendants(
     widgets: &crate::widget::WidgetRegistry,
     root_id: u64,
     exclude_root: bool,
@@ -65,4 +65,22 @@ pub(super) fn set_ignoring_children_for_bounds(state: &mut LuaState) -> LuaResul
         frame.ignoring_children_for_bounds = ignore;
     }
     Ok(0)
+}
+
+fn set_highlight(state: &mut LuaState, locked: bool) -> LuaResult<u32> {
+    let id = frame_id_from_stack(state, 1)?;
+    if let Some(frame) = borrow_state_mut(state)?.widgets.get_mut_visual(id) {
+        frame.highlight_locked = locked;
+    }
+    // Scene emission combines this flag with pointer hover for attached highlight textures.
+    Ok(0)
+}
+pub(super) fn lock_highlight(s: &mut LuaState) -> LuaResult<u32> {
+    set_highlight(s, true)
+}
+pub(super) fn unlock_highlight(s: &mut LuaState) -> LuaResult<u32> {
+    set_highlight(s, false)
+}
+pub(super) fn set_highlight_locked(s: &mut LuaState) -> LuaResult<u32> {
+    set_highlight(s, bool::from_stack(s, 2)?)
 }

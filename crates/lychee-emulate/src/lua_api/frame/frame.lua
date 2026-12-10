@@ -17,9 +17,15 @@ for _,name in ipairs({"Name","ObjectType","EffectiveScale","EffectiveAlpha","Num
 function Region:GetSize() return self:GetWidth(),self:GetHeight() end
 function Region:SetSize(w,h) self:SetWidth(w);self:SetHeight(h) end
 function Region:IsMouseOver() return host.property(self,"MouseOver") end
+function Region:IsMouseMotionFocus() return host.property(self,"MouseOver") end
+if host.hasForbiddenAspects then
+    Region.AddForbiddenAspects = host.addForbiddenAspects
+    Region.GetForbiddenAspects = host.getForbiddenAspects
+end
 Region.GetParent=host.parent
 function Region:SetParent(p) host.guard(self);if type(p)=="string" then p=_G[p] end;host.parent(self,p) end
 Region.GetRect=host.rect
+function Region:GetScaledRect() return host.rect(self,true) end
 function Region:GetLeft() local x=self:GetRect();return x end
 function Region:GetBottom() local _,y=self:GetRect();return y end
 function Region:GetTop() local _,y,_,h=self:GetRect();return y+h end
@@ -38,7 +44,7 @@ function Region:IsShown() local shown=host.visible(self);return shown end
 function Region:IsVisible() local _,visible=host.visible(self);return visible end
 function Region:Show() host.visible(self,true) end
 function Region:Hide() host.visible(self,false) end
-function Region:SetShown(show) host.visible(self,not not show) end
+function Region:SetShown(show) if show==nil then show=false end;host.visible(self,show) end
 
 -- Key by native identity so a shallow copy of a frame sees its original scripts.
 local data={}
@@ -47,26 +53,38 @@ local function fields(f)
     if not data[k] then data[k]={scripts={},hooks={}} end
     return data[k]
 end
-local function bind(f,name,main,hooks)
-    if not hooks then
-        host.bind(f,name,main)
-        return
+local function runScript(f,name,main,hooks,...)
+    local d=fields(f)
+    local before=d.precall and d.precall[name]
+    local after=d.postcall and d.postcall[name]
+    if before then before(f,...) end
+    if main then main(f,...) end
+    if hooks then for i=1,#hooks do hooks[i](f,...) end end
+    if after then after(f,...) end
+end
+local function handler(f,name,main,hooks)
+    local d=fields(f)
+    if not hooks and not (d.precall and d.precall[name]) and not (d.postcall and d.postcall[name]) then
+        return main
     end
-    host.bind(f,name,function(self,...)
-        if main then main(self,...) end
-        for i=1,#hooks do hooks[i](self,...) end
-    end)
+    return function(self,...) runScript(self,name,main,hooks,...) end
+end
+local function bind(f,name,main,hooks)
+    host.bind(f,name,handler(f,name,main,hooks))
 end
 function Region:SetScript(name,fn)
+    host.checkScriptBinding(self)
     assert(fn==nil or type(fn)=="function","expected script function")
     local d=fields(self)
     bind(self,name,fn,d.hooks[name])
     d.scripts[name]=fn
 end
 function Region:GetScript(name)
+    host.checkScriptBinding(self)
     return fields(self).scripts[name]
 end
 function Region:HookScript(name,fn)
+    host.checkScriptBinding(self)
     assert(type(fn)=="function","expected hook")
     local d=fields(self)
     local hooks=copy(d.hooks[name] or {})
@@ -76,9 +94,7 @@ function Region:HookScript(name,fn)
 end
 local function dispatch(f,name,...)
     local d=fields(f)
-    if d.scripts[name] then d.scripts[name](f,...) end
-    local hooks=d.hooks[name]
-    if hooks then for i=1,#hooks do hooks[i](f,...) end end
+    runScript(f,name,d.scripts[name],d.hooks[name],...)
 end
 function Region:CreateAnimationGroup(name,template) return host.create("AnimationGroup",name,self,template) end
 function Region:GetAnimationGroups() return host.animation(self,"GetAnimationGroups") end
@@ -91,6 +107,7 @@ end
 property(Frame,"PropagateKeyboardInput")
 property(Frame,"Protected","Protected","IsProtected",false)
 property(Frame,"Forbidden","Forbidden","IsForbidden",false)
+function Frame:SetForbidden() host.property(self,"Forbidden",true) end
 function Frame:RegisterEvent(name) return host.events(self,"register",name) end
 function Frame:UnregisterEvent(name) host.events(self,"remove",name) end
 function Frame:RegisterEventCallback(name,fn)
@@ -129,8 +146,10 @@ local function runSnippet(f,body,parameters,...)
     setEnvironment(factory,d.snippetEnv)
     return protectedCall(factory(),f,...)
 end
+function Frame:SetAttributeNoHandler(key,value)
+    if type(key)=="string" then host.attribute(self,"set",key,value) end
+end
 function Frame:SetAttribute(key,value)
-    host.guard(self)
     if type(key)~="string" then return end
     host.attribute(self,"set",key,value)
     dispatch(self,"OnAttributeChanged",key,value)
@@ -143,6 +162,9 @@ function Frame:GetAttribute(prefix,name,suffix)
         local attr=host.attribute(self,"get",key)
         if attr~=nil then return attr end
     end
+end
+function Frame:ClearAttribute(key)
+    self:SetAttribute(key,nil)
 end
 function Frame:ClearAttributes()
     host.guard(self)
@@ -179,6 +201,7 @@ local function stored(methods,name,default)
     end
 end
 for _,n in ipairs({"BackdropColor","BackdropBorderColor","HitRectInsets","ClampRectInsets","ID","ResizeBounds"}) do stored(Frame,n) end
+stored(Frame,"HyperlinksEnabled",{false})
 host.native("Frame",Frame)
 local Texture=copy(Region)
 for _,name in ipairs({"Texture","Atlas","Rotation","DrawLayer"}) do property(Texture,name) end
@@ -192,7 +215,13 @@ function Texture:SetAtlas(name,useSize) host.property(self,"Atlas",name,useSize)
 local Line=copy(Texture)
 for _,name in ipairs({"StartPoint","EndPoint","Thickness"}) do stored(Line,name) end
 local function font_methods(methods)
-    property(methods,"Text");property(methods,"WordWrap");property(methods,"StringWidth",nil,nil,false);property(methods,"StringHeight",nil,nil,false)
+    property(methods,"Text",nil,nil,false)
+    function methods:SetText(value)
+        if type(value)=="number" then value=tostring(value) end
+        host.property(self,"Text",value)
+    end
+    property(methods,"WordWrap");property(methods,"StringWidth",nil,nil,false);property(methods,"StringHeight",nil,nil,false)
+    methods.GetTextWidth,methods.GetTextHeight=methods.GetStringWidth,methods.GetStringHeight
     function methods:SetFont(file,size,flags) host.property(self,"Font",file);host.property(self,"FontSize",size);host.property(self,"FontFlags",flags or "");fields(self).fontFlags=flags;return true end
     function methods:GetFont() return host.property(self,"Font"),host.property(self,"FontSize"),fields(self).fontFlags end
     function methods:SetFormattedText(fmt,...) self:SetText(string.format(fmt,...)) end
@@ -203,9 +232,13 @@ local function font_methods(methods)
     end
 end
 local FontString=copy(Region);font_methods(FontString)
+function FontString:ClearText() self:SetText("") end
+for _,name in ipairs({"LineHeight","UnboundedStringWidth","NumLines"}) do property(FontString,name,nil,nil,false) end
+property(FontString,"Truncated",nil,"IsTruncated",false)
+function FontString:SetTextToFit(value) self:SetText(value);host.property(self,"FitText",true) end
 FontString.SetDrawLayer,FontString.GetDrawLayer=Texture.SetDrawLayer,Texture.GetDrawLayer
 local Button=copy(Frame);font_methods(Button)
-for _,name in ipairs({"NormalTexture","PushedTexture","HighlightTexture","DisabledTexture","CheckedTexture","ButtonState","FontString"}) do stored(Button,name) end
+for _,name in ipairs({"NormalTexture","PushedTexture","HighlightTexture","DisabledTexture","CheckedTexture","DisabledCheckedTexture","ButtonState","FontString"}) do stored(Button,name) end
 function Button:SetEnabled(on) host.property(self,"Enabled",not not on) end
 function Button:IsEnabled() return host.property(self,"Enabled") end
 function Button:SetButtonState(state) host.property(self,"ButtonState",state) end
@@ -214,16 +247,30 @@ function Button:Enable() self:SetEnabled(true) end
 function Button:Disable() self:SetEnabled(false) end
 function Button:Click(button,down) if self:IsEnabled() then dispatch(self,"PreClick",button or "LeftButton",down);dispatch(self,"OnClick",button or "LeftButton",down);dispatch(self,"PostClick",button or "LeftButton",down) end end
 host.native("Button",Button)
+function Button:GetFontString() return host.attach(self,"Text") or fields(self).FontString end
+function Button:SetFontString(region) host.attach(self,"Text",region);fields(self).FontString=region end
+local setButtonText=Button.SetText
+function Button:SetText(value)
+    setButtonText(self,value)
+    local label=self:GetFontString()
+    if label then label:SetText(value) end
+end
 local CheckButton=copy(Button)
 function CheckButton:SetChecked(v) fields(self).checked=not not v end
 function CheckButton:GetChecked() return not not fields(self).checked end
 local EditBox=copy(Frame);font_methods(EditBox)
+EditBox.SetEnabled, EditBox.IsEnabled = Button.SetEnabled, Button.IsEnabled
+EditBox.Enable, EditBox.Disable = Button.Enable, Button.Disable
+function EditBox:SetNumber(value) self:SetText(tostring(value)) end
+function EditBox:GetNumber() return tonumber(self:GetText()) or 0 end
 for _,n in ipairs({"CursorPosition","MaxLetters","MaxBytes","MultiLine","AutoFocus","Numeric","Password"}) do property(EditBox,n) end
 function EditBox:SetFocus() host.focus(self,true) end
 function EditBox:ClearFocus() host.focus(self,false) end
 property(EditBox,"Focus","Focus","HasFocus",false)
 function EditBox:Insert(text) local pos=self:GetCursorPosition();local old=self:GetText() or "";self:SetText(old:sub(1,pos)..text..old:sub(pos+1));self:SetCursorPosition(pos+#text);dispatch(self,"OnTextChanged",false) end
 local Slider=copy(Frame)
+Slider.SetEnabled, Slider.IsEnabled = Button.SetEnabled, Button.IsEnabled
+Slider.Enable, Slider.Disable = Button.Enable, Button.Disable
 local function slider_methods(methods,prefix)
     function methods:SetMinMaxValues(a,b) host.property(self,prefix.."Min",a);host.property(self,prefix.."Max",b) end
     function methods:GetMinMaxValues() return host.property(self,prefix.."Min"),host.property(self,prefix.."Max") end
@@ -262,7 +309,7 @@ function Tooltip:SetOwner(f,anchor)
     if self:GetOwner()~=f then self:Hide() end
     self:ClearLines();host.attach(self,"TooltipOwner",f);self:SetAnchorType(anchor or "ANCHOR_NONE")
 end
-for name in ("ClearLines AddLine AddDoubleLine NumLines GetLeftLine GetRightLine AddFontStrings AppendText SetMinimumWidth GetMinimumWidth SetPadding GetPadding ClearPadding SetCustomLineSpacing GetCustomLineSpacing SetAllowShowWithNoLines SetCustomWordWrapMinWidth SetShrinkToFitWrapped SetAnchorType GetAnchorType SetSpellByID GetSpell SetUnit GetUnit SetItemByID SetToyByItemID SetHeirloomByItemID SetTradeSkillItem GetItem"):gmatch("%S+") do
+for name in ("ClearLines AddLine AddDoubleLine NumLines GetLeftLine GetRightLine AddFontStrings AppendText SetMinimumWidth GetMinimumWidth SetPadding GetPadding ClearPadding SetCustomLineSpacing GetCustomLineSpacing SetAllowShowWithNoLines SetCustomWordWrapMinWidth SetShrinkToFitWrapped SetAnchorType GetAnchorType SetSpellByID GetSpell SetUnit GetUnit SetItemByID SetBagItem SetInventoryItem SetCompareItem SetToyByItemID SetHeirloomByItemID SetTradeSkillItem GetItem"):gmatch("%S+") do
     Tooltip[name]=function(self,...) return host.tooltip(self,name,...) end
 end
 Tooltip.GetNumLines=Tooltip.NumLines
@@ -277,9 +324,9 @@ for k in ("GetTextData GetContentHeight GetHyperlinksEnabled SetHyperlinksEnable
     HTML[k]=function(self,...) return host.html(self,k,...) end
 end
 local Font=copy(FontString)
-local types={Model=copy(Frame),ColorSelect=copy(Frame),MovieFrame=copy(Frame),Checkout=copy(Frame),QuestPOIFrame=copy(Frame),Frame=Frame,Button=Button,CheckButton=CheckButton,FontString=FontString,Texture=Texture,Line=Line,MaskTexture=Texture,EditBox=EditBox,Slider=Slider,StatusBar=StatusBar,ScrollFrame=ScrollFrame,Cooldown=Cooldown,Minimap=Minimap,GameTooltip=Tooltip,MessageFrame=MessageFrame,ScrollingMessageFrame=MessageFrame,SimpleHTML=HTML,Font=Font,FontFamily=Font}
+local types={Model=copy(Frame),ColorSelect=copy(Frame),MovieFrame=copy(Frame),Checkout=copy(Frame),QuestPOIFrame=copy(Frame),UnitPositionFrame=copy(Frame),Frame=Frame,Button=Button,CheckButton=CheckButton,FontString=FontString,Texture=Texture,Line=Line,MaskTexture=Texture,EditBox=EditBox,Slider=Slider,StatusBar=StatusBar,ScrollFrame=ScrollFrame,Cooldown=Cooldown,Minimap=Minimap,GameTooltip=Tooltip,MessageFrame=MessageFrame,ScrollingMessageFrame=MessageFrame,SimpleHTML=HTML,Font=Font,FontFamily=Font}
 for kind,methods in pairs(types) do host.native(kind,methods) end
-types.ModelScene=copy(types.Model);types.PlayerModel=copy(types.Model);host.native("MapFrame",types.QuestPOIFrame)
+types.ModelScene=copy(types.Model);types.PlayerModel=copy(types.Model);host.native("PlayerModel",types.PlayerModel);types.DressUpModel=types.PlayerModel;types.TabardModel=types.PlayerModel;types.CinematicModel=types.PlayerModel;host.native("MapFrame",types.QuestPOIFrame);types.ScenarioPOIFrame=copy(types.QuestPOIFrame)
 local group=copy(Region)
 function group:CreateAnimation(kind,name,template) return host.create(kind or "Animation",name,self,template) end
 local anim=copy(Region)
@@ -288,7 +335,8 @@ local function anim_methods(tbl,names)
     for name in names:gmatch("%S+") do tbl[name]=function(self,...) return host.animation(self,name,...) end end
 end
 anim_methods(group,"SetLooping GetLooping SetToFinalAlpha GetToFinalAlpha Play Stop Pause Finish IsPlaying IsPaused IsDone GetDuration GetProgress GetElapsed GetAnimations SetSpeedMultiplier GetSpeedMultiplier")
-anim_methods(anim,"SetDuration GetDuration SetStartDelay GetStartDelay SetEndDelay GetEndDelay SetFromAlpha GetFromAlpha SetToAlpha GetToAlpha SetOrder GetOrder GetElapsed GetProgress GetParent GetRegionParent SetSmoothing GetSmoothing")
+anim_methods(anim,"SetDuration GetDuration SetStartDelay GetStartDelay SetEndDelay GetEndDelay SetFromAlpha GetFromAlpha SetToAlpha GetToAlpha SetOrder GetOrder GetElapsed GetProgress GetTarget GetParent GetRegionParent SetSmoothing GetSmoothing")
+function group:Restart() self:Stop(); self:Play() end
 types.AnimationGroup=group
 for name in ("Animation Alpha Translation Scale Rotation LineTranslation LineScale Path FlipBook VertexColor TextureCoordTranslation RadialProgress"):gmatch("%S+") do types[name]=anim end
 local function texture_slot(methods,key)
@@ -306,6 +354,19 @@ end
 for _,key in ipairs({"NormalTexture","DisabledTexture","HighlightTexture","PushedTexture","CheckedTexture","DisabledCheckedTexture"}) do
     for _,btn in ipairs({Button,CheckButton}) do texture_slot(btn,key) end
 end
+for _,slot in ipairs({"Normal","Pushed","Highlight","Disabled","Checked","DisabledChecked"}) do
+    local key=slot.."Texture"
+    local function set_atlas(self,name,useAtlasSize)
+        host.guard(self)
+        if name==nil then self["Set"..key](self,nil);return end
+        local texture=self["Get"..key](self) or self:CreateTexture()
+        self["Set"..key](self,texture)
+        texture:SetAtlas(name,useAtlasSize)
+        if texture:GetNumPoints()==0 then texture:SetAllPoints(self) end
+    end
+    Button["Set"..slot.."Atlas"]=set_atlas
+    CheckButton["Set"..slot.."Atlas"]=set_atlas
+end
 for key in ("ColorAlphaTexture ColorAlphaThumbTexture ColorValueTexture ColorValueThumbTexture ColorWheelTexture ColorWheelThumbTexture"):gmatch("%S+") do
     types.ColorSelect["Get"..key]=function(self) return host.attach(self,key) end
     texture_slot(types.ColorSelect,key)
@@ -318,11 +379,21 @@ function types.Path:CreateControlPoint(name) return host.create("ControlPoint",n
 local metas={}
 for name,methods in pairs(types) do metas[name]={__index=methods} end
 function GetFrameMetatable(kind) return metas[kind or "Frame"] end
+for _,kind in ipairs({"Button","Texture","FontString"}) do
+    local meta = metas[kind]
+    _G["Get"..kind.."Metatable"] = function() return meta end
+end
 function CreateFrame(kind,name,parent,template,id)
     assert(kind~="WorldFrame","cannot create WorldFrame")
     local f=host.create(kind,name,parent,template)
     if id then f:SetID(id) end
     return f
+end
+function CreateForbiddenFrame(kind,name,parent,template,id)
+    assert(kind~="WorldFrame" and name~="WorldFrame" and name~="UIParent","reserved root frame")
+    local frame=host.create(kind,name,parent,template,true)
+    if frame and id then frame:SetID(id) end
+    return frame
 end
 for name,methods in pairs(types) do
     function methods:IsObjectType(t)
@@ -339,6 +410,33 @@ for name,methods in pairs(types) do
         end
     end
 end
+-- XML with useForbiddenObjectTable keeps independent fields behind the same native identity.
+-- Only declarations from Blizzard XML can bind a method across these two tables.
+local privateObjects=setmetatable({}, {__mode="k"})
+local publicObjects=setmetatable({}, {__mode="k"})
+local trustedCaller=issecure
+local function privateObject(object)
+    if publicObjects[object] then return object end
+    if privateObjects[object] then return privateObjects[object] end
+    local methods=types[host.property(object,"ObjectType")] or Frame
+    local private=setmetatable({[0]=rawget(object,0)}, {__index=methods, __metatable=false})
+    privateObjects[object]=private
+    publicObjects[private]=object
+    return private
+end
+function GetForbiddenObjectTable(object)
+    if not trustedCaller() then error("forbidden object table requires secure execution",2) end
+    return privateObject(object)
+end
+local function publicResults(...)
+    local count=select("#",...)
+    local result={...}
+    for i=1,count do
+        local value=result[i]
+        if type(value)=="table" and publicObjects[value] then result[i]=publicObjects[value] end
+    end
+    return unpack(result,1,count)
+end
 local function xml(op,self,a,b,c)
     if op=="escape" then
         local closed=false
@@ -347,12 +445,46 @@ local function xml(op,self,a,b,c)
             if f and f:IsShown() then f:Hide();closed=true end
         end
         return closed
+    elseif op=="intrinsicScript" then
+        local d=fields(self)
+        d[c]=d[c] or {}
+        d[c][a]=b
+        bind(self,a,d.scripts[a],d.hooks[a])
+    elseif op=="declaredRegion" then
+        fields(self)[a]={b}
+    elseif op=="declaredLockedScript" then
+        local d=fields(self)
+        local old=d.scripts[a]
+        if old and c=="prepend" then d.scripts[a]=function(...) old(...); b(...) end
+        elseif old and c=="append" then d.scripts[a]=function(...) b(...); old(...) end
+        else d.scripts[a]=b end
+        return handler(self,a,d.scripts[a],d.hooks[a])
     elseif op=="script" then
         local old=self:GetScript(a)
-        if old and c=="prepend" then self:SetScript(a,function(...) b(...);old(...) end)
-        elseif old and c=="append" then self:SetScript(a,function(...) old(...);b(...) end)
+        -- inherit specifies the position of the inherited handler.
+        if old and c=="prepend" then self:SetScript(a,function(...) old(...);b(...) end)
+        elseif old and c=="append" then self:SetScript(a,function(...) b(...);old(...) end)
         else self:SetScript(a,b) end
     elseif op=="array" then self[a]=self[a] or {};table.insert(self[a],b)
+    elseif op=="partitionMixin" then
+        local private=b%2==1
+        local inbound=math.floor(b/2)%2==1
+        local target=private and privateObject(self) or self
+        for key,value in pairs(a) do
+            if type(value)=="function" and (inbound or b>=4) then
+                local fn=value
+                local receiver=inbound and privateObject(self) or target
+                target[key]=function(_,...) return publicResults(fn(receiver,...)) end
+            else
+                target[key]=value
+            end
+        end
+    elseif op=="privateKey" then privateObject(self)[a]=b
+    elseif op=="privateMethod" then
+        local receiver=privateObject(self)
+        local fn=receiver[a]
+        if type(fn)=="function" then return function(_,...) return fn(receiver,...) end end
+        return self[a]
     elseif op=="method" then return self[a]
     elseif op=="mixin" then for k,v in pairs(a) do self[k]=v end
     elseif op=="call" then return self[a](self,b,c) end

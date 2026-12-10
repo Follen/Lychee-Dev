@@ -1,0 +1,35 @@
+COLUMNS
+int ID
+string BaseTag
+int Flags // 0x1: FrameXML, 0x2: GlueXML
+locstring TagText_lang
+
+LAYOUT 2CA3EA1E, 843675FD, 9F2B05C5
+$noninline,id$ID<32>
+BaseTag
+TagText_lang
+Flags<u8>
+
+LAYOUT 539B649A
+$noninline,id$ID<32>
+BaseTag
+TagText_lang
+Flags<u8>
+
+LAYOUT 9D50610A
+$noninline,id$ID<32>
+BaseTag
+TagText_lang
+Flags<u8>
+
+LAYOUT 62707826
+$noninline,id$ID<32>
+BaseTag
+TagText_lang
+Flags<u8>
+
+LAYOUT D40F6D96
+$noninline,id$ID<32>
+BaseTag
+TagText_lang
+Flags<32>

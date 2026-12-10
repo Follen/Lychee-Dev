@@ -326,6 +326,16 @@ pub(super) fn emit(
                 lookup,
             );
             if !run.text.is_empty() {
+                if let Some(tint) = f.vertex_color {
+                    let tint = rgba(tint, 1.);
+                    for color in std::iter::once(&mut run.color)
+                        .chain(run.color_spans.iter_mut().map(|span| &mut span.color))
+                    {
+                        for (channel, factor) in color.iter_mut().zip(tint) {
+                            *channel *= factor;
+                        }
+                    }
+                }
                 list.text_runs.push(run);
             }
         }

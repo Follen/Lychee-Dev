@@ -166,3 +166,35 @@ pub(super) fn get_pushed_text_offset(state: &mut LuaState) -> LuaResult<u32> {
     };
     (x as f64, y as f64).into_stack(state)
 }
+
+fn resolve_font_object_arg(state: &mut LuaState, index: i32) -> Val {
+    let raw = stack_val(state, index);
+    if let Val::Str(_) = raw
+        && let Ok(name) = String::from_stack(state, index) {
+            let resolved = table_get(state, Val::Table(state.global), &name);
+            if matches!(resolved, Val::Table(_)) {
+                return resolved;
+            }
+        }
+    raw
+}
+pub(super) fn set_normal_font_object(state: &mut LuaState) -> LuaResult<u32> {
+    set_button_font_object(state, "normal")
+}
+
+pub(super) fn set_disabled_font_object(state: &mut LuaState) -> LuaResult<u32> {
+    set_button_font_object(state, "disabled")
+}
+
+pub(super) fn set_highlight_font_object(state: &mut LuaState) -> LuaResult<u32> {
+    set_button_font_object(state, "highlight")
+}
+
+fn set_button_font_object(state: &mut LuaState, slot: &str) -> LuaResult<u32> {
+    let id = frame_id_from_stack(state, 1)?;
+    let font_object = resolve_font_object_arg(state, 2);
+    let store = get_or_create_button_font_store(state);
+    table_set(state, store, &format!("{id}:{slot}"), font_object);
+
+    Ok(0)
+}

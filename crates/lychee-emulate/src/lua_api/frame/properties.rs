@@ -2,6 +2,46 @@
 use super::*;
 use crate::bridge::IntoStack;
 
+// ForbiddenAspect values are published in ForbiddenAspectConstantsDocumentation.
+pub(super) fn check_script_binding(state: &mut LuaState) -> LuaResult<u32> {
+    if !lychee_lua_vm::api::state_is_secure(state) {
+        let id = super::super::methods::frame_id_from_stack(state, 1)?;
+        if sim(state)?
+            .widgets
+            .get(id)
+            .is_some_and(|f| f.forbidden_aspects & 2 != 0)
+        {
+            return Err(runtime_error("forbidden aspect: ScriptBindings"));
+        }
+    }
+    Ok(0)
+}
+pub(super) fn get_forbidden_aspects(state: &mut LuaState) -> LuaResult<u32> {
+    let id = super::super::methods::frame_id_from_stack(state, 1)?;
+    let mask = sim(state)?.widgets.get(id).unwrap().forbidden_aspects;
+    state.push(Val::Num(mask as f64));
+    Ok(1)
+}
+pub(super) fn add_forbidden_aspects(state: &mut LuaState) -> LuaResult<u32> {
+    let id = super::super::methods::frame_id_from_stack(state, 1)?;
+    let mut mask = 0;
+    for index in 2..=(state.top - state.base) as i32 {
+        mask |= u32::from_stack(state, index)? as u64;
+    }
+    if mask & !3 != 0 {
+        return Err(runtime_error(format!(
+            "unsupported forbidden aspect mask {mask}"
+        )));
+    }
+    if mask != 0 {
+        sim_mut(state)?
+            .widgets
+            .get_mut(id)
+            .unwrap()
+            .forbidden_aspects |= mask | 1;
+    }
+    Ok(0)
+}
 pub(super) fn guard(state: &mut LuaState) -> LuaResult<u32> {
     let index = id(state, stack_val(state, 1))?;
     let sim = sim(state)?;
@@ -9,7 +49,10 @@ pub(super) fn guard(state: &mut LuaState) -> LuaResult<u32> {
         .widgets
         .get(index)
         .ok_or_else(|| runtime_error("unknown frame"))?;
-    if f.forbidden || f.full_lockdown || !f.access_allowed || f.is_protected && sim.world.in_combat
+    if (f.forbidden && !lychee_lua_vm::api::state_is_secure(state))
+        || f.full_lockdown
+        || !f.access_allowed
+        || f.is_protected && sim.world.in_combat
     {
         return Err(runtime_error("protected frame operation"));
     }
@@ -19,13 +62,30 @@ pub(super) fn visibility(state: &mut LuaState) -> LuaResult<u32> {
     let index = super::super::methods::frame_id_from_stack(state, 1)?;
     if !stack_val(state, 2).is_nil() {
         guard(state)?;
-        let shown = bool::from_stack(state, 2)?;
+        let value = stack_val(state, 2);
+        let secret = lychee_lua_vm::table_security::is_secret_value(state, value);
+        let value = lychee_lua_vm::table_security::unwrap_secret(state, value)?;
+        let shown = !matches!(value, Val::Bool(false) | Val::Nil);
+        if secret
+            && sim(state)?
+                .widgets
+                .get(index)
+                .is_some_and(|f| f.prevent_secret_values)
+        {
+            return Err(runtime_error("widget prevents secret values"));
+        }
+        sim_mut(state)?.widgets.get_mut(index).unwrap().secret_shown = secret;
         let ids = {
             let s = sim(state)?;
-            s.widgets
-                .iter_ids()
-                .map(|id| (id, s.widgets.is_ancestor_visible(id)))
-                .collect::<Vec<_>>()
+            if s.widgets.get(index).is_some_and(|f| f.visible == shown) {
+                Vec::new()
+            } else {
+                let mut ids = native::collect_descendants(&s.widgets, index, false);
+                ids.sort_unstable();
+                ids.into_iter()
+                    .map(|id| (id, s.widgets.is_ancestor_visible(id)))
+                    .collect()
+            }
         };
         sim_mut(state)?.widgets.set_visible(index, shown);
         for (id, was) in ids {
@@ -38,10 +98,28 @@ pub(super) fn visibility(state: &mut LuaState) -> LuaResult<u32> {
     }
     let sim = sim(state)?;
     let visible = sim.widgets.is_ancestor_visible(index);
-    let shown = sim.widgets.get(index).unwrap().visible;
+    let f = sim.widgets.get(index).unwrap();
+    let shown = f.visible;
+    let secret = f.secret_shown;
+    let mut parent = f.parent_id;
+    let mut secret_visible = secret;
+    while let Some(f) = parent.and_then(|id| sim.widgets.get(id)) {
+        secret_visible |= f.secret_shown;
+        parent = f.parent_id;
+    }
     drop(sim);
-    state.push(Val::Bool(shown));
-    state.push(Val::Bool(visible));
+    let first = if secret {
+        lychee_lua_vm::table_security::wrap_host_secret_bool(state, shown)
+    } else {
+        Val::Bool(shown)
+    };
+    state.push(first);
+    let second = if secret_visible {
+        lychee_lua_vm::table_security::wrap_host_secret_bool(state, visible)
+    } else {
+        Val::Bool(visible)
+    };
+    state.push(second);
     Ok(2)
 }
 pub(super) fn get_point(state: &mut LuaState) -> LuaResult<u32> {
@@ -72,6 +150,26 @@ pub(super) fn get_point(state: &mut LuaState) -> LuaResult<u32> {
 pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
     let index = id(state, stack_val(state, 1))?;
     let key = String::from_stack(state, 2)?;
+    if key == "Forbidden" && !stack_val(state, 3).is_nil() {
+        if lychee_lua_vm::api::state_is_secure(state)
+            || sim(state)?.profile.source_family.is_classic_family()
+        {
+            let first_seal = sim(state)?.widgets.get(index).is_some_and(|f| !f.forbidden);
+            if first_seal
+                && lychee_lua_vm::api::state_is_secure(state)
+                && let Some(c) = super::attributes::caller(state)
+            {
+                let owner = c.proto.clone();
+                sim_mut(state)?.attribute_owners.insert(index, owner);
+            }
+            sim_mut(state)?
+                .widgets
+                .get_mut(index)
+                .ok_or_else(|| runtime_error("unknown frame"))?
+                .forbidden = true;
+        }
+        return Ok(0);
+    }
     if key != "Forbidden" && key != "Protected" {
         super::super::methods::frame_id_from_stack(state, 1)?;
     }
@@ -81,9 +179,16 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
     }
     if set && (key == "Atlas" || key == "Texture") {
         let raw = stack_val(state, 3);
-        if lychee_lua_vm::table_security::is_secret_value(state, raw) {
-            return Err(runtime_error("secret texture argument"));
+        let secret = lychee_lua_vm::table_security::is_secret_value(state, raw);
+        if secret
+            && sim(state)?
+                .widgets
+                .get(index)
+                .is_some_and(|f| f.prevent_secret_values)
+        {
+            return Err(runtime_error("widget prevents secret values"));
         }
+        let raw = lychee_lua_vm::table_security::unwrap_secret(state, raw)?;
         let text = if let Val::Str(_) = raw {
             val_to_string(state, raw)
         } else {
@@ -109,6 +214,7 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         if key == "Atlas" && text.is_some() && atlas.is_none() {
             return Ok(0);
         }
+        f.secret_texture = secret;
         f.color_texture = None;
         f.texture_source_dimensions = None;
         f.atlas = None;
@@ -146,6 +252,93 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
             f.texture_file_data_id = Some(n as i64);
         } else {
             f.texture = text;
+        }
+        s.widgets.mark_rect_dirty(index);
+        return Ok(0);
+    }
+    if key == "Text" {
+        if set {
+            let raw = stack_val(state, 3);
+            let secret = lychee_lua_vm::table_security::is_secret_value(state, raw);
+            let value = lychee_lua_vm::table_security::unwrap_secret(state, raw)?;
+            let text = match value {
+                Val::Nil => None,
+                Val::Str(_) => val_to_string(state, value),
+                Val::Num(n) => Some(n.to_string()),
+                _ => return Err(runtime_error("expected text")),
+            };
+            let mut h = sim_mut(state)?;
+            let f = h.widgets.get_mut_visual(index).unwrap();
+            if f.widget_type == WidgetType::EditBox
+                && f.editbox_security_disable_set_text
+                && !lychee_lua_vm::api::state_is_secure(state)
+            {
+                return Err(runtime_error("protected edit box text"));
+            }
+            if secret && f.prevent_secret_values {
+                return Err(runtime_error("widget prevents secret values"));
+            }
+            f.text = text;
+            f.secret_text = secret;
+            if f.widget_type == WidgetType::EditBox {
+                f.mark_editbox_text_changed(Some(false));
+            }
+            h.widgets.mark_rect_dirty(index);
+            return Ok(0);
+        }
+        let h = sim(state)?;
+        let f = h.widgets.get(index).unwrap();
+        let secret = f.secret_text;
+        let text = f
+            .text
+            .clone()
+            .or_else(|| (f.widget_type == crate::widget::WidgetType::EditBox).then(String::new));
+        drop(h);
+        let val = text.map_or(Val::Nil, |value| create_string(state, &value));
+        let result = if secret {
+            lychee_lua_vm::table_security::wrap_secret(state, val)?
+        } else {
+            val
+        };
+        return result.into_stack(state);
+    }
+    if matches!(
+        key.as_str(),
+        "StringWidth"
+            | "StringHeight"
+            | "LineHeight"
+            | "NumLines"
+            | "Truncated"
+            | "UnboundedStringWidth"
+            | "FitText"
+    ) {
+        native::secret_origin::require_readable(
+            state,
+            sim(state)?
+                .widgets
+                .get(index)
+                .is_some_and(|f| f.secret_text),
+        )?;
+    }
+    if set && key == "FitText" {
+        let mut s = sim_mut(state)?;
+        let frame = s
+            .widgets
+            .get(index)
+            .ok_or_else(|| runtime_error("unknown font string"))?;
+        let width = s
+            .text_measurer
+            .measure(&crate::TextMeasureRequest {
+                text: frame.text.as_deref().unwrap_or(""),
+                font_key: frame.font.as_deref().unwrap_or(""),
+                font_height: frame.font_size,
+                max_width: None,
+                word_wrap: false,
+            })
+            .width;
+        if let Some(frame) = s.widgets.get_mut(index) {
+            frame.width = width;
+            frame.width_is_text_auto = true;
         }
         s.widgets.mark_rect_dirty(index);
         return Ok(0);
@@ -196,7 +389,7 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
             "Scale":scale:f32,
             "Alpha":alpha:f32,
             "FrameLevel":frame_level:i32,
-            "Text":text:Option<String>,
+
             "Texture":texture:Option<String>,
             "Atlas":atlas:Option<String>,
             "Font":font:Option<String>,
@@ -251,13 +444,6 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
             .widgets
             .get_mut(index)
             .ok_or_else(|| runtime_error("unknown frame"))?;
-        if key == "Text"
-            && f.widget_type == WidgetType::EditBox
-            && f.editbox_security_disable_set_text
-            && !lychee_lua_vm::api::state_is_secure(state)
-        {
-            return Err(runtime_error("protected edit box text"));
-        }
         if !frame_fields!(set_fields, f) {
             match key.as_str() {
                 "FontFlags" => {
@@ -317,9 +503,6 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         }
         if key == "Height" {
             f.height_is_text_auto = false;
-        }
-        if key == "Text" && f.widget_type == WidgetType::EditBox {
-            f.mark_editbox_text_changed(Some(false));
         }
         if key == "FrameLevel" || key == "FrameStrata" {
             if key == "FrameLevel" {
@@ -382,20 +565,34 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         "EffectiveScale" => push!(f.effective_scale),
         "Protected" => push!(f.is_protected),
         "Forbidden" => push!(f.forbidden),
-        "StringWidth" | "StringHeight" => {
+        "StringWidth"
+        | "StringHeight"
+        | "LineHeight"
+        | "UnboundedStringWidth"
+        | "NumLines"
+        | "Truncated" => {
+            let unbounded = matches!(key.as_str(), "LineHeight" | "UnboundedStringWidth");
             let req = crate::TextMeasureRequest {
-                text: f.text.as_deref().unwrap_or(""),
+                text: if key == "LineHeight" {
+                    "M"
+                } else {
+                    f.text.as_deref().unwrap_or("")
+                },
                 font_key: f.font.as_deref().unwrap_or(""),
-                font_height: f.font_size,
-                max_width: f.text_width_is_constrained().then_some(f.width),
-                word_wrap: f.word_wrap,
+                font_height: f.font_size * f.text_scale as f32,
+                max_width: (!unbounded && f.text_width_is_constrained()).then_some(f.width),
+                word_wrap: !unbounded && f.word_wrap,
             };
             let m = sim.text_measurer.measure(&req);
-            push!(if key == "StringWidth" {
-                m.width
-            } else {
-                m.height
-            })
+            match key.as_str() {
+                "StringWidth" | "UnboundedStringWidth" => push!(m.width),
+                "NumLines" => push!(if req.text.is_empty() { 0 } else { m.line_count }),
+                "Truncated" => push!(
+                    f.max_lines != 0 && m.line_count > f.max_lines
+                        || f.width > 0. && !f.word_wrap && m.width > f.width
+                ),
+                _ => push!(m.height),
+            }
         }
         _ => Err(runtime_error("unknown frame property")),
     }

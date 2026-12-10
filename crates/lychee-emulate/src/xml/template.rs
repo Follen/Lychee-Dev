@@ -96,7 +96,13 @@ impl XmlTemplateStore {
         if self.family == SourceFamily::WrathTitan
             && let Some(previous) = self.canonical_names.get(&lower)
         {
-            if self.entries[previous].declaration_taint.is_none() || declaration_taint.is_some() {
+            let replaces_bootstrap = self.entries[previous].local_source.is_none()
+                && local_source.is_some()
+                && declaration_taint.is_none();
+            if !replaces_bootstrap
+                && (self.entries[previous].declaration_taint.is_none()
+                    || declaration_taint.is_some())
+            {
                 tracing::warn!("Duplicate virtual frame template: {name}");
                 return;
             }

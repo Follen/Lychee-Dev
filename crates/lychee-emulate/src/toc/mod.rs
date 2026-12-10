@@ -9,9 +9,16 @@ use lychee_wow_lua::{
 };
 
 #[derive(Clone, Debug)]
+pub struct ManifestFile {
+    pub path: String,
+    pub secure: Option<bool>,
+    pub global_only: bool,
+    pub bootstrap: bool,
+}
+#[derive(Clone, Debug)]
 pub struct Manifest {
     pub metadata: TocMetadata,
-    pub files: Vec<String>,
+    pub files: Vec<ManifestFile>,
     pub required: Vec<String>,
     pub optional: Vec<String>,
     pub load_with: Vec<String>,
@@ -68,9 +75,17 @@ impl Manifest {
                 .map(str::to_owned)
                 .collect()
         };
-        let enabled = |key| matches!(get(key).to_ascii_lowercase().as_str(), "1" | "true");
+        let enabled = |key| {
+            let (value, status) = context.resolve_load(get(key));
+            status == LoadStatus::Loaded
+                && matches!(value.to_ascii_lowercase().as_str(), "1" | "true")
+        };
         Self {
-            files: resolve(&toc.loads),
+            files: toc
+                .loads
+                .iter()
+                .filter_map(|load| parse_file(&context, &load.path))
+                .collect(),
             required: resolve(&toc.dependencies),
             optional: resolve(&toc.optional_dependencies),
             load_with: list("LoadWith"),
@@ -84,4 +99,51 @@ impl Manifest {
             metadata,
         }
     }
+}
+
+fn parse_file(context: &LoadContext, line: &str) -> Option<ManifestFile> {
+    let mut remaining = line.trim_end();
+    let mut predicates = Vec::new();
+    let mut secure = None;
+    let mut global_only = false;
+    let mut bootstrap = false;
+    while let Some((head, tag)) = remaining.strip_suffix(']').and_then(|s| s.rsplit_once('[')) {
+        if !head.ends_with(char::is_whitespace) && !head.ends_with(']') {
+            break;
+        }
+        let (key, value) = tag
+            .trim()
+            .split_once(|c: char| c == ':' || c.is_whitespace())
+            .unwrap_or((tag, ""));
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("Bootstrap") {
+            bootstrap = true;
+        } else if key.eq_ignore_ascii_case("LoadIntoEnvironment") {
+            secure = Some(if value.eq_ignore_ascii_case("secure") {
+                true
+            } else if value.eq_ignore_ascii_case("global") {
+                false
+            } else {
+                return None;
+            });
+        } else {
+            global_only |= key.eq_ignore_ascii_case("AllowLoadEnvironment")
+                && value.eq_ignore_ascii_case("global");
+            predicates.push(tag);
+        }
+        remaining = head.trim_end();
+    }
+    let mut raw = remaining.to_owned();
+    for predicate in predicates.into_iter().rev() {
+        raw.push_str(" [");
+        raw.push_str(predicate);
+        raw.push(']');
+    }
+    let (path, status) = context.resolve_load(&raw);
+    (status == LoadStatus::Loaded).then_some(ManifestFile {
+        path,
+        secure,
+        global_only,
+        bootstrap,
+    })
 }

@@ -35,6 +35,19 @@ impl lychee_emulate::IntlProvider for WinIcuIntlProvider {
         })
     }
 
+    fn format_duration_units(
+        &self,
+        locale: &str,
+        parts: &[crate::intl::DurationPart],
+        width: crate::intl::Width,
+        whitespace: crate::intl::Whitespace,
+    ) -> Option<String> {
+        ICU.with(|icu| {
+            icu.as_ref()?
+                .format_duration_units(locale, parts, width, whitespace)
+                .ok()
+        })
+    }
     fn compare_collation(&self, locale: &str, a: &str, b: &str) -> Option<Ordering> {
         COLLATION.with(|api| api.as_ref()?.compare(locale, a, b))
     }

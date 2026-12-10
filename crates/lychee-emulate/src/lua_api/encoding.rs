@@ -1,50 +1,13 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/globals/missing_surface/encoding_util.rs, GPL-3.0-only).
-use super::ensure_namespace;
-use crate::bridge::{stack_val, table_set_rust_fn_static};
 use crate::lua_api::methods::{
     create_string, create_table, table_set, table_set_num, val_to_string,
 };
-use lychee_lua_vm::vm::closure::RustFn;
+use lychee_lua_vm::Val;
 use lychee_lua_vm::vm::gc::arena::GcRef;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::vm::table::Table;
-use lychee_lua_vm::{LuaResult, Val};
 
-pub(super) fn register_encoding_util_surface(state: &mut LuaState) -> LuaResult<()> {
-    let table_ref = ensure_namespace(state, "C_EncodingUtil")?;
-    let methods: &[(&'static str, RustFn)] = &[
-        ("SerializeJSON", encoding_util_serialize_json),
-        ("DeserializeJSON", encoding_util_deserialize_json),
-    ];
-    for &(name, func) in methods {
-        table_set_rust_fn_static(state, table_ref, name, func)?;
-    }
-    Ok(())
-}
-
-fn encoding_util_serialize_json(state: &mut LuaState) -> LuaResult<u32> {
-    let value = stack_val(state, 1);
-    let Some(json) = lua_value_to_json(state, value) else {
-        return Ok(0);
-    };
-    let text = create_string(state, &json.to_string());
-    state.push(text);
-    Ok(1)
-}
-
-fn encoding_util_deserialize_json(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(source) = val_to_string(state, stack_val(state, 1)) else {
-        return Ok(0);
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&source) else {
-        return Ok(0);
-    };
-    let value = json_to_lua_value(state, json);
-    state.push(value);
-    Ok(1)
-}
-
-pub(super) fn lua_value_to_json(state: &LuaState, value: Val) -> Option<serde_json::Value> {
+pub(crate) fn lua_value_to_json(state: &LuaState, value: Val) -> Option<serde_json::Value> {
     json_value_at(state, value, 0)
 }
 fn json_value_at(state: &LuaState, value: Val, depth: usize) -> Option<serde_json::Value> {
@@ -117,7 +80,7 @@ fn json_key_from_lua(state: &LuaState, key: Val) -> Option<String> {
     }
 }
 
-pub(super) fn json_to_lua_value(state: &mut LuaState, json: serde_json::Value) -> Val {
+pub(crate) fn json_to_lua_value(state: &mut LuaState, json: serde_json::Value) -> Val {
     match json {
         serde_json::Value::Null => Val::Nil,
         serde_json::Value::Bool(flag) => Val::Bool(flag),

@@ -306,6 +306,22 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
         None
     };
     let item_query = match op.as_str() {
+        "SetBagItem" => {
+            let bag = i32::from_stack(state, 3)?;
+            let slot = u32::from_stack(state, 4)? as usize;
+            slot.checked_sub(1)
+                .and_then(|n| sim.bags.get(&bag)?.get(n)?.as_ref())
+                .map(|&(id, _)| crate::ItemTooltipQuery::Item(id))
+        }
+        "SetInventoryItem" => {
+            let unit = String::from_stack(state, 3)?;
+            let slot = u32::from_stack(state, 4)?;
+            sim.equipment
+                .get(&unit)
+                .and_then(|slots| slots.get(&slot))
+                .copied()
+                .map(crate::ItemTooltipQuery::Item)
+        }
         "SetItemByID" => Some(crate::ItemTooltipQuery::Item(u32::from_stack(state, 3)?)),
         "SetToyByItemID" => Some(crate::ItemTooltipQuery::Toy(u32::from_stack(state, 3)?)),
         "SetHeirloomByItemID" => Some(crate::ItemTooltipQuery::Heirloom(u32::from_stack(
@@ -317,8 +333,8 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
         }),
         _ => None,
     };
-    if let Some(query) = item_query {
-        let result = sim.data_provider.item_tooltip(query);
+    if item_query.is_some() || matches!(op.as_str(), "SetBagItem" | "SetInventoryItem") {
+        let result = item_query.map(|query| sim.data_provider.item_tooltip(query));
         let data = sim.tooltips.entry(id).or_default();
         data.lines.clear();
         data.item = None;
@@ -326,23 +342,33 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
         data.unit_token = None;
         data.unit_name = None;
         data.unit_guid = None;
-        if let crate::DataLookup::Found { value, .. } = result {
+        let mut populated = false;
+        if let Some(crate::DataLookup::Found { value, .. }) = result {
             data.item = Some((value.name, value.link));
             data.lines = value
                 .lines
                 .into_iter()
                 .map(|(left, right)| line(left, right))
                 .collect();
-            let populated = !data.lines.is_empty();
-            drop(sim);
-            if populated {
-                super::frame::fire(state, id, "OnTooltipSetItem", &[])?;
-            }
+            populated = !data.lines.is_empty();
         }
-        return Ok(0);
+        drop(sim);
+        if populated && op != "SetInventoryItem" {
+            super::frame::fire(state, id, "OnTooltipSetItem", &[])?;
+        }
+        return match op.as_str() {
+            "SetBagItem" => (false, Val::Nil).into_stack(state),
+            "SetInventoryItem" => populated.into_stack(state),
+            _ => Ok(0),
+        };
     }
     let data = sim.tooltips.entry(id).or_default();
     match op.as_str() {
+        // The comparison provider has no secondary comparison entries in this world.
+        "SetCompareItem" => {
+            drop(sim);
+            return (false, false).into_stack(state);
+        }
         "GetItem" => {
             let item = data.item.clone();
             drop(sim);

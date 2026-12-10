@@ -9,6 +9,7 @@ use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, RustFn, Val, runtime_error, vm::s
 mod attributes;
 mod native;
 pub(crate) use native::finish_movement;
+pub(crate) use native::{can_change_protected_state_for, emit_addon_action_blocked};
 mod ordering;
 mod properties;
 pub(crate) fn id(state: &LuaState, value: Val) -> LuaResult<u64> {
@@ -171,8 +172,25 @@ pub(crate) fn create(state: &mut LuaState) -> LuaResult<u32> {
         );
     }
     let inherits = Option::<String>::from_stack(state, 4)?;
-    let frame =
-        crate::loader::template::construct(state, &kind, name, parent, inherits.as_deref(), None)?;
+    let forbidden = stack_val(state, 5) == Val::Bool(true);
+    let definition = crate::xml::FrameXml::default();
+    let declaration = if forbidden {
+        if !lychee_lua_vm::api::state_is_secure(state) {
+            return Ok(0);
+        }
+        let context = create_table_with_fields(state, &[("forbidden", Val::Bool(true))]);
+        Some((&definition, context))
+    } else {
+        None
+    };
+    let frame = crate::loader::template::construct(
+        state,
+        &kind,
+        name,
+        parent,
+        inherits.as_deref(),
+        declaration,
+    )?;
     state.push(frame);
     Ok(1)
 }
@@ -213,9 +231,34 @@ pub(crate) fn event(state: &mut LuaState, name: &str, args: &[Val]) -> LuaResult
             })
             .collect(),
     };
+    {
+        let mut s = sim_mut(state)?;
+        match name {
+            "PET_BATTLE_OPENING_START" | "PET_BATTLE_OPENING_DONE" => s.pet_battle = true,
+            "MERCHANT_SHOW" => s.gameplay.inventory.merchant_open = true,
+            "MERCHANT_CLOSED" => s.gameplay.inventory.merchant_open = false,
+            "PET_BATTLE_CLOSE" => s.pet_battle = false,
+            "CHALLENGE_MODE_START" => s.challenge_active = true,
+            "CHALLENGE_MODE_COMPLETED" | "CHALLENGE_MODE_RESET" => s.challenge_active = false,
+            "ENCOUNTER_START" => s.encounter_active = true,
+            "ENCOUNTER_END" => s.encounter_active = false,
+            "SPELL_ACTIVATION_OVERLAY_GLOW_SHOW" | "SPELL_ACTIVATION_OVERLAY_GLOW_HIDE" => {
+                if let Some(EventArg::Number(id)) = event.args.first() {
+                    if name.ends_with("SHOW") {
+                        s.spell_overlays.insert(*id as u32);
+                    } else {
+                        s.spell_overlays.remove(&(*id as u32));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let listeners = event.listeners(&sim(state)?.widgets);
     let mut values = vec![create_string(state, name)];
     values.extend_from_slice(args);
+    let callbacks = registry_get(state, "event.callbacks");
+    call_function_state(state, callbacks, &values)?;
     for index in listeners {
         let has_handler = {
             let sim = sim(state)?;
@@ -232,9 +275,17 @@ pub(crate) fn event(state: &mut LuaState, name: &str, args: &[Val]) -> LuaResult
 fn set_script(state: &mut LuaState) -> LuaResult<u32> {
     let index = super::methods::frame_id_from_stack(state, 1)?;
     let script = String::from_stack(state, 2)?;
-    let handler = ScriptHandler::from_str(&script)
+    store_script(state, index, &script, stack_val(state, 3))
+}
+
+pub(crate) fn store_script(
+    state: &mut LuaState,
+    index: u64,
+    script: &str,
+    fun: Val,
+) -> LuaResult<u32> {
+    let handler = ScriptHandler::from_str(script)
         .ok_or_else(|| runtime_error(format!("unknown script {script}")))?;
-    let fun = stack_val(state, 3);
     if !matches!(fun, Val::Function(_) | Val::Nil) {
         return Err(runtime_error("expected script function"));
     }
@@ -264,7 +315,7 @@ fn reg_event(state: &mut LuaState) -> LuaResult<u32> {
     let op = String::from_stack(state, 2)?;
     let name = Option::<String>::from_stack(state, 3)?.unwrap_or_default();
     let units: Vec<_> = (4..=(state.top - state.base) as i32)
-        .map(|i| String::from_stack(state, i))
+        .filter_map(|i| Option::<String>::from_stack(state, i).transpose())
         .collect::<LuaResult<_>>()?;
     let mut s = sim_mut(state)?;
     let result = match op.as_str() {
@@ -288,15 +339,20 @@ fn reg_event(state: &mut LuaState) -> LuaResult<u32> {
             .widgets
             .get(index)
             .is_some_and(|f| f.is_registered_for_event(&name)),
-        _ if !crate::event::is_registerable_event(&name, &s.profile) => {
+        _ if !crate::event::is_registerable_with_catalog(
+            &name,
+            &s.profile,
+            s.catalog.events.contains(&name),
+        ) =>
+        {
             return Err(runtime_error(format!("unknown event {name}")));
         }
+        _ if crate::event::is_restricted_event(&name) => false,
         "unit" => {
             s.widgets
                 .register_unit_event_listener(index, &name, units)
                 .0
         }
-        _ if crate::event::is_restricted_event(&name) => false,
         _ => s.widgets.register_event_listener(index, &name),
     };
     drop(s);
@@ -315,12 +371,17 @@ fn children(state: &mut LuaState) -> LuaResult<u32> {
             .iter()
             .copied()
             .filter(|c| {
-                sim.widgets.get(*c).is_some_and(|f| {
-                    matches!(
-                        f.widget_type,
-                        WidgetType::Texture | WidgetType::Line | WidgetType::FontString
-                    ) == regions
-                })
+                !sim.anim_frame_to_group.contains_key(c)
+                    && !sim.anim_frame_to_anim.contains_key(c)
+                    && sim.widgets.get(*c).is_some_and(|f| {
+                        !matches!(
+                            f.object_type_name.as_deref(),
+                            Some("ControlPoint" | "Font" | "FontFamily")
+                        ) && matches!(
+                            f.widget_type,
+                            WidgetType::Texture | WidgetType::Line | WidgetType::FontString
+                        ) == regions
+                    })
             })
             .collect::<Vec<_>>()
     };
@@ -337,12 +398,15 @@ fn rect(state: &mut LuaState) -> LuaResult<u32> {
     let viewport = sim.viewport;
     let r =
         crate::layout_v2::compute_frame_rect(&sim.widgets, index, viewport.width, viewport.height);
-    let scale = sim
-        .widgets
-        .get(index)
-        .unwrap()
-        .effective_scale
-        .max(f32::EPSILON);
+    let scale = if matches!(stack_val(state, 2), Val::Bool(true)) {
+        1.0
+    } else {
+        sim.widgets
+            .get(index)
+            .unwrap()
+            .effective_scale
+            .max(f32::EPSILON)
+    };
     drop(sim);
     for v in [r.x, viewport.height - r.y - r.height, r.width, r.height] {
         state.push(Val::Num((v / scale).into()));
@@ -458,6 +522,11 @@ fn set_focus(state: &mut LuaState) -> LuaResult<u32> {
 }
 pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
     let host = lua.create_table();
+    registry_set(
+        lua.state_mut(),
+        "engine.frame.host",
+        Val::Table(host.gc_ref()),
+    );
     for (name, fun) in [
         ("focus", set_focus as RustFn),
         ("attribute", attributes::method as RustFn),
@@ -468,6 +537,9 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
         ("native", native::register as RustFn),
         ("create", create as RustFn),
         ("bind", set_script),
+        ("checkScriptBinding", properties::check_script_binding),
+        ("getForbiddenAspects", properties::get_forbidden_aspects),
+        ("addForbiddenAspects", properties::add_forbidden_aspects),
         ("events", reg_event),
         ("children", children),
         ("rect", rect),
@@ -480,8 +552,19 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
     ] {
         bridge::table_set_rust_fn(lua.state_mut(), host.gc_ref(), name, fun)?;
     }
+    let has_aspects = sim(lua.state_mut())?
+        .profile
+        .source_family
+        .is_mainline_family();
+    table_set(
+        lua.state_mut(),
+        Val::Table(host.gc_ref()),
+        "hasForbiddenAspects",
+        Val::Bool(has_aspects),
+    );
     let boot = lua.load_bytes(include_bytes!("frame.lua"), "@engine/frame.lua")?;
     let result = lua.call_function(&boot, &[Val::Table(host.gc_ref())])?;
+    registry_set(lua.state_mut(), "engine.frame.host", Val::Nil);
     registry_set(lua.state_mut(), "frame.metatables", result[0]);
     registry_set(lua.state_mut(), "frame.xml", result[1]);
     Ok(())

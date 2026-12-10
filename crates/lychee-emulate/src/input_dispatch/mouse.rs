@@ -24,6 +24,14 @@ pub(crate) struct PointerState {
 }
 
 impl SimState {
+    pub(crate) fn cursor_position(&self) -> (f64, f64) {
+        self.pointer.position.map_or((0., 0.), |p| {
+            (p.x.into(), (self.viewport.height - p.y).into())
+        })
+    }
+    pub(crate) fn hovered_frame(&self) -> Option<u64> {
+        self.pointer.hover
+    }
     pub(crate) fn is_hovered(&self, id: u64) -> bool {
         self.pointer.hover == Some(id)
     }

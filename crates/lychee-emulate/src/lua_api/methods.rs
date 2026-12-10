@@ -123,7 +123,29 @@ pub fn call_function_state_multi(
         Err(err) => Err(err),
     };
 
-    if let Err(error) = result {
+    if let Err(mut error) = result {
+        if let lychee_lua_vm::LuaError::Runtime(err) = &mut error
+            && err.traceback.is_empty()
+        {
+            for ci in state.call_stack[saved_ci..=state.ci].iter().rev() {
+                let Val::Function(f) = state.stack_get(ci.func) else {
+                    continue;
+                };
+                let Some(closure) = state.gc.closures.get(f).and_then(|f| f.as_lua()) else {
+                    continue;
+                };
+                let proto = &closure.proto;
+                err.traceback.push(lychee_lua_vm::error::TraceEntry {
+                    source: proto.source.clone(),
+                    line: proto
+                        .line_info
+                        .get(ci.saved_pc.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(0),
+                    name: None,
+                });
+            }
+        }
         state.close_upvalues(func_idx);
         state.top = func_idx;
         state.base = saved_base;
@@ -314,7 +336,7 @@ pub(crate) fn frame_accessible(state: &LuaState, id: u64) -> LuaResult<bool> {
         && s.profile.interface_version >= 120100
         && s.world.in_combat
         && f.access_restrictions & 1 != 0;
-    Ok(!f.forbidden
+    Ok((!f.forbidden || lychee_lua_vm::api::state_is_secure(state))
         && !f.is_fully_locked_down()
         && (!restricted_auras || lychee_lua_vm::api::state_is_secure(state)))
 }

@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::{HitRegion, UiPoint};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
     Left,
@@ -29,16 +31,52 @@ impl MouseButton {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HostInputEvent {
-    MouseMove { x: f32, y: f32 },
-    MouseDown { button: MouseButton, x: f32, y: f32 },
-    MouseUp { button: MouseButton, x: f32, y: f32 },
-    MouseClick { button: MouseButton, x: f32, y: f32 },
-    MouseWheel { delta: f32, x: f32, y: f32 },
-    KeyDown { key: String, shift: bool, ctrl: bool, alt: bool },
-    KeyUp { key: String, shift: bool, ctrl: bool, alt: bool },
-    CharInput { text: String },
-    ImePreedit { text: String, cursor: usize },
-    ImeCommit { text: String },
+    MouseMove {
+        x: f32,
+        y: f32,
+    },
+    MouseDown {
+        button: MouseButton,
+        x: f32,
+        y: f32,
+    },
+    MouseUp {
+        button: MouseButton,
+        x: f32,
+        y: f32,
+    },
+    MouseClick {
+        button: MouseButton,
+        x: f32,
+        y: f32,
+    },
+    MouseWheel {
+        delta: f32,
+        x: f32,
+        y: f32,
+    },
+    KeyDown {
+        key: String,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    },
+    KeyUp {
+        key: String,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    },
+    CharInput {
+        text: String,
+    },
+    ImePreedit {
+        text: String,
+        cursor: usize,
+    },
+    ImeCommit {
+        text: String,
+    },
     ImeCancel,
     FocusLost,
 }
@@ -72,4 +110,43 @@ pub fn hit_test_regions<'a>(
         (b.strata, b.frame_level, b.creation_seq).cmp(&(a.strata, a.frame_level, a.creation_seq))
     });
     hits
+}
+
+/// Current keyboard snapshot carried by the host input stream.
+#[derive(Default)]
+pub struct KeyboardState {
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub pressed: std::collections::BTreeSet<String>,
+}
+impl KeyboardState {
+    pub(crate) fn observe(&mut self, event: &HostInputEvent) {
+        match event {
+            HostInputEvent::KeyDown {
+                key,
+                shift,
+                ctrl,
+                alt,
+            }
+            | HostInputEvent::KeyUp {
+                key,
+                shift,
+                ctrl,
+                alt,
+            } => {
+                self.shift = *shift;
+                self.control = *ctrl;
+                self.alt = *alt;
+                let key = key.to_ascii_uppercase();
+                if matches!(event, HostInputEvent::KeyDown { .. }) {
+                    self.pressed.insert(key);
+                } else {
+                    self.pressed.remove(&key);
+                }
+            }
+            HostInputEvent::FocusLost => *self = Self::default(),
+            _ => {}
+        }
+    }
 }

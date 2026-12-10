@@ -8,6 +8,9 @@ use std::{
     sync::Arc,
 };
 pub mod bytecode;
+mod module_import;
+pub(crate) mod modules;
+mod secure_libraries;
 pub mod template;
 mod xml_stream;
 
@@ -26,10 +29,12 @@ pub struct Addon {
     pub path: String,
     pub manifest: Manifest,
     status: Status,
+    bootstrapped: bool,
 }
 #[derive(Default)]
 pub struct AddonCatalog {
     entries: BTreeMap<String, Addon>,
+    secure_libraries: BTreeSet<String>,
 }
 impl AddonCatalog {
     pub fn discover(source: &dyn SourceLayer, profile: &RuntimeProfile) -> LuaResult<Self> {
@@ -56,6 +61,10 @@ impl AddonCatalog {
                         break;
                     }
                 }
+                let selected = selected.or(match (origin, paths.as_slice()) {
+                    (SourceOrigin::Addon, [only]) => Some(only),
+                    _ => None,
+                });
                 let Some(path) = selected else { continue };
                 let bytes = source
                     .read_file_checked(origin, path)
@@ -67,13 +76,17 @@ impl AddonCatalog {
                     path: path.clone(),
                     manifest: Manifest::parse(&bytes, profile),
                     status: Status::Available,
+                    bootstrapped: false,
                 };
                 if entries.insert(name.to_ascii_lowercase(), addon).is_some() {
                     return Err(runtime_error(format!("duplicate addon {name}")));
                 }
             }
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            ..Self::default()
+        })
     }
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &Addon> {
         self.entries.values()
@@ -85,16 +98,36 @@ impl AddonCatalog {
     pub fn get(&self, name: &str) -> Option<&Addon> {
         self.entries.get(&name.to_ascii_lowercase())
     }
+    pub(crate) fn set_enabled(&mut self, name: &str, enabled: bool) {
+        if let Some(addon) = self.entries.get_mut(&name.to_ascii_lowercase()) {
+            addon.manifest.enabled = enabled;
+        }
+    }
     pub fn is_loaded(&self, name: &str) -> bool {
         self.get(name).is_some_and(|a| a.status == Status::Loaded)
     }
-    pub fn eager(&self) -> Vec<String> {
+    pub fn eager(&self, mode: crate::BlizzardBootMode) -> Vec<String> {
         let mut addons: Vec<_> = self
             .entries
             .values()
             .filter(|a| a.manifest.allowed && a.manifest.enabled && !a.manifest.on_demand)
+            .filter(|a| {
+                a.origin == SourceOrigin::Addon
+                    || match mode {
+                        crate::BlizzardBootMode::FullGame => true,
+                        crate::BlizzardBootMode::CoreClosure => {
+                            crate::compat::is_core_addon(&a.name)
+                        }
+                        crate::BlizzardBootMode::OfflineMinimal => false,
+                    }
+            })
             .collect();
-        addons.sort_by_key(|a| (!a.manifest.load_first, !a.manifest.secure));
+        addons.sort_by_key(|a| {
+            (
+                a.origin == SourceOrigin::Addon,
+                !(a.manifest.load_first || a.manifest.secure),
+            )
+        });
         addons.into_iter().map(|a| a.name.clone()).collect()
     }
 }
@@ -103,6 +136,7 @@ pub fn load(state: &mut LuaState, name: &str) -> LuaResult<()> {
     let key = name.to_ascii_lowercase();
     let addon = {
         let mut sim = sim_mut(state)?;
+        let offline = sim.boot_mode == crate::BlizzardBootMode::OfflineMinimal;
         let addon = sim
             .addons
             .entries
@@ -110,11 +144,14 @@ pub fn load(state: &mut LuaState, name: &str) -> LuaResult<()> {
             .ok_or_else(|| runtime_error(format!("MISSING: {name}")))?;
         match addon.status {
             Status::Loaded | Status::Loading => return Ok(()),
-            Status::Resolving => return Err(runtime_error("dependency cycle")),
+            Status::Resolving => return Err(runtime_error(format!("dependency cycle at {name}"))),
             Status::Failed => return Err(runtime_error("addon load previously failed")),
             Status::Available => {}
         }
-        if !addon.manifest.allowed || !addon.manifest.enabled {
+        if !addon.manifest.allowed
+            || !addon.manifest.enabled
+            || offline && addon.origin == SourceOrigin::Blizzard
+        {
             return Err(runtime_error("DISABLED"));
         }
         addon.status = Status::Resolving;
@@ -145,14 +182,86 @@ pub fn load(state: &mut LuaState, name: &str) -> LuaResult<()> {
         .map(|a| a.name.clone())
         .collect();
     for f in followers {
-        load(state, &f)?;
+        load(state, &f).map_err(|e| runtime_error(format!("{} LoadWith {name}: {e}", f)))?;
+    }
+    Ok(())
+}
+
+fn addon_private(state: &mut LuaState, name: &str) -> Val {
+    let tables = registry_table_or_create(state, "addon.private");
+    let existing = table_get(state, tables, name);
+    if !existing.is_nil() {
+        return existing;
+    }
+    let private = create_table(state);
+    table_set(state, tables, name, private);
+    private
+}
+
+/// Bootstrap chunks publish the lazy entry points without loading the addon's payload.
+pub(crate) fn bootstrap_on_demand(state: &mut LuaState) -> LuaResult<()> {
+    let candidates = {
+        let h = sim(state)?;
+        h.addons
+            .entries
+            .values()
+            .filter(|a| {
+                a.status == Status::Available
+                    && !a.bootstrapped
+                    && a.manifest.on_demand
+                    && a.manifest.allowed
+                    && a.manifest.enabled
+                    && a.manifest.files.iter().any(|f| f.bootstrap)
+                    && (a.origin == SourceOrigin::Addon
+                        || h.boot_mode == crate::BlizzardBootMode::FullGame)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for a in candidates {
+        let private = addon_private(state, &a.name);
+        let mut active = BTreeSet::new();
+        for file in a.manifest.files.iter().filter(|f| f.bootstrap) {
+            execute_manifest_file(state, &a, file, private, &mut active)
+                .map_err(|e| runtime_error(format!("{} / {}: {e}", a.name, file.path)))?;
+        }
+        sim_mut(state)?
+            .addons
+            .entries
+            .get_mut(&a.name.to_ascii_lowercase())
+            .unwrap()
+            .bootstrapped = true;
     }
     Ok(())
 }
 
 fn load_files(state: &mut LuaState, addon: &Addon) -> LuaResult<()> {
+    // Shop TOCs omit their implicit FrameXML library prerequisite.
+    if addon.origin == SourceOrigin::Blizzard
+        && addon.name == "Blizzard_CatalogShopSharedTemplates"
+        && sim(state)?.addons.get("Blizzard_SharedXML").is_some()
+    {
+        load(state, "Blizzard_SharedXML")?;
+    }
     for dep in &addon.manifest.required {
-        load(state, dep)?;
+        // Shipped eager Blizzard TOCs can form a strongly connected group. Its
+        // ancestor is already scheduled by this traversal and will load on return.
+        let pending_eager_dependency = {
+            let s = sim(state)?;
+            !s.started
+                && addon.origin == SourceOrigin::Blizzard
+                && !addon.manifest.on_demand
+                && s.addons.get(dep).is_some_and(|other| {
+                    other.origin == SourceOrigin::Blizzard
+                        && !other.manifest.on_demand
+                        && other.status == Status::Resolving
+                })
+        };
+        if pending_eager_dependency {
+            continue;
+        }
+        load(state, dep)
+            .map_err(|e| runtime_error(format!("{} depends on {dep}: {e}", addon.name)))?;
     }
     for dep in &addon.manifest.optional {
         let eligible = sim(state)?.addons.get(dep).is_some_and(|d| {
@@ -161,21 +270,34 @@ fn load_files(state: &mut LuaState, addon: &Addon) -> LuaResult<()> {
                 && !matches!(d.status, Status::Resolving | Status::Loading)
         });
         if eligible {
-            load(state, dep)?;
+            load(state, dep)
+                .map_err(|e| runtime_error(format!("{} depends on {dep}: {e}", addon.name)))?;
         }
     }
+    secure_libraries::prepare_dependencies(state, addon)?;
     sim_mut(state)?
         .addons
         .entries
         .get_mut(&addon.name.to_ascii_lowercase())
         .unwrap()
         .status = Status::Loading;
-    let private = create_table(state);
-    let tables = registry_table_or_create(state, "addon.private");
-    table_set(state, tables, &addon.name, private);
+    let private = addon_private(state, &addon.name);
     let mut active = BTreeSet::new();
-    for path in &addon.manifest.files {
-        execute_file(state, addon, &addon.path, path, private, &mut active)?;
+    for file in &addon.manifest.files {
+        if file.bootstrap && addon.bootstrapped {
+            continue;
+        }
+        let path = &file.path;
+        execute_manifest_file(state, addon, file, private, &mut active).map_err(|e| {
+            let mut context = String::new();
+            if let lychee_lua_vm::LuaError::Runtime(err) = &e {
+                use std::fmt::Write as _;
+                for frame in err.traceback.iter().take(6) {
+                    let _ = write!(&mut context, "\n  {}:{}", frame.source, frame.line);
+                }
+            }
+            runtime_error(format!("{} / {path}: {e}{context}", addon.name))
+        })?;
     }
     for (character, names) in [
         (false, &addon.manifest.saved_variables),
@@ -190,6 +312,24 @@ fn load_files(state: &mut LuaState, addon: &Addon) -> LuaResult<()> {
         }
     }
     Ok(())
+}
+fn execute_manifest_file(
+    state: &mut LuaState,
+    addon: &Addon,
+    file: &crate::toc::ManifestFile,
+    private: Val,
+    active: &mut BTreeSet<String>,
+) -> LuaResult<()> {
+    if let Some(secure) = file.secure
+        && addon.origin == SourceOrigin::Blizzard
+        && addon.manifest.secure != secure
+    {
+        let mut selected = addon.clone();
+        selected.manifest.secure = secure;
+        execute_file(state, &selected, &addon.path, &file.path, private, active)
+    } else {
+        execute_file(state, addon, &addon.path, &file.path, private, active)
+    }
 }
 fn execute_file(
     state: &mut LuaState,
@@ -239,7 +379,7 @@ fn execute_file(
                         run_chunk(state, addon, &canonical, body.as_bytes(), private)?;
                     }
                 }
-                _ => template::element(state, el, addon, private)?,
+                _ => template::element(state, el, addon, &canonical, private)?,
             }
         }
         Ok(())
@@ -277,5 +417,14 @@ fn run_chunk(
         (addon.origin == SourceOrigin::Addon).then_some(addon.name.as_str()),
     )?;
     let name = create_string(state, &addon.name);
-    call_function_state(state, chunk, &[name, private]).map(|_| ())
+    let module = if sim(state)?.modules_enabled() {
+        modules::begin(state, addon, path, &f)?
+    } else {
+        None
+    };
+    let value = call_function_state(state, chunk, &[name, private])?;
+    if let Some(key) = module {
+        modules::finish(state, key, value)?;
+    }
+    Ok(())
 }

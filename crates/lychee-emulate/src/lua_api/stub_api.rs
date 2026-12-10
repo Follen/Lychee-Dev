@@ -73,15 +73,18 @@ fn allowed(path: &str) -> bool {
 pub(crate) fn dispatch(state: &mut LuaState) -> LuaResult<u32> {
     let path = val_to_string(state, stack_val(state, 1))
         .ok_or_else(|| runtime_error("expected API path"))?;
-    let values = &state.stack[state.base + 1..state.top];
+    if matches!(stack_val(state, 2), Val::Bool(true)) {
+        sim_mut(state)?.coverage.emulated_apis_called += 1;
+    }
+    if !sim(state)?.stubs.rules.contains_key(&path) {
+        state.push(Val::Bool(false));
+        return Ok(1);
+    }
+    let values = &state.stack[state.base + 2..state.top];
     if values
         .iter()
         .any(|v| lychee_lua_vm::table_security::is_secret_value(state, *v))
     {
-        state.push(Val::Bool(false));
-        return Ok(1);
-    }
-    if !sim(state)?.stubs.rules.contains_key(&path) {
         state.push(Val::Bool(false));
         return Ok(1);
     }
@@ -102,6 +105,13 @@ pub(crate) fn dispatch(state: &mut LuaState) -> LuaResult<u32> {
         n += 1;
     }
     Ok(n)
+}
+pub(crate) fn bind(state: &mut LuaState, namespace: &str, method: &str) -> LuaResult<()> {
+    let path = format!("{namespace}.{method}");
+    let name = create_string(state, &path);
+    let wrap = registry_get(state, "api.wrap");
+    call_function_state(state, wrap, &[name, Val::Bool(true)])?;
+    Ok(())
 }
 pub(crate) fn wrap(state: &mut LuaState, path: &str) -> LuaResult<()> {
     let name = create_string(state, path);
@@ -158,4 +168,22 @@ pub(crate) fn apply(state: &mut LuaState, action: AdminAction) -> LuaResult<()> 
         }
         _ => Err(runtime_error("expected an API stub action")),
     }
+}
+
+pub(crate) fn install(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {
+    use lychee_lua_vm::{
+        LuaApiMut,
+        vm::closure::{Closure, RustClosure},
+    };
+    let chunk = lua.load_bytes(include_bytes!("stub_api.lua"), "@engine/stub_api.lua")?;
+    let dispatch = Val::Function(
+        lua.state_mut()
+            .gc
+            .alloc_closure(Closure::Rust(RustClosure::new(dispatch, "StubApi"))),
+    );
+    let result = lua.call_function(&chunk, &[dispatch])?;
+    for (key, value) in ["api.wrap", "api.clear"].into_iter().zip(result) {
+        registry_set(lua.state_mut(), key, value);
+    }
+    Ok(())
 }

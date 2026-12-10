@@ -63,6 +63,17 @@ pub(crate) fn init_secure_env(state: &mut LuaState) -> LuaResult<()> {
     "#,
     )?;
     let env = super::methods::call_function_state(state, Val::Function(init.gc_ref()), &[])?;
+    if super::sim(state)?
+        .profile
+        .source_family
+        .is_mainline_family()
+    {
+        for name in ["settablesecurity", "secretunwrap"] {
+            let primitive = super::methods::registry_get(state, name);
+            super::methods::table_set(state, env, name, primitive);
+        }
+    }
+    crate::c_api::combat_log::install_secure(state, env)?;
     super::methods::registry_set(state, "addon.secure", env);
     Ok(())
 }

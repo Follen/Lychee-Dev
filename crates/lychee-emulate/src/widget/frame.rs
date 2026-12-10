@@ -46,6 +46,7 @@ pub struct Frame {
     /// intent lets the hierarchy path restore parent-fill anchors for those
     /// pooled template instances.
     pub xml_set_all_points: bool,
+    pub on_update_mode: crate::c_api::on_update::OnUpdateMode,
     pub visible: bool,
     /// Roleset tags from `AddRoleset`/`SetRolesets`/XML `roleset`, in add order.
     pub rolesets: Vec<String>,
@@ -60,6 +61,7 @@ pub struct Frame {
     pub secret_height: bool,
     pub secret_anchor_points: Vec<AnchorPoint>,
     pub secret_texture: bool,
+    pub secret_vertex_color: bool,
     /// INFERRED: per-input origins keep shared aspects secret until both clear.
     pub secret_button_state: bool,
     pub secret_button_enabled: bool,

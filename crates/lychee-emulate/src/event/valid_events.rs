@@ -79,6 +79,13 @@ const FOREVER_REGISTERABLE_EVENTS: &[&str] = &[
     "VOICE_CHAT_VOICE_PROVIDER_CHANGED",
 ];
 pub fn is_registerable_event(name: &str, policy: ValidationPolicy) -> bool {
+    registerable_with_catalog(name, policy, false)
+}
+pub(crate) fn registerable_with_catalog(
+    name: &str,
+    policy: ValidationPolicy,
+    documented: bool,
+) -> bool {
     if policy.permissive {
         return !name.is_empty();
     }
@@ -92,7 +99,9 @@ pub fn is_registerable_event(name: &str, policy: ValidationPolicy) -> bool {
     if policy.retail_12_1_5
         && matches!(
             name,
-            "WEATHER_CHANGED" | "ALERT_AGE_VERIFICATION_RESTRICTED"
+            "WEATHER_CHANGED"
+                | "ALERT_AGE_VERIFICATION_RESTRICTED"
+                | "GUILD_PREFERRED_PLAY_SETTINGS_UPDATED"
         )
     {
         return true;
@@ -135,6 +144,7 @@ pub fn is_registerable_event(name: &str, policy: ValidationPolicy) -> bool {
         return true;
     }
     super::known_events::contains(name)
+        || documented && NON_REGISTERABLE_EVENTS.binary_search(&name).is_err()
 }
 
 // Published 12.0.0 names missing from the generated historical event table.

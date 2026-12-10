@@ -190,6 +190,7 @@ pub fn dispatch_input(
     event: &HostInputEvent,
     clipboard: &mut dyn ClipboardPort,
 ) -> InputDispatchResult {
+    env.state.borrow_mut().gameplay.keyboard.observe(event);
     let mut result = InputDispatchResult::default();
     scene_emit::resolve_layout(&mut env.state.borrow_mut());
     let state = env.lua.state_mut();
@@ -219,7 +220,9 @@ pub fn dispatch_input(
             result.dirty = dirty;
         }
         Err(err) => {
-            result.lua_errors.push(err.to_string());
+            let message = err.to_string();
+            env.state.borrow_mut().lua_errors.push(message.clone());
+            result.lua_errors.push(message);
             result.dirty = true;
         }
     }

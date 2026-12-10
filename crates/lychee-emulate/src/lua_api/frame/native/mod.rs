@@ -22,6 +22,8 @@ mod core_state_visibility;
 mod map_frames;
 mod methods_helpers;
 mod methods_hierarchy;
+mod quest_blob;
+mod unit_position;
 pub(super) use methods_hierarchy::recalculate_strata_level_pub as propagate_frame_order;
 mod misc_alpha_gradient;
 mod misc_bounds;
@@ -33,9 +35,11 @@ mod misc_frame_level;
 mod misc_gamepad;
 mod misc_group_timer;
 mod misc_highlight;
+pub(crate) use misc_highlight::collect_descendants;
 mod misc_propagation;
 mod misc_render_layers;
 mod misc_secret;
+mod script_support;
 pub(crate) mod secret_origin;
 mod text_attribute_event_attributes;
 mod text_attribute_event_callbacks;
@@ -82,14 +86,14 @@ fn frame_id(state: &LuaState, i: i32) -> LuaResult<u64> {
 fn arg_bool(state: &LuaState, i: i32) -> bool {
     bool::from_stack(state, i).unwrap_or(false)
 }
-fn can_change_protected_state_for(state: &LuaState, id: u64) -> bool {
+pub(crate) fn can_change_protected_state_for(state: &LuaState, id: u64) -> bool {
     super::sim(state).is_ok_and(|s| {
         s.widgets
             .get(id)
             .is_some_and(|f| !f.forbidden && (!f.is_protected || !s.world.in_combat))
     })
 }
-fn emit_addon_action_blocked(state: &mut LuaState, id: u64, op: &str) {
+pub(crate) fn emit_addon_action_blocked(state: &mut LuaState, id: u64, op: &str) {
     if let Ok(mut s) = super::sim_mut(state) {
         s.coverage
             .security_violations
@@ -256,13 +260,28 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
                 0,
             ),
             (
+                "SetDisabledFontObject",
+                button_anchor_hierarchy_buttons::set_disabled_font_object,
+                0,
+            ),
+            (
                 "GetDisabledFontObject",
                 button_anchor_hierarchy_buttons::get_disabled_font_object,
                 0,
             ),
             (
+                "SetHighlightFontObject",
+                button_anchor_hierarchy_buttons::set_highlight_font_object,
+                0,
+            ),
+            (
                 "GetHighlightFontObject",
                 button_anchor_hierarchy_buttons::get_highlight_font_object,
+                0,
+            ),
+            (
+                "SetNormalFontObject",
+                button_anchor_hierarchy_buttons::set_normal_font_object,
                 0,
             ),
             (
@@ -435,6 +454,12 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
             ),
         ],
         "Cooldown" => &[
+            ("SetCountdownFont", widgets_cooldown::set_countdown_font, 0),
+            (
+                "GetCountdownFontString",
+                widgets_cooldown::get_countdown_font_string,
+                0,
+            ),
             (
                 "GetCooldownDisplayDuration",
                 widgets_cooldown::get_cooldown_display_duration,
@@ -663,6 +688,24 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
         ],
         "FontString" => &[
             (
+                "CanWordWrap",
+                text_attribute_event_text_style::can_word_wrap,
+                0,
+            ),
+            (
+                "SetNonSpaceWrap",
+                text_attribute_event_text_style::set_non_space_wrap,
+                0,
+            ),
+            (
+                "CanNonSpaceWrap",
+                text_attribute_event_text_style::can_non_space_wrap,
+                0,
+            ),
+            ("GetSpacing", widgets_editbox::get_spacing, 0),
+            ("SetVertexColor", widgets_texture_color::set_vertex_color, 0),
+            ("GetVertexColor", widgets_texture_color::get_vertex_color, 0),
+            (
                 "ApplyDefaultText",
                 text_attribute_event_text_formatting::apply_default_text,
                 0,
@@ -784,6 +827,59 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
             ),
         ],
         "Frame" => &[
+            (
+                "GetOnUpdateMode",
+                |s| {
+                    let id = frame_id(s, 1)?;
+                    let mode = borrow_state(s)?
+                        .widgets
+                        .get(id)
+                        .map(|f| f.on_update_mode)
+                        .unwrap_or_default();
+                    mode.value().into_stack(s)
+                },
+                0,
+            ),
+            (
+                "SetOnUpdateMode",
+                |s| {
+                    let id = frame_id(s, 1)?;
+                    let mode = crate::c_api::on_update::OnUpdateMode::from_value(stack_val(s, 2))?;
+                    if let Some(f) = borrow_state_mut(s)?.widgets.get_mut(id) {
+                        f.on_update_mode = mode
+                    }
+                    Ok(0)
+                },
+                0,
+            ),
+            (
+                "CanPropagateMouseClicks",
+                |s| misc_propagation::push_frame_bool(s, |f| f.propagate_mouse_clicks),
+                0,
+            ),
+            (
+                "CanPropagateMouseMotion",
+                |s| misc_propagation::push_frame_bool(s, |f| f.propagate_mouse_motion),
+                0,
+            ),
+            (
+                "SetPropagateMouseMotion",
+                |s| {
+                    misc_propagation::set(s, "SetPropagateMouseMotion", |f, v| {
+                        f.propagate_mouse_motion = v
+                    })
+                },
+                0,
+            ),
+            (
+                "SetPropagateMouseClicks",
+                |s| {
+                    misc_propagation::set(s, "SetPropagateMouseClicks", |f, v| {
+                        f.propagate_mouse_clicks = v
+                    })
+                },
+                0,
+            ),
             (
                 "GetRaisedFrameLevel",
                 misc_frame_level::get_raised_frame_level,
@@ -968,6 +1064,7 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
             ),
             ("GetTooltipIndex", misc_group_timer::get_tooltip_index, 0),
             ("GetWindow", misc_render_layers::get_window, 0),
+            ("SetWindow", misc_render_layers::set_window, 0),
             (
                 "HasAlphaGradient",
                 misc_alpha_gradient::has_alpha_gradient,
@@ -1003,6 +1100,13 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
             ("IsDragging", misc_drag_input::is_dragging, 0),
             ("IsFrameBuffer", misc_frame_buffer::is_frame_buffer, 0),
             ("IsHighlightLocked", misc_highlight::is_highlight_locked, 0),
+            ("LockHighlight", misc_highlight::lock_highlight, 0),
+            ("UnlockHighlight", misc_highlight::unlock_highlight, 0),
+            (
+                "SetHighlightLocked",
+                misc_highlight::set_highlight_locked,
+                0,
+            ),
             (
                 "IsIgnoringChildrenForBounds",
                 misc_highlight::is_ignoring_children_for_bounds,
@@ -1034,6 +1138,22 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
             (
                 "IsPreventingSecretValues",
                 misc_secret::is_preventing_secret_values,
+                0,
+            ),
+            ("AddRoleset", text_attribute_event_rolesets::add_roleset, 0),
+            (
+                "SetRolesets",
+                text_attribute_event_rolesets::set_rolesets,
+                0,
+            ),
+            (
+                "RemoveRoleset",
+                text_attribute_event_rolesets::remove_roleset,
+                0,
+            ),
+            (
+                "GetRolesetNames",
+                text_attribute_event_rolesets::get_roleset_names,
                 0,
             ),
             ("IsResizable", misc_drag_input::is_resizable, 0),
@@ -1273,6 +1393,45 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
                 button_anchor_hierarchy_anchors::get_start_point,
                 0,
             ),
+        ],
+        "UnitPositionFrame" => &[
+            ("ClearUnits", unit_position::clear_units, 0),
+            ("AddUnit", unit_position::add_unit, 0),
+            ("FinalizeUnits", unit_position::finalize_units, 0),
+            ("SetUnitColor", unit_position::set_unit_color, 0),
+            ("GetMouseOverUnits", unit_position::get_mouse_over_units, 0),
+            (
+                "GetPlayerPingScale",
+                unit_position::get_player_ping_scale,
+                0,
+            ),
+            (
+                "SetPlayerPingTexture",
+                unit_position::set_player_ping_texture,
+                0,
+            ),
+            (
+                "SetPlayerPingScale",
+                unit_position::set_player_ping_scale,
+                0,
+            ),
+            ("StartPlayerPing", unit_position::start_player_ping, 0),
+            ("StopPlayerPing", unit_position::stop_player_ping, 0),
+            ("SetUiMapID", unit_position::set_map_id, 0),
+            ("GetUiMapID", unit_position::get_map_id, 0),
+        ],
+        "QuestPOIFrame" => &[
+            ("SetFillTexture", quest_blob::set_fill_texture, 0),
+            ("SetFillAlpha", quest_blob::set_fill_alpha, 0),
+            ("SetBorderTexture", quest_blob::set_border_texture, 0),
+            ("SetBorderAlpha", quest_blob::set_border_alpha, 0),
+            ("SetBorderScalar", quest_blob::set_border_scalar, 0),
+            ("SetMapID", quest_blob::set_map_id, 0),
+            ("GetMapID", quest_blob::get_map_id, 0),
+            ("DrawAll", quest_blob::draw_all, 0),
+            ("DrawBlob", quest_blob::draw_blob, 0),
+            ("DrawNone", quest_blob::draw_none, 0),
+            ("UpdateMouseOverTooltip", quest_blob::mouse_over, 0),
         ],
         "MapFrame" => &[
             (
@@ -1574,7 +1733,14 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
             ),
             ("UpdateBlips", map_frames::update_blips, 0),
         ],
+        "PlayerModel" => &[("SetUnit", widgets_model::set_unit, 0)],
         "Model" => &[
+            ("SetPortraitZoom", widgets_model::set_portrait_zoom, 0),
+            (
+                "SetCamDistanceScale",
+                widgets_model::set_cam_distance_scale,
+                0,
+            ),
             (
                 "ApplySpellVisualKit",
                 widgets_model::apply_spell_visual_kit,
@@ -1889,6 +2055,50 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
         ],
         "MovieFrame" => &[("EnableSubtitles", widgets_movie::enable_subtitles, 0)],
         "Region" => &[
+            ("HasScript", script_support::has_script, 0),
+            (
+                "SetRoundLayoutToNearestPixel",
+                core_state_round_layout::set_round_layout,
+                0,
+            ),
+            (
+                "GetRoundLayoutToNearestPixel",
+                core_state_round_layout::get_round_layout,
+                0,
+            ),
+            ("SetAlphaGradient", misc_alpha_gradient::set, 0),
+            ("ClearAlphaGradient", misc_alpha_gradient::clear, 0),
+            (
+                "HasAlphaGradient",
+                misc_alpha_gradient::has_alpha_gradient,
+                0,
+            ),
+            (
+                "GetAlphaGradient",
+                misc_alpha_gradient::get_alpha_gradient,
+                120000,
+            ),
+            ("SetToDefaults", map_frames::set_to_defaults, 0),
+            (
+                "GetParentKey",
+                button_anchor_hierarchy_hierarchy::get_parent_key,
+                0,
+            ),
+            (
+                "SetParentKey",
+                button_anchor_hierarchy_hierarchy::set_parent_key,
+                0,
+            ),
+            (
+                "ClearParentKey",
+                button_anchor_hierarchy_hierarchy::clear_parent_key,
+                0,
+            ),
+            (
+                "GetPointByName",
+                button_anchor_hierarchy_anchors::get_point_by_name,
+                0,
+            ),
             (
                 "CanBeAccessedInContext",
                 access_restrictions::can_be_accessed_in_context,

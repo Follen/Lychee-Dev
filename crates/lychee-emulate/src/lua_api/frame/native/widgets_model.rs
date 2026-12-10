@@ -612,3 +612,35 @@ pub(super) fn actor_set_animation_blend_operation(state: &mut LuaState) -> LuaRe
         _ => Err(lychee_lua_vm::runtime_error("invalid ModelBlendOperation")),
     }
 }
+
+pub(super) fn set_portrait_zoom(state: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id_from_stack(state, 1)?;
+    let dist = super::widgets_shared::val_to_f64(stack_val(state, 2)) as f32;
+    let mut sim = borrow_state_mut(state)?;
+    if let Some(f) = sim.widgets.get_mut_visual(id) {
+        f.model_state_mut().model_transform.camera.portrait_zoom = dist;
+    }
+    Ok(0)
+}
+
+pub(super) fn set_cam_distance_scale(state: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id_from_stack(state, 1)?;
+    let dist = super::widgets_shared::val_to_f64(stack_val(state, 2)) as f32;
+    let mut sim = borrow_state_mut(state)?;
+    if let Some(f) = sim.widgets.get_mut_visual(id) {
+        f.model_state_mut().model_transform.camera.distance_scale = dist;
+    }
+    Ok(0)
+}
+pub(super) fn set_unit(s: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id_from_stack(s, 1)?;
+    let unit = super::widgets_shared::opt_string(s, 2);
+    let mut h = borrow_state_mut(s)?;
+    let valid = unit.as_ref().is_some_and(|u| h.world.units.contains_key(u));
+    if let Some(f) = h.widgets.get_mut_visual(id) {
+        f.model_state_mut().player_model_state.last_unit = unit.filter(|_| valid);
+    }
+    drop(h);
+    s.push(Val::Bool(valid));
+    Ok(1)
+}

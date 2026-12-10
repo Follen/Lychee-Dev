@@ -221,7 +221,8 @@ pub fn parse_toc(document: &Document) -> Toc {
                         .split(',')
                         .filter_map(|part| part.trim().parse::<u32>().ok()),
                 ),
-                "dep" | "dependencies" | "requireddeps" | "optionaldep" | "optionaldeps" => {
+                "dep" | "dependencies" | "requireddep" | "requireddeps" | "optionaldep"
+                | "optionaldeps" => {
                     let entries = if key.eq_ignore_ascii_case("optionaldep")
                         || key.eq_ignore_ascii_case("optionaldeps")
                     {
@@ -391,6 +392,7 @@ impl LoadContext {
             ("[Family]", &self.family),
             ("[Game]", &self.game),
             ("[TextLocale]", &self.text_locale),
+            ("[RegionalTextLocale]", &self.text_locale),
             ("[AudioLocale]", &self.text_locale),
         ] {
             if path.contains(placeholder) && !value.is_empty() {

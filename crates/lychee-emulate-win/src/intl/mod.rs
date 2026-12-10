@@ -56,32 +56,7 @@ pub enum Strength {
     Quaternary = 3,
     Identical = 15,
 }
-#[derive(Clone, Copy, Debug)]
-pub enum Unit {
-    Second,
-    Minute,
-    Hour,
-    Day,
-}
-#[derive(Clone, Copy, Debug)]
-pub struct DurationPart {
-    pub unit: Unit,
-    pub value: f64,
-    pub fraction_digits: u8,
-}
-#[repr(i32)]
-#[derive(Clone, Copy, Debug)]
-pub enum Width {
-    Wide,
-    Short,
-    Narrow,
-}
-#[derive(Clone, Copy, Debug)]
-pub enum Whitespace {
-    Keep,
-    Locale,
-    Strip,
-}
+pub use lychee_emulate::ports::{DurationPart, Unit, Whitespace, Width};
 pub type ParsedNumber = (f64, Option<String>);
 
 struct Object(Handle, Close);

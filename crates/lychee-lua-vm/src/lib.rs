@@ -471,23 +471,7 @@ impl Lua {
     /// Sets a value in the global table by name.
     #[allow(dead_code)]
     fn set_global_val(&mut self, name: &str, val: Val) -> LuaResult<()> {
-        let key_ref = self.state.gc.intern_string(name.as_bytes());
-        let key = Val::Str(key_ref);
-        let global = self.state.global;
-        crate::table_security::check_table_access(
-            &self.state,
-            global,
-            Some(key),
-            crate::table_security::TableAccess::IndexedAssignment,
-        )?;
-        let table = self.state.gc.tables.get_mut(global).ok_or_else(|| {
-            LuaError::Runtime(RuntimeError {
-                message: "global table not found".into(),
-                level: 0,
-                traceback: vec![],
-            })
-        })?;
-        table.raw_set(key, val, &self.state.gc.string_arena)
+        self.state.set_global_val(name, val)
     }
 }
 

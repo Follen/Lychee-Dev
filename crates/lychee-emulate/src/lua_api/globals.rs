@@ -1,5 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/globals/mod.rs, GPL-3.0-only).
-use super::{sim, sim_mut, stub_api};
+use super::{sim, sim_mut};
 use crate::{
     DataLookup,
     bridge::{FromStack, IntoStack, stack_val, table_set_rust_fn},
@@ -7,17 +7,99 @@ use crate::{
 };
 use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, RustFn, Val, runtime_error, vm::state::LuaState};
 
+mod account;
+mod bindings;
+pub(crate) mod cast;
+pub(crate) mod character;
+pub(crate) mod chat_windows;
+mod cmd_option;
+pub(crate) mod combat_stats;
+pub(crate) mod companions;
+pub(crate) mod cursor;
+mod expansion;
+pub(crate) mod group;
+pub(crate) mod guild_control;
+pub(crate) mod guild_roster;
+pub(crate) mod honor;
+pub(crate) mod instance;
+pub(crate) mod inventory;
+mod languages;
+mod locale_info;
+mod math;
+pub(crate) mod merchant;
+mod modifier_keys;
+pub(crate) mod pet_bar;
+pub(crate) mod pet_stats;
+pub(crate) mod player_observations;
+mod portraits;
+mod secure_copy;
+pub(crate) mod shapeshift;
+mod social_probes;
+mod strings;
+pub(crate) mod totems;
+mod unit_identity;
+pub(crate) mod unit_status;
+pub(crate) mod vehicle;
+pub(crate) mod xp;
+fn register_constants(state: &mut LuaState) -> LuaResult<u32> {
+    registry_set(state, "framexml.static_constants", stack_val(state, 1));
+    Ok(0)
+}
+fn lua_error(state: &mut LuaState) -> LuaResult<u32> {
+    let error = String::from_stack(state, 1)?;
+    sim_mut(state)?.lua_errors.push(error);
+    Ok(0)
+}
 fn query(state: &mut LuaState) -> LuaResult<u32> {
     let api = String::from_stack(state, 1)?;
-    if let Some(op) = api.strip_prefix("C_AddOns.") {
-        return super::addons::dispatch(state, op);
-    }
     let key = val_to_string(state, stack_val(state, 2)).unwrap_or_default();
     sim_mut(state)?.coverage.emulated_apis_called += 1;
     let s = sim(state)?;
     let data = &*s.data_provider;
     let result = match api.as_str() {
-        "GetTime" => Val::Num(s.clock.seconds()),
+        "LocalizedClassList" => {
+            let female = Option::<bool>::from_stack(state, 2)?.unwrap_or(false);
+            let names = data.localized_classes(female);
+            drop(s);
+            let DataLookup::Found { value, .. } = names else {
+                return Err(runtime_error("ChrClasses projection unavailable"));
+            };
+            let names = create_table(state);
+            for (token, name) in value {
+                let text = create_string(state, &name);
+                table_set(state, names, &token, text);
+            }
+            return names.into_stack(state);
+        }
+        "IsWindowsClient" => Val::Bool(true),
+        "IsMacClient" => Val::Bool(false),
+        "GetAccountExpansionLevel" => Val::Num(
+            s.gameplay
+                .account
+                .expansion_level
+                .unwrap_or_else(|| s.profile.source_family.expansion_level())
+                .into(),
+        ),
+        "GetExpansionLevel" | "GetServerExpansionLevel" | "GetClientDisplayExpansionLevel" => {
+            Val::Num(s.profile.source_family.expansion_level().into())
+        }
+        "GetZoneText" | "GetRealZoneText" | "GetSubZoneText" | "GetMinimapZoneText" => {
+            let name = if api == "GetSubZoneText"
+                || (api == "GetMinimapZoneText" && !s.world.subzone_name.is_empty())
+            {
+                &s.world.subzone_name
+            } else {
+                &s.world.zone_name
+            }
+            .clone();
+            drop(s);
+            return name.into_stack(state);
+        }
+        "GetScreenWidth" => Val::Num(s.viewport.width.into()),
+        "GetScreenHeight" => Val::Num(s.viewport.height.into()),
+        "IsLoggedIn" => Val::Bool(s.started),
+        "IsEncounterInProgress" => Val::Bool(s.encounter_active),
+        "GetTime" | "GetTimePreciseSec" => Val::Num(s.clock.seconds()),
         "debugprofilestop" => Val::Num(s.clock.seconds() * 1000.),
         "InCombatLockdown" => Val::Bool(s.world.in_combat),
         "GetLocale" => {
@@ -36,156 +118,23 @@ fn query(state: &mut LuaState) -> LuaResult<u32> {
             )
                 .into_stack(state);
         }
-        "C_UnitAuras.GetAuraDataByIndex" | "C_UnitAuras.GetAuraDataByAuraInstanceID" => {
-            let n = f64::from_stack(state, 3)?;
-            let filter = Option::<String>::from_stack(state, 4)?.unwrap_or_default();
-            let harmful = filter.split('|').any(|v| v == "HARMFUL");
-            let aura = s
-                .world
-                .auras
-                .get(&key)
-                .and_then(|auras| {
-                    if api.ends_with("Index") {
-                        if n < 1. || n.fract() != 0. {
-                            None
-                        } else {
-                            auras
-                                .iter()
-                                .filter(|a| a.is_helpful != harmful)
-                                .nth((n as usize).saturating_sub(1))
-                        }
-                    } else {
-                        auras.iter().find(|a| a.aura_instance_id as f64 == n)
-                    }
-                })
-                .cloned();
-            let Some(aura) = aura else { return Ok(0) };
-            let mask = match data.spell_aura_secrecy_mask(aura.spell_id) {
-                DataLookup::Found { value, .. } => value,
-                _ => 0,
-            };
-            let restrict = s.profile.caps.secret_values_12_0
-                && (mask & 0x0200_0000 != 0 || s.world.in_combat && mask & 0x0400_0000 == 0);
+        "GetInventoryItemID" => {
+            let slot = u32::try_from(i32::from_stack(state, 3)?).ok();
+            let id = slot
+                .and_then(|slot| s.equipment.get(&key).and_then(|slots| slots.get(&slot)))
+                .copied();
             drop(s);
-            return aura_table(state, &aura, restrict).into_stack(state);
+            return id.into_stack(state);
         }
-        "C_Spell.GetSpellName" => {
-            let id = f64::from_stack(state, 2)? as u32;
-            let v = match data.spell_name(id) {
-                DataLookup::Found { value, .. } => Some(value.to_string()),
+        "GetQuestUiMapID" => {
+            let id = u32::from_stack(state, 2)?;
+            let lookup = data.quest_ui_map(id);
+            let value = match lookup {
+                DataLookup::Found { value, .. } => Some(value),
                 _ => None,
             };
             drop(s);
-            return v.into_stack(state);
-        }
-        "C_Texture.GetAtlasInfo" => {
-            let info = data.atlas_by_name(&key);
-            drop(s);
-            if let DataLookup::Found { value: a, .. } = info {
-                let v = json_to_lua_value(
-                    state,
-                    serde_json::json!({"width":a.width,"height":a.height,"file":a.file_data_id,"leftTexCoord":a.left_tex_coord,"rightTexCoord":a.right_tex_coord,"topTexCoord":a.top_tex_coord,"bottomTexCoord":a.bottom_tex_coord,"tilesHorizontally":a.tiles_horizontally,"tilesVertically":a.tiles_vertically}),
-                );
-                state.push(v);
-                return Ok(1);
-            }
-            return Ok(0);
-        }
-        "C_UIColor.GetColors" => {
-            let rows = data.all_global_colors();
-            drop(s);
-            let DataLookup::Found { value: rows, .. } = rows else {
-                return Ok(0);
-            };
-            let mixin = state.get_global_val("ColorMixin");
-            let mix = state.get_global_val("Mixin");
-            if !rows.is_empty() && mixin.is_nil() {
-                return Err(runtime_error("unable to find ColorMixin"));
-            }
-            let list = create_table(state);
-            let Val::Table(listref) = list else {
-                unreachable!()
-            };
-            for (i, (tag, color)) in rows.into_iter().enumerate() {
-                let [a, r, g, b] = color.to_be_bytes().map(|c| f64::from(f32::from(c) / 255.));
-                let c = create_table_with_fields(
-                    state,
-                    &[
-                        ("r", Val::Num(r)),
-                        ("g", Val::Num(g)),
-                        ("b", Val::Num(b)),
-                        ("a", Val::Num(a)),
-                    ],
-                );
-                call_function_state(state, mix, &[c, mixin])?;
-                let tag = create_string(state, &tag);
-                let row = create_table_with_fields(state, &[("baseTag", tag), ("color", c)]);
-                table_set_num(state, listref, (i + 1) as f64, row);
-            }
-            return list.into_stack(state);
-        }
-        "C_Texture.GetAtlasExists" => {
-            Val::Bool(matches!(data.atlas_by_name(&key), DataLookup::Found { .. }))
-        }
-        "C_CVar.GetCVar" | "C_CVar.GetCVarBool" | "C_CVar.GetCVarDefault" => {
-            let v = if api.ends_with("Default") {
-                s.cvars.default_value(data, &key)
-            } else {
-                s.cvars.get(&s.world, data, &key)
-            };
-            drop(s);
-            if api.ends_with("Bool") {
-                return v
-                    .as_deref()
-                    .is_some_and(crate::cvars::CVarStorage::bool_value)
-                    .into_stack(state);
-            }
-            return v.into_stack(state);
-        }
-        "C_CVar.SetCVar" | "C_CVar.RegisterCVar" => {
-            let val = match stack_val(state, 3) {
-                Val::Num(n) => n.to_string(),
-                Val::Bool(b) => u8::from(b).to_string(),
-                v => val_to_string(state, v).unwrap_or_default(),
-            };
-            drop(s);
-            let mut s = sim_mut(state)?;
-            let super::SimState { world, cvars, .. } = &mut *s;
-            if api.ends_with("SetCVar") {
-                cvars.set(world, &key, val);
-            } else {
-                cvars.register(&key, &val);
-            }
-            drop(s);
-            return true.into_stack(state);
-        }
-        "C_XMLUtil.GetTemplateInfo" => {
-            drop(s);
-            let info = sim_mut(state)?.templates.get_template_info(&key);
-            if let Some(i) = info {
-                let v = json_to_lua_value(
-                    state,
-                    serde_json::json!({"type":i.frame_type,"frameType":i.frame_type,"frameTemplate":i.template_name,"template":i.template_name,"width":i.width,"height":i.height,"keyValues":i.key_values.iter().map(|kv|{let mut v=serde_json::json!({"key":kv.key,"value":kv.value});if let Some(ty)=&kv.value_type{v["type"]=ty.clone().into();}v}).collect::<Vec<_>>() }),
-                );
-                return v.into_stack(state);
-            }
-            return Ok(0);
-        }
-        "C_UI.GetUIParent" | "C_UI.GetWorldFrame" => {
-            let name = if api.ends_with("UIParent") {
-                "UIParent"
-            } else {
-                "WorldFrame"
-            };
-            let id = s.widgets.get_id_by_name(name);
-            drop(s);
-            let v = id.map_or(Val::Nil, |id| super::frame::reference(state, id));
-            return v.into_stack(state);
-        }
-        "C_UI.Reload" => {
-            drop(s);
-            sim_mut(state)?.ui_reload_requested = true;
-            return Ok(0);
+            return value.into_stack(state);
         }
         "BreakUpLargeNumbers" => {
             let n = f64::from_stack(state, 2)?;
@@ -193,10 +142,17 @@ fn query(state: &mut LuaState) -> LuaResult<u32> {
             drop(s);
             return v.into_stack(state);
         }
-        "UnitExists" => Val::Bool(s.world.units.contains_key(&key)),
+        "UnitExists" => Val::Bool(unit_identity::unit(&s, &key).is_some()),
         "UnitName" | "UnitGUID" | "UnitHealth" | "UnitHealthMax" | "UnitPower" | "UnitPowerMax"
         | "UnitLevel" | "UnitClass" => {
-            let Some(unit) = s.world.units.get(&key) else {
+            let Some(unit) = unit_identity::unit(&s, &key) else {
+                if matches!(
+                    api.as_str(),
+                    "UnitHealth" | "UnitHealthMax" | "UnitPower" | "UnitPowerMax"
+                ) {
+                    drop(s);
+                    return 0u32.into_stack(state);
+                }
                 return Ok(0);
             };
             match api.as_str() {
@@ -209,7 +165,11 @@ fn query(state: &mut LuaState) -> LuaResult<u32> {
                     .clone();
                     drop(s);
                     if api == "UnitClass" {
-                        return (v.clone(), v).into_stack(state);
+                        let id = crate::c_api::specialization::CLASS_FILES
+                            .iter()
+                            .position(|&token| token == v)
+                            .map(|n| n as u32 + 1);
+                        return (v.clone(), v, id).into_stack(state);
                     }
                     return v.into_stack(state);
                 }
@@ -222,52 +182,92 @@ fn query(state: &mut LuaState) -> LuaResult<u32> {
         }
         _ => return Err(runtime_error("unknown engine query")),
     };
+    let hide = s.profile.caps.secret_values_12_0
+        && s.gameplay.secrecy.stats
+        && matches!(
+            api.as_str(),
+            "UnitHealth" | "UnitHealthMax" | "UnitPower" | "UnitPowerMax"
+        );
     drop(s);
+    if hide {
+        return lychee_lua_vm::table_security::wrap_secret(state, result)?.into_stack(state);
+    }
     result.into_stack(state)
 }
-fn aura_table(state: &mut LuaState, a: &crate::AuraRecord, restricted: bool) -> Val {
-    use lychee_lua_vm::table_security::{
-        wrap_host_secret_bool, wrap_host_secret_number, wrap_host_secret_string,
-    };
-    let t = create_table(state);
-    let secret = |field: &str| a.secret_fields.iter().any(|k| k == field);
-    for (k, num) in [
-        ("auraInstanceID", a.aura_instance_id as f64),
-        ("spellId", f64::from(a.spell_id)),
-        ("applications", a.applications.into()),
-        ("duration", a.duration_sec),
-        ("expirationTime", a.expiration_time_sec),
-    ] {
-        let v = if secret(k) || restricted && k != "auraInstanceID" {
-            wrap_host_secret_number(state, num)
-        } else {
-            Val::Num(num)
-        };
-        table_set(state, t, k, v);
-    }
-    let name = if restricted || secret("name") {
-        wrap_host_secret_string(state, &a.name)
-    } else {
-        create_string(state, &a.name)
-    };
-    table_set(state, t, "name", name);
-    for (k, b) in [("isHelpful", a.is_helpful), ("isHarmful", !a.is_helpful)] {
-        let v = if secret(k) {
-            wrap_host_secret_bool(state, b)
-        } else {
-            Val::Bool(b)
-        };
-        table_set(state, t, k, v);
-    }
-    t
-}
 pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
+    lua.register_function("StoreSecureReference", |s| {
+        if lychee_lua_vm::api::state_is_secure(s) {
+            let name = String::from_stack(s, 1)?;
+            let references = registry_table_or_create(s, "blizzard.secure_references");
+            table_set(s, references, &name, stack_val(s, 2));
+        }
+        Ok(0)
+    })?;
+    math::register_all(lua)?;
+    character::install(lua)?;
+    combat_stats::install(lua)?;
+    cursor::install(lua)?;
+    guild_control::install(lua)?;
+    {
+        use crate::c_api::quest::portrait;
+        let family = sim(lua.state_mut())?.profile.source_family;
+        if family.is_mainline_family() {
+            lua.register_function("securecopy", secure_copy::securecopy)?;
+        }
+        if !family.is_mainline_family() {
+            crate::c_api::quest::log::install_legacy(lua)?;
+            lua.register_function("GetQuestLogPortraitGiver", portrait::get_portrait)?;
+        }
+        lua.register_function("QuestLogShouldShowPortrait", portrait::should_show)?;
+        if family == crate::SourceFamily::Forever {
+            lua.register_function("GetQuestPortraitGiver", portrait::get_offer_portrait)?;
+        }
+    }
+    honor::install(lua)?;
+    social_probes::install(lua)?;
+    guild_roster::install(lua)?;
+    group::install(lua)?;
+    instance::install(lua)?;
+    player_observations::install(lua)?;
+    chat_windows::install(lua)?;
+    languages::install(lua)?;
+    locale_info::install(lua)?;
+    merchant::install(lua)?;
+    companions::install(lua)?;
+    shapeshift::install(lua)?;
+    pet_stats::install(lua)?;
+    vehicle::install(lua)?;
+    pet_bar::install(lua)?;
+    unit_identity::install(lua)?;
+    unit_status::install(lua)?;
+    totems::install(lua)?;
+    portraits::install(lua)?;
+    inventory::install(lua)?;
+    lua.register_function("GetSendMailPrice", |s| {
+        let attachments = sim(s)?.gameplay.mail_attachments.len();
+        (30 * attachments.max(1) as u32).into_stack(s)
+    })?;
+    lua.register_function("GetMoney", |s| {
+        let amount = sim(s)?.gameplay.inventory.money;
+        (amount as f64).into_stack(s)
+    })?;
+    bindings::install(lua)?;
+    modifier_keys::install(lua)?;
+    cmd_option::install(lua)?;
+    expansion::install(lua)?;
+    cast::install(lua)?;
+    account::install(lua)?;
+    xp::install(lua)?;
+    lua.register_function("strsplit", strings::strsplit)?;
+    lua.register_function("strjoin", strings::strjoin)?;
+    lua.register_function("nop", |_| Ok(0))?;
+    lua.register_function("GetInventorySlotInfo", inventory::slot_info)?;
+    lua.register_function("EnumerateFrames", crate::c_api::ui::enumerate_frames)?;
+    lua.register_function("GetRealmName", |s| "EmulatedRealm".into_stack(s))?;
+    lua.register_function("IsGMClient", |s| false.into_stack(s))?;
     let set = lua.get_global_val("setfenv");
     registry_set(lua.state_mut(), "engine.setfenv", set);
-    let catalog = sim(lua.state_mut())?
-        .source
-        .api_catalog()
-        .unwrap_or_default();
+    let catalog = sim(lua.state_mut())?.catalog.clone();
     for (name, data) in [("Enum", &catalog.enums), ("Constants", &catalog.constants)] {
         let value = json_to_lua_value(
             lua.state_mut(),
@@ -275,13 +275,52 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
         );
         lua.set_global_val(name, value)?;
     }
+    if let Val::Table(table) = lua.get_global_val("table") {
+        table_set_rust_fn(lua.state_mut(), table, "create", |s| {
+            let hint = |i| {
+                Option::<u32>::from_stack(s, i).map(|n| n.unwrap_or_default().min(4096) as usize)
+            };
+            let t = lychee_lua_vm::vm::table::Table::with_sizes(hint(1)?, hint(2)?);
+            let v = Val::Table(s.gc.alloc_table(t));
+            v.into_stack(s)
+        })?;
+    }
+    lua.exec(include_str!("../compat/enums.lua"))?;
+    let strings = sim(lua.state_mut())?.data_provider.all_global_strings();
+    if let DataLookup::Found { value, .. } = strings {
+        for (key, text) in value {
+            let value = create_string(lua.state_mut(), &text);
+            lua.set_global_val(&key, value)?;
+        }
+    }
     let host = lua.create_table();
-    for (name, f) in [("query", query as RustFn), ("stub", stub_api::dispatch)] {
+    registry_set(
+        lua.state_mut(),
+        "engine.globals.host",
+        Val::Table(host.gc_ref()),
+    );
+    for (name, f) in [
+        ("query", query as RustFn),
+        ("luaError", lua_error),
+        ("registerConstants", register_constants),
+        ("eventContainerInvoker", |s| {
+            let invoker = crate::c_api::timer::function_containers::function_container_data(
+                s,
+                stack_val(s, 1),
+            )
+            .map(|_| {
+                let bridge = registry_get(s, "__wow_function_containers");
+                table_get(s, bridge, "invoke")
+            });
+            invoker.unwrap_or(Val::Nil).into_stack(s)
+        }),
+    ] {
         table_set_rust_fn(lua.state_mut(), host.gc_ref(), name, f)?;
     }
     let boot = lua.load_bytes(include_bytes!("globals.lua"), "@engine/globals.lua")?;
     let result = lua.call_function(&boot, &[Val::Table(host.gc_ref())])?;
-    for (key, val) in ["api.wrap", "api.clear", "timer.tick"]
+    registry_set(lua.state_mut(), "engine.globals.host", Val::Nil);
+    for (key, val) in ["slash.dispatch", "event.callbacks"]
         .into_iter()
         .zip(result)
     {

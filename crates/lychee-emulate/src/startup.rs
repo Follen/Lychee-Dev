@@ -10,25 +10,29 @@ pub fn boot(state: &mut LuaState) -> LuaResult<()> {
     if sim(state)?.started {
         return Ok(());
     }
-    let eager = sim(state)?.addons.eager();
+    let eager = {
+        let s = sim(state)?;
+        s.addons.eager(s.boot_mode)
+    };
     for name in eager {
         crate::loader::load(state, &name)?;
     }
-    sim_mut(state)?.started = true;
+    crate::loader::bootstrap_on_demand(state)?;
     for name in [
         "VARIABLES_LOADED",
         "DISPLAY_SIZE_CHANGED",
         "UI_SCALE_CHANGED",
-        "PLAYER_LOGIN",
     ] {
         frame::event(state, name, &[])?;
     }
+    sim_mut(state)?.started = true;
+    frame::event(state, "PLAYER_LOGIN", &[])?;
     frame::event(
         state,
         "PLAYER_ENTERING_WORLD",
         &[Val::Bool(true), Val::Bool(false)],
     )?;
-    Ok(())
+    advance(state, 0)
 }
 pub fn advance(state: &mut LuaState, delta: u64) -> LuaResult<()> {
     sim_mut(state)?.clock.advance_us(delta);
@@ -65,11 +69,28 @@ pub fn advance(state: &mut LuaState, delta: u64) -> LuaResult<()> {
             .collect::<Vec<_>>();
         frame::event(state, &event.name, &args)?;
     }
-    let tick = registry_get(state, "timer.tick");
-    call_function_state(state, tick, &[])?;
+    crate::c_api::timer::advance(state)?;
     let ids = sim(state)?.widgets.iter_ids().collect::<Vec<_>>();
     for index in ids {
-        if sim(state)?.widgets.is_ancestor_visible(index) {
+        let run = {
+            use crate::c_api::on_update::OnUpdateMode;
+            let host = sim(state)?;
+            let Some(f) = host.widgets.get(index) else {
+                continue;
+            };
+            let mode = f.on_update_mode;
+            let due = mode != OnUpdateMode::Disabled
+                && (!mode.requires_visibility() || host.widgets.is_ancestor_visible(index));
+            drop(host);
+            if due
+                && mode.is_one_shot()
+                && let Some(f) = sim_mut(state)?.widgets.get_mut(index)
+            {
+                f.on_update_mode = OnUpdateMode::Disabled;
+            }
+            due
+        };
+        if run {
             frame::fire(
                 state,
                 index,

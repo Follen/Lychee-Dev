@@ -56,7 +56,15 @@ fn profile_event(name: &str, profile: &RuntimeProfile) -> bool {
 }
 
 pub fn is_registerable_event(name: &str, profile: &RuntimeProfile) -> bool {
-    profile_event(name, profile) || valid_events::is_registerable_event(name, profile.into())
+    is_registerable_with_catalog(name, profile, false)
+}
+pub(crate) fn is_registerable_with_catalog(
+    name: &str,
+    profile: &RuntimeProfile,
+    documented: bool,
+) -> bool {
+    profile_event(name, profile)
+        || valid_events::registerable_with_catalog(name, profile.into(), documented)
 }
 
 pub fn is_valid_event(name: &str, profile: &RuntimeProfile) -> bool {

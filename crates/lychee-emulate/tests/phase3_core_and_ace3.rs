@@ -1,0 +1,1396 @@
+use lychee_emulate::*;
+use lychee_lua_vm::LuaResult;
+use std::{cmp::Ordering, rc::Rc, sync::Arc};
+#[path = "support/files.rs"]
+mod files;
+use files::Files;
+
+fn environment(files: Files, intl: Arc<dyn IntlProvider>) -> LuaResult<WowLuaEnv> {
+    WowLuaEnv::new(SimState::new(
+        RuntimeProfile::retail_default_zhcn(),
+        Arc::new(files),
+        Arc::new(NullDataProvider),
+        Rc::new(FallbackTextMeasurer),
+        intl,
+    )?)
+}
+
+#[test]
+fn ace_libraries_initialize_enable_save_and_dispatch() -> LuaResult<()> {
+    let mut files = Files::default();
+    // WoWUIDev/Ace3@8767719942600158bd696f759391a6e0af8ad2b6. See fixtures/ace3/LICENSE.txt.
+    let libs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ace3");
+    let members = [
+        "LibStub",
+        "CallbackHandler-1.0",
+        "AceAddon-3.0",
+        "AceEvent-3.0",
+        "AceDB-3.0",
+    ];
+    let mut toc = String::new();
+    for name in members {
+        let path = format!("{name}/{name}.lua");
+        files.add(
+            "Ace3",
+            &path,
+            std::fs::read(libs.join(&path)).expect("vendored Ace3 test fixture"),
+        );
+        toc.push_str(&path);
+        toc.push('\n');
+    }
+    files.add("Ace3", "Ace3.toc", toc);
+    files.add(
+        "Example",
+        "Example_Mainline.toc",
+        "## RequiredDep: Ace3\n## SavedVariables: ExampleDB\ninit.lua",
+    );
+    files.add(
+        "Example",
+        "init.lua",
+        r#"
+        local name=...
+        Example=LibStub("AceAddon-3.0"):NewAddon(name,"AceEvent-3.0")
+        function Example:OnInitialize()
+            assert(not IsLoggedIn())
+            self.db=LibStub("AceDB-3.0"):New("ExampleDB",{profile={count=0}},true)
+            self.db.profile.count=self.db.profile.count+1
+            self.initialized=true
+        end
+        function Example:OnEnable()
+            assert(self.initialized and IsLoggedIn())
+            self:RegisterMessage("EXAMPLE_CHANGE","OnChange"); self.enabled=true
+        end
+        function Example:OnChange(_,value) self.db.profile.count=value end
+        SLASH_EXAMPLE1="/example"
+        SlashCmdList.EXAMPLE=function(arg) Example:SendMessage("EXAMPLE_CHANGE",tonumber(arg)) end
+    "#,
+    );
+    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    env.state.borrow_mut().saved_variables.import(
+        "Example",
+        false,
+        "ExampleDB={profiles={Default={count=6}}}".into(),
+    );
+    env.boot()?;
+    assert!(
+        env.state.borrow().lua_errors.is_empty(),
+        "{:?}",
+        env.state.borrow().lua_errors
+    );
+    env.exec("assert(Example.name=='Example' and Example.initialized and Example.enabled and ExampleDB.profiles.Default.count==7)")?;
+    assert!(env.dispatch_slash("/EXAMPLE 42")?);
+    env.exec("assert(ExampleDB.profiles.Default.count==42)")?;
+    env.capture_saved_variables("Example")?;
+    assert!(
+        env.state
+            .borrow()
+            .saved_variables
+            .image("Example", false)
+            .unwrap()
+            .contains("42")
+    );
+    assert!(env.state.borrow().lua_errors.is_empty());
+    Ok(())
+}
+
+struct RecordingIntl;
+impl IntlProvider for RecordingIntl {
+    fn format_number(&self, locale: &str, n: f64) -> Option<String> {
+        Some(format!("{locale} {n}"))
+    }
+    fn format_percent(&self, locale: &str, n: f64) -> Option<String> {
+        Some(format!("{locale} {n}%"))
+    }
+    fn compare_collation(&self, locale: &str, a: &str, b: &str) -> Option<Ordering> {
+        assert_eq!(locale, "zhCN");
+        Some(b.cmp(a))
+    }
+}
+#[test]
+fn catalog_adds_data_and_events_without_fabricating_functions() -> LuaResult<()> {
+    let mut files = Files::default();
+    let mut catalog = ApiCatalogOverlay::default();
+    catalog
+        .enums
+        .entry("TestMode".into())
+        .or_default()
+        .insert("Live".into(), 47.into());
+    catalog
+        .constants
+        .entry("Test".into())
+        .or_default()
+        .insert("Label".into(), "hello".into());
+    catalog.global_functions.insert("secretwrap".into());
+    catalog
+        .global_functions
+        .insert("UnimplementedGlobal".into());
+    catalog.events.insert("TEST_CATALOG_EVENT".into());
+    catalog
+        .namespaces
+        .insert("C_NotImplemented".into(), vec!["DoWork".into()]);
+    catalog
+        .namespaces
+        .insert("C_AddOns".into(), vec!["MissingMethod".into()]);
+    files.1 = Some(Arc::new(catalog));
+    let mut env = environment(files, Arc::new(RecordingIntl))?;
+    assert!(env.api_gaps().contains(&"C_NotImplemented.DoWork".into()));
+    env.exec(
+        r#"
+        assert(Enum.TestMode.Live==47 and Constants.Test.Label=="hello")
+        assert(C_NotImplemented==nil and C_AddOns.MissingMethod==nil and UnimplementedGlobal==nil)
+        assert(issecretvalue(secretwrap("cast")) and secretunwrap==nil)
+        assert(C_Intl.GetCurrentLocale()=="zhCN")
+        assert(C_Intl.FormatNumber(3.5,0)=="zhCN 3.5" and C_Intl.FormatNumber(0.5,2)=="zhCN 0.5%")
+        assert(C_Intl.CompareStrings("a","b",2)==1)
+        local f=CreateFrame("Frame");f:RegisterEvent("TEST_CATALOG_EVENT")
+        assert(f:IsEventRegistered("TEST_CATALOG_EVENT"))
+    "#,
+    )
+}
+#[test]
+fn lod_loads_reentrantly_and_reports_failures() -> LuaResult<()> {
+    let mut files = Files::default();
+    files.add("Demo", "Demo.toc", "main.lua");
+    files.add(
+        "Demo",
+        "main.lua",
+        r#"
+        local f=CreateFrame("Frame")
+        f:RegisterEvent("ADDON_LOADED")
+        f:SetScript("OnEvent",function(_,_,name)
+            if name=="Demo" then assert(C_AddOns.LoadAddOn("One")) end
+        end)
+    "#,
+    );
+    for (name, body) in [
+        ("One", "assert(C_AddOns.LoadAddOn('Two')); one=two+1"),
+        ("Two", "two=(two or 0)+1"),
+        ("Broken", "error('fixture failure')"),
+    ] {
+        files.add(name, &format!("{name}.toc"), "## LoadOnDemand: 1\nmain.lua");
+        files.add(name, "main.lua", body);
+    }
+    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    env.boot()?;
+    env.exec(
+        r#"
+        assert(one==2 and two==1 and C_AddOns.IsAddOnLoaded("One"))
+        assert(C_AddOns.LoadAddOn("Two") and two==1)
+        local ok,reason=C_AddOns.LoadAddOn("Absent"); assert(not ok and reason:find("MISSING"))
+        ok,reason=C_AddOns.LoadAddOn("Broken"); assert(not ok and reason:find("fixture failure"))
+        assert(not C_AddOns.IsAddOnLoaded("Broken") and not C_AddOns.IsAddOnLoaded("Absent"))
+    "#,
+    )
+}
+
+#[test]
+fn game_modes_select_eager_modules_and_preserve_lod() -> LuaResult<()> {
+    for mode in [
+        BlizzardBootMode::FullGame,
+        BlizzardBootMode::CoreClosure,
+        BlizzardBootMode::OfflineMinimal,
+    ] {
+        let mut files = Files::default();
+        for (name, flags) in [
+            (
+                "Blizzard_SharedXMLBase",
+                "## RequiredDeps: Blizzard_Library",
+            ),
+            ("Blizzard_Library", "## LoadOnDemand: 1"),
+            (
+                "Blizzard_Extra",
+                "## AllowLoad: Game\n## RequiredDeps: Blizzard_ExtraPartner",
+            ),
+            ("Blizzard_ExtraPartner", "## RequiredDeps: Blizzard_Extra"),
+            ("Blizzard_Login", "## AllowLoad: Glue"),
+            ("Blizzard_NotYet", "## LoadOnDemand: 1"),
+        ] {
+            files.add(name, &format!("{name}.toc"), flags);
+        }
+        files.add("Example", "Example.toc", "init.lua");
+        files.add("Example", "init.lua", "addonName=(...)");
+        let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+        assert_eq!(env.state.borrow().boot_mode, BlizzardBootMode::FullGame);
+        env.state.borrow_mut().boot_mode = mode;
+        env.boot()?;
+        let sim = env.state.borrow();
+        assert_eq!(
+            sim.addons.is_loaded("Blizzard_SharedXMLBase"),
+            mode != BlizzardBootMode::OfflineMinimal
+        );
+        assert_eq!(
+            sim.addons.is_loaded("Blizzard_Library"),
+            mode != BlizzardBootMode::OfflineMinimal
+        );
+        assert_eq!(
+            sim.addons.is_loaded("Blizzard_Extra"),
+            mode == BlizzardBootMode::FullGame
+        );
+        assert_eq!(
+            sim.addons.is_loaded("Blizzard_ExtraPartner"),
+            mode == BlizzardBootMode::FullGame
+        );
+        assert!(
+            !sim.addons.is_loaded("Blizzard_Login") && !sim.addons.is_loaded("Blizzard_NotYet")
+        );
+        drop(sim);
+        env.exec("assert(addonName=='Example' and A_Admin==nil)")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn stock_library_replays_once_in_its_own_environment() -> LuaResult<()> {
+    let mut files = Files::default();
+    files.add(
+        "Blizzard_Library",
+        "Blizzard_Library.toc",
+        "lib.lua\nframe.xml",
+    );
+    files.add(
+        "Blizzard_Library",
+        "lib.lua",
+        "Library = { count = (Library and Library.count or 0) + 1 }",
+    );
+    files.add("Blizzard_Library","frame.xml",r#"<Ui><Frame name="LibraryWidget"><Scripts><OnLoad>xmlLoads=(xmlLoads or 0)+1</OnLoad></Scripts></Frame></Ui>"#);
+    for (i, name) in ["Blizzard_SecureA", "Blizzard_SecureB"].iter().enumerate() {
+        files.add(
+            name,
+            &format!("{name}.toc"),
+            "## RequiredDeps: Blizzard_Library\n## UseSecureEnvironment: 1\ninit.lua",
+        );
+        files.add(
+            name,
+            "init.lua",
+            format!(
+                "assert(Library.count=={});Library.count=Library.count+1",
+                i + 1
+            ),
+        );
+    }
+    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    env.boot()?;
+    env.exec("assert(Library.count==1 and xmlLoads==1 and LibraryWidget)")
+}
+
+#[test]
+fn imports_resolve_relative_to_the_calling_module() -> LuaResult<()> {
+    let mut files = Files::default();
+    files.add("Library", "Library.toc", "value.lua");
+    files.add("Library", "value.lua", "return { answer = 42 }");
+    files.add(
+        "Demo",
+        "Demo.toc",
+        "## RequiredDeps: Library\nsub/value.lua\nsub/main.lua",
+    );
+    files.add("Demo", "sub/value.lua", "return 7");
+    files.add(
+        "Demo",
+        "sub/main.lua",
+        r#"
+        function ReadModuleValues()
+            assert(import(".value") == 7)
+            assert(import("Library.value").answer == 42)
+            assert(not pcall(import, "Other.value"))
+        end
+        ReadModuleValues()
+    "#,
+    );
+    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    env.boot()?;
+    env.exec("ReadModuleValues()")
+}
+
+#[test]
+fn rust_families_and_cached_stubs() -> LuaResult<()> {
+    use std::{fs, path::Path};
+    fn check(dir: &Path) -> usize {
+        let mut count = 0;
+        for file in fs::read_dir(dir).unwrap() {
+            let path = file.unwrap().path();
+            if path.is_dir() {
+                count += check(&path);
+                continue;
+            }
+            assert_ne!(
+                path.extension().and_then(|v| v.to_str()),
+                Some("lua"),
+                "{}",
+                path.display()
+            );
+            if path.extension().and_then(|v| v.to_str()) == Some("rs")
+                && path.file_stem().unwrap() != "mod"
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+    assert!(check(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/c_api")) >= 12);
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    // Query the same dispatcher that addons call and inspect its captured native function.
+    use lychee_lua_vm::{
+        LuaApiMut, Val,
+        vm::closure::{Closure, UpvalueState},
+    };
+    for (namespace, method) in [
+        ("C_System", "GetFrameStack"),
+        ("C_EquipmentSet", "GetEquipmentSetIDs"),
+        ("C_TransmogCollection", "GetCustomSets"),
+        ("C_TransmogSets", "GetAllSets"),
+        ("C_ClassTalents", "GetActiveConfigID"),
+        ("C_TaxiMap", "GetAllTaxiNodes"),
+        ("C_FriendList", "GetNumFriends"),
+        ("C_BattleNet", "GetFriendAccountInfo"),
+        ("C_Ping", "GetDefaultPingOptions"),
+        ("C_PetJournal", "GetOwnedPetIDs"),
+        ("C_Calendar", "GetNumDayEvents"),
+        ("C_WeeklyRewards", "HasInteraction"),
+        ("C_MajorFactions", "GetMajorFactionIDs"),
+        ("C_Reputation", "GetNumFactions"),
+        ("C_PerksActivities", "GetTrackedPerksActivities"),
+        ("C_DelvesUI", "GetActiveDelveTier"),
+        ("C_ScenarioInfo", "GetScenarioInfo"),
+        ("C_EncounterJournal", "GetInstanceInfo"),
+    ] {
+        let s = env.lua.state_mut();
+        let ns = s.get_global_val(namespace);
+        let key = Val::Str(s.gc.intern_string(method.as_bytes()));
+        let Val::Function(f) = s.gettable(ns, key)? else {
+            panic!("missing {namespace}.{method}")
+        };
+        let Some(Closure::Lua(wrapper)) = s.gc.closures.get(f) else {
+            panic!("{namespace}.{method} has no dispatcher")
+        };
+        let idx = wrapper
+            .proto
+            .upvalue_names
+            .iter()
+            .position(|name| name == "original")
+            .expect("dispatcher original");
+        let capture =
+            s.gc.upvalues
+                .get(wrapper.upvalues[idx])
+                .expect("live upvalue");
+        let UpvalueState::Closed {
+            value: Val::Function(original),
+        } = capture.state
+        else {
+            panic!("{namespace}.{method} has no implementation")
+        };
+        assert!(
+            s.gc.closures.get(original).is_some_and(Closure::is_rust),
+            "{namespace}.{method} must call Rust"
+        );
+    }
+    env.exec(r#"
+        local spell,quality,class,club=C_Spell.GetSpellName,C_Item.GetItemQualityColor,C_ClassColor.GetClassColor,C_Club.GetInvitationCandidates
+        function check_methods(stubbed)
+            if stubbed then
+                assert(spell(42)=='stub' and quality(1)=='stub' and class('MAGE')=='stub' and club('',5,0,true,'1')=='stub')
+            else
+                assert(spell(42)==nil and select(4,quality(1))=='ffffffff' and class('MAGE').b>0 and type(club('',5,0,true,'1'))=='table')
+            end
+        end
+        check_methods(false)
+    "#)?;
+    for path in [
+        "C_Spell.GetSpellName",
+        "C_Item.GetItemQualityColor",
+        "C_ClassColor.GetClassColor",
+        "C_Club.GetInvitationCandidates",
+    ] {
+        env.apply_stub(AdminAction::StubApi {
+            api: path.to_owned(),
+            returns: vec!["stub".into()],
+            sequence: vec![],
+            match_args: None,
+            provenance: DataProvenance::SyntheticSeed,
+        })?;
+    }
+    env.exec("check_methods(true)")?;
+    env.apply_stub(AdminAction::ClearApiStub { api: None })?;
+    env.exec("check_methods(false)")
+}
+
+#[test]
+fn modeled_query_families_preserve_state_and_absence() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(
+        r#"
+        SetMerchantFilter(7)
+        assert(GetMerchantFilter() == 7)
+        ResetSetMerchantFilter()
+        assert(GetMerchantFilter() == LE_LOOT_FILTER_CLASS)
+        local button = CreateFrame("Button")
+        button:LockHighlight()
+        assert(button:IsHighlightLocked())
+        button:UnlockHighlight()
+        assert(not button:IsHighlightLocked())
+        button:SetHighlightLocked(true)
+        assert(button:IsHighlightLocked())
+        local ids, levels = {9123}, {4}
+        local actualIDs, actualLevels = C_PetJournal.GetPetAbilityList(92781, ids, levels)
+        assert(actualIDs == ids and actualLevels == levels)
+        assert(#ids == 0 and #levels == 0 and C_PetJournal.GetPetAbilityInfo(9123) == nil)
+        assert(GetChatTypeIndex("SMART_WHISPER") == GetChatTypeIndex("WHISPER"))
+        assert(C_ChatInfo.GetChatTypeName(GetChatTypeIndex("CHANNEL11")) == "CHANNEL11")
+    "#,
+    )
+}
+
+#[test]
+fn classic_font_string_pool_reuses_regions() -> LuaResult<()> {
+    let profile = RuntimeProfile::from_channel_alias(
+        "classic-era",
+        "1.15.8",
+        70577,
+        11508,
+        "zhCN",
+        AlignmentLevel::InterfaceOnly,
+    )
+    .unwrap();
+    let mut env = WowLuaEnv::new(SimState::new(
+        profile,
+        Arc::new(Files::default()),
+        Arc::new(NullDataProvider),
+        Rc::new(FallbackTextMeasurer),
+        Arc::new(FallbackIntlProvider),
+    )?)?;
+    env.exec(
+        r#"
+        local frame=CreateFrame("Frame")
+        local text=frame:CreateFontString()
+        text:SetPoint("CENTER",frame)
+        text:SetSize(100,20)
+        text:SetText("old text")
+        text:SetToDefaults()
+        text:ClearText()
+        text:SetNonSpaceWrap(true)
+        assert(text:CanNonSpaceWrap() and text:GetNumPoints()==0)
+        text:SetNonSpaceWrap(false)
+        assert(not text:CanNonSpaceWrap())
+    "#,
+    )
+}
+
+#[test]
+fn macro_storage_and_line_dispatch_share_the_client_state() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(
+        r#"
+        local one = CreateMacro("One", 134400, "/first", false)
+        local two = CreateMacro("Two", 134400, "/second", false)
+        assert(GetMacroIndexByName("Two") == two)
+        EditMacro(two, nil, nil, "/alpha\n/beta")
+        PickupMacro(two)
+        local lines = {}
+        C_Macro.SetMacroExecuteLineCallback(function(line) table.insert(lines,line) end)
+        C_Macro.RunMacroText(GetMacroBody(two))
+        assert(#lines == 2 and lines[1] == "/alpha" and lines[2] == "/beta")
+        DeleteMacro(one)
+        assert(GetMacroIndexByName("Two") == one)
+        local kind, id = GetCursorInfo()
+        assert(kind == "macro" and id == one)
+        assert(C_GuildBank.IsGuildBankEnabled())
+        C_ClubFinder.SetRecruitmentSettings(1,true)
+        assert(C_ClubFinder.GetClubRecruitmentSettings().playStyleDungeon)
+        assert(not C_ClubFinder.GetPlayerApplicantSettings().playStyleDungeon)
+        local view, deposit, change, num = GetGuildBankTabPermissions(1)
+        assert(not view and not deposit and not change and num == 0)
+    "#,
+    )
+}
+
+#[test]
+fn tts_settings_rolesets_and_voice_provider_round_trip() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(r#"
+        C_TTSSettings.SetSpeechRate(3)
+        assert(C_TTSSettings.GetSpeechRate()==3)
+        C_CVar.SetCVar("TTSUseCharacterSettings",1)
+        assert(C_TTSSettings.GetSpeechRate()==0 and C_TTSSettings.GetChatTypeEnabled("RAID"))
+        C_TTSSettings.SetSetting(4,true)
+        C_TTSSettings.MarkCharacterSettingsSaved()
+        assert(C_TTSSettings.GetCharacterSettingsSaved() and C_TTSSettings.GetSetting(4))
+        C_CVar.SetCVar("TTSUseCharacterSettings",0)
+        assert(not C_TTSSettings.GetSetting(4) and C_TTSSettings.GetSpeechRate()==3)
+        local frame=CreateFrame("Frame")
+        frame:SetRolesets("chat,chat")
+        assert(#frame:GetRolesetNames()==1)
+        C_Roleset.ApplyRolesetFilters({"chat"},{})
+        assert(frame:IsShown() and not frame:IsVisible())
+        frame:RemoveRoleset("chat")
+        assert(frame:IsVisible() and frame:GetRolesetNames()[1]=="roleless")
+        C_VoiceChat.SetActiveVoiceProvider(1)
+        assert(C_VoiceChat.GetActiveVoiceProviderID()==1)
+        assert(C_VoiceChat.RestoreActiveVoiceProvider() and C_VoiceChat.GetActiveVoiceProviderID()==0)
+    "#)
+}
+
+#[test]
+fn portraits_use_selected_quest_and_skip_nonquest_rows() -> LuaResult<()> {
+    let mut environment = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    {
+        let mut state = environment.state.borrow_mut();
+        state.gameplay.titles.push("Explorer".into());
+        let log = &mut state.gameplay.quest_log;
+        log.entries.resize(2, Default::default());
+        log.entries[1].quest_id = Some(123);
+        log.selected = Some(123);
+        let giver = log.portrait_givers.entry(123).or_default();
+        giver.display_id = 71;
+        giver.text = "Greetings".into();
+        giver.name = "Innkeeper".into();
+        giver.mount_display_id = 12;
+    }
+    environment.exec(r##"
+        local portrait = C_QuestLog.GetQuestLogPortraitGiver
+        assert(select("#",portrait(1)) == 0)
+        local display,text,name,mount,scene = portrait(2)
+        assert(display == 71 and text == "Greetings" and name == "Innkeeper" and mount == 12 and scene == nil)
+        assert(portrait() == display and QuestLogShouldShowPortrait())
+        assert(GetCurrentTitle() == -1 and IsTitleKnown(1) and GetTitleName(1) == "Explorer")
+        SetCurrentTitle(1)
+        assert(GetCurrentTitle() == 1)
+        SetCurrentTitle(2)
+        assert(GetCurrentTitle() == -1)
+        local locales = GetAvailableLocaleInfo()
+        assert(#locales == select("#",GetAvailableLocales()) and locales[1].localeName == "enUS")
+    "##)
+}
+
+#[test]
+fn club_finder_request_reports_pending_applications() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(r#"
+        local cf = C_ClubFinder
+        local f = CreateFrame("Frame")
+        f:RegisterEvent("CLUB_FINDER_PLAYER_PENDING_LIST_RECIEVED")
+        f:SetScript("OnEvent", function(_, event, kind)
+            observed = {event, kind, cf.PlayerReturnPendingGuildsList(), cf.PlayerReturnPendingCommunitiesList()}
+        end)
+        requestPending = cf.PlayerRequestPendingClubsList
+        requestPending(3)
+        assert(observed[1] == "CLUB_FINDER_PLAYER_PENDING_LIST_RECIEVED" and observed[2] == 3)
+        assert(#observed[3] == 0 and #observed[4] == 0 and cf.UnknownMethod == nil)
+    "#)?;
+    {
+        let mut state = env.state.borrow_mut();
+        let pending = &mut state.gameplay.finder.pending;
+        pending[0].push(Default::default());
+        pending[0][0].guid = "guild-17".into();
+        pending[0][0].name = "Explorers".into();
+        pending[1].push(Default::default());
+        pending[1][0].guid = "community-8".into();
+    }
+    env.exec(
+        r#"
+        requestPending(1)
+        assert(observed[2] == 1 and #observed[3] == 1 and #observed[4] == 1)
+        assert(observed[3][1].clubFinderGUID == 'guild-17' and observed[3][1].name == 'Explorers')
+        assert(observed[4][1].clubFinderGUID == 'community-8')
+        observed[3][1].name = 'edited'
+        assert(C_ClubFinder.PlayerReturnPendingGuildsList()[1].name == 'Explorers')
+    "#,
+    )
+}
+
+#[test]
+fn product_choices_use_supplied_entitlements_and_report_claims() -> LuaResult<()> {
+    let profile = RuntimeProfile::from_channel_alias(
+        "classic-era",
+        "1.15.8",
+        70577,
+        11508,
+        "zhCN",
+        AlignmentLevel::InterfaceOnly,
+    )
+    .unwrap();
+    let mut env = WowLuaEnv::new(SimState::new(
+        profile,
+        Arc::new(Files::default()),
+        Arc::new(NullDataProvider),
+        Rc::new(FallbackTextMeasurer),
+        Arc::new(FallbackIntlProvider),
+    )?)?;
+    env.exec(
+        r#"
+        pc = C_ProductChoice
+        readChoices = pc.GetChoices
+        assert(#readChoices() == 0 and pc.GetNumSuppressed() == 0 and #pc.GetProducts(17) == 0)
+        assert(pc.UnknownMethod == nil and not pc.MakeSelection(17, 5))
+        local f = CreateFrame("Frame")
+        f:RegisterEvent("PRODUCT_CHOICE_UPDATE")
+        f:SetScript("OnEvent", function() claimEvents = (claimEvents or 0) + 1 end)
+    "#,
+    )?;
+    {
+        let mut state = env.state.borrow_mut();
+        let choices = &mut state.gameplay.product_choices.choices;
+        choices.resize_with(2, Default::default);
+        choices[0].id = 17;
+        choices[0].products.push(Default::default());
+        let product = &mut choices[0].products[0];
+        product.id = 5;
+        product.name = "Blue Gryphon".into();
+        product.model_display_id = Some(647);
+        choices[1].id = 21;
+        choices[1].suppressed = true;
+    }
+    env.apply_stub(AdminAction::StubApi {
+        api: "C_ProductChoice.GetChoices".into(),
+        returns: vec!["overridden".into()],
+        sequence: vec![],
+        match_args: None,
+        provenance: DataProvenance::SyntheticSeed,
+    })?;
+    env.exec("assert(readChoices() == 'overridden')")?;
+    env.apply_stub(AdminAction::ClearApiStub { api: None })?;
+    env.exec(
+        r#"
+        assert(#readChoices() == 1 and readChoices()[1] == 17 and pc.GetNumSuppressed() == 1)
+        local product = pc.GetProducts(17)[1]
+        assert(product.id == 5 and product.name == "Blue Gryphon" and product.modelDisplayID == 647)
+        assert(not pc.MakeSelection(17, 8) and not claimEvents)
+        assert(pc.MakeSelection(17, 5) and #readChoices() == 0 and claimEvents == 1)
+        assert(not pc.MakeSelection(17, 5) and claimEvents == 1)
+    "#,
+    )?;
+    assert_eq!(
+        env.state.borrow().gameplay.product_choices.claimed.get(&17),
+        Some(&5)
+    );
+    Ok(())
+}
+
+#[test]
+fn mainline_startup_queries_follow_character_state() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(r#"
+        local f = CreateFrame("Frame")
+        f:RegisterEvent("COVENANT_CALLINGS_UPDATED")
+        f:SetScript("OnEvent", function(_, _, rows) callings = rows end)
+        C_CovenantCallings.RequestCallings()
+        assert(#callings == 0 and not C_CovenantCallings.AreCallingsUnlocked())
+        assert(not C_ClientScene.IsSceneTypeActive() and not C_CharacterServicesPublic.ShouldSeeControlPopup())
+        assert(not C_LobbyMatchmakerInfo.IsInQueue() and not C_LobbyMatchmakerInfo.GetQueueFromMainlineEnabled())
+        assert(C_LobbyMatchmakerInfo.GetCurrQueueState() == 0 and C_LobbyMatchmakerInfo.Unknown == nil)
+        assert(AbbreviateNumbers(0) == '0' and AbbreviateNumbers(12345) ~= '12345')
+    "#)?;
+    {
+        let mut state = env.state.borrow_mut();
+        let g = &mut state.gameplay;
+        g.active_client_scenes.insert(1);
+        g.show_service_popup = true;
+        g.mainline_queue_enabled = true;
+        let queue = g.lobby_queue.get_or_insert_with(Default::default);
+        queue.playlist = 12;
+        queue.status = 2;
+        queue.start_time = 45.5;
+        let callings = g.covenant_callings.insert(vec![Default::default()]);
+        callings[0].quest_id = 345;
+        g.guild.bank.enabled = Some(false);
+    }
+    env.exec(r#"
+        C_CovenantCallings.RequestCallings()
+        assert(C_CovenantCallings.AreCallingsUnlocked() and #callings == 1 and callings[1].questID == 345)
+        assert(C_ClientScene.IsSceneTypeActive(1) and not C_ClientScene.IsSceneTypeActive(0))
+        assert(C_CharacterServicesPublic.ShouldSeeControlPopup() and not C_GuildBank.IsGuildBankEnabled())
+        assert(C_LobbyMatchmakerInfo.IsInQueue() and C_LobbyMatchmakerInfo.GetQueueFromMainlineEnabled())
+        assert(C_LobbyMatchmakerInfo.GetCurrQueuePlaylistEntry() == 12)
+        assert(C_LobbyMatchmakerInfo.GetCurrQueueState() == 2 and C_LobbyMatchmakerInfo.GetQueueStartTime() == 45.5)
+    "#)
+}
+
+#[test]
+fn group_finder_and_guild_preferences_publish_character_data() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(
+        r#"
+        assert(not IsInGroup() and not IsInInstance())
+        assert(C_LFGInfo.CanPlayerUseLFD() and #GetScenariosChoiceOrder()==0)
+        assert(GetNumGuildChallenges()==0 and GetGuildChallengeInfo(2)==nil)
+        assert(not C_GuildInfo.RequestPreferredPlaySettings())
+        assert(#C_AccountServices.GetPreferredDatacenterLocalities()==0)
+    "#,
+    )?;
+    {
+        let mut state = env.state.borrow_mut();
+        let g = &mut state.gameplay;
+        g.group.roles.insert("player".into(), "HEALER".into());
+        g.group.roles.insert("party1".into(), "TANK".into());
+        g.group.leader = Some("party1".into());
+        let instance = g.instance.get_or_insert_with(Default::default);
+        instance.kind = "arena".into();
+        instance.id = 32;
+        instance.rated_arena = true;
+        g.group_finder.dungeon_denial = Some("Level too low".into());
+        g.group_finder.scenarios.push(92);
+        g.guild.name = Some("Explorers".into());
+        g.guild.preferences.status = Some(1);
+        g.guild.preferences.locale = 3;
+        g.guild.challenges.entry(2).or_default().completed = 4;
+        g.account.preferred_datacenters.push((12, "Oceania".into()));
+    }
+    env.exec(r#"
+        assert(IsInGroup() and GetNumGroupMembers()==2 and UnitIsGroupLeader("party1"))
+        assert(IsInInstance() and select(2,IsActiveBattlefieldArena()) and select(8,GetInstanceInfo())==32)
+        local ok,reason=C_LFGInfo.CanPlayerUseLFD()
+        assert(not ok and reason=="Level too low" and GetScenariosChoiceOrder()[1]==92)
+        assert(GetNumGuildChallenges()==1 and select(2,GetGuildChallengeInfo(2))==4)
+        local ids,names=C_AccountServices.GetPreferredDatacenterLocalities()
+        assert(ids[1]==12 and names[1]=="Oceania")
+        local f=CreateFrame("Frame")
+        f:RegisterEvent("GUILD_PREFERRED_PLAY_SETTINGS_UPDATED")
+        f:SetScript("OnEvent",function(_,_,status,id) guildResult=status*10+id end)
+        assert(C_GuildInfo.RequestPreferredPlaySettings() and guildResult==13)
+        local loaded,locale=C_GuildInfo.GetPreferredPlaySettings()
+        assert(loaded and locale==3)
+    "#)
+}
+
+#[test]
+fn social_and_damage_snapshots_follow_supplied_records() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(r#"
+        assert(not C_RecentAllies.IsSystemEnabled() and not C_RecentAllies.GetRecentAllyByGUID("P1"))
+        assert(#C_SocialQueue.GetAllGroups()==0 and not C_SocialQueue.RequestToJoin("G"))
+        assert(not C_BattleNet.IsFriendTagSupportedForCurrentGameType(4))
+        assert(#C_DamageMeter.GetAvailableCombatSessions()==0 and C_DamageMeter.GetCurrentCombatSessionID()==nil)
+    "#)?;
+    {
+        let mut state = env.state.borrow_mut();
+        let g = &mut state.gameplay;
+        g.recent_allies.enabled = true;
+        g.recent_allies.category_filters.insert(3);
+        g.recent_allies.entries.push(Default::default());
+        g.recent_allies.entries[0].character_data.guid = "P1".into();
+        g.battle_net.supported_friend_tags.insert(4);
+        g.social_queue.groups.push(serde_json::json!({"guid":"G","info":{"canJoin":true,"numQueues":1},"members":[{"guid":"P1"}]}));
+        g.damage_meter.available_sessions.push(Default::default());
+        g.damage_meter.available_sessions[0].session_id = 51;
+        g.damage_meter.session_ids_by_type.insert(1, 51);
+    }
+    env.exec(
+        r#"
+        assert(C_RecentAllies.IsInteractionCategoryFilterSupportedForCurrentGameType(3))
+        assert(C_RecentAllies.GetRecentAllyByGUID("P1").characterData.guid=="P1")
+        assert(C_BattleNet.IsFriendTagSupportedForCurrentGameType(4))
+        assert(C_SocialQueue.GetAllGroups()[1]=="G" and C_SocialQueue.GetGroupForPlayer("P1")=="G")
+        assert(C_SocialQueue.RequestToJoin("G"))
+        assert(C_DamageMeter.GetAvailableCombatSessions()[1].sessionID==51)
+        assert(C_DamageMeter.GetCurrentCombatSessionID()==51)
+        C_DamageMeter.ResetAllCombatSessions()
+        assert(#C_DamageMeter.GetAvailableCombatSessions()==0)
+    "#,
+    )?;
+    assert_eq!(
+        env.state.borrow().gameplay.social_queue.join_requests,
+        ["G"]
+    );
+    Ok(())
+}
+
+#[test]
+fn widget_sets_zone_abilities_trial_and_token_market_use_host_values() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(r#"
+        assert(#C_ZoneAbility.GetActiveAbilities()==0)
+        assert(#C_UIWidgetManager.GetAllWidgetsBySetID(7)==0 and C_UIWidgetManager.GetWidgetSetInfo(7)==nil)
+        assert(not C_ClassTrial.IsClassTrialCharacter() and not C_CharacterServices.HasRequiredBoostForClassTrial())
+        assert(not C_WowTokenPublic.GetCommerceSystemStatus() and C_WowTokenPublic.GetCurrentMarketPrice()==nil)
+    "#)?;
+    {
+        let mut state = env.state.borrow_mut();
+        let g = &mut state.gameplay;
+        g.zone_abilities.push(Default::default());
+        g.zone_abilities[0].spell_id = 90;
+        let widgets = g.widget_sets.sets.entry(7).or_default();
+        widgets.widgets.push(Default::default());
+        widgets.widgets[0].id = 82;
+        g.services.trial_logout = Some(180.);
+        g.services.required_boost_available = true;
+        g.wow_token.enabled = true;
+        g.wow_token.price = Some(2000);
+    }
+    env.exec(r#"
+        assert(C_ZoneAbility.GetActiveAbilities()[1].spellID==90)
+        assert(C_UIWidgetManager.GetAllWidgetsBySetID(7)[1].widgetID==82)
+        assert(C_ClassTrial.IsClassTrialCharacter() and C_ClassTrial.GetClassTrialLogoutTimeSeconds()==180)
+        assert(C_CharacterServices.HasRequiredBoostForClassTrial())
+        assert(C_WowTokenPublic.GetCommerceSystemStatus() and C_WowTokenPublic.GetCurrentMarketPrice()==2000)
+    "#)
+}
+
+#[test]
+fn private_anchors_radial_frame_and_timed_signals_dispatch_once() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(r#"
+        assert(#C_UnitAurasPrivate.GetPrivateAuraAnchors()==0)
+        local a,r = {},{}
+        C_UnitAurasPrivate.SetPrivateAuraAnchorAddedCallback(function(row) a[#a+1]=row end)
+        C_UnitAurasPrivate.SetPrivateAuraAnchorRemovedCallback(function(id) r[#r+1]=id end)
+        local f=CreateFrame("Frame")
+        local id=C_UnitAuras.AddPrivateAuraAnchor({parent=f,unitToken="player",auraIndex=1})
+        assert(a[1].anchorID==id and C_UnitAurasPrivate.GetPrivateAuraAnchors("player")[1].parent==f)
+        C_UnitAuras.RemovePrivateAuraAnchor(id)
+        assert(r[1]==id and #C_UnitAurasPrivate.GetPrivateAuraAnchors()==0)
+        local calls=0
+        C_PingSecure.SetPingRadialWheelCreatedCallback(function(frame)
+            calls=calls+1
+            assert(frame:GetWidth()==10 and frame:GetHeight()==10)
+        end)
+        C_PingSecure.CreateFrame()
+        C_PingSecure.CreateFrame()
+        assert(calls==1)
+        fired={}
+        signals=C_Timer.NewTimedSignalMap(function(key) fired[#fired+1]=key end)
+        assert(signals:GetSignalCount()==0)
+        signals:SignalAfter(10,2)
+        signals:SignalAfter(11,1)
+        signals:CancelSignal(10)
+        assert(signals:GetNextSignal()==11 and signals:GetSignalCount()==1)
+    "#)?;
+    env.advance_us(500_000)?;
+    env.exec("assert(#fired==0)")?;
+    env.advance_us(1_000_000)?;
+    env.exec("assert(#fired==1 and fired[1]==11 and signals:GetSignalCount()==0)")
+}
+
+#[test]
+fn locked_blizzard_xml_owns_its_handlers() -> LuaResult<()> {
+    let mut files = Files::default();
+    files.add("Blizzard_Locked", "Blizzard_Locked.toc", "Locked.xml");
+    files.add("Blizzard_Locked","Locked.xml",r#"<Ui><ScopedModifier fullLockdown="true"><Button name="LockedButton"><ButtonText/><Scripts><OnLoad>LOCKED_LOADED = true</OnLoad></Scripts></Button></ScopedModifier></Ui>"#);
+    files.add("Ordinary", "Ordinary.toc", "addon.lua");
+    files.add(
+        "Ordinary",
+        "addon.lua",
+        r#"assert(not pcall(function() LockedButton:SetScript("OnLoad",function() end) end))"#,
+    );
+    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    env.load_addon("Blizzard_Locked")?;
+    env.load_addon("Ordinary")?;
+    env.exec("assert(LOCKED_LOADED==true)")
+}
+
+#[test]
+fn seconds_formatter_uses_its_curve_and_independent_configuration() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(
+        r#"
+        local a,b=C_StringUtil.CreateSecondsFormatter(),C_StringUtil.CreateSecondsFormatter()
+        assert(a:GetMinInterval()==0 and a:GetMaxInterval()==3 and b:GetDesiredUnitCount()==1)
+        local curve=C_CurveUtil.CreateCurve()
+        curve:SetType(0)
+        curve:AddPoint(0,0)
+        curve:AddPoint(100,2)
+        a:SetMaxIntervalCurve(curve)
+        assert(a:GetMaxInterval()==nil and a:EvaluateMaxInterval(100)==2)
+        a:SetMaxInterval(0)
+        assert(a:GetMaxIntervalCurve()==nil and a:GetMaxInterval()==0)
+        assert(string.find(a:Format(91),"91",1,true))
+        assert(b:Format(91)~=a:Format(91))
+        a:Reset()
+        assert(b:Format(91)==a:Format(91))
+    "#,
+    )
+}
+#[test]
+fn account_services_character_status_and_subscribed_posts_follow_host_state() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(r#"
+        assert(UnitIsConnected("player") and not UnitIsConnected("missing"))
+        assert(UnitGetTotalAbsorbs("player")==0 and not IsInJailersTower() and not C_MawBuffs.HasAnyMawBuffs())
+        assert(not C_PhotoSharing.IsAuthorized() and not C_RecruitAFriend.IsSystemSupported())
+        assert(not IsAccountSecured() and not C_PlayerInfo.IsTutorialsTabAvailable())
+        assert(C_PetBattles.GetSelectedAction()==nil)
+        C_ClubFinder.RequestSubscribedClubPostingIDs()
+        assert(C_ClubFinder.GetPostingIDFromClubFinderGUID("guid")==nil)
+    "#)?;
+    {
+        let mut state = env.state.borrow_mut();
+        let g = &mut state.gameplay;
+        let player = g.unit_status.entry("player".into()).or_default();
+        player.connected = false;
+        player.absorbs = 26;
+        player.incoming_heals.insert("party1".into(), 73);
+        g.in_jailers_tower = true;
+        g.maw_buffs.push(25);
+        g.social_services.photo_enabled = true;
+        g.social_services.photo_authorized = true;
+        g.social_services.recruiting_supported = true;
+        g.pet_battle_action = Some((2, Some(1)));
+        g.account.secured = true;
+        g.account.tutorials_tab = true;
+        let club = g.clubs.clubs.entry("42".into()).or_default();
+        club.id = "42".into();
+        let posting = g.finder.postings.entry("42".into()).or_default();
+        posting.id = 32;
+        posting.listing.guid = "guid".into();
+    }
+    env.exec(r#"
+        assert(not UnitIsConnected("player") and UnitGetTotalAbsorbs("player")==26 and UnitGetIncomingHeals("player")==73)
+        assert(IsInJailersTower() and C_MawBuffs.HasAnyMawBuffs() and select(2,C_PetBattles.GetSelectedAction())==1)
+        assert(IsAccountSecured() and C_PlayerInfo.IsTutorialsTabAvailable() and C_RecruitAFriend.IsSystemSupported())
+        assert(C_PhotoSharing.IsAuthorized() and C_PhotoSharing.GetStatus()==2)
+        C_PhotoSharing.ClearAuthorization()
+        assert(not C_PhotoSharing.IsAuthorized() and C_PhotoSharing.GetStatus()==1)
+        C_ClubFinder.RequestSubscribedClubPostingIDs()
+        assert(C_ClubFinder.GetPostingIDFromClubFinderGUID("guid")==32)
+    "#)
+}
+
+#[test]
+fn housing_legacy_journal_and_combat_speech_keep_independent_character_state() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(r#"
+        assert(not C_Housing.IsHousingServiceEnabled() and C_Housing.GetTrackedHouseGuid()==nil)
+        assert(C_LegacySystem.GetCurrentLegacyPoints()==0 and #C_LegacySystem.GetLegacyRewardTrackLevels()==0)
+        assert(not C_AdventureJournal.CanBeShown() and C_AdventureJournal.GetNumAvailableSuggestions()==0)
+        assert(C_CombatAudioAlert.SpeakText("ready",1)==nil)
+        assert(C_Traits.GetConfigIDByTreeID(72)==nil and C_Traits.GetTreeInfo(8,72)==nil)
+        assert(not C_CatalogShop.IsShop2Enabled() and not C_StorePublic.IsEnabled())
+        assert(not C_CatalogShop.HasNewProducts() and #C_CatalogShop.GetNewProducts()==0)
+        assert(UnitHealthMax("party4")==0 and UnitPower("party4")==0)
+    "#)?;
+    {
+        let mut state = env.state.borrow_mut();
+        let g = &mut state.gameplay;
+        g.housing.enabled = true;
+        g.housing.access = true;
+        g.housing.tracked_house = Some("House-4".into());
+        g.housing.favor.insert("House-4".into(), (2, 15, 80));
+        g.legacy.points = 6;
+        g.legacy.levels.entry(2).or_default().milestone = true;
+        g.adventure.available = true;
+        g.adventure
+            .suggestions
+            .push(serde_json::json!({"id":9,"title":"A journey"}));
+        g.combat_audio.enabled = true;
+        let config = g.talents.configs.entry(8).or_default();
+        config.id = 8;
+        config.spec = 12;
+        g.talents.tree_by_spec.insert(12, 72);
+        g.talents
+            .tree_info
+            .insert((8, 72), serde_json::json!({"ID":72}));
+        g.store.new_product_ids.push(91);
+        g.store.shop2_enabled = Some(true);
+        g.store.available = true;
+        g.group.loot_method = Some(2);
+        g.group.party_loot_master = Some(0);
+        g.secrecy.stats = true;
+    }
+    env.exec(r#"
+        assert(C_Housing.IsHousingServiceEnabled() and C_Housing.GetTrackedHouseGuid()=="House-4")
+        assert(select(2,C_Housing.GetCurrentHouseLevelFavor("House-4"))==15)
+        assert(C_LegacySystem.GetCurrentLegacyPoints()==6 and C_LegacySystem.GetLegacyRewardTrackLevels()[1].isMilestone)
+        local rows={4,5,6}
+        C_AdventureJournal.GetSuggestions(rows);assert(#rows==1 and rows[1].id==9)
+        assert(C_CombatAudioAlert.SpeakText("ready",1)==1)
+        assert(C_Traits.GetConfigIDByTreeID(72)==8 and C_Traits.GetTreeInfo(8,72).ID==72)
+        assert(C_CatalogShop.IsShop2Enabled() and C_StorePublic.IsEnabled())
+        assert(C_PartyInfo.GetLootMethod()==2 and select(2,C_PartyInfo.GetLootMethod())==0)
+        assert(issecretvalue(UnitGetTotalAbsorbs("player")) and issecretvalue(UnitHealth("player")))
+        assert(C_CatalogShop.HasNewProducts() and C_CatalogShop.GetNewProducts()[1]==91)
+    "#)?;
+    let state = env.state.borrow();
+    assert_eq!(state.gameplay.combat_audio.utterances[0].text, "ready");
+    Ok(())
+}
+#[test]
+fn native_event_containers_support_cancellation_and_unregister() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(
+        r#"
+        containerCalls=0
+        container=C_FunctionContainers.CreateCallback(function(_,key)
+            containerCalls=containerCalls+1; assert(key==3)
+        end)
+        RegisterEventCallback("CLUB_FINDER_PLAYER_PENDING_LIST_RECIEVED",container)
+        C_ClubFinder.PlayerRequestPendingClubsList(3)
+        assert(containerCalls==1)
+        UnregisterEventCallback("CLUB_FINDER_PLAYER_PENDING_LIST_RECIEVED",container)
+        C_ClubFinder.PlayerRequestPendingClubsList(3)
+        assert(containerCalls==1)
+        RegisterEventCallback("CLUB_FINDER_PLAYER_PENDING_LIST_RECIEVED",container)
+        container:Cancel()
+        C_ClubFinder.PlayerRequestPendingClubsList(3)
+        assert(containerCalls==1)
+    "#,
+    )
+}
+
+#[test]
+fn unit_frames_read_the_selected_difficulty_party_totem_and_honor_reward() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(r#"
+        assert(GetDungeonDifficultyID()==1 and GetDifficultyInfo(23)==nil)
+        assert(UnitIsPlayer("player") and UnitIsHumanPlayer("player") and not UnitIsPlayer("party1"))
+        assert(UnitIsFriend("player","player") and not UnitInPartyIsAI("player"))
+        assert(not UnitInParty("player") and UnitInRaid("player")==nil)
+        assert(C_PvP.GetHonorRewardInfo(10)==nil and not GetTotemInfo(1))
+        assert(not C_PartyInfo.IsPartyWalkIn() and GetReadyCheckStatus("player")==nil)
+        assert(#C_UnitAuras.GetHiddenGroupBuffs()==0)
+        local f=CreateFrame("Frame");local label=f:CreateFontString()
+        label:SetText("abcd");assert(label:SetAlphaGradient(1,3) and label:HasAlphaGradient())
+        label:ClearAlphaGradient();assert(not label:HasAlphaGradient())
+        f:SetPropagateMouseMotion(true);assert(f:CanPropagateMouseMotion())
+        label:SetRoundLayoutToNearestPixel(true);assert(label:GetRoundLayoutToNearestPixel())
+    "#)?;
+    {
+        let mut state = env.state.borrow_mut();
+        let guid = state.world.units["player"].guid.clone();
+        let g = &mut state.gameplay;
+        g.selected_dungeon_difficulty = Some(23);
+        let row = g.difficulties.entry(23).or_default();
+        row.name = "Mythic".into();
+        row.kind = "party".into();
+        row.flags = 128;
+        row.max_players = 5;
+        g.group.roles.insert("player".into(), "HEALER".into());
+        g.group.raid = true;
+        g.group.raid_indices.insert("player".into(), 4);
+        g.group.walk_in = true;
+        g.group.ready_responses.insert("player".into(), true);
+        g.group.ai_guids.insert(guid.clone());
+        g.effective_levels.insert(guid.clone(), 42);
+        g.honor.levels.insert(guid, 9);
+        g.honor.rewards.entry(8).or_default().badge = 99;
+        let totem = g.totems[0].get_or_insert_with(Default::default);
+        totem.duration = 10.;
+        totem.icon = 34;
+        totem.name = "Water".into();
+    }
+    env.exec(r#"
+        assert(GetDungeonDifficultyID()==23 and GetDifficultyInfo(23)=="Mythic" and select(6,GetDifficultyInfo(23)))
+        assert(UnitEffectiveLevel("player")==42 and UnitInRaid("player")==4 and UnitInParty("player"))
+        assert(UnitInPartyIsAI("player") and not UnitIsHumanPlayer("player") and UnitGroupRolesAssignedEnum("player")==1)
+        assert(C_PartyInfo.IsPartyWalkIn() and GetReadyCheckStatus("player")=="ready")
+        assert(C_PvP.GetHonorRewardInfo(UnitHonorLevel("player")).badgeFileDataID==99)
+        local present,name,_,duration,icon=GetTotemInfo(1)
+        assert(present and name=="Water" and duration==10 and icon==34)
+        DestroyTotem(1);assert(not GetTotemInfo(1))
+        local buffs={51,63};C_UnitAuras.SetHiddenGroupBuffs(buffs);buffs[1]=8
+        assert(C_UnitAuras.GetHiddenGroupBuffs()[1]==51)
+    "#)
+}
+
+#[test]
+fn secure_copy_preserves_identity_cycles_and_frame_ownership() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(r#"
+        local shared={n=4};local source={a=shared,b=shared};source[1]=source
+        local copy=securecopy(source);assert(copy~=source and copy.a~=shared and copy.a==copy.b and copy[1]==copy)
+        copy.a.n=7;assert(source.a.n==4)
+        local f=CreateFrame("Frame")
+        assert(not pcall(securecopy,{f}))
+        assert(securecopy({f},{permitScriptObjects=true})[1]==f)
+        assert(not pcall(securecopy,source,{maxTraversalDepth=1}))
+    "#)
+}
+
+#[test]
+fn blizzard_file_environment_and_scoped_xml_methods_follow_their_partitions() -> LuaResult<()> {
+    let mut files = Files::default();
+    files.add(
+        "Blizzard_Partition",
+        "Blizzard_Partition.toc",
+        "defs.lua [LoadIntoEnvironment secure]\nwidgets.xml [LoadIntoEnvironment global]",
+    );
+    files.add(
+        "Blizzard_Partition",
+        "defs.lua",
+        r#"
+        PrivateFixtureMixin={Read=function(self)return self.privateCount end,
+            OnLoad=function(self)self.privateCount=self.privateCount+1 end}
+        InboundFixtureMixin={Value=function(self)return self:Read() end}
+    "#,
+    );
+    files.add("Blizzard_Partition","widgets.xml",r#"<Ui><ScopedModifier useForbiddenObjectTable="true"><Frame name="PartitionFixture">
+        <Mixins><Mixin key="InboundFixtureMixin" source="secure" targetPartition="public" inboundPartition="forbidden" secureDelegates="true"/><Mixin key="PrivateFixtureMixin" source="secure"/></Mixins>
+        <KeyValues><KeyValue key="privateCount" value="41" type="number"/></KeyValues><Scripts><OnLoad method="OnLoad"/></Scripts>
+    </Frame></ScopedModifier></Ui>"#);
+    files.add("Ordinary", "Ordinary.toc", "addon.lua");
+    files.add("Ordinary","addon.lua",r#"
+        assert(PrivateFixtureMixin==nil and PartitionFixture.Read==nil and PartitionFixture.privateCount==nil)
+        assert(PartitionFixture:Value()==42)
+        assert(not pcall(GetForbiddenObjectTable,PartitionFixture))
+    "#);
+    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    env.load_addon("Blizzard_Partition")?;
+    env.load_addon("Ordinary")
+}
+
+#[test]
+fn map_pins_unit_bars_and_world_loot_follow_their_host_records() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(r#"
+        pins=CreateFrame("UnitPositionFrame","TestMapUnits")
+        blob=CreateFrame("QuestPOIFrame","TestQuestBlob")
+        assert(pins:GetPlayerPingScale()==1 and select('#',pins:GetMouseOverUnits())==0)
+        assert(blob:GetMapID()==0 and blob:UpdateMouseOverTooltip(0.5,0.5)==nil)
+        assert(GetUnitPowerBarInfo("player")==nil and not WorldLootObjectExists("loot1"))
+        assert(not GetLFGProposal() and C_LFGList.GetNumApplications()==0)
+        assert(not UnitHasIncomingResurrection("player") and UnitPhaseReason("player")==nil)
+        blob:SetMapID(27);blob:SetFillTexture("fill");blob:SetBorderAlpha(192);blob:DrawBlob(44,true)
+        pins:SetUiMapID(27);pins:AddUnit("player","map-pin",16,16);pins:FinalizeUnits()
+        pins:SetPlayerPingTexture(0,"center",32,32);pins:SetPlayerPingScale(1.5);pins:StartPlayerPing(3,1)
+    "#)?;
+    {
+        let mut h = env.state.borrow_mut();
+        let blob = h.widgets.get_id_by_name("TestQuestBlob").unwrap();
+        let pins = h.widgets.get_id_by_name("TestMapUnits").unwrap();
+        let g = &mut h.gameplay;
+        let p = &mut g.unit_position_frames.get_mut(&pins).unwrap();
+        assert!(p.is_finalized && p.player_ping_active);
+        assert_eq!(p.units[0].unit, "player");
+        assert_eq!(p.player_ping_textures[&0].width, 32.);
+        p.mouse_over_units.push("player".into());
+        let b = g.quest_blobs.get_mut(&blob).unwrap();
+        assert_eq!(b.fill_texture.as_deref(), Some("fill"));
+        assert_eq!(b.border_alpha, Some(192.));
+        b.polygons
+            .insert(44, vec![(0., 0.), (1., 0.), (1., 1.), (0., 1.)]);
+        let bar = g.unit_power_bars.bars.entry(8).or_default();
+        bar.show_on_raid = true;
+        bar.name = Some("Encounter power".into());
+        g.unit_power_bars.units.insert("player".into(), 8);
+        let loot = g
+            .world_loot_objects
+            .objects
+            .entry("loot-guid".into())
+            .or_default();
+        loot.unit_token = "loot1".into();
+        loot.is_upgrade = true;
+        loot.in_range = true;
+        g.group_finder
+            .proposal
+            .get_or_insert_with(Default::default)
+            .name = "Dungeon".into();
+        g.group_finder.applications.insert(19, true);
+        let player = g.unit_status.entry("player".into()).or_default();
+        player.phase_reason = Some(2);
+        player.incoming_resurrection = true;
+    }
+    env.exec(r#"
+        assert(blob:GetMapID()==27 and blob:UpdateMouseOverTooltip(0.5,0.5)==44)
+        blob:DrawNone();assert(blob:UpdateMouseOverTooltip(0.5,0.5)==nil)
+        assert(pins:GetUiMapID()==27 and pins:GetPlayerPingScale()==1.5 and pins:GetMouseOverUnits()=="player")
+        pins:StopPlayerPing();pins:ClearUnits();assert(select('#',pins:GetMouseOverUnits())==0)
+        assert(GetUnitPowerBarInfo("player").showOnRaid and GetUnitPowerBarInfoByID(8).ID==8)
+        assert(GetUnitPowerBarStrings("player")=="Encounter power")
+        assert(WorldLootObjectExists("loot1") and C_WorldLootObject.GetWorldLootObjectInfoByGUID("loot-guid").isUpgrade)
+        assert(C_WorldLootObject.IsWorldLootObjectInRange("loot1"));C_WorldLootObject.OnWorldLootObjectClick("loot1",true)
+        assert(GetLFGProposal() and select(5,GetLFGProposal())=="Dungeon" and C_LFGList.GetNumApplications()==1)
+        assert(UnitHasIncomingResurrection("player") and UnitPhaseReason("player")==2)
+    "#)?;
+    assert_eq!(
+        env.state.borrow().gameplay.world_loot_objects.clicks,
+        vec![("loot1".to_owned(), true)]
+    );
+    Ok(())
+}
+
+#[test]
+fn update_modes_distinguish_hidden_one_shot_and_rearmed_frames() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(
+        r#"
+        ticks=0; frame=CreateFrame("Frame",nil,UIParent);frame:Hide()
+        frame:SetScript("OnUpdate",function(self) ticks=ticks+1 end)
+        frame:SetOnUpdateMode(2)
+    "#,
+    )?;
+    env.advance_us(1000)?;
+    env.exec("assert(ticks==0 and frame:GetOnUpdateMode()==2);frame:Show()")?;
+    env.advance_us(1000)?;
+    env.advance_us(1000)?;
+    env.exec(r#"
+        assert(ticks==1 and frame:GetOnUpdateMode()==0)
+        frame:Hide();frame:SetOnUpdateMode(3)
+        frame:SetScript("OnUpdate",function(self) ticks=ticks+1;if ticks==2 then self:SetOnUpdateMode(3) end end)
+    "#)?;
+    env.advance_us(1000)?;
+    env.advance_us(1000)?;
+    env.advance_us(1000)?;
+    env.exec("assert(ticks==3 and frame:GetOnUpdateMode()==0)")
+}
+
+#[test]
+fn lod_bootstrap_runs_once_and_shares_private_state_with_the_payload() -> LuaResult<()> {
+    let mut files = Files::default();
+    files.add(
+        "Blizzard_Lazy",
+        "Blizzard_Lazy.toc",
+        "## LoadOnDemand: 1\nentry.lua [Bootstrap]\npayload.lua",
+    );
+    files.add("Blizzard_Lazy","entry.lua","local name,private=...;bootstrapRuns=(bootstrapRuns or 0)+1;private.name=name;function LoadFixture() return C_AddOns.LoadAddOn(name) end");
+    files.add(
+        "Blizzard_Lazy",
+        "payload.lua",
+        "local _,private=...;fixturePayload=private.name",
+    );
+    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    env.state.borrow_mut().boot_mode = BlizzardBootMode::FullGame;
+    env.boot()?;
+    env.exec("assert(bootstrapRuns==1 and fixturePayload==nil and not C_AddOns.IsAddOnLoaded('Blizzard_Lazy'));assert(LoadFixture());assert(bootstrapRuns==1 and fixturePayload=='Blizzard_Lazy')")
+}
+
+#[test]
+fn rosters_enchants_and_time_limits_follow_world_state() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(
+        r#"assert(not GetWeaponEnchantInfo() and #C_Item.GetWeaponEnchantInfo(0)==0)
+        assert(C_StableInfo.GetNumStablePets()==0 and C_PetBattles.GetHealth(1,1)==0)
+        assert(not CanPartyLFGBackfill() and select('#',GetWorldElapsedTimers())==0)
+        assert(GetMirrorTimerInfo(1)=="UNKNOWN" and GetNumSavedInstances()==0)
+        assert(C_NamePlate.GetNamePlateSize()==0)"#,
+    )?;
+    {
+        let mut h = env.state.borrow_mut();
+        let g = &mut h.gameplay;
+        g.weapon_enchants[0].push(Default::default());
+        let e = &mut g.weapon_enchants[0][0];
+        e.enchant_type = 2;
+        e.enchant_id = 56;
+        e.charges = 3;
+        g.stable.stabled.entry(8).or_default().name = "Fox".into();
+        let pet = g.battle_roster.entry((1, 1)).or_default();
+        pet.health = 640;
+        pet.max_health = 900;
+        g.group_finder.backfill = Some(("Vault".into(), 22, 2));
+        g.instance_timers.elapsed.entry(7).or_default().name = "Timed run".into();
+        g.instance_timers.saved.push(Default::default());
+        g.instance_timers.saved[0].name = "Raid".into();
+        g.instance_timers.abandon_vote = Some((0., 8.));
+    }
+    env.advance_us(2_000_000)?;
+    env.exec(r#"assert(select(4,GetWeaponEnchantInfo())==56 and C_Item.GetWeaponEnchantInfo(0)[1].charges==3)
+        local f=CreateFrame("Frame");local seen=0;f:RegisterEvent("UNIT_INVENTORY_CHANGED");f:SetScript("OnEvent",function(_,_,u) if u=="player" then seen=seen+1 end end)
+        C_Spell.CancelItemTempEnchantment(0,2);assert(seen==1 and not GetWeaponEnchantInfo())
+        assert(C_StableInfo.GetStabledPetList()[1].name=="Fox" and C_PetBattles.GetHealth(1,1)==640 and C_PetBattles.GetMaxHealth(1,1)==900)
+        assert(CanPartyLFGBackfill() and GetPartyLFGBackfillInfo()=="Vault")
+        local name,seconds=GetWorldElapsedTime(7);assert(GetWorldElapsedTimers()==7 and name=="Timed run" and seconds==2)
+        local duration,left=C_PartyInfo.GetInstanceAbandonVoteTime();assert(duration==8 and left==6 and GetSavedInstanceInfo(1)=="Raid")
+        C_NamePlate.SetNamePlateSize(88,18);local w,h=C_NamePlate.GetNamePlateSize();assert(w==88 and h==18)"#)
+}
+
+#[test]
+fn settings_style_private_attribute_delegate_preserves_the_callers_access() -> LuaResult<()> {
+    let mut files = Files::default();
+    files.add(
+        "Blizzard_PrivateDelegate",
+        "Blizzard_PrivateDelegate.toc",
+        "main.lua",
+    );
+    files.add("Blizzard_PrivateDelegate","main.lua",r#"
+        local frame=CreateFrame("Frame","SealedFixture")
+        local count=0
+        frame:SetScript("OnAttributeChanged",function(_,name,value) if name=="setting" then count=count+value end end)
+        function SetFixtureOption(value) frame:SetAttribute("setting",value);return count end
+        frame:SetForbidden()
+    "#);
+    files.add("OptionsFixture", "OptionsFixture.toc", "main.lua");
+    files.add(
+        "OptionsFixture",
+        "main.lua",
+        r#"
+        assert(SetFixtureOption(3)==3)
+        assert(not pcall(SealedFixture.SetAttribute,SealedFixture,"setting",9))
+        assert(not pcall(SealedFixture.SetAttributeNoHandler,SealedFixture,"setting",9))
+        assert(SetFixtureOption(1)==4)
+    "#,
+    );
+    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    env.load_addon("Blizzard_PrivateDelegate")?;
+    env.load_addon("OptionsFixture")
+}
+
+#[test]
+fn solo_roles_character_stats_and_quest_icons_follow_state() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec("assert(not C_LFGListRoles.GetRoles().tank and not C_LFGListRoles.GetSavedRoles().healer);assert(QuestMapUpdateAllQuests()==0 and UnitStat('player',1)==0)")?;
+    {
+        let mut h = env.state.borrow_mut();
+        let guid = h.world.units.get("player").unwrap().guid.clone();
+        h.gameplay.unit_stats.insert((guid, 1), (18, 20, 2, 0));
+        h.gameplay
+            .available_unit_roles
+            .insert("player".into(), [true, false, true]);
+        h.gameplay.group_finder.saved_list_roles = [false, true, false];
+        h.gameplay.quest_log.entries.push(Default::default());
+        let e = &mut h.gameplay.quest_log.entries[0];
+        e.quest_id = Some(41);
+        e.has_local_poi = true;
+    }
+    env.exec(r#"assert(C_LFGListRoles.GetSavedRoles().healer and not C_LFGListRoles.GetRoles().healer)
+        local f=CreateFrame("Frame");local events=0;f:RegisterEvent("LFG_LIST_ROLE_UPDATE");f:SetScript("OnEvent",function() events=events+1 end)
+        assert(C_LFGListRoles.SetRoles({tank=true,healer=true,dps=false},true))
+        assert(events==1 and C_LFGListRoles.GetRoles().tank and not C_LFGListRoles.GetSavedRoles().healer)
+        assert(QuestMapUpdateAllQuests()==1);QuestPOIUpdateIcons();assert(select(2,UnitStat("player",1))==20)"#)?;
+    assert_eq!(
+        env.state.borrow().gameplay.quest_log.visible_poi_quests,
+        [41]
+    );
+    env.state.borrow_mut().gameplay.secrecy.stats = true;
+    env.exec(
+        "assert(issecretvalue(UnitStat('player',1)) and issecretvalue(UnitResistance('player',1)))",
+    )
+}
+
+#[test]
+fn event_lists_loot_preferences_and_pet_matchmaking_follow_host_updates() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(r#"assert(not C_EventScheduler.CanShowEvents() and not C_EventScheduler.HasSavedReminders())
+        assert(not C_Housing.IsInsideHouseOrPlot() and GetLootSpecialization()==0)
+        assert(not C_PetBattles.GetPVPMatchmakingInfo() and not C_PetBattles.CanAcceptQueuedPVPMatch())
+        assert(C_CombatLog.GetEntryCount()==0 and not C_CombatLog.SeekToNewestEntry())
+        assert(strcmputf8i("Abc","aBC")==0)"#)?;
+    {
+        let mut h = env.state.borrow_mut();
+        let g = &mut h.gameplay;
+        g.event_schedule = Some(EventSchedule {
+            ongoing: vec![serde_json::json!({"eventKey":"harvest"})],
+            scheduled: vec![],
+        });
+        g.housing.on_plot = true;
+        g.combat_log
+            .entries
+            .push(vec![0.into(), "SPELL_CAST_START".into()]);
+        g.combat_log
+            .entries
+            .push(vec![2.into(), "SPELL_DAMAGE".into()]);
+    }
+    env.exec(r#"assert(C_EventScheduler.CanShowEvents() and C_EventScheduler.GetOngoingEvents()[1].eventKey=="harvest")
+        C_EventScheduler.SetReminder("harvest");assert(C_EventScheduler.HasSavedReminders());C_EventScheduler.ClearReminder("harvest")
+        local f=CreateFrame("Frame");local updates=0;f:RegisterEvent("EVENT_SCHEDULER_UPDATE");f:SetScript("OnEvent",function() updates=updates+1 end)
+        C_EventScheduler.RequestEvents();assert(updates==1)
+        assert(C_Housing.IsInsideHouseOrPlot() and not C_Housing.IsInsideHouse());SetLootSpecialization(71);assert(GetLootSpecialization()==71)
+        assert(C_CombatLog.GetEntryCount()==2 and C_CombatLog.SeekToNewestEntry());assert(select(2,C_CombatLog.GetCurrentEntryInfo())=="SPELL_DAMAGE")
+        C_CombatLog.AddEventFilter("SPELL_CAST_START");assert(C_CombatLog.SeekToNewestEntry() and select(2,C_CombatLog.GetCurrentEventInfo())=="SPELL_CAST_START")
+        C_CombatLog.ClearEventFilters();C_CombatLog.ClearEntries();assert(C_CombatLog.GetEntryCount()==0)
+        C_PetBattles.StartPVPMatchmaking();assert(C_PetBattles.GetPVPMatchmakingInfo()=="queued")"#)?;
+    {
+        let mut h = env.state.borrow_mut();
+        h.gameplay.pet_matchmaking.status = PetBattleQueueState::Proposal;
+        h.gameplay.pet_matchmaking.can_accept = true;
+    }
+    env.exec(r#"assert(C_PetBattles.CanAcceptQueuedPVPMatch());C_PetBattles.AcceptQueuedPVPMatch();assert(C_PetBattles.GetPVPMatchmakingInfo()=="entry")
+      C_PetBattles.StopPVPMatchmaking();assert(not C_PetBattles.GetPVPMatchmakingInfo())"#)
+}
+
+#[test]
+fn conditional_state_drivers_and_script_support_follow_widget_and_player_state() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(r#"local f=CreateFrame("Frame");local b=CreateFrame("Button");local g=f:CreateAnimationGroup();local a=g:CreateAnimation("Alpha")
+      assert(not f:HasScript("OnClick") and b:HasScript("OnClick") and b:GetScript("OnClick")==nil)
+      assert(not b:HasScript("OnFinished") and a:HasScript("OnFinished") and not a:HasScript("OnEvent") and g:HasScript("OnLoop"))
+      assert(SecureCmdOptionParse("[combat][mod:shift] hide;show")=="show")
+      local value,unit=SecureCmdOptionParse("[@target,exists][@player,exists] selected;fallback");assert(value=="selected" and unit=="player")
+      assert(SecureCmdOptionParse("[unknown] ignored")==nil)"#)?;
+    env.state.borrow_mut().world.in_combat = true;
+    env.exec(r#"assert(SecureCmdOptionParse("[combat][mod:shift] hide;show")=="hide");assert(SecureCmdOptionParse("[nocombat] show;hide")=="hide")"#)
+}

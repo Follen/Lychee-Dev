@@ -1,12 +1,9 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/env.rs, GPL-3.0-only).
-mod addon_message_prefixes;
-mod addons;
 pub mod animation;
 pub(crate) mod animation_runtime;
 mod bit;
-mod date_and_time;
 pub(crate) mod editbox_update;
-mod encoding;
+pub(crate) mod encoding;
 pub(crate) mod fonts;
 pub mod frame;
 pub mod global_slots;
@@ -17,8 +14,6 @@ pub mod methods;
 mod security;
 pub mod simple_html;
 mod string_format;
-mod string_util;
-mod string_util_decimal;
 pub mod stub_api;
 pub mod tooltip;
 pub mod wrath_arguments;
@@ -44,6 +39,7 @@ use std::{
 
 pub struct SimState {
     pub profile: RuntimeProfile,
+    pub gameplay: crate::GameplayState,
     pub widgets: WidgetRegistry,
     pub templates: XmlTemplateStore,
     pub world: WorldState,
@@ -53,20 +49,41 @@ pub struct SimState {
     pub stubs: stub_api::StubApiRegistry,
     pub events: EventQueue,
     pub scripts: ScriptRegistry,
+    pub lua_errors: Vec<String>,
     pub coverage: CoverageSummary,
     pub source: Arc<dyn SourceLayer>,
     pub data_provider: Arc<dyn DataProvider>,
     pub text_measurer: Rc<dyn TextMeasurer>,
     pub intl_provider: Arc<dyn IntlProvider>,
+    pub(crate) modules: crate::loader::modules::Modules,
+    pub boot_mode: crate::BlizzardBootMode,
+    pub catalog: Arc<crate::ApiCatalogOverlay>,
     pub cache_policy: BytecodeCachePolicy,
     pub(crate) chunks: crate::loader::bytecode::BytecodePack,
     pub(crate) started: bool,
+    boot_error: Option<String>,
     pub addons: AddonCatalog,
     pub viewport: UiSize,
-    pub(crate) addon_message_prefixes: addon_message_prefixes::AddonMessagePrefixes,
+    pub(crate) addon_message_prefixes: crate::c_api::social::AddonMessagePrefixes,
     pub ui_reload_requested: bool,
     /// Unix timestamp at virtual clock zero.
     pub epoch_seconds: i64,
+    /// Bags indexed by bag ID. Each vector contains the actual slots, including empty ones.
+    pub bags: std::collections::BTreeMap<i32, Vec<Option<(u32, u32)>>>,
+    pub equipment: std::collections::BTreeMap<String, std::collections::BTreeMap<u32, u32>>,
+    pub(crate) attribute_owners:
+        std::collections::BTreeMap<u64, lychee_lua_vm::vm::proto::ProtoRef>,
+    pub nameplates: std::collections::BTreeMap<String, u64>,
+    /// Connected gamepad sticks in native index order (name, x, y). None means disconnected.
+    pub hardcore_realm: bool,
+    pub(crate) gamepad_free_look_hover: bool,
+    pub gamepad_sticks: Option<Vec<(String, f64, f64)>>,
+    pub unit_maps: std::collections::BTreeMap<String, u32>,
+    pub(crate) spell_overlays: std::collections::BTreeSet<u32>,
+    pub(crate) pet_battle: bool,
+    pub(crate) challenge_active: bool,
+    pub(crate) encounter_active: bool,
+    pub(crate) super_track: crate::c_api::map::super_track::SuperTrackState,
     pub tooltips: std::collections::HashMap<u64, tooltip::TooltipData>,
     pub message_frames: std::collections::HashMap<u64, message_frame::MessageFrameData>,
     pub animation_groups: std::collections::BTreeMap<u64, animation::AnimGroupState>,
@@ -83,6 +100,10 @@ pub struct SimState {
 }
 
 impl SimState {
+    pub(crate) fn modules_enabled(&self) -> bool {
+        self.profile.source_family.is_mainline_family()
+            || self.profile.source_family == crate::SourceFamily::WrathTitan
+    }
     pub fn clock_elapsed(&self) -> std::time::Duration {
         std::time::Duration::from_micros(self.clock.now_us)
     }
@@ -117,21 +138,47 @@ impl SimState {
         let mut templates = XmlTemplateStore::for_family(profile.source_family);
         templates.register_intrinsic_templates();
         let addons = AddonCatalog::discover(source.as_ref(), &profile)?;
+        let mut cvars = CVarStorage::default();
+        cvars.register("lastTalkedToGM", "");
+        if profile.source_family.is_mainline_family() {
+            cvars.register("userFontScale", "1");
+            cvars.register("userFontScaleGlue", "1");
+        }
         let mut world = WorldState::default();
         world
             .cvars
             .insert("textLocale".into(), profile.locale.clone());
+        let boot_mode = if addons
+            .iter()
+            .any(|a| a.origin == crate::SourceOrigin::Blizzard)
+        {
+            crate::BlizzardBootMode::FullGame
+        } else {
+            crate::BlizzardBootMode::OfflineMinimal
+        };
+        let player_map = match profile.source_family {
+            crate::SourceFamily::Mainline => 2339,
+            crate::SourceFamily::Forever => 1436,
+            crate::SourceFamily::Mists => 37,
+            _ => 1429,
+        };
+        let catalog = source.api_catalog().unwrap_or_default();
         Ok(Self {
+            boot_mode,
+            catalog,
+            modules: Default::default(),
             profile,
             widgets,
             templates,
             world,
             clock: ManualClock::new(),
-            cvars: Default::default(),
+            cvars,
             saved_variables: Default::default(),
             stubs: Default::default(),
             events: EventQueue::new(),
             scripts: ScriptRegistry::new(),
+            attribute_owners: Default::default(),
+            lua_errors: Vec::new(),
             coverage: Default::default(),
             source,
             data_provider,
@@ -139,7 +186,9 @@ impl SimState {
             intl_provider,
             cache_policy: BytecodeCachePolicy::Disabled,
             chunks: Default::default(),
+            gameplay: Default::default(),
             started: false,
+            boot_error: None,
             addons,
             viewport: UiSize {
                 width: 1920.,
@@ -148,6 +197,18 @@ impl SimState {
             addon_message_prefixes: Default::default(),
             epoch_seconds: 0,
             ui_reload_requested: false,
+            bags: std::collections::BTreeMap::from([(0, vec![None; 16])]),
+            equipment: Default::default(),
+            nameplates: Default::default(),
+            hardcore_realm: false,
+            gamepad_free_look_hover: true,
+            gamepad_sticks: None,
+            unit_maps: [(String::from("player"), player_map)].into(),
+            spell_overlays: Default::default(),
+            pet_battle: false,
+            challenge_active: false,
+            encounter_active: false,
+            super_track: Default::default(),
             tooltips: Default::default(),
             message_frames: Default::default(),
             animation_groups: Default::default(),
@@ -180,23 +241,37 @@ impl WowLuaEnv {
         lua.state_mut().set_app_data(state.clone());
         lua.state_mut().taint_mode = true;
         lychee_lua_vm::table_security::register_table_security(&mut lua)?;
+        let secure_primitives =
+            ["settablesecurity", "secretunwrap"].map(|name| (name, lua.get_global_val(name)));
+        for (name, value) in secure_primitives {
+            methods::registry_set(lua.state_mut(), name, value);
+        }
         for name in [
             "debug",
             "dofile",
             "loadfile",
-            "secretwrap",
             "secretunwrap",
             "settablesecurity",
         ] {
             lua.set_global_val(name, Val::Nil)?;
         }
+        // Keep the VM's native wrapping operation only on builds that publish it.
+        if !state
+            .borrow()
+            .catalog
+            .global_functions
+            .contains("secretwrap")
+        {
+            lua.set_global_val("secretwrap", Val::Nil)?;
+        }
         bit::register_all(&mut lua)?;
         string_format::patch_string_format(&mut lua)?;
-        encoding::register_encoding_util_surface(lua.state_mut())?;
-        addon_message_prefixes::register(lua.state_mut())?;
-        string_util::register_c_string_util(lua.state_mut())?;
-        date_and_time::register(lua.state_mut())?;
-        string_util_decimal::register_escape_decimal_non_printables(lua.state_mut())?;
+        let profile = state.borrow().profile.clone();
+        crate::compat::install(&mut lua, &profile)?;
+        crate::c_api::install(&mut lua, &profile)?;
+        if state.borrow().modules_enabled() {
+            crate::loader::modules::install(lua.state_mut())?;
+        }
         globals::install(&mut lua)?;
         frame::install(&mut lua)?;
         fonts::register_all(&mut lua)?;
@@ -212,11 +287,43 @@ impl WowLuaEnv {
             global_slots,
         })
     }
+    /// Documented functions that this VM has no implementation for.
+    pub fn api_gaps(&mut self) -> Vec<String> {
+        let state = self.lua.state_mut();
+        let catalog = self.state.borrow().catalog.clone();
+        let mut gaps = Vec::new();
+        for (ns, names) in &catalog.namespaces {
+            let table = state.get_global_val(ns);
+            for name in names {
+                let method = name.rsplit('.').next().unwrap_or(name);
+                if !matches!(methods::table_get(state, table, method), Val::Function(_)) {
+                    gaps.push(format!("{ns}.{method}"));
+                }
+            }
+        }
+        gaps
+    }
     pub fn exec(&mut self, source: &str) -> LuaResult<()> {
         self.lua.exec(source)
     }
     pub fn boot(&mut self) -> LuaResult<()> {
-        crate::startup::boot(self.lua.state_mut())
+        if let Some(error) = &self.state.borrow().boot_error {
+            return Err(runtime_error(error.clone()));
+        }
+        crate::startup::boot(self.lua.state_mut()).inspect_err(|e| {
+            let mut state = self.state.borrow_mut();
+            let message = e.to_string();
+            state.lua_errors.push(message.clone());
+            state.boot_error = Some(message);
+        })
+    }
+    pub fn dispatch_slash(&mut self, command: &str) -> LuaResult<bool> {
+        let state = self.lua.state_mut();
+        let handler = methods::registry_get(state, "slash.dispatch");
+        let command = methods::create_string(state, command);
+        methods::call_function_state(state, handler, &[command])
+            .map(|v| matches!(v, Val::Bool(true)))
+            .inspect_err(|e| self.state.borrow_mut().lua_errors.push(e.to_string()))
     }
     pub fn capture_saved_variables(&mut self, addon: &str) -> LuaResult<()> {
         let mut s = self.state.borrow_mut();
@@ -241,6 +348,7 @@ impl WowLuaEnv {
     }
     pub fn advance_us(&mut self, delta: u64) -> LuaResult<()> {
         crate::startup::advance(self.lua.state_mut(), delta)
+            .inspect_err(|e| self.state.borrow_mut().lua_errors.push(e.to_string()))
     }
     pub fn resize(&mut self, size: UiSize) -> LuaResult<()> {
         if !size.width.is_finite()

@@ -95,7 +95,9 @@ pub trait LuaApiMut: LuaApi {
                 traceback: vec![],
             })
         })?;
-        table.raw_set(key, val, &state.gc.string_arena)
+        table.raw_set(key, val, &state.gc.string_arena)?;
+        state.gc.barrier_back(global);
+        Ok(())
     }
 
     // -----------------------------------------------------------------------

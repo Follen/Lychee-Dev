@@ -14,14 +14,18 @@ pub(super) fn element(
     state: &mut LuaState,
     el: &XmlElement,
     addon: &Addon,
+    path: &str,
     private: Val,
 ) -> LuaResult<()> {
     let env = environment(state, addon);
     let context = registry_table_or_create(state, "xml.contexts");
-    let mut ctx = table_get(state, context, &addon.name);
+    let key = format!("{}:{path}", addon.name);
+    let mut ctx = table_get(state, context, &key);
     if ctx.is_nil() {
         ctx = create_table(state);
-        table_set(state, context, &addon.name, ctx);
+        table_set(state, context, &key, ctx);
+        let source_path = create_string(state, path);
+        table_set_static(state, ctx, "path", source_path);
         table_set_static(state, ctx, "env", env);
         table_set_static(state, ctx, "private", private);
         let name = create_string(state, &addon.name);
@@ -94,7 +98,7 @@ fn scoped_element(state: &mut LuaState, el: &XmlElement, addon: &Addon, ctx: Val
                                 table_set(state, family, alphabet, child);
                             }
                             if first {
-                                font_method(state, family, "SetFontObject", &[child])?;
+                                call_widget_method(state, family, "SetFontObject", &[child])?;
                                 first = false;
                             }
                         }
@@ -132,10 +136,12 @@ fn scoped_element(state: &mut LuaState, el: &XmlElement, addon: &Addon, ctx: Val
                 for k in [
                     "env",
                     "private",
+                    "path",
                     "addon",
                     "taint",
                     "forbidden",
                     "lockdown",
+                    "privateTable",
                     "hide",
                     "secure",
                 ] {
@@ -145,6 +151,7 @@ fn scoped_element(state: &mut LuaState, el: &XmlElement, addon: &Addon, ctx: Val
                 for (key, value) in [
                     ("forbidden", scope.forbidden),
                     ("lockdown", scope.full_lockdown),
+                    ("privateTable", scope.use_forbidden_object_table),
                     ("hide", scope.hide_from_global_env),
                     ("secure", scope.add_to_secure_env),
                 ] {
@@ -182,7 +189,12 @@ fn make_font(state: &mut LuaState, name: &str) -> LuaResult<Val> {
     let n = create_string(state, name);
     call_function_state(state, ctor, &[n])
 }
-fn font_method(state: &mut LuaState, obj: Val, name: &str, args: &[Val]) -> LuaResult<()> {
+pub(crate) fn call_widget_method(
+    state: &mut LuaState,
+    obj: Val,
+    name: &str,
+    args: &[Val],
+) -> LuaResult<()> {
     let key = create_string(state, name);
     let f = xml_op(state, "method", obj, &[key])?;
     let mut values = vec![obj];
@@ -199,20 +211,20 @@ fn font(state: &mut LuaState, xml: &FontXml) -> LuaResult<Val> {
     if let Some(inherits) = &xml.inherits {
         let parent = state.get_global_val(inherits);
         if !parent.is_nil() {
-            font_method(state, obj, "SetFontObject", &[parent])?;
+            call_widget_method(state, obj, "SetFontObject", &[parent])?;
         }
     }
     if let Some(file) = &xml.font {
         let path = create_string(state, file);
         let flags = create_string(state, xml.outline.as_deref().unwrap_or_default());
-        font_method(
+        call_widget_method(
             state,
             obj,
             "SetFont",
             &[path, Val::Num(xml.height.unwrap_or(12.).into()), flags],
         )?;
     } else if let Some(height) = xml.height {
-        font_method(state, obj, "SetFontHeight", &[Val::Num(height.into())])?;
+        call_widget_method(state, obj, "SetFontHeight", &[Val::Num(height.into())])?;
     }
     Ok(obj)
 }
@@ -323,11 +335,7 @@ fn instantiate(
     let kind = intrinsic.as_ref().map_or(kind, |t| t.widget_type.as_str());
     let name = name.map(|n| {
         let s = sim(state).unwrap();
-        let p = parent
-            .and_then(|p| s.widgets.get(p))
-            .and_then(|f| f.name.as_deref())
-            .unwrap_or("");
-        n.replace("$parent", p)
+        n.replace("$parent", named_ancestor(&s.widgets, parent))
     });
     let (id, obj) = if let Some(root) = name
         .as_deref()
@@ -338,17 +346,16 @@ fn instantiate(
     } else {
         frame::allocate(state, kind, name, parent)?
     };
-    for tmpl in chain.iter() {
-        apply(
-            state,
-            id,
-            obj,
-            &tmpl.frame,
-            tmpl.local_source.unwrap_or(Val::Nil),
-        )?;
+    // Child scripts can consult the most-derived parent's XML keys during OnLoad.
+    let definitions = chain
+        .iter()
+        .map(|entry| (&entry.frame, entry.local_source.unwrap_or(Val::Nil)))
+        .chain(xml);
+    for (definition, ctx) in definitions.clone() {
+        apply_properties(state, id, obj, definition, ctx)?;
     }
-    if let Some((xml, ctx)) = xml {
-        apply(state, id, obj, xml, ctx)?;
+    for (definition, ctx) in definitions {
+        apply_contents(state, id, obj, definition, ctx)?;
     }
     frame::fire(state, id, "OnLoad", &[])?;
     if sim(state)?.widgets.is_ancestor_visible(id) {
@@ -356,7 +363,13 @@ fn instantiate(
     }
     Ok(obj)
 }
-fn apply(state: &mut LuaState, id: u64, obj: Val, xml: &FrameXml, ctx: Val) -> LuaResult<()> {
+fn apply_properties(
+    state: &mut LuaState,
+    id: u64,
+    obj: Val,
+    xml: &FrameXml,
+    ctx: Val,
+) -> LuaResult<()> {
     if !ctx.is_nil() {
         let hidden = table_get(state, ctx, "hide") == Val::Bool(true);
         let secure = table_get(state, ctx, "secure") == Val::Bool(true)
@@ -399,6 +412,51 @@ fn apply(state: &mut LuaState, id: u64, obj: Val, xml: &FrameXml, ctx: Val) -> L
             }
         }
     }
+    if let Some(block) = xml.mixins() {
+        let builtin = !ctx.is_nil() && table_get_static(state, ctx, "taint").is_nil();
+        let partitioned =
+            builtin && table_get_static(state, ctx, "privateTable") == Val::Bool(true);
+        for entry in &block.entries {
+            let sourced = entry.source.as_deref() == Some("secure");
+            if sourced && !builtin {
+                continue;
+            }
+            let env = if sourced {
+                registry_get(state, "addon.secure")
+            } else {
+                env_of(state, ctx)
+            };
+            let mixin = resolve(state, env, &entry.key);
+            if mixin.is_nil() {
+                continue;
+            }
+            if !builtin {
+                xml_op(state, "mixin", obj, &[mixin])?;
+                continue;
+            }
+            let private = entry
+                .target_partition
+                .as_deref()
+                .map_or(partitioned, |n| matches!(n, "secure" | "forbidden"));
+            let inbound = matches!(
+                entry.inbound_partition.as_deref(),
+                Some("secure" | "forbidden")
+            );
+            let flags = (if private { 1 } else { 0 })
+                + (if inbound { 2 } else { 0 })
+                + (if entry.secure_delegates == Some(true) {
+                    4
+                } else {
+                    0
+                });
+            xml_op(
+                state,
+                "partitionMixin",
+                obj,
+                &[mixin, Val::Num(flags as f64)],
+            )?;
+        }
+    }
     let text = xml
         .text
         .as_deref()
@@ -406,7 +464,18 @@ fn apply(state: &mut LuaState, id: u64, obj: Val, xml: &FrameXml, ctx: Val) -> L
         .transpose()?;
     {
         let mut s = sim_mut(state)?;
+        if let Some(tags) = &xml.roleset {
+            let names = crate::c_api::roleset::split_roleset_list(tags);
+            crate::c_api::roleset::update_frame_rolesets(&mut s, id, |existing| *existing = names);
+        }
         let f = s.widgets.get_mut(id).unwrap();
+        if let Some(mode) = xml
+            .on_update_mode
+            .as_deref()
+            .and_then(crate::c_api::on_update::OnUpdateMode::from_xml_name)
+        {
+            f.on_update_mode = mode;
+        }
         if let Some(v) = xml.hidden {
             f.visible = !v;
         }
@@ -425,6 +494,9 @@ fn apply(state: &mut LuaState, id: u64, obj: Val, xml: &FrameXml, ctx: Val) -> L
         if let Some(v) = xml.frame_strata.as_deref().and_then(FrameStrata::from_str) {
             f.frame_strata = v;
         }
+        if let Some(id) = xml.xml_id {
+            f.user_id = id;
+        }
         if let Some(v) = xml.frame_level {
             f.frame_level = v;
         }
@@ -440,7 +512,7 @@ fn apply(state: &mut LuaState, id: u64, obj: Val, xml: &FrameXml, ctx: Val) -> L
         xml.set_all_points.unwrap_or(false),
     )?;
     for block in xml.all_key_values() {
-        keys(state, obj, block, ctx);
+        keys(state, obj, block, ctx)?;
     }
     if let Some(attrs) = xml.xml_attributes() {
         for a in &attrs.entries {
@@ -456,6 +528,34 @@ fn apply(state: &mut LuaState, id: u64, obj: Val, xml: &FrameXml, ctx: Val) -> L
             call_function_state(state, func, &[obj, name, v])?;
         }
     }
+    Ok(())
+}
+fn attach_declared_region(
+    state: &mut LuaState,
+    id: u64,
+    obj: Val,
+    setter: &str,
+    region: Val,
+    ctx: Val,
+) -> LuaResult<()> {
+    if !ctx.is_nil()
+        && table_get_static(state, ctx, "taint").is_nil()
+        && sim(state)?.widgets.get(id).is_some_and(|f| f.full_lockdown)
+    {
+        let field = create_string(state, setter.trim_start_matches("Set"));
+        xml_op(state, "declaredRegion", obj, &[field, region])?;
+    } else {
+        call_widget_method(state, obj, setter, &[region])?;
+    }
+    Ok(())
+}
+fn apply_contents(
+    state: &mut LuaState,
+    id: u64,
+    obj: Val,
+    xml: &FrameXml,
+    ctx: Val,
+) -> LuaResult<()> {
     for layers in xml.layers() {
         for layer in &layers.layers {
             for el in &layer.elements {
@@ -473,6 +573,61 @@ fn apply(state: &mut LuaState, id: u64, obj: Val, xml: &FrameXml, ctx: Val) -> L
             }
         }
     }
+    for (setter, font) in xml.button_fonts() {
+        if let Some(style) = font.and_then(|f| f.style.as_deref().or(f.inherits.as_deref())) {
+            let env = env_of(state, ctx);
+            let value = resolve(state, env, style);
+            if !value.is_nil() {
+                call_widget_method(state, obj, setter, &[value])?;
+            }
+            if setter == "SetNormalFontObject"
+                && xml.button_text().is_none()
+                && !sim(state)?
+                    .widgets
+                    .get(id)
+                    .is_some_and(|f| f.children_keys.contains_key("Text"))
+            {
+                let spec = FontStringXml {
+                    inherits: Some(style.into()),
+                    ..Default::default()
+                };
+                let child = region_text(state, id, &spec, ctx)?;
+                let region = frame::reference(state, child);
+                attach_declared_region(state, id, obj, "SetFontString", region, ctx)?;
+            }
+        }
+    }
+    if let Some(text) = xml.button_text() {
+        let child = region_text(state, id, text, ctx)?;
+        let region = frame::reference(state, child);
+        attach_declared_region(state, id, obj, "SetFontString", region, ctx)?;
+    }
+    for (set, texture) in [
+        ("SetNormalTexture", xml.normal_texture()),
+        ("SetPushedTexture", xml.pushed_texture()),
+        ("SetHighlightTexture", xml.highlight_texture()),
+        ("SetDisabledTexture", xml.disabled_texture()),
+        ("SetCheckedTexture", xml.checked_texture()),
+        ("SetDisabledCheckedTexture", xml.disabled_checked_texture()),
+        ("SetThumbTexture", xml.thumb_texture()),
+        ("SetStatusBarTexture", xml.bar_texture()),
+    ] {
+        if let Some(texture) = texture {
+            let child = region_texture(state, id, texture, "Texture", ctx)?;
+            let region = frame::reference(state, child);
+            attach_declared_region(state, id, obj, set, region, ctx)?;
+        }
+    }
+    if xml.text.is_some() {
+        let mut host = sim_mut(state)?;
+        if let Some((font, text)) = host
+            .widgets
+            .get(id)
+            .and_then(|f| Some((*f.children_keys.get("Text")?, f.text.clone()?)))
+        {
+            host.widgets.get_mut_visual(font).unwrap().text = Some(text);
+        }
+    }
     for (child, kind) in xml.all_frame_elements() {
         construct(
             state,
@@ -483,13 +638,30 @@ fn apply(state: &mut LuaState, id: u64, obj: Val, xml: &FrameXml, ctx: Val) -> L
             Some((child, ctx)),
         )?;
     }
+    if let Some(block) = xml.scroll_child() {
+        for (child, kind) in block
+            .children
+            .iter()
+            .filter_map(|element| element.as_frame_data())
+        {
+            let region = construct(
+                state,
+                kind,
+                child.name.clone(),
+                Some(id),
+                child.inherits.as_deref(),
+                Some((child, ctx)),
+            )?;
+            call_widget_method(state, obj, "SetScrollChild", &[region])?;
+        }
+    }
     if let Some(block) = xml.animations() {
         for g in &block.animations {
             animations::group(state, id, g, ctx)?;
         }
     }
     if let Some(scripts) = xml.scripts() {
-        bind_scripts(state, obj, scripts, ctx)?;
+        bind_frame_scripts(state, obj, scripts, ctx, xml.intrinsic == Some(true))?;
     }
     Ok(())
 }
@@ -575,18 +747,32 @@ fn typed(state: &mut LuaState, value: &str, ty: Option<&str>, ctx: Val) -> Val {
         _ => create_string(state, value),
     }
 }
-fn keys(state: &mut LuaState, obj: Val, block: &KeyValuesXml, ctx: Val) {
+fn keys(state: &mut LuaState, obj: Val, block: &KeyValuesXml, ctx: Val) -> LuaResult<()> {
+    let private = table_get_static(state, ctx, "taint").is_nil()
+        && table_get_static(state, ctx, "privateTable") == Val::Bool(true);
     for kv in &block.values {
         let v = typed(state, &kv.value, kv.value_type.as_deref(), ctx);
-        table_set(state, obj, &kv.key, v);
+        if private {
+            let key = create_string(state, &kv.key);
+            xml_op(state, "privateKey", obj, &[key, v])?;
+        } else {
+            table_set(state, obj, &kv.key, v);
+        }
     }
+    Ok(())
+}
+fn named_ancestor(widgets: &crate::widget::WidgetRegistry, mut parent: Option<u64>) -> &str {
+    while let Some(frame) = parent.and_then(|id| widgets.get(id)) {
+        if let Some(name) = frame.name.as_deref() {
+            return name;
+        }
+        parent = frame.parent_id;
+    }
+    ""
 }
 fn child_name(state: &LuaState, parent: u64, name: Option<&String>) -> Option<String> {
     let s = sim(state).ok()?;
-    Some(name?.replace(
-        "$parent",
-        s.widgets.get(parent)?.name.as_deref().unwrap_or(""),
-    ))
+    Some(name?.replace("$parent", named_ancestor(&s.widgets, Some(parent))))
 }
 fn script(
     state: &mut LuaState,
@@ -594,11 +780,19 @@ fn script(
     name: &str,
     s: &ScriptBodyXml,
     ctx: Val,
+    intrinsic: bool,
 ) -> LuaResult<()> {
     let env = env_of(state, ctx);
     let fun = if let Some(method) = &s.method {
         let m = create_string(state, method);
-        xml_op(state, "method", obj, &[m])?
+        let private = table_get_static(state, ctx, "taint").is_nil()
+            && table_get_static(state, ctx, "privateTable") == Val::Bool(true);
+        xml_op(
+            state,
+            if private { "privateMethod" } else { "method" },
+            obj,
+            &[m],
+        )?
     } else if let Some(path) = &s.function {
         resolve(state, env, path)
     } else if let Some(body) = &s.body {
@@ -606,15 +800,21 @@ fn script(
             "OnEvent" => "self, event, ...",
             "OnUpdate" => "self, elapsed, ...",
             "OnClick" | "OnMouseDown" | "OnMouseUp" => "self, button, down, ...",
+            "OnCursorChanged" => "self, x, y, width, height, ...",
             "OnValueChanged" => "self, value, ...",
             _ => "self, ...",
         };
         let source = format!(
             "local addonName, addonTable = ...; return function({parameters})\n{body}\nend"
         );
+        let path = table_get_static(state, ctx, "path");
+        let path = val_to_string(state, path).unwrap_or_else(|| "xml".into());
+        let widget = extract_frame_id(state, obj)
+            .and_then(|id| sim(state).ok()?.widgets.get(id)?.name.clone());
+        let label = widget.as_deref().unwrap_or("<anonymous>");
         let chunk = Val::Function(
             state
-                .load_bytes(source.as_bytes(), &format!("@xml/{name}"))?
+                .load_bytes(source.as_bytes(), &format!("@{path}:{label}.{name}"))?
                 .gc_ref(),
         );
         let set = registry_get(state, "engine.setfenv");
@@ -635,14 +835,37 @@ fn script(
         return Ok(());
     }
     let n = create_string(state, name);
+    if intrinsic {
+        let order = create_string(state, s.intrinsic_order.as_deref().unwrap_or("precall"));
+        xml_op(state, "intrinsicScript", obj, &[n, fun, order])?;
+        return Ok(());
+    }
     let order = s
         .inherit
         .as_deref()
         .map_or(Val::Nil, |v| create_string(state, v));
-    xml_op(state, "script", obj, &[n, fun, order])?;
+    let id = frame::id(state, obj)?;
+    let builtin = !ctx.is_nil() && table_get_static(state, ctx, "taint").is_nil();
+    if builtin && sim(state)?.widgets.get(id).is_some_and(|f| f.full_lockdown) {
+        // Original XML declares scripts on locked frames during construction.
+        // Public frame methods still enforce the normal access checks.
+        let callback = xml_op(state, "declaredLockedScript", obj, &[n, fun, order])?;
+        frame::store_script(state, id, name, callback)?;
+    } else {
+        xml_op(state, "script", obj, &[n, fun, order])?;
+    }
     Ok(())
 }
 fn bind_scripts(state: &mut LuaState, obj: Val, s: &ScriptsXml, ctx: Val) -> LuaResult<()> {
+    bind_frame_scripts(state, obj, s, ctx, false)
+}
+fn bind_frame_scripts(
+    state: &mut LuaState,
+    obj: Val,
+    s: &ScriptsXml,
+    ctx: Val,
+    intrinsic: bool,
+) -> LuaResult<()> {
     for (name, handlers) in [
         ("OnLoad", &s.on_load),
         ("PreClick", &s.pre_click),
@@ -707,7 +930,7 @@ fn bind_scripts(state: &mut LuaState, obj: Val, s: &ScriptsXml, ctx: Val) -> Lua
         ("OnTooltipSetUnit", &s.on_tooltip_set_unit),
     ] {
         for h in handlers {
-            script(state, obj, name, h, ctx)?;
+            script(state, obj, name, h, ctx, intrinsic)?;
         }
     }
     Ok(())

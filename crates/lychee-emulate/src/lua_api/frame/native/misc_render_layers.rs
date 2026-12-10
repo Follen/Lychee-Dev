@@ -61,3 +61,18 @@ pub(super) fn get_window(state: &mut LuaState) -> LuaResult<u32> {
     state.push(window);
     Ok(1)
 }
+
+pub(super) fn set_window(state: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id_from_stack(state, 1)?;
+    let value = stack_val(state, 2);
+    let fields = get_or_create_frame_fields(state, id);
+    table_set(state, fields, WINDOW_FIELD, value);
+    let mut sim = borrow_state_mut(state)?;
+    if sim.profile.source_family.is_mainline_family()
+        && let Some(frame) = sim.widgets.get_mut(id)
+        && frame.has_frame_carrier()
+    {
+        frame.has_window_movement_context = matches!(value, Val::Table(_));
+    }
+    Ok(0)
+}

@@ -36,6 +36,31 @@ pub enum DataLookup<T> {
     },
 }
 
+impl<T> DataLookup<T> {
+    /// Project a found row while preserving gaps from the original lookup.
+    pub fn and_then<U>(self, project: impl FnOnce(T) -> Option<U>, field: &str) -> DataLookup<U> {
+        match self {
+            Self::Found { value, provenance } => match project(value) {
+                Some(value) => DataLookup::Found { value, provenance },
+                None => DataLookup::Unavailable {
+                    reason: format!("{field} unavailable"),
+                },
+            },
+            Self::NotFound => DataLookup::NotFound,
+            Self::EncryptedRow {
+                table,
+                row_id,
+                key_id,
+            } => DataLookup::EncryptedRow {
+                table,
+                row_id,
+                key_id,
+            },
+            Self::Unavailable { reason } => DataLookup::Unavailable { reason },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SourceOrigin {
     Blizzard,
@@ -140,6 +165,64 @@ pub struct ItemTooltipRecord {
 /// Narrow data query port implemented by local `lychee-data` projections or test fixtures.
 pub trait DataProvider: Send + Sync {
     fn global_string(&self, key: &str) -> DataLookup<Arc<str>>;
+    fn encounter_journal(&self) -> DataLookup<Arc<lychee_core::emulate::journal::Catalog>> {
+        DataLookup::Unavailable {
+            reason: "Journal records unavailable".into(),
+        }
+    }
+    fn map_difficulties(&self, _map_id: u32) -> DataLookup<Vec<i32>> {
+        DataLookup::Unavailable {
+            reason: "MapDifficulty projection unavailable".into(),
+        }
+    }
+    fn pet_abilities(&self) -> DataLookup<Arc<lychee_core::emulate::PetAbilityCatalog>> {
+        DataLookup::Unavailable {
+            reason: "BattlePetAbility projection unavailable".into(),
+        }
+    }
+    fn specializations(&self) -> DataLookup<Arc<[lychee_core::emulate::SpecializationRecord]>> {
+        DataLookup::Unavailable {
+            reason: "ChrSpecialization projection unavailable".into(),
+        }
+    }
+    fn localized_classes(
+        &self,
+        _female: bool,
+    ) -> DataLookup<std::collections::BTreeMap<String, String>> {
+        DataLookup::Unavailable {
+            reason: "ChrClasses not attached".into(),
+        }
+    }
+    fn all_global_strings(&self) -> DataLookup<Vec<(String, Arc<str>)>> {
+        DataLookup::Unavailable {
+            reason: "GlobalStrings projection not attached".into(),
+        }
+    }
+    fn currency_definition(&self, _id: u32) -> DataLookup<serde_json::Value> {
+        DataLookup::Unavailable {
+            reason: "CurrencyTypes not attached".into(),
+        }
+    }
+    fn map_fog_id(&self, _map: u32) -> DataLookup<u32> {
+        DataLookup::Unavailable {
+            reason: "UiMapFogOfWar not attached".into(),
+        }
+    }
+    fn fog_info(&self, _id: u32) -> DataLookup<lychee_core::emulate::FogOfWarInfo> {
+        DataLookup::Unavailable {
+            reason: "UiMapFogOfWarVisualization not attached".into(),
+        }
+    }
+    fn trait_tree_system(&self, _tree_id: u32) -> DataLookup<u32> {
+        DataLookup::Unavailable {
+            reason: "TraitTree projection not attached".into(),
+        }
+    }
+    fn class_color(&self, _class: &str) -> DataLookup<[u8; 3]> {
+        DataLookup::Unavailable {
+            reason: "ChrClasses RGB fields unavailable".into(),
+        }
+    }
     fn global_color(&self, tag: &str) -> DataLookup<u32>;
     fn all_global_colors(&self) -> DataLookup<Vec<(String, u32)>> {
         DataLookup::Unavailable {
@@ -157,8 +240,67 @@ pub trait DataProvider: Send + Sync {
             reason: "item tooltip projection not attached".to_owned(),
         }
     }
+    fn scripted_animation_effects(&self) -> DataLookup<serde_json::Value> {
+        DataLookup::Unavailable {
+            reason: "UIScriptedAnimationEffect projection not attached".into(),
+        }
+    }
+    fn item_icon(&self, _id: u32) -> DataLookup<u32> {
+        DataLookup::Unavailable {
+            reason: "Item projection not attached".into(),
+        }
+    }
+    fn spell_icon(&self, _spell_id: u32) -> DataLookup<u32> {
+        DataLookup::Unavailable {
+            reason: "SpellMisc projection unavailable".into(),
+        }
+    }
+    fn quest_exists(&self, _id: u32) -> DataLookup<()> {
+        DataLookup::Unavailable {
+            reason: "QuestV2 projection unavailable".into(),
+        }
+    }
     fn spell_name(&self, spell_id: u32) -> DataLookup<Arc<str>>;
     fn spell_aura_secrecy_mask(&self, spell_id: u32) -> DataLookup<u32>;
+    fn instant_item(&self, _id: u32) -> DataLookup<lychee_core::emulate::InstantItemRecord> {
+        DataLookup::Unavailable {
+            reason: "Item and ItemClass projections unavailable".into(),
+        }
+    }
+    fn item_vendor_value(&self, _id: u32) -> DataLookup<(u32, u64)> {
+        DataLookup::Unavailable {
+            reason: "ItemSparse vendor fields unavailable".into(),
+        }
+    }
+    fn model_scene(&self, _id: u32) -> DataLookup<lychee_core::emulate::ModelSceneRecord> {
+        DataLookup::Unavailable {
+            reason: "UiModelScene projection unavailable".into(),
+        }
+    }
+    fn map_art_id(&self, _id: u32) -> DataLookup<u32> {
+        DataLookup::Unavailable {
+            reason: "UiMapXMapArt unavailable".into(),
+        }
+    }
+    fn map_art_layers(&self, _art_id: u32) -> DataLookup<serde_json::Value> {
+        DataLookup::Unavailable {
+            reason: "UiMapArtStyleLayer unavailable".into(),
+        }
+    }
+    fn item_use_spell(&self, _id: u32) -> DataLookup<u32> {
+        DataLookup::Unavailable {
+            reason: "ItemEffect unavailable".into(),
+        }
+    }
+    /// Direct children of a UiMap row, in map ID order.
+    fn map_children(&self, _id: u32) -> Vec<u32> {
+        Vec::new()
+    }
+    fn map_info(&self, _map_id: u32) -> DataLookup<serde_json::Value> {
+        DataLookup::Unavailable {
+            reason: "UiMap not attached".into(),
+        }
+    }
     fn quest_ui_map(&self, _quest_id: u32) -> DataLookup<u32> {
         DataLookup::Unavailable {
             reason: "QuestPOIBlob projection not attached".to_owned(),
@@ -167,10 +309,73 @@ pub trait DataProvider: Send + Sync {
     fn cvar_meta(&self, name: &str) -> DataLookup<CVarMetaRecord>;
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum Unit {
+    Second,
+    Minute,
+    Hour,
+    Day,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct DurationPart {
+    pub unit: Unit,
+    pub value: f64,
+    pub fraction_digits: u8,
+}
+#[repr(i32)]
+#[derive(Clone, Copy, Debug)]
+pub enum Width {
+    Wide,
+    Short,
+    Narrow,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum Whitespace {
+    Keep,
+    Locale,
+    Strip,
+}
+
 /// Narrow locale formatting / collation port backed by `System32\icu.dll` on Windows.
 pub trait IntlProvider: Send + Sync {
     fn format_number(&self, locale: &str, value: f64) -> Option<String>;
     fn format_percent(&self, locale: &str, value: f64) -> Option<String>;
+    fn format_duration_units(
+        &self,
+        locale: &str,
+        parts: &[DurationPart],
+        width: Width,
+        whitespace: Whitespace,
+    ) -> Option<String> {
+        // Portable fallback for environments without ICU duration data.
+        let chinese = matches!(locale, "zhCN" | "zhTW");
+        let separator = if matches!(whitespace, Whitespace::Keep) && !chinese {
+            " "
+        } else {
+            ""
+        };
+        let mut result = Vec::new();
+        for part in parts {
+            let (long, short, zh) = match part.unit {
+                Unit::Second => ("second", "s", "\u{79d2}"),
+                Unit::Minute => ("minute", "m", "\u{5206}"),
+                Unit::Hour => ("hour", "h", "\u{5c0f}\u{65f6}"),
+                Unit::Day => ("day", "d", "\u{5929}"),
+            };
+            let unit = if chinese {
+                zh.to_owned()
+            } else if matches!(width, Width::Wide) && part.value != 1. {
+                format!("{long}s")
+            } else if matches!(width, Width::Wide) {
+                long.into()
+            } else {
+                short.into()
+            };
+            let value = self.format_number(locale, part.value)?;
+            result.push(format!("{value}{separator}{unit}"));
+        }
+        Some(result.join(" "))
+    }
     fn compare_collation(&self, locale: &str, a: &str, b: &str) -> Option<Ordering>;
 }
 
@@ -199,6 +404,10 @@ impl IntlProvider for FallbackIntlProvider {
 /// extracted from a cached `.lycsrc` snapshot without executing Blizzard UI Lua.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiCatalogOverlay {
+    #[serde(default)]
+    pub global_functions: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub events: std::collections::BTreeSet<String>,
     pub enums: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     pub constants: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     pub namespaces: BTreeMap<String, Vec<String>>,

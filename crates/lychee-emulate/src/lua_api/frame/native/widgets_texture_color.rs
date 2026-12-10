@@ -25,16 +25,42 @@ pub(super) fn clear_texture_sources(frame: &mut crate::widget::Frame) {
 
 pub(super) fn set_vertex_color(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
-    let Some(color) = super::widgets_shared::rgba_from_stack(state, 2) else {
+    let secret =
+        (2..=5).any(|i| lychee_lua_vm::table_security::is_secret_value(state, stack_val(state, i)));
+    let color = if secret {
+        if borrow_state(state)?
+            .widgets
+            .get(id)
+            .is_some_and(|f| f.prevent_secret_values)
+        {
+            return Err(runtime_error("widget prevents secret values"));
+        }
+        let mut channels = [1.0; 4];
+        for (offset, channel) in channels.iter_mut().enumerate() {
+            let value = lychee_lua_vm::table_security::unwrap_secret(
+                state,
+                stack_val(state, 2 + offset as i32),
+            )?;
+            match value {
+                Val::Num(n) => *channel = n as f32,
+                Val::Nil if offset == 3 => {}
+                _ => return Err(runtime_error("expected a color channel")),
+            }
+        }
+        crate::widget::Color::new(channels[0], channels[1], channels[2], channels[3])
+    } else if let Some(color) = super::widgets_shared::rgba_from_stack(state, 2) {
+        color
+    } else {
         return Ok(0);
     };
     let mut sim = borrow_state_mut(state)?;
     let changed = sim
         .widgets
         .get(id)
-        .map(|frame| frame.vertex_color != Some(color))
+        .map(|frame| frame.vertex_color != Some(color) || frame.secret_vertex_color != secret)
         .unwrap_or(false);
     if changed && let Some(frame) = sim.widgets.get_mut_visual(id) {
+        frame.secret_vertex_color = secret;
         frame.vertex_color = Some(color);
     }
     Ok(0)
@@ -52,6 +78,7 @@ pub(super) fn set_vertex_color_from_boolean(state: &mut LuaState) -> LuaResult<u
     let mut sim = borrow_state_mut(state)?;
     if let Some(frame) = sim.widgets.get_mut_visual(id) {
         frame.vertex_color = Some(color);
+        frame.secret_vertex_color = false;
     }
     Ok(0)
 }
@@ -89,7 +116,19 @@ pub(super) fn get_vertex_color(state: &mut LuaState) -> LuaResult<u32> {
         .and_then(|frame| frame.vertex_color)
         .map(|c| (c.r as f64, c.g as f64, c.b as f64, c.a as f64))
         .unwrap_or((1.0, 1.0, 1.0, 1.0));
-    (r, g, b, a).into_stack(state)
+    let secret = borrow_state(state)?
+        .widgets
+        .get(id)
+        .is_some_and(|f| f.secret_vertex_color);
+    if secret {
+        for n in [r, g, b, a] {
+            let value = lychee_lua_vm::table_security::wrap_host_secret_number(state, n);
+            state.push(value);
+        }
+        Ok(4)
+    } else {
+        (r, g, b, a).into_stack(state)
+    }
 }
 
 pub(super) fn set_desaturated(state: &mut LuaState) -> LuaResult<u32> {

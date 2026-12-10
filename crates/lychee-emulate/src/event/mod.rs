@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 mod known_events;
 mod profile;
+pub(crate) use profile::is_registerable_with_catalog;
 mod ptr_documented_events;
 pub use profile::{is_registerable_event, is_valid_event};
 pub mod valid_events;

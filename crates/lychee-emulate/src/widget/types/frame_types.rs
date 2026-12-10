@@ -88,6 +88,8 @@ pub struct MinimapBlobRingStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelCameraState {
+    pub portrait_zoom: f32,
+    pub distance_scale: f32,
     pub distance: f32,
     pub facing: f32,
     pub target: (f32, f32, f32),
@@ -97,6 +99,8 @@ pub struct ModelCameraState {
 impl Default for ModelCameraState {
     fn default() -> Self {
         Self {
+            portrait_zoom: 0.0,
+            distance_scale: 1.0,
             distance: 0.0,
             facing: 0.0,
             target: (0.0, 0.0, 0.0),

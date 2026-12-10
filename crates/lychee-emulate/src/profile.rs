@@ -154,7 +154,7 @@ impl RuntimeProfile {
             SourceFamily::Mainline => ApiCapabilitySet {
                 secret_values_12_0: interface_version >= 120_000,
                 aura_containers: interface_version >= 120_100,
-                c_intl_public: interface_version >= 120_005,
+                c_intl_public: interface_version >= 120_105,
                 inline_item_effect_parent: false,
                 pixel_util_snapping: true,
                 housing_apis: interface_version >= 120_000,
@@ -163,7 +163,7 @@ impl RuntimeProfile {
             SourceFamily::Forever => ApiCapabilitySet {
                 secret_values_12_0: false,
                 aura_containers: true,
-                c_intl_public: false,
+                c_intl_public: interface_version >= 16001,
                 inline_item_effect_parent: false,
                 pixel_util_snapping: true,
                 housing_apis: true,

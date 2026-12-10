@@ -1,55 +1,10 @@
 use lychee_emulate::{lua_api::SimState, *};
 use lychee_lua_vm::LuaResult;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{rc::Rc, sync::Arc};
 
-#[derive(Default)]
-struct Files(BTreeMap<String, Arc<[u8]>>);
-impl Files {
-    fn add(&mut self, addon: &str, path: &str, bytes: impl AsRef<[u8]>) {
-        self.0.insert(
-            format!("Interface/AddOns/{addon}/{path}"),
-            Arc::from(bytes.as_ref()),
-        );
-    }
-}
-impl SourceLayer for Files {
-    fn list_addon_dirs(&self, origin: SourceOrigin) -> Vec<String> {
-        self.0
-            .keys()
-            .filter(|p| {
-                p.split('/').nth(2).is_some_and(|n| {
-                    n.starts_with("Blizzard_") == (origin == SourceOrigin::Blizzard)
-                })
-            })
-            .map(|p| p.split('/').nth(2).unwrap().to_owned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    }
-    fn list_addon_tocs(&self, _: SourceOrigin, name: &str) -> Vec<String> {
-        self.0
-            .keys()
-            .filter(|p| p.ends_with(".toc") && p.split('/').nth(2) == Some(name))
-            .cloned()
-            .collect()
-    }
-    fn read_file(&self, _: SourceOrigin, path: &str) -> Option<Arc<[u8]>> {
-        self.0.get(path).cloned()
-    }
-    fn resolve_case_insensitive(&self, _: SourceOrigin, path: &str) -> Option<String> {
-        self.0
-            .keys()
-            .find(|p| p.eq_ignore_ascii_case(path))
-            .cloned()
-    }
-    fn layer_digest(&self) -> String {
-        "memory".into()
-    }
-}
+#[path = "support/files.rs"]
+mod files;
+use files::Files;
 fn env(files: Files) -> LuaResult<WowLuaEnv> {
     let profile = RuntimeProfile::from_channel_alias(
         "retail",
@@ -87,8 +42,8 @@ fn native_frame_identity_and_copyable_metatable() -> LuaResult<()> {
 fn inherited_xml_lifecycle_is_per_generation() -> LuaResult<()> {
     let mut files = Files::default();
     files.add("Demo", "Demo.toc", "Templates.xml");
-    files.add("Demo","Templates.xml",r#"<Ui><Frame name="ParentTemplate" virtual="true"><Size x="33"/><KeyValues><KeyValue key="tag" type="number" value="4"/></KeyValues><Layers><Layer level="ARTWORK"><Texture name="$parentIcon" parentKey="Icon"/></Layer></Layers><Scripts><OnLoad>self.order="P"</OnLoad></Scripts></Frame>
-    <Frame name="ChildTemplate" inherits="ParentTemplate" virtual="true"><Size y="22"/><Frames><Button parentArray="Buttons"/></Frames><Scripts><OnLoad inherit="append">self.order=self.order.."C"</OnLoad><OnShow>self.order=self.order.."S"</OnShow></Scripts></Frame></Ui>"#);
+    files.add("Demo","Templates.xml",r#"<Ui><Frame name="ParentTemplate" virtual="true"><Size x="33"/><KeyValues><KeyValue key="tag" type="number" value="4"/></KeyValues><Layers><Layer level="ARTWORK"><Texture name="$parentIcon" parentKey="Icon"/></Layer></Layers><Scripts><OnLoad>self.order=(self.order or "").."P"</OnLoad></Scripts></Frame>
+    <Frame name="ChildTemplate" inherits="ParentTemplate" virtual="true"><Size y="22"/><Frames><Button parentArray="Buttons"/></Frames><Scripts><OnLoad inherit="prepend">self.order=self.order.."C"</OnLoad><OnShow>self.order=self.order.."S"</OnShow></Scripts></Frame><Frame name="BeforeParent" inherits="ParentTemplate" virtual="true"><Scripts><OnLoad inherit="append">self.order="B"</OnLoad></Scripts></Frame></Ui>"#);
     let mut first = env(files)?;
     let mut second = env(Files::default())?;
     first.boot()?;
@@ -96,7 +51,8 @@ fn inherited_xml_lifecycle_is_per_generation() -> LuaResult<()> {
         r#"assert(ParentTemplate==nil and ChildTemplate==nil)
         local f=CreateFrame("Frame","Instance",UIParent,"ChildTemplate")
         assert(f.tag==4 and f.order=="PCS");assert(f:GetWidth()==33 and f:GetHeight()==22)
-        assert(f.Icon==InstanceIcon and f.Buttons[1]:GetParent()==f)"#,
+        assert(f.Icon==InstanceIcon and f.Buttons[1]:GetParent()==f)
+        assert(CreateFrame("Frame",nil,UIParent,"BeforeParent").order=="BP")"#,
     )?;
     assert!(
         second

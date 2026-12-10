@@ -3,10 +3,14 @@ use super::*;
 
 pub(super) fn has_secret_values(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
-    let val = borrow_state(state)?
-        .widgets
-        .get(id)
-        .is_some_and(|frame| frame.prevent_secret_values || frame.explicit_secret_aspects != 0);
+    let val = borrow_state(state)?.widgets.get(id).is_some_and(|frame| {
+        frame.prevent_secret_values
+            || frame.explicit_secret_aspects != 0
+            || frame.secret_text
+            || frame.secret_shown
+            || frame.secret_texture
+            || frame.secret_vertex_color
+    });
     state.push(Val::Bool(val));
     Ok(1)
 }

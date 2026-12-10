@@ -433,3 +433,44 @@ pub(super) fn set_tex_coord_range(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(0)
 }
+
+fn countdown_label(state: &mut LuaState, parent: u64) -> LuaResult<u64> {
+    if let Some(child) = borrow_state(state)?
+        .widgets
+        .get(parent)
+        .and_then(|f| f.cooldown_countdown_font_string_id)
+    {
+        return Ok(child);
+    }
+    let (child, _) = crate::lua_api::frame::allocate(state, "FontString", None, Some(parent))?;
+    borrow_state_mut(state)?
+        .widgets
+        .get_mut(parent)
+        .unwrap()
+        .cooldown_countdown_font_string_id = Some(child);
+    Ok(child)
+}
+pub(super) fn set_countdown_font(state: &mut LuaState) -> LuaResult<u32> {
+    let parent = frame_id_from_stack(state, 1)?;
+    let name = String::from_stack(state, 2)?;
+    let child = countdown_label(state, parent)?;
+    let reference = crate::lua_api::frame::reference(state, child);
+    let style = table_get(state, Val::Table(state.global), &name);
+    if !style.is_nil() {
+        let key = create_string(state, "SetFontObject");
+        let method = state.gettable(reference, key)?;
+        call_function_state(state, method, &[reference, style])?;
+    }
+    borrow_state_mut(state)?
+        .widgets
+        .get_mut_visual(child)
+        .unwrap()
+        .font = Some(name);
+    Ok(0)
+}
+pub(super) fn get_countdown_font_string(state: &mut LuaState) -> LuaResult<u32> {
+    let parent = frame_id_from_stack(state, 1)?;
+    let child = countdown_label(state, parent)?;
+    let value = crate::lua_api::frame::reference(state, child);
+    value.into_stack(state)
+}

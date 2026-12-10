@@ -13,30 +13,58 @@ mod assets;
     target_env = "msvc"
 ))]
 mod minimap_warp_tests;
+#[cfg(all(
+    test,
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+mod phase3_boot_tests;
 mod source;
 use lychee_emulate::{
-    AdminAction, ApplyReceipt, CoverageSummary, DataProvenance, EmulateSession,
-    RuntimeProfile, SessionConfig, SessionStatus, SourceLayer,
+    AdminAction, ApplyReceipt, CoverageSummary, DataProvenance, EmulateSession, RuntimeProfile,
+    SessionConfig, SessionStatus, SourceLayer,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, ValueEnum};
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
-use lychee_core::{replace_output, safe_output_path};
 use lychee_core::{
     EvidenceKind, ExitCode, default_emulate_cache_dir, default_emulate_state_dir,
     detected_game_roots, display_path, resolve_channel,
 };
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+use lychee_core::{replace_output, safe_output_path};
 use lychee_emulate::ports::{AtlasEntry, CVarMetaRecord, DataLookup, DataProvider};
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 use lychee_emulate::{EventRecord, FrameSummary, WorldState};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -564,11 +592,14 @@ fn profile_for_source(
     locale: &str,
     client: Option<&Path>,
 ) -> RuntimeProfile {
-    let installed = client.map(Path::to_owned).or_else(crate::cache::discover_wow_root).and_then(|root| {
-        lychee_data::casc::Local::read_build_info(&root, spec.cdn)
-            .ok()
-            .map(|(_, info)| info.version)
-    });
+    let installed = client
+        .map(Path::to_owned)
+        .or_else(crate::cache::discover_wow_root)
+        .and_then(|root| {
+            lychee_data::casc::Local::read_build_info(&root, spec.cdn)
+                .ok()
+                .map(|(_, info)| info.version)
+        });
     source.profile(spec, locale, installed.as_deref())
 }
 
@@ -597,30 +628,93 @@ fn parse_actions(
 fn check_windows_runtime() -> BTreeMap<String, bool> {
     let mut map = BTreeMap::new();
     let sys32 = Path::new(r"C:\Windows\System32");
-    map.insert("d3dcompiler_47.dll".to_owned(), sys32.join("d3dcompiler_47.dll").is_file());
+    map.insert(
+        "d3dcompiler_47.dll".to_owned(),
+        sys32.join("d3dcompiler_47.dll").is_file(),
+    );
     map.insert("icu.dll".to_owned(), sys32.join("icu.dll").is_file());
-    map.insert("d3d10warp.dll".to_owned(), sys32.join("d3d10warp.dll").is_file());
-    map.insert("simhei.ttf".to_owned(), Path::new(r"C:\Windows\Fonts\simhei.ttf").is_file());
-    map.insert("segoeui.ttf".to_owned(), Path::new(r"C:\Windows\Fonts\segoeui.ttf").is_file());
+    map.insert(
+        "d3d10warp.dll".to_owned(),
+        sys32.join("d3d10warp.dll").is_file(),
+    );
+    map.insert(
+        "simhei.ttf".to_owned(),
+        Path::new(r"C:\Windows\Fonts\simhei.ttf").is_file(),
+    );
+    map.insert(
+        "segoeui.ttf".to_owned(),
+        Path::new(r"C:\Windows\Fonts\segoeui.ttf").is_file(),
+    );
     map
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    replace_output(path, |writer| -> std::io::Result<()> { writer.write_all(bytes) })?;
+    replace_output(path, |writer| -> std::io::Result<()> {
+        writer.write_all(bytes)
+    })?;
     Ok(())
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn validated_output(path: &Path) -> Result<PathBuf> {
     let roots = detected_game_roots(path)?;
     Ok(safe_output_path(path, &roots)?)
 }
 
+fn bundled_layout(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "GlobalColor" => include_str!("layouts/GlobalColor.dbd"),
+        "GlobalStrings" => include_str!("layouts/GlobalStrings.dbd"),
+        "UIScriptedAnimationEffect" => include_str!("layouts/UIScriptedAnimationEffect.dbd"),
+        "UiMapXMapArt" => include_str!("layouts/UiMapXMapArt.dbd"),
+        "UiMapArtStyleLayer" => include_str!("layouts/UiMapArtStyleLayer.dbd"),
+        "CurrencyTypes" => include_str!("layouts/CurrencyTypes.dbd"),
+        "UiMapArt" => include_str!("layouts/UiMapArt.dbd"),
+        _ => return None,
+    })
+}
 const EMULATE_CORE_DBDS: &[&str] = &[
+    "TraitTree",
+    "UiMapFogOfWar",
+    "UiMapFogOfWarVisualization",
+    "ChrClasses",
+    "ChrSpecialization",
+    "Map",
+    "JournalTier",
+    "JournalInstance",
+    "JournalEncounter",
+    "JournalEncounterCreature",
+    "JournalEncounterSection",
+    "JournalEncounterItem",
+    "JournalTierXInstance",
+    "MapDifficulty",
+    "BattlePetAbility",
+    "BattlePetSpeciesXAbility",
+    "UiModelScene",
+    "UiModelSceneActor",
+    "UiModelSceneCamera",
+    "ItemClass",
+    "ItemSubClass",
+    "UiMapXMapArt",
+    "UiMapArt",
+    "UiMapArtStyleLayer",
+    "UiMap",
     "GlobalColor",
     "GlobalStrings",
+    "QuestV2",
     "QuestPOIBlob",
+    "UIScriptedAnimationEffect",
     "SpellName",
     "SpellMisc",
     "SpellEffect",
@@ -653,7 +747,10 @@ fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
         roots.insert(0, display_path(custom));
     }
     let mut checks = check_windows_runtime();
-    checks.insert(format!("snapshot:{}", spec.id.as_str()), source.snapshot_commit().is_some());
+    checks.insert(
+        format!("snapshot:{}", spec.id.as_str()),
+        source.snapshot_commit().is_some(),
+    );
 
     // Best-effort warm up core emulate DB2 schemas + listfile in the managed cache when online.
     if let Ok(shared_cache) = crate::cache::cache_root() {
@@ -705,11 +802,28 @@ fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
 }
 
 struct ProjectedClientTables {
+    maps: Option<BTreeMap<u32, Value>>,
+    map_children: BTreeMap<u32, Vec<u32>>,
+    item_class_names: Option<lychee_data::emulate_proj::ItemClassNames>,
+    model_scenes: Option<BTreeMap<u32, lychee_core::emulate::ModelSceneRecord>>,
+    trait_tree_systems: Option<BTreeMap<u32, u32>>,
+    fog: Option<lychee_data::emulate_proj::FogOfWarProjection>,
+    map_art_ids: Option<BTreeMap<u32, u32>>,
+    map_art_layers: Option<BTreeMap<u32, Value>>,
+    class_colors: Option<BTreeMap<String, [u8; 3]>>,
+    encounter_journal: Option<Arc<lychee_core::emulate::journal::Catalog>>,
+    map_difficulties: Option<BTreeMap<u32, Vec<i32>>>,
+    pet_abilities: Option<Arc<lychee_core::emulate::PetAbilityCatalog>>,
+    specializations: Option<Arc<[lychee_core::emulate::SpecializationRecord]>>,
+    localized_classes: [Option<BTreeMap<String, String>>; 2],
+    scripted_effects: Option<Value>,
     global_colors: Option<HashMap<String, u32>>,
     global_strings: Option<HashMap<String, Arc<str>>>,
     atlas: Option<lychee_data::emulate_proj::Atlas>,
     slices_available: bool,
     quest_maps: Option<BTreeMap<u32, u32>>,
+    quest_ids: Option<std::collections::BTreeSet<u32>>,
+    spell_icons: Option<BTreeMap<u32, u32>>,
     spell_names: Option<HashMap<u32, Arc<str>>>,
     spell_secrecy: Option<HashMap<u32, u32>>,
 }
@@ -720,6 +834,8 @@ struct ClientDataProvider {
     channel: String,
     locale: String,
     loaded: OnceLock<std::result::Result<ProjectedClientTables, String>>,
+    items: OnceLock<std::result::Result<lychee_data::emulate_proj::ProjectionDb, String>>,
+    item_spells: OnceLock<std::result::Result<BTreeMap<u32, u32>, String>>,
 }
 
 impl ClientDataProvider {
@@ -728,6 +844,8 @@ impl ClientDataProvider {
             channel: channel.to_owned(),
             locale: locale.to_owned(),
             loaded: OnceLock::new(),
+            items: OnceLock::new(),
+            item_spells: OnceLock::new(),
         })
     }
 
@@ -738,14 +856,14 @@ impl ClientDataProvider {
             .map_err(String::as_str)
     }
 
-    fn load_tables(&self) -> std::result::Result<ProjectedClientTables, String> {
+    fn load_db(
+        &self,
+        names: &[&'static str],
+    ) -> std::result::Result<lychee_data::emulate_proj::ProjectionDb, String> {
         use lychee_data::{
             casc::{Data, FileSelection, Local, Locale},
             dbd,
-            emulate_proj::{
-                ProjectionDb, project_atlas, project_global_colors, project_global_strings,
-                project_spell_core,
-            },
+            emulate_proj::ProjectionDb,
             remote,
             tact::Keyset,
         };
@@ -777,7 +895,8 @@ impl ClientDataProvider {
         if let Ok(text) = fs::read_to_string(cache_dir.join("tact").join("WoW.txt")) {
             remote::merge_wow_text_into(&mut keyset, &text);
         }
-        if let Some(text) = remote::read_cached_build_tact_keys(&cache_dir, &build_info.build_key_hex())
+        if let Some(text) =
+            remote::read_cached_build_tact_keys(&cache_dir, &build_info.build_key_hex())
         {
             remote::merge_wow_text_into(&mut keyset, &text);
         }
@@ -789,9 +908,9 @@ impl ClientDataProvider {
         let build_ver = build_info.version.clone();
 
         let mut wanted: Vec<(&str, u32, PathBuf)> = Vec::new();
-        for &name in EMULATE_CORE_DBDS {
+        for &name in names {
             let dbd_path = dbd_dir.join(format!("{name}.dbd"));
-            if !dbd_path.is_file() {
+            if !dbd_path.is_file() && bundled_layout(name).is_none() {
                 continue;
             }
             if let Some(fdid) = entries
@@ -806,15 +925,20 @@ impl ClientDataProvider {
             return Err("no cached DBD definitions available for emulate projections".to_owned());
         }
 
-        let db = crate::run(async move {
+        crate::run(async move {
             let data = Data::open(local, &build_config, keyset, 512 << 20).await?;
             let mut proj = ProjectionDb::default();
             for (name, fdid, dbd_path) in wanted {
                 let Ok(db2) = data.db2(fdid, selection).await else {
                     continue;
                 };
-                let Ok(dbd_text) = fs::read_to_string(&dbd_path) else {
-                    continue;
+                // Pinned WoWDBDefs 9ef0a795 layout hashes allow offline bootstrap on a cold DBD cache.
+                let dbd_text = match fs::read_to_string(&dbd_path) {
+                    Ok(text) => text,
+                    Err(_) => match bundled_layout(name) {
+                        Some(layout) => layout.to_owned(),
+                        None => continue,
+                    },
                 };
                 let Ok(doc) = dbd::parse(&dbd_text) else {
                     continue;
@@ -827,8 +951,41 @@ impl ClientDataProvider {
             }
             Ok(proj)
         })
-        .map_err(|e| e.message)?;
+        .map_err(|e| e.message)
+    }
 
+    fn item_row(&self, table: &'static str, id: u32) -> DataLookup<lychee_data::hotfix::Fields> {
+        use lychee_data::emulate_proj::DataLookup as Row;
+        let db = match self
+            .items
+            .get_or_init(|| self.load_db(&["ItemSparse", "Item", "CurrencyTypes"]))
+        {
+            Ok(db) => db,
+            Err(reason) => {
+                return DataLookup::Unavailable {
+                    reason: reason.clone(),
+                };
+            }
+        };
+        match db.lookup_row(table, id, false) {
+            Row::Found { value, .. } => DataLookup::Found {
+                value,
+                provenance: DataProvenance::ClientDb2,
+            },
+            Row::NotFound => DataLookup::NotFound,
+            Row::Unavailable { reason } => DataLookup::Unavailable { reason },
+            Row::EncryptedRow { key_id, .. } => DataLookup::EncryptedRow {
+                table,
+                row_id: id,
+                key_id: Some(key_id),
+            },
+        }
+    }
+    fn load_tables(&self) -> std::result::Result<ProjectedClientTables, String> {
+        use lychee_data::emulate_proj::{
+            project_atlas, project_global_colors, project_global_strings, project_spell_core,
+        };
+        let db = self.load_db(EMULATE_CORE_DBDS)?;
         let global_colors = project_global_colors(&db, false).ok().map(|rows| {
             rows.into_iter()
                 .map(|r| (r.base_tag, r.packed_color))
@@ -873,9 +1030,13 @@ impl ClientDataProvider {
                         if name_col.is_null(row) {
                             continue;
                         }
-                        let id = if let Some(a) = id_col.as_any().downcast_ref::<arrow::array::Int64Array>() {
+                        let id = if let Some(a) =
+                            id_col.as_any().downcast_ref::<arrow::array::Int64Array>()
+                        {
                             u32::try_from(a.value(row)).ok()
-                        } else if let Some(a) = id_col.as_any().downcast_ref::<arrow::array::UInt64Array>() {
+                        } else if let Some(a) =
+                            id_col.as_any().downcast_ref::<arrow::array::UInt64Array>()
+                        {
                             u32::try_from(a.value(row)).ok()
                         } else {
                             None
@@ -890,8 +1051,46 @@ impl ClientDataProvider {
             }
         };
 
+        let maps = lychee_data::emulate_proj::project_ui_maps(&db, false).ok();
+        let mut map_children = BTreeMap::<u32, Vec<u32>>::new();
+        if let Some(rows) = &maps {
+            for (&id, row) in rows {
+                if let Some(parent) = row["parentMapID"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    && parent != id
+                {
+                    map_children.entry(parent).or_default().push(id);
+                }
+            }
+        }
         Ok(ProjectedClientTables {
+            item_class_names: lychee_data::emulate_proj::project_item_class_names(&db, false).ok(),
+            model_scenes: lychee_data::emulate_proj::project_model_scenes(&db, false).ok(),
+            fog: lychee_data::emulate_proj::project_fog_of_war(&db, false).ok(),
+            trait_tree_systems: lychee_data::emulate_proj::project_trait_tree_systems(&db, false)
+                .ok(),
+            map_art_ids: lychee_data::emulate_proj::project_map_art_ids(&db, false).ok(),
+            map_art_layers: lychee_data::emulate_proj::project_map_art_layers(&db, false).ok(),
+            maps,
+            map_children,
+            class_colors: lychee_data::emulate_proj::project_class_colors(&db).ok(),
+            encounter_journal: lychee_data::emulate_proj::project_encounter_journal(&db)
+                .ok()
+                .map(Arc::new),
+            map_difficulties: lychee_data::emulate_proj::project_map_difficulties(&db).ok(),
+            pet_abilities: lychee_data::emulate_proj::project_pet_abilities(&db)
+                .ok()
+                .map(Into::into),
+            specializations: lychee_data::emulate_proj::project_specializations(&db)
+                .ok()
+                .map(Into::into),
+            localized_classes: [false, true]
+                .map(|female| lychee_data::emulate_proj::project_class_names(&db, female).ok()),
+            scripted_effects: lychee_data::emulate_proj::project_scripted_effects(&db, false).ok(),
             slices_available: db.table("UiTextureAtlasElementSliceData").is_ok(),
+            quest_ids: lychee_data::emulate_proj::project_quest_ids(&db, false).ok(),
+            spell_icons: lychee_data::emulate_proj::project_spell_icons(&db, false).ok(),
             quest_maps: lychee_data::emulate_proj::project_quest_ui_map(&db, false).ok(),
             global_colors,
             global_strings,
@@ -903,6 +1102,247 @@ impl ClientDataProvider {
 }
 
 impl DataProvider for ClientDataProvider {
+    fn model_scene(&self, id: u32) -> DataLookup<lychee_core::emulate::ModelSceneRecord> {
+        match self.tables().ok().and_then(|t| t.model_scenes.as_ref()) {
+            Some(table) => table
+                .get(&id)
+                .cloned()
+                .map_or(DataLookup::NotFound, |value| DataLookup::Found {
+                    value,
+                    provenance: DataProvenance::ClientDb2,
+                }),
+            None => DataLookup::Unavailable {
+                reason: "UiModelScene unavailable".into(),
+            },
+        }
+    }
+    fn trait_tree_system(&self, id: u32) -> DataLookup<u32> {
+        match self
+            .tables()
+            .ok()
+            .and_then(|t| t.trait_tree_systems.as_ref())
+        {
+            Some(table) => table
+                .get(&id)
+                .copied()
+                .map_or(DataLookup::NotFound, |value| DataLookup::Found {
+                    value,
+                    provenance: DataProvenance::ClientDb2,
+                }),
+            None => DataLookup::Unavailable {
+                reason: "TraitTree unavailable".into(),
+            },
+        }
+    }
+    fn map_fog_id(&self, id: u32) -> DataLookup<u32> {
+        match self
+            .tables()
+            .ok()
+            .and_then(|t| t.fog.as_ref().map(|p| &p.by_map))
+        {
+            Some(table) => table
+                .get(&id)
+                .copied()
+                .map_or(DataLookup::NotFound, |value| DataLookup::Found {
+                    value,
+                    provenance: DataProvenance::ClientDb2,
+                }),
+            None => DataLookup::Unavailable {
+                reason: "UiMapFogOfWar unavailable".into(),
+            },
+        }
+    }
+    fn fog_info(&self, id: u32) -> DataLookup<lychee_core::emulate::FogOfWarInfo> {
+        match self
+            .tables()
+            .ok()
+            .and_then(|t| t.fog.as_ref().map(|p| &p.info))
+        {
+            Some(table) => table
+                .get(&id)
+                .cloned()
+                .map_or(DataLookup::NotFound, |value| DataLookup::Found {
+                    value,
+                    provenance: DataProvenance::ClientDb2,
+                }),
+            None => DataLookup::Unavailable {
+                reason: "UiMapFogOfWarVisualization unavailable".into(),
+            },
+        }
+    }
+    fn map_art_id(&self, id: u32) -> DataLookup<u32> {
+        match self.tables().ok().and_then(|t| t.map_art_ids.as_ref()) {
+            Some(table) => table
+                .get(&id)
+                .copied()
+                .map_or(DataLookup::NotFound, |value| DataLookup::Found {
+                    value,
+                    provenance: DataProvenance::ClientDb2,
+                }),
+            None => DataLookup::Unavailable {
+                reason: "UiMapXMapArt unavailable".into(),
+            },
+        }
+    }
+    fn map_art_layers(&self, id: u32) -> DataLookup<Value> {
+        match self.tables().ok().and_then(|t| t.map_art_layers.as_ref()) {
+            Some(table) => table
+                .get(&id)
+                .cloned()
+                .map_or(DataLookup::NotFound, |value| DataLookup::Found {
+                    value,
+                    provenance: DataProvenance::ClientDb2,
+                }),
+            None => DataLookup::Unavailable {
+                reason: "UiMapArtStyleLayer unavailable".into(),
+            },
+        }
+    }
+    fn item_use_spell(&self, id: u32) -> DataLookup<u32> {
+        let catalog = self.item_spells.get_or_init(|| {
+            let db = self.load_db(&["ItemEffect", "ItemXItemEffect"])?;
+            lychee_data::emulate_proj::project_item_use_spells(&db, false, self.channel == "retail")
+                .map_err(|err| err.to_string())
+        });
+        match catalog {
+            Ok(table) => table
+                .get(&id)
+                .copied()
+                .map_or(DataLookup::NotFound, |value| DataLookup::Found {
+                    value,
+                    provenance: DataProvenance::ClientDb2,
+                }),
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.clone(),
+            },
+        }
+    }
+    fn map_children(&self, id: u32) -> Vec<u32> {
+        self.tables()
+            .ok()
+            .and_then(|tables| tables.map_children.get(&id))
+            .cloned()
+            .unwrap_or_default()
+    }
+    fn map_info(&self, id: u32) -> DataLookup<Value> {
+        match self.tables() {
+            Ok(tables) => match &tables.maps {
+                Some(maps) => {
+                    maps.get(&id)
+                        .map_or(DataLookup::NotFound, |value| DataLookup::Found {
+                            value: value.clone(),
+                            provenance: DataProvenance::ClientDb2,
+                        })
+                }
+                None => DataLookup::Unavailable {
+                    reason: "UiMap projection unavailable".into(),
+                },
+            },
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.into(),
+            },
+        }
+    }
+    fn class_color(&self, class: &str) -> DataLookup<[u8; 3]> {
+        match self.tables() {
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.into(),
+            },
+            Ok(tables) => match &tables.class_colors {
+                Some(colors) => {
+                    colors
+                        .get(class)
+                        .map_or(DataLookup::NotFound, |&value| DataLookup::Found {
+                            value,
+                            provenance: DataProvenance::ClientDb2,
+                        })
+                }
+                None => DataLookup::Unavailable {
+                    reason: "ChrClasses RGB fields unavailable".into(),
+                },
+            },
+        }
+    }
+    fn map_difficulties(&self, map_id: u32) -> DataLookup<Vec<i32>> {
+        match self.tables() {
+            Ok(t) => match &t.map_difficulties {
+                Some(maps) => DataLookup::Found {
+                    value: maps.get(&map_id).cloned().unwrap_or_default(),
+                    provenance: DataProvenance::ClientDb2,
+                },
+                None => DataLookup::Unavailable {
+                    reason: "MapDifficulty projection unavailable".into(),
+                },
+            },
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.into(),
+            },
+        }
+    }
+    fn encounter_journal(&self) -> DataLookup<Arc<lychee_core::emulate::journal::Catalog>> {
+        match self.tables() {
+            Ok(t) => match &t.encounter_journal {
+                Some(rows) => DataLookup::Found {
+                    value: rows.clone(),
+                    provenance: DataProvenance::ClientDb2,
+                },
+                None => DataLookup::Unavailable {
+                    reason: "Journal projection unavailable".into(),
+                },
+            },
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.into(),
+            },
+        }
+    }
+    fn pet_abilities(&self) -> DataLookup<Arc<lychee_core::emulate::PetAbilityCatalog>> {
+        match self.tables() {
+            Ok(t) => match &t.pet_abilities {
+                Some(rows) => DataLookup::Found {
+                    value: rows.clone(),
+                    provenance: DataProvenance::ClientDb2,
+                },
+                None => DataLookup::Unavailable {
+                    reason: "BattlePetAbility projection unavailable".into(),
+                },
+            },
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.into(),
+            },
+        }
+    }
+    fn specializations(&self) -> DataLookup<Arc<[lychee_core::emulate::SpecializationRecord]>> {
+        match self.tables() {
+            Ok(t) => match &t.specializations {
+                Some(rows) => DataLookup::Found {
+                    value: rows.clone(),
+                    provenance: DataProvenance::ClientDb2,
+                },
+                None => DataLookup::Unavailable {
+                    reason: "ChrSpecialization projection unavailable".into(),
+                },
+            },
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.into(),
+            },
+        }
+    }
+    fn localized_classes(&self, female: bool) -> DataLookup<BTreeMap<String, String>> {
+        match self.tables() {
+            Ok(tables) => match &tables.localized_classes[usize::from(female)] {
+                Some(names) => DataLookup::Found {
+                    value: names.clone(),
+                    provenance: DataProvenance::ClientDb2,
+                },
+                None => DataLookup::Unavailable {
+                    reason: "ChrClasses projection unavailable".into(),
+                },
+            },
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.into(),
+            },
+        }
+    }
     fn global_string(&self, key: &str) -> DataLookup<Arc<str>> {
         match self.tables() {
             Ok(tables) => match &tables.global_strings {
@@ -919,6 +1359,30 @@ impl DataProvider for ClientDataProvider {
             },
             Err(reason) => DataLookup::Unavailable {
                 reason: reason.to_owned(),
+            },
+        }
+    }
+
+    fn all_global_strings(&self) -> DataLookup<Vec<(String, Arc<str>)>> {
+        match self.tables() {
+            Ok(tables) => match &tables.global_strings {
+                Some(rows) => {
+                    let mut value: Vec<_> = rows
+                        .iter()
+                        .map(|(key, text)| (key.clone(), Arc::clone(text)))
+                        .collect();
+                    value.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                    DataLookup::Found {
+                        value,
+                        provenance: DataProvenance::ClientDb2,
+                    }
+                }
+                None => DataLookup::Unavailable {
+                    reason: "GlobalStrings table not bound".into(),
+                },
+            },
+            Err(reason) => DataLookup::Unavailable {
+                reason: reason.into(),
             },
         }
     }
@@ -1025,6 +1489,133 @@ impl DataProvider for ClientDataProvider {
             })
     }
 
+    fn quest_exists(&self, id: u32) -> DataLookup<()> {
+        match self.tables().ok().and_then(|t| t.quest_ids.as_ref()) {
+            Some(quests) if quests.contains(&id) => DataLookup::Found {
+                value: (),
+                provenance: DataProvenance::ClientDb2,
+            },
+            Some(_) => DataLookup::NotFound,
+            None => DataLookup::Unavailable {
+                reason: "QuestV2 not bound".into(),
+            },
+        }
+    }
+    fn spell_icon(&self, id: u32) -> DataLookup<u32> {
+        match self.tables().ok().and_then(|t| t.spell_icons.as_ref()) {
+            Some(icons) => {
+                icons
+                    .get(&id)
+                    .map_or(DataLookup::NotFound, |&value| DataLookup::Found {
+                        value,
+                        provenance: DataProvenance::ClientDb2,
+                    })
+            }
+            None => DataLookup::Unavailable {
+                reason: "SpellMisc not bound".into(),
+            },
+        }
+    }
+    fn instant_item(&self, id: u32) -> DataLookup<lychee_core::emulate::InstantItemRecord> {
+        let tables = match self.tables() {
+            Ok(v) => v,
+            Err(e) => {
+                return DataLookup::Unavailable {
+                    reason: e.to_owned(),
+                };
+            }
+        };
+        self.item_row("Item", id).and_then(
+            |r| {
+                let class_id = u32::try_from(r.get("ClassID")?.as_u64()?).ok()?;
+                let subclass_id = u32::try_from(
+                    r.get("SubclassID")
+                        .or_else(|| r.get("SubClassID"))?
+                        .as_u64()?,
+                )
+                .ok()?;
+                let names = tables.item_class_names.as_ref()?;
+                Some(lychee_core::emulate::InstantItemRecord {
+                    class_id,
+                    subclass_id,
+                    class_name: names.classes.get(&class_id)?.clone(),
+                    subclass_name: names.subclasses.get(&(class_id, subclass_id))?.clone(),
+                    inventory_type: u8::try_from(r.get("InventoryType")?.as_u64()?).ok()?,
+                    icon_id: u32::try_from(r.get("IconFileDataID")?.as_u64()?).ok()?,
+                })
+            },
+            "Item class, subclass, inventory or icon",
+        )
+    }
+    fn item_vendor_value(&self, id: u32) -> DataLookup<(u32, u64)> {
+        self.item_row("ItemSparse", id).and_then(
+            |r| {
+                Some((
+                    u32::try_from(r.get("OverallQualityID")?.as_u64()?).ok()?,
+                    r.get("SellPrice")?.as_u64()?,
+                ))
+            },
+            "ItemSparse quality and sell price",
+        )
+    }
+    fn currency_definition(&self, id: u32) -> DataLookup<Value> {
+        self.item_row("CurrencyTypes",id).and_then(|r|Some(serde_json::json!({
+            "name":r.get("Name_lang")?.as_str()?,"description":r.get("Description_lang").and_then(Value::as_str).unwrap_or_default(),
+            "currencyID":id,"quantity":0,"quality":r.get("Quality").and_then(Value::as_i64).unwrap_or(1),
+            "iconFileID":r.get("InventoryIconFileID").and_then(Value::as_i64).unwrap_or_default(),"maxQuantity":r.get("MaxQty").and_then(Value::as_i64).unwrap_or_default(),
+            "discovered":false,"isShowInBackpack":false,"useTotalEarnedForMaxQty":false,"totalEarned":0,"canEarnPerWeek":false,"quantityEarnedThisWeek":0,
+        })), "CurrencyTypes.Name_lang")
+    }
+    fn item_icon(&self, id: u32) -> DataLookup<u32> {
+        self.item_row("Item", id).and_then(
+            |fields| fields.get("IconFileDataID")?.as_u64()?.try_into().ok(),
+            "Item.IconFileDataID",
+        )
+    }
+    fn item_tooltip(
+        &self,
+        query: lychee_emulate::ItemTooltipQuery,
+    ) -> DataLookup<lychee_emulate::ItemTooltipRecord> {
+        let lychee_emulate::ItemTooltipQuery::Item(id) = query else {
+            return DataLookup::Unavailable {
+                reason: "item source projection unavailable".into(),
+            };
+        };
+        self.item_row("ItemSparse", id).and_then(
+            |fields| {
+                let name = fields.get("Display_lang")?.as_str()?.to_owned();
+                let mut lines = vec![(name.clone(), None)];
+                if let Some(desc) = fields
+                    .get("Description_lang")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    lines.push((desc.to_owned(), None));
+                }
+                Some(lychee_emulate::ItemTooltipRecord {
+                    name,
+                    link: None,
+                    lines,
+                })
+            },
+            "ItemSparse.Display_lang",
+        )
+    }
+    fn scripted_animation_effects(&self) -> DataLookup<Value> {
+        match self
+            .tables()
+            .ok()
+            .and_then(|tables| tables.scripted_effects.as_ref())
+        {
+            Some(value) => DataLookup::Found {
+                value: value.clone(),
+                provenance: DataProvenance::ClientDb2,
+            },
+            None => DataLookup::Unavailable {
+                reason: "UIScriptedAnimationEffect not bound".into(),
+            },
+        }
+    }
     fn quest_ui_map(&self, quest_id: u32) -> DataLookup<u32> {
         match self.tables() {
             Ok(t) => match &t.quest_maps {
@@ -1287,7 +1878,12 @@ fn run(input: RunInput) -> Result<RunOutput> {
     })
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionDescriptor {
     session_id: String,
@@ -1297,7 +1893,12 @@ struct SessionDescriptor {
     headed: bool,
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HostLaunchSpec {
     session_id: String,
@@ -1313,7 +1914,12 @@ struct HostLaunchSpec {
     seed: u32,
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn validate_session_id(sid: &str) -> Result<()> {
     if sid.is_empty()
         || sid.len() > 128
@@ -1328,13 +1934,23 @@ fn validate_session_id(sid: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn session_state_path(sid: &str) -> Result<PathBuf> {
     validate_session_id(sid)?;
     Ok(default_emulate_state_dir()?.join(format!("{sid}.json")))
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn load_descriptor(sid: &str) -> Result<SessionDescriptor> {
     let path = session_state_path(sid)?;
     let bytes = fs::read(&path).map_err(|e| {
@@ -1349,7 +1965,12 @@ fn load_descriptor(sid: &str) -> Result<SessionDescriptor> {
         .map_err(|e| CliError::protocol(format!("corrupt session descriptor: {e}")))
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn start(input: StartInput) -> Result<StartOutput> {
     use lychee_emulate_win::ipc::{self, SpawnMode, spawn_host};
 
@@ -1398,7 +2019,8 @@ fn start(input: StartInput) -> Result<StartOutput> {
     };
     write_atomic(
         &launch_path,
-        &serde_json::to_vec(&launch).map_err(|e| CliError::new(ExitCode::Internal, e.to_string()))?,
+        &serde_json::to_vec(&launch)
+            .map_err(|e| CliError::new(ExitCode::Internal, e.to_string()))?,
     )?;
 
     let exe = std::env::current_exe()?;
@@ -1477,7 +2099,12 @@ fn start(input: StartInput) -> Result<StartOutput> {
     })
 }
 
-#[cfg(not(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc")))]
+#[cfg(not(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+)))]
 fn start(_input: StartInput) -> Result<StartOutput> {
     Err(CliError::new(
         ExitCode::CapabilityOrEnv,
@@ -1485,8 +2112,16 @@ fn start(_input: StartInput) -> Result<StartOutput> {
     ))
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
-fn send_pipe_request(desc: &SessionDescriptor, req: &lychee_emulate_win::ipc::Request) -> Result<Value> {
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+fn send_pipe_request(
+    desc: &SessionDescriptor,
+    req: &lychee_emulate_win::ipc::Request,
+) -> Result<Value> {
     use lychee_emulate_win::ipc::{self, ProcessIdentity};
 
     let identity = ProcessIdentity {
@@ -1504,7 +2139,12 @@ fn send_pipe_request(desc: &SessionDescriptor, req: &lychee_emulate_win::ipc::Re
     ipc::read_frame(&mut stream).map_err(|e| CliError::protocol(e.to_string()))
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn apply(input: ApplyInput) -> Result<ApplyOutput> {
     use lychee_emulate_win::ipc::{Reply, Request};
 
@@ -1590,7 +2230,12 @@ fn apply(input: ApplyInput) -> Result<ApplyOutput> {
     }
 }
 
-#[cfg(not(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc")))]
+#[cfg(not(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+)))]
 fn apply(_input: ApplyInput) -> Result<ApplyOutput> {
     Err(CliError::new(
         ExitCode::CapabilityOrEnv,
@@ -1618,7 +2263,12 @@ fn inspect(input: InspectInput) -> Result<InspectOutput> {
         });
     }
 
-    #[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+    #[cfg(all(
+        feature = "emulate-render",
+        windows,
+        target_arch = "x86_64",
+        target_env = "msvc"
+    ))]
     {
         use lychee_emulate_win::ipc::Request;
 
@@ -1658,7 +2308,12 @@ fn inspect(input: InspectInput) -> Result<InspectOutput> {
         })
     }
 
-    #[cfg(not(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc")))]
+    #[cfg(not(all(
+        feature = "emulate-render",
+        windows,
+        target_arch = "x86_64",
+        target_env = "msvc"
+    )))]
     {
         Err(CliError::new(
             ExitCode::CapabilityOrEnv,
@@ -1667,7 +2322,12 @@ fn inspect(input: InspectInput) -> Result<InspectOutput> {
     }
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn wow_flavor_folder(channel: lychee_core::ChannelId) -> &'static str {
     match channel {
         lychee_core::ChannelId::Retail => "_retail_",
@@ -1685,7 +2345,12 @@ fn wow_flavor_folder(channel: lychee_core::ChannelId) -> &'static str {
     }
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn find_file_case_insensitive(dir: &Path, filename: &str) -> Option<PathBuf> {
     let direct = dir.join(filename);
     if direct.is_file() {
@@ -1705,7 +2370,12 @@ fn find_file_case_insensitive(dir: &Path, filename: &str) -> Option<PathBuf> {
     None
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn known_casc_font_fdid(lower_filename: &str) -> Option<u32> {
     match lower_filename {
         "arialn.ttf" => Some(615_958),
@@ -1726,7 +2396,12 @@ fn known_casc_font_fdid(lower_filename: &str) -> Option<u32> {
     }
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn resolve_font_bytes_for_key(
     font_key: &str,
     channel: lychee_core::ChannelId,
@@ -1734,8 +2409,8 @@ fn resolve_font_bytes_for_key(
 ) -> Result<(Vec<u8>, String)> {
     // 1. Explicit --font override always wins.
     if let Some(p) = explicit {
-        let bytes = fs::read(p)
-            .map_err(|e| path_io_error("--font", p, e, "Check the font file path."))?;
+        let bytes =
+            fs::read(p).map_err(|e| path_io_error("--font", p, e, "Check the font file path."))?;
         let hash = blake3::hash(&bytes).to_hex().to_string();
         return Ok((bytes, hash));
     }
@@ -1875,11 +2550,8 @@ fn render_scene_and_write_atomic(
     let mut font_hasher = blake3::Hasher::new();
     for tr in &win_scene.text {
         if loaded_keys.insert(tr.font_key.clone()) {
-            let (font_bytes, single_hash) = resolve_font_bytes_for_key(
-                &tr.font_key,
-                status.profile.channel,
-                font_override,
-            )?;
+            let (font_bytes, single_hash) =
+                resolve_font_bytes_for_key(&tr.font_key, status.profile.channel, font_override)?;
             font_hasher.update(tr.font_key.as_bytes());
             font_hasher.update(single_hash.as_bytes());
             renderer.load_font(&tr.font_key, &font_bytes).map_err(|e| {
@@ -1893,12 +2565,12 @@ fn render_scene_and_write_atomic(
     let font_hash = font_hasher.finalize().to_hex().to_string();
     align_text_runs_with_renderer(scene, &mut win_scene, &renderer);
 
-    renderer.render(&win_scene).map_err(|e| {
-        CliError::new(ExitCode::Internal, format!("D3D11 render failed: {e}"))
-    })?;
-    let rgba = renderer.readback_rgba8().map_err(|e| {
-        CliError::new(ExitCode::Internal, format!("D3D11 readback failed: {e}"))
-    })?;
+    renderer
+        .render(&win_scene)
+        .map_err(|e| CliError::new(ExitCode::Internal, format!("D3D11 render failed: {e}")))?;
+    let rgba = renderer
+        .readback_rgba8()
+        .map_err(|e| CliError::new(ExitCode::Internal, format!("D3D11 readback failed: {e}")))?;
 
     let mut png_bytes = Vec::new();
     {
@@ -1952,14 +2624,24 @@ fn render_scene_and_write_atomic(
     Ok(manifest)
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn default_manifest_path(png_path: &Path) -> PathBuf {
     let mut os = png_path.as_os_str().to_os_string();
     os.push(".manifest.json");
     PathBuf::from(os)
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn screenshot(input: ScreenshotInput) -> Result<ScreenshotOutput> {
     use lychee_emulate_win::ipc::Request;
 
@@ -2066,7 +2748,12 @@ fn screenshot(input: ScreenshotInput) -> Result<ScreenshotOutput> {
     })
 }
 
-#[cfg(not(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc")))]
+#[cfg(not(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+)))]
 fn screenshot(_input: ScreenshotInput) -> Result<ScreenshotOutput> {
     Err(CliError::new(
         ExitCode::CapabilityOrEnv,
@@ -2074,7 +2761,12 @@ fn screenshot(_input: ScreenshotInput) -> Result<ScreenshotOutput> {
     ))
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn visual_diff(input: VisualDiffInput) -> Result<VisualDiffOutput> {
     use lychee_emulate_win::scene::RenderFingerprint;
     use lychee_emulate_win::visual_diff::{Comparison, Region, RegionKind, compare};
@@ -2086,16 +2778,16 @@ fn visual_diff(input: VisualDiffInput) -> Result<VisualDiffOutput> {
         .candidate_manifest
         .unwrap_or_else(|| default_manifest_path(&input.candidate));
 
-    let ref_manifest: CaptureManifest = serde_json::from_slice(
-        &fs::read(&ref_m_path)
-            .map_err(|e| path_io_error("--reference-manifest", &ref_m_path, e, "Missing manifest."))?,
-    )
-    .map_err(|e| CliError::protocol(format!("invalid reference manifest: {e}")))?;
-    let cand_manifest: CaptureManifest = serde_json::from_slice(
-        &fs::read(&cand_m_path)
-            .map_err(|e| path_io_error("--candidate-manifest", &cand_m_path, e, "Missing manifest."))?,
-    )
-    .map_err(|e| CliError::protocol(format!("invalid candidate manifest: {e}")))?;
+    let ref_manifest: CaptureManifest =
+        serde_json::from_slice(&fs::read(&ref_m_path).map_err(|e| {
+            path_io_error("--reference-manifest", &ref_m_path, e, "Missing manifest.")
+        })?)
+        .map_err(|e| CliError::protocol(format!("invalid reference manifest: {e}")))?;
+    let cand_manifest: CaptureManifest =
+        serde_json::from_slice(&fs::read(&cand_m_path).map_err(|e| {
+            path_io_error("--candidate-manifest", &cand_m_path, e, "Missing manifest.")
+        })?)
+        .map_err(|e| CliError::protocol(format!("invalid candidate manifest: {e}")))?;
 
     let ref_img = image::open(&input.reference)
         .map_err(|e| CliError::args(format!("cannot open --reference PNG: {e}")))?
@@ -2156,8 +2848,13 @@ fn visual_diff(input: VisualDiffInput) -> Result<VisualDiffOutput> {
         Vec::new()
     };
 
-    let comparison = compare((&ref_fp, &ref_img), (&cand_fp, &cand_img), &regions, &dynamic)
-        .map_err(|e| CliError::args(e.to_string()))?;
+    let comparison = compare(
+        (&ref_fp, &ref_img),
+        (&cand_fp, &cand_img),
+        &regions,
+        &dynamic,
+    )
+    .map_err(|e| CliError::args(e.to_string()))?;
 
     match comparison {
         Comparison::Incomparable => Ok(VisualDiffOutput {
@@ -2212,7 +2909,9 @@ fn visual_diff(input: VisualDiffInput) -> Result<VisualDiffOutput> {
                         image::ColorType::Rgba8,
                         image::ImageFormat::Png,
                     )
-                    .map_err(|e| CliError::new(ExitCode::Internal, format!("heatmap PNG failed: {e}")))?;
+                    .map_err(|e| {
+                        CliError::new(ExitCode::Internal, format!("heatmap PNG failed: {e}"))
+                    })?;
                 }
                 write_atomic(&safe, &buf)?;
                 Some(display_path(&safe))
@@ -2231,7 +2930,12 @@ fn visual_diff(input: VisualDiffInput) -> Result<VisualDiffOutput> {
     }
 }
 
-#[cfg(not(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc")))]
+#[cfg(not(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+)))]
 fn visual_diff(_input: VisualDiffInput) -> Result<VisualDiffOutput> {
     Err(CliError::new(
         ExitCode::CapabilityOrEnv,
@@ -2268,8 +2972,14 @@ fn import_live(input: ImportInput) -> Result<ImportOutput> {
     }
 
     let path = input.from_json.expect("checked above");
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| path_io_error("--from-json", &path, e, "Check the saved JSON envelope path."))?;
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        path_io_error(
+            "--from-json",
+            &path,
+            e,
+            "Check the saved JSON envelope path.",
+        )
+    })?;
     let val: Value = serde_json::from_str(&raw)
         .map_err(|e| CliError::protocol(format!("invalid JSON envelope: {e}")))?;
 
@@ -2330,7 +3040,12 @@ fn import_live(input: ImportInput) -> Result<ImportOutput> {
     })
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn stop(input: StopInput) -> Result<StopOutput> {
     use lychee_emulate_win::ipc::Request;
 
@@ -2375,7 +3090,12 @@ fn stop(input: StopInput) -> Result<StopOutput> {
     })
 }
 
-#[cfg(not(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc")))]
+#[cfg(not(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+)))]
 fn stop(_input: StopInput) -> Result<StopOutput> {
     Err(CliError::new(
         ExitCode::CapabilityOrEnv,
@@ -2387,21 +3107,36 @@ fn stop(_input: StopInput) -> Result<StopOutput> {
 // Detached host server entrypoint (`__emulate-host-serve <launch.json>`)
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn journal_path_for(session_id: &str) -> Option<PathBuf> {
     default_emulate_state_dir()
         .ok()
         .map(|d| d.join(format!("{session_id}.journal.json")))
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn load_journal(path: Option<&Path>) -> lychee_emulate_win::ipc::SessionJournal {
     path.and_then(|p| fs::read(p).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn persist_journal(
     path: Option<&Path>,
     journal: &lychee_emulate_win::ipc::SessionJournal,
@@ -2413,7 +3148,12 @@ fn persist_journal(
     Ok(())
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
     use lychee_emulate_win::ipc::{PipeServer, Request, read_frame, write_frame};
 
@@ -2475,11 +3215,7 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
             Ok(r) => r,
             Err(_) => continue,
         };
-        let cmd = req
-            .payload
-            .get("cmd")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let cmd = req.payload.get("cmd").and_then(Value::as_str).unwrap_or("");
         match cmd {
             "shutdown" => {
                 let _ = write_frame(conn.stream(), &json!({ "ok": true }));
@@ -2518,12 +3254,22 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
     ExitCode::Complete
 }
 
-#[cfg(not(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc")))]
+#[cfg(not(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+)))]
 pub(crate) fn serve_host_args(_args: &[OsString]) -> ExitCode {
     ExitCode::CapabilityOrEnv
 }
 
-#[cfg(all(feature = "emulate-gui", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-gui",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn serve_headed_host(
     spec: HostLaunchSpec,
     mut session: EmulateSession,
@@ -2532,8 +3278,6 @@ fn serve_headed_host(
     mut journal: lychee_emulate_win::ipc::SessionJournal,
     jpath: Option<PathBuf>,
 ) -> ExitCode {
-    use std::collections::BTreeSet;
-    use std::sync::mpsc;
     use lychee_emulate::HostInputEvent as EmuInput;
     use lychee_emulate_win::adapter::{
         align_text_runs_with_renderer, append_editbox_caret_and_selection, from_win_input,
@@ -2545,6 +3289,8 @@ fn serve_headed_host(
     use lychee_emulate_win::workbench::{
         DirectoryWatcher, Workbench, get_clipboard_text, set_clipboard_text,
     };
+    use std::collections::BTreeSet;
+    use std::sync::mpsc;
 
     let (w, h) = parse_viewport(&spec.viewport).unwrap_or((1600, 900));
     let gpu_adapter = match spec.adapter {
@@ -2796,7 +3542,10 @@ fn serve_headed_host(
                     if !loaded_fonts.contains(&tr.font_key)
                         && let Ok((font_bytes, _)) =
                             resolve_font_bytes_for_key(&tr.font_key, channel, None)
-                        && wb.renderer_mut().load_font(&tr.font_key, &font_bytes).is_ok()
+                        && wb
+                            .renderer_mut()
+                            .load_font(&tr.font_key, &font_bytes)
+                            .is_ok()
                     {
                         loaded_fonts.insert(tr.font_key.clone());
                     }
@@ -2805,7 +3554,10 @@ fn serve_headed_host(
                     && !loaded_fonts.contains(&ov.font_key)
                     && let Ok((font_bytes, _)) =
                         resolve_font_bytes_for_key(&ov.font_key, channel, None)
-                    && wb.renderer_mut().load_font(&ov.font_key, &font_bytes).is_ok()
+                    && wb
+                        .renderer_mut()
+                        .load_font(&ov.font_key, &font_bytes)
+                        .is_ok()
                 {
                     loaded_fonts.insert(ov.font_key.clone());
                 }
@@ -2831,8 +3583,16 @@ fn serve_headed_host(
     ExitCode::Complete
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
-fn execute_host_apply(session: &mut EmulateSession, payload: &Value) -> std::result::Result<Value, String> {
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+fn execute_host_apply(
+    session: &mut EmulateSession,
+    payload: &Value,
+) -> std::result::Result<Value, String> {
     // 1. Validate all inputs BEFORE any session state mutation.
     let actions: Vec<AdminAction> = payload
         .get("actions")
@@ -2858,7 +3618,9 @@ fn execute_host_apply(session: &mut EmulateSession, payload: &Value) -> std::res
     // 2. When `--reload` is requested, execute the entire batch against a fresh candidate VM
     //    and swap atomically ONLY when every step succeeds (zero partial mutation on failure).
     if reload {
-        let mut candidate = session.build_reload_candidate().map_err(|e| e.to_string())?;
+        let mut candidate = session
+            .build_reload_candidate()
+            .map_err(|e| e.to_string())?;
         let receipt = candidate
             .apply_actions(&actions)
             .map_err(|e| e.to_string())?;
@@ -2936,7 +3698,12 @@ fn execute_host_apply(session: &mut EmulateSession, payload: &Value) -> std::res
     }))
 }
 
-#[cfg(all(feature = "emulate-render", windows, target_arch = "x86_64", target_env = "msvc"))]
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
 fn handle_host_inspect(session: &mut EmulateSession, payload: &Value) -> Value {
     let kind = payload
         .get("kind")
@@ -3002,7 +3769,10 @@ fn handle_host_screenshot(
         .cloned()
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or(AdapterChoice::Warp);
-    let font = payload.get("font").and_then(Value::as_str).map(PathBuf::from);
+    let font = payload
+        .get("font")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
     let status = session.status();
     let scene = session.snapshot_scene();
     match render_scene_and_write_atomic(

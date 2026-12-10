@@ -46,6 +46,21 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
         }
         return Ok(ids.len() as u32);
     }
+    if op == "GetTarget" {
+        let s = sim(state)?;
+        let target = s.anim_frame_to_anim.get(&id).and_then(|(g, i)| {
+            let group = s.animation_groups.get(g)?;
+            resolve_anim_target_id(
+                &s,
+                group.owner_frame_id,
+                group.animations.get(*i)?.child_key.as_deref(),
+            )
+        });
+        drop(s);
+        return target
+            .map(|id| frame::reference(state, id))
+            .into_stack(state);
+    }
     let number = if matches!(
         op.as_str(),
         "SetOrder"
