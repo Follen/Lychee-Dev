@@ -138,8 +138,7 @@ fn wago_rejects_linked_cache_directories() {
     assert!(
         Command::new("cmd.exe")
             .current_dir(&cache)
-            .args(["/D", "/C", "mklink", "/J", "wago"])
-            .arg(&other)
+            .args(["/D", "/C", "mklink", "/J", "wago", r"..\other"])
             .output()
             .unwrap()
             .status
