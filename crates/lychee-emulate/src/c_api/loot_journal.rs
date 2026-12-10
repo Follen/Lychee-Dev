@@ -1,8 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_loot_journal.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
-use crate::lua_api::methods::{
-    create_string, create_table, create_table_with_fields, table_set_num,
-};
+use crate::lua_api::methods::{create_string, create_table_with_fields};
 use crate::lua_api::sim;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -89,27 +87,13 @@ fn item_table(state: &mut LuaState, item: &ItemSetItem) -> Val {
 }
 
 fn push_sequence(state: &mut LuaState, rows: Vec<Val>) -> LuaResult<u32> {
-    let sequence = create_table(state);
-    let Val::Table(table) = sequence else {
-        unreachable!("create_table must return a table");
-    };
-    for (index, row) in rows.into_iter().enumerate() {
-        table_set_num(state, table, (index + 1) as f64, row);
-    }
-    state.push(sequence);
-    Ok(1)
+    lua_values!(state, lua_array!(state, row in rows => row))
 }
 
 fn number(value: u32) -> Val {
     Val::Num(f64::from(value))
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_LootJournal",
-        &[
-            ("GetItemSets", get_item_sets),
-            ("GetItemSetItems", get_item_set_items),
-        ],
-    )
+c_ns_fns! { install, "C_LootJournal";
+    "GetItemSets" => get_item_sets,
+    "GetItemSetItems" => get_item_set_items,
 }

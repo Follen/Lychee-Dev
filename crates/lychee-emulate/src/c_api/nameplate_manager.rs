@@ -5,15 +5,9 @@ use crate::{
 };
 use lychee_lua_vm::table_security::unwrap_secret;
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
-pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        s,
-        "C_NamePlateManager",
-        &[
-            ("GetNamePlateHitTestInsets", get_name_plate_hit_test_insets),
-            ("SetNamePlateHitTestInsets", set_name_plate_hit_test_insets),
-        ],
-    )
+c_ns_fns! { install, "C_NamePlateManager";
+    "GetNamePlateHitTestInsets" => get_name_plate_hit_test_insets,
+    "SetNamePlateHitTestInsets" => set_name_plate_hit_test_insets,
 }
 fn parse_get_name_plate_type(value: Val) -> LuaResult<usize> {
     match value {
@@ -43,9 +37,7 @@ fn parse_set_name_plate_type(state: &LuaState, value: Val) -> LuaResult<usize> {
     if matches!(value, Val::Nil) {
         return Err(lychee_lua_vm::runtime_error("NamePlateType is required"));
     }
-    let Some(number) = coerce_number(state, value) else {
-        return Ok(0);
-    };
+    let number = some_or_return!(coerce_number(state, value), Ok(0));
     if !number.is_finite() {
         return Err(lychee_lua_vm::runtime_error(
             "NamePlateType is outside the signed 32-bit range",

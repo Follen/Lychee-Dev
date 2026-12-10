@@ -2,7 +2,7 @@
 use crate::bridge::FromStack;
 use crate::lua_api::{
     methods::{call_function_state, table_set},
-    sim, sim_mut,
+    sim,
 };
 use lychee_lua_vm::Val;
 use lychee_lua_vm::{LuaResult, vm::state::LuaState};
@@ -16,14 +16,7 @@ pub struct ToastSnapshot {
 fn next_toast(state: &mut LuaState) -> LuaResult<u32> {
     let next = sim(state)?.gameplay.event_toasts.queue.front().cloned();
     let Some(next) = next else { return Ok(0) };
-    let value = toast_table(state, &next)?;
-    state.push(value);
-    Ok(1)
-}
-
-fn remove_toast(state: &mut LuaState) -> LuaResult<u32> {
-    sim_mut(state)?.gameplay.event_toasts.queue.pop_front();
-    Ok(0)
+    lua_values!(state, toast_table(state, &next)?)
 }
 
 fn level_toasts(state: &mut LuaState) -> LuaResult<u32> {
@@ -62,14 +55,8 @@ fn create_tint(state: &mut LuaState, tint: &Value) -> LuaResult<Val> {
     call_function_state(state, factory, &color)
 }
 
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_EventToastManager",
-        &[
-            ("GetNextToastToDisplay", next_toast),
-            ("RemoveCurrentToast", remove_toast),
-            ("GetLevelUpDisplayToastsFromLevel", level_toasts),
-        ],
-    )
+c_ns_fns! { install, "C_EventToastManager";
+    "GetNextToastToDisplay" => next_toast,
+    "RemoveCurrentToast" => sim_set!(|h| h.gameplay.event_toasts.queue.pop_front()),
+    "GetLevelUpDisplayToastsFromLevel" => level_toasts,
 }

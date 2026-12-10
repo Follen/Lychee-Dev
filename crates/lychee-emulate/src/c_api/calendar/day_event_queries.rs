@@ -36,8 +36,10 @@ pub(super) fn query_first_pending_invite(state: &mut LuaState) -> LuaResult<u32>
                 .and_then(|rows| rows.iter().position(|row| row.has_pending_invite))
         }
     };
-    state.push(position.map_or(Val::Nil, |index| Val::Num((index + 1) as f64)));
-    Ok(1)
+    lua_values!(
+        state,
+        position.map_or(Val::Nil, |index| Val::Num((index + 1) as f64))
+    )
 }
 
 pub(super) fn query_num_pending_invites(state: &mut LuaState) -> LuaResult<u32> {
@@ -45,8 +47,7 @@ pub(super) fn query_num_pending_invites(state: &mut LuaState) -> LuaResult<u32> 
         let host = borrow_state(state)?;
         count_pending_calendar_invites(&host.gameplay.calendar.day_events)
     };
-    state.push(Val::Num(count as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(count as f64))
 }
 
 pub(super) fn query_num_day_events(state: &mut LuaState) -> LuaResult<u32> {
@@ -61,8 +62,7 @@ pub(super) fn query_num_day_events(state: &mut LuaState) -> LuaResult<u32> {
             .map_or(0, Vec::len),
         None => 0,
     };
-    state.push(Val::Num(count as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(count as f64))
 }
 
 pub(super) fn query_day_event(state: &mut LuaState) -> LuaResult<u32> {

@@ -111,10 +111,8 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         .source_family
         .is_mainline_family()
     {
-        super::register_namespace(
-            state,
-            "C_FriendList",
-            &[("IsLegacyFriendSystemEnabled", |s| {
+        c_ns!(state, "C_FriendList", {
+            "IsLegacyFriendSystemEnabled" => |s| {
                 let host = borrow_state(s)?;
                 if host.gameplay.friends.manager_unavailable {
                     return Ok(0);
@@ -127,72 +125,57 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 drop(host);
                 s.push(Val::Bool(enabled));
                 Ok(1)
-            })],
-        )?;
+            },
+        })?;
     }
-    super::register_namespace(
-        state,
-        "C_FriendList",
-        &[
-            ("GetNumFriends", get_num_friends),
-            ("GetNumOnlineFriends", get_num_online_friends),
-            ("GetNumIgnores", get_num_ignores),
-            ("GetIgnoreName", get_ignore_name),
-            ("GetFriendInfoByIndex", get_friend_info_by_index),
-            ("GetFriendInfoByName", get_friend_info_by_name),
-            ("IsFriend", is_friend),
-            ("GetWhoInfo", get_who_info),
-            ("GetNumWhoResults", get_num_who_results),
-            ("SetWhoToUi", set_who_to_ui),
-            ("GetWhoRaceFilters", get_who_race_filters),
-            ("ShowFriends", show_friends),
-            ("AddFriend", add_friend),
-            ("RemoveFriend", remove_friend),
-            ("AddOrRemoveFriend", add_or_remove_friend),
-            ("RemoveFriendByIndex", remove_friend_by_index),
-            ("SetFriendNotesByIndex", set_friend_notes_by_index),
-            ("GetSelectedFriend", get_selected_friend),
-            ("SetSelectedFriend", set_selected_friend),
-            ("AddIgnore", add_ignore),
-            ("DelIgnore", del_ignore),
-            ("AddOrDelIgnore", add_or_del_ignore),
-            ("DelIgnoreByIndex", del_ignore_by_index),
-            ("IsIgnored", is_ignored),
-            ("IsOnIgnoredList", is_ignored),
-            ("IsIgnoredByGuid", is_ignored_by_guid),
-            ("GetFriendInfo", get_friend_info),
-            ("SetFriendNotes", set_friend_notes),
-            ("SendWho", c_send_who),
-            ("SortWho", sort_who),
-            ("GetSelectedIgnore", get_selected),
-            ("SetSelectedIgnore", set_selected),
-        ],
-    )
+    c_ns!(state, "C_FriendList", {
+        "GetNumFriends" => sim_get!(|h| h.gameplay.friends.list.len() as f64),
+        "GetNumOnlineFriends" => sim_get!(|h| {
+            h.gameplay
+                .friends
+                .list
+                .iter()
+                .filter(|friend| friend.is_online)
+                .count() as f64
+        }),
+        "GetNumIgnores" => sim_get!(|h| h.gameplay.friends.ignores.len().min(50) as f64),
+        "GetIgnoreName" => get_ignore_name,
+        "GetFriendInfoByIndex" => get_friend_info_by_index,
+        "GetFriendInfoByName" => get_friend_info_by_name,
+        "IsFriend" => is_friend,
+        "GetWhoInfo" => get_who_info,
+        "GetNumWhoResults" => get_num_who_results,
+        "SetWhoToUi" => lua_action!(|state, enabled: bool| {
+            crate::lua_api::methods::borrow_state_mut(state)?
+                .gameplay
+                .friends
+                .who
+                .to_ui = enabled
+        }),
+        "GetWhoRaceFilters" => get_who_race_filters,
+        "ShowFriends" => show_friends,
+        "AddFriend" => add_friend,
+        "RemoveFriend" => remove_friend,
+        "AddOrRemoveFriend" => add_or_remove_friend,
+        "RemoveFriendByIndex" => remove_friend_by_index,
+        "SetFriendNotesByIndex" => set_friend_notes_by_index,
+        "GetSelectedFriend" => get_selected_friend,
+        "SetSelectedFriend" => set_selected_friend,
+        "AddIgnore" => add_ignore,
+        "DelIgnore" => del_ignore,
+        "AddOrDelIgnore" => add_or_del_ignore,
+        "DelIgnoreByIndex" => del_ignore_by_index,
+        "IsIgnored" => is_ignored,
+        "IsOnIgnoredList" => is_ignored,
+        "IsIgnoredByGuid" => is_ignored_by_guid,
+        "GetFriendInfo" => get_friend_info,
+        "SetFriendNotes" => set_friend_notes,
+        "SendWho" => c_send_who,
+        "SortWho" => sort_who,
+        "GetSelectedIgnore" => get_selected,
+        "SetSelectedIgnore" => set_selected,
+    })
 }
-fn get_num_friends(state: &mut LuaState) -> LuaResult<u32> {
-    let count = borrow_state(state)?.gameplay.friends.list.len();
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-
-fn get_num_online_friends(state: &mut LuaState) -> LuaResult<u32> {
-    let count = borrow_state(state)?
-        .gameplay
-        .friends
-        .list
-        .iter()
-        .filter(|friend| friend.is_online)
-        .count();
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-
-fn get_num_ignores(state: &mut LuaState) -> LuaResult<u32> {
-    let count = borrow_state(state)?.gameplay.friends.ignores.len().min(50);
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-
 fn get_ignore_name(state: &mut LuaState) -> LuaResult<u32> {
     let index = i32::from_stack(state, 1)?;
     let name = {
@@ -202,20 +185,19 @@ fn get_ignore_name(state: &mut LuaState) -> LuaResult<u32> {
             .and_then(|index| usize::try_from(index).ok())
             .and_then(|index| ignores.get(index).cloned())
     };
-    let value = name.map_or_else(|| Val::Nil, |name| create_string(state, &name));
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        name.map_or_else(|| Val::Nil, |name| create_string(state, &name))
+    )
 }
 
 fn get_friend_info_by_index(state: &mut LuaState) -> LuaResult<u32> {
     let index = i32::from_stack(state, 1)?;
-    let Some(friend) = social_friend_by_display_index(state, index)? else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-    let table = build_friend_info_table(state, &friend);
-    state.push(table);
-    Ok(1)
+    let friend = some_or_return!(
+        social_friend_by_display_index(state, index)?,
+        lua_values!(state, Val::Nil)
+    );
+    lua_values!(state, build_friend_info_table(state, &friend))
 }
 
 fn get_friend_info_by_name(state: &mut LuaState) -> LuaResult<u32> {
@@ -229,13 +211,8 @@ fn get_friend_info_by_name(state: &mut LuaState) -> LuaResult<u32> {
             .find(|friend| friend.name == name)
             .cloned()
     };
-    let Some(friend) = friend else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-    let table = build_friend_info_table(state, &friend);
-    state.push(table);
-    Ok(1)
+    let friend = some_or_return!(friend, lua_values!(state, Val::Nil));
+    lua_values!(state, build_friend_info_table(state, &friend))
 }
 
 fn is_friend(state: &mut LuaState) -> LuaResult<u32> {
@@ -246,19 +223,16 @@ fn is_friend(state: &mut LuaState) -> LuaResult<u32> {
         .list
         .iter()
         .any(|friend| friend.name == name);
-    state.push(Val::Bool(is_friend));
-    Ok(1)
+    lua_values!(state, Val::Bool(is_friend))
 }
 
 fn get_who_info(state: &mut LuaState) -> LuaResult<u32> {
     let index = i32::from_stack(state, 1)?;
-    let Some(row) = who_row_by_index(state, index)? else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-    let who_info = build_who_info_table(state, row);
-    state.push(who_info);
-    Ok(1)
+    let row = some_or_return!(
+        who_row_by_index(state, index)?,
+        lua_values!(state, Val::Nil)
+    );
+    lua_values!(state, build_who_info_table(state, row))
 }
 
 fn get_who_race_filters(state: &mut LuaState) -> LuaResult<u32> {
@@ -274,28 +248,17 @@ fn get_who_race_filters(state: &mut LuaState) -> LuaResult<u32> {
             let _ = table.raw_set(key, filter, &state.gc.string_arena);
         }
         state.gc.barrier_back(filters_ref);
-        let name = create_string(state, race_name);
-        table_set_static(state, filter, "name", name);
-        table_set_static(state, filter, "ID", Val::Num(f64::from(*race_id)));
+        lua_fields!(state, filter, {
+            "name" => create_string(state, race_name),
+            "ID" => Val::Num(f64::from(*race_id)),
+        });
     }
     Ok(1)
 }
 
 fn get_num_who_results(state: &mut LuaState) -> LuaResult<u32> {
     let who_count = who_rows(&*borrow_state(state)?).count() as f64;
-    state.push(Val::Num(who_count));
-    state.push(Val::Num(who_count));
-    Ok(2)
-}
-
-fn set_who_to_ui(state: &mut LuaState) -> LuaResult<u32> {
-    let enabled = bool::from_stack(state, 1)?;
-    crate::lua_api::methods::borrow_state_mut(state)?
-        .gameplay
-        .friends
-        .who
-        .to_ui = enabled;
-    Ok(0)
+    lua_values!(state, Val::Num(who_count), Val::Num(who_count))
 }
 
 fn who_row_by_index(state: &LuaState, index: i32) -> LuaResult<Option<&'static FriendListRow>> {
@@ -384,15 +347,17 @@ fn build_who_info_table(state: &mut LuaState, row: &FriendListRow) -> Val {
     let area = create_string(state, row.area);
     let race_str = create_string(state, row.race_str);
     let full_guild_name = create_string(state, row.full_guild_name);
-    table_set_static(state, table, "fullName", full_name);
-    table_set_static(state, table, "name", name);
-    table_set_static(state, table, "level", Val::Num(row.level as f64));
-    table_set_static(state, table, "classStr", class_str);
-    table_set_static(state, table, "filename", filename);
-    table_set_static(state, table, "area", area);
-    table_set_static(state, table, "raceStr", race_str);
-    table_set_static(state, table, "gender", Val::Num(row.gender as f64));
-    table_set_static(state, table, "fullGuildName", full_guild_name);
+    lua_fields!(state, table, {
+        "fullName" => full_name,
+        "name" => name,
+        "level" => Val::Num(row.level as f64),
+        "classStr" => class_str,
+        "filename" => filename,
+        "area" => area,
+        "raceStr" => race_str,
+        "gender" => Val::Num(row.gender as f64),
+        "fullGuildName" => full_guild_name,
+    });
     table
 }
 fn is_ignored_by_guid(state: &mut LuaState) -> LuaResult<u32> {
@@ -402,8 +367,7 @@ fn is_ignored_by_guid(state: &mut LuaState) -> LuaResult<u32> {
         .friends
         .ignored_guids
         .contains(&guid);
-    state.push(Val::Bool(ignored));
-    Ok(1)
+    lua_values!(state, Val::Bool(ignored))
 }
 
 fn string_argument(state: &mut LuaState, index: i32) -> LuaResult<Option<String>> {
@@ -481,8 +445,7 @@ fn add_friend(state: &mut LuaState) -> LuaResult<u32> {
 fn remove_friend(state: &mut LuaState) -> LuaResult<u32> {
     let name = name_argument(state)?;
     let removed = delete_friend(&mut *borrow_state_mut(state)?, &name);
-    state.push(Val::Bool(removed));
-    Ok(1)
+    lua_values!(state, Val::Bool(removed))
 }
 
 fn add_or_remove_friend(state: &mut LuaState) -> LuaResult<u32> {
@@ -525,8 +488,10 @@ fn get_selected_friend(state: &mut LuaState) -> LuaResult<u32> {
                 .position(|friend| &friend.name == name)
         })
     };
-    state.push(index.map_or(Val::Nil, |slot| Val::Num((slot + 1) as f64)));
-    Ok(1)
+    lua_values!(
+        state,
+        index.map_or(Val::Nil, |slot| Val::Num((slot + 1) as f64))
+    )
 }
 
 fn set_selected_friend(state: &mut LuaState) -> LuaResult<u32> {
@@ -568,8 +533,7 @@ fn delete_ignore(sim: &mut SimState, slot: Option<usize>) -> bool {
 fn add_ignore(state: &mut LuaState) -> LuaResult<u32> {
     let name = name_argument(state)?;
     let added = insert_ignore(&mut *borrow_state_mut(state)?, name);
-    state.push(Val::Bool(added));
-    Ok(1)
+    lua_values!(state, Val::Bool(added))
 }
 
 fn del_ignore(state: &mut LuaState) -> LuaResult<u32> {
@@ -578,8 +542,7 @@ fn del_ignore(state: &mut LuaState) -> LuaResult<u32> {
     let slot = ignore_position(&sim, &name);
     let removed = delete_ignore(&mut sim, slot);
     drop(sim);
-    state.push(Val::Bool(removed));
-    Ok(1)
+    lua_values!(state, Val::Bool(removed))
 }
 
 fn add_or_del_ignore(state: &mut LuaState) -> LuaResult<u32> {
@@ -601,8 +564,7 @@ fn del_ignore_by_index(state: &mut LuaState) -> LuaResult<u32> {
 fn is_ignored(state: &mut LuaState) -> LuaResult<u32> {
     let name = name_argument(state)?;
     let ignored = ignore_position(&*borrow_state(state)?, &name).is_some();
-    state.push(Val::Bool(ignored));
-    Ok(1)
+    lua_values!(state, Val::Bool(ignored))
 }
 pub(crate) fn friends_in_display_order(friends: &[SocialFriend]) -> Vec<SocialFriend> {
     let mut ordered = friends.to_vec();
@@ -629,19 +591,21 @@ pub(crate) fn build_friend_info_table(state: &mut LuaState, friend: &SocialFrien
     let guid = create_string(state, &friend.guid);
     let race_str = create_string(state, "Human");
     let full_guild_name = create_string(state, "Heroes of Azeroth");
-    table_set_static(state, table, "name", name);
-    table_set_static(state, table, "fullName", full_name);
-    table_set_static(state, table, "level", Val::Num(friend.level as f64));
-    table_set_static(state, table, "area", area);
-    table_set_static(state, table, "className", class_name);
-    table_set_static(state, table, "classStr", class_str);
-    table_set_static(state, table, "filename", filename);
-    table_set_static(state, table, "notes", notes);
-    table_set_static(state, table, "connected", Val::Bool(friend.is_online));
-    table_set_static(state, table, "guid", guid);
-    table_set_static(state, table, "raceStr", race_str);
-    table_set_static(state, table, "gender", Val::Num(2.0));
-    table_set_static(state, table, "fullGuildName", full_guild_name);
+    lua_fields!(state, table, {
+        "name" => name,
+        "fullName" => full_name,
+        "level" => Val::Num(friend.level as f64),
+        "area" => area,
+        "className" => class_name,
+        "classStr" => class_str,
+        "filename" => filename,
+        "notes" => notes,
+        "connected" => Val::Bool(friend.is_online),
+        "guid" => guid,
+        "raceStr" => race_str,
+        "gender" => Val::Num(2.0),
+        "fullGuildName" => full_guild_name,
+    });
     table
 }
 fn get_selected(state: &mut LuaState) -> LuaResult<u32> {
@@ -660,8 +624,10 @@ fn get_selected(state: &mut LuaState) -> LuaResult<u32> {
                     .map(|index| index + 1)
             })
     };
-    state.push(selected.map_or(Val::Nil, |index| Val::Num(index as f64)));
-    Ok(1)
+    lua_values!(
+        state,
+        selected.map_or(Val::Nil, |index| Val::Num(index as f64))
+    )
 }
 fn set_selected(state: &mut LuaState) -> LuaResult<u32> {
     let index = i32::from_stack(state, 1)?;
@@ -688,12 +654,13 @@ fn get_friend_info(state: &mut LuaState) -> LuaResult<u32> {
             .find(|friend| friend.name == name)
             .cloned()
     };
-    let info = match friend {
-        Some(friend) => build_friend_info_table(state, &friend),
-        None => Val::Nil,
-    };
-    state.push(info);
-    Ok(1)
+    lua_values!(
+        state,
+        match friend {
+            Some(friend) => build_friend_info_table(state, &friend),
+            None => Val::Nil,
+        },
+    )
 }
 fn set_friend_notes(state: &mut LuaState) -> LuaResult<u32> {
     let name_argument = lychee_lua_vm::table_security::unwrap_secret(state, stack_val(state, 1))?;
@@ -724,8 +691,7 @@ fn set_friend_notes(state: &mut LuaState) -> LuaResult<u32> {
             None => false,
         }
     };
-    state.push(Val::Bool(found));
-    Ok(1)
+    lua_values!(state, Val::Bool(found))
 }
 fn route_who_response(state: &LuaState, destination: Option<bool>) -> LuaResult<bool> {
     let query = String::from_stack(state, 1)?;

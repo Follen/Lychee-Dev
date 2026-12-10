@@ -65,117 +65,109 @@ impl Default for PrivateAuraAnchors {
 }
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        state,
-        "C_UnitAuras",
-        &[
-            ("AddPrivateAuraAnchor", add),
-            ("RemovePrivateAuraAnchor", remove),
-        ],
-    )?;
-    crate::c_api::register_namespace(
-        state,
-        "C_UnitAurasPrivate",
-        &[
-            ("SetPrivateAuraAnchorAddedCallback", set_added),
-            ("SetPrivateAuraAnchorRemovedCallback", set_removed),
-            ("GetPrivateAuraAnchors", list),
-            ("SetPrivateWarningTextFrame", super::warning::set_frame),
-            ("SetPrivateRaidBossMessageCallback", |s| {
-                set_container(s, "private_auras.raid_message", 1)
-            }),
-            ("SetShowDispelTypeCallback", |s| {
-                set_container(s, "private_auras.show_dispel", 1)
-            }),
-            ("AddPrivateAuraUpdateCallback", |s| {
-                if !lychee_lua_vm::api::state_is_secure(s) {
-                    return Ok(0);
-                }
-                let unit = String::from_stack(s, 1)?;
-                let callback = stack_val(s, 2);
-                if crate::c_api::timer::function_containers::function_container_data(s, callback)
-                    .is_none()
-                {
-                    return Err(runtime_error(
-                        "expected private aura update callback container",
-                    ));
-                }
-                let callbacks = crate::lua_api::methods::registry_table_or_create(
-                    s,
-                    "private_auras.unit_callbacks",
-                );
-                let mut unit_callbacks = crate::lua_api::methods::table_get(s, callbacks, &unit);
-                if unit_callbacks.is_nil() {
-                    unit_callbacks = create_table(s);
-                    table_set(s, callbacks, &unit, unit_callbacks);
-                }
-                if let Val::Table(t) = unit_callbacks {
-                    let n = s.gc.tables.get(t).unwrap().len(&s.gc.string_arena);
-                    table_set_num(s, t, (n + 1) as f64, callback);
-                }
-                Ok(0)
-            }),
-            ("RemovePrivateAuraUpdateCallback", |s| {
-                if !lychee_lua_vm::api::state_is_secure(s) {
-                    return Ok(0);
-                }
-                let unit = String::from_stack(s, 1)?;
-                let callback = stack_val(s, 2);
-                let callbacks = registry_get(s, "private_auras.unit_callbacks");
-                if let Val::Table(t) = crate::lua_api::methods::table_get(s, callbacks, &unit) {
-                    let n = s.gc.tables.get(t).unwrap().len(&s.gc.string_arena);
-                    let mut next = 1;
-                    for index in 1..=n {
-                        let entry = crate::lua_api::methods::table_get_num(s, t, index as f64);
-                        if entry != callback {
-                            table_set_num(s, t, next as f64, entry);
-                            next += 1;
-                        }
-                    }
-                    for index in next..=n {
-                        table_set_num(s, t, index as f64, Val::Nil);
-                    }
-                    if next == 1 {
-                        table_set(s, callbacks, &unit, Val::Nil);
+    c_ns!(state, "C_UnitAuras", {
+        "AddPrivateAuraAnchor" => add,
+        "RemovePrivateAuraAnchor" => remove,
+    })?;
+    c_ns!(state, "C_UnitAurasPrivate", {
+        "SetPrivateAuraAnchorAddedCallback" => |state| set_callback(state, ADDED_CALLBACK),
+        "SetPrivateAuraAnchorRemovedCallback" => |state| set_callback(state, REMOVED_CALLBACK),
+        "GetPrivateAuraAnchors" => list,
+        "SetPrivateWarningTextFrame" => super::warning::set_frame,
+        "SetPrivateRaidBossMessageCallback" => |s| {
+            set_container(s, "private_auras.raid_message", 1)
+        },
+        "SetShowDispelTypeCallback" => |s| {
+            set_container(s, "private_auras.show_dispel", 1)
+        },
+        "AddPrivateAuraUpdateCallback" => |s| {
+            if !lychee_lua_vm::api::state_is_secure(s) {
+                return Ok(0);
+            }
+            let unit = String::from_stack(s, 1)?;
+            let callback = stack_val(s, 2);
+            if crate::c_api::timer::function_containers::function_container_data(s, callback)
+                .is_none()
+            {
+                return Err(runtime_error(
+                    "expected private aura update callback container",
+                ));
+            }
+            let callbacks = crate::lua_api::methods::registry_table_or_create(
+                s,
+                "private_auras.unit_callbacks",
+            );
+            let mut unit_callbacks = crate::lua_api::methods::table_get(s, callbacks, &unit);
+            if unit_callbacks.is_nil() {
+                unit_callbacks = create_table(s);
+                table_set(s, callbacks, &unit, unit_callbacks);
+            }
+            if let Val::Table(t) = unit_callbacks {
+                let n = s.gc.tables.get(t).unwrap().len(&s.gc.string_arena);
+                table_set_num(s, t, (n + 1) as f64, callback);
+            }
+            Ok(0)
+        },
+        "RemovePrivateAuraUpdateCallback" => |s| {
+            if !lychee_lua_vm::api::state_is_secure(s) {
+                return Ok(0);
+            }
+            let unit = String::from_stack(s, 1)?;
+            let callback = stack_val(s, 2);
+            let callbacks = registry_get(s, "private_auras.unit_callbacks");
+            if let Val::Table(t) = crate::lua_api::methods::table_get(s, callbacks, &unit) {
+                let n = s.gc.tables.get(t).unwrap().len(&s.gc.string_arena);
+                let mut next = 1;
+                for index in 1..=n {
+                    let entry = crate::lua_api::methods::table_get_num(s, t, index as f64);
+                    if entry != callback {
+                        table_set_num(s, t, next as f64, entry);
+                        next += 1;
                     }
                 }
-                Ok(0)
-            }),
-            ("GetAllPrivateAuras", |s| {
-                if !lychee_lua_vm::api::state_is_secure(s) {
-                    return Ok(0);
+                for index in next..=n {
+                    table_set_num(s, t, index as f64, Val::Nil);
                 }
-                let unit = String::from_stack(s, 1)?;
-                let records = borrow_state(s)?
-                    .gameplay
-                    .private_auras
-                    .unit_auras
-                    .get(&unit)
-                    .cloned()
-                    .unwrap_or_default();
-                crate::lua_api::encoding::json_to_lua_value(s, records.into()).into_stack(s)
-            }),
-            ("GetAuraDataByAuraInstanceIDPrivate", |s| {
-                if !lychee_lua_vm::api::state_is_secure(s) {
-                    return Ok(0);
+                if next == 1 {
+                    table_set(s, callbacks, &unit, Val::Nil);
                 }
-                let unit = String::from_stack(s, 1)?;
-                let id = u32::from_stack(s, 2)?;
-                let record = borrow_state(s)?
-                    .gameplay
-                    .private_auras
-                    .unit_auras
-                    .get(&unit)
-                    .and_then(|rows| {
-                        rows.iter()
-                            .find(|row| row["auraInstanceID"].as_u64() == Some(id.into()))
-                    })
-                    .cloned()
-                    .unwrap_or_default();
-                crate::lua_api::encoding::json_to_lua_value(s, record).into_stack(s)
-            }),
-        ],
-    )
+            }
+            Ok(0)
+        },
+        "GetAllPrivateAuras" => |s| {
+            if !lychee_lua_vm::api::state_is_secure(s) {
+                return Ok(0);
+            }
+            let unit = String::from_stack(s, 1)?;
+            let records = borrow_state(s)?
+                .gameplay
+                .private_auras
+                .unit_auras
+                .get(&unit)
+                .cloned()
+                .unwrap_or_default();
+            crate::lua_api::encoding::json_to_lua_value(s, records.into()).into_stack(s)
+        },
+        "GetAuraDataByAuraInstanceIDPrivate" => |s| {
+            if !lychee_lua_vm::api::state_is_secure(s) {
+                return Ok(0);
+            }
+            let unit = String::from_stack(s, 1)?;
+            let id = u32::from_stack(s, 2)?;
+            let record = borrow_state(s)?
+                .gameplay
+                .private_auras
+                .unit_auras
+                .get(&unit)
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row["auraInstanceID"].as_u64() == Some(id.into()))
+                })
+                .cloned()
+                .unwrap_or_default();
+            crate::lua_api::encoding::json_to_lua_value(s, record).into_stack(s)
+        },
+    })
 }
 
 fn set_container(s: &mut LuaState, key: &'static str, index: i32) -> LuaResult<u32> {
@@ -204,14 +196,6 @@ fn set_callback(state: &mut LuaState, key: &'static str) -> LuaResult<u32> {
     }
     registry_set(state, key, value);
     Ok(0)
-}
-
-fn set_added(state: &mut LuaState) -> LuaResult<u32> {
-    set_callback(state, ADDED_CALLBACK)
-}
-
-fn set_removed(state: &mut LuaState) -> LuaResult<u32> {
-    set_callback(state, REMOVED_CALLBACK)
 }
 
 fn dispatch(state: &mut LuaState, key: &'static str, payload: Val) -> LuaResult<()> {
@@ -243,8 +227,7 @@ fn add(state: &mut LuaState) -> LuaResult<u32> {
     };
     let payload = publish_record(state, id, &record)?;
     dispatch(state, ADDED_CALLBACK, payload)?;
-    state.push(Val::Num(id as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(id as f64))
 }
 
 fn remove(state: &mut LuaState) -> LuaResult<u32> {
@@ -306,10 +289,12 @@ fn publish_record(state: &mut LuaState, id: u64, record: &AnchorRecord) -> LuaRe
     let dto = create_table(state);
     state.push(dto);
     let unit = create_string(state, &record.unit_token);
-    table_set(state, dto, "anchorID", Val::Num(id as f64));
-    table_set(state, dto, "unitToken", unit);
-    table_set(state, dto, "auraIndex", Val::Num(record.aura_index));
-    table_set(state, dto, "parent", parent);
+    lua_fields!(state, dto, {
+        "anchorID" => Val::Num(id as f64),
+        "unitToken" => unit,
+        "auraIndex" => Val::Num(record.aura_index),
+        "parent" => parent,
+    });
     for (name, value) in [
         ("showCooldownFrame", record.show_cooldown_frame),
         ("showCooldownEdge", record.show_cooldown_edge),
@@ -320,8 +305,10 @@ fn publish_record(state: &mut LuaState, id: u64, record: &AnchorRecord) -> LuaRe
         table_set(state, dto, name, Val::Bool(value));
     }
     if let Some(icon) = &record.icon {
-        table_set(state, dto, "iconWidth", Val::Num(icon.width));
-        table_set(state, dto, "iconHeight", Val::Num(icon.height));
+        lua_fields!(state, dto, {
+            "iconWidth" => Val::Num(icon.width),
+            "iconHeight" => Val::Num(icon.height),
+        });
         if let Some(scale) = icon.border_scale {
             table_set(state, dto, "borderScale", Val::Num(scale));
         }

@@ -6,7 +6,18 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     for (name, handler) in [
         ("TakeTaxiNode", take_taxi_node as lychee_lua_vm::RustFn),
         ("CloseTaxiMap", close_taxi_map),
-        ("NumTaxiNodes", num_taxi_nodes as lychee_lua_vm::RustFn),
+        (
+            "NumTaxiNodes",
+            sim_get!(|h| f64::from(
+                h.gameplay
+                    .taxi
+                    .nodes
+                    .iter()
+                    .map(|node| node.slot_index)
+                    .max()
+                    .unwrap_or(0)
+            )) as lychee_lua_vm::RustFn,
+        ),
         (
             "TaxiNodeGetType",
             taxi_node_get_type as lychee_lua_vm::RustFn,
@@ -17,33 +28,46 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             taxi_node_position as lychee_lua_vm::RustFn,
         ),
         ("TaxiNodeCost", taxi_node_cost as lychee_lua_vm::RustFn),
-        ("GetNumRoutes", get_num_routes as lychee_lua_vm::RustFn),
+        (
+            "GetNumRoutes",
+            lua_get!(|state| (slot_node(state)?.map_or(0, |node| node.routes.len())) as f64)
+                as lychee_lua_vm::RustFn,
+        ),
         (
             "TaxiIsDirectFlight",
-            taxi_is_direct_flight as lychee_lua_vm::RustFn,
+            lua_get!(|state| slot_node(state)?.is_some_and(|node| node.routes.len() == 1))
+                as lychee_lua_vm::RustFn,
         ),
         (
             "TaxiGetNodeSlot",
             taxi_get_node_slot as lychee_lua_vm::RustFn,
         ),
-        ("TaxiGetSrcX", taxi_get_src_x as lychee_lua_vm::RustFn),
-        ("TaxiGetSrcY", taxi_get_src_y as lychee_lua_vm::RustFn),
-        ("TaxiGetDestX", taxi_get_dest_x as lychee_lua_vm::RustFn),
-        ("TaxiGetDestY", taxi_get_dest_y as lychee_lua_vm::RustFn),
+        (
+            "TaxiGetSrcX",
+            (|state| push_hop_coordinate(state, true, true)) as lychee_lua_vm::RustFn,
+        ),
+        (
+            "TaxiGetSrcY",
+            (|state| push_hop_coordinate(state, true, false)) as lychee_lua_vm::RustFn,
+        ),
+        (
+            "TaxiGetDestX",
+            (|state| push_hop_coordinate(state, false, true)) as lychee_lua_vm::RustFn,
+        ),
+        (
+            "TaxiGetDestY",
+            (|state| push_hop_coordinate(state, false, false)) as lychee_lua_vm::RustFn,
+        ),
         ("GetTaxiMapID", get_taxi_map_id as lychee_lua_vm::RustFn),
         ("SetTaxiMap", set_taxi_map_texture as lychee_lua_vm::RustFn),
     ] {
         crate::bridge::table_set_rust_fn_static(state, state.global, name, handler)?;
     }
-    super::register_namespace(
-        state,
-        "C_TaxiMap",
-        &[
-            ("GetAllTaxiNodes", get_all_taxi_nodes),
-            ("GetTaxiNodesForMap", get_taxi_nodes_for_map),
-            ("ShouldMapShowTaxiNodes", should_map_show_nodes),
-        ],
-    )
+    c_ns!(state, "C_TaxiMap", {
+        "GetAllTaxiNodes" => get_all_taxi_nodes,
+        "GetTaxiNodesForMap" => get_taxi_nodes_for_map,
+        "ShouldMapShowTaxiNodes" => should_map_show_nodes,
+    })
 }
 const UI_MAP_TYPE_CONTINENT: i32 = 2;
 const UI_MAP_TYPE_ZONE: i32 = 3;
@@ -140,8 +164,7 @@ fn get_all_taxi_nodes(state: &mut LuaState) -> LuaResult<u32> {
         let value = taxi_node_info(state, node)?;
         set_table_array(state, result, index as i64 + 1, value);
     }
-    state.push(result);
-    Ok(1)
+    lua_values!(state, result)
 }
 
 fn get_taxi_nodes_for_map(state: &mut LuaState) -> LuaResult<u32> {
@@ -153,8 +176,7 @@ fn get_taxi_nodes_for_map(state: &mut LuaState) -> LuaResult<u32> {
         let value = map_taxi_node_info(state, node)?;
         set_table_array(state, result, index as i64 + 1, value);
     }
-    state.push(result);
-    Ok(1)
+    lua_values!(state, result)
 }
 
 fn nodes_for_map(state: &LuaState, map_id: i32) -> LuaResult<Vec<TaxiMapNode>> {
@@ -172,13 +194,10 @@ fn taxi_node_info(state: &mut LuaState, node: &TaxiMapNode) -> LuaResult<Val> {
     let position = position(state, node.x, node.y)?;
     let info = create_table_with_capacity(state, 10);
     set_node_identity_fields(state, info, node, position);
-    table_set_static(state, info, "state", Val::Num(f64::from(node.state)));
-    table_set_static(
-        state,
-        info,
-        "slotIndex",
-        Val::Num(f64::from(node.slot_index)),
-    );
+    lua_fields!(state, info, {
+        "state" => Val::Num(f64::from(node.state)),
+        "slotIndex" => Val::Num(f64::from(node.slot_index)),
+    });
     if borrow_state(state).is_ok_and(|s| s.profile.source_family.is_mainline_family()) {
         set_flight_icon_fields(state, info, node);
     }
@@ -186,18 +205,10 @@ fn taxi_node_info(state: &mut LuaState, node: &TaxiMapNode) -> LuaResult<Val> {
 }
 
 fn set_flight_icon_fields(state: &mut LuaState, info: Val, node: &TaxiMapNode) {
-    table_set_static(
-        state,
-        info,
-        "useSpecialIcon",
-        Val::Bool(node.use_special_icon),
-    );
-    table_set_static(
-        state,
-        info,
-        "isMapLayerTransition",
-        Val::Bool(node.map_layer_transition),
-    );
+    lua_fields!(state, info, {
+        "useSpecialIcon" => Val::Bool(node.use_special_icon),
+        "isMapLayerTransition" => Val::Bool(node.map_layer_transition),
+    });
     if let Some(value) = &node.special_icon_cost_string {
         let value = create_string(state, value);
         table_set_static(state, info, "specialIconCostString", value);
@@ -219,18 +230,21 @@ fn map_taxi_node_info(state: &mut LuaState, node: &TaxiMapNode) -> LuaResult<Val
         } else {
             (&*node.atlas_name, node.undiscovered)
         };
-    let atlas_name = create_string(state, atlas);
-    table_set_static(state, info, "atlasName", atlas_name);
-    table_set_static(state, info, "faction", Val::Num(f64::from(node.faction)));
-    table_set_static(state, info, "isUndiscovered", Val::Bool(undiscovered));
+    lua_fields!(state, info, {
+        "atlasName" => create_string(state, atlas),
+        "faction" => Val::Num(f64::from(node.faction)),
+        "isUndiscovered" => Val::Bool(undiscovered),
+    });
     Ok(info)
 }
 
 fn set_node_identity_fields(state: &mut LuaState, info: Val, node: &TaxiMapNode, position: Val) {
     let name = create_string(state, &node.name);
-    table_set_static(state, info, "nodeID", Val::Num(f64::from(node.node_id)));
-    table_set_static(state, info, "position", position);
-    table_set_static(state, info, "name", name);
+    lua_fields!(state, info, {
+        "nodeID" => Val::Num(f64::from(node.node_id)),
+        "position" => position,
+        "name" => name,
+    });
     if borrow_state(state).is_ok_and(|s| s.profile.source_family.is_mainline_family()) {
         let texture_kit = create_string(state, &node.texture_kit);
         table_set_static(state, info, "textureKit", texture_kit);
@@ -254,8 +268,7 @@ fn should_map_show_nodes(state: &mut LuaState) -> LuaResult<u32> {
     };
     let should_show = map_type
         .is_some_and(|map_type| matches!(map_type, UI_MAP_TYPE_CONTINENT | UI_MAP_TYPE_ZONE));
-    state.push(Val::Bool(should_show));
-    Ok(1)
+    lua_values!(state, Val::Bool(should_show))
 }
 fn set_taxi_map_texture(state: &mut LuaState) -> LuaResult<u32> {
     use crate::bridge::stack_val;
@@ -280,8 +293,7 @@ fn get_taxi_map_id(state: &mut LuaState) -> LuaResult<u32> {
     if map_id == 0 {
         return Ok(0);
     }
-    state.push(Val::Num(f64::from(map_id)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(map_id)))
 }
 
 fn node_at_slot(state: &LuaState, slot: u32) -> LuaResult<Option<TaxiMapNode>> {
@@ -298,19 +310,6 @@ fn slot_node(state: &LuaState) -> LuaResult<Option<TaxiMapNode>> {
     node_at_slot(state, u32::from_stack(state, 1)?)
 }
 
-fn num_taxi_nodes(state: &mut LuaState) -> LuaResult<u32> {
-    let count = borrow_state(state)?
-        .gameplay
-        .taxi
-        .nodes
-        .iter()
-        .map(|node| node.slot_index)
-        .max()
-        .unwrap_or(0);
-    state.push(Val::Num(f64::from(count)));
-    Ok(1)
-}
-
 fn taxi_node_get_type(state: &mut LuaState) -> LuaResult<u32> {
     let kind = match slot_node(state)?.map(|node| node.state) {
         Some(0) => "CURRENT",
@@ -318,47 +317,24 @@ fn taxi_node_get_type(state: &mut LuaState) -> LuaResult<u32> {
         Some(_) => "UNREACHABLE",
         None => "NONE",
     };
-    let value = create_string(state, kind);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, create_string(state, kind))
 }
 
 fn taxi_node_name(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(node) = slot_node(state)? else {
-        return Ok(0);
-    };
-    let value = create_string(state, &node.name);
-    state.push(value);
-    Ok(1)
+    let node = some_or_return!(slot_node(state)?, Ok(0));
+    lua_values!(state, create_string(state, &node.name))
 }
 
 fn taxi_node_position(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(node) = slot_node(state)? else {
-        return Ok(0);
-    };
-    state.push(Val::Num(node.x));
-    state.push(Val::Num(node.y));
-    Ok(2)
+    let node = some_or_return!(slot_node(state)?, Ok(0));
+    lua_values!(state, Val::Num(node.x), Val::Num(node.y))
 }
 
 fn taxi_node_cost(state: &mut LuaState) -> LuaResult<u32> {
     let node = slot_node(state)?
         .filter(|node| node.slot_index != 0)
         .ok_or_else(|| lychee_lua_vm::runtime_error("TaxiNodeCost: invalid slot"))?;
-    state.push(Val::Num(node.cost as f64));
-    Ok(1)
-}
-
-fn get_num_routes(state: &mut LuaState) -> LuaResult<u32> {
-    let count = slot_node(state)?.map_or(0, |node| node.routes.len());
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-
-fn taxi_is_direct_flight(state: &mut LuaState) -> LuaResult<u32> {
-    let direct = slot_node(state)?.is_some_and(|node| node.routes.len() == 1);
-    state.push(Val::Bool(direct));
-    Ok(1)
+    lua_values!(state, Val::Num(node.cost as f64))
 }
 
 fn route_hop(state: &LuaState) -> LuaResult<Option<(u32, u32)>> {
@@ -373,40 +349,17 @@ fn route_hop(state: &LuaState) -> LuaResult<Option<(u32, u32)>> {
 
 fn taxi_get_node_slot(state: &mut LuaState) -> LuaResult<u32> {
     let is_source = bool::from_stack(state, 3)?;
-    let Some((source, destination)) = route_hop(state)? else {
-        return Ok(0);
-    };
+    let (source, destination) = some_or_return!(route_hop(state)?, Ok(0));
     let slot = if is_source { source } else { destination };
-    state.push(Val::Num(f64::from(slot)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(slot)))
 }
 
 fn push_hop_coordinate(state: &mut LuaState, source: bool, use_x: bool) -> LuaResult<u32> {
-    let Some((from, to)) = route_hop(state)? else {
-        return Ok(0);
-    };
-    let Some(node) = node_at_slot(state, if source { from } else { to })? else {
-        return Ok(0);
-    };
-    state.push(Val::Num(if use_x { node.x } else { node.y }));
-    Ok(1)
+    let (from, to) = some_or_return!(route_hop(state)?, Ok(0));
+    let node = some_or_return!(node_at_slot(state, if source { from } else { to })?, Ok(0));
+    lua_values!(state, Val::Num(if use_x { node.x } else { node.y }))
 }
 
-fn taxi_get_src_x(state: &mut LuaState) -> LuaResult<u32> {
-    push_hop_coordinate(state, true, true)
-}
-
-fn taxi_get_src_y(state: &mut LuaState) -> LuaResult<u32> {
-    push_hop_coordinate(state, true, false)
-}
-
-fn taxi_get_dest_x(state: &mut LuaState) -> LuaResult<u32> {
-    push_hop_coordinate(state, false, true)
-}
-
-fn taxi_get_dest_y(state: &mut LuaState) -> LuaResult<u32> {
-    push_hop_coordinate(state, false, false)
-}
 fn position(state: &mut LuaState, x: f64, y: f64) -> LuaResult<Val> {
     let constructor = state.get_global_val("CreateVector2D");
     if matches!(constructor, Val::Function(_)) {
@@ -441,13 +394,12 @@ fn take_taxi_node(state: &mut LuaState) -> LuaResult<u32> {
     if !taxi.interaction_open || taxi.pending_fare.is_some() || sim.gameplay.vehicle.on_taxi {
         return Ok(0);
     }
-    let Some(node) = taxi
-        .nodes
-        .iter()
-        .find(|n| n.slot_index == slot && n.state == 1 && !n.routes.is_empty())
-    else {
-        return Ok(0);
-    };
+    let node = some_or_return!(
+        taxi.nodes
+            .iter()
+            .find(|n| n.slot_index == slot && n.state == 1 && !n.routes.is_empty()),
+        Ok(0)
+    );
     let fare = node.cost;
     if fare > sim.gameplay.inventory.money {
         let report = sim.profile.source_family == crate::SourceFamily::Mainline;
@@ -469,9 +421,7 @@ fn take_taxi_node(state: &mut LuaState) -> LuaResult<u32> {
 fn depart(state: &mut LuaState) -> LuaResult<u32> {
     {
         let mut sim = borrow_state_mut(state)?;
-        let Some(fare) = sim.gameplay.taxi.pending_fare.take() else {
-            return Ok(0);
-        };
+        let fare = some_or_return!(sim.gameplay.taxi.pending_fare.take(), Ok(0));
         if !sim.gameplay.taxi.interaction_open || sim.gameplay.inventory.money < fare {
             return Ok(0);
         }

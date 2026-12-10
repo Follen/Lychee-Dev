@@ -100,101 +100,115 @@ pub const fn index_k(rk: u32) -> u32 {
     rk & !BITRK
 }
 
-/// PUC-Rio's 38 opcodes in their original order.
-///
-/// Each variant documents its format and semantics using PUC-Rio notation:
-/// - `R(x)` = register x
-/// - `Kst(x)` = constant pool entry x
-/// - `RK(x)` = register x or constant `Kst(x - 256)` if bit 256 set
-/// - `Gbl[x]` = global table keyed by string constant x
-/// - `UpValue[x]` = upvalue at index x
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum OpCode {
-    /// `R(A) := R(B)` — iABC
-    Move = 0,
-    /// `R(A) := Kst(Bx)` — iABx
-    LoadK = 1,
-    /// `R(A) := (Bool)B; if (C) pc++` — iABC
-    LoadBool = 2,
-    /// `R(A) := ... := R(B) := nil` — iABC
-    LoadNil = 3,
-    /// `R(A) := UpValue[B]` — iABC
-    GetUpval = 4,
-    /// `R(A) := Gbl[Kst(Bx)]` — iABx
-    GetGlobal = 5,
-    /// `R(A) := R(B)[RK(C)]` — iABC
-    GetTable = 6,
-    /// `Gbl[Kst(Bx)] := R(A)` — iABx
-    SetGlobal = 7,
-    /// `UpValue[B] := R(A)` — iABC
-    SetUpval = 8,
-    /// `R(A)[RK(B)] := RK(C)` — iABC
-    SetTable = 9,
-    /// `R(A) := {} (size = B,C)` — iABC
-    NewTable = 10,
-    /// `R(A+1) := R(B); R(A) := R(B)[RK(C)]` — iABC
-    OpSelf = 11,
-    /// `R(A) := RK(B) + RK(C)` — iABC
-    Add = 12,
-    /// `R(A) := RK(B) - RK(C)` — iABC
-    Sub = 13,
-    /// `R(A) := RK(B) * RK(C)` — iABC
-    Mul = 14,
-    /// `R(A) := RK(B) / RK(C)` — iABC
-    Div = 15,
-    /// `R(A) := RK(B) % RK(C)` — iABC
-    Mod = 16,
-    /// `R(A) := RK(B) ^ RK(C)` — iABC
-    Pow = 17,
-    /// `R(A) := -R(B)` — iABC
-    Unm = 18,
-    /// `R(A) := not R(B)` — iABC
-    Not = 19,
-    /// `R(A) := length of R(B)` — iABC
-    Len = 20,
-    /// `R(A) := R(B).. ... ..R(C)` — iABC
-    Concat = 21,
-    /// `pc += sBx` — iAsBx
-    Jmp = 22,
-    /// `if ((RK(B) == RK(C)) ~= A) then pc++` — iABC
-    Eq = 23,
-    /// `if ((RK(B) < RK(C)) ~= A) then pc++` — iABC
-    Lt = 24,
-    /// `if ((RK(B) <= RK(C)) ~= A) then pc++` — iABC
-    Le = 25,
-    /// `if not (R(A) <=> C) then pc++` — iABC
-    Test = 26,
-    /// `if (R(B) <=> C) then R(A) := R(B) else pc++` — iABC
-    TestSet = 27,
-    /// `R(A), ..., R(A+C-2) := R(A)(R(A+1), ..., R(A+B-1))` — iABC
-    Call = 28,
-    /// `return R(A)(R(A+1), ..., R(A+B-1))` — iABC
-    TailCall = 29,
-    /// `return R(A), ..., R(A+B-2)` — iABC
-    Return = 30,
-    /// `R(A)+=R(A+2); if R(A) <?= R(A+1) then { pc+=sBx; R(A+3)=R(A) }` — iAsBx
-    ForLoop = 31,
-    /// `R(A)-=R(A+2); pc+=sBx` — iAsBx
-    ForPrep = 32,
-    /// `R(A+3),...,R(A+2+C) := R(A)(R(A+1), R(A+2)); if R(A+3) ~= nil then R(A+2)=R(A+3) else pc++` — iABC
-    TForLoop = 33,
-    /// `R(A)[(C-1)*FPF+i] := R(A+i), 1 <= i <= B` — iABC
-    SetList = 34,
-    /// `close all variables in stack up to (>=) R(A)` — iABC
-    Close = 35,
-    /// `R(A) := closure(KPROTO[Bx], R(A), ..., R(A+n))` — iABx
-    Closure = 36,
-    /// `R(A), R(A+1), ..., R(A+B-1) = vararg` — iABC
-    VarArg = 37,
-    /// `R(A) := global_slot[Bx]` with env fallback — iABx
-    GetGlobalSlot = 38,
-    /// `global_slot[Bx] := R(A)` with env fallback — iABx
-    SetGlobalSlot = 39,
+/// Keep wire tags, assembly names and operand modes in one opcode catalog.
+macro_rules! opcodes {
+    ($( $(#[$doc:meta])* $op:ident = $tag:literal, $name:literal, $mode:ident, $b:ident, $c:ident; )+) => {
+        /// PUC-Rio register instructions and the two prepared-global extensions.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[repr(u8)]
+        pub enum OpCode { $( $(#[$doc])* $op = $tag, )+ }
+
+        pub const NUM_OPCODES: u32 = [$(OpCode::$op),+].len() as u32;
+        impl OpCode {
+            #[inline]
+            #[must_use]
+            pub fn from_u8(value: u8) -> Option<Self> {
+                match value { $($tag => Some(Self::$op),)+ _ => None }
+            }
+            #[must_use]
+            pub fn name(self) -> &'static str { match self { $(Self::$op => $name,)+ } }
+            #[must_use]
+            pub fn mode(self) -> OpMode { match self { $(Self::$op => OpMode::$mode,)+ } }
+            #[must_use]
+            pub fn b_mode(self) -> OpArgMask { match self { $(Self::$op => OpArgMask::$b,)+ } }
+            #[must_use]
+            pub fn c_mode(self) -> OpArgMask { match self { $(Self::$op => OpArgMask::$c,)+ } }
+        }
+    };
 }
 
-/// Total number of opcodes.
-pub const NUM_OPCODES: u32 = 40;
+opcodes! {
+    /// `R(A) := R(B)` — iABC
+    Move = 0, "MOVE", IABC, R, N;
+    /// `R(A) := Kst(Bx)` — iABx
+    LoadK = 1, "LOADK", IABx, K, N;
+    /// `R(A) := (Bool)B; if (C) pc++` — iABC
+    LoadBool = 2, "LOADBOOL", IABC, U, U;
+    /// `R(A) := ... := R(B) := nil` — iABC
+    LoadNil = 3, "LOADNIL", IABC, R, N;
+    /// `R(A) := UpValue[B]` — iABC
+    GetUpval = 4, "GETUPVAL", IABC, U, N;
+    /// `R(A) := Gbl[Kst(Bx)]` — iABx
+    GetGlobal = 5, "GETGLOBAL", IABx, K, N;
+    /// `R(A) := R(B)[RK(C)]` — iABC
+    GetTable = 6, "GETTABLE", IABC, R, K;
+    /// `Gbl[Kst(Bx)] := R(A)` — iABx
+    SetGlobal = 7, "SETGLOBAL", IABx, K, N;
+    /// `UpValue[B] := R(A)` — iABC
+    SetUpval = 8, "SETUPVAL", IABC, U, N;
+    /// `R(A)[RK(B)] := RK(C)` — iABC
+    SetTable = 9, "SETTABLE", IABC, K, K;
+    /// `R(A) := {} (size = B,C)` — iABC
+    NewTable = 10, "NEWTABLE", IABC, U, U;
+    /// `R(A+1) := R(B); R(A) := R(B)[RK(C)]` — iABC
+    OpSelf = 11, "SELF", IABC, R, K;
+    /// `R(A) := RK(B) + RK(C)` — iABC
+    Add = 12, "ADD", IABC, K, K;
+    /// `R(A) := RK(B) - RK(C)` — iABC
+    Sub = 13, "SUB", IABC, K, K;
+    /// `R(A) := RK(B) * RK(C)` — iABC
+    Mul = 14, "MUL", IABC, K, K;
+    /// `R(A) := RK(B) / RK(C)` — iABC
+    Div = 15, "DIV", IABC, K, K;
+    /// `R(A) := RK(B) % RK(C)` — iABC
+    Mod = 16, "MOD", IABC, K, K;
+    /// `R(A) := RK(B) ^ RK(C)` — iABC
+    Pow = 17, "POW", IABC, K, K;
+    /// `R(A) := -R(B)` — iABC
+    Unm = 18, "UNM", IABC, R, N;
+    /// `R(A) := not R(B)` — iABC
+    Not = 19, "NOT", IABC, R, N;
+    /// `R(A) := length of R(B)` — iABC
+    Len = 20, "LEN", IABC, R, N;
+    /// `R(A) := R(B).. ... ..R(C)` — iABC
+    Concat = 21, "CONCAT", IABC, R, R;
+    /// `pc += sBx` — iAsBx
+    Jmp = 22, "JMP", IAsBx, R, N;
+    /// `if ((RK(B) == RK(C)) ~= A) then pc++` — iABC
+    Eq = 23, "EQ", IABC, K, K;
+    /// `if ((RK(B) < RK(C)) ~= A) then pc++` — iABC
+    Lt = 24, "LT", IABC, K, K;
+    /// `if ((RK(B) <= RK(C)) ~= A) then pc++` — iABC
+    Le = 25, "LE", IABC, K, K;
+    /// `if not (R(A) <=> C) then pc++` — iABC
+    Test = 26, "TEST", IABC, R, U;
+    /// `if (R(B) <=> C) then R(A) := R(B) else pc++` — iABC
+    TestSet = 27, "TESTSET", IABC, R, U;
+    /// `R(A), ..., R(A+C-2) := R(A)(R(A+1), ..., R(A+B-1))` — iABC
+    Call = 28, "CALL", IABC, U, U;
+    /// `return R(A)(R(A+1), ..., R(A+B-1))` — iABC
+    TailCall = 29, "TAILCALL", IABC, U, U;
+    /// `return R(A), ..., R(A+B-2)` — iABC
+    Return = 30, "RETURN", IABC, U, N;
+    /// `R(A)+=R(A+2); if R(A) <?= R(A+1) then { pc+=sBx; R(A+3)=R(A) }` — iAsBx
+    ForLoop = 31, "FORLOOP", IAsBx, R, N;
+    /// `R(A)-=R(A+2); pc+=sBx` — iAsBx
+    ForPrep = 32, "FORPREP", IAsBx, R, N;
+    /// `R(A+3),...,R(A+2+C) := R(A)(R(A+1), R(A+2)); if R(A+3) ~= nil then R(A+2)=R(A+3) else pc++` — iABC
+    TForLoop = 33, "TFORLOOP", IABC, N, U;
+    /// `R(A)[(C-1)*FPF+i] := R(A+i), 1 <= i <= B` — iABC
+    SetList = 34, "SETLIST", IABC, U, U;
+    /// `close all variables in stack up to (>=) R(A)` — iABC
+    Close = 35, "CLOSE", IABC, N, N;
+    /// `R(A) := closure(KPROTO[Bx], R(A), ..., R(A+n))` — iABx
+    Closure = 36, "CLOSURE", IABx, U, N;
+    /// `R(A), R(A+1), ..., R(A+B-1) = vararg` — iABC
+    VarArg = 37, "VARARG", IABC, U, U;
+    /// `R(A) := global_slot[Bx]` with env fallback — iABx
+    GetGlobalSlot = 38, "GETGLOBAL_SLOT", IABx, K, N;
+    /// `global_slot[Bx] := R(A)` with env fallback — iABx
+    SetGlobalSlot = 39, "SETGLOBAL_SLOT", IABx, K, N;
+}
 
 /// Instruction format (matches PUC-Rio `enum OpMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,67 +235,6 @@ pub enum OpArgMask {
 }
 
 impl OpCode {
-    /// Converts a valid raw opcode to `OpCode` without the large match table.
-    ///
-    /// Safety: `n` must be `< NUM_OPCODES`. All values in that range map to a
-    /// valid discriminant because `OpCode` is a contiguous `#[repr(u8)]` enum
-    /// from `0..NUM_OPCODES`.
-    #[inline]
-    #[must_use]
-    #[allow(unsafe_code)]
-    unsafe fn from_u8_unchecked(n: u8) -> Self {
-        unsafe { std::mem::transmute::<u8, Self>(n) }
-    }
-
-    /// Converts a raw integer to an opcode, if valid.
-    #[must_use]
-    pub fn from_u8(n: u8) -> Option<Self> {
-        // Match instead of transmute to avoid unsafe.
-        match n {
-            0 => Some(Self::Move),
-            1 => Some(Self::LoadK),
-            2 => Some(Self::LoadBool),
-            3 => Some(Self::LoadNil),
-            4 => Some(Self::GetUpval),
-            5 => Some(Self::GetGlobal),
-            6 => Some(Self::GetTable),
-            7 => Some(Self::SetGlobal),
-            8 => Some(Self::SetUpval),
-            9 => Some(Self::SetTable),
-            10 => Some(Self::NewTable),
-            11 => Some(Self::OpSelf),
-            12 => Some(Self::Add),
-            13 => Some(Self::Sub),
-            14 => Some(Self::Mul),
-            15 => Some(Self::Div),
-            16 => Some(Self::Mod),
-            17 => Some(Self::Pow),
-            18 => Some(Self::Unm),
-            19 => Some(Self::Not),
-            20 => Some(Self::Len),
-            21 => Some(Self::Concat),
-            22 => Some(Self::Jmp),
-            23 => Some(Self::Eq),
-            24 => Some(Self::Lt),
-            25 => Some(Self::Le),
-            26 => Some(Self::Test),
-            27 => Some(Self::TestSet),
-            28 => Some(Self::Call),
-            29 => Some(Self::TailCall),
-            30 => Some(Self::Return),
-            31 => Some(Self::ForLoop),
-            32 => Some(Self::ForPrep),
-            33 => Some(Self::TForLoop),
-            34 => Some(Self::SetList),
-            35 => Some(Self::Close),
-            36 => Some(Self::Closure),
-            37 => Some(Self::VarArg),
-            38 => Some(Self::GetGlobalSlot),
-            39 => Some(Self::SetGlobalSlot),
-            _ => None,
-        }
-    }
-
     /// Returns `true` if this opcode is a "test mode" instruction.
     ///
     /// Test mode opcodes use the A field as a boolean condition flag
@@ -295,158 +248,6 @@ impl OpCode {
             self,
             Self::Eq | Self::Lt | Self::Le | Self::Test | Self::TestSet
         )
-    }
-
-    /// Returns the opcode name matching PUC-Rio's `luaP_opnames`.
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Move => "MOVE",
-            Self::LoadK => "LOADK",
-            Self::LoadBool => "LOADBOOL",
-            Self::LoadNil => "LOADNIL",
-            Self::GetUpval => "GETUPVAL",
-            Self::GetGlobal => "GETGLOBAL",
-            Self::GetTable => "GETTABLE",
-            Self::SetGlobal => "SETGLOBAL",
-            Self::SetUpval => "SETUPVAL",
-            Self::SetTable => "SETTABLE",
-            Self::NewTable => "NEWTABLE",
-            Self::OpSelf => "SELF",
-            Self::Add => "ADD",
-            Self::Sub => "SUB",
-            Self::Mul => "MUL",
-            Self::Div => "DIV",
-            Self::Mod => "MOD",
-            Self::Pow => "POW",
-            Self::Unm => "UNM",
-            Self::Not => "NOT",
-            Self::Len => "LEN",
-            Self::Concat => "CONCAT",
-            Self::Jmp => "JMP",
-            Self::Eq => "EQ",
-            Self::Lt => "LT",
-            Self::Le => "LE",
-            Self::Test => "TEST",
-            Self::TestSet => "TESTSET",
-            Self::Call => "CALL",
-            Self::TailCall => "TAILCALL",
-            Self::Return => "RETURN",
-            Self::ForLoop => "FORLOOP",
-            Self::ForPrep => "FORPREP",
-            Self::TForLoop => "TFORLOOP",
-            Self::SetList => "SETLIST",
-            Self::Close => "CLOSE",
-            Self::Closure => "CLOSURE",
-            Self::VarArg => "VARARG",
-            Self::GetGlobalSlot => "GETGLOBAL_SLOT",
-            Self::SetGlobalSlot => "SETGLOBAL_SLOT",
-        }
-    }
-
-    /// Returns the instruction format for this opcode.
-    ///
-    /// Matches PUC-Rio's `getOpMode(m)` from `luaP_opmodes`.
-    #[must_use]
-    pub fn mode(self) -> OpMode {
-        match self {
-            Self::Jmp | Self::ForLoop | Self::ForPrep => OpMode::IAsBx,
-            Self::LoadK
-            | Self::GetGlobal
-            | Self::SetGlobal
-            | Self::Closure
-            | Self::GetGlobalSlot
-            | Self::SetGlobalSlot => OpMode::IABx,
-            _ => OpMode::IABC,
-        }
-    }
-
-    /// Returns the B-operand significance for this opcode.
-    ///
-    /// Matches PUC-Rio's `getBMode(m)` from `luaP_opmodes`.
-    #[must_use]
-    pub fn b_mode(self) -> OpArgMask {
-        match self {
-            // OpArgK: constant or register/constant
-            Self::LoadK
-            | Self::GetGlobal
-            | Self::SetGlobal
-            | Self::GetGlobalSlot
-            | Self::SetGlobalSlot
-            | Self::SetTable
-            | Self::Add
-            | Self::Sub
-            | Self::Mul
-            | Self::Div
-            | Self::Mod
-            | Self::Pow
-            | Self::Eq
-            | Self::Lt
-            | Self::Le => OpArgMask::K,
-            // OpArgR: register or jump offset
-            Self::Move
-            | Self::LoadNil
-            | Self::Unm
-            | Self::Not
-            | Self::Len
-            | Self::Concat
-            | Self::Jmp
-            | Self::Test
-            | Self::TestSet
-            | Self::ForLoop
-            | Self::ForPrep
-            | Self::GetTable
-            | Self::OpSelf => OpArgMask::R,
-            // OpArgU: used (arbitrary)
-            Self::LoadBool
-            | Self::GetUpval
-            | Self::SetUpval
-            | Self::NewTable
-            | Self::Call
-            | Self::TailCall
-            | Self::Return
-            | Self::SetList
-            | Self::Closure
-            | Self::VarArg => OpArgMask::U,
-            // OpArgN: not used
-            Self::TForLoop | Self::Close => OpArgMask::N,
-        }
-    }
-
-    /// Returns the C-operand significance for this opcode.
-    ///
-    /// Matches PUC-Rio's `getCMode(m)` from `luaP_opmodes`.
-    #[must_use]
-    pub fn c_mode(self) -> OpArgMask {
-        match self {
-            // OpArgK: constant or register/constant
-            Self::GetTable
-            | Self::OpSelf
-            | Self::SetTable
-            | Self::Add
-            | Self::Sub
-            | Self::Mul
-            | Self::Div
-            | Self::Mod
-            | Self::Pow
-            | Self::Eq
-            | Self::Lt
-            | Self::Le => OpArgMask::K,
-            // OpArgR: register or jump offset
-            Self::Concat => OpArgMask::R,
-            // OpArgU: used (arbitrary)
-            Self::LoadBool
-            | Self::NewTable
-            | Self::Call
-            | Self::TailCall
-            | Self::SetList
-            | Self::Test
-            | Self::TestSet
-            | Self::TForLoop
-            | Self::VarArg => OpArgMask::U,
-            // OpArgN: not used
-            _ => OpArgMask::N,
-        }
     }
 
     /// Returns whether the instruction sets register A (i.e. produces a value).
@@ -526,15 +327,7 @@ impl Instruction {
     /// Extracts the opcode field (bits 0-5).
     #[must_use]
     pub fn opcode(self) -> OpCode {
-        let op = (self.0 >> POS_OP) & MASK_OP;
-        if op < NUM_OPCODES {
-            #[allow(clippy::cast_possible_truncation, unsafe_code)]
-            unsafe {
-                OpCode::from_u8_unchecked(op as u8)
-            }
-        } else {
-            OpCode::Move
-        }
+        OpCode::from_u8(((self.0 >> POS_OP) & MASK_OP) as u8).unwrap_or(OpCode::Move)
     }
 
     /// Extracts the A field (bits 6-13).
@@ -624,8 +417,6 @@ impl fmt::Display for Instruction {
 mod tests {
     use super::*;
 
-    // -- OpCode tests --
-
     #[test]
     fn opcode_from_u8_valid() {
         assert_eq!(OpCode::from_u8(0), Some(OpCode::Move));
@@ -703,8 +494,6 @@ mod tests {
         assert_eq!(OpCode::SetGlobalSlot as u8, 39);
     }
 
-    // -- Instruction encoding tests --
-
     #[test]
     fn abc_round_trip() {
         let instr = Instruction::abc(OpCode::Add, 1, 2, 3);
@@ -769,8 +558,6 @@ mod tests {
         assert_eq!(instr.sbx(), -MAXARG_SBX);
     }
 
-    // -- Mutator tests --
-
     #[test]
     fn set_a() {
         let mut instr = Instruction::abc(OpCode::Move, 0, 1, 2);
@@ -826,8 +613,6 @@ mod tests {
         assert_eq!(instr.bx(), 77);
     }
 
-    // -- RK helper tests --
-
     #[test]
     fn rk_encoding() {
         assert!(!is_k(0));
@@ -851,8 +636,6 @@ mod tests {
         assert_eq!(index_k(rk), MAXINDEXRK);
     }
 
-    // -- Instruction Debug/Display --
-
     #[test]
     fn instruction_debug() {
         let instr = Instruction::abc(OpCode::Move, 1, 2, 0);
@@ -867,8 +650,6 @@ mod tests {
         let instr = Instruction::abc(OpCode::Add, 0, 0, 0);
         assert_eq!(format!("{instr}"), "ADD");
     }
-
-    // -- Constants --
 
     #[test]
     fn constants_match_vm_encoding() {
@@ -889,8 +670,6 @@ mod tests {
         assert_eq!(NUM_OPCODES, 40);
     }
 
-    // -- Raw encoding --
-
     #[test]
     fn from_raw_round_trip() {
         let original = Instruction::abc(OpCode::GetTable, 10, 20, 30);
@@ -901,8 +680,6 @@ mod tests {
         assert_eq!(decoded.b(), 20);
         assert_eq!(decoded.c(), 30);
     }
-
-    // -- All opcodes encode/decode --
 
     #[test]
     fn all_opcodes_round_trip() {
@@ -954,8 +731,6 @@ mod tests {
             assert_eq!(op as u8, i as u8, "enum value mismatch for {}", op.name());
         }
     }
-
-    // -- Opcode mode metadata --
 
     #[test]
     fn opcode_modes_match_puc_rio() {

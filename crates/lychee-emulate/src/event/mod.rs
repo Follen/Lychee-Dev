@@ -6,7 +6,6 @@ use std::collections::{BTreeSet, HashMap};
 mod known_events;
 mod profile;
 pub(crate) use profile::is_registerable_with_catalog;
-mod ptr_documented_events;
 pub use profile::{is_registerable_event, is_valid_event};
 pub mod valid_events;
 pub use valid_events::{
@@ -117,203 +116,44 @@ impl EventQueue {
     }
 }
 
-/// Script handlers that can be attached to widgets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScriptHandler {
-    OnPause,
-    OnTooltipAddMoney,
-    OnTooltipSetQuest,
-    PreClick,
-    PostClick,
+macro_rules! script_handlers {
+    ($($handler:ident),+ $(,)?) => {
+        /// Script handlers that can be attached to widgets.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum ScriptHandler { $($handler),+ }
 
-    OnEvent,
-    OnUpdate,
-    OnShow,
-    OnHide,
-    OnClick,
-    OnEnter,
-    OnLeave,
-    OnMouseDown,
-    OnMouseUp,
-    OnDragStart,
-    OnDragStop,
-    OnReceiveDrag,
-    OnMouseWheel,
-    OnSizeChanged,
-    OnLoad,
-    OnAttributeChanged,
-    OnTooltipCleared,
-    OnTooltipSetItem,
-    OnTooltipSetUnit,
-    OnTooltipSetSpell,
-    OnPostUpdate,
-    OnPostShow,
-    OnPostHide,
-    OnPostClick,
-    OnKeyDown,
-    OnKeyUp,
-    OnChar,
-    OnEnterPressed,
-    OnEscapePressed,
-    OnTabPressed,
-    OnSpacePressed,
-    OnEditFocusGained,
-    OnEditFocusLost,
-    OnTextChanged,
-    OnValueChanged,
-    OnMinMaxChanged,
-    // ScrollFrame
-    OnVerticalScroll,
-    OnHorizontalScroll,
-    OnScrollRangeChanged,
-    // ColorPickerFrame
-    OnColorSelect,
-    // FontString / EditBox hyperlinks
-    OnHyperlinkClick,
-    OnHyperlinkEnter,
-    OnHyperlinkLeave,
-    // Button extras
-    OnDoubleClick,
-    OnEnable,
-    OnDisable,
-    // EditBox extras
-    OnCursorChanged,
-    OnInputLanguageChanged,
-    // Animation handlers
-    OnAnimFinished,
-    OnAnimStarted,
-    OnFinished,
-    OnLoop,
-    OnPlay,
-    OnStop,
-    // Cooldown
-    OnCooldownDone,
-    // GamePad
-    OnGamePadButtonDown,
-    OnGamePadButtonUp,
-    OnGamePadStick,
-    // Model / PlayerModel
-    OnModelLoaded,
-    OnModelCleared,
-    OnDressModel,
-    // Tooltip extras
-    OnTooltipSetDefaultAnchor,
-    OnTooltipSetFramestack,
-    // Misc
-    OnArrowPressed,
-    OnButtonUpdate,
-    OnError,
-    OnExternalLink,
-    OnMovieFinished,
-    OnRequestNewSize,
-    OnTextSet,
-    OnUiMapChanged,
+        impl ScriptHandler {
+            pub fn from_str(name: &str) -> Option<Self> {
+                match name {
+                    $(stringify!($handler) => Some(Self::$handler),)+
+                    // Forever Lua accepts this spelling in addition to the XML name.
+                    "OnGamepadStick" => Some(Self::OnGamePadStick),
+                    _ => None,
+                }
+            }
+
+            pub fn as_str(&self) -> &'static str {
+                match self { $(Self::$handler => stringify!($handler)),+ }
+            }
+        }
+    };
 }
 
-impl ScriptHandler {
-    pub fn from_str(s: &str) -> Option<Self> {
-        SCRIPT_HANDLERS_BY_NAME
-            .iter()
-            .find_map(|(name, handler)| (*name == s).then_some(*handler))
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        SCRIPT_HANDLERS_BY_NAME
-            .iter()
-            .find_map(|(name, handler)| (*handler == *self).then_some(*name))
-            .expect("ScriptHandler must exist in SCRIPT_HANDLERS_BY_NAME")
-    }
+script_handlers! {
+    OnPause, OnTooltipAddMoney, OnTooltipSetQuest, PreClick, PostClick, OnEvent, OnUpdate,
+    OnShow, OnHide, OnClick, OnEnter, OnLeave, OnMouseDown, OnMouseUp, OnDragStart, OnDragStop,
+    OnReceiveDrag, OnMouseWheel, OnSizeChanged, OnLoad, OnAttributeChanged, OnTooltipCleared,
+    OnTooltipSetItem, OnTooltipSetUnit, OnTooltipSetSpell, OnPostUpdate, OnPostShow, OnPostHide,
+    OnPostClick, OnKeyDown, OnKeyUp, OnChar, OnEnterPressed, OnEscapePressed, OnTabPressed,
+    OnSpacePressed, OnEditFocusGained, OnEditFocusLost, OnTextChanged, OnValueChanged,
+    OnMinMaxChanged, OnVerticalScroll, OnHorizontalScroll, OnScrollRangeChanged, OnColorSelect,
+    OnHyperlinkClick, OnHyperlinkEnter, OnHyperlinkLeave, OnDoubleClick, OnEnable, OnDisable,
+    OnCursorChanged, OnInputLanguageChanged, OnAnimFinished, OnAnimStarted, OnFinished, OnLoop,
+    OnPlay, OnStop, OnCooldownDone, OnGamePadButtonDown, OnGamePadButtonUp, OnGamePadStick,
+    OnModelLoaded, OnModelCleared, OnDressModel, OnTooltipSetDefaultAnchor,
+    OnTooltipSetFramestack, OnArrowPressed, OnButtonUpdate, OnError, OnExternalLink,
+    OnMovieFinished, OnRequestNewSize, OnTextSet, OnUiMapChanged,
 }
-
-const SCRIPT_HANDLERS_BY_NAME: &[(&'static str, ScriptHandler)] = &[
-    ("OnPause", ScriptHandler::OnPause),
-    ("OnTooltipAddMoney", ScriptHandler::OnTooltipAddMoney),
-    ("OnTooltipSetQuest", ScriptHandler::OnTooltipSetQuest),
-    ("PreClick", ScriptHandler::PreClick),
-    ("PostClick", ScriptHandler::PostClick),
-    ("OnEvent", ScriptHandler::OnEvent),
-    ("OnUpdate", ScriptHandler::OnUpdate),
-    ("OnShow", ScriptHandler::OnShow),
-    ("OnHide", ScriptHandler::OnHide),
-    ("OnClick", ScriptHandler::OnClick),
-    ("OnEnter", ScriptHandler::OnEnter),
-    ("OnLeave", ScriptHandler::OnLeave),
-    ("OnMouseDown", ScriptHandler::OnMouseDown),
-    ("OnMouseUp", ScriptHandler::OnMouseUp),
-    ("OnDragStart", ScriptHandler::OnDragStart),
-    ("OnDragStop", ScriptHandler::OnDragStop),
-    ("OnReceiveDrag", ScriptHandler::OnReceiveDrag),
-    ("OnMouseWheel", ScriptHandler::OnMouseWheel),
-    ("OnSizeChanged", ScriptHandler::OnSizeChanged),
-    ("OnLoad", ScriptHandler::OnLoad),
-    ("OnAttributeChanged", ScriptHandler::OnAttributeChanged),
-    ("OnTooltipCleared", ScriptHandler::OnTooltipCleared),
-    ("OnTooltipSetItem", ScriptHandler::OnTooltipSetItem),
-    ("OnTooltipSetUnit", ScriptHandler::OnTooltipSetUnit),
-    ("OnTooltipSetSpell", ScriptHandler::OnTooltipSetSpell),
-    ("OnPostUpdate", ScriptHandler::OnPostUpdate),
-    ("OnPostShow", ScriptHandler::OnPostShow),
-    ("OnPostHide", ScriptHandler::OnPostHide),
-    ("OnPostClick", ScriptHandler::OnPostClick),
-    ("OnKeyDown", ScriptHandler::OnKeyDown),
-    ("OnKeyUp", ScriptHandler::OnKeyUp),
-    ("OnChar", ScriptHandler::OnChar),
-    ("OnEnterPressed", ScriptHandler::OnEnterPressed),
-    ("OnEscapePressed", ScriptHandler::OnEscapePressed),
-    ("OnTabPressed", ScriptHandler::OnTabPressed),
-    ("OnSpacePressed", ScriptHandler::OnSpacePressed),
-    ("OnEditFocusGained", ScriptHandler::OnEditFocusGained),
-    ("OnEditFocusLost", ScriptHandler::OnEditFocusLost),
-    ("OnTextChanged", ScriptHandler::OnTextChanged),
-    ("OnValueChanged", ScriptHandler::OnValueChanged),
-    ("OnMinMaxChanged", ScriptHandler::OnMinMaxChanged),
-    ("OnVerticalScroll", ScriptHandler::OnVerticalScroll),
-    ("OnHorizontalScroll", ScriptHandler::OnHorizontalScroll),
-    ("OnScrollRangeChanged", ScriptHandler::OnScrollRangeChanged),
-    ("OnColorSelect", ScriptHandler::OnColorSelect),
-    ("OnHyperlinkClick", ScriptHandler::OnHyperlinkClick),
-    ("OnHyperlinkEnter", ScriptHandler::OnHyperlinkEnter),
-    ("OnHyperlinkLeave", ScriptHandler::OnHyperlinkLeave),
-    ("OnDoubleClick", ScriptHandler::OnDoubleClick),
-    ("OnEnable", ScriptHandler::OnEnable),
-    ("OnDisable", ScriptHandler::OnDisable),
-    ("OnCursorChanged", ScriptHandler::OnCursorChanged),
-    (
-        "OnInputLanguageChanged",
-        ScriptHandler::OnInputLanguageChanged,
-    ),
-    ("OnAnimFinished", ScriptHandler::OnAnimFinished),
-    ("OnAnimStarted", ScriptHandler::OnAnimStarted),
-    ("OnFinished", ScriptHandler::OnFinished),
-    ("OnLoop", ScriptHandler::OnLoop),
-    ("OnPlay", ScriptHandler::OnPlay),
-    ("OnStop", ScriptHandler::OnStop),
-    ("OnCooldownDone", ScriptHandler::OnCooldownDone),
-    ("OnGamePadButtonDown", ScriptHandler::OnGamePadButtonDown),
-    ("OnGamePadButtonUp", ScriptHandler::OnGamePadButtonUp),
-    ("OnGamePadStick", ScriptHandler::OnGamePadStick),
-    // Forever Lua uses this spelling; XML uses the canonical spelling above.
-    ("OnGamepadStick", ScriptHandler::OnGamePadStick),
-    ("OnModelLoaded", ScriptHandler::OnModelLoaded),
-    ("OnModelCleared", ScriptHandler::OnModelCleared),
-    ("OnDressModel", ScriptHandler::OnDressModel),
-    (
-        "OnTooltipSetDefaultAnchor",
-        ScriptHandler::OnTooltipSetDefaultAnchor,
-    ),
-    (
-        "OnTooltipSetFramestack",
-        ScriptHandler::OnTooltipSetFramestack,
-    ),
-    ("OnArrowPressed", ScriptHandler::OnArrowPressed),
-    ("OnButtonUpdate", ScriptHandler::OnButtonUpdate),
-    ("OnError", ScriptHandler::OnError),
-    ("OnExternalLink", ScriptHandler::OnExternalLink),
-    ("OnMovieFinished", ScriptHandler::OnMovieFinished),
-    ("OnRequestNewSize", ScriptHandler::OnRequestNewSize),
-    ("OnTextSet", ScriptHandler::OnTextSet),
-    ("OnUiMapChanged", ScriptHandler::OnUiMapChanged),
-];
 
 /// Storage for script handlers (references to Lua functions).
 #[derive(Debug, Default)]

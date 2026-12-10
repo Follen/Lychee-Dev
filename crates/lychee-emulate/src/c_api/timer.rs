@@ -24,32 +24,34 @@ struct Timer {
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     function_containers::register(state)?;
     if sim(state)?.profile.source_family.is_mainline_family() {
-        super::register_namespace(
-            state,
-            "C_Timer",
-            &[("NewTimedSignalMap", timed_signal::new_timed_signal_map)],
-        )?;
+        c_ns!(state, "C_Timer", { "NewTimedSignalMap" => timed_signal::new_timed_signal_map })?;
     }
     let Val::Table(mt) = create_table(state) else {
         unreachable!()
     };
     registry_set(state, METATABLE, Val::Table(mt));
-    table_set_rust_fn_static(state, mt, "Cancel", cancel)?;
-    table_set_rust_fn_static(state, mt, "IsCancelled", is_cancelled)?;
+    table_set_rust_fn_static(
+        state,
+        mt,
+        "Cancel",
+        lua_action!(|state| timer(state, stack_val(state, 1))?.cancelled = true),
+    )?;
+    table_set_rust_fn_static(
+        state,
+        mt,
+        "IsCancelled",
+        lua_get!(|state| timer(state, stack_val(state, 1))?.cancelled),
+    )?;
     table_set_static(state, Val::Table(mt), "__index", Val::Table(mt));
     table_set_static(state, Val::Table(mt), "__metatable", Val::Bool(false));
-    super::register_namespace(
-        state,
-        "C_Timer",
-        &[
-            ("After", |s| schedule(s, true, Some(1))),
-            ("NewTimer", |s| schedule(s, false, Some(1))),
-            ("NewTicker", |s| {
-                let count = Option::<u32>::from_stack(s, 3)?;
-                schedule(s, false, count)
-            }),
-        ],
-    )
+    c_ns!(state, "C_Timer", {
+        "After" => |s| schedule(s, true, Some(1)),
+        "NewTimer" => |s| schedule(s, false, Some(1)),
+        "NewTicker" => |s| {
+            let count = Option::<u32>::from_stack(s, 3)?;
+            schedule(s, false, count)
+        },
+    })
 }
 fn schedule(state: &mut LuaState, after: bool, remaining: Option<u32>) -> LuaResult<u32> {
     let delay = f64::from_stack(state, 1)?;
@@ -136,14 +138,6 @@ fn timer(state: &mut LuaState, handle: Val) -> LuaResult<&mut Timer> {
         .get_mut(id)
         .and_then(|v| v.downcast_mut())
         .ok_or_else(|| runtime_error("expected timer"))
-}
-fn cancel(state: &mut LuaState) -> LuaResult<u32> {
-    timer(state, stack_val(state, 1))?.cancelled = true;
-    Ok(0)
-}
-fn is_cancelled(state: &mut LuaState) -> LuaResult<u32> {
-    let cancelled = timer(state, stack_val(state, 1))?.cancelled;
-    cancelled.into_stack(state)
 }
 pub(crate) fn advance(state: &mut LuaState) -> LuaResult<()> {
     timed_signal::advance(state)?;

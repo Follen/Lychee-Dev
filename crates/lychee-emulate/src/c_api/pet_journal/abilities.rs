@@ -9,16 +9,10 @@ pub(super) fn catalog(sim: &SimState) -> Option<Arc<PetAbilityCatalog>> {
         _ => None,
     }
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        state,
-        "C_PetJournal",
-        &[
-            ("GetPetAbilityList", get_ability_list),
-            ("GetPetAbilityListTable", get_ability_list_table),
-            ("GetPetAbilityInfo", get_ability_info),
-        ],
-    )
+c_ns_fns! { install, "C_PetJournal";
+    "GetPetAbilityList" => get_ability_list,
+    "GetPetAbilityListTable" => get_ability_list_table,
+    "GetPetAbilityInfo" => get_ability_info,
 }
 fn get_ability_list(state: &mut LuaState) -> LuaResult<u32> {
     let catalog = catalog(&*borrow_state(state)?);
@@ -76,8 +70,10 @@ fn get_ability_list_table(state: &mut LuaState) -> LuaResult<u32> {
     for (index, &(ability_id, level)) in abilities.iter().enumerate() {
         let row = create_table(state);
         state.push(row);
-        table_set(state, row, "abilityID", Val::Num(f64::from(ability_id)));
-        table_set(state, row, "level", Val::Num(f64::from(level)));
+        lua_fields!(state, row, {
+            "abilityID" => Val::Num(f64::from(ability_id)),
+            "level" => Val::Num(f64::from(level)),
+        });
         set_table_array(state, result, index as i64 + 1, row);
         state.pop();
     }
@@ -87,12 +83,12 @@ fn get_ability_list_table(state: &mut LuaState) -> LuaResult<u32> {
 fn get_ability_info(state: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(state, 1)?;
     let catalog = catalog(&*borrow_state(state)?);
-    let Some(ability) = catalog.as_ref().and_then(|c| c.abilities.get(&id)) else {
-        return Ok(0);
-    };
+    let ability = some_or_return!(catalog.as_ref().and_then(|c| c.abilities.get(&id)), Ok(0));
     let name = create_string(state, &ability.name);
-    state.push(name);
-    state.push(Val::Num(f64::from(ability.icon)));
-    state.push(Val::Num(f64::from(ability.pet_type)));
-    Ok(3)
+    lua_values!(
+        state,
+        name,
+        Val::Num(f64::from(ability.icon)),
+        Val::Num(f64::from(ability.pet_type))
+    )
 }

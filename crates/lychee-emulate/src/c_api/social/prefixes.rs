@@ -40,16 +40,12 @@ impl AddonMessagePrefixes {
 }
 
 pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        state,
-        "C_ChatInfo",
-        &[
-            ("RegisterAddonMessagePrefix", register_prefix),
-            ("SendAddonMessage", send_message),
-            ("IsAddonMessagePrefixRegistered", is_prefix_registered),
-            ("GetRegisteredAddonMessagePrefixes", get_registered_prefixes),
-        ],
-    )
+    c_ns!(state, "C_ChatInfo", {
+        "RegisterAddonMessagePrefix" => register_prefix,
+        "SendAddonMessage" => send_message,
+        "IsAddonMessagePrefixRegistered" => is_prefix_registered,
+        "GetRegisteredAddonMessagePrefixes" => get_registered_prefixes,
+    })
 }
 
 fn read_prefix(state: &LuaState) -> LuaResult<Vec<u8>> {
@@ -76,8 +72,7 @@ fn register_prefix(state: &mut LuaState) -> LuaResult<u32> {
     let result = borrow_state_mut(state)?
         .addon_message_prefixes
         .register(prefix);
-    state.push(Val::Num(f64::from(result)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(result)))
 }
 
 fn is_prefix_registered(state: &mut LuaState) -> LuaResult<u32> {
@@ -86,8 +81,7 @@ fn is_prefix_registered(state: &mut LuaState) -> LuaResult<u32> {
         .addon_message_prefixes
         .prefixes
         .contains(&prefix);
-    state.push(Val::Bool(registered));
-    Ok(1)
+    lua_values!(state, Val::Bool(registered))
 }
 
 fn get_registered_prefixes(state: &mut LuaState) -> LuaResult<u32> {
@@ -128,6 +122,5 @@ fn send_message(state: &mut LuaState) -> LuaResult<u32> {
             &[args[0], args[1], args[2], sender],
         )?;
     }
-    state.push(Val::Num(0.));
-    Ok(1)
+    lua_values!(state, Val::Num(0.))
 }

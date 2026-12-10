@@ -9,17 +9,21 @@ use super::types_support::{
 };
 
 /// Layers container (for textures and font strings).
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct LayersXml {
     #[serde(rename = "Layer", default)]
     pub layers: Vec<LayerXml>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct LayerXml {
-    #[serde(rename = "@level")]
+    #[serde(rename = "@level", skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
-    #[serde(rename = "@textureSubLevel", default)]
+    #[serde(
+        rename = "@textureSubLevel",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub texture_sub_level: Option<i32>,
     #[serde(rename = "$value", default)]
     pub elements: Vec<LayerElement>,
@@ -48,7 +52,7 @@ impl LayerXml {
 }
 
 /// Elements that can appear inside a Layer.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub enum LayerElement {
     Texture(TextureXml),
@@ -58,71 +62,75 @@ pub enum LayerElement {
     MaskTexture(TextureXml),
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct TextureXml {
-    #[serde(rename = "@name")]
+    #[serde(rename = "@name", skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(rename = "@inherits")]
+    #[serde(rename = "@inherits", skip_serializing_if = "Option::is_none")]
     pub inherits: Option<String>,
-    #[serde(rename = "@parentKey", alias = "@parentkey")]
+    #[serde(
+        rename = "@parentKey",
+        alias = "@parentkey",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub parent_key: Option<String>,
-    #[serde(rename = "@file")]
+    #[serde(rename = "@file", skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    #[serde(rename = "@atlas")]
+    #[serde(rename = "@atlas", skip_serializing_if = "Option::is_none")]
     pub atlas: Option<String>,
-    #[serde(rename = "@useAtlasSize")]
+    #[serde(rename = "@useAtlasSize", skip_serializing_if = "Option::is_none")]
     pub use_atlas_size: Option<bool>,
-    #[serde(rename = "@virtual")]
+    #[serde(rename = "@virtual", skip_serializing_if = "Option::is_none")]
     pub is_virtual: Option<bool>,
-    #[serde(rename = "@mixin")]
+    #[serde(rename = "@mixin", skip_serializing_if = "Option::is_none")]
     pub mixin: Option<String>,
-    #[serde(rename = "@texelSnappingBias")]
+    #[serde(rename = "@texelSnappingBias", skip_serializing_if = "Option::is_none")]
     pub texel_snapping_bias: Option<String>,
-    #[serde(rename = "@snapToPixelGrid")]
+    #[serde(rename = "@snapToPixelGrid", skip_serializing_if = "Option::is_none")]
     pub snap_to_pixel_grid: Option<String>,
-    #[serde(rename = "@horizTile")]
+    #[serde(rename = "@horizTile", skip_serializing_if = "Option::is_none")]
     pub horiz_tile: Option<bool>,
-    #[serde(rename = "@vertTile")]
+    #[serde(rename = "@vertTile", skip_serializing_if = "Option::is_none")]
     pub vert_tile: Option<bool>,
-    #[serde(rename = "@hWrapMode")]
+    #[serde(rename = "@hWrapMode", skip_serializing_if = "Option::is_none")]
     pub h_wrap_mode: Option<String>,
-    #[serde(rename = "@vWrapMode")]
+    #[serde(rename = "@vWrapMode", skip_serializing_if = "Option::is_none")]
     pub v_wrap_mode: Option<String>,
-    #[serde(rename = "@thickness")]
+    #[serde(rename = "@thickness", skip_serializing_if = "Option::is_none")]
     pub thickness: Option<f32>,
-    #[serde(rename = "@hidden")]
+    #[serde(rename = "@hidden", skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
-    #[serde(rename = "@alpha")]
+    #[serde(rename = "@alpha", skip_serializing_if = "Option::is_none")]
     pub alpha: Option<f32>,
-    #[serde(rename = "@scale")]
+    #[serde(rename = "@scale", skip_serializing_if = "Option::is_none")]
     pub scale: Option<f32>,
-    #[serde(rename = "@alphaMode")]
+    #[serde(rename = "@alphaMode", skip_serializing_if = "Option::is_none")]
     pub alpha_mode: Option<String>,
-    #[serde(rename = "@blendMode")]
+    #[serde(rename = "@blendMode", skip_serializing_if = "Option::is_none")]
     pub blend_mode: Option<String>,
-    #[serde(rename = "@setAllPoints")]
+    #[serde(rename = "@setAllPoints", skip_serializing_if = "Option::is_none")]
     pub set_all_points: Option<bool>,
-    #[serde(rename = "@parentArray")]
+    #[serde(rename = "@parentArray", skip_serializing_if = "Option::is_none")]
     pub parent_array: Option<String>,
-    #[serde(rename = "Size")]
+    #[serde(rename = "Size", skip_serializing_if = "Option::is_none")]
     pub size: Option<SizeXml>,
-    #[serde(rename = "Anchors")]
+    #[serde(rename = "Anchors", skip_serializing_if = "Option::is_none")]
     pub anchors: Option<AnchorsXml>,
-    #[serde(rename = "Color")]
+    #[serde(rename = "Color", skip_serializing_if = "Option::is_none")]
     pub color: Option<ColorXml>,
-    #[serde(rename = "Gradient")]
+    #[serde(rename = "Gradient", skip_serializing_if = "Option::is_none")]
     pub gradient: Option<crate::xml::GradientXml>,
-    #[serde(rename = "Animations")]
+    #[serde(rename = "Animations", skip_serializing_if = "Option::is_none")]
     pub animations: Option<AnimationsXml>,
-    #[serde(rename = "Scripts")]
+    #[serde(rename = "Scripts", skip_serializing_if = "Option::is_none")]
     pub scripts: Option<ScriptsXml>,
-    #[serde(rename = "KeyValues")]
+    #[serde(rename = "KeyValues", skip_serializing_if = "Option::is_none")]
     pub key_values: Option<KeyValuesXml>,
     /// Texture coordinates (left, right, top, bottom) for UV mapping.
-    #[serde(rename = "TexCoords")]
+    #[serde(rename = "TexCoords", skip_serializing_if = "Option::is_none")]
     pub tex_coords: Option<TexCoordsXml>,
     /// MaskedTextures — declares which sibling textures this mask applies to.
-    #[serde(rename = "MaskedTextures")]
+    #[serde(rename = "MaskedTextures", skip_serializing_if = "Option::is_none")]
     pub masked_textures: Option<MaskedTexturesXml>,
 }
 
@@ -150,38 +158,38 @@ impl TextureXml {
 }
 
 /// TexCoords element with left/right/top/bottom UV coordinates.
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct TexCoordsXml {
-    #[serde(rename = "@left")]
+    #[serde(rename = "@left", skip_serializing_if = "Option::is_none")]
     pub left: Option<f32>,
-    #[serde(rename = "@right")]
+    #[serde(rename = "@right", skip_serializing_if = "Option::is_none")]
     pub right: Option<f32>,
-    #[serde(rename = "@top")]
+    #[serde(rename = "@top", skip_serializing_if = "Option::is_none")]
     pub top: Option<f32>,
-    #[serde(rename = "@bottom")]
+    #[serde(rename = "@bottom", skip_serializing_if = "Option::is_none")]
     pub bottom: Option<f32>,
-    #[serde(rename = "Rect")]
+    #[serde(rename = "Rect", skip_serializing_if = "Option::is_none")]
     pub rect: Option<TexCoordsRectXml>,
 }
 
 /// Rect child for TexCoords — corner-based UV coordinates.
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct TexCoordsRectXml {
-    #[serde(rename = "@ULx")]
+    #[serde(rename = "@ULx", skip_serializing_if = "Option::is_none")]
     pub ul_x: Option<f32>,
-    #[serde(rename = "@ULy")]
+    #[serde(rename = "@ULy", skip_serializing_if = "Option::is_none")]
     pub ul_y: Option<f32>,
-    #[serde(rename = "@LLx")]
+    #[serde(rename = "@LLx", skip_serializing_if = "Option::is_none")]
     pub ll_x: Option<f32>,
-    #[serde(rename = "@LLy")]
+    #[serde(rename = "@LLy", skip_serializing_if = "Option::is_none")]
     pub ll_y: Option<f32>,
-    #[serde(rename = "@URx")]
+    #[serde(rename = "@URx", skip_serializing_if = "Option::is_none")]
     pub ur_x: Option<f32>,
-    #[serde(rename = "@URy")]
+    #[serde(rename = "@URy", skip_serializing_if = "Option::is_none")]
     pub ur_y: Option<f32>,
-    #[serde(rename = "@LRx")]
+    #[serde(rename = "@LRx", skip_serializing_if = "Option::is_none")]
     pub lr_x: Option<f32>,
-    #[serde(rename = "@LRy")]
+    #[serde(rename = "@LRy", skip_serializing_if = "Option::is_none")]
     pub lr_y: Option<f32>,
 }
 
@@ -189,6 +197,24 @@ pub struct TexCoordsRectXml {
 #[derive(Debug, Default, Clone)]
 pub struct MaskedTexturesXml {
     pub entries: Vec<MaskedTextureEntryXml>,
+}
+
+impl serde::Serialize for MaskedTexturesXml {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        enum Node<'a> {
+            MaskedTexture(&'a MaskedTextureEntryXml),
+        }
+        #[derive(serde::Serialize)]
+        struct Nodes<'a> {
+            #[serde(rename = "$value")]
+            nodes: Vec<Node<'a>>,
+        }
+        Nodes {
+            nodes: self.entries.iter().map(Node::MaskedTexture).collect(),
+        }
+        .serialize(serializer)
+    }
 }
 
 impl<'de> Deserialize<'de> for MaskedTexturesXml {
@@ -219,7 +245,7 @@ impl<'de> Deserialize<'de> for MaskedTexturesXml {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 enum MaskedTextureNodeXml {
     #[serde(rename = "MaskedTexture")]
     MaskedTexture(MaskedTextureEntryXml),
@@ -228,69 +254,73 @@ enum MaskedTextureNodeXml {
 }
 
 /// A single MaskedTexture entry referencing a sibling texture by childKey.
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct MaskedTextureEntryXml {
-    #[serde(rename = "@childKey")]
+    #[serde(rename = "@childKey", skip_serializing_if = "Option::is_none")]
     pub child_key: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct FontStringXml {
-    #[serde(rename = "@spacing")]
+    #[serde(rename = "@spacing", skip_serializing_if = "Option::is_none")]
     pub spacing: Option<f32>,
-    #[serde(rename = "@name")]
+    #[serde(rename = "@name", skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(rename = "@parentKey", alias = "@parentkey")]
+    #[serde(
+        rename = "@parentKey",
+        alias = "@parentkey",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub parent_key: Option<String>,
-    #[serde(rename = "@inherits")]
+    #[serde(rename = "@inherits", skip_serializing_if = "Option::is_none")]
     pub inherits: Option<String>,
-    #[serde(rename = "@font")]
+    #[serde(rename = "@font", skip_serializing_if = "Option::is_none")]
     pub font: Option<String>,
-    #[serde(rename = "@mixin")]
+    #[serde(rename = "@mixin", skip_serializing_if = "Option::is_none")]
     pub mixin: Option<String>,
-    #[serde(rename = "@virtual")]
+    #[serde(rename = "@virtual", skip_serializing_if = "Option::is_none")]
     pub is_virtual: Option<bool>,
-    #[serde(rename = "@hidden")]
+    #[serde(rename = "@hidden", skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
-    #[serde(rename = "@alpha")]
+    #[serde(rename = "@alpha", skip_serializing_if = "Option::is_none")]
     pub alpha: Option<f32>,
-    #[serde(rename = "@text")]
+    #[serde(rename = "@text", skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    #[serde(rename = "@justifyH")]
+    #[serde(rename = "@justifyH", skip_serializing_if = "Option::is_none")]
     pub justify_h: Option<String>,
-    #[serde(rename = "@justifyV")]
+    #[serde(rename = "@justifyV", skip_serializing_if = "Option::is_none")]
     pub justify_v: Option<String>,
     #[serde(rename = "Size", default)]
     pub size: Vec<SizeXml>,
-    #[serde(rename = "Anchors")]
+    #[serde(rename = "Anchors", skip_serializing_if = "Option::is_none")]
     pub anchors: Option<AnchorsXml>,
-    #[serde(rename = "Color")]
+    #[serde(rename = "Color", skip_serializing_if = "Option::is_none")]
     pub color: Option<ColorXml>,
-    #[serde(rename = "Shadow")]
+    #[serde(rename = "Shadow", skip_serializing_if = "Option::is_none")]
     pub shadow: Option<ShadowXml>,
-    #[serde(rename = "Scripts")]
+    #[serde(rename = "Scripts", skip_serializing_if = "Option::is_none")]
     pub scripts: Option<ScriptsXml>,
-    #[serde(rename = "KeyValues")]
+    #[serde(rename = "KeyValues", skip_serializing_if = "Option::is_none")]
     pub key_values: Option<KeyValuesXml>,
-    #[serde(rename = "@setAllPoints")]
+    #[serde(rename = "@setAllPoints", skip_serializing_if = "Option::is_none")]
     pub set_all_points: Option<bool>,
-    #[serde(rename = "@parentArray")]
+    #[serde(rename = "@parentArray", skip_serializing_if = "Option::is_none")]
     pub parent_array: Option<String>,
-    #[serde(rename = "@wordwrap")]
+    #[serde(rename = "@wordwrap", skip_serializing_if = "Option::is_none")]
     pub word_wrap: Option<bool>,
-    #[serde(rename = "@maxLines")]
+    #[serde(rename = "@maxLines", skip_serializing_if = "Option::is_none")]
     pub max_lines: Option<u32>,
-    #[serde(rename = "@smoothScaling")]
+    #[serde(rename = "@smoothScaling", skip_serializing_if = "Option::is_none")]
     pub smooth_scaling: Option<bool>,
-    #[serde(rename = "FontHeight")]
+    #[serde(rename = "FontHeight", skip_serializing_if = "Option::is_none")]
     pub font_height: Option<FontHeightXml>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct FontHeightXml {
-    #[serde(rename = "@val")]
+    #[serde(rename = "@val", skip_serializing_if = "Option::is_none")]
     pub val: Option<f32>,
-    #[serde(rename = "AbsValue")]
+    #[serde(rename = "AbsValue", skip_serializing_if = "Option::is_none")]
     pub abs_value: Option<AbsValueXml>,
 }
 
@@ -300,29 +330,29 @@ impl FontHeightXml {
     }
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct AbsValueXml {
-    #[serde(rename = "@val")]
+    #[serde(rename = "@val", skip_serializing_if = "Option::is_none")]
     pub val: Option<f32>,
 }
 
 /// Shadow element for FontStrings - contains offset and color.
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone, Default)]
 pub struct ShadowXml {
-    #[serde(rename = "Offset")]
+    #[serde(rename = "Offset", skip_serializing_if = "Option::is_none")]
     pub offset: Option<ShadowOffsetXml>,
-    #[serde(rename = "Color")]
+    #[serde(rename = "Color", skip_serializing_if = "Option::is_none")]
     pub color: Option<ColorXml>,
 }
 
 /// Shadow offset - can have direct x/y attributes or nested AbsDimension.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct ShadowOffsetXml {
-    #[serde(rename = "@x")]
+    #[serde(rename = "@x", skip_serializing_if = "Option::is_none")]
     pub x: Option<f32>,
-    #[serde(rename = "@y")]
+    #[serde(rename = "@y", skip_serializing_if = "Option::is_none")]
     pub y: Option<f32>,
-    #[serde(rename = "AbsDimension")]
+    #[serde(rename = "AbsDimension", skip_serializing_if = "Option::is_none")]
     pub abs_dimension: Option<AbsDimensionXml>,
 }
 
@@ -343,14 +373,14 @@ impl ShadowOffsetXml {
 }
 
 /// Child frames container - can contain any frame-like element.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct FramesXml {
     #[serde(rename = "$value", default)]
     pub elements: Vec<FrameElement>,
 }
 
 /// Frame-like elements that can appear inside a <Frames> container.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub enum FrameElement {
     Frame(FrameXml),
@@ -583,37 +613,41 @@ mod tests {
 }
 
 /// Script include (file attribute is optional for inline scripts).
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct ScriptXml {
-    #[serde(rename = "@file")]
+    #[serde(rename = "@file", skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    #[serde(rename = "$text")]
+    #[serde(rename = "$text", skip_serializing_if = "Option::is_none")]
     pub inline: Option<String>,
 }
 
 /// XML include.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct IncludeXml {
     #[serde(rename = "@file")]
     pub file: String,
 }
 
 /// Actors container for ModelScene.
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct ActorsXml {
     #[serde(rename = "Actor", default)]
     pub actors: Vec<ActorXml>,
 }
 
 /// Actor definition for ModelScene.
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct ActorXml {
-    #[serde(rename = "@name")]
+    #[serde(rename = "@name", skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(rename = "@parentKey", alias = "@parentkey")]
+    #[serde(
+        rename = "@parentKey",
+        alias = "@parentkey",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub parent_key: Option<String>,
-    #[serde(rename = "@mixin")]
+    #[serde(rename = "@mixin", skip_serializing_if = "Option::is_none")]
     pub mixin: Option<String>,
-    #[serde(rename = "@virtual")]
+    #[serde(rename = "@virtual", skip_serializing_if = "Option::is_none")]
     pub is_virtual: Option<bool>,
 }

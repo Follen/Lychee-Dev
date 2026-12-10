@@ -48,25 +48,12 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         drop(h);
         n.into_stack(s)
     })?;
-    lua.register_function("GetRaidDifficultyID", |s| {
-        let n = sim(s)?.gameplay.selected_raid_difficulty.unwrap_or(14);
-        n.into_stack(s)
-    })?;
-    lua.register_function("GetLegacyRaidDifficultyID", |s| {
-        let n = sim(s)?
-            .gameplay
-            .selected_legacy_raid_difficulty
-            .unwrap_or(3);
-        n.into_stack(s)
-    })?;
-    lua.register_function("IsInJailersTower", |s| {
-        let v = sim(s)?.gameplay.in_jailers_tower;
-        v.into_stack(s)
-    })?;
-    lua.register_function("IsAccountSecured", |s| {
-        let v = sim(s)?.gameplay.account.secured;
-        v.into_stack(s)
-    })?;
+    globals_table! { lua;
+        GetRaidDifficultyID => sim_global_get!(|host| host.gameplay.selected_raid_difficulty.unwrap_or(14)),
+        GetLegacyRaidDifficultyID => sim_global_get!(|host| host.gameplay.selected_legacy_raid_difficulty.unwrap_or(3)),
+        IsInJailersTower => sim_global_get!(|host| host.gameplay.in_jailers_tower),
+        IsAccountSecured => sim_global_get!(|host| host.gameplay.account.secured),
+    }?;
     lua.register_function("GetInstanceInfo", |s| {
         let host = sim(s)?;
         let instance = host.gameplay.instance.clone().unwrap_or_else(|| Instance {
@@ -97,14 +84,14 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         let kind = sim(s)?.gameplay.instance.as_ref().map(|i| i.kind.clone());
         (kind.is_some(), kind.unwrap_or_else(|| "none".into())).into_stack(s)
     })?;
-    lua.register_function("IsInLFGDungeon", |s| {
-        let lfg = sim(s)?
+    lua.register_function(
+        "IsInLFGDungeon",
+        sim_global_get!(|host| host
             .gameplay
             .instance
             .as_ref()
-            .is_some_and(|i| i.lfg_dungeon.is_some());
-        lfg.into_stack(s)
-    })?;
+            .is_some_and(|i| i.lfg_dungeon.is_some())),
+    )?;
     lua.register_function("IsActiveBattlefieldArena", |s| {
         let host = sim(s)?;
         let i = host.gameplay.instance.as_ref();

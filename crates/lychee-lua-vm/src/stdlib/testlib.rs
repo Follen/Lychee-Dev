@@ -1,37 +1,7 @@
-//! Test library: internal VM introspection for the PUC-Rio test suite.
-//!
-//! Registers a global `T` table with functions that expose internal
-//! data structures. This is the Rust equivalent of PUC-Rio's `ltests.c`.
-//!
-//! Functions provided:
-//! - `T.querytab(t [,i])` - inspect table array/hash internals
-//! - `T.hash(key [,table])` - string hash or main position
-//! - `T.int2fb(n)` - float-byte encoding (luaO_int2fb / luaO_fb2int)
-//! - `T.log2(n)` - integer log2 (luaO_log2)
-//! - `T.listcode(f)` - disassemble function bytecode
-//! - `T.setyhook(thread, mask, count)` - set yield-on-hook
-//! - `T.resume(thread)` - resume coroutine (no args)
-//! - `T.d2s(number)` - f64 to 8-byte native-endian string
-//! - `T.s2d(string)` - 8-byte native-endian string to f64
-//! - `T.testC(prog, ...)` - C API mini-interpreter
-//! - `T.newuserdata(size)` - create userdata with given byte size
-//! - `T.udataval(ud)` - return unique integer ID for userdata
-//! - `T.pushuserdata(id)` - find/create userdata by its ID
-//! - `T.ref(obj)` - store obj in registry, return integer key
-//! - `T.unref(key)` - remove registry entry
-//! - `T.getref(key)` - get value from registry by key
-//! - `T.upvalue(f, n [, val])` - get/set upvalue n of closure f
-//! - `T.checkmemory()` - no-op (GC consistency check stub)
-//! - `T.gsub(s, p, r)` - simple string substitution
-//! - `T.doonnewstack(code)` - run code in a new coroutine
-//! - `T.newstate()` - create independent Lua state
-//! - `T.closestate(L)` - close a state created by newstate
-//! - `T.doremote(L, code)` - execute code string in remote state
-//! - `T.loadlib(L)` - load standard libraries into remote state
-//! - `T.totalmem([limit])` - get/set memory limit
+//! Lua 5.1 test library. The opt-in `T` global exposes VM internals and the testC stack interpreter.
 
 use crate::compiler::codegen::int2fb;
-use crate::error::{LuaError, LuaResult, RuntimeError};
+use crate::error::{LuaError, LuaResult};
 use crate::table_security::{BOOLEAN_TEST, checked_truthiness};
 use crate::vm::closure::{Closure, RustClosure};
 use crate::vm::execute::fb2int;
@@ -44,21 +14,13 @@ use crate::vm::value::{Userdata, Val};
 use super::coroutine;
 use super::{arg_error, type_error};
 
-// =========================================================================
 // Helper: create a runtime error without proto/pc context
-// =========================================================================
 
 fn rt_error(msg: &str) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: msg.into(),
-        level: 0,
-        traceback: vec![],
-    })
+    crate::runtime_error(msg)
 }
 
-// =========================================================================
 // T.testC mini-interpreter
-// =========================================================================
 
 /// Implements `T.testC(prog, ...)` — a string-based mini-interpreter that
 /// simulates C API operations on the Lua stack.
@@ -369,6 +331,20 @@ fn next_index(tokens: &mut &[&str], state: &mut LuaState) -> SpecialIndex {
     }
 }
 
+fn push_test_chunk(state: &mut LuaState, bytes: &[u8], name: &str) {
+    let value = match crate::compile_or_undump(bytes, name) {
+        Ok(proto) => Val::Function(crate::loaded_function(state, proto)),
+        Err(error) => {
+            let bytes = match error {
+                LuaError::Syntax(syntax) => syntax.to_lua_bytes(),
+                _ => error.to_string().into_bytes(),
+            };
+            Val::Str(state.gc.intern_string(&bytes))
+        }
+    };
+    state.push(value);
+}
+
 /// Execute the testC program commands.
 ///
 /// Uses PUC-Rio's delimiter-based token parsing: the program string is split
@@ -394,28 +370,23 @@ fn run_testc_program(
             // --- Stack push operations ---
             "pushnum" => {
                 let n = next_num(&mut tokens, state);
-                state.ensure_stack(state.top + 1);
                 state.push(Val::Num(f64::from(n)));
             }
             "pushbool" => {
                 let b = next_num(&mut tokens, state);
-                state.ensure_stack(state.top + 1);
                 state.push(Val::Bool(b != 0));
             }
             "pushnil" => {
-                state.ensure_stack(state.top + 1);
                 state.push(Val::Nil);
             }
             "pushstring" => {
                 let s = next_name(&mut tokens);
                 let sr = state.gc.intern_string(s.as_bytes());
-                state.ensure_stack(state.top + 1);
                 state.push(Val::Str(sr));
             }
             "pushvalue" => {
                 let si = next_index(&mut tokens, state);
                 let val = get_special(state, tc_base, &si, caller_closure_ref);
-                state.ensure_stack(state.top + 1);
                 state.push(val);
             }
             "pushcclosure" => {
@@ -462,7 +433,6 @@ fn run_testc_program(
             // --- Stack manipulation ---
             "gettop" => {
                 let n = state.top.saturating_sub(tc_base);
-                state.ensure_stack(state.top + 1);
                 state.push(Val::Num(n as f64));
             }
             "settop" => {
@@ -538,88 +508,33 @@ fn run_testc_program(
             }
 
             // --- Type checks (use getindex like PUC-Rio) ---
-            "isnumber" => {
-                let si = next_index(&mut tokens, state);
-                let val = get_special(state, tc_base, &si, caller_closure_ref);
-                let is = match val {
-                    Val::Num(_) => true,
-                    Val::Str(r) => {
-                        if let Some(s) = state.gc.string_arena.get(r) {
-                            let text = String::from_utf8_lossy(s.data());
-                            text.trim().parse::<f64>().is_ok()
-                        } else {
-                            false
-                        }
+            "isnumber" | "isstring" | "isfunction" | "iscfunction" | "istable" | "isuserdata"
+            | "isudataval" | "isnil" | "isnull" => {
+                let index = next_index(&mut tokens, state);
+                let value = get_special(state, tc_base, &index, caller_closure_ref);
+                let is = match cmd {
+                    "isnumber" => match value {
+                        Val::Num(_) => true,
+                        Val::Str(r) => state.gc.string_arena.get(r).is_some_and(|s| {
+                            String::from_utf8_lossy(s.data())
+                                .trim()
+                                .parse::<f64>()
+                                .is_ok()
+                        }),
+                        _ => false,
+                    },
+                    "isstring" => matches!(value, Val::Str(_) | Val::Num(_)),
+                    "isfunction" => matches!(value, Val::Function(_)),
+                    "iscfunction" => {
+                        matches!(value, Val::Function(r) if matches!(state.gc.closures.get(r), Some(Closure::Rust(_))))
                     }
-                    _ => false,
+                    "istable" => matches!(value, Val::Table(_)),
+                    "isuserdata" => matches!(value, Val::Userdata(_) | Val::LightUserdata(_)),
+                    "isudataval" => matches!(value, Val::LightUserdata(_)),
+                    "isnil" => value.is_nil() && is_valid_index(state, tc_base, &index),
+                    _ => !is_valid_index(state, tc_base, &index),
                 };
-                state.push(Val::Num(if is { 1.0 } else { 0.0 }));
-            }
-            "isstring" => {
-                let si = next_index(&mut tokens, state);
-                let val = get_special(state, tc_base, &si, caller_closure_ref);
-                let is = matches!(val, Val::Str(_) | Val::Num(_));
-                state.push(Val::Num(if is { 1.0 } else { 0.0 }));
-            }
-            "isfunction" => {
-                let si = next_index(&mut tokens, state);
-                let val = get_special(state, tc_base, &si, caller_closure_ref);
-                let is = matches!(val, Val::Function(_));
-                state.push(Val::Num(if is { 1.0 } else { 0.0 }));
-            }
-            "iscfunction" => {
-                let si = next_index(&mut tokens, state);
-                let val = get_special(state, tc_base, &si, caller_closure_ref);
-                let is = if let Val::Function(r) = val {
-                    matches!(state.gc.closures.get(r), Some(Closure::Rust(_)))
-                } else {
-                    false
-                };
-                state.push(Val::Num(if is { 1.0 } else { 0.0 }));
-            }
-            "istable" => {
-                let si = next_index(&mut tokens, state);
-                let val = get_special(state, tc_base, &si, caller_closure_ref);
-                let is = matches!(val, Val::Table(_));
-                state.push(Val::Num(if is { 1.0 } else { 0.0 }));
-            }
-            "isuserdata" => {
-                let si = next_index(&mut tokens, state);
-                let val = get_special(state, tc_base, &si, caller_closure_ref);
-                let is = matches!(val, Val::Userdata(_) | Val::LightUserdata(_));
-                state.push(Val::Num(if is { 1.0 } else { 0.0 }));
-            }
-            "isudataval" => {
-                let si = next_index(&mut tokens, state);
-                let val = get_special(state, tc_base, &si, caller_closure_ref);
-                let is = matches!(val, Val::LightUserdata(_));
-                state.push(Val::Num(if is { 1.0 } else { 0.0 }));
-            }
-            "isnil" => {
-                let si = next_index(&mut tokens, state);
-                // PUC-Rio: lua_isnil returns false for out-of-range indices
-                // (those are LUA_TNONE, not LUA_TNIL).
-                let is = if is_valid_index(state, tc_base, &si) {
-                    let val = get_special(state, tc_base, &si, caller_closure_ref);
-                    val.is_nil()
-                } else {
-                    false
-                };
-                state.push(Val::Num(if is { 1.0 } else { 0.0 }));
-            }
-            "isnull" => {
-                let si = next_index(&mut tokens, state);
-                let is_null = match si {
-                    SpecialIndex::Stack(i) => {
-                        if let Some(pos) = resolve_index(state, tc_base, i) {
-                            pos >= state.top
-                        } else {
-                            true
-                        }
-                    }
-                    _ => false,
-                };
-                state.push(Val::Num(if is_null { 1.0 } else { 0.0 }));
+                state.push(Val::Num(f64::from(is)));
             }
 
             // --- Conversions ---
@@ -922,32 +837,7 @@ fn run_testc_program(
                     let source = get_string_bytes(state, pos)?;
                     let name = String::from_utf8_lossy(&source).to_string();
                     let chunk_name = format!("={name}");
-                    match crate::compile_or_undump(&source, &chunk_name) {
-                        Ok(proto) => {
-                            let mut proto = crate::vm::proto::ProtoRef::try_unwrap(proto)
-                                .unwrap_or_else(|rc| (*rc).clone());
-                            crate::prepare_loaded_proto(state, &mut proto);
-                            let proto = crate::vm::proto::ProtoRef::new(proto);
-                            let num_upvalues = proto.num_upvalues as usize;
-                            let mut lua_cl =
-                                crate::vm::closure::LuaClosure::new(proto, state.global);
-                            for _ in 0..num_upvalues {
-                                let uv = crate::vm::closure::Upvalue::new_closed(Val::Nil);
-                                let uv_ref = state.gc.alloc_upvalue(uv);
-                                lua_cl.upvalues.push(uv_ref);
-                            }
-                            let cr = state.gc.alloc_closure(Closure::Lua(lua_cl));
-                            state.push(Val::Function(cr));
-                        }
-                        Err(e) => {
-                            let msg_bytes = match &e {
-                                LuaError::Syntax(syn) => syn.to_lua_bytes(),
-                                _ => e.to_string().into_bytes(),
-                            };
-                            let msg = state.gc.intern_string(&msg_bytes);
-                            state.push(Val::Str(msg));
-                        }
-                    }
+                    push_test_chunk(state, &source, &chunk_name);
                 } else {
                     let s = state.gc.intern_string(b"no string to load");
                     state.push(Val::Str(s));
@@ -961,32 +851,7 @@ fn run_testc_program(
                     match load_file_for_testc(&filename) {
                         Ok(source) => {
                             let name = format!("@{filename}");
-                            match crate::compile_or_undump(&source, &name) {
-                                Ok(proto) => {
-                                    let mut proto = crate::vm::proto::ProtoRef::try_unwrap(proto)
-                                        .unwrap_or_else(|rc| (*rc).clone());
-                                    crate::prepare_loaded_proto(state, &mut proto);
-                                    let proto = crate::vm::proto::ProtoRef::new(proto);
-                                    let num_upvalues = proto.num_upvalues as usize;
-                                    let mut lua_cl =
-                                        crate::vm::closure::LuaClosure::new(proto, state.global);
-                                    for _ in 0..num_upvalues {
-                                        let uv = crate::vm::closure::Upvalue::new_closed(Val::Nil);
-                                        let uv_ref = state.gc.alloc_upvalue(uv);
-                                        lua_cl.upvalues.push(uv_ref);
-                                    }
-                                    let cr = state.gc.alloc_closure(Closure::Lua(lua_cl));
-                                    state.push(Val::Function(cr));
-                                }
-                                Err(e) => {
-                                    let msg_bytes = match &e {
-                                        LuaError::Syntax(syn) => syn.to_lua_bytes(),
-                                        _ => e.to_string().into_bytes(),
-                                    };
-                                    let msg = state.gc.intern_string(&msg_bytes);
-                                    state.push(Val::Str(msg));
-                                }
-                            }
+                            push_test_chunk(state, &source, &name);
                         }
                         Err(msg) => {
                             let s = state.gc.intern_string(msg.as_bytes());
@@ -1068,9 +933,7 @@ fn testc_remote(state: &mut LuaState, ud_ref: GcRef<Userdata>) -> LuaResult<u32>
     Ok(0)
 }
 
-// =========================================================================
 // Test userdata type (for T.newuserdata / T.objsize)
-// =========================================================================
 
 /// Data stored inside test userdata created by `T.newuserdata`.
 /// Stores the requested size and allocates that many bytes so the GC
@@ -1099,9 +962,7 @@ fn create_test_userdata(state: &mut LuaState, size: usize) -> GcRef<Userdata> {
     state.gc.alloc_userdata(ud)
 }
 
-// =========================================================================
 // T.newuserdata(size)
-// =========================================================================
 
 /// Creates a new userdata with the given byte size.
 pub fn t_newuserdata(state: &mut LuaState) -> LuaResult<u32> {
@@ -1120,9 +981,7 @@ pub fn t_newuserdata(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// =========================================================================
 // T.udataval(ud)
-// =========================================================================
 
 /// Returns the unique integer ID associated with a userdata.
 pub fn t_udataval(state: &mut LuaState) -> LuaResult<u32> {
@@ -1143,9 +1002,7 @@ pub fn t_udataval(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// =========================================================================
 // T.pushuserdata(id)
-// =========================================================================
 
 /// Finds or creates userdata by its integer ID.
 ///
@@ -1188,9 +1045,7 @@ pub fn t_pushuserdata(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// =========================================================================
 // T.ref(obj), T.unref(key), T.getref(key)
-// =========================================================================
 
 /// Constant for nil reference (PUC-Rio's LUA_REFNIL = -1).
 const LUA_REFNIL: i32 = -1;
@@ -1352,9 +1207,7 @@ pub fn t_getref(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// =========================================================================
 // T.upvalue(f, n [, val])
-// =========================================================================
 
 /// Gets or sets an upvalue of a closure.
 ///
@@ -1433,9 +1286,7 @@ pub fn t_upvalue(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// =========================================================================
 // T.checkmemory()
-// =========================================================================
 
 /// No-op GC consistency check stub.
 pub fn t_checkmemory(state: &mut LuaState) -> LuaResult<u32> {
@@ -1443,9 +1294,7 @@ pub fn t_checkmemory(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-// =========================================================================
 // T.gsub(s, p, r)
-// =========================================================================
 
 /// Simple string substitution (equivalent to PUC-Rio's `luaL_gsub`).
 ///
@@ -1475,9 +1324,7 @@ pub fn t_gsub(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// =========================================================================
 // T.doonnewstack(code)
-// =========================================================================
 
 /// Runs Lua code in a new coroutine thread.
 ///
@@ -1489,18 +1336,7 @@ pub fn t_doonnewstack(state: &mut LuaState) -> LuaResult<u32> {
     // Compile the code.
     match crate::compile_or_undump(&code, "=doonnewstack") {
         Ok(proto) => {
-            let mut proto =
-                crate::vm::proto::ProtoRef::try_unwrap(proto).unwrap_or_else(|rc| (*rc).clone());
-            crate::prepare_loaded_proto(state, &mut proto);
-            let proto = crate::vm::proto::ProtoRef::new(proto);
-            let num_upvalues = proto.num_upvalues as usize;
-            let mut lua_cl = crate::vm::closure::LuaClosure::new(proto, state.global);
-            for _ in 0..num_upvalues {
-                let uv = crate::vm::closure::Upvalue::new_closed(Val::Nil);
-                let uv_ref = state.gc.alloc_upvalue(uv);
-                lua_cl.upvalues.push(uv_ref);
-            }
-            let cr = state.gc.alloc_closure(Closure::Lua(lua_cl));
+            let cr = crate::loaded_function(state, proto);
             let func_val = Val::Function(cr);
 
             // Create coroutine thread with the function.
@@ -1530,9 +1366,7 @@ pub fn t_doonnewstack(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// =========================================================================
 // Remote state support: T.newstate, T.closestate, T.doremote, T.loadlib
-// =========================================================================
 
 /// Data stored in the userdata wrapping a remote LuaState.
 struct RemoteState {
@@ -1607,18 +1441,7 @@ pub fn t_doremote(state: &mut LuaState) -> LuaResult<u32> {
     // Compile and run in the remote state.
     match crate::compile_or_undump(&code, "=doremote") {
         Ok(proto) => {
-            let mut proto =
-                crate::vm::proto::ProtoRef::try_unwrap(proto).unwrap_or_else(|rc| (*rc).clone());
-            crate::prepare_loaded_proto(remote, &mut proto);
-            let proto = crate::vm::proto::ProtoRef::new(proto);
-            let num_upvalues = proto.num_upvalues as usize;
-            let mut lua_cl = crate::vm::closure::LuaClosure::new(proto, remote.global);
-            for _ in 0..num_upvalues {
-                let uv = crate::vm::closure::Upvalue::new_closed(Val::Nil);
-                let uv_ref = remote.gc.alloc_upvalue(uv);
-                lua_cl.upvalues.push(uv_ref);
-            }
-            let cr = remote.gc.alloc_closure(Closure::Lua(lua_cl));
+            let cr = crate::loaded_function(remote, proto);
 
             let func_pos = remote.top;
             remote.ensure_stack(func_pos + 1);
@@ -1805,9 +1628,7 @@ fn lib_open_package(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// =========================================================================
 // T.totalmem([limit])
-// =========================================================================
 
 /// Gets or sets the memory allocation limit.
 ///
@@ -1836,13 +1657,9 @@ pub fn t_totalmem(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-// =========================================================================
 // Existing functions (unchanged)
-// =========================================================================
 
-// -------------------------------------------------------------------------
 // T.querytab(t [, i])
-// -------------------------------------------------------------------------
 
 /// Inspects a table's internal structure.
 ///
@@ -1940,9 +1757,7 @@ pub fn t_querytab(state: &mut LuaState) -> LuaResult<u32> {
     Ok(3)
 }
 
-// -------------------------------------------------------------------------
 // T.hash(key [, table])
-// -------------------------------------------------------------------------
 
 /// Returns a string's hash value (1 arg) or the main position index of
 /// a key in a table's hash part (2 args).
@@ -1988,9 +1803,7 @@ pub fn t_hash(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// -------------------------------------------------------------------------
 // T.int2fb(n)
-// -------------------------------------------------------------------------
 
 /// Converts an integer to float-byte encoding and back.
 pub fn t_int2fb(state: &mut LuaState) -> LuaResult<u32> {
@@ -2015,9 +1828,7 @@ pub fn t_int2fb(state: &mut LuaState) -> LuaResult<u32> {
     Ok(2)
 }
 
-// -------------------------------------------------------------------------
 // T.log2(n)
-// -------------------------------------------------------------------------
 
 /// PUC-Rio's luaO_log2: integer log base 2 using a lookup table.
 pub fn t_log2(state: &mut LuaState) -> LuaResult<u32> {
@@ -2057,9 +1868,7 @@ fn lua_o_log2(mut x: u32) -> i32 {
     l + i32::from(LOG_2[x as usize])
 }
 
-// -------------------------------------------------------------------------
 // T.listcode(f)
-// -------------------------------------------------------------------------
 
 /// Disassembles a Lua function's bytecode into a table.
 pub fn t_listcode(state: &mut LuaState) -> LuaResult<u32> {
@@ -2148,9 +1957,7 @@ fn buildop(instr: Instruction, line: u32, pc: usize) -> String {
     }
 }
 
-// -------------------------------------------------------------------------
 // T.setyhook([mask [, count]])
-// -------------------------------------------------------------------------
 
 /// Sets a yield-on-hook on the current thread.
 pub fn t_setyhook(state: &mut LuaState) -> LuaResult<u32> {
@@ -2206,9 +2013,7 @@ pub fn t_setyhook(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-// -------------------------------------------------------------------------
 // T.resume(thread)
-// -------------------------------------------------------------------------
 
 /// Resumes a coroutine thread with no arguments.
 pub fn t_resume(state: &mut LuaState) -> LuaResult<u32> {
@@ -2239,9 +2044,7 @@ pub fn t_resume(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-// -------------------------------------------------------------------------
 // T.d2s(number) -> string (8 bytes, native endian)
-// -------------------------------------------------------------------------
 
 /// Converts an f64 to its 8-byte native-endian binary representation.
 pub fn t_d2s(state: &mut LuaState) -> LuaResult<u32> {
@@ -2262,9 +2065,7 @@ pub fn t_d2s(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// -------------------------------------------------------------------------
 // T.s2d(string) -> number
-// -------------------------------------------------------------------------
 
 /// Converts an 8-byte native-endian binary string back to an f64.
 pub fn t_s2d(state: &mut LuaState) -> LuaResult<u32> {

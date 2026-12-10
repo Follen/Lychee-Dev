@@ -67,11 +67,20 @@ const QUERIES: &[(&str, RustFn)] = &[
         }
     }),
     ("GetUnitPowerBarInfo", info_for_unit),
-    ("GetUnitPowerBarInfoByID", info_by_id),
+    (
+        "GetUnitPowerBarInfoByID",
+        lua_call!(|state, id: u32| push_info(state, Some(id))),
+    ),
     ("GetUnitPowerBarStrings", strings_for_unit),
-    ("GetUnitPowerBarStringsByID", strings_by_id),
+    (
+        "GetUnitPowerBarStringsByID",
+        lua_call!(|state, id: u32| push_strings(state, Some(id))),
+    ),
     ("GetUnitPowerBarTextureInfo", texture_for_unit),
-    ("GetUnitPowerBarTextureInfoByID", texture_by_id),
+    (
+        "GetUnitPowerBarTextureInfoByID",
+        lua_call!(|state, id: u32| push_texture(state, Some(id))),
+    ),
 ];
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
@@ -115,15 +124,8 @@ fn info_for_unit(state: &mut LuaState) -> LuaResult<u32> {
     push_info(state, id)
 }
 
-fn info_by_id(state: &mut LuaState) -> LuaResult<u32> {
-    let id = u32::from_stack(state, 1)?;
-    push_info(state, Some(id))
-}
-
 fn push_info(state: &mut LuaState, id: Option<u32>) -> LuaResult<u32> {
-    let Some(bar) = read_bar(state, id)? else {
-        return Ok(0);
-    };
+    let bar = some_or_return!(read_bar(state, id)?, Ok(0));
     let table = create_table(state);
     for (key, value) in numeric_fields(id.unwrap_or_default(), &bar) {
         table_set_static(state, table, key, Val::Num(value));
@@ -131,8 +133,7 @@ fn push_info(state: &mut LuaState, id: Option<u32>) -> LuaResult<u32> {
     for (key, value) in boolean_fields(&bar) {
         table_set_static(state, table, key, Val::Bool(value));
     }
-    state.push(table);
-    Ok(1)
+    lua_values!(state, table)
 }
 
 fn numeric_fields(id: u32, bar: &PowerBar) -> [(&'static str, f64); 5] {
@@ -167,11 +168,6 @@ fn strings_for_unit(state: &mut LuaState) -> LuaResult<u32> {
     push_strings(state, id)
 }
 
-fn strings_by_id(state: &mut LuaState) -> LuaResult<u32> {
-    let id = u32::from_stack(state, 1)?;
-    push_strings(state, Some(id))
-}
-
 fn push_strings(state: &mut LuaState, id: Option<u32>) -> LuaResult<u32> {
     let values =
         read_bar(state, id)?.map_or([None, None, None], |bar| [bar.name, bar.tooltip, bar.cost]);
@@ -186,11 +182,6 @@ fn texture_for_unit(state: &mut LuaState) -> LuaResult<u32> {
     let timer = Option::<u32>::from_stack(state, 3)?;
     let id = unit_id(state, timer)?;
     push_texture(state, id)
-}
-
-fn texture_by_id(state: &mut LuaState) -> LuaResult<u32> {
-    let id = u32::from_stack(state, 1)?;
-    push_texture(state, Some(id))
 }
 
 fn push_texture(state: &mut LuaState, id: Option<u32>) -> LuaResult<u32> {

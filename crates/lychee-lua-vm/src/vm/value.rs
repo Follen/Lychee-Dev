@@ -33,9 +33,7 @@ use super::state::LuaThread;
 use super::string::LuaString;
 use super::table::Table;
 
-// ---------------------------------------------------------------------------
 // Userdata data box type alias
-// ---------------------------------------------------------------------------
 
 /// Type-erased storage for userdata values.
 ///
@@ -49,9 +47,7 @@ pub type UserDataBox = Box<dyn Any>;
 #[cfg(feature = "send")]
 pub type UserDataBox = Box<dyn Any + Send>;
 
-// ---------------------------------------------------------------------------
 // Userdata (defined here -- no separate module)
-// ---------------------------------------------------------------------------
 
 /// Full userdata: a GC-managed block of user data with an optional
 /// metatable and environment table.
@@ -178,9 +174,7 @@ impl Trace for Userdata {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Val
-// ---------------------------------------------------------------------------
 
 /// A Lua value.
 ///
@@ -269,9 +263,7 @@ impl Val {
     }
 }
 
-// ---------------------------------------------------------------------------
 // PartialEq (NOT Eq -- NaN breaks reflexivity)
-// ---------------------------------------------------------------------------
 
 impl PartialEq for Val {
     fn eq(&self, other: &Self) -> bool {
@@ -293,9 +285,7 @@ impl PartialEq for Val {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Hash (consistent with PartialEq)
-// ---------------------------------------------------------------------------
 
 impl Hash for Val {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -322,9 +312,7 @@ impl Hash for Val {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Debug
-// ---------------------------------------------------------------------------
 
 impl fmt::Debug for Val {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -342,9 +330,7 @@ impl fmt::Debug for Val {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Display (Lua's tostring semantics)
-// ---------------------------------------------------------------------------
 
 impl fmt::Display for Val {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -364,9 +350,7 @@ impl fmt::Display for Val {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Number formatting: match PUC-Rio's "%.14g"
-// ---------------------------------------------------------------------------
 
 /// Format a number matching C's `"%.14g"` (PUC-Rio's `lua_number2str`).
 ///
@@ -516,10 +500,6 @@ fn fmt_scientific_stripped(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,8 +513,6 @@ mod tests {
         v.hash(&mut hasher);
         hasher.finish()
     }
-
-    // -- Truthiness --
 
     #[test]
     fn nil_is_falsy() {
@@ -574,8 +552,6 @@ mod tests {
         let r = arena.alloc(Table::new(), Color::White0);
         assert!(Val::Table(r).is_truthy());
     }
-
-    // -- Equality --
 
     #[test]
     fn nil_equals_nil() {
@@ -631,8 +607,6 @@ mod tests {
         assert_ne!(Val::Table(r1), Val::Table(r2));
     }
 
-    // -- Hashing --
-
     #[test]
     fn equal_values_have_equal_hashes() {
         assert_eq!(hash_val(&Val::Nil), hash_val(&Val::Nil));
@@ -651,8 +625,6 @@ mod tests {
         // discriminant hashing prevents it.
         assert_ne!(hash_val(&Val::Nil), hash_val(&Val::Bool(false)));
     }
-
-    // -- Type name --
 
     #[test]
     fn type_names() {
@@ -685,8 +657,6 @@ mod tests {
         assert_eq!(Val::Table(t).type_name(), "table");
         assert_eq!(Val::Function(c).type_name(), "function");
     }
-
-    // -- Display / number formatting --
 
     #[test]
     fn display_nil() {
@@ -795,8 +765,6 @@ mod tests {
         assert_eq!(bytes, b"1e+15");
     }
 
-    // -- Accessors --
-
     #[test]
     fn as_number() {
         assert_eq!(Val::Num(42.0).as_number(), Some(42.0));
@@ -853,8 +821,6 @@ mod tests {
         assert!(Val::Userdata(u).is_gc_managed());
         assert!(Val::Thread(thread).is_gc_managed());
     }
-
-    // -- Userdata --
 
     #[test]
     fn userdata_new_unit() {

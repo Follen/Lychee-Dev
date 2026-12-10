@@ -1,22 +1,4 @@
-//! Lua VM state: the main execution context.
-//!
-//! `LuaState` holds the value stack, call stack, global table, and GC
-//! heap. Each coroutine gets its own `LuaThread` with a separate stack
-//! but sharing the GC heap with all other threads.
-//!
-//! ## Gc Struct
-//!
-//! The `Gc` struct holds all typed arenas (strings, tables, closures,
-//! upvalues) and the string interning table. In Phase 3, allocation
-//! works but no collection cycle runs. Collection is added in Phase 6.
-//!
-//! ## Stack Layout
-//!
-//! The value stack is a flat `Vec<Val>`. Each function call occupies a
-//! contiguous range: `[func, arg1, ..., argN, local1, ..., localM]`.
-//! The `base` field points to the first local (register 0).
-//!
-//! Reference: `lstate.h`, `lstate.c` in PUC-Rio Lua 5.1.1.
+//! VM heap, registry, call stack, and per-coroutine execution state.
 
 mod api_ops;
 #[cfg(test)]
@@ -41,9 +23,7 @@ use crate::api::{LuaApi, LuaApiMut};
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 
-// ---------------------------------------------------------------------------
 // Constants (match PUC-Rio limits)
-// ---------------------------------------------------------------------------
 
 /// Maximum total call depth (Lua + Rust functions).
 pub const MAXCALLS: usize = 20_000;
@@ -64,9 +44,7 @@ const TYPE_NAMES: [&str; NUM_TYPE_TAGS] = [
     "nil", "boolean", "number", "string", "function", "userdata", "thread", "table", "userdata",
 ];
 
-// ---------------------------------------------------------------------------
 // Hook mask constants (match PUC-Rio lua.h)
-// ---------------------------------------------------------------------------
 
 /// Hook mask bit: fire on function call.
 pub const MASK_CALL: u8 = 1 << 0; // LUA_MASKCALL
@@ -159,10 +137,6 @@ impl GlobalSlotRuntime {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Gc (garbage collector state -- allocation only, no sweep yet)
-// ---------------------------------------------------------------------------
 
 /// GC state: holds all typed arenas, string table, and collection state.
 ///
@@ -297,33 +271,15 @@ impl Gc {
         r
     }
 
-    /// Interns a `&'static [u8]`, caching by pointer identity.
-    ///
-    /// Fast path: a pointer-keyed `HashMap` lookup skips `lua_hash`,
-    /// bucket traversal, and byte comparison entirely. On a miss, falls
-    /// back to [`Self::intern_string`] and records the pointer for the
-    /// next call. If the same bytes were interned earlier through the
-    /// non-static path, the fallback returns that existing `GcRef`; a
-    /// later distinct static pointer with identical bytes will miss this
-    /// pointer cache once, then cache its own pointer to that same ref.
-    ///
-    /// The cache never shrinks; entries are GC roots (marked during
-    /// `mark_gc_roots`). Intended for frequently-used string literals
-    /// (e.g. script handler names, anchor points, metamethod keys).
+    /// Caches permanent byte slices by address. Cache entries are GC roots.
     pub fn intern_string_static(&mut self, data: &'static [u8]) -> GcRef<LuaString> {
         let key = data.as_ptr() as usize;
         if let Some(&r) = self.static_intern_cache.get(&key) {
             return r;
         }
         let r = self.intern_string(data);
-        // If we land here mid-GC, `mark_gc_roots` (which protects
-        // static-cache entries) has already run for this cycle. `r` is
-        // the pre-flip current-white, so the atomic flip makes it
-        // other-white = dead, and sweep frees the slot — leaving the
-        // cache pointing at a freed object. Colour it black during the
-        // mark / sweep / finalize phases so it survives the in-flight
-        // cycle; later cycles catch it through `mark_gc_roots`. Outside
-        // those phases the normal current-white alloc colour is alive.
+        // Root marking may already have run this cycle. Protect the new entry
+        // across the white flip until the next cycle scans the cache.
         use super::gc::Color;
         use super::gc::collector::GcPhase;
         if matches!(
@@ -430,9 +386,7 @@ impl Default for Gc {
     }
 }
 
-// ---------------------------------------------------------------------------
 // ThreadStatus
-// ---------------------------------------------------------------------------
 
 /// Status of a coroutine thread.
 ///
@@ -457,9 +411,7 @@ pub enum ThreadStatus {
     Dead,
 }
 
-// ---------------------------------------------------------------------------
 // HookState -- per-thread debug hook state
-// ---------------------------------------------------------------------------
 
 /// Per-thread hook state, shared between `LuaState` and `LuaThread`.
 ///
@@ -530,9 +482,7 @@ fn cache_debug_info_field_names(gc: &mut Gc) -> [GcRef<LuaString>; DEBUG_INFO_FI
     DEBUG_INFO_FIELD_NAMES.map(|name| gc.intern_string(name.as_bytes()))
 }
 
-// ---------------------------------------------------------------------------
 // LuaThread (coroutine)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
 pub(crate) enum GettableOrigin {
@@ -636,9 +586,7 @@ impl Trace for LuaThread {
     }
 }
 
-// ---------------------------------------------------------------------------
 // LuaState
-// ---------------------------------------------------------------------------
 
 /// The main VM state.
 ///
@@ -714,6 +662,8 @@ pub struct LuaState {
 
     /// Per-thread debug hook state for the currently running thread.
     pub hook: HookState,
+
+    pub(crate) closure_taint_key: Option<GcRef<LuaString>>,
 
     /// Interned hook event name strings used by `callhook`.
     pub(crate) hook_event_names: [GcRef<LuaString>; HOOK_EVENT_NAMES.len()],
@@ -842,6 +792,7 @@ impl LuaState {
             environment_transfer_hook: None,
             registry,
             open_upvalues: Vec::new(),
+            closure_taint_key: None,
             gc,
             error_object: None,
             rng_state: 1, // C standard: default as if srand(1) was called.
@@ -936,18 +887,12 @@ impl LuaState {
         self.app_data.as_mut()?.downcast_mut::<T>()
     }
 
-    // ----- Stack operations -----
-
     /// Returns the value at the given absolute stack index.
     ///
     /// Returns `Val::Nil` if the index is out of bounds.
-    #[inline]
+    #[inline(always)]
     pub fn stack_get(&self, idx: usize) -> Val {
-        if idx < self.stack.len() {
-            self.stack[idx]
-        } else {
-            Val::Nil
-        }
+        self.stack.get(idx).copied().unwrap_or(Val::Nil)
     }
 
     /// Sets the value at the given absolute stack index.
@@ -1009,8 +954,6 @@ impl LuaState {
         self.debug_info_field_names[field as usize]
     }
 
-    // ----- CallInfo helpers -----
-
     /// Returns a reference to the current CallInfo.
     #[inline]
     pub fn ci(&self) -> &CallInfo {
@@ -1068,8 +1011,6 @@ impl LuaState {
             0
         }
     }
-
-    // ----- Coroutine thread swap -----
 
     /// Saves the current per-thread state into a `LuaThread`.
     ///
@@ -1259,10 +1200,6 @@ impl Default for LuaState {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use crate::{Function, Lua, LuaResult};
@@ -1375,8 +1312,6 @@ mod tests {
         Ok(1)
     }
 
-    // ----- LuaState construction -----
-
     #[test]
     fn new_state_has_stack() {
         let state = LuaState::new();
@@ -1447,8 +1382,6 @@ mod tests {
         assert_eq!(state.hook.base_hook_count, 0);
         assert_eq!(state.hook.hook_count, 0);
     }
-
-    // ----- Stack operations -----
 
     #[test]
     fn stack_get_valid_index() {
@@ -1524,8 +1457,6 @@ mod tests {
         assert_eq!(state.stack_get(state.top - 1), Val::Num(42.0));
     }
 
-    // ----- CallInfo helpers -----
-
     #[test]
     fn ci_returns_current_frame() {
         let state = LuaState::new();
@@ -1584,8 +1515,6 @@ mod tests {
         state.pop_ci(); // already at 0
         assert_eq!(state.ci, 0);
     }
-
-    // ----- Gc operations -----
 
     #[test]
     fn gc_intern_string() {
@@ -1747,8 +1676,6 @@ mod tests {
         assert_eq!(state.get_nargs(5), 0);
     }
 
-    // ----- Constants -----
-
     #[test]
     fn constants_match_puc_rio() {
         assert_eq!(MAXCALLS, 20_000);
@@ -1765,8 +1692,6 @@ mod tests {
         assert_eq!(state.stack.len(), BASIC_STACK_SIZE);
     }
 
-    // ----- Hook mask constants -----
-
     #[test]
     fn hook_mask_values() {
         assert_eq!(MASK_CALL, 1);
@@ -1774,8 +1699,6 @@ mod tests {
         assert_eq!(MASK_LINE, 4);
         assert_eq!(MASK_COUNT, 8);
     }
-
-    // -- LuaApi trait tests --
 
     #[test]
     fn lua_api_read_with_ref_state() {

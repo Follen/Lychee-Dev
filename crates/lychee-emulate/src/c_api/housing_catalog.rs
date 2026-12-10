@@ -1,6 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_housing, GPL-3.0-only).
-use crate::lua_api::methods::{borrow_state, borrow_state_mut};
-use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
+use crate::lua_api::methods::borrow_state_mut;
+use lychee_lua_vm::{LuaResult, vm::state::LuaState};
 use std::collections::BTreeMap;
 
 mod categories;
@@ -19,50 +19,29 @@ pub struct HousingCatalogState {
     pub pending: Option<HousingCatalogEntryVariantID>,
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        s,
-        "C_HousingCatalog",
-        &[
-            ("GetCatalogCategoryInfo", categories::category_info),
-            ("GetCatalogSubcategoryInfo", categories::subcategory_info),
-            ("GetCatalogEntryInfo", queries::entry_info),
-            ("GetCatalogEntryInfoByItem", queries::entry_info_by_item),
-            (
-                "GetCatalogEntryInfoByRecordID",
-                queries::entry_info_by_record_id,
-            ),
-            ("GetCatalogEntryVariantInfo", queries::variant_info),
-            ("GetAllVariantInfosForEntry", queries::variant_infos),
-            (
-                "GetDestroyableInstanceCount",
-                queries::destroyable_instance_count,
-            ),
-        ],
-    )?;
-    super::register_namespace(
-        s,
-        "C_HousingBasicMode",
-        &[
-            ("StartPlacingNewDecor", |s| {
-                let id = pending::read_variant_id(s)?;
-                let mut host = borrow_state_mut(s)?;
-                let catalog = &mut host.gameplay.housing.catalog;
-                if catalog.variants.get(&id).is_some_and(|r| r.num_stored > 0) {
-                    catalog.pending = Some(id);
-                }
-                Ok(0)
-            }),
-            ("CancelActiveEditing", |s| {
-                borrow_state_mut(s)?.gameplay.housing.catalog.pending = None;
-                Ok(0)
-            }),
-            ("IsPlacingNewDecor", |s| {
-                let pending = borrow_state(s)?.gameplay.housing.catalog.pending.is_some();
-                s.push(Val::Bool(pending));
-                Ok(1)
-            }),
-        ],
-    )
+    c_ns!(s, "C_HousingCatalog", {
+        "GetCatalogCategoryInfo" => categories::category_info,
+        "GetCatalogSubcategoryInfo" => categories::subcategory_info,
+        "GetCatalogEntryInfo" => queries::entry_info,
+        "GetCatalogEntryInfoByItem" => queries::entry_info_by_item,
+        "GetCatalogEntryInfoByRecordID" => queries::entry_info_by_record_id,
+        "GetCatalogEntryVariantInfo" => queries::variant_info,
+        "GetAllVariantInfosForEntry" => queries::variant_infos,
+        "GetDestroyableInstanceCount" => queries::destroyable_instance_count,
+    })?;
+    c_ns!(s, "C_HousingBasicMode", {
+        "StartPlacingNewDecor" => |s| {
+            let id = pending::read_variant_id(s)?;
+            let mut host = borrow_state_mut(s)?;
+            let catalog = &mut host.gameplay.housing.catalog;
+            if catalog.variants.get(&id).is_some_and(|r| r.num_stored > 0) {
+                catalog.pending = Some(id);
+            }
+            Ok(0)
+        },
+        "CancelActiveEditing" => sim_set!(|h| h.gameplay.housing.catalog.pending = None),
+        "IsPlacingNewDecor" => sim_get!(|h| h.gameplay.housing.catalog.pending.is_some()),
+    })
 }
 /// Base catalog identity; never synthesize a variant identifier for this key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

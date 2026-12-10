@@ -19,49 +19,37 @@ pub(super) fn register(state: &mut LuaState, ns: GcRef<Table>) -> LuaResult<()> 
     for (name, f) in [
         (
             "ContextMenuEventSignUp",
-            context_signup as fn(&mut LuaState) -> LuaResult<u32>,
+            (|state| respond(state, true, Some(SIGNED_UP))) as fn(&mut LuaState) -> LuaResult<u32>,
         ),
-        ("ContextMenuInviteAvailable", context_available),
-        ("ContextMenuInviteDecline", context_decline),
-        ("ContextMenuInviteRemove", context_remove),
-        ("ContextMenuInviteTentative", context_tentative),
-        ("EventAvailable", event_available),
-        ("EventDecline", event_decline),
-        ("EventTentative", event_tentative),
-        ("EventSignUp", event_signup),
+        ("ContextMenuInviteAvailable", |state| {
+            respond(state, true, Some(AVAILABLE))
+        }),
+        ("ContextMenuInviteDecline", |state| {
+            respond(state, true, Some(DECLINED))
+        }),
+        ("ContextMenuInviteRemove", |state| {
+            respond(state, true, None)
+        }),
+        ("ContextMenuInviteTentative", |state| {
+            respond(state, true, Some(TENTATIVE))
+        }),
+        ("EventAvailable", |state| {
+            respond(state, false, Some(AVAILABLE))
+        }),
+        ("EventDecline", |state| {
+            respond(state, false, Some(DECLINED))
+        }),
+        ("EventTentative", |state| {
+            respond(state, false, Some(TENTATIVE))
+        }),
+        ("EventSignUp", |state| {
+            respond(state, false, Some(SIGNED_UP))
+        }),
         ("IsEventOpen", event_open),
     ] {
         table_set_rust_fn_static(state, ns, name, f)?;
     }
     Ok(())
-}
-
-fn context_signup(state: &mut LuaState) -> LuaResult<u32> {
-    respond(state, true, Some(SIGNED_UP))
-}
-fn context_available(state: &mut LuaState) -> LuaResult<u32> {
-    respond(state, true, Some(AVAILABLE))
-}
-fn context_decline(state: &mut LuaState) -> LuaResult<u32> {
-    respond(state, true, Some(DECLINED))
-}
-fn context_remove(state: &mut LuaState) -> LuaResult<u32> {
-    respond(state, true, None)
-}
-fn context_tentative(state: &mut LuaState) -> LuaResult<u32> {
-    respond(state, true, Some(TENTATIVE))
-}
-fn event_signup(state: &mut LuaState) -> LuaResult<u32> {
-    respond(state, false, Some(SIGNED_UP))
-}
-fn event_available(state: &mut LuaState) -> LuaResult<u32> {
-    respond(state, false, Some(AVAILABLE))
-}
-fn event_decline(state: &mut LuaState) -> LuaResult<u32> {
-    respond(state, false, Some(DECLINED))
-}
-fn event_tentative(state: &mut LuaState) -> LuaResult<u32> {
-    respond(state, false, Some(TENTATIVE))
 }
 
 fn respond(state: &mut LuaState, from_context: bool, status: Option<i32>) -> LuaResult<u32> {
@@ -134,6 +122,5 @@ fn event_open(state: &mut LuaState) -> LuaResult<u32> {
                 .as_ref()
                 .is_some_and(|event| event.is_new)
     };
-    state.push(Val::Bool(open));
-    Ok(1)
+    lua_values!(state, Val::Bool(open))
 }

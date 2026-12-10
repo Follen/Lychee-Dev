@@ -1,5 +1,4 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/forever_startup.rs and c_api/forever_startup/bank_access.rs, GPL-3.0-only).
-use super::set_table_array;
 use crate::{
     SimState,
     bridge::{FromStack, stack_val},
@@ -51,34 +50,12 @@ pub struct StartupInputs {
     pub pending_bank_sorts: Vec<i32>,
     pub bank_access: HashMap<i32, BankAccess>,
 }
-fn can_purchase_bank_tab(state: &mut LuaState) -> LuaResult<u32> {
-    let bank_type = i32::from_stack(state, 1)?;
-    let allowed = borrow_state(state)?
-        .gameplay
-        .bank
-        .purchasable_bank_types
-        .contains(&bank_type);
-    state.push(Val::Bool(allowed));
-    Ok(1)
-}
-
 fn should_use_player_bags_in_bank(state: &mut LuaState) -> LuaResult<u32> {
     let enabled = borrow_state(state)?
         .gameplay
         .bank
         .should_use_player_bags_in_bank;
-    state.push(Val::Bool(enabled));
-    Ok(1)
-}
-
-fn are_any_bank_types_viewable(state: &mut LuaState) -> LuaResult<u32> {
-    let viewable = !borrow_state(state)?
-        .gameplay
-        .bank
-        .viewable_bank_types
-        .is_empty();
-    state.push(Val::Bool(viewable));
-    Ok(1)
+    lua_values!(state, Val::Bool(enabled))
 }
 
 fn can_view_bank(state: &mut LuaState) -> LuaResult<u32> {
@@ -88,8 +65,7 @@ fn can_view_bank(state: &mut LuaState) -> LuaResult<u32> {
         .bank
         .viewable_bank_types
         .contains(&bank_type);
-    state.push(Val::Bool(viewable));
-    Ok(1)
+    lua_values!(state, Val::Bool(viewable))
 }
 
 fn fetch_purchased_bank_tab_data(state: &mut LuaState) -> LuaResult<u32> {
@@ -101,13 +77,10 @@ fn fetch_purchased_bank_tab_data(state: &mut LuaState) -> LuaResult<u32> {
         .get(&bank_type)
         .cloned()
         .unwrap_or_default();
-    let result = create_table(state);
-    for (index, tab) in tabs.iter().enumerate() {
-        let row = create_bank_tab_data(state, bank_type, tab);
-        set_table_array(state, result, (index + 1) as i64, row);
-    }
-    state.push(result);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, tab in tabs.iter() => create_bank_tab_data(state, bank_type, tab)),
+    )
 }
 
 fn create_bank_tab_data(state: &mut LuaState, bank_type: i32, tab: &BankTabData) -> Val {
@@ -153,11 +126,12 @@ fn next_bank_tab(state: &mut LuaState) -> LuaResult<u32> {
         .next_bank_tabs
         .get(&bank_type)
         .cloned();
-    let value = offer
-        .as_ref()
-        .map_or(Val::Nil, |offer| create_bank_offer_table(state, offer));
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        offer
+            .as_ref()
+            .map_or(Val::Nil, |offer| create_bank_offer_table(state, offer))
+    )
 }
 
 fn create_bank_offer_table(state: &mut LuaState, offer: &PurchasableBankTab) -> Val {
@@ -184,20 +158,12 @@ fn bank_locked_reason(state: &mut LuaState) -> LuaResult<u32> {
         .bank_locked_reasons
         .get(&bank_type)
         .copied();
-    state.push(reason.map_or(Val::Nil, |reason| Val::Num(f64::from(reason))));
-    Ok(1)
+    lua_values!(
+        state,
+        reason.map_or(Val::Nil, |reason| Val::Num(f64::from(reason)))
+    )
 }
 
-fn has_max_bank_tabs(state: &mut LuaState) -> LuaResult<u32> {
-    let bank_type = i32::from_stack(state, 1)?;
-    let has_max = borrow_state(state)?
-        .gameplay
-        .bank
-        .max_bank_tab_types
-        .contains(&bank_type);
-    state.push(Val::Bool(has_max));
-    Ok(1)
-}
 fn bank_bag_inventory_slot(state: &mut LuaState) -> LuaResult<u32> {
     // VERIFIED (R88h168, 70707): the API publishes the native offsets. The UI adds one.
     const CHARACTER_START: f64 = 63.0;
@@ -205,13 +171,14 @@ fn bank_bag_inventory_slot(state: &mut LuaState) -> LuaResult<u32> {
     let bank = read_bank_type(stack_val(state, 1))?;
     let ordinal = u32::from_stack(state, 2)?;
     let index = f64::from(ordinal) - 1.0;
-    let result = match bank {
-        CHARACTER_BANK_TYPE => Val::Num(CHARACTER_START + index),
-        ACCOUNT_BANK_TYPE => Val::Num(ACCOUNT_START + index),
-        _ => Val::Nil,
-    };
-    state.push(result);
-    Ok(1)
+    lua_values!(
+        state,
+        match bank {
+            CHARACTER_BANK_TYPE => Val::Num(CHARACTER_START + index),
+            ACCOUNT_BANK_TYPE => Val::Num(ACCOUNT_START + index),
+            _ => Val::Nil,
+        },
+    )
 }
 
 fn fetch_max_tabs(state: &mut LuaState) -> LuaResult<u32> {
@@ -230,8 +197,7 @@ fn fetch_max_tabs(state: &mut LuaState) -> LuaResult<u32> {
     let purchased = model.purchased_bank_tabs.get(&bank).map_or(0, Vec::len);
     let capacity = capacity.max(purchased);
     drop(host);
-    state.push(Val::Num(capacity as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(capacity as f64))
 }
 
 fn usable(model: &StartupInputs, bank: i32) -> bool {
@@ -245,8 +211,7 @@ fn project_bool(
 ) -> LuaResult<u32> {
     let bank = read_bank_type(stack_val(state, 1))?;
     let yes = project(&*borrow_state(state)?, bank);
-    state.push(Val::Bool(yes));
-    Ok(1)
+    lua_values!(state, Val::Bool(yes))
 }
 
 fn can_use(state: &mut LuaState) -> LuaResult<u32> {
@@ -294,14 +259,6 @@ fn transfer_access(host: &SimState, bank: i32) -> Option<&BankAccess> {
         .bank_access
         .get(&bank)
         .filter(|access| access.money_transfer)
-}
-
-fn deposit(state: &mut LuaState) -> LuaResult<u32> {
-    transfer(state, true)
-}
-
-fn withdraw(state: &mut LuaState) -> LuaResult<u32> {
-    transfer(state, false)
 }
 
 fn transfer(state: &mut LuaState, depositing: bool) -> LuaResult<u32> {
@@ -361,12 +318,10 @@ fn purchased_ids(state: &mut LuaState) -> LuaResult<u32> {
         .flatten()
         .map(|tab| tab.id)
         .collect();
-    let array = create_table(state);
-    for (i, id) in ids.into_iter().enumerate() {
-        set_table_array(state, array, i as i64 + 1, Val::Num(f64::from(id)));
-    }
-    state.push(array);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, id in ids => Val::Num(f64::from(id)))
+    )
 }
 
 fn close(state: &mut LuaState) -> LuaResult<u32> {
@@ -522,8 +477,7 @@ fn item_allowed(s: &mut LuaState) -> LuaResult<u32> {
     };
     let yes = id.is_some_and(|id| item_allowed_in_bank(&host, bank, id));
     drop(host);
-    s.push(Val::Bool(yes));
-    Ok(1)
+    lua_values!(s, Val::Bool(yes))
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     if !borrow_state(state)?
@@ -533,32 +487,32 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     {
         return Ok(());
     }
-    super::register_namespace(
-        state,
-        "C_Bank",
-        &[
-            ("IsItemAllowedInBankType", item_allowed),
-            ("CanUseBank", can_use),
-            ("DoesBankTypeSupportAutoDeposit", supports_auto_deposit),
-            ("DoesBankTypeSupportMoneyTransfer", supports_money_transfer),
-            ("CanDepositMoney", can_deposit),
-            ("CanWithdrawMoney", can_withdraw),
-            ("DepositMoney", deposit),
-            ("WithdrawMoney", withdraw),
-            ("FetchPurchasedBankTabIDs", purchased_ids),
-            ("CloseBankFrame", close),
-            ("PurchaseBankTab", purchase),
-            ("UpdateBankTabSettings", update_tab),
-            ("AreAnyBankTypesViewable", are_any_bank_types_viewable),
-            ("CanViewBank", can_view_bank),
-            ("FetchPurchasedBankTabData", fetch_purchased_bank_tab_data),
-            ("CanPurchaseBankTab", can_purchase_bank_tab),
-            ("FetchBankLockedReason", bank_locked_reason),
-            ("HasMaxBankTabs", has_max_bank_tabs),
-            ("FetchNextPurchasableBankTabData", next_bank_tab),
-            ("ShouldUsePlayerBagsInBank", should_use_player_bags_in_bank),
-            ("FetchMaxNumBankTabs", fetch_max_tabs),
-            ("BankBagTypeAndIDToInvSlot", bank_bag_inventory_slot),
-        ],
-    )
+    c_ns!(state, "C_Bank", {
+        "IsItemAllowedInBankType" => item_allowed,
+        "CanUseBank" => can_use,
+        "DoesBankTypeSupportAutoDeposit" => supports_auto_deposit,
+        "DoesBankTypeSupportMoneyTransfer" => supports_money_transfer,
+        "CanDepositMoney" => can_deposit,
+        "CanWithdrawMoney" => can_withdraw,
+        "DepositMoney" => |state| transfer(state, true),
+        "WithdrawMoney" => |state| transfer(state, false),
+        "FetchPurchasedBankTabIDs" => purchased_ids,
+        "CloseBankFrame" => close,
+        "PurchaseBankTab" => purchase,
+        "UpdateBankTabSettings" => update_tab,
+        "AreAnyBankTypesViewable" => sim_get!(|h| !h.gameplay.bank.viewable_bank_types.is_empty()),
+        "CanViewBank" => can_view_bank,
+        "FetchPurchasedBankTabData" => fetch_purchased_bank_tab_data,
+        "CanPurchaseBankTab" => sim_get!(|h, bank_type: i32| {
+            h.gameplay.bank.purchasable_bank_types.contains(&bank_type)
+        }),
+        "FetchBankLockedReason" => bank_locked_reason,
+        "HasMaxBankTabs" => sim_get!(|h, bank_type: i32| {
+            h.gameplay.bank.max_bank_tab_types.contains(&bank_type)
+        }),
+        "FetchNextPurchasableBankTabData" => next_bank_tab,
+        "ShouldUsePlayerBagsInBank" => should_use_player_bags_in_bank,
+        "FetchMaxNumBankTabs" => fetch_max_tabs,
+        "BankBagTypeAndIDToInvSlot" => bank_bag_inventory_slot,
+    })
 }

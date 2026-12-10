@@ -26,14 +26,10 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
         .source_family
         .is_mainline_family()
     {
-        super::register_namespace(
-            state,
-            "C_StringUtil",
-            &[
-                ("CreateAbbreviatedNumberFormatter", create),
-                ("GetDefaultAbbreviationBreakpoints", get_default_breakpoints),
-            ],
-        )?;
+        c_ns!(state, "C_StringUtil", {
+            "CreateAbbreviatedNumberFormatter" => create,
+            "GetDefaultAbbreviationBreakpoints" => get_default_breakpoints,
+        })?;
     }
     Ok(())
 }
@@ -50,7 +46,10 @@ fn push_formatter(state: &mut LuaState, object: AbbreviatedNumberFormatter) -> L
         for (name, method) in [
             ("AddBreakpoint", add_breakpoint as lychee_lua_vm::RustFn),
             ("FormatNumber", format_number),
-            ("ClearBreakpoints", clear_breakpoints),
+            (
+                "ClearBreakpoints",
+                lua_action!(|state| formatter_mut(state)?.rows.clear()),
+            ),
             ("Copy", copy),
             ("GetBreakpoints", get_breakpoints),
             ("ResetBreakpoints", reset_breakpoints),
@@ -62,8 +61,7 @@ fn push_formatter(state: &mut LuaState, object: AbbreviatedNumberFormatter) -> L
     let reference = state
         .gc
         .alloc_userdata(Userdata::with_metatable(Box::new(object), metatable));
-    state.push(Val::Userdata(reference));
-    Ok(1)
+    lua_values!(state, Val::Userdata(reference))
 }
 
 fn default_rows(state: &mut LuaState) -> LuaResult<Vec<Breakpoint>> {
@@ -98,9 +96,7 @@ fn get_default_breakpoints(state: &mut LuaState) -> LuaResult<u32> {
         }
         _ => return Err(runtime_error("locale must be a string or nil")),
     };
-    let result = config::write_rows(state, &rows)?;
-    state.push(result);
-    Ok(1)
+    lua_values!(state, config::write_rows(state, &rows)?)
 }
 
 fn create(state: &mut LuaState) -> LuaResult<u32> {
@@ -147,11 +143,6 @@ fn add_breakpoint(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-fn clear_breakpoints(state: &mut LuaState) -> LuaResult<u32> {
-    formatter_mut(state)?.rows.clear();
-    Ok(0)
-}
-
 fn reset_breakpoints(state: &mut LuaState) -> LuaResult<u32> {
     formatter(state, stack_val(state, 1))?;
     let rows = default_rows(state)?;
@@ -166,9 +157,7 @@ fn copy(state: &mut LuaState) -> LuaResult<u32> {
 
 fn get_breakpoints(state: &mut LuaState) -> LuaResult<u32> {
     let rows = formatter(state, stack_val(state, 1))?.rows.clone();
-    let result = config::write_rows(state, &rows)?;
-    state.push(result);
-    Ok(1)
+    lua_values!(state, config::write_rows(state, &rows)?)
 }
 
 fn format_number(state: &mut LuaState) -> LuaResult<u32> {
@@ -190,8 +179,7 @@ fn push_text(state: &mut LuaState, text: &str, secret: bool) -> LuaResult<u32> {
         value
     };
     state.pop();
-    state.push(result);
-    Ok(1)
+    lua_values!(state, result)
 }
 
 /// `AbbreviateNumbers` and `AbbreviateLargeNumbers(number, options)`

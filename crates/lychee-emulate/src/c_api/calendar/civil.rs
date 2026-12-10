@@ -87,17 +87,18 @@ fn get_month_info(state: &mut LuaState) -> LuaResult<u32> {
     let total = i64::from(shown.year) * 12 + i64::from(shown.month) - 1 + i64::from(offset);
     let year = total.div_euclid(12) as i32;
     let month = (total.rem_euclid(12) + 1) as u8;
-    let table = create_table_with_fields(
+    lua_values!(
         state,
-        &[
-            ("year", Val::Num(f64::from(year))),
-            ("month", Val::Num(f64::from(month))),
-            ("numDays", Val::Num(f64::from(days_in_month(year, month)))),
-            ("firstWeekday", Val::Num(f64::from(weekday(year, month, 1)))),
-        ],
-    );
-    state.push(table);
-    Ok(1)
+        create_table_with_fields(
+            state,
+            &[
+                ("year", Val::Num(f64::from(year))),
+                ("month", Val::Num(f64::from(month))),
+                ("numDays", Val::Num(f64::from(days_in_month(year, month)))),
+                ("firstWeekday", Val::Num(f64::from(weekday(year, month, 1)))),
+            ],
+        ),
+    )
 }
 
 pub(crate) fn days_in_month(year: i32, month: u8) -> u8 {

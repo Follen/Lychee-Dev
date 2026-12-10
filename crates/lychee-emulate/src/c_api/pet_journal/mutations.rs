@@ -13,9 +13,7 @@ pub(super) fn set_custom_name(state: &mut LuaState) -> LuaResult<u32> {
     let name = String::from_stack(state, 2)?;
     let changed = {
         let mut sim = borrow_state_mut(state)?;
-        let Some(pet) = owned_pet_mut(&mut sim, &id) else {
-            return Ok(0);
-        };
+        let pet = some_or_return!(owned_pet_mut(&mut sim, &id), Ok(0));
         let new_name = (!name.is_empty()).then_some(name);
         let changed = pet.custom_name != new_name;
         pet.custom_name = new_name;
@@ -32,9 +30,7 @@ pub(super) fn set_favorite(state: &mut LuaState) -> LuaResult<u32> {
     let favorite = favorite_flag(state)?;
     let changed = {
         let mut sim = borrow_state_mut(state)?;
-        let Some(pet) = owned_pet_mut(&mut sim, &id) else {
-            return Ok(0);
-        };
+        let pet = some_or_return!(owned_pet_mut(&mut sim, &id), Ok(0));
         let changed = pet.is_favorite != favorite;
         pet.is_favorite = favorite;
         changed
@@ -86,9 +82,7 @@ pub(super) fn is_filter_checked(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn set_filter(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(index) = filter_slot(state)? else {
-        return Ok(0);
-    };
+    let index = some_or_return!(filter_slot(state)?, Ok(0));
     let selected = bool::from_stack(state, 2)?;
     let changed = {
         let mut sim = borrow_state_mut(state)?;

@@ -230,8 +230,7 @@ fn get_config_id(state: &mut LuaState) -> LuaResult<u32> {
         .skill_line(skill_line)
         .map(|record| record.config_id)
         .unwrap_or_default();
-    state.push(Val::Num(f64::from(config_id)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(config_id)))
 }
 
 fn get_currency_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -242,22 +241,13 @@ fn get_currency_info(state: &mut LuaState) -> LuaResult<u32> {
         .skill_line(skill_line)
         .map(|record| record.currency_info.clone())
         .unwrap_or_default();
-    let table = create_table(state);
-    table_set_static(
+    lua_values!(
         state,
-        table,
-        "numAvailable",
-        Val::Num(f64::from(currency.num_available)),
-    );
-    let currency_name = create_string(state, &currency.currency_name);
-    table_set_static(state, table, "currencyName", currency_name);
-    state.push(table);
-    Ok(1)
-}
-
-fn get_default_skill_line(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(default_skill_line(state)?.map_or(Val::Nil, |id| Val::Num(f64::from(id))));
-    Ok(1)
+        lua_obj!(state, {
+            "numAvailable" => Val::Num(f64::from(currency.num_available)),
+            "currencyName" => create_string(state, &currency.currency_name),
+        }),
+    )
 }
 
 fn get_spec_tab_ids(state: &mut LuaState) -> LuaResult<u32> {
@@ -279,8 +269,7 @@ fn get_spec_tab_ids(state: &mut LuaState) -> LuaResult<u32> {
             Val::Num(f64::from(tab_id)),
         );
     }
-    state.push(Val::Table(table));
-    Ok(1)
+    lua_values!(state, Val::Table(table))
 }
 
 fn get_spec_tab_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -305,12 +294,13 @@ fn get_spec_tab_info(state: &mut LuaState) -> LuaResult<u32> {
         enabled: false,
         error_reason: String::new(),
     });
-    let table = create_table(state);
-    table_set_static(state, table, "enabled", Val::Bool(info.enabled));
-    let error_reason = create_string(state, &info.error_reason);
-    table_set_static(state, table, "errorReason", error_reason);
-    state.push(table);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_obj!(state, {
+            "enabled" => Val::Bool(info.enabled),
+            "errorReason" => create_string(state, &info.error_reason),
+        }),
+    )
 }
 
 fn get_tab_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -321,9 +311,10 @@ fn get_tab_info(state: &mut LuaState) -> LuaResult<u32> {
         TAB_INFO_USAGE,
     )?;
     let tab_info = supplied_tab_info(state, tab_id)?;
-    let value = tab_info.map_or(Val::Nil, |info| build_tab_info(state, info));
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        tab_info.map_or(Val::Nil, |info| build_tab_info(state, info))
+    )
 }
 
 fn supplied_tab_info(state: &LuaState, tab_id: i32) -> LuaResult<Option<ProfessionSpecTabInfo>> {
@@ -339,26 +330,13 @@ fn supplied_tab_info(state: &LuaState, tab_id: i32) -> LuaResult<Option<Professi
 }
 
 fn build_tab_info(state: &mut LuaState, tab_info: ProfessionSpecTabInfo) -> Val {
-    let table = create_table(state);
-    table_set_static(
-        state,
-        table,
-        "rootNodeID",
-        Val::Num(f64::from(tab_info.root_node_id)),
-    );
-    let name = create_string(state, &tab_info.name);
-    table_set_static(state, table, "name", name);
-    let description = create_string(state, &tab_info.description);
-    table_set_static(state, table, "description", description);
-    table_set_static(
-        state,
-        table,
-        "rootIconID",
-        Val::Num(f64::from(tab_info.root_icon_id)),
-    );
-    let highlights = build_tab_highlights(state, tab_info.highlights);
-    table_set_static(state, table, "highlights", highlights);
-    table
+    lua_obj!(state, {
+        "rootNodeID" => Val::Num(f64::from(tab_info.root_node_id)),
+        "name" => create_string(state, &tab_info.name),
+        "description" => create_string(state, &tab_info.description),
+        "rootIconID" => Val::Num(f64::from(tab_info.root_icon_id)),
+        "highlights" => build_tab_highlights(state, tab_info.highlights),
+    })
 }
 
 fn build_tab_highlights(state: &mut LuaState, descriptions: Vec<String>) -> Val {
@@ -381,11 +359,6 @@ fn build_tab_highlights(state: &mut LuaState, descriptions: Vec<String>) -> Val 
     Val::Table(highlights)
 }
 
-fn should_show_spec_tab(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Bool(default_skill_line(state)?.is_some()));
-    Ok(1)
-}
-
 fn skill_line_has_specialization(state: &mut LuaState) -> LuaResult<u32> {
     let skill_line = read_skill_line_id(
         state,
@@ -397,8 +370,7 @@ fn skill_line_has_specialization(state: &mut LuaState) -> LuaResult<u32> {
         .profession_spec_inputs
         .skill_line(skill_line)
         .is_some();
-    state.push(Val::Bool(has_specialization));
-    Ok(1)
+    lua_values!(state, Val::Bool(has_specialization))
 }
 const STATE_USAGE: &str = "Usage: local state = C_ProfSpecs.GetStateForPath(pathID, configID)";
 const SPEND_ENTRY_USAGE: &str = "Usage: local entryID = C_ProfSpecs.GetSpendEntryForPath(pathID)";
@@ -415,38 +387,25 @@ fn read_path_id(state: &LuaState, api: &str, usage: &str) -> LuaResult<i32> {
     super::specialization::pvp::read_untainted_signed32_argument(state, 1, api, usage)
 }
 
-fn read_state_arguments(state: &LuaState) -> LuaResult<(i32, i32)> {
-    let path_id = super::specialization::pvp::read_untainted_signed32_argument(
-        state,
-        1,
-        "GetStateForPath",
-        STATE_USAGE,
-    )?;
-    let config_id = super::specialization::pvp::read_untainted_signed32_argument(
-        state,
-        2,
-        "GetStateForPath",
-        STATE_USAGE,
-    )?;
-    Ok((path_id, config_id))
+fn read_state_arguments(
+    state: &LuaState,
+    api: &'static str,
+    usage: &'static str,
+) -> LuaResult<(i32, i32)> {
+    use super::specialization::pvp::read_untainted_signed32_argument as read_id;
+    Ok((
+        read_id(state, 1, api, usage)?,
+        read_id(state, 2, api, usage)?,
+    ))
 }
 
 fn get_state_for_path(state: &mut LuaState) -> LuaResult<u32> {
-    let (path_id, config_id) = read_state_arguments(state)?;
+    let (path_id, config_id) = read_state_arguments(state, "GetStateForPath", STATE_USAGE)?;
     let result = sim(state)?
         .gameplay
         .profession_spec_inputs
         .state_for_path(path_id, config_id);
-    state.push(Val::Num(f64::from(result)));
-    Ok(1)
-}
-
-fn get_spend_entry(state: &mut LuaState) -> LuaResult<u32> {
-    push_entry_id(state, "GetSpendEntryForPath", SPEND_ENTRY_USAGE, true)
-}
-
-fn get_unlock_entry(state: &mut LuaState) -> LuaResult<u32> {
-    push_entry_id(state, "GetUnlockEntryForPath", UNLOCK_ENTRY_USAGE, false)
+    lua_values!(state, Val::Num(f64::from(result)))
 }
 
 fn push_entry_id(state: &mut LuaState, api: &str, usage: &str, spend: bool) -> LuaResult<u32> {
@@ -461,8 +420,7 @@ fn push_entry_id(state: &mut LuaState, api: &str, usage: &str, spend: bool) -> L
         };
         entries.get(&path_id).copied().unwrap_or_default()
     };
-    state.push(Val::Num(f64::from(entry_id)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(entry_id)))
 }
 
 fn get_spend_currency(state: &mut LuaState) -> LuaResult<u32> {
@@ -473,8 +431,10 @@ fn get_spend_currency(state: &mut LuaState) -> LuaResult<u32> {
         .path_spend_currency_ids
         .get(&path_id)
         .copied();
-    state.push(currency_id.map_or(Val::Nil, |id| Val::Num(f64::from(id))));
-    Ok(1)
+    lua_values!(
+        state,
+        currency_id.map_or(Val::Nil, |id| Val::Num(f64::from(id)))
+    )
 }
 
 fn get_perks_for_path(state: &mut LuaState) -> LuaResult<u32> {
@@ -486,38 +446,22 @@ fn get_perks_for_path(state: &mut LuaState) -> LuaResult<u32> {
     let list = create_table(state);
     state.push(list);
     for (index, (perk_id, is_major)) in perks.into_iter().enumerate() {
-        let perk = create_table(state);
-        table_set_static(state, perk, "perkID", Val::Num(f64::from(perk_id)));
-        table_set_static(state, perk, "isMajorPerk", Val::Bool(is_major));
+        let perk = lua_obj!(state, {
+            "perkID" => Val::Num(f64::from(perk_id)),
+            "isMajorPerk" => Val::Bool(is_major),
+        });
         super::set_table_array(state, list, (index + 1) as i64, perk);
     }
     Ok(1)
 }
 
 fn get_state_for_perk(state: &mut LuaState) -> LuaResult<u32> {
-    let (perk_id, config_id) = read_perk_state_arguments(state)?;
+    let (perk_id, config_id) = read_state_arguments(state, "GetStateForPerk", PERK_STATE_USAGE)?;
     let result = sim(state)?
         .gameplay
         .profession_spec_inputs
         .state_for_perk(perk_id, config_id);
-    state.push(Val::Num(f64::from(result)));
-    Ok(1)
-}
-
-fn read_perk_state_arguments(state: &LuaState) -> LuaResult<(i32, i32)> {
-    let perk_id = super::specialization::pvp::read_untainted_signed32_argument(
-        state,
-        1,
-        "GetStateForPerk",
-        PERK_STATE_USAGE,
-    )?;
-    let config_id = super::specialization::pvp::read_untainted_signed32_argument(
-        state,
-        2,
-        "GetStateForPerk",
-        PERK_STATE_USAGE,
-    )?;
-    Ok((perk_id, config_id))
+    lua_values!(state, Val::Num(f64::from(result)))
 }
 
 fn get_unlock_rank_for_perk(state: &mut LuaState) -> LuaResult<u32> {
@@ -528,8 +472,10 @@ fn get_unlock_rank_for_perk(state: &mut LuaState) -> LuaResult<u32> {
         .perk_unlock_ranks
         .get(&perk_id)
         .copied();
-    state.push(rank.map_or(Val::Nil, |value| Val::Num(f64::from(value))));
-    Ok(1)
+    lua_values!(
+        state,
+        rank.map_or(Val::Nil, |value| Val::Num(f64::from(value)))
+    )
 }
 
 fn get_entry_id_for_perk(state: &mut LuaState) -> LuaResult<u32> {
@@ -541,8 +487,7 @@ fn get_entry_id_for_perk(state: &mut LuaState) -> LuaResult<u32> {
         .get(&perk_id)
         .copied()
         .unwrap_or_default();
-    state.push(Val::Num(f64::from(entry_id)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(entry_id)))
 }
 const USAGE: &str = "Usage: local tabInfo = C_ProfSpecs.GetStateForTab(tabTreeID, configID)";
 /// `Enum.ProfessionsSpecTabState.Locked`, the native state without a tab relation.
@@ -572,8 +517,7 @@ fn get_state_for_tab(state: &mut LuaState) -> LuaResult<u32> {
     let tree_id = read_id_argument(state, 1)?;
     read_id_argument(state, 2)?;
     let tab_state = supplied_tab_state(&*sim(state)?, tree_id);
-    state.push(Val::Num(f64::from(tab_state)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(tab_state)))
 }
 fn get_children_for_path(state: &mut LuaState) -> LuaResult<u32> {
     let path_id = read_path_id(state, "GetChildrenForPath", "expected a path ID")?;
@@ -595,32 +539,27 @@ fn push_children_table(state: &mut LuaState, children: Vec<i32>) -> LuaResult<u3
             Val::Num(f64::from(child_id)),
         );
     }
-    state.push(Val::Table(table));
-    Ok(1)
+    lua_values!(state, Val::Table(table))
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_ProfSpecs",
-        &[
-            ("GetConfigIDForSkillLine", get_config_id),
-            ("GetCurrencyInfoForSkillLine", get_currency_info),
-            ("GetSpecTabIDsForSkillLine", get_spec_tab_ids),
-            ("SkillLineHasSpecialization", skill_line_has_specialization),
-            ("GetDefaultSpecSkillLine", get_default_skill_line),
-            ("GetSpecTabInfo", get_spec_tab_info),
-            ("GetTabInfo", get_tab_info),
-            ("ShouldShowSpecTab", should_show_spec_tab),
-            ("GetStateForTab", get_state_for_tab),
-            ("GetStateForPath", get_state_for_path),
-            ("GetSpendEntryForPath", get_spend_entry),
-            ("GetUnlockEntryForPath", get_unlock_entry),
-            ("GetSpendCurrencyForPath", get_spend_currency),
-            ("GetPerksForPath", get_perks_for_path),
-            ("GetStateForPerk", get_state_for_perk),
-            ("GetUnlockRankForPerk", get_unlock_rank_for_perk),
-            ("GetEntryIDForPerk", get_entry_id_for_perk),
-            ("GetChildrenForPath", get_children_for_path),
-        ],
-    )
+c_ns_fns! { install, "C_ProfSpecs";
+    "GetConfigIDForSkillLine" => get_config_id,
+    "GetCurrencyInfoForSkillLine" => get_currency_info,
+    "GetSpecTabIDsForSkillLine" => get_spec_tab_ids,
+    "SkillLineHasSpecialization" => skill_line_has_specialization,
+    "GetDefaultSpecSkillLine" => lua_get!(|state| {
+        default_skill_line(state)?.map_or(Val::Nil, |id| Val::Num(f64::from(id)))
+    }),
+    "GetSpecTabInfo" => get_spec_tab_info,
+    "GetTabInfo" => get_tab_info,
+    "ShouldShowSpecTab" => lua_get!(|state| default_skill_line(state)?.is_some()),
+    "GetStateForTab" => get_state_for_tab,
+    "GetStateForPath" => get_state_for_path,
+    "GetSpendEntryForPath" => |state| push_entry_id(state, "GetSpendEntryForPath", SPEND_ENTRY_USAGE, true),
+    "GetUnlockEntryForPath" => |state| push_entry_id(state, "GetUnlockEntryForPath", UNLOCK_ENTRY_USAGE, false),
+    "GetSpendCurrencyForPath" => get_spend_currency,
+    "GetPerksForPath" => get_perks_for_path,
+    "GetStateForPerk" => get_state_for_perk,
+    "GetUnlockRankForPerk" => get_unlock_rank_for_perk,
+    "GetEntryIDForPerk" => get_entry_id_for_perk,
+    "GetChildrenForPath" => get_children_for_path,
 }

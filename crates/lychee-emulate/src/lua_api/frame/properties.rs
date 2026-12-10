@@ -227,6 +227,12 @@ pub(super) fn get_point(state: &mut LuaState) -> LuaResult<u32> {
     Ok(5)
 }
 
+fn set_changed<T: PartialEq>(field: &mut T, value: T) -> bool {
+    let changed = *field != value;
+    *field = value;
+    changed
+}
+
 pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
     let index = id(state, stack_val(state, 1))?;
     let key = String::from_stack(state, 2)?;
@@ -250,8 +256,8 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         }
         return Ok(0);
     }
-    if key != "Forbidden" && key != "Protected" {
-        super::super::methods::frame_id_from_stack(state, 1)?;
+    if !matches!(key.as_str(), "Forbidden" | "Protected") && !frame_accessible(state, index)? {
+        return Err(runtime_error("frame is forbidden"));
     }
     let set = state.top - state.base >= 3;
     if set {
@@ -388,11 +394,10 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
     }
     if !set {
         match key.as_str() {
-            "Width" | "Height" => native::secret_origin::require_geometry_readable(state, index)?,
             "CooldownStart" | "CooldownDuration" | "CooldownRemaining" => {
                 native::secret_origin::require_timing_readable(state, index)?
             }
-            "Texture" | "Atlas" => native::secret_origin::require_texture_readable(state, index)?,
+            "Atlas" => native::secret_origin::require_texture_readable(state, index)?,
             _ => {}
         }
     }
@@ -401,9 +406,7 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         ($frame:ident,$($name:literal:$field:ident:$ty:ty),* $(,)?)=>{match key.as_str(){
             $($name=>{
                 let next = <$ty>::from_stack(state,3)?;
-                let changed = $frame.$field != next;
-                $frame.$field = next;
-                Some(changed)
+                Some(set_changed(&mut $frame.$field, next))
             },)*
             _=>None
         }}
@@ -498,13 +501,9 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
                     let value =
                         crate::widget::TextJustify::from_wow_str(&String::from_stack(state, 3)?);
                     if key == "JustifyH" {
-                        let c = f.justify_h != value;
-                        f.justify_h = value;
-                        c
+                        set_changed(&mut f.justify_h, value)
                     } else {
-                        let c = f.justify_v != value;
-                        f.justify_v = value;
-                        c
+                        set_changed(&mut f.justify_v, value)
                     }
                 }
                 "TextColor" | "ShadowColor" => {
@@ -515,20 +514,14 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
                         Option::<f32>::from_stack(state, 6)?.unwrap_or(1.),
                     );
                     if key == "TextColor" {
-                        let diff = f.text_color != c;
-                        f.text_color = c;
-                        diff
+                        set_changed(&mut f.text_color, c)
                     } else {
-                        let diff = f.shadow_color != c;
-                        f.shadow_color = c;
-                        diff
+                        set_changed(&mut f.shadow_color, c)
                     }
                 }
                 "ShadowOffset" => {
                     let next = (f32::from_stack(state, 3)?, f32::from_stack(state, 4)?);
-                    let diff = f.shadow_offset != next;
-                    f.shadow_offset = next;
-                    diff
+                    set_changed(&mut f.shadow_offset, next)
                 }
                 "Enabled" => {
                     let enabled = bool::from_stack(state, 3)?;
@@ -545,24 +538,17 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
                 "ButtonState" => {
                     let next =
                         u8::from(String::from_stack(state, 3)?.eq_ignore_ascii_case("PUSHED"));
-                    let diff = f.button_state != next;
-                    f.button_state = next;
-                    diff
+                    set_changed(&mut f.button_state, next)
                 }
                 "FrameStrata" => {
-                    let next =
-                        crate::widget::FrameStrata::from_str(&String::from_stack(state, 3)?)
-                            .ok_or_else(|| runtime_error("invalid strata"))?;
-                    let diff = f.frame_strata != next;
-                    f.frame_strata = next;
-                    diff
+                    let next = crate::widget::FrameStrata::from_str(&String::from_stack(state, 3)?)
+                        .ok_or_else(|| runtime_error("invalid strata"))?;
+                    set_changed(&mut f.frame_strata, next)
                 }
                 "DrawLayer" => {
                     let next = crate::widget::DrawLayer::from_str(&String::from_stack(state, 3)?)
                         .ok_or_else(|| runtime_error("invalid draw layer"))?;
-                    let diff = f.draw_layer != next;
-                    f.draw_layer = next;
-                    diff
+                    set_changed(&mut f.draw_layer, next)
                 }
                 _ => return Err(runtime_error("read-only frame property")),
             },
@@ -589,10 +575,7 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
             }
         } else if !changed {
             return Ok(0);
-        } else if matches!(
-            key.as_str(),
-            "Alpha" | "IgnoreParentAlpha"
-        ) {
+        } else if matches!(key.as_str(), "Alpha" | "IgnoreParentAlpha") {
             let a = f
                 .parent_id
                 .and_then(|p| sim.widgets.get(p))

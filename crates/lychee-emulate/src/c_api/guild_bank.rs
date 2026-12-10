@@ -104,18 +104,6 @@ fn guild_bank_tab_permissions(state: &mut LuaState) -> LuaResult<u32> {
     state.push(Val::Num(f64::from(stacks)));
     Ok(4)
 }
-fn is_enabled(state: &mut LuaState) -> LuaResult<u32> {
-    let host = borrow_state(state)?;
-    let enabled = host
-        .gameplay
-        .guild
-        .bank
-        .enabled
-        .unwrap_or(host.profile.source_family != crate::SourceFamily::ClassicEra);
-    drop(host);
-    state.push(Val::Bool(enabled));
-    Ok(1)
-}
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     storage::install(s)?;
     items::install(s)?;
@@ -134,5 +122,12 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             s.register_function(name, f)?;
         }
     }
-    super::register_namespace(s, "C_GuildBank", &[("IsGuildBankEnabled", is_enabled)])
+    c_ns!(s, "C_GuildBank", {
+        "IsGuildBankEnabled" => sim_get!(|host| host
+        .gameplay
+        .guild
+        .bank
+        .enabled
+        .unwrap_or(host.profile.source_family != crate::SourceFamily::ClassicEra)),
+    })
 }

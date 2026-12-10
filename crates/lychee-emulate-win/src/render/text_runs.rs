@@ -226,10 +226,7 @@ impl TextAtlasCache {
 }
 
 impl D3D11UiRenderer {
-    pub(super) fn prepare_text(&mut self, src: &FrameScene) -> Result<Option<FrameScene>> {
-        if src.text.is_empty() {
-            return Ok(None);
-        }
+    pub(super) fn prepare_text(&mut self, src: &FrameScene, scene: &mut FrameScene) -> Result<()> {
         let engine = self
             .text
             .as_ref()
@@ -237,16 +234,18 @@ impl D3D11UiRenderer {
         if src.text.iter().any(|r| r.before_run > src.runs.len()) {
             return Err(invalid("text draw order outside geometry runs"));
         }
-        let mut scene = FrameScene {
-            vertices: src.vertices.clone(),
-            indices: src.indices.clone(),
-            clear: src.clear,
-            post_process: src.post_process,
-            ..Default::default()
-        };
-        let mut ordered: Vec<_> = src.text.iter().collect();
-        ordered.sort_by_key(|r| r.before_run);
-        let mut text = ordered.into_iter().peekable();
+        scene.clear = src.clear;
+        scene.post_process = src.post_process;
+        scene.vertices.clone_from(&src.vertices);
+        scene.indices.clone_from(&src.indices);
+        scene.runs.clear();
+        self.text_order.clear();
+        self.text_order.extend(0..src.text.len());
+        if !src.text.is_sorted_by_key(|r| r.before_run) {
+            self.text_order
+                .sort_unstable_by_key(|&i| (src.text[i].before_run, i));
+        }
+        let mut text = self.text_order.iter().map(|&i| &src.text[i]).peekable();
         for index in 0..=src.runs.len() {
             while let Some(run) = text.next_if(|r| r.before_run == index) {
                 let atlas = engine.rasterize_cached(run)?;
@@ -272,7 +271,7 @@ impl D3D11UiRenderer {
                 };
                 if has_shadow {
                     quad(
-                        &mut scene,
+                        scene,
                         ink.unwrap(),
                         [pos[0] + run.shadow_offset[0], pos[1] + run.shadow_offset[1]],
                         size,
@@ -290,7 +289,7 @@ impl D3D11UiRenderer {
                         stroke,
                     )?;
                     quad(
-                        &mut scene,
+                        scene,
                         sprite,
                         pos,
                         size,
@@ -307,23 +306,16 @@ impl D3D11UiRenderer {
                         atlas.size,
                         pixels,
                     )?;
-                    quad(&mut scene, sprite, pos, size, [1.; 4], run.scissor_rect)?;
+                    quad(scene, sprite, pos, size, [1.; 4], run.scissor_rect)?;
                 } else {
-                    quad(
-                        &mut scene,
-                        ink.unwrap(),
-                        pos,
-                        size,
-                        run.color,
-                        run.scissor_rect,
-                    )?;
+                    quad(scene, ink.unwrap(), pos, size, run.color, run.scissor_rect)?;
                 }
                 for (icon, offset) in &atlas.icons {
                     if !self.textures.contains_key(&icon.texture_srv_id) {
                         return Err(invalid("missing inline icon texture"));
                     }
                     quad(
-                        &mut scene,
+                        scene,
                         Sprite {
                             id: icon.texture_srv_id,
                             uv: icon.uv_rect,
@@ -339,7 +331,7 @@ impl D3D11UiRenderer {
                 scene.runs.push(run.clone());
             }
         }
-        Ok(Some(scene))
+        Ok(())
     }
 }
 

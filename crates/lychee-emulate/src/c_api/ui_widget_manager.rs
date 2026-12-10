@@ -2,7 +2,6 @@ use crate::{
     bridge::{FromStack, IntoStack},
     lua_api::{encoding::json_to_lua_value, sim},
 };
-use lychee_lua_vm::{LuaResult, vm::state::LuaState};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -44,46 +43,28 @@ pub struct Widget {
     pub unit: Option<String>,
 }
 
-pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        s,
-        "C_UIWidgetManager",
-        &[
-            ("GetTopCenterWidgetSetID", |s| {
-                let id = sim(s)?.gameplay.widget_sets.top_center;
-                id.into_stack(s)
-            }),
-            ("GetBelowMinimapWidgetSetID", |s| {
-                let id = sim(s)?.gameplay.widget_sets.below_minimap;
-                id.into_stack(s)
-            }),
-            ("GetPowerBarWidgetSetID", |s| {
-                let id = sim(s)?.gameplay.widget_sets.power_bar;
-                id.into_stack(s)
-            }),
-            ("GetObjectiveTrackerWidgetSetID", |s| {
-                let id = sim(s)?.gameplay.widget_sets.objective_tracker;
-                id.into_stack(s)
-            }),
-            ("GetWidgetSetInfo", |s| {
-                let id = u32::from_stack(s, 1)?;
-                let value = serde_json::json!(sim(s)?.gameplay.widget_sets.sets.get(&id));
-                json_to_lua_value(s, value).into_stack(s)
-            }),
-            ("GetAllWidgetsBySetID", |s| {
-                let id = u32::from_stack(s, 1)?;
-                let host = sim(s)?;
-                let mut rows = Vec::new();
-                if let Some(set) = host.gameplay.widget_sets.sets.get(&id) {
-                    for widget in &set.widgets {
-                        let mut row = serde_json::json!(widget);
-                        row["widgetSetID"] = id.into();
-                        rows.push(row);
-                    }
-                }
-                drop(host);
-                json_to_lua_value(s, rows.into()).into_stack(s)
-            }),
-        ],
-    )
+c_ns_fns! { install, "C_UIWidgetManager";
+    "GetTopCenterWidgetSetID" => sim_get!(|h| h.gameplay.widget_sets.top_center),
+    "GetBelowMinimapWidgetSetID" => sim_get!(|h| h.gameplay.widget_sets.below_minimap),
+    "GetPowerBarWidgetSetID" => sim_get!(|h| h.gameplay.widget_sets.power_bar),
+    "GetObjectiveTrackerWidgetSetID" => sim_get!(|h| h.gameplay.widget_sets.objective_tracker),
+    "GetWidgetSetInfo" => |s| {
+        let id = u32::from_stack(s, 1)?;
+        let value = serde_json::json!(sim(s)?.gameplay.widget_sets.sets.get(&id));
+        json_to_lua_value(s, value).into_stack(s)
+    },
+    "GetAllWidgetsBySetID" => |s| {
+        let id = u32::from_stack(s, 1)?;
+        let host = sim(s)?;
+        let mut rows = Vec::new();
+        if let Some(set) = host.gameplay.widget_sets.sets.get(&id) {
+            for widget in &set.widgets {
+                let mut row = serde_json::json!(widget);
+                row["widgetSetID"] = id.into();
+                rows.push(row);
+            }
+        }
+        drop(host);
+        json_to_lua_value(s, rows.into()).into_stack(s)
+    },
 }

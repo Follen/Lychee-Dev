@@ -6,6 +6,7 @@ mod text;
 mod texture;
 
 use crate::{
+    fx_hash::FxHashMap,
     layout,
     widget::{AttributeValue, Color, DrawLayer, Frame, WidgetType},
     *,
@@ -27,79 +28,79 @@ impl<F: FnMut(&str) -> Option<u32>> SceneTextureLookup for F {
 }
 pub(crate) type Lookup<'a> = dyn SceneTextureLookup + 'a;
 
-fn collect_visible_ids(s: &SimState) -> std::collections::HashSet<u64> {
-    let mut visible = std::collections::HashSet::with_capacity(2048);
-    let mut stack: Vec<u64> = s.widgets.root_ids().collect();
+fn file_data_slot(lookup: &mut Lookup<'_>, id: i64) -> Option<u32> {
+    use std::io::{Cursor, Write};
+    // Prefix plus a signed 64-bit decimal ID fits in 31 ASCII bytes.
+    let mut path = Cursor::new([0; 31]);
+    write!(path, "filedataid:{id}").ok()?;
+    lookup.resolve(std::str::from_utf8(&path.get_ref()[..path.position() as usize]).ok()?)
+}
+
+fn visit_visible(s: &SimState, stack: &mut Vec<u64>, mut visit: impl FnMut(u64)) {
+    stack.clear();
+    stack.extend(s.widgets.root_ids());
     while let Some(id) = stack.pop() {
-        let Some(f) = s.widgets.get(id) else {
-            continue;
-        };
-        if !f.is_displayed() {
-            continue;
+        if let Some(f) = s.widgets.get(id)
+            && f.is_displayed()
+        {
+            visit(id);
+            stack.extend_from_slice(&f.children);
         }
-        visible.insert(id);
-        stack.extend_from_slice(&f.children);
     }
-    visible
 }
 
 pub(crate) fn resolve_layout(s: &mut SimState) {
     if !s.widgets.has_pending_layout_work() {
         return;
     }
-    let visible_dirty: Vec<u64> = if s.widgets.take_all_layout_cleared() {
-        let _ = s.widgets.drain_rect_dirty();
-        let _ = s.widgets.drain_pending_layout();
-        let mut out: Vec<u64> = collect_visible_ids(s).into_iter().collect();
-        out.sort_unstable();
-        out
+    let mut pass = s.widgets.layout_pass.take();
+    let ids = &mut pass.ids;
+    if s.widgets.take_all_layout_cleared() {
+        ids.clear();
+        visit_visible(s, &mut pass.visible_stack, |id| ids.push(id));
+        ids.sort_unstable();
+        ids.dedup();
     } else {
-        let dirty = s.widgets.dirty_layout_ids();
-        let _ = s.widgets.drain_rect_dirty();
-        let _ = s.widgets.drain_pending_layout();
-        if dirty.len() > 256 {
-            let visible_set = collect_visible_ids(s);
-            let mut out = Vec::with_capacity(visible_set.len().min(dirty.len()));
-            for id in dirty {
-                if visible_set.contains(&id) {
-                    out.push(id);
-                } else if let Some(f) = s.widgets.get_mut_layout(id) {
-                    f.layout_rect = None;
-                    f.rect_valid = false;
-                }
-            }
-            out
-        } else {
-            let mut out = Vec::with_capacity(dirty.len());
-            for id in dirty {
-                if s.widgets.is_ancestor_visible(id) {
-                    out.push(id);
-                } else if let Some(f) = s.widgets.get_mut_layout(id) {
-                    f.layout_rect = None;
-                    f.rect_valid = false;
-                }
-            }
-            out
+        s.widgets.collect_dirty_layout_ids(ids, &mut pass.visited);
+        let bulk = ids.len() > 256;
+        if bulk {
+            pass.visited.clear();
+            visit_visible(s, &mut pass.visible_stack, |id| {
+                pass.visited.insert(id);
+            });
         }
-    };
+        ids.retain(|&id| {
+            let visible = if bulk {
+                pass.visited.contains(&id)
+            } else {
+                s.widgets.is_ancestor_visible(id)
+            };
+            if !visible && let Some(frame) = s.widgets.get_mut_layout(id) {
+                frame.layout_rect = None;
+                frame.rect_valid = false;
+            }
+            visible
+        });
+    }
+    s.widgets.clear_layout_work();
 
     // Measure all pending visible strings before resolving anchors which can reference a later sibling.
-    for &id in &visible_dirty {
+    for &id in ids.iter() {
         if let Some(f) = s.widgets.get_mut_layout(id)
             && f.widget_type == WidgetType::FontString
         {
             layout::measure_font_string(f, s.text_measurer.as_ref());
         }
     }
-    let mut cache = layout::LayoutCache::default();
+    pass.cache.reset(s.widgets.slot_capacity());
     let mut any_moved = false;
-    for id in visible_dirty {
+    for &id in ids.iter() {
         let layout = layout::compute_frame_rect_cached(
             &s.widgets,
             id,
             s.viewport.width,
             s.viewport.height,
-            &mut cache,
+            &mut pass.cache,
         );
         let moved = if let Some(f) = s.widgets.get_mut_layout(id) {
             let prev_rect = f.layout_rect;
@@ -116,6 +117,7 @@ pub(crate) fn resolve_layout(s: &mut SimState) {
         }
         s.widgets.note_layout_size(id);
     }
+    *s.widgets.layout_pass.get_mut() = pass;
     if any_moved {
         s.widgets.bump_hit_epoch_only();
     }
@@ -242,7 +244,12 @@ pub(crate) fn hit_regions(s: &SimState) -> Vec<HitRegion> {
         }
         push_children_top_down(s, f, rect, scroll_dx, scroll_dy, clip, &mut stack);
     }
-    regions.sort_by_key(|r| {
+    sort_hit_regions(s, &mut regions);
+    regions
+}
+
+fn sort_hit_regions(s: &SimState, regions: &mut [HitRegion]) {
+    regions.sort_by_cached_key(|r| {
         let f = s.widgets.get(r.frame_id).unwrap();
         (
             r.strata,
@@ -252,7 +259,6 @@ pub(crate) fn hit_regions(s: &SimState) -> Vec<HitRegion> {
             r.creation_seq,
         )
     });
-    regions
 }
 
 pub(crate) fn enabled(f: &Frame) -> bool {
@@ -269,25 +275,19 @@ fn slot_visible(s: &SimState, f: &Frame, parent: &Frame) -> Option<bool> {
     ) {
         return None;
     }
-    let down = s.is_pressed(parent.id) || parent.button_state == 1;
-    let enabled = enabled(parent);
-    for (name, visible) in [
-        (
-            "NormalTexture",
-            enabled && (!down || !parent.children_keys.contains_key("PushedTexture")),
-        ),
-        ("PushedTexture", enabled && down),
-        ("DisabledTexture", !enabled),
-        (
-            "HighlightTexture",
-            enabled && (parent.highlight_locked || s.is_hovered(parent.id)),
-        ),
-    ] {
-        if parent.children_keys.get(name) == Some(&f.id) {
-            return Some(visible);
-        }
+    let slots = &parent.children_keys;
+    let down = || parent.button_state == 1 || s.is_pressed(parent.id);
+    if slots.get("NormalTexture") == Some(&f.id) {
+        Some(enabled(parent) && (!down() || !slots.contains_key("PushedTexture")))
+    } else if slots.get("PushedTexture") == Some(&f.id) {
+        Some(enabled(parent) && down())
+    } else if slots.get("DisabledTexture") == Some(&f.id) {
+        Some(!enabled(parent))
+    } else if slots.get("HighlightTexture") == Some(&f.id) {
+        Some(enabled(parent) && (parent.highlight_locked || s.is_hovered(parent.id)))
+    } else {
+        None
     }
-    None
 }
 
 pub(super) fn rgba(c: Color, alpha: f32) -> [f32; 4] {
@@ -551,16 +551,7 @@ fn emit_scene_inner(
         }
     }
     if include_hit_regions {
-        scene.hit_regions.sort_by_key(|r| {
-            let f = s.widgets.get(r.frame_id).unwrap();
-            (
-                r.strata,
-                s.raised_frame_level(f.id),
-                r.frame_level,
-                f.raise_order,
-                r.creation_seq,
-            )
-        });
+        sort_hit_regions(s, &mut scene.hit_regions);
     }
     order.sort_unstable_by_key(|(key, _, _, _, _, part)| (*key, *part));
     for ((strata, ..), id, owner, rect, clip, part) in order {
@@ -628,15 +619,19 @@ fn emit_scene_inner(
 impl WowLuaEnv {
     /// Produce the dense, one-based path table consumed by a deferred host uploader.
     pub fn emit_scene_interned(&self) -> FrameScene {
-        let mut paths = Vec::new();
-        let mut slots = std::collections::HashMap::new();
+        let mut slots = FxHashMap::default();
         let mut scene = self.emit_scene(&mut |path| {
-            Some(*slots.entry(path.to_owned()).or_insert_with(|| {
-                paths.push(path.to_owned());
-                paths.len() as u32
-            }))
+            if let Some(&slot) = slots.get(path) {
+                return Some(slot);
+            }
+            let slot = slots.len() as u32 + 1;
+            slots.insert(path.to_owned(), slot);
+            Some(slot)
         });
-        scene.texture_table = paths;
+        scene.texture_table.resize_with(slots.len(), String::new);
+        for (path, slot) in slots {
+            scene.texture_table[slot as usize - 1] = path;
+        }
         scene
     }
     pub fn emit_scene_with_lookup(&self, lookup: &mut dyn SceneTextureLookup) -> FrameScene {

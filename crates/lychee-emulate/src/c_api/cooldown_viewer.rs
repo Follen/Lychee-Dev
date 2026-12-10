@@ -2,23 +2,17 @@
 use crate::{
     bridge::{FromStack, stack_val},
     c_api::set_table_array,
-    lua_api::methods::{borrow_state, borrow_state_mut, create_table, table_set},
+    lua_api::methods::{borrow_state, create_table, table_set},
 };
 use lychee_lua_vm::{LuaResult, Val, runtime_error, vm::state::LuaState};
-pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        s,
-        "C_CooldownViewer",
-        &[
-            ("GetCooldownViewerCategorySet", get_category_set),
-            ("GetCooldownViewerCooldownInfo", get_cooldown_info),
-            ("GetValidAlertTypes", get_valid_alert_types),
-            ("GetGroupBuffItems", get_group_buff_items),
-            ("IsCooldownViewerAvailable", query_availability),
-            ("GetLayoutData", query_layout_data),
-            ("SetLayoutData", store_layout_data),
-        ],
-    )
+c_ns_fns! { install, "C_CooldownViewer";
+    "GetCooldownViewerCategorySet" => get_category_set,
+    "GetCooldownViewerCooldownInfo" => get_cooldown_info,
+    "GetValidAlertTypes" => get_valid_alert_types,
+    "GetGroupBuffItems" => get_group_buff_items,
+    "IsCooldownViewerAvailable" => query_availability,
+    "GetLayoutData" => query_layout_data,
+    "SetLayoutData" => sim_set!(|h, data: String| h.gameplay.cooldown_viewer_layout_data = data),
 }
 /// One `CooldownViewerCooldown` (CooldownViewerDocumentation.lua).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -62,14 +56,14 @@ fn get_group_buff_items(state: &mut LuaState) -> LuaResult<u32> {
                 table_set(state, row, key, Val::Num(f64::from(value)));
             }
         }
-        table_set(state, row, "iconID", Val::Num(f64::from(entry.icon_id)));
-        let name = crate::lua_api::methods::create_string(state, &entry.name);
-        table_set(state, row, "name", name);
-        table_set(state, row, "isKnown", Val::Bool(entry.is_known));
+        lua_fields!(state, row, {
+            "iconID" => Val::Num(f64::from(entry.icon_id)),
+            "name" => crate::lua_api::methods::create_string(state, &entry.name),
+            "isKnown" => Val::Bool(entry.is_known),
+        });
         set_table_array(state, array, index as i64 + 1, row);
     }
-    state.push(array);
-    Ok(1)
+    lua_values!(state, array)
 }
 
 /// Supplied `GroupBuffItem`; Retail omits `displaySpellID` from its records.
@@ -149,36 +143,30 @@ fn get_category_set(state: &mut LuaState) -> LuaResult<u32> {
         .filter(|cd| cd.category == category && (cd.is_known || allow_unlearned))
         .map(|cd| cd.cooldown_id)
         .collect();
-    let table = create_table(state);
-    for (index, id) in ids.into_iter().enumerate() {
-        set_table_array(state, table, index as i64 + 1, Val::Num(f64::from(id)));
-    }
-    state.push(table);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, id in ids => Val::Num(f64::from(id)))
+    )
 }
 
 fn get_cooldown_info(state: &mut LuaState) -> LuaResult<u32> {
     let cooldown_id = required_number(state, 1, "cooldownID")?;
-    let Some(cooldown) = borrow_state(state)?
-        .gameplay
-        .cooldown_viewer_cooldowns
-        .get(&cooldown_id)
-        .cloned()
-    else {
-        return Ok(0);
-    };
-    let table = publish_cooldown(state, &cooldown);
-    state.push(table);
-    Ok(1)
+    let cooldown = some_or_return!(
+        borrow_state(state)?
+            .gameplay
+            .cooldown_viewer_cooldowns
+            .get(&cooldown_id)
+            .cloned(),
+        Ok(0)
+    );
+    lua_values!(state, publish_cooldown(state, &cooldown))
 }
 
 fn publish_cooldown(state: &mut LuaState, cooldown: &CooldownViewerCooldown) -> Val {
     let table = create_table(state);
     state.push(table);
-    let linked = create_table(state);
-    for (index, id) in cooldown.linked_spell_ids.iter().enumerate() {
-        set_table_array(state, linked, index as i64 + 1, Val::Num(f64::from(*id)));
-    }
+    let linked =
+        lua_array!(state, id in cooldown.linked_spell_ids.iter() => Val::Num(f64::from(*id)));
     table_set(state, table, "linkedSpellIDs", linked);
     for (name, value) in [
         ("cooldownID", Some(cooldown.cooldown_id)),
@@ -213,15 +201,5 @@ fn query_layout_data(state: &mut LuaState) -> LuaResult<u32> {
         .gameplay
         .cooldown_viewer_layout_data
         .clone();
-    let value = crate::lua_api::methods::create_string(state, &data);
-    state.push(value);
-    Ok(1)
-}
-
-fn store_layout_data(state: &mut LuaState) -> LuaResult<u32> {
-    let data = String::from_stack(state, 1)?;
-    borrow_state_mut(state)?
-        .gameplay
-        .cooldown_viewer_layout_data = data;
-    Ok(0)
+    lua_values!(state, crate::lua_api::methods::create_string(state, &data))
 }

@@ -93,9 +93,7 @@ pub(crate) fn macro_at_one_based_id(rows: &[MacroInfo], id: u32) -> Option<&Macr
 
 fn get_num_macros(state: &mut LuaState) -> LuaResult<u32> {
     let (account, character) = macro_counts(&borrow_state(state)?.gameplay.macros);
-    state.push(Val::Num(account as f64));
-    state.push(Val::Num(character as f64));
-    Ok(2)
+    lua_values!(state, Val::Num(account as f64), Val::Num(character as f64))
 }
 
 fn get_macro_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -107,9 +105,7 @@ fn get_macro_info(state: &mut LuaState) -> LuaResult<u32> {
         let rows = &sim.gameplay.macros[..sim.gameplay.macros.len().min(MACRO_INFO_SLOTS)];
         select_macro_record(state, rows, input).cloned()
     };
-    let Some(row) = row else {
-        return Ok(0);
-    };
+    let row = some_or_return!(row, Ok(0));
 
     let name = create_string(state, &row.name);
     state.push(name);
@@ -131,9 +127,10 @@ pub(crate) fn get_macro_body(state: &mut LuaState) -> LuaResult<u32> {
         let rows = &sim.gameplay.macros[..sim.gameplay.macros.len().min(MACRO_INFO_SLOTS)];
         select_macro_record(state, rows, input).map(|row| row.body.clone())
     };
-    let value = body.map_or(Val::Nil, |body| create_string(state, &body));
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        body.map_or(Val::Nil, |body| create_string(state, &body))
+    )
 }
 
 fn select_macro_record<'a>(
@@ -246,17 +243,15 @@ fn macro_id(state: &mut LuaState) -> LuaResult<Option<u32>> {
 }
 
 fn get_macro_name(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(id) = macro_id(state)? else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let id = some_or_return!(macro_id(state)?, lua_values!(state, Val::Nil));
     let name = {
         let sim = borrow_state(state)?;
         macro_at_one_based_id(&sim.gameplay.macros, id).map(|row| row.name.clone())
     };
-    let value = name.map_or(Val::Nil, |name| create_string(state, &name));
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        name.map_or(Val::Nil, |name| create_string(state, &name))
+    )
 }
 
 fn get_selected_macro_icon(state: &mut LuaState) -> LuaResult<u32> {
@@ -270,8 +265,7 @@ fn get_selected_macro_icon(state: &mut LuaState) -> LuaResult<u32> {
             .and_then(|row| resolved_macro_icon_in(&sim.gameplay.macro_icons, &row.icon))
             .unwrap_or(QUESTION_MARK_ICON)
     };
-    state.push(Val::Num(f64::from(icon)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(icon)))
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     for (name, f) in [
@@ -292,15 +286,11 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         .source_family
         .is_mainline_family()
     {
-        super::register_namespace(
-            state,
-            "C_Macro",
-            &[
-                ("GetNumMacros", get_num_macros),
-                ("GetMacroName", get_macro_name),
-                ("GetSelectedMacroIcon", get_selected_macro_icon),
-            ],
-        )?;
+        c_ns!(state, "C_Macro", {
+            "GetNumMacros" => get_num_macros,
+            "GetMacroName" => get_macro_name,
+            "GetSelectedMacroIcon" => get_selected_macro_icon,
+        })?;
     }
     Ok(())
 }

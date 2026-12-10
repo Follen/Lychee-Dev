@@ -11,34 +11,15 @@ pub struct Session {
     pub session_active: bool,
 }
 
-fn is_active(state: &mut LuaState) -> LuaResult<u32> {
-    let active = sim(state)?.gameplay.blizzcon.active;
-    state.push(Val::Bool(active));
-    Ok(1)
-}
-
-fn get_experience(state: &mut LuaState) -> LuaResult<u32> {
-    let experience = sim(state)?.gameplay.blizzcon.experience;
-    state.push(Val::Num(f64::from(experience)));
-    Ok(1)
-}
-
 fn cold_swap(state: &mut LuaState) -> LuaResult<u32> {
     let sim = sim(state)?;
     let session = &sim.gameplay.blizzcon;
     let enabled = session.active && session.cold_swap;
     drop(sim);
-    state.push(Val::Bool(enabled));
-    Ok(1)
+    lua_values!(state, Val::Bool(enabled))
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_BlizzCon2026",
-        &[
-            ("IsActive", is_active),
-            ("GetExperience", get_experience),
-            ("IsColdSwapFeatureEnabled", cold_swap),
-        ],
-    )
+c_ns_fns! { install, "C_BlizzCon2026";
+    "IsActive" => sim_get!(|h| h.gameplay.blizzcon.active),
+    "GetExperience" => sim_get!(|h| f64::from(h.gameplay.blizzcon.experience)),
+    "IsColdSwapFeatureEnabled" => cold_swap,
 }

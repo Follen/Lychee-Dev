@@ -35,9 +35,11 @@ fn get_class_and_spec_filters(state: &mut LuaState) -> LuaResult<u32> {
             sim.gameplay.heirloom_spec_filter,
         )
     };
-    state.push(Val::Num(class_filter as f64));
-    state.push(Val::Num(spec_filter as f64));
-    Ok(2)
+    lua_values!(
+        state,
+        Val::Num(class_filter as f64),
+        Val::Num(spec_filter as f64)
+    )
 }
 
 fn set_class_and_spec_filters(state: &mut LuaState) -> LuaResult<u32> {
@@ -49,27 +51,6 @@ fn set_class_and_spec_filters(state: &mut LuaState) -> LuaResult<u32> {
         sim.gameplay.heirloom_spec_filter = spec_filter;
     }
     Ok(0)
-}
-
-fn is_item_heirloom(state: &mut LuaState) -> LuaResult<u32> {
-    let item_id = u32::from_stack(state, 1)?;
-    let is_heirloom = sim(state)?
-        .gameplay
-        .heirlooms
-        .iter()
-        .any(|heirloom| heirloom.item_id == item_id);
-    state.push(Val::Bool(is_heirloom));
-    Ok(1)
-}
-
-fn is_pending_upgrade(state: &mut LuaState) -> LuaResult<u32> {
-    let pending = sim(state)?
-        .gameplay
-        .heirloom_upgrade_targeting
-        .pending_item_id
-        .is_some();
-    state.push(Val::Bool(pending));
-    Ok(1)
 }
 
 fn upgrade_heirloom(state: &mut LuaState) -> LuaResult<u32> {
@@ -109,10 +90,7 @@ fn c_heirloom_get_heirloom_info(state: &mut LuaState) -> LuaResult<u32> {
             .find(|h| h.item_id == item_id)
             .cloned()
     };
-    let Some(h) = entry else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let h = some_or_return!(entry, lua_values!(state, Val::Nil));
 
     let name = create_string(state, &h.name);
     let equip_loc = create_string(state, &h.equip_loc);
@@ -130,25 +108,6 @@ fn c_heirloom_get_heirloom_info(state: &mut LuaState) -> LuaResult<u32> {
     Ok(10)
 }
 
-fn c_heirloom_get_max_upgrade_level(state: &mut LuaState) -> LuaResult<u32> {
-    let item_id = u32::from_stack(state, 1)?;
-    let level = sim(state)?
-        .gameplay
-        .heirlooms
-        .iter()
-        .find(|heirloom| heirloom.item_id == item_id)
-        .map(|heirloom| heirloom.upgrade_level)
-        .unwrap_or(0);
-    state.push(Val::Num(level as f64));
-    Ok(1)
-}
-
-fn c_heirloom_get_num_heirlooms(state: &mut LuaState) -> LuaResult<u32> {
-    let count = sim(state)?.gameplay.heirlooms.len() as i32;
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-
 fn c_heirloom_get_num_known_heirlooms(state: &mut LuaState) -> LuaResult<u32> {
     let count = {
         let sim = sim(state)?;
@@ -158,18 +117,7 @@ fn c_heirloom_get_num_known_heirlooms(state: &mut LuaState) -> LuaResult<u32> {
             .filter(|heirloom| heirloom_is_collected(&sim, heirloom.item_id))
             .count() as i32
     };
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-
-fn c_heirloom_player_has_heirloom(state: &mut LuaState) -> LuaResult<u32> {
-    let item_id = u32::from_stack(state, 1)?;
-    let has = {
-        let sim = sim(state)?;
-        heirloom_is_collected(&sim, item_id)
-    };
-    state.push(Val::Bool(has));
-    Ok(1)
+    lua_values!(state, Val::Num(count as f64))
 }
 
 fn c_heirloom_get_heirloom_link(state: &mut LuaState) -> LuaResult<u32> {
@@ -206,13 +154,12 @@ fn create(state: &mut LuaState) -> LuaResult<u32> {
     {
         return Ok(0);
     }
-    let Some((i, slot)) = host
-        .bags
-        .get_mut(&0)
-        .and_then(|bag| bag.iter_mut().enumerate().find(|(_, s)| s.is_none()))
-    else {
-        return Ok(0);
-    };
+    let (i, slot) = some_or_return!(
+        host.bags
+            .get_mut(&0)
+            .and_then(|bag| bag.iter_mut().enumerate().find(|(_, s)| s.is_none())),
+        Ok(0)
+    );
     *slot = Some((id, 1));
     host.gameplay.new_bag_items.insert((0, i as i32 + 1), id);
     drop(host);
@@ -233,30 +180,6 @@ fn displayed(host: &crate::SimState) -> impl Iterator<Item = u32> + '_ {
         })
         .map(|h| h.item_id)
 }
-fn displayed_item(state: &mut LuaState) -> LuaResult<u32> {
-    let index = i32::from_stack(state, 1)?;
-    let id = usize::try_from(index.saturating_sub(1))
-        .ok()
-        .and_then(|i| displayed(&*sim(state).ok()?).nth(i))
-        .unwrap_or(0);
-    state.push(Val::Num(f64::from(id)));
-    Ok(1)
-}
-fn display_count(state: &mut LuaState) -> LuaResult<u32> {
-    let count = displayed(&*sim(state)?).count();
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-fn pending_target(state: &mut LuaState) -> LuaResult<u32> {
-    let item = u32::from_stack(state, 1)?;
-    let yes = sim(state)?
-        .gameplay
-        .heirloom_upgrade_targeting
-        .pending_item_id
-        == Some(item);
-    state.push(Val::Bool(yes));
-    Ok(1)
-}
 fn search(state: &mut LuaState) -> LuaResult<u32> {
     let term = String::from_stack(state, 1)?;
     sim_mut(state)?.gameplay.heirloom_filters.search = term.to_lowercase();
@@ -264,50 +187,52 @@ fn search(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_Heirloom",
-        &[
-            ("CreateHeirloom", create),
-            ("GetNumDisplayedHeirlooms", display_count),
-            ("GetHeirloomItemIDFromDisplayedIndex", displayed_item),
-            ("CanHeirloomUpgradeFromPending", pending_target),
-            (
-                "GetCollectedHeirloomFilter",
-                super::heirloom_info::get_collected,
-            ),
-            (
-                "SetCollectedHeirloomFilter",
-                super::heirloom_info::set_collected,
-            ),
-            (
-                "GetUncollectedHeirloomFilter",
-                super::heirloom_info::get_uncollected,
-            ),
-            (
-                "SetUncollectedHeirloomFilter",
-                super::heirloom_info::set_uncollected,
-            ),
-            ("GetHeirloomSourceFilter", super::heirloom_info::get_source),
-            ("SetHeirloomSourceFilter", super::heirloom_info::set_source),
-            ("GetClassAndSpecFilters", get_class_and_spec_filters),
-            ("SetClassAndSpecFilters", set_class_and_spec_filters),
-            ("IsItemHeirloom", is_item_heirloom),
-            ("IsPendingHeirloomUpgrade", is_pending_upgrade),
-            ("UpgradeHeirloom", upgrade_heirloom),
-            ("GetHeirloomInfo", c_heirloom_get_heirloom_info),
-            (
-                "GetHeirloomMaxUpgradeLevel",
-                c_heirloom_get_max_upgrade_level,
-            ),
-            ("GetNumHeirlooms", c_heirloom_get_num_heirlooms),
-            ("GetNumKnownHeirlooms", c_heirloom_get_num_known_heirlooms),
-            ("PlayerHasHeirloom", c_heirloom_player_has_heirloom),
-            ("GetHeirloomLink", c_heirloom_get_heirloom_link),
-        ],
-    )?;
+    c_ns!(state, "C_Heirloom", {
+        "CreateHeirloom" => create,
+        "GetNumDisplayedHeirlooms" => sim_get!(|h| displayed(&h).count() as f64),
+        "GetHeirloomItemIDFromDisplayedIndex" => lua_get!(|state, index: i32| f64::from(usize::try_from(index.saturating_sub(1))
+        .ok()
+        .and_then(|i| displayed(&*sim(state).ok()?).nth(i))
+        .unwrap_or(0))),
+        "CanHeirloomUpgradeFromPending" => sim_get!(|h, item: u32| {
+            h.gameplay.heirloom_upgrade_targeting.pending_item_id == Some(item)
+        }),
+        "GetCollectedHeirloomFilter" => super::heirloom_info::get_collected,
+        "SetCollectedHeirloomFilter" => super::heirloom_info::set_collected,
+        "GetUncollectedHeirloomFilter" => super::heirloom_info::get_uncollected,
+        "SetUncollectedHeirloomFilter" => super::heirloom_info::set_uncollected,
+        "GetHeirloomSourceFilter" => super::heirloom_info::get_source,
+        "SetHeirloomSourceFilter" => super::heirloom_info::set_source,
+        "GetClassAndSpecFilters" => get_class_and_spec_filters,
+        "SetClassAndSpecFilters" => set_class_and_spec_filters,
+        "IsItemHeirloom" => sim_get!(|h, item_id: u32| {
+            h.gameplay
+                .heirlooms
+                .iter()
+                .any(|heirloom| heirloom.item_id == item_id)
+        }),
+        "IsPendingHeirloomUpgrade" => sim_get!(|h| {
+            h.gameplay
+                .heirloom_upgrade_targeting
+                .pending_item_id
+                .is_some()
+        }),
+        "UpgradeHeirloom" => upgrade_heirloom,
+        "GetHeirloomInfo" => c_heirloom_get_heirloom_info,
+        "GetHeirloomMaxUpgradeLevel" => sim_get!(|h, item_id: u32| h
+        .gameplay
+        .heirlooms
+        .iter()
+        .find(|heirloom| heirloom.item_id == item_id)
+        .map(|heirloom| heirloom.upgrade_level)
+        .unwrap_or(0) as f64),
+        "GetNumHeirlooms" => sim_get!(|h| h.gameplay.heirlooms.len() as i32 as f64),
+        "GetNumKnownHeirlooms" => c_heirloom_get_num_known_heirlooms,
+        "PlayerHasHeirloom" => sim_get!(|h, item_id: u32| { let sim = h; heirloom_is_collected(&sim, item_id) }),
+        "GetHeirloomLink" => c_heirloom_get_heirloom_link,
+    })?;
     if sim(state)?.profile.source_family.is_mainline_family() {
-        super::register_namespace(state, "C_Heirloom", &[("SetSearch", search)])?
+        c_ns!(state, "C_Heirloom", { "SetSearch" => search })?
     }
     Ok(())
 }

@@ -58,25 +58,6 @@ fn form_info_index(state: &LuaState) -> LuaResult<Option<i32>> {
     Ok(Some(number as i32))
 }
 
-fn get_num_shapeshift_forms(state: &mut LuaState) -> LuaResult<u32> {
-    let count = borrow_state(state)?.gameplay.shapes.forms.len();
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-
-fn get_shapeshift_form(state: &mut LuaState) -> LuaResult<u32> {
-    let active_index = borrow_state(state)?
-        .gameplay
-        .shapes
-        .forms
-        .iter()
-        .position(|form| form.is_active)
-        .map(|index| index + 1)
-        .unwrap_or(0);
-    state.push(Val::Num(active_index as f64));
-    Ok(1)
-}
-
 fn get_shapeshift_form_info(state: &mut LuaState) -> LuaResult<u32> {
     let Some(index) = form_info_index(state)? else {
         return Ok(push_missing_form_info(state));
@@ -162,7 +143,7 @@ fn cancel_shapeshift_form(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn install(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {
-    LuaApiMut::register_function(lua, "GetShapeshiftFormID", |s| {
+    lua.register_function("GetShapeshiftFormID", |s| {
         let h = sim(s)?;
         let shapes = &h.gameplay.shapes;
         let v = shapes
@@ -174,17 +155,15 @@ pub(super) fn install(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {
         drop(h);
         v.into_stack(s)
     })?;
-    LuaApiMut::register_function(lua, "GetNumShapeshiftForms", get_num_shapeshift_forms)?;
-    LuaApiMut::register_function(lua, "GetShapeshiftForm", get_shapeshift_form)?;
-    LuaApiMut::register_function(lua, "GetShapeshiftFormInfo", get_shapeshift_form_info)?;
-    LuaApiMut::register_function(
-        lua,
-        "GetShapeshiftFormCooldown",
-        get_shapeshift_form_cooldown,
-    )?;
-    LuaApiMut::register_function(lua, "CastShapeshiftForm", cast_shapeshift_form)?;
+    globals_table! { lua;
+        GetNumShapeshiftForms => sim_global_get!(|host| host.gameplay.shapes.forms.len() as f64),
+        GetShapeshiftForm => sim_global_get!(|host| host.gameplay.shapes.forms.iter().position(|form| form.is_active).map(|index| index + 1).unwrap_or(0) as f64),
+        GetShapeshiftFormInfo => get_shapeshift_form_info,
+        GetShapeshiftFormCooldown => get_shapeshift_form_cooldown,
+        CastShapeshiftForm => cast_shapeshift_form,
+    }?;
     if borrow_state(lua.state_mut())?.profile.source_family == crate::SourceFamily::Mainline {
-        LuaApiMut::register_function(lua, "CancelShapeshiftForm", cancel_shapeshift_form)?;
+        lua.register_function("CancelShapeshiftForm", cancel_shapeshift_form)?;
     }
     Ok(())
 }

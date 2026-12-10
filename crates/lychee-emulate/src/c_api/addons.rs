@@ -166,58 +166,44 @@ enum Operation {
     GetAddOnInfo,
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_AddOnProfiler",
-        &[("IsEnabled", |s| {
-            let state = sim(s)?;
-            let enabled = state
-                .cvars
-                .get(
-                    &state.world,
-                    state.data_provider.as_ref(),
-                    "addonProfilerEnabled",
-                )
-                .as_deref()
-                .is_some_and(crate::cvars::CVarStorage::bool_value);
-            drop(state);
-            enabled.into_stack(s)
-        })],
-    )?;
-    super::register_namespace(
-        state,
-        "C_AddOns",
-        &[
-            ("IsAddonVersionCheckEnabled", |s| {
-                let enabled = !sim(s)?.gameplay.skip_addon_version_check;
-                enabled.into_stack(s)
-            }),
-            ("GetScriptsDisallowedForBeta", |s| false.into_stack(s)),
-            ("DoesAddOnExist", |s| dispatch(s, Operation::DoesAddOnExist)),
-            ("GetNumAddOns", |s| dispatch(s, Operation::GetNumAddOns)),
-            ("IsAddOnLoaded", |s| dispatch(s, Operation::IsAddOnLoaded)),
-            ("LoadAddOn", |s| dispatch(s, Operation::LoadAddOn)),
-            ("IsAddOnLoadOnDemand", |s| {
-                dispatch(s, Operation::IsAddOnLoadOnDemand)
-            }),
-            ("EnableAddOn", |s| dispatch(s, Operation::EnableAddOn)),
-            ("DisableAddOn", |s| dispatch(s, Operation::DisableAddOn)),
-            ("GetAddOnEnableState", |s| {
-                dispatch(s, Operation::GetAddOnEnableState)
-            }),
-            ("IsAddOnLoadable", |s| {
-                dispatch(s, Operation::IsAddOnLoadable)
-            }),
-            ("GetAddOnDependencies", |s| {
-                dispatch(s, Operation::GetAddOnDependencies)
-            }),
-            ("GetAddOnOptionalDependencies", |s| {
-                dispatch(s, Operation::GetAddOnOptionalDependencies)
-            }),
-            ("GetAddOnMetadata", |s| {
-                dispatch(s, Operation::GetAddOnMetadata)
-            }),
-            ("GetAddOnInfo", |s| dispatch(s, Operation::GetAddOnInfo)),
-        ],
-    )
+    c_ns!(state, "C_AddOnProfiler", {
+        "IsEnabled" => sim_get!(|state| state
+        .cvars
+        .get(
+            &state.world,
+            state.data_provider.as_ref(),
+            "addonProfilerEnabled",
+        )
+        .as_deref()
+        .is_some_and(crate::cvars::CVarStorage::bool_value)),
+    })?;
+    c_ns!(state, "C_AddOns", {
+        "IsAddonVersionCheckEnabled" => sim_get!(|h| !h.gameplay.skip_addon_version_check),
+        "GetScriptsDisallowedForBeta" => |s| false.into_stack(s),
+        "DoesAddOnExist" => |s| dispatch(s, Operation::DoesAddOnExist),
+        "GetNumAddOns" => |s| dispatch(s, Operation::GetNumAddOns),
+        "IsAddOnLoaded" => |s| dispatch(s, Operation::IsAddOnLoaded),
+        "LoadAddOn" => |s| dispatch(s, Operation::LoadAddOn),
+        "IsAddOnLoadOnDemand" => |s| {
+            dispatch(s, Operation::IsAddOnLoadOnDemand)
+        },
+        "EnableAddOn" => |s| dispatch(s, Operation::EnableAddOn),
+        "DisableAddOn" => |s| dispatch(s, Operation::DisableAddOn),
+        "GetAddOnEnableState" => |s| {
+            dispatch(s, Operation::GetAddOnEnableState)
+        },
+        "IsAddOnLoadable" => |s| {
+            dispatch(s, Operation::IsAddOnLoadable)
+        },
+        "GetAddOnDependencies" => |s| {
+            dispatch(s, Operation::GetAddOnDependencies)
+        },
+        "GetAddOnOptionalDependencies" => |s| {
+            dispatch(s, Operation::GetAddOnOptionalDependencies)
+        },
+        "GetAddOnMetadata" => |s| {
+            dispatch(s, Operation::GetAddOnMetadata)
+        },
+        "GetAddOnInfo" => |s| dispatch(s, Operation::GetAddOnInfo),
+    })
 }

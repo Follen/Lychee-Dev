@@ -19,20 +19,12 @@ fn current_neighborhood_name(state: &mut LuaState) -> LuaResult<u32> {
         .location
         .current_neighborhood_name
         .clone();
-    let value = create_string(state, &name);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, create_string(state, &name))
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_HousingNeighborhood",
-        &[
-            ("IsNeighborhoodManager", |s| {
-                let value = sim(s)?.gameplay.housing.neighborhood_manager;
-                crate::bridge::IntoStack::into_stack(value, s)
-            }),
-            ("GetNeighborhoodName", current_neighborhood_name),
-        ],
-    )
+c_ns_fns! { install, "C_HousingNeighborhood";
+    "IsNeighborhoodManager" => |s| {
+        let value = sim(s)?.gameplay.housing.neighborhood_manager;
+        crate::bridge::IntoStack::into_stack(value, s)
+    },
+    "GetNeighborhoodName" => current_neighborhood_name,
 }

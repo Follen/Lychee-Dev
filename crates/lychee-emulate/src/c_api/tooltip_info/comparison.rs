@@ -12,16 +12,10 @@ use lychee_lua_vm::{
 };
 use std::collections::BTreeMap;
 
-pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        s,
-        "C_TooltipComparison",
-        &[
-            ("CompareItem", compare_item),
-            ("GetItemComparisonInfo", comparison_info),
-            ("GetItemComparisonDelta", comparison_delta),
-        ],
-    )
+c_ns_fns! { install, "C_TooltipComparison";
+    "CompareItem" => compare_item,
+    "GetItemComparisonInfo" => comparison_info,
+    "GetItemComparisonDelta" => comparison_delta,
 }
 #[derive(Debug)]
 struct Item {
@@ -153,9 +147,7 @@ fn comparison_info(s: &mut LuaState) -> LuaResult<u32> {
     let DataLookup::Found { value, .. } = sim.data_provider.instant_item(item.id) else {
         return Ok(0);
     };
-    let Some(equipped) = sim.equipment.get("player") else {
-        return Ok(0);
-    };
+    let equipped = some_or_return!(sim.equipment.get("player"), Ok(0));
     let mut links = supported_slots(value.inventory_type)
         .iter()
         .filter_map(|slot| {
@@ -173,9 +165,7 @@ fn comparison_info(s: &mut LuaState) -> LuaResult<u32> {
             };
             value.link.map(|link| serde_json::json!({"hyperlink":link}))
         });
-    let Some(first) = links.next() else {
-        return Ok(0);
-    };
+    let first = some_or_return!(links.next(), Ok(0));
     let (main, other) = match links.next() {
         Some(second) => (second, vec![first]),
         None => (first, vec![]),
@@ -209,14 +199,13 @@ fn comparison_delta(s: &mut LuaState) -> LuaResult<u32> {
         if !item.is_present(&sim) {
             return Ok(0);
         }
-        let Some(stats) = sim
-            .gameplay
-            .inventory
-            .comparison_stats
-            .get(&(item.id, item.level))
-        else {
-            return Ok(0);
-        };
+        let stats = some_or_return!(
+            sim.gameplay
+                .inventory
+                .comparison_stats
+                .get(&(item.id, item.level)),
+            Ok(0)
+        );
         for (stat, amount) in stats {
             *totals.entry(stat.as_str()).or_default() += sign * i64::from(*amount);
         }

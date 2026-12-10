@@ -105,8 +105,10 @@ pub(super) fn install(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {
         drop(host);
         yes.into_stack(s)
     })?;
-    lua.register_function("GetContainerNumSlots", item::get_container_num_slots)?;
-    lua.register_function("GetContainerItemID", item::get_container_item_id)?;
+    globals_table! { lua;
+        GetContainerNumSlots => item::get_container_num_slots,
+        GetContainerItemID => item::get_container_item_id,
+    }?;
     lua.register_function("GetContainerItemLink", |s| {
         let bag = i32::from_stack(s, 1)?;
         let slot = u32::from_stack(s, 2)?;
@@ -118,19 +120,10 @@ pub(super) fn install(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {
         drop(host);
         item.into_stack(s)
     })?;
-    lua.register_function("IsKeyRingEnabled", |s| {
-        let enabled = sim(s)?.bags.get(&-1).is_some_and(|slots| !slots.is_empty());
-        enabled.into_stack(s)
-    })?;
-    lua.register_function("HasKey", |s| {
-        let result = sim(s)?.bags.get(&-1).is_some_and(|slots| {
-            slots
-                .iter()
-                .flatten()
-                .any(|(id, count)| *id != 0 && *count > 0)
-        });
-        result.into_stack(s)
-    })
+    globals_table! { lua;
+        IsKeyRingEnabled => sim_global_get!(|host| host.bags.get(&-1).is_some_and(|slots| !slots.is_empty())),
+        HasKey => sim_global_get!(|host| host.bags.get(&-1).is_some_and(|slots| { slots.iter().flatten().any(|(id, count)| *id != 0 && *count > 0) })),
+    }
 }
 
 fn register_equipment_queries(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {

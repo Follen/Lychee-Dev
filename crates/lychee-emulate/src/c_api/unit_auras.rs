@@ -17,132 +17,90 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     death::register(state)?;
     private::install(state)?;
     control::install(state)?;
-    super::register_namespace(state, "C_PlayerInfo", &[("GUIDIsPlayer", guid_is_player)])?;
+    c_ns!(state, "C_PlayerInfo", { "GUIDIsPlayer" => guid_is_player })?;
     let family = sim(state)?.profile.source_family;
     if family.is_mainline_family() {
-        super::register_namespace(
-            state,
-            "C_UnitAuras",
-            &[
-                ("SetPrivateWarningTextAnchor", warning::set_anchor),
-                ("GetGroupBuffVisualAlerts", settings::get),
-                ("SetGroupBuffVisualAlerts", settings::set),
-                ("GetHiddenGroupBuffs", |s| {
-                    let ids = sim(s)?.gameplay.hidden_group_buffs.clone();
-                    json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
-                }),
-                ("SetHiddenGroupBuffs", |s| {
-                    let Val::Table(t) = stack_val(s, 1) else {
-                        return Err(lychee_lua_vm::runtime_error("expected spell ID array"));
-                    };
-                    lychee_lua_vm::table_security::check_table_access(
-                        s,
-                        t,
-                        None,
-                        lychee_lua_vm::table_security::TableAccess::Iterate,
-                    )?;
-                    let mut ids = Vec::new();
-                    if let Some(t) = s.gc.tables.get(t) {
-                        for i in 1..=t.len(&s.gc.string_arena) {
-                            let Val::Num(id) = t.get_int(i as i64) else {
-                                return Err(lychee_lua_vm::runtime_error("expected spell ID"));
-                            };
-                            if id.fract() != 0. || !(0.0..=u32::MAX as f64).contains(&id) {
-                                return Err(lychee_lua_vm::runtime_error("invalid spell ID"));
-                            }
-                            ids.push(id as u32);
+        c_ns!(state, "C_UnitAuras", {
+            "SetPrivateWarningTextAnchor" => warning::set_anchor,
+            "GetGroupBuffVisualAlerts" => settings::get,
+            "SetGroupBuffVisualAlerts" => settings::set,
+            "GetHiddenGroupBuffs" => |s| {
+                let ids = sim(s)?.gameplay.hidden_group_buffs.clone();
+                json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
+            },
+            "SetHiddenGroupBuffs" => |s| {
+                let Val::Table(t) = stack_val(s, 1) else {
+                    return Err(lychee_lua_vm::runtime_error("expected spell ID array"));
+                };
+                lychee_lua_vm::table_security::check_table_access(
+                    s,
+                    t,
+                    None,
+                    lychee_lua_vm::table_security::TableAccess::Iterate,
+                )?;
+                let mut ids = Vec::new();
+                if let Some(t) = s.gc.tables.get(t) {
+                    for i in 1..=t.len(&s.gc.string_arena) {
+                        let Val::Num(id) = t.get_int(i as i64) else {
+                            return Err(lychee_lua_vm::runtime_error("expected spell ID"));
+                        };
+                        if id.fract() != 0. || !(0.0..=u32::MAX as f64).contains(&id) {
+                            return Err(lychee_lua_vm::runtime_error("invalid spell ID"));
                         }
+                        ids.push(id as u32);
                     }
-                    let v = json_to_lua_value(s, serde_json::json!(ids));
-                    crate::lua_api::sim_mut(s)?.gameplay.hidden_group_buffs = ids;
-                    crate::lua_api::frame::event(s, "HIDDEN_GROUP_BUFFS_CHANGED", &[v])?;
-                    Ok(0)
-                }),
-            ],
-        )?;
-        super::register_namespace(
-            state,
-            "C_PlayerInfo",
-            &[(
-                "GetPlayerMythicPlusRatingSummary",
-                get_player_mythic_plus_rating_summary,
-            )],
-        )?;
-    }
-    super::register_namespace(
-        state,
-        "C_Unit",
-        &[("GetRaidTargetIndex", get_raid_target_index)],
-    )?;
-    super::register_namespace(
-        state,
-        "C_NamePlate",
-        &[
-            ("SetNamePlateSize", |s| {
-                let width = f64::from_stack(s, 1)?;
-                let height = f64::from_stack(s, 2)?;
-                crate::lua_api::sim_mut(s)?.gameplay.nameplate_size = (width, height);
-                Ok(0)
-            }),
-            ("GetNamePlateSize", |s| {
-                let size = sim(s)?.gameplay.nameplate_size;
-                size.into_stack(s)
-            }),
-            ("GetNamePlateForUnit", get_name_plate_for_unit),
-            ("GetNamePlates", get_name_plates),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_UnitAuras",
-        &[
-            ("GetAuraSlots", aura_slots),
-            ("GetAuraDataBySlot", get_aura_data_by_aura_instance_id),
-            ("ClearBlockedAuras", |s| {
-                let unit = Option::<String>::from_stack(s, 1)?;
-                if let Some(unit) = unit {
-                    crate::lua_api::sim_mut(s)?
-                        .gameplay
-                        .blocked_auras
-                        .remove(&unit);
                 }
+                let v = json_to_lua_value(s, serde_json::json!(ids));
+                crate::lua_api::sim_mut(s)?.gameplay.hidden_group_buffs = ids;
+                crate::lua_api::frame::event(s, "HIDDEN_GROUP_BUFFS_CHANGED", &[v])?;
                 Ok(0)
-            }),
-            ("AddBlockedAura", |s| {
-                let unit = String::from_stack(s, 1)?;
-                let id = u32::from_stack(s, 2)?;
+            },
+        })?;
+        c_ns!(state, "C_PlayerInfo", {
+            "GetPlayerMythicPlusRatingSummary" => get_player_mythic_plus_rating_summary,
+        })?;
+    }
+    c_ns!(state, "C_Unit", { "GetRaidTargetIndex" => get_raid_target_index })?;
+    c_ns!(state, "C_NamePlate", {
+        "SetNamePlateSize" => sim_set!(|h, width: f64, height: f64| {
+            h.gameplay.nameplate_size = (width, height)
+        }),
+        "GetNamePlateSize" => sim_get!(|h| h.gameplay.nameplate_size),
+        "GetNamePlateForUnit" => get_name_plate_for_unit,
+        "GetNamePlates" => get_name_plates,
+    })?;
+    c_ns!(state, "C_UnitAuras", {
+        "GetAuraSlots" => aura_slots,
+        "GetAuraDataBySlot" => get_aura_data_by_aura_instance_id,
+        "ClearBlockedAuras" => |s| {
+            let unit = Option::<String>::from_stack(s, 1)?;
+            if let Some(unit) = unit {
                 crate::lua_api::sim_mut(s)?
                     .gameplay
                     .blocked_auras
-                    .entry(unit)
-                    .or_default()
-                    .insert(id.into());
-                Ok(0)
-            }),
-            ("GetAuraDataByIndex", get_aura_data_by_index),
-            (
-                "GetAuraDataByAuraInstanceID",
-                get_aura_data_by_aura_instance_id,
-            ),
-            ("GetAuraDataBySpellName", get_aura_data_by_spell_name),
-        ],
-    )?;
+                    .remove(&unit);
+            }
+            Ok(0)
+        },
+        "AddBlockedAura" => sim_set!(|h, unit: String, id: u32| {
+            h.gameplay
+                .blocked_auras
+                .entry(unit)
+                .or_default()
+                .insert(id.into())
+        }),
+        "GetAuraDataByIndex" => |state| get_aura_data_by_index_query(state, true),
+        "GetAuraDataByAuraInstanceID" => get_aura_data_by_aura_instance_id,
+        "GetAuraDataBySpellName" => |state| get_player_aura_by_spell_id_query(state, true, false),
+    })?;
     if sim(state)?.profile.caps.secret_values_12_0 {
-        super::register_namespace(
-            state,
-            "C_Secrets",
-            &[("ShouldSpellAuraBeSecret", should_spell_aura_be_secret)],
-        )?;
+        c_ns!(state, "C_Secrets", { "ShouldSpellAuraBeSecret" => should_spell_aura_be_secret })?;
     }
     if family.is_mainline_family() {
-        super::register_namespace(
-            state,
-            "C_UnitAuras",
-            &[
-                ("GetPlayerAuraBySpellID", get_player_aura_by_spell_id),
-                ("GetUnitAuraBySpellID", get_unit_aura_by_spell_id),
-            ],
-        )?;
+        c_ns!(state, "C_UnitAuras", {
+            "GetPlayerAuraBySpellID" => |state| get_player_aura_by_spell_id_query(state, false, true),
+            "GetUnitAuraBySpellID" => |state| get_player_aura_by_spell_id_query(state, false, false),
+        })?;
     }
     Ok(())
 }
@@ -197,10 +155,6 @@ fn get_name_plates(state: &mut LuaState) -> LuaResult<u32> {
     result.into_stack(state)
 }
 
-fn get_aura_data_by_index(state: &mut LuaState) -> LuaResult<u32> {
-    get_aura_data_by_index_query(state, true)
-}
-
 fn get_aura_data_by_index_query(state: &mut LuaState, by_index: bool) -> LuaResult<u32> {
     let s = sim(state)?;
     let key = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
@@ -241,10 +195,6 @@ fn should_spell_aura_be_secret(state: &mut LuaState) -> LuaResult<u32> {
     let result = Val::Bool(aura_is_secret(&s, u32::from_stack(state, 1)?));
     drop(s);
     result.into_stack(state)
-}
-
-fn get_player_aura_by_spell_id(state: &mut LuaState) -> LuaResult<u32> {
-    get_player_aura_by_spell_id_query(state, false, true)
 }
 
 fn get_player_aura_by_spell_id_query(
@@ -292,13 +242,6 @@ fn get_player_aura_by_spell_id_query(
     aura_table(state, &aura, false).into_stack(state)
 }
 
-fn get_unit_aura_by_spell_id(state: &mut LuaState) -> LuaResult<u32> {
-    get_player_aura_by_spell_id_query(state, false, false)
-}
-
-fn get_aura_data_by_spell_name(state: &mut LuaState) -> LuaResult<u32> {
-    get_player_aura_by_spell_id_query(state, true, false)
-}
 fn aura_is_secret(s: &crate::SimState, spell_id: u32) -> bool {
     let mask = match s.data_provider.spell_aura_secrecy_mask(spell_id) {
         DataLookup::Found { value, .. } => value,

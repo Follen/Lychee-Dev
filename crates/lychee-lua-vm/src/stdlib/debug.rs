@@ -1,58 +1,19 @@
-//! Debug library: introspection, hooks, and stack inspection.
-//!
-//! Implements all 14 functions from PUC-Rio's `ldblib.c`:
-//! getregistry, getmetatable, setmetatable, getfenv, setfenv,
-//! getinfo, getlocal, setlocal, getupvalue, setupvalue,
-//! gethook, sethook, debug, traceback.
+//! Lua 5.1 debugging, frame inspection, traceback and hook APIs.
 
+use super::{arg, bad_argument, nargs};
 use std::fmt::Write as _;
 
-use crate::error::{LuaError, LuaResult, RuntimeError};
+use crate::error::LuaResult;
 use crate::vm::callinfo::CallInfo;
 use crate::vm::closure::Closure;
 use crate::vm::debug_info;
 use crate::vm::gc::arena::GcRef;
 use crate::vm::state::{
-    DebugInfoField, Gc, HookState, LuaState, MASK_CALL, MASK_COUNT, MASK_LINE, MASK_RET,
+    DebugInfoField, Gc, HookState, LuaState, LuaThread, MASK_CALL, MASK_COUNT, MASK_LINE, MASK_RET,
 };
 use crate::vm::string::LuaString;
 use crate::vm::table::Table;
 use crate::vm::value::Val;
-
-// ---------------------------------------------------------------------------
-// Helpers (same pattern as os.rs / base.rs)
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn nargs(state: &LuaState) -> usize {
-    state.top.saturating_sub(state.base)
-}
-
-#[inline]
-fn arg(state: &LuaState, n: usize) -> Val {
-    let idx = state.base + n;
-    if idx < state.top {
-        state.stack_get(idx)
-    } else {
-        Val::Nil
-    }
-}
-
-fn bad_argument(name: &str, n: usize, msg: &str) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: format!("bad argument #{n} to '{name}' ({msg})"),
-        level: 0,
-        traceback: vec![],
-    })
-}
-
-fn simple_error(msg: String) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: msg,
-        level: 0,
-        traceback: vec![],
-    })
-}
 
 fn check_number(state: &LuaState, name: &str, n: usize) -> LuaResult<f64> {
     match arg(state, n) {
@@ -62,9 +23,8 @@ fn check_number(state: &LuaState, name: &str, n: usize) -> LuaResult<f64> {
                 .gc
                 .string_arena
                 .get(r)
-                .map(|s| s.data().to_vec())
                 .ok_or_else(|| bad_argument(name, n + 1, "number expected"))?;
-            let text = String::from_utf8_lossy(&s);
+            let text = String::from_utf8_lossy(s.data());
             text.trim()
                 .parse::<f64>()
                 .map_err(|_| bad_argument(name, n + 1, "number expected"))
@@ -73,25 +33,22 @@ fn check_number(state: &LuaState, name: &str, n: usize) -> LuaResult<f64> {
     }
 }
 
-/// Returns the thread-offset: 1 if arg(0) is a Thread, else 0.
+fn thread_arg(state: &LuaState) -> Option<GcRef<LuaThread>> {
+    match arg(state, 0) {
+        Val::Thread(thread) => Some(thread),
+        _ => None,
+    }
+}
+
 fn get_thread_offset(state: &LuaState) -> usize {
-    usize::from(nargs(state) >= 1 && matches!(arg(state, 0), Val::Thread(_)))
+    usize::from(thread_arg(state).is_some())
 }
 
-#[inline]
-fn clear_hook_state(hook: &mut HookState) {
-    hook.hook_func = Val::Nil;
-    hook.hook_mask = 0;
-    hook.base_hook_count = 0;
-    hook.hook_count = 0;
-}
-
-#[inline]
-fn install_hook_state(hook: &mut HookState, hook_func: Val, mask: u8, count: i32) {
-    hook.hook_func = hook_func;
-    hook.hook_mask = mask;
-    hook.base_hook_count = count;
-    hook.hook_count = count;
+fn target_hook(state: &mut LuaState) -> Option<&mut HookState> {
+    match thread_arg(state) {
+        Some(r) if Some(r) != state.current_thread => Some(&mut state.gc.threads.get_mut(r)?.hook),
+        _ => Some(&mut state.hook),
+    }
 }
 
 #[inline]
@@ -111,7 +68,6 @@ fn parse_hook_mask(mask_bytes: &[u8], count: i32) -> u8 {
     mask
 }
 
-// ---------------------------------------------------------------------------
 /// Result of resolving a numeric stack level to a call stack position.
 ///
 /// PUC-Rio's `lua_getstack` (ldebug.c:84-103) walks the CI chain and
@@ -125,23 +81,9 @@ pub(crate) enum StackLevel {
     TailCall,
 }
 
-/// Resolves a numeric stack level to a `StackLevel`, accounting for
-/// tail calls.
-///
-/// Matches PUC-Rio's `lua_getstack` (ldebug.c:84-103):
-/// ```c
-/// for (ci = L->ci; level > 0 && ci > L->base_ci; ci--) {
-///     level--;
-///     if (f_isLua(ci))
-///         level -= ci->tailcalls;
-/// }
-/// ```
-///
-/// The subtlety: the loop checks `f_isLua(ci)` on the *current* CI
-/// before decrementing the pointer. Tail calls subtracted here represent
-/// virtual frames that were folded into that CI slot.
+/// Count folded tail calls against their current frame before moving to its caller.
 pub(crate) fn resolve_stack_level(state: &LuaState, level: usize) -> Option<StackLevel> {
-    resolve_stack_level_raw(&state.stack, &state.call_stack, state.ci, &state.gc, level)
+    resolve_stack_level_raw(&state.stack, &state.call_stack, state.ci, level)
 }
 
 /// Low-level stack level resolver that works with raw fields.
@@ -151,19 +93,11 @@ fn resolve_stack_level_raw(
     stack: &[Val],
     call_stack: &[CallInfo],
     ci: usize,
-    _gc: &Gc,
     level: usize,
 ) -> Option<StackLevel> {
     let mut ci_idx = ci;
     let mut remaining = level as i64;
 
-    // Matches PUC-Rio's for-loop exactly:
-    //   for (ci = L->ci; level > 0 && ci > base_ci; ci--) {
-    //       level--;
-    //       if (f_isLua(ci)) level -= ci->tailcalls;
-    //   }
-    // Body executes with current `ci`, then ci is decremented.
-    // Uses the cached `is_lua` flag instead of arena lookups.
     while remaining > 0 && ci_idx > 0 {
         remaining -= 1;
         if call_stack[ci_idx].is_lua {
@@ -172,15 +106,7 @@ fn resolve_stack_level_raw(
         ci_idx -= 1;
     }
 
-    // PUC-Rio: `if (level == 0 && ci > L->base_ci)` — CI[0] (base_ci)
-    // is never a valid stack level target.
-    //
-    // However, PUC-Rio's main entry wraps execution in `lua_cpcall(&pmain)`,
-    // which adds a C frame (CI[1]) above base_ci. That C frame shows as
-    // `[C]: ?` at the bottom of tracebacks. rilua doesn't have a `pmain`
-    // wrapper, so CI[0] serves this role when its function slot is Nil
-    // (main thread sentinel). For coroutines, CI[0] holds the real body
-    // function and must be excluded.
+    // At CI[0] only the nil main-thread sentinel stands for a C entry frame.
     if remaining == 0 && ci_idx > 0 {
         Some(StackLevel::Real(ci_idx))
     } else if remaining == 0 && ci_idx == 0 {
@@ -201,19 +127,7 @@ fn resolve_stack_level_raw(
 
 /// Gets the current line from a Lua `CallInfo`.
 pub(crate) fn current_line(state: &LuaState, ci_idx: usize) -> i32 {
-    let ci = &state.call_stack[ci_idx];
-    let func_val = state.stack_get(ci.func);
-    if let Val::Function(r) = func_val
-        && let Some(Closure::Lua(lcl)) = state.gc.closures.get(r)
-    {
-        let pc = ci.saved_pc;
-        if pc > 0 && pc <= lcl.proto.line_info.len() {
-            return lcl.proto.line_info[pc - 1] as i32;
-        } else if !lcl.proto.line_info.is_empty() {
-            return lcl.proto.line_info[0] as i32;
-        }
-    }
-    -1
+    current_line_raw(&state.call_stack, &state.stack, &state.gc, ci_idx)
 }
 
 /// Generates a stack traceback string from the current call stack.
@@ -366,15 +280,8 @@ fn append_traceback_with_tail_calls(
     levels1: usize,
     levels2: usize,
 ) {
-    let resolve = |level| {
-        resolve_stack_level_raw(
-            traceback.stack,
-            traceback.call_stack,
-            traceback.ci,
-            traceback.gc,
-            level,
-        )
-    };
+    let resolve =
+        |level| resolve_stack_level_raw(traceback.stack, traceback.call_stack, traceback.ci, level);
 
     let mut level = start_level;
     let mut first_part = true;
@@ -497,27 +404,6 @@ fn current_line_raw(call_stack: &[CallInfo], stack: &[Val], gc: &Gc, ci_idx: usi
 
 /// PUC-Rio's `luaF_getlocalname` equivalent -- finds active local variable
 /// name at the given 1-based local index and PC position.
-fn get_local_name(state: &LuaState, ci_idx: usize, local_number: usize) -> Option<String> {
-    let ci = &state.call_stack[ci_idx];
-    let func_val = state.stack_get(ci.func);
-    if let Val::Function(r) = func_val
-        && let Some(Closure::Lua(lcl)) = state.gc.closures.get(r)
-    {
-        let pc = if ci.saved_pc > 0 { ci.saved_pc - 1 } else { 0 };
-        let mut n = local_number;
-        for lv in &lcl.proto.local_vars {
-            if lv.start_pc as usize <= pc && pc < lv.end_pc as usize {
-                n -= 1;
-                if n == 0 {
-                    return Some(lv.name.clone());
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Like `get_local_name` but works with raw fields (for coroutines).
 fn get_local_name_raw(
     call_stack: &[CallInfo],
     stack: &[Val],
@@ -526,40 +412,26 @@ fn get_local_name_raw(
     local_number: usize,
 ) -> Option<String> {
     let ci = &call_stack[ci_idx];
-    let func_val = if ci.func < stack.len() {
-        stack[ci.func]
-    } else {
+    let Val::Function(r) = *stack.get(ci.func)? else {
         return None;
     };
-    if let Val::Function(r) = func_val
-        && let Some(Closure::Lua(lcl)) = gc.closures.get(r)
-    {
-        let pc = if ci.saved_pc > 0 { ci.saved_pc - 1 } else { 0 };
-        let mut n = local_number;
-        for lv in &lcl.proto.local_vars {
-            if lv.start_pc as usize <= pc && pc < lv.end_pc as usize {
-                n -= 1;
-                if n == 0 {
-                    return Some(lv.name.clone());
-                }
-            }
-        }
-    }
-    None
+    let Closure::Lua(closure) = gc.closures.get(r)? else {
+        return None;
+    };
+    let pc = ci.saved_pc.saturating_sub(1);
+    closure
+        .proto
+        .local_vars
+        .iter()
+        .filter(|local| (local.start_pc as usize..local.end_pc as usize).contains(&pc))
+        .nth(local_number.checked_sub(1)?)
+        .map(|local| local.name.clone())
 }
-
-// ---------------------------------------------------------------------------
-// 1. debug.getregistry()
-// ---------------------------------------------------------------------------
 
 pub fn db_getregistry(state: &mut LuaState) -> LuaResult<u32> {
     state.push(Val::Table(state.registry));
     Ok(1)
 }
-
-// ---------------------------------------------------------------------------
-// 2. debug.getmetatable(obj) -- raw metatable, bypasses __metatable
-// ---------------------------------------------------------------------------
 
 pub fn db_getmetatable(state: &mut LuaState) -> LuaResult<u32> {
     if nargs(state) < 1 {
@@ -593,10 +465,6 @@ pub fn db_getmetatable(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
-// 3. debug.setmetatable(obj, mt) -- returns obj
-// ---------------------------------------------------------------------------
-
 pub fn db_setmetatable(state: &mut LuaState) -> LuaResult<u32> {
     if nargs(state) < 2 {
         return Err(bad_argument("setmetatable", 2, "nil or table expected"));
@@ -624,7 +492,7 @@ pub fn db_setmetatable(state: &mut LuaState) -> LuaResult<u32> {
                 .gc
                 .tables
                 .get_mut(r)
-                .ok_or_else(|| simple_error("table not found".into()))?;
+                .ok_or_else(|| crate::runtime_error("table not found"))?;
             t.set_metatable(mt_ref);
         }
         Val::Userdata(r) => {
@@ -632,7 +500,7 @@ pub fn db_setmetatable(state: &mut LuaState) -> LuaResult<u32> {
                 .gc
                 .userdata
                 .get_mut(r)
-                .ok_or_else(|| simple_error("userdata not found".into()))?;
+                .ok_or_else(|| crate::runtime_error("userdata not found"))?;
             ud.set_metatable(mt_ref);
         }
         _ => {
@@ -643,10 +511,6 @@ pub fn db_setmetatable(state: &mut LuaState) -> LuaResult<u32> {
     state.push(Val::Bool(true));
     Ok(1)
 }
-
-// ---------------------------------------------------------------------------
-// 4. debug.getfenv(obj)
-// ---------------------------------------------------------------------------
 
 pub fn db_getfenv(state: &mut LuaState) -> LuaResult<u32> {
     if nargs(state) < 1 {
@@ -680,10 +544,6 @@ pub fn db_getfenv(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
-// 5. debug.setfenv(obj, table)
-// ---------------------------------------------------------------------------
-
 pub fn db_setfenv(state: &mut LuaState) -> LuaResult<u32> {
     if nargs(state) < 2 {
         return Err(bad_argument("setfenv", 2, "table expected"));
@@ -696,7 +556,7 @@ pub fn db_setfenv(state: &mut LuaState) -> LuaResult<u32> {
     match obj {
         Val::Function(r) => {
             let cl = state.gc.closures.get_mut(r).ok_or_else(|| {
-                simple_error("'setfenv' cannot change environment of given object".into())
+                crate::runtime_error("'setfenv' cannot change environment of given object")
             })?;
             match cl {
                 Closure::Lua(lcl) => lcl.env = new_env,
@@ -705,7 +565,7 @@ pub fn db_setfenv(state: &mut LuaState) -> LuaResult<u32> {
         }
         Val::Userdata(r) => {
             let ud = state.gc.userdata.get_mut(r).ok_or_else(|| {
-                simple_error("'setfenv' cannot change environment of given object".into())
+                crate::runtime_error("'setfenv' cannot change environment of given object")
             })?;
             ud.set_env(Some(new_env));
         }
@@ -717,24 +577,20 @@ pub fn db_setfenv(state: &mut LuaState) -> LuaResult<u32> {
             } else if let Some(thread) = state.gc.threads.get_mut(r) {
                 thread.global = new_env;
             } else {
-                return Err(simple_error(
-                    "'setfenv' cannot change environment of given object".into(),
+                return Err(crate::runtime_error(
+                    "'setfenv' cannot change environment of given object",
                 ));
             }
         }
         _ => {
-            return Err(simple_error(
-                "'setfenv' cannot change environment of given object".into(),
+            return Err(crate::runtime_error(
+                "'setfenv' cannot change environment of given object",
             ));
         }
     }
     state.push(obj);
     Ok(1)
 }
-
-// ---------------------------------------------------------------------------
-// 6. debug.getinfo([thread,] function [, what])
-// ---------------------------------------------------------------------------
 
 /// Extracted closure metadata for `getinfo`, avoiding borrow conflicts.
 struct ClosureInfo {
@@ -750,28 +606,11 @@ struct ClosureInfo {
 }
 
 fn getinfo_field_count(options: &str) -> usize {
-    let mut count = 0;
-
-    if options.contains('S') {
-        count += 5;
-    }
-    if options.contains('l') {
-        count += 1;
-    }
-    if options.contains('u') {
-        count += 1;
-    }
-    if options.contains('n') {
-        count += 2;
-    }
-    if options.contains('f') {
-        count += 1;
-    }
-    if options.contains('L') {
-        count += 1;
-    }
-
-    count
+    [('S', 5), ('l', 1), ('u', 1), ('n', 2), ('f', 1), ('L', 1)]
+        .iter()
+        .filter(|(option, _)| options.contains(*option))
+        .map(|(_, count)| count)
+        .sum()
 }
 
 /// Extract closure metadata into an owned struct so we release the
@@ -833,16 +672,7 @@ pub fn db_getinfo(state: &mut LuaState) -> LuaResult<u32> {
 
     let func_val = arg(state, func_arg_idx);
 
-    // Determine which thread to inspect.
-    let co_ref = if func_arg_idx == 1 {
-        if let Val::Thread(r) = arg(state, 0) {
-            Some(r)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let co_ref = thread_arg(state);
 
     // Resolve the argument to a (ci_idx, closure_ref) pair, or a tail call.
     // When a coroutine is passed, resolve against its CI stack.
@@ -853,13 +683,7 @@ pub fn db_getinfo(state: &mut LuaState) -> LuaResult<u32> {
 
             let resolved = if let Some(cr) = co_ref {
                 if let Some(thread) = state.gc.threads.get(cr) {
-                    resolve_stack_level_raw(
-                        &thread.stack,
-                        &thread.call_stack,
-                        thread.ci,
-                        &state.gc,
-                        level,
-                    )
+                    resolve_stack_level_raw(&thread.stack, &thread.call_stack, thread.ci, level)
                 } else {
                     resolve_stack_level(state, level)
                 }
@@ -1012,7 +836,7 @@ pub fn db_getinfo(state: &mut LuaState) -> LuaResult<u32> {
                     .gc
                     .tables
                     .get_mut(lines_table)
-                    .ok_or_else(|| simple_error("lines table not found".into()))?;
+                    .ok_or_else(|| crate::runtime_error("lines table not found"))?;
                 lt.raw_set(
                     Val::Num(f64::from(line)),
                     Val::Bool(true),
@@ -1077,7 +901,7 @@ fn set_table_str(
         .gc
         .tables
         .get_mut(table_ref)
-        .ok_or_else(|| simple_error("table not found".into()))?;
+        .ok_or_else(|| crate::runtime_error("table not found"))?;
     t.raw_set(Val::Str(k), Val::Str(v), &state.gc.string_arena)?;
     state.gc.barrier_back(table_ref);
     Ok(())
@@ -1116,7 +940,7 @@ fn set_table_int(
         .gc
         .tables
         .get_mut(table_ref)
-        .ok_or_else(|| simple_error("table not found".into()))?;
+        .ok_or_else(|| crate::runtime_error("table not found"))?;
     t.raw_set(Val::Str(k), Val::Num(value as f64), &state.gc.string_arena)?;
     state.gc.barrier_back(table_ref);
     Ok(())
@@ -1134,270 +958,89 @@ fn set_table_val(
         .gc
         .tables
         .get_mut(table_ref)
-        .ok_or_else(|| simple_error("table not found".into()))?;
+        .ok_or_else(|| crate::runtime_error("table not found"))?;
     t.raw_set(Val::Str(k), value, &state.gc.string_arena)?;
     state.gc.barrier_back(table_ref);
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// 7. debug.getlocal([thread,] level, local)
-// ---------------------------------------------------------------------------
-
 pub fn db_getlocal(state: &mut LuaState) -> LuaResult<u32> {
-    let arg_offset = get_thread_offset(state);
-
-    let level = check_number(state, "getlocal", arg_offset)? as usize;
-    let local_idx = check_number(state, "getlocal", arg_offset + 1)? as usize;
-
-    // Determine which thread to inspect.
-    let co_ref = if arg_offset == 1 {
-        if let Val::Thread(r) = arg(state, 0) {
-            Some(r)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    // Resolve level against the appropriate thread's CI stack.
-    let resolved = if let Some(cr) = co_ref {
-        if let Some(thread) = state.gc.threads.get(cr) {
-            resolve_stack_level_raw(
-                &thread.stack,
-                &thread.call_stack,
-                thread.ci,
-                &state.gc,
-                level,
-            )
-        } else {
-            resolve_stack_level(state, level)
-        }
-    } else {
-        resolve_stack_level(state, level)
-    };
-
-    let target_ci = match resolved {
-        Some(StackLevel::Real(ci)) => ci,
-        Some(StackLevel::TailCall) | None => {
-            state.push(Val::Nil);
-            return Ok(1);
-        }
-    };
-
-    // Get local name and value from the correct thread.
-    if let Some(cr) = co_ref {
-        // Coroutine path: read from the thread's stack/call_stack.
-        if let Some(thread) = state.gc.threads.get(cr) {
-            let name = get_local_name_raw(
-                &thread.call_stack,
-                &thread.stack,
-                &state.gc,
-                target_ci,
-                local_idx,
-            );
-            let ci_base = thread.call_stack[target_ci].base;
-            let stack_idx = ci_base + local_idx - 1;
-
-            let limit = if target_ci == thread.ci {
-                thread.top
-            } else if target_ci + 1 < thread.call_stack.len() {
-                thread.call_stack[target_ci + 1].func
-            } else {
-                thread.top
-            };
-
-            if let Some(name) = name {
-                let val = if stack_idx < thread.stack.len() {
-                    thread.stack[stack_idx]
-                } else {
-                    Val::Nil
-                };
-                let name_ref = state.gc.intern_string(name.as_bytes());
-                state.push(Val::Str(name_ref));
-                state.push(val);
-                return Ok(2);
-            } else if local_idx > 0 && stack_idx < limit {
-                let val = if stack_idx < thread.stack.len() {
-                    thread.stack[stack_idx]
-                } else {
-                    Val::Nil
-                };
-                let name_ref = state.gc.intern_string_static(b"(*temporary)");
-                state.push(Val::Str(name_ref));
-                state.push(val);
-                return Ok(2);
-            }
-            state.push(Val::Nil);
-            return Ok(1);
-        }
-        // Fallthrough: invalid thread ref, treat as nil.
-        state.push(Val::Nil);
-        return Ok(1);
-    }
-
-    // Main thread path.
-    let name = get_local_name(state, target_ci, local_idx);
-
-    let ci_base = state.call_stack[target_ci].base;
-    let stack_idx = ci_base + local_idx - 1;
-
-    let limit = if target_ci == state.ci {
-        state.top
-    } else if target_ci + 1 < state.call_stack.len() {
-        state.call_stack[target_ci + 1].func
-    } else {
-        state.top
-    };
-
-    if let Some(name) = name {
-        let val = state.stack_get(stack_idx);
-        let name_ref = state.gc.intern_string(name.as_bytes());
-        state.push(Val::Str(name_ref));
-        state.push(val);
-        Ok(2)
-    } else if local_idx > 0 && stack_idx < limit {
-        let val = state.stack_get(stack_idx);
-        let name_ref = state.gc.intern_string_static(b"(*temporary)");
-        state.push(Val::Str(name_ref));
-        state.push(val);
-        Ok(2)
-    } else {
-        state.push(Val::Nil);
-        Ok(1)
-    }
+    debug_local(state, None)
 }
-
-// ---------------------------------------------------------------------------
-// 8. debug.setlocal([thread,] level, local, value)
-// ---------------------------------------------------------------------------
 
 pub fn db_setlocal(state: &mut LuaState) -> LuaResult<u32> {
-    let arg_offset = get_thread_offset(state);
-
-    let level = check_number(state, "setlocal", arg_offset)? as usize;
-    let local_idx = check_number(state, "setlocal", arg_offset + 1)? as usize;
-    let new_val = arg(state, arg_offset + 2);
-
-    // Determine which thread to inspect.
-    let co_ref = if arg_offset == 1 {
-        if let Val::Thread(r) = arg(state, 0) {
-            Some(r)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let resolved = if let Some(cr) = co_ref {
-        if let Some(thread) = state.gc.threads.get(cr) {
-            resolve_stack_level_raw(
-                &thread.stack,
-                &thread.call_stack,
-                thread.ci,
-                &state.gc,
-                level,
-            )
-        } else {
-            resolve_stack_level(state, level)
-        }
-    } else {
-        resolve_stack_level(state, level)
-    };
-
-    let target_ci = match resolved {
-        Some(StackLevel::Real(ci)) => ci,
-        Some(StackLevel::TailCall) | None => {
-            return Ok(0);
-        }
-    };
-
-    // Coroutine path: modify the thread's stack.
-    // Split into two phases to avoid borrow conflicts:
-    // 1. Read-only: resolve name and compute stack index.
-    // 2. Mutable: set the value.
-    if let Some(cr) = co_ref {
-        let info = state.gc.threads.get(cr).map(|thread| {
-            let name = get_local_name_raw(
-                &thread.call_stack,
-                &thread.stack,
-                &state.gc,
-                target_ci,
-                local_idx,
-            );
-            let ci_base = thread.call_stack[target_ci].base;
-            let stack_idx = ci_base + local_idx - 1;
-            let limit = if target_ci == thread.ci {
-                thread.top
-            } else if target_ci + 1 < thread.call_stack.len() {
-                thread.call_stack[target_ci + 1].func
-            } else {
-                thread.top
-            };
-            (name, stack_idx, limit)
-        });
-
-        if let Some((name, stack_idx, limit)) = info {
-            let name_ref = if let Some(name) = name {
-                // Mutable phase: set the value.
-                if let Some(thread) = state.gc.threads.get_mut(cr)
-                    && stack_idx < thread.stack.len()
-                {
-                    thread.stack[stack_idx] = new_val;
-                }
-                state.gc.intern_string(name.as_bytes())
-            } else if local_idx > 0 && stack_idx < limit {
-                if let Some(thread) = state.gc.threads.get_mut(cr)
-                    && stack_idx < thread.stack.len()
-                {
-                    thread.stack[stack_idx] = new_val;
-                }
-                state.gc.intern_string_static(b"(*temporary)")
-            } else {
-                return Ok(0);
-            };
-            state.push(Val::Str(name_ref));
-            return Ok(1);
-        }
-        return Ok(0);
-    }
-
-    // Main thread path.
-    let name = get_local_name(state, target_ci, local_idx);
-
-    let ci_base = state.call_stack[target_ci].base;
-    let stack_idx = ci_base + local_idx - 1;
-
-    let limit = if target_ci == state.ci {
-        state.top
-    } else if target_ci + 1 < state.call_stack.len() {
-        state.call_stack[target_ci + 1].func
-    } else {
-        state.top
-    };
-
-    let name_ref = if let Some(name) = name {
-        if stack_idx < state.stack.len() {
-            state.stack[stack_idx] = new_val;
-        }
-        state.gc.intern_string(name.as_bytes())
-    } else if local_idx > 0 && stack_idx < limit {
-        if stack_idx < state.stack.len() {
-            state.stack[stack_idx] = new_val;
-        }
-        state.gc.intern_string_static(b"(*temporary)")
-    } else {
-        return Ok(0);
-    };
-    state.push(Val::Str(name_ref));
-    Ok(1)
+    let value = arg(state, get_thread_offset(state) + 2);
+    debug_local(state, Some(value))
 }
 
-// ---------------------------------------------------------------------------
-// 9. debug.getupvalue(func, n)
-// ---------------------------------------------------------------------------
+fn debug_local(state: &mut LuaState, new_value: Option<Val>) -> LuaResult<u32> {
+    let thread = thread_arg(state);
+    let offset = usize::from(thread.is_some());
+    let function = if new_value.is_some() {
+        "setlocal"
+    } else {
+        "getlocal"
+    };
+    let level = check_number(state, function, offset)? as usize;
+    let ordinal = check_number(state, function, offset + 1)? as usize;
+
+    let slot = (|| {
+        let (stack, frames, ci, top) = match thread {
+            Some(r) => {
+                let t = state.gc.threads.get(r)?;
+                (&t.stack, &t.call_stack, t.ci, t.top)
+            }
+            None => (&state.stack, &state.call_stack, state.ci, state.top),
+        };
+        let StackLevel::Real(frame) = resolve_stack_level_raw(stack, frames, ci, level)? else {
+            return None;
+        };
+        let index = frames[frame].base.checked_add(ordinal.checked_sub(1)?)?;
+        let name = get_local_name_raw(frames, stack, &state.gc, frame, ordinal);
+        // Unnamed temporaries end at the next call frame, or at top for the active frame.
+        let limit = if frame == ci {
+            top
+        } else {
+            frames.get(frame + 1).map_or(top, |f| f.func)
+        };
+        if name.is_none() && index >= limit {
+            return None;
+        }
+        Some((index, name, stack.get(index).copied().unwrap_or(Val::Nil)))
+    })();
+    let Some((index, name, old_value)) = slot else {
+        if new_value.is_some() {
+            return Ok(0);
+        }
+        state.push(Val::Nil);
+        return Ok(1);
+    };
+
+    if let Some(value) = new_value {
+        let destination = match thread {
+            Some(r) => state
+                .gc
+                .threads
+                .get_mut(r)
+                .and_then(|t| t.stack.get_mut(index)),
+            None => state.stack.get_mut(index),
+        };
+        if let Some(cell) = destination {
+            *cell = value;
+        }
+    }
+    let key = match name {
+        Some(name) => state.gc.intern_string(name.as_bytes()),
+        None => state.gc.intern_string_static(b"(*temporary)"),
+    };
+    state.push(Val::Str(key));
+    if new_value.is_some() {
+        Ok(1)
+    } else {
+        state.push(old_value);
+        Ok(2)
+    }
+}
 
 pub fn db_getupvalue(state: &mut LuaState) -> LuaResult<u32> {
     let Val::Function(cl_ref) = arg(state, 0) else {
@@ -1409,7 +1052,7 @@ pub fn db_getupvalue(state: &mut LuaState) -> LuaResult<u32> {
         .gc
         .closures
         .get(cl_ref)
-        .ok_or_else(|| simple_error("closure not found".into()))?;
+        .ok_or_else(|| crate::runtime_error("closure not found"))?;
 
     match cl {
         Closure::Lua(lcl) => {
@@ -1438,10 +1081,6 @@ pub fn db_getupvalue(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 10. debug.setupvalue(func, n, value)
-// ---------------------------------------------------------------------------
-
 pub fn db_setupvalue(state: &mut LuaState) -> LuaResult<u32> {
     let Val::Function(cl_ref) = arg(state, 0) else {
         return Err(bad_argument("setupvalue", 1, "function expected"));
@@ -1460,10 +1099,10 @@ pub fn db_setupvalue(state: &mut LuaState) -> LuaResult<u32> {
             .gc
             .closures
             .get(cl_ref)
-            .ok_or_else(|| simple_error("closure not found".into()))?;
+            .ok_or_else(|| crate::runtime_error("closure not found"))?;
         let lcl = cl
             .as_lua()
-            .ok_or_else(|| simple_error("expected Lua closure".into()))?;
+            .ok_or_else(|| crate::runtime_error("expected Lua closure"))?;
         if n < 1 || n > lcl.upvalues.len() {
             return Ok(0);
         }
@@ -1484,44 +1123,11 @@ pub fn db_setupvalue(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
-// 11. debug.gethook([thread])
-// ---------------------------------------------------------------------------
-
 pub fn db_gethook(state: &mut LuaState) -> LuaResult<u32> {
-    let arg_offset = get_thread_offset(state);
-
-    // Determine which thread's hook to query.
-    let (hook_func, hook_mask, base_hook_count) = if arg_offset == 1 {
-        // Thread argument provided.
-        if let Val::Thread(co_ref) = arg(state, 0) {
-            // If this thread is currently running, use state.hook.
-            if state.current_thread == Some(co_ref) {
-                (
-                    state.hook.hook_func,
-                    state.hook.hook_mask,
-                    state.hook.base_hook_count,
-                )
-            } else if let Some(thread) = state.gc.threads.get(co_ref) {
-                (
-                    thread.hook.hook_func,
-                    thread.hook.hook_mask,
-                    thread.hook.base_hook_count,
-                )
-            } else {
-                (Val::Nil, 0, 0)
-            }
-        } else {
-            (Val::Nil, 0, 0)
-        }
-    } else {
-        // No thread argument: use the current (main) thread's hook state.
-        (
-            state.hook.hook_func,
-            state.hook.hook_mask,
-            state.hook.base_hook_count,
-        )
-    };
+    let (hook_func, hook_mask, base_hook_count) = target_hook(state)
+        .map_or((Val::Nil, 0, 0), |hook| {
+            (hook.hook_func, hook.hook_mask, hook.base_hook_count)
+        });
 
     // Push the hook function (or nil).
     if hook_func.is_nil() || hook_mask == 0 {
@@ -1539,87 +1145,55 @@ pub fn db_gethook(state: &mut LuaState) -> LuaResult<u32> {
     Ok(3)
 }
 
-// ---------------------------------------------------------------------------
-// 12. debug.sethook([thread,] hook, mask [, count])
-// ---------------------------------------------------------------------------
-
 pub fn db_sethook(state: &mut LuaState) -> LuaResult<u32> {
     let arg_offset = get_thread_offset(state);
     let hook_arg = arg(state, arg_offset);
 
-    if hook_arg.is_nil() || nargs(state) <= arg_offset {
-        // Turn off hooks. Matches PUC-Rio: `lua_isnoneornil(L, arg+1)`.
-        if arg_offset == 1 {
-            // Thread variant.
-            if let Val::Thread(co_ref) = arg(state, 0) {
-                if state.current_thread == Some(co_ref) {
-                    clear_hook_state(&mut state.hook);
-                } else if let Some(thread) = state.gc.threads.get_mut(co_ref) {
-                    clear_hook_state(&mut thread.hook);
-                }
+    let (mask, count) = if hook_arg.is_nil() {
+        (0, 0)
+    } else {
+        // Parse mask string.
+        let mask_bytes = match arg(state, arg_offset + 1) {
+            Val::Str(r) => state
+                .gc
+                .string_arena
+                .get(r)
+                .map_or_else(<&[u8]>::default, crate::vm::string::LuaString::data),
+            _ => return Err(bad_argument("sethook", arg_offset + 2, "string expected")),
+        };
+
+        // Parse optional count.
+        #[allow(clippy::cast_possible_truncation)]
+        let count = if nargs(state) > arg_offset + 2 {
+            match arg(state, arg_offset + 2) {
+                Val::Num(n) => n as i32,
+                _ => 0,
             }
         } else {
-            clear_hook_state(&mut state.hook);
-        }
-        return Ok(0);
-    }
+            0
+        };
 
-    // Parse mask string.
-    let mask_bytes = match arg(state, arg_offset + 1) {
-        Val::Str(r) => state
-            .gc
-            .string_arena
-            .get(r)
-            .map_or_else(<&[u8]>::default, crate::vm::string::LuaString::data),
-        _ => return Err(bad_argument("sethook", arg_offset + 2, "string expected")),
+        // Validate that hook is a function.
+        if !matches!(hook_arg, Val::Function(_)) {
+            return Err(bad_argument("sethook", arg_offset + 1, "function expected"));
+        }
+
+        (parse_hook_mask(mask_bytes, count), count)
     };
-
-    // Parse optional count.
-    #[allow(clippy::cast_possible_truncation)]
-    let count = if nargs(state) > arg_offset + 2 {
-        match arg(state, arg_offset + 2) {
-            Val::Num(n) => n as i32,
-            _ => 0,
-        }
-    } else {
-        0
-    };
-
-    // Validate that hook is a function.
-    if !matches!(hook_arg, Val::Function(_)) {
-        return Err(bad_argument("sethook", arg_offset + 1, "function expected"));
-    }
-
-    let mask = parse_hook_mask(mask_bytes, count);
-
-    // Apply to the appropriate thread.
-    if arg_offset == 1 {
-        if let Val::Thread(co_ref) = arg(state, 0) {
-            if state.current_thread == Some(co_ref) {
-                install_hook_state(&mut state.hook, hook_arg, mask, count);
-            } else if let Some(thread) = state.gc.threads.get_mut(co_ref) {
-                install_hook_state(&mut thread.hook, hook_arg, mask, count);
-            }
-        }
-    } else {
-        install_hook_state(&mut state.hook, hook_arg, mask, count);
+    if let Some(hook) = target_hook(state) {
+        hook.hook_func = hook_arg;
+        hook.hook_mask = mask;
+        hook.base_hook_count = count;
+        hook.hook_count = count;
     }
 
     Ok(0)
 }
-
-// ---------------------------------------------------------------------------
-// 13. debug.debug() -- stub (interactive mode)
-// ---------------------------------------------------------------------------
 
 pub fn db_debug(state: &mut LuaState) -> LuaResult<u32> {
     let _ = state;
     Ok(0)
 }
-
-// ---------------------------------------------------------------------------
-// 14. debug.traceback([thread,] [message [, level]])
-// ---------------------------------------------------------------------------
 
 pub fn db_traceback(state: &mut LuaState) -> LuaResult<u32> {
     let arg_offset = get_thread_offset(state);

@@ -60,38 +60,54 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         use lychee_lua_vm::LuaApiMut;
         state.set_global_val("MAX_EQUIPMENT_SETS_PER_PLAYER", Val::Num(10.))?;
     }
-    super::register_namespace(
-        state,
-        "C_EquipmentSet",
-        &[
-            ("CanUseEquipmentSets", c_can_use_equipment_sets),
-            ("CreateEquipmentSet", c_create_equipment_set),
-            ("DeleteEquipmentSet", c_delete_equipment_set),
-            ("ModifyEquipmentSet", c_modify_equipment_set),
-            ("SaveEquipmentSet", c_save_equipment_set),
-            ("UseEquipmentSet", c_use_equipment_set),
-            ("PickupEquipmentSet", c_pickup_equipment_set),
-            ("GetEquipmentSetID", c_get_equipment_set_id),
-            ("GetEquipmentSetIDs", c_get_equipment_set_ids),
-            ("GetNumEquipmentSets", c_get_num_equipment_sets),
-            ("GetEquipmentSetInfo", c_get_equipment_set_info),
-            (
-                "GetEquipmentSetAssignedSpec",
-                c_get_equipment_set_assigned_spec,
-            ),
-            ("GetEquipmentSetForSpec", c_get_equipment_set_for_spec),
-            ("AssignSpecToEquipmentSet", c_assign_spec_to_equipment_set),
-            ("UnassignEquipmentSetSpec", c_unassign_equipment_set_spec),
-            ("GetIgnoredSlots", c_get_ignored_slots),
-            ("GetItemIDs", c_get_item_ids),
-            ("GetItemLocations", c_get_item_locations),
-            ("IgnoreSlotForSave", c_ignore_slot_for_save),
-            ("UnignoreSlotForSave", c_unignore_slot_for_save),
-            ("IsSlotIgnoredForSave", c_is_slot_ignored_for_save),
-            ("ClearIgnoredSlotsForSave", c_clear_ignored_slots_for_save),
-            ("EquipmentSetContainsLockedItems", contains_locked_items),
-        ],
-    )
+    c_ns!(state, "C_EquipmentSet", {
+        "CanUseEquipmentSets" => sim_const!(true),
+        "CreateEquipmentSet" => c_create_equipment_set,
+        "DeleteEquipmentSet" => c_delete_equipment_set,
+        "ModifyEquipmentSet" => c_modify_equipment_set,
+        "SaveEquipmentSet" => c_save_equipment_set,
+        "UseEquipmentSet" => lua_get!(|state, set_id: i32| use_equipment_set_by_id(state, set_id)?),
+        "PickupEquipmentSet" => c_pickup_equipment_set,
+        "GetEquipmentSetID" => c_get_equipment_set_id,
+        "GetEquipmentSetIDs" => c_get_equipment_set_ids,
+        "GetNumEquipmentSets" => sim_get!(|h| h.gameplay.equipment_manager.sets.len() as f64),
+        "GetEquipmentSetInfo" => c_get_equipment_set_info,
+        "GetEquipmentSetAssignedSpec" => c_get_equipment_set_assigned_spec,
+        "GetEquipmentSetForSpec" => c_get_equipment_set_for_spec,
+        "AssignSpecToEquipmentSet" => c_assign_spec_to_equipment_set,
+        "UnassignEquipmentSetSpec" => c_unassign_equipment_set_spec,
+        "GetIgnoredSlots" => |state| slot_table(state, |set| {
+            set.ignored_slots.clone().into_iter().map(|slot| (slot, Val::Bool(true)))
+        }),
+        "GetItemIDs" => |state| slot_table(state, |set| {
+            set.item_ids.clone().into_iter().map(|(slot, id)| (slot, Val::Num(f64::from(id))))
+        }),
+        "GetItemLocations" => |state| slot_table(state, |set| {
+            set.item_locations.clone().into_iter().map(|(slot, location)| (slot, Val::Num(location as f64)))
+        }),
+        "IgnoreSlotForSave" => sim_set!(|h, slot: i32| {
+            h.gameplay
+                .equipment_manager
+                .ignored_slots_pending_save
+                .insert(slot)
+        }),
+        "UnignoreSlotForSave" => sim_set!(|h, slot: i32| {
+            h.gameplay
+                .equipment_manager
+                .ignored_slots_pending_save
+                .remove(&slot)
+        }),
+        "IsSlotIgnoredForSave" => lua_get!(|state, slot: i32| is_slot_pending_save_ignored(state, slot)?),
+        "ClearIgnoredSlotsForSave" => sim_set!(|h| {
+            h.gameplay
+                .equipment_manager
+                .ignored_slots_pending_save
+                .clear()
+        }),
+        "EquipmentSetContainsLockedItems" => sim_get!(|h, set_id: i32| {
+            observed_set_contains_locked_items(&h.gameplay.equipment_manager, set_id)?
+        }),
+    })
 }
 const EQUIPMENT_SETS_CHANGED: &str = "EQUIPMENT_SETS_CHANGED";
 const EQUIPMENT_SWAP_PENDING: &str = "EQUIPMENT_SWAP_PENDING";
@@ -243,13 +259,6 @@ fn update_saved_set(sim: &mut SimState, id: i32, icon: Option<String>) -> bool {
     true
 }
 
-fn c_use_equipment_set(state: &mut LuaState) -> LuaResult<u32> {
-    let set_id = i32::from_stack(state, 1)?;
-    let exists = use_equipment_set_by_id(state, set_id)?;
-    state.push(Val::Bool(exists));
-    Ok(1)
-}
-
 pub(crate) fn use_equipment_set_by_id(state: &mut LuaState, set_id: i32) -> LuaResult<bool> {
     let exists = apply_equipment_set(state, set_id)?;
     if exists {
@@ -264,15 +273,8 @@ pub(crate) fn use_equipment_set_by_id(state: &mut LuaState, set_id: i32) -> LuaR
     Ok(exists)
 }
 
-fn c_can_use_equipment_sets(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Bool(true));
-    Ok(1)
-}
-
 fn c_get_equipment_set_id(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(name) = val_to_string(state, stack_val(state, 1)) else {
-        return Ok(0);
-    };
+    let name = some_or_return!(val_to_string(state, stack_val(state, 1)), Ok(0));
     let id = borrow_state(state)?
         .gameplay
         .equipment_manager
@@ -282,8 +284,7 @@ fn c_get_equipment_set_id(state: &mut LuaState) -> LuaResult<u32> {
         .map(|s| s.id);
     match id {
         Some(id) => {
-            state.push(Val::Num(id as f64));
-            Ok(1)
+            lua_values!(state, Val::Num(id as f64))
         }
         None => Ok(0),
     }
@@ -297,29 +298,15 @@ fn c_get_equipment_set_ids(state: &mut LuaState) -> LuaResult<u32> {
         .iter()
         .map(|s| s.id)
         .collect();
-    let table = create_table(state);
-    let Val::Table(table_ref) = table else {
-        state.push(table);
-        return Ok(1);
-    };
-    for (i, id) in ids.iter().enumerate() {
-        table_set_num(state, table_ref, (i + 1) as f64, Val::Num(*id as f64));
-    }
-    state.push(table);
-    Ok(1)
-}
-
-fn c_get_num_equipment_sets(state: &mut LuaState) -> LuaResult<u32> {
-    let count = borrow_state(state)?.gameplay.equipment_manager.sets.len();
-    state.push(Val::Num(count as f64));
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, id in ids.iter() => Val::Num(*id as f64))
+    )
 }
 
 fn c_get_equipment_set_info(state: &mut LuaState) -> LuaResult<u32> {
     let set_id = i32::from_stack(state, 1)?;
-    let Some(info) = find_equipment_set_info(state, set_id)? else {
-        return Ok(0);
-    };
+    let info = some_or_return!(find_equipment_set_info(state, set_id)?, Ok(0));
     push_equipment_set_info(state, &info);
     Ok(9)
 }
@@ -366,8 +353,7 @@ fn c_get_equipment_set_assigned_spec(state: &mut LuaState) -> LuaResult<u32> {
         .and_then(|s| s.spec_index);
     match spec {
         Some(idx) => {
-            state.push(Val::Num(idx as f64));
-            Ok(1)
+            lua_values!(state, Val::Num(idx as f64))
         }
         None => Ok(0),
     }
@@ -384,8 +370,7 @@ fn c_get_equipment_set_for_spec(state: &mut LuaState) -> LuaResult<u32> {
         .map(|s| s.id);
     match id {
         Some(id) => {
-            state.push(Val::Num(id as f64));
-            Ok(1)
+            lua_values!(state, Val::Num(id as f64))
         }
         None => Ok(0),
     }
@@ -444,103 +429,24 @@ fn c_unassign_equipment_set_spec(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-fn c_get_ignored_slots(state: &mut LuaState) -> LuaResult<u32> {
-    let set_id = i32::from_stack(state, 1)?;
-    let slots: Option<HashSet<i32>> = {
+fn slot_table<I>(state: &mut LuaState, entries: impl FnOnce(&EquipmentSet) -> I) -> LuaResult<u32>
+where
+    I: IntoIterator<Item = (i32, Val)>,
+{
+    let id = i32::from_stack(state, 1)?;
+    let rows = {
         let sim = borrow_state(state)?;
-        sim.gameplay
-            .equipment_manager
-            .sets
-            .iter()
-            .find(|s| s.id == set_id)
-            .map(|s| s.ignored_slots.clone())
-    };
-    let Some(slots) = slots else {
-        return Ok(0);
+        let sets = &sim.gameplay.equipment_manager.sets;
+        let Some(set) = sets.iter().find(|set| set.id == id) else {
+            return Ok(0);
+        };
+        entries(set)
     };
     let table = create_table(state);
-    if let Val::Table(table_ref) = table {
-        for slot in &slots {
-            table_set_num(state, table_ref, *slot as f64, Val::Bool(true));
-        }
+    for (slot, value) in rows {
+        super::set_table_array(state, table, i64::from(slot), value);
     }
-    state.push(table);
-    Ok(1)
-}
-
-fn c_get_item_ids(state: &mut LuaState) -> LuaResult<u32> {
-    let set_id = i32::from_stack(state, 1)?;
-    let ids: Option<HashMap<i32, u32>> = {
-        let sim = borrow_state(state)?;
-        sim.gameplay
-            .equipment_manager
-            .sets
-            .iter()
-            .find(|s| s.id == set_id)
-            .map(|s| s.item_ids.clone())
-    };
-    let Some(ids) = ids else {
-        return Ok(0);
-    };
-    let table = create_table(state);
-    if let Val::Table(table_ref) = table {
-        for (slot, item_id) in &ids {
-            table_set_num(state, table_ref, *slot as f64, Val::Num(*item_id as f64));
-        }
-    }
-    state.push(table);
-    Ok(1)
-}
-
-fn c_get_item_locations(state: &mut LuaState) -> LuaResult<u32> {
-    let set_id = i32::from_stack(state, 1)?;
-    let locs: Option<HashMap<i32, i64>> = {
-        let sim = borrow_state(state)?;
-        sim.gameplay
-            .equipment_manager
-            .sets
-            .iter()
-            .find(|s| s.id == set_id)
-            .map(|s| s.item_locations.clone())
-    };
-    let Some(locs) = locs else {
-        return Ok(0);
-    };
-    let table = create_table(state);
-    if let Val::Table(table_ref) = table {
-        for (slot, loc) in &locs {
-            table_set_num(state, table_ref, *slot as f64, Val::Num(*loc as f64));
-        }
-    }
-    state.push(table);
-    Ok(1)
-}
-
-fn c_ignore_slot_for_save(state: &mut LuaState) -> LuaResult<u32> {
-    let slot = i32::from_stack(state, 1)?;
-    borrow_state_mut(state)?
-        .gameplay
-        .equipment_manager
-        .ignored_slots_pending_save
-        .insert(slot);
-    Ok(0)
-}
-
-fn c_unignore_slot_for_save(state: &mut LuaState) -> LuaResult<u32> {
-    let slot = i32::from_stack(state, 1)?;
-    borrow_state_mut(state)?
-        .gameplay
-        .equipment_manager
-        .ignored_slots_pending_save
-        .remove(&slot);
-    Ok(0)
-}
-
-fn c_is_slot_ignored_for_save(state: &mut LuaState) -> LuaResult<u32> {
-    let slot = i32::from_stack(state, 1)?;
-    let ignored = is_slot_pending_save_ignored(state, slot)?;
-    state.push(Val::Bool(ignored));
-    Ok(1)
+    lua_values!(state, table)
 }
 
 fn is_slot_pending_save_ignored(state: &LuaState, slot: i32) -> LuaResult<bool> {
@@ -551,14 +457,6 @@ fn is_slot_pending_save_ignored(state: &LuaState, slot: i32) -> LuaResult<bool> 
         .contains(&slot))
 }
 
-fn c_clear_ignored_slots_for_save(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?
-        .gameplay
-        .equipment_manager
-        .ignored_slots_pending_save
-        .clear();
-    Ok(0)
-}
 fn snapshot_equipped_items(sim: &SimState) -> HashMap<i32, u32> {
     sim.equipment
         .get("player")
@@ -694,16 +592,6 @@ fn apply_equipment_set(state: &mut LuaState, id: i32) -> LuaResult<bool> {
     s.gameplay.equipment_manager.last_used_set_id = Some(id);
     Ok(true)
 }
-fn contains_locked_items(state: &mut LuaState) -> LuaResult<u32> {
-    let set_id = i32::from_stack(state, 1)?;
-    let locked = observed_set_contains_locked_items(
-        &borrow_state(state)?.gameplay.equipment_manager,
-        set_id,
-    )?;
-    state.push(Val::Bool(locked));
-    Ok(1)
-}
-
 fn observed_set_contains_locked_items(
     manager: &EquipmentManagerState,
     set_id: i32,

@@ -91,18 +91,16 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             Ok(0)
         })?;
     }
-    s.register_function("CanShowAchievementUI", |s| {
-        let yes = !sim(s)?.gameplay.achievements.ui_disabled;
-        yes.into_stack(s)
-    })?;
-    s.register_function("HasCompletedAnyAchievement", |s| {
-        let yes = !sim(s)?.gameplay.achievements.earned.is_empty();
-        yes.into_stack(s)
-    })?;
-    crate::c_api::register_namespace(
-        s,
-        "C_AchievementInfo",
-        &[("GetSupercedingAchievements", |s| {
+    s.register_function(
+        "CanShowAchievementUI",
+        sim_get!(|h| !h.gameplay.achievements.ui_disabled),
+    )?;
+    s.register_function(
+        "HasCompletedAnyAchievement",
+        sim_get!(|h| !h.gameplay.achievements.earned.is_empty()),
+    )?;
+    c_ns!(s, "C_AchievementInfo", {
+        "GetSupercedingAchievements" => |s| {
             let id = i32::from_stack(s, 1)?;
             let ids = sim(s)?
                 .gameplay
@@ -112,18 +110,12 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
                 .cloned()
                 .unwrap_or_default();
             json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
-        })],
-    )?;
+        },
+    })?;
     if sim(s)?.profile.source_family == SourceFamily::Mainline {
-        crate::c_api::register_namespace(
-            s,
-            "C_AchievementInfo",
-            &[("IsGuildAchievement", |s| {
-                let id = i32::from_stack(s, 1)?;
-                let guild = sim(s)?.gameplay.achievements.guild.contains(&id);
-                guild.into_stack(s)
-            })],
-        )?;
+        c_ns!(s, "C_AchievementInfo", {
+            "IsGuildAchievement" => sim_get!(|h, id: i32| h.gameplay.achievements.guild.contains(&id)),
+        })?;
     }
     Ok(())
 }

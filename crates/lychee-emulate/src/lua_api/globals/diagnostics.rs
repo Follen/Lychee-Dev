@@ -2,18 +2,19 @@
 use super::*;
 
 pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
-    lua.register_function("GetCallstackHeight", |s| (s.ci as u32).into_stack(s))?;
-    lua.register_function("GetErrorCallstackHeight", |s| {
-        let height = sim(s)?.error_callstack_height;
-        height.into_stack(s)
-    })?;
+    globals_table! { lua;
+        GetCallstackHeight => |s| (s.ci as u32).into_stack(s),
+        GetErrorCallstackHeight => sim_global_get!(|host| host.error_callstack_height),
+    }?;
     lua.register_function("SetErrorCallstackHeight", |s| {
         let height = Option::<f64>::from_stack(s, 1)?;
         sim_mut(s)?.error_callstack_height = height;
         Ok(0)
     })?;
-    lua.register_function("debugstack", debugstack)?;
-    lua.register_function("debuglocals", debuglocals)?;
+    globals_table! { lua;
+        debugstack => debugstack,
+        debuglocals => debuglocals,
+    }?;
     lua.register_function("addframetext", |s| {
         let message = String::from_stack(s, 1)?;
         if let Some(error) = message.strip_prefix("Lua Error: ") {

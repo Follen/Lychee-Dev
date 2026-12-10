@@ -6,9 +6,7 @@ pub(super) fn find_pet_id_by_name(state: &mut LuaState) -> LuaResult<u32> {
         let sim = borrow_state(state)?;
         match_pet_name(&sim.gameplay.pets.entries, &name)
     };
-    let Some((species, guid)) = matched else {
-        return Ok(0);
-    };
+    let (species, guid) = some_or_return!(matched, Ok(0));
     state.push(Val::Num(f64::from(species)));
     let value = guid
         .as_deref()
@@ -39,17 +37,16 @@ fn owns_pet(state: &LuaState, guid: &str) -> bool {
 pub(super) fn is_summonable(state: &mut LuaState) -> LuaResult<u32> {
     let guid = String::from_stack(state, 1)?;
     let available = owns_pet(state, &guid);
-    state.push(Val::Bool(available));
-    Ok(1)
+    lua_values!(state, Val::Bool(available))
 }
 
 pub(super) fn summoned_guid(state: &mut LuaState) -> LuaResult<u32> {
     let guid = borrow_state(state)?.gameplay.pets.summoned.clone();
-    let value = guid
-        .as_deref()
-        .map_or(Val::Nil, |guid| create_string(state, guid));
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        guid.as_deref()
+            .map_or(Val::Nil, |guid| create_string(state, guid))
+    )
 }
 
 pub(super) fn summon_pet(state: &mut LuaState) -> LuaResult<u32> {

@@ -3,10 +3,14 @@ use crate::scene as win_scene;
 
 /// Convert a frozen `lychee_emulate::FrameScene` into the GPU-ready `win_scene::FrameScene`.
 pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScene {
+    let batches = &src.strata_batches;
     let mut out = win_scene::FrameScene {
+        vertices: Vec::with_capacity(batches.iter().map(|s| s.vertices.len()).sum()),
+        indices: Vec::with_capacity(batches.iter().map(|s| s.indices.len()).sum()),
+        runs: Vec::with_capacity(batches.iter().map(|s| s.runs.len()).sum()),
+        text: Vec::with_capacity(batches.iter().map(|s| s.text_runs.len()).sum()),
         clear: src.clear_color,
         post_process: src.post_process,
-        ..Default::default()
     };
 
     for strata in &src.strata_batches {

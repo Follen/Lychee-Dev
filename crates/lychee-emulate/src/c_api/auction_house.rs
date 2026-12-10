@@ -1,9 +1,7 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/auction_result_reads.rs and lua_api/globals/missing_surface/auction_house, GPL-3.0-only).
 use super::set_table_array;
 use crate::bridge::FromStack;
-use crate::lua_api::methods::{
-    create_string, create_table, create_table_with_fields, table_set_static,
-};
+use crate::lua_api::methods::{create_string, create_table, create_table_with_fields};
 use crate::lua_api::sim;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -55,12 +53,6 @@ pub struct BidAuction {
     pub time_left_seconds: i64,
     pub bidder: Option<String>,
 }
-fn replicate_count(state: &mut LuaState) -> LuaResult<u32> {
-    let count = sim(state)?.gameplay.auction_replicate_items.len();
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-
 fn replicate_link(state: &mut LuaState) -> LuaResult<u32> {
     let index = u32::from_stack(state, 1)? as usize;
     let link = sim(state)?
@@ -68,9 +60,10 @@ fn replicate_link(state: &mut LuaState) -> LuaResult<u32> {
         .auction_replicate_items
         .get(index)
         .and_then(|row| row.item_link.clone());
-    let value = link.map_or(Val::Nil, |link| create_string(state, &link));
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        link.map_or(Val::Nil, |link| create_string(state, &link))
+    )
 }
 
 fn replicate_time_left(state: &mut LuaState) -> LuaResult<u32> {
@@ -80,8 +73,7 @@ fn replicate_time_left(state: &mut LuaState) -> LuaResult<u32> {
         .auction_replicate_items
         .get(index)
         .map_or(0, |row| row.time_left);
-    state.push(Val::Num(f64::from(time)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(time)))
 }
 
 fn replicate_battle_pet(state: &mut LuaState) -> LuaResult<u32> {
@@ -91,12 +83,12 @@ fn replicate_battle_pet(state: &mut LuaState) -> LuaResult<u32> {
         .auction_replicate_items
         .get(index)
         .and_then(|row| row.battle_pet);
-    let Some((creature, display)) = pet else {
-        return Ok(0);
-    };
-    state.push(Val::Num(f64::from(creature)));
-    state.push(Val::Num(f64::from(display)));
-    Ok(2)
+    let (creature, display) = some_or_return!(pet, Ok(0));
+    lua_values!(
+        state,
+        Val::Num(f64::from(creature)),
+        Val::Num(f64::from(display))
+    )
 }
 
 fn item_key(state: &mut LuaState, item: i32, level: i32) -> Val {
@@ -163,13 +155,10 @@ fn push_results<T>(
     rows: &[T],
     project: fn(&mut LuaState, &T) -> Val,
 ) -> LuaResult<u32> {
-    let result = create_table(state);
-    for (index, row) in rows.iter().enumerate() {
-        let projected = project(state, row);
-        set_table_array(state, result, index as i64 + 1, projected);
-    }
-    state.push(result);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, row in rows.iter() => project(state, row))
+    )
 }
 
 fn standard_subclass_count(class_id: i32) -> i32 {
@@ -200,12 +189,9 @@ fn push_distinct_item_key_at_index(
     if index < 1 {
         return Ok(0);
     }
-    let Some((item_id, item_level)) = item_keys.get((index - 1) as usize).copied() else {
-        return Ok(0);
-    };
-    let item_key = item_key(state, item_id, item_level);
-    state.push(item_key);
-    Ok(1)
+    let (item_id, item_level) =
+        some_or_return!(item_keys.get((index - 1) as usize).copied(), Ok(0));
+    lua_values!(state, item_key(state, item_id, item_level))
 }
 fn distinct_bid_item_keys(state: &mut LuaState) -> LuaResult<Vec<(i32, i32)>> {
     let rows = sim(state)?.gameplay.auction_bids.clone();
@@ -253,8 +239,7 @@ fn c_auction_house_get_auction_item_sub_classes(state: &mut LuaState) -> LuaResu
     for i in 0..subclass_count {
         set_table_array(state, array, i as i64 + 1, Val::Num(i as f64));
     }
-    state.push(array);
-    Ok(1)
+    lua_values!(state, array)
 }
 fn c_auction_house_get_replicate_item_info(state: &mut LuaState) -> LuaResult<u32> {
     let index = i32::from_stack(state, 1)?;
@@ -265,9 +250,7 @@ fn c_auction_house_get_replicate_item_info(state: &mut LuaState) -> LuaResult<u3
             .ok()
             .and_then(|idx| sim.gameplay.auction_replicate_items.get(idx).cloned())
     };
-    let Some(item) = entry else {
-        return Ok(0);
-    };
+    let item = some_or_return!(entry, Ok(0));
 
     let name = create_string(state, &item.name);
     let level_type = create_string(state, &item.level_type);
@@ -280,42 +263,6 @@ fn c_auction_house_get_replicate_item_info(state: &mut LuaState) -> LuaResult<u3
     state.push(level_type);
     Ok(7)
 }
-fn c_auction_house_has_full_browse_results(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Bool(true));
-    Ok(1)
-}
-fn c_auction_house_request_more_browse_results(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Bool(true));
-    Ok(1)
-}
-fn c_auction_house_supports_copper_values(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Bool(true));
-    Ok(1)
-}
-fn c_auction_house_favorites_are_available(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Bool(true));
-    Ok(1)
-}
-fn c_auction_house_has_max_favorites(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Bool(false));
-    Ok(1)
-}
-fn c_auction_house_get_filter_groups(state: &mut LuaState) -> LuaResult<u32> {
-    let groups = create_table(state);
-    state.push(groups);
-    Ok(1)
-}
-fn c_auction_house_close_auction_house(_state: &mut LuaState) -> LuaResult<u32> {
-    Ok(0)
-}
-fn c_auction_house_query_bids(_state: &mut LuaState) -> LuaResult<u32> {
-    Ok(0)
-}
-fn c_auction_house_get_num_bids(state: &mut LuaState) -> LuaResult<u32> {
-    let count = sim(state)?.gameplay.auction_bids.len() as f64;
-    state.push(Val::Num(count));
-    Ok(1)
-}
 fn c_auction_house_get_bid_info(state: &mut LuaState) -> LuaResult<u32> {
     let index = i32::from_stack(state, 1)?;
     if index < 1 {
@@ -327,18 +274,7 @@ fn c_auction_house_get_bid_info(state: &mut LuaState) -> LuaResult<u32> {
         .get((index - 1) as usize)
         .cloned();
     let Some(entry) = entry else { return Ok(0) };
-    let bid = bid_row(state, &entry);
-    state.push(bid);
-    Ok(1)
-}
-fn c_auction_house_has_full_bid_results(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Bool(true));
-    Ok(1)
-}
-fn c_auction_house_get_num_bid_types(state: &mut LuaState) -> LuaResult<u32> {
-    let count = distinct_bid_item_keys(state)?.len() as f64;
-    state.push(Val::Num(count));
-    Ok(1)
+    lua_values!(state, bid_row(state, &entry))
 }
 fn c_auction_house_get_bid_type(state: &mut LuaState) -> LuaResult<u32> {
     let index = i32::from_stack(state, 1)?;
@@ -365,11 +301,6 @@ fn c_auction_house_query_owned_auctions(_state: &mut LuaState) -> LuaResult<u32>
     // `A_Admin.AddOwnedAuction` (or seeded defaults) put there.
     Ok(0)
 }
-fn c_auction_house_get_num_owned_auctions(state: &mut LuaState) -> LuaResult<u32> {
-    let count = sim(state)?.gameplay.auction_owned.len() as f64;
-    state.push(Val::Num(count));
-    Ok(1)
-}
 fn c_auction_house_get_owned_auction_info(state: &mut LuaState) -> LuaResult<u32> {
     let index = i32::from_stack(state, 1)?;
     if index < 1 {
@@ -381,18 +312,7 @@ fn c_auction_house_get_owned_auction_info(state: &mut LuaState) -> LuaResult<u32
         .get((index - 1) as usize)
         .cloned();
     let Some(entry) = entry else { return Ok(0) };
-    let owned = owned_row(state, &entry);
-    state.push(owned);
-    Ok(1)
-}
-fn c_auction_house_has_full_owned_auction_results(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Bool(true));
-    Ok(1)
-}
-fn c_auction_house_get_num_owned_auction_types(state: &mut LuaState) -> LuaResult<u32> {
-    let count = distinct_owned_item_keys(state)?.len() as f64;
-    state.push(Val::Num(count));
-    Ok(1)
+    lua_values!(state, owned_row(state, &entry))
 }
 fn c_auction_house_get_owned_auction_type(state: &mut LuaState) -> LuaResult<u32> {
     let index = i32::from_stack(state, 1)?;
@@ -448,32 +368,18 @@ fn extract_item_search_key(state: &mut LuaState, value: Val) -> Option<ItemSearc
 }
 fn push_browse_result_table(state: &mut LuaState, row: &AuctionBrowseResult) -> Val {
     let t = create_table(state);
-    let item_key = create_table(state);
-    table_set_static(state, item_key, "itemID", Val::Num(row.item_id as f64));
-    table_set_static(
-        state,
-        item_key,
-        "itemLevel",
-        Val::Num(row.item_level as f64),
-    );
-    table_set_static(state, item_key, "itemSuffix", Val::Num(0.0));
-    table_set_static(state, item_key, "battlePetSpeciesID", Val::Num(0.0));
-
-    table_set_static(state, t, "itemKey", item_key);
-    table_set_static(state, t, "minPrice", Val::Num(row.min_price as f64));
-    table_set_static(
-        state,
-        t,
-        "totalQuantity",
-        Val::Num(row.total_quantity as f64),
-    );
-    table_set_static(
-        state,
-        t,
-        "containsOwnerItem",
-        Val::Bool(row.contains_owner_item),
-    );
-    table_set_static(state, t, "appearanceLink", Val::Nil);
+    lua_fields!(state, t, {
+        "itemKey" => lua_obj!(state, {
+            "itemID" => Val::Num(row.item_id as f64),
+            "itemLevel" => Val::Num(row.item_level as f64),
+            "itemSuffix" => Val::Num(0.0),
+            "battlePetSpeciesID" => Val::Num(0.0),
+        }),
+        "minPrice" => Val::Num(row.min_price as f64),
+        "totalQuantity" => Val::Num(row.total_quantity as f64),
+        "containsOwnerItem" => Val::Bool(row.contains_owner_item),
+        "appearanceLink" => Val::Nil,
+    });
     t
 }
 fn optional_int_arg(state: &mut LuaState, slot: i32) -> LuaResult<i32> {
@@ -487,26 +393,24 @@ fn c_auction_house_make_item_key(state: &mut LuaState) -> LuaResult<u32> {
     let item_level = optional_int_arg(state, 2)?;
     let item_suffix = optional_int_arg(state, 3)?;
     let battle_pet_species_id = optional_int_arg(state, 4)?;
-    let item_key = create_table(state);
-    table_set_static(state, item_key, "itemID", Val::Num(item_id as f64));
-    table_set_static(state, item_key, "itemLevel", Val::Num(item_level as f64));
-    table_set_static(state, item_key, "itemSuffix", Val::Num(item_suffix as f64));
-    table_set_static(
+    lua_values!(
         state,
-        item_key,
-        "battlePetSpeciesID",
-        Val::Num(battle_pet_species_id as f64),
-    );
-    state.push(item_key);
-    Ok(1)
+        lua_obj!(state, {
+            "itemID" => Val::Num(item_id as f64),
+            "itemLevel" => Val::Num(item_level as f64),
+            "itemSuffix" => Val::Num(item_suffix as f64),
+            "battlePetSpeciesID" => Val::Num(battle_pet_species_id as f64),
+        }),
+    )
 }
 fn c_auction_house_set_favorite_item(state: &mut LuaState) -> LuaResult<u32> {
     if !sim(state)?.profile.source_family.is_mainline_family() {
         return Ok(0);
     }
-    let Some(key) = extract_item_search_key(state, Val::from_stack(state, 1)?) else {
-        return Ok(0);
-    };
+    let key = some_or_return!(
+        extract_item_search_key(state, Val::from_stack(state, 1)?),
+        Ok(0)
+    );
     let favorite = bool::from_stack(state, 2)?;
     let changed = {
         let mut sim = crate::lua_api::sim_mut(state)?;
@@ -528,97 +432,43 @@ fn c_auction_house_is_favorite_item(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         false
     };
-    state.push(Val::Bool(favorite));
-    Ok(1)
+    lua_values!(state, Val::Bool(favorite))
 }
-fn c_auction_house_has_favorites(state: &mut LuaState) -> LuaResult<u32> {
-    let has_favorites = !sim(state)?.gameplay.auction_favorites.is_empty();
-    state.push(Val::Bool(has_favorites));
-    Ok(1)
-}
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_AuctionHouse",
-        &[
-            ("GetBrowseResults", browse_results),
-            ("MakeItemKey", c_auction_house_make_item_key),
-            ("SetFavoriteItem", c_auction_house_set_favorite_item),
-            ("IsFavoriteItem", c_auction_house_is_favorite_item),
-            ("HasFavorites", c_auction_house_has_favorites),
-            (
-                "GetAuctionItemSubClasses",
-                c_auction_house_get_auction_item_sub_classes,
-            ),
-            (
-                "GetReplicateItemInfo",
-                c_auction_house_get_replicate_item_info,
-            ),
-            (
-                "HasFullBrowseResults",
-                c_auction_house_has_full_browse_results,
-            ),
-            (
-                "RequestMoreBrowseResults",
-                c_auction_house_request_more_browse_results,
-            ),
-            (
-                "SupportsCopperValues",
-                c_auction_house_supports_copper_values,
-            ),
-            (
-                "FavoritesAreAvailable",
-                c_auction_house_favorites_are_available,
-            ),
-            ("HasMaxFavorites", c_auction_house_has_max_favorites),
-            ("GetFilterGroups", c_auction_house_get_filter_groups),
-            ("CloseAuctionHouse", c_auction_house_close_auction_house),
-            ("QueryBids", c_auction_house_query_bids),
-            ("GetNumBids", c_auction_house_get_num_bids),
-            ("GetBidInfo", c_auction_house_get_bid_info),
-            ("HasFullBidResults", c_auction_house_has_full_bid_results),
-            ("GetNumBidTypes", c_auction_house_get_num_bid_types),
-            ("GetBidType", c_auction_house_get_bid_type),
-            ("GetMaxBidItemBid", c_auction_house_get_max_bid_item_bid),
-            (
-                "GetMaxBidItemBuyout",
-                c_auction_house_get_max_bid_item_buyout,
-            ),
-            ("QueryOwnedAuctions", c_auction_house_query_owned_auctions),
-            (
-                "GetNumOwnedAuctions",
-                c_auction_house_get_num_owned_auctions,
-            ),
-            (
-                "GetOwnedAuctionInfo",
-                c_auction_house_get_owned_auction_info,
-            ),
-            (
-                "HasFullOwnedAuctionResults",
-                c_auction_house_has_full_owned_auction_results,
-            ),
-            (
-                "GetNumOwnedAuctionTypes",
-                c_auction_house_get_num_owned_auction_types,
-            ),
-            (
-                "GetOwnedAuctionType",
-                c_auction_house_get_owned_auction_type,
-            ),
-            (
-                "GetMaxOwnedAuctionBid",
-                c_auction_house_get_max_owned_auction_bid,
-            ),
-            (
-                "GetMaxOwnedAuctionBuyout",
-                c_auction_house_get_max_owned_auction_buyout,
-            ),
-            ("GetNumReplicateItems", replicate_count),
-            ("GetOwnedAuctions", owned_auctions),
-            ("GetReplicateItemLink", replicate_link),
-            ("GetReplicateItemTimeLeft", replicate_time_left),
-            ("GetReplicateItemBattlePetInfo", replicate_battle_pet),
-            ("GetBids", bids),
-        ],
-    )
+c_ns_fns! { install, "C_AuctionHouse";
+    "GetBrowseResults" => browse_results,
+    "MakeItemKey" => c_auction_house_make_item_key,
+    "SetFavoriteItem" => c_auction_house_set_favorite_item,
+    "IsFavoriteItem" => c_auction_house_is_favorite_item,
+    "HasFavorites" => sim_get!(|h| !h.gameplay.auction_favorites.is_empty()),
+    "GetAuctionItemSubClasses" => c_auction_house_get_auction_item_sub_classes,
+    "GetReplicateItemInfo" => c_auction_house_get_replicate_item_info,
+    "HasFullBrowseResults" => sim_const!(true),
+    "RequestMoreBrowseResults" => sim_const!(true),
+    "SupportsCopperValues" => sim_const!(true),
+    "FavoritesAreAvailable" => sim_const!(true),
+    "HasMaxFavorites" => sim_const!(false),
+    "GetFilterGroups" => sim_empty_table!(),
+    "CloseAuctionHouse" => sim_noop!(),
+    "QueryBids" => sim_noop!(),
+    "GetNumBids" => sim_get!(|h| h.gameplay.auction_bids.len() as f64),
+    "GetBidInfo" => c_auction_house_get_bid_info,
+    "HasFullBidResults" => sim_const!(true),
+    "GetNumBidTypes" => lua_get!(|state| Val::Num(distinct_bid_item_keys(state)?.len() as f64)),
+    "GetBidType" => c_auction_house_get_bid_type,
+    "GetMaxBidItemBid" => c_auction_house_get_max_bid_item_bid,
+    "GetMaxBidItemBuyout" => c_auction_house_get_max_bid_item_buyout,
+    "QueryOwnedAuctions" => c_auction_house_query_owned_auctions,
+    "GetNumOwnedAuctions" => sim_get!(|h| h.gameplay.auction_owned.len() as f64),
+    "GetOwnedAuctionInfo" => c_auction_house_get_owned_auction_info,
+    "HasFullOwnedAuctionResults" => sim_const!(true),
+    "GetNumOwnedAuctionTypes" => lua_get!(|state| Val::Num(distinct_owned_item_keys(state)?.len() as f64)),
+    "GetOwnedAuctionType" => c_auction_house_get_owned_auction_type,
+    "GetMaxOwnedAuctionBid" => c_auction_house_get_max_owned_auction_bid,
+    "GetMaxOwnedAuctionBuyout" => c_auction_house_get_max_owned_auction_buyout,
+    "GetNumReplicateItems" => sim_get!(|h| h.gameplay.auction_replicate_items.len() as f64),
+    "GetOwnedAuctions" => owned_auctions,
+    "GetReplicateItemLink" => replicate_link,
+    "GetReplicateItemTimeLeft" => replicate_time_left,
+    "GetReplicateItemBattlePetInfo" => replicate_battle_pet,
+    "GetBids" => bids,
 }

@@ -24,7 +24,7 @@ pub(super) fn register(state: &mut LuaState, ns: GcRef<Table>) -> LuaResult<()> 
             names_ready as fn(&mut LuaState) -> LuaResult<u32>,
         ),
         ("CanAddEvent", can_add),
-        ("CanSendInvite", can_send),
+        ("CanSendInvite", sim_get!(|h| can_invite(&h))),
         ("EventInvite", invite),
         ("MassInviteGuild", guild),
         ("MassInviteCommunity", community),
@@ -47,8 +47,7 @@ fn names_ready(state: &mut LuaState) -> LuaResult<u32> {
                 .iter()
                 .all(|row| row.name.as_ref().is_some_and(|name| !name.is_empty()))
         });
-    state.push(Val::Bool(ready));
-    Ok(1)
+    lua_values!(state, Val::Bool(ready))
 }
 
 fn can_add(state: &mut LuaState) -> LuaResult<u32> {
@@ -64,8 +63,7 @@ fn can_add(state: &mut LuaState) -> LuaResult<u32> {
                 .as_ref()
                 .is_some_and(|event| event.is_new)
     };
-    state.push(Val::Bool(allowed));
-    Ok(1)
+    lua_values!(state, Val::Bool(allowed))
 }
 
 fn can_invite(host: &SimState) -> bool {
@@ -78,12 +76,6 @@ fn can_invite(host: &SimState) -> bool {
             .editable
             .as_ref()
             .is_some_and(|event| !event.locked && event.category_flags & 0x40 == 0)
-}
-
-fn can_send(state: &mut LuaState) -> LuaResult<u32> {
-    let allowed = can_invite(&*borrow_state(state)?);
-    state.push(Val::Bool(allowed));
-    Ok(1)
 }
 
 fn invite(state: &mut LuaState) -> LuaResult<u32> {

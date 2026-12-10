@@ -13,25 +13,18 @@ use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::LuaResult;
 use lychee_lua_vm::vm::state::LuaState;
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_QuestLog",
-        &[("GetMaxNumQuests", |s| {
-            let n = sim(s)?.gameplay.quest_log.capacity.unwrap_or(25);
-            n.into_stack(s)
-        })],
-    )?;
-    super::register_namespace(
-        state,
-        "C_TaskQuest",
-        &[("GetQuestsOnMap", |s| {
+    c_ns!(state, "C_QuestLog", {
+        "GetMaxNumQuests" => sim_get!(|h| h.gameplay.quest_log.capacity.unwrap_or(25)),
+    })?;
+    c_ns!(state, "C_TaskQuest", {
+        "GetQuestsOnMap" => |s| {
             let map = u32::from_stack(s, 1)?;
             let h = sim(s)?;
             let rows = h.gameplay.tasks.pins.get(&map).cloned().unwrap_or_default();
             drop(h);
             json_to_lua_value(s, serde_json::Value::Array(rows)).into_stack(s)
-        })],
-    )?;
+        },
+    })?;
     use lychee_lua_vm::LuaApiMut;
     state.register_function("QuestPOIUpdateIcons", |s| {
         let mut h = sim_mut(s)?;
@@ -44,18 +37,16 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             .collect();
         Ok(0)
     })?;
-    state.register_function("QuestMapUpdateAllQuests", |s| {
-        let h = sim(s)?;
-        let n = h
+    state.register_function(
+        "QuestMapUpdateAllQuests",
+        sim_get!(|h| h
             .gameplay
             .quest_log
             .entries
             .iter()
             .filter(|e| e.quest_id.is_some() && (e.has_local_poi || e.is_on_map))
-            .count() as u32;
-        drop(h);
-        n.into_stack(s)
-    })?;
+            .count() as u32),
+    )?;
     state.register_function("SortQuests", |s| {
         let mut h = sim_mut(s)?;
         let l = &mut h.gameplay.quest_log;
@@ -76,22 +67,22 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         }
         Ok(0)
     })?;
-    state.register_function("SortQuestSortTypes", |s| {
-        sim_mut(s)?
+    state.register_function(
+        "SortQuestSortTypes",
+        sim_set!(|h| h
             .gameplay
             .quest_log
             .sort_types
-            .sort_by(|a, b| a.1.cmp(&b.1));
-        Ok(0)
-    })?;
-    state.register_function("GetNumQuestWatches", |s| {
-        let n = sim(s)?.gameplay.quest_log.watches.len() as u32;
-        n.into_stack(s)
-    })?;
-    state.register_function("GetNumAutoQuestPopUps", |s| {
-        let n = sim(s)?.gameplay.quest_log.auto_popups.len() as u32;
-        n.into_stack(s)
-    })?;
+            .sort_by(|a, b| a.1.cmp(&b.1))),
+    )?;
+    state.register_function(
+        "GetNumQuestWatches",
+        sim_get!(|h| h.gameplay.quest_log.watches.len() as u32),
+    )?;
+    state.register_function(
+        "GetNumAutoQuestPopUps",
+        sim_get!(|h| h.gameplay.quest_log.auto_popups.len() as u32),
+    )?;
     state.register_function("GetAutoQuestPopUp", |s| {
         let index = u32::from_stack(s, 1)?;
         let h = sim(s)?;
@@ -122,98 +113,76 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         }
         Ok(n as u32)
     })?;
-    super::register_namespace(
-        state,
-        "C_QuestLog",
-        &[
-            ("SetMapForQuestPOIs", |s| {
-                let id = Option::<u32>::from_stack(s, 1)?;
-                sim_mut(s)?.gameplay.quest_log.poi_map = id;
-                Ok(0)
-            }),
-            ("GetQuestTimers", |s| {
-                let h = sim(s)?;
-                let now = h.clock.seconds();
-                let rows = h
-                    .gameplay
-                    .quest_log
-                    .timers
-                    .iter()
-                    .filter(|(_, end)| **end > now)
-                    .map(
-                        |(id, end)| serde_json::json!({"questID":id,"questTimer":(end-now).ceil()}),
-                    )
-                    .collect();
-                drop(h);
-                json_to_lua_value(s, serde_json::Value::Array(rows)).into_stack(s)
-            }),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_GossipInfo",
-        &[
-            ("GetPoiForUiMapID", |s| {
-                let map = u32::from_stack(s, 1)?;
-                let v = sim(s)?
-                    .gameplay
-                    .quest_log
-                    .gossip_pois
-                    .get(&map)
-                    .map(|(id, _)| *id);
-                v.into_stack(s)
-            }),
-            ("GetPoiInfo", |s| {
-                let map = u32::from_stack(s, 1)?;
-                let poi = u32::from_stack(s, 2)?;
-                let v = sim(s)?
-                    .gameplay
-                    .quest_log
-                    .gossip_pois
-                    .get(&map)
-                    .filter(|r| r.0 == poi)
-                    .map(|r| r.1.clone())
-                    .unwrap_or_default();
-                json_to_lua_value(s, v).into_stack(s)
-            }),
-            ("GetAvailableQuests", get_available_quests),
-            ("GetActiveQuests", get_active_quests),
-        ],
-    )?;
+    c_ns!(state, "C_QuestLog", {
+        "SetMapForQuestPOIs" => lua_action!(|s, id: Option<u32>| {
+            sim_mut(s)?.gameplay.quest_log.poi_map = id
+        }),
+        "GetQuestTimers" => |s| {
+            let h = sim(s)?;
+            let now = h.clock.seconds();
+            let rows = h
+                .gameplay
+                .quest_log
+                .timers
+                .iter()
+                .filter(|(_, end)| **end > now)
+                .map(
+                    |(id, end)| serde_json::json!({"questID":id,"questTimer":(end-now).ceil()}),
+                )
+                .collect();
+            drop(h);
+            json_to_lua_value(s, serde_json::Value::Array(rows)).into_stack(s)
+        },
+    })?;
+    c_ns!(state, "C_GossipInfo", {
+        "GetPoiForUiMapID" => sim_get!(|h, map: u32| {
+            h.gameplay
+                .quest_log
+                .gossip_pois
+                .get(&map)
+                .map(|(id, _)| *id)
+        }),
+        "GetPoiInfo" => |s| {
+            let map = u32::from_stack(s, 1)?;
+            let poi = u32::from_stack(s, 2)?;
+            let v = sim(s)?
+                .gameplay
+                .quest_log
+                .gossip_pois
+                .get(&map)
+                .filter(|r| r.0 == poi)
+                .map(|r| r.1.clone())
+                .unwrap_or_default();
+            json_to_lua_value(s, v).into_stack(s)
+        },
+        "GetAvailableQuests" => get_available_quests,
+        "GetActiveQuests" => get_active_quests,
+    })?;
     if sim(state)?.profile.source_family.is_mainline_family() {
-        super::register_namespace(
-            state,
-            "C_QuestLog",
-            &[
-                ("GetQuestLogPortraitGiver", portrait::get_portrait),
-                ("GetNumQuestLogEntries", log::count),
-            ],
-        )?;
+        c_ns!(state, "C_QuestLog", {
+            "GetQuestLogPortraitGiver" => portrait::get_portrait,
+            "GetNumQuestLogEntries" => log::count,
+        })?;
         campaign::install(state)?;
         line::register(state)?;
         task::install(state)?;
         offer::install(state)?;
         session::install(state)?;
-        super::register_namespace(
-            state,
-            "C_QuestInfoSystem",
-            &[("GetQuestHasShortExpirationWarning", short_expiration)],
-        )?;
-        super::register_namespace(
-            state,
-            "C_ContentTracking",
-            &[
-                ("GetTrackedIDs", tracked_ids),
-                ("IsTracking", is_tracking),
-                ("GetCollectableSourceTrackingEnabled", collectable_tracking),
-            ],
-        )?;
+        c_ns!(state, "C_QuestInfoSystem", { "GetQuestHasShortExpirationWarning" => short_expiration })?;
+        c_ns!(state, "C_ContentTracking", {
+            "GetTrackedIDs" => tracked_ids,
+            "IsTracking" => sim_get!(|h, kind: u32, id: i32| {
+                h.gameplay
+                    .tracked_content_ids
+                    .get(&kind)
+                    .is_some_and(|ids| ids.contains(&id))
+            }),
+            "GetCollectableSourceTrackingEnabled" => sim_get!(|h| {
+                h.gameplay.collectable_source_tracking_enabled
+            }),
+        })?;
     }
-    super::register_namespace(
-        state,
-        "C_QuestLog",
-        &[("RequestLoadQuestByID", request_load_quest_by_id)],
-    )?;
+    c_ns!(state, "C_QuestLog", { "RequestLoadQuestByID" => request_load_quest_by_id })?;
     Ok(())
 }
 fn get_available_quests(state: &mut LuaState) -> LuaResult<u32> {
@@ -287,18 +256,4 @@ fn tracked_ids(state: &mut LuaState) -> LuaResult<u32> {
         }
     }
     row.into_stack(state)
-}
-fn is_tracking(state: &mut LuaState) -> LuaResult<u32> {
-    let kind = u32::from_stack(state, 1)?;
-    let id = i32::from_stack(state, 2)?;
-    let active = sim(state)?
-        .gameplay
-        .tracked_content_ids
-        .get(&kind)
-        .is_some_and(|ids| ids.contains(&id));
-    active.into_stack(state)
-}
-fn collectable_tracking(state: &mut LuaState) -> LuaResult<u32> {
-    let active = sim(state)?.gameplay.collectable_source_tracking_enabled;
-    active.into_stack(state)
 }

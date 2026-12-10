@@ -17,31 +17,15 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     if !sim(state)?.profile.source_family.is_mainline_family() {
         return Ok(());
     }
-    super::register_namespace(
-        state,
-        "C_Secrets",
-        &[
-            ("HasSecretRestrictions", |s| {
-                let v = sim(s)?.profile.caps.secret_values_12_0;
-                v.into_stack(s)
-            }),
-            ("ShouldUnitSpellCastingBeSecret", casting),
-            ("ShouldUnitStatsBeSecret", |s| {
-                let restricted = sim(s)?.gameplay.secrecy.stats;
-                restricted.into_stack(s)
-            }),
-            ("ShouldCooldownsBeSecret", |s| {
-                let restricted = sim(s)?.gameplay.secrecy.cooldowns;
-                restricted.into_stack(s)
-            }),
-            ("ShouldAurasBeSecret", |s| {
-                let restricted = sim(s)?.gameplay.secrecy.auras;
-                restricted.into_stack(s)
-            }),
-            ("ShouldUnitIdentityBeSecret", identity),
-            ("GetSpellAuraSecrecy", aura),
-        ],
-    )
+    c_ns!(state, "C_Secrets", {
+        "HasSecretRestrictions" => sim_get!(|h| h.profile.caps.secret_values_12_0),
+        "ShouldUnitSpellCastingBeSecret" => casting,
+        "ShouldUnitStatsBeSecret" => sim_get!(|h| h.gameplay.secrecy.stats),
+        "ShouldCooldownsBeSecret" => sim_get!(|h| h.gameplay.secrecy.cooldowns),
+        "ShouldAurasBeSecret" => sim_get!(|h| h.gameplay.secrecy.auras),
+        "ShouldUnitIdentityBeSecret" => identity,
+        "GetSpellAuraSecrecy" => aura,
+    })
 }
 const SHOULD_UNIT_SPELL_CASTING_BE_SECRET_USAGE: &str =
     "Usage: local isSpellCastingSecret = C_Secrets.ShouldUnitSpellCastingBeSecret(unit)";

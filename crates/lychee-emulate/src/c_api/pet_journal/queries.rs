@@ -116,13 +116,9 @@ fn find_pet_by_index(state: &LuaState, index: i32) -> Option<PetData> {
 }
 
 pub(super) fn pet_get_info_by_index(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(index) = pet_index_from_stack(state, 1) else {
-        return Ok(0);
-    };
+    let index = some_or_return!(pet_index_from_stack(state, 1), Ok(0));
     let pet = find_pet_by_index(state, index);
-    let Some(pet) = pet else {
-        return Ok(0);
-    };
+    let pet = some_or_return!(pet, Ok(0));
     Ok(push_pet_info_by_index(state, &pet))
 }
 
@@ -139,9 +135,7 @@ pub(super) fn pet_get_info_by_pet_id(state: &mut LuaState) -> LuaResult<u32> {
     let value = stack_val(state, 1);
     let pet = match value {
         Val::Str(_) => {
-            let Some(pet_id) = val_to_string(state, value) else {
-                return Ok(0);
-            };
+            let pet_id = some_or_return!(val_to_string(state, value), Ok(0));
             let species_id = pet_id.parse::<u32>().ok();
             let pet = find_pet_by_pet_id(state, &pet_id);
             pet.or_else(|| {
@@ -151,18 +145,14 @@ pub(super) fn pet_get_info_by_pet_id(state: &mut LuaState) -> LuaResult<u32> {
         Val::Num(species_id) => find_pet_by_species_id(state, species_id as u32),
         _ => return Ok(0),
     };
-    let Some(pet) = pet else {
-        return Ok(0);
-    };
+    let pet = some_or_return!(pet, Ok(0));
     Ok(push_pet_info_by_pet_id(state, &pet))
 }
 
 pub(super) fn pet_get_info_by_species_id(state: &mut LuaState) -> LuaResult<u32> {
     let species_id = u32::from_stack(state, 1)?;
     let pet = find_pet_by_species_id(state, species_id);
-    let Some(pet) = pet else {
-        return Ok(0);
-    };
+    let pet = some_or_return!(pet, Ok(0));
     Ok(push_pet_info_by_species_id(state, &pet))
 }
 
@@ -194,9 +184,7 @@ fn find_pet_by_stack_arg(state: &LuaState, index: i32) -> Option<PetData> {
 }
 
 pub(super) fn pet_get_stats(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(pet) = find_pet_by_stack_arg(state, 1) else {
-        return Ok(0);
-    };
+    let pet = some_or_return!(find_pet_by_stack_arg(state, 1), Ok(0));
 
     let (max_health, attack, speed, rarity) = pet_stats(&pet);
     state.push(Val::Num(max_health as f64));

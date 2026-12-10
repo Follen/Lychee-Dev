@@ -10,27 +10,14 @@ use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     if sim(s)?.profile.source_family.is_mainline_family() {
         comparison::install(s)?;
-        super::register_namespace(
-            s,
-            "C_TooltipInfo",
-            &[
-                ("GetItemByID", |s| {
-                    let id = u32::from_stack(s, 1)?;
-                    publish(s, ItemTooltipQuery::Item(id))
-                }),
-                ("GetToyByItemID", |s| {
-                    let id = u32::from_stack(s, 1)?;
-                    publish(s, ItemTooltipQuery::Toy(id))
-                }),
-                ("GetHeirloomByItemID", |s| {
-                    let id = u32::from_stack(s, 1)?;
-                    publish(s, ItemTooltipQuery::Heirloom(id))
-                }),
-                ("GetBagItem", bag_item),
-                ("GetInventoryItem", inventory_item),
-                ("GetTradeSkillItem", trade_skill),
-            ],
-        )?;
+        c_ns!(s, "C_TooltipInfo", {
+            "GetItemByID" => lua_call!(|s, id: u32| publish(s, ItemTooltipQuery::Item(id))),
+            "GetToyByItemID" => lua_call!(|s, id: u32| publish(s, ItemTooltipQuery::Toy(id))),
+            "GetHeirloomByItemID" => lua_call!(|s, id: u32| publish(s, ItemTooltipQuery::Heirloom(id))),
+            "GetBagItem" => bag_item,
+            "GetInventoryItem" => inventory_item,
+            "GetTradeSkillItem" => trade_skill,
+        })?;
     }
     Ok(())
 }

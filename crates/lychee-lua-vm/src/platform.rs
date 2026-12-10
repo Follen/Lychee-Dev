@@ -20,16 +20,12 @@
 //!
 //! Reference: PUC-Rio's `luaconf.h` for the equivalent C approach.
 
-// ---------------------------------------------------------------------------
 // Opaque C FILE type
-// ---------------------------------------------------------------------------
 
 /// Opaque C `FILE` type -- never instantiated, only used as `*mut`.
 pub(crate) enum LibcFile {}
 
-// ---------------------------------------------------------------------------
 // Portable C functions (identical on all native platforms)
-// ---------------------------------------------------------------------------
 
 // On MSVC, `fprintf`/`fscanf` are inline functions in headers since VS2015.
 // The non-inline definitions live in `legacy_stdio_definitions.lib`.
@@ -87,9 +83,7 @@ unsafe extern "C" {
     pub(crate) fn toupper(c: i32) -> i32;
 }
 
-// ---------------------------------------------------------------------------
 // WASM stubs -- pure-Rust replacements for all C FFI
-// ---------------------------------------------------------------------------
 
 /// WASM stubs for C functions. FILE* operations return error values.
 /// Core VM functions (`strtod`, `localeconv`, `strcoll`) use pure-Rust
@@ -376,9 +370,7 @@ pub(crate) use wasm_stubs::{
     ungetc,
 };
 
-// ---------------------------------------------------------------------------
 // fprintf/fscanf wrappers for number I/O
-// ---------------------------------------------------------------------------
 //
 // fprintf and fscanf are C variadic functions. Rust stable cannot declare
 // variadic fn signatures outside extern "C" blocks. Instead of exposing
@@ -424,9 +416,7 @@ pub(crate) fn c_fscanf_number(stream: *mut LibcFile) -> Option<f64> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Minimal struct lconv -- only decimal_point is needed
-// ---------------------------------------------------------------------------
 
 /// Minimal `struct lconv` -- we only need the `decimal_point` field.
 #[repr(C)]
@@ -441,9 +431,7 @@ pub(crate) struct LConv {
 #[allow(unsafe_code)]
 unsafe impl Sync for LConv {}
 
-// ---------------------------------------------------------------------------
 // Time types
-// ---------------------------------------------------------------------------
 
 /// C `time_t` -- signed 64-bit on modern Linux/macOS, also on 64-bit Windows.
 pub(crate) type TimeT = i64;
@@ -462,9 +450,7 @@ pub(crate) const CLOCKS_PER_SEC: f64 = 1_000_000.0;
 #[cfg(target_os = "windows")]
 pub(crate) const CLOCKS_PER_SEC: f64 = 1_000.0;
 
-// ---------------------------------------------------------------------------
 // struct tm
-// ---------------------------------------------------------------------------
 
 /// C `struct tm` for broken-down time.
 ///
@@ -513,9 +499,7 @@ impl Default for Tm {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Current time (pure Rust replacement for time(NULL))
-// ---------------------------------------------------------------------------
 
 /// Returns the current time as seconds since the Unix epoch.
 ///
@@ -540,9 +524,7 @@ pub(crate) fn current_time() -> TimeT {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Standard streams (stdin, stdout, stderr)
-// ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
@@ -630,9 +612,7 @@ pub(crate) fn c_stderr() -> *mut LibcFile {
     }
 }
 
-// ---------------------------------------------------------------------------
 // popen / pclose
-// ---------------------------------------------------------------------------
 
 #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 #[allow(unsafe_code)]
@@ -679,9 +659,7 @@ pub(crate) fn c_pclose(stream: *mut LibcFile) -> i32 {
     }
 }
 
-// ---------------------------------------------------------------------------
 // localtime / gmtime (thread-safe variants)
-// ---------------------------------------------------------------------------
 
 #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 #[allow(unsafe_code)]
@@ -745,9 +723,7 @@ pub(crate) fn c_gmtime(timep: *const TimeT, result: *mut Tm) -> bool {
     }
 }
 
-// ---------------------------------------------------------------------------
 // tmpname (pure Rust, no FFI)
-// ---------------------------------------------------------------------------
 
 /// Creates a temporary filename using Rust std.
 ///
@@ -787,9 +763,7 @@ pub(crate) fn c_tmpname() -> Option<Vec<u8>> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Locale category constants
-// ---------------------------------------------------------------------------
 
 /// Locale category constants for `setlocale`.
 pub(crate) mod locale {
@@ -823,9 +797,7 @@ pub(crate) mod locale {
     pub(crate) const LC_TIME: i32 = 5;
 }
 
-// ---------------------------------------------------------------------------
 // setvbuf mode constants
-// ---------------------------------------------------------------------------
 
 /// Buffer mode constants for `setvbuf`.
 pub(crate) mod bufmode {
@@ -844,9 +816,7 @@ pub(crate) mod bufmode {
     pub(crate) const IOLBF: i32 = 0x0040;
 }
 
-// ---------------------------------------------------------------------------
 // Unit tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]

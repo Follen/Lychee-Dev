@@ -49,33 +49,16 @@ pub struct Mirror {
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     if sim(s)?.profile.source_family.is_mainline_family() {
-        super::register_namespace(
-            s,
-            "C_InstanceEncounter",
-            &[("IsEncounterInProgress", |s| {
-                let active = sim(s)?.encounter_active;
-                active.into_stack(s)
-            })],
-        )?;
-        super::register_namespace(
-            s,
-            "C_SeasonInfo",
-            &[
-                ("GetCurrentDisplaySeasonExpansion", |s| {
-                    let expansion = sim(s)?.gameplay.display_season_expansion;
-                    expansion.into_stack(s)
-                }),
-                ("GetCurrentDisplaySeasonID", |s| {
-                    let id = sim(s)?.gameplay.display_season_id;
-                    id.into_stack(s)
-                }),
-            ],
-        )?;
+        c_ns!(s, "C_InstanceEncounter", { "IsEncounterInProgress" => sim_get!(|h| h.encounter_active) })?;
+        c_ns!(s, "C_SeasonInfo", {
+            "GetCurrentDisplaySeasonExpansion" => sim_get!(|h| h.gameplay.display_season_expansion),
+            "GetCurrentDisplaySeasonID" => sim_get!(|h| h.gameplay.display_season_id),
+        })?;
     }
-    s.register_function("GetNumSavedWorldBosses", |s| {
-        let n = sim(s)?.gameplay.instance_timers.saved_bosses.len() as u32;
-        n.into_stack(s)
-    })?;
+    s.register_function(
+        "GetNumSavedWorldBosses",
+        sim_get!(|h| h.gameplay.instance_timers.saved_bosses.len() as u32),
+    )?;
     s.register_function("GetSavedWorldBossInfo", |s| {
         let index = u32::from_stack(s, 1)?;
         let h = sim(s)?;
@@ -89,20 +72,20 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             None => Ok(0),
         }
     })?;
-    s.register_function("GetNumSavedInstances", |s| {
-        let n = sim(s)?.gameplay.instance_timers.saved.len() as u32;
-        n.into_stack(s)
-    })?;
+    s.register_function(
+        "GetNumSavedInstances",
+        sim_get!(|h| h.gameplay.instance_timers.saved.len() as u32),
+    )?;
     s.register_function("GetSavedInstanceInfo", |s| {
         let index = u32::from_stack(s, 1)?;
         let h = sim(s)?;
-        let Some(r) = index
-            .checked_sub(1)
-            .and_then(|i| h.gameplay.instance_timers.saved.get(i as usize))
-            .cloned()
-        else {
-            return Ok(0);
-        };
+        let r = some_or_return!(
+            index
+                .checked_sub(1)
+                .and_then(|i| h.gameplay.instance_timers.saved.get(i as usize))
+                .cloned(),
+            Ok(0)
+        );
         let remaining = (r.reset_at - h.clock.seconds()).max(0.);
         drop(h);
         (r.name, r.id, remaining, r.difficulty).into_stack(s)?;
@@ -141,9 +124,9 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             None => Ok(0),
         }
     })?;
-    s.register_function("GetReleaseTimeRemaining", |s| {
-        let h = sim(s)?;
-        let remaining = h
+    s.register_function(
+        "GetReleaseTimeRemaining",
+        sim_get!(|h| h
             .gameplay
             .instance_timers
             .release_deadline
@@ -153,10 +136,8 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
                 } else {
                     (at - h.clock.seconds()).max(0.)
                 }
-            });
-        drop(h);
-        remaining.into_stack(s)
-    })?;
+            })),
+    )?;
     s.register_function("GetMirrorTimerInfo", |s| {
         let index = u32::from_stack(s, 1)?;
         let h = sim(s)?;
@@ -178,28 +159,16 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         frame::event(s, "UPDATE_INSTANCE_INFO", &[])?;
         Ok(0)
     })?;
-    super::register_namespace(
-        s,
-        "C_PartyInfo",
-        &[
-            ("GetInstanceAbandonVoteTime", |s| {
-                let h = sim(s)?;
-                let pair = h.gameplay.instance_timers.abandon_vote.map_or(
-                    (0., 0.),
-                    |(start, duration)| {
-                        (
-                            duration,
-                            (start + duration - h.clock.seconds()).clamp(0., duration.max(0.)),
-                        )
-                    },
-                );
-                drop(h);
-                pair.into_stack(s)
-            }),
-            ("IsCrossFactionParty", |s| {
-                let v = sim(s)?.gameplay.group.cross_faction;
-                v.into_stack(s)
-            }),
-        ],
-    )
+    c_ns!(s, "C_PartyInfo", {
+        "GetInstanceAbandonVoteTime" => sim_get!(|h| h.gameplay.instance_timers.abandon_vote.map_or(
+            (0., 0.),
+            |(start, duration)| {
+                (
+                    duration,
+                    (start + duration - h.clock.seconds()).clamp(0., duration.max(0.)),
+                )
+            },
+        )),
+        "IsCrossFactionParty" => sim_get!(|h| h.gameplay.group.cross_faction),
+    })
 }

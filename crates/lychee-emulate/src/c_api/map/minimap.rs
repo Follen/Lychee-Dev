@@ -5,28 +5,18 @@ use crate::{
 };
 use lychee_lua_vm::{LuaResult, Val, table_security, vm::state::LuaState};
 pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        state,
-        "C_Minimap",
-        &[
-            ("ShouldUseHybridMinimap", |s| {
-                let v = sim(s)?.gameplay.hybrid_minimap;
-                v.into_stack(s)
-            }),
-            ("GetNumTrackingTypes", |s| {
-                let n = sim(s)?.gameplay.minimap_tracking.len();
-                (n as f64).into_stack(s)
-            }),
-            ("GetTrackingInfo", info),
-            ("GetTrackingFilter", filter),
-            ("SetTracking", set),
-            ("ClearAllTracking", clear),
-            ("GetViewRadius", |s| {
-                let radius = sim(s)?.gameplay.minimap_radius.unwrap_or(200.0);
-                radius.into_stack(s)
-            }),
-        ],
-    )?;
+    c_ns!(state, "C_Minimap", {
+        "ShouldUseHybridMinimap" => sim_get!(|h| h.gameplay.hybrid_minimap),
+        "GetNumTrackingTypes" => |s| {
+            let n = sim(s)?.gameplay.minimap_tracking.len();
+            (n as f64).into_stack(s)
+        },
+        "GetTrackingInfo" => info,
+        "GetTrackingFilter" => filter,
+        "SetTracking" => set,
+        "ClearAllTracking" => clear,
+        "GetViewRadius" => sim_get!(|h| h.gameplay.minimap_radius.unwrap_or(200.0)),
+    })?;
     if !sim(state)?.profile.source_family.is_mainline_family() {
         table_set_rust_fn_static(state, state.global, "GetTrackingTexture", texture)?;
     }

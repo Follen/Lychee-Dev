@@ -5,85 +5,85 @@ use super::types_animation::AnimationGroupXml;
 use super::types_elements::FrameElement;
 
 /// Animations container.
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct AnimationsXml {
     #[serde(rename = "$value", default)]
     pub animations: Vec<AnimationGroupXml>,
 }
 
 /// Literal frame mixin list (`<Mixins><Mixin key="..."/></Mixins>`).
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct MixinsXml {
     #[serde(rename = "Mixin", default)]
     pub entries: Vec<MixinXml>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct MixinXml {
     #[serde(rename = "@key")]
     pub key: String,
-    #[serde(rename = "@source")]
+    #[serde(rename = "@source", skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    #[serde(rename = "@targetPartition")]
+    #[serde(rename = "@targetPartition", skip_serializing_if = "Option::is_none")]
     pub target_partition: Option<String>,
-    #[serde(rename = "@inboundPartition")]
+    #[serde(rename = "@inboundPartition", skip_serializing_if = "Option::is_none")]
     pub inbound_partition: Option<String>,
-    #[serde(rename = "@secureDelegates")]
+    #[serde(rename = "@secureDelegates", skip_serializing_if = "Option::is_none")]
     pub secure_delegates: Option<bool>,
 }
 
 /// Font reference (for NormalFont, HighlightFont, etc.)
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct FontRefXml {
-    #[serde(rename = "@style")]
+    #[serde(rename = "@style", skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
-    #[serde(rename = "@inherits")]
+    #[serde(rename = "@inherits", skip_serializing_if = "Option::is_none")]
     pub inherits: Option<String>,
 }
 
 /// ScrollChild element.
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct ScrollChildXml {
     #[serde(rename = "$value", default)]
     pub children: Vec<FrameElement>,
 }
 
 /// Backdrop element (legacy).
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct BackdropXml {
-    #[serde(rename = "@bgFile")]
+    #[serde(rename = "@bgFile", skip_serializing_if = "Option::is_none")]
     pub bg_file: Option<String>,
-    #[serde(rename = "@edgeFile")]
+    #[serde(rename = "@edgeFile", skip_serializing_if = "Option::is_none")]
     pub edge_file: Option<String>,
-    #[serde(rename = "@tile")]
+    #[serde(rename = "@tile", skip_serializing_if = "Option::is_none")]
     pub tile: Option<bool>,
 }
 
 /// ResizeBounds element.
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct ResizeBoundsXml {
-    #[serde(rename = "@minWidth")]
+    #[serde(rename = "@minWidth", skip_serializing_if = "Option::is_none")]
     pub min_width: Option<f32>,
-    #[serde(rename = "@minHeight")]
+    #[serde(rename = "@minHeight", skip_serializing_if = "Option::is_none")]
     pub min_height: Option<f32>,
-    #[serde(rename = "@maxWidth")]
+    #[serde(rename = "@maxWidth", skip_serializing_if = "Option::is_none")]
     pub max_width: Option<f32>,
-    #[serde(rename = "@maxHeight")]
+    #[serde(rename = "@maxHeight", skip_serializing_if = "Option::is_none")]
     pub max_height: Option<f32>,
 }
 
 /// Insets element.
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct InsetsXml {
-    #[serde(rename = "@left")]
+    #[serde(rename = "@left", skip_serializing_if = "Option::is_none")]
     pub left: Option<f32>,
-    #[serde(rename = "@right")]
+    #[serde(rename = "@right", skip_serializing_if = "Option::is_none")]
     pub right: Option<f32>,
-    #[serde(rename = "@top")]
+    #[serde(rename = "@top", skip_serializing_if = "Option::is_none")]
     pub top: Option<f32>,
-    #[serde(rename = "@bottom")]
+    #[serde(rename = "@bottom", skip_serializing_if = "Option::is_none")]
     pub bottom: Option<f32>,
-    #[serde(rename = "AbsInset")]
+    #[serde(rename = "AbsInset", skip_serializing_if = "Option::is_none")]
     pub abs_inset: Option<AbsInsetXml>,
 }
 
@@ -113,76 +113,76 @@ impl InsetsXml {
     }
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct AbsInsetXml {
-    #[serde(rename = "@left")]
+    #[serde(rename = "@left", skip_serializing_if = "Option::is_none")]
     pub left: Option<f32>,
-    #[serde(rename = "@right")]
+    #[serde(rename = "@right", skip_serializing_if = "Option::is_none")]
     pub right: Option<f32>,
-    #[serde(rename = "@top")]
+    #[serde(rename = "@top", skip_serializing_if = "Option::is_none")]
     pub top: Option<f32>,
-    #[serde(rename = "@bottom")]
+    #[serde(rename = "@bottom", skip_serializing_if = "Option::is_none")]
     pub bottom: Option<f32>,
 }
 
 /// Size definition.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct SizeXml {
-    #[serde(rename = "@x")]
+    #[serde(rename = "@x", skip_serializing_if = "Option::is_none")]
     pub x: Option<f32>,
-    #[serde(rename = "@y")]
+    #[serde(rename = "@y", skip_serializing_if = "Option::is_none")]
     pub y: Option<f32>,
-    #[serde(rename = "AbsDimension")]
+    #[serde(rename = "AbsDimension", skip_serializing_if = "Option::is_none")]
     pub abs_dimension: Option<AbsDimensionXml>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct AbsDimensionXml {
-    #[serde(rename = "@x")]
+    #[serde(rename = "@x", skip_serializing_if = "Option::is_none")]
     pub x: Option<f32>,
-    #[serde(rename = "@y")]
+    #[serde(rename = "@y", skip_serializing_if = "Option::is_none")]
     pub y: Option<f32>,
 }
 
 /// Anchors container.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct AnchorsXml {
     #[serde(rename = "Anchor", default)]
     pub anchors: Vec<AnchorXml>,
 }
 
 /// Single anchor definition.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct AnchorXml {
-    #[serde(rename = "@point")]
+    #[serde(rename = "@point", skip_serializing_if = "Option::is_none")]
     pub point: Option<String>,
-    #[serde(rename = "@relativeTo")]
+    #[serde(rename = "@relativeTo", skip_serializing_if = "Option::is_none")]
     pub relative_to: Option<String>,
     /// Relative key like "$parent.ScrollBox" or "$parent.Performance"
-    #[serde(rename = "@relativeKey")]
+    #[serde(rename = "@relativeKey", skip_serializing_if = "Option::is_none")]
     pub relative_key: Option<String>,
-    #[serde(rename = "@relativePoint")]
+    #[serde(rename = "@relativePoint", skip_serializing_if = "Option::is_none")]
     pub relative_point: Option<String>,
-    #[serde(rename = "@x")]
+    #[serde(rename = "@x", skip_serializing_if = "Option::is_none")]
     pub x: Option<f32>,
-    #[serde(rename = "@y")]
+    #[serde(rename = "@y", skip_serializing_if = "Option::is_none")]
     pub y: Option<f32>,
-    #[serde(rename = "Offset")]
+    #[serde(rename = "Offset", skip_serializing_if = "Option::is_none")]
     pub offset: Option<OffsetXml>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct OffsetXml {
-    #[serde(rename = "@x")]
+    #[serde(rename = "@x", skip_serializing_if = "Option::is_none")]
     pub x: Option<f32>,
-    #[serde(rename = "@y")]
+    #[serde(rename = "@y", skip_serializing_if = "Option::is_none")]
     pub y: Option<f32>,
-    #[serde(rename = "AbsDimension")]
+    #[serde(rename = "AbsDimension", skip_serializing_if = "Option::is_none")]
     pub abs_dimension: Option<AbsDimensionXml>,
 }
 
 /// Scripts container.
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone, Default)]
 pub struct ScriptsXml {
     #[serde(rename = "OnLoad", default)]
     pub on_load: Vec<ScriptBodyXml>,
@@ -302,105 +302,105 @@ pub struct ScriptsXml {
     pub post_click: Vec<ScriptBodyXml>,
 }
 
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone, Default)]
 pub struct ScriptBodyXml {
-    #[serde(rename = "$text")]
+    #[serde(rename = "$text", skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
-    #[serde(rename = "@function")]
+    #[serde(rename = "@function", skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
-    #[serde(rename = "@method")]
+    #[serde(rename = "@method", skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
-    #[serde(rename = "@inherit")]
+    #[serde(rename = "@inherit", skip_serializing_if = "Option::is_none")]
     pub inherit: Option<String>,
-    #[serde(rename = "@intrinsicOrder")]
+    #[serde(rename = "@intrinsicOrder", skip_serializing_if = "Option::is_none")]
     pub intrinsic_order: Option<String>,
-    #[serde(rename = "@autoEnableInput")]
+    #[serde(rename = "@autoEnableInput", skip_serializing_if = "Option::is_none")]
     pub auto_enable_input: Option<bool>,
 }
 
 /// Attributes container for frame attributes set via XML.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct AttributesXml {
     #[serde(rename = "Attribute", default)]
     pub entries: Vec<AttributeXml>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct AttributeXml {
     #[serde(rename = "@name")]
     pub name: String,
-    #[serde(rename = "@type")]
+    #[serde(rename = "@type", skip_serializing_if = "Option::is_none")]
     pub attr_type: Option<String>,
-    #[serde(rename = "@value")]
+    #[serde(rename = "@value", skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
 }
 
 /// KeyValues container for custom properties.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct KeyValuesXml {
     #[serde(rename = "KeyValue", default)]
     pub values: Vec<KeyValueXml>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct KeyValueXml {
     #[serde(rename = "@key")]
     pub key: String,
     #[serde(rename = "@value", default)]
     pub value: String,
-    #[serde(rename = "@type")]
+    #[serde(rename = "@type", skip_serializing_if = "Option::is_none")]
     pub value_type: Option<String>,
-    #[serde(rename = "@source")]
+    #[serde(rename = "@source", skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct ColorXml {
-    #[serde(rename = "@r")]
+    #[serde(rename = "@r", skip_serializing_if = "Option::is_none")]
     pub r: Option<f32>,
-    #[serde(rename = "@g")]
+    #[serde(rename = "@g", skip_serializing_if = "Option::is_none")]
     pub g: Option<f32>,
-    #[serde(rename = "@b")]
+    #[serde(rename = "@b", skip_serializing_if = "Option::is_none")]
     pub b: Option<f32>,
-    #[serde(rename = "@a")]
+    #[serde(rename = "@a", skip_serializing_if = "Option::is_none")]
     pub a: Option<f32>,
-    #[serde(rename = "@color")]
+    #[serde(rename = "@color", skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct BindingXml {
-    #[serde(rename = "@name")]
+    #[serde(rename = "@name", skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(rename = "@category")]
+    #[serde(rename = "@category", skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
-    #[serde(rename = "@header")]
+    #[serde(rename = "@header", skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
     #[serde(rename = "@runOnUp", default)]
     pub run_on_up: bool,
-    #[serde(rename = "$text")]
+    #[serde(rename = "$text", skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
-    #[serde(skip)]
+    #[serde(skip, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<std::path::PathBuf>,
     #[serde(skip)]
     pub source_line: usize,
 }
 
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct ModifiedClickXml {
-    #[serde(rename = "@action")]
+    #[serde(rename = "@action", skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
-    #[serde(rename = "@default")]
+    #[serde(rename = "@default", skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
 }
 
 /// `<Gradient orientation="VERTICAL"><MinColor .../><MaxColor .../></Gradient>`
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct GradientXml {
-    #[serde(rename = "@orientation")]
+    #[serde(rename = "@orientation", skip_serializing_if = "Option::is_none")]
     pub orientation: Option<String>,
-    #[serde(rename = "MinColor")]
+    #[serde(rename = "MinColor", skip_serializing_if = "Option::is_none")]
     pub min_color: Option<ColorXml>,
-    #[serde(rename = "MaxColor")]
+    #[serde(rename = "MaxColor", skip_serializing_if = "Option::is_none")]
     pub max_color: Option<ColorXml>,
 }

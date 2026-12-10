@@ -1,7 +1,4 @@
-use crate::{
-    bridge::{FromStack, IntoStack},
-    lua_api::sim,
-};
+use crate::lua_api::sim;
 use lychee_lua_vm::{LuaResult, vm::state::LuaState};
 use std::collections::BTreeMap;
 
@@ -59,113 +56,46 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     if sim(s)?.profile.source_family == crate::SourceFamily::Mainline {
         super::housing_catalog::install(s)?;
         super::dye_color::install(s)?;
-        super::register_namespace(
-            s,
-            "C_HousingLayout",
-            &[
-                ("GetRoomPlacementBudget", |s| {
-                    let v = sim(s)?.gameplay.housing.room_budget.maximum;
-                    v.into_stack(s)
-                }),
-                ("GetSpentPlacementBudget", |s| {
-                    let v = sim(s)?.gameplay.housing.room_budget.spent;
-                    v.into_stack(s)
-                }),
-                ("GetHighestOccupiedFloorIndex", |s| {
-                    let v = sim(s)?.gameplay.housing.occupied_floors.map(|(_, hi)| hi);
-                    v.into_stack(s)
-                }),
-                ("GetLowestOccupiedFloorIndex", |s| {
-                    let v = sim(s)?.gameplay.housing.occupied_floors.map(|(lo, _)| lo);
-                    v.into_stack(s)
-                }),
-            ],
-        )?;
-        super::register_namespace(
-            s,
-            "C_HousingDecor",
-            &[
-                ("GetMaxPlacementBudget", |s| {
-                    let v = placement_budget(&sim(s)?.gameplay.housing).maximum;
-                    v.into_stack(s)
-                }),
-                ("GetSpentPlacementBudget", |s| {
-                    let v = placement_budget(&sim(s)?.gameplay.housing).spent;
-                    v.into_stack(s)
-                }),
-            ],
-        )?;
+        c_ns!(s, "C_HousingLayout", {
+            "GetRoomPlacementBudget" => sim_get!(|h| h.gameplay.housing.room_budget.maximum),
+            "GetSpentPlacementBudget" => sim_get!(|h| h.gameplay.housing.room_budget.spent),
+            "GetHighestOccupiedFloorIndex" => sim_get!(|h| {
+                h.gameplay.housing.occupied_floors.map(|(_, hi)| hi)
+            }),
+            "GetLowestOccupiedFloorIndex" => sim_get!(|h| {
+                h.gameplay.housing.occupied_floors.map(|(lo, _)| lo)
+            }),
+        })?;
+        c_ns!(s, "C_HousingDecor", {
+            "GetMaxPlacementBudget" => sim_get!(|h| placement_budget(&h.gameplay.housing).maximum),
+            "GetSpentPlacementBudget" => sim_get!(|h| placement_budget(&h.gameplay.housing).spent),
+        })?;
     }
-    super::register_namespace(
-        s,
-        "C_HouseEditor",
-        &[
-            ("GetActiveHouseEditorMode", |s| {
-                let mode = sim(s)?.gameplay.housing.editor_mode;
-                mode.into_stack(s)
-            }),
-            ("IsHouseEditorActive", |s| {
-                let active = sim(s)?.gameplay.housing.editor_mode != 0;
-                active.into_stack(s)
-            }),
-        ],
-    )?;
-    super::register_namespace(
-        s,
-        "C_Housing",
-        &[
-            ("IsInsideOwnedHouse", |s| {
-                let v = sim(s)?.gameplay.housing.inside_owned_house;
-                v.into_stack(s)
-            }),
-            ("IsInsideHouseOrPlot", |s| {
-                let h = sim(s)?;
-                let v = h.gameplay.housing.inside || h.gameplay.housing.on_plot;
-                drop(h);
-                v.into_stack(s)
-            }),
-            ("IsInsideHouse", |s| {
-                let v = sim(s)?.gameplay.housing.inside;
-                v.into_stack(s)
-            }),
-            ("IsHousingServiceEnabled", |s| {
-                let enabled = sim(s)?.gameplay.housing.enabled;
-                enabled.into_stack(s)
-            }),
-            ("HasHousingExpansionAccess", |s| {
-                let enabled = sim(s)?.gameplay.housing.access;
-                enabled.into_stack(s)
-            }),
-            ("GetTrackedHouseGuid", |s| {
-                let id = sim(s)?.gameplay.housing.tracked_house.clone();
-                id.into_stack(s)
-            }),
-            ("GetMaxHouseLevel", |s| {
-                let level = sim(s)?.gameplay.housing.max_level;
-                level.into_stack(s)
-            }),
-            ("GetHouseLevelFavorForLevel", |s| {
-                let level = u32::from_stack(s, 1)?;
-                let n = sim(s)?
-                    .gameplay
-                    .housing
-                    .thresholds
-                    .get(&level)
-                    .copied()
-                    .unwrap_or_default();
-                n.into_stack(s)
-            }),
-            ("GetCurrentHouseLevelFavor", |s| {
-                let id = Option::<String>::from_stack(s, 1)?;
-                let h = sim(s)?;
-                let value = id
-                    .and_then(|id| h.gameplay.housing.favor.get(&id).copied())
-                    .unwrap_or_default();
-                drop(h);
-                value.into_stack(s)
-            }),
-        ],
-    )
+    c_ns!(s, "C_HouseEditor", {
+        "GetActiveHouseEditorMode" => sim_get!(|h| h.gameplay.housing.editor_mode),
+        "IsHouseEditorActive" => sim_get!(|h| h.gameplay.housing.editor_mode != 0),
+    })?;
+    c_ns!(s, "C_Housing", {
+        "IsInsideOwnedHouse" => sim_get!(|h| h.gameplay.housing.inside_owned_house),
+        "IsInsideHouseOrPlot" => sim_get!(|h| h.gameplay.housing.inside || h.gameplay.housing.on_plot),
+        "IsInsideHouse" => sim_get!(|h| h.gameplay.housing.inside),
+        "IsHousingServiceEnabled" => sim_get!(|h| h.gameplay.housing.enabled),
+        "HasHousingExpansionAccess" => sim_get!(|h| h.gameplay.housing.access),
+        "GetTrackedHouseGuid" => sim_get!(|h| h.gameplay.housing.tracked_house.clone()),
+        "GetMaxHouseLevel" => sim_get!(|h| h.gameplay.housing.max_level),
+        "GetHouseLevelFavorForLevel" => sim_get!(|h, level: u32| {
+            h.gameplay
+                .housing
+                .thresholds
+                .get(&level)
+                .copied()
+                .unwrap_or_default()
+        }),
+        "GetCurrentHouseLevelFavor" => sim_get!(|h, id: Option<String>| {
+            id.and_then(|id| h.gameplay.housing.favor.get(&id).copied())
+                .unwrap_or_default()
+        }),
+    })
 }
 
 fn placement_budget(h: &Housing) -> PlacementBudget {

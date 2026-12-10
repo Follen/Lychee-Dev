@@ -304,11 +304,7 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
         "GetFont" => {
             let role = String::from_stack(state, 3)?;
             let v = get_simple_html_font(state, id, role);
-            if let Some((path, size, flags)) = v {
-                (path, size, flags).into_stack(state)
-            } else {
-                Ok(0)
-            }
+            v.map_or(Ok(0), |values| values.into_stack(state))
         }
         "SetTextColor" => {
             let role = String::from_stack(state, 3)?;
@@ -324,11 +320,7 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
         "GetTextColor" => {
             let role = String::from_stack(state, 3)?;
             let v = get_simple_html_text_color(state, id, role);
-            if let Some((r, g, b, a)) = v {
-                (r, g, b, a).into_stack(state)
-            } else {
-                Ok(0)
-            }
+            v.map_or(Ok(0), |values| values.into_stack(state))
         }
         _ => Err(lychee_lua_vm::runtime_error("invalid SimpleHTML method")),
     }

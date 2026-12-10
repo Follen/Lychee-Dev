@@ -647,15 +647,7 @@ pub struct Frame {
     pub animated_radial_progress: Option<f32>,
 }
 
-// The `frame_defaults!` macro lives in `frame_defaults.rs` (included here
-// so it shares the same scope as the struct definition).
 include!("frame_defaults.rs");
-
-impl Default for Frame {
-    fn default() -> Self {
-        frame_defaults!()
-    }
-}
 
 impl Frame {
     pub(crate) fn cooldown_elapsed_since_start(&self, elapsed_secs: f64) -> f64 {

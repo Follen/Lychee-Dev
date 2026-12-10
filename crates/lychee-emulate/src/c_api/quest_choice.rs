@@ -41,24 +41,14 @@ fn option(s: &mut LuaState) -> LuaResult<u32> {
         None => Ok(0),
     }
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_QuestChoice",
-        &[
-            ("GetQuestChoiceInfo", info),
-            ("GetQuestChoiceOptionInfo", option),
-            ("CloseQuestChoice", |s| {
-                let mut host = sim_mut(s)?;
-                host.gameplay.quest_choice = None;
-                host.gameplay.quest_choice_response = None;
-                Ok(0)
-            }),
-            ("SendQuestChoiceResponse", |s| {
-                let id = u32::from_stack(s, 1)?;
-                sim_mut(s)?.gameplay.quest_choice_response = Some(id);
-                Ok(0)
-            }),
-        ],
-    )
+c_ns_fns! { install, "C_QuestChoice";
+    "GetQuestChoiceInfo" => info,
+    "GetQuestChoiceOptionInfo" => option,
+    "CloseQuestChoice" => |s| {
+        let mut host = sim_mut(s)?;
+        host.gameplay.quest_choice = None;
+        host.gameplay.quest_choice_response = None;
+        Ok(0)
+    },
+    "SendQuestChoiceResponse" => sim_set!(|h, id: u32| h.gameplay.quest_choice_response = Some(id)),
 }

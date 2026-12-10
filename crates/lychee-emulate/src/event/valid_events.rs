@@ -4,7 +4,7 @@
 //!
 //! Two concepts:
 //! - **Registerable**: events that addons can pass to `RegisterEvent()`.
-//!   Split across valid_events_a/b/c submodules.
+//!   The generated baseline is in known_events.
 //! - **Non-registerable**: valid events that exist in the client but
 //!   `RegisterEvent()` rejects them.
 //!

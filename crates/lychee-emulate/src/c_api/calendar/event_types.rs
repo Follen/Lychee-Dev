@@ -63,17 +63,13 @@ fn event_types_display_ordered(state: &mut LuaState) -> LuaResult<u32> {
         );
         set_table_array(state, result, index as i64 + 1, info);
     }
-    state.push(result);
-    Ok(1)
+    lua_values!(state, result)
 }
 
 fn event_types(state: &mut LuaState) -> LuaResult<u32> {
     let records = borrow_state(state)?.gameplay.calendar.event_types.clone();
-    let result = create_table(state);
-    for (index, record) in records.iter().enumerate() {
-        let name = create_string(state, &record.display_string);
-        set_table_array(state, result, index as i64 + 1, name);
-    }
-    state.push(result);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, record in records.iter() => create_string(state, &record.display_string)),
+    )
 }

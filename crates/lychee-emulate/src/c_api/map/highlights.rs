@@ -13,10 +13,8 @@ pub struct Region {
     pub placement: [f64; 6],
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        s,
-        "C_Map",
-        &[("GetMapHighlightInfoAtPosition", |s| {
+    c_ns!(s, "C_Map", {
+        "GetMapHighlightInfoAtPosition" => |s| {
             let map = u32::from_stack(s, 1)?;
             let x = f64::from_stack(s, 2)?;
             let y = f64::from_stack(s, 3)?;
@@ -44,16 +42,12 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
                 n.into_stack(s)?;
             }
             Ok(8)
-        })],
-    )?;
-    crate::c_api::register_namespace(
-        s,
-        "C_DeathInfo",
-        &[
-            ("GetCorpseMapPosition", position::<false>),
-            ("GetDeathReleasePosition", position::<true>),
-        ],
-    )
+        },
+    })?;
+    c_ns!(s, "C_DeathInfo", {
+        "GetCorpseMapPosition" => position::<false>,
+        "GetDeathReleasePosition" => position::<true>,
+    })
 }
 fn position<const RELEASE: bool>(s: &mut LuaState) -> LuaResult<u32> {
     let map = u32::from_stack(s, 1)?;

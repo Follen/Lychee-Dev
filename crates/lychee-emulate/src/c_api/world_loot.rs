@@ -21,50 +21,43 @@ pub struct WorldLootObjects {
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     table_set_rust_fn_static(state, state.global, "WorldLootObjectExists", object_exists)?;
-    super::register_namespace(
-        state,
-        "C_WorldLootObject",
-        &[
-            ("DoesSlotMatchInventoryType", slot_matches),
-            ("GetWorldLootObjectDistanceSquared", distance),
-            ("GetWorldLootObjectInfo", info),
-            ("GetWorldLootObjectInfoByGUID", info_guid),
-            ("IsWorldLootObject", is_object),
-            ("IsWorldLootObjectByGUID", is_object_guid),
-            ("IsWorldLootObjectInRange", in_range),
-            ("OnWorldLootObjectClick", click),
-        ],
-    )
+    c_ns!(state, "C_WorldLootObject", {
+        "DoesSlotMatchInventoryType" => lua_get!(|state, slot: i32, inventory: i32| {
+            matches!((slot, inventory), (212 | 213, 31) | (216 | 217, 32))
+        }),
+        "GetWorldLootObjectDistanceSquared" => distance,
+        "GetWorldLootObjectInfo" => info,
+        "GetWorldLootObjectInfoByGUID" => info_guid,
+        "IsWorldLootObject" => is_object,
+        "IsWorldLootObjectByGUID" => sim_get!(|h, guid: String| {
+            h.gameplay.world_loot_objects.objects.contains_key(&guid)
+        }),
+        "IsWorldLootObjectInRange" => in_range,
+        "OnWorldLootObjectClick" => click,
+    })
 }
 fn by_unit<'a>(store: &'a WorldLootObjects, unit: &str) -> Option<&'a WorldLootObject> {
     store.objects.values().find(|obj| obj.unit_token == unit)
-}
-fn slot_matches(state: &mut LuaState) -> LuaResult<u32> {
-    let slot = i32::from_stack(state, 1)?;
-    let inventory = i32::from_stack(state, 2)?;
-    let matches = matches!((slot, inventory), (212 | 213, 31) | (216 | 217, 32));
-    state.push(Val::Bool(matches));
-    Ok(1)
 }
 fn distance(state: &mut LuaState) -> LuaResult<u32> {
     let unit = String::from_stack(state, 1)?;
     let value = by_unit(&borrow_state(state)?.gameplay.world_loot_objects, &unit)
         .map(|o| o.distance_squared);
-    state.push(value.map_or(Val::Nil, Val::Num));
-    Ok(1)
+    lua_values!(state, value.map_or(Val::Nil, Val::Num))
 }
 fn push_info(state: &mut LuaState, obj: Option<WorldLootObject>) -> LuaResult<u32> {
     if let Some(obj) = obj {
-        let table = create_table_with_fields(
+        lua_values!(
             state,
-            &[
-                ("inventoryType", Val::Num(obj.inventory_type as f64)),
-                ("atMaxQuality", Val::Bool(obj.at_max_quality)),
-                ("isUpgrade", Val::Bool(obj.is_upgrade)),
-            ],
-        );
-        state.push(table);
-        Ok(1)
+            create_table_with_fields(
+                state,
+                &[
+                    ("inventoryType", Val::Num(obj.inventory_type as f64)),
+                    ("atMaxQuality", Val::Bool(obj.at_max_quality)),
+                    ("isUpgrade", Val::Bool(obj.is_upgrade)),
+                ],
+            ),
+        )
     } else {
         Ok(0)
     }
@@ -95,25 +88,13 @@ fn object_exists(state: &mut LuaState) -> LuaResult<u32> {
 fn is_object(state: &mut LuaState) -> LuaResult<u32> {
     let unit = String::from_stack(state, 1)?;
     let found = by_unit(&borrow_state(state)?.gameplay.world_loot_objects, &unit).is_some();
-    state.push(Val::Bool(found));
-    Ok(1)
-}
-fn is_object_guid(state: &mut LuaState) -> LuaResult<u32> {
-    let guid = String::from_stack(state, 1)?;
-    let found = borrow_state(state)?
-        .gameplay
-        .world_loot_objects
-        .objects
-        .contains_key(&guid);
-    state.push(Val::Bool(found));
-    Ok(1)
+    lua_values!(state, Val::Bool(found))
 }
 fn in_range(state: &mut LuaState) -> LuaResult<u32> {
     let unit = String::from_stack(state, 1)?;
     let found = by_unit(&borrow_state(state)?.gameplay.world_loot_objects, &unit)
         .is_some_and(|o| o.in_range);
-    state.push(Val::Bool(found));
-    Ok(1)
+    lua_values!(state, Val::Bool(found))
 }
 fn click(state: &mut LuaState) -> LuaResult<u32> {
     let unit = String::from_stack(state, 1)?;

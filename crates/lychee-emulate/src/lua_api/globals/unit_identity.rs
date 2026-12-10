@@ -42,10 +42,7 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         let v = !sim(s)?.gameplay.cursor_hidden;
         v.into_stack(s)
     })?;
-    lua.register_function("IsResting", |s| {
-        let v = sim(s)?.gameplay.resting;
-        v.into_stack(s)
-    })?;
+    lua.register_function("IsResting", sim_global_get!(|host| host.gameplay.resting))?;
     lua.register_function("UnitRealmRelationship", |s| {
         let token = String::from_stack(s, 1)?;
         let host = sim(s)?;
@@ -84,10 +81,10 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
             .copied();
         rune.into_stack(s)
     })?;
-    lua.register_function("RegionalUniqueNamesEnabled", |s| {
-        let enabled = sim(s)?.gameplay.regional_names;
-        enabled.into_stack(s)
-    })?;
+    lua.register_function(
+        "RegionalUniqueNamesEnabled",
+        sim_global_get!(|host| host.gameplay.regional_names),
+    )?;
     lua.register_function("GetEvictionTimeRemaining", |s| {
         let host = sim(s)?;
         let remaining = host
@@ -140,9 +137,11 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         .copied();
         (u32::from(power), token).into_stack(s)
     })?;
-    lua.register_function("GetUnitName", name)?;
-    lua.register_function("UnitPVPName", name)?;
-    lua.register_function("UnitClassBase", |s| identity(s, |u| Some(&u.class_file)))?;
+    globals_table! { lua;
+        GetUnitName => name,
+        UnitPVPName => name,
+        UnitClassBase => |s| identity(s, |u| Some(&u.class_file)),
+    }?;
     lua.register_function("UnitTokenFromGUID", |s| {
         let guid = String::from_stack(s, 1)?;
         let token = sim(s)?

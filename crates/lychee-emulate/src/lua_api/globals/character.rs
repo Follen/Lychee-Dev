@@ -19,19 +19,12 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         drop(host);
         faction.into_stack(s)
     })?;
-    lua.register_function("PartialPlayTime", |s| {
-        let b = sim(s)?.gameplay.account.partial_play_time;
-        b.into_stack(s)
-    })?;
-    lua.register_function("NoPlayTime", |s| {
-        let b = sim(s)?.gameplay.account.no_play_time;
-        b.into_stack(s)
-    })?;
-    lua.register_function("GetBillingTimeRested", |s| {
-        let n = sim(s)?.gameplay.account.billing_time_rested;
-        n.into_stack(s)
-    })?;
-    lua.register_function("UnitFactionGroup", faction)?;
+    globals_table! { lua;
+        PartialPlayTime => sim_global_get!(|host| host.gameplay.account.partial_play_time),
+        NoPlayTime => sim_global_get!(|host| host.gameplay.account.no_play_time),
+        GetBillingTimeRested => sim_global_get!(|host| host.gameplay.account.billing_time_rested),
+        UnitFactionGroup => faction,
+    }?;
     lua.register_function("UnitSex", |s| {
         let unit = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
         let sim = sim(s)?;

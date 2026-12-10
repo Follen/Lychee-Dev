@@ -11,16 +11,12 @@ pub(super) fn register(
     state: &mut LuaState,
     namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
 ) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "EventSetTitle", set_title)?;
-    table_set_rust_fn_static(state, namespace, "EventSetDescription", set_description)
-}
-
-fn set_title(state: &mut LuaState) -> LuaResult<u32> {
-    set_text(state, true)
-}
-
-fn set_description(state: &mut LuaState) -> LuaResult<u32> {
-    set_text(state, false)
+    table_set_rust_fn_static(state, namespace, "EventSetTitle", |state| {
+        set_text(state, true)
+    })?;
+    table_set_rust_fn_static(state, namespace, "EventSetDescription", |state| {
+        set_text(state, false)
+    })
 }
 
 fn set_text(state: &mut LuaState, title: bool) -> LuaResult<u32> {

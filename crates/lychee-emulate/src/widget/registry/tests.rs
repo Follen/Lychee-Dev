@@ -351,7 +351,7 @@ fn anchor_dependents_keep_forward_and_reverse_indexes_in_sync() {
     );
     assert_eq!(
         registry.frame_anchor_targets.get(&2),
-        Some(&HashSet::from_iter([10, 11]))
+        Some(&FxHashSet::from_iter([10, 11]))
     );
 
     registry.remove_anchor_dependent(10, 2);
@@ -362,7 +362,7 @@ fn anchor_dependents_keep_forward_and_reverse_indexes_in_sync() {
     );
     assert_eq!(
         registry.frame_anchor_targets.get(&2),
-        Some(&HashSet::from_iter([11]))
+        Some(&FxHashSet::from_iter([11]))
     );
 
     registry.remove_all_anchor_dependents_for(2);
@@ -373,4 +373,32 @@ fn anchor_dependents_keep_forward_and_reverse_indexes_in_sync() {
     );
     assert!(registry.get_anchor_dependents(11).is_none());
     assert!(registry.frame_anchor_targets.get(&2).is_none());
+}
+
+#[test]
+fn arena_accepts_sparse_and_full_width_ids() {
+    let mut arena = WidgetArena::default();
+    for id in [0, 7, arena::MAX_DENSE_SLOTS, u64::MAX] {
+        arena.insert(
+            id,
+            Frame {
+                id,
+                ..Frame::default()
+            },
+        );
+        arena.get_mut(&id).unwrap().width = 12.;
+        assert_eq!(arena.get(&id).map(|f| (f.id, f.width)), Some((id, 12.)));
+    }
+    assert!(arena.get(&1).is_none());
+    assert_eq!(arena.slots.len(), 8);
+    assert_eq!(arena.values().count(), 4);
+
+    let mut registry = WidgetRegistry::new();
+    registry.register(Frame::default());
+    registry.last_widget_id = u64::MAX - 1;
+    assert_eq!(registry.register(Frame::default()), u64::MAX);
+    assert_eq!(registry.iter_ids().collect::<Vec<_>>(), [1, u64::MAX]);
+    assert_eq!(registry.next_enumerable_id_after(1), Some(u64::MAX));
+    assert_eq!(registry.next_enumerable_id_after(u64::MAX), None);
+    registry.rebuild_anchor_index();
 }

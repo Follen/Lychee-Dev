@@ -1,5 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_social_restrictions.rs, GPL-3.0-only).
-use crate::{bridge::FromStack, lua_api::methods::*};
+use crate::lua_api::methods::*;
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 #[derive(Default)]
 pub struct SocialRestrictionsState {
@@ -21,54 +21,44 @@ pub struct SocialRestrictionsState {
     pub is_squelched: bool,
     pub is_silenced: bool,
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_SocialRestrictions",
-        &[
-            ("IsSquelched", is_squelched),
-            ("IsFriendsDisabled", is_friends_disabled),
-            ("IsMuted", is_muted),
-            ("IsSilenced", is_silenced),
-            ("CanReceiveChat", can_receive_chat),
-            (
-                "IsAgeVerificationRestricted",
-                is_age_verification_restricted,
-            ),
-            ("IsChatDisabled", is_chat_disabled),
-            ("IsAgeVerificationRestrictedMinor", is_age_restricted_minor),
-            (
-                "AcknowledgeAgeVerificationRestriction",
-                acknowledge_age_restriction,
-            ),
-            ("AcknowledgeRegionalChatDisabled", acknowledge_regional_chat),
-            ("SetChatDisabled", set_chat_disabled),
-        ],
-    )
+c_ns_fns! { install, "C_SocialRestrictions";
+    "IsSquelched" => is_squelched,
+    "IsFriendsDisabled" => sim_get!(|h| h.gameplay.social_restrictions.friends_disabled_byte != 0),
+    "IsMuted" => is_muted,
+    "IsSilenced" => is_silenced,
+    "CanReceiveChat" => can_receive_chat,
+    "IsAgeVerificationRestricted" => sim_get!(|h| {
+        h.gameplay.social_restrictions.age_verification_restricted
+    }),
+    "IsChatDisabled" => sim_get!(|h| h.gameplay.social_restrictions.chat_disabled),
+    "IsAgeVerificationRestrictedMinor" => sim_get!(|h| {
+        let sim = h;
+        sim.gameplay.social_restrictions.age_verification_restricted
+            && sim.gameplay.social_restrictions.age_verification_minor
+    }),
+    "AcknowledgeAgeVerificationRestriction" => sim_set!(|h| {
+        h.gameplay.social_restrictions.age_verification_acknowledged = true
+    }),
+    "AcknowledgeRegionalChatDisabled" => sim_set!(|h| {
+        h.gameplay
+            .social_restrictions
+            .regional_chat_disabled_acknowledged = true
+    }),
+    "SetChatDisabled" => sim_set!(|h, disabled: bool| {
+        h.gameplay.social_restrictions.chat_disabled = disabled
+    }),
 }
 fn is_squelched(state: &mut LuaState) -> LuaResult<u32> {
     let squelched = borrow_state(state)?
         .gameplay
         .social_restrictions
         .is_squelched;
-    state.push(Val::Bool(squelched));
-    Ok(1)
-}
-
-fn is_friends_disabled(state: &mut LuaState) -> LuaResult<u32> {
-    let disabled = borrow_state(state)?
-        .gameplay
-        .social_restrictions
-        .friends_disabled_byte
-        != 0;
-    state.push(Val::Bool(disabled));
-    Ok(1)
+    lua_values!(state, Val::Bool(squelched))
 }
 
 fn is_muted(state: &mut LuaState) -> LuaResult<u32> {
     let muted = borrow_state(state)?.gameplay.social_restrictions.is_muted;
-    state.push(Val::Bool(muted));
-    Ok(1)
+    lua_values!(state, Val::Bool(muted))
 }
 
 fn is_silenced(state: &mut LuaState) -> LuaResult<u32> {
@@ -76,8 +66,7 @@ fn is_silenced(state: &mut LuaState) -> LuaResult<u32> {
         .gameplay
         .social_restrictions
         .is_silenced;
-    state.push(Val::Bool(silenced));
-    Ok(1)
+    lua_values!(state, Val::Bool(silenced))
 }
 
 fn can_receive_chat(state: &mut LuaState) -> LuaResult<u32> {
@@ -85,59 +74,5 @@ fn can_receive_chat(state: &mut LuaState) -> LuaResult<u32> {
         .gameplay
         .social_restrictions
         .chat_reception_blocked;
-    state.push(Val::Bool(!blocked));
-    Ok(1)
-}
-
-fn is_age_verification_restricted(state: &mut LuaState) -> LuaResult<u32> {
-    let restricted = borrow_state(state)?
-        .gameplay
-        .social_restrictions
-        .age_verification_restricted;
-    state.push(Val::Bool(restricted));
-    Ok(1)
-}
-
-fn is_chat_disabled(state: &mut LuaState) -> LuaResult<u32> {
-    let disabled = borrow_state(state)?
-        .gameplay
-        .social_restrictions
-        .chat_disabled;
-    state.push(Val::Bool(disabled));
-    Ok(1)
-}
-
-fn is_age_restricted_minor(state: &mut LuaState) -> LuaResult<u32> {
-    let restricted = {
-        let sim = borrow_state(state)?;
-        sim.gameplay.social_restrictions.age_verification_restricted
-            && sim.gameplay.social_restrictions.age_verification_minor
-    };
-    state.push(Val::Bool(restricted));
-    Ok(1)
-}
-
-fn acknowledge_age_restriction(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?
-        .gameplay
-        .social_restrictions
-        .age_verification_acknowledged = true;
-    Ok(0)
-}
-
-fn acknowledge_regional_chat(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?
-        .gameplay
-        .social_restrictions
-        .regional_chat_disabled_acknowledged = true;
-    Ok(0)
-}
-
-fn set_chat_disabled(state: &mut LuaState) -> LuaResult<u32> {
-    let disabled = bool::from_stack(state, 1)?;
-    borrow_state_mut(state)?
-        .gameplay
-        .social_restrictions
-        .chat_disabled = disabled;
-    Ok(0)
+    lua_values!(state, Val::Bool(!blocked))
 }

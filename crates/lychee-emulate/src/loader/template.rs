@@ -861,11 +861,9 @@ fn script(
         let widget = extract_frame_id(state, obj)
             .and_then(|id| sim(state).ok()?.widgets.get(id)?.name.clone());
         let label = widget.as_deref().unwrap_or("<anonymous>");
-        let chunk = Val::Function(
-            state
-                .load_bytes(source.as_bytes(), &format!("@{path}:{label}.{name}"))?
-                .gc_ref(),
-        );
+        let chunk_name = format!("{path}:{label}.{name}");
+        let handler = super::bytecode::compile(state, &chunk_name, source.as_bytes())?;
+        let chunk = Val::Function(handler.gc_ref());
         let set = registry_get(state, "engine.setfenv");
         call_function_state(state, set, &[chunk, env])?;
         let private = table_get_static(state, ctx, "private");

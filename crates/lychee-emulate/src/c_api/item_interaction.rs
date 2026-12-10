@@ -63,10 +63,10 @@ pub struct ItemLocationData {
 }
 
 fn get_info(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(info) = sim(state)?.gameplay.item_interaction.clone() else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let info = some_or_return!(
+        sim(state)?.gameplay.item_interaction.clone(),
+        lua_values!(state, Val::Nil)
+    );
     let table = create_table(state);
     state.push(table);
     publish_text(state, table, &info);
@@ -123,16 +123,9 @@ fn interaction_spell(state: &mut LuaState) -> LuaResult<u32> {
         .ok_or_else(|| {
             lychee_lua_vm::runtime_error("item interaction spell observation unavailable")
         })?;
-    state.push(Val::Num(f64::from(id)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(id)))
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_ItemInteraction",
-        &[
-            ("GetItemInteractionInfo", get_info),
-            ("GetItemInteractionSpellId", interaction_spell),
-        ],
-    )
+c_ns_fns! { install, "C_ItemInteraction";
+    "GetItemInteractionInfo" => get_info,
+    "GetItemInteractionSpellId" => interaction_spell,
 }

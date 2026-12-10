@@ -28,15 +28,15 @@ fn club_calendar_events(state: &mut LuaState) -> LuaResult<u32> {
     let end = read_time(state, 3)?;
     let records = borrow_state(state)?.gameplay.calendar.club_events.clone();
     let result = create_table(state);
-    for (index,event) in records
+    for (index, event) in records
         .iter()
-        .filter(|event| is_in_range(event, &club_id, start, end)).enumerate()
+        .filter(|event| is_in_range(event, &club_id, start, end))
+        .enumerate()
     {
         let projected = project_event(state, event);
-        set_table_array(state, result, index as i64+1, projected);
+        set_table_array(state, result, index as i64 + 1, projected);
     }
-    state.push(result);
-    Ok(1)
+    lua_values!(state, result)
 }
 
 fn is_in_range(

@@ -1,6 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (lua_api/globals/missing_surface/account_store.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
-use crate::lua_api::methods::{create_string, create_table, table_set, table_set_num};
+use crate::lua_api::methods::{create_string, create_table, table_set};
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -49,8 +49,7 @@ fn begin_purchase(state: &mut LuaState) -> LuaResult<u32> {
         sim.gameplay.last_account_store_purchase_request = Some(item_id);
         sim.gameplay.account_store_begin_purchase_succeeds
     };
-    state.push(Val::Bool(succeeds));
-    Ok(1)
+    lua_values!(state, Val::Bool(succeeds))
 }
 
 fn refund_item(state: &mut LuaState) -> LuaResult<u32> {
@@ -60,8 +59,7 @@ fn refund_item(state: &mut LuaState) -> LuaResult<u32> {
         sim.gameplay.last_account_store_refund_request = Some(item_id);
         sim.gameplay.account_store_refund_succeeds
     };
-    state.push(Val::Bool(succeeds));
-    Ok(1)
+    lua_values!(state, Val::Bool(succeeds))
 }
 
 fn get_categories(state: &mut LuaState) -> LuaResult<u32> {
@@ -73,21 +71,10 @@ fn get_categories(state: &mut LuaState) -> LuaResult<u32> {
         .collect::<Vec<_>>();
     category_ids.sort_unstable();
 
-    let array = create_table(state);
-    let Val::Table(array_ref) = array else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-    for (index, category_id) in category_ids.iter().enumerate() {
-        table_set_num(
-            state,
-            array_ref,
-            (index + 1) as f64,
-            Val::Num(*category_id as f64),
-        );
-    }
-    state.push(array);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, category_id in category_ids.iter() => Val::Num(*category_id as f64)),
+    )
 }
 
 fn get_category_items(state: &mut LuaState) -> LuaResult<u32> {
@@ -99,21 +86,10 @@ fn get_category_items(state: &mut LuaState) -> LuaResult<u32> {
         .cloned()
         .unwrap_or_default();
 
-    let array = create_table(state);
-    let Val::Table(array_ref) = array else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-    for (index, item_id) in item_ids.iter().enumerate() {
-        table_set_num(
-            state,
-            array_ref,
-            (index + 1) as f64,
-            Val::Num(*item_id as f64),
-        );
-    }
-    state.push(array);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, item_id in item_ids.iter() => Val::Num(*item_id as f64))
+    )
 }
 
 fn get_currency_id_for_store(state: &mut LuaState) -> LuaResult<u32> {
@@ -130,18 +106,6 @@ fn get_currency_id_for_store(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-fn get_currency_available(state: &mut LuaState) -> LuaResult<u32> {
-    let currency_id = i64::from_stack(state, 1)?;
-    let amount = sim(state)?
-        .gameplay
-        .account_store_currency_info
-        .get(&currency_id)
-        .map(|info| info.amount)
-        .unwrap_or_default();
-    state.push(Val::Num(amount as f64));
-    Ok(1)
-}
-
 fn get_category_info(state: &mut LuaState) -> LuaResult<u32> {
     let category_id = i64::from_stack(state, 1)?;
     let info = sim(state)?
@@ -149,14 +113,10 @@ fn get_category_info(state: &mut LuaState) -> LuaResult<u32> {
         .account_store_categories
         .get(&category_id)
         .cloned();
-    let Some(info) = info else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let info = some_or_return!(info, lua_values!(state, Val::Nil));
     let table = create_table(state);
     populate_category_info_table(state, table, &info);
-    state.push(table);
-    Ok(1)
+    lua_values!(state, table)
 }
 
 fn get_currency_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -166,14 +126,10 @@ fn get_currency_info(state: &mut LuaState) -> LuaResult<u32> {
         .account_store_currency_info
         .get(&currency_id)
         .cloned();
-    let Some(info) = info else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let info = some_or_return!(info, lua_values!(state, Val::Nil));
     let table = create_table(state);
     populate_currency_info_table(state, table, &info);
-    state.push(table);
-    Ok(1)
+    lua_values!(state, table)
 }
 
 fn get_item_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -183,14 +139,10 @@ fn get_item_info(state: &mut LuaState) -> LuaResult<u32> {
         .account_store_items
         .get(&item_id)
         .cloned();
-    let Some(info) = info else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let info = some_or_return!(info, lua_values!(state, Val::Nil));
     let table = create_table(state);
     populate_item_info_table(state, table, &info);
-    state.push(table);
-    Ok(1)
+    lua_values!(state, table)
 }
 
 fn get_storefront_state(state: &mut LuaState) -> LuaResult<u32> {
@@ -203,41 +155,29 @@ fn get_storefront_state(state: &mut LuaState) -> LuaResult<u32> {
     let state_value = raw_state
         .map(|v| v as f64)
         .unwrap_or(ACCOUNT_STORE_STATE_AVAILABLE);
-    state.push(Val::Num(state_value));
-    Ok(1)
-}
-
-fn request_storefront_info_update(state: &mut LuaState) -> LuaResult<u32> {
-    let store_front_id = i64::from_stack(state, 1)?;
-    sim_mut(state)?
-        .gameplay
-        .last_account_store_storefront_info_request = Some(store_front_id);
-    Ok(0)
+    lua_values!(state, Val::Num(state_value))
 }
 
 fn populate_category_info_table(state: &mut LuaState, table: Val, info: &AccountStoreCategoryInfo) {
-    table_set(state, table, "id", Val::Num(info.id as f64));
-    let name_val = create_string(state, &info.name);
-    table_set(state, table, "name", name_val);
-    table_set(state, table, "type", Val::Num(info.category_type as f64));
-    table_set(state, table, "icon", Val::Num(info.icon as f64));
+    lua_fields!(state, table, {
+        "id" => Val::Num(info.id as f64),
+        "name" => create_string(state, &info.name),
+        "type" => Val::Num(info.category_type as f64),
+        "icon" => Val::Num(info.icon as f64),
+    });
 }
 
 fn populate_item_info_table(state: &mut LuaState, table: Val, info: &AccountStoreItemInfo) {
-    table_set(state, table, "id", Val::Num(info.id as f64));
-    table_set(state, table, "status", Val::Num(info.status as f64));
-    table_set(state, table, "mode", Val::Num(info.mode as f64));
-    table_set(
-        state,
-        table,
-        "currencyID",
-        Val::Num(info.currency_id as f64),
-    );
-    table_set(state, table, "flags", Val::Num(info.flags as f64));
-    let name_val = create_string(state, &info.name);
-    table_set(state, table, "name", name_val);
-    table_set(state, table, "price", Val::Num(info.price as f64));
-    table_set(state, table, "nonrefundable", Val::Bool(info.nonrefundable));
+    lua_fields!(state, table, {
+        "id" => Val::Num(info.id as f64),
+        "status" => Val::Num(info.status as f64),
+        "mode" => Val::Num(info.mode as f64),
+        "currencyID" => Val::Num(info.currency_id as f64),
+        "flags" => Val::Num(info.flags as f64),
+        "name" => create_string(state, &info.name),
+        "price" => Val::Num(info.price as f64),
+        "nonrefundable" => Val::Bool(info.nonrefundable),
+    });
     populate_item_info_optional_fields(state, table, info);
 }
 
@@ -283,34 +223,35 @@ fn populate_item_info_optional_fields(
 }
 
 fn populate_currency_info_table(state: &mut LuaState, table: Val, info: &AccountStoreCurrencyInfo) {
-    table_set(state, table, "id", Val::Num(info.id as f64));
-    table_set(state, table, "amount", Val::Num(info.amount as f64));
+    lua_fields!(state, table, {
+        "id" => Val::Num(info.id as f64),
+        "amount" => Val::Num(info.amount as f64),
+    });
     if let Some(max) = info.max_quantity {
         table_set(state, table, "maxQuantity", Val::Num(max as f64));
     }
-    let name_val = create_string(state, &info.name);
-    table_set(state, table, "name", name_val);
-    table_set(state, table, "icon", Val::Num(info.icon as f64));
+    lua_fields!(state, table, {
+        "name" => create_string(state, &info.name),
+        "icon" => Val::Num(info.icon as f64),
+    });
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_AccountStore",
-        &[
-            ("BeginPurchase", begin_purchase),
-            ("RefundItem", refund_item),
-            ("GetCategories", get_categories),
-            ("GetCategoryItems", get_category_items),
-            ("GetCurrencyAvailable", get_currency_available),
-            ("GetCurrencyIDForStore", get_currency_id_for_store),
-            ("GetCategoryInfo", get_category_info),
-            ("GetCurrencyInfo", get_currency_info),
-            ("GetItemInfo", get_item_info),
-            ("GetStoreFrontState", get_storefront_state),
-            (
-                "RequestStoreFrontInfoUpdate",
-                request_storefront_info_update,
-            ),
-        ],
-    )
+c_ns_fns! { install, "C_AccountStore";
+    "BeginPurchase" => begin_purchase,
+    "RefundItem" => refund_item,
+    "GetCategories" => get_categories,
+    "GetCategoryItems" => get_category_items,
+    "GetCurrencyAvailable" => sim_get!(|h, currency_id: i64| h
+    .gameplay
+    .account_store_currency_info
+    .get(&currency_id)
+    .map(|info| info.amount)
+    .unwrap_or_default() as f64),
+    "GetCurrencyIDForStore" => get_currency_id_for_store,
+    "GetCategoryInfo" => get_category_info,
+    "GetCurrencyInfo" => get_currency_info,
+    "GetItemInfo" => get_item_info,
+    "GetStoreFrontState" => get_storefront_state,
+    "RequestStoreFrontInfoUpdate" => sim_set!(|h, store_front_id: i64| {
+        h.gameplay.last_account_store_storefront_info_request = Some(store_front_id)
+    }),
 }

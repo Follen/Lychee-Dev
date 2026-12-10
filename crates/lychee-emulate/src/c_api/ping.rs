@@ -29,50 +29,38 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         .source_family
         .is_mainline_family()
     {
-        super::register_namespace(
-            state,
-            "C_PingSecure",
-            &[
-                ("CreateFrame", create_radial),
-                ("SetPingRadialWheelCreatedCallback", |s| {
-                    set_callback(s, "radial")
-                }),
-                ("SetPingPinFrameAddedCallback", |s| {
-                    set_callback(s, "pinAdded")
-                }),
-                ("SetPingPinFrameRemovedCallback", |s| {
-                    set_callback(s, "pinRemoved")
-                }),
-                ("SetPingPinFrameScreenClampStateUpdatedCallback", |s| {
-                    set_callback(s, "pinClamp")
-                }),
-                ("SetSendMacroPingCallback", |s| set_callback(s, "macro")),
-                ("SetTogglePingListenerCallback", |s| {
-                    set_callback(s, "toggle")
-                }),
-                ("SetPendingPingOffScreenCallback", |s| {
-                    set_callback(s, "offscreen")
-                }),
-                ("SetPingCooldownStartedCallback", |s| {
-                    set_callback(s, "cooldown")
-                }),
-            ],
-        )?;
+        c_ns!(state, "C_PingSecure", {
+            "CreateFrame" => create_radial,
+            "SetPingRadialWheelCreatedCallback" => |s| {
+                set_callback(s, "radial")
+            },
+            "SetPingPinFrameAddedCallback" => |s| {
+                set_callback(s, "pinAdded")
+            },
+            "SetPingPinFrameRemovedCallback" => |s| {
+                set_callback(s, "pinRemoved")
+            },
+            "SetPingPinFrameScreenClampStateUpdatedCallback" => |s| {
+                set_callback(s, "pinClamp")
+            },
+            "SetSendMacroPingCallback" => |s| set_callback(s, "macro"),
+            "SetTogglePingListenerCallback" => |s| {
+                set_callback(s, "toggle")
+            },
+            "SetPendingPingOffScreenCallback" => |s| {
+                set_callback(s, "offscreen")
+            },
+            "SetPingCooldownStartedCallback" => |s| {
+                set_callback(s, "cooldown")
+            },
+        })?;
     }
-    super::register_namespace(
-        state,
-        "C_Ping",
-        &[
-            ("IsPingSystemEnabled", |s| {
-                let v = borrow_state(s)?.gameplay.ping.enabled;
-                s.push(Val::Bool(v));
-                Ok(1)
-            }),
-            ("GetTextureKitForType", query_texture_kit),
-            ("GetDefaultPingOptions", get_default_ping_options),
-            ("GetCooldownInfo", get_cooldown_info),
-        ],
-    )
+    c_ns!(state, "C_Ping", {
+        "IsPingSystemEnabled" => sim_get!(|h| h.gameplay.ping.enabled),
+        "GetTextureKitForType" => query_texture_kit,
+        "GetDefaultPingOptions" => get_default_ping_options,
+        "GetCooldownInfo" => get_cooldown_info,
+    })
 }
 fn query_texture_kit(state: &mut LuaState) -> LuaResult<u32> {
     // AllowedWhenUntainted: authenticate before validation or any map lookup.
@@ -89,9 +77,7 @@ fn query_texture_kit(state: &mut LuaState) -> LuaResult<u32> {
                 "unmapped ping type {kind}: host-supplied mapping required"
             ))
         })?;
-    let result = create_string(state, &kit);
-    state.push(result);
-    Ok(1)
+    lua_values!(state, create_string(state, &kit))
 }
 
 fn read_ping_type(value: Val) -> LuaResult<i32> {
@@ -111,33 +97,24 @@ fn get_default_ping_options(state: &mut LuaState) -> LuaResult<u32> {
     let options = create_table_with_capacity(state, rows.len());
     for (index, row) in rows.iter().enumerate() {
         let option = create_table_with_capacity(state, 3);
-        table_set_static(state, option, "type", Val::Num(f64::from(row.ping_type)));
-        table_set_static(
-            state,
-            option,
-            "orderIndex",
-            Val::Num(f64::from(row.order_index)),
-        );
-        let kit = create_string(state, &row.ui_texture_kit_id);
-        table_set_static(state, option, "uiTextureKitID", kit);
+        lua_fields!(state, option, {
+            "type" => Val::Num(f64::from(row.ping_type)),
+            "orderIndex" => Val::Num(f64::from(row.order_index)),
+            "uiTextureKitID" => create_string(state, &row.ui_texture_kit_id),
+        });
         set_table_array(state, options, index as i64 + 1, option);
     }
-    state.push(options);
-    Ok(1)
+    lua_values!(state, options)
 }
 fn get_cooldown_info(state: &mut LuaState) -> LuaResult<u32> {
     let interval = borrow_state(state)?.gameplay.ping.interval;
     // Release the provider borrow before allocating; root the fresh DTO before keys.
     let info = create_table(state);
     state.push(info);
-    let start = Val::Num(f64::from(interval.start_time_ms));
-    table_set_static(state, info, "startTimeMs", start);
-    table_set_static(
-        state,
-        info,
-        "endTimeMs",
-        Val::Num(f64::from(interval.end_time_ms)),
-    );
+    lua_fields!(state, info, {
+        "startTimeMs" => Val::Num(f64::from(interval.start_time_ms)),
+        "endTimeMs" => Val::Num(f64::from(interval.end_time_ms)),
+    });
     Ok(1)
 }
 

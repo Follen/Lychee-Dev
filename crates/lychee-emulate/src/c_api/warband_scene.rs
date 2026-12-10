@@ -1,6 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (lua_api/globals/missing_surface/warband_scene.rs, GPL-3.0-only).
 use crate::bridge::{FromStack, stack_val};
-use crate::lua_api::methods::{create_string, create_table, table_get, table_set, table_set_num};
+use crate::lua_api::methods::{create_string, create_table, table_get};
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -21,11 +21,6 @@ pub struct WarbandSceneData {
 
 const RANDOM_WARBAND_SCENE_ID: u32 = 0;
 
-fn get_random_entry_id(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Num(RANDOM_WARBAND_SCENE_ID as f64));
-    Ok(1)
-}
-
 fn get_warband_scene_entry(state: &mut LuaState) -> LuaResult<u32> {
     let warband_scene_id = i32::from_stack(state, 1)? as u32;
     let entry = if warband_scene_id == RANDOM_WARBAND_SCENE_ID {
@@ -39,12 +34,8 @@ fn get_warband_scene_entry(state: &mut LuaState) -> LuaResult<u32> {
             .cloned()
     };
 
-    let Some(entry) = entry else {
-        return Ok(0);
-    };
-    let table = entry_to_table(state, &entry);
-    state.push(table);
-    Ok(1)
+    let entry = some_or_return!(entry, Ok(0));
+    lua_values!(state, entry_to_table(state, &entry))
 }
 
 fn has_warband_scene(state: &mut LuaState) -> LuaResult<u32> {
@@ -60,8 +51,7 @@ fn has_warband_scene(state: &mut LuaState) -> LuaResult<u32> {
             .map(|entry| entry.is_collected)
             .unwrap_or(false)
     };
-    state.push(Val::Bool(has));
-    Ok(1)
+    lua_values!(state, Val::Bool(has))
 }
 
 fn is_favorite(state: &mut LuaState) -> LuaResult<u32> {
@@ -77,8 +67,7 @@ fn is_favorite(state: &mut LuaState) -> LuaResult<u32> {
             .map(|entry| entry.is_favorite)
             .unwrap_or(false)
     };
-    state.push(Val::Bool(favorite));
-    Ok(1)
+    lua_values!(state, Val::Bool(favorite))
 }
 
 fn search_warband_scene_entries(state: &mut LuaState) -> LuaResult<u32> {
@@ -94,21 +83,10 @@ fn search_warband_scene_entries(state: &mut LuaState) -> LuaResult<u32> {
             .collect::<Vec<_>>()
     };
 
-    let array = create_table(state);
-    let Val::Table(array_ref) = array else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-    for (index, warband_scene_id) in entry_ids.iter().enumerate() {
-        table_set_num(
-            state,
-            array_ref,
-            (index + 1) as f64,
-            Val::Num(*warband_scene_id),
-        );
-    }
-    state.push(array);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, warband_scene_id in entry_ids.iter() => Val::Num(*warband_scene_id)),
+    )
 }
 
 fn set_favorite(state: &mut LuaState) -> LuaResult<u32> {
@@ -163,25 +141,17 @@ fn entry_to_table(state: &mut LuaState, entry: &WarbandSceneData) -> Val {
     let description = create_string(state, &entry.description);
     let source = create_string(state, &entry.source);
     let texture_kit = create_string(state, &entry.texture_kit);
-    table_set(
-        state,
-        table,
-        "warbandSceneID",
-        Val::Num(entry.warband_scene_id as f64),
-    );
-    table_set(state, table, "name", name);
-    table_set(state, table, "description", description);
-    table_set(state, table, "source", source);
-    table_set(state, table, "quality", Val::Num(entry.quality as f64));
-    table_set(state, table, "textureKit", texture_kit);
-    table_set(state, table, "isFavorite", Val::Bool(entry.is_favorite));
-    table_set(state, table, "hasFanfare", Val::Bool(entry.has_fanfare));
-    table_set(
-        state,
-        table,
-        "sourceType",
-        Val::Num(entry.source_type as f64),
-    );
+    lua_fields!(state, table, {
+        "warbandSceneID" => Val::Num(entry.warband_scene_id as f64),
+        "name" => name,
+        "description" => description,
+        "source" => source,
+        "quality" => Val::Num(entry.quality as f64),
+        "textureKit" => texture_kit,
+        "isFavorite" => Val::Bool(entry.is_favorite),
+        "hasFanfare" => Val::Bool(entry.has_fanfare),
+        "sourceType" => Val::Num(entry.source_type as f64),
+    });
     table
 }
 
@@ -199,19 +169,13 @@ fn random_entry() -> WarbandSceneData {
         source_type: 0,
     }
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_WarbandScene",
-        &[
-            ("GetRandomEntryID", get_random_entry_id),
-            ("GetWarbandSceneEntry", get_warband_scene_entry),
-            ("HasWarbandScene", has_warband_scene),
-            ("IsFavorite", is_favorite),
-            ("SearchWarbandSceneEntries", search_warband_scene_entries),
-            ("SetFavorite", set_favorite),
-        ],
-    )
+c_ns_fns! { install, "C_WarbandScene";
+    "GetRandomEntryID" => lua_get!(|state| Val::Num(RANDOM_WARBAND_SCENE_ID as f64)),
+    "GetWarbandSceneEntry" => get_warband_scene_entry,
+    "HasWarbandScene" => has_warband_scene,
+    "IsFavorite" => is_favorite,
+    "SearchWarbandSceneEntries" => search_warband_scene_entries,
+    "SetFavorite" => set_favorite,
 }
 
 use crate::event::Event;

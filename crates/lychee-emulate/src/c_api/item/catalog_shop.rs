@@ -58,109 +58,86 @@ fn read_flag(s: &mut LuaState, select: fn(&StoreSnapshot) -> bool) -> LuaResult<
     flag.into_stack(s)
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        s,
-        "C_StoreSecure",
-        &[
-            ("GetFailureInfo", |s| {
-                if !check_access(s) {
-                    return Ok(0);
+    c_ns!(s, "C_StoreSecure", {
+        "GetFailureInfo" => |s| {
+            if !check_access(s) {
+                return Ok(0);
+            }
+            let code = sim(s)?.gameplay.store.failure_code.map(map_failure_code);
+            (code, Val::Nil).into_stack(s)
+        },
+        "GetCurrencyID" => |s| {
+            if !check_access(s) {
+                return Ok(0);
+            }
+            let id = sim(s)?.gameplay.store.currency_id;
+            id.into_stack(s)
+        },
+        "GetLastProductListResponseError" => |s| {
+            if !check_access(s) {
+                return Ok(0);
+            }
+            let e = sim(s)?.gameplay.store.last_list_error;
+            e.into_stack(s)
+        },
+        "GetCurrencyInfo" => |s| {
+            if !check_access(s) {
+                return Ok(0);
+            }
+            let sim = sim(s)?;
+            let store = &sim.gameplay.store;
+            let info=store.currency.get(&store.currency_id).map(|shared|serde_json::json!({"currencyID":store.currency_id,"sharedData":shared}));
+            drop(sim);
+            if let Some(info) = info {
+                json_to_lua_value(s, info).into_stack(s)
+            } else {
+                Val::Nil.into_stack(s)
+            }
+        },
+        "GetPurchaseList" => |s| {
+            if check_access(s) {
+                let mut state = crate::lua_api::sim_mut(s)?;
+                let store = &mut state.gameplay.store;
+                if store.connected {
+                    store.purchase_list_requests =
+                        store.purchase_list_requests.saturating_add(1);
                 }
-                let code = sim(s)?.gameplay.store.failure_code.map(map_failure_code);
-                (code, Val::Nil).into_stack(s)
-            }),
-            ("GetCurrencyID", |s| {
-                if !check_access(s) {
-                    return Ok(0);
-                }
-                let id = sim(s)?.gameplay.store.currency_id;
-                id.into_stack(s)
-            }),
-            ("GetLastProductListResponseError", |s| {
-                if !check_access(s) {
-                    return Ok(0);
-                }
-                let e = sim(s)?.gameplay.store.last_list_error;
-                e.into_stack(s)
-            }),
-            ("GetCurrencyInfo", |s| {
-                if !check_access(s) {
-                    return Ok(0);
-                }
-                let sim = sim(s)?;
-                let store = &sim.gameplay.store;
-                let info=store.currency.get(&store.currency_id).map(|shared|serde_json::json!({"currencyID":store.currency_id,"sharedData":shared}));
-                drop(sim);
-                if let Some(info) = info {
-                    json_to_lua_value(s, info).into_stack(s)
-                } else {
-                    Val::Nil.into_stack(s)
-                }
-            }),
-            ("GetPurchaseList", |s| {
-                if check_access(s) {
-                    let mut state = crate::lua_api::sim_mut(s)?;
-                    let store = &mut state.gameplay.store;
-                    if store.connected {
-                        store.purchase_list_requests =
-                            store.purchase_list_requests.saturating_add(1);
-                    }
-                }
-                Ok(0)
-            }),
-            ("IsAvailable", |s| read_flag(s, |store| store.available)),
-            ("HasProductList", |s| {
-                read_flag(s, |store| store.product_list_ready)
-            }),
-            ("HasPurchaseList", |s| {
-                read_flag(s, |store| store.purchase_list_ready)
-            }),
-            ("HasDistributionList", |s| {
-                read_flag(s, |store| store.connected && store.distribution_list_ready)
-            }),
-            ("HasPurchaseInProgress", |s| {
-                read_flag(s, |store| store.purchase_in_progress)
-            }),
-            ("IsRegionLocked", |s| {
-                read_flag(s, |store| store.region_locked)
-            }),
-        ],
-    )?;
-    crate::c_api::register_namespace(
-        s,
-        "C_StorePublic",
-        &[("IsEnabled", |s| {
-            let available = sim(s)?.gameplay.store.available;
-            available.into_stack(s)
-        })],
-    )?;
-    crate::c_api::register_namespace(
-        s,
-        "C_CatalogShop",
-        &[
-            ("HasNewProducts", |s| {
-                let has = !sim(s)?.gameplay.store.new_product_ids.is_empty();
-                has.into_stack(s)
-            }),
-            ("GetNewProducts", |s| {
-                let ids = sim(s)?.gameplay.store.new_product_ids.clone();
-                json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
-            }),
-            ("IsShop2Enabled", |s| {
-                let h = sim(s)?;
-                let enabled = h.gameplay.store.shop2_enabled.unwrap_or_else(|| {
-                    h.cvars
-                        .get(&h.world, &*h.data_provider, "shop2Enabled")
-                        .as_deref()
-                        .is_some_and(crate::cvars::CVarStorage::bool_value)
-                });
-                drop(h);
-                enabled.into_stack(s)
-            }),
-            ("GetAvailableCategoryIDs", available_categories),
-            ("GetCategoryInfo", category_info),
-        ],
-    )
+            }
+            Ok(0)
+        },
+        "IsAvailable" => |s| read_flag(s, |store| store.available),
+        "HasProductList" => |s| {
+            read_flag(s, |store| store.product_list_ready)
+        },
+        "HasPurchaseList" => |s| {
+            read_flag(s, |store| store.purchase_list_ready)
+        },
+        "HasDistributionList" => |s| {
+            read_flag(s, |store| store.connected && store.distribution_list_ready)
+        },
+        "HasPurchaseInProgress" => |s| {
+            read_flag(s, |store| store.purchase_in_progress)
+        },
+        "IsRegionLocked" => |s| {
+            read_flag(s, |store| store.region_locked)
+        },
+    })?;
+    c_ns!(s, "C_StorePublic", { "IsEnabled" => sim_get!(|h| h.gameplay.store.available) })?;
+    c_ns!(s, "C_CatalogShop", {
+        "HasNewProducts" => sim_get!(|h| !h.gameplay.store.new_product_ids.is_empty()),
+        "GetNewProducts" => |s| {
+            let ids = sim(s)?.gameplay.store.new_product_ids.clone();
+            json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
+        },
+        "IsShop2Enabled" => sim_get!(|h| h.gameplay.store.shop2_enabled.unwrap_or_else(|| {
+            h.cvars
+                .get(&h.world, &*h.data_provider, "shop2Enabled")
+                .as_deref()
+                .is_some_and(crate::cvars::CVarStorage::bool_value)
+        })),
+        "GetAvailableCategoryIDs" => available_categories,
+        "GetCategoryInfo" => category_info,
+    })
 }
 fn available_categories(s: &mut LuaState) -> LuaResult<u32> {
     let ids = sim(s)?
@@ -199,13 +176,10 @@ fn push_category(state: &mut LuaState, input: &CatalogShopCategoryInfo) {
         let value = create_string(state, text);
         table_set_static(state, row, key, value);
     }
-    table_set_static(state, row, "isDisabled", Val::Bool(input.is_disabled));
-    table_set_static(
-        state,
-        row,
-        "showPersistentRefundButton",
-        Val::Bool(input.show_persistent_refund_button),
-    );
+    lua_fields!(state, row, {
+        "isDisabled" => Val::Bool(input.is_disabled),
+        "showPersistentRefundButton" => Val::Bool(input.show_persistent_refund_button),
+    });
 }
 
 fn map_failure_code(code: u32) -> u32 {

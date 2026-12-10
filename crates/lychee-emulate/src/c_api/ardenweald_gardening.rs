@@ -14,33 +14,23 @@ pub struct GardenwealdState {
 
 fn get_garden_data(state: &mut LuaState) -> LuaResult<u32> {
     let snapshot = sim(state)?.gameplay.gardenweald;
-    let table = create_table_with_fields(
+    lua_values!(
         state,
-        &[
-            ("active", Val::Num(snapshot.active as f64)),
-            ("ready", Val::Num(snapshot.ready as f64)),
-            (
-                "remainingSeconds",
-                Val::Num(snapshot.remaining_seconds as f64),
-            ),
-        ],
-    );
-    state.push(table);
-    Ok(1)
+        create_table_with_fields(
+            state,
+            &[
+                ("active", Val::Num(snapshot.active as f64)),
+                ("ready", Val::Num(snapshot.ready as f64)),
+                (
+                    "remainingSeconds",
+                    Val::Num(snapshot.remaining_seconds as f64),
+                ),
+            ],
+        ),
+    )
 }
 
-fn is_garden_accessible(state: &mut LuaState) -> LuaResult<u32> {
-    let accessible = sim(state)?.gameplay.gardenweald.accessible;
-    state.push(Val::Bool(accessible));
-    Ok(1)
-}
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_ArdenwealdGardening",
-        &[
-            ("GetGardenData", get_garden_data),
-            ("IsGardenAccessible", is_garden_accessible),
-        ],
-    )
+c_ns_fns! { install, "C_ArdenwealdGardening";
+    "GetGardenData" => get_garden_data,
+    "IsGardenAccessible" => sim_get!(|h| h.gameplay.gardenweald.accessible),
 }

@@ -7,15 +7,9 @@ use crate::{
     },
 };
 use lychee_lua_vm::{LuaResult, Val, runtime_error, vm::state::LuaState};
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        state,
-        "C_VoiceChat",
-        &[
-            ("GetPushToTalkBinding", get_binding),
-            ("SetPushToTalkBinding", set_binding),
-        ],
-    )
+c_ns_fns! { install, "C_VoiceChat";
+    "GetPushToTalkBinding" => get_binding,
+    "SetPushToTalkBinding" => set_binding,
 }
 fn get_binding(state: &mut LuaState) -> LuaResult<u32> {
     let s = sim(state)?;
@@ -23,10 +17,10 @@ fn get_binding(state: &mut LuaState) -> LuaResult<u32> {
         .cvars
         .get(&s.world, s.data_provider.as_ref(), "VoicePushToTalkKeybind");
     drop(s);
-    let Some(chord) = chord.filter(|chord| !chord.is_empty()) else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let chord = some_or_return!(
+        chord.filter(|chord| !chord.is_empty()),
+        lua_values!(state, Val::Nil)
+    );
     let table = create_table(state);
     state.push(table);
     for (index, key) in chord.split('-').enumerate() {

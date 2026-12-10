@@ -5,10 +5,9 @@ const CLASS_PORTRAITS: &[u8] = b"Interface\\TargetingFrame\\UI-Classes-Circles";
 
 pub(super) fn install(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {
     // Retail UnitDocumentation.lua:563–572; Forever:572–581.
-    LuaApiMut::register_function(lua, "SetPortraitTexture", set_unit_portrait)?;
+    lua.register_function("SetPortraitTexture", set_unit_portrait)?;
     // Retail UnitDocumentation.lua:575–583; Forever:584–592.
-    LuaApiMut::register_function(
-        lua,
+    lua.register_function(
         "SetPortraitTextureFromCreatureDisplayID",
         set_creature_portrait,
     )?;

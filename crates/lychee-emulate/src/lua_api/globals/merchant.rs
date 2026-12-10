@@ -108,10 +108,10 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
             .contains(&slot);
         locked.into_stack(s)
     })?;
-    lua.register_function("GetCurrencyListSize", |s| {
-        let n = sim(s)?.gameplay.inventory.currency_list.len() as u32;
-        n.into_stack(s)
-    })?;
+    lua.register_function(
+        "GetCurrencyListSize",
+        sim_global_get!(|host| host.gameplay.inventory.currency_list.len() as u32),
+    )?;
     for (name, f) in [
         ("GetMerchantFilter", get_merchant_filter as RustFn),
         ("SetMerchantFilter", set_merchant_filter),

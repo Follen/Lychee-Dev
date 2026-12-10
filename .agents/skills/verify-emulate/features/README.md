@@ -13,3 +13,5 @@ This index maps user-facing `lycheedev emulate` journeys to their verification s
 | Six bound Base UI products | [six-product-boot.md](six-product-boot.md) | Boot each product directly with its own installed data and bound source archive. |
 | Native headed workbenches | [headed-workbench.md](headed-workbench.md) | Operate both addon windows inside the native Win32 workbench and capture the currently running host. |
 | Full 2D UI render pipeline | [render-pipeline.md](render-pipeline.md) | All six builds, 3-mask/6-wrap/filter/texel-bias, font flags, `ps_ffxcolorcorrection` + colorblind post-process, and frame-step/hover latency. |
+| A_Admin Actions & Scenarios | [admin-and-scenarios.md](admin-and-scenarios.md) | `inspect --kind actions` (52 ops), read-only `A_Admin` probe isolation, and `combat-demo`/`party-demo`/`raid-demo` scenarios. |
+| WTF Import, Keybindings, /fstack & Audio | [savedvars-wtf-audio-fstack.md](savedvars-wtf-audio-fstack.md) | Read-only `--import-wtf` + sandbox `--saved-vars`, `SetBindingClick` chords, `/fstack` reload persistence, reload UX, and real `SoundKitEntry` audio. |

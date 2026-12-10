@@ -73,9 +73,7 @@ fn sound(s: &LuaState) -> Option<Value> {
         .cloned()
 }
 fn set_sound(s: &mut LuaState) -> LuaResult<u32> {
-    let Some((i, t)) = id(s, 1).zip(trigger(s)) else {
-        return Ok(0);
-    };
+    let (i, t) = some_or_return!(id(s, 1).zip(trigger(s)), Ok(0));
     let input = stack_val(s, 3);
     let sound = matches!(input, Val::Table(_)).then(|| {
         let map = ["file", "channel", "volume"]
@@ -104,9 +102,7 @@ fn set_sound(s: &mut LuaState) -> LuaResult<u32> {
 fn info(s: &mut LuaState) -> LuaResult<u32> {
     let Some(id) = id(s, 1) else { return Ok(0) };
     let host = sim(s)?;
-    let Some(row) = host.gameplay.encounter_events.get(&id) else {
-        return Ok(0);
-    };
+    let row = some_or_return!(host.gameplay.encounter_events.get(&id), Ok(0));
     let mut v = serde_json::json!({"encounterEventID":id});
     if let Some(c) = row.color {
         v["color"] = color_json(c);
@@ -117,45 +113,36 @@ fn info(s: &mut LuaState) -> LuaResult<u32> {
     drop(host);
     json_to_lua_value(s, v).into_stack(s)
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_EncounterEvents",
-        &[
-            ("GetEventList", |s| {
-                let ids = sim(s)?
-                    .gameplay
-                    .encounter_events
-                    .keys()
-                    .copied()
-                    .collect::<Vec<_>>();
-                json_to_lua_value(s, ids.into()).into_stack(s)
-            }),
-            ("GetEventInfo", info),
-            ("HasEventInfo", |s| {
-                let found = id(s, 1).is_some_and(|i| {
-                    sim(s).is_ok_and(|host| host.gameplay.encounter_events.contains_key(&i))
-                });
-                found.into_stack(s)
-            }),
-            ("GetEventColor", get_color),
-            ("SetEventColor", set_color),
-            ("GetEventSound", |s| match sound(s) {
-                Some(v) => json_to_lua_value(s, v).into_stack(s),
-                None => Ok(0),
-            }),
-            ("SetEventSound", set_sound),
-            ("PlayEventSound", |s| {
-                if sound(s).is_none() {
-                    return Ok(0);
-                }
-                let mut h = sim_mut(s)?;
-                h.gameplay.encounter_sound_handle =
-                    h.gameplay.encounter_sound_handle.saturating_add(1);
-                let handle = h.gameplay.encounter_sound_handle;
-                drop(h);
-                handle.into_stack(s)
-            }),
-        ],
-    )
+c_ns_fns! { install, "C_EncounterEvents";
+    "GetEventList" => |s| {
+        let ids = sim(s)?
+            .gameplay
+            .encounter_events
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        json_to_lua_value(s, ids.into()).into_stack(s)
+    },
+    "GetEventInfo" => info,
+    "HasEventInfo" => lua_get!(|s| id(s, 1).is_some_and(|i| {
+        sim(s).is_ok_and(|host| host.gameplay.encounter_events.contains_key(&i))
+    })),
+    "GetEventColor" => get_color,
+    "SetEventColor" => set_color,
+    "GetEventSound" => |s| match sound(s) {
+        Some(v) => json_to_lua_value(s, v).into_stack(s),
+        None => Ok(0),
+    },
+    "SetEventSound" => set_sound,
+    "PlayEventSound" => |s| {
+        if sound(s).is_none() {
+            return Ok(0);
+        }
+        let mut h = sim_mut(s)?;
+        h.gameplay.encounter_sound_handle =
+            h.gameplay.encounter_sound_handle.saturating_add(1);
+        let handle = h.gameplay.encounter_sound_handle;
+        drop(h);
+        handle.into_stack(s)
+    },
 }

@@ -1,26 +1,11 @@
-//! Metatable and metamethod support.
-//!
-//! Lua 5.1.1's extensibility mechanism: metatables control operator
-//! overloading, table access delegation, function call interception,
-//! and garbage collection behavior.
-//!
-//! ## Fast Negative Cache
-//!
-//! Tables store a `flags` byte where each bit caches the absence of
-//! a specific metamethod. The `gettm` function sets a bit when a
-//! metamethod is NOT found. Any `rawset` with a key starting with
-//! `__` resets all flags to 0 (invalidating the cache).
-//!
-//! Reference: `ltm.h`, `ltm.c` in PUC-Rio Lua 5.1.1.
+//! Metamethod events and lookup, including the absent-event cache on metatables.
 
 use super::gc::arena::{Arena, GcRef};
 use super::string::LuaString;
 use super::table::Table;
 use super::value::{Userdata, Val};
 
-// ---------------------------------------------------------------------------
 // TMS enum (tag method selector)
-// ---------------------------------------------------------------------------
 
 /// Tag method selector. Enumerates all 17 metamethod events.
 ///
@@ -93,9 +78,7 @@ pub const TM_NAMES: [&str; TM_N] = [
     "__call",
 ];
 
-// ---------------------------------------------------------------------------
 // Fast negative cache
-// ---------------------------------------------------------------------------
 
 /// Check whether the flags byte indicates a metamethod is absent.
 ///
@@ -118,9 +101,7 @@ pub fn invalidate_flags(flags: &mut u8) {
     *flags = 0;
 }
 
-// ---------------------------------------------------------------------------
 // Metamethod lookup
-// ---------------------------------------------------------------------------
 
 /// Look up a metamethod in a metatable, updating the flags cache.
 ///
@@ -278,9 +259,7 @@ pub fn gettmbyobj(
     if result.is_nil() { None } else { Some(result) }
 }
 
-// ---------------------------------------------------------------------------
 // Type tag for type_metatables indexing
-// ---------------------------------------------------------------------------
 
 /// Returns a type index for indexing into `type_metatables`.
 ///
@@ -304,10 +283,6 @@ pub fn type_tag(val: Val) -> usize {
 
 /// Number of distinct type tags.
 pub const NUM_TYPE_TAGS: usize = 9;
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

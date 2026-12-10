@@ -63,21 +63,10 @@ fn get_character(state: &mut LuaState) -> LuaResult<u32> {
     Ok(4)
 }
 
-fn is_reincarnating(state: &mut LuaState) -> LuaResult<u32> {
-    let active = sim(state)?.gameplay.reincarnation.active;
-    state.push(Val::Bool(active));
-    Ok(1)
-}
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_Reincarnation",
-        &[
-            ("StartReincarnation", start_reincarnation),
-            ("GetReincarnatingCharacter", get_character),
-            ("IsReincarnating", is_reincarnating),
-        ],
-    )
+c_ns_fns! { install, "C_Reincarnation";
+    "StartReincarnation" => start_reincarnation,
+    "GetReincarnatingCharacter" => get_character,
+    "IsReincarnating" => sim_get!(|h| h.gameplay.reincarnation.active),
 }
 
 impl ReincarnationState {

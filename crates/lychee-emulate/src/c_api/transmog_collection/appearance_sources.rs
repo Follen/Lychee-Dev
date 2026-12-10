@@ -8,11 +8,8 @@ pub(super) fn source_icon(state: &mut LuaState) -> LuaResult<u32> {
         let sim = borrow_state(state)?;
         super::read_source_info(&sim, id)
     };
-    let Some(record) = record else {
-        return Ok(0);
-    };
-    state.push(Val::Num(record.icon as f64));
-    Ok(1)
+    let record = some_or_return!(record, Ok(0));
+    lua_values!(state, Val::Num(record.icon as f64))
 }
 
 pub(super) fn source_item_id(state: &mut LuaState) -> LuaResult<u32> {
@@ -22,11 +19,8 @@ pub(super) fn source_item_id(state: &mut LuaState) -> LuaResult<u32> {
         super::read_source_info(&sim, id)
     };
     let item = record.and_then(|row| parse_item_id(&row.item_link));
-    let Some(item) = item else {
-        return Ok(0);
-    };
-    state.push(Val::Num(f64::from(item)));
-    Ok(1)
+    let item = some_or_return!(item, Ok(0));
+    lua_values!(state, Val::Num(f64::from(item)))
 }
 
 pub(super) fn clear_new_appearance(state: &mut LuaState) -> LuaResult<u32> {
@@ -67,8 +61,7 @@ pub(super) fn is_new_appearance(state: &mut LuaState) -> LuaResult<u32> {
             .is_some_and(|source| source.item_appearance_id == i64::from(visual_id))
     });
     drop(sim);
-    state.push(Val::Bool(is_new));
-    Ok(1)
+    lua_values!(state, Val::Bool(is_new))
 }
 
 pub(crate) fn read_source_id(state: &LuaState) -> LuaResult<i64> {
@@ -120,9 +113,7 @@ pub(super) fn get_appearance_source_info(state: &mut LuaState) -> LuaResult<u32>
         super::read_source_info(&sim, id)
     };
     let Some(record) = record else { return Ok(0) };
-    let table = build_source_table(state, &record);
-    state.push(table);
-    Ok(1)
+    lua_values!(state, build_source_table(state, &record))
 }
 
 pub(crate) fn build_source_table(state: &mut LuaState, record: &AppearanceSourceInfo) -> Val {

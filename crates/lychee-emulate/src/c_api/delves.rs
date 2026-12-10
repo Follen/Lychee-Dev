@@ -1,5 +1,4 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (lua_api/globals/missing_surface/delves_ui.rs, GPL-3.0-only).
-use super::set_table_array;
 use crate::{bridge::FromStack, lua_api::methods::*};
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 #[derive(Default)]
@@ -41,80 +40,45 @@ const COMBAT_CURIO_NODE_ID: f64 = 9303.0;
 const FLAVOR_NODE_ID: f64 = 9304.0;
 const FLAVOR_NODE_NAME: &str = "Brann's Favorite";
 
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_DelvesUI",
-        &[
-            ("GetActiveDelveTier", get_active_delve_tier),
-            (
-                "GetCompanionInfoForActivePlayer",
-                get_companion_info_for_active_player,
-            ),
-            ("GetFactionForCompanion", get_faction_for_companion),
-            (
-                "GetCreatureDisplayInfoForCompanion",
-                get_creature_display_info_for_companion,
-            ),
-            ("GetCurioLink", get_curio_link),
-            ("GetCurioNodeForCompanion", get_curio_node_for_companion),
-            (
-                "GetCurioRarityByTraitCondAccountElementID",
-                get_curio_rarity_by_trait_cond_account_element_id,
-            ),
-            (
-                "GetCurrentDelvesSeasonNumber",
-                get_current_delves_season_number,
-            ),
-            (
-                "GetDelveEntranceBackgroundWidgetSetID",
-                get_delve_entrance_background_widget_set_id,
-            ),
-            (
-                "GetDelveEntranceDescriptionString",
-                get_delve_entrance_description_string,
-            ),
-            (
-                "GetDelveEntranceHeaderString",
-                get_delve_entrance_header_string,
-            ),
-            (
-                "GetDelveEntranceTitleString",
-                get_delve_entrance_title_string,
-            ),
-            ("GetDelveEntranceMapID", get_delve_entrance_map_id),
-            ("GetDelveEntranceTiers", get_delve_entrance_tiers),
-            ("GetDelvesMinRequiredLevel", get_delves_min_required_level),
-            ("GetFlavorNodeForCompanion", get_flavor_node_for_companion),
-            (
-                "GetFlavorNodeNameForCompanion",
-                get_flavor_node_name_for_companion,
-            ),
-            ("GetPlayerCompanionPDEID", get_player_companion_pde_id),
-            ("GetRoleNodeForCompanion", get_role_node_for_companion),
-            ("GetRoleSubtreeForCompanion", get_role_subtree_for_companion),
-            ("GetTieredEntrancePDEID", get_tiered_entrance_pde_id),
-            ("GetTraitTreeForCompanion", get_trait_tree_for_companion),
-            ("GetUnseenCuriosBySlotType", get_unseen_curios_by_slot_type),
-            (
-                "GetWorldTierDifficultyForActivePlayer",
-                get_world_tier_difficulty_for_active_player,
-            ),
-            ("HasActiveDelve", has_active_delve),
-            ("IsDelveEntranceTierEnabled", is_delve_entrance_tier_enabled),
-            (
-                "RequestPartyEligibilityForDelveTiers",
-                request_party_eligibility_for_delve_tiers,
-            ),
-            ("SaveSeenCuriosBySlotType", save_seen_curios_by_slot_type),
-            ("SelectDelveEntranceTier", select_delve_entrance_tier),
-            ("HasActiveLair", has_active_lair),
-            ("HasActiveLFGLair", has_active_lfg_lair),
-            ("IsInLair", is_in_lair),
-            ("GetTieredEntranceType", get_tiered_entrance_type),
-            ("GetTieredEntranceOptionalAffixTraitTreeID", get_affix_tree),
-        ],
-    )
+c_ns_fns! { install, "C_DelvesUI";
+    "GetActiveDelveTier" => get_active_delve_tier,
+    "GetCompanionInfoForActivePlayer" => lua_get!(|state| Val::Num(COMPANION_ID)),
+    "GetFactionForCompanion" => get_faction_for_companion,
+    "GetCreatureDisplayInfoForCompanion" => get_creature_display_info_for_companion,
+    "GetCurioLink" => get_curio_link,
+    "GetCurioNodeForCompanion" => get_curio_node_for_companion,
+    "GetCurioRarityByTraitCondAccountElementID" => get_curio_rarity_by_trait_cond_account_element_id,
+    "GetCurrentDelvesSeasonNumber" => sim_const!(Val::Num(1.0)),
+    "GetDelveEntranceBackgroundWidgetSetID" => sim_get!(|h| {
+        f64::from(h.gameplay.delves.background_widget)
+    }),
+    "GetDelveEntranceDescriptionString" => lua_get!(|state| create_string(state, DELVE_DESCRIPTION)),
+    "GetDelveEntranceHeaderString" => lua_get!(|state| create_string(state, DELVE_HEADER)),
+    "GetDelveEntranceTitleString" => |state| get_title(state),
+    "GetDelveEntranceMapID" => lua_get!(|state| Val::Num(DELVE_ENTRANCE_MAP_ID as f64)),
+    "GetDelveEntranceTiers" => lua_get!(|state| {
+        lua_array!(state, tier in tier_rows().iter() => build_tier_info(state, *tier))
+    }),
+    "GetDelvesMinRequiredLevel" => sim_const!(Val::Num(80.0)),
+    "GetFlavorNodeForCompanion" => get_flavor_node_for_companion,
+    "GetFlavorNodeNameForCompanion" => get_flavor_node_name_for_companion,
+    "GetPlayerCompanionPDEID" => lua_get!(|state| Val::Num(COMPANION_PDE_ID)),
+    "GetRoleNodeForCompanion" => get_role_node_for_companion,
+    "GetRoleSubtreeForCompanion" => get_role_subtree_for_companion,
+    "GetTieredEntrancePDEID" => sim_get!(|h| f64::from(h.gameplay.delves.entrance_pde)),
+    "GetTraitTreeForCompanion" => get_trait_tree_for_companion,
+    "GetUnseenCuriosBySlotType" => sim_empty_table!(),
+    "GetWorldTierDifficultyForActivePlayer" => get_world_tier_difficulty_for_active_player,
+    "HasActiveDelve" => sim_get!(|h| h.gameplay.delves.active),
+    "IsDelveEntranceTierEnabled" => is_delve_entrance_tier_enabled,
+    "RequestPartyEligibilityForDelveTiers" => request_party_eligibility_for_delve_tiers,
+    "SaveSeenCuriosBySlotType" => sim_noop!(),
+    "SelectDelveEntranceTier" => select_delve_entrance_tier,
+    "HasActiveLair" => sim_get!(|h| h.gameplay.delves.lair),
+    "HasActiveLFGLair" => sim_get!(|sim| sim.gameplay.delves.lair && sim.gameplay.delves.lfg),
+    "IsInLair" => sim_get!(|sim| sim.gameplay.delves.lair && sim.gameplay.delves.active),
+    "GetTieredEntranceType" => get_tiered_entrance_type,
+    "GetTieredEntranceOptionalAffixTraitTreeID" => get_affix_tree,
 }
 fn get_active_delve_tier(state: &mut LuaState) -> LuaResult<u32> {
     let active_tier = borrow_state(state)?
@@ -126,15 +90,9 @@ fn get_active_delve_tier(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-fn get_companion_info_for_active_player(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Num(COMPANION_ID));
-    Ok(1)
-}
-
 fn get_creature_display_info_for_companion(state: &mut LuaState) -> LuaResult<u32> {
     let _companion_id = f64::from_stack(state, 1).ok();
-    state.push(Val::Num(COMPANION_DISPLAY_ID));
-    Ok(1)
+    lua_values!(state, Val::Num(COMPANION_DISPLAY_ID))
 }
 
 fn get_curio_link(state: &mut LuaState) -> LuaResult<u32> {
@@ -185,9 +143,7 @@ fn get_curio_link(state: &mut LuaState) -> LuaResult<u32> {
     let link = link.ok_or_else(|| {
         lychee_lua_vm::runtime_error("C_DelvesUI.GetCurioLink: no host-declared curio link")
     })?;
-    let link = create_string(state, &link);
-    state.push(link);
-    Ok(1)
+    lua_values!(state, create_string(state, &link))
 }
 
 fn get_curio_node_for_companion(state: &mut LuaState) -> LuaResult<u32> {
@@ -197,95 +153,32 @@ fn get_curio_node_for_companion(state: &mut LuaState) -> LuaResult<u32> {
         2 => COMBAT_CURIO_NODE_ID,
         _ => UTILITY_CURIO_NODE_ID,
     };
-    state.push(Val::Num(node_id));
-    Ok(1)
+    lua_values!(state, Val::Num(node_id))
 }
 
 fn get_curio_rarity_by_trait_cond_account_element_id(state: &mut LuaState) -> LuaResult<u32> {
     let _id = i32::from_stack(state, 1).unwrap_or_default();
-    state.push(Val::Num(1.0));
-    Ok(1)
-}
-
-fn get_current_delves_season_number(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Num(1.0));
-    Ok(1)
-}
-
-fn get_delve_entrance_background_widget_set_id(state: &mut LuaState) -> LuaResult<u32> {
-    let id = crate::lua_api::methods::borrow_state(state)?
-        .gameplay
-        .delves
-        .background_widget;
-
-    state.push(Val::Num(f64::from(id)));
-    Ok(1)
-}
-
-fn get_delve_entrance_description_string(state: &mut LuaState) -> LuaResult<u32> {
-    let description = create_string(state, DELVE_DESCRIPTION);
-    state.push(description);
-    Ok(1)
-}
-
-fn get_delve_entrance_title_string(state: &mut LuaState) -> LuaResult<u32> {
-    get_title(state)
-}
-
-fn get_delve_entrance_header_string(state: &mut LuaState) -> LuaResult<u32> {
-    let header = create_string(state, DELVE_HEADER);
-    state.push(header);
-    Ok(1)
-}
-
-fn get_delve_entrance_map_id(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Num(DELVE_ENTRANCE_MAP_ID as f64));
-    Ok(1)
-}
-
-fn get_delve_entrance_tiers(state: &mut LuaState) -> LuaResult<u32> {
-    let tiers = create_table(state);
-    for (idx, tier) in tier_rows().iter().enumerate() {
-        let entry = build_tier_info(state, *tier);
-        set_table_array(state, tiers, idx as i64 + 1, entry);
-    }
-    state.push(tiers);
-    Ok(1)
-}
-
-fn get_delves_min_required_level(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Num(80.0));
-    Ok(1)
+    lua_values!(state, Val::Num(1.0))
 }
 
 fn get_faction_for_companion(state: &mut LuaState) -> LuaResult<u32> {
     let _companion_id = f64::from_stack(state, 1).ok();
-    state.push(Val::Num(COMPANION_FACTION_ID));
-    Ok(1)
+    lua_values!(state, Val::Num(COMPANION_FACTION_ID))
 }
 
 fn get_flavor_node_for_companion(state: &mut LuaState) -> LuaResult<u32> {
     let _companion_id = f64::from_stack(state, 1).ok();
-    state.push(Val::Num(FLAVOR_NODE_ID));
-    Ok(1)
+    lua_values!(state, Val::Num(FLAVOR_NODE_ID))
 }
 
 fn get_flavor_node_name_for_companion(state: &mut LuaState) -> LuaResult<u32> {
     let _companion_id = f64::from_stack(state, 1).ok();
-    let name = create_string(state, FLAVOR_NODE_NAME);
-    state.push(name);
-    Ok(1)
-}
-
-fn get_player_companion_pde_id(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Num(COMPANION_PDE_ID));
-    Ok(1)
+    lua_values!(state, create_string(state, FLAVOR_NODE_NAME))
 }
 
 fn get_role_node_for_companion(state: &mut LuaState) -> LuaResult<u32> {
     let _companion_id = f64::from_stack(state, 1).ok();
-    state.push(Val::Num(ROLE_NODE_ID));
-    Ok(1)
+    lua_values!(state, Val::Num(ROLE_NODE_ID))
 }
 
 fn get_role_subtree_for_companion(state: &mut LuaState) -> LuaResult<u32> {
@@ -297,29 +190,12 @@ fn get_role_subtree_for_companion(state: &mut LuaState) -> LuaResult<u32> {
         2 => 9403.0,
         _ => 9401.0,
     };
-    state.push(Val::Num(subtree_id));
-    Ok(1)
-}
-
-fn get_tiered_entrance_pde_id(state: &mut LuaState) -> LuaResult<u32> {
-    let pde_id = crate::lua_api::methods::borrow_state(state)?
-        .gameplay
-        .delves
-        .entrance_pde;
-    state.push(Val::Num(f64::from(pde_id)));
-    Ok(1)
+    lua_values!(state, Val::Num(subtree_id))
 }
 
 fn get_trait_tree_for_companion(state: &mut LuaState) -> LuaResult<u32> {
     let _companion_id = f64::from_stack(state, 1).ok();
-    state.push(Val::Num(COMPANION_TRAIT_TREE_ID));
-    Ok(1)
-}
-
-fn get_unseen_curios_by_slot_type(state: &mut LuaState) -> LuaResult<u32> {
-    let unseen = create_table(state);
-    state.push(unseen);
-    Ok(1)
+    lua_values!(state, Val::Num(COMPANION_TRAIT_TREE_ID))
 }
 
 fn get_world_tier_difficulty_for_active_player(state: &mut LuaState) -> LuaResult<u32> {
@@ -327,42 +203,10 @@ fn get_world_tier_difficulty_for_active_player(state: &mut LuaState) -> LuaResul
         .gameplay
         .delves
         .world_tier;
-    state.push(Val::Num(selected.map_or(WORLD_TIER_NORMAL, f64::from)));
-    Ok(1)
-}
-
-fn has_active_delve(state: &mut LuaState) -> LuaResult<u32> {
-    let active = crate::lua_api::methods::borrow_state(state)?
-        .gameplay
-        .delves
-        .active;
-    state.push(Val::Bool(active));
-    Ok(1)
-}
-
-fn has_active_lair(state: &mut LuaState) -> LuaResult<u32> {
-    let active = crate::lua_api::methods::borrow_state(state)?
-        .gameplay
-        .delves
-        .lair;
-    state.push(Val::Bool(active));
-    Ok(1)
-}
-
-fn has_active_lfg_lair(state: &mut LuaState) -> LuaResult<u32> {
-    let sim = crate::lua_api::methods::borrow_state(state)?;
-    let active = sim.gameplay.delves.lair && sim.gameplay.delves.lfg;
-    drop(sim);
-    state.push(Val::Bool(active));
-    Ok(1)
-}
-
-fn is_in_lair(state: &mut LuaState) -> LuaResult<u32> {
-    let sim = crate::lua_api::methods::borrow_state(state)?;
-    let in_lair = sim.gameplay.delves.lair && sim.gameplay.delves.active;
-    drop(sim);
-    state.push(Val::Bool(in_lair));
-    Ok(1)
+    lua_values!(
+        state,
+        Val::Num(selected.map_or(WORLD_TIER_NORMAL, f64::from))
+    )
 }
 
 fn is_delve_entrance_tier_enabled(state: &mut LuaState) -> LuaResult<u32> {
@@ -409,10 +253,6 @@ fn request_party_eligibility_for_delve_tiers(state: &mut LuaState) -> LuaResult<
     Ok(0)
 }
 
-fn save_seen_curios_by_slot_type(_state: &mut LuaState) -> LuaResult<u32> {
-    Ok(0)
-}
-
 fn select_delve_entrance_tier(state: &mut LuaState) -> LuaResult<u32> {
     let tier = i32::from_stack(state, 1).unwrap_or(DEFAULT_ACTIVE_TIER);
     if tier_rows().iter().any(|info| info.tier == tier) {
@@ -442,23 +282,13 @@ fn push_tier_info(state: &mut LuaState, tier: i32) {
 }
 
 fn build_tier_info(state: &mut LuaState, row: TierInfoRow) -> Val {
-    let entry = create_table(state);
-    table_set(state, entry, "tier", Val::Num(row.tier as f64));
-    table_set(state, entry, "unlocked", Val::Bool(row.unlocked));
-    table_set(
-        state,
-        entry,
-        "suggestedILvl",
-        Val::Num(row.suggested_ilvl as f64),
-    );
-    table_set(
-        state,
-        entry,
-        "modifierUIWidgetSetID",
-        Val::Num(row.modifier_widget_set_id as f64),
-    );
-    let tier_description = create_string(state, row.tier_description);
-    table_set(state, entry, "tierDescription", tier_description);
+    let entry = lua_obj!(state, {
+        "tier" => Val::Num(row.tier as f64),
+        "unlocked" => Val::Bool(row.unlocked),
+        "suggestedILvl" => Val::Num(row.suggested_ilvl as f64),
+        "modifierUIWidgetSetID" => Val::Num(row.modifier_widget_set_id as f64),
+        "tierDescription" => create_string(state, row.tier_description),
+    });
     match row.locked_reason {
         Some(reason) => {
             let locked_reason = create_string(state, reason);
@@ -480,31 +310,16 @@ fn set_patch_12_1_tier_info_fields(state: &mut LuaState, entry: Val) {
 }
 
 fn build_tier_rewards(state: &mut LuaState) -> Val {
-    let rewards = create_table(state);
-    for (index, reward) in TIER_REWARDS.iter().enumerate() {
-        let reward = build_tier_reward(state, *reward);
-        set_table_array(state, rewards, index as i64 + 1, reward);
-    }
-    rewards
+    lua_array!(state, reward in TIER_REWARDS.iter() => build_tier_reward(state, *reward))
 }
 
 fn build_tier_reward(state: &mut LuaState, reward: TierRewardRow) -> Val {
-    let entry = create_table(state);
-    table_set(state, entry, "id", Val::Num(f64::from(reward.id)));
-    table_set(
-        state,
-        entry,
-        "quantity",
-        Val::Num(f64::from(reward.quantity)),
-    );
-    table_set(
-        state,
-        entry,
-        "rewardType",
-        Val::Num(f64::from(reward.reward_type)),
-    );
-    table_set(state, entry, "context", Val::Num(f64::from(reward.context)));
-    entry
+    lua_obj!(state, {
+        "id" => Val::Num(f64::from(reward.id)),
+        "quantity" => Val::Num(f64::from(reward.quantity)),
+        "rewardType" => Val::Num(f64::from(reward.reward_type)),
+        "context" => Val::Num(f64::from(reward.context)),
+    })
 }
 #[derive(Clone, Copy)]
 struct TierRewardRow {
@@ -596,12 +411,10 @@ pub(crate) fn get_title(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(crate) fn get_tiered_entrance_type(state: &mut LuaState) -> LuaResult<u32> {
     let entrance_type = borrow_state(state)?.gameplay.delves.entrance_type;
-    state.push(Val::Num(f64::from(entrance_type)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(entrance_type)))
 }
 
 pub(crate) fn get_affix_tree(state: &mut LuaState) -> LuaResult<u32> {
     let tree = borrow_state(state)?.gameplay.delves.affix_tree;
-    state.push(tree.map_or(Val::Nil, |id| Val::Num(f64::from(id))));
-    Ok(1)
+    lua_values!(state, tree.map_or(Val::Nil, |id| Val::Num(f64::from(id))))
 }

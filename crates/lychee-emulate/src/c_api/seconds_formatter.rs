@@ -298,10 +298,8 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     for &(key, f) in methods {
         table_set_rust_fn_static(s, mt, key, f)?;
     }
-    super::register_namespace(
-        s,
-        "C_StringUtil",
-        &[("CreateSecondsFormatter", |s| {
+    c_ns!(s, "C_StringUtil", {
+        "CreateSecondsFormatter" => |s| {
             let mt = lychee_lua_vm::stdlib::new_metatable(s, "SecondsFormatter")?;
             let mut value = Userdata::with_metatable(Box::new(Formatter), mt);
             let Val::Table(env) = create_table(s) else {
@@ -312,6 +310,6 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             s.push(handle);
             reset_fields(s, Val::Table(env));
             Ok(1)
-        })],
-    )
+        },
+    })
 }

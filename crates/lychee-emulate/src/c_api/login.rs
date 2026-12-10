@@ -27,11 +27,6 @@ impl Default for LoginState {
         }
     }
 }
-fn c_login_is_login_ready(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Bool(true));
-    Ok(1)
-}
-
 fn c_login_get_state(state: &mut LuaState) -> LuaResult<u32> {
     let values = {
         let host = sim(state)?;
@@ -75,8 +70,7 @@ fn push_wow_forever_login_state(
     ] {
         table_set(state, result, key, value);
     }
-    state.push(result);
-    Ok(1)
+    lua_values!(state, result)
 }
 
 fn push_standard_login_state(
@@ -92,25 +86,19 @@ fn push_standard_login_state(
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     if sim(state)?.profile.source_family.is_mainline_family() {
-        super::register_namespace(
-            state,
-            "C_Login",
-            &[("GetLogonQueueInfo", |s| {
+        c_ns!(state, "C_Login", {
+            "GetLogonQueueInfo" => |s| {
                 let queue = sim(s)?.gameplay.glue_login.logon_queue;
                 let values = match queue {
                     Some((pos, seconds)) if pos > 1 => (true, pos - 1, seconds),
                     _ => (false, 0, 0),
                 };
                 crate::bridge::IntoStack::into_stack(values, s)
-            })],
-        )?;
+            },
+        })?;
     }
-    super::register_namespace(
-        state,
-        "C_Login",
-        &[
-            ("IsLoginReady", c_login_is_login_ready),
-            ("GetState", c_login_get_state),
-        ],
-    )
+    c_ns!(state, "C_Login", {
+        "IsLoginReady" => sim_const!(true),
+        "GetState" => c_login_get_state,
+    })
 }

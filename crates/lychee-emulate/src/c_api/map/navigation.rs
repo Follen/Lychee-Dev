@@ -5,27 +5,24 @@ use lychee_lua_vm::{LuaApiMut, LuaResult, Val, vm::state::LuaState};
 const INVALID: i32 = 0;
 const MIN_VALID_SCREEN_COORDINATE: f64 = 1.0 / 4_194_304.0;
 pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        state,
-        "C_Navigation",
-        &[
-            ("GetDistance", get_distance),
-            ("GetTargetState", get_target_state),
-            ("HasValidScreenPosition", has_valid_screen_position),
-            ("WasClampedToScreen", was_clamped),
-            ("GetFrame", get_frame),
-        ],
-    )
+    c_ns!(state, "C_Navigation", {
+        "GetDistance" => get_distance,
+        "GetTargetState" => get_target_state,
+        "HasValidScreenPosition" => has_valid_screen_position,
+        "WasClampedToScreen" => was_clamped,
+        "GetFrame" => get_frame,
+    })
 }
 fn get_frame(state: &mut LuaState) -> LuaResult<u32> {
     let exists = navigation_target(state)?.is_some();
-    let frame = if exists {
-        state.get_global_val("NavigationFrame")
-    } else {
-        Val::Nil
-    };
-    state.push(frame);
-    Ok(1)
+    lua_values!(
+        state,
+        if exists {
+            state.get_global_val("NavigationFrame")
+        } else {
+            Val::Nil
+        }
+    )
 }
 fn navigation_target(state: &LuaState) -> LuaResult<Option<NavigationTarget>> {
     let sim = borrow_state(state)?;
@@ -47,16 +44,14 @@ fn get_distance(state: &mut LuaState) -> LuaResult<u32> {
     // VERIFIED (Retail 12.1.5.70688, Forever 1.60.1.70707; R88ff): one number is published.
     // UNKNOWN (R88ff): unit and no-target value; 0.0 without a target is a simulator choice.
     let distance = navigation_target(state)?.map_or(0.0, |target| target.distance);
-    state.push(Val::Num(distance));
-    Ok(1)
+    lua_values!(state, Val::Num(distance))
 }
 
 fn get_target_state(state: &mut LuaState) -> LuaResult<u32> {
     // VERIFIED (Retail 12.1.5.70688; R88ff): one integer is published (Forever arity unknown).
     // UNKNOWN (R88ff): state selection; INVALID without a target is a simulator choice.
     let value = navigation_target(state)?.map_or(INVALID, |target| target.state);
-    state.push(Val::Num(f64::from(value)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(value)))
 }
 
 fn has_valid_screen_position(state: &mut LuaState) -> LuaResult<u32> {
@@ -66,16 +61,14 @@ fn has_valid_screen_position(state: &mut LuaState) -> LuaResult<u32> {
         target.screen_x.abs() >= MIN_VALID_SCREEN_COORDINATE
             || target.screen_y.abs() >= MIN_VALID_SCREEN_COORDINATE
     });
-    state.push(Val::Bool(valid));
-    Ok(1)
+    lua_values!(state, Val::Bool(valid))
 }
 
 fn was_clamped(state: &mut LuaState) -> LuaResult<u32> {
     // VERIFIED (Retail 12.1.5.70688; R88ff): a stored byte is published as a Boolean.
     // UNKNOWN (R88ff): Forever publication, clamp producer and no-target value.
     let clamped = navigation_target(state)?.is_some_and(|target| target.clamped);
-    state.push(Val::Bool(clamped));
-    Ok(1)
+    lua_values!(state, Val::Bool(clamped))
 }
 
 pub(super) fn update_frame(state: &mut LuaState) -> LuaResult<()> {

@@ -27,19 +27,21 @@ pub struct Stats {
     pub ratings: BTreeMap<u32, (i32, f64)>,
     pub spell_crit: BTreeMap<u32, f64>,
 }
-fn unit(s: &LuaState, token: &str) -> LuaResult<Stats> {
-    let h = sim(s)?;
-    Ok(super::unit_identity::unit(&h, token)
-        .and_then(|u| h.gameplay.combat_stats.get(&u.guid))
-        .cloned()
-        .unwrap_or_default())
+fn with_unit<T>(s: &LuaState, token: &str, read: impl FnOnce(&Stats) -> T) -> LuaResult<T> {
+    let host = sim(s)?;
+    let row = super::unit_identity::unit(&host, token)
+        .and_then(|unit| host.gameplay.combat_stats.get(&unit.guid));
+    Ok(match row {
+        Some(stats) => read(stats),
+        None => read(&Stats::default()),
+    })
 }
-fn queried_unit(s: &LuaState) -> LuaResult<Stats> {
-    unit(
-        s,
-        &Option::<String>::from_stack(s, 1)?.unwrap_or_else(|| "player".into()),
-    )
+
+fn queried_unit<T>(s: &LuaState, read: impl FnOnce(&Stats) -> T) -> LuaResult<T> {
+    let token = Option::<String>::from_stack(s, 1)?;
+    with_unit(s, token.as_deref().unwrap_or("player"), read)
 }
+
 pub(super) fn numbers<const N: usize>(s: &mut LuaState, values: [f64; N]) -> LuaResult<u32> {
     let hide = {
         let h = sim(s)?;
@@ -56,33 +58,41 @@ pub(super) fn numbers<const N: usize>(s: &mut LuaState, values: [f64; N]) -> Lua
     }
     Ok(N as u32)
 }
+macro_rules! player_stat {
+    ($field:ident) => {
+        |s| {
+            let value = with_unit(s, "player", |stats| stats.$field)?;
+            numbers(s, [value])
+        }
+    };
+}
 pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
     lua.register_function("UnitArmor", |s| {
-        let a = queried_unit(s)?.armor;
+        let a = queried_unit(s, |stats| stats.armor)?;
         numbers(s, a.map(f64::from))
     })?;
     lua.register_function("UnitDefense", |s| {
-        let (a, b) = queried_unit(s)?.defense;
+        let (a, b) = queried_unit(s, |stats| stats.defense)?;
         numbers(s, [a.into(), b.into()])
     })?;
     lua.register_function("UnitAttackPower", |s| {
-        let a = queried_unit(s)?.attack;
+        let a = queried_unit(s, |stats| stats.attack)?;
         numbers(s, a)
     })?;
     lua.register_function("UnitRangedAttackPower", |s| {
-        let a = queried_unit(s)?.ranged_attack;
+        let a = queried_unit(s, |stats| stats.ranged_attack)?;
         numbers(s, a)
     })?;
     lua.register_function("UnitDamage", |s| {
-        let a = queried_unit(s)?.damage;
+        let a = queried_unit(s, |stats| stats.damage)?;
         numbers(s, a)
     })?;
     lua.register_function("UnitRangedDamage", |s| {
-        let a = queried_unit(s)?.ranged_damage;
+        let a = queried_unit(s, |stats| stats.ranged_damage)?;
         numbers(s, a)
     })?;
     lua.register_function("UnitAttackSpeed", |s| {
-        let (a, b) = queried_unit(s)?.attack_speed;
+        let (a, b) = queried_unit(s, |stats| stats.attack_speed)?;
         numbers(s, [a])?;
         if let Some(b) = b {
             numbers(s, [b])?
@@ -94,87 +104,49 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
     })?;
     lua.register_function("GetSpellBonusDamage", |s| {
         let id = u32::from_stack(s, 1)?;
-        let v = unit(s, "player")?
-            .spell_damage
-            .get(&id)
-            .copied()
-            .unwrap_or_default();
+        let v = with_unit(s, "player", |stats| {
+            stats.spell_damage.get(&id).copied().unwrap_or_default()
+        })?;
         numbers(s, [v])
     })?;
-    lua.register_function("GetSpellBonusHealing", |s| {
-        let v = unit(s, "player")?.bonus_healing;
-        numbers(s, [v])
-    })?;
+    lua.register_function("GetSpellBonusHealing", player_stat!(bonus_healing))?;
     lua.register_function("GetManaRegen", |s| {
-        let (base, cast) = unit(s, "player")?.mana_regen;
+        let (base, cast) = with_unit(s, "player", |stats| stats.mana_regen)?;
         numbers(s, [base, cast])
     })?;
     lua.register_function("GetCombatRating", |s| {
         let id = u32::from_stack(s, 1)?;
-        let v = unit(s, "player")?.ratings.get(&id).map_or(0, |r| r.0);
+        let v = with_unit(s, "player", |stats| {
+            stats.ratings.get(&id).map_or(0, |r| r.0)
+        })?;
         numbers(s, [v.into()])
     })?;
     lua.register_function("GetCombatRatingBonus", |s| {
         let id = u32::from_stack(s, 1)?;
-        let v = unit(s, "player")?.ratings.get(&id).map_or(0., |r| r.1);
+        let v = with_unit(s, "player", |stats| {
+            stats.ratings.get(&id).map_or(0., |r| r.1)
+        })?;
         numbers(s, [v])
     })?;
     lua.register_function("GetSpellCritChance", |s| {
         let id = Option::<u32>::from_stack(s, 1)?.unwrap_or(1);
-        let v = unit(s, "player")?
-            .spell_crit
-            .get(&id)
-            .copied()
-            .unwrap_or_default();
+        let v = with_unit(s, "player", |stats| {
+            stats.spell_crit.get(&id).copied().unwrap_or_default()
+        })?;
         numbers(s, [v])
     })?;
-    lua.register_function("GetDodgeChance", |s| {
-        let v = unit(s, "player")?.dodge;
-        numbers(s, [v])
-    })?;
-    lua.register_function("GetBlockChance", |s| {
-        let v = unit(s, "player")?.block;
-        numbers(s, [v])
-    })?;
-    lua.register_function("GetParryChance", |s| {
-        let v = unit(s, "player")?.parry;
-        numbers(s, [v])
-    })?;
-    lua.register_function("GetShieldBlock", |s| {
-        let v = unit(s, "player")?.shield_block;
-        numbers(s, [v])
-    })?;
-    lua.register_function("GetCritChance", |s| {
-        let v = unit(s, "player")?.crit;
-        numbers(s, [v])
-    })?;
-    lua.register_function("GetRangedCritChance", |s| {
-        let v = unit(s, "player")?.ranged_crit;
-        numbers(s, [v])
-    })?;
-    lua.register_function("GetHitModifier", |s| {
-        let v = unit(s, "player")?.hit;
-        numbers(s, [v])
-    })?;
-    lua.register_function("GetSpellHitModifier", |s| {
-        let v = unit(s, "player")?.spell_hit;
-        numbers(s, [v])
-    })?;
-    lua.register_function("GetHaste", |s| {
-        let v = unit(s, "player")?.haste;
-        numbers(s, [v])
-    })?;
-    lua.register_function("GetMeleeHaste", |s| {
-        let v = unit(s, "player")?.melee_haste;
-        numbers(s, [v])
-    })?;
-    lua.register_function("GetRangedHaste", |s| {
-        let v = unit(s, "player")?.ranged_haste;
-        numbers(s, [v])
-    })?;
-    lua.register_function("GetSpellPenetration", |s| {
-        let v = unit(s, "player")?.spell_penetration;
-        numbers(s, [v])
-    })?;
-    Ok(())
+    globals_table! { lua;
+        GetDodgeChance => player_stat!(dodge),
+        GetBlockChance => player_stat!(block),
+        GetParryChance => player_stat!(parry),
+        GetShieldBlock => player_stat!(shield_block),
+        GetCritChance => player_stat!(crit),
+        GetRangedCritChance => player_stat!(ranged_crit),
+        GetHitModifier => player_stat!(hit),
+        GetSpellHitModifier => player_stat!(spell_hit),
+        GetHaste => player_stat!(haste),
+        GetMeleeHaste => player_stat!(melee_haste),
+        GetRangedHaste => player_stat!(ranged_haste),
+        GetSpellPenetration => player_stat!(spell_penetration),
+    }
 }

@@ -23,10 +23,6 @@ fn send_notification_receipt(state: &mut LuaState) -> LuaResult<u32> {
         .push(receipt);
     Ok(0)
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_BehavioralMessaging",
-        &[("SendNotificationReceipt", send_notification_receipt)],
-    )
+c_ns_fns! { install, "C_BehavioralMessaging";
+    "SendNotificationReceipt" => send_notification_receipt,
 }

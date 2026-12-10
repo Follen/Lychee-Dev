@@ -19,17 +19,16 @@ impl Default for Console {
     }
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        s,
-        "C_Console",
-        &[("GetAllCommands", commands), ("GetColorFromType", color)],
-    )?;
+    c_ns!(s, "C_Console", {
+        "GetAllCommands" => commands,
+        "GetColorFromType" => color,
+    })?;
     s.register_function("ConsoleGetAllCommands", commands)?;
     s.register_function("ConsoleGetColorFromType", color)?;
-    s.register_function("ConsoleGetFontHeight", |s| {
-        let v = sim(s)?.gameplay.console.font_height;
-        v.into_stack(s)
-    })?;
+    s.register_function(
+        "ConsoleGetFontHeight",
+        sim_get!(|h| h.gameplay.console.font_height),
+    )?;
     s.register_function("ConsoleSetFontHeight", |s| {
         let h = f64::from_stack(s, 1)?;
         if !h.is_finite() || h <= 2.0 {

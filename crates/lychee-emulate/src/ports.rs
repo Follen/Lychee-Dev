@@ -174,6 +174,11 @@ pub struct ItemTooltipRecord {
 
 /// Narrow data query port implemented by local `lychee-data` projections or test fixtures.
 pub trait DataProvider: Send + Sync {
+    /// Return a fresh provider instance at UI-reload generation boundaries so
+    /// hotfix or build updates never serve stale in-memory `OnceLock` projections.
+    fn refresh_for_reload(&self) -> Option<Arc<dyn DataProvider>> {
+        None
+    }
     fn asset_file_id(&self, _path: &str) -> Option<u32> {
         None
     }

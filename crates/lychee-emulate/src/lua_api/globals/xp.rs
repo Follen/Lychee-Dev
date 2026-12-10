@@ -90,24 +90,6 @@ fn get_rest_state(state: &mut LuaState) -> LuaResult<u32> {
     Ok(3)
 }
 
-fn is_player_at_effective_max_level(state: &mut LuaState) -> LuaResult<u32> {
-    let at_max = sim(state)?.gameplay.player_xp.is_max_level;
-    state.push(Val::Bool(at_max));
-    Ok(1)
-}
-
-fn game_limited_mode_is_banked_xp_active(state: &mut LuaState) -> LuaResult<u32> {
-    let active = sim(state)?.gameplay.player_xp.banked_xp_active;
-    state.push(Val::Bool(active));
-    Ok(1)
-}
-
-fn game_limited_mode_get_level_limit(state: &mut LuaState) -> LuaResult<u32> {
-    let limit = sim(state)?.gameplay.player_xp.level_limit;
-    state.push(Val::Num(limit as f64));
-    Ok(1)
-}
-
 fn push_player_xp_field(
     state: &mut LuaState,
     read: impl FnOnce(&PlayerXpState) -> i64,
@@ -146,46 +128,40 @@ fn remaining(state: &LuaState) -> LuaResult<Option<f64>> {
         .filter(|seconds| *seconds > 0.))
 }
 pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
-    lua.register_function("UnitXP", |s| push_player_xp_field(s, |xp| xp.xp))?;
-    lua.register_function("UnitXPMax", |s| push_player_xp_field(s, |xp| xp.xp_max))?;
-    lua.register_function("PlayerIsTimerunning", |s| {
-        let active = sim(s)?.gameplay.player_xp.timerunning_season.is_some();
-        active.into_stack(s)
-    })?;
-    lua.register_function("PlayerGetTimerunningSeasonID", |s| {
-        let id = sim(s)?
-            .gameplay
-            .player_xp
-            .timerunning_season
-            .unwrap_or_default();
-        id.into_stack(s)
-    })?;
-    lua.register_function("IsExpansionTrial", |s| {
-        remaining(s)?.is_some().into_stack(s)
-    })?;
+    globals_table! { lua;
+        UnitXP => |s| push_player_xp_field(s, |xp| xp.xp),
+        UnitXPMax => |s| push_player_xp_field(s, |xp| xp.xp_max),
+        PlayerIsTimerunning => sim_global_get!(|host| host.gameplay.player_xp.timerunning_season.is_some()),
+        PlayerGetTimerunningSeasonID => sim_global_get!(|host| host.gameplay.player_xp.timerunning_season.unwrap_or_default()),
+        IsExpansionTrial => |s| remaining(s)?.is_some().into_stack(s),
+    }?;
     lua.register_function("GetExpansionTrialInfo", |s| {
         let time = remaining(s)?;
         (time.is_some(), time).into_stack(s)
     })?;
-    lua.register_function("GetXPExhaustion", get_xp_exhaustion)?;
-    lua.register_function("GetRestState", get_rest_state)?;
+    globals_table! { lua;
+        GetXPExhaustion => get_xp_exhaustion,
+        GetRestState => get_rest_state,
+    }?;
     if sim(lua.state_mut())?.profile.interface_version < 120100 {
         lua.register_function(
             "IsPlayerAtEffectiveMaxLevel",
-            is_player_at_effective_max_level,
+            sim_global_get!(|host| host.gameplay.player_xp.is_max_level),
         )?;
     }
     lua.register_function(
         "GameLimitedMode_IsBankedXPActive",
-        game_limited_mode_is_banked_xp_active,
+        sim_global_get!(|host| host.gameplay.player_xp.banked_xp_active),
     )?;
     lua.register_function(
         "GameLimitedMode_GetLevelLimit",
-        game_limited_mode_get_level_limit,
+        sim_global_get!(|host| host.gameplay.player_xp.level_limit as f64),
     )?;
-    lua.register_function("UnitHonor", unit_honor)?;
-    lua.register_function("UnitHonorMax", unit_honor_max)?;
-    lua.register_function("UnitTrialXP", unit_trial_xp)?;
-    lua.register_function("UnitTrialBankedLevels", unit_trial_banked_levels)?;
+    globals_table! { lua;
+        UnitHonor => unit_honor,
+        UnitHonorMax => unit_honor_max,
+        UnitTrialXP => unit_trial_xp,
+        UnitTrialBankedLevels => unit_trial_banked_levels,
+    }?;
     Ok(())
 }

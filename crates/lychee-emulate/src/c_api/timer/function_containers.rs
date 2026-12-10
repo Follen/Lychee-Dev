@@ -22,11 +22,7 @@ pub(crate) fn register(state: &mut LuaState) -> LuaResult<()> {
     register_methods(state, bridge)?;
     register_metatable(state, bridge)?;
     // Retail 70688 secure-publication table: C_FunctionContainers.CreateCallback, flag 3.
-    crate::c_api::register_namespace(
-        state,
-        "C_FunctionContainers",
-        &[("CreateCallback", create_callback)],
-    )
+    c_ns!(state, "C_FunctionContainers", { "CreateCallback" => create_callback })
 }
 
 fn create_weak_object_map(state: &mut LuaState) -> Val {
@@ -96,8 +92,10 @@ fn create_callback(state: &mut LuaState) -> LuaResult<u32> {
     let backing = create_table(state);
     let fields = create_table(state);
     table_set(state, backing, FIELDS, fields);
-    table_set(state, backing, "_callback", callback);
-    table_set(state, backing, "_cancelled", Val::Bool(false));
+    lua_fields!(state, backing, {
+        "_callback" => callback,
+        "_cancelled" => Val::Bool(false),
+    });
     let objects = bridge_member(state, "objects");
     state.settable(objects, object, backing)?;
     Ok(1)
@@ -137,15 +135,16 @@ fn index(state: &mut LuaState) -> LuaResult<u32> {
     let key = stack_val(state, 2);
     let methods = bridge_member(state, METHODS);
     let method = state.gettable(methods, key)?;
-    let value = if method == Val::Nil {
-        let backing = read_backing(state)?;
-        let fields = public_fields(state, backing);
-        state.gettable(fields, key)?
-    } else {
-        method
-    };
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        if method == Val::Nil {
+            let backing = read_backing(state)?;
+            let fields = public_fields(state, backing);
+            state.gettable(fields, key)?
+        } else {
+            method
+        },
+    )
 }
 
 fn newindex(state: &mut LuaState) -> LuaResult<u32> {
@@ -166,8 +165,7 @@ fn equals(state: &mut LuaState) -> LuaResult<u32> {
     let b = stack_val(state, 2);
     let a = function_container_data(state, a).map(|(_, backing, _)| backing);
     let b = function_container_data(state, b).map(|(_, backing, _)| backing);
-    state.push(Val::Bool(a.is_some() && a == b));
-    Ok(1)
+    lua_values!(state, Val::Bool(a.is_some() && a == b))
 }
 
 fn cancel(state: &mut LuaState) -> LuaResult<u32> {
@@ -189,9 +187,7 @@ fn cancel(state: &mut LuaState) -> LuaResult<u32> {
 
 fn is_cancelled(state: &mut LuaState) -> LuaResult<u32> {
     let backing = read_backing(state)?;
-    let cancelled = table_get(state, backing, "_cancelled");
-    state.push(cancelled);
-    Ok(1)
+    lua_values!(state, table_get(state, backing, "_cancelled"))
 }
 
 fn invoke(state: &mut LuaState) -> LuaResult<u32> {

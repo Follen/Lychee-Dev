@@ -17,107 +17,75 @@ pub struct PendingTarget {
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     action_bar_pages::install(state)?;
     if sim(state)?.profile.source_family.is_mainline_family() {
-        super::register_namespace(
-            state,
-            "C_Spell",
-            &[
-                ("TargetSpellIsEnchanting", |s| {
-                    let v = sim(s)?
-                        .gameplay
-                        .pending_spell
-                        .as_ref()
-                        .is_some_and(|v| v.enchanting);
-                    v.into_stack(s)
-                }),
-                ("TargetSpellJumpsUpgradeTrack", |s| {
-                    let v = sim(s)?
-                        .gameplay
-                        .pending_spell
-                        .as_ref()
-                        .is_some_and(|v| v.upgrade_track);
-                    v.into_stack(s)
-                }),
-                ("TargetSpellReplacesBonusTree", |s| {
-                    let v = sim(s)?
-                        .gameplay
-                        .pending_spell
-                        .as_ref()
-                        .is_some_and(|v| v.replaces_bonus);
-                    v.into_stack(s)
-                }),
-            ],
-        )?;
+        c_ns!(state, "C_Spell", {
+            "TargetSpellIsEnchanting" => sim_get!(|h| {
+                h.gameplay
+                    .pending_spell
+                    .as_ref()
+                    .is_some_and(|v| v.enchanting)
+            }),
+            "TargetSpellJumpsUpgradeTrack" => sim_get!(|h| {
+                h.gameplay
+                    .pending_spell
+                    .as_ref()
+                    .is_some_and(|v| v.upgrade_track)
+            }),
+            "TargetSpellReplacesBonusTree" => sim_get!(|h| {
+                h.gameplay
+                    .pending_spell
+                    .as_ref()
+                    .is_some_and(|v| v.replaces_bonus)
+            }),
+        })?;
     }
     action_bar::install(state)?;
     if sim(state)?.profile.source_family.is_mainline_family() {
-        super::register_namespace(
-            state,
-            "C_Traits",
-            &[("GetSystemIDByTreeID", |s| {
+        c_ns!(state, "C_Traits", {
+            "GetSystemIDByTreeID" => |s| {
                 let id = u32::from_stack(s, 1)?;
                 let DataLookup::Found { value, .. } = sim(s)?.data_provider.trait_tree_system(id)
                 else {
                     return Ok(0);
                 };
                 value.into_stack(s)
-            })],
-        )?;
+            },
+        })?;
     }
-    super::register_namespace(
-        state,
-        "C_SpecializationInfo",
-        &[
-            ("GetSpecialization", get_specialization),
-            ("CanPlayerUseTalentSpecUI", |s| {
-                let reason = sim(s)?.gameplay.spec_ui_disabled_reason.clone();
-                (reason.is_none(), reason).into_stack(s)
-            }),
-            ("CanPlayerUseTalentUI", |s| {
-                let reason = sim(s)?.gameplay.talent_ui_disabled_reason.clone();
-                (reason.is_none(), reason).into_stack(s)
-            }),
-            ("IsInitialized", |s| {
-                let ready = sim(s)?.gameplay.specialization_index.is_some();
-                ready.into_stack(s)
-            }),
-        ],
-    )?;
+    c_ns!(state, "C_SpecializationInfo", {
+        "GetSpecialization" => sim_get!(|s| {
+            s.gameplay
+                .specialization_index
+                .map_or(Val::Nil, |v| Val::Num(v.into()))
+        }),
+        "CanPlayerUseTalentSpecUI" => |s| {
+            let reason = sim(s)?.gameplay.spec_ui_disabled_reason.clone();
+            (reason.is_none(), reason).into_stack(s)
+        },
+        "CanPlayerUseTalentUI" => |s| {
+            let reason = sim(s)?.gameplay.talent_ui_disabled_reason.clone();
+            (reason.is_none(), reason).into_stack(s)
+        },
+        "IsInitialized" => sim_get!(|h| h.gameplay.specialization_index.is_some()),
+    })?;
     let family = sim(state)?.profile.source_family;
-    super::register_namespace(
-        state,
-        "C_SpellBook",
-        &[
-            ("IsSpellKnown", is_spell_known),
-            ("IsSpellInSpellBook", |s| {
-                spellbook_contains(s, Option::<bool>::from_stack(s, 3)?.unwrap_or(false))
-            }),
-            ("IsSpellKnownOrInSpellBook", |s| spellbook_contains(s, true)),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_Spell",
-        &[
-            ("GetSpellLevelLearned", get_spell_level_learned),
-            ("GetSpellTexture", get_spell_texture),
-            ("GetSpellName", get_spell_name),
-            ("DoesSpellExist", |s| {
-                let id = u32::from_stack(s, 1)?;
-                let exists = matches!(
-                    sim(s)?.data_provider.spell_name(id),
-                    DataLookup::Found { .. }
-                );
-                exists.into_stack(s)
-            }),
-            ("RequestLoadSpellData", request_load_spell_data),
-        ],
-    )?;
+    c_ns!(state, "C_SpellBook", {
+        "IsSpellKnown" => is_spell_known,
+        "IsSpellInSpellBook" => |s| {
+            spellbook_contains(s, Option::<bool>::from_stack(s, 3)?.unwrap_or(false))
+        },
+        "IsSpellKnownOrInSpellBook" => |s| spellbook_contains(s, true),
+    })?;
+    c_ns!(state, "C_Spell", {
+        "GetSpellLevelLearned" => get_spell_level_learned,
+        "GetSpellTexture" => get_spell_texture,
+        "GetSpellName" => get_spell_name,
+        "DoesSpellExist" => sim_get!(|h, id: u32| {
+            matches!(h.data_provider.spell_name(id), DataLookup::Found { .. })
+        }),
+        "RequestLoadSpellData" => request_load_spell_data,
+    })?;
     if family.is_mainline_family() || family == crate::SourceFamily::Mists {
-        super::register_namespace(
-            state,
-            "C_SpellActivationOverlay",
-            &[("IsSpellOverlayed", is_spell_overlayed)],
-        )?;
+        c_ns!(state, "C_SpellActivationOverlay", { "IsSpellOverlayed" => is_spell_overlayed })?;
     }
     Ok(())
 }
@@ -167,16 +135,6 @@ fn get_spell_level_learned(state: &mut LuaState) -> LuaResult<u32> {
             .get(&u32::from_stack(state, 1)?)
             .unwrap_or(&0),
     ));
-    drop(s);
-    result.into_stack(state)
-}
-
-fn get_specialization(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let result = s
-        .gameplay
-        .specialization_index
-        .map_or(Val::Nil, |v| Val::Num(v.into()));
     drop(s);
     result.into_stack(state)
 }

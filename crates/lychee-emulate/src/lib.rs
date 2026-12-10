@@ -9,6 +9,7 @@
 pub mod bridge;
 #[allow(clippy::all, unused_imports, unused_variables, unreachable_pub)]
 pub mod event;
+pub(crate) mod fx_hash;
 pub mod input;
 pub mod input_dispatch;
 pub mod layout;

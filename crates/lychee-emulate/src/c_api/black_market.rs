@@ -139,8 +139,7 @@ fn is_view_only(state: &mut LuaState) -> LuaResult<u32> {
         }
         market.view_only
     };
-    state.push(Val::Bool(view_only));
-    Ok(1)
+    lua_values!(state, Val::Bool(view_only))
 }
 
 fn get_num_items(state: &mut LuaState) -> LuaResult<u32> {
@@ -151,8 +150,7 @@ fn get_num_items(state: &mut LuaState) -> LuaResult<u32> {
         }
         market.items.len()
     };
-    state.push(Val::Num(item_count as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(item_count as f64))
 }
 
 fn get_hot_item(state: &mut LuaState) -> LuaResult<u32> {
@@ -232,21 +230,15 @@ fn push_string(state: &mut LuaState, text: &str) {
     let value = create_string(state, text);
     state.push(value);
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_BlackMarket",
-        &[
-            ("Close", close),
-            ("RequestItems", request_items),
-            ("ItemPlaceBid", item_place_bid),
-            ("IsViewOnly", is_view_only),
-            ("GetNumItems", get_num_items),
-            ("GetHotItem", get_hot_item),
-            ("GetItemInfoByID", get_item_info_by_id),
-            ("GetItemInfoByIndex", get_item_info_by_index),
-        ],
-    )
+c_ns_fns! { install, "C_BlackMarket";
+    "Close" => close,
+    "RequestItems" => request_items,
+    "ItemPlaceBid" => item_place_bid,
+    "IsViewOnly" => is_view_only,
+    "GetNumItems" => get_num_items,
+    "GetHotItem" => get_hot_item,
+    "GetItemInfoByID" => get_item_info_by_id,
+    "GetItemInfoByIndex" => get_item_info_by_index,
 }
 
 impl BlackMarketState {

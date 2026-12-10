@@ -7,12 +7,10 @@ use crate::table_security::{
 };
 use crate::vm::value::{append_lua_number_bytes, lua_number_string_len};
 
-use super::super::gc::arena::Arena;
 use super::super::state::GettableOrigin;
-use super::super::string::LuaString;
 use super::{
-    CallResult, Closure, Gc, GcRef, LuaState, MAXTAGLOOP, Proto, TMS, Table, Val, arith_error,
-    compare_error, gettmbyobj, runtime_error, runtime_error_simple, type_error, val_raw_equal,
+    Closure, Gc, GcRef, LuaState, MAXTAGLOOP, Proto, TMS, Table, Val, arith_error, compare_error,
+    gettmbyobj, runtime_error, runtime_error_simple, type_error, val_raw_equal,
 };
 
 /// Gets "source:line: " for a given call stack level.
@@ -162,16 +160,7 @@ fn call_order_tm(state: &mut LuaState, lhs: Val, rhs: Val, event: TMS) -> LuaRes
     state.stack_set(call_base + 2, rhs);
     state.top = call_base + 3;
 
-    state.call_depth += 1;
-    let cmp_result = (|| {
-        state.check_stack_overflow()?;
-        match state.precall(call_base, 1)? {
-            CallResult::Lua => super::execute(state),
-            CallResult::Rust => Ok(()),
-        }
-    })();
-    state.call_depth -= 1;
-    cmp_result?;
+    state.invoke_frame(call_base, 1, None)?;
 
     let result = state.stack_get(call_base);
     Ok(Some(checked_truthiness(state, result, BOOLEAN_TEST, None)?))
@@ -340,49 +329,6 @@ fn val_to_string_bytes(val: Val, gc: &Gc, buffer: &mut Vec<u8>) {
     }
 }
 
-/// Raw table get.
-#[allow(dead_code)]
-fn table_get(state: &LuaState, table_ref: GcRef<Table>, key: Val) -> LuaResult<Val> {
-    crate::table_security::check_table_access(state, table_ref, Some(key), TableAccess::Index)?;
-    let table = state
-        .gc
-        .tables
-        .get(table_ref)
-        .ok_or_else(|| runtime_error_simple("invalid table reference"))?;
-    Ok(table.get(key, &state.gc.string_arena))
-}
-
-/// Raw table set with write barrier and memory tracking.
-pub(super) fn table_set(
-    state: &mut LuaState,
-    table_ref: GcRef<Table>,
-    key: Val,
-    value: Val,
-) -> LuaResult<()> {
-    crate::table_security::check_table_access(
-        state,
-        table_ref,
-        Some(key),
-        TableAccess::IndexedAssignment,
-    )?;
-    ensure_table_not_frozen(state, table_ref)?;
-    let value = crate::table_security::wrap_table_value(state, table_ref, value);
-    let table = state
-        .gc
-        .tables
-        .get_mut(table_ref)
-        .ok_or_else(|| runtime_error_simple("invalid table reference"))?;
-    let memory_delta = table.raw_set_with_memory_delta(key, value, &state.gc.string_arena)?;
-    if memory_delta > 0 {
-        state.gc.gc_state.total_bytes += memory_delta;
-    }
-    if state.gc.gc_state.total_bytes > state.gc.gc_state.alloc_limit {
-        return Err(crate::LuaError::Memory);
-    }
-    state.gc.barrier_back(table_ref);
-    Ok(())
-}
-
 /// Propagate the current call frame's taint to a table slot.
 ///
 /// Called after every raw table write when `state.taint_mode` is active.
@@ -397,77 +343,48 @@ pub(crate) fn propagate_slot_taint(state: &mut LuaState, table_ref: GcRef<Table>
     if !state.taint_mode {
         return;
     }
-    let taint = match state.call_stack[state.ci].taint.as_deref() {
-        Some(taint) => taint.to_owned(),
-        None => return,
+    let Some(taint) = state.call_stack[state.ci].taint.as_deref() else {
+        return;
     };
-
-    let resolved = match key {
-        Val::Str(r) => state
-            .gc
-            .string_arena
-            .get(r)
-            .map_or(ResolvedKey::Other, |s| ResolvedKey::Str(s.data().to_vec())),
-        Val::Num(n) if n.is_finite() => resolve_numeric_taint_key(n),
-        _ => ResolvedKey::Other,
-    };
-
     let Some(table) = state.gc.tables.get_mut(table_ref) else {
         return;
     };
-    match resolved {
-        ResolvedKey::Str(bytes) => table.set_slot_taint_str(&bytes, &taint),
-        ResolvedKey::Int(k) => table.set_slot_taint_int(k, &taint),
-        ResolvedKey::Other => {}
+    match key {
+        Val::Str(r) => {
+            if let Some(s) = state.gc.string_arena.get(r) {
+                table.set_slot_taint_str(s.data(), taint);
+            }
+        }
+        Val::Num(n) => {
+            if let Some(k) = super::super::table::number_to_int_key(n) {
+                table.set_slot_taint_int(k, taint);
+            }
+        }
+        _ => {}
     }
 }
 
-/// Propagate a table slot's taint to the current call frame on read.
-///
-/// WoW taint is not just write metadata: secure code that reads an insecure
-/// global becomes insecure along that execution path. This is the read-side
-/// counterpart to `propagate_slot_taint`.
+/// A secure frame inherits the first tainted slot it reads.
 pub(crate) fn propagate_slot_read_taint(state: &mut LuaState, table_ref: GcRef<Table>, key: Val) {
     if !state.taint_mode || state.call_stack[state.ci].taint.is_some() {
         return;
     }
-
-    let resolved = match key {
+    let Some(table) = state.gc.tables.get(table_ref) else {
+        return;
+    };
+    let taint = match key {
         Val::Str(r) => state
             .gc
             .string_arena
             .get(r)
-            .map_or(ResolvedKey::Other, |s| ResolvedKey::Str(s.data().to_vec())),
-        Val::Num(n) if n.is_finite() => resolve_numeric_taint_key(n),
-        _ => ResolvedKey::Other,
-    };
-
-    let Some(table) = state.gc.tables.get(table_ref) else {
-        return;
-    };
-    let taint = match resolved {
-        ResolvedKey::Str(bytes) => table.get_slot_taint_str(&bytes),
-        ResolvedKey::Int(k) => table.get_slot_taint_int(k),
-        ResolvedKey::Other => None,
+            .and_then(|s| table.get_slot_taint_str(s.data())),
+        Val::Num(n) => {
+            super::super::table::number_to_int_key(n).and_then(|k| table.get_slot_taint_int(k))
+        }
+        _ => None,
     };
     if let Some(taint) = taint {
-        state.call_stack[state.ci].taint = Some(taint.to_string());
-    }
-}
-
-enum ResolvedKey {
-    Str(Vec<u8>),
-    Int(i64),
-    Other,
-}
-
-fn resolve_numeric_taint_key(n: f64) -> ResolvedKey {
-    let key = n as i64;
-    #[allow(clippy::float_cmp)]
-    if (key as f64) == n {
-        ResolvedKey::Int(key)
-    } else {
-        ResolvedKey::Other
+        state.call_stack[state.ci].taint = Some(taint.to_owned());
     }
 }
 
@@ -489,7 +406,6 @@ pub(super) fn vm_gettable(
     state.with_gettable_provenance(origin, |state| {
         let mut current = t;
         let mut contents_secret = false;
-        let resolved_key = resolve_gettable_key(key, &state.gc);
         for step in 0..MAXTAGLOOP {
             // Only the syntactic operand has a variable name; __index hops do not.
             let site = OperandSite {
@@ -498,180 +414,66 @@ pub(super) fn vm_gettable(
                 reg: obj_reg.filter(|_| step == 0),
             };
             current = crate::table_security::checked_secret_table_read(state, current, Some(site))?;
-            if let Val::Table(table) = current {
-                contents_secret |= crate::table_security::table_wraps_contents(state, table);
-            }
-            match gettable_step(
-                state,
-                current,
-                key,
-                resolved_key,
-                result_reg,
-                proto,
-                pc,
-                base,
-                obj_reg,
-            )? {
-                GettableStep::Done => {
-                    let result = crate::table_security::wrap_contents_result(
+            let tm = if let Val::Table(table_ref) = current {
+                crate::table_security::check_table_access(
+                    state,
+                    table_ref,
+                    Some(key),
+                    TableAccess::Index,
+                )?;
+                contents_secret |= crate::table_security::table_wraps_contents(state, table_ref);
+                let table = state
+                    .gc
+                    .tables
+                    .get(table_ref)
+                    .ok_or_else(|| runtime_error_simple("invalid table reference"))?;
+                let value = table.get(key, &state.gc.string_arena);
+                if !value.is_nil() {
+                    propagate_slot_read_taint(state, table_ref, key);
+                    let value =
+                        crate::table_security::wrap_contents_result(state, value, contents_secret);
+                    state.stack_set(result_reg, value);
+                    return Ok(());
+                }
+                table
+                    .metatable()
+                    .and_then(|mt| get_tm_for_table(&state.gc, mt, TMS::Index))
+            } else {
+                let Some(tm) = get_tm_for_val(&state.gc, current, TMS::Index) else {
+                    if let Some(reg) = obj_reg {
+                        return Err(type_error(state, proto, pc, base, reg, "index"));
+                    }
+                    if is_secret_value(state, current) {
+                        return Err(secret_violation(state, "index", current, Some(site)));
+                    }
+                    return Err(runtime_error(
+                        proto,
+                        pc,
+                        &format!("attempt to index a {} value", current.type_name()),
+                    ));
+                };
+                Some(tm)
+            };
+            match tm {
+                None => {
+                    state.stack_set(result_reg, Val::Nil);
+                    return Ok(());
+                }
+                Some(function @ Val::Function(_)) => {
+                    call_tm_res(state, function, current, key, result_reg)?;
+                    let value = crate::table_security::wrap_contents_result(
                         state,
                         state.stack_get(result_reg),
                         contents_secret,
                     );
-                    state.stack_set(result_reg, result);
+                    state.stack_set(result_reg, value);
                     return Ok(());
                 }
-                GettableStep::Continue(next) => current = next,
+                Some(next) => current = next,
             }
         }
         Err(runtime_error_simple("loop in gettable"))
     })
-}
-
-enum GettableStep {
-    Done,
-    Continue(Val),
-}
-
-#[allow(clippy::too_many_arguments)]
-fn gettable_step(
-    state: &mut LuaState,
-    current: Val,
-    key: Val,
-    resolved_key: ResolvedGetKey,
-    result_reg: usize,
-    proto: &Proto,
-    pc: usize,
-    base: usize,
-    obj_reg: Option<usize>,
-) -> LuaResult<GettableStep> {
-    match current {
-        Val::Table(table_ref) => {
-            handle_table_gettable(state, current, table_ref, key, resolved_key, result_reg)
-        }
-        _ => handle_non_table_gettable(state, current, key, result_reg, proto, pc, base, obj_reg),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ResolvedGetKey {
-    Str { key: GcRef<LuaString>, hash: u32 },
-    Int(i64),
-    Other(Val),
-}
-
-fn resolve_gettable_key(key: Val, gc: &Gc) -> ResolvedGetKey {
-    match key {
-        Val::Str(string_ref) => {
-            gc.string_arena
-                .get(string_ref)
-                .map_or(ResolvedGetKey::Other(key), |string| ResolvedGetKey::Str {
-                    key: string_ref,
-                    hash: string.hash(),
-                })
-        }
-        Val::Num(number) => resolve_integer_gettable_key(number)
-            .map_or(ResolvedGetKey::Other(key), ResolvedGetKey::Int),
-        _ => ResolvedGetKey::Other(key),
-    }
-}
-
-fn resolve_integer_gettable_key(number: f64) -> Option<i64> {
-    if !number.is_finite() {
-        return None;
-    }
-    let integer_key = number as i64;
-    #[allow(clippy::float_cmp)]
-    if (integer_key as f64) == number {
-        Some(integer_key)
-    } else {
-        None
-    }
-}
-
-fn handle_table_gettable(
-    state: &mut LuaState,
-    current: Val,
-    table_ref: GcRef<Table>,
-    key: Val,
-    resolved_key: ResolvedGetKey,
-    result_reg: usize,
-) -> LuaResult<GettableStep> {
-    crate::table_security::check_table_access(state, table_ref, Some(key), TableAccess::Index)?;
-    let table = state
-        .gc
-        .tables
-        .get(table_ref)
-        .ok_or_else(|| runtime_error_simple("invalid table reference"))?;
-    let result = gettable_fast_result(table, resolved_key, &state.gc.string_arena);
-
-    if !result.is_nil() {
-        propagate_slot_read_taint(state, table_ref, key);
-        state.stack_set(result_reg, result);
-        return Ok(GettableStep::Done);
-    }
-
-    let tm = table
-        .metatable()
-        .and_then(|mt_ref| get_tm_for_table(&state.gc, mt_ref, TMS::Index));
-    match tm {
-        None => {
-            state.stack_set(result_reg, Val::Nil);
-            Ok(GettableStep::Done)
-        }
-        Some(tm_val) if matches!(tm_val, Val::Function(_)) => {
-            call_tm_res(state, tm_val, current, key, result_reg)?;
-            Ok(GettableStep::Done)
-        }
-        Some(tm_val) => Ok(GettableStep::Continue(tm_val)),
-    }
-}
-
-fn gettable_fast_result(table: &Table, key: ResolvedGetKey, strings: &Arena<LuaString>) -> Val {
-    match key {
-        ResolvedGetKey::Str { key, hash } => table.get_str_hashed(key, hash),
-        ResolvedGetKey::Int(integer_key) => table.get_int(integer_key),
-        ResolvedGetKey::Other(raw_key) => table.get(raw_key, strings),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_non_table_gettable(
-    state: &mut LuaState,
-    current: Val,
-    key: Val,
-    result_reg: usize,
-    proto: &Proto,
-    pc: usize,
-    base: usize,
-    obj_reg: Option<usize>,
-) -> LuaResult<GettableStep> {
-    let tm = get_tm_for_val(&state.gc, current, TMS::Index);
-    match tm {
-        None => {
-            if let Some(reg) = obj_reg {
-                return Err(type_error(state, proto, pc, base, reg, "index"));
-            }
-            if is_secret_value(state, current) {
-                let site = OperandSite {
-                    proto,
-                    pc,
-                    reg: None,
-                };
-                return Err(secret_violation(state, "index", current, Some(site)));
-            }
-            Err(runtime_error(
-                proto,
-                pc,
-                &format!("attempt to index a {} value", current.type_name()),
-            ))
-        }
-        Some(tm_val) if matches!(tm_val, Val::Function(_)) => {
-            call_tm_res(state, tm_val, current, key, result_reg)?;
-            Ok(GettableStep::Done)
-        }
-        Some(tm_val) => Ok(GettableStep::Continue(tm_val)),
-    }
 }
 
 /// Lua table set with `__newindex` metamethod support.
@@ -727,40 +529,47 @@ fn handle_table_settable(
     key: Val,
     value: Val,
 ) -> LuaResult<SettableStep> {
-    crate::table_security::check_table_access(
-        state,
-        table_ref,
-        Some(key),
-        TableAccess::IndexedAssignment,
-    )?;
-    if table_has_no_metatable(state, table_ref)? {
-        raw_set_new_slot(state, table_ref, key, value)?;
-        return Ok(SettableStep::Done);
-    }
-
-    if !table_get(state, table_ref, key)?.is_nil() {
-        ensure_table_not_frozen(state, table_ref)?;
-        raw_set_existing_slot(state, table_ref, key, value)?;
-        return Ok(SettableStep::Done);
-    }
-
-    match get_table_newindex_tm(state, table_ref)? {
-        None => {
-            ensure_table_not_frozen(state, table_ref)?;
-            raw_set_new_slot(state, table_ref, key, value)?;
-            Ok(SettableStep::Done)
-        }
-        Some(tm_val) => resolve_settable_tm(state, current, key, value, tm_val),
-    }
-}
-
-fn table_has_no_metatable(state: &LuaState, table_ref: GcRef<Table>) -> LuaResult<bool> {
     let table = state
         .gc
         .tables
         .get(table_ref)
+        .ok_or_else(|| crate::runtime_error("table has been collected"))?;
+    if table.security_flags != 0 {
+        crate::table_security::check_table_access(
+            state,
+            table_ref,
+            Some(key),
+            TableAccess::IndexedAssignment,
+        )?;
+    }
+    let mut existing_meta_slot = false;
+    if let Some(mt) = table.metatable() {
+        existing_meta_slot = !table.get(key, &state.gc.string_arena).is_nil();
+        if !existing_meta_slot && let Some(tm) = get_tm_for_table(&state.gc, mt, TMS::NewIndex) {
+            return resolve_settable_tm(state, current, key, value, tm);
+        }
+    }
+    // A metamethod may redirect writes away from a frozen table.
+    if state.gc.tables.is_frozen(table_ref) {
+        return Err(runtime_error_simple("attempt to modify a frozen table"));
+    }
+    if table.is_read_only() {
+        return Err(runtime_error_simple("attempt to modify a read-only table"));
+    }
+    let value = crate::table_security::wrap_table_value(state, table_ref, value);
+    let table = state
+        .gc
+        .tables
+        .get_mut(table_ref)
         .ok_or_else(|| runtime_error_simple("invalid table reference"))?;
-    Ok(table.metatable().is_none())
+    let growth = table.raw_set_with_memory_delta(key, value, &state.gc.string_arena)?;
+    state.gc.gc_state.total_bytes += growth;
+    if !existing_meta_slot && state.gc.gc_state.total_bytes > state.gc.gc_state.alloc_limit {
+        return Err(crate::LuaError::Memory);
+    }
+    state.gc.barrier_back(table_ref);
+    propagate_slot_taint(state, table_ref, key);
+    Ok(SettableStep::Done)
 }
 
 /// Gate a table write on recursive GC Frozen or shallow read-only state.
@@ -807,46 +616,6 @@ fn handle_non_table_settable(
         ));
     };
     resolve_settable_tm(state, current, key, value, tm_val)
-}
-
-fn raw_set_existing_slot(
-    state: &mut LuaState,
-    table_ref: GcRef<Table>,
-    key: Val,
-    value: Val,
-) -> LuaResult<()> {
-    let value = crate::table_security::wrap_table_value(state, table_ref, value);
-    let table = state
-        .gc
-        .tables
-        .get_mut(table_ref)
-        .ok_or_else(|| runtime_error_simple("invalid table reference"))?;
-    table.raw_set(key, value, &state.gc.string_arena)?;
-    state.gc.barrier_back(table_ref);
-    propagate_slot_taint(state, table_ref, key);
-    Ok(())
-}
-
-fn raw_set_new_slot(
-    state: &mut LuaState,
-    table_ref: GcRef<Table>,
-    key: Val,
-    value: Val,
-) -> LuaResult<()> {
-    table_set(state, table_ref, key, value)?;
-    propagate_slot_taint(state, table_ref, key);
-    Ok(())
-}
-
-fn get_table_newindex_tm(state: &LuaState, table_ref: GcRef<Table>) -> LuaResult<Option<Val>> {
-    let table = state
-        .gc
-        .tables
-        .get(table_ref)
-        .ok_or_else(|| runtime_error_simple("invalid table reference"))?;
-    Ok(table
-        .metatable()
-        .and_then(|mt_ref| get_tm_for_table(&state.gc, mt_ref, TMS::NewIndex)))
 }
 
 fn resolve_settable_tm(

@@ -14,6 +14,7 @@
 
 use crate::error::{LuaError, LuaResult, SyntaxError};
 use crate::vm::execute::{libc_strtod, locale_decimal_point};
+use std::borrow::Cow;
 
 use super::token::{Span, Token, lookup_keyword};
 
@@ -27,7 +28,7 @@ type ReaderFn<'a> = Box<dyn FnMut() -> Result<Option<Vec<u8>>, LuaError> + 'a>;
 /// Lexer state for tokenizing Lua source code.
 pub struct Lexer<'a> {
     /// Source bytes (grows when using a reader function).
-    source: Vec<u8>,
+    source: Cow<'a, [u8]>,
     /// Current read position.
     pos: usize,
     /// Current line number (1-based).
@@ -56,25 +57,32 @@ impl<'a> Lexer<'a> {
     /// Source is accepted as `&[u8]` because Lua files may contain arbitrary
     /// byte sequences (e.g. `\0`, `\255` in string literals).
     pub fn new(source: &[u8], name: &str) -> Self {
-        // Skip shebang line (PUC-Rio's luaL_loadfile skips leading `#` line).
-        let (start, start_line) = if source.starts_with(b"#") {
-            let end = source
+        Self::from_source(Cow::Owned(source.to_vec()), name, None)
+    }
+
+    pub(super) fn borrowed(source: &'a [u8], name: &str) -> Self {
+        Self::from_source(Cow::Borrowed(source), name, None)
+    }
+
+    fn from_source(source: Cow<'a, [u8]>, name: &str, reader: Option<ReaderFn<'a>>) -> Self {
+        let shebang = reader.is_none() && source.starts_with(b"#");
+        let pos = if shebang {
+            source
                 .iter()
-                .position(|&b| b == b'\n' || b == b'\r')
-                .map_or(source.len(), |p| p + 1);
-            (end, 2)
+                .position(|&b| matches!(b, b'\n' | b'\r'))
+                .map_or(source.len(), |i| i + 1)
         } else {
-            (0, 1)
+            0
         };
         Self {
-            source: source.to_vec(),
-            pos: start,
-            line: start_line,
+            source,
+            pos,
+            line: if shebang { 2 } else { 1 },
             column: 1,
-            source_name: name.to_string(),
+            source_name: name.to_owned(),
             lookahead: None,
             last_token_text: String::new(),
-            reader: None,
+            reader,
             reader_error: None,
             reader_exhausted: false,
         }
@@ -94,18 +102,7 @@ impl<'a> Lexer<'a> {
         reader: impl FnMut() -> Result<Option<Vec<u8>>, LuaError> + 'a,
         name: &str,
     ) -> Self {
-        Self {
-            source: first_chunk,
-            pos: 0,
-            line: 1,
-            column: 1,
-            source_name: name.to_string(),
-            lookahead: None,
-            last_token_text: String::new(),
-            reader: Some(Box::new(reader)),
-            reader_error: None,
-            reader_exhausted: false,
-        }
+        Self::from_source(Cow::Owned(first_chunk), name, Some(Box::new(reader)))
     }
 
     /// Returns the current line number.
@@ -127,8 +124,6 @@ impl<'a> Lexer<'a> {
         &self.last_token_text
     }
 
-    // -- Buffer management --
-
     /// Attempts to refill the buffer from the reader function.
     ///
     /// Returns `true` if data was added, `false` if the reader returned
@@ -148,7 +143,7 @@ impl<'a> Lexer<'a> {
                     self.reader_exhausted = true;
                     false
                 } else {
-                    self.source.extend_from_slice(&data);
+                    self.source.to_mut().extend_from_slice(&data);
                     true
                 }
             }
@@ -177,8 +172,6 @@ impl<'a> Lexer<'a> {
         }
         true
     }
-
-    // -- Character primitives --
 
     #[inline]
     fn peek(&mut self) -> Option<u8> {
@@ -262,8 +255,6 @@ impl<'a> Lexer<'a> {
             raw_message: None,
         })
     }
-
-    // -- Main scanning --
 
     /// Returns the next token and its source span.
     ///
@@ -359,40 +350,22 @@ impl<'a> Lexer<'a> {
                     return Ok((Token::Char(b'['), span));
                 }
 
-                b'=' => {
+                b'=' | b'<' | b'>' | b'~' => {
                     self.advance();
                     if self.peek() == Some(b'=') {
                         self.advance();
-                        return Ok((Token::Eq, span));
+                        let op = match ch {
+                            b'=' => Token::Eq,
+                            b'<' => Token::Le,
+                            b'>' => Token::Ge,
+                            _ => Token::Ne,
+                        };
+                        return Ok((op, span));
                     }
-                    return Ok((Token::Char(b'='), span));
-                }
-
-                b'<' => {
-                    self.advance();
-                    if self.peek() == Some(b'=') {
-                        self.advance();
-                        return Ok((Token::Le, span));
+                    if ch == b'~' {
+                        return Err(self.syntax_error_near("unexpected symbol", "~"));
                     }
-                    return Ok((Token::Char(b'<'), span));
-                }
-
-                b'>' => {
-                    self.advance();
-                    if self.peek() == Some(b'=') {
-                        self.advance();
-                        return Ok((Token::Ge, span));
-                    }
-                    return Ok((Token::Char(b'>'), span));
-                }
-
-                b'~' => {
-                    self.advance();
-                    if self.peek() == Some(b'=') {
-                        self.advance();
-                        return Ok((Token::Ne, span));
-                    }
-                    return Err(self.syntax_error_near("unexpected symbol", "~"));
+                    return Ok((Token::Char(ch), span));
                 }
 
                 b'.' => {
@@ -432,8 +405,7 @@ impl<'a> Lexer<'a> {
                         return Ok((kw, span));
                     }
                     // Identifiers are ASCII, so from_utf8 cannot fail.
-                    let name = String::from_utf8(name_bytes.to_vec())
-                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                    let name = String::from_utf8_lossy(name_bytes).into_owned();
                     return Ok((Token::Name(name), span));
                 }
 
@@ -476,8 +448,6 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    // -- Names and keywords --
-
     /// Scans the extent of an identifier (alphanumeric + underscore) and
     /// returns `(start, end)` byte positions. Advances the lexer position.
     /// Does NOT allocate a String.
@@ -511,8 +481,6 @@ impl<'a> Lexer<'a> {
         }
         (start, self.pos)
     }
-
-    // -- Numbers --
 
     /// Reads a number token, matching PUC-Rio's `read_numeral`.
     ///
@@ -566,7 +534,16 @@ impl<'a> Lexer<'a> {
 
         let num_bytes = &self.source[start..self.pos];
         let num_str = String::from_utf8_lossy(num_bytes);
-        self.last_token_text = num_str.to_string();
+        self.last_token_text.clear();
+        self.last_token_text.push_str(&num_str);
+
+        // Up to 15 decimal digits fit exactly in a Lua number, independent of locale.
+        if num_bytes.len() <= 15 && num_bytes.iter().all(u8::is_ascii_digit) {
+            let integer = num_bytes
+                .iter()
+                .fold(0u64, |n, &digit| n * 10 + u64::from(digit - b'0'));
+            return Ok(integer as f64);
+        }
 
         // Hex: parse with Rust (strtod doesn't handle 0x on all platforms).
         if is_hex {
@@ -602,8 +579,6 @@ impl<'a> Lexer<'a> {
 
         Err(self.syntax_error_near("malformed number", &num_str))
     }
-
-    // -- Strings --
 
     fn read_short_string(&mut self, delimiter: u8) -> LuaResult<Vec<u8>> {
         self.advance(); // consume opening delimiter
@@ -741,8 +716,6 @@ impl<'a> Lexer<'a> {
         Ok(digit as u8)
     }
 
-    // -- Long strings and comments --
-
     /// Counts the separator level for long strings/comments.
     /// Returns >= 0 for valid `[=*[` (number of `=` signs),
     /// -1 for `[=*` not followed by `[` (invalid delimiter),
@@ -869,7 +842,64 @@ mod tests {
         Ok(lex_all(source)?.into_iter().map(|(t, _)| t).collect())
     }
 
-    // -- Keyword tests --
+    macro_rules! token_cases {
+        ($($name:ident, $source:literal => [$($token:expr),+];)*) => {$(
+            #[test]
+            fn $name() {
+                use Token::*;
+                assert_eq!(lex_tokens($source).unwrap(), [$($token,)+ Eos]);
+            }
+        )*};
+    }
+
+    token_cases! {
+        keywords_case_sensitive, "And AND aNd" => [Name("And".into()), Name("AND".into()), Name("aNd".into())];
+        identifiers, "foo _bar baz123 _" => [Name("foo".into()), Name("_bar".into()), Name("baz123".into()), Name("_".into())];
+        multi_char_operators, ".. ... == >= <= ~=" => [Concat, Dots, Eq, Ge, Le, Ne];
+        integers, "0 42 1000000" => [Number(0.0), Number(42.0), Number(1_000_000.0)];
+        floats, "3.0 .5 5. 0.001" => [Number(3.0), Number(0.5), Number(5.0), Number(0.001)];
+        scientific_notation, "1e10 1.5E-3 2e+4" => [Number(1e10), Number(1.5e-3), Number(2e4)];
+        hex_numbers, "0xFF 0x10 0XAB" => [Number(255.0), Number(16.0), Number(171.0)];
+        simple_strings, r#""hello" 'world'"# => [Str(b"hello".to_vec()), Str(b"world".to_vec())];
+        string_decimal_escape, r#""\65\066\127""# => [Str(b"AB\x7F".to_vec())];
+        string_hex_escape, r#""\x1F""# => [Str(vec![0x1F])];
+        string_unicode_escape, r#""\u2013""# => [Str("–".as_bytes().to_vec())];
+        string_escaped_utf8_punctuation, "\"\\“quoted\\”\"" => [Str("“quoted”".as_bytes().to_vec())];
+        long_string_level_0, "[[hello]]" => [Str(b"hello".to_vec())];
+        long_string_level_1, "[=[hello]=]" => [Str(b"hello".to_vec())];
+        long_string_level_2, "[==[hello]==]" => [Str(b"hello".to_vec())];
+        long_string_skips_first_newline, "[[\nhello]]" => [Str(b"hello".to_vec())];
+        long_string_normalizes_newlines, "[[\r\nhello\r\nworld]]" => [Str(b"hello\nworld".to_vec())];
+        long_string_no_escapes, r"[[hello\n]]" => [Str(b"hello\\n".to_vec())];
+        long_string_nested_brackets, "[=[hello]world]=]" => [Str(b"hello]world".to_vec())];
+        short_comment, "x -- comment\ny" => [Name("x".into()), Name("y".into())];
+        long_comment, "x --[[comment]] y" => [Name("x".into()), Name("y".into())];
+        long_comment_multiline, "x --[[\ncomment\n]] y" => [Name("x".into()), Name("y".into())];
+        long_comment_with_level, "x --[==[comment]==] y" => [Name("x".into()), Name("y".into())];
+        dot_disambiguation, "a.b" => [Name("a".into()), Char(b'.'), Name("b".into())];
+        dot_before_number, ".5" => [Number(0.5)];
+        shebang_line, "#!/usr/bin/lua\nreturn 1" => [Return, Number(1.0)];
+        mixed_expression, "x = 1 + 2.5" => [Name("x".into()), Char(b'='), Number(1.0), Char(b'+'), Number(2.5)];
+        function_call, "print(\"hello\")" => [Name("print".into()), Char(b'('), Str(b"hello".to_vec()), Char(b')')];
+    }
+
+    macro_rules! invalid_sources {
+        ($($name:ident, $source:literal;)*) => {$(
+            #[test]
+            fn $name() {
+                assert!(lex_tokens($source).is_err());
+            }
+        )*};
+    }
+
+    invalid_sources! {
+        tilde_alone_is_error, "~";
+        string_decimal_escape_too_large, r#""\256""#;
+        unfinished_string, "\"hello";
+        bare_newline_in_string, "\"hello\nworld\"";
+        unfinished_long_string, "[[hello";
+        invalid_long_string_delimiter, "[=hello";
+    }
 
     #[test]
     fn all_keywords() {
@@ -904,93 +934,12 @@ mod tests {
     }
 
     #[test]
-    fn keywords_case_sensitive() {
-        let tokens = lex_tokens("And AND aNd").unwrap();
-        assert_eq!(tokens[0], Token::Name("And".into()));
-        assert_eq!(tokens[1], Token::Name("AND".into()));
-        assert_eq!(tokens[2], Token::Name("aNd".into()));
-    }
-
-    // -- Identifier tests --
-
-    #[test]
-    fn identifiers() {
-        let tokens = lex_tokens("foo _bar baz123 _").unwrap();
-        assert_eq!(tokens[0], Token::Name("foo".into()));
-        assert_eq!(tokens[1], Token::Name("_bar".into()));
-        assert_eq!(tokens[2], Token::Name("baz123".into()));
-        assert_eq!(tokens[3], Token::Name("_".into()));
-    }
-
-    // -- Operator tests --
-
-    #[test]
-    fn multi_char_operators() {
-        let tokens = lex_tokens(".. ... == >= <= ~=").unwrap();
-        assert_eq!(tokens[0], Token::Concat);
-        assert_eq!(tokens[1], Token::Dots);
-        assert_eq!(tokens[2], Token::Eq);
-        assert_eq!(tokens[3], Token::Ge);
-        assert_eq!(tokens[4], Token::Le);
-        assert_eq!(tokens[5], Token::Ne);
-    }
-
-    #[test]
     fn single_char_operators() {
         let tokens = lex_tokens("+ - * / % ^ # < > = ( ) { } ; : , [ ]").unwrap();
         let expected_chars: Vec<u8> = b"+-*/%^#<>=(){};:,[]".to_vec();
         for (i, &ch) in expected_chars.iter().enumerate() {
             assert_eq!(tokens[i], Token::Char(ch), "mismatch at index {i}");
         }
-    }
-
-    #[test]
-    fn tilde_alone_is_error() {
-        assert!(lex_tokens("~").is_err());
-    }
-
-    // -- Number tests --
-
-    #[test]
-    fn integers() {
-        let tokens = lex_tokens("0 42 1000000").unwrap();
-        assert_eq!(tokens[0], Token::Number(0.0));
-        assert_eq!(tokens[1], Token::Number(42.0));
-        assert_eq!(tokens[2], Token::Number(1_000_000.0));
-    }
-
-    #[test]
-    fn floats() {
-        let tokens = lex_tokens("3.0 .5 5. 0.001").unwrap();
-        assert_eq!(tokens[0], Token::Number(3.0));
-        assert_eq!(tokens[1], Token::Number(0.5));
-        assert_eq!(tokens[2], Token::Number(5.0));
-        assert_eq!(tokens[3], Token::Number(0.001));
-    }
-
-    #[test]
-    fn scientific_notation() {
-        let tokens = lex_tokens("1e10 1.5E-3 2e+4").unwrap();
-        assert_eq!(tokens[0], Token::Number(1e10));
-        assert_eq!(tokens[1], Token::Number(1.5e-3));
-        assert_eq!(tokens[2], Token::Number(2e4));
-    }
-
-    #[test]
-    fn hex_numbers() {
-        let tokens = lex_tokens("0xFF 0x10 0XAB").unwrap();
-        assert_eq!(tokens[0], Token::Number(255.0));
-        assert_eq!(tokens[1], Token::Number(16.0));
-        assert_eq!(tokens[2], Token::Number(171.0));
-    }
-
-    // -- String tests --
-
-    #[test]
-    fn simple_strings() {
-        let tokens = lex_tokens(r#""hello" 'world'"#).unwrap();
-        assert_eq!(tokens[0], Token::Str(b"hello".to_vec()));
-        assert_eq!(tokens[1], Token::Str(b"world".to_vec()));
     }
 
     #[test]
@@ -1015,21 +964,10 @@ mod tests {
     }
 
     #[test]
-    fn string_decimal_escape() {
-        let tokens = lex_tokens(r#""\65\066\127""#).unwrap();
-        assert_eq!(tokens[0], Token::Str(b"AB\x7F".to_vec()));
-    }
-
-    #[test]
     fn string_decimal_escape_max() {
         let tokens = lex_tokens(r#""\255""#).unwrap();
         // \255 is a valid byte
         assert!(tokens[0] != Token::Eos);
-    }
-
-    #[test]
-    fn string_decimal_escape_too_large() {
-        assert!(lex_tokens(r#""\256""#).is_err());
     }
 
     #[test]
@@ -1038,120 +976,6 @@ mod tests {
         let tokens = lex_tokens(source).unwrap();
         assert_eq!(tokens[0], Token::Str(b"line1\nline2".to_vec()));
     }
-
-    #[test]
-    fn string_hex_escape() {
-        let tokens = lex_tokens(r#""\x1F""#).unwrap();
-        assert_eq!(tokens[0], Token::Str(vec![0x1F]));
-    }
-
-    #[test]
-    fn string_unicode_escape() {
-        let tokens = lex_tokens(r#""\u2013""#).unwrap();
-        assert_eq!(tokens[0], Token::Str("–".as_bytes().to_vec()));
-    }
-
-    #[test]
-    fn string_escaped_utf8_punctuation() {
-        let tokens = lex_tokens("\"\\“quoted\\”\"").unwrap();
-        assert_eq!(tokens[0], Token::Str("“quoted”".as_bytes().to_vec()));
-    }
-
-    #[test]
-    fn unfinished_string() {
-        assert!(lex_tokens("\"hello").is_err());
-    }
-
-    #[test]
-    fn bare_newline_in_string() {
-        assert!(lex_tokens("\"hello\nworld\"").is_err());
-    }
-
-    // -- Long string tests --
-
-    #[test]
-    fn long_string_level_0() {
-        let tokens = lex_tokens("[[hello]]").unwrap();
-        assert_eq!(tokens[0], Token::Str(b"hello".to_vec()));
-    }
-
-    #[test]
-    fn long_string_level_1() {
-        let tokens = lex_tokens("[=[hello]=]").unwrap();
-        assert_eq!(tokens[0], Token::Str(b"hello".to_vec()));
-    }
-
-    #[test]
-    fn long_string_level_2() {
-        let tokens = lex_tokens("[==[hello]==]").unwrap();
-        assert_eq!(tokens[0], Token::Str(b"hello".to_vec()));
-    }
-
-    #[test]
-    fn long_string_skips_first_newline() {
-        let tokens = lex_tokens("[[\nhello]]").unwrap();
-        assert_eq!(tokens[0], Token::Str(b"hello".to_vec()));
-    }
-
-    #[test]
-    fn long_string_normalizes_newlines() {
-        let tokens = lex_tokens("[[\r\nhello\r\nworld]]").unwrap();
-        assert_eq!(tokens[0], Token::Str(b"hello\nworld".to_vec()));
-    }
-
-    #[test]
-    fn long_string_no_escapes() {
-        let tokens = lex_tokens(r"[[hello\n]]").unwrap();
-        assert_eq!(tokens[0], Token::Str(b"hello\\n".to_vec()));
-    }
-
-    #[test]
-    fn long_string_nested_brackets() {
-        let tokens = lex_tokens("[=[hello]world]=]").unwrap();
-        assert_eq!(tokens[0], Token::Str(b"hello]world".to_vec()));
-    }
-
-    #[test]
-    fn unfinished_long_string() {
-        assert!(lex_tokens("[[hello").is_err());
-    }
-
-    #[test]
-    fn invalid_long_string_delimiter() {
-        assert!(lex_tokens("[=hello").is_err());
-    }
-
-    // -- Comment tests --
-
-    #[test]
-    fn short_comment() {
-        let tokens = lex_tokens("x -- comment\ny").unwrap();
-        assert_eq!(tokens[0], Token::Name("x".into()));
-        assert_eq!(tokens[1], Token::Name("y".into()));
-    }
-
-    #[test]
-    fn long_comment() {
-        let tokens = lex_tokens("x --[[comment]] y").unwrap();
-        assert_eq!(tokens[0], Token::Name("x".into()));
-        assert_eq!(tokens[1], Token::Name("y".into()));
-    }
-
-    #[test]
-    fn long_comment_multiline() {
-        let tokens = lex_tokens("x --[[\ncomment\n]] y").unwrap();
-        assert_eq!(tokens[0], Token::Name("x".into()));
-        assert_eq!(tokens[1], Token::Name("y".into()));
-    }
-
-    #[test]
-    fn long_comment_with_level() {
-        let tokens = lex_tokens("x --[==[comment]==] y").unwrap();
-        assert_eq!(tokens[0], Token::Name("x".into()));
-        assert_eq!(tokens[1], Token::Name("y".into()));
-    }
-
-    // -- Line tracking tests --
 
     #[test]
     fn line_tracking() {
@@ -1175,8 +999,6 @@ mod tests {
         assert_eq!(tokens[1].1.line, 2);
     }
 
-    // -- Lookahead test --
-
     #[test]
     fn lookahead_does_not_consume() {
         let mut lexer = Lexer::new(b"x y", "test");
@@ -1187,8 +1009,6 @@ mod tests {
         let (tok2, _) = lexer.next().unwrap();
         assert_eq!(tok2, Token::Name("y".into()));
     }
-
-    // -- EOF tests --
 
     #[test]
     fn empty_source() {
@@ -1202,61 +1022,11 @@ mod tests {
         assert_eq!(tokens, vec![Token::Eos]);
     }
 
-    // -- Dot disambiguation --
-
-    #[test]
-    fn dot_disambiguation() {
-        // Single dot
-        let tokens = lex_tokens("a.b").unwrap();
-        assert_eq!(tokens[0], Token::Name("a".into()));
-        assert_eq!(tokens[1], Token::Char(b'.'));
-        assert_eq!(tokens[2], Token::Name("b".into()));
-    }
-
-    #[test]
-    fn dot_before_number() {
-        // .5 is a number, not dot + 5
-        let tokens = lex_tokens(".5").unwrap();
-        assert_eq!(tokens[0], Token::Number(0.5));
-    }
-
-    // -- Shebang --
-
-    #[test]
-    fn shebang_line() {
-        // Lua 5.1 skips the first line if it starts with '#'.
-        // The lexer skips from '#' to end of line, then resumes on the next line.
-        let tokens = lex_tokens("#!/usr/bin/lua\nreturn 1").unwrap();
-        assert_eq!(tokens[0], Token::Return);
-        assert_eq!(tokens[1], Token::Number(1.0));
-    }
-
     #[test]
     fn shebang_line_only() {
         // A file containing only a shebang line produces just EOS.
         let tokens = lex_tokens("#!/usr/bin/env lua").unwrap();
         assert!(tokens.is_empty() || tokens[0] == Token::Eos);
-    }
-
-    // -- Mixed tokens --
-
-    #[test]
-    fn mixed_expression() {
-        let tokens = lex_tokens("x = 1 + 2.5").unwrap();
-        assert_eq!(tokens[0], Token::Name("x".into()));
-        assert_eq!(tokens[1], Token::Char(b'='));
-        assert_eq!(tokens[2], Token::Number(1.0));
-        assert_eq!(tokens[3], Token::Char(b'+'));
-        assert_eq!(tokens[4], Token::Number(2.5));
-    }
-
-    #[test]
-    fn function_call() {
-        let tokens = lex_tokens("print(\"hello\")").unwrap();
-        assert_eq!(tokens[0], Token::Name("print".into()));
-        assert_eq!(tokens[1], Token::Char(b'('));
-        assert_eq!(tokens[2], Token::Str(b"hello".to_vec()));
-        assert_eq!(tokens[3], Token::Char(b')'));
     }
 
     #[test]
@@ -1268,8 +1038,6 @@ mod tests {
             );
         }
     }
-
-    // -- Reader-based lexer tests --
 
     #[test]
     fn reader_basic() {

@@ -1,7 +1,8 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/message_frame.rs, GPL-3.0-only).
 //! MessageFrame / ScrollingMessageFrame state data structures.
 
-use std::collections::{HashMap, VecDeque};
+use crate::fx_hash::FxHashMap;
+use std::collections::VecDeque;
 
 /// A single message in a MessageFrame.
 #[derive(Clone)]
@@ -52,7 +53,7 @@ pub struct MessageFrameData {
     pub text_copyable: bool,
     pub display_dirty: bool,
     pub override_fade_timestamp: f64,
-    pub message_font_strings: HashMap<i64, u64>,
+    pub message_font_strings: FxHashMap<i64, u64>,
 }
 
 impl MessageFrameData {
@@ -105,7 +106,7 @@ impl Default for MessageFrameData {
             text_copyable: false,
             display_dirty: false,
             override_fade_timestamp: 0.0,
-            message_font_strings: HashMap::new(),
+            message_font_strings: FxHashMap::default(),
         }
     }
 }

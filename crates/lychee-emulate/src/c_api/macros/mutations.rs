@@ -31,9 +31,7 @@ pub(crate) fn resolve_macro_slot(
 /// with empty entries until the slot exists.
 pub(crate) fn edit_macro(state: &mut LuaState) -> LuaResult<u32> {
     let macros = borrow_state(state)?.gameplay.macros.clone();
-    let Some(slot) = resolve_macro_slot(state, 1, &macros) else {
-        return Ok(0);
-    };
+    let slot = some_or_return!(resolve_macro_slot(state, 1, &macros), Ok(0));
     let new_name = stack_string(state, 2);
     let new_icon = match stack_val(state, 3) {
         Val::Nil => None,
@@ -42,8 +40,7 @@ pub(crate) fn edit_macro(state: &mut LuaState) -> LuaResult<u32> {
     let new_body = stack_string(state, 4);
     update_macro_record(state, slot, new_name, new_icon, new_body)?;
     notify_macro_action_slots(state, (slot + 1) as u32)?;
-    state.push(Val::Num((slot + 1) as f64));
-    Ok(1)
+    lua_values!(state, Val::Num((slot + 1) as f64))
 }
 
 fn update_macro_record(
@@ -105,8 +102,7 @@ pub(crate) fn get_macro_index_by_name(state: &mut LuaState) -> LuaResult<u32> {
             .position(|entry| !entry.name.is_empty() && entry.name == name)
             .map_or(0, |slot| slot + 1)
     };
-    state.push(Val::Num(index as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(index as f64))
 }
 
 // INFERRED R88h121: the original icon picker supplies a file data ID or path.
@@ -144,17 +140,16 @@ pub(crate) fn create_macro(state: &mut LuaState) -> LuaResult<u32> {
         sim.gameplay.macros[slot] = MacroInfo { name, icon, body };
         slot + 1
     };
-    state.push(Val::Num(id as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(id as f64))
 }
 
 /// Compact the affected tab and preserve references to surviving macros.
 pub(crate) fn delete_macro(state: &mut LuaState) -> LuaResult<u32> {
     let macros = borrow_state(state)?.gameplay.macros.clone();
-    let Some(slot) = resolve_macro_slot(state, 1, &macros).filter(|&slot| slot < macros.len())
-    else {
-        return Ok(0);
-    };
+    let slot = some_or_return!(
+        resolve_macro_slot(state, 1, &macros).filter(|&slot| slot < macros.len()),
+        Ok(0)
+    );
     let mut sim = borrow_state_mut(state)?;
     if !is_occupied(&sim.gameplay.macros[slot]) {
         return Ok(0);

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use crate::bridge::FromStack;
-use crate::lua_api::methods::{borrow_state, borrow_state_mut, create_string};
+use crate::lua_api::methods::{borrow_state, create_string};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 
@@ -165,7 +165,10 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         ("GetCombatSessionSourceFromID", source_from_id),
         ("GetCombatSessionSourceFromType", source_from_type),
         ("GetSessionDurationSeconds", duration_seconds),
-        ("ResetAllCombatSessions", reset_sessions),
+        (
+            "ResetAllCombatSessions",
+            sim_set!(|h| h.gameplay.damage_meter.clear_sessions()),
+        ),
     ];
     super::register_namespace(state, "C_DamageMeter", functions)
 }
@@ -199,8 +202,7 @@ fn current_session_id(state: &mut LuaState) -> LuaResult<u32> {
         .gameplay
         .damage_meter
         .bound_session_id(CURRENT_SESSION_TYPE);
-    state.push(id.map_or(Val::Nil, |id| Val::Num(id as f64)));
-    Ok(1)
+    lua_values!(state, id.map_or(Val::Nil, |id| Val::Num(id as f64)))
 }
 
 fn duration_seconds(state: &mut LuaState) -> LuaResult<u32> {
@@ -215,8 +217,7 @@ fn duration_seconds(state: &mut LuaState) -> LuaResult<u32> {
             .find(|entry| Some(entry.session_id) == id)
             .and_then(|entry| entry.duration_seconds)
     };
-    state.push(duration.map_or(Val::Nil, Val::Num));
-    Ok(1)
+    lua_values!(state, duration.map_or(Val::Nil, Val::Num))
 }
 
 /// No automatic documentation annotation enforcement exists in registration or
@@ -293,12 +294,4 @@ fn push_source(
         .cloned();
     snapshot::push_source_details(state, &input.unwrap_or_default());
     Ok(1)
-}
-
-fn reset_sessions(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?
-        .gameplay
-        .damage_meter
-        .clear_sessions();
-    Ok(0)
 }

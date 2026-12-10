@@ -31,15 +31,13 @@ fn read_submode(state: &mut LuaState) -> LuaResult<i32> {
 
 fn precision_submode(state: &mut LuaState) -> LuaResult<u32> {
     let active = sim(state)?.gameplay.housing.precision.active;
-    state.push(active.map_or(Val::Nil, |id| Val::Num(f64::from(id))));
-    Ok(1)
+    lua_values!(state, active.map_or(Val::Nil, |id| Val::Num(f64::from(id))))
 }
 
 fn precision_restriction(state: &mut LuaState) -> LuaResult<u32> {
     let submode = read_submode(state)?;
     let value = sim(state)?.gameplay.housing.precision.restriction(submode);
-    state.push(Val::Num(f64::from(value)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(value)))
 }
 
 fn set_precision_submode(state: &mut LuaState) -> LuaResult<u32> {
@@ -61,16 +59,10 @@ fn set_precision_submode(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(0)
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_HousingExpertMode",
-        &[
-            ("GetPrecisionSubmode", precision_submode),
-            ("GetPrecisionSubmodeRestriction", precision_restriction),
-            ("SetPrecisionSubmode", set_precision_submode),
-        ],
-    )
+c_ns_fns! { install, "C_HousingExpertMode";
+    "GetPrecisionSubmode" => precision_submode,
+    "GetPrecisionSubmodeRestriction" => precision_restriction,
+    "SetPrecisionSubmode" => set_precision_submode,
 }
 
 pub(crate) fn authenticate_arguments(state: &LuaState) -> LuaResult<Vec<Val>> {

@@ -1,6 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_islands_queue.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
-use crate::lua_api::methods::{create_table, create_table_with_fields};
+use crate::lua_api::methods::create_table_with_fields;
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -37,9 +37,9 @@ impl Default for IslandsQueueState {
 
 fn read_difficulties(state: &mut LuaState) -> LuaResult<u32> {
     let rows = sim(state)?.gameplay.islands_queue.difficulties.clone();
-    let list = create_table(state);
-    for (index, row) in rows.iter().enumerate() {
-        let info = create_table_with_fields(
+    lua_values!(
+        state,
+        lua_array!(state, row in rows.iter() => create_table_with_fields(
             state,
             &[
                 ("difficultyId", Val::Num(f64::from(row.difficulty_id))),
@@ -48,33 +48,13 @@ fn read_difficulties(state: &mut LuaState) -> LuaResult<u32> {
                     Val::Num(f64::from(row.preview_reward_quest_id)),
                 ),
             ],
-        );
-        super::set_table_array(state, list, index as i64 + 1, info);
-    }
-    state.push(list);
-    Ok(1)
-}
-
-fn read_max_group_size(state: &mut LuaState) -> LuaResult<u32> {
-    let value = sim(state)?.gameplay.islands_queue.max_group_size;
-    state.push(Val::Num(f64::from(value)));
-    Ok(1)
+        )),
+    )
 }
 
 fn read_weekly_quest(state: &mut LuaState) -> LuaResult<u32> {
     let id = sim(state)?.gameplay.islands_queue.weekly_quest_id;
-    state.push(id.map_or(Val::Nil, |id| Val::Num(f64::from(id))));
-    Ok(1)
-}
-
-fn request_reward(state: &mut LuaState) -> LuaResult<u32> {
-    let id = u32::from_stack(state, 1)?;
-    sim_mut(state)?
-        .gameplay
-        .islands_queue
-        .requested_rewards
-        .push(id);
-    Ok(0)
+    lua_values!(state, id.map_or(Val::Nil, |id| Val::Num(f64::from(id))))
 }
 
 // INFERRED (IslandsQueueUIDocumentation.lua:42): retain only supplied difficulty requests.
@@ -92,29 +72,20 @@ fn queue_for_island(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-fn close_screen(state: &mut LuaState) -> LuaResult<u32> {
-    super::player_interaction_manager::close(state, 43)?;
-    Ok(0)
-}
-
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_IslandsQueue",
-        &[
-            ("GetIslandDifficultyInfo", read_difficulties),
-            ("GetIslandsMaxGroupSize", read_max_group_size),
-            ("GetIslandsWeeklyQuestID", read_weekly_quest),
-            ("RequestPreloadRewardData", request_reward),
-            ("CloseIslandsQueueScreen", close_screen),
-        ],
-    )?;
+    c_ns!(state, "C_IslandsQueue", {
+        "GetIslandDifficultyInfo" => read_difficulties,
+        "GetIslandsMaxGroupSize" => sim_get!(|h| f64::from(h.gameplay.islands_queue.max_group_size)),
+        "GetIslandsWeeklyQuestID" => read_weekly_quest,
+        "RequestPreloadRewardData" => sim_set!(|h, id: u32| {
+            h.gameplay.islands_queue.requested_rewards.push(id)
+        }),
+        "CloseIslandsQueueScreen" => lua_action!(|state| {
+            super::player_interaction_manager::close(state, 43)?
+        }),
+    })?;
     if sim(state)?.profile.source_family == crate::SourceFamily::Mainline {
-        super::register_namespace(
-            state,
-            "C_IslandsQueue",
-            &[("QueueForIsland", queue_for_island)],
-        )?;
+        c_ns!(state, "C_IslandsQueue", { "QueueForIsland" => queue_for_island })?;
     }
     Ok(())
 }

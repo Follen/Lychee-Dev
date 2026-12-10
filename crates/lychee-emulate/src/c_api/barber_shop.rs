@@ -1,9 +1,7 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_barber_shop.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
 use crate::lua_api::frame::event;
-use crate::lua_api::methods::{
-    create_string, create_table, create_table_with_fields, table_set_num,
-};
+use crate::lua_api::methods::{create_string, create_table_with_fields};
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -60,24 +58,15 @@ pub struct BarberShopOption {
 fn has_customization_feature(state: &mut LuaState) -> LuaResult<u32> {
     let mask = i32::from_stack(state, 1)?;
     let flags = sim(state)?.gameplay.barber_shop.feature_flags;
-    state.push(Val::Bool((flags & mask) != 0));
-    Ok(1)
+    lua_values!(state, Val::Bool((flags & mask) != 0))
 }
 
 fn get_current_character_data(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(data) = sim(state)?.gameplay.barber_shop.current_character.clone() else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-    let table = build_character_data_table(state, &data);
-    state.push(table);
-    Ok(1)
-}
-
-fn is_viewing_altered_form(state: &mut LuaState) -> LuaResult<u32> {
-    let viewing = sim(state)?.gameplay.barber_shop.viewing_altered_form;
-    state.push(Val::Bool(viewing));
-    Ok(1)
+    let data = some_or_return!(
+        sim(state)?.gameplay.barber_shop.current_character.clone(),
+        lua_values!(state, Val::Nil)
+    );
+    lua_values!(state, build_character_data_table(state, &data))
 }
 
 fn has_altered_form(state: &mut LuaState) -> LuaResult<u32> {
@@ -87,19 +76,7 @@ fn has_altered_form(state: &mut LuaState) -> LuaResult<u32> {
         .current_character
         .as_ref()
         .is_some_and(|character| character.alternate_form_race.is_some());
-    state.push(Val::Bool(has_altered_form));
-    Ok(1)
-}
-
-fn get_viewing_chr_model(state: &mut LuaState) -> LuaResult<u32> {
-    let chr_model = sim(state)?.gameplay.barber_shop.viewing_chr_model;
-    state.push(optional_id_val(chr_model));
-    Ok(1)
-}
-
-fn cancel(state: &mut LuaState) -> LuaResult<u32> {
-    event(state, "BARBER_SHOP_RESULT", &[Val::Bool(false)])?;
-    Ok(0)
+    lua_values!(state, Val::Bool(has_altered_form))
 }
 
 fn reset_customization_choices(state: &mut LuaState) -> LuaResult<u32> {
@@ -127,36 +104,22 @@ fn apply_customization_choices(state: &mut LuaState) -> LuaResult<u32> {
     }
     event(state, "BARBER_SHOP_RESULT", &[Val::Bool(true)])?;
     event(state, "BARBER_SHOP_APPEARANCE_APPLIED", &[])?;
-    state.push(Val::Bool(true));
-    Ok(1)
-}
-
-fn has_any_changes(state: &mut LuaState) -> LuaResult<u32> {
-    let has_changes = sim(state)?.gameplay.barber_shop.has_changes;
-    state.push(Val::Bool(has_changes));
-    Ok(1)
+    lua_values!(state, Val::Bool(true))
 }
 
 fn get_available_customizations(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(categories) = sim(state)?
-        .gameplay
-        .barber_shop
-        .available_customizations
-        .clone()
-    else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-    let table_val = create_table(state);
-    let Val::Table(table_ref) = table_val else {
-        unreachable!("create_table must return a table");
-    };
-    for (index, category) in categories.iter().enumerate() {
-        let entry = build_category_table(state, category);
-        table_set_num(state, table_ref, (index + 1) as f64, entry);
-    }
-    state.push(table_val);
-    Ok(1)
+    let categories = some_or_return!(
+        sim(state)?
+            .gameplay
+            .barber_shop
+            .available_customizations
+            .clone(),
+        lua_values!(state, Val::Nil)
+    );
+    lua_values!(
+        state,
+        lua_array!(state, category in categories.iter() => build_category_table(state, category)),
+    )
 }
 
 fn set_customization_choice(state: &mut LuaState) -> LuaResult<u32> {
@@ -196,58 +159,6 @@ fn preview_customization_choice(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-fn mark_customization_choice_as_seen(state: &mut LuaState) -> LuaResult<u32> {
-    let choice_id = i32::from_stack(state, 1)?;
-    sim_mut(state)?
-        .gameplay
-        .barber_shop
-        .seen_choices
-        .insert(choice_id);
-    Ok(0)
-}
-
-fn mark_customization_option_as_seen(state: &mut LuaState) -> LuaResult<u32> {
-    let option_id = i32::from_stack(state, 1)?;
-    sim_mut(state)?
-        .gameplay
-        .barber_shop
-        .seen_options
-        .insert(option_id);
-    Ok(0)
-}
-
-fn save_seen_choices(_state: &mut LuaState) -> LuaResult<u32> {
-    Ok(0)
-}
-
-fn get_current_camera_zoom(state: &mut LuaState) -> LuaResult<u32> {
-    let zoom = sim(state)?.gameplay.barber_shop.camera_zoom;
-    state.push(Val::Num(zoom as f64));
-    Ok(1)
-}
-
-fn set_camera_zoom_level(state: &mut LuaState) -> LuaResult<u32> {
-    let zoom = f32::from_stack(state, 1)?;
-    sim_mut(state)?.gameplay.barber_shop.camera_zoom = zoom;
-    Ok(0)
-}
-
-fn zoom_camera(state: &mut LuaState) -> LuaResult<u32> {
-    let delta = f32::from_stack(state, 1)?;
-    sim_mut(state)?.gameplay.barber_shop.camera_zoom += delta;
-    Ok(0)
-}
-
-fn rotate_camera(state: &mut LuaState) -> LuaResult<u32> {
-    event(state, "BARBER_SHOP_CAMERA_VALUES_UPDATED", &[])?;
-    Ok(0)
-}
-
-fn reset_camera_rotation(state: &mut LuaState) -> LuaResult<u32> {
-    event(state, "BARBER_SHOP_CAMERA_VALUES_UPDATED", &[])?;
-    Ok(0)
-}
-
 fn set_viewing_altered_form(state: &mut LuaState) -> LuaResult<u32> {
     let viewing = bool::from_stack(state, 1)?;
     sim_mut(state)?.gameplay.barber_shop.viewing_altered_form = viewing;
@@ -266,23 +177,6 @@ fn set_viewing_chr_model(state: &mut LuaState) -> LuaResult<u32> {
     let chr_model_id = optional_int_from_stack(state, 1);
     sim_mut(state)?.gameplay.barber_shop.viewing_chr_model = chr_model_id;
     event(state, "BARBER_SHOP_CAMERA_VALUES_UPDATED", &[])?;
-    Ok(0)
-}
-
-fn set_model_dress_state(state: &mut LuaState) -> LuaResult<u32> {
-    let dressed = bool::from_stack(state, 1)?;
-    sim_mut(state)?.gameplay.barber_shop.model_dressed = dressed;
-    Ok(0)
-}
-
-fn set_camera_distance_offset(state: &mut LuaState) -> LuaResult<u32> {
-    let offset = f32::from_stack(state, 1)?;
-    sim_mut(state)?.gameplay.barber_shop.camera_distance_offset = offset;
-    Ok(0)
-}
-
-fn randomize_customization_choices(state: &mut LuaState) -> LuaResult<u32> {
-    event(state, "BARBER_SHOP_FORCE_CUSTOMIZATIONS_UPDATE", &[])?;
     Ok(0)
 }
 
@@ -340,15 +234,7 @@ fn build_category_table(state: &mut LuaState, category: &BarberShopCategory) -> 
 }
 
 fn build_options_table(state: &mut LuaState, options: &[BarberShopOption]) -> Val {
-    let table_val = create_table(state);
-    let Val::Table(table_ref) = table_val else {
-        unreachable!("create_table must return a table");
-    };
-    for (index, option) in options.iter().enumerate() {
-        let entry = build_option_table(state, option);
-        table_set_num(state, table_ref, (index + 1) as f64, entry);
-    }
-    table_val
+    lua_array!(state, option in options.iter() => build_option_table(state, option))
 }
 
 fn build_option_table(state: &mut LuaState, option: &BarberShopOption) -> Val {
@@ -373,48 +259,41 @@ fn optional_id_val(value: Option<i32>) -> Val {
         None => Val::Nil,
     }
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_BarberShop",
-        &[
-            ("HasCustomizationFeature", has_customization_feature),
-            ("GetCurrentCharacterData", get_current_character_data),
-            ("IsViewingAlteredForm", is_viewing_altered_form),
-            ("HasAlteredForm", has_altered_form),
-            ("GetViewingChrModel", get_viewing_chr_model),
-            ("Cancel", cancel),
-            ("ResetCustomizationChoices", reset_customization_choices),
-            ("ApplyCustomizationChoices", apply_customization_choices),
-            ("HasAnyChanges", has_any_changes),
-            ("GetAvailableCustomizations", get_available_customizations),
-            ("SetCustomizationChoice", set_customization_choice),
-            ("ClearPreviewChoices", clear_preview_choices),
-            ("PreviewCustomizationChoice", preview_customization_choice),
-            (
-                "MarkCustomizationChoiceAsSeen",
-                mark_customization_choice_as_seen,
-            ),
-            (
-                "MarkCustomizationOptionAsSeen",
-                mark_customization_option_as_seen,
-            ),
-            ("SaveSeenChoices", save_seen_choices),
-            ("GetCurrentCameraZoom", get_current_camera_zoom),
-            ("SetCameraZoomLevel", set_camera_zoom_level),
-            ("ZoomCamera", zoom_camera),
-            ("RotateCamera", rotate_camera),
-            ("ResetCameraRotation", reset_camera_rotation),
-            ("SetViewingAlteredForm", set_viewing_altered_form),
-            ("SetViewingShapeshiftForm", set_viewing_shapeshift_form),
-            ("SetViewingChrModel", set_viewing_chr_model),
-            ("SetModelDressState", set_model_dress_state),
-            ("SetCameraDistanceOffset", set_camera_distance_offset),
-            (
-                "RandomizeCustomizationChoices",
-                randomize_customization_choices,
-            ),
-            ("SetSelectedSex", set_selected_sex),
-        ],
-    )
+c_ns_fns! { install, "C_BarberShop";
+    "HasCustomizationFeature" => has_customization_feature,
+    "GetCurrentCharacterData" => get_current_character_data,
+    "IsViewingAlteredForm" => sim_get!(|h| h.gameplay.barber_shop.viewing_altered_form),
+    "HasAlteredForm" => has_altered_form,
+    "GetViewingChrModel" => sim_get!(|h| optional_id_val(h.gameplay.barber_shop.viewing_chr_model)),
+    "Cancel" => lua_action!(|state| event(state, "BARBER_SHOP_RESULT", &[Val::Bool(false)])?),
+    "ResetCustomizationChoices" => reset_customization_choices,
+    "ApplyCustomizationChoices" => apply_customization_choices,
+    "HasAnyChanges" => sim_get!(|h| h.gameplay.barber_shop.has_changes),
+    "GetAvailableCustomizations" => get_available_customizations,
+    "SetCustomizationChoice" => set_customization_choice,
+    "ClearPreviewChoices" => clear_preview_choices,
+    "PreviewCustomizationChoice" => preview_customization_choice,
+    "MarkCustomizationChoiceAsSeen" => sim_set!(|h, choice_id: i32| {
+        h.gameplay.barber_shop.seen_choices.insert(choice_id)
+    }),
+    "MarkCustomizationOptionAsSeen" => sim_set!(|h, option_id: i32| {
+        h.gameplay.barber_shop.seen_options.insert(option_id)
+    }),
+    "SaveSeenChoices" => sim_noop!(),
+    "GetCurrentCameraZoom" => sim_get!(|h| h.gameplay.barber_shop.camera_zoom as f64),
+    "SetCameraZoomLevel" => sim_set!(|h, zoom: f32| h.gameplay.barber_shop.camera_zoom = zoom),
+    "ZoomCamera" => sim_set!(|h, delta: f32| h.gameplay.barber_shop.camera_zoom += delta),
+    "RotateCamera" => lua_action!(|state| event(state, "BARBER_SHOP_CAMERA_VALUES_UPDATED", &[])?),
+    "ResetCameraRotation" => lua_action!(|state| event(state, "BARBER_SHOP_CAMERA_VALUES_UPDATED", &[])?),
+    "SetViewingAlteredForm" => set_viewing_altered_form,
+    "SetViewingShapeshiftForm" => set_viewing_shapeshift_form,
+    "SetViewingChrModel" => set_viewing_chr_model,
+    "SetModelDressState" => sim_set!(|h, dressed: bool| h.gameplay.barber_shop.model_dressed = dressed),
+    "SetCameraDistanceOffset" => sim_set!(|h, offset: f32| {
+        h.gameplay.barber_shop.camera_distance_offset = offset
+    }),
+    "RandomizeCustomizationChoices" => lua_action!(|state| {
+        event(state, "BARBER_SHOP_FORCE_CUSTOMIZATIONS_UPDATE", &[])?
+    }),
+    "SetSelectedSex" => set_selected_sex,
 }

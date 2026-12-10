@@ -295,11 +295,7 @@ mod tests {
 
     #[test]
     fn runtime_error_display() {
-        let err = LuaError::Runtime(RuntimeError {
-            message: "attempt to perform arithmetic on a string value".into(),
-            level: 0,
-            traceback: vec![],
-        });
+        let err = crate::runtime_error("attempt to perform arithmetic on a string value");
         assert_eq!(
             err.to_string(),
             "attempt to perform arithmetic on a string value"

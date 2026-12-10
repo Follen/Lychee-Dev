@@ -38,14 +38,11 @@ fn show_callout(state: &mut LuaState) -> LuaResult<u32> {
         .active
         .insert(callout_id, info);
     event(state, "SHOW_ARROW_CALLOUT", &[payload])?;
-    state.push(Val::Bool(true));
-    Ok(1)
+    lua_values!(state, Val::Bool(true))
 }
 
 fn hide_callout(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(callout_id) = read_callout_id(state, 1) else {
-        return Ok(0);
-    };
+    let callout_id = some_or_return!(read_callout_id(state, 1), Ok(0));
     let was_active = sim_mut(state)?
         .gameplay
         .arrow_callouts
@@ -59,9 +56,7 @@ fn hide_callout(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn acknowledge_callout(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(callout_id) = read_callout_id(state, 1) else {
-        return Ok(0);
-    };
+    let callout_id = some_or_return!(read_callout_id(state, 1), Ok(0));
     sync_acknowledged_from_cvar(state)?;
     let cvar_value = {
         let mut sim = sim_mut(state)?;
@@ -90,8 +85,7 @@ fn is_callout_active(state: &mut LuaState) -> LuaResult<u32> {
             .contains_key(&id),
         None => false,
     };
-    state.push(Val::Bool(active));
-    Ok(1)
+    lua_values!(state, Val::Bool(active))
 }
 
 fn is_callout_acknowledged(state: &mut LuaState) -> LuaResult<u32> {
@@ -106,8 +100,7 @@ fn is_callout_acknowledged(state: &mut LuaState) -> LuaResult<u32> {
         }
         None => false,
     };
-    state.push(Val::Bool(acknowledged));
-    Ok(1)
+    lua_values!(state, Val::Bool(acknowledged))
 }
 
 fn sync_acknowledged_from_cvar(state: &mut LuaState) -> LuaResult<()> {
@@ -184,18 +177,12 @@ fn read_float_field(state: &mut LuaState, table: Val, key: &str) -> f32 {
         _ => 0.0,
     }
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_ArrowCalloutManager",
-        &[
-            ("ShowCallout", show_callout),
-            ("HideCallout", hide_callout),
-            ("AcknowledgeCallout", acknowledge_callout),
-            ("IsCalloutActive", is_callout_active),
-            ("IsCalloutAcknowledged", is_callout_acknowledged),
-        ],
-    )
+c_ns_fns! { install, "C_ArrowCalloutManager";
+    "ShowCallout" => show_callout,
+    "HideCallout" => hide_callout,
+    "AcknowledgeCallout" => acknowledge_callout,
+    "IsCalloutActive" => is_callout_active,
+    "IsCalloutAcknowledged" => is_callout_acknowledged,
 }
 
 impl ArrowCalloutState {

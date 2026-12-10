@@ -6,19 +6,15 @@ pub struct LoadoutPet {
     pub id: String,
     pub abilities: [u32; 3],
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        state,
-        "C_PetJournal",
-        &[
-            ("SetPetLoadOutInfo", set_loadout),
-            ("GetPetLoadOutInfo", get_loadout),
-            ("SetAbility", set_ability),
-            ("GetPetTeamAverageLevel", team_average_level),
-            ("PetIsSlotted", is_slotted),
-            ("ReleasePetByID", release_pet),
-        ],
-    )
+c_ns_fns! { install, "C_PetJournal";
+    "SetPetLoadOutInfo" => set_loadout,
+    "GetPetLoadOutInfo" => get_loadout,
+    "SetAbility" => set_ability,
+    "GetPetTeamAverageLevel" => team_average_level,
+    "PetIsSlotted" => sim_get!(|h, id: String| {
+        h.gameplay.pets.loadout.iter().flatten().any(|p| p.id == id)
+    }),
+    "ReleasePetByID" => release_pet,
 }
 fn loadout_slot(state: &LuaState) -> LuaResult<Option<usize>> {
     let slot = u32::from_stack(state, 1)? as usize;
@@ -26,13 +22,12 @@ fn loadout_slot(state: &LuaState) -> LuaResult<Option<usize>> {
 }
 
 fn set_loadout(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(slot) = loadout_slot(state)? else {
-        return Ok(0);
-    };
+    let slot = some_or_return!(loadout_slot(state)?, Ok(0));
     let id = String::from_stack(state, 2)?;
-    let Some(pet) = super::find_pet_by_pet_id(state, &id).filter(|p| p.is_collected) else {
-        return Ok(0);
-    };
+    let pet = some_or_return!(
+        super::find_pet_by_pet_id(state, &id).filter(|p| p.is_collected),
+        Ok(0)
+    );
     if pet.quality <= 0 {
         return Ok(0);
     }
@@ -61,12 +56,8 @@ fn set_loadout(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn set_ability(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(slot) = loadout_slot(state)? else {
-        return Ok(0);
-    };
-    let Some(index) = (u32::from_stack(state, 2)? as usize).checked_sub(1) else {
-        return Ok(0);
-    };
+    let slot = some_or_return!(loadout_slot(state)?, Ok(0));
+    let index = some_or_return!((u32::from_stack(state, 2)? as usize).checked_sub(1), Ok(0));
     let ability = u32::from_stack(state, 3)?;
     if set_unlocked_ability(&mut *borrow_state_mut(state)?, slot, index, ability).is_some() {
         crate::lua_api::frame::event(state, "PET_JOURNAL_LIST_UPDATE", &[])?;
@@ -136,24 +127,14 @@ fn team_average_level(state: &mut LuaState) -> LuaResult<u32> {
                 (sum + f64::from(p.level), count + 1)
             })
     };
-    state.push(if count == 0 {
-        Val::Nil
-    } else {
-        Val::Num(total / f64::from(count))
-    });
-    Ok(1)
-}
-
-fn is_slotted(state: &mut LuaState) -> LuaResult<u32> {
-    let id = String::from_stack(state, 1)?;
-    let slotted = borrow_state(state)?
-        .gameplay
-        .pets
-        .loadout
-        .iter()
-        .flatten()
-        .any(|p| p.id == id);
-    slotted.into_stack(state)
+    lua_values!(
+        state,
+        if count == 0 {
+            Val::Nil
+        } else {
+            Val::Num(total / f64::from(count))
+        }
+    )
 }
 
 fn release_pet(state: &mut LuaState) -> LuaResult<u32> {

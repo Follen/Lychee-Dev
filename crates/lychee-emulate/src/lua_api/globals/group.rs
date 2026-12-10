@@ -102,10 +102,10 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         drop(h);
         found.into_stack(s)
     })?;
-    lua.register_function("IsRaidMarkerSystemEnabled", |s| {
-        let enabled = sim(s)?.gameplay.group.raid_markers_enabled;
-        enabled.into_stack(s)
-    })?;
+    lua.register_function(
+        "IsRaidMarkerSystemEnabled",
+        sim_global_get!(|host| host.gameplay.group.raid_markers_enabled),
+    )?;
     lua.register_function("IsRaidMarkerActive", |s| {
         let id = u32::from_stack(s, 1)?;
         let active = sim(s)?.gameplay.group.raid_markers.contains_key(&id);
@@ -140,14 +140,10 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         }
         Ok(0)
     })?;
-    lua.register_function(
-        "GetRaidTargetIndex",
-        crate::c_api::unit_auras::get_raid_target_index,
-    )?;
-    lua.register_function("IsTargetLoose", |s| {
-        let v = sim(s)?.gameplay.group.loose_target;
-        v.into_stack(s)
-    })?;
+    globals_table! { lua;
+        GetRaidTargetIndex => crate::c_api::unit_auras::get_raid_target_index,
+        IsTargetLoose => sim_global_get!(|host| host.gameplay.group.loose_target),
+    }?;
     lua.register_function("UnitLeadsAnyGroup", |s| {
         let token = String::from_stack(s, 1)?;
         let v = sim(s)?.gameplay.group.leader.as_ref() == Some(&token);
@@ -311,14 +307,10 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
             Ok(12)
         }
     })?;
-    lua.register_function("GetCurrentArenaSeasonUsesTeams", |s| {
-        let teams = sim(s)?.gameplay.arena.team_season;
-        teams.into_stack(s)
-    })?;
-    lua.register_function("GetCurrentArenaSeason", |s| {
-        let season = sim(s)?.gameplay.arena.season;
-        season.into_stack(s)
-    })?;
+    globals_table! { lua;
+        GetCurrentArenaSeasonUsesTeams => sim_global_get!(|host| host.gameplay.arena.team_season),
+        GetCurrentArenaSeason => sim_global_get!(|host| host.gameplay.arena.season),
+    }?;
     lua.register_function("GetNumArenaOpponents", |s| {
         let h = sim(s)?;
         let n = (1..=5)
@@ -354,10 +346,7 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         let grouped = !sim(s)?.gameplay.group.roles.is_empty();
         grouped.into_stack(s)
     })?;
-    lua.register_function("IsInRaid", |s| {
-        let raid = sim(s)?.gameplay.group.raid;
-        raid.into_stack(s)
-    })?;
+    lua.register_function("IsInRaid", sim_global_get!(|host| host.gameplay.group.raid))?;
     lua.register_function("UnitIsGroupAssistant", |s| {
         let token = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
         let h = sim(s)?;
@@ -368,10 +357,10 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         drop(h);
         v.into_stack(s)
     })?;
-    lua.register_function("IsEveryoneAssistant", |s| {
-        let assistant = sim(s)?.gameplay.group.everyone_assistant;
-        assistant.into_stack(s)
-    })?;
+    lua.register_function(
+        "IsEveryoneAssistant",
+        sim_global_get!(|host| host.gameplay.group.everyone_assistant),
+    )?;
     lua.register_function("GetNumGroupMembers", |s| {
         let count = sim(s)?.gameplay.group.roles.len();
         (count as u32).into_stack(s)
@@ -406,10 +395,10 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         drop(h);
         status.into_stack(s)
     })?;
-    lua.register_function("HasLFGRestrictions", |s| {
-        let flag = sim(s)?.gameplay.group.lfg_restricted;
-        flag.into_stack(s)
-    })?;
+    lua.register_function(
+        "HasLFGRestrictions",
+        sim_global_get!(|host| host.gameplay.group.lfg_restricted),
+    )?;
     lua.register_function("UnitGroupRolesAssignedEnum", |s| {
         let token = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
         let role = match sim(s)?.gameplay.group.roles.get(&token).map(String::as_str) {

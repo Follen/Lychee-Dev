@@ -4,15 +4,9 @@ use crate::{
     lua_api::methods::{borrow_state, borrow_state_mut},
 };
 use lychee_lua_vm::{LuaResult, Val, runtime_error, vm::state::LuaState};
-pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        s,
-        "C_SwingTimer",
-        &[
-            ("EnableRangeCheck", enable_check),
-            ("IsTargetWithinSwingRange", target_range),
-        ],
-    )
+c_ns_fns! { install, "C_SwingTimer";
+    "EnableRangeCheck" => enable_check,
+    "IsTargetWithinSwingRange" => target_range,
 }
 const SWING_TYPES: usize = 3;
 
@@ -49,6 +43,5 @@ fn target_range(state: &mut LuaState) -> LuaResult<u32> {
             .filter(|(target, (guid, _))| *target == guid)
             .map(|(_, (_, in_range))| *in_range)
     };
-    state.push(observed.map_or(Val::Nil, Val::Bool));
-    Ok(1)
+    lua_values!(state, observed.map_or(Val::Nil, Val::Bool))
 }

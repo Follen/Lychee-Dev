@@ -115,18 +115,14 @@ fn get_runeforge_powers(state: &mut LuaState) -> LuaResult<u32> {
     for index in 1..=4 {
         Option::<f64>::from_stack(state, index)?;
     }
-    let result = create_table(state);
-    state.push(result);
-    Ok(1)
+    lua_values!(state, create_table(state))
 }
 
 fn push_ids(state: &mut LuaState, ids: Vec<u32>) -> LuaResult<u32> {
-    let table = create_table(state);
-    for (i, id) in ids.into_iter().enumerate() {
-        crate::c_api::set_table_array(state, table, i as i64 + 1, Val::Num(f64::from(id)));
-    }
-    state.push(table);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, id in ids => Val::Num(f64::from(id)))
+    )
 }
 
 fn currencies(state: &mut LuaState) -> LuaResult<u32> {
@@ -168,8 +164,7 @@ fn item_matches(
         let sim = sim(state)?;
         id.is_some_and(|id| ids(&sim.gameplay.runeforge_availability).contains(&id))
     };
-    state.push(Val::Bool(matched));
-    Ok(1)
+    lua_values!(state, Val::Bool(matched))
 }
 
 fn owned_item_id(state: &mut LuaState, index: i32) -> LuaResult<Option<u32>> {
@@ -207,9 +202,10 @@ fn push_record(state: &mut LuaState, record: impl serde::Serialize) -> LuaResult
     let json = serde_json::to_value(record).map_err(|error| {
         lychee_lua_vm::runtime_error(format!("Invalid runeforge record: {error}"))
     })?;
-    let value = crate::lua_api::encoding::json_to_lua_value(state, json);
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        crate::lua_api::encoding::json_to_lua_value(state, json)
+    )
 }
 
 fn base_cost(state: &mut LuaState) -> LuaResult<u32> {
@@ -239,12 +235,6 @@ fn lookup_upgrade(state: &mut LuaState) -> LuaResult<Option<Vec<CurrencyCost>>> 
     Ok(offer.map(|offer| offer.costs.clone()))
 }
 
-fn valid_upgrade(state: &mut LuaState) -> LuaResult<u32> {
-    let valid = lookup_upgrade(state)?.is_some();
-    state.push(Val::Bool(valid));
-    Ok(1)
-}
-
 fn upgrade_cost(state: &mut LuaState) -> LuaResult<u32> {
     let costs = lookup_upgrade(state)?.ok_or_else(|| missing_observation("upgrade offer"))?;
     push_record(state, costs)
@@ -270,26 +260,17 @@ fn power_slots(state: &mut LuaState) -> LuaResult<u32> {
     let power = lookup_power(state)?;
     push_record(state, power.slots)
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_LegendaryCrafting",
-        &[
-            ("GetRuneforgeLegendaryCurrencies", currencies),
-            ("IsRuneforgeLegendary", is_legendary),
-            ("IsRuneforgeLegendaryMaxLevel", is_max_level),
-            ("IsValidRuneforgeBaseItem", is_base_item),
-            ("GetRuneforgeLegendaryCost", base_cost),
-            ("GetRuneforgeLegendaryUpgradeCost", upgrade_cost),
-            ("IsUpgradeItemValidForRuneforgeLegendary", valid_upgrade),
-            ("CloseRuneforgeInteraction", close_runeforge_interaction),
-            (
-                "GetRuneforgePowersByClassSpecAndCovenant",
-                get_runeforge_powers,
-            ),
-            ("GetRuneforgeModifiers", modifiers),
-            ("GetRuneforgePowerInfo", power_info),
-            ("GetRuneforgePowerSlots", power_slots),
-        ],
-    )
+c_ns_fns! { install, "C_LegendaryCrafting";
+    "GetRuneforgeLegendaryCurrencies" => currencies,
+    "IsRuneforgeLegendary" => is_legendary,
+    "IsRuneforgeLegendaryMaxLevel" => is_max_level,
+    "IsValidRuneforgeBaseItem" => is_base_item,
+    "GetRuneforgeLegendaryCost" => base_cost,
+    "GetRuneforgeLegendaryUpgradeCost" => upgrade_cost,
+    "IsUpgradeItemValidForRuneforgeLegendary" => lua_get!(|state| lookup_upgrade(state)?.is_some()),
+    "CloseRuneforgeInteraction" => close_runeforge_interaction,
+    "GetRuneforgePowersByClassSpecAndCovenant" => get_runeforge_powers,
+    "GetRuneforgeModifiers" => modifiers,
+    "GetRuneforgePowerInfo" => power_info,
+    "GetRuneforgePowerSlots" => power_slots,
 }

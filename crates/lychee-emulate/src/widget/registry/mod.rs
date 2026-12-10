@@ -3,6 +3,7 @@
 
 mod anchor;
 mod anchor_edits;
+mod arena;
 mod pixel_scale;
 mod screen_clamp;
 mod size_changes;
@@ -11,7 +12,9 @@ pub(crate) use size_changes::has_queryable_rect;
 mod storage;
 
 use super::Frame;
+use crate::fx_hash::{FxHashMap, FxHashSet};
 pub use anchor::AnchorCyclePath;
+use arena::WidgetArena;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -36,10 +39,10 @@ pub struct WidgetRegistry {
     pub(crate) retail_clamp: bool,
     layout_pixel_scale: pixel_scale::LayoutPixelScale,
     /// Widgets by ID.
-    pub(super) widgets: HashMap<u64, Frame>,
+    widgets: WidgetArena,
     /// Widget IDs by name.
-    names: HashMap<String, u64>,
-    /// Widget IDs in creation order (monotonically increasing, always sorted).
+    names: FxHashMap<String, u64>,
+    /// Registered widget IDs in creation order.
     ordered_ids: Vec<u64>,
     /// Root widget IDs (`parent_id == None`) in ascending ID order.
     root_ids: BTreeSet<u64>,
@@ -50,29 +53,29 @@ pub struct WidgetRegistry {
     /// Monotonic counter bumped whenever widget visibility/parentage/on_update_mode changes.
     visibility_epoch: u64,
     /// Existing parent-child edges for O(1) duplicate checks.
-    child_links: HashSet<(u64, u64)>,
+    child_links: FxHashSet<(u64, u64)>,
     /// Reverse event index for frames registered for a specific event.
-    event_listeners: HashMap<String, HashSet<u64>>,
+    event_listeners: FxHashMap<String, FxHashSet<u64>>,
     /// Reverse event index for frames registered for every event.
-    all_event_listeners: HashSet<u64>,
+    all_event_listeners: FxHashSet<u64>,
     /// Frame IDs whose visual properties changed since last render.
-    render_dirty_ids: RefCell<HashSet<u64>>,
+    render_dirty_ids: RefCell<FxHashSet<u64>>,
     /// Dirty provenance captured while a specific script/method is running.
-    render_dirty_sources: RefCell<HashMap<u64, HashSet<RenderDirtySource>>>,
+    render_dirty_sources: RefCell<FxHashMap<u64, FxHashSet<RenderDirtySource>>>,
     /// Current source context for dirty attribution.
     current_dirty_source: RefCell<Option<RenderDirtySource>>,
     /// Reverse index: target_id -> set of frame IDs anchored to it.
-    pub(super) anchor_dependents: HashMap<u64, HashSet<u64>>,
+    pub(super) anchor_dependents: FxHashMap<u64, HashSet<u64>>,
     /// Retail notification/propagation order, separate from the dirty index.
-    pub(super) ordered_anchor_dependents: HashMap<u64, Vec<u64>>,
+    pub(super) ordered_anchor_dependents: FxHashMap<u64, Vec<u64>>,
     /// Forward index: frame_id -> set of target IDs it is anchored to.
-    pub(super) frame_anchor_targets: HashMap<u64, HashSet<u64>>,
+    pub(super) frame_anchor_targets: FxHashMap<u64, FxHashSet<u64>>,
     /// Frames with `rect_dirty = true`, for fast lookup in `ensure_layout_rects`.
-    rect_dirty_ids: HashSet<u64>,
+    rect_dirty_ids: FxHashSet<u64>,
     /// Layout roots whose hit-grid entries must be repaired even after layout resolves.
-    hit_grid_dirty_ids: HashSet<u64>,
+    hit_grid_dirty_ids: FxHashSet<u64>,
     /// Frames with `layout_rect = None` that need layout computation.
-    pending_layout_ids: HashSet<u64>,
+    pending_layout_ids: FxHashSet<u64>,
     /// True after `clear_all_layout_rects()` so layout only walks currently visible frames.
     all_layout_cleared: bool,
     /// Cooldown widget IDs, so per-tick cooldown checks skip the full registry.
@@ -80,10 +83,11 @@ pub struct WidgetRegistry {
     /// EditBox widget IDs, so presentation updates skip the full registry.
     editbox_ids: Vec<u64>,
     /// Pre-edit anchor state for frames anchor-edited since the last dirty read.
-    anchor_edit_baselines: RefCell<HashMap<u64, anchor_edits::AnchorEditBaseline>>,
+    anchor_edit_baselines: RefCell<FxHashMap<u64, anchor_edits::AnchorEditBaseline>>,
+    pub(crate) layout_pass: RefCell<crate::layout::LayoutPass>,
     rect_resolver: Option<fn(&WidgetRegistry, u64) -> Option<super::LayoutRect>>,
     /// Script-capable frames whose resolved size changed since the last OnSizeChanged dispatch.
-    size_changed_ids: HashSet<u64>,
+    size_changed_ids: FxHashSet<u64>,
 }
 
 impl Default for WidgetRegistry {
@@ -128,31 +132,32 @@ impl WidgetRegistry {
             last_region_order: 0,
             retail_clamp: channel == lychee_core::ChannelId::Retail,
             layout_pixel_scale: pixel_scale::LayoutPixelScale::default(),
-            widgets: HashMap::new(),
-            names: HashMap::new(),
+            widgets: WidgetArena::default(),
+            names: FxHashMap::default(),
             ordered_ids: Vec::new(),
             root_ids: BTreeSet::new(),
             hit_epoch: 0,
             visual_epoch: Cell::new(0),
             visibility_epoch: 0,
-            child_links: HashSet::new(),
-            event_listeners: HashMap::new(),
-            all_event_listeners: HashSet::new(),
-            render_dirty_ids: RefCell::new(HashSet::new()),
-            render_dirty_sources: RefCell::new(HashMap::new()),
+            child_links: FxHashSet::default(),
+            event_listeners: FxHashMap::default(),
+            all_event_listeners: FxHashSet::default(),
+            render_dirty_ids: RefCell::new(FxHashSet::default()),
+            render_dirty_sources: RefCell::new(FxHashMap::default()),
             current_dirty_source: RefCell::new(None),
-            anchor_dependents: HashMap::new(),
-            ordered_anchor_dependents: HashMap::new(),
-            frame_anchor_targets: HashMap::new(),
-            rect_dirty_ids: HashSet::new(),
-            hit_grid_dirty_ids: HashSet::new(),
-            pending_layout_ids: HashSet::new(),
+            anchor_dependents: FxHashMap::default(),
+            ordered_anchor_dependents: FxHashMap::default(),
+            frame_anchor_targets: FxHashMap::default(),
+            rect_dirty_ids: FxHashSet::default(),
+            hit_grid_dirty_ids: FxHashSet::default(),
+            pending_layout_ids: FxHashSet::default(),
             all_layout_cleared: false,
             cooldown_ids: Vec::new(),
             editbox_ids: Vec::new(),
-            anchor_edit_baselines: RefCell::new(HashMap::new()),
+            anchor_edit_baselines: RefCell::new(FxHashMap::default()),
+            layout_pass: Default::default(),
             rect_resolver: None,
-            size_changed_ids: HashSet::new(),
+            size_changed_ids: FxHashSet::default(),
         }
     }
 
@@ -198,8 +203,8 @@ impl WidgetRegistry {
         if widget.register_all_events {
             self.all_event_listeners.insert(id);
         }
-        let is_visible = widget.is_displayed()
-            && parent.is_none_or(|p| self.is_ancestor_visible(p));
+        let is_visible =
+            widget.is_displayed() && parent.is_none_or(|p| self.is_ancestor_visible(p));
         self.widgets.insert(id, widget);
         self.ordered_ids.push(id);
         self.visibility_epoch = self.visibility_epoch.wrapping_add(1);
@@ -250,6 +255,10 @@ impl WidgetRegistry {
         id
     }
 
+    pub(crate) fn slot_capacity(&self) -> usize {
+        self.widgets.slots.len()
+    }
+
     /// Get a widget by ID.
     pub fn get(&self, id: u64) -> Option<&Frame> {
         self.widgets.get(&id)
@@ -298,7 +307,8 @@ impl WidgetRegistry {
     }
 
     pub fn bump_visual_epoch(&self) {
-        self.visual_epoch.set(self.visual_epoch.get().wrapping_add(1));
+        self.visual_epoch
+            .set(self.visual_epoch.get().wrapping_add(1));
     }
 
     pub fn visibility_epoch(&self) -> u64 {
@@ -390,16 +400,15 @@ impl WidgetRegistry {
     /// Individual RegisterEvent listeners fire before RegisterAllEvents listeners.
     /// Within each group, frames fire in creation order (ascending ID).
     pub fn get_event_listeners(&self, event: &str) -> Vec<u64> {
-        let mut individual = self
-            .event_listeners
-            .get(event)
+        let listeners = self.event_listeners.get(event);
+        let mut individual = listeners
             .map(|listeners| listeners.iter().copied().collect::<Vec<_>>())
             .unwrap_or_default();
         let mut all_events = self
             .all_event_listeners
             .iter()
             .copied()
-            .filter(|id| !individual.contains(id))
+            .filter(|id| !listeners.is_some_and(|set| set.contains(id)))
             .collect::<Vec<_>>();
         individual.sort_unstable();
         all_events.sort_unstable();
@@ -638,7 +647,7 @@ impl WidgetRegistry {
 
     /// Collect unique texture paths from all visible frames.
     pub fn visible_texture_paths(&self) -> Vec<String> {
-        let mut paths = HashSet::new();
+        let mut paths = FxHashSet::default();
         for frame in self.widgets.values() {
             if !self.is_ancestor_visible(frame.id) {
                 continue;
@@ -653,17 +662,18 @@ impl WidgetRegistry {
             .into_iter()
             .flatten()
             {
-                paths.insert(path.clone());
+                paths.insert(path.as_str());
             }
         }
-        let mut paths: Vec<_> = paths.into_iter().collect();
+        let mut paths: Vec<_> = paths.into_iter().map(str::to_owned).collect();
         paths.sort_unstable();
         paths
     }
 
     pub fn next_enumerable_id_after(&self, after_id: u64) -> Option<u64> {
-        let ids = &self.ordered_ids[self.ordered_ids.partition_point(|&id| id <= after_id)..];
-        ids.iter()
+        let start = self.ordered_ids.partition_point(|&id| id <= after_id);
+        self.ordered_ids[start..]
+            .iter()
             .copied()
             .find(|id| self.widgets.get(id).is_some_and(|frame| !frame.forbidden))
     }
@@ -672,7 +682,7 @@ impl WidgetRegistry {
     pub fn clear_all_layout_rects(&mut self) {
         self.pending_layout_ids.clear();
         self.rect_dirty_ids.clear();
-        for (&id, frame) in self.widgets.iter_mut() {
+        for (id, frame) in self.widgets.iter_mut() {
             frame.layout_rect = None;
             frame.rect_valid = false;
             frame.anchor_invalidated = false;
@@ -702,7 +712,12 @@ impl WidgetRegistry {
     /// The sentinel `u64::MAX` (from `mark_all_visual_dirty`) produces the
     /// all-strata mask `(1 << COUNT) - 1`.
     pub fn take_render_dirty(&self) -> u16 {
-        self.take_render_dirty_batch().strata_mask
+        self.settle_anchor_edits();
+        let mut ids = self.render_dirty_ids.borrow_mut();
+        let (mask, _) = self.render_dirty_mask(&ids);
+        ids.clear();
+        self.render_dirty_sources.borrow_mut().clear();
+        mask
     }
 
     /// Drain the dirty set, returning both the strata bitmask and the set of
@@ -716,33 +731,27 @@ impl WidgetRegistry {
     pub fn take_render_dirty_batch(&self) -> RenderDirtyBatch {
         self.settle_anchor_edits();
         let mut ids = self.render_dirty_ids.borrow_mut();
-        if ids.is_empty() {
-            return self.empty_render_dirty_batch();
-        }
-
-        self.build_render_dirty_batch(&mut ids)
-    }
-
-    fn build_render_dirty_batch(&self, ids: &mut HashSet<u64>) -> RenderDirtyBatch {
-        let (strata_mask, has_sentinel) = self.render_dirty_mask(ids);
-        let frame_ids = Self::drain_render_dirty_ids(ids, has_sentinel);
-
+        let (strata_mask, full_rebuild) = self.render_dirty_mask(&ids);
+        let frame_ids = if full_rebuild {
+            ids.clear();
+            None
+        } else {
+            Some(ids.drain().collect())
+        };
+        let sources = self
+            .render_dirty_sources
+            .borrow_mut()
+            .drain()
+            .map(|(id, sources)| (id, sources.into_iter().collect()))
+            .collect();
         RenderDirtyBatch {
             strata_mask,
             frame_ids,
-            sources: self.take_render_dirty_sources(),
+            sources,
         }
     }
 
-    fn empty_render_dirty_batch(&self) -> RenderDirtyBatch {
-        RenderDirtyBatch {
-            strata_mask: 0,
-            frame_ids: Some(HashSet::new()),
-            sources: HashMap::new(),
-        }
-    }
-
-    fn render_dirty_mask(&self, ids: &HashSet<u64>) -> (u16, bool) {
+    fn render_dirty_mask(&self, ids: &FxHashSet<u64>) -> (u16, bool) {
         let all_mask = (1u16 << super::FrameStrata::COUNT) - 1;
         let has_sentinel = ids.contains(&u64::MAX);
         if has_sentinel {
@@ -757,19 +766,6 @@ impl WidgetRegistry {
             }
         }
         (mask, false)
-    }
-
-    fn drain_render_dirty_ids(ids: &mut HashSet<u64>, has_sentinel: bool) -> Option<HashSet<u64>> {
-        if has_sentinel {
-            ids.clear();
-            None
-        } else {
-            Some(std::mem::take(ids))
-        }
-    }
-
-    fn take_render_dirty_sources(&self) -> HashMap<u64, HashSet<RenderDirtySource>> {
-        std::mem::take(&mut *self.render_dirty_sources.borrow_mut())
     }
 
     /// Return the strata bitmask for a single frame ID.
@@ -890,11 +886,9 @@ impl WidgetRegistry {
     }
 
     fn propagate_all_roots(&mut self, mut propagate: impl FnMut(&mut Self, u64)) {
-        let root_ids: Vec<u64> = self
-            .widgets
-            .keys()
-            .copied()
-            .filter(|&id| self.widgets.get(&id).is_some_and(|f| f.parent_id.is_none()))
+        let root_ids: Vec<_> = self
+            .iter_ids()
+            .filter(|&id| self.get(id).is_some_and(|f| f.parent_id.is_none()))
             .collect();
         for id in root_ids {
             propagate(self, id);
@@ -942,36 +936,43 @@ impl WidgetRegistry {
     /// Collect all frames that need layout resolution, walking only dirty roots,
     /// their subtrees, and transitive anchor dependents instead of all widgets.
     pub fn dirty_layout_ids(&self) -> Vec<u64> {
-        let mut visited = HashSet::with_capacity(self.rect_dirty_ids.len() + self.pending_layout_ids.len());
-        let mut stack = Vec::with_capacity(self.rect_dirty_ids.len() + self.pending_layout_ids.len());
-        for &id in self.rect_dirty_ids.iter().chain(self.pending_layout_ids.iter()) {
-            if self.widgets.contains_key(&id) && visited.insert(id) {
-                stack.push(id);
-            }
-        }
-        while let Some(id) = stack.pop() {
-            if let Some(f) = self.widgets.get(&id) {
-                for &child in &f.children {
-                    if visited.insert(child) {
-                        stack.push(child);
-                    }
-                }
-            }
-            if let Some(deps) = self.anchor_dependents.get(&id) {
-                for &dep in deps {
-                    if visited.insert(dep) {
-                        stack.push(dep);
-                    }
-                }
-            }
-        }
-        let mut ids: Vec<u64> = visited.into_iter().collect();
-        ids.sort_unstable();
+        let mut ids = Vec::new();
+        self.collect_dirty_layout_ids(&mut ids, &mut FxHashSet::default());
         ids
     }
 
+    pub(crate) fn collect_dirty_layout_ids(
+        &self,
+        ids: &mut Vec<u64>,
+        visited: &mut FxHashSet<u64>,
+    ) {
+        ids.clear();
+        visited.clear();
+        for &id in self.rect_dirty_ids.iter().chain(&self.pending_layout_ids) {
+            if self.widgets.contains_key(&id) && visited.insert(id) {
+                ids.push(id);
+            }
+        }
+        let mut next = 0;
+        while let Some(&id) = ids.get(next) {
+            next += 1;
+            if let Some(f) = self.get(id) {
+                ids.extend(
+                    f.children
+                        .iter()
+                        .copied()
+                        .filter(|child| visited.insert(*child)),
+                );
+            }
+            if let Some(deps) = self.anchor_dependents.get(&id) {
+                ids.extend(deps.iter().copied().filter(|dep| visited.insert(*dep)));
+            }
+        }
+        ids.sort_unstable();
+    }
+
     pub fn drain_hit_grid_dirty(&mut self) -> HashSet<u64> {
-        std::mem::take(&mut self.hit_grid_dirty_ids)
+        self.hit_grid_dirty_ids.drain().collect()
     }
 
     /// Whether the next layout pass can change one or more cached frame rects.
@@ -981,12 +982,12 @@ impl WidgetRegistry {
 
     /// Snapshot pending layout roots before a layout pass drains them.
     pub fn pending_layout_roots(&self) -> Vec<u64> {
-        let mut roots: HashSet<u64> = self.pending_layout_ids.clone();
+        let mut roots: FxHashSet<u64> = self.pending_layout_ids.clone();
         roots.extend(self.rect_dirty_ids.iter().copied());
         self.prune_descendant_layout_roots(roots)
     }
 
-    fn prune_descendant_layout_roots(&self, roots: HashSet<u64>) -> Vec<u64> {
+    fn prune_descendant_layout_roots(&self, roots: FxHashSet<u64>) -> Vec<u64> {
         let mut pruned: Vec<u64> = roots
             .iter()
             .copied()
@@ -996,7 +997,7 @@ impl WidgetRegistry {
         pruned
     }
 
-    fn has_layout_root_ancestor(&self, id: u64, roots: &HashSet<u64>) -> bool {
+    fn has_layout_root_ancestor(&self, id: u64, roots: &FxHashSet<u64>) -> bool {
         let mut current = self.widgets.get(&id).and_then(|frame| frame.parent_id);
         while let Some(parent_id) = current {
             if roots.contains(&parent_id) {
@@ -1056,12 +1057,17 @@ impl WidgetRegistry {
         }
     }
 
+    pub(crate) fn clear_layout_work(&mut self) {
+        self.rect_dirty_ids.clear();
+        self.pending_layout_ids.clear();
+    }
+
     pub fn drain_rect_dirty(&mut self) -> HashSet<u64> {
-        std::mem::take(&mut self.rect_dirty_ids)
+        self.rect_dirty_ids.drain().collect()
     }
 
     pub fn drain_pending_layout(&mut self) -> HashSet<u64> {
-        std::mem::take(&mut self.pending_layout_ids)
+        self.pending_layout_ids.drain().collect()
     }
 
     pub fn mark_layout_resolved(&mut self, id: u64) {

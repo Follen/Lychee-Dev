@@ -76,15 +76,24 @@ pub struct Threat {
     pub amount: f64,
     pub lead: f64,
 }
-fn snapshot(s: &LuaState) -> LuaResult<Option<Status>> {
-    let unit = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
+fn unit_status<T>(s: &LuaState, read: impl FnOnce(&Status) -> T) -> LuaResult<Option<T>> {
+    let token = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
     let host = sim(s)?;
-    Ok(host
-        .gameplay
-        .unit_status
-        .get(&unit)
-        .cloned()
-        .or_else(|| super::unit_identity::unit(&host, &unit).map(|_| Status::default())))
+    Ok(if let Some(row) = host.gameplay.unit_status.get(&token) {
+        Some(read(row))
+    } else {
+        super::unit_identity::unit(&host, &token).map(|_| read(&Status::default()))
+    })
+}
+
+macro_rules! unit_flag {
+    ($field:ident) => {
+        |s| {
+            unit_status(s, |unit| unit.$field)?
+                .unwrap_or(false)
+                .into_stack(s)
+        }
+    };
 }
 fn stat(s: &mut LuaState, value: f64) -> LuaResult<u32> {
     let secret = {
@@ -170,7 +179,7 @@ fn unit_resource(s: &mut LuaState, kind: Resource, percent: bool) -> LuaResult<u
 }
 
 fn chat_status(s: &mut LuaState, flag: fn(&Status) -> bool) -> LuaResult<u32> {
-    let value = Val::Bool(snapshot(s)?.as_ref().is_some_and(flag));
+    let value = Val::Bool(unit_status(s, flag)?.unwrap_or(false));
     let secret = {
         let host = sim(s)?;
         host.profile.caps.secret_values_12_0 && host.gameplay.voice.messaging_lockdown
@@ -184,20 +193,14 @@ fn chat_status(s: &mut LuaState, flag: fn(&Status) -> bool) -> LuaResult<u32> {
 }
 
 pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
-    lua.register_function("UnitIsAFK", |s| chat_status(s, |u| u.afk))?;
-    lua.register_function("UnitIsDND", |s| chat_status(s, |u| u.dnd))?;
-    lua.register_function("UnitHealthPercent", |s| {
-        unit_resource(s, Resource::Health, true)
-    })?;
-    lua.register_function("UnitHealthMissing", |s| {
-        unit_resource(s, Resource::Health, false)
-    })?;
-    lua.register_function("UnitPowerPercent", |s| {
-        unit_resource(s, Resource::Power, true)
-    })?;
-    lua.register_function("UnitPowerMissing", |s| {
-        unit_resource(s, Resource::Power, false)
-    })?;
+    globals_table! { lua;
+        UnitIsAFK => |s| chat_status(s, |u| u.afk),
+        UnitIsDND => |s| chat_status(s, |u| u.dnd),
+        UnitHealthPercent => |s| unit_resource(s, Resource::Health, true),
+        UnitHealthMissing => |s| unit_resource(s, Resource::Health, false),
+        UnitPowerPercent => |s| unit_resource(s, Resource::Power, true),
+        UnitPowerMissing => |s| unit_resource(s, Resource::Power, false),
+    }?;
     lua.register_function("GetThreatStatusColor", |s| {
         // The four threat levels use the upstream simulator's HUD palette.
         const COLORS: [(f64, f64, f64); 4] = [
@@ -258,22 +261,12 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
             .unwrap_or_default();
         (amount * coeff).into_stack(s)
     })?;
-    lua.register_function("GetCritChanceFromAgility", |s| {
-        let v = sim(s)?.gameplay.agility_crit;
-        v.into_stack(s)
-    })?;
-    lua.register_function("GetSpellCritChanceFromIntellect", |s| {
-        let v = sim(s)?.gameplay.intellect_crit;
-        v.into_stack(s)
-    })?;
-    lua.register_function("GetUnitHealthRegenRateFromSpirit", |s| {
-        let v = sim(s)?.gameplay.spirit_health_regen;
-        v.into_stack(s)
-    })?;
-    lua.register_function("GetUnitManaRegenRateFromSpirit", |s| {
-        let v = sim(s)?.gameplay.spirit_mana_regen;
-        v.into_stack(s)
-    })?;
+    globals_table! { lua;
+        GetCritChanceFromAgility => sim_global_get!(|host| host.gameplay.agility_crit),
+        GetSpellCritChanceFromIntellect => sim_global_get!(|host| host.gameplay.intellect_crit),
+        GetUnitHealthRegenRateFromSpirit => sim_global_get!(|host| host.gameplay.spirit_health_regen),
+        GetUnitManaRegenRateFromSpirit => sim_global_get!(|host| host.gameplay.spirit_mana_regen),
+    }?;
     lua.register_function("UnitResistance", |s| {
         let token = String::from_stack(s, 1)?;
         let school = u32::from_stack(s, 2)?;
@@ -303,33 +296,17 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
             None => Ok(0),
         }
     })?;
-    lua.register_function("UnitHasIncomingResurrection", |s| {
-        snapshot(s)?
-            .is_some_and(|u| u.incoming_resurrection)
-            .into_stack(s)
-    })?;
-    lua.register_function("UnitIsTapDenied", |s| {
-        snapshot(s)?.is_some_and(|u| u.tap_denied).into_stack(s)
-    })?;
-    lua.register_function("UnitTargetsVehicleInRaidUI", |s| {
-        snapshot(s)?.is_some_and(|u| u.target_vehicle).into_stack(s)
-    })?;
-    lua.register_function("UnitTreatAsPlayerForDisplay", |s| {
-        snapshot(s)?
-            .is_some_and(|u| u.display_as_player)
-            .into_stack(s)
-    })?;
-    lua.register_function("UnitShouldDisplayName", |s| {
-        snapshot(s)?.is_some_and(|u| u.show_name).into_stack(s)
-    })?;
-    lua.register_function("UnitPhaseReason", |s| {
-        snapshot(s)?.and_then(|u| u.phase_reason).into_stack(s)
-    })?;
-    lua.register_function("UnitWidgetSet", |s| {
-        snapshot(s)?.and_then(|u| u.widget_set).into_stack(s)
-    })?;
+    globals_table! { lua;
+        UnitHasIncomingResurrection => unit_flag!(incoming_resurrection),
+        UnitIsTapDenied => unit_flag!(tap_denied),
+        UnitTargetsVehicleInRaidUI => unit_flag!(target_vehicle),
+        UnitTreatAsPlayerForDisplay => unit_flag!(display_as_player),
+        UnitShouldDisplayName => unit_flag!(show_name),
+        UnitPhaseReason => |s| unit_status(s, |u| u.phase_reason)?.flatten().into_stack(s),
+        UnitWidgetSet => |s| unit_status(s, |u| u.widget_set)?.flatten().into_stack(s),
+    }?;
     lua.register_function("UnitDistanceSquared", |s| {
-        let distance = snapshot(s)?.and_then(|u| u.distance_squared);
+        let distance = unit_status(s, |u| u.distance_squared)?.flatten();
         (distance, distance.is_some()).into_stack(s)
     })?;
     lua.register_function("GetReadyCheckTimeLeft", |s| {
@@ -359,86 +336,59 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         drop(h);
         level.into_stack(s)
     })?;
-    lua.register_function("UnitIsGameObject", |s| {
-        snapshot(s)?.is_some_and(|u| u.game_object).into_stack(s)
-    })?;
-    lua.register_function("UnitIsMercenary", |s| {
-        snapshot(s)?.is_some_and(|u| u.mercenary).into_stack(s)
-    })?;
+    globals_table! { lua;
+        UnitIsGameObject => unit_flag!(game_object),
+        UnitIsMercenary => unit_flag!(mercenary),
+    }?;
     let family = sim(lua.state_mut())?.profile.source_family;
     if family.is_mainline_family() {
         lua.register_function("UnitIsInteractable", |s| {
-            snapshot(s)?.is_some_and(|u| u.interactable).into_stack(s)
+            unit_status(s, |u| u.interactable)?
+                .unwrap_or(false)
+                .into_stack(s)
         })?;
     }
     if family == crate::SourceFamily::Forever {
-        lua.register_function("UnitHasLootInteraction", |s| {
-            snapshot(s)?
-                .is_some_and(|u| u.loot_interaction)
-                .into_stack(s)
-        })?;
-        lua.register_function("UnitIsInInteractRange", |s| {
-            snapshot(s)?
-                .is_some_and(|u| u.in_interact_range)
-                .into_stack(s)
-        })?;
+        globals_table! { lua;
+            UnitHasLootInteraction => unit_flag!(loot_interaction),
+            UnitIsInInteractRange => unit_flag!(in_interact_range),
+        }?;
     }
     lua.register_function("UnitAffectingCombat", |s| {
         let token = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
-        let v = snapshot(s)?.is_some_and(|u| u.in_combat)
+        let v = unit_status(s, |u| u.in_combat)?.unwrap_or(false)
             || (token == "player" && sim(s)?.world.in_combat);
         v.into_stack(s)
     })?;
-    lua.register_function("UnitIsConnected", |s| {
-        let result = snapshot(s)?.is_some_and(|u| u.connected);
-        result.into_stack(s)
-    })?;
-    lua.register_function("UnitIsVisible", |s| {
-        let result = snapshot(s)?.is_some_and(|u| u.visible);
-        result.into_stack(s)
-    })?;
-    lua.register_function("UnitIsFeignDeath", |s| {
-        let result = snapshot(s)?.is_some_and(|u| u.feigning);
-        result.into_stack(s)
-    })?;
-    lua.register_function("UnitIsPVP", |s| {
-        let result = snapshot(s)?.is_some_and(|u| u.pvp);
-        result.into_stack(s)
-    })?;
-    lua.register_function("UnitIsPVPFreeForAll", |s| {
-        let result = snapshot(s)?.is_some_and(|u| u.ffa);
-        result.into_stack(s)
-    })?;
-    lua.register_function("UnitInVehicleHidesPetFrame", |s| {
-        let result = snapshot(s)?.is_some_and(|u| u.vehicle_hides_pet);
-        result.into_stack(s)
-    })?;
-    lua.register_function("UnitClassification", |s| {
-        let result = snapshot(s)?.map(|u| u.classification);
-        result.into_stack(s)
-    })?;
-    lua.register_function("UnitVehicleSkinType", |s| {
-        let skin = snapshot(s)?.and_then(|u| u.vehicle_skin);
-        skin.into_stack(s)
-    })?;
+    globals_table! { lua;
+        UnitIsConnected => unit_flag!(connected),
+        UnitIsVisible => unit_flag!(visible),
+        UnitIsFeignDeath => unit_flag!(feigning),
+        UnitIsPVP => unit_flag!(pvp),
+        UnitIsPVPFreeForAll => unit_flag!(ffa),
+        UnitInVehicleHidesPetFrame => unit_flag!(vehicle_hides_pet),
+        UnitClassification => |s| unit_status(s, |u| u.classification.clone())?.into_stack(s),
+        UnitVehicleSkinType => |s| unit_status(s, |u| u.vehicle_skin.clone())?.flatten().into_stack(s),
+    }?;
     lua.register_function("GetUnitTotalModifiedMaxHealthPercent", |s| {
-        let value = snapshot(s)?.map_or(0., |u| u.max_health_modifier_percent);
+        let value = unit_status(s, |u| u.max_health_modifier_percent)?.unwrap_or(0.);
         stat(s, value)
     })?;
     lua.register_function("UnitGetTotalAbsorbs", |s| {
-        let amount = snapshot(s)?.map_or(0, |u| u.absorbs);
+        let amount = unit_status(s, |u| u.absorbs)?.unwrap_or(0);
         stat(s, amount.into())
     })?;
     lua.register_function("UnitGetTotalHealAbsorbs", |s| {
-        let amount = snapshot(s)?.map_or(0, |u| u.heal_absorbs);
+        let amount = unit_status(s, |u| u.heal_absorbs)?.unwrap_or(0);
         stat(s, amount.into())
     })?;
     lua.register_function("UnitGetIncomingHeals", |s| {
         let caster = Option::<String>::from_stack(s, 2)?;
-        let amount = snapshot(s)?.map_or(0u64, |u| match caster {
+        let amount = unit_status(s, |u| match caster {
             Some(caster) => u.incoming_heals.get(&caster).copied().unwrap_or_default() as u64,
             None => u.incoming_heals.values().map(|n| *n as u64).sum(),
-        });
+        })?
+        .unwrap_or(0u64);
         stat(s, amount as f64)
     })?;
     lua.register_function("IsThreatWarningEnabled", |s| {

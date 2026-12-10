@@ -64,17 +64,6 @@ pub(super) fn count(s: &mut LuaState) -> LuaResult<u32> {
     quests.into_stack(s)?;
     Ok(2)
 }
-fn selected_id(s: &mut LuaState) -> LuaResult<u32> {
-    let id = sim(s)?.gameplay.quest_log.selected.unwrap_or(0);
-    id.into_stack(s)
-}
-fn selected_index(s: &mut LuaState) -> LuaResult<u32> {
-    let state = sim(s)?;
-    let log = &state.gameplay.quest_log;
-    let pos = quest_index(log, log.selected).unwrap_or(0) as u32;
-    drop(state);
-    pos.into_stack(s)
-}
 fn by_id(s: &mut LuaState) -> LuaResult<u32> {
     let id = Option::<i32>::from_stack(s, 1)?;
     let pos = quest_index(&sim(s)?.gameplay.quest_log, id);
@@ -144,8 +133,17 @@ pub(crate) fn install_legacy(lua: &mut Lua) -> LuaResult<()> {
     for (name, function) in [
         ("GetNumQuestLogEntries", count as RustFn),
         ("GetQuestLogTitle", title),
-        ("GetQuestLogSelection", selected_index),
-        ("GetQuestLogSelectedID", selected_id),
+        (
+            "GetQuestLogSelection",
+            sim_get!(|state| {
+                let log = &state.gameplay.quest_log;
+                quest_index(log, log.selected).unwrap_or(0) as u32
+            }),
+        ),
+        (
+            "GetQuestLogSelectedID",
+            sim_get!(|h| h.gameplay.quest_log.selected.unwrap_or(0)),
+        ),
         ("GetQuestLogIndexByID", by_id),
         ("SelectQuestLogEntry", select),
     ] {

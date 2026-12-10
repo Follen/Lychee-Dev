@@ -1,5 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_artifact_ui/supplement.rs, GPL-3.0-only).
-use crate::lua_api::{sim, sim_mut};
+use crate::lua_api::sim;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 use serde::{Deserialize, Serialize};
@@ -36,11 +36,6 @@ pub struct RemixArt {
     pub spell_visual_kit_id: u32,
 }
 
-fn clear_remix(state: &mut LuaState) -> LuaResult<u32> {
-    sim_mut(state)?.gameplay.remix_selection = None;
-    Ok(0)
-}
-
 fn selection(state: &LuaState) -> LuaResult<Option<RemixSelection>> {
     Ok(sim(state)?.gameplay.remix_selection.clone())
 }
@@ -49,32 +44,15 @@ fn optional_number(value: Option<u32>) -> Val {
     value.map_or(Val::Nil, |number| Val::Num(f64::from(number)))
 }
 
-fn remix_item_id(state: &mut LuaState) -> LuaResult<u32> {
-    let item = selection(state)?.map(|entry| entry.item.item_id);
-    state.push(optional_number(item));
-    Ok(1)
-}
-
-fn remix_tree(state: &mut LuaState) -> LuaResult<u32> {
-    let tree = selection(state)?.and_then(|entry| entry.tree_id);
-    state.push(optional_number(tree));
-    Ok(1)
-}
-
-fn remix_spec(state: &mut LuaState) -> LuaResult<u32> {
-    let spec = selection(state)?.and_then(|entry| entry.spec_index);
-    state.push(optional_number(spec));
-    Ok(1)
-}
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_RemixArtifactUI",
-        &[
-            ("ClearRemixArtifactItem", clear_remix),
-            ("GetCurrArtifactItemID", remix_item_id),
-            ("GetCurrItemSpecIndex", remix_spec),
-            ("GetCurrTraitTreeID", remix_tree),
-        ],
-    )
+c_ns_fns! { install, "C_RemixArtifactUI";
+    "ClearRemixArtifactItem" => sim_set!(|h| h.gameplay.remix_selection = None),
+    "GetCurrArtifactItemID" => lua_get!(|state| {
+        optional_number(selection(state)?.map(|entry| entry.item.item_id))
+    }),
+    "GetCurrItemSpecIndex" => lua_get!(|state| {
+        optional_number(selection(state)?.and_then(|entry| entry.spec_index))
+    }),
+    "GetCurrTraitTreeID" => lua_get!(|state| {
+        optional_number(selection(state)?.and_then(|entry| entry.tree_id))
+    }),
 }

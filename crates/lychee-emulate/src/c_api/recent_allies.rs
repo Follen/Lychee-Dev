@@ -76,44 +76,33 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         return Ok(());
     }
     if family == crate::SourceFamily::Mainline {
-        super::register_namespace(
-            state,
-            "C_RecentAllies",
-            &[("IsSystemSupported", is_system_supported)],
-        )?;
+        c_ns!(state, "C_RecentAllies", {
+            "IsSystemSupported" => sim_get!(|h| {
+                let sim = h;
+                sim.gameplay.recent_allies.support_feature_enabled
+                    && !sim.gameplay.recent_allies.support_excluded
+            }),
+        })?;
     }
-    super::register_namespace(
-        state,
-        "C_RecentAllies",
-        &[
-            (
-                "IsInteractionCategoryFilterSupportedForCurrentGameType",
-                |s| {
-                    let filter = u32::from_stack(s, 1)?;
-                    let supported = borrow_state(s)?
-                        .gameplay
-                        .recent_allies
-                        .category_filters
-                        .contains(&filter);
-                    s.push(Val::Bool(supported));
-                    Ok(1)
-                },
-            ),
-            ("IsRecentAllyByFullName", is_recent_ally_by_full_name),
-            ("GetRecentAllyByGUID", get_recent_ally_by_guid),
-            ("GetRecentAllyByFullName", get_recent_ally_by_full_name),
-            ("CanSetRecentAllyNote", is_recent_ally_by_guid),
-            ("SetRecentAllyNote", set_recent_ally_note),
-            ("IsRecentAllyPinned", is_recent_ally_pinned),
-            ("SetRecentAllyPinned", set_recent_ally_pinned),
-            ("IsRecentAllyDataReady", is_recent_ally_data_ready),
-            ("TryRequestRecentAlliesData", request_recent_allies_data),
-            ("IsRecentAllyByGUID", is_recent_ally_by_guid),
-            ("GetRecentAllies", get_recent_allies),
-            ("SearchRecentAllies", search_recent_allies),
-            ("IsSystemEnabled", is_system_enabled),
-        ],
-    )
+    c_ns!(state, "C_RecentAllies", {
+        "IsInteractionCategoryFilterSupportedForCurrentGameType" => sim_get!(|h, filter: u32| {
+            h.gameplay.recent_allies.category_filters.contains(&filter)
+        }),
+        "IsRecentAllyByFullName" => is_recent_ally_by_full_name,
+        "GetRecentAllyByGUID" => get_recent_ally_by_guid,
+        "GetRecentAllyByFullName" => get_recent_ally_by_full_name,
+        "CanSetRecentAllyNote" => is_recent_ally_by_guid,
+        "SetRecentAllyNote" => set_recent_ally_note,
+        "IsRecentAllyPinned" => lua_get!(|state| lookup_ally(state, |character| &character.guid)?
+        .is_some_and(|ally| ally.state_data.pin_expiration_date.is_some())),
+        "SetRecentAllyPinned" => set_recent_ally_pinned,
+        "IsRecentAllyDataReady" => sim_get!(|h| { let sim = h; sim.gameplay.recent_allies.enabled && sim.gameplay.recent_allies.data_ready }),
+        "TryRequestRecentAlliesData" => request_recent_allies_data,
+        "IsRecentAllyByGUID" => is_recent_ally_by_guid,
+        "GetRecentAllies" => get_recent_allies,
+        "SearchRecentAllies" => search_recent_allies,
+        "IsSystemEnabled" => sim_get!(|h| h.gameplay.recent_allies.enabled),
+    })
 }
 fn get_recent_ally_by_guid(state: &mut LuaState) -> LuaResult<u32> {
     push_recent_ally(state, |character| &character.guid)
@@ -150,13 +139,6 @@ fn push_recent_ally(
     } else {
         state.push(Val::Nil);
     }
-    Ok(1)
-}
-
-fn is_recent_ally_pinned(state: &mut LuaState) -> LuaResult<u32> {
-    let pinned = lookup_ally(state, |character| &character.guid)?
-        .is_some_and(|ally| ally.state_data.pin_expiration_date.is_some());
-    state.push(Val::Bool(pinned));
     Ok(1)
 }
 
@@ -206,15 +188,14 @@ fn set_recent_ally_note(state: &mut LuaState) -> LuaResult<u32> {
         if !sim.gameplay.recent_allies.enabled {
             return Ok(0);
         }
-        let Some(ally) = sim
-            .gameplay
-            .recent_allies
-            .entries
-            .iter_mut()
-            .find(|ally| ally.character_data.guid == guid)
-        else {
-            return Ok(0);
-        };
+        let ally = some_or_return!(
+            sim.gameplay
+                .recent_allies
+                .entries
+                .iter_mut()
+                .find(|ally| ally.character_data.guid == guid),
+            Ok(0)
+        );
         let note = (!note.is_empty()).then_some(note);
         let changed = ally.interaction_data.note != note;
         ally.interaction_data.note = note;
@@ -225,15 +206,6 @@ fn set_recent_ally_note(state: &mut LuaState) -> LuaResult<u32> {
         crate::lua_api::frame::event(state, "RECENT_ALLY_DATA_UPDATED", &[guid])?;
     }
     Ok(0)
-}
-
-fn is_recent_ally_data_ready(state: &mut LuaState) -> LuaResult<u32> {
-    let ready = {
-        let sim = borrow_state(state)?;
-        sim.gameplay.recent_allies.enabled && sim.gameplay.recent_allies.data_ready
-    };
-    state.push(Val::Bool(ready));
-    Ok(1)
 }
 
 fn request_recent_allies_data(state: &mut LuaState) -> LuaResult<u32> {
@@ -272,24 +244,7 @@ fn query_recent_ally_identity(
                 .iter()
                 .any(|ally| identity(&ally.character_data) == value)
     };
-    state.push(Val::Bool(found));
-    Ok(1)
-}
-
-fn is_system_enabled(state: &mut LuaState) -> LuaResult<u32> {
-    let enabled = borrow_state(state)?.gameplay.recent_allies.enabled;
-    state.push(Val::Bool(enabled));
-    Ok(1)
-}
-
-fn is_system_supported(state: &mut LuaState) -> LuaResult<u32> {
-    let supported = {
-        let sim = borrow_state(state)?;
-        sim.gameplay.recent_allies.support_feature_enabled
-            && !sim.gameplay.recent_allies.support_excluded
-    };
-    state.push(Val::Bool(supported));
-    Ok(1)
+    lua_values!(state, Val::Bool(found))
 }
 
 fn get_recent_allies(state: &mut LuaState) -> LuaResult<u32> {
@@ -500,8 +455,10 @@ fn push_interaction_data_table(state: &mut LuaState, input: &RecentAllyInteracti
 
 fn push_interaction_table(state: &mut LuaState, input: &RecentAllyInteraction) -> Val {
     let row = push_snapshot_table(state);
-    table_set_static(state, row, "type", Val::Num(input.interaction_type as f64));
-    table_set_static(state, row, "timestamp", Val::Num(input.timestamp as f64));
+    lua_fields!(state, row, {
+        "type" => Val::Num(input.interaction_type as f64),
+        "timestamp" => Val::Num(input.timestamp as f64),
+    });
     set_optional_string(state, row, "description", Some(&input.description));
     let context = push_context_table(state, &input.context_data);
     attach_snapshot_field(state, row, "contextData", context);

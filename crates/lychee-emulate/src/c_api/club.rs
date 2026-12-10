@@ -13,35 +13,30 @@ pub(super) mod model;
 mod unread;
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     unread::install(state)?;
-    super::register_namespace(
-        state,
-        "C_Club",
-        &[
-            ("CompareBattleNetDisplayName", compare_display_names),
-            ("GetClubInfo", club_info),
-            ("GetClubMembers", members),
-            ("GetMemberInfo", member_info),
-            ("GetMemberInfoForSelf", self_info),
-            ("GetClubPrivileges", privileges),
-            ("GetAssignableRoles", assignable_roles),
-            ("CreateClub", create_club),
-            ("AssignMemberRole", assign_role),
-            ("KickMember", kick),
-            ("SetClubMemberNote", set_note),
-            ("SendInvitation", send_invitation),
-            ("RevokeInvitation", revoke_invitation),
-            ("GetInvitationsForClub", invitations),
-            ("RequestInvitationsForClub", request_invitations),
-            ("IsRestricted", restriction),
-            ("AreMembersReady", members_ready),
-            ("GetSubscribedClubs", subscribed),
-            ("ValidateText", validate_text),
-            (
-                "GetInvitationsForSelf",
-                invitations::get_invitations_for_self,
-            ),
-        ],
-    )
+    c_ns!(state, "C_Club", {
+        "CompareBattleNetDisplayName" => compare_display_names,
+        "GetClubInfo" => club_info,
+        "GetClubMembers" => members,
+        "GetMemberInfo" => member_info,
+        "GetMemberInfoForSelf" => self_info,
+        "GetClubPrivileges" => privileges,
+        "GetAssignableRoles" => assignable_roles,
+        "CreateClub" => create_club,
+        "AssignMemberRole" => assign_role,
+        "KickMember" => kick,
+        "SetClubMemberNote" => set_note,
+        "SendInvitation" => send_invitation,
+        "RevokeInvitation" => revoke_invitation,
+        "GetInvitationsForClub" => invitations,
+        "RequestInvitationsForClub" => request_invitations,
+        "IsRestricted" => sim_get!(|h| h.gameplay.clubs.restriction_reason as f64),
+        "AreMembersReady" => lua_get!(|state| read_club(state)?.is_some()),
+        "GetSubscribedClubs" => subscribed,
+        "ValidateText" => lua_get!(|state, _club_type: i32, text: String, field: i32| {
+            Val::Num(club_text_result(&text, field).into())
+        }),
+        "GetInvitationsForSelf" => invitations::get_invitations_for_self,
+    })
 }
 // INFERRED minimum admission rule. Enum values: ValidateNameConstantsDocumentation.lua:27-29.
 pub(super) fn club_text_result(text: &str, field: i32) -> i32 {
@@ -50,14 +45,6 @@ pub(super) fn club_text_result(text: &str, field: i32) -> i32 {
     } else {
         0
     }
-}
-
-fn validate_text(state: &mut LuaState) -> LuaResult<u32> {
-    let _club_type = i32::from_stack(state, 1)?;
-    let text = String::from_stack(state, 2)?;
-    let field = i32::from_stack(state, 3)?;
-    state.push(Val::Num(club_text_result(&text, field).into()));
-    Ok(1)
 }
 
 pub(super) fn sync_guild(state: &LuaState) -> LuaResult<()> {
@@ -130,8 +117,7 @@ pub(super) fn compare_display_names(state: &mut LuaState) -> LuaResult<u32> {
         .member(&rhs_id)
         .ok_or_else(|| runtime_error("unknown club member"))?;
     let comparison = lhs.name.to_lowercase().cmp(&rhs.name.to_lowercase());
-    state.push(Val::Num(comparison as i8 as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(comparison as i8 as f64))
 }
 
 pub(super) fn authorize_mutation(state: &mut LuaState) -> LuaResult<bool> {
@@ -159,10 +145,12 @@ pub(super) fn build_member_info(state: &mut LuaState, member: &Member, club_type
         let value = create_string(state, text);
         table_set(state, table, field, value);
     }
-    table_set(state, table, "isSelf", Val::Bool(member.is_self));
-    table_set(state, table, "role", Val::Num(member.role as f64));
-    table_set(state, table, "presence", Val::Num(member.presence as f64));
-    table_set(state, table, "clubType", Val::Num(club_type as f64));
+    lua_fields!(state, table, {
+        "isSelf" => Val::Bool(member.is_self),
+        "role" => Val::Num(member.role as f64),
+        "presence" => Val::Num(member.presence as f64),
+        "clubType" => Val::Num(club_type as f64),
+    });
     if let Some(guid) = &member.guid {
         let guid = create_string(state, guid);
         table_set(state, table, "guid", guid);
@@ -218,16 +206,12 @@ fn project_club_info(state: &mut LuaState, club: &Club, metadata: &model::ClubMe
         let value = create_string(state, text);
         table_set(state, table, field, value);
     }
-    let broadcast = create_string(state, metadata.broadcast.as_str());
-    table_set(state, table, "broadcast", broadcast);
-    table_set(state, table, "clubType", Val::Num(club.club_type as f64));
-    table_set(state, table, "avatarId", Val::Num(club.avatar_id as f64));
-    table_set(
-        state,
-        table,
-        "memberCount",
-        Val::Num(club.members.len() as f64),
-    );
+    lua_fields!(state, table, {
+        "broadcast" => create_string(state, metadata.broadcast.as_str()),
+        "clubType" => Val::Num(club.club_type as f64),
+        "avatarId" => Val::Num(club.avatar_id as f64),
+        "memberCount" => Val::Num(club.members.len() as f64),
+    });
     publish_club_preferences(state, table, metadata);
     table
 }
@@ -264,19 +248,18 @@ fn subscribed(state: &mut LuaState) -> LuaResult<u32> {
             set_table_array(state, table, index as i64 + 1, value);
         }
     }
-    state.push(table);
-    Ok(1)
+    lua_values!(state, table)
 }
 
 fn club_info(state: &mut LuaState) -> LuaResult<u32> {
     let club = read_club(state)?;
-    let value = club
-        .as_ref()
-        .map(|club| build_club_info(state, club))
-        .transpose()?
-        .unwrap_or(Val::Nil);
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        club.as_ref()
+            .map(|club| build_club_info(state, club))
+            .transpose()?
+            .unwrap_or(Val::Nil),
+    )
 }
 
 fn members(state: &mut LuaState) -> LuaResult<u32> {
@@ -288,8 +271,7 @@ fn members(state: &mut LuaState) -> LuaResult<u32> {
             set_table_array(state, table, index as i64 + 1, id);
         }
     }
-    state.push(table);
-    Ok(1)
+    lua_values!(state, table)
 }
 
 fn member_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -358,11 +340,7 @@ const PRIVILEGES: &[&str] = &[
 ];
 
 fn build_role_array(state: &mut LuaState, roles: &[u8]) -> Val {
-    let table = create_table(state);
-    for (index, role) in roles.iter().enumerate() {
-        set_table_array(state, table, index as i64 + 1, Val::Num(*role as f64));
-    }
-    table
+    lua_array!(state, role in roles.iter() => Val::Num(*role as f64))
 }
 
 fn privileges(state: &mut LuaState) -> LuaResult<u32> {
@@ -378,8 +356,7 @@ fn privileges(state: &mut LuaState) -> LuaResult<u32> {
     let roles = club.as_ref().map(Club::kickable_roles).unwrap_or_default();
     let kickable = build_role_array(state, &roles);
     table_set(state, table, "kickableRoleIds", kickable);
-    state.push(table);
-    Ok(1)
+    lua_values!(state, table)
 }
 
 fn assignable_roles(state: &mut LuaState) -> LuaResult<u32> {
@@ -389,9 +366,7 @@ fn assignable_roles(state: &mut LuaState) -> LuaResult<u32> {
         .as_ref()
         .map(|club| club.assignable_roles(&id))
         .unwrap_or_default();
-    let table = build_role_array(state, &roles);
-    state.push(table);
-    Ok(1)
+    lua_values!(state, build_role_array(state, &roles))
 }
 
 pub(super) fn fire_member_event(
@@ -493,9 +468,7 @@ fn read_management_target(state: &mut LuaState) -> LuaResult<Option<(Club, Strin
 }
 
 fn assign_role(state: &mut LuaState) -> LuaResult<u32> {
-    let Some((club, id)) = read_management_target(state)? else {
-        return Ok(0);
-    };
+    let (club, id) = some_or_return!(read_management_target(state)?, Ok(0));
     let role = i32::from_stack(state, 3)?;
     let Ok(role) = u8::try_from(role) else {
         return Ok(0);
@@ -546,12 +519,8 @@ fn update_role(state: &LuaState, club_id: &str, id: &str, role: u8) -> LuaResult
 }
 
 fn kick(state: &mut LuaState) -> LuaResult<u32> {
-    let Some((club, id)) = read_management_target(state)? else {
-        return Ok(0);
-    };
-    let Some(member) = club.member(&id) else {
-        return Ok(0);
-    };
+    let (club, id) = some_or_return!(read_management_target(state)?, Ok(0));
+    let member = some_or_return!(club.member(&id), Ok(0));
     if member.is_self || !club.kickable_roles().contains(&member.role) {
         return Ok(0);
     }
@@ -568,13 +537,9 @@ fn kick(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn set_note(state: &mut LuaState) -> LuaResult<u32> {
-    let Some((club, id)) = read_management_target(state)? else {
-        return Ok(0);
-    };
+    let (club, id) = some_or_return!(read_management_target(state)?, Ok(0));
     let note = String::from_stack(state, 3)?;
-    let Some(member) = club.member(&id) else {
-        return Ok(0);
-    };
+    let member = some_or_return!(club.member(&id), Ok(0));
     let field = if member.is_self {
         "canSetOwnMemberNote"
     } else {
@@ -598,9 +563,7 @@ fn set_note(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn send_invitation(state: &mut LuaState) -> LuaResult<u32> {
-    let Some((club, id)) = read_management_target(state)? else {
-        return Ok(0);
-    };
+    let (club, id) = some_or_return!(read_management_target(state)?, Ok(0));
     if !club.privilege("canSendInvitation")
         || club.member(&id).is_some()
         || club
@@ -610,9 +573,7 @@ fn send_invitation(state: &mut LuaState) -> LuaResult<u32> {
     {
         return Ok(0);
     }
-    let Some(invitee) = club.candidates.get(&id).cloned() else {
-        return Ok(0);
-    };
+    let invitee = some_or_return!(club.candidates.get(&id).cloned(), Ok(0));
     {
         let mut sim = borrow_state_mut(state)?;
         let invitation_id = sim.gameplay.clubs.allocate_id("invitation");
@@ -635,16 +596,13 @@ fn send_invitation(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn revoke_invitation(state: &mut LuaState) -> LuaResult<u32> {
-    let Some((club, id)) = read_management_target(state)? else {
-        return Ok(0);
-    };
-    let Some(invitation) = club
-        .invitations
-        .iter()
-        .find(|invitation| invitation.invitee.id == id)
-    else {
-        return Ok(0);
-    };
+    let (club, id) = some_or_return!(read_management_target(state)?, Ok(0));
+    let invitation = some_or_return!(
+        club.invitations
+            .iter()
+            .find(|invitation| invitation.invitee.id == id),
+        Ok(0)
+    );
     let own = club
         .self_member()
         .is_some_and(|member| member.id == invitation.inviter_id);
@@ -679,14 +637,15 @@ fn invitations(state: &mut LuaState) -> LuaResult<u32> {
             let own = club
                 .self_member()
                 .is_some_and(|member| member.id == invitation.inviter_id);
-            table_set(state, entry, "invitationId", id);
-            table_set(state, entry, "isMyInvitation", Val::Bool(own));
-            table_set(state, entry, "invitee", invitee);
+            lua_fields!(state, entry, {
+                "invitationId" => id,
+                "isMyInvitation" => Val::Bool(own),
+                "invitee" => invitee,
+            });
             set_table_array(state, table, index as i64 + 1, entry);
         }
     }
-    state.push(table);
-    Ok(1)
+    lua_values!(state, table)
 }
 
 fn request_invitations(state: &mut LuaState) -> LuaResult<u32> {
@@ -694,16 +653,4 @@ fn request_invitations(state: &mut LuaState) -> LuaResult<u32> {
         fire_club_event(state, "CLUB_INVITATIONS_RECEIVED_FOR_CLUB", &club.id);
     }
     Ok(0)
-}
-
-fn restriction(state: &mut LuaState) -> LuaResult<u32> {
-    let reason = borrow_state(state)?.gameplay.clubs.restriction_reason;
-    state.push(Val::Num(reason as f64));
-    Ok(1)
-}
-
-fn members_ready(state: &mut LuaState) -> LuaResult<u32> {
-    let ready = read_club(state)?.is_some();
-    state.push(Val::Bool(ready));
-    Ok(1)
 }

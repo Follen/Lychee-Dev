@@ -17,16 +17,6 @@ pub struct Skill {
     pub description: String,
 }
 
-fn get_num_skill_lines(state: &mut LuaState) -> LuaResult<u32> {
-    let count = borrow_state(state)?.gameplay.skills.legacy.len();
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-fn get_selected_skill(state: &mut LuaState) -> LuaResult<u32> {
-    let selected = borrow_state(state)?.gameplay.skills.selected_legacy;
-    state.push(Val::Num(selected as f64));
-    Ok(1)
-}
 fn set_selected_skill(state: &mut LuaState) -> LuaResult<u32> {
     let index = i32::from_stack(state, 1)?;
     let mut sim = borrow_state_mut(state)?;
@@ -81,9 +71,12 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     for (name, f) in [
         (
             "GetNumSkillLines",
-            get_num_skill_lines as lychee_lua_vm::RustFn,
+            sim_get!(|h| h.gameplay.skills.legacy.len() as f64) as lychee_lua_vm::RustFn,
         ),
-        ("GetSelectedSkill", get_selected_skill),
+        (
+            "GetSelectedSkill",
+            sim_get!(|h| h.gameplay.skills.selected_legacy as f64),
+        ),
         ("SetSelectedSkill", set_selected_skill),
         ("GetSkillLineInfo", get_skill_line_info),
     ] {

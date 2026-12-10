@@ -1,6 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_ui_file_asset.rs, GPL-3.0-only).
 use crate::{
-    bridge::{IntoStack, stack_val},
+    bridge::stack_val,
     lua_api::{methods::val_to_string, sim},
 };
 use lychee_lua_vm::{
@@ -72,23 +72,8 @@ impl Asset {
     }
 }
 
-pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        s,
-        "C_UIFileAsset",
-        &[
-            ("GetFileID", |s| {
-                let id = Asset::argument(s)?.file_id(&*sim(s)?);
-                id.into_stack(s)
-            }),
-            ("IsKnownFile", |s| {
-                let known = Asset::argument(s)?.exists(&*sim(s)?, false);
-                known.into_stack(s)
-            }),
-            ("IsLooseFile", |s| {
-                let loose = Asset::argument(s)?.exists(&*sim(s)?, true);
-                loose.into_stack(s)
-            }),
-        ],
-    )
+c_ns_fns! { install, "C_UIFileAsset";
+    "GetFileID" => lua_get!(|s| Asset::argument(s)?.file_id(&*sim(s)?)),
+    "IsKnownFile" => lua_get!(|s| Asset::argument(s)?.exists(&*sim(s)?, false)),
+    "IsLooseFile" => lua_get!(|s| Asset::argument(s)?.exists(&*sim(s)?, true)),
 }

@@ -210,6 +210,30 @@ impl EmulateSession {
         Ok(session)
     }
 
+    pub fn seed_bytecode(&mut self, pack: &crate::loader::bytecode::BytecodePack) {
+        self.env.state.borrow_mut().seed_bytecode(pack);
+    }
+
+    pub fn seed_xml(&mut self, pack: crate::loader::bytecode::XmlPack) {
+        self.env.state.borrow_mut().chunks.xml = pack;
+    }
+
+    /// The host validates and publishes each changed pack. Read-only sessions do no I/O.
+    pub fn persist_compiled_packs(
+        &mut self,
+        write: impl Fn(&Path, &[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut state = self.env.state.borrow_mut();
+        if let BytecodeCachePolicy::ReadWrite(path) = state.cache_policy.clone() {
+            state.chunks.save_if_changed(|bytes| write(&path, bytes))?;
+            state
+                .chunks
+                .xml
+                .save_if_changed(|bytes| write(&path.with_extension("lxml"), bytes))?;
+        }
+        Ok(())
+    }
+
     pub fn install_api_catalog(
         &mut self,
         catalog: Arc<ApiCatalogOverlay>,
@@ -1090,8 +1114,8 @@ impl EmulateSession {
         Ok(true)
     }
 
-    pub fn build_reload_candidate(&self) -> Result<Self, SessionError> {
-        let saved_variables = self.env.state.borrow().saved_variables.clone();
+    pub fn build_reload_candidate(&mut self) -> Result<Self, SessionError> {
+        let saved_variables = self.env.capture_all_saved_variables();
         let enabled_overrides = self.env.addon_enabled_overrides();
         self.build_reload_candidate_with_state(saved_variables, &enabled_overrides)
     }
@@ -1110,7 +1134,9 @@ impl EmulateSession {
         let mut next = Self::with_ports(
             self.config.clone(),
             source,
-            s.data_provider.clone(),
+            s.data_provider
+                .refresh_for_reload()
+                .unwrap_or_else(|| s.data_provider.clone()),
             s.text_measurer.clone(),
             s.intl_provider.clone(),
             self.requested_mode,
@@ -1322,4 +1348,79 @@ fn format_lua_vals(lua: &Lua, vals: &[Val]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\t")
+}
+
+#[cfg(test)]
+mod compiled_pack_tests {
+    use super::*;
+    use crate::loader::bytecode::{BytecodePack, XmlPack};
+
+    #[test]
+    fn disk_packs_replay_and_watch_reload_captures_live_globals() {
+        let temp = tempfile::tempdir().unwrap();
+        let addon = temp.path().join("CacheProbe");
+        std::fs::create_dir(&addon).unwrap();
+        std::fs::write(
+            addon.join("CacheProbe.toc"),
+            "## Interface: 120107\n## SavedVariables: CacheCounter\nmain.xml\nmain.lua",
+        )
+        .unwrap();
+        std::fs::write(
+            addon.join("main.xml"),
+            r#"<Ui><Frame name="CacheFrame"><Scripts>
+                <OnLoad>self.cacheSentinel = "cache-inline-replay"</OnLoad>
+            </Scripts></Frame></Ui>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            addon.join("main.lua"),
+            "assert(CacheFrame.cacheSentinel); CacheCounter = 1; CacheTransient = 1",
+        )
+        .unwrap();
+        let path = temp.path().join("test.lbc");
+        let fresh = || {
+            EmulateSession::with_ports(
+                SessionConfig::default(),
+                Arc::new(DirectorySource::default()),
+                Arc::new(NullDataProvider),
+                Rc::new(FallbackTextMeasurer),
+                Arc::new(FallbackIntlProvider),
+                BlizzardBootMode::OfflineMinimal,
+                BytecodeCachePolicy::ReadWrite(path.clone()),
+            )
+            .unwrap()
+        };
+        let mut first = fresh();
+        first.load_addon_dir(&addon, None).unwrap();
+        first.fire_startup_events().unwrap();
+        first
+            .persist_compiled_packs(|p, b| std::fs::write(p, b))
+            .unwrap();
+        let mut lua = std::fs::read(&path).unwrap();
+        let mut xml = std::fs::read(path.with_extension("lxml")).unwrap();
+        let mut next = fresh();
+        let pack = BytecodePack::from_bytes(&lua).unwrap();
+        let marker = b"cache-inline-replay";
+        assert!(
+            pack.entries()
+                .any(|(_, chunk)| chunk.windows(marker.len()).any(|value| value == marker))
+        );
+        next.seed_bytecode(&pack);
+        next.seed_xml(XmlPack::from_bytes(&xml).unwrap());
+        next.load_addon_dir(&addon, None).unwrap();
+        next.fire_startup_events().unwrap();
+        next.eval_addon_lua("assert(CacheCounter == 1); CacheCounter = 41; CacheTransient = 99")
+            .unwrap();
+        next.reload_atomic().unwrap();
+        assert_eq!(
+            next.eval_addon_lua("CacheCounter, CacheTransient").unwrap(),
+            "41\t1"
+        );
+        next.persist_compiled_packs(|_, _| panic!("unchanged input recompiled"))
+            .unwrap();
+        *lua.last_mut().unwrap() ^= 1;
+        *xml.last_mut().unwrap() ^= 1;
+        assert!(BytecodePack::from_bytes(&lua).is_none());
+        assert!(XmlPack::from_bytes(&xml).is_none());
+    }
 }

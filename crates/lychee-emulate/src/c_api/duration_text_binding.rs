@@ -35,9 +35,10 @@ fn reset(s: &mut LuaState, env: Val) {
     ] {
         table_set_static(s, env, key, Val::Nil);
     }
-    table_set_static(s, env, "enabled", Val::Bool(false));
-    let format = create_string(s, "{}");
-    table_set_static(s, env, "format", format);
+    lua_fields!(s, env, {
+        "enabled" => Val::Bool(false),
+        "format" => create_string(s, "{}"),
+    });
 }
 fn create(s: &mut LuaState) -> LuaResult<u32> {
     let Val::Table(mt) = registry_get(s, "durationTextBinding.mt") else {
@@ -62,9 +63,7 @@ fn set(s: &mut LuaState, key: &'static str) -> LuaResult<u32> {
 }
 fn get(s: &mut LuaState, key: &'static str) -> LuaResult<u32> {
     let env = fields(s, 1)?;
-    let val = table_get_static(s, env, key);
-    s.push(val);
-    Ok(1)
+    lua_values!(s, table_get_static(s, env, key))
 }
 fn update(s: &mut LuaState) -> LuaResult<u32> {
     let env = fields(s, 1)?;
@@ -88,8 +87,10 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     let mt = create_table(s);
     let Val::Table(id) = mt else { unreachable!() };
     registry_set(s, "durationTextBinding.mt", mt);
-    table_set_static(s, mt, "__index", mt);
-    table_set_static(s, mt, "__metatable", Val::Bool(false));
+    lua_fields!(s, mt, {
+        "__index" => mt,
+        "__metatable" => Val::Bool(false),
+    });
     let methods: &[(&str, RustFn)] = &[
         ("SetToDefaults", |s| {
             let env = fields(s, 1)?;
@@ -147,9 +148,5 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     for &(name, f) in methods {
         table_set_rust_fn_static(s, id, name, f)?;
     }
-    super::register_namespace(
-        s,
-        "C_DurationUtil",
-        &[("CreateDurationTextBinding", create)],
-    )
+    c_ns!(s, "C_DurationUtil", { "CreateDurationTextBinding" => create })
 }

@@ -189,19 +189,17 @@ fn taxi_request_early_landing(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn install(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {
-    LuaApiMut::register_function(lua, "GetPossessInfo", get_possess_info)?;
-    LuaApiMut::register_function(lua, "UnitInVehicle", unit_in_vehicle)?;
-    LuaApiMut::register_function(lua, "UnitHasVehicleUI", unit_has_vehicle_ui)?;
-    LuaApiMut::register_function(
-        lua,
-        "UnitHasVehiclePlayerFrameUI",
-        unit_has_vehicle_player_frame_ui,
-    )?;
-    LuaApiMut::register_function(lua, "UnitControllingVehicle", unit_controlling_vehicle)?;
-    LuaApiMut::register_function(lua, "UnitOnTaxi", unit_on_taxi)?;
-    LuaApiMut::register_function(lua, "UnitVehicleSkin", unit_vehicle_skin)?;
-    LuaApiMut::register_function(lua, "CanExitVehicle", can_exit_vehicle)?;
-    LuaApiMut::register_function(lua, "VehicleExit", vehicle_exit)?;
-    LuaApiMut::register_function(lua, "TaxiRequestEarlyLanding", taxi_request_early_landing)?;
+    globals_table! { lua;
+        GetPossessInfo => get_possess_info,
+        UnitInVehicle => unit_in_vehicle,
+        UnitHasVehicleUI => unit_has_vehicle_ui,
+        UnitHasVehiclePlayerFrameUI => unit_has_vehicle_player_frame_ui,
+        UnitControllingVehicle => unit_controlling_vehicle,
+        UnitOnTaxi => unit_on_taxi,
+        UnitVehicleSkin => unit_vehicle_skin,
+        CanExitVehicle => can_exit_vehicle,
+        VehicleExit => vehicle_exit,
+        TaxiRequestEarlyLanding => taxi_request_early_landing,
+    }?;
     Ok(())
 }

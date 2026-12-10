@@ -4,9 +4,7 @@ use super::{editable_access::has_local_authority, editable_reads::read_invite_in
 use crate::c_api::calendar::native as table_set_rust_fn_static;
 use crate::c_api::set_table_array;
 use crate::lua_api::frame::event as dispatch_event_now;
-use crate::lua_api::methods::{
-    borrow_state, borrow_state_mut, create_string, create_table, table_set_static,
-};
+use crate::lua_api::methods::{borrow_state, borrow_state_mut, create_string, create_table};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 
@@ -71,9 +69,10 @@ fn status_options(state: &mut LuaState) -> LuaResult<u32> {
             }
             let row = create_table(state);
             state.push(row);
-            table_set_static(state, row, "status", Val::Num(f64::from(value)));
-            let name = create_string(state, name);
-            table_set_static(state, row, "statusString", name);
+            lua_fields!(state, row, {
+                "status" => Val::Num(f64::from(value)),
+                "statusString" => create_string(state, name),
+            });
             set_table_array(state, array, index, row);
             state.pop();
             index += 1;

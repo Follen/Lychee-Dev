@@ -10,41 +10,6 @@ pub struct PlayerObservations {
     pub show_islands_weekly_poi: bool,
     pub talent_master_in_range: bool,
 }
-fn current_arena_season(state: &mut LuaState) -> LuaResult<u32> {
-    let season = borrow_state(state)?
-        .gameplay
-        .player_observations
-        .current_arena_season;
-    state.push(Val::Num(f64::from(season)));
-    Ok(1)
-}
-
-fn talent_master_in_range(state: &mut LuaState) -> LuaResult<u32> {
-    let value = borrow_state(state)?
-        .gameplay
-        .player_observations
-        .talent_master_in_range;
-    state.push(Val::Bool(value));
-    Ok(1)
-}
-
-fn pvp_gear_stat_rules(state: &mut LuaState) -> LuaResult<u32> {
-    let value = borrow_state(state)?
-        .gameplay
-        .player_observations
-        .pvp_gear_stat_rules;
-    state.push(Val::Bool(value));
-    Ok(1)
-}
-
-fn show_islands_weekly_poi(state: &mut LuaState) -> LuaResult<u32> {
-    let value = borrow_state(state)?
-        .gameplay
-        .player_observations
-        .show_islands_weekly_poi;
-    state.push(Val::Bool(value));
-    Ok(1)
-}
 
 fn player_difficulty_change(state: &mut LuaState) -> LuaResult<u32> {
     let permission = borrow_state(state)?
@@ -74,21 +39,15 @@ fn lfd_role_restrictions(state: &mut LuaState) -> LuaResult<u32> {
     Ok(3)
 }
 
-fn platform_is_handheld(state: &mut LuaState) -> LuaResult<u32> {
-    let handheld = borrow_state(state)?
-        .gameplay
-        .player_observations
-        .platform_handheld;
-    state.push(Val::Bool(handheld));
-    Ok(1)
-}
 pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
-    lua.register_function("GetCurrentArenaSeason", current_arena_season)?;
-    lua.register_function("CheckTalentMasterDist", talent_master_in_range)?;
-    lua.register_function("GetPVPGearStatRules", pvp_gear_stat_rules)?;
-    lua.register_function("ShouldShowIslandsWeeklyPOI", show_islands_weekly_poi)?;
-    lua.register_function("CanChangePlayerDifficulty", player_difficulty_change)?;
-    lua.register_function("GetLFDRoleRestrictions", lfd_role_restrictions)?;
-    lua.register_function("PlatformIsHandheld", platform_is_handheld)?;
+    globals_table! { lua;
+        GetCurrentArenaSeason => sim_global_get!(|s| s.gameplay.player_observations.current_arena_season),
+        CheckTalentMasterDist => sim_global_get!(|s| s.gameplay.player_observations.talent_master_in_range),
+        GetPVPGearStatRules => sim_global_get!(|s| s.gameplay.player_observations.pvp_gear_stat_rules),
+        ShouldShowIslandsWeeklyPOI => sim_global_get!(|s| s.gameplay.player_observations.show_islands_weekly_poi),
+        CanChangePlayerDifficulty => player_difficulty_change,
+        GetLFDRoleRestrictions => lfd_role_restrictions,
+        PlatformIsHandheld => sim_global_get!(|host| host.gameplay.player_observations.platform_handheld),
+    }?;
     Ok(())
 }

@@ -210,83 +210,66 @@ fn should_override(s: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        s,
-        "C_TTSSettings",
-        &[
-            ("GetSpeechRate", |s| read(s, |p| p.rate)?.into_stack(s)),
-            ("SetSpeechRate", |s| {
-                let v = number(s, 1, -10., 10.)?;
-                edit(s, |p| p.rate = v)
-            }),
-            ("GetSpeechVolume", |s| read(s, |p| p.volume)?.into_stack(s)),
-            ("SetSpeechVolume", |s| {
-                let v = number(s, 1, 0., 100.)?;
-                edit(s, |p| p.volume = v)
-            }),
-            ("GetVoiceOptionID", |s| voice(s, false)),
-            ("GetVoiceOptionName", |s| voice(s, true)),
-            ("SetVoiceOption", |s| {
-                let i = index(s, 1)?;
-                let v = i32::from_stack(s, 2)?;
-                edit(s, |p| p.voices[i] = Voice::Id(v))
-            }),
-            ("SetVoiceOptionName", |s| {
-                let i = index(s, 1)?;
-                let v = String::from_stack(s, 2)?;
-                edit(s, |p| p.voices[i] = Voice::Name(v))
-            }),
-            ("GetSetting", |s| {
-                let i = index(s, 4)?;
-                read(s, |p| p.settings[i])?.into_stack(s)
-            }),
-            ("SetSetting", |s| {
-                let i = index(s, 4)?;
-                let v = value(s, 2)?;
-                edit(s, |p| p.settings[i] = v)
-            }),
-            ("GetChatTypeEnabled", |s| {
-                let name = String::from_stack(s, 1)?;
-                read(s, |p| p.chat.contains(&name))?.into_stack(s)
-            }),
-            ("SetChatTypeEnabled", |s| {
-                let name = String::from_stack(s, 1)?;
-                let v = value(s, 2)?;
-                edit(s, |p| set(&mut p.chat, name, v))
-            }),
-            ("GetChannelEnabled", |s| {
-                let key = channel(s)?;
-                read(s, |p| p.channels.contains(&key))?.into_stack(s)
-            }),
-            ("SetChannelEnabled", |s| {
-                let key = channel(s)?;
-                let v = value(s, 2)?;
-                edit(s, |p| set(&mut p.channels, key, v))
-            }),
-            ("SetChannelKeyEnabled", |s| {
-                let key = String::from_stack(s, 1)?;
-                let v = value(s, 2)?;
-                edit(s, |p| set(&mut p.keys, key, v))
-            }),
-            ("GetCharacterSettingsSaved", |s| {
-                let saved = borrow_state(s)?.gameplay.tts.character_saved;
-                saved.into_stack(s)
-            }),
-            ("MarkCharacterSettingsSaved", |s| {
-                borrow_state_mut(s)?.gameplay.tts.character_saved = true;
-                Ok(0)
-            }),
-            ("SetDefaultSettings", |s| {
-                edit(s, |p| *p = Preferences::default())
-            }),
-        ],
-    )?;
+    c_ns!(s, "C_TTSSettings", {
+        "GetSpeechRate" => |s| read(s, |p| p.rate)?.into_stack(s),
+        "SetSpeechRate" => |s| {
+            let v = number(s, 1, -10., 10.)?;
+            edit(s, |p| p.rate = v)
+        },
+        "GetSpeechVolume" => |s| read(s, |p| p.volume)?.into_stack(s),
+        "SetSpeechVolume" => |s| {
+            let v = number(s, 1, 0., 100.)?;
+            edit(s, |p| p.volume = v)
+        },
+        "GetVoiceOptionID" => |s| voice(s, false),
+        "GetVoiceOptionName" => |s| voice(s, true),
+        "SetVoiceOption" => |s| {
+            let i = index(s, 1)?;
+            let v = i32::from_stack(s, 2)?;
+            edit(s, |p| p.voices[i] = Voice::Id(v))
+        },
+        "SetVoiceOptionName" => |s| {
+            let i = index(s, 1)?;
+            let v = String::from_stack(s, 2)?;
+            edit(s, |p| p.voices[i] = Voice::Name(v))
+        },
+        "GetSetting" => |s| {
+            let i = index(s, 4)?;
+            read(s, |p| p.settings[i])?.into_stack(s)
+        },
+        "SetSetting" => |s| {
+            let i = index(s, 4)?;
+            let v = value(s, 2)?;
+            edit(s, |p| p.settings[i] = v)
+        },
+        "GetChatTypeEnabled" => lua_get!(|s, name: String| read(s, |p| p.chat.contains(&name))?),
+        "SetChatTypeEnabled" => |s| {
+            let name = String::from_stack(s, 1)?;
+            let v = value(s, 2)?;
+            edit(s, |p| set(&mut p.chat, name, v))
+        },
+        "GetChannelEnabled" => |s| {
+            let key = channel(s)?;
+            read(s, |p| p.channels.contains(&key))?.into_stack(s)
+        },
+        "SetChannelEnabled" => |s| {
+            let key = channel(s)?;
+            let v = value(s, 2)?;
+            edit(s, |p| set(&mut p.channels, key, v))
+        },
+        "SetChannelKeyEnabled" => |s| {
+            let key = String::from_stack(s, 1)?;
+            let v = value(s, 2)?;
+            edit(s, |p| set(&mut p.keys, key, v))
+        },
+        "GetCharacterSettingsSaved" => sim_get!(|h| h.gameplay.tts.character_saved),
+        "MarkCharacterSettingsSaved" => sim_set!(|h| h.gameplay.tts.character_saved = true),
+        "SetDefaultSettings" => |s| {
+            edit(s, |p| *p = Preferences::default())
+        },
+    })?;
     if borrow_state(s)?.profile.source_family.is_mainline_family() {
-        super::register_namespace(
-            s,
-            "C_TTSSettings",
-            &[("ShouldOverrideMessage", should_override)],
-        )?;
+        c_ns!(s, "C_TTSSettings", { "ShouldOverrideMessage" => should_override })?;
     }
     Ok(())
 }

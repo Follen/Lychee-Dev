@@ -1,5 +1,4 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_chromie_time.rs, GPL-3.0-only).
-use super::set_table_array;
 use crate::bridge::FromStack;
 use crate::lua_api::methods::{create_string, create_table, table_set_static};
 use crate::lua_api::{sim, sim_mut};
@@ -38,22 +37,20 @@ fn get_chromie_time_expansion_option(state: &mut LuaState) -> LuaResult<u32> {
         .iter()
         .find(|c| c.id == id)
         .cloned();
-    let value = campaign
-        .as_ref()
-        .map_or(Val::Nil, |c| campaign_table(state, c));
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        campaign
+            .as_ref()
+            .map_or(Val::Nil, |c| campaign_table(state, c))
+    )
 }
 
 fn get_chromie_time_expansion_options(state: &mut LuaState) -> LuaResult<u32> {
     let campaigns = sim(state)?.gameplay.chromie_campaigns.clone();
-    let options = create_table(state);
-    for (i, campaign) in campaigns.iter().enumerate() {
-        let value = campaign_table(state, campaign);
-        set_table_array(state, options, i as i64 + 1, value);
-    }
-    state.push(options);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, campaign in campaigns.iter() => campaign_table(state, campaign)),
+    )
 }
 
 fn select_chromie_time_option(state: &mut LuaState) -> LuaResult<u32> {
@@ -98,21 +95,9 @@ fn campaign_table(state: &mut LuaState, campaign: &ChromieCampaign) -> Val {
     table
 }
 
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_ChromieTime",
-        &[
-            ("CloseUI", close_ui),
-            (
-                "GetChromieTimeExpansionOption",
-                get_chromie_time_expansion_option,
-            ),
-            (
-                "GetChromieTimeExpansionOptions",
-                get_chromie_time_expansion_options,
-            ),
-            ("SelectChromieTimeOption", select_chromie_time_option),
-        ],
-    )
+c_ns_fns! { install, "C_ChromieTime";
+    "CloseUI" => close_ui,
+    "GetChromieTimeExpansionOption" => get_chromie_time_expansion_option,
+    "GetChromieTimeExpansionOptions" => get_chromie_time_expansion_options,
+    "SelectChromieTimeOption" => select_chromie_time_option,
 }

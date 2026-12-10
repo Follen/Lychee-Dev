@@ -3,20 +3,14 @@ use super::{model::Stream, read_club, string_arg, sync_guild};
 use crate::{bridge::FromStack, c_api::set_table_array, lua_api::methods::*};
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 const NOTIFY_ALL: u8 = 2;
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        state,
-        "C_Club",
-        &[
-            ("GetStreamInfo", get_stream_info),
-            ("IsSubscribedToStream", is_subscribed_to_stream),
-            ("DoesAnyCommunityHaveUnreadMessages", any_unread),
-            ("GetClubStreamNotificationSettings", notification_settings),
-            ("GetStreamViewMarker", view_marker),
-            ("AdvanceStreamViewMarker", advance_view_marker),
-            ("GetStreams", get_streams),
-        ],
-    )
+c_ns_fns! { install, "C_Club";
+    "GetStreamInfo" => get_stream_info,
+    "IsSubscribedToStream" => is_subscribed_to_stream,
+    "DoesAnyCommunityHaveUnreadMessages" => any_unread,
+    "GetClubStreamNotificationSettings" => notification_settings,
+    "GetStreamViewMarker" => view_marker,
+    "AdvanceStreamViewMarker" => advance_view_marker,
+    "GetStreams" => get_streams,
 }
 fn get_streams(state: &mut LuaState) -> LuaResult<u32> {
     let club = read_club(state)?;
@@ -27,8 +21,7 @@ fn get_streams(state: &mut LuaState) -> LuaResult<u32> {
             set_table_array(state, array, index as i64 + 1, row);
         }
     }
-    state.push(array);
-    Ok(1)
+    lua_values!(state, array)
 }
 
 fn read_stream(state: &mut LuaState) -> LuaResult<Option<Stream>> {
@@ -42,12 +35,13 @@ fn read_stream(state: &mut LuaState) -> LuaResult<Option<Stream>> {
 
 fn get_stream_info(state: &mut LuaState) -> LuaResult<u32> {
     let stream = read_stream(state)?;
-    let row = stream
-        .as_ref()
-        .map(|stream| build_stream(state, stream))
-        .unwrap_or(Val::Nil);
-    state.push(row);
-    Ok(1)
+    lua_values!(
+        state,
+        stream
+            .as_ref()
+            .map(|stream| build_stream(state, stream))
+            .unwrap_or(Val::Nil)
+    )
 }
 
 fn is_subscribed_to_stream(state: &mut LuaState) -> LuaResult<u32> {
@@ -60,8 +54,7 @@ fn is_subscribed_to_stream(state: &mut LuaState) -> LuaResult<u32> {
             .contains(&(club_id, stream.id)),
         None => false,
     };
-    state.push(Val::Bool(subscribed));
-    Ok(1)
+    lua_values!(state, Val::Bool(subscribed))
 }
 
 fn any_unread(state: &mut LuaState) -> LuaResult<u32> {
@@ -78,8 +71,7 @@ fn any_unread(state: &mut LuaState) -> LuaResult<u32> {
                 stream.notification_filter == Some(NOTIFY_ALL) && stream.last_read_time.is_some()
             })
         });
-    state.push(Val::Bool(unread));
-    Ok(1)
+    lua_values!(state, Val::Bool(unread))
 }
 
 fn notification_settings(state: &mut LuaState) -> LuaResult<u32> {
@@ -91,20 +83,22 @@ fn notification_settings(state: &mut LuaState) -> LuaResult<u32> {
             .iter()
             .filter_map(|stream| stream.notification_filter.map(|filter| (stream.id, filter)));
         for (index, (stream_id, filter)) in settings.enumerate() {
-            let row = create_table(state);
-            table_set(state, row, "streamId", Val::Num(stream_id as f64));
-            table_set(state, row, "filter", Val::Num(filter as f64));
+            let row = lua_obj!(state, {
+                "streamId" => Val::Num(stream_id as f64),
+                "filter" => Val::Num(filter as f64),
+            });
             set_table_array(state, array, index as i64 + 1, row);
         }
     }
-    state.push(array);
-    Ok(1)
+    lua_values!(state, array)
 }
 
 fn view_marker(state: &mut LuaState) -> LuaResult<u32> {
     let marker = read_stream(state)?.and_then(|stream| stream.last_read_time);
-    state.push(marker.map(|time| Val::Num(time as f64)).unwrap_or(Val::Nil));
-    Ok(1)
+    lua_values!(
+        state,
+        marker.map(|time| Val::Num(time as f64)).unwrap_or(Val::Nil)
+    )
 }
 
 fn advance_view_marker(state: &mut LuaState) -> LuaResult<u32> {
@@ -139,26 +133,13 @@ fn build_stream(state: &mut LuaState, stream: &Stream) -> Val {
     let row = create_table(state);
     let name = create_string(state, &stream.name);
     let subject = create_string(state, &stream.subject);
-    table_set(state, row, "streamId", Val::Num(stream.id as f64));
-    table_set(state, row, "name", name);
-    table_set(state, row, "subject", subject);
-    table_set(
-        state,
-        row,
-        "streamType",
-        Val::Num(stream.stream_type as f64),
-    );
-    table_set(
-        state,
-        row,
-        "creationTime",
-        Val::Num(stream.creation_time as f64),
-    );
-    table_set(
-        state,
-        row,
-        "leadersAndModeratorsOnly",
-        Val::Bool(stream.leaders_and_moderators_only),
-    );
+    lua_fields!(state, row, {
+        "streamId" => Val::Num(stream.id as f64),
+        "name" => name,
+        "subject" => subject,
+        "streamType" => Val::Num(stream.stream_type as f64),
+        "creationTime" => Val::Num(stream.creation_time as f64),
+        "leadersAndModeratorsOnly" => Val::Bool(stream.leaders_and_moderators_only),
+    });
     row
 }

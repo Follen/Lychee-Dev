@@ -8,8 +8,8 @@ use crate::{
 use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, RustFn, Val, runtime_error, vm::state::LuaState};
 mod attributes;
 mod native;
-pub(crate) use native::{finish_movement, set_color_select_hsv};
 pub(crate) use native::{can_change_protected_state_for, emit_addon_action_blocked};
+pub(crate) use native::{finish_movement, set_color_select_hsv};
 mod ordering;
 pub(crate) mod properties;
 pub(crate) fn id(state: &LuaState, value: Val) -> LuaResult<u64> {
@@ -64,9 +64,7 @@ pub(crate) fn allocate(
         _ if is_animation => WidgetType::Frame,
         "WorldFrame" => WidgetType::WorldFrame,
         "MaskTexture" => WidgetType::Texture,
-        "AnimationGroup" | "Animation" | "Alpha" | "Scale" | "Rotation" | "Translation"
-        | "Path" | "LineScale" | "VertexColor" | "Font" | "FontFamily" => WidgetType::Frame,
-        "ControlPoint" => WidgetType::Frame,
+        "AnimationGroup" | "Font" | "FontFamily" | "ControlPoint" => WidgetType::Frame,
         _ => WidgetType::from_str(kind)
             .or_else(|| {
                 crate::xml::widget_type_for_profile(kind, &sim(state).ok()?.profile)
@@ -613,13 +611,11 @@ fn attachment(state: &mut LuaState) -> LuaResult<u32> {
         s.tooltips.entry(owner).or_default().owner_id = child;
         return Ok(0);
     }
-    if key != "TooltipOwner" {
-        if let Some(c) = child {
-            f.children_keys.insert(key.clone(), c);
-            s.widgets.add_child(owner, c);
-        } else {
-            f.children_keys.remove(&key);
-        }
+    if let Some(c) = child {
+        f.children_keys.insert(key, c);
+        s.widgets.add_child(owner, c);
+    } else {
+        f.children_keys.remove(&key);
     }
     Ok(0)
 }
@@ -668,8 +664,11 @@ fn backdrop_method(state: &mut LuaState) -> LuaResult<u32> {
             };
             let bg_file = str_field(state, val, "bgFile");
             let edge_file = str_field(state, val, "edgeFile");
-            let edge_size = num_field(state, val, "edgeSize")
-                .unwrap_or(if edge_file.is_some() { 16.0 } else { 0.0 });
+            let edge_size = num_field(state, val, "edgeSize").unwrap_or(if edge_file.is_some() {
+                16.0
+            } else {
+                0.0
+            });
             let tile = bool_field(state, val, "tile", false);
             let tile_size = num_field(state, val, "tileSize").unwrap_or(0.0);
             let tile_edge = bool_field(state, val, "tileEdge", true);

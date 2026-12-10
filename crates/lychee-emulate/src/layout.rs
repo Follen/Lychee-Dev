@@ -1,7 +1,7 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/layout.rs, GPL-3.0-only).
 //! Layout computation helpers for WoW frame positioning.
 
-use std::collections::{HashMap as FxHashMap, HashSet as FxHashSet};
+use crate::fx_hash::{FxHashMap, FxHashSet};
 
 mod layout_line;
 mod layout_render_eligibility;
@@ -50,6 +50,7 @@ pub fn apply_scroll_offsets(
 #[derive(Default)]
 pub struct ScrollOffsetCache {
     offsets: FxHashMap<u64, (f32, f32)>,
+    missing: Vec<u64>,
 }
 
 impl ScrollOffsetCache {
@@ -59,13 +60,13 @@ impl ScrollOffsetCache {
         id: u64,
         mut rect: LayoutRect,
     ) -> LayoutRect {
-        let mut missing = Vec::new();
+        self.missing.clear();
         let mut current_id = id;
         while !self.offsets.contains_key(&current_id) {
             let Some(frame) = registry.get(current_id) else {
                 break;
             };
-            missing.push(current_id);
+            self.missing.push(current_id);
             let Some(parent_id) = frame.parent_id else {
                 break;
             };
@@ -73,7 +74,7 @@ impl ScrollOffsetCache {
         }
 
         let mut total = self.offsets.get(&current_id).copied().unwrap_or_default();
-        for frame_id in missing.into_iter().rev() {
+        for &frame_id in self.missing.iter().rev() {
             let frame = registry
                 .get(frame_id)
                 .expect("frame collected from registry");
@@ -91,7 +92,7 @@ impl ScrollOffsetCache {
 }
 
 /// Cached layout result: computed rect, validity and effective scale.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct CachedFrameLayout {
     pub rect: LayoutRect,
     pub rect_valid: bool,
@@ -99,31 +100,71 @@ pub struct CachedFrameLayout {
     pub eff_scale: f32,
 }
 
-/// Memoization cache for frame layout computation.
-///
-/// Each frame is computed at most once per cache lifetime; siblings share
-/// the cached parent result instead of redundantly walking the parent chain.
-/// `FxHashMap` keeps the lookup cost low — `u64` frame IDs don't need a
-/// DOS-resistant hash, and the default siphash dominated the layout
-/// profile (~1% of total wall time).
-#[derive(Default)]
+#[derive(Default, Debug)]
+pub(crate) struct LayoutPass {
+    pub(crate) cache: LayoutCache,
+    pub(crate) ids: Vec<u64>,
+    pub(crate) visible_stack: Vec<u64>,
+    pub(crate) visited: FxHashSet<u64>,
+}
+
+impl LayoutPass {
+    pub(crate) fn storage_estimate_bytes(&self) -> usize {
+        (self.ids.capacity()
+            + self.visible_stack.capacity()
+            + self.visited.capacity()
+            + self.cache.recomputed.capacity())
+            * size_of::<u64>()
+            + self.cache.slots.capacity() * size_of::<(u32, CachedFrameLayout)>()
+            + self.cache.overflow.capacity() * size_of::<(u64, CachedFrameLayout)>()
+    }
+}
+
+/// Each layout pass shares resolved parents and uses an in-progress sentinel for cycles.
+/// Registry-owned passes reuse the slot array. A generation change invalidates it in O(1).
+#[derive(Default, Debug)]
 pub struct LayoutCache {
-    resolved: FxHashMap<u64, CachedFrameLayout>,
-    /// Frames whose stored rect was already rewritten during this pass.
+    generation: u32,
+    slots: Vec<(u32, CachedFrameLayout)>,
+    overflow: FxHashMap<u64, CachedFrameLayout>,
     recomputed: FxHashSet<u64>,
 }
 
 impl LayoutCache {
+    pub(crate) fn reset(&mut self, dense_slots: usize) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.slots.clear();
+            self.generation = 1;
+        }
+        self.slots.resize_with(dense_slots, Default::default);
+        self.overflow.clear();
+        self.recomputed.clear();
+    }
+
     fn get(&self, id: u64) -> Option<CachedFrameLayout> {
-        self.resolved.get(&id).copied()
+        if id < self.slots.len() as u64 {
+            let (generation, layout) = self.slots[id as usize];
+            (generation == self.generation).then_some(layout)
+        } else {
+            self.overflow.get(&id).copied()
+        }
     }
 
     fn insert(&mut self, id: u64, layout: CachedFrameLayout) {
-        self.resolved.insert(id, layout);
+        if id < self.slots.len() as u64 {
+            self.slots[id as usize] = (self.generation, layout);
+        } else {
+            self.overflow.insert(id, layout);
+        }
     }
 
     pub fn remove(&mut self, id: &u64) {
-        self.resolved.remove(id);
+        if *id < self.slots.len() as u64 {
+            self.slots[*id as usize].0 = 0;
+        } else {
+            self.overflow.remove(id);
+        }
     }
 
     /// Claim `id` for a stored-rect rewrite in this pass. Rects depend only on
@@ -454,6 +495,12 @@ pub fn compute_frame_rect_cached(
     screen_height: f32,
     cache: &mut LayoutCache,
 ) -> CachedFrameLayout {
+    if cache.generation == 0 {
+        cache.generation = 1;
+        cache
+            .slots
+            .resize_with(registry.slot_capacity(), Default::default);
+    }
     if let Some(cached) = cache.get(id) {
         return cached;
     }
@@ -580,7 +627,7 @@ fn cached_target_rect_status(
     let Some(target) = cache.get(target_id) else {
         return (false, false);
     };
-    let anchor_invalidated = registry.is_rect_dirty(target_id) && target.anchor_invalidated;
+    let anchor_invalidated = target.anchor_invalidated && registry.is_rect_dirty(target_id);
     (target.rect_valid && !anchor_invalidated, anchor_invalidated)
 }
 
@@ -808,8 +855,9 @@ pub fn compute_frame_rect(
     screen_width: f32,
     screen_height: f32,
 ) -> LayoutRect {
-    let mut cache = LayoutCache::default();
-    compute_frame_rect_cached(registry, id, screen_width, screen_height, &mut cache).rect
+    let cache = &mut registry.layout_pass.borrow_mut().cache;
+    cache.reset(registry.slot_capacity());
+    compute_frame_rect_cached(registry, id, screen_width, screen_height, cache).rect
 }
 
 fn clamp_rect_to_screen(

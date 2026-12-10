@@ -1,10 +1,11 @@
 //! DirectWrite shapes and wraps text from an in-memory font collection.
 //! A software Direct2D target produces one coverage value per pixel.
 use crate::scene::{FontOutline, InlineIcon, TextDrawRun};
-use lychee_emulate::widget::TextJustify;
+use lychee_emulate::widget::{FxHashMap, TextJustify};
 use std::{
+    borrow::Cow,
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::c_void,
     marker::PhantomData,
     rc::Rc,
@@ -47,10 +48,23 @@ impl Drop for Apartment {
     }
 }
 
-#[derive(Hash, PartialEq, Eq, Clone)]
-struct TextCacheKey {
-    font_key: String,
-    text: String,
+#[derive(Hash, PartialEq, Eq)]
+struct TextCacheKey<'a> {
+    font_key: Cow<'a, str>,
+    text: Cow<'a, str>,
+    style: TextStyleKey,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct IconKey {
+    utf16_index: u32,
+    size: [u32; 2],
+    uv_rect: [u32; 4],
+    texture: u32,
+}
+
+#[derive(Default, Hash, PartialEq, Eq)]
+struct TextStyleKey {
     size_bits: u32,
     wrap_bits: u32,
     word_wrap: bool,
@@ -60,42 +74,109 @@ struct TextCacheKey {
     monochrome: bool,
     base_color_bits: [u32; 4],
     color_spans: Vec<(u32, u32, [u32; 4])>,
+    icons: Vec<IconKey>,
 }
 
-impl TextCacheKey {
-    fn from_run(run: &TextDrawRun) -> Option<Self> {
-        if !run.inline_icons.is_empty() {
-            return None;
-        }
-        let has_spans = !run.color_spans.is_empty();
-        Some(Self {
-            font_key: run.font_key.clone(),
-            text: run.text.clone(),
-            size_bits: run.size.to_bits(),
-            wrap_bits: run.wrap_width.to_bits(),
-            word_wrap: run.word_wrap,
-            justify_h: run.justify_h,
-            spacing_bits: run.line_spacing.to_bits(),
-            outline: match run.outline {
-                FontOutline::None => 0,
-                FontOutline::Outline => 1,
-                FontOutline::ThickOutline => 2,
-            },
-            monochrome: run.monochrome,
-            base_color_bits: if has_spans {
-                run.color.map(f32::to_bits)
-            } else {
-                [0; 4]
-            },
-            color_spans: if has_spans {
-                run.color_spans
+impl<'a> TextCacheKey<'a> {
+    fn from_run(run: &'a TextDrawRun) -> Self {
+        Self {
+            font_key: Cow::Borrowed(&run.font_key),
+            text: Cow::Borrowed(&run.text),
+            style: TextStyleKey {
+                size_bits: run.size.to_bits(),
+                wrap_bits: run.wrap_width.to_bits(),
+                word_wrap: run.word_wrap,
+                justify_h: run.justify_h,
+                spacing_bits: run.line_spacing.to_bits(),
+                outline: run.outline as u8,
+                monochrome: run.monochrome,
+                base_color_bits: if run.color_spans.is_empty() {
+                    [0; 4]
+                } else {
+                    run.color.map(f32::to_bits)
+                },
+                color_spans: run
+                    .color_spans
                     .iter()
                     .map(|s| (s.start, s.length, s.color.map(f32::to_bits)))
-                    .collect()
-            } else {
-                Vec::new()
+                    .collect(),
+                icons: run
+                    .inline_icons
+                    .iter()
+                    .map(|i| IconKey {
+                        utf16_index: i.utf16_index,
+                        size: i.size.map(f32::to_bits),
+                        uv_rect: i.uv_rect.map(f32::to_bits),
+                        texture: i.texture_srv_id,
+                    })
+                    .collect(),
             },
-        })
+        }
+    }
+
+    fn from_request(req: &lychee_emulate::TextMeasureRequest<'a>) -> Self {
+        Self {
+            font_key: Cow::Borrowed(req.font_key),
+            text: Cow::Borrowed(req.text),
+            style: TextStyleKey {
+                size_bits: req.font_height.max(1.).to_bits(),
+                wrap_bits: req.max_width.unwrap_or(1e7).max(1.).to_bits(),
+                word_wrap: req.word_wrap && req.max_width.is_some(),
+                justify_h: if req.max_width.is_some() {
+                    req.justify_h
+                } else {
+                    TextJustify::Left
+                },
+                spacing_bits: req.line_spacing.to_bits(),
+                ..TextStyleKey::default()
+            },
+        }
+    }
+
+    fn into_owned(self) -> TextCacheKey<'static> {
+        TextCacheKey {
+            font_key: Cow::Owned(self.font_key.into_owned()),
+            text: Cow::Owned(self.text.into_owned()),
+            style: self.style,
+        }
+    }
+}
+
+const RUN_CACHE_LIMIT: usize = 4096;
+
+struct RunCache<T> {
+    entries: FxHashMap<Rc<TextCacheKey<'static>>, T>,
+    insertion_order: VecDeque<Rc<TextCacheKey<'static>>>,
+}
+
+impl<T> Default for RunCache<T> {
+    fn default() -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            insertion_order: VecDeque::new(),
+        }
+    }
+}
+
+impl<T: Clone> RunCache<T> {
+    fn resolve(
+        &mut self,
+        key: TextCacheKey<'_>,
+        build: impl FnOnce(&TextCacheKey<'_>) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(value) = self.entries.get(&key) {
+            return Ok(value.clone());
+        }
+        let value = build(&key)?;
+        if self.entries.len() == RUN_CACHE_LIMIT
+            && let Some(oldest) = self.insertion_order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        let key = Rc::new(key.into_owned());
+        self.insertion_order.push_back(Rc::clone(&key));
+        self.entries.insert(key, value.clone());
+        Ok(value)
     }
 }
 
@@ -108,8 +189,8 @@ struct ScratchSurface {
 
 pub struct TextEngine {
     fonts: HashMap<String, (Vec<u16>, IDWriteFontCollection1)>,
-    metrics_cache: RefCell<HashMap<TextCacheKey, TextMetrics>>,
-    raster_cache: RefCell<HashMap<TextCacheKey, Arc<GlyphAtlas>>>,
+    metrics_cache: RefCell<RunCache<TextMetrics>>,
+    raster_cache: RefCell<RunCache<Arc<GlyphAtlas>>>,
     scratch: RefCell<Option<ScratchSurface>>,
     fallback: Option<IDWriteFontFallback>,
     crisp_params: IDWriteRenderingParams,
@@ -200,8 +281,8 @@ impl TextEngine {
                 .cast()?;
             Ok(Self {
                 fonts: HashMap::new(),
-                metrics_cache: RefCell::new(HashMap::new()),
-                raster_cache: RefCell::new(HashMap::new()),
+                metrics_cache: RefCell::default(),
+                raster_cache: RefCell::default(),
                 scratch: RefCell::new(None),
                 fallback: None,
                 crisp_params,
@@ -240,8 +321,8 @@ impl TextEngine {
     pub fn load_font(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
         let font = self.font_collection(bytes)?;
         self.fonts.insert(key.to_owned(), font);
-        self.metrics_cache.get_mut().clear();
-        self.raster_cache.get_mut().clear();
+        *self.metrics_cache.get_mut() = RunCache::default();
+        *self.raster_cache.get_mut() = RunCache::default();
         Ok(())
     }
     pub fn set_fallback_font(&mut self, bytes: &[u8]) -> Result<()> {
@@ -263,8 +344,8 @@ impl TextEngine {
             builder.AddMappings(&self.factory.GetSystemFontFallback()?)?;
             self.fallback = Some(builder.CreateFontFallback()?);
         }
-        self.metrics_cache.get_mut().clear();
-        self.raster_cache.get_mut().clear();
+        *self.metrics_cache.get_mut() = RunCache::default();
+        *self.raster_cache.get_mut() = RunCache::default();
         Ok(())
     }
     fn layout(&self, run: &TextDrawRun) -> Result<(IDWriteTextLayout, TextMetrics)> {
@@ -364,34 +445,16 @@ impl TextEngine {
         }
     }
     pub fn measure_text(&self, run: &TextDrawRun) -> Result<TextMetrics> {
-        if let Some(key) = TextCacheKey::from_run(run) {
-            if let Some(&cached) = self.metrics_cache.borrow().get(&key) {
-                return Ok(cached);
-            }
-            let m = self.layout(run)?.1;
-            let mut cache = self.metrics_cache.borrow_mut();
-            if cache.len() >= 4096 {
-                cache.clear();
-            }
-            cache.insert(key, m);
-            return Ok(m);
-        }
-        Ok(self.layout(run)?.1)
+        self.metrics_cache
+            .borrow_mut()
+            .resolve(TextCacheKey::from_run(run), |_| Ok(self.layout(run)?.1))
     }
     pub(crate) fn rasterize_cached(&self, run: &TextDrawRun) -> Result<Arc<GlyphAtlas>> {
-        if let Some(key) = TextCacheKey::from_run(run) {
-            if let Some(cached) = self.raster_cache.borrow().get(&key) {
-                return Ok(Arc::clone(cached));
-            }
-            let atlas = Arc::new(self.rasterize(run)?);
-            let mut cache = self.raster_cache.borrow_mut();
-            if cache.len() >= 4096 {
-                cache.clear();
-            }
-            cache.insert(key, Arc::clone(&atlas));
-            return Ok(atlas);
-        }
-        Ok(Arc::new(self.rasterize(run)?))
+        self.raster_cache
+            .borrow_mut()
+            .resolve(TextCacheKey::from_run(run), |_| {
+                self.rasterize(run).map(Arc::new)
+            })
     }
     pub fn rasterize(&self, run: &TextDrawRun) -> Result<GlyphAtlas> {
         let (layout, m) = self.layout(run)?;
@@ -624,22 +687,18 @@ impl DirectWriteTextMeasurer {
 }
 
 impl DirectWriteTextMeasurer {
-    fn request_run(req: &lychee_emulate::TextMeasureRequest<'_>) -> TextDrawRun {
+    fn request_run(key: &TextCacheKey<'_>) -> TextDrawRun {
         TextDrawRun {
             color_spans: vec![],
             before_run: 0,
-            text: req.text.into(),
-            font_key: req.font_key.into(),
-            size: req.font_height.max(1.),
+            text: key.text.to_string(),
+            font_key: key.font_key.to_string(),
+            size: f32::from_bits(key.style.size_bits),
             origin: [0.; 2],
-            wrap_width: req.max_width.unwrap_or(1e7).max(1.),
-            word_wrap: req.word_wrap && req.max_width.is_some(),
-            justify_h: if req.max_width.is_some() {
-                req.justify_h
-            } else {
-                TextJustify::Left
-            },
-            line_spacing: req.line_spacing,
+            wrap_width: f32::from_bits(key.style.wrap_bits),
+            word_wrap: key.style.word_wrap,
+            justify_h: key.style.justify_h,
+            line_spacing: f32::from_bits(key.style.spacing_bits),
             color: [1.; 4],
             shadow_offset: [0.; 2],
             shadow_color: [0.; 4],
@@ -656,7 +715,7 @@ impl lychee_emulate::TextMeasurer for DirectWriteTextMeasurer {
         req: &lychee_emulate::TextMeasureRequest<'_>,
         byte: usize,
     ) -> lychee_emulate::UiRect {
-        let run = Self::request_run(req);
+        let run = Self::request_run(&TextCacheKey::from_request(req));
         if let Ok((layout, _)) = self.engine.layout(&run) {
             let (mut x, mut y) = (0., 0.);
             let mut hit = DWRITE_HIT_TEST_METRICS::default();
@@ -670,8 +729,10 @@ impl lychee_emulate::TextMeasurer for DirectWriteTextMeasurer {
         lychee_emulate::FallbackTextMeasurer.caret(req, byte)
     }
     fn measure(&self, req: &lychee_emulate::TextMeasureRequest<'_>) -> lychee_emulate::TextMetrics {
-        let run = Self::request_run(req);
-        let metrics = self.engine.measure_text(&run);
+        let key = TextCacheKey::from_request(req);
+        let metrics = self.engine.metrics_cache.borrow_mut().resolve(key, |key| {
+            Ok(self.engine.layout(&Self::request_run(key))?.1)
+        });
         metrics.map_or_else(
             |_| lychee_emulate::FallbackTextMeasurer.measure(req),
             |m| lychee_emulate::TextMetrics {
@@ -688,6 +749,52 @@ impl lychee_emulate::TextMeasurer for DirectWriteTextMeasurer {
 mod measurer_tests {
     use super::*;
     use lychee_emulate::{TextMeasureRequest, TextMeasurer};
+
+    #[test]
+    fn cache_evicts_one_run_and_keeps_icon_variants_distinct() {
+        let mut cache = RunCache::default();
+        let req = TextMeasureRequest {
+            text: "label",
+            font_key: "ui",
+            font_height: 12.,
+            justify_h: TextJustify::Left,
+            line_spacing: 0.,
+            max_width: None,
+            word_wrap: false,
+        };
+        let mut run = DirectWriteTextMeasurer::request_run(&TextCacheKey::from_request(&req));
+        run.inline_icons.push(InlineIcon {
+            utf16_index: 0,
+            size: [12.; 2],
+            uv_rect: [0., 0., 1., 1.],
+            texture_srv_id: 0,
+        });
+        for id in 0..=RUN_CACHE_LIMIT as u32 {
+            run.inline_icons[0].texture_srv_id = id;
+            assert_eq!(
+                cache
+                    .resolve(TextCacheKey::from_run(&run), |_| Ok(id))
+                    .unwrap(),
+                id
+            );
+        }
+        run.inline_icons[0].texture_srv_id = 1;
+        assert_eq!(
+            cache
+                .resolve(TextCacheKey::from_run(&run), |_| panic!(
+                    "evicted second entry"
+                ))
+                .unwrap(),
+            1
+        );
+        run.inline_icons[0].texture_srv_id = 0;
+        assert_eq!(
+            cache
+                .resolve(TextCacheKey::from_run(&run), |_| Ok(99))
+                .unwrap(),
+            99
+        );
+    }
 
     #[test]
     fn directwrite_shapes_latin_and_wraps_cjk() {

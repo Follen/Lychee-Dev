@@ -11,12 +11,6 @@ use crate::vm::state::LuaState;
 use crate::vm::table::Table;
 use crate::vm::value::Val;
 
-const CLOSURE_TAINT_KEY: &str = "__closure_taint";
-
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
-
 /// Register all taint API functions on the Lua state.
 pub fn register_taint_api(state: &mut LuaState) -> LuaResult<()> {
     register_debug_functions(state)?;
@@ -132,18 +126,14 @@ fn set_global_fn(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // debug.isglobalindex()
-// ---------------------------------------------------------------------------
 
 fn isglobalindex(state: &mut LuaState) -> LuaResult<u32> {
     state.push(Val::Bool(state.is_syntactic_global_lookup()));
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // debug.setobjecttaint(func, taint)
-// ---------------------------------------------------------------------------
 
 fn setobjecttaint(state: &mut LuaState) -> LuaResult<u32> {
     ensure_runtime_tables(state)?;
@@ -187,7 +177,7 @@ pub fn set_closure_taint(
 /// Read a live closure's stamp without creating registry state.
 pub fn get_closure_taint(state: &mut LuaState, closure: GcRef<Closure>) -> Option<String> {
     state.gc.closures.get(closure)?;
-    let key = state.gc.intern_string_static(CLOSURE_TAINT_KEY.as_bytes());
+    let key = closure_taint_key(state);
     let registry = state.gc.tables.get(state.registry)?;
     let Val::Table(stamps) = registry.get_str(key, &state.gc.string_arena) else {
         return None;
@@ -205,8 +195,15 @@ pub(crate) fn closure_taint(state: &mut LuaState, closure: GcRef<Closure>) -> Op
     get_closure_taint(state, closure)
 }
 
+#[inline]
+fn closure_taint_key(state: &mut LuaState) -> GcRef<crate::vm::string::LuaString> {
+    *state
+        .closure_taint_key
+        .get_or_insert_with(|| state.gc.intern_string_static(b"__closure_taint"))
+}
+
 fn get_or_create_closure_taint_table(state: &mut LuaState) -> LuaResult<GcRef<Table>> {
-    let key = state.gc.intern_string_static(CLOSURE_TAINT_KEY.as_bytes());
+    let key = closure_taint_key(state);
     if let Some(reg) = state.gc.tables.get(state.registry)
         && let Val::Table(t) = reg.get_str(key, &state.gc.string_arena)
     {
@@ -247,9 +244,7 @@ fn create_weak_closure_taint_table(state: &mut LuaState) -> LuaResult<GcRef<Tabl
     Ok(new_table)
 }
 
-// ---------------------------------------------------------------------------
 // debug.getstacktaint()
-// ---------------------------------------------------------------------------
 
 fn getstacktaint(state: &mut LuaState) -> LuaResult<u32> {
     ensure_runtime_tables(state)?;
@@ -270,9 +265,7 @@ fn getstacktaint(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // debug.setstacktaint(taint)
-// ---------------------------------------------------------------------------
 
 fn setstacktaint(state: &mut LuaState) -> LuaResult<u32> {
     ensure_runtime_tables(state)?;
@@ -293,9 +286,7 @@ fn setstacktaint(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-// ---------------------------------------------------------------------------
 // debug.settaintmode(mode)
-// ---------------------------------------------------------------------------
 
 fn settaintmode(state: &mut LuaState) -> LuaResult<u32> {
     ensure_runtime_tables(state)?;
@@ -304,9 +295,7 @@ fn settaintmode(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-// ---------------------------------------------------------------------------
 // issecure()
-// ---------------------------------------------------------------------------
 
 fn issecure(state: &mut LuaState) -> LuaResult<u32> {
     ensure_runtime_tables(state)?;
@@ -319,9 +308,7 @@ fn issecure(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // issecurevariable(table, key)
-// ---------------------------------------------------------------------------
 
 fn issecurevariable(state: &mut LuaState) -> LuaResult<u32> {
     ensure_runtime_tables(state)?;
@@ -368,9 +355,7 @@ fn issecurevariable(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // securecall(func, ...)
-// ---------------------------------------------------------------------------
 
 fn securecall(state: &mut LuaState) -> LuaResult<u32> {
     ensure_runtime_tables(state)?;
@@ -421,9 +406,7 @@ pub fn call_with_stack_taint(
     result
 }
 
-// ---------------------------------------------------------------------------
 // forceinsecure()
-// ---------------------------------------------------------------------------
 
 fn forceinsecure(state: &mut LuaState) -> LuaResult<u32> {
     ensure_runtime_tables(state)?;
@@ -433,9 +416,7 @@ fn forceinsecure(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-// ---------------------------------------------------------------------------
 // hooksecurefunc(table_or_name, name_or_hook, hook?)
-// ---------------------------------------------------------------------------
 
 fn hooksecurefunc(state: &mut LuaState) -> LuaResult<u32> {
     ensure_runtime_tables(state)?;
@@ -444,9 +425,7 @@ fn hooksecurefunc(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-// ---------------------------------------------------------------------------
 // secureexecuterange(table, callback, ...)
-// ---------------------------------------------------------------------------
 
 fn secureexecuterange(state: &mut LuaState) -> LuaResult<u32> {
     ensure_runtime_tables(state)?;

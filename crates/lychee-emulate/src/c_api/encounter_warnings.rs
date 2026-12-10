@@ -1,7 +1,7 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_encounter_warnings.rs, GPL-3.0-only).
 use crate::{
-    bridge::{FromStack, IntoStack, stack_val},
-    lua_api::{sim, sim_mut},
+    bridge::{IntoStack, stack_val},
+    lua_api::sim,
 };
 use lychee_lua_vm::{LuaResult, vm::state::LuaState};
 use lychee_lua_vm::{Val, runtime_error};
@@ -22,61 +22,34 @@ fn read_severity(state: &LuaState) -> LuaResult<u8> {
         )),
     }
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_EncounterWarnings",
-        &[
-            ("IsFeatureAvailable", |s| {
-                let value = sim(s)?.gameplay.encounter_warning_settings.available;
-                value.into_stack(s)
-            }),
-            ("IsFeatureEnabled", |s| {
-                let host = sim(s)?;
-                let value = host.gameplay.encounter_warning_settings.available
-                    && host
-                        .cvars
-                        .get(
-                            &host.world,
-                            &*host.data_provider,
-                            "encounterWarningsEnabled",
-                        )
-                        .is_some_and(|v| v != "0");
-                drop(host);
-                value.into_stack(s)
-            }),
-            ("GetSoundKitForSeverity", |s| {
-                let i = read_severity(s)?;
-                let value = sim(s)?.gameplay.encounter_warning_settings.sound_kits[i as usize];
-                value.into_stack(s)
-            }),
-            ("GetWarningsShown", |s| {
-                let value = sim(s)?.gameplay.encounter_warning_settings.warnings_shown;
-                value.into_stack(s)
-            }),
-            ("GetPlayCustomSoundsWhenHidden", |s| {
-                let value = sim(s)?
-                    .gameplay
-                    .encounter_warning_settings
-                    .play_custom_sounds_when_hidden;
-                value.into_stack(s)
-            }),
-            ("SetWarningsShown", |s| {
-                let value = bool::from_stack(s, 1)?;
-                sim_mut(s)?
-                    .gameplay
-                    .encounter_warning_settings
-                    .warnings_shown = value;
-                Ok(0)
-            }),
-            ("SetPlayCustomSoundsWhenHidden", |s| {
-                let value = bool::from_stack(s, 1)?;
-                sim_mut(s)?
-                    .gameplay
-                    .encounter_warning_settings
-                    .play_custom_sounds_when_hidden = value;
-                Ok(0)
-            }),
-        ],
-    )
+c_ns_fns! { install, "C_EncounterWarnings";
+    "IsFeatureAvailable" => sim_get!(|h| h.gameplay.encounter_warning_settings.available),
+    "IsFeatureEnabled" => sim_get!(|host| host.gameplay.encounter_warning_settings.available
+    && host
+        .cvars
+        .get(
+            &host.world,
+            &*host.data_provider,
+            "encounterWarningsEnabled",
+        )
+        .is_some_and(|v| v != "0")),
+    "GetSoundKitForSeverity" => |s| {
+        let i = read_severity(s)?;
+        let value = sim(s)?.gameplay.encounter_warning_settings.sound_kits[i as usize];
+        value.into_stack(s)
+    },
+    "GetWarningsShown" => sim_get!(|h| h.gameplay.encounter_warning_settings.warnings_shown),
+    "GetPlayCustomSoundsWhenHidden" => sim_get!(|h| {
+        h.gameplay
+            .encounter_warning_settings
+            .play_custom_sounds_when_hidden
+    }),
+    "SetWarningsShown" => sim_set!(|h, value: bool| {
+        h.gameplay.encounter_warning_settings.warnings_shown = value
+    }),
+    "SetPlayCustomSoundsWhenHidden" => sim_set!(|h, value: bool| {
+        h.gameplay
+            .encounter_warning_settings
+            .play_custom_sounds_when_hidden = value
+    }),
 }

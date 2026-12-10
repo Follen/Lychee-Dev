@@ -153,19 +153,10 @@ fn publish_flags(state: &mut LuaState, table: Val, row: &ReputationFaction, watc
 
 fn push_row(state: &mut LuaState, row: Option<ReputationFaction>) -> LuaResult<u32> {
     let watched = borrow_state(state)?.gameplay.reputation.watched_faction_id;
-    let output = row.map_or(Val::Nil, |row| publish_row(state, row, watched));
-    state.push(output);
-    Ok(1)
-}
-
-fn num_factions(state: &mut LuaState) -> LuaResult<u32> {
-    let count = borrow_state(state)?
-        .gameplay
-        .reputation
-        .visible_indices()
-        .count();
-    state.push(Val::Num(count as f64));
-    Ok(1)
+    lua_values!(
+        state,
+        row.map_or(Val::Nil, |row| publish_row(state, row, watched))
+    )
 }
 
 fn row_by_id(state: &LuaState, id: i32) -> LuaResult<Option<ReputationFaction>> {
@@ -258,8 +249,7 @@ fn selected_index(state: &mut LuaState) -> LuaResult<u32> {
             .position(|i| model.selected_faction_id == Some(model.factions[i].faction_id))
             .map_or(0, |i| i + 1)
     };
-    state.push(Val::Num(index as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(index as f64))
 }
 
 fn assign_watched(state: &mut LuaState, id: Option<i32>) -> LuaResult<u32> {
@@ -329,18 +319,9 @@ fn change_header(state: &mut LuaState, collapsed: bool, usage: &str) -> LuaResul
 
 // INFERRED: original Retail and Camelot panels refresh on UPDATE_FACTION.
 pub(super) fn notify_faction_change(state: &mut LuaState, changed: bool) {
-    if changed
-        && let Ok(mut s) = borrow_state_mut(state) {
-            s.events.push_simple("UPDATE_FACTION");
-        }
-}
-
-fn collapse(state: &mut LuaState) -> LuaResult<u32> {
-    change_header(
-        state,
-        true,
-        "Usage: C_Reputation.CollapseFactionHeader(factionSortIndex)",
-    )
+    if changed && let Ok(mut s) = borrow_state_mut(state) {
+        s.events.push_simple("UPDATE_FACTION");
+    }
 }
 
 fn expand(state: &mut LuaState) -> LuaResult<u32> {
@@ -351,23 +332,14 @@ fn expand(state: &mut LuaState) -> LuaResult<u32> {
     change_header(state, false, usage)
 }
 
-fn collapse_all(state: &mut LuaState) -> LuaResult<u32> {
-    all_headers(state, true)
-}
-fn expand_all(state: &mut LuaState) -> LuaResult<u32> {
-    all_headers(state, false)
-}
-
 fn sort_type(state: &mut LuaState) -> LuaResult<u32> {
     let sort = borrow_state(state)?.gameplay.reputation.sort_type;
-    state.push(Val::Num(f64::from(sort)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(sort)))
 }
 
 fn show_legacy(state: &mut LuaState) -> LuaResult<u32> {
     let shown = borrow_state(state)?.gameplay.reputation.show_legacy;
-    state.push(Val::Bool(shown));
-    Ok(1)
+    lua_values!(state, Val::Bool(shown))
 }
 
 // INFERRED: toggle only eligible supplied faction rows and notify observers.
@@ -393,14 +365,13 @@ fn toggle_faction_at_war(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 // Reward preloading is outside this model.
-fn request_reward(_state: &mut LuaState) -> LuaResult<u32> {
-    Ok(0)
-}
-
 const METHODS: &[(&str, lychee_lua_vm::RustFn)] = &[
     ("GetFactionParagonInfo", get_faction_paragon_info),
     ("IsFactionParagon", is_paragon),
-    ("GetNumFactions", num_factions),
+    (
+        "GetNumFactions",
+        sim_get!(|h| h.gameplay.reputation.visible_indices().count() as f64),
+    ),
     ("GetFactionDataByIndex", faction_by_index),
     ("GetFactionDataByID", faction_by_id),
     ("GetGuildFactionData", guild),
@@ -409,10 +380,18 @@ const METHODS: &[(&str, lychee_lua_vm::RustFn)] = &[
     ("SetSelectedFaction", select_index),
     ("SetWatchedFactionByID", watch_id),
     ("SetWatchedFactionByIndex", watch_index),
-    ("CollapseFactionHeader", collapse),
+    ("CollapseFactionHeader", |state| {
+        change_header(
+            state,
+            true,
+            "Usage: C_Reputation.CollapseFactionHeader(factionSortIndex)",
+        )
+    }),
     ("ExpandFactionHeader", expand),
-    ("CollapseAllFactionHeaders", collapse_all),
-    ("ExpandAllFactionHeaders", expand_all),
+    ("CollapseAllFactionHeaders", |state| {
+        all_headers(state, true)
+    }),
+    ("ExpandAllFactionHeaders", |state| all_headers(state, false)),
     ("GetReputationSortType", sort_type),
     ("AreLegacyReputationsShown", show_legacy),
     ("ToggleFactionAtWar", toggle_faction_at_war),
@@ -421,7 +400,7 @@ const METHODS: &[(&str, lychee_lua_vm::RustFn)] = &[
     ("IsAccountWideReputation", is_account_wide_reputation),
     ("IsFactionActive", is_faction_active),
     ("SetFactionActive", set_faction_active),
-    ("RequestFactionParagonPreloadRewardData", request_reward),
+    ("RequestFactionParagonPreloadRewardData", sim_noop!()),
 ];
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
@@ -434,8 +413,7 @@ fn is_paragon(state: &mut LuaState) -> LuaResult<u32> {
         .reputation
         .paragon
         .contains_key(&(id as i64));
-    state.push(Val::Bool(yes));
-    Ok(1)
+    lua_values!(state, Val::Bool(yes))
 }
 #[derive(Debug, Clone)]
 pub struct FactionParagonInfo {
@@ -531,15 +509,15 @@ pub(crate) fn get_faction_paragon_info(state: &mut LuaState) -> LuaResult<u32> {
     let Val::Num(faction_id) = stack_val(state, 1) else {
         return Ok(0);
     };
-    let Some(info) = borrow_state(state)?
-        .gameplay
-        .reputation
-        .paragon
-        .get(&(faction_id as i32 as i64))
-        .cloned()
-    else {
-        return Ok(0);
-    };
+    let info = some_or_return!(
+        borrow_state(state)?
+            .gameplay
+            .reputation
+            .paragon
+            .get(&(faction_id as i32 as i64))
+            .cloned(),
+        Ok(0)
+    );
     state.push(Val::Num(info.current_value as f64));
     state.push(Val::Num(info.threshold as f64));
     state.push(Val::Num(info.reward_quest_id as f64));
@@ -572,16 +550,14 @@ pub(crate) fn is_account_wide_reputation(state: &mut LuaState) -> LuaResult<u32>
         .reputation
         .faction(number as i32)
         .is_some_and(|row| row.is_account_wide);
-    state.push(Val::Bool(is_account_wide));
-    Ok(1)
+    lua_values!(state, Val::Bool(is_account_wide))
 }
 pub(crate) fn is_faction_active(state: &mut LuaState) -> LuaResult<u32> {
     const USAGE: &str = "Usage: local isActive = C_Reputation.IsFactionActive(factionSortIndex)";
     let index = read_faction_sort_index(state, USAGE)?;
 
     let active = host_faction_active(state, index)?;
-    state.push(Val::Bool(active));
-    Ok(1)
+    lua_values!(state, Val::Bool(active))
 }
 pub(crate) fn set_faction_active(state: &mut LuaState) -> LuaResult<u32> {
     const USAGE: &str = "Usage: C_Reputation.SetFactionActive(factionSortIndex, setActive)";
@@ -591,9 +567,7 @@ pub(crate) fn set_faction_active(state: &mut LuaState) -> LuaResult<u32> {
         return Err(runtime_error(USAGE));
     }
     let set_active = !matches!(active_value, Val::Bool(false));
-    let Some(index) = index else {
-        return Ok(0);
-    };
+    let index = some_or_return!(index, Ok(0));
 
     set_host_faction_activity(state, index, set_active)
 }

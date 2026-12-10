@@ -9,6 +9,7 @@ mod frame_size;
 mod registry;
 pub mod types;
 
+pub use crate::fx_hash::FxHashMap;
 pub use atlas::NineSliceAtlasInfo;
 pub use clamp_geometry::{ClampGeometryAuxWord, ClampInsetAccessInput};
 pub use editbox::EditBoxPresentation;

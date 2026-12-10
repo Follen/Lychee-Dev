@@ -190,14 +190,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     if family.is_mainline_family() {
         register_modeled_calendar_surface(state)?;
     }
-    super::register_namespace(
-        state,
-        "C_Calendar",
-        &[(
-            "GetNumPendingInvites",
-            day_event_queries::query_num_pending_invites,
-        )],
-    )?;
+    c_ns!(state, "C_Calendar", { "GetNumPendingInvites" => day_event_queries::query_num_pending_invites })?;
     register_calendar_day_event_queries(state)
 }
 

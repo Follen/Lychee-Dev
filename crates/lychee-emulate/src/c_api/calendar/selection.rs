@@ -14,11 +14,20 @@ pub(super) fn register(
     state: &mut LuaState,
     namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
 ) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "GetEventIndex", get_opened)?;
-    table_set_rust_fn_static(state, namespace, "ContextMenuGetEventIndex", get_context)?;
+    table_set_rust_fn_static(state, namespace, "GetEventIndex", |state| {
+        get_selection(state, false)
+    })?;
+    table_set_rust_fn_static(state, namespace, "ContextMenuGetEventIndex", |state| {
+        get_selection(state, true)
+    })?;
     table_set_rust_fn_static(state, namespace, "OpenEvent", open_event)?;
     table_set_rust_fn_static(state, namespace, "ContextMenuSelectEvent", select_context)?;
-    table_set_rust_fn_static(state, namespace, "CloseEvent", close_event)
+    table_set_rust_fn_static(
+        state,
+        namespace,
+        "CloseEvent",
+        sim_set!(|h| h.gameplay.calendar.opened_selection = None),
+    )
 }
 
 fn month_number(month: DisplayedMonth) -> i64 {
@@ -83,8 +92,7 @@ fn open_event(state: &mut LuaState) -> LuaResult<u32> {
         let kind = create_string(state, &calendar_type);
         dispatch_event_now(state, "CALENDAR_OPEN_EVENT", &[kind])?;
     }
-    state.push(Val::Bool(true));
-    Ok(1)
+    lua_values!(state, Val::Bool(true))
 }
 
 fn select_context(state: &mut LuaState) -> LuaResult<u32> {
@@ -92,18 +100,6 @@ fn select_context(state: &mut LuaState) -> LuaResult<u32> {
         borrow_state_mut(state)?.gameplay.calendar.context_selection = Some(selection);
     }
     Ok(0)
-}
-
-fn close_event(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?.gameplay.calendar.opened_selection = None;
-    Ok(0)
-}
-
-fn get_opened(state: &mut LuaState) -> LuaResult<u32> {
-    get_selection(state, false)
-}
-fn get_context(state: &mut LuaState) -> LuaResult<u32> {
-    get_selection(state, true)
 }
 
 pub(super) fn resolve_selection(

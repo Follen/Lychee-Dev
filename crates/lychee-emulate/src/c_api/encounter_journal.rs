@@ -26,9 +26,15 @@ const ENCOUNTER_JOURNAL_FUNCTIONS: &[(&str, RustFn)] = &[
     ("GetLootInfoByIndex", loot::get_loot_info_by_index),
     ("GetSectionIconFlags", get_section_icon_flags),
     ("InstanceHasLoot", loot::instance_has_loot),
-    ("GetSlotFilter", get_slot_filter),
+    (
+        "GetSlotFilter",
+        sim_get!(|h| h.gameplay.encounters.slot_filter as f64),
+    ),
     ("SetSlotFilter", set_slot_filter),
-    ("ResetSlotFilter", reset_slot_filter),
+    (
+        "ResetSlotFilter",
+        sim_set!(|h| h.gameplay.encounters.slot_filter = -1),
+    ),
     ("SetTab", set_tab),
     ("InitalizeSelectedTier", initialize_selected_tier),
 ];
@@ -36,7 +42,10 @@ const ENCOUNTER_JOURNAL_FUNCTIONS: &[(&str, RustFn)] = &[
 const EJ_GLOBAL_FUNCTIONS: &[(&str, RustFn)] = &[
     ("EJ_GetNumTiers", ej_get_num_tiers),
     ("EJ_GetTierInfo", ej_get_tier_info),
-    ("EJ_GetCurrentTier", ej_get_current_tier),
+    (
+        "EJ_GetCurrentTier",
+        sim_get!(|h| h.gameplay.encounters.current_tier as f64),
+    ),
     ("EJ_SelectTier", ej_select_tier),
     ("EJ_GetInstanceInfo", ej_get_instance_info),
     ("EJ_GetInstanceByIndex", ej_get_instance_by_index),
@@ -47,7 +56,10 @@ const EJ_GLOBAL_FUNCTIONS: &[(&str, RustFn)] = &[
     ("EJ_SelectEncounter", ej_select_encounter),
     ("EJ_GetSelectedInstance", ej_get_selected_instance),
     ("EJ_GetSelectedEncounter", ej_get_selected_encounter),
-    ("EJ_GetDifficulty", ej_get_difficulty),
+    (
+        "EJ_GetDifficulty",
+        sim_get!(|h| h.gameplay.encounters.difficulty as f64),
+    ),
     ("EJ_SetDifficulty", ej_set_difficulty),
     ("EJ_InstanceIsRaid", ej_instance_is_raid),
     (
@@ -140,38 +152,32 @@ fn catalog(state: &LuaState) -> LuaResult<std::sync::Arc<catalog::Catalog>> {
 fn get_encounter_info(state: &mut LuaState) -> LuaResult<u32> {
     let data = catalog(state)?;
     let encounter_id = u32::from_stack(state, 1)?;
-    let Some(row) = data.encounter_by_id(encounter_id) else {
-        return Ok(0);
-    };
+    let row = some_or_return!(data.encounter_by_id(encounter_id), Ok(0));
     push_encounter_tuple(state, row);
     Ok(8)
 }
 fn get_instance_info(state: &mut LuaState) -> LuaResult<u32> {
     let data = catalog(state)?;
     let instance_id = u32::from_stack(state, 1)?;
-    let Some(row) = data.instance_by_id(instance_id) else {
-        return Ok(0);
-    };
+    let row = some_or_return!(data.instance_by_id(instance_id), Ok(0));
     push_instance_tuple(state, row);
     Ok(9)
 }
 fn get_section_info(state: &mut LuaState) -> LuaResult<u32> {
     let data = catalog(state)?;
     let section_id = u32::from_stack(state, 1)?;
-    let Some(row) = data.section_by_id(section_id) else {
-        return Ok(0);
-    };
-    let table = build_section_info_table(state, row);
-    state.push(table);
-    Ok(1)
+    let row = some_or_return!(data.section_by_id(section_id), Ok(0));
+    lua_values!(state, build_section_info_table(state, row))
 }
 fn build_section_info_table(state: &mut LuaState, row: &catalog::Section) -> Val {
     let table = create_table(state);
     set_section_text_fields(state, table, row);
     set_section_relationship_fields(state, table, row);
     set_section_visual_fields(state, table, row);
-    table_set(state, table, "filteredByDifficulty", Val::Bool(false));
-    table_set(state, table, "startsOpen", Val::Bool(false));
+    lua_fields!(state, table, {
+        "filteredByDifficulty" => Val::Bool(false),
+        "startsOpen" => Val::Bool(false),
+    });
     table
 }
 fn set_section_text_fields(state: &mut LuaState, table: Val, row: &catalog::Section) {
@@ -179,45 +185,26 @@ fn set_section_text_fields(state: &mut LuaState, table: Val, row: &catalog::Sect
     let body = create_string(state, &row.body);
     let empty_link = create_string(state, "");
 
-    table_set(state, table, "spellID", Val::Num(row.spell_id as f64));
-    table_set(state, table, "headerType", Val::Num(row.kind as f64));
-    table_set(state, table, "title", title);
-    table_set(state, table, "description", body);
-    table_set(state, table, "link", empty_link);
+    lua_fields!(state, table, {
+        "spellID" => Val::Num(row.spell_id as f64),
+        "headerType" => Val::Num(row.kind as f64),
+        "title" => title,
+        "description" => body,
+        "link" => empty_link,
+    });
 }
 fn set_section_relationship_fields(state: &mut LuaState, table: Val, row: &catalog::Section) {
-    table_set(
-        state,
-        table,
-        "siblingSectionID",
-        Val::Num(row.next_sibling_id as f64),
-    );
-    table_set(
-        state,
-        table,
-        "firstChildSectionID",
-        Val::Num(row.first_child_id as f64),
-    );
-    table_set(
-        state,
-        table,
-        "parentSectionID",
-        Val::Num(row.parent_id as f64),
-    );
+    lua_fields!(state, table, {
+        "siblingSectionID" => Val::Num(row.next_sibling_id as f64),
+        "firstChildSectionID" => Val::Num(row.first_child_id as f64),
+        "parentSectionID" => Val::Num(row.parent_id as f64),
+    });
 }
 fn set_section_visual_fields(state: &mut LuaState, table: Val, row: &catalog::Section) {
-    table_set(
-        state,
-        table,
-        "creatureDisplayID",
-        Val::Num(row.icon_creature_display_id as f64),
-    );
-    table_set(
-        state,
-        table,
-        "uiModelSceneID",
-        Val::Num(row.model_scene_id as f64),
-    );
+    lua_fields!(state, table, {
+        "creatureDisplayID" => Val::Num(row.icon_creature_display_id as f64),
+        "uiModelSceneID" => Val::Num(row.model_scene_id as f64),
+    });
     if let Some(ability_icon) = ability_icon_for_section(state, row) {
         table_set(state, table, "abilityIcon", Val::Num(ability_icon as f64));
     }
@@ -245,14 +232,11 @@ fn ability_icon_for_section(state: &LuaState, row: &catalog::Section) -> Option<
 fn get_section_icon_flags(state: &mut LuaState) -> LuaResult<u32> {
     let data = catalog(state)?;
     let section_id = u32::from_stack(state, 1)?;
-    let Some(section) = data.section_by_id(section_id) else {
-        return Ok(0);
-    };
-    let Some(icon_indices) = section_icon_indices_table(state, section.icon_flags) else {
-        return Ok(0);
-    };
-    state.push(icon_indices);
-    Ok(1)
+    let section = some_or_return!(data.section_by_id(section_id), Ok(0));
+    lua_values!(
+        state,
+        some_or_return!(section_icon_indices_table(state, section.icon_flags), Ok(0))
+    )
 }
 fn section_icon_indices_table(state: &mut LuaState, icon_flags: u32) -> Option<Val> {
     if icon_flags == 0 {
@@ -275,18 +259,9 @@ fn section_icon_indices_table(state: &mut LuaState, icon_flags: u32) -> Option<V
 
     Some(table)
 }
-fn get_slot_filter(state: &mut LuaState) -> LuaResult<u32> {
-    let slot = borrow_state(state)?.gameplay.encounters.slot_filter;
-    state.push(Val::Num(slot as f64));
-    Ok(1)
-}
 fn set_slot_filter(state: &mut LuaState) -> LuaResult<u32> {
     let slot = i32::from_stack(state, 1).unwrap_or(-1);
     borrow_state_mut(state)?.gameplay.encounters.slot_filter = slot;
-    Ok(0)
-}
-fn reset_slot_filter(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?.gameplay.encounters.slot_filter = -1;
     Ok(0)
 }
 fn get_instance_for_game_map(state: &mut LuaState) -> LuaResult<u32> {
@@ -298,8 +273,10 @@ fn get_instance_for_game_map(state: &mut LuaState) -> LuaResult<u32> {
         .filter(|row| map_id != 0 && row.map_id == map_id)
         .map(|row| row.id)
         .min();
-    state.push(instance_id.map_or(Val::Nil, |id| Val::Num(id as f64)));
-    Ok(1)
+    lua_values!(
+        state,
+        instance_id.map_or(Val::Nil, |id| Val::Num(id as f64))
+    )
 }
 fn set_tab(state: &mut LuaState) -> LuaResult<u32> {
     let tab = u32::from_stack(state, 1).unwrap_or(0);
@@ -323,8 +300,7 @@ fn initialize_selected_tier(state: &mut LuaState) -> LuaResult<u32> {
 }
 fn ej_get_num_tiers(state: &mut LuaState) -> LuaResult<u32> {
     let data = catalog(state)?;
-    state.push(Val::Num(data.tiers.len() as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(data.tiers.len() as f64))
 }
 fn ej_get_tier_info(state: &mut LuaState) -> LuaResult<u32> {
     let data = catalog(state)?;
@@ -334,14 +310,7 @@ fn ej_get_tier_info(state: &mut LuaState) -> LuaResult<u32> {
         state.push(empty);
         return Ok(1);
     };
-    let name = create_string(state, &tier.name);
-    state.push(name);
-    Ok(1)
-}
-fn ej_get_current_tier(state: &mut LuaState) -> LuaResult<u32> {
-    let tier = borrow_state(state)?.gameplay.encounters.current_tier;
-    state.push(Val::Num(tier as f64));
-    Ok(1)
+    lua_values!(state, create_string(state, &tier.name))
 }
 fn ej_select_tier(state: &mut LuaState) -> LuaResult<u32> {
     let data = catalog(state)?;
@@ -359,9 +328,7 @@ fn ej_get_instance_info(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         borrow_state(state)?.gameplay.encounters.current_instance
     };
-    let Some(row) = data.instance_by_id(instance_id) else {
-        return Ok(0);
-    };
+    let row = some_or_return!(data.instance_by_id(instance_id), Ok(0));
     push_instance_legacy_tuple(state, row);
     Ok(12)
 }
@@ -382,9 +349,7 @@ fn ej_get_instance_by_index(state: &mut LuaState) -> LuaResult<u32> {
 fn ej_get_encounter_info(state: &mut LuaState) -> LuaResult<u32> {
     let data = catalog(state)?;
     let encounter_id = u32::from_stack(state, 1)?;
-    let Some(row) = data.encounter_by_id(encounter_id) else {
-        return Ok(0);
-    };
+    let row = some_or_return!(data.encounter_by_id(encounter_id), Ok(0));
     push_encounter_tuple(state, row);
     Ok(8)
 }
@@ -459,21 +424,14 @@ fn ej_get_selected_instance(state: &mut LuaState) -> LuaResult<u32> {
     if id == 0 {
         return Ok(0);
     }
-    state.push(Val::Num(id as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(id as f64))
 }
 fn ej_get_selected_encounter(state: &mut LuaState) -> LuaResult<u32> {
     let id = borrow_state(state)?.gameplay.encounters.current_encounter;
     if id == 0 {
         return Ok(0);
     }
-    state.push(Val::Num(id as f64));
-    Ok(1)
-}
-fn ej_get_difficulty(state: &mut LuaState) -> LuaResult<u32> {
-    let difficulty = borrow_state(state)?.gameplay.encounters.difficulty;
-    state.push(Val::Num(difficulty as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(id as f64))
 }
 fn ej_set_difficulty(state: &mut LuaState) -> LuaResult<u32> {
     let difficulty = u32::from_stack(state, 1).unwrap_or(0);
@@ -489,8 +447,7 @@ fn ej_instance_is_raid(state: &mut LuaState) -> LuaResult<u32> {
             .map(|i| i.is_raid)
             .unwrap_or(sim.gameplay.encounters.is_raid)
     };
-    state.push(Val::Bool(is_raid));
-    Ok(1)
+    lua_values!(state, Val::Bool(is_raid))
 }
 fn ej_get_section_path(state: &mut LuaState) -> LuaResult<u32> {
     let data = catalog(state)?;
@@ -509,9 +466,7 @@ fn ej_get_section_path(state: &mut LuaState) -> LuaResult<u32> {
     }
     path.reverse();
     let joined = path.join(" > ");
-    let s = create_string(state, &joined);
-    state.push(s);
-    Ok(1)
+    lua_values!(state, create_string(state, &joined))
 }
 fn push_encounter_tuple(state: &mut LuaState, row: &catalog::Encounter) {
     let name = create_string(state, &row.name);

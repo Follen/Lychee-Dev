@@ -15,31 +15,25 @@ pub struct Tasks {
     pub pending_rewards: BTreeSet<u32>,
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        s,
-        "C_TaskQuest",
-        &[
-            ("GetThreatQuests", |s| {
-                let ids = sim(s)?.gameplay.tasks.threats.clone();
-                json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
-            }),
-            ("GetQuestZoneID", zone),
-            ("RequestPreloadRewardData", |s| {
-                let id = u32::from_stack(s, 1)?;
-                if matches!(
-                    sim(s)?.data_provider.quest_exists(id),
-                    DataLookup::Found { .. }
-                ) {
-                    sim_mut(s)?.gameplay.tasks.pending_rewards.remove(&id);
-                }
-                Ok(0)
-            }),
-        ],
-    )?;
-    crate::c_api::register_namespace(
-        s,
-        "C_QuestLog",
-        &[("GetDistanceSqToQuest", |s| {
+    c_ns!(s, "C_TaskQuest", {
+        "GetThreatQuests" => |s| {
+            let ids = sim(s)?.gameplay.tasks.threats.clone();
+            json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
+        },
+        "GetQuestZoneID" => zone,
+        "RequestPreloadRewardData" => |s| {
+            let id = u32::from_stack(s, 1)?;
+            if matches!(
+                sim(s)?.data_provider.quest_exists(id),
+                DataLookup::Found { .. }
+            ) {
+                sim_mut(s)?.gameplay.tasks.pending_rewards.remove(&id);
+            }
+            Ok(0)
+        },
+    })?;
+    c_ns!(s, "C_QuestLog", {
+        "GetDistanceSqToQuest" => |s| {
             let id = u32::from_stack(s, 1)?;
             let distance = sim(s)?.gameplay.tasks.distances.get(&id).copied();
             if let Some(distance) = distance {
@@ -47,8 +41,8 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             } else {
                 Ok(0)
             }
-        })],
-    )
+        },
+    })
 }
 fn zone(s: &mut LuaState) -> LuaResult<u32> {
     let id = u32::from_stack(s, 1)?;

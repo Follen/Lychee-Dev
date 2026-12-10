@@ -13,21 +13,19 @@ pub(super) fn register(
     state: &mut LuaState,
     ns: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
 ) -> LuaResult<()> {
-    table_set_rust_fn_static(state, ns, "EventCanEdit", event_can_edit)?;
+    table_set_rust_fn_static(state, ns, "EventCanEdit", sim_get!(|h| can_edit(&h)))?;
     table_set_rust_fn_static(state, ns, "IsActionPending", action_pending)?;
     table_set_rust_fn_static(state, ns, "EventSelectInvite", select_invite)?;
     table_set_rust_fn_static(state, ns, "EventSortInvites", sort_invites)?;
-    table_set_rust_fn_static(state, ns, "EventSetModerator", set_moderator)?;
-    table_set_rust_fn_static(state, ns, "EventClearModerator", clear_moderator)?;
+    table_set_rust_fn_static(state, ns, "EventSetModerator", |state| {
+        change_moderator(state, "MODERATOR")
+    })?;
+    table_set_rust_fn_static(state, ns, "EventClearModerator", |state| {
+        change_moderator(state, "")
+    })?;
     table_set_rust_fn_static(state, ns, "EventSetInviteStatus", set_status)?;
     table_set_rust_fn_static(state, ns, "EventRemoveInvite", remove_invite)?;
     table_set_rust_fn_static(state, ns, "EventRemoveInviteByGuid", remove_by_guid)
-}
-
-fn event_can_edit(state: &mut LuaState) -> LuaResult<u32> {
-    let allowed = can_edit(&*borrow_state(state)?);
-    state.push(Val::Bool(allowed));
-    Ok(1)
 }
 
 fn action_pending(state: &mut LuaState) -> LuaResult<u32> {
@@ -36,8 +34,7 @@ fn action_pending(state: &mut LuaState) -> LuaResult<u32> {
         .calendar
         .context_policy
         .action_pending;
-    state.push(Val::Bool(pending));
-    Ok(1)
+    lua_values!(state, Val::Bool(pending))
 }
 
 fn select_invite(state: &mut LuaState) -> LuaResult<u32> {
@@ -64,9 +61,10 @@ fn sort_invites(state: &mut LuaState) -> LuaResult<u32> {
     }
     {
         let mut host = borrow_state_mut(state)?;
-        let Some(event) = host.gameplay.calendar.context_policy.editable.as_mut() else {
-            return Ok(0);
-        };
+        let event = some_or_return!(
+            host.gameplay.calendar.context_policy.editable.as_mut(),
+            Ok(0)
+        );
         event
             .invites
             .sort_by(|a, b| compare_invites(a, b, &criterion, reverse));
@@ -88,14 +86,6 @@ fn compare_invites(
         _ => a.name.cmp(&b.name),
     };
     if reverse { order.reverse() } else { order }
-}
-
-fn set_moderator(state: &mut LuaState) -> LuaResult<u32> {
-    change_moderator(state, "MODERATOR")
-}
-
-fn clear_moderator(state: &mut LuaState) -> LuaResult<u32> {
-    change_moderator(state, "")
 }
 
 fn change_moderator(state: &mut LuaState, status: &str) -> LuaResult<u32> {
@@ -131,9 +121,7 @@ fn edit_invite(
             .editable
             .as_mut()
             .expect("checked edit authority");
-        let Some(row) = index.and_then(|i| event.invites.get_mut(i)) else {
-            return Ok(0);
-        };
+        let row = some_or_return!(index.and_then(|i| event.invites.get_mut(i)), Ok(0));
         if row.mod_status.as_deref() == Some("CREATOR") {
             return Ok(0);
         }

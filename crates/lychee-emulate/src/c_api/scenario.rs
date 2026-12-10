@@ -94,38 +94,21 @@ struct ScenarioInfoSnapshot {
     scenario_id: i32,
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_Scenario",
-        &[
-            ("GetInfo", scenario_details),
-            ("GetStepInfo", get_step_info),
-            ("IsInScenario", is_in_scenario),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_ScenarioInfo",
-        &[
-            ("GetScenarioInfo", get_scenario_info),
-            ("GetScenarioStepInfo", get_scenario_step_info),
-            (
-                "GetScenarioBonusStepRewardQuestID",
-                get_scenario_bonus_step_reward_quest_id,
-            ),
-            ("IsTieredEntranceScenario", is_tiered_entrance_scenario),
-            (
-                "GetUnitCriteriaProgressValues",
-                get_unit_criteria_progress_values,
-            ),
-            ("GetDisplayInfo", get_display_info),
-            (
-                "GetTieredEntranceActiveSpells",
-                get_tiered_entrance_active_spells,
-            ),
-            ("GetScenarioIconInfo", get_scenario_icon_info),
-        ],
-    )
+    c_ns!(state, "C_Scenario", {
+        "GetInfo" => scenario_details,
+        "GetStepInfo" => get_step_info,
+        "IsInScenario" => sim_get!(|h| h.gameplay.scenario.in_scenario),
+    })?;
+    c_ns!(state, "C_ScenarioInfo", {
+        "GetScenarioInfo" => get_scenario_info,
+        "GetScenarioStepInfo" => get_scenario_step_info,
+        "GetScenarioBonusStepRewardQuestID" => get_scenario_bonus_step_reward_quest_id,
+        "IsTieredEntranceScenario" => sim_get!(|h| h.gameplay.scenario.is_tiered_entrance),
+        "GetUnitCriteriaProgressValues" => get_unit_criteria_progress_values,
+        "GetDisplayInfo" => get_display_info,
+        "GetTieredEntranceActiveSpells" => get_tiered_entrance_active_spells,
+        "GetScenarioIconInfo" => get_scenario_icon_info,
+    })
 }
 fn get_scenario_info(state: &mut LuaState) -> LuaResult<u32> {
     let sim = borrow_state(state)?;
@@ -134,23 +117,22 @@ fn get_scenario_info(state: &mut LuaState) -> LuaResult<u32> {
     }
     let s = sim.gameplay.scenario.clone();
     drop(sim);
-    let t = create_table(state);
-    let name_val = create_string(state, &s.name);
-    table_set_static(state, t, "name", name_val);
-    table_set_static(state, t, "currentStage", Val::Num(s.current_step as f64));
-    table_set_static(state, t, "numStages", Val::Num(s.num_steps as f64));
-    table_set_static(state, t, "scenarioID", Val::Num(s.scenario_id as f64));
-    table_set_static(state, t, "type", Val::Num(s.scenario_type as f64));
-    let kit_val = create_string(state, &s.texture_kit);
-    table_set_static(state, t, "uiTextureKit", kit_val);
-    table_set_static(state, t, "isComplete", Val::Bool(false));
-    table_set_static(state, t, "flags", Val::Num(0.0));
-    table_set_static(state, t, "money", Val::Num(0.0));
-    table_set_static(state, t, "xp", Val::Num(0.0));
-    let area_val = create_string(state, "");
-    table_set_static(state, t, "area", area_val);
-    state.push(t);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_obj!(state, {
+            "name" => create_string(state, &s.name),
+            "currentStage" => Val::Num(s.current_step as f64),
+            "numStages" => Val::Num(s.num_steps as f64),
+            "scenarioID" => Val::Num(s.scenario_id as f64),
+            "type" => Val::Num(s.scenario_type as f64),
+            "uiTextureKit" => create_string(state, &s.texture_kit),
+            "isComplete" => Val::Bool(false),
+            "flags" => Val::Num(0.0),
+            "money" => Val::Num(0.0),
+            "xp" => Val::Num(0.0),
+            "area" => create_string(state, ""),
+        }),
+    )
 }
 
 fn get_scenario_step_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -168,25 +150,21 @@ fn get_scenario_step_info(state: &mut LuaState) -> LuaResult<u32> {
         .find(|s| s.step_id == step_id)
         .cloned();
     drop(sim);
-    let Some(step) = step else {
-        return Ok(0);
-    };
-    let t = create_table(state);
-    table_set_static(state, t, "stepID", Val::Num(step.step_id as f64));
-    let title_val = create_string(state, &step.title);
-    table_set_static(state, t, "title", title_val);
-    let desc_val = create_string(state, &step.description);
-    table_set_static(state, t, "description", desc_val);
-    table_set_static(state, t, "numCriteria", Val::Num(step.num_criteria as f64));
-    table_set_static(state, t, "isBonusStep", Val::Bool(step.is_bonus_step));
-    table_set_static(state, t, "stepFailed", Val::Bool(false));
-    table_set_static(state, t, "shouldShowBonusObjective", Val::Bool(false));
-    table_set_static(state, t, "isForCurrentStepOnly", Val::Bool(false));
+    let step = some_or_return!(step, Ok(0));
+    let t = lua_obj!(state, {
+        "stepID" => Val::Num(step.step_id as f64),
+        "title" => create_string(state, &step.title),
+        "description" => create_string(state, &step.description),
+        "numCriteria" => Val::Num(step.num_criteria as f64),
+        "isBonusStep" => Val::Bool(step.is_bonus_step),
+        "stepFailed" => Val::Bool(false),
+        "shouldShowBonusObjective" => Val::Bool(false),
+        "isForCurrentStepOnly" => Val::Bool(false),
+    });
     if let Some(quest_id) = step.bonus_reward_quest_id {
         table_set_static(state, t, "rewardQuestID", Val::Num(quest_id as f64));
     }
-    state.push(t);
-    Ok(1)
+    lua_values!(state, t)
 }
 
 fn get_scenario_bonus_step_reward_quest_id(state: &mut LuaState) -> LuaResult<u32> {
@@ -202,21 +180,14 @@ fn get_scenario_bonus_step_reward_quest_id(state: &mut LuaState) -> LuaResult<u3
     drop(sim);
     match quest_id {
         Some(id) => {
-            state.push(Val::Num(id as f64));
-            Ok(1)
+            lua_values!(state, Val::Num(id as f64))
         }
         None => {
-            state.push(Val::Nil);
-            Ok(1)
+            lua_values!(state, Val::Nil)
         }
     }
 }
 
-fn is_tiered_entrance_scenario(state: &mut LuaState) -> LuaResult<u32> {
-    let flag = borrow_state(state)?.gameplay.scenario.is_tiered_entrance;
-    state.push(Val::Bool(flag));
-    Ok(1)
-}
 fn get_scenario_icon_info(state: &mut LuaState) -> LuaResult<u32> {
     use crate::bridge::FromStack;
     let map_id = i32::from_stack(state, 1)?;
@@ -231,26 +202,26 @@ fn get_scenario_icon_info(state: &mut LuaState) -> LuaResult<u32> {
         {
             return Ok(0);
         }
-        pois.filter(|_| sim.gameplay.scenario.in_scenario).cloned()
+        pois.filter(|_| sim.gameplay.scenario.in_scenario)
+            .cloned()
             .unwrap_or_default()
     };
-    let result = create_table(state);
-    for (index, icon) in icons.into_iter().enumerate() {
-        let row = create_scenario_icon_row(state, icon);
-        super::set_table_array(state, result, index as i64 + 1, row);
-    }
-    state.push(result);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, icon in icons => create_scenario_icon_row(state, icon))
+    )
 }
 
 fn create_scenario_icon_row(state: &mut LuaState, icon: ScenarioMapIcon) -> Val {
     let row = create_table(state);
     let atlas = create_string(state, &icon.atlas);
     let description = create_string(state, &icon.description);
-    table_set_static(state, row, "x", Val::Num(icon.x));
-    table_set_static(state, row, "y", Val::Num(icon.y));
-    table_set_static(state, row, "atlas", atlas);
-    table_set_static(state, row, "description", description);
+    lua_fields!(state, row, {
+        "x" => Val::Num(icon.x),
+        "y" => Val::Num(icon.y),
+        "atlas" => atlas,
+        "description" => description,
+    });
     row
 }
 
@@ -300,12 +271,6 @@ fn push_scenario_info(state: &mut LuaState, snapshot: ScenarioInfoSnapshot) {
     };
     state.push(texture_kit);
     state.push(Val::Num(f64::from(snapshot.scenario_id)));
-}
-
-fn is_in_scenario(state: &mut LuaState) -> LuaResult<u32> {
-    let in_scenario = borrow_state(state)?.gameplay.scenario.in_scenario;
-    state.push(Val::Bool(in_scenario));
-    Ok(1)
 }
 
 fn get_step_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -371,9 +336,7 @@ fn get_display_info(state: &mut LuaState) -> LuaResult<u32> {
             .then_some(sim.gameplay.scenario.display_theme_color)
             .flatten()
     };
-    let Some((r, g, b)) = theme_color else {
-        return Ok(0);
-    };
+    let (r, g, b) = some_or_return!(theme_color, Ok(0));
     let constructor = state.get_global_val("CreateColor");
     let theme_color = call_function_state(
         state,
@@ -381,11 +344,11 @@ fn get_display_info(state: &mut LuaState) -> LuaResult<u32> {
         &[Val::Num(r), Val::Num(g), Val::Num(b), Val::Num(1.)],
     )?;
     state.push(theme_color);
-    let info = create_table(state);
-    table_set_static(state, info, "themeColor", theme_color);
+    let info = lua_obj!(state, {
+        "themeColor" => theme_color,
+    });
     state.pop();
-    state.push(info);
-    Ok(1)
+    lua_values!(state, info)
 }
 
 fn get_tiered_entrance_active_spells(state: &mut LuaState) -> LuaResult<u32> {
@@ -395,21 +358,11 @@ fn get_tiered_entrance_active_spells(state: &mut LuaState) -> LuaResult<u32> {
         (scenario.in_scenario && scenario.is_tiered_entrance)
             .then(|| scenario.tiered_entrance_active_spells.clone())
     };
-    let Some(spells) = spells else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-    let table = create_table(state);
-    for (index, spell_id) in spells.iter().enumerate() {
-        super::set_table_array(
-            state,
-            table,
-            index as i64 + 1,
-            Val::Num(f64::from(*spell_id)),
-        );
-    }
-    state.push(table);
-    Ok(1)
+    let spells = some_or_return!(spells, lua_values!(state, Val::Nil));
+    lua_values!(
+        state,
+        lua_array!(state, spell_id in spells.iter() => Val::Num(f64::from(*spell_id)))
+    )
 }
 
 fn get_unit_criteria_progress_values(state: &mut LuaState) -> LuaResult<u32> {
@@ -422,9 +375,7 @@ fn get_unit_criteria_progress_values(state: &mut LuaState) -> LuaResult<u32> {
         sim.gameplay.scenario.unit_criteria.get(&unit).cloned()
     };
     // Inferred no-data policy: preserve absence, not fabricated zero progress.
-    let Some(progress) = progress else {
-        return Ok(0);
-    };
+    let progress = some_or_return!(progress, Ok(0));
     push_progress_results(state, &progress);
     Ok(3)
 }

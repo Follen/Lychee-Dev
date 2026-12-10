@@ -21,25 +21,18 @@ pub(super) fn register(
     state: &mut LuaState,
     namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
 ) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "CreatePlayerEvent", create_player)?;
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "CreateGuildSignUpEvent",
-        create_guild_signup,
-    )?;
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "CreateGuildAnnouncementEvent",
-        create_guild_announcement,
-    )?;
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "CreateCommunitySignUpEvent",
-        create_community_signup,
-    )
+    table_set_rust_fn_static(state, namespace, "CreatePlayerEvent", |state| {
+        create(state, Kind::Player)
+    })?;
+    table_set_rust_fn_static(state, namespace, "CreateGuildSignUpEvent", |state| {
+        create(state, Kind::GuildSignUp)
+    })?;
+    table_set_rust_fn_static(state, namespace, "CreateGuildAnnouncementEvent", |state| {
+        create(state, Kind::GuildAnnouncement)
+    })?;
+    table_set_rust_fn_static(state, namespace, "CreateCommunitySignUpEvent", |state| {
+        create(state, Kind::CommunitySignUp)
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,19 +64,6 @@ impl Kind {
     fn requires_guild(self) -> bool {
         matches!(self, Kind::GuildSignUp | Kind::GuildAnnouncement)
     }
-}
-
-fn create_player(state: &mut LuaState) -> LuaResult<u32> {
-    create(state, Kind::Player)
-}
-fn create_guild_signup(state: &mut LuaState) -> LuaResult<u32> {
-    create(state, Kind::GuildSignUp)
-}
-fn create_guild_announcement(state: &mut LuaState) -> LuaResult<u32> {
-    create(state, Kind::GuildAnnouncement)
-}
-fn create_community_signup(state: &mut LuaState) -> LuaResult<u32> {
-    create(state, Kind::CommunitySignUp)
 }
 
 fn create(state: &mut LuaState, kind: Kind) -> LuaResult<u32> {

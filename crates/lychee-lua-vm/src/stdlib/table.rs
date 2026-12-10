@@ -2,57 +2,14 @@
 //!
 //! Reference: `ltablib.c` in PUC-Rio Lua 5.1.1.
 
-use crate::error::{LuaError, LuaResult, RuntimeError};
+use super::{arg, bad_argument, nargs};
+use crate::error::LuaResult;
 use crate::table_security::{BOOLEAN_TEST, checked_truthiness};
 use crate::vm::gc::arena::GcRef;
 use crate::vm::metatable::{TMS, gettmbyobj, val_raw_equal};
 use crate::vm::state::LuaState;
 use crate::vm::table::Table;
 use crate::vm::value::Val;
-
-// ---------------------------------------------------------------------------
-// Argument helpers (same pattern as string.rs / base.rs)
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn nargs(state: &LuaState) -> usize {
-    state.top.saturating_sub(state.base)
-}
-
-#[inline]
-fn arg(state: &LuaState, n: usize) -> Val {
-    let idx = state.base + n;
-    if idx < state.top {
-        state.stack_get(idx)
-    } else {
-        Val::Nil
-    }
-}
-
-fn bad_argument(name: &str, n: usize, msg: &str) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: format!("bad argument #{n} to '{name}' ({msg})"),
-        level: 0,
-        traceback: vec![],
-    })
-}
-
-#[allow(dead_code)]
-fn check_args(name: &str, state: &LuaState, min: usize) -> LuaResult<()> {
-    if nargs(state) < min {
-        Err(bad_argument(name, min, "value expected"))
-    } else {
-        Ok(())
-    }
-}
-
-fn simple_error(msg: String) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: msg,
-        level: 0,
-        traceback: vec![],
-    })
-}
 
 /// Validates that argument `n` (0-indexed) is a table and returns its `GcRef`.
 fn check_table(state: &LuaState, name: &str, n: usize) -> LuaResult<GcRef<Table>> {
@@ -70,9 +27,7 @@ fn check_table(state: &LuaState, name: &str, n: usize) -> LuaResult<GcRef<Table>
     }
 }
 
-// ---------------------------------------------------------------------------
 // Raw table access helpers
-// ---------------------------------------------------------------------------
 
 /// Raw get by integer key.
 fn get_raw(state: &LuaState, tref: GcRef<Table>, idx: i64) -> LuaResult<Val> {
@@ -103,7 +58,7 @@ fn set_raw(state: &mut LuaState, tref: GcRef<Table>, idx: i64, val: Val) -> LuaR
         .gc
         .tables
         .get_mut(tref)
-        .ok_or_else(|| simple_error("table not found".into()))?;
+        .ok_or_else(|| crate::runtime_error("table not found"))?;
     #[allow(clippy::cast_precision_loss)]
     t.raw_set(Val::Num(idx as f64), val, strings)
 }
@@ -124,7 +79,7 @@ fn swap_sort_values(
         crate::table_security::TableAccess::IndexedAssignment,
     )?;
     if state.gc.tables.get(tref).is_some_and(Table::is_read_only) {
-        return Err(simple_error("attempt to modify a read-only table".into()));
+        return Err(crate::runtime_error("attempt to modify a read-only table"));
     }
     if left_idx == right_idx {
         return Ok(());
@@ -135,7 +90,7 @@ fn swap_sort_values(
             .gc
             .tables
             .get_mut(tref)
-            .ok_or_else(|| simple_error("table not found".into()))?;
+            .ok_or_else(|| crate::runtime_error("table not found"))?;
         if table.swap_array_ints(left_idx, right_idx) {
             return Ok(());
         }
@@ -165,9 +120,7 @@ fn table_len(state: &LuaState, tref: GcRef<Table>) -> LuaResult<usize> {
         .map_or(0, |t| t.len(&state.gc.string_arena)))
 }
 
-// ---------------------------------------------------------------------------
 // table.getn(table) -> #table
-// ---------------------------------------------------------------------------
 
 pub fn tab_getn(state: &mut LuaState) -> LuaResult<u32> {
     let tref = check_table(state, "getn", 0)?;
@@ -178,18 +131,14 @@ pub fn tab_getn(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // table.setn -> error (obsolete)
-// ---------------------------------------------------------------------------
 
 pub fn tab_setn(state: &mut LuaState) -> LuaResult<u32> {
     check_table(state, "setn", 0)?;
-    Err(simple_error("'setn' is obsolete".into()))
+    Err(crate::runtime_error("'setn' is obsolete"))
 }
 
-// ---------------------------------------------------------------------------
 // table.maxn(table) -> largest positive numeric key
-// ---------------------------------------------------------------------------
 
 pub fn tab_maxn(state: &mut LuaState) -> LuaResult<u32> {
     let tref = check_table(state, "maxn", 0)?;
@@ -203,7 +152,7 @@ pub fn tab_maxn(state: &mut LuaState) -> LuaResult<u32> {
                 .gc
                 .tables
                 .get(tref)
-                .ok_or_else(|| simple_error("table not found".into()))?;
+                .ok_or_else(|| crate::runtime_error("table not found"))?;
             t.next(key, &state.gc.string_arena)?
         };
         match next {
@@ -224,9 +173,7 @@ pub fn tab_maxn(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // table.concat(table [, sep [, i [, j]]])
-// ---------------------------------------------------------------------------
 
 #[allow(clippy::many_single_char_names)]
 pub fn tab_concat(state: &mut LuaState) -> LuaResult<u32> {
@@ -295,9 +242,7 @@ pub fn tab_concat(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // table.insert(table, [pos,] value)
-// ---------------------------------------------------------------------------
 
 pub fn tab_insert(state: &mut LuaState) -> LuaResult<u32> {
     let tref = check_table(state, "insert", 0)?;
@@ -329,7 +274,9 @@ pub fn tab_insert(state: &mut LuaState) -> LuaResult<u32> {
             set_raw(state, tref, pos, value)?;
         }
         _ => {
-            return Err(simple_error("wrong number of arguments to 'insert'".into()));
+            return Err(crate::runtime_error(
+                "wrong number of arguments to 'insert'",
+            ));
         }
     }
     // Write barrier: table was mutated.
@@ -339,9 +286,7 @@ pub fn tab_insert(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-// ---------------------------------------------------------------------------
 // table.remove(table [, pos])
-// ---------------------------------------------------------------------------
 
 pub fn tab_remove(state: &mut LuaState) -> LuaResult<u32> {
     let tref = check_table(state, "remove", 0)?;
@@ -379,9 +324,7 @@ pub fn tab_remove(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // table.foreach(table, f) -- deprecated
-// ---------------------------------------------------------------------------
 
 pub fn tab_foreach(state: &mut LuaState) -> LuaResult<u32> {
     let tref = check_table(state, "foreach", 0)?;
@@ -403,7 +346,7 @@ pub fn tab_foreach(state: &mut LuaState) -> LuaResult<u32> {
                 .gc
                 .tables
                 .get(tref)
-                .ok_or_else(|| simple_error("table not found".into()))?;
+                .ok_or_else(|| crate::runtime_error("table not found"))?;
             t.next(key, &state.gc.string_arena)?
         };
         let Some((k, v)) = next else { break };
@@ -435,9 +378,7 @@ pub fn tab_foreach(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-// ---------------------------------------------------------------------------
 // table.foreachi(table, f) -- deprecated
-// ---------------------------------------------------------------------------
 
 pub fn tab_foreachi(state: &mut LuaState) -> LuaResult<u32> {
     let tref = check_table(state, "foreachi", 0)?;
@@ -476,9 +417,7 @@ pub fn tab_foreachi(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-// ---------------------------------------------------------------------------
 // table.sort(table [, comp])
-// ---------------------------------------------------------------------------
 
 /// Entry point for `table.sort(table [, comp])`.
 ///
@@ -549,7 +488,7 @@ fn scan_sort_forward(
     loop {
         idx += 1;
         if idx > upper {
-            return Err(simple_error("invalid order function for sorting".into()));
+            return Err(crate::runtime_error("invalid order function for sorting"));
         }
         let value = get_raw(state, tref, idx)?;
         if !sort_comp(state, value, pivot, comp)? {
@@ -569,7 +508,7 @@ fn scan_sort_backward(
     loop {
         idx -= 1;
         if idx < lower {
-            return Err(simple_error("invalid order function for sorting".into()));
+            return Err(crate::runtime_error("invalid order function for sorting"));
         }
         let value = get_raw(state, tref, idx)?;
         if !sort_comp(state, pivot, value, comp)? {
@@ -626,7 +565,7 @@ fn default_less_than(state: &mut LuaState, a: Val, b: Val) -> LuaResult<bool> {
                     // Both must have the same __lt metamethod.
                     if !val_raw_equal(tm_val_a, tm_val_b, &state.gc.tables, &state.gc.string_arena)
                     {
-                        return Err(simple_error(format!(
+                        return Err(crate::runtime_error(format!(
                             "attempt to compare two {} values",
                             a.type_name()
                         )));
@@ -645,7 +584,7 @@ fn default_less_than(state: &mut LuaState, a: Val, b: Val) -> LuaResult<bool> {
                     state.top = call_base;
                     checked_truthiness(state, result, BOOLEAN_TEST, None)
                 }
-                _ => Err(simple_error(format!(
+                _ => Err(crate::runtime_error(format!(
                     "attempt to compare two {} values",
                     a.type_name()
                 ))),

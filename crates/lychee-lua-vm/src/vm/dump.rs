@@ -13,9 +13,7 @@ use super::proto::Proto;
 use super::string::LuaString;
 use super::value::Val;
 
-// ---------------------------------------------------------------------------
 // Header constants (matching lundump.h)
-// ---------------------------------------------------------------------------
 
 /// Binary chunk signature: `\x1bLua` (ESC + "Lua").
 pub const LUA_SIGNATURE: &[u8] = b"\x1bLua";
@@ -47,9 +45,7 @@ const SIZEOF_LUA_NUMBER: u8 = 8;
 /// Integral flag: 0 = floating point.
 const INTEGRAL_FLAG: u8 = 0;
 
-// ---------------------------------------------------------------------------
 // Constant type tags (matching lundump.c)
-// ---------------------------------------------------------------------------
 
 /// Constant type: nil.
 const LUA_TNIL: u8 = 0;
@@ -63,9 +59,7 @@ const LUA_TNUMBER: u8 = 3;
 /// Constant type: string.
 const LUA_TSTRING: u8 = 4;
 
-// ---------------------------------------------------------------------------
 // DumpState
-// ---------------------------------------------------------------------------
 
 /// Internal state for the dump operation.
 struct DumpState<'a> {
@@ -130,15 +124,7 @@ impl<'a> DumpState<'a> {
 
     /// Writes the 12-byte header.
     fn dump_header(&mut self) {
-        self.dump_block(LUA_SIGNATURE);
-        self.dump_byte(LUAC_VERSION);
-        self.dump_byte(LUAC_FORMAT);
-        self.dump_byte(ENDIANNESS);
-        self.dump_byte(SIZEOF_INT);
-        self.dump_byte(SIZEOF_SIZE_T);
-        self.dump_byte(SIZEOF_INSTRUCTION);
-        self.dump_byte(SIZEOF_LUA_NUMBER);
-        self.dump_byte(INTEGRAL_FLAG);
+        self.dump_block(&make_header());
     }
 
     /// Writes the code section (instruction array).
@@ -152,22 +138,26 @@ impl<'a> DumpState<'a> {
     /// Writes the constant pool and nested protos.
     fn dump_constants(&mut self, proto: &Proto, parent_source: &str) {
         self.dump_int(proto.constants.len() as i32);
+        // Public Protos can have sparse or unordered pools. The first entry wins.
+        let mut strings = Vec::new();
+        if !proto.string_pool.is_empty() {
+            strings.resize(proto.constants.len(), None);
+            for entry in proto.string_pool.iter().rev() {
+                if let Some(slot) = strings.get_mut(entry.index as usize) {
+                    *slot = Some(entry.bytes.as_slice());
+                }
+            }
+        }
         for (i, val) in proto.constants.iter().enumerate() {
+            let pooled = strings.get(i).copied().flatten();
             match val {
-                Val::Nil => {
-                    // Check if this is a placeholder for a string_pool entry.
-                    if let Some(bytes) = proto
-                        .string_pool
-                        .iter()
-                        .find(|entry| entry.index == i as u32)
-                        .map(|entry| entry.bytes.as_slice())
-                    {
+                Val::Nil => match pooled {
+                    Some(bytes) => {
                         self.dump_byte(LUA_TSTRING);
                         self.dump_string(Some(bytes));
-                    } else {
-                        self.dump_byte(LUA_TNIL);
                     }
-                }
+                    None => self.dump_byte(LUA_TNIL),
+                },
                 Val::Bool(b) => {
                     self.dump_byte(LUA_TBOOLEAN);
                     self.dump_byte(u8::from(*b));
@@ -178,26 +168,11 @@ impl<'a> DumpState<'a> {
                 }
                 Val::Str(r) => {
                     self.dump_byte(LUA_TSTRING);
-                    if let Some(arena) = self.string_arena {
-                        if let Some(s) = arena.get(*r) {
-                            self.dump_string(Some(s.data()));
-                        } else {
-                            // Stale ref — treat as empty string.
-                            self.dump_string(Some(b""));
-                        }
-                    } else {
-                        // No arena — look up in string_pool.
-                        if let Some(bytes) = proto
-                            .string_pool
-                            .iter()
-                            .find(|entry| entry.index == i as u32)
-                            .map(|entry| entry.bytes.as_slice())
-                        {
-                            self.dump_string(Some(bytes));
-                        } else {
-                            self.dump_string(Some(b""));
-                        }
-                    }
+                    let data = match self.string_arena {
+                        Some(arena) => arena.get(*r).map(LuaString::data),
+                        None => pooled,
+                    };
+                    self.dump_string(Some(data.unwrap_or_default()));
                 }
                 // Other Val variants cannot appear in constant pools.
                 _ => self.dump_byte(LUA_TNIL),
@@ -267,10 +242,6 @@ impl<'a> DumpState<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
 /// Serializes a Proto to PUC-Rio Lua 5.1.1 binary chunk format.
 ///
 /// # Arguments
@@ -307,10 +278,6 @@ pub fn make_header() -> [u8; LUAC_HEADERSIZE] {
     h
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -336,6 +303,33 @@ mod tests {
         assert_eq!(bytes[9], SIZEOF_INSTRUCTION);
         assert_eq!(bytes[10], SIZEOF_LUA_NUMBER);
         assert_eq!(bytes[11], INTEGRAL_FLAG);
+    }
+
+    #[test]
+    fn sparse_unordered_pool_keeps_first_duplicate() {
+        let mut proto = Proto::new("=test");
+        proto.constants.resize(4, Val::Nil);
+        for (i, bytes) in [
+            (2, b"two".as_slice()),
+            (0, b"zero"),
+            (2, b"later"),
+            (7, b"outside"),
+        ] {
+            proto
+                .string_pool
+                .push(super::super::proto::StringPoolEntry {
+                    index: i,
+                    bytes: bytes.to_vec(),
+                    hash: super::super::string::lua_hash(bytes),
+                });
+        }
+        let loaded = super::super::undump::undump(&dump(&proto, None, false), "=test").unwrap();
+        let strings: Vec<_> = loaded
+            .string_pool
+            .iter()
+            .map(|s| (s.index, s.bytes.as_slice()))
+            .collect();
+        assert_eq!(strings, [(0, b"zero".as_slice()), (2, b"two".as_slice())]);
     }
 
     #[test]

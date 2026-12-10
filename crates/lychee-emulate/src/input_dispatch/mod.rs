@@ -2,12 +2,12 @@
 // (iced_app/hit_grid, mouse and mouse_drag, GPL-3.0-only).
 pub(crate) mod keyboard;
 pub(crate) mod mouse;
+use crate::fx_hash::FxHashMap;
 use crate::{
     scene_emit::{self, edit_caret, edit_content, screen_rect},
     *,
 };
 use lychee_lua_vm::{LuaApiMut, LuaResult};
-use std::collections::HashMap;
 
 /// A write may fail when another application has the Windows clipboard open.
 pub trait ClipboardPort {
@@ -78,7 +78,7 @@ pub fn desired_cursor(s: &SimState) -> CursorShape {
 #[derive(Default)]
 pub struct HitGrid {
     regions: Vec<HitRegion>,
-    cells: HashMap<(i32, i32), Vec<usize>>,
+    cells: FxHashMap<(i32, i32), Vec<usize>>,
     large: Vec<usize>,
 }
 impl HitGrid {
@@ -138,23 +138,30 @@ impl HitGrid {
         })
     }
     fn pick(&self, p: UiPoint, eligible: impl Fn(&HitRegion) -> bool) -> Option<u64> {
-        self.cells
+        let contains = |&i: &usize| {
+            let r = &self.regions[i];
+            let [l, t, rr, b] = r.scissor_rect;
+            r.rect.contains(p)
+                && p.x >= l as f32
+                && p.y >= t as f32
+                && p.x < rr as f32
+                && p.y < b as f32
+                && eligible(r)
+        };
+        // Both lists are in paint order. Once a cell hit is known, only large
+        // regions painted above it can win.
+        let local = self
+            .cells
             .get(&Self::cell(p.x, p.y))
-            .into_iter()
-            .flatten()
-            .chain(&self.large)
-            .filter(|&&i| {
-                let r = &self.regions[i];
-                let [l, t, rr, b] = r.scissor_rect;
-                r.rect.contains(p)
-                    && p.x >= l as f32
-                    && p.y >= t as f32
-                    && p.x < (rr as f32)
-                    && p.y < (b as f32)
-                    && eligible(r)
-            })
-            .max()
-            .map(|&i| self.regions[i].frame_id)
+            .and_then(|cell| cell.iter().copied().rfind(&contains));
+        self.large
+            .iter()
+            .rev()
+            .copied()
+            .take_while(|&i| local.is_none_or(|hit| i > hit))
+            .find(contains)
+            .or(local)
+            .map(|i| self.regions[i].frame_id)
     }
 }
 pub(crate) fn focused(s: &SimState) -> Option<u64> {
@@ -281,5 +288,38 @@ impl WowLuaEnv {
             return Err(lychee_lua_vm::runtime_error(err));
         }
         Ok(result.handled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_and_large_regions_compete_in_frozen_paint_order() {
+        let region = |id, width, wheel| HitRegion {
+            frame_id: id,
+            name: None,
+            widget_type: "Frame".into(),
+            rect: UiRect::new(0., 0., width, width),
+            scissor_rect: [0, 0, 4096, 4096],
+            strata: 0,
+            frame_level: 0,
+            creation_seq: id,
+            mouse_enabled: true,
+            mouse_wheel_enabled: wheel,
+            alpha: 1.,
+        };
+        let grid = HitGrid::new(&[
+            region(1, 4096., true),
+            region(2, 128., true),
+            region(3, 4096., false),
+            region(4, 32., false),
+        ]);
+        assert_eq!(grid.hit_test(UiPoint { x: 5., y: 5. }, false), Some(4));
+        assert_eq!(grid.hit_test(UiPoint { x: 64., y: 64. }, false), Some(3));
+        assert_eq!(grid.hit_test(UiPoint { x: 64., y: 64. }, true), Some(2));
+        assert_eq!(grid.hit_test(UiPoint { x: 512., y: 512. }, true), Some(1));
+        assert_eq!(grid.hit_test(UiPoint { x: -1., y: -1. }, false), None);
     }
 }

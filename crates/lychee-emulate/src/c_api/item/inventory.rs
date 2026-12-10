@@ -46,9 +46,7 @@ pub(crate) fn inventory_token(value: u8) -> Option<&'static str> {
     TOKENS.get(usize::from(value)).copied()
 }
 pub(super) fn instant_info(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(id) = super::item_id(state) else {
-        return Ok(0);
-    };
+    let id = some_or_return!(super::item_id(state), Ok(0));
     let row = sim(state)?.data_provider.instant_item(id);
     let DataLookup::Found { value, .. } = row else {
         return Ok(0);

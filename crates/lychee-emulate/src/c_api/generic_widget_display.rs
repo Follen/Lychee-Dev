@@ -27,10 +27,7 @@ fn close(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(0)
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_GenericWidgetDisplay",
-        &[("Acknowledge", acknowledge), ("Close", close)],
-    )
+c_ns_fns! { install, "C_GenericWidgetDisplay";
+    "Acknowledge" => acknowledge,
+    "Close" => close,
 }

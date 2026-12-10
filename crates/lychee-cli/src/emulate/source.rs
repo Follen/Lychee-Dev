@@ -1,5 +1,6 @@
 use lychee_emulate::session::resolve_logical_addon_name;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     fs, io,
     path::{Path, PathBuf},
@@ -27,7 +28,15 @@ fn without_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 pub(super) fn relative_path(path: &str) -> std::result::Result<String, SourceReadError> {
-    let normalized = path.replace('\\', "/");
+    normalize(path).map(Cow::into_owned)
+}
+
+fn normalize(path: &str) -> std::result::Result<Cow<'_, str>, SourceReadError> {
+    let normalized = if path.contains('\\') {
+        Cow::Owned(path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(path)
+    };
     for part in normalized.split('/') {
         if part.is_empty()
             || part.ends_with(['.', ' '])
@@ -100,13 +109,26 @@ struct PathIndex {
 }
 
 impl PathIndex {
-    fn insert(&mut self, path: &str) {
+    fn record_folder(&mut self, path: &str) {
         if let Some((folder, file)) = without_prefix(path, ADDONS).and_then(|p| p.split_once('/')) {
-            let tocs = self.tocs.entry(folder.into()).or_default();
-            if !file.contains('/') && file.to_ascii_lowercase().ends_with(".toc") {
-                tocs.push(path.to_owned());
+            if !file.contains('/')
+                && file
+                    .as_bytes()
+                    .last_chunk::<4>()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(b".toc"))
+            {
+                self.tocs
+                    .entry(folder.into())
+                    .or_default()
+                    .push(path.to_owned());
+            } else if !self.tocs.contains_key(folder) {
+                self.tocs.insert(folder.into(), Vec::new());
             }
         }
+    }
+
+    fn insert(&mut self, path: &str) {
+        self.record_folder(path);
         self.folded
             .entry(path.to_ascii_lowercase())
             .or_default()
@@ -169,6 +191,7 @@ pub(super) struct SnapshotSourceLayer {
     channel: Option<ChannelSpec>,
     snapshot: Option<Arc<SnapshotFile>>,
     blizzard: Arc<PathIndex>,
+    blizzard_paths: Arc<OnceLock<PathIndex>>,
     addons: Vec<MountedAddon>,
     user_index: PathIndex,
     catalog: OnceLock<Arc<ApiCatalogOverlay>>,
@@ -224,7 +247,7 @@ impl SnapshotSourceLayer {
         }
         let mut index = PathIndex::default();
         for (path, _) in snapshot.iter_files() {
-            index.insert(path);
+            index.record_folder(path);
         }
         layer.blizzard = Arc::new(index);
         layer.snapshot = Some(Arc::new(snapshot));
@@ -509,16 +532,41 @@ impl SnapshotSourceLayer {
         }
     }
 
-    fn resolve(
-        &self,
+    fn resolve<'a>(
+        &'a self,
         origin: SourceOrigin,
-        path: &str,
-    ) -> std::result::Result<&str, SourceReadError> {
-        let rel = relative_path(path)?;
-        if origin == SourceOrigin::Addon && without_prefix(&rel, ADDONS).is_none() {
-            return self.user_index.resolve(&format!("{ADDONS}{rel}"));
+        path: &'a str,
+    ) -> std::result::Result<Cow<'a, str>, SourceReadError> {
+        let rel = normalize(path)?;
+        match origin {
+            SourceOrigin::Addon => {
+                let resolved = if without_prefix(&rel, ADDONS).is_some() {
+                    self.user_index.resolve(&rel)?
+                } else {
+                    self.user_index.resolve(&format!("{ADDONS}{rel}"))?
+                };
+                Ok(Cow::Borrowed(resolved))
+            }
+            SourceOrigin::Blizzard => {
+                let snapshot = self.snapshot.as_ref().ok_or(SourceReadError::NotFound)?;
+                if snapshot.file(&rel).is_some() {
+                    return Ok(rel);
+                }
+                let index = self.blizzard_paths.get_or_init(|| {
+                    let mut index = PathIndex::default();
+                    index.folded.reserve(snapshot.file_count());
+                    for (path, _) in snapshot.iter_files() {
+                        index
+                            .folded
+                            .entry(path.to_ascii_lowercase())
+                            .or_default()
+                            .push(path.into());
+                    }
+                    index
+                });
+                index.resolve(&rel).map(Cow::Borrowed)
+            }
         }
-        self.index(origin).resolve(&rel)
     }
 }
 
@@ -578,6 +626,7 @@ impl SourceLayer for SnapshotSourceLayer {
             channel: self.channel,
             snapshot: self.snapshot.clone(),
             blizzard: self.blizzard.clone(),
+            blizzard_paths: self.blizzard_paths.clone(),
             catalog: self.catalog.clone(),
             ..Self::default()
         };
@@ -614,7 +663,7 @@ impl SourceLayer for SnapshotSourceLayer {
         self.read_file_checked(origin, path).ok()
     }
     fn resolve_case_insensitive(&self, origin: SourceOrigin, path: &str) -> Option<String> {
-        self.resolve(origin, path).ok().map(str::to_owned)
+        self.resolve(origin, path).ok().map(Cow::into_owned)
     }
 
     fn read_file_checked(
@@ -622,12 +671,18 @@ impl SourceLayer for SnapshotSourceLayer {
         origin: SourceOrigin,
         path: &str,
     ) -> std::result::Result<Arc<[u8]>, SourceReadError> {
+        if origin == SourceOrigin::Blizzard
+            && let Some(bytes) = self.snapshot.as_ref().and_then(|s| s.file(path))
+        {
+            normalize(path)?;
+            return Ok(Arc::from(bytes));
+        }
         let resolved = self.resolve(origin, path)?;
         match origin {
             SourceOrigin::Blizzard => self
                 .snapshot
                 .as_ref()
-                .and_then(|s| s.file(resolved))
+                .and_then(|s| s.file(&resolved))
                 .map(Arc::from)
                 .ok_or(SourceReadError::NotFound),
             SourceOrigin::Addon => {

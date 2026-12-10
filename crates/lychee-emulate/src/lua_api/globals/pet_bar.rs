@@ -123,12 +123,6 @@ fn push_empty_pet_action_info(state: &mut LuaState) -> u32 {
     9
 }
 
-fn get_num_pet_actions(state: &mut LuaState) -> LuaResult<u32> {
-    let count = borrow_state(state)?.gameplay.pet_bar.slots.len() as f64;
-    state.push(Val::Num(count));
-    Ok(1)
-}
-
 fn pet_action_info_index(state: &LuaState) -> LuaResult<Option<i32>> {
     if !borrow_state(state)
         .is_ok_and(|s| s.profile.source_family == crate::SourceFamily::WrathTitan)
@@ -314,18 +308,20 @@ fn is_pet_attack_action(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn install(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {
-    LuaApiMut::register_function(lua, "GetNumPetActions", get_num_pet_actions)?;
-    LuaApiMut::register_function(lua, "GetPetActionInfo", get_pet_action_info)?;
-    LuaApiMut::register_function(lua, "GetPetActionCooldown", get_pet_action_cooldown)?;
-    LuaApiMut::register_function(lua, "GetPetActionSlotUsable", get_pet_action_slot_usable)?;
-    LuaApiMut::register_function(lua, "CastPetAction", cast_pet_action)?;
-    LuaApiMut::register_function(lua, "TogglePetAutocast", toggle_pet_autocast)?;
-    LuaApiMut::register_function(lua, "CancelPetPossess", cancel_pet_possess)?;
-    LuaApiMut::register_function(lua, "PetHasActionBar", pet_has_action_bar)?;
-    LuaApiMut::register_function(lua, "GetPetIcon", get_pet_icon)?;
-    LuaApiMut::register_function(lua, "HasPetUI", has_pet_ui)?;
+    globals_table! { lua;
+        GetNumPetActions => sim_global_get!(|host| host.gameplay.pet_bar.slots.len() as f64),
+        GetPetActionInfo => get_pet_action_info,
+        GetPetActionCooldown => get_pet_action_cooldown,
+        GetPetActionSlotUsable => get_pet_action_slot_usable,
+        CastPetAction => cast_pet_action,
+        TogglePetAutocast => toggle_pet_autocast,
+        CancelPetPossess => cancel_pet_possess,
+        PetHasActionBar => pet_has_action_bar,
+        GetPetIcon => get_pet_icon,
+        HasPetUI => has_pet_ui,
+    }?;
     if borrow_state(lua.state_mut())?.profile.source_family == crate::SourceFamily::Mainline {
-        LuaApiMut::register_function(lua, "IsPetAttackAction", is_pet_attack_action)?;
+        lua.register_function("IsPetAttackAction", is_pet_attack_action)?;
     }
     Ok(())
 }

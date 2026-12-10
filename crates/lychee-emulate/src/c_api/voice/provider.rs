@@ -6,16 +6,6 @@ pub struct Preference {
     pub preferred_voice_provider_id: u8,
     pub party_voice_provider_id: Option<u8>,
 }
-fn active_voice_provider(state: &mut LuaState) -> LuaResult<u32> {
-    let id = borrow_state(state)?
-        .gameplay
-        .voice
-        .provider
-        .active_voice_provider_id;
-    state.push(Val::Num(f64::from(id)));
-    Ok(1)
-}
-
 fn preferred_locales(state: &mut LuaState) -> LuaResult<u32> {
     let rows = borrow_state(state)?
         .gameplay
@@ -29,15 +19,7 @@ fn preferred_locales(state: &mut LuaState) -> LuaResult<u32> {
         crate::c_api::set_table_array(state, ids, index as i64 + 1, Val::Num(f64::from(id)));
         crate::c_api::set_table_array(state, names, index as i64 + 1, name);
     }
-    state.push(ids);
-    state.push(names);
-    Ok(2)
-}
-
-fn discord_voice_enabled(state: &mut LuaState) -> LuaResult<u32> {
-    let enabled = borrow_state(state)?.gameplay.discord.voice_enabled;
-    state.push(Val::Bool(enabled));
-    Ok(1)
+    lua_values!(state, ids, names)
 }
 
 fn provider_id(state: &LuaState, index: i32) -> LuaResult<u8> {
@@ -51,8 +33,7 @@ fn provider_id(state: &LuaState, index: i32) -> LuaResult<u8> {
 fn select_provider(state: &mut LuaState) -> LuaResult<u32> {
     let id = provider_id(state, 1)?;
     change_provider(state, id)?;
-    state.push(Val::Bool(true));
-    Ok(1)
+    lua_values!(state, Val::Bool(true))
 }
 
 fn restore_provider(state: &mut LuaState) -> LuaResult<u32> {
@@ -64,8 +45,7 @@ fn restore_provider(state: &mut LuaState) -> LuaResult<u32> {
             .unwrap_or(preferences.preferred_voice_provider_id)
     };
     let changed = change_provider(state, id)?;
-    state.push(Val::Bool(changed));
-    Ok(1)
+    lua_values!(state, Val::Bool(changed))
 }
 
 fn change_provider(state: &mut LuaState, id: u8) -> LuaResult<bool> {
@@ -87,25 +67,15 @@ fn change_provider(state: &mut LuaState, id: u8) -> LuaResult<bool> {
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     if borrow_state(s)?.profile.source_family.is_mainline_family() {
-        crate::c_api::register_namespace(
-            s,
-            "C_AccountServices",
-            &[("GetPreferredLocales", preferred_locales)],
-        )?;
-        crate::c_api::register_namespace(
-            s,
-            "C_Discord",
-            &[("IsVoiceEnabled", discord_voice_enabled)],
-        )?;
-        crate::c_api::register_namespace(
-            s,
-            "C_VoiceChat",
-            &[
-                ("GetActiveVoiceProviderID", active_voice_provider),
-                ("SetActiveVoiceProvider", select_provider),
-                ("RestoreActiveVoiceProvider", restore_provider),
-            ],
-        )?;
+        c_ns!(s, "C_AccountServices", { "GetPreferredLocales" => preferred_locales })?;
+        c_ns!(s, "C_Discord", { "IsVoiceEnabled" => sim_get!(|h| h.gameplay.discord.voice_enabled) })?;
+        c_ns!(s, "C_VoiceChat", {
+            "GetActiveVoiceProviderID" => sim_get!(|h| {
+                f64::from(h.gameplay.voice.provider.active_voice_provider_id)
+            }),
+            "SetActiveVoiceProvider" => select_provider,
+            "RestoreActiveVoiceProvider" => restore_provider,
+        })?;
     }
     Ok(())
 }

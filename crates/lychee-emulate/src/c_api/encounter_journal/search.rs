@@ -42,8 +42,7 @@ pub(super) fn ej_get_search_size(state: &mut LuaState) -> LuaResult<u32> {
         .encounters
         .search_results
         .len();
-    state.push(Val::Num(n as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(n as f64))
 }
 
 pub(super) fn ej_get_search_progress(state: &mut LuaState) -> LuaResult<u32> {
@@ -52,8 +51,7 @@ pub(super) fn ej_get_search_progress(state: &mut LuaState) -> LuaResult<u32> {
         .encounters
         .search_results
         .len();
-    state.push(Val::Num(n as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(n as f64))
 }
 
 pub(super) fn ej_get_num_search_results(state: &mut LuaState) -> LuaResult<u32> {
@@ -62,8 +60,7 @@ pub(super) fn ej_get_num_search_results(state: &mut LuaState) -> LuaResult<u32> 
         .encounters
         .search_results
         .len();
-    state.push(Val::Num(n as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(n as f64))
 }
 
 pub(super) fn ej_get_search_result(state: &mut LuaState) -> LuaResult<u32> {
@@ -88,8 +85,7 @@ pub(super) fn ej_get_search_result(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(super) fn ej_is_search_finished(state: &mut LuaState) -> LuaResult<u32> {
     let finished = borrow_state(state)?.gameplay.encounters.search_finished;
-    state.push(Val::Bool(finished));
-    Ok(1)
+    lua_values!(state, Val::Bool(finished))
 }
 
 fn compute_search_results(query: &str, catalog: &catalog::Catalog) -> Vec<SearchResult> {

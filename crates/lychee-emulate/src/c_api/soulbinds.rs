@@ -80,12 +80,6 @@ fn activate_soulbind(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-fn can_switch_branch(state: &mut LuaState) -> LuaResult<u32> {
-    let allowed = sim(state)?.gameplay.soulbind_view.can_switch_active_branch;
-    state.push(Val::Bool(allowed));
-    Ok(1)
-}
-
 // SoulbindsConstantsDocumentation.lua:74–86.
 const UNSELECTED: i32 = 1;
 const SELECTABLE: i32 = 2;
@@ -190,8 +184,7 @@ fn find_pending_uninstall(state: &mut LuaState) -> LuaResult<u32> {
 
 fn is_installed(state: &mut LuaState) -> LuaResult<u32> {
     let id = lookup_socket(state, SocketLookup::Installed)?;
-    state.push(Val::Bool(id != 0));
-    Ok(1)
+    lua_values!(state, Val::Bool(id != 0))
 }
 
 fn pending_install(state: &mut LuaState) -> LuaResult<u32> {
@@ -250,14 +243,10 @@ pub(crate) fn project_tree(state: &mut LuaState, id: i32) -> LuaResult<Val> {
         .get(&id)
         .cloned()
         .unwrap_or_default();
-    let table = create_table(state);
-    table_set_static(state, table, "editable", Val::Bool(tree.editable));
-    let nodes = create_table(state);
-    for (i, node) in tree.nodes.iter().enumerate() {
-        let value = node_table(state, node);
-        super::set_table_array(state, nodes, i as i64 + 1, value);
-    }
-    table_set_static(state, table, "nodes", nodes);
+    let table = lua_obj!(state, {
+        "editable" => Val::Bool(tree.editable),
+        "nodes" => lua_array!(state, node in tree.nodes.iter() => node_table(state, node)),
+    });
     Ok(table)
 }
 
@@ -291,18 +280,7 @@ fn write_socket_fields(state: &mut LuaState, table: Val, node: &Node) {
 }
 
 fn ids_table(state: &mut LuaState, ids: &[u32]) -> Val {
-    let table = create_table(state);
-    for (i, id) in ids.iter().enumerate() {
-        super::set_table_array(state, table, i as i64 + 1, Val::Num(f64::from(*id)));
-    }
-    table
-}
-
-fn get_tree(state: &mut LuaState) -> LuaResult<u32> {
-    let id = i32::from_stack(state, 1)?;
-    let tree = project_tree(state, id)?;
-    state.push(tree);
-    Ok(1)
+    lua_array!(state, id in ids.iter() => Val::Num(f64::from(*id)))
 }
 
 fn spec_assignments(state: &mut LuaState) -> LuaResult<u32> {
@@ -314,15 +292,12 @@ fn spec_assignments(state: &mut LuaState) -> LuaResult<u32> {
         .get(&id)
         .cloned()
         .unwrap_or_default();
-    let table = ids_table(state, &specs);
-    state.push(table);
-    Ok(1)
+    lua_values!(state, ids_table(state, &specs))
 }
 
 fn can_modify(state: &mut LuaState) -> LuaResult<u32> {
     let can = sim(state)?.gameplay.soulbind_view.can_modify;
-    state.push(Val::Bool(can));
-    Ok(1)
+    lua_values!(state, Val::Bool(can))
 }
 
 fn can_activate(state: &mut LuaState) -> LuaResult<u32> {
@@ -332,44 +307,7 @@ fn can_activate(state: &mut LuaState) -> LuaResult<u32> {
         .soulbind_view
         .activatable_ids
         .contains(&id);
-    state.push(Val::Bool(can));
-    state.push(Val::Nil);
-    Ok(2)
-}
-
-fn any_pending(state: &mut LuaState) -> LuaResult<u32> {
-    let sim = sim(state)?;
-    let view = &sim.gameplay.soulbind_view;
-    let pending = !view.pending_soulbind_ids.is_empty() || !view.pending_conduits.is_empty();
-    drop(sim);
-    state.push(Val::Bool(pending));
-    Ok(1)
-}
-
-fn has_pending(state: &mut LuaState) -> LuaResult<u32> {
-    let id = i32::from_stack(state, 1)?;
-    let sim = sim(state)?;
-    let view = &sim.gameplay.soulbind_view;
-    let pending = view.pending_soulbind_ids.contains(&id)
-        || view.trees.get(&id).is_some_and(|tree| {
-            tree.nodes
-                .iter()
-                .any(|node| view.pending_conduits.contains_key(&node.id))
-        });
-    drop(sim);
-    state.push(Val::Bool(pending));
-    Ok(1)
-}
-
-fn conduit_count(state: &mut LuaState) -> LuaResult<u32> {
-    let count = sim(state)?.gameplay.soulbind_view.conduit_collection_count;
-    state.push(Val::Num(f64::from(count)));
-    Ok(1)
-}
-
-fn close_ui(state: &mut LuaState) -> LuaResult<u32> {
-    super::player_interaction_manager::close(state, 50)?;
-    Ok(0)
+    lua_values!(state, Val::Bool(can), Val::Nil)
 }
 
 impl SoulbindView {
@@ -392,14 +330,11 @@ fn get_node(state: &mut LuaState) -> LuaResult<u32> {
     let id = i32::from_stack(state, 1)?;
     let node = sim(state)?.gameplay.soulbind_view.node(id).cloned();
     let Some(node) = node else { return Ok(0) };
-    let table = node_table(state, &node);
-    state.push(table);
-    Ok(1)
+    lua_values!(state, node_table(state, &node))
 }
 
 fn push_id(state: &mut LuaState, id: i32) -> LuaResult<u32> {
-    state.push(Val::Num(f64::from(id)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(id)))
 }
 
 fn get_displayed(state: &mut LuaState) -> LuaResult<u32> {
@@ -457,20 +392,7 @@ fn get_hyperlink(state: &mut LuaState) -> LuaResult<u32> {
         .and_then(|c| c.hyperlinks.get(&rank))
         .cloned()
         .unwrap_or_default();
-    let value = create_string(state, &link);
-    state.push(value);
-    Ok(1)
-}
-
-fn is_pending(state: &mut LuaState) -> LuaResult<u32> {
-    let id = i32::from_stack(state, 1)?;
-    let pending = sim(state)?
-        .gameplay
-        .soulbind_view
-        .pending_conduits
-        .contains_key(&id);
-    state.push(Val::Bool(pending));
-    Ok(1)
+    lua_values!(state, create_string(state, &link))
 }
 
 fn find_displayed(state: &mut LuaState) -> LuaResult<u32> {
@@ -497,15 +419,11 @@ fn modify(state: &mut LuaState) -> LuaResult<u32> {
     let transaction = i32::from_stack(state, 3)?;
     let mut sim = sim_mut(state)?;
     let view = &mut sim.gameplay.soulbind_view;
-    let Some(node) = view.node(id) else {
-        return Ok(0);
-    };
+    let node = some_or_return!(view.node(id), Ok(0));
     if !view.can_modify || node.conduit_type.is_none() {
         return Ok(0);
     }
-    let Some(result) = transaction_result(view, node, conduit, transaction) else {
-        return Ok(0);
-    };
+    let result = some_or_return!(transaction_result(view, node, conduit, transaction), Ok(0));
     if result == node.conduit_id {
         view.pending_conduits.remove(&id);
     } else {
@@ -581,8 +499,7 @@ fn push_collection_data(state: &mut LuaState, id: i32, data: &Conduit) -> LuaRes
     }
     let specs = ids_table(state, &data.spec_ids);
     table_set_static(state, row, "conduitSpecIDs", specs);
-    state.push(row);
-    Ok(1)
+    lua_values!(state, row)
 }
 
 fn unselected_pending(state: &mut LuaState) -> LuaResult<u32> {
@@ -596,8 +513,7 @@ fn unselected_pending(state: &mut LuaState) -> LuaResult<u32> {
             .any(|node| node.state == 1 && view.pending_conduits.contains_key(&node.id))
     });
     drop(sim);
-    state.push(Val::Bool(pending));
-    Ok(1)
+    lua_values!(state, Val::Bool(pending))
 }
 
 #[derive(Clone, Copy)]
@@ -666,62 +582,74 @@ fn notify_committed(
     node: i32,
     conduit: (i32, i32),
 ) -> LuaResult<()> {
-    let data = create_table(state);
-    table_set_static(state, data, "conduitID", Val::Num(f64::from(conduit.0)));
-    table_set_static(state, data, "conduitRank", Val::Num(f64::from(conduit.1)));
+    let data = lua_obj!(state, {
+        "conduitID" => Val::Num(f64::from(conduit.0)),
+        "conduitRank" => Val::Num(f64::from(conduit.1)),
+    });
     crate::lua_api::frame::event(state, event, &[Val::Num(f64::from(node)), data])
 }
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_Soulbinds",
-        &[("GetActiveSoulbindID", |s| {
+    c_ns!(state, "C_Soulbinds", {
+        "GetActiveSoulbindID" => |s| {
             let id = active_id(s)?;
             push_id(s, id)
-        })],
-    )?;
+        },
+    })?;
     if !sim(state)?.profile.source_family.is_mainline_family() {
         return Ok(());
     }
-    super::register_namespace(
-        state,
-        "C_Soulbinds",
-        &[
-            ("CanActivateSoulbind", can_activate),
-            ("CanModifySoulbind", can_modify),
-            ("CloseUI", close_ui),
-            ("GetConduitCollectionCount", conduit_count),
-            ("GetSpecsAssignedToSoulbind", spec_assignments),
-            ("HasAnyPendingConduits", any_pending),
-            ("HasPendingConduitsInSoulbind", has_pending),
-            ("CommitPendingConduitsInSoulbind", commit_pending),
-            ("ActivateSoulbind", activate_soulbind),
-            ("CanSwitchActiveSoulbindTreeBranch", can_switch_branch),
-            ("SelectNode", select_node),
-            ("FindNodeIDActuallyInstalled", find_actual),
-            ("FindNodeIDPendingInstall", find_pending_install),
-            ("FindNodeIDPendingUninstall", find_pending_uninstall),
-            ("GetConduitIDPendingInstall", pending_install),
-            ("IsConduitInstalledInSoulbind", is_installed),
-            ("GetConduitCollectionDataByVirtualID", virtual_conduit),
-            ("GetConduitQuality", conduit_quality),
-            ("GetNode", get_node),
-            ("GetConduitDisplayed", get_displayed),
-            ("GetInstalledConduitID", get_installed),
-            ("GetConduitRank", get_rank),
-            ("GetConduitSpellID", get_spell),
-            ("GetConduitHyperlink", get_hyperlink),
-            ("IsNodePendingModify", is_pending),
-            ("ModifyNode", modify),
-            ("UnmodifyNode", unmodify),
-            ("FindNodeIDAppearingInstalled", find_displayed),
-            ("GetConduitCollectionDataAtCursor", cursor_conduit),
-            ("IsUnselectedConduitPendingInSoulbind", unselected_pending),
-        ],
-    )?;
+    c_ns!(state, "C_Soulbinds", {
+        "CanActivateSoulbind" => can_activate,
+        "CanModifySoulbind" => can_modify,
+        "CloseUI" => lua_action!(|state| super::player_interaction_manager::close(state, 50)?),
+        "GetConduitCollectionCount" => sim_get!(|h| {
+            f64::from(h.gameplay.soulbind_view.conduit_collection_count)
+        }),
+        "GetSpecsAssignedToSoulbind" => spec_assignments,
+        "HasAnyPendingConduits" => sim_get!(|sim| {
+            let view = &sim.gameplay.soulbind_view;
+            !view.pending_soulbind_ids.is_empty() || !view.pending_conduits.is_empty()
+        }),
+        "HasPendingConduitsInSoulbind" => sim_get!(|sim, id: i32| {
+            let view = &sim.gameplay.soulbind_view;
+            view.pending_soulbind_ids.contains(&id)
+            || view.trees.get(&id).is_some_and(|tree| {
+                tree.nodes
+                    .iter()
+                    .any(|node| view.pending_conduits.contains_key(&node.id))
+            })
+        }),
+        "CommitPendingConduitsInSoulbind" => commit_pending,
+        "ActivateSoulbind" => activate_soulbind,
+        "CanSwitchActiveSoulbindTreeBranch" => sim_get!(|h| {
+            h.gameplay.soulbind_view.can_switch_active_branch
+        }),
+        "SelectNode" => select_node,
+        "FindNodeIDActuallyInstalled" => find_actual,
+        "FindNodeIDPendingInstall" => find_pending_install,
+        "FindNodeIDPendingUninstall" => find_pending_uninstall,
+        "GetConduitIDPendingInstall" => pending_install,
+        "IsConduitInstalledInSoulbind" => is_installed,
+        "GetConduitCollectionDataByVirtualID" => virtual_conduit,
+        "GetConduitQuality" => conduit_quality,
+        "GetNode" => get_node,
+        "GetConduitDisplayed" => get_displayed,
+        "GetInstalledConduitID" => get_installed,
+        "GetConduitRank" => get_rank,
+        "GetConduitSpellID" => get_spell,
+        "GetConduitHyperlink" => get_hyperlink,
+        "IsNodePendingModify" => sim_get!(|h, id: i32| {
+            h.gameplay.soulbind_view.pending_conduits.contains_key(&id)
+        }),
+        "ModifyNode" => modify,
+        "UnmodifyNode" => unmodify,
+        "FindNodeIDAppearingInstalled" => find_displayed,
+        "GetConduitCollectionDataAtCursor" => cursor_conduit,
+        "IsUnselectedConduitPendingInSoulbind" => unselected_pending,
+    })?;
     if sim(state)?.profile.source_family == crate::SourceFamily::Mainline {
-        super::register_namespace(state, "C_Soulbinds", &[("GetTree", get_tree)])?;
+        c_ns!(state, "C_Soulbinds", { "GetTree" => lua_get!(|state, id: i32| project_tree(state, id)?) })?;
     }
     Ok(())
 }

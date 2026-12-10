@@ -15,7 +15,7 @@ use super::types_support::{
 };
 
 /// Root element of a WoW UI XML file.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 #[serde(rename = "Ui")]
 pub struct UiXml {
     #[serde(rename = "$value", default)]
@@ -24,28 +24,56 @@ pub struct UiXml {
 
 /// ScopedModifier is a transparent container that wraps child elements.
 /// `forbidden` and `fullLockdown` set separate creation-scope states.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct ScopedModifierXml {
-    #[serde(rename = "@forbidden", default)]
+    #[serde(
+        rename = "@forbidden",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub forbidden: Option<bool>,
-    #[serde(rename = "@scriptsUseGivenEnv", default)]
+    #[serde(
+        rename = "@scriptsUseGivenEnv",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub scripts_use_given_env: Option<bool>,
-    #[serde(rename = "@addToSecureEnv", default)]
+    #[serde(
+        rename = "@addToSecureEnv",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub add_to_secure_env: Option<bool>,
-    #[serde(rename = "@hideFromGlobalEnv", default)]
+    #[serde(
+        rename = "@hideFromGlobalEnv",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub hide_from_global_env: Option<bool>,
-    #[serde(rename = "@fullLockdown", default)]
+    #[serde(
+        rename = "@fullLockdown",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub full_lockdown: Option<bool>,
-    #[serde(rename = "@useForbiddenObjectTable", default)]
+    #[serde(
+        rename = "@useForbiddenObjectTable",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub use_forbidden_object_table: Option<bool>,
-    #[serde(rename = "@allowUntaintedCreation", default)]
+    #[serde(
+        rename = "@allowUntaintedCreation",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub allow_untainted_creation: Option<bool>,
     #[serde(rename = "$value", default)]
     pub elements: Vec<XmlElement>,
 }
 
 /// XML elements that can appear in a UI definition.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub enum XmlElement {
     // Frame-like widgets
@@ -137,112 +165,137 @@ pub enum XmlElement {
 }
 
 /// Frame definition in XML.
-#[derive(Debug, Deserialize, Default, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Default, Clone)]
 pub struct FrameXml {
-    #[serde(rename = "@name")]
+    #[serde(rename = "@name", skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(rename = "@parent")]
+    #[serde(rename = "@parent", skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
-    #[serde(rename = "@parentKey", alias = "@parentkey")]
+    #[serde(
+        rename = "@parentKey",
+        alias = "@parentkey",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub parent_key: Option<String>,
-    #[serde(rename = "@inherits")]
+    #[serde(rename = "@inherits", skip_serializing_if = "Option::is_none")]
     pub inherits: Option<String>,
-    #[serde(rename = "@mixin")]
+    #[serde(rename = "@mixin", skip_serializing_if = "Option::is_none")]
     pub mixin: Option<String>,
-    #[serde(rename = "@secureMixin")]
+    #[serde(rename = "@secureMixin", skip_serializing_if = "Option::is_none")]
     pub secure_mixin: Option<String>,
-    #[serde(rename = "@hidden")]
+    #[serde(rename = "@hidden", skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
-    #[serde(rename = "@alpha")]
+    #[serde(rename = "@alpha", skip_serializing_if = "Option::is_none")]
     pub alpha: Option<f32>,
-    #[serde(rename = "@scale")]
+    #[serde(rename = "@scale", skip_serializing_if = "Option::is_none")]
     pub scale: Option<f32>,
-    #[serde(rename = "@virtual")]
+    #[serde(rename = "@virtual", skip_serializing_if = "Option::is_none")]
     pub is_virtual: Option<bool>,
-    #[serde(rename = "@intrinsic")]
+    #[serde(rename = "@intrinsic", skip_serializing_if = "Option::is_none")]
     pub intrinsic: Option<bool>,
-    #[serde(rename = "@propagateMouseInput")]
+    #[serde(
+        rename = "@propagateMouseInput",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub propagate_mouse_input: Option<String>,
-    #[serde(rename = "@propagateMouseInputMask")]
+    #[serde(
+        rename = "@propagateMouseInputMask",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub propagate_mouse_input_mask: Option<String>,
-    #[serde(rename = "@propagateKeyboardInput")]
+    #[serde(
+        rename = "@propagateKeyboardInput",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub propagate_keyboard_input: Option<bool>,
-    #[serde(rename = "@propagateHyperlinksToParent")]
+    #[serde(
+        rename = "@propagateHyperlinksToParent",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub propagate_hyperlinks_to_parent: Option<bool>,
-    #[serde(rename = "@setAllPoints")]
+    #[serde(rename = "@setAllPoints", skip_serializing_if = "Option::is_none")]
     pub set_all_points: Option<bool>,
-    #[serde(rename = "@clipChildren")]
+    #[serde(rename = "@clipChildren", skip_serializing_if = "Option::is_none")]
     pub clip_children: Option<bool>,
-    #[serde(rename = "@resizeToFitContents")]
+    #[serde(
+        rename = "@resizeToFitContents",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub resize_to_fit_contents: Option<bool>,
-    #[serde(rename = "@enableMouse")]
+    #[serde(rename = "@enableMouse", skip_serializing_if = "Option::is_none")]
     pub enable_mouse: Option<bool>,
-    #[serde(rename = "@enableMouseMotion")]
+    #[serde(rename = "@enableMouseMotion", skip_serializing_if = "Option::is_none")]
     pub enable_mouse_motion: Option<bool>,
-    #[serde(rename = "@motionScriptsWhileDisabled")]
+    #[serde(
+        rename = "@motionScriptsWhileDisabled",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub motion_scripts_while_disabled: Option<bool>,
     /// Comma-separated button click registrations observed in Blizzard XML.
-    #[serde(rename = "@registerForClicks")]
+    #[serde(rename = "@registerForClicks", skip_serializing_if = "Option::is_none")]
     pub register_for_clicks: Option<String>,
-    #[serde(rename = "@enableKeyboard")]
+    #[serde(rename = "@enableKeyboard", skip_serializing_if = "Option::is_none")]
     pub enable_keyboard: Option<bool>,
-    #[serde(rename = "@clampedToScreen")]
+    #[serde(rename = "@clampedToScreen", skip_serializing_if = "Option::is_none")]
     pub clamped_to_screen: Option<bool>,
     /// Button text attribute (localization key or literal text).
-    #[serde(rename = "@text")]
+    #[serde(rename = "@text", skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    #[serde(rename = "@parentArray")]
+    #[serde(rename = "@parentArray", skip_serializing_if = "Option::is_none")]
     pub parent_array: Option<String>,
-    #[serde(rename = "@id")]
+    #[serde(rename = "@id", skip_serializing_if = "Option::is_none")]
     pub xml_id: Option<i32>,
-    #[serde(rename = "@frameStrata")]
+    #[serde(rename = "@frameStrata", skip_serializing_if = "Option::is_none")]
     pub frame_strata: Option<String>,
-    #[serde(rename = "@frameLevel")]
+    #[serde(rename = "@frameLevel", skip_serializing_if = "Option::is_none")]
     pub frame_level: Option<i32>,
-    #[serde(rename = "@orientation")]
+    #[serde(rename = "@orientation", skip_serializing_if = "Option::is_none")]
     pub orientation: Option<String>,
-    #[serde(rename = "@rotatesTexture")]
+    #[serde(rename = "@rotatesTexture", skip_serializing_if = "Option::is_none")]
     pub rotates_texture: Option<bool>,
-    #[serde(rename = "@minValue")]
+    #[serde(rename = "@minValue", skip_serializing_if = "Option::is_none")]
     pub min_value: Option<f64>,
-    #[serde(rename = "@maxValue")]
+    #[serde(rename = "@maxValue", skip_serializing_if = "Option::is_none")]
     pub max_value: Option<f64>,
-    #[serde(rename = "@defaultValue")]
+    #[serde(rename = "@defaultValue", skip_serializing_if = "Option::is_none")]
     pub default_value: Option<f64>,
-    #[serde(rename = "@fixedFrameLevel")]
+    #[serde(rename = "@fixedFrameLevel", skip_serializing_if = "Option::is_none")]
     pub fixed_frame_level: Option<bool>,
-    #[serde(rename = "@useParentLevel")]
+    #[serde(rename = "@useParentLevel", skip_serializing_if = "Option::is_none")]
     pub use_parent_level: Option<bool>,
-    #[serde(rename = "@toplevel")]
+    #[serde(rename = "@toplevel", skip_serializing_if = "Option::is_none")]
     pub toplevel: Option<bool>,
-    #[serde(rename = "@protected")]
+    #[serde(rename = "@protected", skip_serializing_if = "Option::is_none")]
     pub protected: Option<bool>,
-    #[serde(rename = "@onUpdateMode")]
+    #[serde(rename = "@onUpdateMode", skip_serializing_if = "Option::is_none")]
     pub on_update_mode: Option<String>,
     /// Comma-separated roleset tags (UI.xsd `roleset`).
-    #[serde(rename = "@roleset")]
+    #[serde(rename = "@roleset", skip_serializing_if = "Option::is_none")]
     pub roleset: Option<String>,
     /// Host reference for an XML-declared edit box.
-    #[serde(rename = "@secureReferenceKey")]
+    #[serde(
+        rename = "@secureReferenceKey",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub secure_reference_key: Option<String>,
-    #[serde(rename = "@multiLine")]
+    #[serde(rename = "@multiLine", skip_serializing_if = "Option::is_none")]
     pub multi_line: Option<bool>,
     /// Initial EditBox MaxLetters value from XML.
-    #[serde(rename = "@letters")]
+    #[serde(rename = "@letters", skip_serializing_if = "Option::is_none")]
     pub letters: Option<i32>,
     /// Initial EditBox MaxBytes value from XML.
-    #[serde(rename = "@bytes")]
+    #[serde(rename = "@bytes", skip_serializing_if = "Option::is_none")]
     pub bytes: Option<i32>,
     /// Preserve the Wrath string-helper input rather than parsing as an XML bool.
-    #[serde(rename = "@password")]
+    #[serde(rename = "@password", skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
-    #[serde(rename = "@historyLines")]
+    #[serde(rename = "@historyLines", skip_serializing_if = "Option::is_none")]
     pub history_lines: Option<i32>,
-    #[serde(rename = "@ignoreArrows")]
+    #[serde(rename = "@ignoreArrows", skip_serializing_if = "Option::is_none")]
     pub ignore_arrows: Option<bool>,
-    #[serde(rename = "@displayDuration")]
+    #[serde(rename = "@displayDuration", skip_serializing_if = "Option::is_none")]
     pub display_duration: Option<f64>,
-    #[serde(rename = "@insertMode")]
+    #[serde(rename = "@insertMode", skip_serializing_if = "Option::is_none")]
     pub insert_mode: Option<String>,
 
     #[serde(skip)]
@@ -556,20 +609,20 @@ fn standalone_frame_child_tag(child: &FrameChildElement) -> Option<(&FrameXml, &
     }
 }
 
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone, Default)]
 pub struct ForbiddenAspectsXml {
     #[serde(rename = "ForbiddenAspect", default)]
     pub aspects: Vec<ForbiddenAspectXml>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct ForbiddenAspectXml {
     #[serde(rename = "@aspect")]
     pub aspect: String,
 }
 
 /// Child elements that can appear inside a Frame.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub enum FrameChildElement {
     Size(SizeXml),

@@ -16,8 +16,7 @@ pub(super) fn destroyable_instance_count(state: &mut LuaState) -> LuaResult<u32>
         .variants
         .get(&id)
         .map_or(0, |record| record.destroyable_instance_count);
-    state.push(Val::Num(f64::from(count)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(count)))
 }
 
 pub(super) fn entry_info_by_item(state: &mut LuaState) -> LuaResult<u32> {
@@ -56,8 +55,7 @@ pub(super) fn entry_info_by_item(state: &mut LuaState) -> LuaResult<u32> {
     match id {
         Some(id) => push_entry_info(state, id),
         None => {
-            state.push(Val::Nil);
-            Ok(1)
+            lua_values!(state, Val::Nil)
         }
     }
 }

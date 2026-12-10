@@ -79,8 +79,7 @@ fn collectors_for_map(state: &mut LuaState) -> LuaResult<u32> {
         let value = collector_map_info(state, record)?;
         set_table_array(state, result, (index + 1) as i64, value);
     }
-    state.push(result);
-    Ok(1)
+    lua_values!(state, result)
 }
 
 fn collector_map_info(state: &mut LuaState, record: &Collector) -> LuaResult<Val> {
@@ -88,23 +87,13 @@ fn collector_map_info(state: &mut LuaState, record: &Collector) -> LuaResult<Val
         crate::lua_api::methods::table_get(state, Val::Table(state.global), "CreateVector2D");
     let position = call_function_state(state, factory, &[Val::Num(record.x), Val::Num(record.y)])?;
     let info = create_table_with_capacity(state, 5);
-    table_set_static(
-        state,
-        info,
-        "areaPoiID",
-        Val::Num(f64::from(record.area_poi_id)),
-    );
-    table_set_static(
-        state,
-        info,
-        "collectorCreatureID",
-        Val::Num(f64::from(record.creature_id)),
-    );
-    let name = create_string(state, &record.name);
-    table_set_static(state, info, "name", name);
-    let atlas_name = create_string(state, &record.atlas_name);
-    table_set_static(state, info, "atlasName", atlas_name);
-    table_set_static(state, info, "position", position);
+    lua_fields!(state, info, {
+        "areaPoiID" => Val::Num(f64::from(record.area_poi_id)),
+        "collectorCreatureID" => Val::Num(f64::from(record.creature_id)),
+        "name" => create_string(state, &record.name),
+        "atlasName" => create_string(state, &record.atlas_name),
+        "position" => position,
+    });
     Ok(info)
 }
 
@@ -133,9 +122,7 @@ fn contribution_name(state: &mut LuaState) -> LuaResult<u32> {
         .get(&id)
         .map(|value| value.name.clone())
         .unwrap_or_default();
-    let name = create_string(state, &name);
-    state.push(name);
-    Ok(1)
+    lua_values!(state, create_string(state, &name))
 }
 
 fn contribution_description(state: &mut LuaState) -> LuaResult<u32> {
@@ -147,33 +134,7 @@ fn contribution_description(state: &mut LuaState) -> LuaResult<u32> {
         .get(&id)
         .map(|value| value.details.description.clone())
         .unwrap_or_default();
-    let description = create_string(state, &description);
-    state.push(description);
-    Ok(1)
-}
-
-fn contribution_result(state: &mut LuaState) -> LuaResult<u32> {
-    let id = u32::from_stack(state, 1)?;
-    let result = sim(state)?
-        .gameplay
-        .contribution_collectors
-        .contributions
-        .get(&id)
-        .map_or(3, |value| value.details.result);
-    state.push(Val::Num(f64::from(result)));
-    Ok(1)
-}
-
-fn contribution_order_index(state: &mut LuaState) -> LuaResult<u32> {
-    let id = u32::from_stack(state, 1)?;
-    let order = sim(state)?
-        .gameplay
-        .contribution_collectors
-        .contributions
-        .get(&id)
-        .map_or(0, |value| value.details.order_index);
-    state.push(Val::Num(f64::from(order)));
-    Ok(1)
+    lua_values!(state, create_string(state, &description))
 }
 
 fn reward_quest_id(state: &mut LuaState) -> LuaResult<u32> {
@@ -184,8 +145,7 @@ fn reward_quest_id(state: &mut LuaState) -> LuaResult<u32> {
         .contributions
         .get(&id)
         .map_or(0, |value| value.details.reward_quest_id);
-    state.push(Val::Num(f64::from(quest_id)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(quest_id)))
 }
 
 fn active_contributions(state: &mut LuaState) -> LuaResult<u32> {
@@ -243,8 +203,7 @@ fn contribution_atlases(state: &mut LuaState) -> LuaResult<u32> {
         let atlas = create_string(state, atlas);
         set_table_array(state, table, (index + 1) as i64, atlas);
     }
-    state.push(table);
-    Ok(1)
+    lua_values!(state, table)
 }
 
 fn contribution_buffs(state: &mut LuaState) -> LuaResult<u32> {
@@ -282,17 +241,15 @@ fn contribution_state(state: &mut LuaState) -> LuaResult<u32> {
         .get(&id)
         .cloned();
     if let Some(value) = value {
-        state.push(Val::Num(f64::from(value.state)));
-        state.push(Val::Num(value.amount));
-        state.push(value.next_state_time.map(Val::Num).unwrap_or(Val::Nil));
-        state.push(Val::Num(value.start_time));
-        Ok(4)
+        lua_values!(
+            state,
+            Val::Num(f64::from(value.state)),
+            Val::Num(value.amount),
+            value.next_state_time.map(Val::Num).unwrap_or(Val::Nil),
+            Val::Num(value.start_time),
+        )
     } else {
-        state.push(Val::Num(0.0));
-        state.push(Val::Num(0.0));
-        state.push(Val::Nil);
-        state.push(Val::Num(0.0));
-        Ok(4)
+        lua_values!(state, Val::Num(0.0), Val::Num(0.0), Val::Nil, Val::Num(0.0))
     }
 }
 
@@ -304,11 +261,12 @@ fn contribution_appearance(state: &mut LuaState) -> LuaResult<u32> {
         .contributions
         .get(&id)
         .and_then(|value| value.appearance.clone());
-    let result = appearance
-        .map(|appearance| build_appearance_table(state, &appearance))
-        .unwrap_or(Val::Nil);
-    state.push(result);
-    Ok(1)
+    lua_values!(
+        state,
+        appearance
+            .map(|appearance| build_appearance_table(state, &appearance))
+            .unwrap_or(Val::Nil),
+    )
 }
 
 fn build_appearance_table(state: &mut LuaState, appearance: &Appearance) -> Val {
@@ -335,14 +293,10 @@ fn set_appearance_color(state: &mut LuaState, table: Val, appearance: &Appearanc
 }
 
 fn set_appearance_details(state: &mut LuaState, table: Val, appearance: &Appearance) {
-    let tooltip_line = create_string(state, &appearance.tooltip_line);
-    table_set_static(state, table, "tooltipLine", tooltip_line);
-    table_set_static(
-        state,
-        table,
-        "tooltipUseTimeRemaining",
-        Val::Bool(appearance.use_time_remaining),
-    );
+    lua_fields!(state, table, {
+        "tooltipLine" => create_string(state, &appearance.tooltip_line),
+        "tooltipUseTimeRemaining" => Val::Bool(appearance.use_time_remaining),
+    });
     set_appearance_atlas(state, table, "statusBarAtlas", &appearance.status_bar_atlas);
     set_appearance_atlas(state, table, "borderAtlas", &appearance.border_atlas);
     set_appearance_atlas(state, table, "bannerAtlas", &appearance.banner_atlas);
@@ -370,34 +324,31 @@ fn contribute(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-fn close_contribution_collector(state: &mut LuaState) -> LuaResult<u32> {
-    super::player_interaction_manager::close(state, 41)?;
-    Ok(0)
-}
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_ContributionCollector",
-        &[
-            ("Contribute", contribute),
-            ("Close", close_contribution_collector),
-            ("GetContributionCollectorsForMap", collectors_for_map),
-            (
-                "GetManagedContributionsForCreatureID",
-                managed_contributions,
-            ),
-            ("GetName", contribution_name),
-            ("GetDescription", contribution_description),
-            ("GetState", contribution_state),
-            ("GetContributionResult", contribution_result),
-            ("GetOrderIndex", contribution_order_index),
-            ("GetRequiredContributionCurrency", required_currency),
-            ("GetRequiredContributionItem", required_item),
-            ("GetRewardQuestID", reward_quest_id),
-            ("GetActive", active_contributions),
-            ("GetAtlases", contribution_atlases),
-            ("GetBuffs", contribution_buffs),
-            ("GetContributionAppearance", contribution_appearance),
-        ],
-    )
+c_ns_fns! { install, "C_ContributionCollector";
+    "Contribute" => contribute,
+    "Close" => lua_action!(|state| super::player_interaction_manager::close(state, 41)?),
+    "GetContributionCollectorsForMap" => collectors_for_map,
+    "GetManagedContributionsForCreatureID" => managed_contributions,
+    "GetName" => contribution_name,
+    "GetDescription" => contribution_description,
+    "GetState" => contribution_state,
+    "GetContributionResult" => sim_get!(|h, id: u32| f64::from(h
+    .gameplay
+    .contribution_collectors
+    .contributions
+    .get(&id)
+    .map_or(3, |value| value.details.result))),
+    "GetOrderIndex" => sim_get!(|h, id: u32| f64::from(h
+    .gameplay
+    .contribution_collectors
+    .contributions
+    .get(&id)
+    .map_or(0, |value| value.details.order_index))),
+    "GetRequiredContributionCurrency" => required_currency,
+    "GetRequiredContributionItem" => required_item,
+    "GetRewardQuestID" => reward_quest_id,
+    "GetActive" => active_contributions,
+    "GetAtlases" => contribution_atlases,
+    "GetBuffs" => contribution_buffs,
+    "GetContributionAppearance" => contribution_appearance,
 }

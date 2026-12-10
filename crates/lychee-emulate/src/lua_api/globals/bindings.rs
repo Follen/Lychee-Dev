@@ -195,8 +195,10 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         }
         Ok(2 + count as u32)
     })?;
-    lua.register_function("SetOverrideBinding", |s| set_override(s, false))?;
-    lua.register_function("SetOverrideBindingClick", |s| set_override(s, true))?;
+    globals_table! { lua;
+        SetOverrideBinding => |s| set_override(s, false),
+        SetOverrideBindingClick => |s| set_override(s, true),
+    }?;
     lua.register_function("ClearOverrideBindings", |s| {
         let owner = crate::lua_api::methods::frame_id_from_stack(s, 1)?;
         let mut host = sim_mut(s)?;
@@ -230,8 +232,10 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
             .is_some_and(|key| key.starts_with("PAD"))
             .into_stack(s)
     })?;
-    lua.register_function("SetBinding", |s| set_binding(s, false))?;
-    lua.register_function("SetBindingClick", |s| set_binding(s, true))
+    globals_table! { lua;
+        SetBinding => |s| set_binding(s, false),
+        SetBindingClick => |s| set_binding(s, true),
+    }
 }
 fn keys(s: &mut LuaState) -> LuaResult<u32> {
     let action = Option::<String>::from_stack(s, 1)?.unwrap_or_default();

@@ -1,11 +1,5 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_voice_chat_channels.rs, GPL-3.0-only).
 use super::*;
-fn query_transcribing(state: &mut LuaState) -> LuaResult<u32> {
-    let transcribing = borrow_state(state)?.gameplay.voice.transcribing;
-    state.push(Val::Bool(transcribing));
-    Ok(1)
-}
-
 fn by_type(state: &mut LuaState) -> LuaResult<u32> {
     let kind = i32::from_stack(state, 1)?;
     let channel = borrow_state(state)?
@@ -87,21 +81,12 @@ fn write_channel_members(state: &mut LuaState, row: Val, records: &[VoiceMember]
 }
 
 pub(super) fn write_member(state: &mut LuaState, row: Val, member: &VoiceMember) {
-    let name = create_string(state, &member.name);
-    table_set(state, row, "name", name);
-    table_set(
-        state,
-        row,
-        "isMutedForMe",
-        Val::Bool(member.is_muted_for_me),
-    );
-    table_set(state, row, "energy", Val::Num(member.energy));
-    table_set(
-        state,
-        row,
-        "memberID",
-        Val::Num(f64::from(member.member_id)),
-    );
+    lua_fields!(state, row, {
+        "name" => create_string(state, &member.name),
+        "isMutedForMe" => Val::Bool(member.is_muted_for_me),
+        "energy" => Val::Num(member.energy),
+        "memberID" => Val::Num(f64::from(member.member_id)),
+    });
     for (field, value) in [
         ("isActive", member.is_active),
         ("isSpeaking", member.is_active_speaker),
@@ -111,14 +96,8 @@ pub(super) fn write_member(state: &mut LuaState, row: Val, member: &VoiceMember)
         table_set(state, row, field, Val::Bool(value));
     }
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        state,
-        "C_VoiceChat",
-        &[
-            ("IsTranscribing", query_transcribing),
-            ("GetChannelForChannelType", by_type),
-            ("GetChannelForCommunityStream", by_stream),
-        ],
-    )
+c_ns_fns! { install, "C_VoiceChat";
+    "IsTranscribing" => sim_get!(|h| h.gameplay.voice.transcribing),
+    "GetChannelForChannelType" => by_type,
+    "GetChannelForCommunityStream" => by_stream,
 }

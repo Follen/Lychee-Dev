@@ -2,13 +2,12 @@
 use super::*;
 fn retail_battle_pet_link(state: &mut LuaState) -> LuaResult<u32> {
     let id = String::from_stack(state, 1)?;
-    let Some(pet) = find_pet_by_pet_id(state, &id).filter(|pet| pet.is_collected) else {
-        return Ok(0);
-    };
+    let pet = some_or_return!(
+        find_pet_by_pet_id(state, &id).filter(|pet| pet.is_collected),
+        Ok(0)
+    );
     let link = encode_retail_battle_pet_link(state, &pet);
-    let value = create_string(state, &link);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, create_string(state, &link))
 }
 
 fn encode_retail_battle_pet_link(state: &mut LuaState, pet: &PetData) -> String {
@@ -35,14 +34,12 @@ fn encode_retail_battle_pet_link(state: &mut LuaState, pet: &PetData) -> String 
 
 fn forever_battle_pet_link(state: &mut LuaState) -> LuaResult<u32> {
     let id = String::from_stack(state, 1)?;
-    let Some(pet) = find_pet_by_pet_id(state, &id).filter(|pet| pet.is_collected) else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let pet = some_or_return!(
+        find_pet_by_pet_id(state, &id).filter(|pet| pet.is_collected),
+        lua_values!(state, Val::Nil)
+    );
     let link = encode_forever_companion_link(&pet);
-    let value = create_string(state, &link);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, create_string(state, &link))
 }
 
 fn encode_forever_companion_link(pet: &PetData) -> String {
@@ -74,9 +71,7 @@ fn companion_link_at_index(state: &mut LuaState) -> LuaResult<u32> {
         let [a, r, g, b] = color.to_be_bytes();
         format!("|c{a:02x}{r:02x}{g:02x}{b:02x}|Hnonbattlepet:{species}|h[{name}]|h|r")
     });
-    let value = create_string(state, &link);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, create_string(state, &link))
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     if !borrow_state(s)?.profile.source_family.is_mainline_family() {
@@ -84,19 +79,11 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     }
     let forever = borrow_state(s)?.profile.source_family == crate::SourceFamily::Forever;
     if forever {
-        crate::c_api::register_namespace(
-            s,
-            "C_PetJournal",
-            &[
-                ("GetBattlePetLink", forever_battle_pet_link),
-                ("GetNonBattlePetLinkByIndex", companion_link_at_index),
-            ],
-        )
+        c_ns!(s, "C_PetJournal", {
+            "GetBattlePetLink" => forever_battle_pet_link,
+            "GetNonBattlePetLinkByIndex" => companion_link_at_index,
+        })
     } else {
-        crate::c_api::register_namespace(
-            s,
-            "C_PetJournal",
-            &[("GetBattlePetLink", retail_battle_pet_link)],
-        )
+        c_ns!(s, "C_PetJournal", { "GetBattlePetLink" => retail_battle_pet_link })
     }
 }

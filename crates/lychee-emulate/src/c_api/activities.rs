@@ -41,18 +41,18 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     achievement::install(state)?;
     battle_pets::install(state)?;
     use lychee_lua_vm::LuaApiMut;
-    state.register_function("IsWatchingHonorAsXP", |s| {
-        let v = sim(s)?.gameplay.watching_honor;
-        v.into_stack(s)
-    })?;
-    state.register_function("CanHearthAndResurrectFromArea", |s| {
-        let v = sim(s)?.gameplay.hearth_and_resurrect;
-        v.into_stack(s)
-    })?;
-    state.register_function("IsInActiveWorldPVP", |s| {
-        let v = sim(s)?.gameplay.active_world_pvp;
-        v.into_stack(s)
-    })?;
+    state.register_function(
+        "IsWatchingHonorAsXP",
+        sim_get!(|h| h.gameplay.watching_honor),
+    )?;
+    state.register_function(
+        "CanHearthAndResurrectFromArea",
+        sim_get!(|h| h.gameplay.hearth_and_resurrect),
+    )?;
+    state.register_function(
+        "IsInActiveWorldPVP",
+        sim_get!(|h| h.gameplay.active_world_pvp),
+    )?;
     state.register_function("GetSpellConfirmationPromptsInfo", |s| {
         let rows = sim(s)?
             .gameplay
@@ -70,81 +70,48 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         );
         v.into_stack(s)
     })?;
-    state.register_function("GetWebTicket", |s| {
-        let v = sim(s)?.gameplay.web_ticket.clone();
-        v.into_stack(s)
-    })?;
-    state.register_function("GetBackgroundLoadingStatus", |s| {
-        let v = sim(s)?.gameplay.background_loading;
-        v.into_stack(s)
-    })?;
-    state.register_function("GetCorruption", |s| {
-        let v = sim(s)?.gameplay.corruption;
-        v.into_stack(s)
-    })?;
-    state.register_function("IsTutorialFlagged", |s| {
-        let id = <u32 as crate::bridge::FromStack>::from_stack(s, 1)?;
-        let v = sim(s)?.gameplay.tutorial_flags.contains(&id);
-        v.into_stack(s)
-    })?;
-    state.register_function("IsXPUserDisabled", |s| {
-        let v = sim(s)?.gameplay.xp_disabled;
-        v.into_stack(s)
-    })?;
+    state.register_function("GetWebTicket", sim_get!(|h| h.gameplay.web_ticket.clone()))?;
+    state.register_function(
+        "GetBackgroundLoadingStatus",
+        sim_get!(|h| h.gameplay.background_loading),
+    )?;
+    state.register_function("GetCorruption", sim_get!(|h| h.gameplay.corruption))?;
+    state.register_function(
+        "IsTutorialFlagged",
+        sim_get!(|h, id: u32| h.gameplay.tutorial_flags.contains(&id)),
+    )?;
+    state.register_function("IsXPUserDisabled", sim_get!(|h| h.gameplay.xp_disabled))?;
     state.register_function("RequestGuildPartyState", |s| {
         sim_mut(s)?.gameplay.guild_party_requested = true;
         crate::lua_api::frame::event(s, "GUILD_PARTY_STATE_UPDATED", &[])?;
         Ok(0)
     })?;
-    super::register_namespace(
-        state,
-        "C_SummonInfo",
-        &[("GetSummonConfirmTimeLeft", |s| {
-            let h = sim(s)?;
-            let t = h
-                .gameplay
+    c_ns!(state, "C_SummonInfo", {
+        "GetSummonConfirmTimeLeft" => sim_get!(|h| {
+            h.gameplay
                 .summon_deadline
-                .map_or(0., |d| (d - h.clock.seconds()).max(0.));
-            drop(h);
-            t.into_stack(s)
-        })],
-    )?;
-    super::register_namespace(
-        state,
-        "C_ChallengeMode",
-        &[
-            ("GetActiveChallengeMapID", |s| {
-                let host = sim(s)?;
-                let id = host
-                    .gameplay
-                    .active_challenge_map
-                    .filter(|_| host.challenge_active);
-                drop(host);
-                id.into_stack(s)
-            }),
-            ("GetLeaverPenaltyWarningTimeLeft", |s| {
-                let h = sim(s)?;
-                let t = h
-                    .gameplay
-                    .challenge_penalty_deadline
-                    .map_or(0., |d| (d - h.clock.seconds()).max(0.));
-                drop(h);
-                t.into_stack(s)
-            }),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_PlayerChoice",
-        &[("IsWaitingForPlayerChoiceResponse", |s| {
-            let v = sim(s)?.gameplay.waiting_player_choice;
-            v.into_stack(s)
-        })],
-    )?;
-    state.register_function("ResurrectGetOfferer", |s| {
-        let v = sim(s)?.gameplay.resurrect_offerer.clone();
-        v.into_stack(s)
+                .map_or(0., |d| (d - h.clock.seconds()).max(0.))
+        }),
     })?;
+    c_ns!(state, "C_ChallengeMode", {
+        "GetActiveChallengeMapID" => sim_get!(|host| {
+            host.gameplay
+                .active_challenge_map
+                .filter(|_| host.challenge_active)
+        }),
+        "GetLeaverPenaltyWarningTimeLeft" => sim_get!(|h| {
+            h.gameplay
+                .challenge_penalty_deadline
+                .map_or(0., |d| (d - h.clock.seconds()).max(0.))
+        }),
+    })?;
+    c_ns!(state, "C_PlayerChoice", {
+        "IsWaitingForPlayerChoiceResponse" => sim_get!(|h| h.gameplay.waiting_player_choice),
+    })?;
+    state.register_function(
+        "ResurrectGetOfferer",
+        sim_get!(|h| h.gameplay.resurrect_offerer.clone()),
+    )?;
     state.register_function("GetActiveLootRollIDs", |s| {
         let h = sim(s)?;
         let ids = h
@@ -157,62 +124,44 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         drop(h);
         json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
     })?;
-    state.register_function("GetLootRollTimeLeft", |s| {
-        let id = <u32 as crate::bridge::FromStack>::from_stack(s, 1)?;
-        let h = sim(s)?;
-        let rem = h
-            .gameplay
-            .loot_rolls
-            .get(&id)
-            .map_or(0., |d| (d - h.clock.seconds()).max(0.) * 1000.);
-        drop(h);
-        rem.into_stack(s)
+    state.register_function(
+        "GetLootRollTimeLeft",
+        sim_get!(
+            |h, id: u32| h
+                .gameplay
+                .loot_rolls
+                .get(&id)
+                .map_or(0., |d| (d - h.clock.seconds()).max(0.) * 1000.)
+        ),
+    )?;
+    c_ns!(state, "C_PlayerInfo", {
+        "GetDisplayID" => sim_get!(|h| {
+            h.gameplay
+                .player_display_id
+                .unwrap_or(h.gameplay.native_display_id)
+        }),
+        "GetAlternateFormInfo" => |s| {
+            let form = sim(s)?.gameplay.alternate_form;
+            (form.is_some(), form.unwrap_or_default()).into_stack(s)
+        },
+        "GetNativeDisplayID" => sim_get!(|h| h.gameplay.native_display_id),
     })?;
-    super::register_namespace(
-        state,
-        "C_PlayerInfo",
-        &[
-            ("GetDisplayID", |s| {
-                let h = sim(s)?;
-                let v = h
-                    .gameplay
-                    .player_display_id
-                    .unwrap_or(h.gameplay.native_display_id);
-                drop(h);
-                v.into_stack(s)
-            }),
-            ("GetAlternateFormInfo", |s| {
-                let form = sim(s)?.gameplay.alternate_form;
-                (form.is_some(), form.unwrap_or_default()).into_stack(s)
-            }),
-            ("GetNativeDisplayID", |s| {
-                let v = sim(s)?.gameplay.native_display_id;
-                v.into_stack(s)
-            }),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_EncounterTimeline",
-        &[("GetEventHighlightTime", |s| {
-            let h = sim(s)?;
+    c_ns!(state, "C_EncounterTimeline", {
+        "GetEventHighlightTime" => sim_get!(|h| {
             let ms = h
-                .cvars
-                .get(
-                    &h.world,
-                    &*h.data_provider,
-                    "encounterTimelineHighlightDuration",
-                )
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(5000.);
-            drop(h);
-            (ms / 1000.).into_stack(s)
-        })],
-    )?;
-    super::register_namespace(
-        state,
-        "C_Spell",
-        &[("GetSchoolString", |s| {
+            .cvars
+            .get(
+                &h.world,
+                &*h.data_provider,
+                "encounterTimelineHighlightDuration",
+            )
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(5000.);
+            ms / 1000.
+        }),
+    })?;
+    c_ns!(state, "C_Spell", {
+        "GetSchoolString" => |s| {
             let mask = <u32 as crate::bridge::FromStack>::from_stack(s, 1)?;
             let h = sim(s)?;
             let v = h
@@ -238,24 +187,14 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 .unwrap_or_default();
             drop(h);
             v.into_stack(s)
-        })],
-    )?;
-    state.register_function("GetNetStats", |s| {
-        let n = sim(s)?.gameplay.net_stats;
-        n.into_stack(s)
+        },
     })?;
-    super::register_namespace(
-        state,
-        "C_UI",
-        &[("ShouldUIParentAvoidNotch", |s| {
-            let v = sim(s)?.gameplay.avoid_display_notch;
-            v.into_stack(s)
-        })],
+    state.register_function("GetNetStats", sim_get!(|h| h.gameplay.net_stats))?;
+    c_ns!(state, "C_UI", { "ShouldUIParentAvoidNotch" => sim_get!(|h| h.gameplay.avoid_display_notch) })?;
+    state.register_function(
+        "GetFileStreamingStatus",
+        sim_get!(|h| h.gameplay.streaming_status),
     )?;
-    state.register_function("GetFileStreamingStatus", |s| {
-        let n = sim(s)?.gameplay.streaming_status;
-        n.into_stack(s)
-    })?;
     state.register_function("GetActionBarToggles", |s| {
         let h = sim(s)?;
         let mask = h
@@ -269,216 +208,133 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         }
         Ok(7)
     })?;
-    super::register_namespace(
-        state,
-        "C_PlayerInfo",
-        &[("IsPlayerNPERestricted", |s| {
-            let v = sim(s)?.gameplay.npe_restricted;
-            v.into_stack(s)
-        })],
-    )?;
+    c_ns!(state, "C_PlayerInfo", { "IsPlayerNPERestricted" => sim_get!(|h| h.gameplay.npe_restricted) })?;
     if sim(state)?.profile.source_family.is_mainline_family() {
         state.register_function("GetNegativeCorruptionEffectInfo",|s|{let rows=sim(s)?.gameplay.corruption_effects.iter().map(|(name,desc,minimum)|serde_json::json!({"name":name,"description":desc,"minCorruption":minimum})).collect();json_to_lua_value(s,serde_json::Value::Array(rows)).into_stack(s)})?;
 
-        super::register_namespace(
-            state,
-            "C_CraftingOrders",
-            &[("GetPersonalOrdersInfo", |s| {
+        c_ns!(state, "C_CraftingOrders", {
+            "GetPersonalOrdersInfo" => |s| {
                 let orders=sim(s)?.gameplay.personal_orders.iter().map(|(p,(name,n))|serde_json::json!({"profession":p,"professionName":name,"numPersonalOrders":n})).collect();
                 json_to_lua_value(s, serde_json::Value::Array(orders)).into_stack(s)
-            })],
-        )?;
-        super::register_namespace(
-            state,
-            "C_PlayerMentorship",
-            &[("GetMentorshipStatus", |s| {
-                let v = sim(s)?.gameplay.mentorship_status;
-                v.into_stack(s)
-            })],
-        )?;
+            },
+        })?;
+        c_ns!(state, "C_PlayerMentorship", {
+            "GetMentorshipStatus" => sim_get!(|h| h.gameplay.mentorship_status),
+        })?;
     }
     {
-        super::register_namespace(
-            state,
-            "C_MountJournal",
-            &[("GetNumMountsNeedingFanfare", |s| {
-                let n = sim(s)?.gameplay.companions.pending_fanfare.len() as u32;
-                n.into_stack(s)
-            })],
-        )?;
+        c_ns!(state, "C_MountJournal", {
+            "GetNumMountsNeedingFanfare" => sim_get!(|h| {
+                h.gameplay.companions.pending_fanfare.len() as u32
+            }),
+        })?;
     }
-    super::register_namespace(
-        state,
-        "C_PvP",
-        &[
-            ("GetActiveMatchState", |s| {
-                let n = u32::from(sim(s)?.gameplay.arena.match_state);
-                n.into_stack(s)
-            }),
-            ("GetBattlefieldVehicles", |s| {
-                let id = <u32 as crate::bridge::FromStack>::from_stack(s, 1)?;
-                let r = sim(s)?
-                    .gameplay
-                    .group_finder
-                    .vehicles
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_default();
-                json_to_lua_value(s, serde_json::Value::Array(r)).into_stack(s)
-            }),
-            ("IsActiveBattlefield", |s| {
-                let v = sim(s)?
-                    .gameplay
-                    .group_finder
-                    .battlefields
-                    .values()
-                    .any(|b| b.status == "active");
-                v.into_stack(s)
-            }),
-            ("IsMatchConsideredArena", |s| {
-                let v = sim(s)?.gameplay.arena.considered_arena;
-                v.into_stack(s)
-            }),
-            ("IsMatchActive", |s| {
-                let v = matches!(sim(s)?.gameplay.arena.match_state, 1..=4);
-                v.into_stack(s)
-            }),
-            ("IsMatchComplete", |s| {
-                let v = sim(s)?.gameplay.arena.match_state == 5;
-                v.into_stack(s)
-            }),
-            ("RequestCrowdControlSpell", |s| {
-                let token = <String as crate::bridge::FromStack>::from_stack(s, 1)?;
-                let h = sim(s)?;
-                let spell = h
-                    .world
-                    .units
-                    .get(&token)
-                    .and_then(|u| h.gameplay.arena.crowd_control.get(&u.guid))
-                    .map(|r| r.0);
-                drop(h);
-                if let Some(spell) = spell {
-                    let token = crate::lua_api::methods::create_string(s, &token);
-                    crate::lua_api::frame::event(
-                        s,
-                        "ARENA_CROWD_CONTROL_SPELL_UPDATE",
-                        &[token, Val::Num(spell.into())],
-                    )?;
-                }
-                Ok(0)
-            }),
-            ("GetArenaCrowdControlInfo", |s| {
-                let unit = <String as crate::bridge::FromStack>::from_stack(s, 1)?;
-                let h = sim(s)?;
-                let Some(&(spell, start, duration)) = h
-                    .world
-                    .units
-                    .get(&unit)
-                    .and_then(|u| h.gameplay.arena.crowd_control.get(&u.guid))
-                else {
-                    return Ok(0);
-                };
-                let active = start + duration > h.clock.seconds();
-                drop(h);
-                (
-                    spell,
-                    if active { 1000. * start } else { 0. },
-                    if active { 1000. * duration } else { 0. },
-                )
-                    .into_stack(s)
-            }),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_Commentator",
-        &[
-            ("IsSpectating", |s| {
-                let v = sim(s)?.gameplay.spectator_mode != 0;
-                v.into_stack(s)
-            }),
-            ("GetMode", |s| {
-                let v = sim(s)?.gameplay.spectator_mode;
-                v.into_stack(s)
-            }),
-            ("GetPlayerOverrideName", |s| {
-                let name = <String as crate::bridge::FromStack>::from_stack(s, 1)?;
-                let v = sim(s)?.gameplay.spectator_names.get(&name).cloned();
-                v.into_stack(s)
-            }),
-        ],
-    )?;
+    c_ns!(state, "C_PvP", {
+        "GetActiveMatchState" => sim_get!(|h| u32::from(h.gameplay.arena.match_state)),
+        "GetBattlefieldVehicles" => |s| {
+            let id = <u32 as crate::bridge::FromStack>::from_stack(s, 1)?;
+            let r = sim(s)?
+                .gameplay
+                .group_finder
+                .vehicles
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
+            json_to_lua_value(s, serde_json::Value::Array(r)).into_stack(s)
+        },
+        "IsActiveBattlefield" => sim_get!(|h| {
+            h.gameplay
+                .group_finder
+                .battlefields
+                .values()
+                .any(|b| b.status == "active")
+        }),
+        "IsMatchConsideredArena" => sim_get!(|h| h.gameplay.arena.considered_arena),
+        "IsMatchActive" => sim_get!(|h| matches!(h.gameplay.arena.match_state, 1..=4)),
+        "IsMatchComplete" => sim_get!(|h| h.gameplay.arena.match_state == 5),
+        "RequestCrowdControlSpell" => |s| {
+            let token = <String as crate::bridge::FromStack>::from_stack(s, 1)?;
+            let h = sim(s)?;
+            let spell = h
+                .world
+                .units
+                .get(&token)
+                .and_then(|u| h.gameplay.arena.crowd_control.get(&u.guid))
+                .map(|r| r.0);
+            drop(h);
+            if let Some(spell) = spell {
+                let token = crate::lua_api::methods::create_string(s, &token);
+                crate::lua_api::frame::event(
+                    s,
+                    "ARENA_CROWD_CONTROL_SPELL_UPDATE",
+                    &[token, Val::Num(spell.into())],
+                )?;
+            }
+            Ok(0)
+        },
+        "GetArenaCrowdControlInfo" => |s| {
+            let unit = <String as crate::bridge::FromStack>::from_stack(s, 1)?;
+            let h = sim(s)?;
+            let &(spell, start, duration) = some_or_return!(h.world.units.get(&unit).and_then(|u| h.gameplay.arena.crowd_control.get(&u.guid)), Ok(0));
+            let active = start + duration > h.clock.seconds();
+            drop(h);
+            (
+                spell,
+                if active { 1000. * start } else { 0. },
+                if active { 1000. * duration } else { 0. },
+            )
+                .into_stack(s)
+        },
+    })?;
+    c_ns!(state, "C_Commentator", {
+        "IsSpectating" => sim_get!(|h| h.gameplay.spectator_mode != 0),
+        "GetMode" => sim_get!(|h| h.gameplay.spectator_mode),
+        "GetPlayerOverrideName" => sim_get!(|h, name: String| {
+            h.gameplay.spectator_names.get(&name).cloned()
+        }),
+    })?;
     if sim(state)?.profile.source_family == crate::SourceFamily::Forever {
         state.register_function("SetPreferredGamepadInteractTarget", |s| {
             let v = <Option<String> as crate::bridge::FromStack>::from_stack(s, 1)?;
             sim_mut(s)?.gameplay.gamepad_interact_target = v;
             Ok(0)
         })?;
-        super::register_namespace(
-            state,
-            "C_PetInfo",
-            &[("IsPetOrderMoveToPending", |s| {
-                let v = sim(s)?.gameplay.pet_move_pending;
-                v.into_stack(s)
-            })],
-        )?;
-        super::register_namespace(
-            state,
-            "C_GamepadUI",
-            &[
-                ("GetFirstGamepadActionStorageSlotIndex", |s| {
-                    let v = sim(s)?.gameplay.gamepad_player_slot.unwrap_or(4096);
-                    v.into_stack(s)
-                }),
-                (
-                    "GetFirstGamepadActionBarStorageSlotIndexForActiveStance",
-                    |s| {
-                        let h = sim(s)?;
-                        let g = &h.gameplay;
-                        let v = g
-                            .gamepad_stances
-                            .get(&g.action_bar.pages.bonus_bar_index)
-                            .copied()
-                            .filter(|_| g.action_bar.pages.has_bonus_action_bar);
-                        drop(h);
-                        v.into_stack(s)
-                    },
-                ),
-                ("IsValidGamepadActionStorageSlotIndex", |s| {
-                    let i = <u32 as crate::bridge::FromStack>::from_stack(s, 1)?;
-                    let first = sim(s)?.gameplay.gamepad_player_slot.unwrap_or(4096);
-                    i.checked_sub(first).is_some_and(|n| n < 84).into_stack(s)
-                }),
-                ("IsValidGamepadPossessBarStorageSlotIndex", |s| {
-                    let i = <u32 as crate::bridge::FromStack>::from_stack(s, 1)?;
-                    let first = sim(s)?.gameplay.gamepad_pet_slot.unwrap_or(1);
-                    i.checked_sub(first).is_some_and(|n| n < 8).into_stack(s)
-                }),
-                ("GetFirstGamepadPetActionStorageSlotIndex", |s| {
-                    let n = sim(s)?.gameplay.gamepad_pet_slot.unwrap_or(1);
-                    n.into_stack(s)
-                }),
-            ],
-        )?;
+        c_ns!(state, "C_PetInfo", {
+            "IsPetOrderMoveToPending" => sim_get!(|h| h.gameplay.pet_move_pending),
+        })?;
+        c_ns!(state, "C_GamepadUI", {
+            "GetFirstGamepadActionStorageSlotIndex" => sim_get!(|h| {
+                h.gameplay.gamepad_player_slot.unwrap_or(4096)
+            }),
+            "GetFirstGamepadActionBarStorageSlotIndexForActiveStance" => sim_get!(|h| {
+                let g = &h.gameplay;
+                g
+                .gamepad_stances
+                .get(&g.action_bar.pages.bonus_bar_index)
+                .copied()
+                .filter(|_| g.action_bar.pages.has_bonus_action_bar)
+            }),
+            "IsValidGamepadActionStorageSlotIndex" => |s| {
+                let i = <u32 as crate::bridge::FromStack>::from_stack(s, 1)?;
+                let first = sim(s)?.gameplay.gamepad_player_slot.unwrap_or(4096);
+                i.checked_sub(first).is_some_and(|n| n < 84).into_stack(s)
+            },
+            "IsValidGamepadPossessBarStorageSlotIndex" => |s| {
+                let i = <u32 as crate::bridge::FromStack>::from_stack(s, 1)?;
+                let first = sim(s)?.gameplay.gamepad_pet_slot.unwrap_or(1);
+                i.checked_sub(first).is_some_and(|n| n < 8).into_stack(s)
+            },
+            "GetFirstGamepadPetActionStorageSlotIndex" => sim_get!(|h| {
+                h.gameplay.gamepad_pet_slot.unwrap_or(1)
+            }),
+        })?;
     }
-    super::register_namespace(
-        state,
-        "C_Spell",
-        &[
-            ("GetTargetSpellID", |s| {
-                let id = sim(s)?.gameplay.target_spell_id;
-                id.into_stack(s)
-            }),
-            ("TargetSpellChecksItemCondition", |s| {
-                let v = sim(s)?.gameplay.targeting_item_condition;
-                v.into_stack(s)
-            }),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_PartyInfo",
-        &[("GetLootMethod", |s| {
+    c_ns!(state, "C_Spell", {
+        "GetTargetSpellID" => sim_get!(|h| h.gameplay.target_spell_id),
+        "TargetSpellChecksItemCondition" => sim_get!(|h| h.gameplay.targeting_item_condition),
+    })?;
+    c_ns!(state, "C_PartyInfo", {
+        "GetLootMethod" => |s| {
             let h = sim(s)?;
             let group = &h.gameplay.group;
             let method = group.loot_method.unwrap_or(match h.profile.source_family {
@@ -489,129 +345,69 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             let result = (method, group.party_loot_master, group.raid_loot_master);
             drop(h);
             result.into_stack(s)
-        })],
-    )?;
+        },
+    })?;
     if sim(state)?.profile.source_family.is_mainline_family() {
-        super::register_namespace(
-            state,
-            "C_MawBuffs",
-            &[("HasAnyMawBuffs", |s| {
-                let present = !sim(s)?.gameplay.maw_buffs.is_empty();
-                present.into_stack(s)
-            })],
-        )?;
-        super::register_namespace(
-            state,
-            "C_PlayerInfo",
-            &[
-                ("IsPlayerNPERestricted", |s| {
-                    let restricted = sim(s)?.gameplay.account.new_player_restricted;
-                    restricted.into_stack(s)
-                }),
-                ("IsTutorialsTabAvailable", |s| {
-                    let v = sim(s)?.gameplay.account.tutorials_tab;
-                    v.into_stack(s)
-                }),
-            ],
-        )?;
+        c_ns!(state, "C_MawBuffs", { "HasAnyMawBuffs" => sim_get!(|h| !h.gameplay.maw_buffs.is_empty()) })?;
+        c_ns!(state, "C_PlayerInfo", {
+            "IsPlayerNPERestricted" => sim_get!(|h| h.gameplay.account.new_player_restricted),
+            "IsTutorialsTabAvailable" => sim_get!(|h| h.gameplay.account.tutorials_tab),
+        })?;
     }
-    super::register_namespace(
-        state,
-        "C_PetBattles",
-        &[
-            ("GetNumPets", |s| {
-                let owner = <u32 as crate::bridge::FromStack>::from_stack(s, 1)?;
-                let n = sim(s)?
-                    .gameplay
-                    .battle_pet_counts
-                    .get(&owner)
-                    .copied()
-                    .unwrap_or_default();
-                n.into_stack(s)
-            }),
-            ("CanPetSwapIn", |s| {
-                let slot = <u32 as crate::bridge::FromStack>::from_stack(s, 1)?;
-                let v = sim(s)?.gameplay.battle_pet_swap_slots.contains(&slot);
-                v.into_stack(s)
-            }),
-            ("CanActivePetSwapOut", |s| {
-                let v = sim(s)?.gameplay.battle_pet_can_swap_out;
-                v.into_stack(s)
-            }),
-            ("IsTrapAvailable", |s| {
-                let v = sim(s)?.gameplay.battle_pet_trap;
-                (v.0, v.1).into_stack(s)
-            }),
-            ("IsSkipAvailable", |s| {
-                let v = sim(s)?.gameplay.pet_battle_can_skip;
-                v.into_stack(s)
-            }),
-            ("GetBattleState", |s| {
-                let n = sim(s)?.gameplay.pet_battle_state;
-                n.into_stack(s)
-            }),
-            ("GetSelectedAction", |s| {
-                let action = sim(s)?.gameplay.pet_battle_action;
-                (action.map(|a| a.0), action.and_then(|a| a.1)).into_stack(s)
-            }),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_ExternalEventURL",
-        &[
-            ("CanShow", |s| {
-                let v = sim(s)?.gameplay.external_event.can_show;
-                v.into_stack(s)
-            }),
-            ("HasURL", |s| {
-                let sim = sim(s)?;
-                let p = &sim.gameplay.external_event;
-                let present = if sim.profile.source_family == crate::SourceFamily::Mainline {
-                    p.url.as_ref().is_some_and(|u| !u.is_empty())
-                } else {
-                    p.url.is_some()
-                };
-                drop(sim);
-                present.into_stack(s)
-            }),
-            ("IsNew", |s| {
-                let sim = sim(s)?;
-                let event = &sim.gameplay.external_event;
-                let v = if sim.profile.source_family == crate::SourceFamily::Mainline {
-                    event.url.as_deref().unwrap_or_default()
-                        != event.last_launched.as_deref().unwrap_or_default()
-                } else {
-                    event.is_new
-                };
-                drop(sim);
-                v.into_stack(s)
-            }),
-            ("LaunchURL", launch_event_url),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_TradeSkillUI",
-        &[("GetProfessionSkillLineID", profession_skill_line)],
-    )?;
-    super::register_namespace(
-        state,
-        "C_PvP",
-        &[
-            ("GetZonePVPInfo", zone_pvp),
-            ("IsInBrawl", |s| {
-                let brawl = sim(s)?.gameplay.instance.as_ref().is_some_and(|i| i.brawl);
-                brawl.into_stack(s)
-            }),
-        ],
-    )?;
+    c_ns!(state, "C_PetBattles", {
+        "GetNumPets" => sim_get!(|h, owner: u32| {
+            h.gameplay
+                .battle_pet_counts
+                .get(&owner)
+                .copied()
+                .unwrap_or_default()
+        }),
+        "CanPetSwapIn" => sim_get!(|h, slot: u32| h.gameplay.battle_pet_swap_slots.contains(&slot)),
+        "CanActivePetSwapOut" => sim_get!(|h| h.gameplay.battle_pet_can_swap_out),
+        "IsTrapAvailable" => |s| {
+            let v = sim(s)?.gameplay.battle_pet_trap;
+            (v.0, v.1).into_stack(s)
+        },
+        "IsSkipAvailable" => sim_get!(|h| h.gameplay.pet_battle_can_skip),
+        "GetBattleState" => sim_get!(|h| h.gameplay.pet_battle_state),
+        "GetSelectedAction" => |s| {
+            let action = sim(s)?.gameplay.pet_battle_action;
+            (action.map(|a| a.0), action.and_then(|a| a.1)).into_stack(s)
+        },
+    })?;
+    c_ns!(state, "C_ExternalEventURL", {
+        "CanShow" => sim_get!(|h| h.gameplay.external_event.can_show),
+        "HasURL" => sim_get!(|sim| {
+            let p = &sim.gameplay.external_event;
+            if sim.profile.source_family == crate::SourceFamily::Mainline {
+                p.url.as_ref().is_some_and(|u| !u.is_empty())
+            } else {
+                p.url.is_some()
+            }
+        }),
+        "IsNew" => |s| {
+            let sim = sim(s)?;
+            let event = &sim.gameplay.external_event;
+            let v = if sim.profile.source_family == crate::SourceFamily::Mainline {
+                event.url.as_deref().unwrap_or_default()
+                    != event.last_launched.as_deref().unwrap_or_default()
+            } else {
+                event.is_new
+            };
+            drop(sim);
+            v.into_stack(s)
+        },
+        "LaunchURL" => launch_event_url,
+    })?;
+    c_ns!(state, "C_TradeSkillUI", { "GetProfessionSkillLineID" => profession_skill_line })?;
+    c_ns!(state, "C_PvP", {
+        "GetZonePVPInfo" => zone_pvp,
+        "IsInBrawl" => sim_get!(|h| h.gameplay.instance.as_ref().is_some_and(|i| i.brawl)),
+    })?;
     let family = sim(state)?.profile.source_family;
     if family.is_mainline_family() {
-        super::register_namespace(
-            state,
-            "C_PvP",
-            &[("GetHonorRewardInfo", |s| {
+        c_ns!(state, "C_PvP", {
+            "GetHonorRewardInfo" => |s| {
                 use crate::bridge::FromStack;
                 let level = u32::from_stack(s, 1)?;
                 let reward = sim(s)?
@@ -624,153 +420,99 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 reward
                     .map_or(Val::Nil, |r| json_to_lua_value(s, serde_json::json!(r)))
                     .into_stack(s)
-            })],
-        )?;
+            },
+        })?;
     }
     if !family.is_mainline_family() {
-        super::register_namespace(
-            state,
-            "C_LootHistory",
-            &[
-                ("GetNumItems", |s| {
-                    let count = sim(s)?.gameplay.loot_history.len();
-                    (count as f64).into_stack(s)
-                }),
-                ("GetItem", loot_roll),
-                ("GetPlayerInfo", loot_player),
-            ],
-        )?;
+        c_ns!(state, "C_LootHistory", {
+            "GetNumItems" => |s| {
+                let count = sim(s)?.gameplay.loot_history.len();
+                (count as f64).into_stack(s)
+            },
+            "GetItem" => loot_roll,
+            "GetPlayerInfo" => loot_player,
+        })?;
     }
     if family.is_mainline_family() {
-        crate::c_api::register_namespace(
-            state,
-            "C_PlayerInfo",
-            &[("ShouldDisplaySurname", |s| {
-                let show = sim(s)?.gameplay.display_surname;
-                show.into_stack(s)
-            })],
-        )?;
+        c_ns!(state, "C_PlayerInfo", {
+            "ShouldDisplaySurname" => sim_get!(|h| h.gameplay.display_surname),
+        })?;
 
-        super::register_namespace(
-            state,
-            "C_EventScheduler",
-            &[
-                ("CanShowEvents", |s| {
-                    let h = sim(s)?;
-                    let v = !h.gameplay.event_display_suppressed
-                        && h.gameplay
-                            .event_schedule
-                            .as_ref()
-                            .is_some_and(|v| !v.ongoing.is_empty() || !v.scheduled.is_empty());
-                    drop(h);
-                    v.into_stack(s)
-                }),
-                ("HasSavedReminders", |s| {
-                    let v = !sim(s)?.gameplay.event_reminders.is_empty();
-                    v.into_stack(s)
-                }),
-                ("SetReminder", |s| {
-                    let key = <String as crate::bridge::FromStack>::from_stack(s, 1)?;
-                    sim_mut(s)?.gameplay.event_reminders.insert(key);
-                    Ok(0)
-                }),
-                ("ClearReminder", |s| {
-                    let key = <String as crate::bridge::FromStack>::from_stack(s, 1)?;
-                    sim_mut(s)?.gameplay.event_reminders.remove(&key);
-                    Ok(0)
-                }),
-                ("GetEventUiMapID", |s| {
-                    let id = <i32 as crate::bridge::FromStack>::from_stack(s, 1)?;
-                    let v = sim(s)?
-                        .gameplay
-                        .area_pois
-                        .get(&id)
-                        .and_then(|p| p.ui_map_id);
-                    v.into_stack(s)
-                }),
-                ("GetEventZoneName", |s| {
-                    let id = <i32 as crate::bridge::FromStack>::from_stack(s, 1)?;
-                    let v = sim(s)?.gameplay.area_pois.get(&id).map(|p| p.name.clone());
-                    v.into_stack(s)
-                }),
-                ("GetActiveContinentName", |s| {
-                    let v = sim(s)?.gameplay.event_continent.clone();
-                    v.into_stack(s)
-                }),
-                ("RequestEvents", request_events),
-                ("HasData", has_data),
-                ("GetOngoingEvents", get_ongoing_events),
-                ("GetScheduledEvents", get_scheduled_events),
-            ],
-        )?;
-        super::register_namespace(
-            state,
-            "C_Garrison",
-            &[
-                ("IsOnGarrisonMap", is_on_garrison_map),
-                ("GetLandingPageGarrisonType", |s| {
-                    let selected = sim(s)?.gameplay.garrison_landing_page.selected.unwrap_or(0);
-                    selected.into_stack(s)
-                }),
-                (
-                    "IsLandingPageMinimapButtonVisible",
-                    landing_page_minimap_visible,
-                ),
-            ],
-        )?;
-    }
-    super::register_namespace(
-        state,
-        "C_LFGList",
-        &[
-            ("GetPremadeGroupFinderStyle", get_premade_group_finder_style),
-            ("GetAvailableRoles", |s| {
-                crate::lua_api::globals::character::available_roles(s, "player")
+        c_ns!(state, "C_EventScheduler", {
+            "CanShowEvents" => sim_get!(|h| !h.gameplay.event_display_suppressed
+            && h.gameplay
+                .event_schedule
+                .as_ref()
+                .is_some_and(|v| !v.ongoing.is_empty() || !v.scheduled.is_empty())),
+            "HasSavedReminders" => sim_get!(|h| !h.gameplay.event_reminders.is_empty()),
+            "SetReminder" => sim_set!(|h, key: String| h.gameplay.event_reminders.insert(key)),
+            "ClearReminder" => sim_set!(|h, key: String| h.gameplay.event_reminders.remove(&key)),
+            "GetEventUiMapID" => sim_get!(|h, id: i32| {
+                h.gameplay.area_pois.get(&id).and_then(|p| p.ui_map_id)
             }),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_LFGInfo",
-        &[("IsInLFGFollowerDungeon", is_in_lfg_follower_dungeon)],
-    )?;
-    super::register_namespace(state, "C_PetBattles", &[("IsInBattle", is_in_battle)])?;
+            "GetEventZoneName" => sim_get!(|h, id: i32| {
+                h.gameplay.area_pois.get(&id).map(|p| p.name.clone())
+            }),
+            "GetActiveContinentName" => sim_get!(|h| h.gameplay.event_continent.clone()),
+            "RequestEvents" => request_events,
+            "HasData" => sim_get!(|s| s.gameplay.event_schedule.is_some()),
+            "GetOngoingEvents" => get_ongoing_events,
+            "GetScheduledEvents" => get_scheduled_events,
+        })?;
+        c_ns!(state, "C_Garrison", {
+            "IsOnGarrisonMap" => sim_get!(|s| {
+                s.unit_maps
+                    .get("player")
+                    .is_some_and(|id| s.gameplay.garrison_maps.contains(id))
+            }),
+            "GetLandingPageGarrisonType" => sim_get!(|h| {
+                h.gameplay.garrison_landing_page.selected.unwrap_or(0)
+            }),
+            "IsLandingPageMinimapButtonVisible" => landing_page_minimap_visible,
+        })?;
+    }
+    c_ns!(state, "C_LFGList", {
+        "GetPremadeGroupFinderStyle" => sim_get!(|s| {
+            let style = s
+            .gameplay
+            .premade_group_finder_style
+            .unwrap_or(match s.profile.source_family {
+                crate::SourceFamily::Mainline | crate::SourceFamily::Mists => 1,
+                _ => 2,
+            });
+            Val::Num(style.into())
+        }),
+        "GetAvailableRoles" => |s| {
+            crate::lua_api::globals::character::available_roles(s, "player")
+        },
+    })?;
+    c_ns!(state, "C_LFGInfo", {
+        "IsInLFGFollowerDungeon" => sim_get!(|s| s.gameplay.instance_difficulty == Some(208)),
+    })?;
+    c_ns!(state, "C_PetBattles", { "IsInBattle" => sim_get!(|s| s.pet_battle) })?;
     if family.is_mainline_family() || family == crate::SourceFamily::Mists {
-        super::register_namespace(
-            state,
-            "C_MythicPlus",
-            &[
-                ("GetOwnedKeystoneLevel", get_owned_keystone_level),
-                (
-                    "GetOwnedKeystoneChallengeMapID",
-                    get_owned_keystone_challenge_map_id,
-                ),
-            ],
-        )?;
-        super::register_namespace(
-            state,
-            "C_PetBattles",
-            &[
-                ("GetAllEffectNames", effect_names),
-                ("GetAllStates", pet_states),
-                ("IsPlayerNPC", |s| {
-                    let npc = sim(s)?.gameplay.pet_battle_opponent_is_npc;
-                    npc.into_stack(s)
-                }),
-                ("ShouldShowPetSelect", |s| {
-                    let state = sim(s)?;
-                    let show = state.gameplay.pet_battle_selection_phase
-                        && state.gameplay.pet_battle_local_should_select;
-                    drop(state);
-                    show.into_stack(s)
-                }),
-            ],
-        )?;
-        super::register_namespace(
-            state,
-            "C_ChallengeMode",
-            &[("IsChallengeModeActive", is_challenge_mode_active)],
-        )?;
+        c_ns!(state, "C_MythicPlus", {
+            "GetOwnedKeystoneLevel" => sim_get!(|s| {
+                s.gameplay
+                    .keystone
+                    .map_or(Val::Nil, |v| Val::Num(v.1.into()))
+            }),
+            "GetOwnedKeystoneChallengeMapID" => sim_get!(|s| {
+                s.gameplay
+                    .keystone
+                    .map_or(Val::Nil, |v| Val::Num(v.0.into()))
+            }),
+        })?;
+        c_ns!(state, "C_PetBattles", {
+            "GetAllEffectNames" => effect_names,
+            "GetAllStates" => pet_states,
+            "IsPlayerNPC" => sim_get!(|h| h.gameplay.pet_battle_opponent_is_npc),
+            "ShouldShowPetSelect" => sim_get!(|state| {
+                state.gameplay.pet_battle_selection_phase
+                    && state.gameplay.pet_battle_local_should_select
+            }),
+        })?;
+        c_ns!(state, "C_ChallengeMode", { "IsChallengeModeActive" => sim_get!(|s| s.challenge_active) })?;
     }
     Ok(())
 }
@@ -784,13 +526,6 @@ fn request_events(state: &mut LuaState) -> LuaResult<u32> {
         crate::lua_api::frame::event(state, "EVENT_SCHEDULER_UPDATE", &[])?;
     }
     Ok(0)
-}
-
-fn has_data(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let result = Val::Bool(s.gameplay.event_schedule.is_some());
-    drop(s);
-    result.into_stack(state)
 }
 
 fn get_ongoing_events(state: &mut LuaState) -> LuaResult<u32> {
@@ -815,72 +550,6 @@ fn get_scheduled_events(state: &mut LuaState) -> LuaResult<u32> {
         .unwrap_or_default();
     drop(s);
     json_to_lua_value(state, serde_json::Value::Array(rows)).into_stack(state)
-}
-
-fn is_on_garrison_map(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let result = Val::Bool(
-        s.unit_maps
-            .get("player")
-            .is_some_and(|id| s.gameplay.garrison_maps.contains(id)),
-    );
-    drop(s);
-    result.into_stack(state)
-}
-
-fn get_premade_group_finder_style(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let style = s
-        .gameplay
-        .premade_group_finder_style
-        .unwrap_or(match s.profile.source_family {
-            crate::SourceFamily::Mainline | crate::SourceFamily::Mists => 1,
-            _ => 2,
-        });
-    let result = Val::Num(style.into());
-    drop(s);
-    result.into_stack(state)
-}
-
-fn is_in_lfg_follower_dungeon(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let result = Val::Bool(s.gameplay.instance_difficulty == Some(208));
-    drop(s);
-    result.into_stack(state)
-}
-
-fn get_owned_keystone_level(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let result = s
-        .gameplay
-        .keystone
-        .map_or(Val::Nil, |v| Val::Num(v.1.into()));
-    drop(s);
-    result.into_stack(state)
-}
-
-fn get_owned_keystone_challenge_map_id(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let result = s
-        .gameplay
-        .keystone
-        .map_or(Val::Nil, |v| Val::Num(v.0.into()));
-    drop(s);
-    result.into_stack(state)
-}
-
-fn is_in_battle(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let result = Val::Bool(s.pet_battle);
-    drop(s);
-    result.into_stack(state)
-}
-
-fn is_challenge_mode_active(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let result = Val::Bool(s.challenge_active);
-    drop(s);
-    result.into_stack(state)
 }
 
 fn profession_skill_line(state: &mut LuaState) -> LuaResult<u32> {

@@ -10,33 +10,23 @@ pub(super) fn register(
     state: &mut LuaState,
     namespace: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
 ) -> LuaResult<()> {
-    table_set_rust_fn_static(state, namespace, "EventSetAutoApprove", set_auto_approve)?;
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "EventClearAutoApprove",
-        clear_auto_approve,
-    )?;
-    table_set_rust_fn_static(state, namespace, "EventSetLocked", set_locked)?;
-    table_set_rust_fn_static(state, namespace, "EventClearLocked", clear_locked)
+    table_set_rust_fn_static(state, namespace, "EventSetAutoApprove", |state| {
+        change_flag(state, Flag::AutoApprove, true)
+    })?;
+    table_set_rust_fn_static(state, namespace, "EventClearAutoApprove", |state| {
+        change_flag(state, Flag::AutoApprove, false)
+    })?;
+    table_set_rust_fn_static(state, namespace, "EventSetLocked", |state| {
+        change_flag(state, Flag::Locked, true)
+    })?;
+    table_set_rust_fn_static(state, namespace, "EventClearLocked", |state| {
+        change_flag(state, Flag::Locked, false)
+    })
 }
 
 enum Flag {
     AutoApprove,
     Locked,
-}
-
-fn set_auto_approve(state: &mut LuaState) -> LuaResult<u32> {
-    change_flag(state, Flag::AutoApprove, true)
-}
-fn clear_auto_approve(state: &mut LuaState) -> LuaResult<u32> {
-    change_flag(state, Flag::AutoApprove, false)
-}
-fn set_locked(state: &mut LuaState) -> LuaResult<u32> {
-    change_flag(state, Flag::Locked, true)
-}
-fn clear_locked(state: &mut LuaState) -> LuaResult<u32> {
-    change_flag(state, Flag::Locked, false)
 }
 
 fn change_flag(state: &mut LuaState, flag: Flag, value: bool) -> LuaResult<u32> {

@@ -2,7 +2,7 @@
 //! Weapon enchant snapshots shared by C_Item and the legacy temporary-enchant query.
 
 use crate::bridge::{FromStack, stack_val};
-use crate::lua_api::methods::{create_string, create_table, table_set, table_set_num};
+use crate::lua_api::methods::{create_string, table_set};
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::LuaApiMut;
 use lychee_lua_vm::vm::state::LuaState;
@@ -24,12 +24,8 @@ pub struct WeaponEnchant {
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     state.register_function("GetWeaponEnchantInfo", legacy_info)?;
     if sim(state)?.profile.source_family.is_mainline_family() {
-        super::register_namespace(state, "C_Item", &[("GetWeaponEnchantInfo", weapon_info)])?;
-        super::register_namespace(
-            state,
-            "C_Spell",
-            &[("CancelItemTempEnchantment", cancel_enchant)],
-        )?;
+        c_ns!(state, "C_Item", { "GetWeaponEnchantInfo" => weapon_info })?;
+        c_ns!(state, "C_Spell", { "CancelItemTempEnchantment" => cancel_enchant })?;
     }
     Ok(())
 }
@@ -49,16 +45,10 @@ fn cancel_enchant(state: &mut LuaState) -> LuaResult<u32> {
 fn weapon_info(state: &mut LuaState) -> LuaResult<u32> {
     let slot = validate_weapon_slot(stack_val(state, 1))?;
     let enchants = sim(state)?.gameplay.weapon_enchants[slot].clone();
-    let result = create_table(state);
-    let Val::Table(array) = result else {
-        unreachable!()
-    };
-    for (index, enchant) in enchants.iter().enumerate() {
-        let entry = serialize_enchant(state, enchant);
-        table_set_num(state, array, (index + 1) as f64, entry);
-    }
-    state.push(result);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, enchant in enchants.iter() => serialize_enchant(state, enchant)),
+    )
 }
 
 fn validate_weapon_slot(value: Val) -> LuaResult<usize> {
@@ -73,8 +63,9 @@ fn validate_weapon_slot(value: Val) -> LuaResult<usize> {
 }
 
 fn serialize_enchant(state: &mut LuaState, enchant: &WeaponEnchant) -> Val {
-    let entry = create_table(state);
-    table_set(state, entry, "hasEnchant", Val::Bool(true));
+    let entry = lua_obj!(state, {
+        "hasEnchant" => Val::Bool(true),
+    });
     for (key, value) in [
         ("enchantType", enchant.enchant_type as f64),
         ("timeLeft", enchant.time_left),

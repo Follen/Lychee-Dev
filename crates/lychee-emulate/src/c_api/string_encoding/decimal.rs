@@ -7,11 +7,7 @@ use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 
 pub(crate) fn register_escape_decimal_non_printables(state: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        state,
-        "C_StringUtil",
-        &[("EscapeDecimalNonPrintables", escape_decimal_non_printables)],
-    )
+    c_ns!(state, "C_StringUtil", { "EscapeDecimalNonPrintables" => escape_decimal_non_printables })
 }
 
 fn escape_decimal_non_printables(state: &mut LuaState) -> LuaResult<u32> {
@@ -19,20 +15,17 @@ fn escape_decimal_non_printables(state: &mut LuaState) -> LuaResult<u32> {
         state.push(Val::Nil);
         return Ok(1);
     };
-    let Some(input) = state
-        .gc
-        .string_arena
-        .get(input_ref)
-        .map(|input| input.data().to_vec())
-    else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let input = some_or_return!(
+        state
+            .gc
+            .string_arena
+            .get(input_ref)
+            .map(|input| input.data().to_vec()),
+        lua_values!(state, Val::Nil)
+    );
 
     let escaped = escape_bytes(&input);
-    let escaped_value = create_string_bytes(state, &escaped);
-    state.push(escaped_value);
-    Ok(1)
+    lua_values!(state, create_string_bytes(state, &escaped))
 }
 
 fn escape_bytes(input: &[u8]) -> Vec<u8> {

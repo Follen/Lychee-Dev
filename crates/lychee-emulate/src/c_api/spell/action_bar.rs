@@ -96,106 +96,92 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         s.register_function(name, method)?;
     }
     {
-        crate::c_api::register_namespace(
-            s,
-            "C_ActionBar",
-            &[
-                ("HasAction", has),
-                ("GetActionTexture", texture),
-                ("IsCurrentAction", current),
-                ("IsUsableAction", usable),
-                ("EnableActionRangeCheck", |s| {
-                    let slot = slot(s)?;
-                    if slot == 0 {
-                        return Ok(0);
-                    }
-                    let enabled = bool::from_stack(s, 2)?;
-                    let mut state = crate::lua_api::sim_mut(s)?;
-                    let checks = &mut state.gameplay.action_bar.range_checks;
-                    if enabled {
-                        checks.insert(slot);
-                    } else {
-                        checks.remove(&slot);
-                    }
-                    Ok(0)
-                }),
-                ("RegisterActionUIButton", register_button),
-                ("UnregisterActionUIButton", unregister_button),
-                ("UsesActionText", |s| {
-                    let yes = sim(s)?
-                        .gameplay
-                        .action_bar
-                        .slots
-                        .get(&slot(s)?)
-                        .is_some_and(|a| a.text.is_some());
-                    yes.into_stack(s)
-                }),
-                ("GetActionText", |s| {
-                    let text = sim(s)?
-                        .gameplay
-                        .action_bar
-                        .slots
-                        .get(&slot(s)?)
-                        .and_then(|a| a.text.clone());
-                    text.into_stack(s)
-                }),
-                ("IsAssistedCombatAction", is_assisted),
-                ("HasAssistedCombatActionButtons", has_assisted),
-                ("IsItemAction", |s| {
-                    predicate(s, |a| matches!(a.action, Action::Item(_)))
-                }),
-                ("IsEquippedAction", equipped),
-                ("IsAutoRepeatAction", |s| predicate(s, |a| a.auto_repeat)),
-                ("IsPressHoldReleaseSpell", |s| {
-                    predicate(s, |a| a.press_hold)
-                }),
-                ("IsHelpfulAction", |s| predicate(s, |a| a.helpful)),
-                ("IsHarmfulAction", |s| predicate(s, |a| a.harmful)),
-                ("IsConsumableAction", |s| predicate(s, |a| a.consumable)),
-                ("IsStackableAction", |s| predicate(s, |a| a.stackable)),
-                ("IsAttackAction", |s| predicate(s, |a| a.attack)),
-                ("GetActionBarPage", page),
-                ("FindSpellActionButtons", spell_slots),
-            ],
-        )?;
+        c_ns!(s, "C_ActionBar", {
+            "HasAction" => has,
+            "GetActionTexture" => texture,
+            "IsCurrentAction" => current,
+            "IsUsableAction" => usable,
+            "EnableActionRangeCheck" => |s| {
+                let slot = slot(s)?;
+                if slot == 0 {
+                    return Ok(0);
+                }
+                let enabled = bool::from_stack(s, 2)?;
+                let mut state = crate::lua_api::sim_mut(s)?;
+                let checks = &mut state.gameplay.action_bar.range_checks;
+                if enabled {
+                    checks.insert(slot);
+                } else {
+                    checks.remove(&slot);
+                }
+                Ok(0)
+            },
+            "RegisterActionUIButton" => register_button,
+            "UnregisterActionUIButton" => unregister_button,
+            "UsesActionText" => lua_get!(|s| {
+                sim(s)?
+                    .gameplay
+                    .action_bar
+                    .slots
+                    .get(&slot(s)?)
+                    .is_some_and(|a| a.text.is_some())
+            }),
+            "GetActionText" => lua_get!(|s| {
+                sim(s)?
+                    .gameplay
+                    .action_bar
+                    .slots
+                    .get(&slot(s)?)
+                    .and_then(|a| a.text.clone())
+            }),
+            "IsAssistedCombatAction" => is_assisted,
+            "HasAssistedCombatActionButtons" => sim_get!(|state| {
+                let bar = &state.gameplay.action_bar;
+                bar
+                .slots
+                .values()
+                .any(|a| matches!(a.action,Action::Spell(id) if Some(id)==bar.assisted.spell))
+            }),
+            "IsItemAction" => |s| {
+                predicate(s, |a| matches!(a.action, Action::Item(_)))
+            },
+            "IsEquippedAction" => equipped,
+            "IsAutoRepeatAction" => |s| predicate(s, |a| a.auto_repeat),
+            "IsPressHoldReleaseSpell" => |s| {
+                predicate(s, |a| a.press_hold)
+            },
+            "IsHelpfulAction" => |s| predicate(s, |a| a.helpful),
+            "IsHarmfulAction" => |s| predicate(s, |a| a.harmful),
+            "IsConsumableAction" => |s| predicate(s, |a| a.consumable),
+            "IsStackableAction" => |s| predicate(s, |a| a.stackable),
+            "IsAttackAction" => |s| predicate(s, |a| a.attack),
+            "GetActionBarPage" => page,
+            "FindSpellActionButtons" => spell_slots,
+        })?;
     }
     if sim(s)?.profile.source_family.is_mainline_family() {
-        crate::c_api::register_namespace(
-            s,
-            "C_ActionBar",
-            &[
-                ("GetActionAutocast", autocast),
-                ("HasRangeRequirements", range_required),
-                ("IsActionInRange", in_range),
-            ],
-        )?;
-        crate::c_api::register_namespace(
-            s,
-            "C_AssistedCombat",
-            &[
-                ("GetActionSpell", |s| {
-                    let id = sim(s)?.gameplay.action_bar.assisted.spell;
-                    id.into_stack(s)
-                }),
-                ("GetNextCastSpell", |s| {
-                    let id = sim(s)?.gameplay.action_bar.assisted.next;
-                    id.into_stack(s)
-                }),
-                ("GetRotationSpells", |s| {
-                    let ids = sim(s)?.gameplay.action_bar.assisted.rotation.clone();
-                    json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
-                }),
-                ("IsAvailable", |s| {
-                    let reason = sim(s)?
-                        .gameplay
-                        .action_bar
-                        .assisted
-                        .unavailable_reason
-                        .clone();
-                    (reason.is_none(), reason).into_stack(s)
-                }),
-            ],
-        )?;
+        c_ns!(s, "C_ActionBar", {
+            "GetActionAutocast" => autocast,
+            "HasRangeRequirements" => range_required,
+            "IsActionInRange" => in_range,
+        })?;
+        c_ns!(s, "C_AssistedCombat", {
+            "GetActionSpell" => sim_get!(|h| h.gameplay.action_bar.assisted.spell),
+            "GetNextCastSpell" => sim_get!(|h| h.gameplay.action_bar.assisted.next),
+            "GetRotationSpells" => |s| {
+                let ids = sim(s)?.gameplay.action_bar.assisted.rotation.clone();
+                json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
+            },
+            "IsAvailable" => |s| {
+                let reason = sim(s)?
+                    .gameplay
+                    .action_bar
+                    .assisted
+                    .unavailable_reason
+                    .clone();
+                (reason.is_none(), reason).into_stack(s)
+            },
+        })?;
     }
     Ok(())
 }
@@ -392,16 +378,6 @@ fn is_assisted(s: &mut LuaState) -> LuaResult<u32> {
         .is_some_and(|a| matches!(a.action,Action::Spell(id) if Some(id)==bar.assisted.spell));
     drop(state);
     result.into_stack(s)
-}
-fn has_assisted(s: &mut LuaState) -> LuaResult<u32> {
-    let state = sim(s)?;
-    let bar = &state.gameplay.action_bar;
-    let found = bar
-        .slots
-        .values()
-        .any(|a| matches!(a.action,Action::Spell(id) if Some(id)==bar.assisted.spell));
-    drop(state);
-    found.into_stack(s)
 }
 fn equipped(s: &mut LuaState) -> LuaResult<u32> {
     let state = sim(s)?;

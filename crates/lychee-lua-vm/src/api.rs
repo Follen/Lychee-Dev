@@ -7,8 +7,7 @@ use std::any::Any;
 use crate::conversion::{FromLua, IntoLua};
 use crate::error::{LuaError, LuaResult, RuntimeError};
 use crate::handles::{AnyUserData, Function, Table};
-use crate::vm::closure::{Closure, LuaClosure, RustClosure, RustFn};
-use crate::vm::proto::ProtoRef;
+use crate::vm::closure::{Closure, RustClosure, RustFn};
 use crate::vm::state::LuaState;
 use crate::vm::value::Val;
 
@@ -43,9 +42,7 @@ pub trait LuaApiMut: LuaApi {
     /// Returns a mutable reference to the underlying `LuaState`.
     fn state_mut(&mut self) -> &mut LuaState;
 
-    // -----------------------------------------------------------------------
     // Globals
-    // -----------------------------------------------------------------------
 
     /// Gets a global variable, converting it to the requested Rust type.
     fn global<V: FromLua>(&mut self, name: &str) -> LuaResult<V>
@@ -88,21 +85,17 @@ pub trait LuaApiMut: LuaApi {
             Some(key),
             crate::table_security::TableAccess::IndexedAssignment,
         )?;
-        let table = state.gc.tables.get_mut(global).ok_or_else(|| {
-            LuaError::Runtime(RuntimeError {
-                message: "global table not found".into(),
-                level: 0,
-                traceback: vec![],
-            })
-        })?;
+        let table = state
+            .gc
+            .tables
+            .get_mut(global)
+            .ok_or_else(|| crate::runtime_error("global table not found"))?;
         table.raw_set(key, val, &state.gc.string_arena)?;
         state.gc.barrier_back(global);
         Ok(())
     }
 
-    // -----------------------------------------------------------------------
     // Table creation
-    // -----------------------------------------------------------------------
 
     /// Allocates a new empty table and returns a handle.
     fn create_table(&mut self) -> Table {
@@ -111,9 +104,7 @@ pub trait LuaApiMut: LuaApi {
         Table(r)
     }
 
-    // -----------------------------------------------------------------------
     // Userdata creation
-    // -----------------------------------------------------------------------
 
     /// Creates a new userdata containing `data` with no metatable.
     ///
@@ -174,9 +165,7 @@ pub trait LuaApiMut: LuaApi {
         Ok(Table(mt))
     }
 
-    // -----------------------------------------------------------------------
     // Function registration
-    // -----------------------------------------------------------------------
 
     /// Registers a Rust function as a global Lua function.
     fn register_function(&mut self, name: &str, func: RustFn) -> LuaResult<()> {
@@ -186,9 +175,7 @@ pub trait LuaApiMut: LuaApi {
         self.set_global_val(name, Val::Function(closure_ref))
     }
 
-    // -----------------------------------------------------------------------
     // GC control
-    // -----------------------------------------------------------------------
 
     /// Runs a full garbage collection cycle.
     fn gc_collect(&mut self) -> LuaResult<()> {
@@ -227,9 +214,7 @@ pub trait LuaApiMut: LuaApi {
         old
     }
 
-    // -----------------------------------------------------------------------
     // String creation
-    // -----------------------------------------------------------------------
 
     /// Interns a byte string via the GC string table, returning `Val::Str`.
     fn create_string(&mut self, s: &[u8]) -> Val {
@@ -249,9 +234,7 @@ pub trait LuaApiMut: LuaApi {
         Val::Str(str_ref)
     }
 
-    // -----------------------------------------------------------------------
     // Table operations
-    // -----------------------------------------------------------------------
 
     /// Raw set on a table handle via the public API.
     fn table_raw_set(&mut self, table: &Table, key: Val, value: Val) -> LuaResult<()> {
@@ -267,9 +250,7 @@ pub trait LuaApiMut: LuaApi {
         table.raw_set(state, key, Val::Function(closure_ref))
     }
 
-    // -----------------------------------------------------------------------
     // Function environment (Lua 5.1 setfenv / getfenv)
-    // -----------------------------------------------------------------------
 
     /// Sets the function environment of a Lua closure.
     ///
@@ -318,9 +299,7 @@ pub trait LuaApiMut: LuaApi {
         Ok(Table(env_ref))
     }
 
-    // -----------------------------------------------------------------------
     // Compilation and loading
-    // -----------------------------------------------------------------------
 
     // (Free-function variants for callers holding `&mut LuaState` directly are
     // provided below outside the trait.)
@@ -328,20 +307,7 @@ pub trait LuaApiMut: LuaApi {
     /// Compiles Lua source bytes (or loads a binary chunk) and returns a function handle.
     fn load_bytes(&mut self, source: &[u8], name: &str) -> LuaResult<Function> {
         let proto = crate::compile_or_undump(source, name)?;
-        let mut proto = ProtoRef::try_unwrap(proto).unwrap_or_else(|rc| (*rc).clone());
-        let state = self.state_mut();
-        crate::prepare_loaded_proto(state, &mut proto);
-        let proto = ProtoRef::new(proto);
-
-        let num_upvalues = proto.num_upvalues as usize;
-        let mut lua_cl = LuaClosure::new(proto, state.global);
-        for _ in 0..num_upvalues {
-            let uv = crate::vm::closure::Upvalue::new_closed(Val::Nil);
-            let uv_ref = state.gc.alloc_upvalue(uv);
-            lua_cl.upvalues.push(uv_ref);
-        }
-        let closure_ref = state.gc.alloc_closure(Closure::Lua(lua_cl));
-        Ok(Function(closure_ref))
+        Ok(Function(crate::loaded_function(self.state_mut(), proto)))
     }
 
     /// Compiles a Lua source string and returns a function handle.
@@ -350,9 +316,7 @@ pub trait LuaApiMut: LuaApi {
     }
 }
 
-// -----------------------------------------------------------------------
 // State-level helpers (for callers holding `&mut LuaState` directly)
-// -----------------------------------------------------------------------
 
 /// Sets the function environment of a Lua closure via raw state access.
 ///

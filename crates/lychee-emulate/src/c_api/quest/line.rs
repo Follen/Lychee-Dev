@@ -71,7 +71,15 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
         ("GetForceVisibleQuests", forced_quest_ids),
         ("GetQuestLineInfo", quest_line_info),
         ("GetQuestLineQuests", line_quests),
-        ("IsComplete", line_complete),
+        (
+            "IsComplete",
+            sim_get!(|h, id: i32| h
+                .gameplay
+                .quest_lines
+                .lines
+                .get(&id)
+                .is_some_and(|line| line.complete)),
+        ),
         (
             "QuestLineIgnoresAccountCompletedFiltering",
             ignores_account_filter,
@@ -133,9 +141,7 @@ fn forced_quest_ids(state: &mut LuaState) -> LuaResult<u32> {
             .map(|offer| offer.quest_id)
             .collect()
     };
-    let table = ids_table(state, ids);
-    state.push(table);
-    Ok(1)
+    lua_values!(state, ids_table(state, ids))
 }
 
 fn quest_line_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -154,11 +160,11 @@ fn quest_line_info(state: &mut LuaState) -> LuaResult<u32> {
             })
             .map(|offer| project_offer(log, offer))
     };
-    let value = row
-        .as_ref()
-        .map_or(Val::Nil, |offer| push_offer(state, offer));
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        row.as_ref()
+            .map_or(Val::Nil, |offer| push_offer(state, offer))
+    )
 }
 
 struct QuestLineProjection {
@@ -236,21 +242,7 @@ fn line_quests(state: &mut LuaState) -> LuaResult<u32> {
         .get(&id)
         .map(|line| line.quest_ids.clone())
         .unwrap_or_default();
-    let table = ids_table(state, ids);
-    state.push(table);
-    Ok(1)
-}
-
-fn line_complete(state: &mut LuaState) -> LuaResult<u32> {
-    let id = i32::from_stack(state, 1)?;
-    let complete = borrow_state(state)?
-        .gameplay
-        .quest_lines
-        .lines
-        .get(&id)
-        .is_some_and(|line| line.complete);
-    state.push(Val::Bool(complete));
-    Ok(1)
+    lua_values!(state, ids_table(state, ids))
 }
 
 fn ignores_account_filter(state: &mut LuaState) -> LuaResult<u32> {
@@ -264,6 +256,5 @@ fn ignores_account_filter(state: &mut LuaState) -> LuaResult<u32> {
                 offer.map_id == map && offer.quest_line_id == line && offer.ignore_account_filter
             })
     };
-    state.push(Val::Bool(ignored));
-    Ok(1)
+    lua_values!(state, Val::Bool(ignored))
 }

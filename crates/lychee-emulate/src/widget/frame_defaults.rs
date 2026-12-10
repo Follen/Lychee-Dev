@@ -1,13 +1,7 @@
 // Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/widget/frame_defaults.rs, GPL-3.0-only).
-// Default values for all `Frame` fields.
-//
-// Extracted from `frame.rs` to keep file sizes manageable. The macro is
-// used by `impl Default for Frame` and must stay in sync with the struct
-// definition in `frame.rs`.
 
-/// Unregistered frames reserve zero for identity and draw order.
-macro_rules! frame_defaults {
-    () => {
+impl Default for Frame {
+    fn default() -> Self {
         Frame {
             id: 0,
             widget_type: WidgetType::Frame,
@@ -329,5 +323,5 @@ macro_rules! frame_defaults {
             color_select_hsv: (0.0, 0.0, 1.0),
             animated_radial_progress: None,
         }
-    };
+    }
 }

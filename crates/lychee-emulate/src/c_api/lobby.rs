@@ -1,4 +1,4 @@
-use crate::{SourceFamily, bridge::IntoStack, lua_api::sim};
+use crate::{SourceFamily, lua_api::sim};
 use lychee_lua_vm::{LuaResult, vm::state::LuaState};
 
 #[derive(Debug, Default)]
@@ -13,49 +13,21 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     if family == SourceFamily::WrathTitan {
         return Ok(());
     }
-    super::register_namespace(
-        s,
-        "C_LobbyMatchmakerInfo",
-        &[("IsInQueue", |s| {
-            let active = sim(s)?.gameplay.lobby_queue.is_some();
-            active.into_stack(s)
-        })],
-    )?;
+    c_ns!(s, "C_LobbyMatchmakerInfo", { "IsInQueue" => sim_get!(|h| h.gameplay.lobby_queue.is_some()) })?;
     if family.is_mainline_family() {
-        super::register_namespace(
-            s,
-            "C_LobbyMatchmakerInfo",
-            &[
-                ("GetQueueFromMainlineEnabled", |s| {
-                    let enabled = sim(s)?.gameplay.mainline_queue_enabled;
-                    enabled.into_stack(s)
-                }),
-                ("GetCurrQueuePlaylistEntry", |s| {
-                    let id = sim(s)?
-                        .gameplay
-                        .lobby_queue
-                        .as_ref()
-                        .map_or(0, |q| q.playlist);
-                    id.into_stack(s)
-                }),
-                ("GetCurrQueueState", |s| {
-                    let state = sim(s)?
-                        .gameplay
-                        .lobby_queue
-                        .as_ref()
-                        .map_or(0, |q| q.status);
-                    state.into_stack(s)
-                }),
-                ("GetQueueStartTime", |s| {
-                    let time = sim(s)?
-                        .gameplay
-                        .lobby_queue
-                        .as_ref()
-                        .map_or(0.0, |q| q.start_time);
-                    time.into_stack(s)
-                }),
-            ],
-        )?;
+        c_ns!(s, "C_LobbyMatchmakerInfo", {
+            "GetQueueFromMainlineEnabled" => sim_get!(|h| h.gameplay.mainline_queue_enabled),
+            "GetCurrQueuePlaylistEntry" => sim_get!(|h| {
+                h.gameplay.lobby_queue.as_ref().map_or(0, |q| q.playlist)
+            }),
+            "GetCurrQueueState" => sim_get!(|h| h.gameplay.lobby_queue.as_ref().map_or(0, |q| q.status)),
+            "GetQueueStartTime" => sim_get!(|h| {
+                h.gameplay
+                    .lobby_queue
+                    .as_ref()
+                    .map_or(0.0, |q| q.start_time)
+            }),
+        })?;
     }
     Ok(())
 }

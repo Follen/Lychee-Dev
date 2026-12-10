@@ -28,10 +28,6 @@ use crate::vm::gc::arena::GcRef;
 use crate::vm::state::{LuaState, LuaThread, ThreadStatus};
 use crate::vm::value::Val;
 
-// ---------------------------------------------------------------------------
-// Argument helpers (same pattern as other stdlib modules)
-// ---------------------------------------------------------------------------
-
 /// Returns the number of arguments passed to the current Rust function.
 fn nargs(state: &LuaState) -> usize {
     let func = state.call_stack[state.ci].func;
@@ -48,18 +44,7 @@ fn arg(state: &LuaState, n: usize) -> Val {
     state.stack_get(func + 1 + n)
 }
 
-/// Creates a simple runtime error.
-fn simple_error(msg: String) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: msg,
-        level: 0,
-        traceback: vec![],
-    })
-}
-
-// ---------------------------------------------------------------------------
 // coroutine.create(f)
-// ---------------------------------------------------------------------------
 
 /// Creates a new coroutine with body `f`. `f` must be a Lua function.
 ///
@@ -76,16 +61,16 @@ pub fn co_create(state: &mut LuaState) -> LuaResult<u32> {
                 .gc
                 .closures
                 .get(r)
-                .ok_or_else(|| simple_error("invalid function reference".into()))?;
+                .ok_or_else(|| crate::runtime_error("invalid function reference"))?;
             if matches!(cl, Closure::Rust(_)) {
-                return Err(simple_error(
-                    "bad argument #1 to 'create' (Lua function expected)".into(),
+                return Err(crate::runtime_error(
+                    "bad argument #1 to 'create' (Lua function expected)",
                 ));
             }
         }
         _ => {
-            return Err(simple_error(
-                "bad argument #1 to 'create' (Lua function expected)".into(),
+            return Err(crate::runtime_error(
+                "bad argument #1 to 'create' (Lua function expected)",
             ));
         }
     }
@@ -98,9 +83,7 @@ pub fn co_create(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // coroutine.resume(co, ...)
-// ---------------------------------------------------------------------------
 
 /// Resumes a coroutine. Returns `true, results...` on success or yield,
 /// `false, error_message` on error.
@@ -110,8 +93,8 @@ pub fn co_create(state: &mut LuaState) -> LuaResult<u32> {
 pub fn co_resume(state: &mut LuaState) -> LuaResult<u32> {
     let co_val = arg(state, 0);
     let Val::Thread(co_ref) = co_val else {
-        return Err(simple_error(
-            "bad argument #1 to 'resume' (coroutine expected)".into(),
+        return Err(crate::runtime_error(
+            "bad argument #1 to 'resume' (coroutine expected)",
         ));
     };
 
@@ -393,9 +376,7 @@ pub(crate) fn auxresume(
     }
 }
 
-// ---------------------------------------------------------------------------
 // coroutine.yield(...)
-// ---------------------------------------------------------------------------
 
 /// Suspends the currently running coroutine.
 ///
@@ -411,8 +392,8 @@ pub fn co_yield(state: &mut LuaState) -> LuaResult<u32> {
     // thread's initial call always increments nCcalls in PUC-Rio, making
     // yield impossible there).
     if state.current_thread.is_none() || state.n_ccalls > 0 {
-        return Err(simple_error(
-            "attempt to yield across metamethod/C-call boundary".into(),
+        return Err(crate::runtime_error(
+            "attempt to yield across metamethod/C-call boundary",
         ));
     }
 
@@ -424,9 +405,7 @@ pub fn co_yield(state: &mut LuaState) -> LuaResult<u32> {
     Err(LuaError::Yield(n))
 }
 
-// ---------------------------------------------------------------------------
 // coroutine.wrap(f)
-// ---------------------------------------------------------------------------
 
 /// Creates a coroutine and returns a function that resumes it each time
 /// it is called. Arguments to the function go to `resume`; results of
@@ -444,16 +423,16 @@ pub fn co_wrap(state: &mut LuaState) -> LuaResult<u32> {
                 .gc
                 .closures
                 .get(r)
-                .ok_or_else(|| simple_error("invalid function reference".into()))?;
+                .ok_or_else(|| crate::runtime_error("invalid function reference"))?;
             if matches!(cl, Closure::Rust(_)) {
-                return Err(simple_error(
-                    "bad argument #1 to 'wrap' (Lua function expected)".into(),
+                return Err(crate::runtime_error(
+                    "bad argument #1 to 'wrap' (Lua function expected)",
                 ));
             }
         }
         _ => {
-            return Err(simple_error(
-                "bad argument #1 to 'wrap' (Lua function expected)".into(),
+            return Err(crate::runtime_error(
+                "bad argument #1 to 'wrap' (Lua function expected)",
             ));
         }
     }
@@ -478,7 +457,7 @@ fn wrap_aux(state: &mut LuaState) -> LuaResult<u32> {
     let ci_func = state.call_stack[state.ci].func;
     let func_val = state.stack_get(ci_func);
     let Val::Function(closure_ref) = func_val else {
-        return Err(simple_error("invalid wrap closure".into()));
+        return Err(crate::runtime_error("invalid wrap closure"));
     };
 
     let co_ref = {
@@ -486,16 +465,16 @@ fn wrap_aux(state: &mut LuaState) -> LuaResult<u32> {
             .gc
             .closures
             .get(closure_ref)
-            .ok_or_else(|| simple_error("invalid closure reference".into()))?;
+            .ok_or_else(|| crate::runtime_error("invalid closure reference"))?;
         match cl {
             Closure::Rust(rc) => {
                 if let Some(Val::Thread(r)) = rc.upvalues.first() {
                     *r
                 } else {
-                    return Err(simple_error("wrap: missing thread upvalue".into()));
+                    return Err(crate::runtime_error("wrap: missing thread upvalue"));
                 }
             }
-            _ => return Err(simple_error("wrap: expected Rust closure".into())),
+            _ => return Err(crate::runtime_error("wrap: expected Rust closure")),
         }
     };
 
@@ -559,9 +538,7 @@ fn wrap_aux(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // coroutine.status(co)
-// ---------------------------------------------------------------------------
 
 /// Returns the status of a coroutine as a string:
 /// `"running"`, `"suspended"`, `"normal"`, or `"dead"`.
@@ -570,8 +547,8 @@ fn wrap_aux(state: &mut LuaState) -> LuaResult<u32> {
 pub fn co_status(state: &mut LuaState) -> LuaResult<u32> {
     let co_val = arg(state, 0);
     let Val::Thread(co_ref) = co_val else {
-        return Err(simple_error(
-            "bad argument #1 to 'status' (coroutine expected)".into(),
+        return Err(crate::runtime_error(
+            "bad argument #1 to 'status' (coroutine expected)",
         ));
     };
 
@@ -594,9 +571,7 @@ pub fn co_status(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // coroutine.running()
-// ---------------------------------------------------------------------------
 
 /// Returns the running coroutine, or nil if called from the main thread.
 ///

@@ -1,7 +1,8 @@
 // Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/widget/registry/anchor.rs, GPL-3.0-only).
 //! Anchor dependency tracking: reverse index and cycle detection.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use crate::fx_hash::{FxHashMap, FxHashSet};
+use std::collections::{HashSet, VecDeque};
 
 use super::WidgetRegistry;
 use crate::widget::clamp_geometry::{COORDINATE_ROOT, COORDINATE_ROOT_PROPAGATION};
@@ -155,7 +156,7 @@ impl WidgetRegistry {
 
     fn anchor_dependency_reaches_frame(&self, start_id: u64, target_id: u64) -> bool {
         let mut queue = VecDeque::from([start_id]);
-        let mut seen = HashSet::from([start_id]);
+        let mut seen = FxHashSet::from_iter([start_id]);
 
         while let Some(check_id) = queue.pop_front() {
             if self.enqueue_anchor_dependencies(check_id, target_id, &mut queue, &mut seen) {
@@ -168,8 +169,8 @@ impl WidgetRegistry {
 
     fn anchor_dependency_path(&self, start_id: u64, target_id: u64) -> Option<Vec<u64>> {
         let mut queue = VecDeque::from([start_id]);
-        let mut seen = HashSet::from([start_id]);
-        let mut parents = HashMap::from([(start_id, start_id)]);
+        let mut seen = FxHashSet::from_iter([start_id]);
+        let mut parents = FxHashMap::from_iter([(start_id, start_id)]);
 
         while let Some(check_id) = queue.pop_front() {
             for anchor_target_id in self.anchor_target_ids(check_id) {
@@ -191,7 +192,7 @@ impl WidgetRegistry {
         frame_id: u64,
         target_id: u64,
         queue: &mut VecDeque<u64>,
-        seen: &mut HashSet<u64>,
+        seen: &mut FxHashSet<u64>,
     ) -> bool {
         for anchor_target_id in self.anchor_target_ids(frame_id) {
             if anchor_target_id == target_id {
@@ -216,7 +217,7 @@ impl WidgetRegistry {
     /// Inspect active anchors only, not historical reverse dirty dependencies.
     pub(crate) fn anchor_chain_reaches_region(&self, start_id: u64) -> bool {
         let mut pending = vec![start_id];
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
 
         while let Some(id) = pending.pop() {
             if !seen.insert(id) {
@@ -316,23 +317,19 @@ impl WidgetRegistry {
     /// Call once after initial load to capture anchors set during XML parsing
     /// and frame creation.
     pub fn rebuild_anchor_index(&mut self) {
-        let frame_ids = if self.retail_clamp {
-            // Keep existing dependency order; resolve newly available targets
-            // in simulator creation order.
-            self.ordered_ids.clone()
-        } else {
+        if !self.retail_clamp {
             self.anchor_dependents.clear();
             self.frame_anchor_targets.clear();
-            self.widgets.keys().copied().collect()
-        };
-        for frame_id in frame_ids {
+        }
+        for index in 0..self.ordered_ids.len() {
+            let frame_id = self.ordered_ids[index];
             self.resolve_named_anchor_targets_for_frame(frame_id);
         }
     }
 }
 
 fn rebuild_anchor_cycle_path(
-    parents: &HashMap<u64, u64>,
+    parents: &FxHashMap<u64, u64>,
     start_id: u64,
     target_id: u64,
 ) -> Vec<u64> {

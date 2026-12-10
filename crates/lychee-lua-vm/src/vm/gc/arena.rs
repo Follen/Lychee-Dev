@@ -1,16 +1,4 @@
-//! Generational arena: typed `Vec` storage with generation-checked references.
-//!
-//! `Arena<T>` provides O(1) allocation, access, and deallocation for
-//! GC-managed objects. Each slot has a generation counter that increments
-//! on free, invalidating any `GcRef<T>` created before the free.
-//!
-//! This prevents use-after-free without `unsafe` code: a stale `GcRef`
-//! has a generation mismatch and `get()` returns `None`.
-//!
-//! GC colors are stored in a separate parallel `Vec<u8>` for cache-friendly
-//! sweep. The sweep loop iterates the compact color array (1 byte per slot,
-//! ~64 per cache line) and only touches the full `Entry<T>` when freeing
-//! dead objects.
+//! Generational GC arena. Reused slots get a new generation so stale references cannot alias new values.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -18,9 +6,7 @@ use std::marker::PhantomData;
 
 use super::Color;
 
-// ---------------------------------------------------------------------------
 // Color byte encoding
-// ---------------------------------------------------------------------------
 
 /// Color stored as `u8` for cache-friendly sweep iteration.
 const COLOR_FREE: u8 = 0;
@@ -50,9 +36,7 @@ fn byte_to_color(b: u8) -> Option<Color> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Flag byte encoding
-// ---------------------------------------------------------------------------
 
 /// Per-entry boolean flags stored in a parallel `Vec<u8>`. Independent of
 /// the color byte so the GC sweep doesn't have to mask/unmask them.
@@ -94,9 +78,7 @@ fn flag_mask(f: Flag) -> u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
 // GcRef<T>
-// ---------------------------------------------------------------------------
 
 /// A generation-checked reference into an `Arena<T>`.
 ///
@@ -165,9 +147,7 @@ impl<T> GcRef<T> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Arena<T> internals
-// ---------------------------------------------------------------------------
 
 /// Slot state: either occupied with a value or on the free list.
 enum EntryState<T> {
@@ -182,9 +162,7 @@ struct Entry<T> {
     state: EntryState<T>,
 }
 
-// ---------------------------------------------------------------------------
 // Arena<T>
-// ---------------------------------------------------------------------------
 
 /// A typed arena with generational indices for GC-managed objects.
 ///
@@ -628,9 +606,7 @@ impl<'a, T> IntoIterator for &'a Arena<T> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // ArenaIter
-// ---------------------------------------------------------------------------
 
 /// Iterator over occupied arena entries.
 pub struct ArenaIter<'a, T> {
@@ -670,10 +646,6 @@ impl<'a, T> Iterator for ArenaIter<'a, T> {
         (0, Some(remaining))
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

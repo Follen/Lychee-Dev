@@ -1,14 +1,4 @@
-//! Function prototype: bytecode container with constants and metadata.
-//!
-//! A `Proto` is the compiled representation of a Lua function. It contains
-//! the bytecode instructions, constant pool, nested function prototypes,
-//! and debug information (line numbers, local variable names).
-//!
-//! Protos are reference-counted rather than GC-managed because they are
-//! immutable after compilation and cannot participate in cycles.
-//!
-//! The reference type is `Rc<Proto>` by default, or `Arc<Proto>` when
-//! the `send` feature is enabled (for thread-safe embedding).
+//! Function bytecode, constant pool and debug records shared by closures.
 
 use crate::error::chunkid;
 

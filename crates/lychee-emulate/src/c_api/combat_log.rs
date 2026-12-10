@@ -23,73 +23,53 @@ fn flag(s: &LuaState, index: i32) -> LuaResult<u32> {
         .or_else(|_| i32::try_from(word).map(|n| n as u32))
         .map_err(|_| lychee_lua_vm::runtime_error("expected a combat log flag word"))
 }
-pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        s,
-        "C_CombatLog",
-        &[
-            ("DoesObjectMatchFilter", |s| {
-                matches(flag(s, 1)?, flag(s, 2)?).into_stack(s)
-            }),
-            ("ClearEventFilters", |s| {
-                sim_mut(s)?.gameplay.combat_log.filters.clear();
-                Ok(0)
-            }),
-            ("AddEventFilter", |s| {
-                let args = (1..=(s.top - s.base) as i32)
-                    .map(|i| {
-                        lua_value_to_json(s, stack_val(s, i)).ok_or_else(|| {
-                            lychee_lua_vm::runtime_error("unsupported combat log filter")
-                        })
-                    })
-                    .collect::<LuaResult<Vec<_>>>()?;
-                sim_mut(s)?.gameplay.combat_log.filters.push(args);
-                Ok(0)
-            }),
-            ("ApplyFilterSettings", |s| {
-                let v = stack_val(s, 1);
-                sim_mut(s)?.gameplay.combat_log.settings = lua_value_to_json(s, v);
-                frame::event(s, "COMBAT_LOG_APPLY_FILTER_SETTINGS", &[v])?;
-                Ok(0)
-            }),
-            ("RefilterEntries", |s| {
-                frame::event(s, "COMBAT_LOG_REFILTER_ENTRIES", &[])?;
-                Ok(0)
-            }),
-            ("GetMessageLimit", |s| {
-                let v = sim(s)?.gameplay.combat_log.message_limit.unwrap_or(300);
-                v.into_stack(s)
-            }),
-            ("SetMessageLimit", |s| {
-                let v = u32::from_stack(s, 1)?;
-                sim_mut(s)?.gameplay.combat_log.message_limit = Some(v);
-                frame::event(
-                    s,
-                    "COMBAT_LOG_MESSAGE_LIMIT_CHANGED",
-                    &[lychee_lua_vm::Val::Num(v.into())],
-                )?;
-                Ok(0)
-            }),
-            ("SeekToNewestEntry", seek::<false, true>),
-            ("SeekToPreviousEntry", seek::<false, false>),
-            ("GetCurrentEntryInfo", current_info),
-            ("ShouldShowCurrentEntry", should_show::<false>),
-            ("GetEntryCount", |s| {
-                let n = sim(s)?.gameplay.combat_log.entries.len() as u32;
-                n.into_stack(s)
-            }),
-            ("GetCurrentEventInfo", current_info),
-            ("ClearEntries", |s| {
-                let mut h = sim_mut(s)?;
-                let log = &mut h.gameplay.combat_log;
-                log.entries.clear();
-                log.current = None;
-                drop(h);
-                frame::event(s, "COMBAT_LOG_ENTRIES_CLEARED", &[])?;
-                Ok(0)
-            }),
-        ],
-    )
+c_ns_fns! { install, "C_CombatLog";
+    "DoesObjectMatchFilter" => lua_get!(|s| matches(flag(s, 1)?, flag(s, 2)?)),
+    "ClearEventFilters" => sim_set!(|h| h.gameplay.combat_log.filters.clear()),
+    "AddEventFilter" => |s| {
+        let args = (1..=(s.top - s.base) as i32)
+            .map(|i| {
+                lua_value_to_json(s, stack_val(s, i)).ok_or_else(|| {
+                    lychee_lua_vm::runtime_error("unsupported combat log filter")
+                })
+            })
+            .collect::<LuaResult<Vec<_>>>()?;
+        sim_mut(s)?.gameplay.combat_log.filters.push(args);
+        Ok(0)
+    },
+    "ApplyFilterSettings" => |s| {
+        let v = stack_val(s, 1);
+        sim_mut(s)?.gameplay.combat_log.settings = lua_value_to_json(s, v);
+        frame::event(s, "COMBAT_LOG_APPLY_FILTER_SETTINGS", &[v])?;
+        Ok(0)
+    },
+    "RefilterEntries" => lua_action!(|s| frame::event(s, "COMBAT_LOG_REFILTER_ENTRIES", &[])?),
+    "GetMessageLimit" => sim_get!(|h| h.gameplay.combat_log.message_limit.unwrap_or(300)),
+    "SetMessageLimit" => |s| {
+        let v = u32::from_stack(s, 1)?;
+        sim_mut(s)?.gameplay.combat_log.message_limit = Some(v);
+        frame::event(
+            s,
+            "COMBAT_LOG_MESSAGE_LIMIT_CHANGED",
+            &[lychee_lua_vm::Val::Num(v.into())],
+        )?;
+        Ok(0)
+    },
+    "SeekToNewestEntry" => seek::<false, true>,
+    "SeekToPreviousEntry" => seek::<false, false>,
+    "GetCurrentEntryInfo" => current_info,
+    "ShouldShowCurrentEntry" => should_show::<false>,
+    "GetEntryCount" => sim_get!(|h| h.gameplay.combat_log.entries.len() as u32),
+    "GetCurrentEventInfo" => current_info,
+    "ClearEntries" => |s| {
+        let mut h = sim_mut(s)?;
+        let log = &mut h.gameplay.combat_log;
+        log.entries.clear();
+        log.current = None;
+        drop(h);
+        frame::event(s, "COMBAT_LOG_ENTRIES_CLEARED", &[])?;
+        Ok(0)
+    },
 }
 fn matches(flags: u32, mask: u32) -> bool {
     let shared = flags & mask;
@@ -171,10 +151,10 @@ pub(crate) fn install_secure(s: &mut LuaState, env: lychee_lua_vm::Val) -> LuaRe
     let Val::Table(t) = value else { unreachable!() };
     table_set(s, env, "C_CombatLogSecure", value);
     let functions: &[(&str, RustFn)] = &[
-        ("ClearEventFilters", |s| {
-            sim_mut(s)?.gameplay.combat_log.secure_filters.clear();
-            Ok(0)
-        }),
+        (
+            "ClearEventFilters",
+            sim_set!(|h| h.gameplay.combat_log.secure_filters.clear()),
+        ),
         ("AddEventFilter", |s| {
             let args = (1..=(s.top - s.base) as i32)
                 .map(|i| {
@@ -186,17 +166,16 @@ pub(crate) fn install_secure(s: &mut LuaState, env: lychee_lua_vm::Val) -> LuaRe
             sim_mut(s)?.gameplay.combat_log.secure_filters.push(args);
             Ok(0)
         }),
-        ("GetEntryCount", |s| {
-            let h = sim(s)?;
-            let log = &h.gameplay.combat_log;
-            let count = log
-                .entries
-                .iter()
-                .filter(|row| visibility(&log.secure_filters, row))
-                .count() as u32;
-            drop(h);
-            count.into_stack(s)
-        }),
+        (
+            "GetEntryCount",
+            sim_get!(|h| {
+                let log = &h.gameplay.combat_log;
+                log.entries
+                    .iter()
+                    .filter(|row| visibility(&log.secure_filters, row))
+                    .count() as u32
+            }),
+        ),
         ("GetCurrentEntryInfo", current_info),
         ("GetCurrentEventInfo", current_info),
         ("ShouldShowCurrentEntry", should_show::<true>),

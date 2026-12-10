@@ -19,10 +19,7 @@ fn output_devices(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn push_devices(state: &mut LuaState, devices: Option<Vec<VoiceAudioDevice>>) -> LuaResult<u32> {
-    let Some(devices) = devices else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let devices = some_or_return!(devices, lua_values!(state, Val::Nil));
     let list = create_table(state);
     state.push(list);
     let Val::Table(array) = list else {
@@ -96,14 +93,10 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     {
         return Ok(());
     }
-    crate::c_api::register_namespace(
-        state,
-        "C_VoiceChat",
-        &[
-            ("GetAvailableInputDevices", input_devices),
-            ("GetAvailableOutputDevices", output_devices),
-            ("SetInputDevice", set_input_device),
-            ("SetOutputDevice", set_output_device),
-        ],
-    )
+    c_ns!(state, "C_VoiceChat", {
+        "GetAvailableInputDevices" => input_devices,
+        "GetAvailableOutputDevices" => output_devices,
+        "SetInputDevice" => set_input_device,
+        "SetOutputDevice" => set_output_device,
+    })
 }

@@ -10,19 +10,17 @@ use crate::{
 use lychee_lua_vm::{LuaResult, Val, runtime_error, vm::state::LuaState};
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     reset_profile(s)?;
-    super::register_namespace(
-        s,
-        "C_ClickBindings",
-        &[
-            ("GetBindingType", query_binding_type),
-            ("GetEffectiveInteractionButton", resolve_button),
-            ("GetProfileInfo", copy_profile),
-            ("SetProfileByInfo", replace_profile),
-            ("ResetCurrentProfile", reset_profile),
-            ("GetTutorialShown", get_tutorial_shown),
-            ("SetTutorialShown", set_tutorial_shown),
-        ],
-    )
+    c_ns!(s, "C_ClickBindings", {
+        "GetBindingType" => lua_get!(|state| {
+            Val::Num(lookup_binding(state)?.map_or(TYPE_NONE, |(kind, _)| kind))
+        }),
+        "GetEffectiveInteractionButton" => resolve_button,
+        "GetProfileInfo" => copy_profile,
+        "SetProfileByInfo" => replace_profile,
+        "ResetCurrentProfile" => reset_profile,
+        "GetTutorialShown" => sim_get!(|h| h.gameplay.click_binding_tutorial_shown),
+        "SetTutorialShown" => set_tutorial_shown,
+    })
 }
 // Retail/Forever ClickBindingsConstantsDocumentation.lua:6–31.
 const TYPE_NONE: f64 = 0.0;
@@ -83,20 +81,15 @@ fn lookup_by_key(
         .map(|info| (info.binding_type, info.action_id)))
 }
 
-fn query_binding_type(state: &mut LuaState) -> LuaResult<u32> {
-    let binding_type = lookup_binding(state)?.map_or(TYPE_NONE, |(kind, _)| kind);
-    state.push(Val::Num(binding_type));
-    Ok(1)
-}
-
 fn resolve_button(state: &mut LuaState) -> LuaResult<u32> {
-    let button = match lookup_binding(state)? {
-        Some((TYPE_INTERACTION, INTERACTION_TARGET)) => create_string(state, TARGET_BUTTON),
-        Some((TYPE_INTERACTION, INTERACTION_MENU)) => create_string(state, MENU_BUTTON),
-        _ => stack_val(state, 1),
-    };
-    state.push(button);
-    Ok(1)
+    lua_values!(
+        state,
+        match lookup_binding(state)? {
+            Some((TYPE_INTERACTION, INTERACTION_TARGET)) => create_string(state, TARGET_BUTTON),
+            Some((TYPE_INTERACTION, INTERACTION_MENU)) => create_string(state, MENU_BUTTON),
+            _ => stack_val(state, 1),
+        },
+    )
 }
 
 fn copy_profile(state: &mut LuaState) -> LuaResult<u32> {
@@ -157,12 +150,6 @@ fn read_binding(state: &mut LuaState, row: Val) -> LuaResult<ClickBindingInfo> {
         button,
         modifiers,
     })
-}
-
-fn get_tutorial_shown(state: &mut LuaState) -> LuaResult<u32> {
-    let shown = borrow_state(state)?.gameplay.click_binding_tutorial_shown;
-    state.push(Val::Bool(shown));
-    Ok(1)
 }
 
 fn set_tutorial_shown(state: &mut LuaState) -> LuaResult<u32> {

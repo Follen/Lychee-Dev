@@ -34,33 +34,17 @@ pub struct TalkingHeadAnimationInfo {
     pub line_duration: Option<f64>,
 }
 
-fn get_conversations_deferred(state: &mut LuaState) -> LuaResult<u32> {
-    let deferred = sim(state)?.gameplay.talking_head.conversations_deferred;
-    state.push(Val::Bool(deferred));
-    Ok(1)
-}
-
 fn set_conversations_deferred(state: &mut LuaState) -> LuaResult<u32> {
     let deferred = !matches!(stack_val(state, 1), Val::Nil | Val::Bool(false));
     sim_mut(state)?.gameplay.talking_head.conversations_deferred = deferred;
     Ok(0)
 }
 
-fn ignore_current_talking_head(state: &mut LuaState) -> LuaResult<u32> {
-    sim_mut(state)?.gameplay.talking_head.ignored = true;
-    Ok(0)
-}
-
-fn is_current_talking_head_ignored(state: &mut LuaState) -> LuaResult<u32> {
-    let ignored = sim(state)?.gameplay.talking_head.ignored;
-    state.push(Val::Bool(ignored));
-    Ok(1)
-}
-
 fn get_current_line_info(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(line) = sim(state)?.gameplay.talking_head.current_line.clone() else {
-        return Ok(0);
-    };
+    let line = some_or_return!(
+        sim(state)?.gameplay.talking_head.current_line.clone(),
+        Ok(0)
+    );
     push_line_info(state, &line);
     Ok(10)
 }
@@ -79,9 +63,10 @@ fn push_line_info(state: &mut LuaState, line: &TalkingHeadLine) {
 }
 
 fn get_current_line_animation_info(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(line) = sim(state)?.gameplay.talking_head.current_line.clone() else {
-        return Ok(0);
-    };
+    let line = some_or_return!(
+        sim(state)?.gameplay.talking_head.current_line.clone(),
+        Ok(0)
+    );
     push_optional_number(state, line.animation.animation_kit);
     push_optional_number(state, line.animation.intro_animation);
     push_optional_number(state, line.animation.loop_animation);
@@ -109,23 +94,11 @@ fn push_optional_string(state: &mut LuaState, value: Option<&str>) {
     };
     state.push(value);
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_TalkingHead",
-        &[
-            ("GetConversationsDeferred", get_conversations_deferred),
-            (
-                "GetCurrentLineAnimationInfo",
-                get_current_line_animation_info,
-            ),
-            ("GetCurrentLineInfo", get_current_line_info),
-            ("IgnoreCurrentTalkingHead", ignore_current_talking_head),
-            (
-                "IsCurrentTalkingHeadIgnored",
-                is_current_talking_head_ignored,
-            ),
-            ("SetConversationsDeferred", set_conversations_deferred),
-        ],
-    )
+c_ns_fns! { install, "C_TalkingHead";
+    "GetConversationsDeferred" => sim_get!(|h| h.gameplay.talking_head.conversations_deferred),
+    "GetCurrentLineAnimationInfo" => get_current_line_animation_info,
+    "GetCurrentLineInfo" => get_current_line_info,
+    "IgnoreCurrentTalkingHead" => sim_set!(|h| h.gameplay.talking_head.ignored = true),
+    "IsCurrentTalkingHeadIgnored" => sim_get!(|h| h.gameplay.talking_head.ignored),
+    "SetConversationsDeferred" => set_conversations_deferred,
 }

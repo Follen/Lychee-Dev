@@ -75,14 +75,10 @@ const CHAT_TYPE_NAMES: &[&str] = &[
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     state.register_function("GetChatTypeIndex", get_chat_type_index)?;
-    super::register_namespace(
-        state,
-        "C_ChatInfo",
-        &[
-            ("GetChatTypeName", get_chat_type_name),
-            ("IsPartyChannelType", is_party_channel_type),
-        ],
-    )
+    c_ns!(state, "C_ChatInfo", {
+        "GetChatTypeName" => get_chat_type_name,
+        "IsPartyChannelType" => is_party_channel_type,
+    })
 }
 /// Inverse of `GetChatTypeIndex`; nil for ids no chat type occupies.
 fn get_chat_type_name(state: &mut LuaState) -> LuaResult<u32> {
@@ -92,8 +88,7 @@ fn get_chat_type_name(state: &mut LuaState) -> LuaResult<u32> {
         ));
     };
     let name = chat_type_name(id).map(|name| crate::lua_api::methods::create_string(state, &name));
-    state.push(name.unwrap_or(Val::Nil));
-    Ok(1)
+    lua_values!(state, name.unwrap_or(Val::Nil))
 }
 
 fn chat_type_name(id: f64) -> Option<String> {
@@ -115,8 +110,7 @@ fn is_party_channel_type(state: &mut LuaState) -> LuaResult<u32> {
             "C_ChatInfo.IsPartyChannelType: channelType must be a number",
         ));
     };
-    state.push(Val::Bool(kind == 2.0 || kind == 3.0));
-    Ok(1)
+    lua_values!(state, Val::Bool(kind == 2.0 || kind == 3.0))
 }
 
 fn get_chat_type_index(state: &mut LuaState) -> LuaResult<u32> {
@@ -144,8 +138,7 @@ fn get_chat_type_index(state: &mut LuaState) -> LuaResult<u32> {
             )));
         }
     };
-    state.push(Val::Num(index as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(index as f64))
 }
 
 fn lookup_fixed_type(name: &str) -> Option<u32> {

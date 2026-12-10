@@ -1,22 +1,5 @@
-//! Table implementation: array + hash dual representation.
-//!
-//! Tables are the sole data structure in Lua, used for arrays,
-//! dictionaries, objects, modules, and namespaces. The implementation
-//! uses a dual representation: a dense array part for integer keys
-//! `1..=n` and a hash part for all other keys.
-//!
-//! ## Hash Part
-//!
-//! The hash part uses open-addressing with Brent's collision resolution.
-//! All nodes reside in a single flat `Vec<Node>` whose size is always a
-//! power of 2. Free slots are found by scanning backward from `last_free`.
-//!
-//! ## Key Constraints
-//!
-//! - **Nil keys** are invalid (runtime error).
-//! - **NaN keys** are invalid (runtime error).
-//! - **Integer-float equivalence**: `t[1]` and `t[1.0]` access the same
-//!   slot. A number qualifies as integer if `n as i64 as f64 == n`.
+//! Dense 1-based array and power-of-two hash table with Brent's collision
+//! resolution. The hash part searches backwards from `last_free` for free nodes.
 
 use crate::error::{LuaError, LuaResult, RuntimeError};
 
@@ -25,9 +8,7 @@ use super::gc::trace::Trace;
 use super::string::LuaString;
 use super::value::Val;
 
-// ---------------------------------------------------------------------------
 // Node (hash part entry)
-// ---------------------------------------------------------------------------
 
 /// A single node in the hash part of a table.
 ///
@@ -51,9 +32,7 @@ impl Node {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Hash helpers
-// ---------------------------------------------------------------------------
 
 /// Compute the PUC-Rio number hash: reinterpret `(n + 1.0)` bits as
 /// two u32s and sum them. The `+1.0` normalizes `-0.0` to `+1.0`,
@@ -90,7 +69,8 @@ fn hash_mod(hash: u32, size: u32) -> u32 {
 /// Returns `Some(k)` if `n as i64 as f64 == n` (exact round-trip).
 /// Returns `None` for non-integers, NaN, infinity, and values outside
 /// i64 range.
-fn number_to_int_key(n: f64) -> Option<i64> {
+#[inline]
+pub(super) fn number_to_int_key(n: f64) -> Option<i64> {
     if !n.is_finite() {
         return None;
     }
@@ -129,9 +109,7 @@ fn runtime_error(msg: &str) -> LuaError {
     })
 }
 
-// ---------------------------------------------------------------------------
 // Table
-// ---------------------------------------------------------------------------
 
 /// A Lua table with array + hash parts.
 ///
@@ -174,7 +152,7 @@ pub struct Table {
     /// `__newindex`/`rawset` when the current call frame is tainted.
     /// Uses a separate map instead of per-Node storage to avoid bloating
     /// the hot path — most tables never have any tainted keys.
-    slot_taint: Option<std::collections::HashMap<TaintKey, String>>,
+    slot_taint: Option<Box<SlotTaint>>,
     /// Opt-in table access policy; separate from metamethod cache flags.
     pub(crate) security_flags: u8,
     /// Shallow write protection; unlike GC Frozen, does not pin or skip tracing.
@@ -189,6 +167,12 @@ pub struct Table {
 pub enum TaintKey {
     Str(Vec<u8>),
     Int(i64),
+}
+
+#[derive(Default, Debug, Clone)]
+struct SlotTaint {
+    strings: std::collections::HashMap<Vec<u8>, String>,
+    integers: std::collections::HashMap<i64, String>,
 }
 
 impl Table {
@@ -213,37 +197,14 @@ impl Table {
     /// `hash_size` is rounded up to the next power of 2. If `hash_size`
     /// is 0, the hash part is empty. Array slots are initialized to nil.
     pub fn with_sizes(array_size: usize, hash_size: usize) -> Self {
-        let array = vec![Val::Nil; array_size];
-
-        if hash_size == 0 {
-            Self {
-                array,
-                nodes: Vec::new(),
-                last_free: 0,
-                log2_size: 0,
-                metatable: None,
-                flags: 0,
-                backing: None,
-                slot_taint: None,
-                security_flags: 0,
-                read_only: false,
-            }
-        } else {
-            let log2 = ceil_log2(hash_size);
-            let actual_size = 1u32 << log2;
-            let nodes = vec![Node::empty(); actual_size as usize];
-            Self {
-                array,
-                nodes,
-                last_free: actual_size,
-                log2_size: log2,
-                metatable: None,
-                flags: 0,
-                backing: None,
-                slot_taint: None,
-                security_flags: 0,
-                read_only: false,
-            }
+        let log2_size = ceil_log2(hash_size);
+        let size = if hash_size == 0 { 0 } else { 1u32 << log2_size };
+        Self {
+            array: vec![Val::Nil; array_size],
+            nodes: vec![Node::empty(); size as usize],
+            last_free: size,
+            log2_size,
+            ..Self::new()
         }
     }
 
@@ -308,7 +269,8 @@ impl Table {
     pub fn get_slot_taint_str(&self, key: &[u8]) -> Option<&str> {
         self.slot_taint
             .as_ref()?
-            .get(&TaintKey::Str(key.to_vec()))
+            .strings
+            .get(key)
             .map(std::string::String::as_str)
     }
 
@@ -316,28 +278,31 @@ impl Table {
     pub fn get_slot_taint_int(&self, key: i64) -> Option<&str> {
         self.slot_taint
             .as_ref()?
-            .get(&TaintKey::Int(key))
+            .integers
+            .get(&key)
             .map(std::string::String::as_str)
     }
 
     /// Set the taint tag for a string key.
     pub fn set_slot_taint_str(&mut self, key: &[u8], taint: &str) {
         self.slot_taint
-            .get_or_insert_with(std::collections::HashMap::new)
-            .insert(TaintKey::Str(key.to_vec()), taint.to_string());
+            .get_or_insert_with(Default::default)
+            .strings
+            .insert(key.to_vec(), taint.to_string());
     }
 
     /// Set the taint tag for an integer key.
     pub fn set_slot_taint_int(&mut self, key: i64, taint: &str) {
         self.slot_taint
-            .get_or_insert_with(std::collections::HashMap::new)
-            .insert(TaintKey::Int(key), taint.to_string());
+            .get_or_insert_with(Default::default)
+            .integers
+            .insert(key, taint.to_string());
     }
 
     /// Clear the taint tag for a string key (mark as secure).
     pub fn clear_slot_taint_str(&mut self, key: &[u8]) {
         if let Some(map) = self.slot_taint.as_mut() {
-            map.remove(&TaintKey::Str(key.to_vec()));
+            map.strings.remove(key);
         }
     }
 
@@ -522,9 +487,7 @@ impl Table {
         self.flags = 0;
     }
 
-    // -----------------------------------------------------------------------
     // Resize / rehash
-    // -----------------------------------------------------------------------
 
     /// Count a candidate integer key into the `nums` histogram.
     ///
@@ -624,22 +587,16 @@ impl Table {
     fn rehash(&mut self, ek: &Val, strings: &Arena<LuaString>) -> LuaResult<()> {
         let mut nums = [0u32; MAXBITS as usize + 1];
 
-        // Phase 1: count integer keys in array part.
         let mut na_size = self.num_use_array(&mut nums);
         let mut total_use = na_size;
 
-        // Phase 2: count all entries in hash, tagging integer keys.
         total_use += self.num_use_hash(&mut nums, &mut na_size);
 
-        // Phase 3: count the new key being inserted.
         na_size += Self::count_int(ek, &mut nums);
         total_use += 1;
 
-        // Phase 4: compute optimal array size.
         let na = Self::compute_sizes(&nums, &mut na_size);
 
-        // Phase 5: resize with new configuration.
-        // Hash needs to hold (total_use - na) entries.
         let nh_size = total_use - na;
         #[cfg(feature = "rehash-stats")]
         {
@@ -717,9 +674,7 @@ impl Table {
         Ok(())
     }
 
-    // -----------------------------------------------------------------------
     // Hash position computation
-    // -----------------------------------------------------------------------
 
     /// Compute the main (home) position for a key in the hash part.
     ///
@@ -744,9 +699,7 @@ impl Table {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Free position scanning
-    // -----------------------------------------------------------------------
 
     /// Scan backward from `last_free` to find a free node.
     ///
@@ -762,9 +715,7 @@ impl Table {
         None
     }
 
-    // -----------------------------------------------------------------------
     // Get operations
-    // -----------------------------------------------------------------------
 
     /// Look up an integer key, checking array part first.
     ///
@@ -882,19 +833,17 @@ impl Table {
             return Val::Nil;
         }
 
-        let mp = hash_pow2(hash, self.hash_size());
-        let mut cur = Some(mp);
-        while let Some(i) = cur {
-            let node = &self.nodes[i as usize];
-            if let Val::Str(node_key) = node.key
-                && node_key == key
-            {
+        let mut index = hash as usize & (self.nodes.len() - 1);
+        loop {
+            let node = &self.nodes[index];
+            if matches!(node.key, Val::Str(r) if r == key) {
                 return node.value;
             }
-            cur = node.next;
+            let Some(next) = node.next else {
+                return Val::Nil;
+            };
+            index = next as usize;
         }
-
-        Val::Nil
     }
 
     /// Generic key lookup dispatching by type.
@@ -937,9 +886,7 @@ impl Table {
         Val::Nil
     }
 
-    // -----------------------------------------------------------------------
     // Length operator (#)
-    // -----------------------------------------------------------------------
 
     /// Compute the table length (the `#` operator).
     ///
@@ -987,7 +934,6 @@ impl Table {
         let mut i = array_size; // Last known present.
         let mut j = array_size + 1; // First candidate.
 
-        // Phase 1: Exponential probe — double j until t[j] is nil.
         while self.get(Val::Num(j as f64), strings) != Val::Nil {
             i = j;
             j = match j.checked_mul(2) {
@@ -999,7 +945,6 @@ impl Table {
             };
         }
 
-        // Phase 2: Binary search between i (present) and j (absent).
         while j - i > 1 {
             let m = usize::midpoint(i, j);
             if self.get(Val::Num(m as f64), strings) == Val::Nil {
@@ -1020,9 +965,7 @@ impl Table {
         i - 1
     }
 
-    // -----------------------------------------------------------------------
     // Table traversal (next)
-    // -----------------------------------------------------------------------
 
     /// Find the next key-value pair after `key` in the table.
     ///
@@ -1109,9 +1052,7 @@ impl Table {
         Err(runtime_error("invalid key to 'next'"))
     }
 
-    // -----------------------------------------------------------------------
     // Set operations
-    // -----------------------------------------------------------------------
 
     /// Set a key-value pair in the table (raw, no metamethods).
     ///
@@ -1370,10 +1311,6 @@ impl Trace for Table {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1381,7 +1318,6 @@ mod tests {
     use crate::vm::gc::arena::Arena;
     use crate::vm::string::StringTable;
 
-    // Helper: create a string arena + table and intern a string.
     fn intern_str(
         arena: &mut Arena<LuaString>,
         table: &mut StringTable,
@@ -1389,8 +1325,6 @@ mod tests {
     ) -> GcRef<LuaString> {
         table.intern(s, arena, Color::White0)
     }
-
-    // -- Hash helper tests --
 
     #[test]
     fn ceil_log2_values() {
@@ -1434,8 +1368,6 @@ mod tests {
         assert_eq!(hash_number(-0.0), hash_number(0.0));
     }
 
-    // -- Table construction --
-
     #[test]
     fn empty_table() {
         let t = Table::new();
@@ -1463,8 +1395,6 @@ mod tests {
         assert_eq!(t.array_len(), 0);
         assert_eq!(t.hash_size(), 0);
     }
-
-    // -- Array get/set --
 
     #[test]
     fn get_set_array_integers() {
@@ -1565,8 +1495,6 @@ mod tests {
         assert_eq!(t.get_int(4), Val::Num(10.0));
         assert!(!t.swap_array_ints(1, 9));
     }
-
-    // -- Hash part get/set --
 
     #[test]
     fn get_set_string_keys() {
@@ -1783,8 +1711,6 @@ mod tests {
         assert_eq!(t.get_int(1), Val::Nil);
     }
 
-    // -- Key validation --
-
     #[test]
     fn nil_key_is_error() {
         let strings_arena = Arena::new();
@@ -1827,8 +1753,6 @@ mod tests {
         t.raw_set(Val::Num(42.0), Val::Nil, &strings_arena).ok();
         assert_eq!(t.get(Val::Num(42.0), &strings_arena), Val::Nil);
     }
-
-    // -- Brent's collision resolution --
 
     #[test]
     fn hash_collision_resolved() {
@@ -1957,8 +1881,6 @@ mod tests {
         assert_eq!(crate::vm::rehash_stats::snapshot().total, 0);
     }
 
-    // -- Metatable --
-
     #[test]
     fn metatable_get_set() {
         let mut table_arena: Arena<Table> = Arena::new();
@@ -1973,8 +1895,6 @@ mod tests {
         t.set_metatable(None);
         assert!(t.metatable().is_none());
     }
-
-    // -- Mixed array + hash --
 
     #[test]
     fn mixed_array_and_hash() {
@@ -2004,8 +1924,6 @@ mod tests {
         assert_eq!(t.get_int(10), Val::Num(1000.0));
     }
 
-    // -- Negative zero --
-
     #[test]
     fn negative_zero_and_positive_zero_same_key() {
         let strings_arena = Arena::new();
@@ -2021,8 +1939,6 @@ mod tests {
             .ok();
         assert_eq!(t.get(Val::Num(0.0), &strings_arena), Val::Num(99.0));
     }
-
-    // -- Resize / rehash --
 
     #[test]
     fn rehash_empty_table_grows() {
@@ -2190,8 +2106,6 @@ mod tests {
         assert!(na2 <= 2);
     }
 
-    // -- Length operator --
-
     #[test]
     fn len_empty_table() {
         let strings_arena = Arena::new();
@@ -2256,8 +2170,6 @@ mod tests {
         let t = Table::with_sizes(10, 0);
         assert_eq!(t.len(&strings_arena), 0);
     }
-
-    // -- next() traversal --
 
     #[test]
     fn next_empty_table() {
@@ -2355,8 +2267,6 @@ mod tests {
         let result = t.next(Val::Num(999.0), &strings_arena);
         assert!(result.is_err());
     }
-
-    // -- Trace --
 
     #[test]
     fn table_trace_is_stub() {

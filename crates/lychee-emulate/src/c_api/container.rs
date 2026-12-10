@@ -56,30 +56,8 @@ fn free_slots(s: &mut LuaState) -> LuaResult<u32> {
         .filter(|(_, row)| row.is_none())
         .map(|(i, _)| i + 1)
         .collect();
-    let a = create_table(s);
-    for (i, slot) in slots.into_iter().enumerate() {
-        super::set_table_array(s, a, i as i64 + 1, Val::Num(slot as f64))
-    }
+    let a = lua_array!(s, slot in slots => Val::Num(slot as f64));
     a.into_stack(s)
-}
-fn free_count(s: &mut LuaState) -> LuaResult<u32> {
-    let id = i32::from_stack(s, 1)?;
-    let host = borrow_state(s)?;
-    let free = host
-        .bags
-        .get(&id)
-        .into_iter()
-        .flatten()
-        .filter(|r| r.is_none())
-        .count() as u32;
-    let family = host
-        .gameplay
-        .inventory
-        .bag_info
-        .get(&id)
-        .map_or(0, |b| b.family);
-    drop(host);
-    (free, family).into_stack(s)
 }
 fn total_free(s: &mut LuaState) -> LuaResult<u32> {
     let n = borrow_state(s)?
@@ -97,9 +75,6 @@ fn bag_item(s: &LuaState) -> LuaResult<Option<(u32, u32)>> {
     Ok(slot
         .checked_sub(1)
         .and_then(|i| host.bags.get(&bag)?.get(i as usize).copied().flatten()))
-}
-fn has_item(s: &mut LuaState) -> LuaResult<u32> {
-    bag_item(s)?.is_some().into_stack(s)
 }
 fn link(s: &mut LuaState) -> LuaResult<u32> {
     let host = borrow_state(s)?;
@@ -120,26 +95,6 @@ fn item_link(host: &SimState, id: u32) -> Option<String> {
             },
         )
 }
-fn bag_name(s: &mut LuaState) -> LuaResult<u32> {
-    let bag = i32::from_stack(s, 1)?;
-    let name = borrow_state(s)?
-        .gameplay
-        .inventory
-        .bag_info
-        .get(&bag)
-        .map(|row| row.name.clone());
-    name.into_stack(s)
-}
-fn to_slot(s: &mut LuaState) -> LuaResult<u32> {
-    let bag = i32::from_stack(s, 1)?;
-    let slot = borrow_state(s)?
-        .gameplay
-        .inventory
-        .bag_info
-        .get(&bag)
-        .and_then(|row| row.inventory_slot);
-    slot.into_stack(s)
-}
 fn set_search(s: &mut LuaState) -> LuaResult<u32> {
     let text = String::from_stack(s, 1)?;
     borrow_state_mut(s)?.gameplay.inventory.item_search = text;
@@ -150,20 +105,6 @@ pub(super) fn filtered(sim: &SimState, id: u32) -> bool {
     let search = &sim.gameplay.inventory.item_search;
     !search.is_empty()
         && !matches!(sim.data_provider.item_tooltip(ItemTooltipQuery::Item(id)),DataLookup::Found{value,..} if value.name.to_lowercase().contains(&search.to_lowercase()))
-}
-fn is_filtered(s: &mut LuaState) -> LuaResult<u32> {
-    let bag = i32::from_stack(s, 1)?;
-    let host = borrow_state(s)?;
-    let yes = !host.gameplay.inventory.item_search.is_empty()
-        && host
-            .bags
-            .get(&bag)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .all(|&(id, _)| filtered(&host, id));
-    drop(host);
-    yes.into_stack(s)
 }
 fn cooldown(s: &mut LuaState) -> LuaResult<u32> {
     let item = bag_item(s)?;
@@ -205,13 +146,10 @@ fn info(s: &mut LuaState) -> LuaResult<u32> {
         ..
     } = vendor
     {
-        table_set(
-            s,
-            table,
-            "quality",
-            Val::Num(quality.unwrap_or(provider_quality).into()),
-        );
-        table_set(s, table, "hasNoValue", Val::Bool(price == 0));
+        lua_fields!(s, table, {
+            "quality" => Val::Num(quality.unwrap_or(provider_quality).into()),
+            "hasNoValue" => Val::Bool(price == 0),
+        });
     } else if let Some(quality) = quality {
         table_set(s, table, "quality", Val::Num(quality.into()));
     }
@@ -240,57 +178,13 @@ pub(crate) fn truthy_argument(state: &LuaState) -> LuaResult<bool> {
 
 fn read(state: &mut LuaState, field: Field) -> LuaResult<u32> {
     let value = *field(&mut *borrow_state_mut(state)?);
-    state.push(Val::Bool(value));
-    Ok(1)
+    lua_values!(state, Val::Bool(value))
 }
 
 fn write(state: &mut LuaState, field: Field) -> LuaResult<u32> {
     let value = truthy_argument(state)?;
     *field(&mut *borrow_state_mut(state)?) = value;
     Ok(0)
-}
-
-fn get_sort(state: &mut LuaState) -> LuaResult<u32> {
-    read(state, sort_right_to_left)
-}
-
-fn set_sort(state: &mut LuaState) -> LuaResult<u32> {
-    write(state, sort_right_to_left)
-}
-
-fn get_insert(state: &mut LuaState) -> LuaResult<u32> {
-    read(state, insert_left_to_right)
-}
-
-fn set_insert(state: &mut LuaState) -> LuaResult<u32> {
-    write(state, insert_left_to_right)
-}
-
-fn get_bank(state: &mut LuaState) -> LuaResult<u32> {
-    read(state, bank_autosort_disabled)
-}
-
-fn set_bank(state: &mut LuaState) -> LuaResult<u32> {
-    write(state, bank_autosort_disabled)
-}
-fn c_container_get_bag_slot_flag(state: &mut LuaState) -> LuaResult<u32> {
-    let bag = i32::from_stack(state, 1)?;
-    let flag = i32::from_stack(state, 2)?;
-    let value = bag_slot_flag_is_set(state, bag, flag)?;
-    state.push(Val::Bool(value));
-    Ok(1)
-}
-
-fn c_container_get_backpack_autosort_disabled(state: &mut LuaState) -> LuaResult<u32> {
-    let value = bag_slot_flag_is_set(state, BACKPACK_BAG_INDEX, BAG_SLOT_FLAG_DISABLE_AUTO_SORT)?;
-    state.push(Val::Bool(value));
-    Ok(1)
-}
-
-fn c_container_get_backpack_sell_junk_disabled(state: &mut LuaState) -> LuaResult<u32> {
-    let value = bag_slot_flag_is_set(state, BACKPACK_BAG_INDEX, BAG_SLOT_FLAG_EXCLUDE_JUNK_SELL)?;
-    state.push(Val::Bool(value));
-    Ok(1)
 }
 
 fn c_container_set_bag_slot_flag(state: &mut LuaState) -> LuaResult<u32> {
@@ -314,46 +208,63 @@ fn c_container_set_backpack_sell_junk_disabled(state: &mut LuaState) -> LuaResul
     set_bag_slot_flag(state, BACKPACK_BAG_INDEX, flag, disable)?;
     Ok(0)
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_Container",
-        &[
-            ("GetSortBagsRightToLeft", get_sort),
-            ("SetSortBagsRightToLeft", set_sort),
-            ("GetInsertItemsLeftToRight", get_insert),
-            ("SetInsertItemsLeftToRight", set_insert),
-            ("GetBankAutosortDisabled", get_bank),
-            ("SetBankAutosortDisabled", set_bank),
-            ("GetBagSlotFlag", c_container_get_bag_slot_flag),
-            (
-                "GetBackpackAutosortDisabled",
-                c_container_get_backpack_autosort_disabled,
-            ),
-            (
-                "GetBackpackSellJunkDisabled",
-                c_container_get_backpack_sell_junk_disabled,
-            ),
-            ("SetBagSlotFlag", c_container_set_bag_slot_flag),
-            (
-                "SetBackpackAutosortDisabled",
-                c_container_set_backpack_autosort_disabled,
-            ),
-            (
-                "SetBackpackSellJunkDisabled",
-                c_container_set_backpack_sell_junk_disabled,
-            ),
-            ("GetContainerFreeSlots", free_slots),
-            ("GetContainerNumFreeSlots", free_count),
-            ("CalculateTotalNumberOfFreeBagSlots", total_free),
-            ("HasContainerItem", has_item),
-            ("GetContainerItemLink", link),
-            ("GetContainerItemInfo", info),
-            ("GetContainerItemCooldown", cooldown),
-            ("SetItemSearch", set_search),
-            ("IsContainerFiltered", is_filtered),
-            ("GetBagName", bag_name),
-            ("ContainerIDToInventoryID", to_slot),
-        ],
-    )
+c_ns_fns! { install, "C_Container";
+    "GetSortBagsRightToLeft" => |state| read(state, sort_right_to_left),
+    "SetSortBagsRightToLeft" => |state| write(state, sort_right_to_left),
+    "GetInsertItemsLeftToRight" => |state| read(state, insert_left_to_right),
+    "SetInsertItemsLeftToRight" => |state| write(state, insert_left_to_right),
+    "GetBankAutosortDisabled" => |state| read(state, bank_autosort_disabled),
+    "SetBankAutosortDisabled" => |state| write(state, bank_autosort_disabled),
+    "GetBagSlotFlag" => lua_get!(|state, bag: i32, flag: i32| bag_slot_flag_is_set(state, bag, flag)?),
+    "GetBackpackAutosortDisabled" => lua_get!(|state| {
+        bag_slot_flag_is_set(
+            state,
+            BACKPACK_BAG_INDEX,
+            BAG_SLOT_FLAG_DISABLE_AUTO_SORT,
+        )?
+    }),
+    "GetBackpackSellJunkDisabled" => lua_get!(|state| {
+        bag_slot_flag_is_set(
+            state,
+            BACKPACK_BAG_INDEX,
+            BAG_SLOT_FLAG_EXCLUDE_JUNK_SELL,
+        )?
+    }),
+    "SetBagSlotFlag" => c_container_set_bag_slot_flag,
+    "SetBackpackAutosortDisabled" => c_container_set_backpack_autosort_disabled,
+    "SetBackpackSellJunkDisabled" => c_container_set_backpack_sell_junk_disabled,
+    "GetContainerFreeSlots" => free_slots,
+    "GetContainerNumFreeSlots" => sim_get!(|host, id: i32| {
+        let free = host.bags.get(&id).into_iter().flatten().filter(|r| r.is_none()).count() as u32;
+        let family = host.gameplay.inventory.bag_info.get(&id).map_or(0, |b| b.family);
+        (free, family)
+    }),
+    "CalculateTotalNumberOfFreeBagSlots" => total_free,
+    "HasContainerItem" => lua_get!(|s| bag_item(s)?.is_some()),
+    "GetContainerItemLink" => link,
+    "GetContainerItemInfo" => info,
+    "GetContainerItemCooldown" => cooldown,
+    "SetItemSearch" => set_search,
+    "IsContainerFiltered" => sim_get!(|host, bag: i32| !host.gameplay.inventory.item_search.is_empty()
+    && host
+        .bags
+        .get(&bag)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .all(|&(id, _)| filtered(&host, id))),
+    "GetBagName" => sim_get!(|h, bag: i32| {
+        h.gameplay
+            .inventory
+            .bag_info
+            .get(&bag)
+            .map(|row| row.name.clone())
+    }),
+    "ContainerIDToInventoryID" => sim_get!(|h, bag: i32| {
+        h.gameplay
+            .inventory
+            .bag_info
+            .get(&bag)
+            .and_then(|row| row.inventory_slot)
+    }),
 }

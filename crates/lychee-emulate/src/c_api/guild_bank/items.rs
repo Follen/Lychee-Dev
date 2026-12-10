@@ -19,9 +19,7 @@ fn tab_index(tab: i32) -> Option<usize> {
 fn get_info(s: &mut LuaState) -> LuaResult<u32> {
     let key = location(s)?;
     let host = borrow_state(s)?;
-    let Some(&(id, count)) = host.gameplay.guild.bank.items.get(&key) else {
-        return Ok(0);
-    };
+    let &(id, count) = some_or_return!(host.gameplay.guild.bank.items.get(&key), Ok(0));
     let icon = match host.data_provider.item_icon(id) {
         DataLookup::Found { value, .. } if value != 0 => value,
         _ => 134400,
@@ -59,42 +57,35 @@ fn get_link(s: &mut LuaState) -> LuaResult<u32> {
 }
 fn store(s: &mut LuaState) -> LuaResult<u32> {
     let key = location(s)?;
-    let Some(index) = tab_index(key.0) else {
-        return Ok(0);
-    };
+    let index = some_or_return!(tab_index(key.0), Ok(0));
     let mut host = borrow_state_mut(s)?;
     let crate::SimState { gameplay, bags, .. } = &mut *host;
     let bank = &mut gameplay.guild.bank;
-    let Some(tab) = bank.tabs.get_mut(index) else {
-        return Ok(0);
-    };
+    let tab = some_or_return!(bank.tabs.get_mut(index), Ok(0));
     if !tab.is_viewable || tab.remaining_withdrawals == 0 {
         return Ok(0);
     }
-    let Some(item) = bank.items.get(&key).copied() else {
-        return Ok(0);
-    };
-    let Some((bag, slot)) = bags
-        .range_mut(0..=5)
-        .filter(|(id, _)| {
-            gameplay
-                .inventory
-                .bag_info
-                .get(id)
-                .is_none_or(|bag| bag.family == 0)
-        })
-        .find_map(|(&bag, slots)| {
-            slots
-                .iter_mut()
-                .enumerate()
-                .find(|(i, v)| {
-                    v.is_none() && !gameplay.inventory.locked_slots.contains(&(bag, i + 1))
-                })
-                .map(|(_, slot)| (bag, slot))
-        })
-    else {
-        return Ok(0);
-    };
+    let item = some_or_return!(bank.items.get(&key).copied(), Ok(0));
+    let (bag, slot) = some_or_return!(
+        bags.range_mut(0..=5)
+            .filter(|(id, _)| {
+                gameplay
+                    .inventory
+                    .bag_info
+                    .get(id)
+                    .is_none_or(|bag| bag.family == 0)
+            })
+            .find_map(|(&bag, slots)| {
+                slots
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(i, v)| {
+                        v.is_none() && !gameplay.inventory.locked_slots.contains(&(bag, i + 1))
+                    })
+                    .map(|(_, slot)| (bag, slot))
+            }),
+        Ok(0)
+    );
     *slot = Some(item);
     bank.items.remove(&key);
     if tab.remaining_withdrawals > 0 {
@@ -109,9 +100,7 @@ fn store(s: &mut LuaState) -> LuaResult<u32> {
 fn split(s: &mut LuaState) -> LuaResult<u32> {
     let key = location(s)?;
     let count = u32::from_stack(s, 3)?;
-    let Some(index) = tab_index(key.0).filter(|i| *i < 8) else {
-        return Ok(0);
-    };
+    let index = some_or_return!(tab_index(key.0).filter(|i| *i < 8), Ok(0));
     let mut host = borrow_state_mut(s)?;
     if host.gameplay.cursor.is_some() {
         return Ok(0);
@@ -120,15 +109,11 @@ fn split(s: &mut LuaState) -> LuaResult<u32> {
     if !bank.open || !(1..=98).contains(&key.1) {
         return Ok(0);
     }
-    let Some(tab) = bank.tabs.get_mut(index) else {
-        return Ok(0);
-    };
+    let tab = some_or_return!(bank.tabs.get_mut(index), Ok(0));
     if !tab.is_viewable || tab.remaining_withdrawals == 0 {
         return Ok(0);
     }
-    let Some((id, stack)) = bank.items.get_mut(&key) else {
-        return Ok(0);
-    };
+    let (id, stack) = some_or_return!(bank.items.get_mut(&key), Ok(0));
     if count == 0 || count >= *stack {
         return Ok(0);
     }
@@ -151,9 +136,7 @@ fn split(s: &mut LuaState) -> LuaResult<u32> {
 }
 fn pickup(s: &mut LuaState) -> LuaResult<u32> {
     let key = location(s)?;
-    let Some(index) = tab_index(key.0) else {
-        return Ok(0);
-    };
+    let index = some_or_return!(tab_index(key.0), Ok(0));
     let mut host = borrow_state_mut(s)?;
     if host.profile.source_family != crate::SourceFamily::Mainline {
         return Ok(0);
@@ -185,16 +168,17 @@ fn pickup(s: &mut LuaState) -> LuaResult<u32> {
 }
 fn get_num_bank_slots(state: &mut LuaState) -> LuaResult<u32> {
     let slots = borrow_state(state)?.gameplay.bank.purchased_bag_slots;
-    state.push(Val::Num(slots as f64));
-    state.push(Val::Bool(slots >= MAX_BANK_BAG_SLOTS));
-    Ok(2)
+    lua_values!(
+        state,
+        Val::Num(slots as f64),
+        Val::Bool(slots >= MAX_BANK_BAG_SLOTS)
+    )
 }
 
 fn get_bank_slot_cost(state: &mut LuaState) -> LuaResult<u32> {
     let purchased_slots = i32::from_stack(state, 1).unwrap_or(0);
     let cost = 1_000 * (i64::from(purchased_slots) + 1);
-    state.push(Val::Num(cost as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(cost as f64))
 }
 
 fn purchase_slot(state: &mut LuaState) -> LuaResult<u32> {
@@ -212,8 +196,7 @@ fn bank_button_id_to_inv_slot_id(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         button_id
     };
-    state.push(Val::Num(inv_slot_id as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(inv_slot_id as f64))
 }
 
 fn bank_bag_inventory_slot_id(button_id: i32) -> i32 {

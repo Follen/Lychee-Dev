@@ -81,9 +81,7 @@ fn call_named_global(state: &mut LuaState, name: &str, argument: &str) -> LuaRes
 
 fn run_macro(state: &mut LuaState) -> LuaResult<u32> {
     let macros = borrow_state(state)?.gameplay.macros.clone();
-    let Some(zero_based) = resolve_macro_slot(state, 1, &macros) else {
-        return Ok(0);
-    };
+    let zero_based = some_or_return!(resolve_macro_slot(state, 1, &macros), Ok(0));
     if zero_based >= macros.len() {
         return Ok(0);
     }
@@ -91,24 +89,16 @@ fn run_macro(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-fn stop_macro(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?.gameplay.running_macro = None;
-    Ok(0)
-}
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     for (name, f) in [
         ("RunMacro", run_macro as RustFn),
-        ("StopMacro", stop_macro),
+        ("StopMacro", sim_set!(|h| h.gameplay.running_macro = None)),
         ("PickupMacro", pickup_macro),
     ] {
         s.register_function(name, f)?;
     }
-    crate::c_api::register_namespace(
-        s,
-        "C_Macro",
-        &[
-            ("SetMacroExecuteLineCallback", set_callback),
-            ("RunMacroText", run_text),
-        ],
-    )
+    c_ns!(s, "C_Macro", {
+        "SetMacroExecuteLineCallback" => set_callback,
+        "RunMacroText" => run_text,
+    })
 }

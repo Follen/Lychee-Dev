@@ -16,24 +16,17 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     if !borrow_state(s)?.profile.source_family.is_mainline_family() {
         return Ok(());
     }
-    crate::c_api::register_namespace(
-        s,
-        "C_GuildInfo",
-        &[
-            ("GetPreferredPlaySettings", read),
-            ("RequestPreferredPlaySettings", request),
-            ("SetPreferredPlaySettings", update),
-            ("GetPreferredPlaySettingsFeatures", |s| {
-                let host = borrow_state(s)?;
-                let values = (
-                    host.gameplay.guild.locale_changes,
-                    host.gameplay.guild.datacenter_changes,
-                );
-                drop(host);
-                values.into_stack(s)
-            }),
-        ],
-    )
+    c_ns!(s, "C_GuildInfo", {
+        "GetPreferredPlaySettings" => read,
+        "RequestPreferredPlaySettings" => request,
+        "SetPreferredPlaySettings" => update,
+        "GetPreferredPlaySettingsFeatures" => sim_get!(|host| {
+            (
+                host.gameplay.guild.locale_changes,
+                host.gameplay.guild.datacenter_changes,
+            )
+        }),
+    })
 }
 fn read(state: &mut LuaState) -> LuaResult<u32> {
     let input = borrow_state(state)?.gameplay.guild.preferences;
@@ -63,8 +56,7 @@ fn request(state: &mut LuaState) -> LuaResult<u32> {
     if started {
         publish(state, input)?;
     }
-    state.push(Val::Bool(started));
-    Ok(1)
+    lua_values!(state, Val::Bool(started))
 }
 
 fn can_change(sim: &SimState) -> bool {
@@ -123,8 +115,7 @@ fn update(state: &mut LuaState) -> LuaResult<u32> {
     if started {
         publish(state, input)?;
     }
-    state.push(Val::Bool(started));
-    Ok(1)
+    lua_values!(state, Val::Bool(started))
 }
 
 fn publish(state: &mut LuaState, input: PreferredPlay) -> LuaResult<()> {

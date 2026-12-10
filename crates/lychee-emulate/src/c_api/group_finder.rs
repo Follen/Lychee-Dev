@@ -136,22 +136,22 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         drop(h);
         category.into_stack(s)
     })?;
-    s.register_function("IsPartyLFG", |s| {
-        let v = sim(s)?.gameplay.group_finder.party_lfg;
-        v.into_stack(s)
-    })?;
-    s.register_function("IsLFGComplete", |s| {
-        let v = sim(s)?.gameplay.group_finder.complete;
-        v.into_stack(s)
-    })?;
-    s.register_function("IsAllowedToUserTeleport", |s| {
-        let v = sim(s)?.gameplay.group_finder.teleport_allowed;
-        v.into_stack(s)
-    })?;
-    s.register_function("CanPartyLFGBackfill", |s| {
-        let v = sim(s)?.gameplay.group_finder.backfill.is_some();
-        v.into_stack(s)
-    })?;
+    s.register_function(
+        "IsPartyLFG",
+        sim_get!(|h| h.gameplay.group_finder.party_lfg),
+    )?;
+    s.register_function(
+        "IsLFGComplete",
+        sim_get!(|h| h.gameplay.group_finder.complete),
+    )?;
+    s.register_function(
+        "IsAllowedToUserTeleport",
+        sim_get!(|h| h.gameplay.group_finder.teleport_allowed),
+    )?;
+    s.register_function(
+        "CanPartyLFGBackfill",
+        sim_get!(|h| h.gameplay.group_finder.backfill.is_some()),
+    )?;
     s.register_function("GetPartyLFGBackfillInfo", |s| {
         let v = sim(s)?.gameplay.group_finder.backfill.clone();
         match v {
@@ -163,10 +163,10 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         let v = sim(s)?.gameplay.group_finder.ready_check;
         (v.is_some(), v.unwrap_or(false)).into_stack(s)
     })?;
-    s.register_function("GetPartyLFGID", |s| {
-        let id = sim(s)?.gameplay.group_finder.party_slot;
-        id.into_stack(s)
-    })?;
+    s.register_function(
+        "GetPartyLFGID",
+        sim_get!(|h| h.gameplay.group_finder.party_slot),
+    )?;
     s.register_function("GetLFGRoleUpdate", |s| {
         let role = sim(s)?.gameplay.group_finder.role_check;
         let active = role.is_some();
@@ -213,118 +213,96 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         (row.holiday, row.category, row.silent).into_stack(s)?;
         Ok(15)
     })?;
-    s.register_function("GetLFGDeserterExpiration", |s| {
-        let h = sim(s)?;
-        let value = h
+    s.register_function(
+        "GetLFGDeserterExpiration",
+        sim_get!(|h| h
             .gameplay
             .group_finder
             .deserter_expires
-            .filter(|at| *at > h.clock.seconds());
-        drop(h);
-        value.into_stack(s)
-    })?;
-    super::register_namespace(
-        s,
-        "C_LFGList",
-        &[
-            ("ClearCreationTextFields", |s| {
-                crate::lua_api::sim_mut(s)?
-                    .gameplay
-                    .group_finder
-                    .draft_fields
-                    .clear();
-                Ok(0)
-            }),
-            ("CopyActiveEntryInfoToCreationFields", |s| {
-                let mut h = crate::lua_api::sim_mut(s)?;
-                let g = &mut h.gameplay.group_finder;
-                g.draft_fields = g
-                    .active_listing
-                    .as_ref()
-                    .and_then(|v| v.as_object())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
-                    .collect();
-                Ok(0)
-            }),
-            ("GetLfgCategoryInfo", |s| {
-                let id = u32::from_stack(s, 1)?;
-                let v = sim(s)?
-                    .gameplay
-                    .group_finder
-                    .lfg_categories
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_default();
-                json_to_lua_value(s, v).into_stack(s)
-            }),
-            ("GetAvailableActivityGroups", |s| {
-                let category = u32::from_stack(s, 1)?;
-                let ids = sim(s)?
-                    .gameplay
-                    .group_finder
-                    .activity_groups
-                    .iter()
-                    .filter(|(_, r)| r.0 == category)
-                    .map(|(&id, _)| id)
-                    .collect::<Vec<_>>();
-                json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
-            }),
-            ("GetAvailableActivities", |s| {
-                let cat = u32::from_stack(s, 1)?;
-                let group = Option::<u32>::from_stack(s, 2)?.unwrap_or_default();
-                let ids = sim(s)?
-                    .gameplay
-                    .group_finder
-                    .activities
-                    .iter()
-                    .filter(|(_, r)| r.0 == cat && (group == 0 || r.1 == group))
-                    .map(|(&id, _)| id)
-                    .collect::<Vec<_>>();
-                json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
-            }),
-            ("GetActivityInfoTable", |s| {
-                let id = u32::from_stack(s, 1)?;
-                let v = sim(s)?
-                    .gameplay
-                    .group_finder
-                    .activities
-                    .get(&id)
-                    .map(|r| r.2.clone())
-                    .unwrap_or_default();
-                json_to_lua_value(s, v).into_stack(s)
-            }),
-            ("RequestAvailableActivities", |s| {
-                crate::lua_api::sim_mut(s)?
-                    .gameplay
-                    .group_finder
-                    .activities_requested = true;
-                crate::lua_api::frame::event(s, "LFG_LIST_AVAILABILITY_UPDATE", &[])?;
-                Ok(0)
-            }),
-            ("GetFilteredSearchResults", |s| {
-                let rows = sim(s)?.gameplay.group_finder.search_results.clone();
-                let n = rows.len() as u32;
-                let v = json_to_lua_value(s, serde_json::json!(rows));
-                (n, v).into_stack(s)
-            }),
-            ("IsPremadeGroupFinderEnabled", |s| {
-                let enabled = !sim(s)?.gameplay.group_finder.premade_disabled;
-                enabled.into_stack(s)
-            }),
-            ("GetNumApplications", |s| {
-                let h = sim(s)?;
-                let apps = &h.gameplay.group_finder.applications;
-                let counts = (
-                    apps.len() as u32,
-                    apps.values().filter(|&&v| v).count() as u32,
-                );
-                drop(h);
-                counts.into_stack(s)
-            }),
-        ],
+            .filter(|at| *at > h.clock.seconds())),
     )?;
+    c_ns!(s, "C_LFGList", {
+        "ClearCreationTextFields" => sim_set!(|h| h.gameplay.group_finder.draft_fields.clear()),
+        "CopyActiveEntryInfoToCreationFields" => |s| {
+            let mut h = crate::lua_api::sim_mut(s)?;
+            let g = &mut h.gameplay.group_finder;
+            g.draft_fields = g
+                .active_listing
+                .as_ref()
+                .and_then(|v| v.as_object())
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_owned())))
+                .collect();
+            Ok(0)
+        },
+        "GetLfgCategoryInfo" => |s| {
+            let id = u32::from_stack(s, 1)?;
+            let v = sim(s)?
+                .gameplay
+                .group_finder
+                .lfg_categories
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
+            json_to_lua_value(s, v).into_stack(s)
+        },
+        "GetAvailableActivityGroups" => |s| {
+            let category = u32::from_stack(s, 1)?;
+            let ids = sim(s)?
+                .gameplay
+                .group_finder
+                .activity_groups
+                .iter()
+                .filter(|(_, r)| r.0 == category)
+                .map(|(&id, _)| id)
+                .collect::<Vec<_>>();
+            json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
+        },
+        "GetAvailableActivities" => |s| {
+            let cat = u32::from_stack(s, 1)?;
+            let group = Option::<u32>::from_stack(s, 2)?.unwrap_or_default();
+            let ids = sim(s)?
+                .gameplay
+                .group_finder
+                .activities
+                .iter()
+                .filter(|(_, r)| r.0 == cat && (group == 0 || r.1 == group))
+                .map(|(&id, _)| id)
+                .collect::<Vec<_>>();
+            json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
+        },
+        "GetActivityInfoTable" => |s| {
+            let id = u32::from_stack(s, 1)?;
+            let v = sim(s)?
+                .gameplay
+                .group_finder
+                .activities
+                .get(&id)
+                .map(|r| r.2.clone())
+                .unwrap_or_default();
+            json_to_lua_value(s, v).into_stack(s)
+        },
+        "RequestAvailableActivities" => |s| {
+            crate::lua_api::sim_mut(s)?
+                .gameplay
+                .group_finder
+                .activities_requested = true;
+            crate::lua_api::frame::event(s, "LFG_LIST_AVAILABILITY_UPDATE", &[])?;
+            Ok(0)
+        },
+        "GetFilteredSearchResults" => |s| {
+            let rows = sim(s)?.gameplay.group_finder.search_results.clone();
+            let n = rows.len() as u32;
+            let v = json_to_lua_value(s, serde_json::json!(rows));
+            (n, v).into_stack(s)
+        },
+        "IsPremadeGroupFinderEnabled" => sim_get!(|h| !h.gameplay.group_finder.premade_disabled),
+        "GetNumApplications" => sim_get!(|h| {
+            let apps = &h.gameplay.group_finder.applications;
+            ( apps.len() as u32, apps.values().filter(|&&v| v).count() as u32, )
+        }),
+    })?;
     s.register_function("GetLFDChoiceOrder", |s| {
         let a = serde_json::json!(sim(s)?.gameplay.group_finder.ordered_dungeons);
         json_to_lua_value(s, a).into_stack(s)
@@ -333,60 +311,44 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         let rows = serde_json::json!(sim(s)?.gameplay.group_finder.scenarios);
         json_to_lua_value(s, rows).into_stack(s)
     })?;
-    super::register_namespace(
-        s,
-        "C_LFGInfo",
-        &[
-            ("GetLFDLockStates", |s| {
-                let h = sim(s)?;
-                let g = &h.gameplay.group_finder;
-                let rows:Vec<_>=g.locked_dungeons.iter().map(|(id,r)|serde_json::json!({"lfgID":id,"reason":r,"hideEntry":g.hidden_locked_dungeons.contains(id)})).collect();
-                drop(h);
-                json_to_lua_value(s, serde_json::Value::Array(rows)).into_stack(s)
-            }),
-            ("IsGroupFinderEnabled", |s| {
-                let v = sim(s)?.gameplay.premade_group_finder_style.unwrap_or(1) != 0;
-                v.into_stack(s)
-            }),
-            ("CanPlayerUseScenarioFinder", |s| {
-                access(s, |g| &g.scenario_denial)
-            }),
-            ("CanPlayerUseLFD", |s| access(s, |g| &g.dungeon_denial)),
-            ("CanPlayerUseLFR", |s| access(s, |g| &g.raid_denial)),
-            ("CanPlayerUseGroupFinder", |s| {
-                access(s, |g| &g.group_denial)
-            }),
-            ("CanPlayerUsePremadeGroup", |s| {
-                access(s, |g| &g.premade_denial)
-            }),
-            ("IsLFREnabled", |s| {
-                let v = sim(s)?.gameplay.group_finder.lfr_enabled;
-                v.into_stack(s)
-            }),
-            ("IsLFDEnabled", |s| {
-                let enabled = !sim(s)?.gameplay.group_finder.dungeon_disabled;
-                enabled.into_stack(s)
-            }),
-            ("IsLFGModeActiveForCategory", |s| {
-                let category = u32::from_stack(s, 1)?;
-                let active = sim(s)?
-                    .gameplay
-                    .group_finder
-                    .active_categories
-                    .contains(&category);
-                active.into_stack(s)
-            }),
-            ("GetLFGCategoryInfo", |s| {
-                let id = u32::from_stack(s, 1)?;
-                let value = sim(s)?
-                    .gameplay
-                    .group_finder
-                    .category_names
-                    .get(&id)
-                    .map(|(name, order)| serde_json::json!({"name":name,"order":order}))
-                    .unwrap_or_default();
-                json_to_lua_value(s, value).into_stack(s)
-            }),
-        ],
-    )
+    c_ns!(s, "C_LFGInfo", {
+        "GetLFDLockStates" => |s| {
+            let h = sim(s)?;
+            let g = &h.gameplay.group_finder;
+            let rows:Vec<_>=g.locked_dungeons.iter().map(|(id,r)|serde_json::json!({"lfgID":id,"reason":r,"hideEntry":g.hidden_locked_dungeons.contains(id)})).collect();
+            drop(h);
+            json_to_lua_value(s, serde_json::Value::Array(rows)).into_stack(s)
+        },
+        "IsGroupFinderEnabled" => sim_get!(|h| h.gameplay.premade_group_finder_style.unwrap_or(1) != 0),
+        "CanPlayerUseScenarioFinder" => |s| {
+            access(s, |g| &g.scenario_denial)
+        },
+        "CanPlayerUseLFD" => |s| access(s, |g| &g.dungeon_denial),
+        "CanPlayerUseLFR" => |s| access(s, |g| &g.raid_denial),
+        "CanPlayerUseGroupFinder" => |s| {
+            access(s, |g| &g.group_denial)
+        },
+        "CanPlayerUsePremadeGroup" => |s| {
+            access(s, |g| &g.premade_denial)
+        },
+        "IsLFREnabled" => sim_get!(|h| h.gameplay.group_finder.lfr_enabled),
+        "IsLFDEnabled" => sim_get!(|h| !h.gameplay.group_finder.dungeon_disabled),
+        "IsLFGModeActiveForCategory" => sim_get!(|h, category: u32| {
+            h.gameplay
+                .group_finder
+                .active_categories
+                .contains(&category)
+        }),
+        "GetLFGCategoryInfo" => |s| {
+            let id = u32::from_stack(s, 1)?;
+            let value = sim(s)?
+                .gameplay
+                .group_finder
+                .category_names
+                .get(&id)
+                .map(|(name, order)| serde_json::json!({"name":name,"order":order}))
+                .unwrap_or_default();
+            json_to_lua_value(s, value).into_stack(s)
+        },
+    })
 }

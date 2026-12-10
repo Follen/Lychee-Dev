@@ -2,14 +2,10 @@
 //!
 //! Reference: `lmathlib.c` in PUC-Rio Lua 5.1.1.
 
-use crate::error::{LuaError, LuaResult, RuntimeError};
-use crate::vm::execute::coerce_to_number;
+use super::{bad_argument, check_number, nargs};
+use crate::error::LuaResult;
 use crate::vm::state::LuaState;
 use crate::vm::value::Val;
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
 
 const PI: f64 = std::f64::consts::PI;
 const RADIANS_PER_DEGREE: f64 = PI / 180.0;
@@ -17,54 +13,12 @@ const RADIANS_PER_DEGREE: f64 = PI / 180.0;
 /// RAND_MAX matching common C implementations (2^31 - 1).
 const RAND_MAX: u64 = 0x7FFF_FFFF;
 
-// ---------------------------------------------------------------------------
-// Argument helpers
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn nargs(state: &LuaState) -> usize {
-    state.top.saturating_sub(state.base)
-}
-
-#[inline]
-fn arg(state: &LuaState, n: usize) -> Val {
-    let idx = state.base + n;
-    if idx < state.top {
-        state.stack_get(idx)
-    } else {
-        Val::Nil
-    }
-}
-
-fn bad_argument(name: &str, n: usize, msg: &str) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: format!("bad argument #{n} to '{name}' ({msg})"),
-        level: 0,
-        traceback: vec![],
-    })
-}
-
-/// Extracts a number argument, coercing strings like `luaL_checknumber`.
-fn check_number(state: &LuaState, name: &str, n: usize) -> LuaResult<f64> {
-    let val = arg(state, n);
-    match val {
-        Val::Num(v) => Ok(v),
-        Val::Str(_) => coerce_to_number(val, &state.gc)
-            .ok_or_else(|| bad_argument(name, n + 1, "number expected")),
-        _ => Err(bad_argument(name, n + 1, "number expected")),
-    }
-}
-
 /// Extracts an integer argument (truncates float), matching `luaL_checkint`.
 fn check_int(state: &LuaState, name: &str, n: usize) -> LuaResult<i32> {
     let v = check_number(state, name, n)?;
     #[allow(clippy::cast_possible_truncation)]
     Ok(v as i32)
 }
-
-// ---------------------------------------------------------------------------
-// Return helpers
-// ---------------------------------------------------------------------------
 
 #[inline]
 #[allow(clippy::unnecessary_wraps)]
@@ -74,93 +28,35 @@ fn push_num(state: &mut LuaState, n: f64) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // Single-argument math functions
-// ---------------------------------------------------------------------------
 
-pub fn math_abs(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "abs", 0)?;
-    push_num(state, x.abs())
+macro_rules! unary_math {
+    ($name:ident, $lua:literal, $method:ident) => {
+        pub fn $name(state: &mut LuaState) -> LuaResult<u32> {
+            let value = check_number(state, $lua, 0)?;
+            push_num(state, value.$method())
+        }
+    };
 }
 
-pub fn math_sin(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "sin", 0)?;
-    push_num(state, x.sin())
-}
+unary_math!(math_abs, "abs", abs);
+unary_math!(math_sin, "sin", sin);
+unary_math!(math_cos, "cos", cos);
+unary_math!(math_tan, "tan", tan);
+unary_math!(math_sinh, "sinh", sinh);
+unary_math!(math_cosh, "cosh", cosh);
+unary_math!(math_tanh, "tanh", tanh);
+unary_math!(math_asin, "asin", asin);
+unary_math!(math_acos, "acos", acos);
+unary_math!(math_atan, "atan", atan);
+unary_math!(math_ceil, "ceil", ceil);
+unary_math!(math_floor, "floor", floor);
+unary_math!(math_sqrt, "sqrt", sqrt);
+unary_math!(math_exp, "exp", exp);
+unary_math!(math_log, "log", ln);
+unary_math!(math_log10, "log10", log10);
 
-pub fn math_cos(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "cos", 0)?;
-    push_num(state, x.cos())
-}
-
-pub fn math_tan(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "tan", 0)?;
-    push_num(state, x.tan())
-}
-
-pub fn math_sinh(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "sinh", 0)?;
-    push_num(state, x.sinh())
-}
-
-pub fn math_cosh(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "cosh", 0)?;
-    push_num(state, x.cosh())
-}
-
-pub fn math_tanh(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "tanh", 0)?;
-    push_num(state, x.tanh())
-}
-
-pub fn math_asin(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "asin", 0)?;
-    push_num(state, x.asin())
-}
-
-pub fn math_acos(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "acos", 0)?;
-    push_num(state, x.acos())
-}
-
-pub fn math_atan(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "atan", 0)?;
-    push_num(state, x.atan())
-}
-
-pub fn math_ceil(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "ceil", 0)?;
-    push_num(state, x.ceil())
-}
-
-pub fn math_floor(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "floor", 0)?;
-    push_num(state, x.floor())
-}
-
-pub fn math_sqrt(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "sqrt", 0)?;
-    push_num(state, x.sqrt())
-}
-
-pub fn math_exp(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "exp", 0)?;
-    push_num(state, x.exp())
-}
-
-pub fn math_log(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "log", 0)?;
-    push_num(state, x.ln())
-}
-
-pub fn math_log10(state: &mut LuaState) -> LuaResult<u32> {
-    let x = check_number(state, "log10", 0)?;
-    push_num(state, x.log10())
-}
-
-// ---------------------------------------------------------------------------
 // Two-argument math functions
-// ---------------------------------------------------------------------------
 
 pub fn math_atan2(state: &mut LuaState) -> LuaResult<u32> {
     let y = check_number(state, "atan2", 0)?;
@@ -187,9 +83,7 @@ pub fn math_ldexp(state: &mut LuaState) -> LuaResult<u32> {
     push_num(state, ldexp(x, e))
 }
 
-// ---------------------------------------------------------------------------
 // Angle conversion
-// ---------------------------------------------------------------------------
 
 pub fn math_deg(state: &mut LuaState) -> LuaResult<u32> {
     let x = check_number(state, "deg", 0)?;
@@ -201,9 +95,7 @@ pub fn math_rad(state: &mut LuaState) -> LuaResult<u32> {
     push_num(state, x * RADIANS_PER_DEGREE)
 }
 
-// ---------------------------------------------------------------------------
 // Multi-return functions
-// ---------------------------------------------------------------------------
 
 /// `math.modf(x)` -- returns integer part and fractional part.
 pub fn math_modf(state: &mut LuaState) -> LuaResult<u32> {
@@ -228,9 +120,7 @@ pub fn math_frexp(state: &mut LuaState) -> LuaResult<u32> {
     Ok(2)
 }
 
-// ---------------------------------------------------------------------------
 // Variadic functions
-// ---------------------------------------------------------------------------
 
 /// `math.min(x, ...)` -- returns the minimum of its arguments.
 pub fn math_min(state: &mut LuaState) -> LuaResult<u32> {
@@ -264,9 +154,7 @@ pub fn math_max(state: &mut LuaState) -> LuaResult<u32> {
     push_num(state, dmax)
 }
 
-// ---------------------------------------------------------------------------
 // Random number generation
-// ---------------------------------------------------------------------------
 
 /// Linear congruential generator step.
 ///
@@ -320,11 +208,7 @@ pub fn math_random(state: &mut LuaState) -> LuaResult<u32> {
             let result = (r * f64::from(u - l + 1)).floor() + f64::from(l);
             push_num(state, result)
         }
-        _ => Err(LuaError::Runtime(RuntimeError {
-            message: "wrong number of arguments".into(),
-            level: 0,
-            traceback: vec![],
-        })),
+        _ => Err(crate::runtime_error("wrong number of arguments")),
     }
 }
 
@@ -339,9 +223,7 @@ pub fn math_randomseed(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-// ---------------------------------------------------------------------------
 // frexp / ldexp -- IEEE 754 bit manipulation
-// ---------------------------------------------------------------------------
 
 /// Decomposes `x` into mantissa `m` and exponent `e` such that
 /// `x = m * 2^e`, where `0.5 <= |m| < 1` (or `m = 0` for zero input).
@@ -396,16 +278,10 @@ fn ldexp(x: f64, e: i32) -> f64 {
     result * f64::from_bits(bias)
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 #[allow(clippy::float_cmp, clippy::suboptimal_flops)]
 mod tests {
     use super::*;
-
-    // --- frexp tests ---
 
     #[test]
     fn frexp_normal() {
@@ -467,8 +343,6 @@ mod tests {
         let reconstructed = ldexp(m, e);
         assert_eq!(reconstructed, x);
     }
-
-    // --- ldexp tests ---
 
     #[test]
     fn ldexp_basic() {

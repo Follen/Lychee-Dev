@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('doctor','arch-gates','drive-slice','drive-replay','drive-rurutia','drive-six-products','drive-render-pipeline','drive-headed-smoke','drive-visual-diff','cleanup')]
+    [ValidateSet('doctor','arch-gates','drive-slice','drive-replay','drive-rurutia','drive-six-products','drive-render-pipeline','drive-wave4-ux','drive-headed-smoke','drive-visual-diff','cleanup')]
     [string]$Action,
     [string]$WorkDir = (Join-Path $env:TEMP 'lychee-emulate-verify-work'),
     [string]$ProofDir = (Join-Path $env:TEMP 'lychee-emulate-verify-proof'),
@@ -312,6 +312,68 @@ return tonumber(defC) == 50 and tonumber(defB) == 50 and tonumber(defG) == 1
             $process = Get-Process -Id $started.pid -ErrorAction SilentlyContinue
             if ($process) { Check ($process.WaitForExit(10000)) "Host $sid remained alive after stop" }
         }
+    }
+    drive-wave4-ux {
+        $actionsData = Invoke-Emu @('inspect','--kind','actions') 'wave4-actions-schema'
+        $opCount = ($actionsData.payload.categories.PSObject.Properties | ForEach-Object { $_.Value.Count } | Measure-Object -Sum).Sum
+        Check ($opCount -ge 50 -and $actionsData.payload.schema.oneOf.Count -ge 50) "Expected >= 50 documented AdminAction operations, got $opCount"
+
+        $wtfRoot = Join-Path $work 'WTF'
+        $acctSv = Join-Path $wtfRoot 'Account\TestAcct\SavedVariables'
+        $charSv = Join-Path $wtfRoot 'Account\TestAcct\TestRealm\TestChar\SavedVariables'
+        [IO.Directory]::CreateDirectory($acctSv) | Out-Null
+        [IO.Directory]::CreateDirectory($charSv) | Out-Null
+        Set-Content -LiteralPath (Join-Path $acctSv 'Lychee Dev.lua') -Value 'LycheeToolkitDB = { wtfProbe = "from-account" }'
+        Set-Content -LiteralPath (Join-Path $charSv 'Lychee Dev.lua') -Value 'LycheeToolkitCharDB = { charProbe = 77 }'
+        $wtfBefore = Get-Inventory $wtfRoot
+
+        $actions = @(
+            @{ op='set_money'; copper=123456 },
+            @{ op='set_group'; is_raid=$true; members=@(@{ unit='raid1'; name='Lead'; class_file='PALADIN'; role='TANK' }, @{ unit='raid6'; name='Heal'; class_file='PRIEST'; role='HEALER' }) },
+            @{ op='spawn_nameplate'; unit='nameplate1'; name='Dummy'; health=500; max_health=1000 },
+            @{ op='set_secrecy'; auras=$true }
+        )
+        $eval = @'
+local b = CreateFrame("Button", "VerifyBindBtn", UIParent)
+b:RegisterForClicks("AnyDown", "AnyUp")
+local clicked = 0
+b:SetScript("OnClick", function(_, btn) if btn == "RightButton" then clicked = clicked + 1 end end)
+SetBindingClick("SHIFT-F", "VerifyBindBtn", "RightButton")
+return (LycheeToolkitDB and LycheeToolkitDB.wtfProbe == "from-account")
+    and GetMoney() == 123456
+    and IsInRaid()
+    and C_NamePlate.GetNamePlateForUnit("nameplate1") ~= nil
+    and C_Secrets.ShouldAurasBeSecret()
+    and A_Admin == nil
+'@
+        $instance = Join-Path $work 'wave4-run'
+        $r = Invoke-ReadOnlyRun $instance 'wave4-wtf-admin-run' @(
+            '--addon',$lychee,'--blizzard-ui','minimal',
+            '--import-wtf',$wtfRoot,
+            '--actions-json',(ConvertTo-Json -InputObject $actions -Depth 8 -Compress),
+            '--eval',$eval
+        )
+        Check ($r.data.eval_result -eq 'true' -and !$r.data.lua_errors.Count) "wave4-ux eval failed: $($r.data.eval_result) errs=$($r.data.lua_errors -join '; ')"
+        Check ((Get-Inventory $wtfRoot) -eq $wtfBefore) 'Read-only --import-wtf mutated the source WTF directory!'
+
+        $bindActions = @(
+            @{ op='eval_addon_lua'; code='VerifyBindHits = 0; local b = CreateFrame("Button", "VerifyKeyBtn", UIParent); b:RegisterForClicks("AnyDown"); b:SetScript("OnClick", function(_, btn) if btn == "RightButton" then VerifyBindHits = VerifyBindHits + 1 end end); SetBindingClick("SHIFT-F", "VerifyKeyBtn", "RightButton")' },
+            @{ op='dispatch_input'; input=@{ kind='key_down'; key='F'; shift=$true; ctrl=$false; alt=$false } }
+        )
+        $rBind = Invoke-ReadOnlyRun (Join-Path $work 'wave4-bind') 'wave4-keybind-run' @(
+            '--addon',$lychee,'--blizzard-ui','minimal',
+            '--actions-json',(ConvertTo-Json -InputObject $bindActions -Depth 8 -Compress),
+            '--slash','/fstack',
+            '--eval','return VerifyBindHits == 1 and A_Admin == nil'
+        )
+        Check ($rBind.data.eval_result -eq 'true' -and !$rBind.data.lua_errors.Count) "wave4 keybind/fstack failed: $($rBind.data.eval_result)"
+
+        Save-Json 'wave4-ux.json' ([ordered]@{
+            documented_actions = $opCount
+            wtf_immutable = ((Get-Inventory $wtfRoot) -eq $wtfBefore)
+            admin_readback = $r.data.eval_result
+            keybind_fstack = $rBind.data.eval_result
+        })
     }
     drive-headed-smoke {
         Copy-Bindings $hostHome 'retail'

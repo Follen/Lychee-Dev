@@ -51,8 +51,7 @@ pub(crate) fn get_offer_portrait(state: &mut LuaState) -> LuaResult<u32> {
         return Ok(push_portrait(state, portrait));
     }
     // Mainline/QuestFrame.lua:585–591 uses zero to omit the portrait.
-    state.push(Val::Num(0.0));
-    Ok(1)
+    lua_values!(state, Val::Num(0.0))
 }
 
 fn push_portrait(state: &mut LuaState, portrait: QuestLogPortrait) -> u32 {
@@ -72,6 +71,5 @@ fn push_portrait(state: &mut LuaState, portrait: QuestLogPortrait) -> u32 {
 
 pub(crate) fn should_show(state: &mut LuaState) -> LuaResult<u32> {
     let show = lookup(&*borrow_state(state)?, None).is_some_and(|row| row.display_id != 0);
-    state.push(Val::Bool(show));
-    Ok(1)
+    lua_values!(state, Val::Bool(show))
 }

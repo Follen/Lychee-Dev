@@ -308,8 +308,10 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
         let Val::Table(t) = methods else {
             unreachable!()
         };
-        table_set_static(state, val, "methods", methods);
-        table_set_static(state, val, "__metatable", Val::Bool(false));
+        lua_fields!(state, val, {
+            "methods" => methods,
+            "__metatable" => Val::Bool(false),
+        });
         table_set_rust_fn_static(state, mt, "__tostring", |s| {
             let curve = curve(s)?;
             let prefix = if curve.color {
@@ -325,18 +327,9 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
         let common: &[(&str, RustFn)] = &[
             ("AddPoint", add_point),
             ("Evaluate", evaluate),
-            ("GetPointCount", |s| {
-                let n = curve(s)?.points.len() as f64;
-                n.into_stack(s)
-            }),
-            ("ClearPoints", |s| {
-                curve(s)?.points.clear();
-                Ok(0)
-            }),
-            ("GetType", |s| {
-                let n = curve(s)?.curve_type;
-                n.into_stack(s)
-            }),
+            ("GetPointCount", lua_get!(|s| curve(s)?.points.len() as f64)),
+            ("ClearPoints", lua_action!(|s| curve(s)?.points.clear())),
+            ("GetType", lua_get!(|s| curve(s)?.curve_type)),
             ("SetType", |s| {
                 let n = Option::<i32>::from_stack(s, 2)?.unwrap_or_default();
                 curve(s)?.curve_type = n;
@@ -362,43 +355,35 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
             }
         }
     }
-    super::register_namespace(
-        state,
-        "C_CurveUtil",
-        &[
-            ("CreateCurve", |s| {
-                create(
-                    s,
-                    Curve {
-                        id: 0,
-                        points: vec![],
-                        curve_type: 0,
-                        color: false,
-                    },
-                )
-            }),
-            ("CreateColorCurve", |s| {
-                create(
-                    s,
-                    Curve {
-                        id: 0,
-                        points: vec![],
-                        curve_type: 0,
-                        color: true,
-                    },
-                )
-            }),
-        ],
-    )?;
+    c_ns!(state, "C_CurveUtil", {
+        "CreateCurve" => |s| {
+            create(
+                s,
+                Curve {
+                    id: 0,
+                    points: vec![],
+                    curve_type: 0,
+                    color: false,
+                },
+            )
+        },
+        "CreateColorCurve" => |s| {
+            create(
+                s,
+                Curve {
+                    id: 0,
+                    points: vec![],
+                    curve_type: 0,
+                    color: true,
+                },
+            )
+        },
+    })?;
     if sim(state)?.profile.caps.secret_values_12_0 {
-        super::register_namespace(
-            state,
-            "C_CurveUtil",
-            &[
-                ("EvaluateColorFromBoolean", select_color),
-                ("EvaluateColorValueFromBoolean", select_channel),
-            ],
-        )?;
+        c_ns!(state, "C_CurveUtil", {
+            "EvaluateColorFromBoolean" => select_color,
+            "EvaluateColorValueFromBoolean" => select_channel,
+        })?;
     }
     Ok(())
 }

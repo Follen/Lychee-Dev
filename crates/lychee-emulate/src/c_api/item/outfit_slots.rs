@@ -24,11 +24,17 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             ("GetLinkedSlotInfo", get_linked_slots),
             (
                 "GetTransmogOutfitSlotFromInventorySlot",
-                slot_from_inventory_slot,
+                lua_get!(|state, inventory_slot: i32| (some_or_return!(
+                    outfit_slot_from_inventory(inventory_slot),
+                    Ok(0)
+                )) as f64),
             ),
             (
                 "GetTransmogOutfitSlotForInventoryType",
-                slot_for_inventory_type,
+                lua_get!(|state, inventory_type: i32| (some_or_return!(
+                    outfit_slot_for_inventory_type(inventory_type),
+                    Ok(0)
+                )) as f64),
             ),
             ("GetUnassignedAtlasForSlot", unassigned_atlas),
             ("GetUnassignedDisplayAtlasForSlot", unassigned_display_atlas),
@@ -131,14 +137,12 @@ fn read_slot(state: &LuaState) -> LuaResult<i32> {
 
 fn is_weapon(state: &mut LuaState) -> LuaResult<u32> {
     let slot = read_slot(state)?;
-    state.push(Val::Bool(slot >= 12));
-    Ok(1)
+    lua_values!(state, Val::Bool(slot >= 12))
 }
 
 fn has_secondary(state: &mut LuaState) -> LuaResult<u32> {
     let slot = read_slot(state)?;
-    state.push(Val::Bool(matches!(slot, 1 | 2)));
-    Ok(1)
+    lua_values!(state, Val::Bool(matches!(slot, 1 | 2)))
 }
 
 fn weapon_options(slot: i32) -> &'static [(i32, &'static str)] {
@@ -167,13 +171,13 @@ fn get_weapon_options(state: &mut LuaState) -> LuaResult<u32> {
                 "weaponOption"
             };
         table_set(state, row, option_field, Val::Num(*option as f64));
-        table_set(state, row, "name", name);
-        table_set(state, row, "enabled", Val::Bool(true));
+        lua_fields!(state, row, {
+            "name" => name,
+            "enabled" => Val::Bool(true),
+        });
         table_set_num(state, table, (index + 1) as f64, row);
     }
-    state.push(array);
-    state.push(Val::Nil);
-    Ok(2)
+    lua_values!(state, array, Val::Nil)
 }
 
 fn category_matches(slot: i32, option: i32, category: i32) -> bool {
@@ -198,18 +202,14 @@ fn get_collection(state: &mut LuaState) -> LuaResult<u32> {
     if !category_matches(slot, option, category) {
         return Ok(0);
     }
-    let table = create_table(state);
-    let name = create_string(state, collection_name(category));
-    table_set(state, table, "name", name);
-    table_set(state, table, "isWeapon", Val::Bool(slot >= 12));
-    table_set(
+    lua_values!(
         state,
-        table,
-        "canHaveIllusions",
-        Val::Bool(matches!(option, 1 | 2 | 7)),
-    );
-    state.push(table);
-    Ok(1)
+        lua_obj!(state, {
+            "name" => create_string(state, collection_name(category)),
+            "isWeapon" => Val::Bool(slot >= 12),
+            "canHaveIllusions" => Val::Bool(matches!(option, 1 | 2 | 7)),
+        }),
+    )
 }
 
 fn collection_name(category: i32) -> &'static str {
@@ -273,9 +273,11 @@ fn build_group(state: &mut LuaState, position: i32, split: bool, hunter: bool) -
             table_set_num(state, illusion_table, illusion_index as f64, row);
         }
     }
-    table_set(state, group, "position", Val::Num(position as f64));
-    table_set(state, group, "appearanceSlotInfo", appearances);
-    table_set(state, group, "illusionSlotInfo", illusions);
+    lua_fields!(state, group, {
+        "position" => Val::Num(position as f64),
+        "appearanceSlotInfo" => appearances,
+        "illusionSlotInfo" => illusions,
+    });
     group
 }
 
@@ -283,16 +285,13 @@ fn build_slot(state: &mut LuaState, slot: usize, kind: i32) -> Val {
     let definition = &SLOTS[slot];
     let row = create_table(state);
     let name = create_string(state, definition.name);
-    table_set(state, row, "slot", Val::Num(slot as f64));
-    table_set(state, row, "type", Val::Num(kind as f64));
-    table_set(
-        state,
-        row,
-        "collectionType",
-        Val::Num(definition.category as f64),
-    );
-    table_set(state, row, "slotName", name);
-    table_set(state, row, "isSecondary", Val::Bool(slot == 2));
+    lua_fields!(state, row, {
+        "slot" => Val::Num(slot as f64),
+        "type" => Val::Num(kind as f64),
+        "collectionType" => Val::Num(definition.category as f64),
+        "slotName" => name,
+        "isSecondary" => Val::Bool(slot == 2),
+    });
     row
 }
 
@@ -328,9 +327,7 @@ fn get_all_locations(state: &mut LuaState) -> LuaResult<u32> {
         let row = build_slot(state, slot, 1);
         table_set_num(state, illusion_table, (index + 1) as f64, row);
     }
-    state.push(appearances);
-    state.push(illusions);
-    Ok(2)
+    lua_values!(state, appearances, illusions)
 }
 
 fn get_linked_slots(state: &mut LuaState) -> LuaResult<u32> {
@@ -341,19 +338,11 @@ fn get_linked_slots(state: &mut LuaState) -> LuaResult<u32> {
     let table = create_table(state);
     let primary = build_slot(state, 1, 0);
     let secondary = build_slot(state, 2, 0);
-    table_set(state, table, "primarySlotInfo", primary);
-    table_set(state, table, "secondarySlotInfo", secondary);
-    state.push(table);
-    Ok(1)
-}
-
-fn slot_from_inventory_slot(state: &mut LuaState) -> LuaResult<u32> {
-    let inventory_slot = i32::from_stack(state, 1)?;
-    let Some(slot) = outfit_slot_from_inventory(inventory_slot) else {
-        return Ok(0);
-    };
-    state.push(Val::Num(slot as f64));
-    Ok(1)
+    lua_fields!(state, table, {
+        "primarySlotInfo" => primary,
+        "secondarySlotInfo" => secondary,
+    });
+    lua_values!(state, table)
 }
 
 pub(super) fn outfit_slot_from_inventory(inventory_slot: i32) -> Option<i32> {
@@ -374,15 +363,6 @@ pub(super) fn outfit_slot_from_inventory(inventory_slot: i32) -> Option<i32> {
         18 => 5,
         _ => return None,
     })
-}
-
-fn slot_for_inventory_type(state: &mut LuaState) -> LuaResult<u32> {
-    let inventory_type = i32::from_stack(state, 1)?;
-    let Some(slot) = outfit_slot_for_inventory_type(inventory_type) else {
-        return Ok(0);
-    };
-    state.push(Val::Num(slot as f64));
-    Ok(1)
 }
 
 pub(super) fn outfit_slot_for_inventory_type(inventory_type: i32) -> Option<i32> {
@@ -428,22 +408,24 @@ fn atlas_suffix(slot: i32) -> &'static str {
 
 fn unassigned_atlas(state: &mut LuaState) -> LuaResult<u32> {
     let slot = read_slot(state)?;
-    let atlas = create_string(
+    lua_values!(
         state,
-        &format!("transmog-gearslot-unassigned-{}", atlas_suffix(slot)),
-    );
-    state.push(atlas);
-    Ok(1)
+        create_string(
+            state,
+            &format!("transmog-gearslot-unassigned-{}", atlas_suffix(slot)),
+        ),
+    )
 }
 
 fn unassigned_display_atlas(state: &mut LuaState) -> LuaResult<u32> {
     let slot = read_slot(state)?;
-    let atlas = create_string(
+    lua_values!(
         state,
-        &format!("transmog-appearance-unassigned-{}", atlas_suffix(slot)),
-    );
-    state.push(atlas);
-    Ok(1)
+        create_string(
+            state,
+            &format!("transmog-appearance-unassigned-{}", atlas_suffix(slot)),
+        ),
+    )
 }
 
 fn get_groups(state: &mut LuaState) -> LuaResult<u32> {
@@ -462,6 +444,5 @@ fn get_groups(state: &mut LuaState) -> LuaResult<u32> {
         let group = build_group(state, position, false, hunter);
         table_set_num(state, table, (position + 1) as f64, group);
     }
-    state.push(array);
-    Ok(1)
+    lua_values!(state, array)
 }

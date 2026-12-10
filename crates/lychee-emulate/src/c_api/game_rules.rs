@@ -15,87 +15,59 @@ pub struct GamepadDevice {
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     console::install(state)?;
-    state.register_function("IsUsingGamepad", |s| {
-        let using = sim(s)?.gameplay.using_gamepad;
-        using.into_stack(s)
-    })?;
+    state.register_function("IsUsingGamepad", sim_get!(|h| h.gameplay.using_gamepad))?;
     let kiosk = crate::lua_api::ensure_namespace(state, "Kiosk")?;
-    crate::bridge::table_set_rust_fn_static(state, kiosk, "IsEnabled", |s| {
-        let active = sim(s)?.gameplay.kiosk_enabled;
-        active.into_stack(s)
-    })?;
-    crate::bridge::table_set_rust_fn_static(state, kiosk, "IsCompetitiveModeEnabled", |s| {
-        let active = sim(s)?.gameplay.kiosk_competitive;
-        active.into_stack(s)
-    })?;
-    super::register_namespace(
+    crate::bridge::table_set_rust_fn_static(
         state,
-        "C_GameRules",
-        &[
-            ("IsAccountKeyBindingsEnabled", |s| {
-                let enabled = sim(s)?.gameplay.account.key_bindings_enabled;
-                enabled.into_stack(s)
-            }),
-            ("IsSelfFoundAllowed", |s| {
-                let allowed = sim(s)?
-                    .gameplay
-                    .game_rules
-                    .get("22")
-                    .is_some_and(|v| v.integer != 0 || (v.number != 0. && !v.number.is_nan()));
-                allowed.into_stack(s)
-            }),
-            ("IsHardcoreActive", is_hardcore_active),
-            ("GetActiveGameMode", game_mode),
-            ("IsStandard", |s| {
-                let active = mode_id(s)? == 1;
-                active.into_stack(s)
-            }),
-            ("IsWoWHack", |s| {
-                let active = mode_id(s)? == 3;
-                active.into_stack(s)
-            }),
-            ("IsPlunderstorm", |s| {
-                let active = mode_id(s)? == 2;
-                active.into_stack(s)
-            }),
-            ("IsGameRuleActive", rule_active),
-            ("GetGameRuleAsInt", |s| {
-                let value = rule(s)?.unwrap_or_default();
-                (value.integer as f64).into_stack(s)
-            }),
-            ("GetGameRuleAsFloat", |s| {
-                let value = rule(s)?.unwrap_or_default();
-                let shift = Option::<i32>::from_stack(s, 2)?.unwrap_or(0).max(0);
-                (value.number / 10f64.powi(shift)).into_stack(s)
-            }),
-            ("GetGameRuleAsString", |s| {
-                let value = rule(s)?.unwrap_or_default();
-                value.text.into_stack(s)
-            }),
-            ("GetGameRuleAsFrameStrata", |s| {
-                let text = rule(s)?
-                    .map(|v| v.text)
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| "UNKNOWN".to_owned());
-                text.into_stack(s)
-            }),
-            ("IsRewardsShopEnabled", |s| false.into_stack(s)),
-            ("GetGameModeGlueScreenName", |s| {
-                let sim = sim(s)?;
-                let name = sim.gameplay.glue_screen.clone().or_else(|| {
-                    (!sim.profile.source_family.is_mainline_family())
-                        .then(|| "CharacterSelect".to_owned())
-                });
-                drop(sim);
-                name.into_stack(s)
-            }),
-        ],
+        kiosk,
+        "IsEnabled",
+        sim_get!(|h| h.gameplay.kiosk_enabled),
     )?;
-    super::register_namespace(
+    crate::bridge::table_set_rust_fn_static(
         state,
-        "C_Glue",
-        &[("IsOnGlueScreen", |s| false.into_stack(s))],
+        kiosk,
+        "IsCompetitiveModeEnabled",
+        sim_get!(|h| h.gameplay.kiosk_competitive),
     )?;
+    c_ns!(state, "C_GameRules", {
+        "IsAccountKeyBindingsEnabled" => sim_get!(|h| h.gameplay.account.key_bindings_enabled),
+        "IsSelfFoundAllowed" => sim_get!(|h| h
+        .gameplay
+        .game_rules
+        .get("22")
+        .is_some_and(|v| v.integer != 0 || (v.number != 0. && !v.number.is_nan()))),
+        "IsHardcoreActive" => sim_get!(|s| s.hardcore_realm),
+        "GetActiveGameMode" => game_mode,
+        "IsStandard" => lua_get!(|s| mode_id(s)? == 1),
+        "IsWoWHack" => lua_get!(|s| mode_id(s)? == 3),
+        "IsPlunderstorm" => lua_get!(|s| mode_id(s)? == 2),
+        "IsGameRuleActive" => rule_active,
+        "GetGameRuleAsInt" => |s| {
+            let value = rule(s)?.unwrap_or_default();
+            (value.integer as f64).into_stack(s)
+        },
+        "GetGameRuleAsFloat" => |s| {
+            let value = rule(s)?.unwrap_or_default();
+            let shift = Option::<i32>::from_stack(s, 2)?.unwrap_or(0).max(0);
+            (value.number / 10f64.powi(shift)).into_stack(s)
+        },
+        "GetGameRuleAsString" => |s| {
+            let value = rule(s)?.unwrap_or_default();
+            value.text.into_stack(s)
+        },
+        "GetGameRuleAsFrameStrata" => lua_get!(|s| {
+            rule(s)?
+                .map(|v| v.text)
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "UNKNOWN".to_owned())
+        }),
+        "IsRewardsShopEnabled" => |s| false.into_stack(s),
+        "GetGameModeGlueScreenName" => sim_get!(|sim| sim.gameplay.glue_screen.clone().or_else(|| {
+            (!sim.profile.source_family.is_mainline_family())
+                .then(|| "CharacterSelect".to_owned())
+        })),
+    })?;
+    c_ns!(state, "C_Glue", { "IsOnGlueScreen" => |s| false.into_stack(s) })?;
     {
         let mut host = sim_mut(state)?;
         for (name, value) in [
@@ -109,7 +81,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             host.cvars.register(name, value);
         }
     }
-    super::register_namespace(state, "C_Sound", &[("PlaySound", play_sound)])?;
+    c_ns!(state, "C_Sound", { "PlaySound" => play_sound })?;
     state.register_function("PlaySound", play_sound)?;
     state.register_function("PlaySoundFile", |s| {
         let file = if matches!(crate::bridge::stack_val(s, 1), Val::Num(_)) {
@@ -137,49 +109,41 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         }
         Ok(count as u32)
     })?;
-    super::register_namespace(
-        state,
-        "C_InputInterfaceStyle",
-        &[("GetCurrentStyle", input_style)],
-    )?;
-    super::register_namespace(
-        state,
-        "C_RestrictedActions",
-        &[
-            ("GetAddOnRestrictionState", restriction_state),
-            ("IsAddOnRestrictionActive", restriction_active),
-            ("InCombatLockdown", |s| {
-                let active = sim(s)?.world.in_combat;
-                active.into_stack(s)
-            }),
-        ],
-    )?;
+    c_ns!(state, "C_InputInterfaceStyle", {
+        "GetCurrentStyle" => sim_get!(|s| {
+            let value = s.cvars.get( &s.world, s.data_provider.as_ref(), "InputDeviceInterfaceStyle", );
+            match value.as_deref() {
+                Some("gamepad") => 1,
+                Some(v) => v.parse::<i32>().unwrap_or(0),
+                None => 0,
+            }
+        }),
+    })?;
+    c_ns!(state, "C_RestrictedActions", {
+        "GetAddOnRestrictionState" => restriction_state,
+        "IsAddOnRestrictionActive" => lua_get!(|state| restriction(state)?),
+        "InCombatLockdown" => sim_get!(|h| h.world.in_combat),
+    })?;
     if sim(state)?.modules_enabled() {
-        super::register_namespace(
-            state,
-            "C_RestrictedActions",
-            &[("CheckAllowProtectedFunctions", check_protected)],
-        )?;
+        c_ns!(state, "C_RestrictedActions", { "CheckAllowProtectedFunctions" => check_protected })?;
     }
-    super::register_namespace(
-        state,
-        "C_GamePad",
-        &[
-            (
-                "GetAllowHoverEventsWithFreeLook",
-                get_allow_hover_events_with_free_look,
-            ),
-            (
-                "SetAllowHoverEventsWithFreeLook",
-                set_allow_hover_events_with_free_look,
-            ),
-            ("IsEnabled", is_enabled),
-            ("GetAllDeviceIDs", device_ids),
-            ("GetDeviceRawState", device_raw_state),
-            ("GetDeviceMappedState", get_device_mapped_state),
-            ("StickIndexToConfigName", stick_index_to_config_name),
-        ],
-    )?;
+    c_ns!(state, "C_GamePad", {
+        "GetAllowHoverEventsWithFreeLook" => sim_get!(|s| s.gamepad_free_look_hover),
+        "SetAllowHoverEventsWithFreeLook" => set_allow_hover_events_with_free_look,
+        "IsEnabled" => sim_get!(|s| {
+            let data = &*s.data_provider;
+            Val::Bool(
+                s.cvars
+                    .get(&s.world, data, "GamePadEnable")
+                    .as_deref()
+                    .is_some_and(crate::cvars::CVarStorage::bool_value),
+            )
+        }),
+        "GetAllDeviceIDs" => device_ids,
+        "GetDeviceRawState" => device_raw_state,
+        "GetDeviceMappedState" => get_device_mapped_state,
+        "StickIndexToConfigName" => stick_index_to_config_name,
+    })?;
     Ok(())
 }
 fn play_sound(s: &mut LuaState) -> LuaResult<u32> {
@@ -222,20 +186,6 @@ fn enqueue_sound(
     (true, handle).into_stack(s)
 }
 
-fn is_hardcore_active(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let result = Val::Bool(s.hardcore_realm);
-    drop(s);
-    result.into_stack(state)
-}
-
-fn get_allow_hover_events_with_free_look(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let result = Val::Bool(s.gamepad_free_look_hover);
-    drop(s);
-    result.into_stack(state)
-}
-
 fn set_allow_hover_events_with_free_look(state: &mut LuaState) -> LuaResult<u32> {
     let s = sim(state)?;
     let enabled = bool::from_stack(state, 1)?;
@@ -251,19 +201,6 @@ fn set_allow_hover_events_with_free_look(state: &mut LuaState) -> LuaResult<u32>
         )?;
     }
     Ok(0)
-}
-
-fn is_enabled(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let data = &*s.data_provider;
-    let result = Val::Bool(
-        s.cvars
-            .get(&s.world, data, "GamePadEnable")
-            .as_deref()
-            .is_some_and(crate::cvars::CVarStorage::bool_value),
-    );
-    drop(s);
-    result.into_stack(state)
 }
 
 fn device_ids(state: &mut LuaState) -> LuaResult<u32> {
@@ -292,9 +229,7 @@ fn device_raw_state(state: &mut LuaState) -> LuaResult<u32> {
 }
 fn get_device_mapped_state(state: &mut LuaState) -> LuaResult<u32> {
     let s = sim(state)?;
-    let Some(sticks) = s.gamepad_sticks.as_ref() else {
-        return Ok(0);
-    };
+    let sticks = some_or_return!(s.gamepad_sticks.as_ref(), Ok(0));
     let values: Vec<_> = sticks
         .iter()
         .map(|(_, x, y)| serde_json::json!({"x":x, "y":y, "len":x.hypot(*y)}))
@@ -357,21 +292,6 @@ fn rule_active(state: &mut LuaState) -> LuaResult<u32> {
         .is_some_and(|v| !forever || v.integer != 0 || (v.number != 0. && !v.number.is_nan()))
         .into_stack(state)
 }
-fn input_style(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let value = s.cvars.get(
-        &s.world,
-        s.data_provider.as_ref(),
-        "InputDeviceInterfaceStyle",
-    );
-    let index = match value.as_deref() {
-        Some("gamepad") => 1,
-        Some(v) => v.parse::<i32>().unwrap_or(0),
-        None => 0,
-    };
-    drop(s);
-    index.into_stack(state)
-}
 fn restriction(state: &mut LuaState) -> LuaResult<bool> {
     const FORCED: &[&str] = &[
         "addonCombatRestrictionsForced",
@@ -401,7 +321,4 @@ fn restriction(state: &mut LuaState) -> LuaResult<bool> {
 }
 fn restriction_state(state: &mut LuaState) -> LuaResult<u32> {
     (if restriction(state)? { 2 } else { 0 }).into_stack(state)
-}
-fn restriction_active(state: &mut LuaState) -> LuaResult<u32> {
-    restriction(state)?.into_stack(state)
 }

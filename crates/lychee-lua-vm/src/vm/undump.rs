@@ -1,13 +1,4 @@
-//! Binary chunk deserializer (load PUC-Rio Lua 5.1.1 binary format).
-//!
-//! Implements the loader side of the binary chunk format described in
-//! `lundump.h`. Produces an unpatched Proto (strings in `string_pool`,
-//! `Val::Nil` placeholders in `constants`) identical to compiler output.
-//! The caller uses `patch_string_constants()` to intern strings before
-//! execution.
-//!
-//! Error messages match PUC-Rio format:
-//! `"{name}: {reason} in precompiled chunk"`.
+//! Load 64-bit little-endian PUC-Rio chunks into the same unpatched prototypes as the compiler.
 
 use crate::error::{LuaError, LuaResult, SyntaxError};
 
@@ -16,9 +7,7 @@ use super::proto::{LocalVar, Proto, ProtoRef, StringPoolEntry};
 use super::string::lua_hash;
 use super::value::Val;
 
-// ---------------------------------------------------------------------------
 // Constant type tags (matching lundump.c)
-// ---------------------------------------------------------------------------
 
 /// Constant type: nil.
 const LUA_TNIL: u8 = 0;
@@ -32,63 +21,56 @@ const LUA_TNUMBER: u8 = 3;
 /// Constant type: string.
 const LUA_TSTRING: u8 = 4;
 
-// ---------------------------------------------------------------------------
 // LoadState
-// ---------------------------------------------------------------------------
 
 /// Internal state for the undump operation.
 struct LoadState<'a> {
     /// Input data.
     data: &'a [u8],
-    /// Current read position.
-    pos: usize,
     /// Chunk name for error messages.
-    name: String,
+    name: &'a str,
 }
 
 impl<'a> LoadState<'a> {
-    fn new(data: &'a [u8], name: &str) -> Self {
-        Self {
-            data,
-            pos: 0,
-            name: name.to_string(),
-        }
-    }
-
     /// Returns a syntax error with the standard PUC-Rio format.
     fn error(&self, reason: &str) -> LuaError {
         LuaError::Syntax(SyntaxError {
             message: format!("{}: {} in precompiled chunk", self.name, reason),
-            source: self.name.clone(),
+            source: self.name.to_owned(),
             line: 0,
             raw_message: None,
         })
     }
 
-    /// Reads a single byte.
-    fn load_byte(&mut self) -> LuaResult<u8> {
-        if self.pos >= self.data.len() {
-            return Err(self.error("truncated"));
-        }
-        let b = self.data[self.pos];
-        self.pos += 1;
-        Ok(b)
-    }
-
-    /// Reads `n` bytes as a slice.
     fn load_block(&mut self, n: usize) -> LuaResult<&'a [u8]> {
-        if self.pos + n > self.data.len() {
-            return Err(self.error("truncated"));
-        }
-        let slice = &self.data[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(slice)
+        self.data
+            .split_off(..n)
+            .ok_or_else(|| self.error("truncated"))
     }
 
-    /// Reads a 4-byte little-endian int.
+    fn word<const N: usize>(&mut self) -> LuaResult<[u8; N]> {
+        let (bytes, rest) = self
+            .data
+            .split_first_chunk()
+            .ok_or_else(|| self.error("truncated"))?;
+        self.data = rest;
+        Ok(*bytes)
+    }
+
+    fn load_byte(&mut self) -> LuaResult<u8> {
+        Ok(self.word::<1>()?[0])
+    }
     fn load_int(&mut self) -> LuaResult<i32> {
-        let bytes = self.load_block(4)?;
-        Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        Ok(i32::from_le_bytes(self.word()?))
+    }
+
+    /// Check counts against the remaining input before reserving an output array.
+    fn count(&mut self, minimum_size: usize) -> LuaResult<usize> {
+        let n = self.load_int()? as usize;
+        if n > self.data.len() / minimum_size {
+            return Err(self.error("truncated"));
+        }
+        Ok(n)
     }
 
     /// Reads `n` little-endian u32 values from one contiguous block.
@@ -106,37 +88,13 @@ impl<'a> LoadState<'a> {
             .collect())
     }
 
-    /// Reads an 8-byte little-endian size_t (u64).
-    fn load_size(&mut self) -> LuaResult<u64> {
-        let bytes = self.load_block(8)?;
-        Ok(u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
-    }
-
-    /// Reads an 8-byte little-endian f64.
-    fn load_number(&mut self) -> LuaResult<f64> {
-        let bytes = self.load_block(8)?;
-        Ok(f64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
-    }
-
-    /// Reads a string in PUC-Rio format.
-    ///
-    /// Returns `None` for null strings (size == 0), `Some(bytes)` otherwise.
-    /// The null terminator is consumed but not included in the returned data.
-    fn load_string(&mut self) -> LuaResult<Option<Vec<u8>>> {
-        let size = self.load_size()?;
+    fn load_string(&mut self) -> LuaResult<Option<&'a [u8]>> {
+        let size = u64::from_le_bytes(self.word()?);
         if size == 0 {
             return Ok(None);
         }
-        // size includes the null terminator.
-        let data_len = (size - 1) as usize;
-        let data = self.load_block(data_len)?.to_vec();
-        // Consume the null terminator.
-        let _null = self.load_byte()?;
-        Ok(Some(data))
+        let n = usize::try_from(size).map_err(|_| self.error("size overflow"))?;
+        Ok(Some(&self.load_block(n)?[..n - 1]))
     }
 
     /// Validates the 12-byte header.
@@ -165,45 +123,33 @@ impl<'a> LoadState<'a> {
     }
 
     /// Loads the constant pool and nested protos.
-    fn load_constants(&mut self, proto: &mut Proto, parent_source: &str) -> LuaResult<()> {
-        let n = self.load_int()? as usize;
+    fn load_constants(&mut self, proto: &mut Proto) -> LuaResult<()> {
+        let n = self.count(1)?;
         proto.constants.reserve(n);
         for i in 0..n {
-            let tag = self.load_byte()?;
-            match tag {
-                LUA_TNIL => {
-                    proto.constants.push(Val::Nil);
-                }
-                LUA_TBOOLEAN => {
-                    let b = self.load_byte()?;
-                    proto.constants.push(Val::Bool(b != 0));
-                }
-                LUA_TNUMBER => {
-                    let num = self.load_number()?;
-                    proto.constants.push(Val::Num(num));
-                }
+            let value = match self.load_byte()? {
+                LUA_TNIL => Val::Nil,
+                LUA_TBOOLEAN => Val::Bool(self.load_byte()? != 0),
+                LUA_TNUMBER => Val::Num(f64::from_le_bytes(self.word()?)),
                 LUA_TSTRING => {
                     let bytes = self.load_string()?.unwrap_or_default();
-                    // Store as unpatched: placeholder Nil + string_pool entry.
-                    proto.constants.push(Val::Nil);
-                    let hash = lua_hash(&bytes);
                     proto.string_pool.push(StringPoolEntry {
                         index: i as u32,
-                        bytes,
-                        hash,
+                        bytes: bytes.to_vec(),
+                        hash: lua_hash(bytes),
                     });
+                    Val::Nil
                 }
-                _ => {
-                    return Err(self.error("bad constant type"));
-                }
-            }
+                _ => return Err(self.error("bad constant type")),
+            };
+            proto.constants.push(value);
         }
 
         // Nested protos.
-        let np = self.load_int()? as usize;
+        let np = self.count(40)?;
         proto.protos.reserve(np);
         for _ in 0..np {
-            let child = self.load_function(parent_source)?;
+            let child = self.load_function(&proto.source)?;
             proto.protos.push(child);
         }
 
@@ -217,11 +163,11 @@ impl<'a> LoadState<'a> {
         proto.line_info = self.load_u32_vec(n)?;
 
         // Local variables.
-        let n = self.load_int()? as usize;
+        let n = self.count(16)?;
         proto.local_vars.reserve(n);
         for _ in 0..n {
             let name = self.load_string()?.unwrap_or_default();
-            let name = String::from_utf8_lossy(&name).into_owned();
+            let name = String::from_utf8_lossy(name).into_owned();
             let start_pc = self.load_int()? as u32;
             let end_pc = self.load_int()? as u32;
             proto.local_vars.push(LocalVar {
@@ -232,13 +178,13 @@ impl<'a> LoadState<'a> {
         }
 
         // Upvalue names.
-        let n = self.load_int()? as usize;
+        let n = self.count(8)?;
         proto.upvalue_names.reserve(n);
         for _ in 0..n {
             let name = self.load_string()?.unwrap_or_default();
             proto
                 .upvalue_names
-                .push(String::from_utf8_lossy(&name).into_owned());
+                .push(String::from_utf8_lossy(name).into_owned());
         }
 
         Ok(())
@@ -250,13 +196,10 @@ impl<'a> LoadState<'a> {
     /// loaded source is NULL, the parent's source is used instead
     /// (matching PUC-Rio's `LoadFunction` in `lundump.c`).
     fn load_function(&mut self, parent_source: &str) -> LuaResult<ProtoRef> {
-        // Source name.
-        let source = match self.load_string()? {
-            Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            None => parent_source.to_string(),
+        let mut proto = match self.load_string()? {
+            Some(bytes) => Proto::new(&String::from_utf8_lossy(bytes)),
+            None => Proto::new(parent_source),
         };
-
-        let mut proto = Proto::new(&source);
 
         proto.line_defined = self.load_int()? as u32;
         proto.last_line_defined = self.load_int()? as u32;
@@ -266,16 +209,12 @@ impl<'a> LoadState<'a> {
         proto.max_stack_size = self.load_byte()?;
 
         self.load_code(&mut proto)?;
-        self.load_constants(&mut proto, &source)?;
+        self.load_constants(&mut proto)?;
         self.load_debug(&mut proto)?;
 
         Ok(ProtoRef::new(proto))
     }
 }
-
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
 
 /// Deserializes a PUC-Rio Lua 5.1.1 binary chunk into a Proto.
 ///
@@ -293,14 +232,10 @@ impl<'a> LoadState<'a> {
 /// Returns `LuaError::Syntax` for invalid binary chunks, with messages
 /// matching PUC-Rio format: `"{name}: {reason} in precompiled chunk"`.
 pub fn undump(data: &[u8], name: &str) -> LuaResult<ProtoRef> {
-    let mut s = LoadState::new(data, name);
+    let mut s = LoadState { data, name };
     s.load_header()?;
     s.load_function(name)
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -315,6 +250,23 @@ mod tests {
         let bytes = dump(&proto, None, false);
         let result = undump(&bytes, "=test");
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn truncated_sections_reject_impossible_counts_before_reserving() {
+        for count in [-1i32, i32::MAX] {
+            let bytes = count.to_le_bytes();
+            let mut reader = LoadState {
+                data: &bytes,
+                name: "=test",
+            };
+            assert!(reader.load_constants(&mut Proto::new("=test")).is_err());
+        }
+        let mut reader = LoadState {
+            data: &[0xff; 8],
+            name: "=test",
+        };
+        assert!(reader.load_string().is_err());
     }
 
     #[test]

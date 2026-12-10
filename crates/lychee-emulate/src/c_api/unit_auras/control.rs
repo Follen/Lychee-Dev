@@ -9,32 +9,20 @@ use crate::{
 };
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        state,
-        "C_LossOfControl",
-        &[
-            ("GetActiveLossOfControlData", query_player_data),
-            ("GetActiveLossOfControlDataCount", query_player_count),
-            ("GetActiveLossOfControlDataByUnit", query_unit_data),
-            ("GetActiveLossOfControlDataCountByUnit", query_unit_count),
-        ],
-    )?;
-    crate::c_api::register_namespace(
-        state,
-        "C_IncomingSummon",
-        &[
-            ("HasIncomingSummon", |s| {
-                let v = status(s)?;
-                s.push(Val::Bool(v != 0));
-                Ok(1)
-            }),
-            ("IncomingSummonStatus", |s| {
-                let v = status(s)?;
-                s.push(Val::Num(f64::from(v)));
-                Ok(1)
-            }),
-        ],
-    )
+    c_ns!(state, "C_LossOfControl", {
+        "GetActiveLossOfControlData" => query_player_data,
+        "GetActiveLossOfControlDataCount" => query_player_count,
+        "GetActiveLossOfControlDataByUnit" => query_unit_data,
+        "GetActiveLossOfControlDataCountByUnit" => query_unit_count,
+    })?;
+    c_ns!(state, "C_IncomingSummon", {
+        "HasIncomingSummon" => |s| {
+            let v = status(s)?;
+            s.push(Val::Bool(v != 0));
+            Ok(1)
+        },
+        "IncomingSummonStatus" => lua_get!(|s| f64::from(status(s)?)),
+    })
 }
 fn status(s: &LuaState) -> LuaResult<u8> {
     let unit = String::from_stack(s, 1)?;
@@ -71,8 +59,7 @@ fn push_count(state: &mut LuaState, unit: &str) -> LuaResult<u32> {
         .active_loss_of_control
         .get(unit)
         .map_or(0, Vec::len);
-    state.push(Val::Num(count as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(count as f64))
 }
 
 fn read_entry(
@@ -92,10 +79,10 @@ fn read_entry(
 }
 
 fn push_entry(state: &mut LuaState, unit: &str, index: i32) -> LuaResult<u32> {
-    let Some(entry) = read_entry(state, unit, index)? else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let entry = some_or_return!(
+        read_entry(state, unit, index)?,
+        lua_values!(state, Val::Nil)
+    );
     let data = create_table(state);
     for (key, text) in [
         ("locType", &entry.loc_type),
@@ -107,8 +94,7 @@ fn push_entry(state: &mut LuaState, unit: &str, index: i32) -> LuaResult<u32> {
     for (key, value) in numeric_fields(&entry) {
         table_set(state, data, key, value.map_or(Val::Nil, Val::Num));
     }
-    state.push(data);
-    Ok(1)
+    lua_values!(state, data)
 }
 
 fn numeric_fields(entry: &ActiveLossOfControlData) -> [(&'static str, Option<f64>); 9] {

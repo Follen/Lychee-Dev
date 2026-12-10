@@ -34,7 +34,11 @@ pub struct D3D11UiRenderer {
     context: ID3D11DeviceContext,
     target: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
-    post_target: Option<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView)>,
+    post_target: Option<(
+        ID3D11Texture2D,
+        ID3D11RenderTargetView,
+        ID3D11ShaderResourceView,
+    )>,
     staging: Option<(ID3D11Texture2D, [u32; 2])>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
@@ -51,6 +55,8 @@ pub struct D3D11UiRenderer {
     textures: HashMap<u32, ID3D11ShaderResourceView>,
     opaque_textures: HashSet<u32>,
     text_atlases: text_runs::TextAtlasCache,
+    text_geometry: FrameScene,
+    text_order: Vec<usize>,
     size: [u32; 2],
     text: Option<TextEngine>,
 }
@@ -260,6 +266,8 @@ impl D3D11UiRenderer {
                 textures: HashMap::new(),
                 opaque_textures: HashSet::new(),
                 text_atlases: text_runs::TextAtlasCache::default(),
+                text_geometry: FrameScene::default(),
+                text_order: Vec::new(),
                 size,
                 text: None,
             })
@@ -388,14 +396,25 @@ impl D3D11UiRenderer {
                 }
             }
         }
-        let expanded = self.prepare_text(scene)?;
-        let scene = expanded.as_ref().unwrap_or(scene);
+        if scene.text.is_empty() {
+            return self.draw_geometry(scene);
+        }
+        let mut expanded = std::mem::take(&mut self.text_geometry);
+        let result = self
+            .prepare_text(scene, &mut expanded)
+            .and_then(|()| self.draw_geometry(&expanded));
+        self.text_geometry = expanded;
+        result
+    }
+
+    fn draw_geometry(&mut self, scene: &FrameScene) -> Result<()> {
         let needs_post = !scene.post_process.is_identity();
         let draw_rtv = if needs_post {
             if self.post_target.is_none() {
                 let (tex, rtv) = target(&self.device, self.size)?;
-                let srv =
-                    unsafe { created(|o| self.device.CreateShaderResourceView(&tex, None, Some(o))) }?;
+                let srv = unsafe {
+                    created(|o| self.device.CreateShaderResourceView(&tex, None, Some(o)))
+                }?;
                 self.post_target = Some((tex, rtv, srv));
             }
             self.post_target.as_ref().expect("post target").1.clone()
@@ -456,6 +475,11 @@ impl D3D11UiRenderer {
                 ..Default::default()
             }]));
             ctx.OMSetRenderTargets(Some(&[Some(draw_rtv)]), None);
+            let mut previous_constants = None;
+            let mut previous_textures = None;
+            let mut bits = 0;
+            let mut previous_clip = None;
+            let mut previous_blend = None;
             for run in scene.runs.iter().filter(|r| r.index_count != 0) {
                 let [left, top, right, bottom] = intersect_clip(
                     run.scissor_rect,
@@ -464,57 +488,40 @@ impl D3D11UiRenderer {
                 if right <= left || bottom <= top {
                     continue;
                 }
-                ctx.RSSetScissorRects(Some(&[RECT {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                }]));
-                let mut views = [None, None, None, None];
-                let mut bits = 0u32;
-                for (n, id) in [
+                let clip = [left, top, right, bottom];
+                if previous_clip != Some(clip) {
+                    ctx.RSSetScissorRects(Some(&[RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    }]));
+                    previous_clip = Some(clip);
+                }
+                let textures = [
                     run.texture_srv_id,
                     run.mask0_srv_id,
                     run.mask1_srv_id,
                     run.mask2_srv_id,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if let Some(id) = id {
-                        let glyph = self.text_atlases.glyph_srv(id);
-                        if glyph.is_some() && n == 0 {
-                            bits |= 16;
-                        }
-                        if n == 1 && self.opaque_textures.contains(&id) {
-                            bits |= 32;
-                        }
-                        if n == 2 && self.opaque_textures.contains(&id) {
-                            bits |= 64;
-                        }
-                        if n == 3 && self.opaque_textures.contains(&id) {
-                            bits |= 128;
-                        }
-                        views[n] = Some(
-                            glyph
-                                .or_else(|| self.text_atlases.color_srv(id))
-                                .or_else(|| self.textures.get(&id))
-                                .ok_or_else(|| invalid("draw references unknown texture"))?
-                                .clone(),
-                        );
-                        bits |= 1 << n;
-                    }
+                ];
+                if previous_textures != Some(textures) {
+                    bits = self.bind_textures(textures)?;
+                    previous_textures = Some(textures);
                 }
                 let wu = if run.wrap_u == TexWrapMode::Clamp
-                    && matches!(run.address_mode, TexAddressMode::TileU | TexAddressMode::TileUV)
-                {
+                    && matches!(
+                        run.address_mode,
+                        TexAddressMode::TileU | TexAddressMode::TileUV
+                    ) {
                     TexWrapMode::Repeat
                 } else {
                     run.wrap_u
                 };
                 let wv = if run.wrap_v == TexWrapMode::Clamp
-                    && matches!(run.address_mode, TexAddressMode::TileV | TexAddressMode::TileUV)
-                {
+                    && matches!(
+                        run.address_mode,
+                        TexAddressMode::TileV | TexAddressMode::TileUV
+                    ) {
                     TexWrapMode::Repeat
                 } else {
                     run.wrap_v
@@ -536,9 +543,14 @@ impl D3D11UiRenderer {
                     base_wrap,
                     mask_wrap,
                 ];
-                ctx.UpdateSubresource(&self.constants, 0, None, data.as_ptr().cast(), 0, 0);
-                ctx.PSSetShaderResources(0, Some(&views));
-                ctx.OMSetBlendState(&self.blends[run.blend_mode as usize], None, u32::MAX);
+                if previous_constants != Some(data) {
+                    ctx.UpdateSubresource(&self.constants, 0, None, data.as_ptr().cast(), 0, 0);
+                    previous_constants = Some(data);
+                }
+                if previous_blend != Some(run.blend_mode) {
+                    ctx.OMSetBlendState(&self.blends[run.blend_mode as usize], None, u32::MAX);
+                    previous_blend = Some(run.blend_mode);
+                }
                 ctx.DrawIndexed(run.index_count, run.index_start, 0);
             }
             ctx.PSSetShaderResources(0, Some(&[None, None, None, None]));
@@ -547,6 +559,32 @@ impl D3D11UiRenderer {
             self.run_post_process(scene.post_process);
         }
         Ok(())
+    }
+
+    fn bind_textures(&self, ids: [Option<u32>; 4]) -> Result<u32> {
+        let mut views = [None, None, None, None];
+        let mut bits = 0;
+        for (n, id) in ids.into_iter().enumerate() {
+            let Some(id) = id else { continue };
+            let glyph = self.text_atlases.glyph_srv(id);
+            if n == 0 && glyph.is_some() {
+                bits |= 16;
+            } else if n > 0 && self.opaque_textures.contains(&id) {
+                bits |= 1 << (4 + n);
+            }
+            views[n] = Some(
+                glyph
+                    .or_else(|| self.text_atlases.color_srv(id))
+                    .or_else(|| self.textures.get(&id))
+                    .ok_or_else(|| invalid("draw references unknown texture"))?
+                    .clone(),
+            );
+            bits |= 1 << n;
+        }
+        unsafe {
+            self.context.PSSetShaderResources(0, Some(&views));
+        }
+        Ok(bits)
     }
 
     fn run_post_process(&self, post: PostProcessConfig) {
@@ -629,7 +667,11 @@ impl D3D11UiRenderer {
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context.Map(&buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-            std::ptr::copy_nonoverlapping(items.as_ptr().cast::<u8>(), mapped.pData.cast::<u8>(), len);
+            std::ptr::copy_nonoverlapping(
+                items.as_ptr().cast::<u8>(),
+                mapped.pData.cast::<u8>(),
+                len,
+            );
             context.Unmap(&buf, 0);
         }
         Ok(buf)
@@ -717,5 +759,38 @@ impl D3D11UiRenderer {
             // message pump never stalls on DWM VSync during drag/resize or occlusion.
             chain.Present(0, DXGI_PRESENT(0)).ok()
         }
+    }
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::*;
+
+    #[test]
+    fn warp_reuses_geometry_buffers_until_each_capacity_is_exceeded() {
+        let mut gpu = D3D11UiRenderer::new_warp([1, 1]).unwrap();
+        let mut scene = FrameScene {
+            vertices: vec![UiVertex::default(); 3],
+            indices: vec![0, 1, 2],
+            runs: vec![DrawRun {
+                index_count: 3,
+                scissor_rect: [0, 0, 1, 1],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        gpu.render(&scene).unwrap();
+        let first_vb = gpu.vb.as_ref().unwrap().0.clone();
+        let first_ib = gpu.ib.as_ref().unwrap().0.clone();
+        gpu.render(&scene).unwrap();
+        assert_eq!(&gpu.vb.as_ref().unwrap().0, &first_vb);
+        assert_eq!(&gpu.ib.as_ref().unwrap().0, &first_ib);
+        scene.vertices.resize(128, UiVertex::default());
+        gpu.render(&scene).unwrap();
+        assert_ne!(&gpu.vb.as_ref().unwrap().0, &first_vb);
+        assert_eq!(&gpu.ib.as_ref().unwrap().0, &first_ib);
+        scene.indices.resize(2048, 0);
+        gpu.render(&scene).unwrap();
+        assert_ne!(&gpu.ib.as_ref().unwrap().0, &first_ib);
     }
 }

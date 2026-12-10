@@ -1,16 +1,10 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_roleset.rs, GPL-3.0-only).
 use crate::{SimState, bridge::stack_val, lua_api::methods::*};
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_Roleset",
-        &[
-            ("ApplyRolesetFilters", apply_filters),
-            ("GetActiveAllowedRolesets", get_active_allowed),
-            ("GetActiveBlockedRolesets", get_active_blocked),
-        ],
-    )
+c_ns_fns! { install, "C_Roleset";
+    "ApplyRolesetFilters" => apply_filters,
+    "GetActiveAllowedRolesets" => get_active_allowed,
+    "GetActiveBlockedRolesets" => get_active_blocked,
 }
 /// Replaces both filters atomically; an empty table clears that filter.
 fn apply_filters(state: &mut LuaState) -> LuaResult<u32> {
@@ -151,13 +145,6 @@ fn roleset_names(state: &LuaState, index: i32) -> LuaResult<Vec<String>> {
 }
 
 pub(crate) fn push_names(state: &mut LuaState, names: &[String]) {
-    let result = create_table(state);
-    let Val::Table(array) = result else {
-        unreachable!("create_table must return a table");
-    };
-    for (index, name) in names.iter().enumerate() {
-        let name = create_string(state, name);
-        table_set_num(state, array, (index + 1) as f64, name);
-    }
+    let result = lua_array!(state, name in names.iter() => create_string(state, name));
     state.push(result);
 }

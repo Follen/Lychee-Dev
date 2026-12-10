@@ -16,13 +16,6 @@ pub(super) fn opt_string(state: &LuaState, index: i32) -> Option<String> {
     val_to_string(state, stack_val(state, index))
 }
 
-pub(super) fn opt_bool(state: &LuaState, index: i32) -> Option<bool> {
-    match stack_val(state, index) {
-        Val::Bool(value) => Some(value),
-        _ => None,
-    }
-}
-
 pub(super) fn opt_f32(state: &LuaState, index: i32) -> Option<f32> {
     match stack_val(state, index) {
         Val::Num(value) => Some(value as f32),

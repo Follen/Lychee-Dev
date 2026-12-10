@@ -56,10 +56,25 @@ const METHODS: &[(&str, RustFn)] = &[
     ("GetSuperTrackedContent", content),
     ("GetSuperTrackedMapPin", map_pin),
     ("GetSuperTrackedVignette", vignette),
-    ("IsSuperTrackingAnything", anything),
-    ("IsSuperTrackingQuest", is_quest),
-    ("IsSuperTrackingContent", is_content),
-    ("IsSuperTrackingMapPin", is_map_pin),
+    (
+        "IsSuperTrackingAnything",
+        sim_get!(|host| host
+            .super_track
+            .highest_priority(host.profile.source_family)
+            .is_some()),
+    ),
+    (
+        "IsSuperTrackingQuest",
+        sim_get!(|h| h.super_track.quest_tracking),
+    ),
+    (
+        "IsSuperTrackingContent",
+        sim_get!(|h| h.super_track.content_tracking),
+    ),
+    (
+        "IsSuperTrackingMapPin",
+        sim_get!(|h| h.super_track.map_pin_tracking),
+    ),
     ("IsSuperTrackingCorpse", corpse),
     ("SetSuperTrackedQuestID", set_quest),
     ("SetSuperTrackedContent", set_content),
@@ -86,15 +101,14 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
         .source_family
         .is_mainline_family()
     {
-        crate::c_api::register_namespace(
-            state,
-            "C_SuperTrack",
-            &[
-                ("SetSuperTrackedMapPin", set_map_pin),
-                ("SetSuperTrackedVignette", set_vignette),
-                ("GetHighestPrioritySuperTrackingType", highest_priority_type),
-            ],
-        )?;
+        c_ns!(state, "C_SuperTrack", {
+            "SetSuperTrackedMapPin" => set_map_pin,
+            "SetSuperTrackedVignette" => set_vignette,
+            "GetHighestPrioritySuperTrackingType" => sim_get!(|host| {
+                host.super_track
+                    .highest_priority(host.profile.source_family)
+            }),
+        })?;
     }
     Ok(())
 }
@@ -118,56 +132,56 @@ const SUPER_TRACKING_TYPE_CONTENT: i32 = 4;
 const SUPER_TRACKING_TYPE_MAP_PIN: i32 = 6;
 const SUPER_TRACKING_TYPE_VIGNETTE: i32 = 7;
 
-/// Return the first active modeled target in the inferred R88dw priority order.
-fn highest_priority_type(state: &mut LuaState) -> LuaResult<u32> {
-    let product = borrow_state(state)?.profile.source_family;
-    let tracked = borrow_state(state)?.super_track.clone();
-    let priorities = [
-        (tracked.quest_tracking, SUPER_TRACKING_TYPE_QUEST),
-        (tracked.content_tracking, SUPER_TRACKING_TYPE_CONTENT),
-        (tracked.map_pin_tracking, SUPER_TRACKING_TYPE_MAP_PIN),
-        (
-            if product == SourceFamily::Mainline {
-                tracked.vignette_tracking
-            } else {
-                tracked.vignette.is_some()
-            },
-            SUPER_TRACKING_TYPE_VIGNETTE,
-        ),
-        (tracked.user_waypoint, SUPER_TRACKING_TYPE_USER_WAYPOINT),
-        (tracked.corpse, SUPER_TRACKING_TYPE_CORPSE),
-    ];
-    let result = priorities
+impl SuperTrackState {
+    /// Return the first of the six modeled flags in inferred R88dw priority order.
+    /// Two native getterless flags remain unmodeled (R88j.5–6).
+    fn highest_priority(&self, family: SourceFamily) -> Option<i32> {
+        let vignette = match family {
+            SourceFamily::Mainline => self.vignette_tracking,
+            _ => self.vignette.is_some(),
+        };
+        [
+            (self.quest_tracking, SUPER_TRACKING_TYPE_QUEST),
+            (self.content_tracking, SUPER_TRACKING_TYPE_CONTENT),
+            (self.map_pin_tracking, SUPER_TRACKING_TYPE_MAP_PIN),
+            (vignette, SUPER_TRACKING_TYPE_VIGNETTE),
+            (self.user_waypoint, SUPER_TRACKING_TYPE_USER_WAYPOINT),
+            (self.corpse, SUPER_TRACKING_TYPE_CORPSE),
+        ]
         .into_iter()
         .find_map(|(active, kind)| active.then_some(kind))
-        .map_or(Val::Nil, |kind| Val::Num(f64::from(kind)));
-    state.push(result);
-    Ok(1)
+    }
+
+    /// Changing the primary selection preserves the saved pin/content IDs and corpse flag.
+    fn clear_primary_selection(&mut self) {
+        self.quest_id = None;
+        self.quest_tracking = false;
+        self.content = None;
+        self.content_tracking = false;
+        self.map_pin = None;
+        self.map_pin_tracking = false;
+        self.vignette = None;
+        self.vignette_tracking = false;
+    }
 }
 
 fn item_name(state: &mut LuaState) -> LuaResult<u32> {
-    let Some((name, description)) = borrow_state(state)?.super_track.item_name.clone() else {
-        return Ok(0);
-    };
+    let (name, description) =
+        some_or_return!(borrow_state(state)?.super_track.item_name.clone(), Ok(0));
     let name = create_string(state, &name);
     let description = create_string(state, &description);
-    state.push(name);
-    state.push(description);
-    Ok(2)
+    lua_values!(state, name, description)
 }
 
 fn quest_id(state: &mut LuaState) -> LuaResult<u32> {
     let quest = borrow_state(state)?.super_track.quest_id;
     // Documented-optional representation, not established native sentinel parity.
-    state.push(quest.map_or(Val::Nil, |id| Val::Num(f64::from(id))));
-    Ok(1)
+    lua_values!(state, quest.map_or(Val::Nil, |id| Val::Num(f64::from(id))))
 }
 
 fn push_pair(state: &mut LuaState, pair: Option<(i32, i32)>) -> LuaResult<u32> {
     let Some((kind, id)) = pair else { return Ok(0) };
-    state.push(Val::Num(f64::from(kind)));
-    state.push(Val::Num(f64::from(id)));
-    Ok(2)
+    lua_values!(state, Val::Num(f64::from(kind)), Val::Num(f64::from(id)))
 }
 
 fn content(state: &mut LuaState) -> LuaResult<u32> {
@@ -204,59 +218,15 @@ fn vignette(state: &mut LuaState) -> LuaResult<u32> {
         .as_ref()
         .filter(|guid| product != SourceFamily::Mainline || !guid.is_empty())
         .cloned();
-    let value = guid.map_or(Val::Nil, |guid| create_string(state, &guid));
-    state.push(value);
-    Ok(1)
-}
-
-fn is_quest(state: &mut LuaState) -> LuaResult<u32> {
-    let is_tracking = borrow_state(state)?.super_track.quest_tracking;
-    state.push(Val::Bool(is_tracking));
-    Ok(1)
-}
-
-fn is_content(state: &mut LuaState) -> LuaResult<u32> {
-    let is_tracking = borrow_state(state)?.super_track.content_tracking;
-    state.push(Val::Bool(is_tracking));
-    Ok(1)
-}
-
-fn is_map_pin(state: &mut LuaState) -> LuaResult<u32> {
-    let is_tracking = borrow_state(state)?.super_track.map_pin_tracking;
-    state.push(Val::Bool(is_tracking));
-    Ok(1)
+    lua_values!(
+        state,
+        guid.map_or(Val::Nil, |guid| create_string(state, &guid))
+    )
 }
 
 fn corpse(state: &mut LuaState) -> LuaResult<u32> {
     let is_tracking = borrow_state(state)?.super_track.corpse;
-    state.push(Val::Bool(is_tracking));
-    Ok(1)
-}
-
-/// Aggregate the six modeled flags. The two native getterless flags remain unmodeled
-/// (R88j.5); agreement with selections from a consistent start is INFERRED (R88j.6).
-fn anything(state: &mut LuaState) -> LuaResult<u32> {
-    let product = borrow_state(state)?.profile.source_family;
-    let active = {
-        let sim = borrow_state(state)?;
-        let tracked = &sim.super_track;
-        [
-            tracked.quest_tracking,
-            tracked.content_tracking,
-            tracked.map_pin_tracking,
-            if product == SourceFamily::Mainline {
-                tracked.vignette_tracking
-            } else {
-                tracked.vignette.is_some()
-            },
-            tracked.user_waypoint,
-            tracked.corpse,
-        ]
-        .into_iter()
-        .any(|active| active)
-    };
-    state.push(Val::Bool(active));
-    Ok(1)
+    lua_values!(state, Val::Bool(is_tracking))
 }
 
 /// Pre-existing simulator dispatch of SUPER_TRACKING_CHANGED; the native named-event
@@ -285,18 +255,11 @@ fn set_quest(state: &mut LuaState) -> LuaResult<u32> {
             return Ok(0);
         }
         if saved_id != id {
-            tracked.quest_id = (id != 0).then_some(id);
-            if id == 0 {
-                tracked.quest_tracking = false;
-            } else {
-                tracked.quest_tracking = true;
-                tracked.content_tracking = false;
-                tracked.map_pin_tracking = false;
-                tracked.content = None;
-                tracked.map_pin = None;
-                tracked.vignette = None;
-                tracked.vignette_tracking = false;
+            if id != 0 {
+                tracked.clear_primary_selection();
             }
+            tracked.quest_id = (id != 0).then_some(id);
+            tracked.quest_tracking = id != 0;
         }
     }
     // Existing simulator policy for the quest consumer; native event UNKNOWN.
@@ -313,15 +276,10 @@ fn set_map_pin(state: &mut LuaState) -> LuaResult<u32> {
         return Ok(0);
     }
     let tracked = &mut sim.super_track;
+    tracked.clear_primary_selection();
     tracked.map_pin = Some(selection);
     tracked.map_pin_saved = selection;
     tracked.map_pin_tracking = true;
-    tracked.quest_id = None;
-    tracked.quest_tracking = false;
-    tracked.content = None;
-    tracked.content_tracking = false;
-    tracked.vignette = None;
-    tracked.vignette_tracking = false;
     drop(sim);
     if product == SourceFamily::Forever {
         return publish_change(state);
@@ -391,14 +349,9 @@ fn set_forever_vignette(state: &mut LuaState, guid: String) -> LuaResult<u32> {
         tracked.vignette = None;
         tracked.vignette_tracking = false;
     } else {
+        tracked.clear_primary_selection();
         tracked.vignette = Some(guid);
         tracked.vignette_tracking = true;
-        tracked.quest_id = None;
-        tracked.quest_tracking = false;
-        tracked.content = None;
-        tracked.content_tracking = false;
-        tracked.map_pin = None;
-        tracked.map_pin_tracking = false;
     }
     drop(sim);
     publish_change(state)
@@ -478,15 +431,10 @@ fn set_content(state: &mut LuaState) -> LuaResult<u32> {
     {
         let mut sim = borrow_state_mut(state)?;
         let tracked = &mut sim.super_track;
+        tracked.clear_primary_selection();
         tracked.content = Some(pair);
         tracked.content_saved = pair;
         tracked.content_tracking = true;
-        tracked.quest_id = None;
-        tracked.quest_tracking = false;
-        tracked.map_pin_tracking = false;
-        tracked.map_pin = None;
-        tracked.vignette = None;
-        tracked.vignette_tracking = false;
     }
     publish_change(state)
 }
@@ -538,14 +486,7 @@ fn set_user_waypoint(state: &mut LuaState) -> LuaResult<u32> {
     if should_track {
         // VERIFIED: clear the named flags and selections; corpse tracking is preserved.
         // The additional getterless native flag remains unmodeled.
-        sim.super_track.quest_id = None;
-        sim.super_track.quest_tracking = false;
-        sim.super_track.content_tracking = false;
-        sim.super_track.map_pin_tracking = false;
-        sim.super_track.content = None;
-        sim.super_track.map_pin = None;
-        sim.super_track.vignette = None;
-        sim.super_track.vignette_tracking = false;
+        sim.super_track.clear_primary_selection();
     }
     sim.super_track.user_waypoint = should_track;
     // UNKNOWN (R88i.3): event dispatch is not proved; do not fire SUPER_TRACKING_CHANGED.

@@ -1,45 +1,30 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (lua_api/globals/action_bar_api.rs, GPL-3.0-only).
-use crate::c_api::register_namespace;
 use crate::{
     bridge::{FromStack, IntoStack},
     lua_api::methods::*,
 };
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    register_namespace(
-        state,
-        "C_ActionBar",
-        &[
-            ("SetActionBarPage", set_action_bar_page),
-            ("GetExtraBarIndex", get_extra_bar_index),
-            ("GetMultiCastBarIndex", get_multicast_bar_index),
-            ("GetVehicleBarIndex", get_vehicle_bar_index),
-            ("GetOverrideBarIndex", get_override_bar_index),
-            ("GetTempShapeshiftBarIndex", get_temp_shapeshift_bar_index),
-            ("GetBonusBarIndex", get_bonus_bar_index),
-            ("GetBonusBarOffset", get_bonus_bar_offset),
-            ("GetOverrideBarSkin", get_override_bar_skin),
-            ("HasVehicleActionBar", has_vehicle_action_bar),
-            ("HasOverrideActionBar", has_override_action_bar),
-            ("HasBonusActionBar", has_bonus_action_bar),
-            ("HasTempShapeshiftActionBar", has_temp_shapeshift_action_bar),
-            ("HasExtraActionBar", has_extra_action_bar),
-            ("IsPossessBarVisible", is_possess_bar_visible),
-            (
-                "ShouldOverrideBarShowHealthBar",
-                should_override_bar_show_health_bar,
-            ),
-            (
-                "ShouldOverrideBarShowManaBar",
-                should_override_bar_show_mana_bar,
-            ),
-        ],
-    )
+c_ns_fns! { install, "C_ActionBar";
+    "SetActionBarPage" => set_action_bar_page,
+    "GetExtraBarIndex" => lua_get!(|state| 13),
+    "GetMultiCastBarIndex" => lua_get!(|state| 7),
+    "GetVehicleBarIndex" => get_vehicle_bar_index,
+    "GetOverrideBarIndex" => get_override_bar_index,
+    "GetTempShapeshiftBarIndex" => get_temp_shapeshift_bar_index,
+    "GetBonusBarIndex" => get_bonus_bar_index,
+    "GetBonusBarOffset" => get_bonus_bar_offset,
+    "GetOverrideBarSkin" => get_override_bar_skin,
+    "HasVehicleActionBar" => has_vehicle_action_bar,
+    "HasOverrideActionBar" => has_override_action_bar,
+    "HasBonusActionBar" => has_bonus_action_bar,
+    "HasTempShapeshiftActionBar" => has_temp_shapeshift_action_bar,
+    "HasExtraActionBar" => has_extra_action_bar,
+    "IsPossessBarVisible" => is_possess_bar_visible,
+    "ShouldOverrideBarShowHealthBar" => should_override_bar_show_health_bar,
+    "ShouldOverrideBarShowManaBar" => should_override_bar_show_mana_bar,
 }
 fn set_action_bar_page(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(page) = Option::<u32>::from_stack(state, 1)? else {
-        return Ok(0);
-    };
+    let page = some_or_return!(Option::<u32>::from_stack(state, 1)?, Ok(0));
     if page < 1 || page as i32 > 6 {
         return Ok(0);
     }
@@ -53,14 +38,6 @@ fn set_action_bar_page(state: &mut LuaState) -> LuaResult<u32> {
         crate::lua_api::frame::event(state, "ACTIONBAR_PAGE_CHANGED", &[])?;
     }
     Ok(0)
-}
-
-fn get_extra_bar_index(state: &mut LuaState) -> LuaResult<u32> {
-    (13).into_stack(state)
-}
-
-fn get_multicast_bar_index(state: &mut LuaState) -> LuaResult<u32> {
-    (7).into_stack(state)
 }
 
 fn get_vehicle_bar_index(state: &mut LuaState) -> LuaResult<u32> {

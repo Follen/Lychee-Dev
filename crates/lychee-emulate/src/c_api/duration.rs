@@ -2,7 +2,7 @@
 use crate::{
     bridge::{IntoStack, stack_val, table_set_rust_fn_static},
     lua_api::{
-        methods::{create_table, registry_get, registry_set, table_set_static},
+        methods::{create_table, registry_get, registry_set},
         sim,
     },
 };
@@ -73,8 +73,7 @@ fn push(s: &mut LuaState, timing: Timing) -> LuaResult<u32> {
     };
     let id =
         s.gc.alloc_userdata(Userdata::with_metatable(Box::new(timing), mt));
-    s.push(Val::Userdata(id));
-    Ok(1)
+    lua_values!(s, Val::Userdata(id))
 }
 pub(crate) fn push_cast(s: &mut LuaState, start: f64, end: f64) -> LuaResult<u32> {
     push(
@@ -163,8 +162,10 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     let mt = create_table(s);
     let Val::Table(id) = mt else { unreachable!() };
     registry_set(s, "duration.methods", mt);
-    table_set_static(s, mt, "__index", mt);
-    table_set_static(s, mt, "__metatable", Val::Bool(false));
+    lua_fields!(s, mt, {
+        "__index" => mt,
+        "__metatable" => Val::Bool(false),
+    });
     let methods: &[(&str, RustFn)] = &[
         ("SetTimeFromStart", |s| set(s, Endpoint::Start)),
         ("SetTimeFromEnd", |s| set(s, Endpoint::End)),
@@ -221,25 +222,15 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         ("IsActive", |s| {
             query(s, |t, n| Val::Bool(n >= t.start && n < t.end()))
         }),
-        ("HasSecretValues", |s| {
-            let v = object(s, 1)?.secret;
-            v.into_stack(s)
-        }),
+        ("HasSecretValues", lua_get!(|s| object(s, 1)?.secret)),
     ];
     for &(name, f) in methods {
         table_set_rust_fn_static(s, id, name, f)?;
     }
-    super::register_namespace(
-        s,
-        "C_DurationUtil",
-        &[
-            ("CreateDuration", |s| push(s, Timing::default())),
-            ("GetCurrentTime", |s| {
-                let n = sim(s)?.clock.seconds();
-                n.into_stack(s)
-            }),
-        ],
-    )
+    c_ns!(s, "C_DurationUtil", {
+        "CreateDuration" => |s| push(s, Timing::default()),
+        "GetCurrentTime" => sim_get!(|h| h.clock.seconds()),
+    })
 }
 fn reset(s: &mut LuaState, defaults: bool) -> LuaResult<u32> {
     if object(s, 1)?.secret && !table_security::can_access_secrets(s) {

@@ -40,10 +40,10 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         }
         Ok(5)
     })?;
-    lua.register_function("GetNumTotemSlots", |s| {
-        let n = sim(s)?.gameplay.totems.len() as u32;
-        n.into_stack(s)
-    })?;
+    lua.register_function(
+        "GetNumTotemSlots",
+        sim_global_get!(|host| host.gameplay.totems.len() as u32),
+    )?;
     lua.register_function("GetTotemTimeLeft", |s| {
         let h = sim(s)?;
         let now = h.clock.seconds();

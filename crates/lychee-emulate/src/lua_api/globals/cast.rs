@@ -3,18 +3,16 @@ use crate::{SourceFamily, bridge::stack_val, lua_api::methods::*};
 use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, Val, vm::state::LuaState};
 pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
     if borrow_state(lua.state_mut())?.profile.source_family == crate::SourceFamily::Mainline {
-        lua.register_function("UnitCastingDuration", |s| {
-            cast_duration(s, CastSlot::Casting, false)
-        })?;
-        lua.register_function("UnitChannelDuration", |s| {
-            cast_duration(s, CastSlot::Channeling, false)
-        })?;
-        lua.register_function("UnitEmpoweredChannelDuration", |s| {
-            cast_duration(s, CastSlot::Channeling, true)
-        })?;
+        globals_table! { lua;
+            UnitCastingDuration => |s| cast_duration(s, CastSlot::Casting, false),
+            UnitChannelDuration => |s| cast_duration(s, CastSlot::Channeling, false),
+            UnitEmpoweredChannelDuration => |s| cast_duration(s, CastSlot::Channeling, true),
+        }?;
     }
-    lua.register_function("UnitCastingInfo", unit_casting_info)?;
-    lua.register_function("UnitChannelInfo", unit_channel_info)?;
+    globals_table! { lua;
+        UnitCastingInfo => unit_casting_info,
+        UnitChannelInfo => unit_channel_info,
+    }?;
     lua.register_function("SpellStopCasting", |s| {
         let mut host = borrow_state_mut(s)?;
         let stopped = host.gameplay.cast.take().is_some() || host.gameplay.channel.take().is_some();

@@ -6,54 +6,46 @@ use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     if sim(state)?.profile.source_family.is_mainline_family() {
-        super::register_namespace(state, "C_CVar", &[("GetCVarInfo", get_cvar_info)])?;
+        c_ns!(state, "C_CVar", { "GetCVarInfo" => get_cvar_info })?;
     }
     if sim(state)?.profile.source_family == crate::SourceFamily::Forever {
-        super::register_namespace(
-            state,
-            "C_CVar",
-            &[
-                ("SetTempCVar", |s| {
-                    let name = val_to_string(s, stack_val(s, 1))
-                        .ok_or_else(|| lychee_lua_vm::runtime_error("expected CVar name"))?;
-                    let value = match stack_val(s, 2) {
-                        Val::Bool(b) => u8::from(b).to_string(),
-                        Val::Num(n) => n.to_string(),
-                        v => val_to_string(s, v)
-                            .ok_or_else(|| lychee_lua_vm::runtime_error("expected CVar value"))?,
-                    };
-                    sim_mut(s)?
-                        .cvars
-                        .temporary
-                        .insert(name.to_ascii_lowercase(), value);
-                    Ok(0)
-                }),
-                ("RemoveTempCVar", |s| {
-                    let name = val_to_string(s, stack_val(s, 1))
-                        .ok_or_else(|| lychee_lua_vm::runtime_error("expected CVar name"))?;
-                    sim_mut(s)?
-                        .cvars
-                        .temporary
-                        .remove(&name.to_ascii_lowercase());
-                    Ok(0)
-                }),
-            ],
-        )?;
+        c_ns!(state, "C_CVar", {
+            "SetTempCVar" => |s| {
+                let name = val_to_string(s, stack_val(s, 1))
+                    .ok_or_else(|| lychee_lua_vm::runtime_error("expected CVar name"))?;
+                let value = match stack_val(s, 2) {
+                    Val::Bool(b) => u8::from(b).to_string(),
+                    Val::Num(n) => n.to_string(),
+                    v => val_to_string(s, v)
+                        .ok_or_else(|| lychee_lua_vm::runtime_error("expected CVar value"))?,
+                };
+                sim_mut(s)?
+                    .cvars
+                    .temporary
+                    .insert(name.to_ascii_lowercase(), value);
+                Ok(0)
+            },
+            "RemoveTempCVar" => |s| {
+                let name = val_to_string(s, stack_val(s, 1))
+                    .ok_or_else(|| lychee_lua_vm::runtime_error("expected CVar name"))?;
+                sim_mut(s)?
+                    .cvars
+                    .temporary
+                    .remove(&name.to_ascii_lowercase());
+                Ok(0)
+            },
+        })?;
     }
-    super::register_namespace(
-        state,
-        "C_CVar",
-        &[
-            ("GetCVarBitfield", get_bitfield),
-            ("SetCVarBitfield", set_bitfield),
-            ("AreCVarsLoaded", |s| true.into_stack(s)),
-            ("GetCVar", get_c_var),
-            ("GetCVarBool", get_c_var_bool),
-            ("GetCVarDefault", get_c_var_default),
-            ("SetCVar", set_c_var),
-            ("RegisterCVar", register_c_var),
-        ],
-    )?;
+    c_ns!(state, "C_CVar", {
+        "GetCVarBitfield" => get_bitfield,
+        "SetCVarBitfield" => set_bitfield,
+        "AreCVarsLoaded" => |s| true.into_stack(s),
+        "GetCVar" => get_c_var,
+        "GetCVarBool" => get_c_var_bool,
+        "GetCVarDefault" => get_c_var_default,
+        "SetCVar" => set_c_var,
+        "RegisterCVar" => register_c_var,
+    })?;
     Ok(())
 }
 fn get_cvar_info(state: &mut LuaState) -> LuaResult<u32> {

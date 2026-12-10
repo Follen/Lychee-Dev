@@ -130,33 +130,28 @@ pub struct GreatVaultActivityReward {
     pub quantity: i32,
     pub item_db_id: Option<u64>,
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_WeeklyRewards",
-        &[
-            ("AreRewardsForCurrentRewardPeriod", current_period),
-            ("HasInteraction", has_interaction),
-            ("ClaimReward", claim_reward),
-            ("OnUIInteract", interact),
-            ("CloseInteraction", close),
-            ("ShouldShowRetirementMessage", retirement_warning),
-            ("ShouldShowFinalRetirementMessage", final_retirement_warning),
-            ("GetNumCompletedDungeonRuns", dungeon_runs),
-            ("GetDifficultyIDForActivityTier", difficulty),
-            ("GetNextActivitiesIncrease", next_increase),
-            ("GetActivityEncounterInfo", activity_encounters),
-            ("GetExampleRewardItemHyperlinks", example_links),
-            ("GetItemHyperlink", item_hyperlink),
-            ("GetSortedProgressForActivity", progress),
-            ("GetActivities", get_activities),
-            (
-                "HasAvailableRewards",
-                c_weekly_rewards_has_available_rewards,
-            ),
-            ("CanClaimRewards", c_weekly_rewards_can_claim_rewards),
-        ],
-    )
+c_ns_fns! { install, "C_WeeklyRewards";
+    "AreRewardsForCurrentRewardPeriod" => current_period,
+    "HasInteraction" => sim_get!(|h| h.gameplay.weekly.season.interacting),
+    "ClaimReward" => claim_reward,
+    "OnUIInteract" => interact,
+    "CloseInteraction" => sim_set!(|h| h.gameplay.weekly.season.interacting = false),
+    "ShouldShowRetirementMessage" => sim_get!(|h| {
+        matches!(h.gameplay.weekly.season.retirement, Retirement::Warning)
+    }),
+    "ShouldShowFinalRetirementMessage" => sim_get!(|h| {
+        matches!(h.gameplay.weekly.season.retirement, Retirement::FinalWeek)
+    }),
+    "GetNumCompletedDungeonRuns" => dungeon_runs,
+    "GetDifficultyIDForActivityTier" => difficulty,
+    "GetNextActivitiesIncrease" => next_increase,
+    "GetActivityEncounterInfo" => activity_encounters,
+    "GetExampleRewardItemHyperlinks" => example_links,
+    "GetItemHyperlink" => item_hyperlink,
+    "GetSortedProgressForActivity" => progress,
+    "GetActivities" => get_activities,
+    "HasAvailableRewards" => sim_get!(|h| h.gameplay.weekly.has_rewards),
+    "CanClaimRewards" => sim_get!(|h| h.gameplay.weekly.can_claim),
 }
 fn current_period(state: &mut LuaState) -> LuaResult<u32> {
     let value = {
@@ -164,43 +159,13 @@ fn current_period(state: &mut LuaState) -> LuaResult<u32> {
         let vault = &sim.gameplay.weekly.season;
         vault.current_period.is_some() && vault.reward_period == vault.current_period
     };
-    state.push(Val::Bool(value));
-    Ok(1)
-}
-
-fn has_interaction(state: &mut LuaState) -> LuaResult<u32> {
-    let value = borrow_state(state)?.gameplay.weekly.season.interacting;
-    state.push(Val::Bool(value));
-    Ok(1)
+    lua_values!(state, Val::Bool(value))
 }
 
 fn interact(state: &mut LuaState) -> LuaResult<u32> {
     let mut sim = borrow_state_mut(state)?;
     sim.gameplay.weekly.season.interacting = sim.gameplay.weekly.season.vault_access;
     Ok(0)
-}
-
-fn close(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?.gameplay.weekly.season.interacting = false;
-    Ok(0)
-}
-
-fn retirement_warning(state: &mut LuaState) -> LuaResult<u32> {
-    let value = matches!(
-        borrow_state(state)?.gameplay.weekly.season.retirement,
-        Retirement::Warning
-    );
-    state.push(Val::Bool(value));
-    Ok(1)
-}
-
-fn final_retirement_warning(state: &mut LuaState) -> LuaResult<u32> {
-    let value = matches!(
-        borrow_state(state)?.gameplay.weekly.season.retirement,
-        Retirement::FinalWeek
-    );
-    state.push(Val::Bool(value));
-    Ok(1)
 }
 
 fn dungeon_runs(state: &mut LuaState) -> LuaResult<u32> {
@@ -227,8 +192,7 @@ fn difficulty(state: &mut LuaState) -> LuaResult<u32> {
         .map(|row| row.difficulty_id);
     match found {
         Some(id) => {
-            state.push(Val::Num(f64::from(id)));
-            Ok(1)
+            lua_values!(state, Val::Num(f64::from(id)))
         }
         None => Ok(0),
     }
@@ -321,9 +285,7 @@ fn example_links(state: &mut LuaState) -> LuaResult<u32> {
         .iter()
         .find(|row| row.id == id)
         .map(|row| (row.hyperlink.clone(), row.upgrade_hyperlink.clone()));
-    let Some((link, upgrade)) = links else {
-        return Ok(0);
-    };
+    let (link, upgrade) = some_or_return!(links, Ok(0));
     for link in [link, upgrade] {
         let value = create_string(state, &link);
         state.push(value);
@@ -396,9 +358,11 @@ fn activity_rewards(state: &mut LuaState, rewards: &[GreatVaultActivityReward]) 
     for (index, reward) in rewards.iter().enumerate() {
         let row = create_table(state);
         state.push(row);
-        table_set(state, row, "type", Val::Num(f64::from(reward.reward_type)));
-        table_set(state, row, "id", Val::Num(f64::from(reward.id)));
-        table_set(state, row, "quantity", Val::Num(f64::from(reward.quantity)));
+        lua_fields!(state, row, {
+            "type" => Val::Num(f64::from(reward.reward_type)),
+            "id" => Val::Num(f64::from(reward.id)),
+            "quantity" => Val::Num(f64::from(reward.quantity)),
+        });
         if let Some(id) = reward.item_db_id {
             let value = if id <= 9_007_199_254_740_991 {
                 Val::Num(id as f64)
@@ -443,9 +407,11 @@ fn push_progress_rows(state: &mut LuaState, rows: Vec<(u32, u32, u64)>) -> u32 {
     for (index, (id, difficulty, points)) in rows.into_iter().enumerate() {
         let row = create_table(state);
         state.push(row);
-        table_set(state, row, "activityTierID", Val::Num(f64::from(id)));
-        table_set(state, row, "difficulty", Val::Num(f64::from(difficulty)));
-        table_set(state, row, "numPoints", Val::Num(points as f64));
+        lua_fields!(state, row, {
+            "activityTierID" => Val::Num(f64::from(id)),
+            "difficulty" => Val::Num(f64::from(difficulty)),
+            "numPoints" => Val::Num(points as f64),
+        });
         set_table_array(state, result, index as i64 + 1, row);
         state.pop();
     }
@@ -484,17 +450,6 @@ fn progress(state: &mut LuaState) -> LuaResult<u32> {
         )
     };
     Ok(push_progress_rows(state, rows))
-}
-fn c_weekly_rewards_has_available_rewards(state: &mut LuaState) -> LuaResult<u32> {
-    let has_rewards = borrow_state(state)?.gameplay.weekly.has_rewards;
-    state.push(Val::Bool(has_rewards));
-    Ok(1)
-}
-
-fn c_weekly_rewards_can_claim_rewards(state: &mut LuaState) -> LuaResult<u32> {
-    let can_claim = borrow_state(state)?.gameplay.weekly.can_claim;
-    state.push(Val::Bool(can_claim));
-    Ok(1)
 }
 fn parse_lossless_key(state: &mut LuaState, value: Val, api: &str) -> LuaResult<u64> {
     match value {
@@ -539,9 +494,7 @@ fn item_hyperlink(state: &mut LuaState) -> LuaResult<u32> {
         .get(&key)
         .cloned();
     if let Some(link) = link {
-        let value = create_string(state, &link);
-        state.push(value);
-        Ok(1)
+        lua_values!(state, create_string(state, &link))
     } else {
         Ok(0)
     }

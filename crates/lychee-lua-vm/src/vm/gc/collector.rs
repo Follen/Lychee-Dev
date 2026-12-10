@@ -1,43 +1,7 @@
-//! Incremental mark-sweep garbage collector.
-//!
-//! Implements PUC-Rio's 5-state incremental GC: a state machine that
-//! performs bounded work per step, allowing collection to be interleaved
-//! with VM execution.
-//!
-//! ## State Machine
-//!
-//! `Pause -> Propagate -> SweepString -> Sweep -> Finalize -> Pause`
-//!
-//! Each `gc_singlestep()` call advances one unit of work in the current phase.
-//! `gc_step()` runs multiple singlesteps up to a budget. `full_gc()` drives
-//! the state machine to completion.
-//!
-//! ## Algorithm
-//!
-//! 1. **Mark roots** (Pause -> Propagate): global table, registry, type
-//!    metatables, tm_names, main thread stack, call stack.
-//! 2. **Propagate** (incremental): pop one gray object, traverse its children,
-//!    mark it black. Tables, closures, and threads are traversable; strings
-//!    and userdata are marked directly.
-//! 3. **Atomic** (indivisible): re-traverse grayagain, separate finalizable
-//!    userdata, flip whites, clear weak tables.
-//! 4. **SweepString** (incremental): sweep string arena in batches.
-//! 5. **Sweep** (incremental): sweep non-string arenas in batches.
-//! 6. **Finalize** (incremental): run `__gc` metamethods on dead userdata.
-//!
-//! ## Memory Accounting
-//!
-//! Allocation methods track `total_bytes` and `gc_debt`. When debt
-//! exceeds 0, the VM triggers an incremental step. After each cycle,
-//! the threshold is set to `(estimate / 100) * gc_pause`.
-//!
-//! ## Write Barriers
-//!
-//! During the Propagate phase, mutations must maintain the tri-color
-//! invariant. Tables use backward barriers (parent demoted to gray);
-//! upvalues use forward barriers (child marked).
-//!
-//! Reference: `lgc.c`, `lgc.h` in PUC-Rio Lua 5.1.1.
+//! Incremental tri-color mark/sweep collection (Lua 5.1, `lgc.c`).
+//! The atomic phase revisits mutable stacks, separates finalizers and flips
+//! the live white before sweeping. Table writes requeue the parent and
+//! upvalue writes mark the child to preserve the tri-color invariant.
 
 use smallvec::SmallVec;
 
@@ -52,9 +16,7 @@ use crate::vm::table::Table;
 use crate::vm::value::{Userdata, Val};
 use crate::{LuaError, LuaResult};
 
-// ---------------------------------------------------------------------------
 // GrayItem: typed gray-list entry
-// ---------------------------------------------------------------------------
 
 /// A GC-managed object that needs traversal (has internal references).
 ///
@@ -86,9 +48,7 @@ pub enum PropagateResult {
     Empty,
 }
 
-// ---------------------------------------------------------------------------
 // GcPhase: incremental GC state machine
-// ---------------------------------------------------------------------------
 
 /// Phase of the incremental GC cycle.
 ///
@@ -114,9 +74,7 @@ pub enum GcPhase {
     Finalize,
 }
 
-// ---------------------------------------------------------------------------
 // SweepCursor: tracks incremental sweep position
-// ---------------------------------------------------------------------------
 
 /// Tracks position within the incremental sweep phase.
 ///
@@ -133,9 +91,7 @@ pub struct SweepCursor {
     pub slot_position: u32,
 }
 
-// ---------------------------------------------------------------------------
 // GC pacing constants
-// ---------------------------------------------------------------------------
 
 /// Default GC pause percentage (200 = collect when memory doubles).
 pub const DEFAULT_GC_PAUSE: u32 = 200;
@@ -183,9 +139,7 @@ pub const EST_USERDATA_SIZE: usize = 48;
 /// Estimated size of a thread object (bytes).
 pub const EST_THREAD_SIZE: usize = 256;
 
-// ---------------------------------------------------------------------------
 // GcState: collection pacing fields (stored in Gc)
-// ---------------------------------------------------------------------------
 
 /// GC pacing and collection state.
 pub struct GcState {
@@ -305,9 +259,7 @@ fn collect_table_hash_mark_values(
     });
 }
 
-// ---------------------------------------------------------------------------
 // Gc: marking methods
-// ---------------------------------------------------------------------------
 
 impl Gc {
     /// Marks a Val if it is a collectable (GC-managed) type.
@@ -412,17 +364,12 @@ impl Gc {
         for r in self.type_name_refs.into_iter().flatten() {
             self.mark_string(r);
         }
-        // Copy refs out first to release the borrow on `self`.
-        let static_refs: Vec<GcRef<LuaString>> =
-            self.static_intern_cache.values().copied().collect();
-        for r in static_refs {
-            self.mark_string(r);
+        for &r in self.static_intern_cache.values() {
+            self.string_arena.mark_white_unfrozen(r, Color::Black);
         }
     }
 
-    // -----------------------------------------------------------------------
     // Propagation
-    // -----------------------------------------------------------------------
 
     /// Traverses a gray table: marks metatable, array values, hash entries.
     ///
@@ -742,9 +689,7 @@ impl Gc {
         total
     }
 
-    // -----------------------------------------------------------------------
     // Atomic phase
-    // -----------------------------------------------------------------------
 
     /// Atomic phase: re-traverse threads, process weak tables, separate
     /// finalizable userdata, flip whites, prepare for sweep.
@@ -942,9 +887,7 @@ impl Gc {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Weak table clearing
-    // -----------------------------------------------------------------------
 
     /// Clears dead entries from weak tables.
     ///
@@ -988,7 +931,7 @@ impl Gc {
         for table_ref in weak_refs {
             let (weak_keys, weak_values) = {
                 if let Some(table) = self.tables.get(table_ref) {
-                    self.get_weak_mode(table.metatable())
+                    self.check_weak_mode(table.metatable())
                 } else {
                     continue;
                 }
@@ -1059,29 +1002,7 @@ impl Gc {
         }
     }
 
-    /// Returns (weak_keys, weak_values) for a table's __mode.
-    fn get_weak_mode(&self, mt: Option<GcRef<Table>>) -> (bool, bool) {
-        let Some(mt_ref) = mt else {
-            return (false, false);
-        };
-        let Some(mt) = self.tables.get(mt_ref) else {
-            return (false, false);
-        };
-        if let Some(mode_str_ref) = self.find_interned_string(b"__mode") {
-            let mode_val = mt.get(Val::Str(mode_str_ref), &self.string_arena);
-            if let Val::Str(s) = mode_val
-                && let Some(ls) = self.string_arena.get(s)
-            {
-                let data = ls.data();
-                return (data.contains(&b'k'), data.contains(&b'v'));
-            }
-        }
-        (false, false)
-    }
-
-    // -----------------------------------------------------------------------
     // Sweep phase
-    // -----------------------------------------------------------------------
 
     /// Incrementally sweeps the string arena.
     ///
@@ -1185,9 +1106,7 @@ impl Gc {
         GCSWEEPMAX as usize * GCSWEEPCOST
     }
 
-    // -----------------------------------------------------------------------
     // Write barriers
-    // -----------------------------------------------------------------------
 
     /// Backward barrier: demotes a black table parent to gray when a
     /// white child is written into it during the Propagate phase.
@@ -1240,9 +1159,7 @@ impl Gc {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Memory tracking
-    // -----------------------------------------------------------------------
 
     /// Estimates total memory from arena occupancy.
     pub fn estimate_memory(&self) -> usize {
@@ -1266,8 +1183,8 @@ impl Gc {
     /// pause parameter. Matches PUC-Rio's `setthreshold` macro:
     /// `threshold = (estimate / 100) * gcpause`.
     pub fn update_threshold(&mut self) {
-        let estimate = self.gc_state.estimate.max(self.estimate_memory());
         self.gc_state.total_bytes = self.estimate_memory();
+        let estimate = self.gc_state.estimate.max(self.gc_state.total_bytes);
         self.gc_state.gc_threshold =
             (estimate / 100).saturating_mul(self.gc_state.gc_pause as usize);
         if self.gc_state.gc_threshold < 4096 {
@@ -1276,9 +1193,7 @@ impl Gc {
     }
 }
 
-// ---------------------------------------------------------------------------
 // LuaState: incremental GC control
-// ---------------------------------------------------------------------------
 
 impl LuaState {
     /// Performs one incremental GC step, returning the work cost.
@@ -1317,7 +1232,7 @@ impl LuaState {
                         // Gray list empty: run atomic phase.
                         // Re-traverse main thread during atomic (PUC-Rio
                         // re-marks the running thread in atomic()).
-                        self.traverse_main_thread_for_atomic();
+                        self.mark_main_thread_roots();
                         self.gc.atomic();
                         // atomic() sets phase to SweepString.
                         0
@@ -1620,160 +1535,58 @@ impl LuaState {
         }
     }
 
-    /// Traverses the main thread's stack, open upvalues, call stack,
-    /// and error object. Called during propagation when `MainThread` is
-    /// popped from the gray list.
-    ///
-    /// Returns the estimated traversal cost, matching PUC-Rio's
-    /// `sizeof(lua_State) + sizeof(TValue)*stacksize + sizeof(CallInfo)*size_ci`.
     fn traverse_main_thread(&mut self) -> usize {
-        // Mark stack values up to top.
-        let top = self.top;
-        for i in 0..top {
-            let val = self.stack[i];
-            self.gc.mark_value(val);
-        }
-
-        // Mark open upvalues.
-        let open_upvals: Vec<GcRef<Upvalue>> = self.open_upvalues.clone();
-        for uv_ref in &open_upvals {
-            self.gc.mark_upvalue(*uv_ref);
-        }
-
-        // Mark error object if present.
-        if let Some(err_val) = self.error_object {
-            self.gc.mark_value(err_val);
-        }
-
-        // Mark the debug hook function (PUC-Rio marks this in traversestack).
-        // Without this, a collectgarbage() call from hooked code would sweep
-        // the hook closure.
-        let hook_func = self.hook.hook_func;
-        self.gc.mark_value(hook_func);
-
-        // Mark call stack function values.
-        for ci_idx in 0..=self.ci {
-            if ci_idx < self.call_stack.len() {
-                let func_idx = self.call_stack[ci_idx].func;
-                if func_idx < self.stack.len() {
-                    let func_val = self.stack[func_idx];
-                    self.gc.mark_value(func_val);
-                }
-            }
-        }
-
-        // Mark values in saved resumer threads. When coroutine.resume swaps
-        // a coroutine's state into LuaState, the resumer's state is pushed
-        // onto saved_threads. Without traversing these, the resumer's stack
-        // values (closures, strings, etc.) are invisible to the GC and get
-        // incorrectly swept during a full GC cycle.
-        for saved in &self.saved_threads {
-            for i in 0..saved.top {
-                if i < saved.stack.len() {
-                    self.gc.mark_value(saved.stack[i]);
-                }
-            }
-            for uv_ref in &saved.open_upvalues {
-                self.gc.mark_upvalue(*uv_ref);
-            }
-            for &(uv_ref, _) in &saved.suspended_upvals {
-                self.gc.mark_upvalue(uv_ref);
-            }
-            if let Some(err_val) = saved.error_object {
-                self.gc.mark_value(err_val);
-            }
-            self.gc.mark_value(saved.hook.hook_func);
-            for ci_idx in 0..=saved.ci {
-                if ci_idx < saved.call_stack.len() {
-                    let func_idx = saved.call_stack[ci_idx].func;
-                    if func_idx < saved.stack.len() {
-                        self.gc.mark_value(saved.stack[func_idx]);
-                    }
-                }
-            }
-        }
-
-        // Add to grayagain so the main thread is re-traversed in atomic.
-        // This matches PUC-Rio's behavior where threads are always moved
-        // to grayagain after traversal (they need re-scanning because
-        // their stacks can be mutated between mark phases).
+        self.mark_main_thread_roots();
+        // The running stack can change before the atomic phase.
         self.gc.gc_state.grayagain.push(GrayItem::MainThread);
-
-        // Cost: PUC-Rio returns sizeof(lua_State) + sizeof(TValue)*stacksize
-        //       + sizeof(CallInfo)*size_ci.
-        // We use EST_THREAD_SIZE for the base, 16 per stack slot (Val is
-        // approximately TValue-sized), and 40 per CallInfo entry.
         EST_THREAD_SIZE + self.stack.len() * 16 + self.call_stack.len() * 40
     }
 
-    /// Re-traverses the main thread for the atomic phase.
-    ///
-    /// PUC-Rio's `atomic()` calls `markobject(g, L)` to re-mark the
-    /// running thread (line 536 in lgc.c). We do this before calling
-    /// `Gc::atomic()` so the main thread's current stack values are
-    /// marked before the final propagation.
-    fn traverse_main_thread_for_atomic(&mut self) {
-        let top = self.top;
-        for i in 0..top {
-            let val = self.stack[i];
-            self.gc.mark_value(val);
-        }
-
-        let open_upvals: Vec<GcRef<Upvalue>> = self.open_upvalues.clone();
-        for uv_ref in &open_upvals {
-            self.gc.mark_upvalue(*uv_ref);
-        }
-
-        if let Some(err_val) = self.error_object {
-            self.gc.mark_value(err_val);
-        }
-
-        // Mark the debug hook function.
-        let hook_func = self.hook.hook_func;
-        self.gc.mark_value(hook_func);
-
-        for ci_idx in 0..=self.ci {
-            if ci_idx < self.call_stack.len() {
-                let func_idx = self.call_stack[ci_idx].func;
-                if func_idx < self.stack.len() {
-                    let func_val = self.stack[func_idx];
-                    self.gc.mark_value(func_val);
+    fn mark_main_thread_roots(&mut self) {
+        fn mark_frames(
+            gc: &mut Gc,
+            stack: &[Val],
+            frames: &[crate::vm::callinfo::CallInfo],
+            ci: usize,
+        ) {
+            for frame in frames.iter().take(ci.saturating_add(1)) {
+                if let Some(&func) = stack.get(frame.func) {
+                    gc.mark_value(func);
                 }
             }
         }
 
-        // Mark saved resumer threads (same as traverse_main_thread).
+        for &value in &self.stack[..self.top] {
+            self.gc.mark_value(value);
+        }
+        for &upvalue in &self.open_upvalues {
+            self.gc.mark_upvalue(upvalue);
+        }
+        if let Some(error) = self.error_object {
+            self.gc.mark_value(error);
+        }
+        self.gc.mark_value(self.hook.hook_func);
+        mark_frames(&mut self.gc, &self.stack, &self.call_stack, self.ci);
+
+        // Nested resume parks the caller outside the thread arena.
         for saved in &self.saved_threads {
-            for i in 0..saved.top {
-                if i < saved.stack.len() {
-                    self.gc.mark_value(saved.stack[i]);
-                }
+            for &value in saved.stack.iter().take(saved.top) {
+                self.gc.mark_value(value);
             }
-            for uv_ref in &saved.open_upvalues {
-                self.gc.mark_upvalue(*uv_ref);
+            for &upvalue in &saved.open_upvalues {
+                self.gc.mark_upvalue(upvalue);
             }
-            for &(uv_ref, _) in &saved.suspended_upvals {
-                self.gc.mark_upvalue(uv_ref);
+            for &(upvalue, _) in &saved.suspended_upvals {
+                self.gc.mark_upvalue(upvalue);
             }
-            if let Some(err_val) = saved.error_object {
-                self.gc.mark_value(err_val);
+            if let Some(error) = saved.error_object {
+                self.gc.mark_value(error);
             }
             self.gc.mark_value(saved.hook.hook_func);
-            for ci_idx in 0..=saved.ci {
-                if ci_idx < saved.call_stack.len() {
-                    let func_idx = saved.call_stack[ci_idx].func;
-                    if func_idx < saved.stack.len() {
-                        self.gc.mark_value(saved.stack[func_idx]);
-                    }
-                }
-            }
+            mark_frames(&mut self.gc, &saved.stack, &saved.call_stack, saved.ci);
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

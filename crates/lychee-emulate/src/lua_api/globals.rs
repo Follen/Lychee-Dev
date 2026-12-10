@@ -7,7 +7,36 @@ use crate::{
 };
 use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, RustFn, Val, runtime_error, vm::state::LuaState};
 
-mod account;
+/// Install the listed handlers in order, preserving each global's Lua debug name.
+macro_rules! globals_table {
+    ($lua:ident; $($name:ident => $handler:expr),+ $(,)?) => {{
+        let entries: &[(&str, lychee_lua_vm::RustFn)] = &[$((stringify!($name), $handler)),+];
+        entries.iter().try_for_each(|&(name, handler)| $lua.register_function(name, handler))
+    }};
+}
+
+macro_rules! sim_global_get {
+    (|$host:ident| $value:expr) => {
+        |state| {
+            let value = {
+                let $host = $crate::lua_api::sim(state)?;
+                $value
+            };
+            $crate::bridge::IntoStack::into_stack(value, state)
+        }
+    };
+}
+
+macro_rules! sim_global_set {
+    ($($field:ident).+, $ty:ty) => {
+        |state| {
+            let value = <$ty as $crate::bridge::FromStack>::from_stack(state, 1)?;
+            $crate::lua_api::sim_mut(state)?.$($field).+ = value;
+            Ok(0)
+        }
+    };
+}
+
 pub(crate) mod bindings;
 pub(crate) mod cast;
 pub(crate) mod character;
@@ -28,7 +57,6 @@ pub(crate) mod languages;
 mod locale_info;
 mod math;
 pub(crate) mod merchant;
-mod modifier_keys;
 pub(crate) mod pet_bar;
 pub(crate) mod pet_stats;
 pub(crate) mod player_observations;
@@ -254,11 +282,11 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
         (amount as f64).into_stack(s)
     })?;
     bindings::install(lua)?;
-    modifier_keys::install(lua)?;
+    cursor::install_modifier_keys(lua)?;
     cmd_option::install(lua)?;
     expansion::install(lua)?;
     cast::install(lua)?;
-    account::install(lua)?;
+    expansion::install_account(lua)?;
     xp::install(lua)?;
     lua.register_function("strsplit", strings::strsplit)?;
     lua.register_function("strsplittable", strings::strsplittable)?;

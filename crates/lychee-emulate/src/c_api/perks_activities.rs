@@ -12,8 +12,13 @@ mod rows;
 
 type Method = (&'static str, fn(&mut LuaState) -> LuaResult<u32>);
 const METHODS: &[Method] = &[
-    ("AddTrackedPerksActivity", add),
-    ("ClearPerksActivitiesPendingCompletion", clear_pending),
+    ("AddTrackedPerksActivity", |state| {
+        mutate_tracking(state, true)
+    }),
+    (
+        "ClearPerksActivitiesPendingCompletion",
+        sim_set!(|h| h.gameplay.perks.pending_completion.clear()),
+    ),
     ("GetAllPerksActivityTags", tags),
     ("GetPerksActivitiesInfo", activities),
     ("GetPerksActivitiesPendingCompletion", pending),
@@ -21,7 +26,9 @@ const METHODS: &[Method] = &[
     ("GetPerksActivityInfo", activity),
     ("GetPerksUIThemePrefix", theme),
     ("GetTrackedPerksActivities", tracked),
-    ("RemoveTrackedPerksActivity", remove),
+    ("RemoveTrackedPerksActivity", |state| {
+        mutate_tracking(state, false)
+    }),
 ];
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
@@ -55,23 +62,6 @@ fn mutate_tracking(state: &mut LuaState, added: bool) -> LuaResult<u32> {
     Ok(0)
 }
 
-fn add(state: &mut LuaState) -> LuaResult<u32> {
-    mutate_tracking(state, true)
-}
-
-fn remove(state: &mut LuaState) -> LuaResult<u32> {
-    mutate_tracking(state, false)
-}
-
-fn clear_pending(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?
-        .gameplay
-        .perks
-        .pending_completion
-        .clear();
-    Ok(0)
-}
-
 fn activity(state: &mut LuaState) -> LuaResult<u32> {
     let id = i32::from_stack(state, 1)?;
     let (row, tracked) = {
@@ -82,9 +72,10 @@ fn activity(state: &mut LuaState) -> LuaResult<u32> {
             model.tracked_ids.contains(&id),
         )
     };
-    let value = row.map_or(Val::Nil, |row| rows::activity(state, &row, tracked));
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        row.map_or(Val::Nil, |row| rows::activity(state, &row, tracked))
+    )
 }
 
 fn activities(state: &mut LuaState) -> LuaResult<u32> {
@@ -118,23 +109,17 @@ fn chat_link(state: &mut LuaState) -> LuaResult<u32> {
         .find(|row| row.id == id)
         .map(|row| row.chat_link.clone())
         .unwrap_or_default();
-    let value = create_string(state, &link);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, create_string(state, &link))
 }
 
 fn theme(state: &mut LuaState) -> LuaResult<u32> {
     let text = borrow_state(state)?.gameplay.perks.theme_prefix.clone();
-    let value = create_string(state, &text);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, create_string(state, &text))
 }
 
 fn tracked(state: &mut LuaState) -> LuaResult<u32> {
     let ids = borrow_state(state)?.gameplay.perks.tracked_ids.clone();
-    let value = id_list(state, "trackedIDs", &ids);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, id_list(state, "trackedIDs", &ids))
 }
 
 fn pending(state: &mut LuaState) -> LuaResult<u32> {
@@ -143,19 +128,18 @@ fn pending(state: &mut LuaState) -> LuaResult<u32> {
         .perks
         .pending_completion
         .clone();
-    let value = id_list(state, "pendingIDs", &ids);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, id_list(state, "pendingIDs", &ids))
 }
 
 fn tags(state: &mut LuaState) -> LuaResult<u32> {
     let tags = borrow_state(state)?.gameplay.perks.tags.clone();
-    let value = rooted_table(state, |state, table| {
-        let tags = array(state, &tags, |state, tag| create_string(state, tag));
-        set(state, table, "tagName", tags);
-    });
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        rooted_table(state, |state, table| {
+            let tags = array(state, &tags, |state, tag| create_string(state, tag));
+            set(state, table, "tagName", tags);
+        }),
+    )
 }
 
 fn write_snapshot(
@@ -163,9 +147,7 @@ fn write_snapshot(
     build: impl FnOnce(&mut LuaState, &PerksActivities) -> Val,
 ) -> LuaResult<u32> {
     let model = borrow_state(state)?.gameplay.perks.clone();
-    let value = build(state, &model);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, build(state, &model))
 }
 
 fn id_list(state: &mut LuaState, name: &'static str, ids: &[i32]) -> Val {

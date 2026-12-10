@@ -14,27 +14,19 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
         .is_mainline_family()
     {
         // Retail and Forever ColorUtilDocumentation.lua:11,30,51,70.
-        crate::c_api::register_namespace(
-            state,
-            "C_ColorUtil",
-            &[
-                ("ConvertHSLToHSV", hsl_to_hsv),
-                ("ConvertHSVToRGB", hsv_to_rgb),
-                ("ConvertHSVToHSL", hsv_to_hsl),
-                ("ConvertRGBToHSV", rgb_to_hsv),
-            ],
-        )?;
+        c_ns!(state, "C_ColorUtil", {
+            "ConvertHSLToHSV" => hsl_to_hsv,
+            "ConvertHSVToRGB" => hsv_to_rgb,
+            "ConvertHSVToHSL" => hsv_to_hsl,
+            "ConvertRGBToHSV" => rgb_to_hsv,
+        })?;
     }
     // ColorUtilDocumentation.lua: Retail 91,107,124; Mists 87,102,118.
-    crate::c_api::register_namespace(
-        state,
-        "C_ColorUtil",
-        &[
-            ("GenerateTextColorCode", generate_color_code),
-            ("WrapTextInColor", wrap_text_color),
-            ("WrapTextInColorCode", wrap_text_code),
-        ],
-    )
+    c_ns!(state, "C_ColorUtil", {
+        "GenerateTextColorCode" => generate_color_code,
+        "WrapTextInColor" => wrap_text_color,
+        "WrapTextInColorCode" => wrap_text_code,
+    })
 }
 
 fn color_code(state: &mut LuaState, color: Val) -> LuaResult<String> {
@@ -59,9 +51,7 @@ fn color_byte(state: &mut LuaState, color: Val, field: &'static str) -> u8 {
 
 fn generate_color_code(state: &mut LuaState) -> LuaResult<u32> {
     let code = color_code(state, stack_val(state, 1))?;
-    let value = create_string(state, &code);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, create_string(state, &code))
 }
 
 fn wrap_text_color(state: &mut LuaState) -> LuaResult<u32> {
@@ -80,9 +70,7 @@ fn wrap_text(state: &mut LuaState, code: &str) -> LuaResult<u32> {
         Val::Num(number) => number.to_string(),
         value => val_to_string(state, value).unwrap_or_default(),
     };
-    let value = create_string(state, &format!("|c{code}{text}|r"));
-    state.push(value);
-    Ok(1)
+    lua_values!(state, create_string(state, &format!("|c{code}{text}|r")))
 }
 
 fn read_normalized_color(state: &mut LuaState) -> LuaResult<(f64, f64, f64)> {
@@ -99,10 +87,7 @@ fn read_normalized_color(state: &mut LuaState) -> LuaResult<(f64, f64, f64)> {
 }
 
 fn push_color(state: &mut LuaState, (first, second, third): (f64, f64, f64)) -> LuaResult<u32> {
-    state.push(Val::Num(first));
-    state.push(Val::Num(second));
-    state.push(Val::Num(third));
-    Ok(3)
+    lua_values!(state, Val::Num(first), Val::Num(second), Val::Num(third))
 }
 
 fn hsl_to_hsv(state: &mut LuaState) -> LuaResult<u32> {
@@ -182,20 +167,16 @@ use crate::lua_api::sim;
 use lychee_lua_vm::runtime_error;
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     register(state)?;
-    super::register_namespace(state, "C_ClassColor", &[("GetClassColor", class_color)])?;
-    super::register_namespace(
-        state,
-        "C_ColorOverrides",
-        &[
-            ("GetColorForQuality", quality_color),
-            ("GetDefaultColorForQuality", default_quality_color),
-            ("SetColorOverride", set_override),
-            ("ClearColorOverrides", clear_overrides),
-            ("GetColorOverrideInfo", override_info),
-            ("RemoveColorOverride", remove_override),
-        ],
-    )?;
-    super::register_namespace(state, "C_UIColor", &[("GetColors", get_colors)])?;
+    c_ns!(state, "C_ClassColor", { "GetClassColor" => class_color })?;
+    c_ns!(state, "C_ColorOverrides", {
+        "GetColorForQuality" => quality_color,
+        "GetDefaultColorForQuality" => default_quality_color,
+        "SetColorOverride" => set_override,
+        "ClearColorOverrides" => clear_overrides,
+        "GetColorOverrideInfo" => override_info,
+        "RemoveColorOverride" => remove_override,
+    })?;
+    c_ns!(state, "C_UIColor", { "GetColors" => get_colors })?;
     Ok(())
 }
 fn get_colors(state: &mut LuaState) -> LuaResult<u32> {

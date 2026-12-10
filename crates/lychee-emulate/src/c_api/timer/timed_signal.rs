@@ -103,7 +103,9 @@ fn metatable(state: &mut LuaState) -> LuaResult<lychee_lua_vm::vm::gc::arena::Gc
     table_set_rust_fn_static(state, metatable, "GetSignalTime", get_signal_time)?;
     table_set_rust_fn_static(state, metatable, "HasSignal", has_signal)?;
     table_set_rust_fn_static(state, metatable, "SignalAfter", signal_after)?;
-    table_set_rust_fn_static(state, metatable, "SignalAt", signal_at)?;
+    table_set_rust_fn_static(state, metatable, "SignalAt", |state| {
+        signal_at_values(state, signal_key(state, 2)?, signal_time(state, 3)?)
+    })?;
     Ok(metatable)
 }
 
@@ -196,18 +198,19 @@ fn index(state: &mut LuaState) -> LuaResult<u32> {
         .get(mt)
         .unwrap()
         .get(key, &state.gc.string_arena);
-    let val = if method.is_nil() {
-        state
-            .gc
-            .tables
-            .get(fields)
-            .unwrap()
-            .get(key, &state.gc.string_arena)
-    } else {
-        method
-    };
-    state.push(val);
-    Ok(1)
+    lua_values!(
+        state,
+        if method.is_nil() {
+            state
+                .gc
+                .tables
+                .get(fields)
+                .unwrap()
+                .get(key, &state.gc.string_arena)
+        } else {
+            method
+        },
+    )
 }
 fn newindex(state: &mut LuaState) -> LuaResult<u32> {
     let fields = fields(state)?;
@@ -263,12 +266,9 @@ fn get_next_signal(state: &mut LuaState) -> LuaResult<u32> {
             .map(|(key, deadline)| (*key, deadline.time))
     };
     if let Some((key, time)) = next {
-        state.push(Val::Num(key as f64));
-        state.push(Val::Num(time));
-        Ok(2)
+        lua_values!(state, Val::Num(key as f64), Val::Num(time))
     } else {
-        state.push(Val::Nil);
-        Ok(1)
+        lua_values!(state, Val::Nil)
     }
 }
 
@@ -278,8 +278,7 @@ fn get_signal_count(state: &mut LuaState) -> LuaResult<u32> {
         let mut sim = sim_mut(state)?;
         map_state(state, &mut sim, id)?.signals.len()
     };
-    state.push(Val::Num(count as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(count as f64))
 }
 
 fn get_signal_time(state: &mut LuaState) -> LuaResult<u32> {
@@ -292,8 +291,7 @@ fn get_signal_time(state: &mut LuaState) -> LuaResult<u32> {
             .get(&key)
             .map(|deadline| deadline.time)
     };
-    state.push(time.map_or(Val::Nil, Val::Num));
-    Ok(1)
+    lua_values!(state, time.map_or(Val::Nil, Val::Num))
 }
 
 fn has_signal(state: &mut LuaState) -> LuaResult<u32> {
@@ -303,8 +301,7 @@ fn has_signal(state: &mut LuaState) -> LuaResult<u32> {
         let mut sim = sim_mut(state)?;
         map_state(state, &mut sim, id)?.signals.contains_key(&key)
     };
-    state.push(Val::Bool(present));
-    Ok(1)
+    lua_values!(state, Val::Bool(present))
 }
 
 fn signal_after(state: &mut LuaState) -> LuaResult<u32> {
@@ -312,10 +309,6 @@ fn signal_after(state: &mut LuaState) -> LuaResult<u32> {
     let now = sim_mut(state)?.clock.seconds();
     deadline.time += now;
     signal_at_values(state, signal_key(state, 2)?, deadline)
-}
-
-fn signal_at(state: &mut LuaState) -> LuaResult<u32> {
-    signal_at_values(state, signal_key(state, 2)?, signal_time(state, 3)?)
 }
 
 fn signal_at_values(state: &mut LuaState, key: i64, deadline: SignalDeadline) -> LuaResult<u32> {

@@ -2,6 +2,7 @@
 //!
 //! Reference: `lbaselib.c` in PUC-Rio Lua 5.1.1.
 
+use super::{arg, bad_argument, check_args, nargs};
 use std::io::Write;
 
 use crate::error::{LuaError, LuaResult, RuntimeError};
@@ -13,59 +14,7 @@ use crate::vm::state::LuaState;
 use crate::vm::table::Table;
 use crate::vm::value::{Userdata, Val};
 
-// ---------------------------------------------------------------------------
-// Argument helpers
-// ---------------------------------------------------------------------------
-
-/// Number of arguments passed to the current function.
-#[inline]
-fn nargs(state: &LuaState) -> usize {
-    state.top.saturating_sub(state.base)
-}
-
-/// Gets argument at position `n` (0-indexed from first arg).
-///
-/// Returns `Val::Nil` if `n` is past the actual argument count.
-#[inline]
-fn arg(state: &LuaState, n: usize) -> Val {
-    let idx = state.base + n;
-    if idx < state.top {
-        state.stack_get(idx)
-    } else {
-        Val::Nil
-    }
-}
-
-/// Returns "bad argument" error.
-fn bad_argument(name: &str, n: usize, msg: &str) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: format!("bad argument #{n} to '{name}' ({msg})"),
-        level: 0,
-        traceback: vec![],
-    })
-}
-
-/// Returns a simple runtime error (no source location).
-fn simple_error(msg: String) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: msg,
-        level: 0,
-        traceback: vec![],
-    })
-}
-
-/// Check minimum argument count.
-fn check_args(name: &str, state: &LuaState, min: usize) -> LuaResult<()> {
-    if nargs(state) < min {
-        Err(bad_argument(name, min, "value expected"))
-    } else {
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Metafield helpers (for __tostring, __metatable -- not in TMS enum)
-// ---------------------------------------------------------------------------
 
 /// Looks up a named metafield in a value's metatable.
 ///
@@ -84,9 +33,7 @@ fn get_metafield(gc: &mut crate::vm::state::Gc, val: Val, name: &'static [u8]) -
     if result.is_nil() { None } else { Some(result) }
 }
 
-// ---------------------------------------------------------------------------
 // print
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `print(...)`.
 ///
@@ -135,9 +82,7 @@ pub fn lua_print(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-// ---------------------------------------------------------------------------
 // type
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `type(v)`.
 ///
@@ -151,9 +96,7 @@ pub fn lua_type(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // tostring
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `tostring(v)`.
 ///
@@ -218,9 +161,7 @@ fn val_to_str(state: &mut LuaState, val: Val) -> Val {
     }
 }
 
-// ---------------------------------------------------------------------------
 // tonumber
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `tonumber(v, base?)`.
 ///
@@ -278,9 +219,7 @@ pub fn lua_tonumber(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // assert
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `assert(v, msg?)`.
 ///
@@ -305,7 +244,7 @@ pub fn lua_assert(state: &mut LuaState) -> LuaResult<u32> {
             format!("{msg}")
         };
 
-        return Err(simple_error(error_msg));
+        return Err(crate::runtime_error(error_msg));
     }
 
     // Return all arguments.
@@ -313,9 +252,7 @@ pub fn lua_assert(state: &mut LuaState) -> LuaResult<u32> {
     Ok(n as u32)
 }
 
-// ---------------------------------------------------------------------------
 // error
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `error(msg, level?)`.
 ///
@@ -380,9 +317,7 @@ pub fn lua_error(state: &mut LuaState) -> LuaResult<u32> {
     }))
 }
 
-// ---------------------------------------------------------------------------
 // pcall
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `pcall(f, ...)`.
 ///
@@ -457,9 +392,7 @@ pub fn lua_pcall(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // xpcall
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `xpcall(f, err)`.
 ///
@@ -556,9 +489,7 @@ pub fn lua_xpcall(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // setmetatable / getmetatable
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `setmetatable(table, metatable)`.
 ///
@@ -611,7 +542,7 @@ pub fn lua_setmetatable(state: &mut LuaState) -> LuaResult<u32> {
             .get(existing_mt)
             .is_some_and(|t| !t.get_str(key_ref, &state.gc.string_arena).is_nil());
         if has_protection {
-            return Err(simple_error(
+            return Err(crate::runtime_error(
                 "cannot change a protected metatable".to_string(),
             ));
         }
@@ -670,9 +601,7 @@ pub fn lua_getmetatable(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // rawget / rawset / rawequal
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `rawget(table, index)`.
 ///
@@ -761,9 +690,7 @@ pub fn lua_rawequal(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // select
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `select(index, ...)`.
 ///
@@ -813,9 +740,7 @@ pub fn lua_select(state: &mut LuaState) -> LuaResult<u32> {
     Ok(result_count)
 }
 
-// ---------------------------------------------------------------------------
 // unpack
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `unpack(list, i, j)`.
 ///
@@ -888,9 +813,7 @@ pub fn lua_unpack(state: &mut LuaState) -> LuaResult<u32> {
     Ok(n_usize as u32)
 }
 
-// ---------------------------------------------------------------------------
 // next / pairs / ipairs
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `next(table, key)`.
 ///
@@ -1037,9 +960,7 @@ pub fn lua_ipairs(state: &mut LuaState) -> LuaResult<u32> {
     Ok(3)
 }
 
-// ---------------------------------------------------------------------------
 // loadstring / loadfile / dofile / load
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `loadstring(string [, chunkname])`.
 ///
@@ -1137,7 +1058,7 @@ pub fn lua_dofile(state: &mut LuaState) -> LuaResult<u32> {
         let mut buf = Vec::new();
         std::io::stdin()
             .read_to_end(&mut buf)
-            .map_err(|e| simple_error(format!("cannot read stdin: {e}")))?;
+            .map_err(|e| crate::runtime_error(format!("cannot read stdin: {e}")))?;
         (buf, "=stdin".to_string())
     } else {
         let Val::Str(r) = filename_val else {
@@ -1151,21 +1072,14 @@ pub fn lua_dofile(state: &mut LuaState) -> LuaResult<u32> {
             .unwrap_or_default();
 
         let contents = std::fs::read(&filename)
-            .map_err(|e| simple_error(format!("cannot open {filename}: {e}")))?;
+            .map_err(|e| crate::runtime_error(format!("cannot open {filename}: {e}")))?;
         (contents, format!("@{filename}"))
     };
 
     // Compile or undump the source.
     let proto = crate::compile_or_undump(&source, &chunk_name)?;
 
-    // Patch string constants.
-    let mut proto =
-        crate::vm::proto::ProtoRef::try_unwrap(proto).unwrap_or_else(|rc| (*rc).clone());
-    crate::prepare_loaded_proto(state, &mut proto);
-    let proto = crate::vm::proto::ProtoRef::new(proto);
-
-    // Create closure with the current global table as environment.
-    let lua_cl = crate::vm::closure::LuaClosure::new(proto, state.global);
+    let lua_cl = crate::prepared_closure(state, proto);
     let closure_ref = state
         .gc
         .alloc_closure(crate::vm::closure::Closure::Lua(lua_cl));
@@ -1213,7 +1127,7 @@ fn call_load_reader(state: &mut LuaState, func_val: Val) -> Result<Option<Vec<u8
                 Ok(Some(chunk))
             }
         }
-        _ => Err(simple_error(
+        _ => Err(crate::runtime_error(
             "reader function must return a string".to_string(),
         )),
     }
@@ -1305,25 +1219,7 @@ pub fn lua_load(state: &mut LuaState) -> LuaResult<u32> {
     // Borrow of `state` released here; `state` is usable again.
 
     match compile_result {
-        Ok(proto) => {
-            let mut proto =
-                crate::vm::proto::ProtoRef::try_unwrap(proto).unwrap_or_else(|rc| (*rc).clone());
-            crate::prepare_loaded_proto(state, &mut proto);
-            let proto = crate::vm::proto::ProtoRef::new(proto);
-
-            let num_upvalues = proto.num_upvalues as usize;
-            let mut lua_cl = crate::vm::closure::LuaClosure::new(proto, state.global);
-            for _ in 0..num_upvalues {
-                let uv = crate::vm::closure::Upvalue::new_closed(Val::Nil);
-                let uv_ref = state.gc.alloc_upvalue(uv);
-                lua_cl.upvalues.push(uv_ref);
-            }
-            let closure_ref = state
-                .gc
-                .alloc_closure(crate::vm::closure::Closure::Lua(lua_cl));
-            state.push(Val::Function(closure_ref));
-            Ok(1)
-        }
+        Ok(proto) => Ok(push_loaded_chunk(state, proto)),
         Err(e) => {
             state.close_upvalues(saved_top);
             restore_state(state, saved_ci, saved_n_ccalls, saved_call_depth);
@@ -1421,24 +1317,7 @@ fn push_load_result(state: &mut LuaState, result: LuaResult<crate::vm::proto::Pr
 }
 
 fn push_loaded_chunk(state: &mut LuaState, proto: crate::vm::proto::ProtoRef) -> u32 {
-    let mut proto =
-        crate::vm::proto::ProtoRef::try_unwrap(proto).unwrap_or_else(|rc| (*rc).clone());
-    crate::prepare_loaded_proto(state, &mut proto);
-    let proto = crate::vm::proto::ProtoRef::new(proto);
-
-    let num_upvalues = proto.num_upvalues as usize;
-    let mut lua_cl = crate::vm::closure::LuaClosure::new(proto, state.global);
-    // Binary-loaded functions (string.dump) may have upvalues that
-    // need fresh nil-valued closed slots. Matches PUC-Rio's
-    // luaU_undump which calls luaF_newupval for each nups.
-    for _ in 0..num_upvalues {
-        let uv = crate::vm::closure::Upvalue::new_closed(Val::Nil);
-        let uv_ref = state.gc.alloc_upvalue(uv);
-        lua_cl.upvalues.push(uv_ref);
-    }
-    let closure_ref = state
-        .gc
-        .alloc_closure(crate::vm::closure::Closure::Lua(lua_cl));
+    let closure_ref = crate::loaded_function(state, proto);
     state.push(Val::Function(closure_ref));
     1
 }
@@ -1456,9 +1335,7 @@ fn push_load_error(state: &mut LuaState, error: &LuaError) -> u32 {
     2
 }
 
-// ---------------------------------------------------------------------------
 // collectgarbage
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `collectgarbage([opt [, arg]])`.
 ///
@@ -1595,9 +1472,7 @@ fn collectgarbage_dispatch(state: &mut LuaState, opt: &str) -> LuaResult<u32> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // setfenv / getfenv
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `getfenv([f])`.
 ///
@@ -1718,13 +1593,13 @@ fn set_func_env(
     new_env: crate::vm::gc::arena::GcRef<Table>,
 ) -> LuaResult<()> {
     let Val::Function(closure_ref) = func_val else {
-        return Err(simple_error(
+        return Err(crate::runtime_error(
             "'setfenv' cannot change environment of given object".to_string(),
         ));
     };
 
     let cl = state.gc.closures.get_mut(closure_ref).ok_or_else(|| {
-        simple_error("'setfenv' cannot change environment of given object".to_string())
+        crate::runtime_error("'setfenv' cannot change environment of given object".to_string())
     })?;
 
     match cl {
@@ -1732,15 +1607,13 @@ fn set_func_env(
             lua_cl.env = new_env;
             Ok(())
         }
-        crate::vm::closure::Closure::Rust(_) => Err(simple_error(
+        crate::vm::closure::Closure::Rust(_) => Err(crate::runtime_error(
             "'setfenv' cannot change environment of given object".to_string(),
         )),
     }
 }
 
-// ---------------------------------------------------------------------------
 // newproxy
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's `newproxy([boolean])`.
 ///
@@ -1780,9 +1653,7 @@ pub fn lua_newproxy(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // gcinfo (deprecated)
-// ---------------------------------------------------------------------------
 
 /// Implements Lua's deprecated `gcinfo()`.
 ///

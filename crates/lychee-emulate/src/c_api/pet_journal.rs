@@ -117,71 +117,59 @@ fn set_search_filter(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(0)
 }
-fn search_filter(state: &mut LuaState) -> LuaResult<u32> {
-    let s = borrow_state(state)?.gameplay.pets.search.clone();
-    s.into_stack(state)
-}
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     links::install(state)?;
     abilities::install(state)?;
     loadout::install(state)?;
-    super::register_namespace(
-        state,
-        "C_PetJournal",
-        &[
-            ("GetNumPetsNeedingFanfare", |s| {
-                let n = crate::lua_api::sim(s)?.gameplay.pets.pending_fanfare.len() as u32;
-                crate::bridge::IntoStack::into_stack(n, s)
-            }),
-            ("GetNumPets", queries::pet_get_num_pets),
-            ("GetNumPetTypes", queries::pet_get_num_pet_types),
-            ("GetNumPetSources", queries::pet_get_num_pet_sources),
-            ("GetNumCollectedInfo", queries::pet_get_num_collected_info),
-            ("GetPetInfoByIndex", queries::pet_get_info_by_index),
-            ("GetPetInfoByPetID", queries::pet_get_info_by_pet_id),
-            ("GetPetInfoBySpeciesID", queries::pet_get_info_by_species_id),
-            (
-                "GetPetModelSceneInfoBySpeciesID",
-                queries::pet_get_model_scene_info_by_species_id,
-            ),
-            ("GetPetStats", queries::pet_get_stats),
-            ("SetSearchFilter", set_search_filter),
-            ("GetSearchFilter", search_filter),
-            ("PetCanBeReleased", pet_can_be_released),
-            ("GetOwnedBattlePetString", owned_pet_string),
-            ("IsCurrentlySummoned", is_currently_summoned),
-            ("GetOwnedPetIDs", get_owned_pet_ids),
-            ("GetPetInfoTableByPetID", pet_get_info_table_by_pet_id),
-            (
-                "GetPetInfoTableBySpeciesID",
-                pet_get_info_table_by_species_id,
-            ),
-            ("FindPetIDByName", summon::find_pet_id_by_name),
-            ("PetIsSummonable", summon::is_summonable),
-            ("GetSummonedPetGUID", summon::summoned_guid),
-            ("SummonPetByGUID", summon::summon_pet),
-            ("SummonRandomPet", summon::summon_random_pet),
-            ("DismissSummonedPet", summon::dismiss_pet),
-            ("PickupPet", pickup_pet),
-            ("PickupSummonRandomPet", pickup_random_pet),
-            ("SetFavorite", mutations::set_favorite),
-            ("PetIsFavorite", mutations::is_favorite),
-            ("HasFavoritePets", mutations::has_favorites),
-            ("SetCustomName", mutations::set_custom_name),
-            ("SetFilterChecked", mutations::set_filter),
-            ("IsFilterChecked", mutations::is_filter_checked),
-            ("SetDefaultFilters", mutations::reset_filters),
-            ("IsUsingDefaultFilters", mutations::uses_default_filters),
-            ("IsPetTypeChecked", mutations::is_family),
-            ("IsPetSourceChecked", mutations::is_source),
-            ("SetPetTypeFilter", mutations::set_family),
-            ("SetPetSourceChecked", mutations::set_source),
-            ("SetAllPetTypesChecked", mutations::set_all_families),
-            ("SetAllPetSourcesChecked", mutations::set_all_sources),
-            ("GetPetSortParameter", mutations::get_sort),
-            ("SetPetSortParameter", mutations::set_sort),
-        ],
-    )
+    c_ns!(state, "C_PetJournal", {
+        "GetNumPetsNeedingFanfare" => |s| {
+            let n = crate::lua_api::sim(s)?.gameplay.pets.pending_fanfare.len() as u32;
+            crate::bridge::IntoStack::into_stack(n, s)
+        },
+        "GetNumPets" => queries::pet_get_num_pets,
+        "GetNumPetTypes" => queries::pet_get_num_pet_types,
+        "GetNumPetSources" => queries::pet_get_num_pet_sources,
+        "GetNumCollectedInfo" => queries::pet_get_num_collected_info,
+        "GetPetInfoByIndex" => queries::pet_get_info_by_index,
+        "GetPetInfoByPetID" => queries::pet_get_info_by_pet_id,
+        "GetPetInfoBySpeciesID" => queries::pet_get_info_by_species_id,
+        "GetPetModelSceneInfoBySpeciesID" => queries::pet_get_model_scene_info_by_species_id,
+        "GetPetStats" => queries::pet_get_stats,
+        "SetSearchFilter" => set_search_filter,
+        "GetSearchFilter" => sim_get!(|h| h.gameplay.pets.search.clone()),
+        "PetCanBeReleased" => lua_get!(|state| val_to_string(state, stack_val(state, 1))
+        .and_then(|guid| find_pet_by_pet_id(state, &guid))
+        .is_some_and(|pet| pet.is_collected && pet.release_allowed)),
+        "GetOwnedBattlePetString" => owned_pet_string,
+        "IsCurrentlySummoned" => is_currently_summoned,
+        "GetOwnedPetIDs" => get_owned_pet_ids,
+        "GetPetInfoTableByPetID" => pet_get_info_table_by_pet_id,
+        "GetPetInfoTableBySpeciesID" => pet_get_info_table_by_species_id,
+        "FindPetIDByName" => summon::find_pet_id_by_name,
+        "PetIsSummonable" => summon::is_summonable,
+        "GetSummonedPetGUID" => summon::summoned_guid,
+        "SummonPetByGUID" => summon::summon_pet,
+        "SummonRandomPet" => summon::summon_random_pet,
+        "DismissSummonedPet" => summon::dismiss_pet,
+        "PickupPet" => pickup_pet,
+        "PickupSummonRandomPet" => pickup_random_pet,
+        "SetFavorite" => mutations::set_favorite,
+        "PetIsFavorite" => mutations::is_favorite,
+        "HasFavoritePets" => mutations::has_favorites,
+        "SetCustomName" => mutations::set_custom_name,
+        "SetFilterChecked" => mutations::set_filter,
+        "IsFilterChecked" => mutations::is_filter_checked,
+        "SetDefaultFilters" => mutations::reset_filters,
+        "IsUsingDefaultFilters" => mutations::uses_default_filters,
+        "IsPetTypeChecked" => mutations::is_family,
+        "IsPetSourceChecked" => mutations::is_source,
+        "SetPetTypeFilter" => mutations::set_family,
+        "SetPetSourceChecked" => mutations::set_source,
+        "SetAllPetTypesChecked" => mutations::set_all_families,
+        "SetAllPetSourcesChecked" => mutations::set_all_sources,
+        "GetPetSortParameter" => mutations::get_sort,
+        "SetPetSortParameter" => mutations::set_sort,
+    })
 }
 fn sort_pets(pets: &mut [&PetData], parameter: i32) {
     pets.sort_by(|a, b| match parameter {
@@ -193,21 +181,11 @@ fn sort_pets(pets: &mut [&PetData], parameter: i32) {
     });
 }
 
-fn pet_can_be_released(state: &mut LuaState) -> LuaResult<u32> {
-    let allowed = val_to_string(state, stack_val(state, 1))
-        .and_then(|guid| find_pet_by_pet_id(state, &guid))
-        .is_some_and(|pet| pet.is_collected && pet.release_allowed);
-    state.push(Val::Bool(allowed));
-    Ok(1)
-}
-
 fn owned_pet_string(state: &mut LuaState) -> LuaResult<u32> {
     let species = u32::from_stack(state, 1)?;
     let (count, limit) = {
         let sim = borrow_state(state)?;
-        let Some(&limit) = sim.gameplay.pets.species_limits.get(&species) else {
-            return Ok(0);
-        };
+        let &limit = some_or_return!(sim.gameplay.pets.species_limits.get(&species), Ok(0));
         let count = sim
             .gameplay
             .pets
@@ -223,9 +201,7 @@ fn owned_pet_string(state: &mut LuaState) -> LuaResult<u32> {
     let text = template
         .replacen("%d", &count.to_string(), 1)
         .replacen("%d", &limit.to_string(), 1);
-    let value = create_string(state, &text);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, create_string(state, &text))
 }
 
 fn is_currently_summoned(state: &mut LuaState) -> LuaResult<u32> {
@@ -235,12 +211,11 @@ fn is_currently_summoned(state: &mut LuaState) -> LuaResult<u32> {
     })?;
     let is_summoned =
         borrow_state(state)?.gameplay.pets.summoned.as_deref() == Some(pet_guid.as_str());
-    state.push(lychee_lua_vm::Val::Bool(is_summoned));
-    Ok(1)
+    lua_values!(state, lychee_lua_vm::Val::Bool(is_summoned))
 }
 
 fn get_owned_pet_ids(state: &mut LuaState) -> LuaResult<u32> {
-    use crate::lua_api::methods::{create_string, create_table};
+    use crate::lua_api::methods::create_string;
     let ids = borrow_state(state)?
         .gameplay
         .pets
@@ -249,13 +224,10 @@ fn get_owned_pet_ids(state: &mut LuaState) -> LuaResult<u32> {
         .filter(|pet| pet.is_collected)
         .map(|pet| pet.pet_id.clone())
         .collect::<Vec<_>>();
-    let result = create_table(state);
-    for (index, id) in ids.iter().enumerate() {
-        let guid = create_string(state, id);
-        super::set_table_array(state, result, index as i64 + 1, guid);
-    }
-    state.push(result);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, id in ids.iter() => create_string(state, id))
+    )
 }
 
 pub(crate) fn custom_name_val(state: &mut LuaState, pet: &PetData) -> Val {
@@ -300,17 +272,13 @@ fn push_pet_info_table(state: &mut LuaState, pet: &PetData, owned: bool) -> u32 
 
 fn pet_get_info_table_by_species_id(state: &mut LuaState) -> LuaResult<u32> {
     let species_id = u32::from_stack(state, 1)?;
-    let Some(pet) = find_pet_by_species_id(state, species_id) else {
-        return Ok(0);
-    };
+    let pet = some_or_return!(find_pet_by_species_id(state, species_id), Ok(0));
     Ok(push_pet_info_table(state, &pet, false))
 }
 
 fn pet_get_info_table_by_pet_id(state: &mut LuaState) -> LuaResult<u32> {
     let pet_id = String::from_stack(state, 1)?;
-    let Some(pet) = find_pet_by_pet_id(state, &pet_id) else {
-        return Ok(0);
-    };
+    let pet = some_or_return!(find_pet_by_pet_id(state, &pet_id), Ok(0));
     Ok(push_pet_info_table(state, &pet, true))
 }
 

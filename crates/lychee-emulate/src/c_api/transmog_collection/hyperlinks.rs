@@ -26,19 +26,16 @@ pub(super) fn encode(state: &mut LuaState) -> LuaResult<u32> {
             item.appearance_id, item.secondary_appearance_id, item.illusion_id
         ));
     }
-    let link = create_string(state, &format!("{payload}|h[Custom Set]|h"));
-    state.push(link);
-    Ok(1)
+    lua_values!(
+        state,
+        create_string(state, &format!("{payload}|h[Custom Set]|h"))
+    )
 }
 
 pub(super) fn decode(state: &mut LuaState) -> LuaResult<u32> {
     let link = String::from_stack(state, 1)?;
-    let Some(items) = parse_link(&link) else {
-        return Ok(0);
-    };
-    let array = super::build_items(state, &items);
-    state.push(array);
-    Ok(1)
+    let items = some_or_return!(parse_link(&link), Ok(0));
+    lua_values!(state, super::build_items(state, &items))
 }
 
 fn parse_link(link: &str) -> Option<Vec<ItemTransmogInfo>> {
@@ -59,7 +56,9 @@ fn parse_link(link: &str) -> Option<Vec<ItemTransmogInfo>> {
     }
     Some(
         numbers
-            .as_chunks::<3>().0.iter()
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|row| ItemTransmogInfo {
                 appearance_id: row[0],
                 secondary_appearance_id: row[1],

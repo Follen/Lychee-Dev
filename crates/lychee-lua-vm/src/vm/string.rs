@@ -1,23 +1,4 @@
-//! String interning with cached hash.
-//!
-//! [`LuaString`] stores an immutable byte sequence with a precomputed hash.
-//! All strings are interned through a [`StringTable`]: creating a string
-//! that already exists returns the existing `GcRef` instead of allocating
-//! a new one. This makes string equality an O(1) index comparison.
-//!
-//! ## Hash Algorithm
-//!
-//! The hash matches PUC-Rio's algorithm from `lstring.c`: seed with the
-//! string length, then XOR-fold sampled characters walking backward with
-//! step `(len >> 5) + 1`. For strings <= 31 bytes, every character is
-//! hashed. For longer strings, approximately 32 characters are sampled.
-//!
-//! ## Interning Table
-//!
-//! [`StringTable`] is a power-of-2 hash table that maps string content
-//! to `GcRef<LuaString>`. It starts at 32 buckets (`MINSTRTABSIZE`)
-//! and doubles when the load factor exceeds 1.0.
-
+//! Weak string interning with Lua's cached content hash. Re-interning an unswept string revives it.
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -26,9 +7,7 @@ use super::gc::Color;
 use super::gc::arena::{Arena, GcRef};
 use super::gc::trace::Trace;
 
-// ---------------------------------------------------------------------------
 // LuaString
-// ---------------------------------------------------------------------------
 
 /// A GC-managed Lua string with a cached hash.
 ///
@@ -48,17 +27,11 @@ impl LuaString {
     ///
     /// This is an internal constructor. Use [`StringTable::intern`] for
     /// proper interning and deduplication.
+    #[cfg(test)]
     pub(crate) fn new(data: &[u8], hash: u32) -> Self {
         Self {
             hash,
             data: data.into(),
-        }
-    }
-
-    pub(crate) fn from_vec(data: Vec<u8>, hash: u32) -> Self {
-        Self {
-            hash,
-            data: data.into_boxed_slice(),
         }
     }
 
@@ -134,9 +107,7 @@ impl Trace for LuaString {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Hash algorithm (PUC-Rio lstring.c)
-// ---------------------------------------------------------------------------
 
 /// Compute the PUC-Rio Lua 5.1.1 string hash.
 ///
@@ -163,22 +134,24 @@ pub fn lua_hash(data: &[u8]) -> u32 {
     h
 }
 
-// ---------------------------------------------------------------------------
 // StringTable
-// ---------------------------------------------------------------------------
 
 /// Minimum number of buckets (matches PUC-Rio's `MINSTRTABSIZE`).
 const MIN_STR_TAB_SIZE: usize = 32;
 
-/// String interning table.
-///
-/// Maps string content to `GcRef<LuaString>` using a power-of-2 hash
-/// table. Each bucket is a `Vec` of references whose hashes map to that
-/// bucket index. The table doubles when the count exceeds the number of
-/// buckets (100% load factor, matching PUC-Rio).
+/// Open-addressed weak references. The public bucket count is the number
+/// of strings the table accepts before doubling; spare slots terminate probes.
 pub struct StringTable {
-    buckets: Vec<Vec<GcRef<LuaString>>>,
+    slots: Vec<InternSlot>,
     count: usize,
+    used: usize,
+}
+
+#[derive(Clone, Copy)]
+enum InternSlot {
+    Empty,
+    Deleted,
+    String(u32, GcRef<LuaString>),
 }
 
 /// Revives a string the collector marked dead but has not swept yet.
@@ -196,11 +169,11 @@ fn resurrect_if_dead(arena: &mut Arena<LuaString>, r: GcRef<LuaString>, current_
 }
 
 impl StringTable {
-    /// Creates a new string table with `MINSTRTABSIZE` (32) buckets.
     pub fn new() -> Self {
         Self {
-            buckets: vec![Vec::new(); MIN_STR_TAB_SIZE],
+            slots: vec![InternSlot::Empty; MIN_STR_TAB_SIZE * 2],
             count: 0,
+            used: 0,
         }
     }
 
@@ -226,36 +199,7 @@ impl StringTable {
         arena: &mut Arena<LuaString>,
         current_white: Color,
     ) -> GcRef<LuaString> {
-        let bucket_idx = (hash as usize) & (self.buckets.len() - 1);
-
-        // Search existing strings in this bucket.
-        // Check hash first, then length, then content (cheapest to most
-        // expensive comparison). PUC-Rio checks length then memcmp
-        // without an explicit hash check; both orders are correct since
-        // all entries in a bucket already share the same bucket index.
-        for &r in &self.buckets[bucket_idx] {
-            if let Some(s) = arena.get(r)
-                && s.hash == hash
-                && s.data.len() == data.len()
-                && *s.data == *data
-            {
-                resurrect_if_dead(arena, r, current_white);
-                return r;
-            }
-        }
-
-        // Not found: create a new interned string.
-        let s = LuaString::new(data, hash);
-        let r = arena.alloc(s, current_white);
-        self.buckets[bucket_idx].push(r);
-        self.count += 1;
-
-        // Resize if load factor exceeds 1.0.
-        if self.count > self.buckets.len() {
-            self.grow(arena);
-        }
-
-        r
+        self.intern_bytes(data, hash, arena, current_white)
     }
 
     /// Interns an owned byte vector using a caller-provided cached Lua hash.
@@ -269,28 +213,51 @@ impl StringTable {
         arena: &mut Arena<LuaString>,
         current_white: Color,
     ) -> GcRef<LuaString> {
-        let bucket_idx = (hash as usize) & (self.buckets.len() - 1);
+        self.intern_bytes(data, hash, arena, current_white)
+    }
 
-        for &r in &self.buckets[bucket_idx] {
-            if let Some(s) = arena.get(r)
-                && s.hash == hash
-                && s.data.len() == data.len()
-                && *s.data == *data
-            {
-                resurrect_if_dead(arena, r, current_white);
-                return r;
+    fn intern_bytes<B: AsRef<[u8]> + Into<Box<[u8]>>>(
+        &mut self,
+        data: B,
+        hash: u32,
+        arena: &mut Arena<LuaString>,
+        current_white: Color,
+    ) -> GcRef<LuaString> {
+        let mask = self.slots.len() - 1;
+        let mut index = hash as usize & mask;
+        let mut deleted = None;
+        loop {
+            match self.slots[index] {
+                InternSlot::Empty => break,
+                InternSlot::Deleted => {
+                    deleted.get_or_insert(index);
+                }
+                InternSlot::String(h, r)
+                    if h == hash && arena.get(r).is_some_and(|s| s.data() == data.as_ref()) =>
+                {
+                    resurrect_if_dead(arena, r, current_white);
+                    return r;
+                }
+                InternSlot::String(..) => {}
             }
+            index = (index + 1) & mask;
         }
-
-        let s = LuaString::from_vec(data, hash);
-        let r = arena.alloc(s, current_white);
-        self.buckets[bucket_idx].push(r);
+        let r = arena.alloc(
+            LuaString {
+                hash,
+                data: data.into(),
+            },
+            current_white,
+        );
+        self.slots[deleted.unwrap_or(index)] = InternSlot::String(hash, r);
+        self.used += usize::from(deleted.is_none());
         self.count += 1;
-
-        if self.count > self.buckets.len() {
-            self.grow(arena);
+        if self.count > self.bucket_count() {
+            self.rehash(self.bucket_count() * 2, arena);
+        } else if self.used >= self.slots.len() - self.slots.len() / 4 {
+            // Heavy turnover can exhaust empty slots even with few live strings.
+            self.rehash(self.bucket_count(), arena);
         }
-
         r
     }
 
@@ -303,14 +270,14 @@ impl StringTable {
     /// Returns the number of buckets.
     #[inline]
     pub fn bucket_count(&self) -> usize {
-        self.buckets.len()
+        self.slots.len() / 2
     }
 
     /// Ensures the table can accept `additional` new strings without
     /// repeated growth.
     pub fn reserve(&mut self, additional: usize, arena: &Arena<LuaString>) {
         let needed = self.count.saturating_add(additional);
-        if needed <= self.buckets.len() {
+        if needed <= self.bucket_count() {
             return;
         }
         let new_size = needed
@@ -320,23 +287,13 @@ impl StringTable {
         self.rehash(new_size, arena);
     }
 
-    /// Doubles the bucket count and rehashes all entries.
-    fn grow(&mut self, arena: &Arena<LuaString>) {
-        let new_size = self.buckets.len().saturating_mul(2);
-        // Guard against overflow (matches PUC-Rio's MAX_INT/2 check).
-        if new_size <= self.buckets.len() {
-            return;
-        }
-        self.rehash(new_size, arena);
-    }
-
     /// Shrinks the table if the load factor is below 25%.
     ///
     /// Called after GC sweep to reclaim bucket memory. Does not shrink
     /// below `MINSTRTABSIZE * 2` (64 buckets, matching PUC-Rio).
     pub fn maybe_shrink(&mut self, arena: &Arena<LuaString>) {
-        if self.count < self.buckets.len() / 4 && self.buckets.len() > MIN_STR_TAB_SIZE * 2 {
-            self.rehash(self.buckets.len() / 2, arena);
+        if self.count < self.bucket_count() / 4 && self.bucket_count() > MIN_STR_TAB_SIZE * 2 {
+            self.rehash(self.bucket_count() / 2, arena);
         }
     }
 
@@ -348,11 +305,18 @@ impl StringTable {
         let Some(s) = arena.get(r) else {
             return;
         };
-        let bucket_idx = (s.hash as usize) & (self.buckets.len() - 1);
-        let bucket = &mut self.buckets[bucket_idx];
-        if let Some(pos) = bucket.iter().position(|&entry| entry == r) {
-            bucket.swap_remove(pos);
-            self.count -= 1;
+        let mask = self.slots.len() - 1;
+        let mut index = s.hash as usize & mask;
+        loop {
+            match self.slots[index] {
+                InternSlot::Empty => return,
+                InternSlot::String(_, entry) if entry == r => {
+                    self.slots[index] = InternSlot::Deleted;
+                    self.count -= 1;
+                    return;
+                }
+                _ => index = (index + 1) & mask,
+            }
         }
     }
 
@@ -364,13 +328,14 @@ impl StringTable {
     where
         F: Fn(GcRef<LuaString>) -> bool,
     {
-        let mut removed = 0usize;
-        for bucket in &mut self.buckets {
-            let before = bucket.len();
-            bucket.retain(|&r| predicate(r));
-            removed += before - bucket.len();
+        for slot in &mut self.slots {
+            if let InternSlot::String(_, r) = *slot
+                && !predicate(r)
+            {
+                *slot = InternSlot::Deleted;
+                self.count -= 1;
+            }
         }
-        self.count = self.count.saturating_sub(removed);
     }
 
     /// Removes intern table entries that reference dead (freed) strings.
@@ -384,16 +349,24 @@ impl StringTable {
 
     /// Rehashes all entries into a new bucket array of the given size.
     fn rehash(&mut self, new_size: usize, arena: &Arena<LuaString>) {
-        let mut new_buckets = vec![Vec::new(); new_size];
-        for bucket in &self.buckets {
-            for &r in bucket {
-                if let Some(s) = arena.get(r) {
-                    let new_idx = (s.hash as usize) & (new_size - 1);
-                    new_buckets[new_idx].push(r);
+        let mut slots = vec![InternSlot::Empty; new_size * 2];
+        let mask = slots.len() - 1;
+        let mut count = 0;
+        for &slot in &self.slots {
+            if let InternSlot::String(hash, r) = slot
+                && arena.get(r).is_some()
+            {
+                let mut index = hash as usize & mask;
+                while !matches!(slots[index], InternSlot::Empty) {
+                    index = (index + 1) & mask;
                 }
+                slots[index] = slot;
+                count += 1;
             }
         }
-        self.buckets = new_buckets;
+        self.slots = slots;
+        self.count = count;
+        self.used = count;
     }
 }
 
@@ -403,16 +376,9 @@ impl Default for StringTable {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Static intern cache (pointer-keyed fast path)
-// ---------------------------------------------------------------------------
 
-/// Identity hasher for `usize` pointer keys.
-///
-/// Pointer addresses are already well-distributed across bucket space;
-/// rehashing them with SipHash would dominate the lookup cost we are
-/// trying to avoid. `write_usize` stores the address directly; other
-/// `write_*` calls are unused because the only key type is `usize`.
+/// Direct hash for static string pointers and pairs of 32-bit GC reference fields.
 #[derive(Default)]
 pub struct IdentityHasher(u64);
 
@@ -424,7 +390,7 @@ impl Hasher for IdentityHasher {
 
     #[inline]
     fn write(&mut self, _bytes: &[u8]) {
-        // Only `write_usize` is exercised for `HashMap<usize, _>` keys.
+        // Cache keys consist entirely of typed integer fields.
     }
 
     #[inline]
@@ -443,15 +409,9 @@ impl Hasher for IdentityHasher {
 /// mark phase and never swept.
 pub type StaticInternCache = HashMap<usize, GcRef<LuaString>, BuildHasherDefault<IdentityHasher>>;
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // -- lua_hash tests --
 
     #[test]
     fn hash_empty_string() {
@@ -520,8 +480,6 @@ mod tests {
         assert_ne!(h1, h2);
     }
 
-    // -- LuaString tests --
-
     #[test]
     fn lua_string_accessors() {
         let s = LuaString::new(b"hello", lua_hash(b"hello"));
@@ -576,8 +534,6 @@ mod tests {
         assert!(!s.needs_trace());
         s.trace(); // no-op, should not panic
     }
-
-    // -- StringTable tests --
 
     #[test]
     fn intern_creates_string() {
@@ -860,8 +816,6 @@ mod tests {
         assert_eq!(from_string, from_vec);
     }
 
-    // -- IdentityHasher tests --
-
     #[test]
     fn identity_hasher_returns_written_usize() {
         use std::hash::Hasher;
@@ -893,6 +847,26 @@ mod tests {
 
         // Second lookup hits cache.
         assert_eq!(cache.get(&key_ptr).copied(), Some(r));
+    }
+
+    #[test]
+    fn collision_chain_survives_deletion_and_churn() {
+        let mut arena = Arena::new();
+        let mut table = StringTable::new();
+        let white = Color::White0;
+        // Start at the last slot so the probe wraps through slot zero.
+        let hash = u32::MAX;
+        let first = table.intern_hashed(b"first", hash, &mut arena, white);
+        let last = table.intern_hashed(b"last", hash, &mut arena, white);
+        table.remove(first, &arena);
+        assert_eq!(table.intern_hashed(b"last", hash, &mut arena, white), last);
+        for i in 0..256u32 {
+            let r = table.intern_hashed(&i.to_le_bytes(), i, &mut arena, white);
+            table.remove(r, &arena);
+            arena.free(r);
+        }
+        assert_eq!(table.count(), 1);
+        assert_eq!(table.intern_hashed(b"last", hash, &mut arena, white), last);
     }
 
     #[test]

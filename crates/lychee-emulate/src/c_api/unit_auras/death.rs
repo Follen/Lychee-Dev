@@ -9,29 +9,20 @@ use lychee_lua_vm::{LuaApiMut, LuaResult, Val, vm::state::LuaState};
 pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
     let family = sim(state)?.profile.source_family;
     if family.is_mainline_family() {
-        crate::c_api::register_namespace(
-            state,
-            "C_DeathInfo",
-            &[
-                ("GetSelfResurrectOptions", query_options),
-                ("UseSelfResurrectOption", use_option),
-            ],
-        )?;
+        c_ns!(state, "C_DeathInfo", {
+            "GetSelfResurrectOptions" => query_options,
+            "UseSelfResurrectOption" => use_option,
+        })?;
         table_set_rust_fn_static(state, state.global, "CannotBeResurrected", cannot_resurrect)?;
     }
     if family.is_mainline_family() || family == SourceFamily::Mists {
-        crate::c_api::register_namespace(
-            state,
-            "C_DeathInfo",
-            &[("GetCorpseMapPosition", query_corpse_position)],
-        )?;
+        c_ns!(state, "C_DeathInfo", { "GetCorpseMapPosition" => query_corpse_position })?;
     }
     Ok(())
 }
 pub(super) fn cannot_resurrect(state: &mut LuaState) -> LuaResult<u32> {
     let blocked = sim(state)?.gameplay.resurrection_blocked;
-    state.push(Val::Bool(blocked));
-    Ok(1)
+    lua_values!(state, Val::Bool(blocked))
 }
 
 fn use_option(state: &mut LuaState) -> LuaResult<u32> {
@@ -78,14 +69,13 @@ fn query_options(state: &mut LuaState) -> LuaResult<u32> {
             table_set_num(state, t, (index + 1) as f64, row);
         }
     }
-    state.push(list);
-    Ok(1)
+    lua_values!(state, list)
 }
 
 fn push_option(state: &mut LuaState, option: &SelfResurrectOption) -> Val {
-    let row = create_table(state);
-    let name = create_string(state, &option.name);
-    table_set(state, row, "name", name);
+    let row = lua_obj!(state, {
+        "name" => create_string(state, &option.name),
+    });
     for (key, value) in [
         ("optionType", option.option_type),
         ("id", option.id),
@@ -93,8 +83,10 @@ fn push_option(state: &mut LuaState, option: &SelfResurrectOption) -> Val {
     ] {
         table_set(state, row, key, Val::Num(f64::from(value)));
     }
-    table_set(state, row, "canUse", Val::Bool(option.can_use));
-    table_set(state, row, "isLimited", Val::Bool(option.is_limited));
+    lua_fields!(state, row, {
+        "canUse" => Val::Bool(option.can_use),
+        "isLimited" => Val::Bool(option.is_limited),
+    });
     row
 }
 
@@ -107,12 +99,10 @@ fn query_corpse_position(state: &mut LuaState) -> LuaResult<u32> {
             .then(|| sim.gameplay.corpse_map_positions.get(&map_id).copied())
             .flatten()
     };
-    let Some((x, y)) = position else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let (x, y) = some_or_return!(position, lua_values!(state, Val::Nil));
     let factory = state.get_global_val("CreateVector2D");
-    let vector = call_function_state(state, factory, &[Val::Num(x), Val::Num(y)])?;
-    state.push(vector);
-    Ok(1)
+    lua_values!(
+        state,
+        call_function_state(state, factory, &[Val::Num(x), Val::Num(y)])?
+    )
 }

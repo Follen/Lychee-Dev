@@ -12,15 +12,11 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         let b = String::from_stack(s, 2)?.to_lowercase();
         collate(s, &a, &b)
     })?;
-    super::register_namespace(
-        state,
-        "C_Intl",
-        &[
-            ("GetCurrentLocale", locale),
-            ("FormatNumber", format_number),
-            ("CompareStrings", compare),
-        ],
-    )
+    c_ns!(state, "C_Intl", {
+        "GetCurrentLocale" => locale,
+        "FormatNumber" => format_number,
+        "CompareStrings" => compare,
+    })
 }
 fn locale(state: &mut LuaState) -> LuaResult<u32> {
     let locale = sim(state)?.profile.locale.clone();

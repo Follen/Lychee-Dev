@@ -43,29 +43,16 @@ fn argument(s: &LuaState, index: i32, min: f64, max: f64) -> LuaResult<f64> {
         ))
     })
 }
-fn is_interrupt(s: &mut LuaState) -> LuaResult<u32> {
-    let id = u32::from_stack(s, 1)?;
-    let host = sim(s)?;
-    let bar = &host.gameplay.action_bar;
-    let yes=bar.slots.get(&id).is_some_and(|slot|matches!(slot.action,Action::Spell(id) if i32::try_from(id).ok().and_then(|id|bar.spell_labels.get(&id)).is_some_and(|labels|labels.contains(&5901))));
-    drop(host);
-    yes.into_stack(s)
-}
-fn keyring(s: &mut LuaState) -> LuaResult<u32> {
-    let enabled = sim(s)?.gameplay.action_bar.keyring_ui_enabled;
-    enabled.into_stack(s)
-}
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     if sim(s)?.profile.source_family.is_mainline_family() {
-        crate::c_api::register_namespace(
-            s,
-            "C_ActionBar",
-            &[
-                ("ShouldShowKeyring", keyring),
-                ("IsInterruptAction", is_interrupt),
-                ("SpellMatchesActionSpellTypeRestriction", spell_restriction),
-            ],
-        )?;
+        c_ns!(s, "C_ActionBar", {
+            "ShouldShowKeyring" => sim_get!(|h| h.gameplay.action_bar.keyring_ui_enabled),
+            "IsInterruptAction" => sim_get!(|host, id: u32| {
+                let bar = &host.gameplay.action_bar;
+                bar.slots.get(&id).is_some_and(|slot|matches!(slot.action,Action::Spell(id) if i32::try_from(id).ok().and_then(|id|bar.spell_labels.get(&id)).is_some_and(|labels|labels.contains(&5901))))
+            }),
+            "SpellMatchesActionSpellTypeRestriction" => spell_restriction,
+        })?;
     }
     Ok(())
 }

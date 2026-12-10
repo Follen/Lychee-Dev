@@ -2,8 +2,8 @@
 //!
 //! Reference: `loslib.c` in PUC-Rio Lua 5.1.1.
 
-use crate::error::{LuaError, LuaResult, RuntimeError};
-use crate::vm::execute::coerce_to_number;
+use super::{arg, bad_argument, check_number, check_string, nargs, opt_string};
+use crate::error::LuaResult;
 use crate::vm::gc::arena::GcRef;
 use crate::vm::state::LuaState;
 use crate::vm::table::Table;
@@ -13,80 +13,6 @@ use crate::platform::{
     self, CLOCKS_PER_SEC, TimeT, Tm, c_gmtime, c_localtime, c_tmpname, clock, current_time, mktime,
     setlocale, strftime,
 };
-
-// ---------------------------------------------------------------------------
-// Argument helpers (same pattern as other stdlib modules)
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn nargs(state: &LuaState) -> usize {
-    state.top.saturating_sub(state.base)
-}
-
-#[inline]
-fn arg(state: &LuaState, n: usize) -> Val {
-    let idx = state.base + n;
-    if idx < state.top {
-        state.stack_get(idx)
-    } else {
-        Val::Nil
-    }
-}
-
-fn bad_argument(name: &str, n: usize, msg: &str) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: format!("bad argument #{n} to '{name}' ({msg})"),
-        level: 0,
-        traceback: vec![],
-    })
-}
-
-fn runtime_error(msg: String) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: msg,
-        level: 0,
-        traceback: vec![],
-    })
-}
-
-/// Extracts a number argument, coercing strings like `luaL_checknumber`.
-fn check_number(state: &LuaState, name: &str, n: usize) -> LuaResult<f64> {
-    let val = arg(state, n);
-    match val {
-        Val::Num(v) => Ok(v),
-        Val::Str(_) => coerce_to_number(val, &state.gc)
-            .ok_or_else(|| bad_argument(name, n + 1, "number expected")),
-        _ => Err(bad_argument(name, n + 1, "number expected")),
-    }
-}
-
-/// Extracts a string argument as bytes.
-fn check_string(state: &LuaState, name: &str, n: usize) -> LuaResult<Vec<u8>> {
-    let val = arg(state, n);
-    match val {
-        Val::Str(r) => state
-            .gc
-            .string_arena
-            .get(r)
-            .map(|s| s.data().to_vec())
-            .ok_or_else(|| bad_argument(name, n + 1, "string expected")),
-        Val::Num(_) => Ok(format!("{val}").into_bytes()),
-        _ => Err(bad_argument(name, n + 1, "string expected")),
-    }
-}
-
-/// Extracts an optional string argument. Returns `None` for nil/absent.
-fn opt_string(state: &LuaState, name: &str, n: usize) -> LuaResult<Option<Vec<u8>>> {
-    if nargs(state) <= n || matches!(arg(state, n), Val::Nil) {
-        Ok(None)
-    } else {
-        check_string(state, name, n).map(Some)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Return helpers
-// ---------------------------------------------------------------------------
 
 /// Pushes `true` and returns 1 (success pattern for remove/rename).
 #[inline]
@@ -111,9 +37,7 @@ fn push_error(state: &mut LuaState, filename: &str, err: &std::io::Error) -> u32
     3
 }
 
-// ---------------------------------------------------------------------------
 // os.clock()
-// ---------------------------------------------------------------------------
 
 /// `os.clock()` -- Returns CPU time used by the program in seconds.
 ///
@@ -127,9 +51,7 @@ pub fn os_clock(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // Date table field extraction helpers
-// ---------------------------------------------------------------------------
 
 /// Reads a numeric field from a date table. Returns `default` if the field
 /// is nil/absent, or errors if the field is missing and no default is given.
@@ -145,7 +67,7 @@ fn get_date_field(
         .gc
         .tables
         .get(table_ref)
-        .ok_or_else(|| runtime_error("table not found".into()))?;
+        .ok_or_else(|| crate::runtime_error("table not found"))?;
     let val = table.get(key_val, &state.gc.string_arena);
     match val {
         Val::Num(n) =>
@@ -155,7 +77,7 @@ fn get_date_field(
         }
         _ => match default {
             Some(d) => Ok(d),
-            None => Err(runtime_error(format!(
+            None => Err(crate::runtime_error(format!(
                 "field '{key}' missing in date table"
             ))),
         },
@@ -170,7 +92,7 @@ fn get_date_bool_field(state: &mut LuaState, table_ref: GcRef<Table>, key: &str)
         .gc
         .tables
         .get(table_ref)
-        .ok_or_else(|| runtime_error("table not found".into()))?;
+        .ok_or_else(|| crate::runtime_error("table not found"))?;
     let val = table.get(key_val, &state.gc.string_arena);
     match val {
         Val::Bool(b) => Ok(i32::from(b)),
@@ -178,9 +100,7 @@ fn get_date_bool_field(state: &mut LuaState, table_ref: GcRef<Table>, key: &str)
     }
 }
 
-// ---------------------------------------------------------------------------
 // os.time([table])
-// ---------------------------------------------------------------------------
 
 /// `os.time([table])` -- Returns current time or converts a date table.
 ///
@@ -238,9 +158,7 @@ pub fn os_time(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // os.date([format [, time]])
-// ---------------------------------------------------------------------------
 
 /// `os.date([format [, time]])` -- Formats a date/time value.
 ///
@@ -302,7 +220,7 @@ pub fn os_date(state: &mut LuaState) -> LuaResult<u32> {
     let n = unsafe { strftime(buf.as_mut_ptr(), buf.len(), fmt_c.as_ptr(), &raw const tm) };
 
     if n == 0 && !fmt.is_empty() {
-        return Err(runtime_error("'date' format too long".into()));
+        return Err(crate::runtime_error("'date' format too long"));
     }
 
     let result_str = &buf[..n];
@@ -324,7 +242,7 @@ fn os_date_table(state: &mut LuaState, tm: &Tm) -> LuaResult<u32> {
             .gc
             .tables
             .get_mut(table)
-            .ok_or_else(|| runtime_error("date table not found".into()))?;
+            .ok_or_else(|| crate::runtime_error("date table not found"))?;
         t.raw_set(k, v, &state.gc.string_arena)?;
         Ok(())
     };
@@ -346,7 +264,7 @@ fn os_date_table(state: &mut LuaState, tm: &Tm) -> LuaResult<u32> {
             .gc
             .tables
             .get_mut(table)
-            .ok_or_else(|| runtime_error("date table not found".into()))?;
+            .ok_or_else(|| crate::runtime_error("date table not found"))?;
         t.raw_set(k, v, &state.gc.string_arena)?;
     }
 
@@ -354,9 +272,7 @@ fn os_date_table(state: &mut LuaState, tm: &Tm) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // os.difftime(t1 [, t2])
-// ---------------------------------------------------------------------------
 
 /// `os.difftime(t1, t2)` -- Returns t1 - t2 in seconds.
 ///
@@ -373,9 +289,7 @@ pub fn os_difftime(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // os.execute([command])
-// ---------------------------------------------------------------------------
 
 /// `os.execute([command])` -- Executes a shell command.
 ///
@@ -419,9 +333,7 @@ pub fn os_execute(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // os.exit([code])
-// ---------------------------------------------------------------------------
 
 /// `os.exit([code])` -- Terminates the program.
 ///
@@ -436,9 +348,7 @@ pub fn os_exit(state: &mut LuaState) -> LuaResult<u32> {
     std::process::exit(code);
 }
 
-// ---------------------------------------------------------------------------
 // os.getenv(varname)
-// ---------------------------------------------------------------------------
 
 /// `os.getenv(varname)` -- Returns the value of an environment variable.
 ///
@@ -459,9 +369,7 @@ pub fn os_getenv(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // os.remove(filename)
-// ---------------------------------------------------------------------------
 
 /// `os.remove(filename)` -- Deletes a file or empty directory.
 ///
@@ -476,9 +384,7 @@ pub fn os_remove(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // os.rename(oldname, newname)
-// ---------------------------------------------------------------------------
 
 /// `os.rename(oldname, newname)` -- Renames a file.
 ///
@@ -496,24 +402,20 @@ pub fn os_rename(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // os.tmpname()
-// ---------------------------------------------------------------------------
 
 /// `os.tmpname()` -- Returns a unique temporary filename.
 ///
 /// Uses POSIX `mkstemp` (or Windows `tmpnam`) to create a temporary filename.
 pub fn os_tmpname(state: &mut LuaState) -> LuaResult<u32> {
     let name =
-        c_tmpname().ok_or_else(|| runtime_error("unable to generate a unique filename".into()))?;
+        c_tmpname().ok_or_else(|| crate::runtime_error("unable to generate a unique filename"))?;
     let s = state.gc.intern_string(&name);
     state.push(Val::Str(s));
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // os.setlocale([locale [, category]])
-// ---------------------------------------------------------------------------
 
 /// `os.setlocale([locale [, category]])` -- Sets the program locale.
 ///
@@ -568,9 +470,7 @@ pub fn os_setlocale(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-// ---------------------------------------------------------------------------
 // Unit tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

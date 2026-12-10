@@ -12,51 +12,42 @@ mod illusion_info;
 pub use illusion_info::IllusionInfo;
 mod hyperlinks;
 mod illusions;
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_TransmogCollection",
-        &[
-            ("IsSpellItemEnchantmentHiddenVisual", hidden_enchantment),
-            ("PlayerCanCollectSource", can_collect_source),
-            ("GetInspectItemTransmogInfoList", get_inspect_transmog),
-            (
-                "AreAllCollectionTypeFiltersChecked",
-                collection_filters_checked,
-            ),
-            ("AreAllSourceTypeFiltersChecked", source_filters_checked),
-            ("SetAllCollectionTypeFilters", set_all_collection_filters),
-            ("NewCustomSet", new_custom_set),
-            ("GetCustomSets", get_custom_sets),
-            ("GetCustomSetInfo", get_custom_set_info),
-            ("GetCustomSetItemTransmogInfoList", get_custom_set_items),
-            ("ModifyCustomSet", modify_custom_set),
-            ("RenameCustomSet", rename_custom_set),
-            ("DeleteCustomSet", delete_custom_set),
-            ("GetNumMaxCustomSets", get_max_custom_sets),
-            ("IsValidCustomSetName", is_valid_custom_set_name),
-            (
-                "GetCustomSetHyperlinkFromItemTransmogInfoList",
-                hyperlinks::encode,
-            ),
-            (
-                "GetItemTransmogInfoListFromCustomSetHyperlink",
-                hyperlinks::decode,
-            ),
-            (
-                "GetAppearanceSourceInfo",
-                appearance_sources::get_appearance_source_info,
-            ),
-            ("IsNewAppearance", appearance_sources::is_new_appearance),
-            ("GetSourceIcon", appearance_sources::source_icon),
-            ("GetSourceItemID", appearance_sources::source_item_id),
-            (
-                "ClearNewAppearance",
-                appearance_sources::clear_new_appearance,
-            ),
-            ("GetIllusions", illusions::get_illusions),
-        ],
-    )
+c_ns_fns! { install, "C_TransmogCollection";
+    "IsSpellItemEnchantmentHiddenVisual" => sim_get!(|h, id: u32| {
+        h.gameplay.transmog.hidden.contains(&id)
+    }),
+    "PlayerCanCollectSource" => can_collect_source,
+    "GetInspectItemTransmogInfoList" => get_inspect_transmog,
+    "AreAllCollectionTypeFiltersChecked" => sim_get!(|h| {
+        let sim = h;
+        sim.gameplay.transmog.collected_shown && sim.gameplay.transmog.uncollected_shown
+    }),
+    "AreAllSourceTypeFiltersChecked" => source_filters_checked,
+    "SetAllCollectionTypeFilters" => set_all_collection_filters,
+    "NewCustomSet" => new_custom_set,
+    "GetCustomSets" => get_custom_sets,
+    "GetCustomSetInfo" => get_custom_set_info,
+    "GetCustomSetItemTransmogInfoList" => get_custom_set_items,
+    "ModifyCustomSet" => modify_custom_set,
+    "RenameCustomSet" => rename_custom_set,
+    "DeleteCustomSet" => sim_set!(|h, id: i32| {
+        h.gameplay
+            .transmog
+            .sets
+            .records
+            .remove(&id)
+            .ok_or_else(|| missing_set(id))?
+    }),
+    "GetNumMaxCustomSets" => sim_get!(|h| h.gameplay.transmog.sets.max_sets as f64),
+    "IsValidCustomSetName" => lua_get!(|state, name: String| valid_name(&name)),
+    "GetCustomSetHyperlinkFromItemTransmogInfoList" => hyperlinks::encode,
+    "GetItemTransmogInfoListFromCustomSetHyperlink" => hyperlinks::decode,
+    "GetAppearanceSourceInfo" => appearance_sources::get_appearance_source_info,
+    "IsNewAppearance" => appearance_sources::is_new_appearance,
+    "GetSourceIcon" => appearance_sources::source_icon,
+    "GetSourceItemID" => appearance_sources::source_item_id,
+    "ClearNewAppearance" => appearance_sources::clear_new_appearance,
+    "GetIllusions" => illusions::get_illusions,
 }
 #[derive(Debug)]
 pub struct CustomSets {
@@ -112,13 +103,6 @@ pub struct TransmogCollection {
 pub(crate) fn read_source_info(s: &crate::SimState, id: i64) -> Option<AppearanceSourceInfo> {
     s.gameplay.transmog.sources.get(&id).cloned()
 }
-fn hidden_enchantment(state: &mut LuaState) -> LuaResult<u32> {
-    let id = u32::from_stack(state, 1)?;
-    let hidden = borrow_state(state)?.gameplay.transmog.hidden.contains(&id);
-    state.push(Val::Bool(hidden));
-    Ok(1)
-}
-
 fn get_inspect_transmog(state: &mut LuaState) -> LuaResult<u32> {
     let items = {
         let sim = borrow_state(state)?;
@@ -130,9 +114,7 @@ fn get_inspect_transmog(state: &mut LuaState) -> LuaResult<u32> {
             .cloned()
     };
     let Some(items) = items else { return Ok(0) };
-    let list = build_items(state, &items);
-    state.push(list);
-    Ok(1)
+    lua_values!(state, build_items(state, &items))
 }
 
 fn read_item_id(state: &mut LuaState, row: Val, key: &str) -> LuaResult<i32> {
@@ -199,8 +181,7 @@ fn new_custom_set(state: &mut LuaState) -> LuaResult<u32> {
         sets.last_id = id;
         id
     };
-    state.push(Val::Num(id as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(id as f64))
 }
 
 fn get_custom_sets(state: &mut LuaState) -> LuaResult<u32> {
@@ -212,15 +193,7 @@ fn get_custom_sets(state: &mut LuaState) -> LuaResult<u32> {
         .keys()
         .copied()
         .collect();
-    let array = create_table(state);
-    let Val::Table(table) = array else {
-        unreachable!()
-    };
-    for (index, id) in ids.into_iter().enumerate() {
-        table_set_num(state, table, (index + 1) as f64, Val::Num(id as f64));
-    }
-    state.push(array);
-    Ok(1)
+    lua_values!(state, lua_array!(state, id in ids => Val::Num(id as f64)))
 }
 
 fn get_custom_set_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -232,13 +205,9 @@ fn get_custom_set_info(state: &mut LuaState) -> LuaResult<u32> {
         .records
         .get(&id)
         .map(|record| (record.name.clone(), record.icon));
-    let Some((name, icon)) = info else {
-        return Ok(0);
-    };
+    let (name, icon) = some_or_return!(info, Ok(0));
     let name = create_string(state, &name);
-    state.push(name);
-    state.push(Val::Num(icon as f64));
-    Ok(2)
+    lua_values!(state, name, Val::Num(icon as f64))
 }
 
 fn get_custom_set_items(state: &mut LuaState) -> LuaResult<u32> {
@@ -251,9 +220,7 @@ fn get_custom_set_items(state: &mut LuaState) -> LuaResult<u32> {
         .get(&id)
         .map(|record| record.items.clone());
     let Some(items) = items else { return Ok(0) };
-    let array = build_items(state, &items);
-    state.push(array);
-    Ok(1)
+    lua_values!(state, build_items(state, &items))
 }
 
 fn build_items(state: &mut LuaState, items: &[ItemTransmogInfo]) -> Val {
@@ -262,35 +229,14 @@ fn build_items(state: &mut LuaState, items: &[ItemTransmogInfo]) -> Val {
         unreachable!()
     };
     for (index, item) in items.iter().enumerate() {
-        let row = create_table(state);
-        table_set(
-            state,
-            row,
-            "appearanceID",
-            Val::Num(item.appearance_id as f64),
-        );
-        table_set(
-            state,
-            row,
-            "secondaryAppearanceID",
-            Val::Num(item.secondary_appearance_id as f64),
-        );
-        table_set(state, row, "illusionID", Val::Num(item.illusion_id as f64));
+        let row = lua_obj!(state, {
+            "appearanceID" => Val::Num(item.appearance_id as f64),
+            "secondaryAppearanceID" => Val::Num(item.secondary_appearance_id as f64),
+            "illusionID" => Val::Num(item.illusion_id as f64),
+        });
         table_set_num(state, table, (index + 1) as f64, row);
     }
     array
-}
-
-fn get_max_custom_sets(state: &mut LuaState) -> LuaResult<u32> {
-    let count = borrow_state(state)?.gameplay.transmog.sets.max_sets;
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-
-fn is_valid_custom_set_name(state: &mut LuaState) -> LuaResult<u32> {
-    let name = String::from_stack(state, 1)?;
-    state.push(Val::Bool(valid_name(&name)));
-    Ok(1)
 }
 
 fn missing_set(id: i32) -> lychee_lua_vm::LuaError {
@@ -328,18 +274,6 @@ fn rename_custom_set(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-fn delete_custom_set(state: &mut LuaState) -> LuaResult<u32> {
-    let id = i32::from_stack(state, 1)?;
-    borrow_state_mut(state)?
-        .gameplay
-        .transmog
-        .sets
-        .records
-        .remove(&id)
-        .ok_or_else(|| missing_set(id))?;
-    Ok(0)
-}
-
 fn set_all_collection_filters(state: &mut LuaState) -> LuaResult<u32> {
     let value = lychee_lua_vm::table_security::unwrap_secret(state, stack_val(state, 1))?;
     let Val::Bool(checked) = value else {
@@ -353,23 +287,13 @@ fn set_all_collection_filters(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-fn collection_filters_checked(state: &mut LuaState) -> LuaResult<u32> {
-    let checked = {
-        let sim = borrow_state(state)?;
-        sim.gameplay.transmog.collected_shown && sim.gameplay.transmog.uncollected_shown
-    };
-    state.push(Val::Bool(checked));
-    Ok(1)
-}
-
 fn source_filters_checked(state: &mut LuaState) -> LuaResult<u32> {
     // Same supported source range as the existing SetAllSourceTypeFilters.
     let checked = {
         let sim = borrow_state(state)?;
         (1..=7).all(|source| sim.gameplay.transmog.source_types.contains(&source))
     };
-    state.push(Val::Bool(checked));
-    Ok(1)
+    lua_values!(state, Val::Bool(checked))
 }
 
 fn can_collect_source(state: &mut LuaState) -> LuaResult<u32> {
@@ -385,7 +309,5 @@ fn can_collect_source(state: &mut LuaState) -> LuaResult<u32> {
             .copied()
             .unwrap_or(false);
     drop(host);
-    state.push(Val::Bool(has_data));
-    state.push(Val::Bool(can_collect));
-    Ok(2)
+    lua_values!(state, Val::Bool(has_data), Val::Bool(can_collect))
 }

@@ -1,5 +1,6 @@
-// Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/cooldown.rs, GPL-3.0-only).
 use super::*;
+
+// Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/cooldown.rs, GPL-3.0-only).
 const FORMATTER_ROOTS: &str = "__cooldown_countdown_formatter_roots";
 
 pub(super) fn set_from_duration_object(s: &mut LuaState) -> LuaResult<u32> {
@@ -66,7 +67,7 @@ pub(super) fn get_cooldown_display_duration(state: &mut LuaState) -> LuaResult<u
 pub(super) fn pause(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let mut sim = borrow_state_mut(state)?;
-    if let Some(group_id) = super::widgets_shared::animation_group_id_for_frame(&sim, id)
+    if let Some(group_id) = widgets_shared::animation_group_id_for_frame(&sim, id)
         && let Some(group) = sim.animation_groups.get_mut(&group_id)
     {
         group.paused = true;
@@ -82,7 +83,7 @@ pub(super) fn pause(state: &mut LuaState) -> LuaResult<u32> {
 pub(super) fn resume(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let mut sim = borrow_state_mut(state)?;
-    if let Some(group_id) = super::widgets_shared::animation_group_id_for_frame(&sim, id)
+    if let Some(group_id) = widgets_shared::animation_group_id_for_frame(&sim, id)
         && let Some(group) = sim.animation_groups.get_mut(&group_id)
     {
         group.paused = false;
@@ -98,7 +99,7 @@ pub(super) fn resume(state: &mut LuaState) -> LuaResult<u32> {
 pub(super) fn is_paused(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let sim = borrow_state(state)?;
-    if let Some(group_id) = super::widgets_shared::animation_group_id_for_frame(&sim, id) {
+    if let Some(group_id) = widgets_shared::animation_group_id_for_frame(&sim, id) {
         let paused = sim
             .animation_groups
             .get(&group_id)
@@ -116,260 +117,79 @@ pub(super) fn is_paused(state: &mut LuaState) -> LuaResult<u32> {
     v.into_stack(state)
 }
 
-pub(super) fn set_draw_swipe(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let draw = super::widgets_shared::val_to_bool(stack_val(state, 2));
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.cooldown_draw_swipe = draw;
-    }
-    Ok(0)
-}
+frame_bool_prop!(cooldown_draw_swipe, get_draw_swipe, set_draw_swipe);
 
-pub(super) fn get_draw_swipe(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let v = sim
-        .widgets
-        .get(id)
-        .map(|f| f.cooldown_draw_swipe)
-        .unwrap_or(true);
-    drop(sim);
-    v.into_stack(state)
-}
+frame_bool_prop!(cooldown_draw_edge, get_draw_edge, set_draw_edge);
 
-pub(super) fn set_draw_edge(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let draw = super::widgets_shared::val_to_bool(stack_val(state, 2));
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.cooldown_draw_edge = draw;
-    }
-    Ok(0)
-}
+frame_bool_prop!(cooldown_draw_bling, get_draw_bling, set_draw_bling);
 
-pub(super) fn get_draw_edge(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let v = sim
-        .widgets
-        .get(id)
-        .map(|f| f.cooldown_draw_edge)
-        .unwrap_or(false);
-    drop(sim);
-    v.into_stack(state)
-}
+frame_bool_prop!(cooldown_reverse, get_reverse, set_reverse);
 
-pub(super) fn set_draw_bling(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let draw = super::widgets_shared::val_to_bool(stack_val(state, 2));
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.cooldown_draw_bling = draw;
-    }
-    Ok(0)
-}
+frame_bool_prop!(
+    cooldown_hide_countdown,
+    get_hide_countdown_numbers,
+    set_hide_countdown_numbers
+);
 
-pub(super) fn get_draw_bling(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let v = sim
-        .widgets
-        .get(id)
-        .map(|f| f.cooldown_draw_bling)
-        .unwrap_or(true);
-    drop(sim);
-    v.into_stack(state)
-}
+frame_prop!(
+    cooldown_edge_scale,
+    get_edge_scale,
+    set_edge_scale,
+    |state| number_arg(state, 2)
+);
 
-pub(super) fn set_reverse(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let rev = super::widgets_shared::val_to_bool(stack_val(state, 2));
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.cooldown_reverse = rev;
-    }
-    Ok(0)
-}
+frame_prop!(
+    cooldown_min_countdown_duration_ms,
+    get_minimum_countdown_duration,
+    set_minimum_countdown_duration,
+    |state| number_arg(state, 2)
+);
 
-pub(super) fn get_reverse(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let v = sim
-        .widgets
-        .get(id)
-        .map(|f| f.cooldown_reverse)
-        .unwrap_or(false);
-    drop(sim);
-    v.into_stack(state)
-}
+frame_bool_prop!(
+    cooldown_use_aura_display_time,
+    get_use_aura_display_time,
+    set_use_aura_display_time
+);
 
-pub(super) fn set_hide_countdown_numbers(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let hide = super::widgets_shared::val_to_bool(stack_val(state, 2));
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.cooldown_hide_countdown = hide;
-    }
-    Ok(0)
-}
+frame_visual_set!(
+    set_use_circular_edge,
+    |state| strict_bool_arg(state, 2),
+    |f, value| f.cooldown_use_circular_edge = value
+);
 
-pub(super) fn get_hide_countdown_numbers(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let v = sim
-        .widgets
-        .get(id)
-        .map(|f| f.cooldown_hide_countdown)
-        .unwrap_or(false);
-    drop(sim);
-    v.into_stack(state)
-}
+frame_prop!(
+    cooldown_countdown_abbrev_threshold_seconds,
+    get_countdown_abbrev_threshold,
+    set_countdown_abbrev_threshold,
+    |state| number_arg(state, 2)
+);
 
-pub(super) fn set_edge_scale(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let scale = super::widgets_shared::val_to_f64(stack_val(state, 2));
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.cooldown_edge_scale = scale;
-    }
-    Ok(0)
-}
+frame_set!(
+    set_countdown_milliseconds_threshold,
+    |state| number_arg(state, 2),
+    |f, value| f.cooldown_countdown_milliseconds_threshold_seconds = value,
+    get_mut
+);
 
-pub(super) fn get_edge_scale(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let v = sim
-        .widgets
-        .get(id)
-        .map(|f| f.cooldown_edge_scale)
-        .unwrap_or(1.0);
-    drop(sim);
-    v.into_stack(state)
-}
+frame_get!(get_countdown_milliseconds_threshold, |f| f
+    .cooldown_countdown_milliseconds_threshold_seconds);
 
-pub(super) fn set_minimum_countdown_duration(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let ms = super::widgets_shared::val_to_f64(stack_val(state, 2));
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.cooldown_min_countdown_duration_ms = ms;
-    }
-    Ok(0)
-}
+frame_visual_set!(
+    set_swipe_texture,
+    |state| widgets_shared::opt_string(state, 2),
+    |f, value| f.cooldown_swipe_texture = value
+);
 
-pub(super) fn get_minimum_countdown_duration(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let v = sim
-        .widgets
-        .get(id)
-        .map(|f| f.cooldown_min_countdown_duration_ms)
-        .unwrap_or(0.0);
-    drop(sim);
-    v.into_stack(state)
-}
-
-pub(super) fn set_use_aura_display_time(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let enabled = super::widgets_shared::val_to_bool(stack_val(state, 2));
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.cooldown_use_aura_display_time = enabled;
-    }
-    Ok(0)
-}
-
-pub(super) fn get_use_aura_display_time(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let v = sim
-        .widgets
-        .get(id)
-        .map(|f| f.cooldown_use_aura_display_time)
-        .unwrap_or(false);
-    drop(sim);
-    v.into_stack(state)
-}
-
-pub(super) fn set_use_circular_edge(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let enabled = super::widgets_shared::val_to_bool(stack_val(state, 2));
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.cooldown_use_circular_edge = enabled;
-    }
-    Ok(0)
-}
-
-pub(super) fn set_countdown_abbrev_threshold(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let threshold = super::widgets_shared::val_to_f64(stack_val(state, 2));
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.cooldown_countdown_abbrev_threshold_seconds = threshold;
-    }
-    Ok(0)
-}
-
-pub(super) fn get_countdown_abbrev_threshold(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let threshold = sim
-        .widgets
-        .get(id)
-        .map(|f| f.cooldown_countdown_abbrev_threshold_seconds)
-        .unwrap_or(0.0);
-    drop(sim);
-    threshold.into_stack(state)
-}
-
-pub(super) fn set_countdown_milliseconds_threshold(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let threshold = super::widgets_shared::val_to_f64(stack_val(state, 2));
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut(id) {
-        f.cooldown_countdown_milliseconds_threshold_seconds = threshold;
-    }
-    Ok(0)
-}
-
-pub(super) fn get_countdown_milliseconds_threshold(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let sim = borrow_state(state)?;
-    let threshold = sim
-        .widgets
-        .get(id)
-        .map(|f| f.cooldown_countdown_milliseconds_threshold_seconds)
-        .unwrap_or(0.0);
-    drop(sim);
-    threshold.into_stack(state)
-}
-
-pub(super) fn set_swipe_texture(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let path = super::widgets_shared::opt_string(state, 2);
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.cooldown_swipe_texture = path;
-    }
-    Ok(0)
-}
-
-pub(super) fn set_bling_texture(state: &mut LuaState) -> LuaResult<u32> {
-    let id = frame_id_from_stack(state, 1)?;
-    let path = super::widgets_shared::opt_string(state, 2);
-    let mut sim = borrow_state_mut(state)?;
-    if let Some(f) = sim.widgets.get_mut_visual(id) {
-        f.cooldown_bling_texture = path;
-    }
-    Ok(0)
-}
+frame_visual_set!(
+    set_bling_texture,
+    |state| widgets_shared::opt_string(state, 2),
+    |f, value| f.cooldown_bling_texture = value
+);
 
 pub(super) fn set_edge_texture(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
-    let path = super::widgets_shared::opt_string(state, 2);
-    let tint = super::widgets_shared::rgba_from_stack(state, 3);
+    let path = widgets_shared::opt_string(state, 2);
+    let tint = widgets_shared::rgba_from_stack(state, 3);
     let mut sim = borrow_state_mut(state)?;
     if let Some(f) = sim.widgets.get_mut_visual(id) {
         f.cooldown_edge_texture = path;
@@ -382,10 +202,7 @@ pub(super) fn set_edge_texture(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(super) fn set_swipe_color(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
-    let r = super::widgets_shared::val_to_f64(stack_val(state, 2)) as f32;
-    let g = super::widgets_shared::val_to_f64(stack_val(state, 3)) as f32;
-    let b = super::widgets_shared::val_to_f64(stack_val(state, 4)) as f32;
-    let a = super::widgets_shared::val_to_f64(stack_val(state, 5)) as f32;
+    let [r, g, b, a] = [2, 3, 4, 5].map(|i| number_arg(state, i) as f32);
     let mut sim = borrow_state_mut(state)?;
     if let Some(f) = sim.widgets.get_mut_visual(id) {
         f.attributes.insert(
@@ -398,10 +215,7 @@ pub(super) fn set_swipe_color(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(super) fn set_edge_color(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
-    let r = super::widgets_shared::val_to_f64(stack_val(state, 2)) as f32;
-    let g = super::widgets_shared::val_to_f64(stack_val(state, 3)) as f32;
-    let b = super::widgets_shared::val_to_f64(stack_val(state, 4)) as f32;
-    let a = super::widgets_shared::val_to_f64(stack_val(state, 5)) as f32;
+    let [r, g, b, a] = [2, 3, 4, 5].map(|i| number_arg(state, i) as f32);
     let mut sim = borrow_state_mut(state)?;
     if let Some(f) = sim.widgets.get_mut_visual(id) {
         f.cooldown_edge_color = crate::widget::Color::new(r, g, b, a);

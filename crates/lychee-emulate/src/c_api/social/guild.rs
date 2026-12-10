@@ -23,10 +23,8 @@ pub struct GuildChallenge {
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     preferences::install(s)?;
     if sim(s)?.profile.source_family.is_mainline_family() {
-        crate::c_api::register_namespace(
-            s,
-            "C_AccountServices",
-            &[("GetPreferredDatacenterLocalities", |s| {
+        c_ns!(s, "C_AccountServices", {
+            "GetPreferredDatacenterLocalities" => |s| {
                 let host = sim(s)?;
                 let (ids, names): (Vec<_>, Vec<_>) = host
                     .gameplay
@@ -41,21 +39,14 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
                     s.push(value);
                 }
                 Ok(2)
-            })],
-        )?;
+            },
+        })?;
     }
-    crate::c_api::register_namespace(
-        s,
-        "C_GuildInfo",
-        &[("GetMOTD", |s| {
-            let motd = sim(s)?.gameplay.guild.motd.clone();
-            motd.into_stack(s)
-        })],
+    c_ns!(s, "C_GuildInfo", { "GetMOTD" => sim_get!(|h| h.gameplay.guild.motd.clone()) })?;
+    s.register_function(
+        "GetNumGuildChallenges",
+        sim_get!(|h| h.gameplay.guild.challenges.len() as u32),
     )?;
-    s.register_function("GetNumGuildChallenges", |s| {
-        let n = sim(s)?.gameplay.guild.challenges.len() as u32;
-        n.into_stack(s)
-    })?;
     s.register_function("GetGuildChallengeInfo", |s| {
         let id = i32::from_stack(s, 1)?;
         let row = sim(s)?.gameplay.guild.challenges.get(&id).cloned();
@@ -73,30 +64,30 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         }
         Ok(5)
     })?;
-    s.register_function("RequestGuildChallengeInfo", |s| {
-        crate::lua_api::frame::event(s, "GUILD_CHALLENGE_UPDATED", &[])?;
-        Ok(0)
-    })?;
-    s.register_function("GetTabardCreationCost", |s| {
-        let cost = sim(s)?.gameplay.guild.tabard_cost.unwrap_or(100_000);
-        cost.into_stack(s)
-    })?;
-    s.register_function("GetGuildRenameRequired", |s| {
-        let required = sim(s)?.gameplay.guild.rename_required;
-        required.into_stack(s)
-    })?;
+    s.register_function(
+        "RequestGuildChallengeInfo",
+        lua_action!(|s| crate::lua_api::frame::event(s, "GUILD_CHALLENGE_UPDATED", &[])?),
+    )?;
+    s.register_function(
+        "GetTabardCreationCost",
+        sim_get!(|h| h.gameplay.guild.tabard_cost.unwrap_or(100_000)),
+    )?;
+    s.register_function(
+        "GetGuildRenameRequired",
+        sim_get!(|h| h.gameplay.guild.rename_required),
+    )?;
     if sim(s)?.profile.source_family.is_classic_family() {
-        s.register_function("GetGuildRosterSelection", |s| {
-            let host = sim(s)?;
-            let guild = &host.gameplay.guild;
-            let selected = if guild.roster_selection as usize <= guild.members.len() {
-                guild.roster_selection
-            } else {
-                0
-            };
-            drop(host);
-            selected.into_stack(s)
-        })?;
+        s.register_function(
+            "GetGuildRosterSelection",
+            sim_get!(|host| {
+                let guild = &host.gameplay.guild;
+                if guild.roster_selection as usize <= guild.members.len() {
+                    guild.roster_selection
+                } else {
+                    0
+                }
+            }),
+        )?;
         s.register_function("SetGuildRosterSelection", |s| {
             let index = i32::from_stack(s, 1)?;
             let mut host = borrow_state_mut(s)?;
@@ -119,10 +110,8 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         s.push(filename);
         Ok(10)
     })?;
-    crate::c_api::register_namespace(
-        s,
-        "C_GuildInfo",
-        &[("GetGuildTabardInfo", |s| {
+    c_ns!(s, "C_GuildInfo", {
+        "GetGuildTabardInfo" => |s| {
             let token = Option::<String>::from_stack(s, 1)?;
             if token
                 .as_deref()
@@ -136,8 +125,10 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             };
             let row = create_table(s);
             s.push(row);
-            table_set_static(s, row, "emblemFileID", Val::Num(file.into()));
-            table_set_static(s, row, "emblemStyle", Val::Num(style.into()));
+            lua_fields!(s, row, {
+                "emblemFileID" => Val::Num(file.into()),
+                "emblemStyle" => Val::Num(style.into()),
+            });
             for (key, rgb) in [
                 ("backgroundColor", logo.background),
                 ("borderColor", logo.border),
@@ -153,6 +144,6 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
                 table_set_static(s, row, key, color);
             }
             Ok(1)
-        })],
-    )
+        },
+    })
 }

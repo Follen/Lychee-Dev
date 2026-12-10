@@ -1,13 +1,15 @@
 // Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/widget/registry/storage.rs, GPL-3.0-only).
 use super::{RenderDirtySource, WidgetRegistry};
+use crate::fx_hash::{FxHashMap, FxHashSet};
 use crate::widget::Frame;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub(super) fn registry_storage_estimate_bytes(registry: &WidgetRegistry) -> usize {
     std::mem::size_of::<WidgetRegistry>()
         + widgets_bytes(registry)
         + names_bytes(registry)
-        + registry.ordered_ids.capacity() * std::mem::size_of::<u64>()
+        + registry.ordered_ids.capacity() * size_of::<u64>()
+        + registry.layout_pass.borrow().storage_estimate_bytes()
         + hash_set_u64_bytes(&registry.render_dirty_ids.borrow())
         + render_dirty_sources_bytes(&registry.render_dirty_sources.borrow())
         + dirty_source_bytes(&registry.current_dirty_source.borrow())
@@ -27,7 +29,9 @@ pub(super) fn registry_storage_estimate_bytes(registry: &WidgetRegistry) -> usiz
 }
 
 fn widgets_bytes(registry: &WidgetRegistry) -> usize {
-    registry.widgets.capacity() * std::mem::size_of::<(u64, Frame)>()
+    registry.widgets.slots.capacity() * size_of::<Option<Box<Frame>>>()
+        + registry.widgets.slots.iter().flatten().count() * size_of::<Frame>()
+        + registry.widgets.overflow.capacity() * size_of::<(u64, Frame)>()
         + registry
             .widgets
             .values()
@@ -40,12 +44,12 @@ fn names_bytes(registry: &WidgetRegistry) -> usize {
         + registry.names.keys().map(String::capacity).sum::<usize>()
 }
 
-fn hash_set_u64_bytes(values: &HashSet<u64>) -> usize {
+fn hash_set_u64_bytes(values: &FxHashSet<u64>) -> usize {
     values.capacity() * std::mem::size_of::<u64>()
 }
 
-fn hash_map_u64_hash_set_u64_bytes(values: &HashMap<u64, HashSet<u64>>) -> usize {
-    values.capacity() * std::mem::size_of::<(u64, HashSet<u64>)>()
+fn hash_map_u64_hash_set_u64_bytes<S>(values: &FxHashMap<u64, HashSet<u64, S>>) -> usize {
+    values.capacity() * std::mem::size_of::<(u64, HashSet<u64, S>)>()
         + values
             .values()
             .map(|s| s.capacity() * std::mem::size_of::<u64>())
@@ -56,14 +60,14 @@ fn dirty_source_bytes(value: &Option<RenderDirtySource>) -> usize {
     usize::from(value.is_some()) * std::mem::size_of::<RenderDirtySource>()
 }
 
-fn render_dirty_sources_bytes(values: &HashMap<u64, HashSet<RenderDirtySource>>) -> usize {
-    values.capacity() * std::mem::size_of::<(u64, HashSet<RenderDirtySource>)>()
+fn render_dirty_sources_bytes(values: &FxHashMap<u64, FxHashSet<RenderDirtySource>>) -> usize {
+    values.capacity() * std::mem::size_of::<(u64, FxHashSet<RenderDirtySource>)>()
         + values
             .values()
             .map(render_dirty_source_set_bytes)
             .sum::<usize>()
 }
 
-fn render_dirty_source_set_bytes(values: &HashSet<RenderDirtySource>) -> usize {
+fn render_dirty_source_set_bytes(values: &FxHashSet<RenderDirtySource>) -> usize {
     values.capacity() * std::mem::size_of::<RenderDirtySource>()
 }

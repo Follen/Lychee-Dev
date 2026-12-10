@@ -32,23 +32,14 @@ pub struct AreaPoiInfo {
 }
 
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        s,
-        "C_AreaPoiInfo",
-        &[
-            ("GetAreaPOIInfo", c_area_poi_info_get_area_poi_info),
-            (
-                "GetAreaPOISecondsLeft",
-                c_area_poi_info_get_area_poi_seconds_left,
-            ),
-            ("GetAreaPOIForMap", c_area_poi_info_get_area_poi_for_map),
-        ],
-    )?;
+    c_ns!(s, "C_AreaPoiInfo", {
+        "GetAreaPOIInfo" => c_area_poi_info_get_area_poi_info,
+        "GetAreaPOISecondsLeft" => c_area_poi_info_get_area_poi_seconds_left,
+        "GetAreaPOIForMap" => c_area_poi_info_get_area_poi_for_map,
+    })?;
     if borrow_state(s)?.profile.source_family.is_mainline_family() {
-        crate::c_api::register_namespace(
-            s,
-            "C_AreaPoiInfo",
-            &[("IsAreaPOITimed", |s| {
+        c_ns!(s, "C_AreaPoiInfo", {
+            "IsAreaPOITimed" => |s| {
                 let id = i32::from_stack(s, 1)?;
                 let hidden = borrow_state(s)?
                     .gameplay
@@ -56,8 +47,8 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
                     .get(&id)
                     .and_then(|r| r.hide_timer);
                 (hidden.is_some(), hidden).into_stack(s)
-            })],
-        )?;
+            },
+        })?;
     }
     Ok(())
 }
@@ -70,9 +61,7 @@ fn c_area_poi_info_get_area_poi_info(state: &mut LuaState) -> LuaResult<u32> {
 
     let poi = {
         let sim = borrow_state(state)?;
-        let Some(poi) = sim.gameplay.area_pois.get(&area_poi_id).cloned() else {
-            return Ok(0);
-        };
+        let poi = some_or_return!(sim.gameplay.area_pois.get(&area_poi_id).cloned(), Ok(0));
         if let (Some(requested), Some(owned)) = (ui_map_id, poi.ui_map_id)
             && requested != owned
         {
@@ -81,9 +70,7 @@ fn c_area_poi_info_get_area_poi_info(state: &mut LuaState) -> LuaResult<u32> {
         poi
     };
 
-    let table = push_area_poi_info_table(state, &poi)?;
-    state.push(table);
-    Ok(1)
+    lua_values!(state, push_area_poi_info_table(state, &poi)?)
 }
 
 fn c_area_poi_info_get_area_poi_seconds_left(state: &mut LuaState) -> LuaResult<u32> {
@@ -93,11 +80,8 @@ fn c_area_poi_info_get_area_poi_seconds_left(state: &mut LuaState) -> LuaResult<
         .area_pois
         .get(&area_poi_id)
         .and_then(|p| p.seconds_left);
-    let Some(seconds) = seconds else {
-        return Ok(0);
-    };
-    state.push(Val::Num(seconds as f64));
-    Ok(1)
+    let seconds = some_or_return!(seconds, Ok(0));
+    lua_values!(state, Val::Num(seconds as f64))
 }
 
 fn c_area_poi_info_get_area_poi_for_map(state: &mut LuaState) -> LuaResult<u32> {
@@ -113,20 +97,10 @@ fn c_area_poi_info_get_area_poi_for_map(state: &mut LuaState) -> LuaResult<u32> 
     };
     area_poi_ids.sort_unstable();
 
-    let table = create_table(state);
-    let Val::Table(table_ref) = table else {
-        unreachable!("create_table must return table");
-    };
-    for (index, area_poi_id) in area_poi_ids.into_iter().enumerate() {
-        table_set_num(
-            state,
-            table_ref,
-            (index + 1) as f64,
-            Val::Num(area_poi_id as f64),
-        );
-    }
-    state.push(table);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, area_poi_id in area_poi_ids => Val::Num(area_poi_id as f64))
+    )
 }
 
 fn push_area_poi_info_table(state: &mut LuaState, poi: &AreaPoiInfo) -> LuaResult<Val> {
@@ -136,8 +110,10 @@ fn push_area_poi_info_table(state: &mut LuaState, poi: &AreaPoiInfo) -> LuaResul
     table_set_static(state, t, "name", name);
     let position = create_table(state);
     table_set_static(state, t, "position", position);
-    table_set_static(state, position, "x", Val::Num(poi.position.0));
-    table_set_static(state, position, "y", Val::Num(poi.position.1));
+    lua_fields!(state, position, {
+        "x" => Val::Num(poi.position.0),
+        "y" => Val::Num(poi.position.1),
+    });
     let Val::Table(position_ref) = position else {
         unreachable!("create_table must return table");
     };
@@ -145,18 +121,24 @@ fn push_area_poi_info_table(state: &mut LuaState, poi: &AreaPoiInfo) -> LuaResul
 
     table_set_static(state, t, "areaPoiID", Val::Num(poi.area_poi_id as f64));
     push_optional_number(state, t, "uiMapID", poi.ui_map_id);
-    table_set_static(state, t, "isCurrentEvent", Val::Bool(poi.is_current_event));
-    table_set_static(state, t, "shouldGlow", Val::Bool(poi.should_glow));
+    lua_fields!(state, t, {
+        "isCurrentEvent" => Val::Bool(poi.is_current_event),
+        "shouldGlow" => Val::Bool(poi.should_glow),
+    });
     if borrow_state(state)?.profile.source_family == crate::SourceFamily::Mainline
         && borrow_state(state)?.profile.interface_version >= 120005
     {
-        table_set_static(state, t, "isSuppressible", Val::Bool(poi.is_suppressible));
-        table_set_static(state, t, "isLocked", Val::Bool(poi.is_locked));
+        lua_fields!(state, t, {
+            "isSuppressible" => Val::Bool(poi.is_suppressible),
+            "isLocked" => Val::Bool(poi.is_locked),
+        });
     }
-    table_set_static(state, t, "highlightVignettesOnHover", Val::Bool(false));
-    table_set_static(state, t, "highlightWorldQuestsOnHover", Val::Bool(false));
-    table_set_static(state, t, "isAlwaysOnFlightmap", Val::Bool(false));
-    table_set_static(state, t, "isPrimaryMapForPOI", Val::Bool(true));
+    lua_fields!(state, t, {
+        "highlightVignettesOnHover" => Val::Bool(false),
+        "highlightWorldQuestsOnHover" => Val::Bool(false),
+        "isAlwaysOnFlightmap" => Val::Bool(false),
+        "isPrimaryMapForPOI" => Val::Bool(true),
+    });
 
     push_optional_string(state, t, "atlasName", poi.atlas_name.as_deref());
     push_optional_string(state, t, "description", poi.description.as_deref());
@@ -195,7 +177,5 @@ fn area_poi_position_get_xy(state: &mut LuaState) -> LuaResult<u32> {
         Val::Num(value) => value,
         _ => 0.0,
     };
-    state.push(Val::Num(x));
-    state.push(Val::Num(y));
-    Ok(2)
+    lua_values!(state, Val::Num(x), Val::Num(y))
 }

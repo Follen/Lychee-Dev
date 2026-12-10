@@ -25,9 +25,7 @@ fn profile_event(name: &str, profile: &RuntimeProfile) -> bool {
         return true;
     }
     if matches!(profile.channel, ChannelId::Ptr | ChannelId::Ptr2)
-        && super::ptr_documented_events::EVENTS
-            .binary_search(&name)
-            .is_ok()
+        && super::known_events::ptr_contains(name)
     {
         return true;
     }

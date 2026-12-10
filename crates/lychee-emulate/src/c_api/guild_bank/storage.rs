@@ -26,29 +26,18 @@ pub struct GuildStorage {
     pub can_repair: bool,
     pub texts: BTreeMap<i32, String>,
 }
-fn get_current_guild_bank_tab(state: &mut LuaState) -> LuaResult<u32> {
-    let tab = borrow_state(state)?.gameplay.guild.bank.selected_tab.max(1);
-    state.push(Val::Num(tab as f64));
-    Ok(1)
-}
-
 fn set_current_guild_bank_tab(state: &mut LuaState) -> LuaResult<u32> {
     let tab = i32::from_stack(state, 1).unwrap_or(1).max(1);
     borrow_state_mut(state)?.gameplay.guild.bank.selected_tab = tab;
     Ok(0)
 }
 
-fn get_num_guild_bank_tabs(state: &mut LuaState) -> LuaResult<u32> {
-    let count = borrow_state(state)?.gameplay.guild.bank.tabs.len();
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-
 fn get_guild_bank_tab_info(state: &mut LuaState) -> LuaResult<u32> {
     let tab = i32::from_stack(state, 1)?;
-    let Some(index) = usize::try_from(tab).ok().and_then(|tab| tab.checked_sub(1)) else {
-        return Ok(0);
-    };
+    let index = some_or_return!(
+        usize::try_from(tab).ok().and_then(|tab| tab.checked_sub(1)),
+        Ok(0)
+    );
     let entry = borrow_state(state)?
         .gameplay
         .guild
@@ -70,12 +59,6 @@ fn get_guild_bank_tab_info(state: &mut LuaState) -> LuaResult<u32> {
     state.push(Val::Num(entry.remaining_withdrawals as f64));
     state.push(Val::Bool(entry.is_filtered));
     Ok(7)
-}
-
-fn get_guild_bank_tab_cost(state: &mut LuaState) -> LuaResult<u32> {
-    let cost = borrow_state(state)?.gameplay.guild.bank.next_tab_cost;
-    state.push(Val::Num(cost as f64));
-    Ok(1)
 }
 
 fn buy_guild_bank_tab(state: &mut LuaState) -> LuaResult<u32> {
@@ -133,17 +116,16 @@ fn set_guild_bank_tab_info(state: &mut LuaState) -> LuaResult<u32> {
         Val::Num(id) => id.to_string(),
         _ => String::from_stack(state, 3)?,
     };
-    let Some(index) = tab.checked_sub(1).and_then(|i| usize::try_from(i).ok()) else {
-        return Ok(0);
-    };
+    let index = some_or_return!(
+        tab.checked_sub(1).and_then(|i| usize::try_from(i).ok()),
+        Ok(0)
+    );
     {
         let mut sim = borrow_state_mut(state)?;
         if !sim.gameplay.guild.bank.open || !can_edit_tab(&sim, index) {
             return Ok(0);
         }
-        let Some(entry) = sim.gameplay.guild.bank.tabs.get_mut(index) else {
-            return Ok(0);
-        };
+        let entry = some_or_return!(sim.gameplay.guild.bank.tabs.get_mut(index), Ok(0));
         entry.name = name;
         entry.icon = icon;
     }
@@ -161,19 +143,7 @@ fn get_guild_bank_text(state: &mut LuaState) -> LuaResult<u32> {
         .get(&tab)
         .cloned()
         .unwrap_or_default();
-    let text = create_string(state, &text);
-    state.push(text);
-    Ok(1)
-}
-
-fn query_guild_bank_tab(state: &mut LuaState) -> LuaResult<u32> {
-    set_current_guild_bank_tab(state)
-}
-
-fn get_guild_bank_money(state: &mut LuaState) -> LuaResult<u32> {
-    let money = borrow_state(state)?.gameplay.guild.bank.money;
-    state.push(Val::Num(money as f64));
-    Ok(1)
+    lua_values!(state, create_string(state, &text))
 }
 
 fn guild_bank_money_limit(state: &LuaState) -> LuaResult<Option<i64>> {
@@ -183,24 +153,6 @@ fn guild_bank_money_limit(state: &LuaState) -> LuaResult<Option<i64>> {
     Ok(index
         .and_then(|index| sim.gameplay.guild.bank_rank_permissions.get(&index))
         .map(|permissions| permissions.money_per_day))
-}
-
-fn get_guild_bank_withdraw_money(state: &mut LuaState) -> LuaResult<u32> {
-    let limit = guild_bank_money_remaining(state)?;
-    state.push(Val::Num(limit as f64));
-    Ok(1)
-}
-
-fn can_withdraw_guild_bank_money(state: &mut LuaState) -> LuaResult<u32> {
-    let allowed = guild_bank_money_remaining(state)? != 0;
-    state.push(Val::Bool(allowed));
-    Ok(1)
-}
-
-fn can_guild_bank_repair(state: &mut LuaState) -> LuaResult<u32> {
-    let allowed = borrow_state(state)?.gameplay.guild.bank.can_repair;
-    state.push(Val::Bool(allowed));
-    Ok(1)
 }
 
 fn can_edit_guild_bank_tab_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -249,8 +201,7 @@ fn get_guild_bank_withdraw_gold_limit(s: &mut LuaState) -> LuaResult<u32> {
         guild_bank_money_limit(s)?.unwrap_or(0)
     };
     let gold = if amount < 0 { amount } else { amount / 10_000 };
-    s.push(Val::Num(gold as f64));
-    Ok(1)
+    lua_values!(s, Val::Num(gold as f64))
 }
 fn set_guild_bank_withdraw_gold_limit(s: &mut LuaState) -> LuaResult<u32> {
     if borrow_state(s)?.profile.source_family == SourceFamily::Mists {
@@ -276,8 +227,7 @@ fn can_edit_guild_tab(s: &mut LuaState, tab: i32) -> LuaResult<u32> {
             .ok()
             .is_some_and(|index| can_edit_tab(&host, index));
     drop(host);
-    s.push(Val::Bool(yes));
-    Ok(1)
+    lua_values!(s, Val::Bool(yes))
 }
 fn deposit(s: &mut LuaState) -> LuaResult<u32> {
     let amount = i64::from_stack(s, 1)?.max(0) as u64;
@@ -287,13 +237,9 @@ fn deposit(s: &mut LuaState) -> LuaResult<u32> {
     let mut host = borrow_state_mut(s)?;
     let reserved = host.profile.source_family == SourceFamily::Mainline
         && matches!(host.gameplay.cursor,Some(crate::lua_api::globals::cursor::Cursor::Money(value)) if value==amount);
-    let Some(total) = host.gameplay.guild.bank.money.checked_add(amount) else {
-        return Ok(0);
-    };
+    let total = some_or_return!(host.gameplay.guild.bank.money.checked_add(amount), Ok(0));
     if !reserved {
-        let Some(balance) = host.gameplay.inventory.money.checked_sub(amount) else {
-            return Ok(0);
-        };
+        let balance = some_or_return!(host.gameplay.inventory.money.checked_sub(amount), Ok(0));
         host.gameplay.inventory.money = balance;
     }
     host.gameplay.guild.bank.money = total;
@@ -319,9 +265,7 @@ fn withdraw(s: &mut LuaState) -> LuaResult<u32> {
     if amount == 0 {
         return Ok(0);
     }
-    let Some(balance) = host.gameplay.inventory.money.checked_add(amount) else {
-        return Ok(0);
-    };
+    let balance = some_or_return!(host.gameplay.inventory.money.checked_add(amount), Ok(0));
     host.gameplay.inventory.money = balance;
     let bank = &mut host.gameplay.guild.bank;
     bank.money -= amount;
@@ -346,22 +290,39 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     for (name, f) in [
         (
             "GetCurrentGuildBankTab",
-            get_current_guild_bank_tab as RustFn,
+            sim_get!(|h| h.gameplay.guild.bank.selected_tab.max(1) as f64) as RustFn,
         ),
         ("SetCurrentGuildBankTab", set_current_guild_bank_tab),
-        ("GetNumGuildBankTabs", get_num_guild_bank_tabs),
+        (
+            "GetNumGuildBankTabs",
+            sim_get!(|h| h.gameplay.guild.bank.tabs.len() as f64),
+        ),
         ("GetGuildBankTabInfo", get_guild_bank_tab_info),
-        ("GetGuildBankTabCost", get_guild_bank_tab_cost),
+        (
+            "GetGuildBankTabCost",
+            sim_get!(|h| h.gameplay.guild.bank.next_tab_cost as f64),
+        ),
         ("GetGuildBankText", get_guild_bank_text),
         ("SetGuildBankText", set_guild_bank_text),
-        ("QueryGuildBankTab", query_guild_bank_tab),
-        ("GetGuildBankMoney", get_guild_bank_money),
-        ("GetGuildBankWithdrawMoney", get_guild_bank_withdraw_money),
+        ("QueryGuildBankTab", |state| {
+            set_current_guild_bank_tab(state)
+        }),
+        (
+            "GetGuildBankMoney",
+            sim_get!(|h| h.gameplay.guild.bank.money as f64),
+        ),
+        (
+            "GetGuildBankWithdrawMoney",
+            lua_get!(|state| guild_bank_money_remaining(state)? as f64),
+        ),
         (
             "GetGuildBankWithdrawGoldLimit",
             get_guild_bank_withdraw_gold_limit,
         ),
-        ("CanGuildBankRepair", can_guild_bank_repair),
+        (
+            "CanGuildBankRepair",
+            sim_get!(|h| h.gameplay.guild.bank.can_repair),
+        ),
         ("CanEditGuildTabInfo", can_edit_guild_tab_info),
         (
             "SetGuildBankWithdrawGoldLimit",
@@ -370,7 +331,10 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         ("DepositGuildBankMoney", deposit),
         ("WithdrawGuildBankMoney", withdraw),
         ("PickupGuildBankMoney", withdraw),
-        ("CanWithdrawGuildBankMoney", can_withdraw_guild_bank_money),
+        (
+            "CanWithdrawGuildBankMoney",
+            lua_get!(|state| guild_bank_money_remaining(state)? != 0),
+        ),
         ("CanEditGuildBankTabInfo", can_edit_guild_bank_tab_info),
     ] {
         s.register_function(name, f)?;

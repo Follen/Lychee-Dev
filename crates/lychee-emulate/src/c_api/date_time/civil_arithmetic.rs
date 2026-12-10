@@ -14,16 +14,12 @@ const MICROSECONDS_PER_SECOND: i64 = 1_000_000;
 const MAX_EXACT_LUA_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        state,
-        "C_DateAndTime",
-        &[
-            ("GetServerTimeLocal", server_time_local),
-            ("GetCalendarTimeFromEpoch", calendar_from_epoch),
-            ("AdjustTimeByDays", adjust_days),
-            ("AdjustTimeByMinutes", adjust_minutes),
-        ],
-    )
+    c_ns!(state, "C_DateAndTime", {
+        "GetServerTimeLocal" => lua_get!(|state| super::now(state)? as f64),
+        "GetCalendarTimeFromEpoch" => calendar_from_epoch,
+        "AdjustTimeByDays" => |state| adjust_time(state, SECONDS_PER_DAY),
+        "AdjustTimeByMinutes" => |state| adjust_time(state, SECONDS_PER_MINUTE),
+    })
 }
 
 fn integer_argument(state: &mut LuaState, index: i32, min: f64, max: f64) -> LuaResult<i64> {
@@ -41,24 +37,10 @@ fn integer_argument(state: &mut LuaState, index: i32, min: f64, max: f64) -> Lua
     Ok(number as i64)
 }
 
-fn server_time_local(state: &mut LuaState) -> LuaResult<u32> {
-    let value = super::now(state)?;
-    state.push(Val::Num(value as f64));
-    Ok(1)
-}
-
 fn calendar_from_epoch(state: &mut LuaState) -> LuaResult<u32> {
     let epoch = integer_argument(state, 1, 0.0, MAX_EXACT_LUA_INTEGER)?;
     let seconds = epoch / MICROSECONDS_PER_SECOND;
     push_calendar_time(state, seconds)
-}
-
-fn adjust_days(state: &mut LuaState) -> LuaResult<u32> {
-    adjust_time(state, SECONDS_PER_DAY)
-}
-
-fn adjust_minutes(state: &mut LuaState) -> LuaResult<u32> {
-    adjust_time(state, SECONDS_PER_MINUTE)
 }
 
 fn adjust_time(state: &mut LuaState, seconds_per_unit: i64) -> LuaResult<u32> {
@@ -114,19 +96,20 @@ pub(super) fn push_calendar_time(state: &mut LuaState, timestamp: i64) -> LuaRes
     let (year, month, month_day) = date_from_unix_day(day)?;
     let hour = seconds / SECONDS_PER_HOUR;
     let minute = (seconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
-    let data = create_table_with_fields(
+    lua_values!(
         state,
-        &[
-            ("year", Val::Num(f64::from(year))),
-            ("month", Val::Num(f64::from(month))),
-            ("monthDay", Val::Num(f64::from(month_day))),
-            ("weekday", Val::Num(f64::from(weekday_from_unix_day(day)))),
-            ("hour", Val::Num(hour as f64)),
-            ("minute", Val::Num(minute as f64)),
-        ],
-    );
-    state.push(data);
-    Ok(1)
+        create_table_with_fields(
+            state,
+            &[
+                ("year", Val::Num(f64::from(year))),
+                ("month", Val::Num(f64::from(month))),
+                ("monthDay", Val::Num(f64::from(month_day))),
+                ("weekday", Val::Num(f64::from(weekday_from_unix_day(day)))),
+                ("hour", Val::Num(hour as f64)),
+                ("minute", Val::Num(minute as f64)),
+            ],
+        ),
+    )
 }
 
 pub(crate) fn days_in_month(year: i32, month: u8) -> u8 {

@@ -32,12 +32,6 @@ fn remove_all(state: &mut LuaState) -> LuaResult<u32> {
     if had_items { changed(state) } else { Ok(0) }
 }
 
-fn has_scrappable_items(state: &mut LuaState) -> LuaResult<u32> {
-    let has = !sim(state)?.gameplay.scrapping_selection.slots.is_empty();
-    state.push(Val::Bool(has));
-    Ok(1)
-}
-
 fn pending_item_location(state: &mut LuaState) -> LuaResult<u32> {
     let index = u32::from_stack(state, 1)?;
     let location = sim(state)?
@@ -47,15 +41,16 @@ fn pending_item_location(state: &mut LuaState) -> LuaResult<u32> {
         .get(&index)
         .copied();
     if let Some((bag, slot, _)) = location {
-        let location = crate::lua_api::methods::create_table_with_fields(
+        lua_values!(
             state,
-            &[
-                ("bagID", Val::Num(bag.into())),
-                ("slotIndex", Val::Num(slot.into())),
-            ],
-        );
-        state.push(location);
-        Ok(1)
+            crate::lua_api::methods::create_table_with_fields(
+                state,
+                &[
+                    ("bagID", Val::Num(bag.into())),
+                    ("slotIndex", Val::Num(slot.into())),
+                ],
+            ),
+        )
     } else {
         Ok(0)
     }
@@ -63,20 +58,12 @@ fn pending_item_location(state: &mut LuaState) -> LuaResult<u32> {
 
 fn machine_name(state: &mut LuaState) -> LuaResult<u32> {
     let name = sim(state)?.gameplay.scrapping_machine_name.clone();
-    let value = create_string(state, &name);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, create_string(state, &name))
 }
 
 fn get_spell(state: &mut LuaState) -> LuaResult<u32> {
     let id = sim(state)?.gameplay.scrapping_selection.spell_id;
-    state.push(Val::Num(id.into()));
-    Ok(1)
-}
-
-fn remove_slot(state: &mut LuaState) -> LuaResult<u32> {
-    let index = u32::from_stack(state, 1)?;
-    remove_index(state, index)
+    lua_values!(state, Val::Num(id.into()))
 }
 
 fn remove_index(state: &mut LuaState, index: u32) -> LuaResult<u32> {
@@ -118,23 +105,14 @@ fn remove_current(state: &mut LuaState) -> LuaResult<u32> {
         Ok(0)
     }
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_ScrappingMachineUI",
-        &[
-            ("CloseScrappingMachine", remove_all),
-            ("RemoveAllScrapItems", remove_all),
-            ("HasScrappableItems", has_scrappable_items),
-            ("GetScrappingMachineName", machine_name),
-            (
-                "GetCurrentPendingScrapItemLocationByIndex",
-                pending_item_location,
-            ),
-            ("GetScrapSpellID", get_spell),
-            ("RemoveItemToScrap", remove_slot),
-            ("ScrapItems", scrap_items),
-            ("RemoveCurrentScrappingItem", remove_current),
-        ],
-    )
+c_ns_fns! { install, "C_ScrappingMachineUI";
+    "CloseScrappingMachine" => remove_all,
+    "RemoveAllScrapItems" => remove_all,
+    "HasScrappableItems" => sim_get!(|h| !h.gameplay.scrapping_selection.slots.is_empty()),
+    "GetScrappingMachineName" => machine_name,
+    "GetCurrentPendingScrapItemLocationByIndex" => pending_item_location,
+    "GetScrapSpellID" => get_spell,
+    "RemoveItemToScrap" => lua_call!(|state, index: u32| remove_index(state, index)),
+    "ScrapItems" => scrap_items,
+    "RemoveCurrentScrappingItem" => remove_current,
 }

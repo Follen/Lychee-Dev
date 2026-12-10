@@ -22,9 +22,7 @@ pub(super) fn register(
 
 fn get_next_club_id(state: &mut LuaState) -> LuaResult<u32> {
     let value = borrow_state(state)?.gameplay.calendar.next_club_id;
-    let result = club_id_value(state, value);
-    state.push(result);
-    Ok(1)
+    lua_values!(state, club_id_value(state, value))
 }
 
 pub(super) fn club_id_value(state: &mut LuaState, value: Option<u64>) -> Val {

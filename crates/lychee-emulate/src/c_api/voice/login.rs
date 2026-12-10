@@ -37,21 +37,8 @@ fn using_voice(s: &mut LuaState) -> LuaResult<u32> {
     let host = borrow_state(s)?;
     let active = guid.is_some_and(|id| host.gameplay.voice.login.active_guids.contains(&id));
     drop(host);
-    s.push(Val::Bool(active));
-    Ok(1)
+    lua_values!(s, Val::Bool(active))
 }
-fn query_logged_in(state: &mut LuaState) -> LuaResult<u32> {
-    let logged_in = borrow_state(state)?.gameplay.voice.login.logged_in;
-    state.push(Val::Bool(logged_in));
-    Ok(1)
-}
-
-fn query_can_use_voice_chat(state: &mut LuaState) -> LuaResult<u32> {
-    let can_use = borrow_state(state)?.gameplay.voice.login.can_use_voice_chat;
-    state.push(Val::Bool(can_use));
-    Ok(1)
-}
-
 fn is_channel_join_pending(state: &mut LuaState) -> LuaResult<u32> {
     let key = pending_channel_join_key(state)?;
     let pending = borrow_state(state)?
@@ -60,8 +47,7 @@ fn is_channel_join_pending(state: &mut LuaState) -> LuaResult<u32> {
         .login
         .pending_channel_joins
         .contains(&key);
-    state.push(Val::Bool(pending));
-    Ok(1)
+    lua_values!(state, Val::Bool(pending))
 }
 
 fn pending_channel_join_key(
@@ -98,25 +84,20 @@ fn get_join_club_voice_channel_error(state: &mut LuaState) -> LuaResult<u32> {
         .join_club_voice_channel_errors
         .get(&club_id)
         .copied();
-    state.push(reason.map_or(Val::Nil, |reason| Val::Num(f64::from(reason))));
-    Ok(1)
+    lua_values!(
+        state,
+        reason.map_or(Val::Nil, |reason| Val::Num(f64::from(reason)))
+    )
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     if borrow_state(s)?.profile.source_family.is_mainline_family() {
-        crate::c_api::register_namespace(
-            s,
-            "C_VoiceChat",
-            &[
-                ("IsLoggedIn", query_logged_in),
-                ("CanPlayerUseVoiceChat", query_can_use_voice_chat),
-                (
-                    "GetJoinClubVoiceChannelError",
-                    get_join_club_voice_channel_error,
-                ),
-                ("IsChannelJoinPending", is_channel_join_pending),
-                ("IsPlayerUsingVoice", using_voice),
-            ],
-        )?;
+        c_ns!(s, "C_VoiceChat", {
+            "IsLoggedIn" => sim_get!(|h| h.gameplay.voice.login.logged_in),
+            "CanPlayerUseVoiceChat" => sim_get!(|h| h.gameplay.voice.login.can_use_voice_chat),
+            "GetJoinClubVoiceChannelError" => get_join_club_voice_channel_error,
+            "IsChannelJoinPending" => is_channel_join_pending,
+            "IsPlayerUsingVoice" => using_voice,
+        })?;
     }
     Ok(())
 }

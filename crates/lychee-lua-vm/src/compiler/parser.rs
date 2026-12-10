@@ -110,8 +110,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    // -- Nesting depth (PUC-Rio: enterlevel/leavelevel) --
-
     /// Increments syntax nesting depth, erroring if too deep.
     fn enter_level(&mut self) -> LuaResult<()> {
         self.syntax_depth += 1;
@@ -125,8 +123,6 @@ impl<'a> Parser<'a> {
     fn leave_level(&mut self) {
         self.syntax_depth -= 1;
     }
-
-    // -- Function scope tracking (PUC-Rio: FuncState.nactvar) --
 
     /// Registers `count` new local-variable debug entries in the current
     /// function scope.
@@ -196,9 +192,8 @@ impl<'a> Parser<'a> {
 
         // Cascade: add upvalue to all intermediate scopes from found_level+1
         // up to and including the current scope.
-        let name_owned = name.to_string();
         for i in (found_level + 1)..=current {
-            if !self.func_scopes[i].upvalue_names.contains(&name_owned) {
+            if !self.func_scopes[i].has_upvalue_name(name) {
                 let scope = &self.func_scopes[i];
                 if scope.upvalue_names.len() >= LUAI_MAXUPVALUES as usize {
                     let msg = format!(
@@ -207,13 +202,11 @@ impl<'a> Parser<'a> {
                     );
                     return Err(self.syntax_error(&msg));
                 }
-                self.func_scopes[i].upvalue_names.push(name_owned.clone());
+                self.func_scopes[i].upvalue_names.push(name.to_owned());
             }
         }
         Ok(())
     }
-
-    // -- Token helpers --
 
     /// Advances to the next token, returning the previous one.
     fn advance(&mut self) -> LuaResult<(Token, Span)> {
@@ -332,8 +325,6 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    // -- Error helpers --
-
     /// Creates a syntax error without a `near` token suffix.
     /// Use `syntax_error_near` for PUC-Rio's `luaX_syntaxerror` equivalent.
     fn syntax_error(&self, msg: &str) -> LuaError {
@@ -396,8 +387,6 @@ impl<'a> Parser<'a> {
         self.syntax_error_near(&format!("'{what}' expected"))
     }
 
-    // -- Parsing entry point --
-
     /// Parses a complete Lua chunk (the top-level block).
     pub fn parse_chunk(&mut self) -> LuaResult<Block> {
         let block = self.parse_block()?;
@@ -450,8 +439,6 @@ impl<'a> Parser<'a> {
         self.leave_level();
         Ok(stmts)
     }
-
-    // -- Statement parsing --
 
     fn parse_stat(&mut self) -> LuaResult<Stat> {
         let span = self.span;
@@ -778,7 +765,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // -- Expression parsing --
     // Full Pratt parsing is in chunk 2f. This provides the minimal
     // infrastructure needed for statement parsing.
 
@@ -1122,8 +1108,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // -- Operator helpers --
-
     fn get_unary_op(&self) -> Option<UnOp> {
         match &self.current {
             Token::Not => Some(UnOp::Not),
@@ -1176,8 +1160,7 @@ fn binary_priority(op: BinOp) -> (u8, u8) {
 
 /// Parses a Lua source string into an AST block.
 pub fn parse(source: &[u8], name: &str) -> LuaResult<Block> {
-    let mut parser = Parser::new(source, name)?;
-    parser.parse_chunk()
+    parse_with_lexer(Lexer::borrowed(source, name))
 }
 
 /// Parses Lua source from a pre-built lexer into an AST block.
@@ -1197,8 +1180,6 @@ pub fn parse_with_lexer(lexer: Lexer<'_>) -> LuaResult<Block> {
 mod tests {
     use super::*;
 
-    // -- Helper --
-
     fn parse_ok(source: &str) -> Block {
         parse(source.as_bytes(), "test").unwrap()
     }
@@ -1207,7 +1188,26 @@ mod tests {
         parse(source.as_bytes(), "test").unwrap_err().to_string()
     }
 
-    // -- Block and empty program --
+    fn parsed_return_values(source: &str) -> Vec<Expr> {
+        match parse_ok(source).into_iter().next() {
+            Some(Stat::Return { values, .. }) => values,
+            other => panic!("expected Return, got {other:?}"),
+        }
+    }
+
+    fn statement_expr(source: &str) -> Expr {
+        match parse_ok(source).into_iter().next() {
+            Some(Stat::ExprStat { expr, .. }) => expr,
+            other => panic!("expected ExprStat, got {other:?}"),
+        }
+    }
+
+    fn function_body(source: &str) -> FuncBody {
+        match parse_ok(source).into_iter().next() {
+            Some(Stat::FuncDecl { body, .. }) => body,
+            other => panic!("expected FuncDecl, got {other:?}"),
+        }
+    }
 
     #[test]
     fn empty_program() {
@@ -1222,8 +1222,6 @@ mod tests {
         let err = parse_err(";;;");
         assert!(err.contains("expected"), "error: {err}");
     }
-
-    // -- Do block --
 
     #[test]
     fn do_end() {
@@ -1244,8 +1242,6 @@ mod tests {
         }
     }
 
-    // -- While --
-
     #[test]
     fn while_loop() {
         let block = parse_ok("while true do end");
@@ -1261,8 +1257,6 @@ mod tests {
         }
     }
 
-    // -- Repeat --
-
     #[test]
     fn repeat_until() {
         let block = parse_ok("repeat until false");
@@ -1277,8 +1271,6 @@ mod tests {
             panic!("expected Repeat");
         }
     }
-
-    // -- If --
 
     #[test]
     fn if_then_end() {
@@ -1335,8 +1327,6 @@ mod tests {
         }
     }
 
-    // -- Numeric for --
-
     #[test]
     fn numeric_for() {
         let block = parse_ok("for i = 1, 10 do end");
@@ -1362,8 +1352,6 @@ mod tests {
         }
     }
 
-    // -- Generic for --
-
     #[test]
     fn generic_for() {
         let block = parse_ok("for k, v in pairs(t) do end");
@@ -1373,8 +1361,6 @@ mod tests {
             panic!("expected GenericFor");
         }
     }
-
-    // -- Local --
 
     #[test]
     fn local_decl() {
@@ -1407,8 +1393,6 @@ mod tests {
             panic!("expected LocalFunc");
         }
     }
-
-    // -- Function declaration --
 
     #[test]
     fn func_decl_simple() {
@@ -1443,26 +1427,16 @@ mod tests {
         }
     }
 
-    // -- Return --
-
     #[test]
     fn return_no_values() {
-        let block = parse_ok("return");
-        if let Stat::Return { values, .. } = &block[0] {
-            assert!(values.is_empty());
-        } else {
-            panic!("expected Return");
-        }
+        let values = parsed_return_values("return");
+        assert!(values.is_empty());
     }
 
     #[test]
     fn return_values() {
-        let block = parse_ok("return 1, 2, 3");
-        if let Stat::Return { values, .. } = &block[0] {
-            assert_eq!(values.len(), 3);
-        } else {
-            panic!("expected Return");
-        }
+        let values = parsed_return_values("return 1, 2, 3");
+        assert_eq!(values.len(), 3);
     }
 
     #[test]
@@ -1471,8 +1445,6 @@ mod tests {
         let block = parse_ok("return 1");
         assert_eq!(block.len(), 1);
     }
-
-    // -- Break --
 
     #[test]
     fn break_statement() {
@@ -1494,8 +1466,6 @@ mod tests {
         assert!(err.contains("no loop to break"), "got: {err}");
     }
 
-    // -- Assignment --
-
     #[test]
     fn simple_assignment() {
         let block = parse_ok("x = 1");
@@ -1516,8 +1486,6 @@ mod tests {
         }
     }
 
-    // -- Expression statements (function calls) --
-
     #[test]
     fn call_statement() {
         let block = parse_ok("print(1)");
@@ -1526,305 +1494,205 @@ mod tests {
 
     #[test]
     fn method_call_statement() {
-        let block = parse_ok("obj:method()");
-        if let Stat::ExprStat { expr, .. } = &block[0] {
-            assert!(matches!(expr, Expr::MethodCall { .. }));
-        } else {
-            panic!("expected ExprStat");
-        }
+        let expr = statement_expr("obj:method()");
+        assert!(matches!(expr, Expr::MethodCall { .. }));
     }
-
-    // -- Expression parsing --
 
     #[test]
     fn binary_precedence() {
         // 1 + 2 * 3 should parse as 1 + (2 * 3)
-        let block = parse_ok("return 1 + 2 * 3");
-        if let Stat::Return { values, .. } = &block[0] {
-            if let Expr::BinOp {
-                op: BinOp::Add,
-                right,
-                ..
-            } = &values[0]
-            {
-                assert!(matches!(right.as_ref(), Expr::BinOp { op: BinOp::Mul, .. }));
-            } else {
-                panic!("expected Add at top");
-            }
+        let values = parsed_return_values("return 1 + 2 * 3");
+        if let Expr::BinOp {
+            op: BinOp::Add,
+            right,
+            ..
+        } = &values[0]
+        {
+            assert!(matches!(right.as_ref(), Expr::BinOp { op: BinOp::Mul, .. }));
         } else {
-            panic!("expected Return");
+            panic!("expected Add at top");
         }
     }
 
     #[test]
     fn right_associative_pow() {
         // 2^3^4 should parse as 2^(3^4)
-        let block = parse_ok("return 2^3^4");
-        if let Stat::Return { values, .. } = &block[0] {
-            if let Expr::BinOp {
-                op: BinOp::Pow,
-                right,
-                ..
-            } = &values[0]
-            {
-                assert!(matches!(right.as_ref(), Expr::BinOp { op: BinOp::Pow, .. }));
-            } else {
-                panic!("expected Pow at top");
-            }
+        let values = parsed_return_values("return 2^3^4");
+        if let Expr::BinOp {
+            op: BinOp::Pow,
+            right,
+            ..
+        } = &values[0]
+        {
+            assert!(matches!(right.as_ref(), Expr::BinOp { op: BinOp::Pow, .. }));
         } else {
-            panic!("expected Return");
+            panic!("expected Pow at top");
         }
     }
 
     #[test]
     fn right_associative_concat() {
         // "a".."b".."c" should parse as "a"..("b".."c")
-        let block = parse_ok(r#"return "a".."b".."c""#);
-        if let Stat::Return { values, .. } = &block[0] {
-            if let Expr::BinOp {
-                op: BinOp::Concat,
-                right,
-                ..
-            } = &values[0]
-            {
-                assert!(matches!(
-                    right.as_ref(),
-                    Expr::BinOp {
-                        op: BinOp::Concat,
-                        ..
-                    }
-                ));
-            } else {
-                panic!("expected Concat at top");
-            }
+        let values = parsed_return_values(r#"return "a".."b".."c""#);
+        if let Expr::BinOp {
+            op: BinOp::Concat,
+            right,
+            ..
+        } = &values[0]
+        {
+            assert!(matches!(
+                right.as_ref(),
+                Expr::BinOp {
+                    op: BinOp::Concat,
+                    ..
+                }
+            ));
         } else {
-            panic!("expected Return");
+            panic!("expected Concat at top");
         }
     }
 
     #[test]
     fn unary_operators() {
-        let block = parse_ok("return -1, not true, #t");
-        if let Stat::Return { values, .. } = &block[0] {
-            assert!(matches!(values[0], Expr::UnOp { op: UnOp::Neg, .. }));
-            assert!(matches!(values[1], Expr::UnOp { op: UnOp::Not, .. }));
-            assert!(matches!(values[2], Expr::UnOp { op: UnOp::Len, .. }));
-        } else {
-            panic!("expected Return");
-        }
+        let values = parsed_return_values("return -1, not true, #t");
+        assert!(matches!(values[0], Expr::UnOp { op: UnOp::Neg, .. }));
+        assert!(matches!(values[1], Expr::UnOp { op: UnOp::Not, .. }));
+        assert!(matches!(values[2], Expr::UnOp { op: UnOp::Len, .. }));
     }
 
     #[test]
     fn all_binary_ops() {
-        let block = parse_ok(
+        let values = parsed_return_values(
             "return 1+2, 1-2, 1*2, 1/2, 1%2, 1^2, \"a\"..\"b\", 1<2, 1<=2, 1>2, 1>=2, 1==2, 1~=2, true and false, true or false",
         );
-        if let Stat::Return { values, .. } = &block[0] {
-            assert_eq!(values.len(), 15);
-        } else {
-            panic!("expected Return");
-        }
+        assert_eq!(values.len(), 15);
     }
-
-    // -- Suffixed expressions --
 
     #[test]
     fn field_access() {
-        let block = parse_ok("return a.b.c");
-        if let Stat::Return { values, .. } = &block[0] {
-            assert!(matches!(values[0], Expr::Field { .. }));
-        } else {
-            panic!("expected Return");
-        }
+        let values = parsed_return_values("return a.b.c");
+        assert!(matches!(values[0], Expr::Field { .. }));
     }
 
     #[test]
     fn index_access() {
-        let block = parse_ok("return a[1]");
-        if let Stat::Return { values, .. } = &block[0] {
-            assert!(matches!(values[0], Expr::Index { .. }));
-        } else {
-            panic!("expected Return");
-        }
+        let values = parsed_return_values("return a[1]");
+        assert!(matches!(values[0], Expr::Index { .. }));
     }
 
     #[test]
     fn function_call_expr() {
-        let block = parse_ok("return f(1, 2)");
-        if let Stat::Return { values, .. } = &block[0] {
-            if let Expr::Call { args, .. } = &values[0] {
-                assert_eq!(args.len(), 2);
-            } else {
-                panic!("expected Call");
-            }
+        let values = parsed_return_values("return f(1, 2)");
+        if let Expr::Call { args, .. } = &values[0] {
+            assert_eq!(args.len(), 2);
         } else {
-            panic!("expected Return");
+            panic!("expected Call");
         }
     }
 
     #[test]
     fn call_with_string_arg() {
-        let block = parse_ok(r#"print "hello""#);
-        if let Stat::ExprStat { expr, .. } = &block[0] {
-            if let Expr::Call { args, .. } = expr {
-                assert_eq!(args.len(), 1);
-                assert!(matches!(&args[0], Expr::Str(s, _) if s == b"hello"));
-            } else {
-                panic!("expected Call");
-            }
+        let expr = statement_expr(r#"print "hello""#);
+        if let Expr::Call { args, .. } = &expr {
+            assert_eq!(args.len(), 1);
+            assert!(matches!(&args[0], Expr::Str(s, _) if s == b"hello"));
         } else {
-            panic!("expected ExprStat");
+            panic!("expected Call");
         }
     }
 
     #[test]
     fn call_with_table_arg() {
-        let block = parse_ok("f{1, 2}");
-        if let Stat::ExprStat { expr, .. } = &block[0] {
-            if let Expr::Call { args, .. } = expr {
-                assert_eq!(args.len(), 1);
-                assert!(matches!(&args[0], Expr::TableCtor { .. }));
-            } else {
-                panic!("expected Call");
-            }
+        let expr = statement_expr("f{1, 2}");
+        if let Expr::Call { args, .. } = &expr {
+            assert_eq!(args.len(), 1);
+            assert!(matches!(&args[0], Expr::TableCtor { .. }));
         } else {
-            panic!("expected ExprStat");
+            panic!("expected Call");
         }
     }
 
-    // -- Table constructors --
-
     #[test]
     fn empty_table() {
-        let block = parse_ok("return {}");
-        if let Stat::Return { values, .. } = &block[0] {
-            if let Expr::TableCtor { fields, .. } = &values[0] {
-                assert!(fields.is_empty());
-            } else {
-                panic!("expected TableCtor");
-            }
+        let values = parsed_return_values("return {}");
+        if let Expr::TableCtor { fields, .. } = &values[0] {
+            assert!(fields.is_empty());
         } else {
-            panic!("expected Return");
+            panic!("expected TableCtor");
         }
     }
 
     #[test]
     fn table_with_fields() {
-        let block = parse_ok("return {x = 1, [2] = 3, 4}");
-        if let Stat::Return { values, .. } = &block[0] {
-            if let Expr::TableCtor { fields, .. } = &values[0] {
-                assert_eq!(fields.len(), 3);
-                assert!(matches!(fields[0], TableField::NameField { .. }));
-                assert!(matches!(fields[1], TableField::IndexField { .. }));
-                assert!(matches!(fields[2], TableField::ValueField { .. }));
-            } else {
-                panic!("expected TableCtor");
-            }
+        let values = parsed_return_values("return {x = 1, [2] = 3, 4}");
+        if let Expr::TableCtor { fields, .. } = &values[0] {
+            assert_eq!(fields.len(), 3);
+            assert!(matches!(fields[0], TableField::NameField { .. }));
+            assert!(matches!(fields[1], TableField::IndexField { .. }));
+            assert!(matches!(fields[2], TableField::ValueField { .. }));
         } else {
-            panic!("expected Return");
+            panic!("expected TableCtor");
         }
     }
 
     #[test]
     fn table_with_many_fields() {
-        let block = parse_ok("return {a = 1, b = 2, c = 3, d = 4, 5, 6}");
-        if let Stat::Return { values, .. } = &block[0] {
-            if let Expr::TableCtor { fields, .. } = &values[0] {
-                assert_eq!(fields.len(), 6);
-            } else {
-                panic!("expected TableCtor");
-            }
+        let values = parsed_return_values("return {a = 1, b = 2, c = 3, d = 4, 5, 6}");
+        if let Expr::TableCtor { fields, .. } = &values[0] {
+            assert_eq!(fields.len(), 6);
         } else {
-            panic!("expected Return");
+            panic!("expected TableCtor");
         }
     }
 
-    // -- Function body --
-
     #[test]
     fn func_with_params() {
-        let block = parse_ok("function foo(a, b, c) end");
-        if let Stat::FuncDecl { body, .. } = &block[0] {
-            assert_eq!(body.params, vec!["a", "b", "c"]);
-            assert!(!body.has_varargs);
-        } else {
-            panic!("expected FuncDecl");
-        }
+        let body = function_body("function foo(a, b, c) end");
+        assert_eq!(body.params, vec!["a", "b", "c"]);
+        assert!(!body.has_varargs);
     }
 
     #[test]
     fn func_with_varargs() {
-        let block = parse_ok("function foo(a, ...) end");
-        if let Stat::FuncDecl { body, .. } = &block[0] {
-            assert_eq!(body.params, vec!["a"]);
-            assert!(body.has_varargs);
-        } else {
-            panic!("expected FuncDecl");
-        }
+        let body = function_body("function foo(a, ...) end");
+        assert_eq!(body.params, vec!["a"]);
+        assert!(body.has_varargs);
     }
 
     #[test]
     fn func_with_multiple_params() {
-        let block = parse_ok("function foo(a, b, c, d) end");
-        if let Stat::FuncDecl { body, .. } = &block[0] {
-            assert_eq!(body.params, vec!["a", "b", "c", "d"]);
-            assert!(!body.has_varargs);
-        } else {
-            panic!("expected FuncDecl");
-        }
+        let body = function_body("function foo(a, b, c, d) end");
+        assert_eq!(body.params, vec!["a", "b", "c", "d"]);
+        assert!(!body.has_varargs);
     }
 
     #[test]
     fn anonymous_func() {
-        let block = parse_ok("return function(x) return x end");
-        if let Stat::Return { values, .. } = &block[0] {
-            assert!(matches!(values[0], Expr::FuncDef { .. }));
-        } else {
-            panic!("expected Return");
-        }
+        let values = parsed_return_values("return function(x) return x end");
+        assert!(matches!(values[0], Expr::FuncDef { .. }));
     }
-
-    // -- Parenthesized expressions --
 
     #[test]
     fn paren_expr() {
-        let block = parse_ok("return (1 + 2) * 3");
-        if let Stat::Return { values, .. } = &block[0] {
-            assert!(matches!(values[0], Expr::BinOp { op: BinOp::Mul, .. }));
-        } else {
-            panic!("expected Return");
-        }
+        let values = parsed_return_values("return (1 + 2) * 3");
+        assert!(matches!(values[0], Expr::BinOp { op: BinOp::Mul, .. }));
     }
-
-    // -- Vararg --
 
     #[test]
     fn vararg_expr() {
-        let block = parse_ok("return ...");
-        if let Stat::Return { values, .. } = &block[0] {
-            assert!(matches!(values[0], Expr::VarArg(_)));
-        } else {
-            panic!("expected Return");
-        }
+        let values = parsed_return_values("return ...");
+        assert!(matches!(values[0], Expr::VarArg(_)));
     }
-
-    // -- Literals --
 
     #[test]
     fn literal_exprs() {
-        let block = parse_ok("return nil, true, false, 42, \"hello\"");
-        if let Stat::Return { values, .. } = &block[0] {
-            assert!(matches!(values[0], Expr::Nil(_)));
-            assert!(matches!(values[1], Expr::True(_)));
-            assert!(matches!(values[2], Expr::False(_)));
-            assert!(matches!(values[3], Expr::Number(n, _) if n == 42.0));
-            assert!(matches!(&values[4], Expr::Str(s, _) if s == b"hello"));
-        } else {
-            panic!("expected Return");
-        }
+        let values = parsed_return_values("return nil, true, false, 42, \"hello\"");
+        assert!(matches!(values[0], Expr::Nil(_)));
+        assert!(matches!(values[1], Expr::True(_)));
+        assert!(matches!(values[2], Expr::False(_)));
+        assert!(matches!(values[3], Expr::Number(n, _) if n == 42.0));
+        assert!(matches!(&values[4], Expr::Str(s, _) if s == b"hello"));
     }
-
-    // -- Error cases --
 
     #[test]
     fn missing_end() {

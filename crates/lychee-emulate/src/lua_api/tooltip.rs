@@ -271,6 +271,17 @@ const EMPTY_TOOLTIP_DATA: TooltipData = TooltipData {
     row_reservations: Vec::new(),
 };
 
+impl TooltipData {
+    fn clear_content(&mut self) {
+        self.lines.clear();
+        self.item = None;
+        self.spell_id = None;
+        self.unit_token = None;
+        self.unit_name = None;
+        self.unit_guid = None;
+    }
+}
+
 impl Default for TooltipData {
     fn default() -> Self {
         Self {
@@ -292,7 +303,10 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
     let arg = stack_val(state, 3);
     let mut sim = sim_mut(state)?;
     let unit = if op == "SetUnit" {
-        val_to_string(state, arg).and_then(|k| sim.world.units.get(&k).map(|u| (k, u.clone())))
+        val_to_string(state, arg).and_then(|token| {
+            let unit = sim.world.units.get(&token)?;
+            Some((token, unit.name.clone(), unit.guid.clone()))
+        })
     } else {
         None
     };
@@ -336,12 +350,7 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
     if item_query.is_some() || matches!(op.as_str(), "SetBagItem" | "SetInventoryItem") {
         let result = item_query.map(|query| sim.data_provider.item_tooltip(query));
         let data = sim.tooltips.entry(id).or_default();
-        data.lines.clear();
-        data.item = None;
-        data.spell_id = None;
-        data.unit_token = None;
-        data.unit_name = None;
-        data.unit_guid = None;
+        data.clear_content();
         let mut populated = false;
         if let Some(crate::DataLookup::Found { value, .. }) = result {
             data.item = Some((value.name, value.link));
@@ -376,12 +385,7 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
             return (name, link).into_stack(state);
         }
         "ClearLines" => {
-            data.item = None;
-            data.lines.clear();
-            data.spell_id = None;
-            data.unit_token = None;
-            data.unit_name = None;
-            data.unit_guid = None;
+            data.clear_content();
         }
         "NumLines" => {
             let n = data.lines.len();
@@ -460,24 +464,18 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
             return v.into_stack(state);
         }
         "SetUnit" => {
-            data.item = None;
-            data.spell_id = None;
-            data.unit_name = unit.as_ref().map(|(_, u)| u.name.clone());
-            data.unit_guid = unit.as_ref().map(|(_, u)| u.guid.clone());
-            data.unit_token = unit.as_ref().map(|(k, _)| k.clone());
-            data.lines.clear();
-            if let Some((_, u)) = unit {
-                data.lines.push(line(u.name, None));
+            data.clear_content();
+            if let Some((token, name, guid)) = unit {
+                data.unit_token = Some(token);
+                data.unit_guid = Some(guid);
+                data.unit_name = Some(name.clone());
+                data.lines.push(line(name, None));
                 drop(sim);
                 frame::fire(state, id, "OnTooltipSetUnit", &[])?;
             }
         }
         "SetSpellByID" => {
-            data.item = None;
-            data.unit_token = None;
-            data.unit_name = None;
-            data.unit_guid = None;
-            data.lines.clear();
+            data.clear_content();
             data.spell_id = spell.as_ref().map(|v| v.0);
             if let Some((_, name)) = spell {
                 data.lines.push(line(name.to_string(), None));

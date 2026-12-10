@@ -1,5 +1,4 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_engraving.rs, c_api/engraving_inputs.rs, GPL-3.0-only).
-use super::set_table_array;
 use crate::{SourceFamily, bridge::FromStack, lua_api::methods::*};
 use lychee_lua_vm::{LuaResult, Val, runtime_error, vm::state::LuaState};
 use std::collections::HashMap;
@@ -38,11 +37,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     ) {
         return Ok(());
     }
-    super::register_namespace(
-        state,
-        "C_Engraving",
-        &[("IsEngravingEnabled", is_engraving_enabled)],
-    )?;
+    c_ns!(state, "C_Engraving", { "IsEngravingEnabled" => is_engraving_enabled })?;
     if family != SourceFamily::Mists {
         return Ok(());
     }
@@ -51,22 +46,15 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         s.gameplay.engraving.enabled.get_or_insert(false);
         s.gameplay.engraving.current_rune.get_or_insert(None);
     }
-    super::register_namespace(
-        state,
-        "C_Engraving",
-        &[
-            ("GetEngravingModeEnabled", get_mode_enabled),
-            ("SetEngravingModeEnabled", set_mode_enabled),
-            ("GetCurrentRuneCast", get_current_rune),
-            ("IsInventorySlotEngravable", is_slot_engravable),
-            ("GetRuneForInventorySlot", get_slot_rune),
-            (
-                "IsInventorySlotEngravableByCurrentRuneCast",
-                is_slot_engravable_by_current_cast,
-            ),
-            ("RefreshRunesList", record_refresh_request),
-        ],
-    )
+    c_ns!(state, "C_Engraving", {
+        "GetEngravingModeEnabled" => sim_get!(|h| h.gameplay.engraving.mode_enabled),
+        "SetEngravingModeEnabled" => set_mode_enabled,
+        "GetCurrentRuneCast" => get_current_rune,
+        "IsInventorySlotEngravable" => is_slot_engravable,
+        "GetRuneForInventorySlot" => get_slot_rune,
+        "IsInventorySlotEngravableByCurrentRuneCast" => is_slot_engravable_by_current_cast,
+        "RefreshRunesList" => sim_set!(|h| h.gameplay.engraving.refresh_requests += 1),
+    })
 }
 fn require_supplied<T>(input: Option<T>, query: &str) -> LuaResult<T> {
     input.ok_or_else(|| runtime_error(format!("C_Engraving.{query}: unsupplied input")))
@@ -83,14 +71,7 @@ fn is_engraving_enabled(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         require_supplied(input, "IsEngravingEnabled")?
     };
-    state.push(Val::Bool(enabled));
-    Ok(1)
-}
-
-fn get_mode_enabled(state: &mut LuaState) -> LuaResult<u32> {
-    let enabled = borrow_state(state)?.gameplay.engraving.mode_enabled;
-    state.push(Val::Bool(enabled));
-    Ok(1)
+    lua_values!(state, Val::Bool(enabled))
 }
 
 fn set_mode_enabled(state: &mut LuaState) -> LuaResult<u32> {
@@ -119,8 +100,7 @@ fn is_slot_engravable(state: &mut LuaState) -> LuaResult<u32> {
         .get(&slot)
         .copied();
     let eligible = require_supplied(input, "IsInventorySlotEngravable")?;
-    state.push(Val::Bool(eligible));
-    Ok(1)
+    lua_values!(state, Val::Bool(eligible))
 }
 
 fn is_slot_engravable_by_current_cast(state: &mut LuaState) -> LuaResult<u32> {
@@ -132,8 +112,7 @@ fn is_slot_engravable_by_current_cast(state: &mut LuaState) -> LuaResult<u32> {
         .get(&slot)
         .copied();
     let eligible = require_supplied(input, "IsInventorySlotEngravableByCurrentRuneCast")?;
-    state.push(Val::Bool(eligible));
-    Ok(1)
+    lua_values!(state, Val::Bool(eligible))
 }
 
 fn get_slot_rune(state: &mut LuaState) -> LuaResult<u32> {
@@ -149,9 +128,10 @@ fn get_slot_rune(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn push_optional_rune(state: &mut LuaState, rune: Option<&EngravingData>) -> LuaResult<u32> {
-    let value = rune.map_or(Val::Nil, |rune| encode_rune(state, rune));
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        rune.map_or(Val::Nil, |rune| encode_rune(state, rune))
+    )
 }
 
 /// Full pinned EngravingData declaration: EngravingInfoDocumentation.lua:329-340.
@@ -166,17 +146,9 @@ fn encode_rune(state: &mut LuaState, rune: &EngravingData) -> Val {
     ] {
         table_set(state, row, name, Val::Num(value as f64));
     }
-    let name = create_string(state, &rune.name);
-    table_set(state, row, "name", name);
-    let spells = create_table(state);
-    for (index, spell) in rune.learned_ability_spell_ids.iter().enumerate() {
-        set_table_array(state, spells, index as i64 + 1, Val::Num(*spell as f64));
-    }
-    table_set(state, row, "learnedAbilitySpellIDs", spells);
+    lua_fields!(state, row, {
+        "name" => create_string(state, &rune.name),
+        "learnedAbilitySpellIDs" => lua_array!(state, spell in rune.learned_ability_spell_ids.iter() => Val::Num(*spell as f64)),
+    });
     row
-}
-
-fn record_refresh_request(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?.gameplay.engraving.refresh_requests += 1;
-    Ok(0)
 }

@@ -106,8 +106,7 @@ fn login(state: &mut LuaState) -> LuaResult<u32> {
             OPERATION_PENDING
         }
     };
-    state.push(Val::Num(status));
-    Ok(1)
+    lua_values!(state, Val::Num(status))
 }
 
 fn begin_capture(state: &mut LuaState) -> LuaResult<u32> {
@@ -138,36 +137,6 @@ fn end_capture(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-fn should_discover(state: &mut LuaState) -> LuaResult<u32> {
-    let pending = borrow_state(state)?
-        .gameplay
-        .voice
-        .session
-        .discovery_pending;
-    state.push(Val::Bool(pending));
-    Ok(1)
-}
-
-fn mark_discovered(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?
-        .gameplay
-        .voice
-        .session
-        .discovery_pending = false;
-    Ok(0)
-}
-
-fn is_silenced(state: &mut LuaState) -> LuaResult<u32> {
-    let silenced = borrow_state(state)?.gameplay.voice.session.silenced;
-    state.push(Val::Bool(silenced));
-    Ok(1)
-}
-
-fn is_parental_muted(state: &mut LuaState) -> LuaResult<u32> {
-    let muted = borrow_state(state)?.gameplay.voice.session.parental_muted;
-    state.push(Val::Bool(muted));
-    Ok(1)
-}
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     if !borrow_state(state)?
         .profile
@@ -176,20 +145,16 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     {
         return Ok(());
     }
-    crate::c_api::register_namespace(
-        state,
-        "C_VoiceChat",
-        &[
-            ("DeactivateChannel", deactivate),
-            ("RequestJoinChannelByChannelType", join_by_type),
-            ("Login", login),
-            ("ShouldDiscoverChannels", should_discover),
-            ("MarkChannelsDiscovered", mark_discovered),
-            ("IsSilenced", is_silenced),
-            ("IsParentalMuted", is_parental_muted),
-            ("ActivateChannel", activate),
-            ("BeginLocalCapture", begin_capture),
-            ("EndLocalCapture", end_capture),
-        ],
-    )
+    c_ns!(state, "C_VoiceChat", {
+        "DeactivateChannel" => deactivate,
+        "RequestJoinChannelByChannelType" => join_by_type,
+        "Login" => login,
+        "ShouldDiscoverChannels" => sim_get!(|h| h.gameplay.voice.session.discovery_pending),
+        "MarkChannelsDiscovered" => sim_set!(|h| h.gameplay.voice.session.discovery_pending = false),
+        "IsSilenced" => sim_get!(|h| h.gameplay.voice.session.silenced),
+        "IsParentalMuted" => sim_get!(|h| h.gameplay.voice.session.parental_muted),
+        "ActivateChannel" => activate,
+        "BeginLocalCapture" => begin_capture,
+        "EndLocalCapture" => end_capture,
+    })
 }

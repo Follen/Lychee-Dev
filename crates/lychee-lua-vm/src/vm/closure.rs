@@ -1,22 +1,4 @@
-//! Closures and upvalues.
-//!
-//! A closure pairs a function prototype (or Rust function pointer)
-//! with captured upvalues. Lua closures reference a `Proto` via `Rc`
-//! and an array of upvalues. Upvalues start "open" (pointing into the
-//! stack) and are "closed" (copied to the heap) when the creating
-//! scope exits.
-//!
-//! ## Closure Types
-//!
-//! - `LuaClosure`: `ProtoRef` + shared `GcRef<Upvalue>` array + env table
-//! - `RustClosure`: function pointer + inline `Vec<Val>` upvalues + name
-//!
-//! ## Upvalue States
-//!
-//! - `Open { stack_index }`: points to a live stack slot
-//! - `Closed { value }`: owns the captured value
-//!
-//! Reference: `lfunc.h`, `lfunc.c`, `lobject.h` in PUC-Rio Lua 5.1.1.
+//! Lua and Rust closures, open stack upvalues, and closed captures.
 
 use super::gc::arena::GcRef;
 use super::gc::trace::Trace;
@@ -26,15 +8,11 @@ use super::value::Val;
 
 use crate::error::LuaResult;
 
-// ---------------------------------------------------------------------------
 // Forward declaration for LuaState (used in RustFn type)
-// ---------------------------------------------------------------------------
 
 use super::state::LuaState;
 
-// ---------------------------------------------------------------------------
 // Upvalue
-// ---------------------------------------------------------------------------
 
 /// Internal state of an upvalue: open (on stack) or closed (owned).
 #[derive(Debug, Clone)]
@@ -148,9 +126,7 @@ impl Trace for Upvalue {
     }
 }
 
-// ---------------------------------------------------------------------------
 // RustFn type alias
-// ---------------------------------------------------------------------------
 
 /// Type alias for Rust functions callable from Lua.
 ///
@@ -159,9 +135,7 @@ impl Trace for Upvalue {
 /// Matches PUC-Rio's `lua_CFunction`.
 pub type RustFn = fn(&mut LuaState) -> LuaResult<u32>;
 
-// ---------------------------------------------------------------------------
 // LuaClosure
-// ---------------------------------------------------------------------------
 
 /// A Lua closure: compiled bytecode + captured upvalues.
 ///
@@ -190,9 +164,7 @@ impl LuaClosure {
     }
 }
 
-// ---------------------------------------------------------------------------
 // RustClosure
-// ---------------------------------------------------------------------------
 
 /// A Rust closure: native function + inline upvalues.
 ///
@@ -233,9 +205,7 @@ impl RustClosure {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Closure enum
-// ---------------------------------------------------------------------------
 
 /// A Lua or Rust closure with captured upvalues.
 ///
@@ -303,10 +273,6 @@ impl Trace for Closure {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,8 +286,6 @@ mod tests {
     fn dummy_rust_fn(_state: &mut LuaState) -> LuaResult<u32> {
         Ok(0)
     }
-
-    // ----- Upvalue tests -----
 
     #[test]
     fn upvalue_new_open() {
@@ -406,8 +370,6 @@ mod tests {
         assert_eq!(uv2.get(&stack), Val::Num(5.0));
     }
 
-    // ----- LuaClosure tests -----
-
     #[test]
     fn lua_closure_new() {
         let mut tables: Arena<Table> = Arena::new();
@@ -420,8 +382,6 @@ mod tests {
         assert_eq!(cl.upvalues.capacity(), 2);
         assert_eq!(cl.env, env);
     }
-
-    // ----- RustClosure tests -----
 
     #[test]
     fn rust_closure_new() {
@@ -437,8 +397,6 @@ mod tests {
         assert_eq!(cl.upvalues.len(), 1);
         assert_eq!(cl.upvalues[0], Val::Num(0.0));
     }
-
-    // ----- Closure enum tests -----
 
     #[test]
     fn closure_is_lua() {

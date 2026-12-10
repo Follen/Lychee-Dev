@@ -37,22 +37,23 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     {
         return Ok(());
     }
-    super::register_namespace(
-        state,
-        "C_SocialQueue",
-        &[
-            ("GetAllGroups", get_all_groups),
-            ("GetConfig", get_config),
-            ("GetGroupForPlayer", get_group_for_player),
-            ("GetGroupInfo", get_group_info),
-            ("GetGroupMembers", get_group_members),
-            ("GetGroupQueues", get_group_queues),
-            ("IsSystemEnabled", is_system_enabled),
-            ("IsSystemSupported", is_system_supported),
-            ("RequestToJoin", request_to_join),
-            ("SignalToastDisplayed", signal_toast_displayed),
-        ],
-    )
+    c_ns!(state, "C_SocialQueue", {
+        "GetAllGroups" => get_all_groups,
+        "GetConfig" => get_config,
+        "GetGroupForPlayer" => get_group_for_player,
+        "GetGroupInfo" => get_group_info,
+        "GetGroupMembers" => |state| push_group_array(state, "members"),
+        "GetGroupQueues" => |state| push_group_array(state, "queues"),
+        "IsSystemEnabled" => sim_get!(|h| h.gameplay.social_queue.system_enabled),
+        "IsSystemSupported" => sim_get!(|h| h.gameplay.social_queue.system_supported),
+        "RequestToJoin" => request_to_join,
+        "SignalToastDisplayed" => sim_set!(|h, guid: String, priority: i32| {
+            h.gameplay
+                .social_queue
+                .displayed_toasts
+                .push((guid, priority))
+        }),
+    })
 }
 fn get_all_groups(state: &mut LuaState) -> LuaResult<u32> {
     let allow_non_joinable = stack_true(state, 1);
@@ -67,8 +68,7 @@ fn get_all_groups(state: &mut LuaState) -> LuaResult<u32> {
             set_table_array(state, result, index, value);
         }
     }
-    state.push(result);
-    Ok(1)
+    lua_values!(state, result)
 }
 
 fn include_group(group: &Value, allow_non_joinable: bool, allow_non_queued: bool) -> bool {
@@ -79,9 +79,7 @@ fn include_group(group: &Value, allow_non_joinable: bool, allow_non_queued: bool
 
 fn get_config(state: &mut LuaState) -> LuaResult<u32> {
     let config = borrow_state(state)?.gameplay.social_queue.config.clone();
-    let value = json_to_lua_value(state, config);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, json_to_lua_value(state, config))
 }
 
 fn get_group_for_player(state: &mut LuaState) -> LuaResult<u32> {
@@ -100,13 +98,9 @@ fn get_group_for_player(state: &mut LuaState) -> LuaResult<u32> {
             group["info"]["isSoloQueueParty"].as_bool().unwrap_or(false),
         ))
     });
-    let Some((guid, solo)) = found else {
-        return Ok(0);
-    };
+    let (guid, solo) = some_or_return!(found, Ok(0));
     let guid = create_string(state, &guid);
-    state.push(guid);
-    state.push(Val::Bool(solo));
-    Ok(2)
+    lua_values!(state, guid, Val::Bool(solo))
 }
 
 fn get_group_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -138,14 +132,6 @@ fn get_group_info(state: &mut LuaState) -> LuaResult<u32> {
     Ok(8)
 }
 
-fn get_group_members(state: &mut LuaState) -> LuaResult<u32> {
-    push_group_array(state, "members")
-}
-
-fn get_group_queues(state: &mut LuaState) -> LuaResult<u32> {
-    push_group_array(state, "queues")
-}
-
 fn push_group_array(state: &mut LuaState, field: &str) -> LuaResult<u32> {
     let guid = String::from_stack(state, 1)?;
     let group = borrow_state(state)?
@@ -155,28 +141,14 @@ fn push_group_array(state: &mut LuaState, field: &str) -> LuaResult<u32> {
         .iter()
         .find(|group| group["guid"].as_str() == Some(guid.as_str()))
         .cloned();
-    let Some(rows) = group.and_then(|group| group[field].as_array().cloned()) else {
-        return Ok(0);
-    };
-    let result = create_table(state);
-    for (index, row) in rows.iter().enumerate() {
-        let value = json_to_lua_value(state, row.clone());
-        set_table_array(state, result, index as i64 + 1, value);
-    }
-    state.push(result);
-    Ok(1)
-}
-
-fn is_system_enabled(state: &mut LuaState) -> LuaResult<u32> {
-    let enabled = borrow_state(state)?.gameplay.social_queue.system_enabled;
-    state.push(Val::Bool(enabled));
-    Ok(1)
-}
-
-fn is_system_supported(state: &mut LuaState) -> LuaResult<u32> {
-    let supported = borrow_state(state)?.gameplay.social_queue.system_supported;
-    state.push(Val::Bool(supported));
-    Ok(1)
+    let rows = some_or_return!(
+        group.and_then(|group| group[field].as_array().cloned()),
+        Ok(0)
+    );
+    lua_values!(
+        state,
+        lua_array!(state, row in rows.iter() => json_to_lua_value(state, row.clone()))
+    )
 }
 
 fn request_to_join(state: &mut LuaState) -> LuaResult<u32> {
@@ -195,19 +167,7 @@ fn request_to_join(state: &mut LuaState) -> LuaResult<u32> {
             .join_requests
             .push(guid);
     }
-    state.push(Val::Bool(can_join));
-    Ok(1)
-}
-
-fn signal_toast_displayed(state: &mut LuaState) -> LuaResult<u32> {
-    let guid = String::from_stack(state, 1)?;
-    let priority = i32::from_stack(state, 2)?;
-    borrow_state_mut(state)?
-        .gameplay
-        .social_queue
-        .displayed_toasts
-        .push((guid, priority));
-    Ok(0)
+    lua_values!(state, Val::Bool(can_join))
 }
 
 fn stack_true(state: &LuaState, index: i32) -> bool {

@@ -122,7 +122,7 @@ fn icon(
                 value.bottom_tex_coord,
             ];
             if value.file.is_empty() {
-                lookup.resolve(&format!("filedataid:{}", value.file_data_id))
+                super::file_data_slot(lookup, i64::from(value.file_data_id))
             } else {
                 lookup.resolve(&value.file)
             }
@@ -163,6 +163,11 @@ fn parse_markup(
     lookup: &mut Lookup<'_>,
     source_cursor: usize,
 ) -> usize {
+    if !raw.contains('|') {
+        let cursor = run.text.len() + source_cursor.min(raw.len());
+        run.text.push_str(raw);
+        return cursor;
+    }
     let source_len = raw.len();
     let mut rendered_cursor = None;
     let mut index = 0;

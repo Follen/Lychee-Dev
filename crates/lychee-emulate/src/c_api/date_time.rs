@@ -98,26 +98,21 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
                 + optional("min", 0)? * 60
                 + optional("sec", 0)?
         };
-        s.push(Val::Num(stamp as f64));
-        Ok(1)
+        lua_values!(s, Val::Num(stamp as f64))
     })?;
     crate::bridge::table_set_rust_fn_static(state, state.global, "GetGameTime", |s| {
         let minutes = now(s)?.div_euclid(60).rem_euclid(1440);
-        s.push(Val::Num((minutes / 60) as f64));
-        s.push(Val::Num((minutes % 60) as f64));
-        Ok(2)
+        lua_values!(
+            s,
+            Val::Num((minutes / 60) as f64),
+            Val::Num((minutes % 60) as f64)
+        )
     })?;
-    crate::c_api::register_namespace(
-        state,
-        "C_DateAndTime",
-        &[("CompareCalendarTime", compare_calendar_time)],
-    )?;
+    c_ns!(state, "C_DateAndTime", { "CompareCalendarTime" => compare_calendar_time })?;
     let family = crate::lua_api::sim(state)?.profile.source_family;
     if family == crate::SourceFamily::Forever {
-        crate::c_api::register_namespace(
-            state,
-            "C_DateAndTime",
-            &[("IsDayTime", |s| {
+        c_ns!(state, "C_DateAndTime", {
+            "IsDayTime" => |s| {
                 let hour = now(s)?.div_euclid(3600).rem_euclid(24);
                 let day = crate::lua_api::sim(s)?
                     .gameplay
@@ -125,15 +120,11 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
                     .unwrap_or((6..18).contains(&hour));
                 s.push(Val::Bool(day));
                 Ok(1)
-            })],
-        )?;
+            },
+        })?;
     }
     {
-        crate::c_api::register_namespace(
-            state,
-            "C_DateAndTime",
-            &[("GetCurrentCalendarTime", current_calendar_time)],
-        )?;
+        c_ns!(state, "C_DateAndTime", { "GetCurrentCalendarTime" => current_calendar_time })?;
     }
     if matches!(
         family,
@@ -154,29 +145,18 @@ pub(super) fn now(state: &LuaState) -> LuaResult<i64> {
         .saturating_add((sim.clock.now_us / 1_000_000) as i64))
 }
 fn register_modern_clock(state: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        state,
-        "C_DateAndTime",
-        &[
-            ("GetWeeklyResetStartTime", weekly_reset_start),
-            ("GetSecondsUntilWeeklyReset", seconds_until_weekly_reset),
-            ("GetSecondsUntilDailyReset", seconds_until_daily_reset),
-        ],
-    )?;
+    c_ns!(state, "C_DateAndTime", {
+        "GetWeeklyResetStartTime" => lua_get!(|state| weekly_reset_timestamp(state)? as f64),
+        "GetSecondsUntilWeeklyReset" => seconds_until_weekly_reset,
+        "GetSecondsUntilDailyReset" => seconds_until_daily_reset,
+    })?;
     civil_arithmetic::register(state)
-}
-
-fn weekly_reset_start(state: &mut LuaState) -> LuaResult<u32> {
-    let start = weekly_reset_timestamp(state)?;
-    state.push(Val::Num(start as f64));
-    Ok(1)
 }
 
 fn seconds_until_weekly_reset(state: &mut LuaState) -> LuaResult<u32> {
     let now = now(state)?;
     let start = weekly_reset_timestamp(state)?;
-    state.push(Val::Num((start + SECONDS_PER_WEEK - now) as f64));
-    Ok(1)
+    lua_values!(state, Val::Num((start + SECONDS_PER_WEEK - now) as f64))
 }
 
 // INFERRED (R88df): daily resets share the supplied region's reset hour.
@@ -189,8 +169,7 @@ fn seconds_until_daily_reset(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         reset + SECONDS_PER_DAY
     };
-    state.push(Val::Num((next_reset - now) as f64));
-    Ok(1)
+    lua_values!(state, Val::Num((next_reset - now) as f64))
 }
 
 fn weekly_reset_timestamp(state: &mut LuaState) -> LuaResult<i64> {
@@ -267,6 +246,5 @@ fn compare_calendar_time(state: &mut LuaState) -> LuaResult<u32> {
         Ordering::Equal => 0.0,
         Ordering::Greater => 1.0,
     };
-    state.push(Val::Num(comparison));
-    Ok(1)
+    lua_values!(state, Val::Num(comparison))
 }

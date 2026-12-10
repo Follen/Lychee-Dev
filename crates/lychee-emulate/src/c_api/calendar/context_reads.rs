@@ -23,7 +23,7 @@ pub(super) fn register(
         state,
         namespace,
         "ContextMenuEventClipboard",
-        clipboard_exists,
+        sim_get!(|h| h.gameplay.calendar.clipboard.is_some()),
     )?;
     table_set_rust_fn_static(
         state,
@@ -54,34 +54,29 @@ fn guild_event_selection(state: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-fn clipboard_exists(state: &mut LuaState) -> LuaResult<u32> {
-    let exists = borrow_state(state)?.gameplay.calendar.clipboard.is_some();
-    state.push(Val::Bool(exists));
-    Ok(1)
-}
-
 fn context_calendar_type(state: &mut LuaState) -> LuaResult<u32> {
     let calendar_type = {
         let host = borrow_state(state)?;
         context_row(&host).map(|row| row.calendar_type.clone())
     };
-    let value = match calendar_type {
-        Some(name) => {
-            let recognized = matches!(
-                name.as_str(),
-                "PLAYER"
-                    | "GUILD_ANNOUNCEMENT"
-                    | "GUILD_EVENT"
-                    | "COMMUNITY_EVENT"
-                    | "SYSTEM"
-                    | "HOLIDAY"
-                    | "RAID_LOCKOUT"
-                    | "RAID_RESET"
-            );
-            create_string(state, if recognized { &name } else { "" })
-        }
-        None => Val::Nil,
-    };
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        match calendar_type {
+            Some(name) => {
+                let recognized = matches!(
+                    name.as_str(),
+                    "PLAYER"
+                        | "GUILD_ANNOUNCEMENT"
+                        | "GUILD_EVENT"
+                        | "COMMUNITY_EVENT"
+                        | "SYSTEM"
+                        | "HOLIDAY"
+                        | "RAID_LOCKOUT"
+                        | "RAID_RESET"
+                );
+                create_string(state, if recognized { &name } else { "" })
+            }
+            None => Val::Nil,
+        },
+    )
 }

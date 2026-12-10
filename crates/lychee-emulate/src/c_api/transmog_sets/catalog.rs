@@ -155,17 +155,14 @@ fn new_sources_for_set(state: &LuaState, id: i32) -> LuaResult<Option<BTreeSet<i
 
 pub(super) fn get_set_new_sources(state: &mut LuaState) -> LuaResult<u32> {
     let id = read_relation_id(state, "GetSetNewSources")?;
-    let Some(sources) = new_sources_for_set(state, id)? else {
-        return Ok(0);
-    };
+    let sources = some_or_return!(new_sources_for_set(state, id)?, Ok(0));
     push_relation_ids(state, sources)
 }
 
 pub(super) fn set_has_new_sources(state: &mut LuaState) -> LuaResult<u32> {
     let id = read_relation_id(state, "SetHasNewSources")?;
     let result = new_sources_for_set(state, id)?.is_some_and(|sources| !sources.is_empty());
-    state.push(Val::Bool(result));
-    Ok(1)
+    lua_values!(state, Val::Bool(result))
 }
 
 pub(super) fn set_has_new_sources_for_slot(state: &mut LuaState) -> LuaResult<u32> {
@@ -183,8 +180,7 @@ pub(super) fn set_has_new_sources_for_slot(state: &mut LuaState) -> LuaResult<u3
                     .any(|source| catalog.new_sources.contains(source))
             })
     };
-    state.push(Val::Bool(result));
-    Ok(1)
+    lua_values!(state, Val::Bool(result))
 }
 
 pub(super) fn clear_set_new_sources_for_slot(state: &mut LuaState) -> LuaResult<u32> {
@@ -205,34 +201,29 @@ pub(super) fn get_is_favorite(state: &mut LuaState) -> LuaResult<u32> {
     let favorite = {
         let sim = borrow_state(state)?;
         let entries = &sim.gameplay.wardrobe.sets.entries;
-        let Some(entry) = entries.iter().find(|entry| entry.set_id == id) else {
-            return Ok(0);
-        };
+        let entry = some_or_return!(entries.iter().find(|entry| entry.set_id == id), Ok(0));
         let base = entry.base_set_id.unwrap_or(id);
         let group = entries
             .iter()
             .any(|member| member.base_set_id.unwrap_or(member.set_id) == base && member.favorite);
         (entry.favorite, group)
     };
-    state.push(Val::Bool(favorite.0));
-    state.push(Val::Bool(favorite.1));
-    Ok(2)
+    lua_values!(state, Val::Bool(favorite.0), Val::Bool(favorite.1))
 }
 
 pub(super) fn set_is_favorite(state: &mut LuaState) -> LuaResult<u32> {
     let id = read_relation_id(state, "SetIsFavorite")?;
     let favorite = bool::from_stack(state, 2)?;
     let mut sim = borrow_state_mut(state)?;
-    let Some(entry) = sim
-        .gameplay
-        .wardrobe
-        .sets
-        .entries
-        .iter_mut()
-        .find(|entry| entry.set_id == id)
-    else {
-        return Ok(0);
-    };
+    let entry = some_or_return!(
+        sim.gameplay
+            .wardrobe
+            .sets
+            .entries
+            .iter_mut()
+            .find(|entry| entry.set_id == id),
+        Ok(0)
+    );
     if entry.favorite != favorite {
         entry.favorite = favorite;
         drop(sim);
@@ -270,8 +261,7 @@ pub(super) fn get_valid_class_for_set(state: &mut LuaState) -> LuaResult<u32> {
                 }
             })
     };
-    state.push(class.map_or(Val::Nil, |id| Val::Num(f64::from(id))));
-    Ok(1)
+    lua_values!(state, class.map_or(Val::Nil, |id| Val::Num(f64::from(id))))
 }
 
 pub(super) fn get_class_filter(state: &mut LuaState) -> LuaResult<u32> {
@@ -283,8 +273,7 @@ pub(super) fn get_class_filter(state: &mut LuaState) -> LuaResult<u32> {
             .class_filter
             .unwrap_or(player_class_index(&sim))
     };
-    state.push(Val::Num(f64::from(class)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(class)))
 }
 
 pub(super) fn set_class_filter(state: &mut LuaState) -> LuaResult<u32> {
@@ -315,8 +304,7 @@ pub(super) fn get_latest_source(state: &mut LuaState) -> LuaResult<u32> {
         .sets
         .latest_source
         .unwrap_or(0);
-    state.push(Val::Num(f64::from(latest)));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(latest)))
 }
 
 pub(super) fn clear_latest_source(state: &mut LuaState) -> LuaResult<u32> {
@@ -349,12 +337,7 @@ fn read_wardrobe_set_id(state: &LuaState, api: &str) -> LuaResult<i32> {
 }
 
 fn push_relation_ids(state: &mut LuaState, ids: impl IntoIterator<Item = i64>) -> LuaResult<u32> {
-    let array = create_table(state);
-    for (index, id) in ids.into_iter().enumerate() {
-        crate::c_api::set_table_array(state, array, index as i64 + 1, Val::Num(id as f64));
-    }
-    state.push(array);
-    Ok(1)
+    lua_values!(state, lua_array!(state, id in ids => Val::Num(id as f64)))
 }
 
 pub(super) fn all_source_ids(state: &mut LuaState) -> LuaResult<u32> {
@@ -362,9 +345,10 @@ pub(super) fn all_source_ids(state: &mut LuaState) -> LuaResult<u32> {
     let sources = {
         let sim = borrow_state(state)?;
         let catalog = &sim.gameplay.wardrobe.sets;
-        let Some(entry) = catalog.entries.iter().find(|entry| entry.set_id == id) else {
-            return Ok(0);
-        };
+        let entry = some_or_return!(
+            catalog.entries.iter().find(|entry| entry.set_id == id),
+            Ok(0)
+        );
         catalog
             .source_ids(entry)
             .collect::<std::collections::BTreeSet<_>>()
@@ -404,9 +388,7 @@ fn set_array(state: &mut LuaState, entries: &[TransmogSetInfo]) -> Val {
 
 pub(super) fn get_all_sets(state: &mut LuaState) -> LuaResult<u32> {
     let entries = borrow_state(state)?.gameplay.wardrobe.sets.entries.clone();
-    let array = set_array(state, &entries);
-    state.push(array);
-    Ok(1)
+    lua_values!(state, set_array(state, &entries))
 }
 
 pub(super) fn get_base_sets(state: &mut LuaState) -> LuaResult<u32> {
@@ -419,9 +401,7 @@ pub(super) fn get_base_sets(state: &mut LuaState) -> LuaResult<u32> {
             .cloned()
             .collect::<Vec<_>>()
     };
-    let array = set_array(state, &entries);
-    state.push(array);
-    Ok(1)
+    lua_values!(state, set_array(state, &entries))
 }
 
 pub(super) fn get_usable_sets(state: &mut LuaState) -> LuaResult<u32> {
@@ -435,9 +415,7 @@ pub(super) fn get_usable_sets(state: &mut LuaState) -> LuaResult<u32> {
         .filter(|entry| is_usable_set(entry))
         .cloned()
         .collect::<Vec<_>>();
-    let array = set_array(state, &entries);
-    state.push(array);
-    Ok(1)
+    lua_values!(state, set_array(state, &entries))
 }
 
 pub(super) fn get_base_set_id(state: &mut LuaState) -> LuaResult<u32> {
@@ -451,8 +429,7 @@ pub(super) fn get_base_set_id(state: &mut LuaState) -> LuaResult<u32> {
         .find(|entry| entry.set_id == id)
         .map(|entry| entry.base_set_id.unwrap_or(entry.set_id))
         .unwrap_or(0);
-    state.push(Val::Num(base_id as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(base_id as f64))
 }
 
 pub(super) fn get_primary_appearances(state: &mut LuaState) -> LuaResult<u32> {
@@ -471,18 +448,13 @@ pub(super) fn get_primary_appearances(state: &mut LuaState) -> LuaResult<u32> {
         unreachable!()
     };
     for (index, appearance) in appearances.iter().enumerate() {
-        let row = create_table(state);
-        table_set(
-            state,
-            row,
-            "appearanceID",
-            Val::Num(appearance.appearance_id as f64),
-        );
-        table_set(state, row, "collected", Val::Bool(appearance.collected));
+        let row = lua_obj!(state, {
+            "appearanceID" => Val::Num(appearance.appearance_id as f64),
+            "collected" => Val::Bool(appearance.collected),
+        });
         table_set_num(state, table, (index + 1) as f64, row);
     }
-    state.push(Val::Table(table));
-    Ok(1)
+    lua_values!(state, Val::Table(table))
 }
 
 pub(super) fn is_base_set_collected(state: &mut LuaState) -> LuaResult<u32> {
@@ -494,8 +466,7 @@ pub(super) fn is_base_set_collected(state: &mut LuaState) -> LuaResult<u32> {
         .entries
         .iter()
         .any(|entry| (entry.set_id == id || entry.base_set_id == Some(id)) && entry.collected);
-    state.push(Val::Bool(collected));
-    Ok(1)
+    lua_values!(state, Val::Bool(collected))
 }
 
 pub(super) fn get_sources_for_slot(state: &mut LuaState) -> LuaResult<u32> {
@@ -526,8 +497,7 @@ pub(super) fn get_sources_for_slot(state: &mut LuaState) -> LuaResult<u32> {
         let row = build_slot_source(state, *id, source);
         table_set_num(state, table, (index + 1) as f64, row);
     }
-    state.push(Val::Table(table));
-    Ok(1)
+    lua_values!(state, Val::Table(table))
 }
 
 fn build_slot_source(
@@ -538,13 +508,10 @@ fn build_slot_source(
     let row =
         crate::c_api::transmog_collection::appearance_sources::build_source_table(state, source);
     // AppearanceSourceDocumentation.lua declares both selectors for this array.
-    table_set(state, row, "sourceID", Val::Num(id as f64));
-    table_set(
-        state,
-        row,
-        "visualID",
-        Val::Num(source.item_appearance_id as f64),
-    );
+    lua_fields!(state, row, {
+        "sourceID" => Val::Num(id as f64),
+        "visualID" => Val::Num(source.item_appearance_id as f64),
+    });
     row
 }
 
@@ -572,16 +539,10 @@ pub(super) fn get_available(state: &mut LuaState) -> LuaResult<u32> {
             .cloned()
             .collect::<Vec<_>>()
     };
-    let array = create_table(state);
-    let Val::Table(table) = array else {
-        unreachable!()
-    };
-    for (index, entry) in entries.iter().enumerate() {
-        let row = build_set_info(state, entry);
-        table_set_num(state, table, (index + 1) as f64, row);
-    }
-    state.push(array);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, entry in entries.iter() => build_set_info(state, entry))
+    )
 }
 
 fn is_available(entry: &TransmogSetInfo) -> bool {
@@ -596,8 +557,7 @@ pub(super) fn has_any_valid(state: &mut LuaState) -> LuaResult<u32> {
         .entries
         .iter()
         .any(|entry| entry.valid_for_character);
-    state.push(Val::Bool(valid));
-    Ok(1)
+    lua_values!(state, Val::Bool(valid))
 }
 
 pub(super) fn has_available(state: &mut LuaState) -> LuaResult<u32> {
@@ -610,8 +570,7 @@ pub(super) fn has_available(state: &mut LuaState) -> LuaResult<u32> {
         .entries
         .iter()
         .any(is_available);
-    state.push(Val::Bool(available));
-    Ok(1)
+    lua_values!(state, Val::Bool(available))
 }
 
 fn build_set_info(state: &mut LuaState, entry: &TransmogSetInfo) -> Val {
@@ -711,8 +670,7 @@ pub(super) fn has_usable_sets(state: &mut LuaState) -> LuaResult<u32> {
         .entries
         .iter()
         .any(is_usable_set);
-    state.push(Val::Bool(usable));
-    Ok(1)
+    lua_values!(state, Val::Bool(usable))
 }
 
 pub(super) fn filtered_base_set_counts(state: &mut LuaState) -> LuaResult<u32> {
@@ -726,9 +684,7 @@ pub(super) fn filtered_base_set_counts(state: &mut LuaState) -> LuaResult<u32> {
                 (collected + usize::from(entry.collected), total + 1)
             })
     };
-    state.push(Val::Num(collected as f64));
-    state.push(Val::Num(total as f64));
-    Ok(2)
+    lua_values!(state, Val::Num(collected as f64), Val::Num(total as f64))
 }
 
 pub(super) fn is_set_visible(state: &mut LuaState) -> LuaResult<u32> {
@@ -746,8 +702,7 @@ pub(super) fn is_set_visible(state: &mut LuaState) -> LuaResult<u32> {
                     && catalog.visible_base_sets().any(|row| row.set_id == base)
             })
     };
-    state.push(Val::Bool(visible));
-    Ok(1)
+    lua_values!(state, Val::Bool(visible))
 }
 
 pub(super) fn full_base_set_counts(state: &mut LuaState) -> LuaResult<u32> {
@@ -771,9 +726,7 @@ fn base_set_counts(state: &mut LuaState, valid_only: bool) -> LuaResult<u32> {
                 (collected + usize::from(entry.collected), total + 1)
             })
     };
-    state.push(Val::Num(collected as f64));
-    state.push(Val::Num(total as f64));
-    Ok(2)
+    lua_values!(state, Val::Num(collected as f64), Val::Num(total as f64))
 }
 fn player_class_index(sim: &crate::SimState) -> i32 {
     const CLASSES: [&str; 13] = [
@@ -814,19 +767,13 @@ pub(super) fn get_all_set_appearances(state: &mut LuaState) -> LuaResult<u32> {
         unreachable!()
     };
     for (index, item) in items.iter().enumerate() {
-        let row = create_table(state);
-        table_set(state, row, "itemID", Val::Num(item.item_id as f64));
-        table_set(
-            state,
-            row,
-            "itemModifiedAppearanceID",
-            Val::Num(item.item_modified_appearance_id as f64),
-        );
-        table_set(state, row, "invSlot", Val::Num(item.inventory_slot as f64));
-        let inventory_type = create_string(state, &item.inventory_type);
-        table_set(state, row, "invType", inventory_type);
+        let row = lua_obj!(state, {
+            "itemID" => Val::Num(item.item_id as f64),
+            "itemModifiedAppearanceID" => Val::Num(item.item_modified_appearance_id as f64),
+            "invSlot" => Val::Num(item.inventory_slot as f64),
+            "invType" => create_string(state, &item.inventory_type),
+        });
         table_set_num(state, table, (index + 1) as f64, row);
     }
-    state.push(Val::Table(table));
-    Ok(1)
+    lua_values!(state, Val::Table(table))
 }

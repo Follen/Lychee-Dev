@@ -35,8 +35,7 @@ fn get_warning_seen(state: &mut LuaState) -> LuaResult<u32> {
         .iter()
         .find(|entry| entry.warning == warning)
         .is_some_and(|entry| entry.seen);
-    state.push(Val::Bool(seen));
-    Ok(1)
+    lua_values!(state, Val::Bool(seen))
 }
 
 fn get_warnings(state: &mut LuaState) -> LuaResult<u32> {
@@ -85,22 +84,17 @@ fn get_warning_string(state: &mut LuaState) -> LuaResult<u32> {
         .iter()
         .find(|entry| entry.warning == warning)
         .map(|entry| entry.text.clone());
-    let value = match text {
-        Some(text) => create_string(state, &text),
-        None => Val::Nil,
-    };
-    state.push(value);
-    Ok(1)
-}
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
+    lua_values!(
         state,
-        "C_ConfigurationWarnings",
-        &[
-            ("GetConfigurationWarnings", get_warnings),
-            ("GetConfigurationWarningString", get_warning_string),
-            ("GetConfigurationWarningSeen", get_warning_seen),
-            ("SetConfigurationWarningSeen", set_warning_seen),
-        ],
+        match text {
+            Some(text) => create_string(state, &text),
+            None => Val::Nil,
+        }
     )
+}
+c_ns_fns! { install, "C_ConfigurationWarnings";
+    "GetConfigurationWarnings" => get_warnings,
+    "GetConfigurationWarningString" => get_warning_string,
+    "GetConfigurationWarningSeen" => get_warning_seen,
+    "SetConfigurationWarningSeen" => set_warning_seen,
 }

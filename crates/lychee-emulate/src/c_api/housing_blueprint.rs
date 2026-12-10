@@ -22,18 +22,7 @@ fn is_inside_owned_house_or_plot(state: &mut LuaState) -> LuaResult<u32> {
         let sim = sim(state)?;
         sim.gameplay.housing.inside_owned_house || sim.gameplay.housing.inside_owned_plot
     };
-    state.push(Val::Bool(is_inside));
-    Ok(1)
-}
-
-fn can_import_type_from_current_location(state: &mut LuaState) -> LuaResult<u32> {
-    is_inside_owned_house_or_plot(state)
-}
-
-fn delete_blueprint(state: &mut LuaState) -> LuaResult<u32> {
-    let blueprint_id = Option::<String>::from_stack(state, 1)?;
-    sim_mut(state)?.gameplay.housing.last_deleted_blueprint_id = blueprint_id;
-    Ok(0)
+    lua_values!(state, Val::Bool(is_inside))
 }
 
 fn export_blueprint(state: &mut LuaState) -> LuaResult<u32> {
@@ -87,41 +76,10 @@ fn import_blueprint(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-fn is_share_code_valid(state: &mut LuaState) -> LuaResult<u32> {
-    let valid =
-        Option::<String>::from_stack(state, 1)?.is_some_and(|code| is_valid_share_code(&code));
-    state.push(Val::Bool(valid));
-    Ok(1)
-}
-
 fn rename_blueprint(state: &mut LuaState) -> LuaResult<u32> {
     let blueprint_id = string_arg_or_empty(state, 1)?;
     let name = string_arg_or_empty(state, 2)?;
     sim_mut(state)?.gameplay.housing.last_renamed_blueprint = Some((blueprint_id, name));
-    Ok(0)
-}
-
-fn request_blueprint_collection(state: &mut LuaState) -> LuaResult<u32> {
-    sim_mut(state)?
-        .gameplay
-        .housing
-        .requested_blueprint_collection = true;
-    Ok(0)
-}
-
-fn request_blueprint_contents(state: &mut LuaState) -> LuaResult<u32> {
-    sim_mut(state)?
-        .gameplay
-        .housing
-        .last_requested_blueprint_contents_id = Option::<String>::from_stack(state, 1)?;
-    Ok(0)
-}
-
-fn request_blueprint_contents_for_context(state: &mut LuaState) -> LuaResult<u32> {
-    sim_mut(state)?
-        .gameplay
-        .housing
-        .requested_blueprint_context_contents = true;
     Ok(0)
 }
 
@@ -135,24 +93,6 @@ fn start_import_room_blueprint(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
-fn get_export_availability(state: &mut LuaState) -> LuaResult<u32> {
-    let availability = { sim(state)?.gameplay.housing.blueprint_export_availability };
-    state.push(Val::Num(f64::from(availability)));
-    Ok(1)
-}
-
-fn get_feature_availability(state: &mut LuaState) -> LuaResult<u32> {
-    let availability = { sim(state)?.gameplay.housing.blueprint_feature_availability };
-    state.push(Val::Num(f64::from(availability)));
-    Ok(1)
-}
-
-fn get_import_availability(state: &mut LuaState) -> LuaResult<u32> {
-    let availability = { sim(state)?.gameplay.housing.blueprint_import_availability };
-    state.push(Val::Num(f64::from(availability)));
-    Ok(1)
-}
-
 fn can_export_room(state: &mut LuaState) -> LuaResult<u32> {
     let can_export = room_arg(state).is_some_and(|room| {
         sim(state).is_ok_and(|sim| {
@@ -161,8 +101,7 @@ fn can_export_room(state: &mut LuaState) -> LuaResult<u32> {
                 && sim.gameplay.housing.base_room != Some(room)
         })
     });
-    state.push(Val::Bool(can_export));
-    Ok(1)
+    lua_values!(state, Val::Bool(can_export))
 }
 
 fn can_export_type_from_current_location(state: &mut LuaState) -> LuaResult<u32> {
@@ -180,8 +119,7 @@ fn can_export_type_from_current_location(state: &mut LuaState) -> LuaResult<u32>
             _ => false,
         }
     };
-    state.push(Val::Bool(location_valid));
-    Ok(1)
+    lua_values!(state, Val::Bool(location_valid))
 }
 
 fn update_blueprint_string_from_input(state: &mut LuaState) -> LuaResult<u32> {
@@ -244,42 +182,34 @@ fn blueprint_type_for_code(code: &str) -> Option<i32> {
         None
     }
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_HousingBlueprint",
-        &[
-            (
-                "CanImportTypeFromCurrentLocation",
-                can_import_type_from_current_location,
-            ),
-            (
-                "CanExportTypeFromCurrentLocation",
-                can_export_type_from_current_location,
-            ),
-            ("CanExportRoom", can_export_room),
-            ("DeleteBlueprint", delete_blueprint),
-            ("ExportBlueprint", export_blueprint),
-            ("ExportRoomBlueprint", export_room_blueprint),
-            ("GetBlueprintHyperlink", get_blueprint_hyperlink),
-            ("GetBlueprintTypeForCode", get_blueprint_type_for_code),
-            ("GetExportAvailability", get_export_availability),
-            ("GetFeatureAvailability", get_feature_availability),
-            ("GetImportAvailability", get_import_availability),
-            ("ImportBlueprint", import_blueprint),
-            ("IsShareCodeValid", is_share_code_valid),
-            ("RenameBlueprint", rename_blueprint),
-            ("RequestBlueprintCollection", request_blueprint_collection),
-            ("RequestBlueprintContents", request_blueprint_contents),
-            (
-                "RequestBlueprintContentsForContext",
-                request_blueprint_contents_for_context,
-            ),
-            ("StartImportRoomBlueprint", start_import_room_blueprint),
-            (
-                "UpdateBlueprintStringFromInput",
-                update_blueprint_string_from_input,
-            ),
-        ],
-    )
+c_ns_fns! { install, "C_HousingBlueprint";
+    "CanImportTypeFromCurrentLocation" => |state| is_inside_owned_house_or_plot(state),
+    "CanExportTypeFromCurrentLocation" => can_export_type_from_current_location,
+    "CanExportRoom" => can_export_room,
+    "DeleteBlueprint" => lua_action!(|state, blueprint_id: Option<String>| {
+        sim_mut(state)?.gameplay.housing.last_deleted_blueprint_id = blueprint_id
+    }),
+    "ExportBlueprint" => export_blueprint,
+    "ExportRoomBlueprint" => export_room_blueprint,
+    "GetBlueprintHyperlink" => get_blueprint_hyperlink,
+    "GetBlueprintTypeForCode" => get_blueprint_type_for_code,
+    "GetExportAvailability" => sim_get!(|h| f64::from(h.gameplay.housing.blueprint_export_availability)),
+    "GetFeatureAvailability" => sim_get!(|h| f64::from(h.gameplay.housing.blueprint_feature_availability)),
+    "GetImportAvailability" => sim_get!(|h| f64::from(h.gameplay.housing.blueprint_import_availability)),
+    "ImportBlueprint" => import_blueprint,
+    "IsShareCodeValid" => lua_get!(|state| {
+        Option::<String>::from_stack(state, 1)?
+            .is_some_and(|code| is_valid_share_code(&code))
+    }),
+    "RenameBlueprint" => rename_blueprint,
+    "RequestBlueprintCollection" => sim_set!(|h| h.gameplay.housing.requested_blueprint_collection = true),
+    "RequestBlueprintContents" => lua_action!(|state| sim_mut(state)?
+    .gameplay
+    .housing
+    .last_requested_blueprint_contents_id = Option::<String>::from_stack(state, 1)?),
+    "RequestBlueprintContentsForContext" => sim_set!(|h| {
+        h.gameplay.housing.requested_blueprint_context_contents = true
+    }),
+    "StartImportRoomBlueprint" => start_import_room_blueprint,
+    "UpdateBlueprintStringFromInput" => update_blueprint_string_from_input,
 }

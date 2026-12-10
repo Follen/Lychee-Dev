@@ -56,22 +56,6 @@ fn find_index(host: &SimState, index: usize) -> Option<SkillLine> {
         .and_then(|i| visible_rows(host).into_iter().nth(i))
 }
 
-fn count(state: &mut LuaState) -> LuaResult<u32> {
-    let n = visible_rows(&*borrow_state(state)?).len();
-    state.push(Val::Num(n as f64));
-    Ok(1)
-}
-
-fn selected(state: &mut LuaState) -> LuaResult<u32> {
-    let host = borrow_state(state)?;
-    let index = visible_rows(&host)
-        .iter()
-        .position(|row| Some(row.id) == host.gameplay.skills.selected_id);
-    drop(host);
-    state.push(Val::Num(index.map_or(0, |i| i + 1) as f64));
-    Ok(1)
-}
-
 fn select(state: &mut LuaState) -> LuaResult<u32> {
     let index = u32::from_stack(state, 1)? as usize;
     let mut host = borrow_state_mut(state)?;
@@ -97,10 +81,7 @@ fn by_id(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn push_row(state: &mut LuaState, row: Option<SkillLine>) -> LuaResult<u32> {
-    let Some(row) = row else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let row = some_or_return!(row, lua_values!(state, Val::Nil));
     let table = create_table(state);
     for (key, value) in [
         ("name", row.name.as_str()),
@@ -117,8 +98,7 @@ fn push_row(state: &mut LuaState, row: Option<SkillLine>) -> LuaResult<u32> {
         table_set_static(state, table, key, Val::Bool(value));
     }
     set_numbers(state, table, &row);
-    state.push(table);
-    Ok(1)
+    lua_values!(state, table)
 }
 
 fn set_numbers(state: &mut LuaState, table: Val, row: &SkillLine) {
@@ -139,29 +119,18 @@ fn set_numbers(state: &mut LuaState, table: Val, row: &SkillLine) {
     }
 }
 
-fn collapse(state: &mut LuaState) -> LuaResult<u32> {
-    set_collapsed(state, true)
-}
-
-fn expand(state: &mut LuaState) -> LuaResult<u32> {
-    set_collapsed(state, false)
-}
-
 fn set_collapsed(state: &mut LuaState, collapsed: bool) -> LuaResult<u32> {
     let index = u32::from_stack(state, 1)? as usize;
     let mut host = borrow_state_mut(state)?;
-    let Some(row) = find_index(&host, index).filter(|row| row.header) else {
-        return Ok(0);
-    };
-    let Some(header) = host
-        .gameplay
-        .skills
-        .lines
-        .iter_mut()
-        .find(|entry| entry.id == row.id)
-    else {
-        return Ok(0);
-    };
+    let row = some_or_return!(find_index(&host, index).filter(|row| row.header), Ok(0));
+    let header = some_or_return!(
+        host.gameplay
+            .skills
+            .lines
+            .iter_mut()
+            .find(|entry| entry.id == row.id),
+        Ok(0)
+    );
     header.collapsed = collapsed;
     drop(host);
     dispatch_event_now(state, "SKILL_LINES_CHANGED", &[])?;
@@ -186,18 +155,19 @@ fn abandon(state: &mut LuaState) -> LuaResult<u32> {
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     legacy::install(state)?;
-    super::register_namespace(
-        state,
-        "C_SkillInfo",
-        &[
-            ("AbandonSkill", abandon),
-            ("CollapseSkillHeader", collapse),
-            ("ExpandSkillHeader", expand),
-            ("GetNumSkillLines", count),
-            ("GetSelectedSkill", selected),
-            ("GetSkillLineInfo", by_index),
-            ("GetSkillLineInfoByID", by_id),
-            ("SetSelectedSkill", select),
-        ],
-    )
+    c_ns!(state, "C_SkillInfo", {
+        "AbandonSkill" => abandon,
+        "CollapseSkillHeader" => |state| set_collapsed(state, true),
+        "ExpandSkillHeader" => |state| set_collapsed(state, false),
+        "GetNumSkillLines" => sim_get!(|h| visible_rows(&h).len() as f64),
+        "GetSelectedSkill" => sim_get!(|host| {
+            let index = visible_rows(&host)
+            .iter()
+            .position(|row| Some(row.id) == host.gameplay.skills.selected_id);
+            index.map_or(0, |i| i + 1) as f64
+        }),
+        "GetSkillLineInfo" => by_index,
+        "GetSkillLineInfoByID" => by_id,
+        "SetSelectedSkill" => select,
+    })
 }

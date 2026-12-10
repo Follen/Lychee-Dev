@@ -95,3 +95,50 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         can.into_stack(s)
     })
 }
+
+// Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (real/xp_honor_rest and guild_probes, GPL-3.0-only).
+pub(super) fn install_account(lua: &mut Lua) -> LuaResult<()> {
+    lua.register_function(
+        "GetClassicExpansionLevel",
+        sim_global_get!(|host| host.profile.source_family.expansion_level()),
+    )?;
+    lua.register_function("ClassicExpansionAtLeast", |s| {
+        let required = u32::from_stack(s, 1)?;
+        let current = sim(s)?.profile.source_family.expansion_level();
+        (current >= required).into_stack(s)
+    })?;
+    lua.register_function("ClassicExpansionAtMost", |s| {
+        let limit = u32::from_stack(s, 1)?;
+        let current = sim(s)?.profile.source_family.expansion_level();
+        (current <= limit).into_stack(s)
+    })?;
+    globals_table! { lua;
+        IsTrialAccount => sim_global_get!(|host| host.gameplay.account.account_type == 5),
+        IsVeteranTrialAccount => sim_global_get!(|host| host.gameplay.account.account_type == 4),
+        IsRestrictedAccount => sim_global_get!(|host| host.gameplay.account.restricted),
+    }?;
+    lua.register_function("GetRestrictedAccountData", |s| {
+        let state = sim(s)?;
+        let account = &state.gameplay.account;
+        let limits = (account.restricted_level, account.restricted_money as f64, 0);
+        drop(state);
+        limits.into_stack(s)
+    })?;
+    lua.register_function(
+        "CanPortGraveyard",
+        sim_global_get!(|host| host.gameplay.can_port_graveyard),
+    )?;
+    for name in ["IsInGuild", "CanGuildInvite"] {
+        lua.register_function(
+            name,
+            sim_global_get!(|host| host.gameplay.guild.name.is_some()),
+        )?;
+    }
+    globals_table! { lua;
+        GetGuildRosterShowOffline => sim_global_get!(|host| host.gameplay.guild.show_offline),
+        SetGuildRosterShowOffline => sim_global_set!(gameplay.guild.show_offline, bool),
+        GetAutoDeclineGuildInvites => sim_global_get!(|host| host.gameplay.guild.auto_decline),
+        SetAutoDeclineGuildInvites => sim_global_set!(gameplay.guild.auto_decline, bool),
+        CanReplaceGuildMaster => sim_global_get!(|host| host.gameplay.guild.can_replace_master),
+    }
+}

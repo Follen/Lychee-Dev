@@ -6,13 +6,11 @@
 //! strings, `Option<T>`, and tuple arities up to 8.
 
 use crate::api::{LuaApi, LuaApiMut};
-use crate::error::{LuaError, LuaResult, RuntimeError};
+use crate::error::{LuaError, LuaResult};
 use crate::handles::{AnyUserData, Function, Table, Thread};
 use crate::vm::value::Val;
 
-// ---------------------------------------------------------------------------
 // Single-value traits
-// ---------------------------------------------------------------------------
 
 /// Converts a Rust value into a Lua `Val`.
 ///
@@ -31,9 +29,7 @@ pub trait FromLua: Sized {
     fn from_lua<L: LuaApi>(val: Val, lua: &L) -> LuaResult<Self>;
 }
 
-// ---------------------------------------------------------------------------
 // Multi-value traits
-// ---------------------------------------------------------------------------
 
 /// Converts a Rust value into multiple Lua values.
 pub trait IntoLuaMulti {
@@ -47,9 +43,7 @@ pub trait FromLuaMulti: Sized {
     fn from_lua_multi<L: LuaApi>(values: &[Val], lua: &L) -> LuaResult<Self>;
 }
 
-// ---------------------------------------------------------------------------
 // Val passthrough
-// ---------------------------------------------------------------------------
 
 impl IntoLua for Val {
     fn into_lua<L: LuaApiMut>(self, _lua: &mut L) -> LuaResult<Val> {
@@ -63,9 +57,7 @@ impl FromLua for Val {
     }
 }
 
-// ---------------------------------------------------------------------------
 // () <-> Nil
-// ---------------------------------------------------------------------------
 
 impl IntoLua for () {
     fn into_lua<L: LuaApiMut>(self, _lua: &mut L) -> LuaResult<Val> {
@@ -79,9 +71,7 @@ impl FromLua for () {
     }
 }
 
-// ---------------------------------------------------------------------------
 // bool <-> Bool
-// ---------------------------------------------------------------------------
 
 impl IntoLua for bool {
     fn into_lua<L: LuaApiMut>(self, _lua: &mut L) -> LuaResult<Val> {
@@ -99,9 +89,7 @@ impl FromLua for bool {
     }
 }
 
-// ---------------------------------------------------------------------------
 // f64 / f32 <-> Num
-// ---------------------------------------------------------------------------
 
 impl IntoLua for f64 {
     fn into_lua<L: LuaApiMut>(self, _lua: &mut L) -> LuaResult<Val> {
@@ -133,9 +121,7 @@ impl FromLua for f32 {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Integer types <-> Num (with range checks on FromLua)
-// ---------------------------------------------------------------------------
 
 macro_rules! impl_integer_into_lua {
     ($($ty:ty),*) => {
@@ -189,9 +175,7 @@ macro_rules! impl_integer_from_lua {
 
 impl_integer_from_lua!(i8, i16, i32, i64, u8, u16, u32, u64, isize, usize);
 
-// ---------------------------------------------------------------------------
 // String <-> Str
-// ---------------------------------------------------------------------------
 
 impl IntoLua for String {
     fn into_lua<L: LuaApiMut>(self, lua: &mut L) -> LuaResult<Val> {
@@ -248,9 +232,7 @@ impl FromLua for Vec<u8> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Option<T> <-> nil / value
-// ---------------------------------------------------------------------------
 
 impl<T: IntoLua> IntoLua for Option<T> {
     fn into_lua<L: LuaApiMut>(self, lua: &mut L) -> LuaResult<Val> {
@@ -270,9 +252,7 @@ impl<T: FromLua> FromLua for Option<T> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Handle types <-> Val
-// ---------------------------------------------------------------------------
 
 impl IntoLua for Table {
     fn into_lua<L: LuaApiMut>(self, _lua: &mut L) -> LuaResult<Val> {
@@ -334,9 +314,7 @@ impl FromLua for AnyUserData {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Vec<Val> passthrough for Multi traits
-// ---------------------------------------------------------------------------
 
 impl IntoLuaMulti for Vec<Val> {
     fn into_lua_multi<L: LuaApiMut>(self, _lua: &mut L) -> LuaResult<Vec<Val>> {
@@ -350,9 +328,7 @@ impl FromLuaMulti for Vec<Val> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // () -> empty multi
-// ---------------------------------------------------------------------------
 
 impl IntoLuaMulti for () {
     fn into_lua_multi<L: LuaApiMut>(self, _lua: &mut L) -> LuaResult<Vec<Val>> {
@@ -366,9 +342,7 @@ impl FromLuaMulti for () {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Tuple impls for IntoLuaMulti / FromLuaMulti (arity 1..=8)
-// ---------------------------------------------------------------------------
 
 macro_rules! impl_tuple_multi {
     ($($idx:tt : $T:ident),+) => {
@@ -404,21 +378,11 @@ impl_tuple_multi!(0: A, 1: B, 2: C, 3: D, 4: E, 5: F);
 impl_tuple_multi!(0: A, 1: B, 2: C, 3: D, 4: E, 5: F, 6: G);
 impl_tuple_multi!(0: A, 1: B, 2: C, 3: D, 4: E, 5: F, 6: G, 7: H);
 
-// ---------------------------------------------------------------------------
 // Helpers
-// ---------------------------------------------------------------------------
 
 fn conversion_error(expected: &str, got: &str) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: format!("{expected} expected, got {got}"),
-        level: 0,
-        traceback: vec![],
-    })
+    crate::runtime_error(format!("{expected} expected, got {got}"))
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -428,8 +392,6 @@ mod tests {
     fn make_lua() -> Lua {
         Lua::new_empty()
     }
-
-    // --- Val passthrough ---
 
     #[test]
     fn val_round_trip() {
@@ -444,8 +406,6 @@ mod tests {
         assert_eq!(back.ok(), Some(Val::Num(7.5)));
     }
 
-    // --- () <-> Nil ---
-
     #[test]
     fn unit_to_nil() {
         let mut lua = make_lua();
@@ -459,8 +419,6 @@ mod tests {
         let v = <()>::from_lua(Val::Num(42.0), &lua);
         assert!(v.is_ok());
     }
-
-    // --- bool ---
 
     #[test]
     fn bool_round_trip() {
@@ -486,8 +444,6 @@ mod tests {
         assert_eq!(v.ok(), Some(true));
     }
 
-    // --- f64 / f32 ---
-
     #[test]
     fn f64_round_trip() {
         let mut lua = make_lua();
@@ -505,8 +461,6 @@ mod tests {
         let v = f64::from_lua(Val::Str(r), &lua);
         assert!(v.is_err());
     }
-
-    // --- Integer types ---
 
     #[test]
     fn i32_round_trip() {
@@ -539,8 +493,6 @@ mod tests {
         assert!(v.is_err());
     }
 
-    // --- String ---
-
     #[test]
     fn string_round_trip() {
         let mut lua = make_lua();
@@ -572,8 +524,6 @@ mod tests {
         assert_eq!(back.ok(), Some(b"binary\x00data".to_vec()));
     }
 
-    // --- Option ---
-
     #[test]
     fn option_some() {
         let mut lua = make_lua();
@@ -593,8 +543,6 @@ mod tests {
         let back = Option::<f64>::from_lua(Val::Nil, &lua);
         assert_eq!(back.ok(), Some(None));
     }
-
-    // --- AnyUserData ---
 
     #[test]
     fn anyuserdata_into_from_lua() {
@@ -618,8 +566,6 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // --- Handle types ---
-
     #[test]
     fn table_handle_conversion() {
         let mut lua = make_lua();
@@ -631,8 +577,6 @@ mod tests {
         assert!(back.is_ok());
         assert_eq!(back.ok().map(Table::gc_ref), Some(t.gc_ref()));
     }
-
-    // --- Multi ---
 
     #[test]
     fn vec_val_multi_round_trip() {

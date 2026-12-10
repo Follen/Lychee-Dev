@@ -1,6 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_trade_info.rs, GPL-3.0-only).
 use crate::{
-    bridge::{FromStack, IntoStack, stack_val},
+    bridge::{FromStack, stack_val},
     lua_api::{
         frame::event,
         globals::cursor::{self, Cursor},
@@ -15,9 +15,7 @@ pub struct TradeOffer {
     pub deposited: u64,
 }
 fn set_money(s: &mut LuaState) -> LuaResult<u32> {
-    let Some(money) = stack_u64(s, 1) else {
-        return Ok(0);
-    };
+    let money = some_or_return!(stack_u64(s, 1), Ok(0));
     let mut host = sim_mut(s)?;
     if let Some(trade) = &mut host.gameplay.trade_offer {
         trade.money = money;
@@ -33,9 +31,7 @@ fn add_money(s: &mut LuaState) -> LuaResult<u32> {
         let Some(Cursor::Money(amount)) = host.gameplay.cursor else {
             return Ok(0);
         };
-        let Some(trade) = &mut host.gameplay.trade_offer else {
-            return Ok(0);
-        };
+        let trade = some_or_return!(&mut host.gameplay.trade_offer, Ok(0));
         trade.money = trade.money.saturating_add(amount);
         trade.deposited = trade.deposited.saturating_add(amount);
     }
@@ -50,9 +46,7 @@ fn pickup(s: &mut LuaState) -> LuaResult<u32> {
     let amount = read_money_amount(s, "PickupTradeMoney")?;
     {
         let mut h = sim_mut(s)?;
-        let Some(offer) = h.gameplay.trade_offer.as_mut() else {
-            return Ok(0);
-        };
+        let offer = some_or_return!(h.gameplay.trade_offer.as_mut(), Ok(0));
         if amount > offer.money {
             return Ok(0);
         }
@@ -91,23 +85,15 @@ fn read_money_amount(state: &LuaState, api: &str) -> LuaResult<u64> {
     Ok(amount.trunc() as u64)
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_TradeInfo",
-        &[("SetTradeMoney", set_money), ("AddTradeMoney", add_money)],
-    )?;
+    c_ns!(state, "C_TradeInfo", {
+        "SetTradeMoney" => set_money,
+        "AddTradeMoney" => add_money,
+    })?;
     if sim(state)?.profile.source_family.is_mainline_family() {
-        super::register_namespace(
-            state,
-            "C_TradeInfo",
-            &[
-                ("PickupTradeMoney", pickup),
-                ("ShouldShowTradeOfferWarning", |s| {
-                    let v = sim(s)?.gameplay.show_trade_warning;
-                    v.into_stack(s)
-                }),
-            ],
-        )?;
+        c_ns!(state, "C_TradeInfo", {
+            "PickupTradeMoney" => pickup,
+            "ShouldShowTradeOfferWarning" => sim_get!(|h| h.gameplay.show_trade_warning),
+        })?;
     }
     Ok(())
 }

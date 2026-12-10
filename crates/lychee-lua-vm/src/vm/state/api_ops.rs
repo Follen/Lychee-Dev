@@ -389,27 +389,15 @@ fn lookup_table_tm(
 }
 
 fn invalid_table_reference() -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: "invalid table reference".into(),
-        level: 0,
-        traceback: vec![],
-    })
+    crate::runtime_error("invalid table reference")
 }
 
 fn loop_error(operation: &str) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: format!("loop in {operation}"),
-        level: 0,
-        traceback: vec![],
-    })
+    crate::runtime_error(format!("loop in {operation}"))
 }
 
 fn index_error(value: Val) -> LuaError {
-    LuaError::Runtime(RuntimeError {
-        message: format!("attempt to index a {} value", value.type_name()),
-        level: 0,
-        traceback: vec![],
-    })
+    crate::runtime_error(format!("attempt to index a {} value", value.type_name()))
 }
 
 fn concat_error(lhs: Val, rhs: Val, state: &LuaState) -> LuaError {
@@ -418,9 +406,5 @@ fn concat_error(lhs: Val, rhs: Val, state: &LuaState) -> LuaError {
     } else {
         lhs.type_name()
     };
-    LuaError::Runtime(RuntimeError {
-        message: format!("attempt to concatenate a {type_name} value"),
-        level: 0,
-        traceback: vec![],
-    })
+    crate::runtime_error(format!("attempt to concatenate a {type_name} value"))
 }

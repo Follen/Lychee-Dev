@@ -80,9 +80,7 @@ impl CancelHandle {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Lua struct: high-level embedding API
-// ---------------------------------------------------------------------------
 
 /// A Lua interpreter instance.
 ///
@@ -187,9 +185,7 @@ impl Lua {
         Ok(lua)
     }
 
-    // -----------------------------------------------------------------------
     // Execution
-    // -----------------------------------------------------------------------
 
     /// Compiles and executes a Lua source string.
     ///
@@ -211,20 +207,13 @@ impl Lua {
     ///
     /// The chunk name is set to `@<path>` following PUC-Rio convention.
     pub fn exec_file(&mut self, path: &str) -> LuaResult<()> {
-        let source = std::fs::read(path).map_err(|e| {
-            LuaError::Runtime(RuntimeError {
-                message: format!("cannot open {path}: {e}"),
-                level: 0,
-                traceback: vec![],
-            })
-        })?;
+        let source = std::fs::read(path)
+            .map_err(|e| crate::runtime_error(format!("cannot open {path}: {e}")))?;
         let name = format!("@{path}");
         self.exec_bytes(&source, &name)
     }
 
-    // -----------------------------------------------------------------------
     // Calling loaded functions
-    // -----------------------------------------------------------------------
 
     /// Calls a loaded `Function` handle with arguments and returns results.
     ///
@@ -232,126 +221,57 @@ impl Lua {
     /// collect results. Used by the REPL to execute loaded chunks and
     /// print results, and by `-l` to call `require`.
     pub fn call_function(&mut self, func: &Function, args: &[Val]) -> LuaResult<Vec<Val>> {
-        // Push the function at the current top.
-        let func_idx = self.state.top;
-        self.state.ensure_stack(func_idx + 1 + args.len());
-        self.state.stack_set(func_idx, Val::Function(func.0));
-        self.state.top = func_idx + 1;
-
-        // Push arguments.
-        for arg in args {
-            let top = self.state.top;
-            self.state.stack_set(top, *arg);
-            self.state.top = top + 1;
-        }
-
-        // Save the base index so we know where results land.
-        let save_base = self.state.base;
-        let save_ci = self.state.ci;
-        self.state.base = func_idx + 1;
-
-        // Call with LUA_MULTRET to get all results.
-        let result = match self.state.precall(func_idx, LUA_MULTRET) {
-            Ok(CallResult::Lua) => execute(&mut self.state),
-            Ok(CallResult::Rust) => Ok(()),
-            Err(err) => Err(err),
-        };
-
-        if let Err(err) = result {
-            self.state.close_upvalues(func_idx);
-            self.state.top = func_idx;
-            self.state.base = save_base;
-            self.state.ci = save_ci;
-            if self.state.ci < vm::state::MAXCALLS {
-                self.state.ci_overflow = false;
-            }
-            return Err(err);
-        }
-
-        // Collect results: they're at func_idx..self.state.top.
-        let results: Vec<Val> = (func_idx..self.state.top)
-            .map(|i| self.state.stack_get(i))
-            .collect();
-
-        // Restore state.
-        self.state.top = func_idx;
-        self.state.base = save_base;
-
-        Ok(results)
+        self.call_handle(func, args, false)
     }
 
-    /// Calls a loaded `Function` handle, appending a stack traceback on error.
-    ///
-    /// Identical to `call_function` but on runtime error, generates a
-    /// `debug.traceback`-style stack trace and appends it to the error
-    /// message. Used by the CLI to match PUC-Rio's `docall` pattern
-    /// where a C traceback function is the `lua_pcall` error handler.
-    ///
-    /// Because rilua uses `Result`-based errors (no `longjmp`), the call
-    /// stack is still intact after an error, so we generate the traceback
-    /// after the fact instead of through an error handler function.
+    /// Calls a function and attaches a Lua traceback before unwinding an error.
     pub fn call_function_traced(&mut self, func: &Function, args: &[Val]) -> LuaResult<Vec<Val>> {
-        // Push the function at the current top.
-        let func_idx = self.state.top;
-        self.state.ensure_stack(func_idx + 1 + args.len());
-        self.state.stack_set(func_idx, Val::Function(func.0));
-        self.state.top = func_idx + 1;
-
-        // Push arguments.
-        for arg in args {
-            let top = self.state.top;
-            self.state.stack_set(top, *arg);
-            self.state.top = top + 1;
-        }
-
-        // Save the base index so we know where results land.
-        let save_base = self.state.base;
-        let save_ci = self.state.ci;
-        self.state.base = func_idx + 1;
-
-        // Call with LUA_MULTRET to get all results.
-        let result = match self.state.precall(func_idx, LUA_MULTRET) {
-            Ok(CallResult::Lua) => execute(&mut self.state),
-            Ok(CallResult::Rust) => Ok(()),
-            Err(e) => Err(e),
-        };
-
-        match result {
-            Ok(()) => {
-                // Collect results: they're at func_idx..self.state.top.
-                let results: Vec<Val> = (func_idx..self.state.top)
-                    .map(|i| self.state.stack_get(i))
-                    .collect();
-
-                // Restore state.
-                self.state.top = func_idx;
-                self.state.base = save_base;
-
-                Ok(results)
-            }
-            Err(e) => {
-                // Generate traceback while the call stack is still intact.
-                let msg = e.to_string();
-                let traceback = stdlib::debug::generate_traceback(&self.state, &msg, 0);
-
-                // Close captures before discarding the failed call's stack slots.
-                self.state.close_upvalues(func_idx);
-                self.state.top = func_idx;
-                self.state.base = save_base;
-                self.state.ci = save_ci;
-
-                Err(LuaError::Runtime(RuntimeError {
-                    message: traceback,
-                    level: 0,
-                    traceback: vec![],
-                }))
-            }
-        }
+        self.call_handle(func, args, true)
     }
 
-    // -----------------------------------------------------------------------
+    fn call_handle(&mut self, func: &Function, args: &[Val], traced: bool) -> LuaResult<Vec<Val>> {
+        let state = &mut self.state;
+        let func_idx = state.top;
+        let base = state.base;
+        let ci = state.ci;
+        state.ensure_stack(1 + args.len());
+        state.stack[func_idx] = Val::Function(func.0);
+        state.base = func_idx + 1;
+        state.top = state.base + args.len();
+        state.stack[state.base..state.top].copy_from_slice(args);
+
+        let result = state
+            .precall(func_idx, LUA_MULTRET)
+            .and_then(|call| match call {
+                CallResult::Lua => execute(state),
+                CallResult::Rust => Ok(()),
+            });
+        let results = match result {
+            Ok(()) => Ok(state.stack[func_idx..state.top].to_vec()),
+            Err(error) => {
+                let error = if traced {
+                    crate::runtime_error(stdlib::debug::generate_traceback(
+                        state,
+                        &error.to_string(),
+                        0,
+                    ))
+                } else {
+                    error
+                };
+                state.close_upvalues(func_idx);
+                state.ci = ci;
+                if !traced && ci < vm::state::MAXCALLS {
+                    state.ci_overflow = false;
+                }
+                Err(error)
+            }
+        };
+        state.top = func_idx;
+        state.base = base;
+        results
+    }
+
     // File loading
-    // -----------------------------------------------------------------------
 
     /// Reads a file (or stdin if `None`) and compiles it, returning a
     /// function handle.
@@ -361,25 +281,16 @@ impl Lua {
     /// Lua scripts.
     pub fn load_file(&mut self, path: Option<&str>) -> LuaResult<Function> {
         let (source, name) = if let Some(p) = path {
-            let bytes = std::fs::read(p).map_err(|e| {
-                LuaError::Runtime(RuntimeError {
-                    message: format!("cannot open {p}: {e}"),
-                    level: 0,
-                    traceback: vec![],
-                })
-            })?;
+            let bytes = std::fs::read(p)
+                .map_err(|e| crate::runtime_error(format!("cannot open {p}: {e}")))?;
             let name = format!("@{p}");
             (bytes, name)
         } else {
             use std::io::Read;
             let mut bytes = Vec::new();
-            std::io::stdin().read_to_end(&mut bytes).map_err(|e| {
-                LuaError::Runtime(RuntimeError {
-                    message: format!("cannot read stdin: {e}"),
-                    level: 0,
-                    traceback: vec![],
-                })
-            })?;
+            std::io::stdin()
+                .read_to_end(&mut bytes)
+                .map_err(|e| crate::runtime_error(format!("cannot read stdin: {e}")))?;
             (bytes, "=stdin".to_string())
         };
         self.load_bytes(&source, &name)
@@ -396,13 +307,12 @@ impl Lua {
             Some(key),
             crate::table_security::TableAccess::Iterate,
         )?;
-        let t = self.state.gc.tables.get(table.0).ok_or_else(|| {
-            LuaError::Runtime(RuntimeError {
-                message: "table has been collected".into(),
-                level: 0,
-                traceback: vec![],
-            })
-        })?;
+        let t = self
+            .state
+            .gc
+            .tables
+            .get(table.0)
+            .ok_or_else(|| crate::runtime_error("table has been collected"))?;
         t.next(key, &self.state.gc.string_arena)
     }
 
@@ -430,26 +340,11 @@ impl Lua {
         ud.borrow::<T>(&self.state)
     }
 
-    // -----------------------------------------------------------------------
     // Private helpers
-    // -----------------------------------------------------------------------
 
     /// Patches string constants, creates a main closure, and executes it.
     fn run_proto(&mut self, proto: ProtoRef) -> LuaResult<()> {
-        let mut proto = ProtoRef::try_unwrap(proto).unwrap_or_else(|rc| (*rc).clone());
-        prepare_loaded_proto(&mut self.state, &mut proto);
-        let proto = ProtoRef::new(proto);
-
-        let num_upvalues = proto.num_upvalues as usize;
-        let mut lua_cl = LuaClosure::new(proto, self.state.global);
-        // Binary-loaded protos may have upvalues; create fresh nil slots.
-        for _ in 0..num_upvalues {
-            let uv = vm::closure::Upvalue::new_closed(Val::Nil);
-            let uv_ref = self.state.gc.alloc_upvalue(uv);
-            lua_cl.upvalues.push(uv_ref);
-        }
-        let closure_ref = self.state.gc.alloc_closure(Closure::Lua(lua_cl));
-
+        let closure_ref = loaded_function(&mut self.state, proto);
         self.call_function(&Function(closure_ref), &[])?;
 
         Ok(())
@@ -475,9 +370,7 @@ impl Lua {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Backward-compatible free functions
-// ---------------------------------------------------------------------------
 
 /// Executes Lua source bytes as `"=(string)"`.
 ///
@@ -499,9 +392,7 @@ pub fn exec_with_name(source: &[u8], name: &str) -> LuaResult<()> {
     lua.exec_bytes(source, name)
 }
 
-// ---------------------------------------------------------------------------
 // Internal helpers
-// ---------------------------------------------------------------------------
 
 /// Resolves string constant placeholders in a Proto using the GC.
 ///
@@ -543,7 +434,7 @@ pub(crate) fn patch_string_constants(proto: &mut Proto, gc: &mut Gc) {
 }
 
 fn patch_string_constants_inner(proto: &mut Proto, gc: &mut Gc) {
-    for entry in proto.string_pool.drain(..) {
+    for entry in std::mem::take(&mut proto.string_pool) {
         let str_ref = gc.intern_string_vec_hashed(entry.bytes, entry.hash);
         proto.constants[entry.index as usize] = Val::Str(str_ref);
     }
@@ -559,6 +450,21 @@ fn count_string_constants(proto: &Proto) -> usize {
             .iter()
             .map(|child| count_string_constants(child))
             .sum::<usize>()
+}
+
+fn prepared_closure(state: &mut LuaState, mut proto: ProtoRef) -> LuaClosure {
+    prepare_loaded_proto(state, ProtoRef::make_mut(&mut proto));
+    LuaClosure::new(proto, state.global)
+}
+
+fn loaded_function(state: &mut LuaState, proto: ProtoRef) -> vm::gc::arena::GcRef<Closure> {
+    let mut closure = prepared_closure(state, proto);
+    // A binary chunk stores upvalue descriptors, not the captured values.
+    for _ in 0..closure.proto.num_upvalues {
+        let upvalue = vm::closure::Upvalue::new_closed(Val::Nil);
+        closure.upvalues.push(state.gc.alloc_upvalue(upvalue));
+    }
+    state.gc.alloc_closure(Closure::Lua(closure))
 }
 
 pub(crate) fn prepare_loaded_proto(state: &mut LuaState, proto: &mut Proto) {
@@ -638,10 +544,6 @@ fn populate_slot_debug_name(state: &LuaState, proto: &mut Proto, slot_idx: usize
     };
     proto.global_slot_names[slot_idx] = Some(name.data().to_vec());
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1071,8 +973,6 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // -- Userdata API --
-
     #[test]
     fn lua_create_userdata() {
         let mut lua = Lua::new_empty();
@@ -1139,8 +1039,6 @@ mod tests {
         let result = exec_with_name(b"local x = 1 + 2", "=test");
         assert!(result.is_ok());
     }
-
-    // -- Interrupt flag --
 
     #[test]
     fn interrupt_flag_set_and_check() {

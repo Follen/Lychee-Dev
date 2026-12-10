@@ -59,18 +59,10 @@ fn set_super_district_identity_fields(state: &mut LuaState, table: Val, info: &S
 }
 
 fn set_super_district_access_fields(state: &mut LuaState, table: Val, info: &SuperDistrictInfo) {
-    table_set(
-        state,
-        table,
-        "disallowLogin",
-        Val::Bool(info.disallow_login),
-    );
-    table_set(
-        state,
-        table,
-        "noRealmsAvailable",
-        Val::Bool(info.no_realms_available),
-    );
+    lua_fields!(state, table, {
+        "disallowLogin" => Val::Bool(info.disallow_login),
+        "noRealmsAvailable" => Val::Bool(info.no_realms_available),
+    });
 }
 
 fn set_super_district_background_fields(
@@ -91,10 +83,6 @@ fn set_string_field(state: &mut LuaState, table: Val, field: &str, value: &str) 
     let value = create_string(state, value);
     table_set(state, table, field, value);
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_DistrictUtils",
-        &[("GetAvailableSuperDistricts", available_superdistricts)],
-    )
+c_ns_fns! { install, "C_DistrictUtils";
+    "GetAvailableSuperDistricts" => available_superdistricts,
 }

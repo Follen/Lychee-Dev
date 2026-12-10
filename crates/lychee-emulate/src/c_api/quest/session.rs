@@ -92,31 +92,23 @@ const QUERIES: [(&str, lychee_lua_vm::RustFn); 7] = [
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     crate::c_api::register_namespace(state, "C_QuestSession", &QUERIES)?;
-    crate::c_api::register_namespace(
-        state,
-        "C_QuestSession",
-        &[
-            ("GetProposedMaxLevelForSession", proposed_level),
-            ("GetSessionBeginDetails", begin_details),
-            ("RequestSessionStart", request_start),
-            ("RequestSessionStop", request_stop),
-            ("SendSessionBeginResponse", send_begin_response),
-        ],
-    )
-}
-fn proposed_level(state: &mut LuaState) -> LuaResult<u32> {
-    let s = borrow_state(state)?;
-    let level = s
-        .world
-        .units
-        .iter()
-        .filter(|(k, _)| k.as_str() == "player" || k.starts_with("party"))
-        .map(|(_, unit)| unit.level)
-        .min()
-        .unwrap_or_default();
-    drop(s);
-    state.push(Val::Num(f64::from(level)));
-    Ok(1)
+    c_ns!(state, "C_QuestSession", {
+        "GetProposedMaxLevelForSession" => sim_get!(|s| {
+            let level = s
+            .world
+            .units
+            .iter()
+            .filter(|(k, _)| k.as_str() == "player" || k.starts_with("party"))
+            .map(|(_, unit)| unit.level)
+            .min()
+            .unwrap_or_default();
+            f64::from(level)
+        }),
+        "GetSessionBeginDetails" => begin_details,
+        "RequestSessionStart" => request_start,
+        "RequestSessionStop" => request_stop,
+        "SendSessionBeginResponse" => send_begin_response,
+    })
 }
 fn request_start(state: &mut LuaState) -> LuaResult<u32> {
     let mut sim = borrow_state_mut(state)?;
@@ -138,9 +130,7 @@ fn request_stop(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn push_read(state: &mut LuaState, read: fn(&QuestSession) -> Val) -> LuaResult<u32> {
-    let value = read(&borrow_state(state)?.gameplay.quest_session);
-    state.push(value);
-    Ok(1)
+    lua_values!(state, read(&borrow_state(state)?.gameplay.quest_session))
 }
 
 fn begin_details(state: &mut LuaState) -> LuaResult<u32> {
@@ -149,15 +139,16 @@ fn begin_details(state: &mut LuaState) -> LuaResult<u32> {
         .quest_session
         .begin_details
         .clone();
-    let value = match details {
-        Some(details) => TableBuilder::new(state)
-            .set("name", details.name)?
-            .set("guid", details.guid)?
-            .build(),
-        None => Val::Nil,
-    };
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        match details {
+            Some(details) => TableBuilder::new(state)
+                .set("name", details.name)?
+                .set("guid", details.guid)?
+                .build(),
+            None => Val::Nil,
+        },
+    )
 }
 
 fn send_begin_response(state: &mut LuaState) -> LuaResult<u32> {

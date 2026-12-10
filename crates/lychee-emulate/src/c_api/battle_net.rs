@@ -21,97 +21,70 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         ("BNGetInfo", get_info),
         ("BNGetNumFriends", get_num_friends),
         ("BNSendFriendInvite", send_friend_request),
-        ("BNGetNumFriendInvites", get_num_friend_invites),
-        ("BNSetSelectedFriend", set_selected_friend),
+        (
+            "BNGetNumFriendInvites",
+            sim_get!(|h| h.gameplay.battle_net.invites.len() as f64),
+        ),
+        (
+            "BNSetSelectedFriend",
+            sim_set!(|h, index: i32| h.gameplay.battle_net.selected = Some(index)),
+        ),
     ] {
         crate::bridge::table_set_rust_fn_static(state, state.global, name, f)?;
     }
-    super::register_namespace(
-        state,
-        "C_BattleNet",
-        &[
-            (
-                "AreHighResTexturesInstalled",
-                c_bnet_are_high_res_textures_installed,
-            ),
-            (
-                "CanToggleHighResTexturesWithoutClientReload",
-                c_bnet_are_high_res_textures_installed,
-            ),
-            ("InstallHighResTextures", c_bnet_install_high_res_textures),
-            ("GetFriendInviteInfo", c_bnet_get_friend_invite_info),
-            ("InviteFriend", invite_friend),
-            ("GetNumFriends", c_bnet_get_num_friends),
-            ("GetFriendAccountInfo", c_bnet_get_friend_account_info),
-            ("GetAccountInfoByGUID", c_bnet_get_account_info_by_guid),
-            (
-                "GetGameAccountInfoByGUID",
-                c_bnet_get_game_account_info_by_guid,
-            ),
-            ("GetFriendNumAccounts", c_bnet_get_friend_num_accounts),
-            (
-                "GetCustomTitleFriendName",
-                c_bnet_get_custom_title_friend_name,
-            ),
-            (
-                "SetCustomTitleFriendName",
-                c_bnet_set_custom_title_friend_name,
-            ),
-            ("SetFriendTags", c_bnet_set_friend_tags),
-            (
-                "SendVerifiedBattleNetFriendInvite",
-                c_bnet_send_verified_battle_net_friend_invite,
-            ),
-            (
-                "BNCheckTitleFriendInviteToUnit",
-                c_bnet_check_title_friend_invite_to_unit,
-            ),
-            ("SetAppearOffline", c_bnet_set_appear_offline),
-            ("AreRealIDFriendsEnabled", are_real_id_friends_enabled),
-            ("GetFriendLevelFromInviteText", friend_level_from_text),
-            ("SearchFriends", search_friends),
-            (
-                "SendTitleFriendInviteByName",
-                send_title_friend_invite_by_name,
-            ),
-            ("SetBlocked", set_blocked),
-            ("GetFriendNumGameAccounts", c_bnet_get_friend_num_accounts),
-            (
-                "GetFriendGameAccountInfo",
-                c_bnet_get_friend_game_account_info,
-            ),
-            ("GetAccountInfoByID", c_bnet_get_account_info_by_id),
-            ("GetGameAccountInfoByID", c_bnet_get_game_account_info_by_id),
-            ("IsFriendTagSupportedForCurrentGameType", |s| {
-                let tag = u32::from_stack(s, 1)?;
-                let supported = sim(s)?
-                    .gameplay
-                    .battle_net
-                    .supported_friend_tags
-                    .contains(&tag);
-                s.push(Val::Bool(supported));
-                Ok(1)
-            }),
-            ("AreFriendTagsEnabled", are_friend_tags_enabled),
-            (
-                "AreTitleFriendCustomNamesEnabled",
-                are_title_friend_custom_names_enabled,
-            ),
-            ("AreTitleFriendsEnabled", are_title_friends_enabled),
-            ("IsBattleNetFriendsListEnabled", is_friends_list_enabled),
-            ("IsBattleNetFriendsListSupported", is_friends_list_supported),
-            ("SetAFK", |s| {
-                let flag = Option::<bool>::from_stack(s, 1)?.unwrap_or(true);
-                sim_mut(s)?.gameplay.battle_net.account.is_afk = flag;
-                Ok(0)
-            }),
-            ("SetDND", |s| {
-                let flag = Option::<bool>::from_stack(s, 1)?.unwrap_or(true);
-                sim_mut(s)?.gameplay.battle_net.account.is_dnd = flag;
-                Ok(0)
-            }),
-        ],
-    )
+    c_ns!(state, "C_BattleNet", {
+        "AreHighResTexturesInstalled" => c_bnet_are_high_res_textures_installed,
+        "CanToggleHighResTexturesWithoutClientReload" => c_bnet_are_high_res_textures_installed,
+        "InstallHighResTextures" => c_bnet_install_high_res_textures,
+        "GetFriendInviteInfo" => c_bnet_get_friend_invite_info,
+        "InviteFriend" => invite_friend,
+        "GetNumFriends" => sim_get!(|h| h.gameplay.battle_net.friends.len() as f64),
+        "GetFriendAccountInfo" => c_bnet_get_friend_account_info,
+        "GetAccountInfoByGUID" => c_bnet_get_account_info_by_guid,
+        "GetGameAccountInfoByGUID" => c_bnet_get_game_account_info_by_guid,
+        "GetFriendNumAccounts" => c_bnet_get_friend_num_accounts,
+        "GetCustomTitleFriendName" => c_bnet_get_custom_title_friend_name,
+        "SetCustomTitleFriendName" => c_bnet_set_custom_title_friend_name,
+        "SetFriendTags" => c_bnet_set_friend_tags,
+        "SendVerifiedBattleNetFriendInvite" => c_bnet_send_verified_battle_net_friend_invite,
+        "BNCheckTitleFriendInviteToUnit" => c_bnet_check_title_friend_invite_to_unit,
+        "SetAppearOffline" => sim_set!(|h, appear_offline: bool| {
+            h.gameplay.battle_net.account.is_appear_offline = appear_offline
+        }),
+        "AreRealIDFriendsEnabled" => sim_get!(|h| h.gameplay.battle_net.account.is_real_id_enabled),
+        "GetFriendLevelFromInviteText" => friend_level_from_text,
+        "SearchFriends" => search_friends,
+        "SendTitleFriendInviteByName" => send_title_friend_invite_by_name,
+        "SetBlocked" => set_blocked,
+        "GetFriendNumGameAccounts" => c_bnet_get_friend_num_accounts,
+        "GetFriendGameAccountInfo" => c_bnet_get_friend_game_account_info,
+        "GetAccountInfoByID" => c_bnet_get_account_info_by_id,
+        "GetGameAccountInfoByID" => c_bnet_get_game_account_info_by_id,
+        "IsFriendTagSupportedForCurrentGameType" => sim_get!(|h, tag: u32| {
+            h.gameplay.battle_net.supported_friend_tags.contains(&tag)
+        }),
+        "AreFriendTagsEnabled" => sim_get!(|h| h.gameplay.battle_net.features.friend_tags),
+        "AreTitleFriendCustomNamesEnabled" => sim_get!(|h| {
+            h.gameplay.battle_net.features.title_friend_custom_names
+        }),
+        "AreTitleFriendsEnabled" => sim_get!(|h| h.gameplay.battle_net.features.title_friends),
+        "IsBattleNetFriendsListEnabled" => sim_get!(|h| {
+            h.gameplay.battle_net.features.friends_list_enabled
+        }),
+        "IsBattleNetFriendsListSupported" => sim_get!(|h| {
+            h.gameplay.battle_net.features.friends_list_supported
+        }),
+        "SetAFK" => |s| {
+            let flag = Option::<bool>::from_stack(s, 1)?.unwrap_or(true);
+            sim_mut(s)?.gameplay.battle_net.account.is_afk = flag;
+            Ok(0)
+        },
+        "SetDND" => |s| {
+            let flag = Option::<bool>::from_stack(s, 1)?.unwrap_or(true);
+            sim_mut(s)?.gameplay.battle_net.account.is_dnd = flag;
+            Ok(0)
+        },
+    })
 }
 pub(crate) fn record_title_friend_request(sim: &mut SimState, name: &str) {
     let name = name.trim();
@@ -129,16 +102,6 @@ pub(crate) fn record_title_friend_request(sim: &mut SimState, name: &str) {
     }
 }
 
-fn are_real_id_friends_enabled(state: &mut LuaState) -> LuaResult<u32> {
-    let enabled = borrow_state(state)?
-        .gameplay
-        .battle_net
-        .account
-        .is_real_id_enabled;
-    state.push(Val::Bool(enabled));
-    Ok(1)
-}
-
 fn friend_level_from_text(state: &mut LuaState) -> LuaResult<u32> {
     let text = String::from_stack(state, 1)?;
     // INFERRED precedence (R88h156); 70707 BattleNetSharedDocumentation.lua:13–15.
@@ -149,75 +112,13 @@ fn friend_level_from_text(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         3
     };
-    state.push(Val::Num(f64::from(level)));
-    Ok(1)
-}
-
-fn are_friend_tags_enabled(state: &mut LuaState) -> LuaResult<u32> {
-    let enabled = borrow_state(state)?
-        .gameplay
-        .battle_net
-        .features
-        .friend_tags;
-    state.push(Val::Bool(enabled));
-    Ok(1)
-}
-
-fn are_title_friend_custom_names_enabled(state: &mut LuaState) -> LuaResult<u32> {
-    let enabled = borrow_state(state)?
-        .gameplay
-        .battle_net
-        .features
-        .title_friend_custom_names;
-    state.push(Val::Bool(enabled));
-    Ok(1)
-}
-
-fn are_title_friends_enabled(state: &mut LuaState) -> LuaResult<u32> {
-    let enabled = borrow_state(state)?
-        .gameplay
-        .battle_net
-        .features
-        .title_friends;
-    state.push(Val::Bool(enabled));
-    Ok(1)
-}
-
-fn is_friends_list_enabled(state: &mut LuaState) -> LuaResult<u32> {
-    let enabled = borrow_state(state)?
-        .gameplay
-        .battle_net
-        .features
-        .friends_list_enabled;
-    state.push(Val::Bool(enabled));
-    Ok(1)
-}
-
-fn is_friends_list_supported(state: &mut LuaState) -> LuaResult<u32> {
-    let enabled = borrow_state(state)?
-        .gameplay
-        .battle_net
-        .features
-        .friends_list_supported;
-    state.push(Val::Bool(enabled));
-    Ok(1)
+    lua_values!(state, Val::Num(f64::from(level)))
 }
 
 fn c_bnet_check_title_friend_invite_to_unit(state: &mut LuaState) -> LuaResult<u32> {
     // The simulator has no title-friend unit-invite service. Keep the callable
     // probe deterministic and model-backed instead of a Lua inert default.
-    state.push(Val::Bool(false));
-    Ok(1)
-}
-
-fn c_bnet_set_appear_offline(state: &mut LuaState) -> LuaResult<u32> {
-    let appear_offline = bool::from_stack(state, 1)?;
-    borrow_state_mut(state)?
-        .gameplay
-        .battle_net
-        .account
-        .is_appear_offline = appear_offline;
-    Ok(0)
+    lua_values!(state, Val::Bool(false))
 }
 
 fn c_bnet_get_custom_title_friend_name(state: &mut LuaState) -> LuaResult<u32> {
@@ -310,9 +211,7 @@ pub(crate) fn send_friend_request(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn c_bnet_send_verified_battle_net_friend_invite(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(raw_name) = Option::<String>::from_stack(state, 1)? else {
-        return Ok(0);
-    };
+    let raw_name = some_or_return!(Option::<String>::from_stack(state, 1)?, Ok(0));
     let battle_tag = raw_name.trim();
     if battle_tag.is_empty() {
         return Ok(0);
@@ -367,15 +266,7 @@ pub(super) fn string_array_from_lua_table(state: &LuaState, value: Val) -> Vec<S
 }
 
 fn create_friend_tags_table(state: &mut LuaState, tags: &[String]) -> Val {
-    let table = create_table(state);
-    let Val::Table(table_ref) = table else {
-        return table;
-    };
-    for (index, tag) in tags.iter().enumerate() {
-        let tag = create_string(state, tag);
-        table_set_num(state, table_ref, (index + 1) as f64, tag);
-    }
-    table
+    lua_array!(state, tag in tags.iter() => create_string(state, tag))
 }
 
 fn is_same_bnet_invite(invite: &BnetFriendInvite, name: &str) -> bool {
@@ -405,21 +296,13 @@ fn push_friend_invite_info_table(state: &mut LuaState, invite: &BnetFriendInvite
     let table = create_table(state);
     let account_name = create_string(state, &invite.account_name);
     let battle_tag = create_string(state, &invite.battle_tag);
-    table_set(state, table, "inviteID", Val::Num(invite.invite_id as f64));
-    table_set(state, table, "accountName", account_name);
-    table_set(state, table, "battleTag", battle_tag);
-    table_set(
-        state,
-        table,
-        "friendLevel",
-        Val::Num(invite.friend_level as f64),
-    );
-    table_set(
-        state,
-        table,
-        "creationTimestamp",
-        Val::Num(invite.creation_timestamp as f64),
-    );
+    lua_fields!(state, table, {
+        "inviteID" => Val::Num(invite.invite_id as f64),
+        "accountName" => account_name,
+        "battleTag" => battle_tag,
+        "friendLevel" => Val::Num(invite.friend_level as f64),
+        "creationTimestamp" => Val::Num(invite.creation_timestamp as f64),
+    });
     table
 }
 
@@ -431,14 +314,7 @@ fn c_bnet_are_high_res_textures_installed(state: &mut LuaState) -> LuaResult<u32
         .as_deref()
         .is_some_and(crate::cvars::CVarStorage::bool_value);
     drop(s);
-    state.push(Val::Bool(installed));
-    Ok(1)
-}
-
-fn c_bnet_get_num_friends(state: &mut LuaState) -> LuaResult<u32> {
-    let count = borrow_state(state)?.gameplay.battle_net.friends.len();
-    state.push(Val::Num(count as f64));
-    Ok(1)
+    lua_values!(state, Val::Bool(installed))
 }
 
 fn account_name_from_invite(name: &str) -> String {
@@ -452,17 +328,15 @@ fn c_bnet_get_friend_account_info(state: &mut LuaState) -> LuaResult<u32> {
         let idx = usize::try_from(i64::from(friend_index) - 1).unwrap_or(usize::MAX);
         sim.gameplay.battle_net.friends.get(idx).cloned()
     };
-    let Some(friend) = entry else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let friend = some_or_return!(entry, lua_values!(state, Val::Nil));
     // Pick the first game account (retail: caller can pass wowAccountGUID
     // as arg 2 to select a specific one; we return the first online one
     // or the first available).
     let game_account = friend.game_accounts.first().cloned();
-    let t = push_account_info_table(state, &friend, game_account.as_ref());
-    state.push(t);
-    Ok(1)
+    lua_values!(
+        state,
+        push_account_info_table(state, &friend, game_account.as_ref())
+    )
 }
 
 fn c_bnet_get_account_info_by_guid(state: &mut LuaState) -> LuaResult<u32> {
@@ -485,14 +359,12 @@ fn c_bnet_get_account_info_by_guid(state: &mut LuaState) -> LuaResult<u32> {
             .find(|f| f.bnet_account_guid == guid)
             .cloned()
     };
-    let Some(friend) = entry else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let friend = some_or_return!(entry, lua_values!(state, Val::Nil));
     let game_account = friend.game_accounts.first().cloned();
-    let t = push_account_info_table(state, &friend, game_account.as_ref());
-    state.push(t);
-    Ok(1)
+    lua_values!(
+        state,
+        push_account_info_table(state, &friend, game_account.as_ref())
+    )
 }
 
 fn c_bnet_get_account_info_by_id(state: &mut LuaState) -> LuaResult<u32> {
@@ -506,14 +378,12 @@ fn c_bnet_get_account_info_by_id(state: &mut LuaState) -> LuaResult<u32> {
             .find(|friend| friend.bnet_account_id == account_id)
             .cloned()
     };
-    let Some(friend) = friend else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let friend = some_or_return!(friend, lua_values!(state, Val::Nil));
     let game_account = friend.game_accounts.first().cloned();
-    let account_info = push_account_info_table(state, &friend, game_account.as_ref());
-    state.push(account_info);
-    Ok(1)
+    lua_values!(
+        state,
+        push_account_info_table(state, &friend, game_account.as_ref())
+    )
 }
 
 fn c_bnet_get_friend_game_account_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -528,13 +398,8 @@ fn c_bnet_get_friend_game_account_info(state: &mut LuaState) -> LuaResult<u32> {
             })
             .cloned()
     };
-    let Some(game_account) = game_account else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-    let info = push_game_account_info_table(state, &game_account);
-    state.push(info);
-    Ok(1)
+    let game_account = some_or_return!(game_account, lua_values!(state, Val::Nil));
+    lua_values!(state, push_game_account_info_table(state, &game_account))
 }
 
 fn one_based_index(index: i32) -> Option<usize> {
@@ -551,11 +416,12 @@ fn c_bnet_get_game_account_info_by_id(state: &mut LuaState) -> LuaResult<u32> {
         .flat_map(|friend| friend.game_accounts.iter())
         .find(|account| account.game_account_id == id)
         .cloned();
-    let result = account.as_ref().map_or(Val::Nil, |account| {
-        push_game_account_info_table(state, account)
-    });
-    state.push(result);
-    Ok(1)
+    lua_values!(
+        state,
+        account.as_ref().map_or(Val::Nil, |account| {
+            push_game_account_info_table(state, account)
+        }),
+    )
 }
 
 fn c_bnet_get_game_account_info_by_guid(state: &mut LuaState) -> LuaResult<u32> {
@@ -579,13 +445,8 @@ fn c_bnet_get_game_account_info_by_guid(state: &mut LuaState) -> LuaResult<u32> 
             .find(|g| g.wow_account_guid == guid)
             .cloned()
     };
-    let Some(ga) = entry else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-    let t = push_game_account_info_table(state, &ga);
-    state.push(t);
-    Ok(1)
+    let ga = some_or_return!(entry, lua_values!(state, Val::Nil));
+    lua_values!(state, push_game_account_info_table(state, &ga))
 }
 
 fn c_bnet_get_friend_num_accounts(state: &mut LuaState) -> LuaResult<u32> {
@@ -598,8 +459,7 @@ fn c_bnet_get_friend_num_accounts(state: &mut LuaState) -> LuaResult<u32> {
             .map(|f| f.game_accounts.len())
             .unwrap_or(0)
     };
-    state.push(Val::Num(count as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(count as f64))
 }
 
 fn c_bnet_install_high_res_textures(state: &mut LuaState) -> LuaResult<u32> {
@@ -638,59 +498,45 @@ fn write_game_account_character(state: &mut LuaState, t: Val, ga: &BnetGameAccou
     let class_name = create_string(state, &ga.class_name);
     let faction_name = create_string(state, &ga.faction_name);
     let race_name = create_string(state, &ga.race_name);
-    table_set(state, t, "characterName", character_name);
-    table_set(state, t, "realmName", realm_name);
-    table_set(state, t, "realmDisplayName", realm_display_name);
-    table_set(state, t, "realmID", Val::Num(ga.realm_id as f64));
-    table_set(state, t, "classID", Val::Num(ga.class_id as f64));
-    table_set(state, t, "className", class_name);
-    table_set(
-        state,
-        t,
-        "characterLevel",
-        Val::Num(ga.character_level as f64),
-    );
-    table_set(state, t, "factionName", faction_name);
-    table_set(state, t, "raceName", race_name);
+    lua_fields!(state, t, {
+        "characterName" => character_name,
+        "realmName" => realm_name,
+        "realmDisplayName" => realm_display_name,
+        "realmID" => Val::Num(ga.realm_id as f64),
+        "classID" => Val::Num(ga.class_id as f64),
+        "className" => class_name,
+        "characterLevel" => Val::Num(ga.character_level as f64),
+        "factionName" => faction_name,
+        "raceName" => race_name,
+    });
 }
 
 fn write_game_account_presence(state: &mut LuaState, t: Val, ga: &BnetGameAccount) {
     let area_name = create_string(state, &ga.area_name);
     let client_program = create_string(state, &ga.client_program);
     let rich_presence = create_string(state, &ga.rich_presence);
-    table_set(state, t, "areaName", area_name);
-    table_set(state, t, "isOnline", Val::Bool(ga.is_online));
-    table_set(state, t, "isGameAFK", Val::Bool(ga.is_game_afk));
-    table_set(state, t, "isGameBusy", Val::Bool(ga.is_game_busy));
-    table_set(state, t, "clientProgram", client_program);
-    table_set(state, t, "richPresence", rich_presence);
-    table_set(state, t, "hasFocus", Val::Bool(ga.has_focus));
+    lua_fields!(state, t, {
+        "areaName" => area_name,
+        "isOnline" => Val::Bool(ga.is_online),
+        "isGameAFK" => Val::Bool(ga.is_game_afk),
+        "isGameBusy" => Val::Bool(ga.is_game_busy),
+        "clientProgram" => client_program,
+        "richPresence" => rich_presence,
+        "hasFocus" => Val::Bool(ga.has_focus),
+    });
 }
 
 fn write_game_account_meta(state: &mut LuaState, t: Val, ga: &BnetGameAccount) {
     let player_guid = create_string(state, &ga.player_guid);
-    table_set(state, t, "canSummon", Val::Bool(ga.can_summon));
-    table_set(
-        state,
-        t,
-        "isInCurrentRegion",
-        Val::Bool(ga.is_in_current_region),
-    );
-    table_set(
-        state,
-        t,
-        "gameAccountID",
-        Val::Num(ga.game_account_id as f64),
-    );
-    table_set(state, t, "wowProjectID", Val::Num(ga.wow_project_id as f64));
-    table_set(
-        state,
-        t,
-        "timerunningSeasonID",
-        Val::Num(ga.timerunning_season_id as f64),
-    );
-    table_set(state, t, "regionID", Val::Num(ga.region_id as f64));
-    table_set(state, t, "playerGuid", player_guid);
+    lua_fields!(state, t, {
+        "canSummon" => Val::Bool(ga.can_summon),
+        "isInCurrentRegion" => Val::Bool(ga.is_in_current_region),
+        "gameAccountID" => Val::Num(ga.game_account_id as f64),
+        "wowProjectID" => Val::Num(ga.wow_project_id as f64),
+        "timerunningSeasonID" => Val::Num(ga.timerunning_season_id as f64),
+        "regionID" => Val::Num(ga.region_id as f64),
+        "playerGuid" => player_guid,
+    });
 }
 
 fn write_account_identity_fields(state: &mut LuaState, t: Val, friend: &BnetFriend) {
@@ -698,16 +544,13 @@ fn write_account_identity_fields(state: &mut LuaState, t: Val, friend: &BnetFrie
     let account_name = create_string(state, &friend.account_name);
     let note = create_string(state, &friend.note);
     let guid = create_string(state, &friend.bnet_account_guid);
-    table_set(state, t, "battleTag", battle_tag);
-    table_set(state, t, "accountName", account_name);
-    table_set(state, t, "note", note);
-    table_set(state, t, "bnetAccountGUID", guid);
-    table_set(
-        state,
-        t,
-        "bnetAccountID",
-        Val::Num(friend.bnet_account_id as f64),
-    );
+    lua_fields!(state, t, {
+        "battleTag" => battle_tag,
+        "accountName" => account_name,
+        "note" => note,
+        "bnetAccountGUID" => guid,
+        "bnetAccountID" => Val::Num(friend.bnet_account_id as f64),
+    });
 }
 
 fn write_account_status_fields(state: &mut LuaState, t: Val, friend: &BnetFriend) {
@@ -718,13 +561,10 @@ fn write_account_status_fields(state: &mut LuaState, t: Val, friend: &BnetFriend
 
 fn write_patch_12_1_account_fields(state: &mut LuaState, t: Val, friend: &BnetFriend) {
     let friend_tags = create_friend_tags_table(state, &friend.friend_tags);
-    table_set(
-        state,
-        t,
-        "friendLevel",
-        Val::Num(friend.friend_level as f64),
-    );
-    table_set(state, t, "friendTags", friend_tags);
+    lua_fields!(state, t, {
+        "friendLevel" => Val::Num(friend.friend_level as f64),
+        "friendTags" => friend_tags,
+    });
 }
 
 fn write_patch_12_1_game_account_fields(state: &mut LuaState, t: Val, ga: &BnetGameAccount) {
@@ -756,43 +596,28 @@ fn write_patch_12_1_game_account_fields(state: &mut LuaState, t: Val, ga: &BnetG
 }
 
 fn write_custom_message_fields(state: &mut LuaState, t: Val, friend: &BnetFriend) {
-    let custom_message = create_string(state, &friend.custom_message);
-    table_set(state, t, "customMessage", custom_message);
-    table_set(
-        state,
-        t,
-        "customMessageTime",
-        Val::Num(friend.custom_message_time as f64),
-    );
-    table_set(state, t, "appearOffline", Val::Bool(friend.appear_offline));
+    lua_fields!(state, t, {
+        "customMessage" => create_string(state, &friend.custom_message),
+        "customMessageTime" => Val::Num(friend.custom_message_time as f64),
+        "appearOffline" => Val::Bool(friend.appear_offline),
+    });
 }
 
 fn write_friend_relationship_flags(state: &mut LuaState, t: Val, friend: &BnetFriend) {
-    table_set(
-        state,
-        t,
-        "isBattleTagFriend",
-        Val::Bool(friend.is_battle_tag_friend),
-    );
-    table_set(state, t, "isFriend", Val::Bool(friend.is_friend));
-    table_set(state, t, "isFavorite", Val::Bool(friend.is_favorite));
+    lua_fields!(state, t, {
+        "isBattleTagFriend" => Val::Bool(friend.is_battle_tag_friend),
+        "isFriend" => Val::Bool(friend.is_friend),
+        "isFavorite" => Val::Bool(friend.is_favorite),
+    });
 }
 
 fn write_presence_and_link_fields(state: &mut LuaState, t: Val, friend: &BnetFriend) {
-    table_set(state, t, "isAFK", Val::Bool(friend.is_afk));
-    table_set(state, t, "isDND", Val::Bool(friend.is_dnd));
-    table_set(
-        state,
-        t,
-        "lastOnlineTime",
-        Val::Num(friend.last_online_time as f64),
-    );
-    table_set(
-        state,
-        t,
-        "rafLinkType",
-        Val::Num(friend.raf_link_type as f64),
-    );
+    lua_fields!(state, t, {
+        "isAFK" => Val::Bool(friend.is_afk),
+        "isDND" => Val::Bool(friend.is_dnd),
+        "lastOnlineTime" => Val::Num(friend.last_online_time as f64),
+        "rafLinkType" => Val::Num(friend.raf_link_type as f64),
+    });
 }
 
 fn attach_game_account_field(state: &mut LuaState, t: Val, game_account: Option<&BnetGameAccount>) {
@@ -807,9 +632,9 @@ fn attach_game_account_field(state: &mut LuaState, t: Val, game_account: Option<
 }
 
 fn offline_game_account_info(state: &mut LuaState) -> Val {
-    let table = create_table(state);
-    let empty_program = create_string(state, "");
-    table_set(state, table, "clientProgram", empty_program);
+    let table = lua_obj!(state, {
+        "clientProgram" => create_string(state, ""),
+    });
     for field in [
         "isOnline",
         "isGameBusy",
@@ -821,8 +646,10 @@ fn offline_game_account_info(state: &mut LuaState) -> Val {
     ] {
         table_set(state, table, field, Val::Bool(false));
     }
-    table_set(state, table, "gameAccountID", Val::Num(0.0));
-    table_set(state, table, "regionID", Val::Num(0.0));
+    lua_fields!(state, table, {
+        "gameAccountID" => Val::Num(0.0),
+        "regionID" => Val::Num(0.0),
+    });
     table
 }
 #[derive(Default)]
@@ -926,20 +753,10 @@ fn search_friends(state: &mut LuaState) -> LuaResult<u32> {
         .filter(|(_, friend)| search.matches(friend))
         .map(|(offset, _)| offset + 1)
         .collect();
-    let result = create_table(state);
-    let Val::Table(array) = result else {
-        unreachable!("create_table must return a table");
-    };
-    for (position, friend_index) in indices.into_iter().enumerate() {
-        table_set_num(
-            state,
-            array,
-            (position + 1) as f64,
-            Val::Num(friend_index as f64),
-        );
-    }
-    state.push(result);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, friend_index in indices => Val::Num(friend_index as f64))
+    )
 }
 
 fn send_title_friend_invite_by_name(state: &mut LuaState) -> LuaResult<u32> {
@@ -1084,17 +901,6 @@ fn get_num_friends(state: &mut LuaState) -> LuaResult<u32> {
     Ok(4)
 }
 
-fn get_num_friend_invites(state: &mut LuaState) -> LuaResult<u32> {
-    let count = borrow_state(state)?.gameplay.battle_net.invites.len();
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-
-fn set_selected_friend(state: &mut LuaState) -> LuaResult<u32> {
-    let index = i32::from_stack(state, 1)?;
-    borrow_state_mut(state)?.gameplay.battle_net.selected = Some(index);
-    Ok(0)
-}
 fn features_enabled(s: &mut LuaState) -> LuaResult<u32> {
     let state = sim(s)?;
     let enabled = state.profile.source_family.is_mainline_family()

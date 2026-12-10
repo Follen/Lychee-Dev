@@ -9,12 +9,6 @@ fn stack_i32(state: &LuaState, index: i32) -> Option<i32> {
     }
 }
 
-fn get_num_titles(state: &mut LuaState) -> LuaResult<u32> {
-    let n = borrow_state(state)?.gameplay.titles.len() as f64;
-    state.push(Val::Num(n));
-    Ok(1)
-}
-
 fn get_title_name(state: &mut LuaState) -> LuaResult<u32> {
     let index = stack_i32(state, 1).unwrap_or(0);
     let name = {
@@ -49,12 +43,6 @@ fn is_title_known(state: &mut LuaState) -> LuaResult<u32> {
             .unwrap_or(false)
     };
     state.push(Val::Bool(known));
-    Ok(1)
-}
-
-fn get_current_title(state: &mut LuaState) -> LuaResult<u32> {
-    let current = borrow_state(state)?.gameplay.current_title.unwrap_or(-1);
-    state.push(Val::Num(current as f64));
     Ok(1)
 }
 
@@ -108,12 +96,14 @@ fn get_class_info(state: &mut LuaState) -> LuaResult<u32> {
     Ok(3)
 }
 pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
-    lua.register_function("GetNumTitles", get_num_titles)?;
-    lua.register_function("GetTitleName", get_title_name)?;
-    lua.register_function("IsTitleKnown", is_title_known)?;
-    lua.register_function("GetCurrentTitle", get_current_title)?;
-    lua.register_function("SetCurrentTitle", set_current_title)?;
-    lua.register_function("GetNumClasses", get_num_classes)?;
-    lua.register_function("GetClassInfo", get_class_info)?;
+    globals_table! { lua;
+        GetNumTitles => sim_global_get!(|host| host.gameplay.titles.len() as f64),
+        GetTitleName => get_title_name,
+        IsTitleKnown => is_title_known,
+        GetCurrentTitle => sim_global_get!(|host| host.gameplay.current_title.unwrap_or(-1) as f64),
+        SetCurrentTitle => set_current_title,
+        GetNumClasses => get_num_classes,
+        GetClassInfo => get_class_info,
+    }?;
     Ok(())
 }

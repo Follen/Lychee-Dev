@@ -48,18 +48,6 @@ fn can_guild_demote(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
-fn can_guild_remove(state: &mut LuaState) -> LuaResult<u32> {
-    let b = borrow_state(state)?.gameplay.guild.name.is_some();
-    state.push(Val::Bool(b));
-    Ok(1)
-}
-
-fn can_edit_public_note(state: &mut LuaState) -> LuaResult<u32> {
-    let b = borrow_state(state)?.gameplay.guild.name.is_some();
-    state.push(Val::Bool(b));
-    Ok(1)
-}
-
 fn can_edit_guild_details(state: &mut LuaState) -> LuaResult<bool> {
     let world = &borrow_state(state)?.gameplay.guild;
     Ok(world.name.is_some() && world.is_officer)
@@ -95,12 +83,6 @@ fn is_guild_member(state: &mut LuaState) -> LuaResult<u32> {
 fn query_guild_event_log(state: &mut LuaState) -> LuaResult<u32> {
     dispatch_event_now(state, "GUILD_EVENT_LOG_UPDATE", &[])?;
     Ok(0)
-}
-
-fn get_num_guild_events(state: &mut LuaState) -> LuaResult<u32> {
-    let n = borrow_state(state)?.gameplay.guild.log.len() as f64;
-    state.push(Val::Num(n));
-    Ok(1)
 }
 
 fn get_guild_event_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -170,12 +152,6 @@ fn get_num_guild_members(state: &mut LuaState) -> LuaResult<u32> {
     state.push(Val::Num(online));
     state.push(Val::Num(0.0));
     Ok(3)
-}
-
-fn get_guild_roster_size(state: &mut LuaState) -> LuaResult<u32> {
-    let n = borrow_state(state)?.gameplay.guild.members.len() as f64;
-    state.push(Val::Num(n));
-    Ok(1)
 }
 
 fn get_guild_roster_motd(state: &mut LuaState) -> LuaResult<u32> {
@@ -286,14 +262,7 @@ fn guild_roster_info_field_count(s: &LuaState) -> u32 {
         16
     }
 }
-fn can_view_guild_recipes(s: &mut LuaState) -> LuaResult<u32> {
-    let v = borrow_state(s)?.gameplay.guild.recipes_viewable;
-    v.into_stack(s)
-}
-fn num_news(s: &mut LuaState) -> LuaResult<u32> {
-    let n = borrow_state(s)?.gameplay.guild.news_count;
-    n.into_stack(s)
-}
+
 fn query_news(s: &mut LuaState) -> LuaResult<u32> {
     {
         let mut host = borrow_state_mut(s)?;
@@ -314,24 +283,26 @@ fn query_news(s: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
-    lua.register_function("IsGuildMember", is_guild_member)?;
-    lua.register_function("CanGuildRemove", can_guild_remove)?;
-    lua.register_function("CanEditPublicNote", can_edit_public_note)?;
-    lua.register_function("CanEditMOTD", can_edit_motd)?;
-    lua.register_function("CanEditGuildInfo", can_edit_guild_info)?;
-    lua.register_function("CanGuildPromote", can_guild_promote)?;
-    lua.register_function("CanGuildDemote", can_guild_demote)?;
-    lua.register_function("IsGuildLeader", is_guild_leader)?;
-    lua.register_function("GuildNewsSort", guild_news_sort)?;
-    lua.register_function("QueryGuildEventLog", query_guild_event_log)?;
-    lua.register_function("GetNumGuildEvents", get_num_guild_events)?;
-    lua.register_function("GetGuildEventInfo", get_guild_event_info)?;
-    lua.register_function("GetNumGuildMembers", get_num_guild_members)?;
-    lua.register_function("GetGuildRosterSize", get_guild_roster_size)?;
-    lua.register_function("GetGuildRosterMOTD", get_guild_roster_motd)?;
-    lua.register_function("GetGuildRosterInfo", get_guild_roster_info)?;
-    lua.register_function("CanViewGuildRecipes", can_view_guild_recipes)?;
-    lua.register_function("GetNumGuildNews", num_news)?;
-    lua.register_function("QueryGuildNews", query_news)?;
+    globals_table! { lua;
+        IsGuildMember => is_guild_member,
+        CanGuildRemove => sim_global_get!(|host| host.gameplay.guild.name.is_some()),
+        CanEditPublicNote => sim_global_get!(|host| host.gameplay.guild.name.is_some()),
+        CanEditMOTD => can_edit_motd,
+        CanEditGuildInfo => can_edit_guild_info,
+        CanGuildPromote => can_guild_promote,
+        CanGuildDemote => can_guild_demote,
+        IsGuildLeader => is_guild_leader,
+        GuildNewsSort => guild_news_sort,
+        QueryGuildEventLog => query_guild_event_log,
+        GetNumGuildEvents => sim_global_get!(|host| host.gameplay.guild.log.len() as f64),
+        GetGuildEventInfo => get_guild_event_info,
+        GetNumGuildMembers => get_num_guild_members,
+        GetGuildRosterSize => sim_global_get!(|host| host.gameplay.guild.members.len() as f64),
+        GetGuildRosterMOTD => get_guild_roster_motd,
+        GetGuildRosterInfo => get_guild_roster_info,
+        CanViewGuildRecipes => sim_global_get!(|host| host.gameplay.guild.recipes_viewable),
+        GetNumGuildNews => sim_global_get!(|host| host.gameplay.guild.news_count),
+        QueryGuildNews => query_news,
+    }?;
     Ok(())
 }

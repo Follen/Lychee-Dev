@@ -9,100 +9,57 @@ use lychee_lua_vm::{LuaResult, Val};
 pub(crate) use prefixes::AddonMessagePrefixes;
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     if sim(state)?.profile.source_family.is_mainline_family() {
-        crate::c_api::register_namespace(
-            state,
-            "C_ClubFinder",
-            &[
-                ("GetRecruitingClubInfoFromClubID", |s| {
-                    let id = String::from_stack(s, 1)?;
-                    let row = sim(s)?.gameplay.recruiting_clubs.get(&id).cloned();
-                    if let Some(r) = row {
-                        json_to_lua_value(s, r).into_stack(s)
-                    } else {
-                        Val::Nil.into_stack(s)
-                    }
-                }),
-                ("GetPlayerApplicantLocaleFlags", |s| {
-                    let n = sim(s)?.gameplay.club_locale_flags;
-                    n.into_stack(s)
-                }),
-                ("SetPlayerApplicantLocaleFlags", |s| {
-                    let flags = u32::from_stack(s, 1)?;
-                    crate::lua_api::sim_mut(s)?.gameplay.club_locale_flags = flags;
-                    Ok(0)
-                }),
-            ],
-        )?;
-        super::register_namespace(
-            state,
-            "C_Mail",
-            &[("IsCommandPending", |s| {
-                let pending = sim(s)?.gameplay.mail_command_pending;
-                pending.into_stack(s)
-            })],
-        )?;
+        c_ns!(state, "C_ClubFinder", {
+            "GetRecruitingClubInfoFromClubID" => |s| {
+                let id = String::from_stack(s, 1)?;
+                let row = sim(s)?.gameplay.recruiting_clubs.get(&id).cloned();
+                if let Some(r) = row {
+                    json_to_lua_value(s, r).into_stack(s)
+                } else {
+                    Val::Nil.into_stack(s)
+                }
+            },
+            "GetPlayerApplicantLocaleFlags" => sim_get!(|h| h.gameplay.club_locale_flags),
+            "SetPlayerApplicantLocaleFlags" => sim_set!(|h, flags: u32| {
+                h.gameplay.club_locale_flags = flags
+            }),
+        })?;
+        c_ns!(state, "C_Mail", { "IsCommandPending" => sim_get!(|h| h.gameplay.mail_command_pending) })?;
     }
-    super::register_namespace(state, "C_ChatBubbles", &[("GetAllChatBubbles", bubbles)])?;
+    c_ns!(state, "C_ChatBubbles", { "GetAllChatBubbles" => bubbles })?;
     guild::install(state)?;
     prefixes::register(state)?;
-    super::register_namespace(
-        state,
-        "C_Club",
-        &[
-            ("GetInvitationCandidates", invitation_candidates),
-            ("IsEnabled", |s| true.into_stack(s)),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_AutoComplete",
-        &[
-            ("GetAutoCompleteResults", get_auto_complete_results),
-            ("IsRecognizedName", is_recognized_name),
-            ("GetAutoCompleteRealms", realms),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_GuildInfo",
-        &[
-            ("IsGuildReputationEnabled", |s| {
-                let yes = sim(s)?.gameplay.guild.reputation_enabled;
-                yes.into_stack(s)
-            }),
-            ("AreGuildEventsEnabled", |s| {
-                let yes = sim(s)?.gameplay.guild.events_enabled;
-                yes.into_stack(s)
-            }),
-        ],
-    )?;
+    c_ns!(state, "C_Club", {
+        "GetInvitationCandidates" => invitation_candidates,
+        "IsEnabled" => |s| true.into_stack(s),
+    })?;
+    c_ns!(state, "C_AutoComplete", {
+        "GetAutoCompleteResults" => |state| completion(state, false),
+        "IsRecognizedName" => is_recognized_name,
+        "GetAutoCompleteRealms" => lua_get!(|state| {
+            json_to_lua_value(state, serde_json::json!(["EmulatedRealm"]))
+        }),
+    })?;
+    c_ns!(state, "C_GuildInfo", {
+        "IsGuildReputationEnabled" => sim_get!(|h| h.gameplay.guild.reputation_enabled),
+        "AreGuildEventsEnabled" => sim_get!(|h| h.gameplay.guild.events_enabled),
+    })?;
     let family = sim(state)?.profile.source_family;
     if family.is_mainline_family() || family == crate::SourceFamily::Mists {
-        super::register_namespace(
-            state,
-            "C_PartyInfo",
-            &[
-                ("IsChallengeModeActive", is_challenge_mode_active),
-                ("IsPartyWalkIn", |s| {
-                    let flag = sim(s)?.gameplay.group.walk_in;
-                    crate::bridge::IntoStack::into_stack(flag, s)
-                }),
-                ("AllowedToDoPartyConversion", |s| {
-                    let flag = sim(s)?.gameplay.group.allow_conversion;
-                    crate::bridge::IntoStack::into_stack(flag, s)
-                }),
-            ],
-        )?;
+        c_ns!(state, "C_PartyInfo", {
+            "IsChallengeModeActive" => sim_get!(|s| s.challenge_active),
+            "IsPartyWalkIn" => |s| {
+                let flag = sim(s)?.gameplay.group.walk_in;
+                crate::bridge::IntoStack::into_stack(flag, s)
+            },
+            "AllowedToDoPartyConversion" => |s| {
+                let flag = sim(s)?.gameplay.group.allow_conversion;
+                crate::bridge::IntoStack::into_stack(flag, s)
+            },
+        })?;
     }
     Ok(())
 }
-fn is_challenge_mode_active(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let result = Val::Bool(s.challenge_active);
-    drop(s);
-    result.into_stack(state)
-}
-
 fn candidates(
     state: &LuaState,
     query: &str,
@@ -165,9 +122,6 @@ fn completion(state: &mut LuaState, club: bool) -> LuaResult<u32> {
     let rows = candidates(state, &query, limit, cursor, exact, include, exclude)?;
     json_to_lua_value(state, rows.into()).into_stack(state)
 }
-fn get_auto_complete_results(state: &mut LuaState) -> LuaResult<u32> {
-    completion(state, false)
-}
 fn invitation_candidates(state: &mut LuaState) -> LuaResult<u32> {
     match stack_val(state, 5) {
         Val::Num(_) | Val::Str(_) => completion(state, true),
@@ -187,10 +141,6 @@ fn is_recognized_name(state: &mut LuaState) -> LuaResult<u32> {
         })
         .into_stack(state)
 }
-fn realms(state: &mut LuaState) -> LuaResult<u32> {
-    json_to_lua_value(state, serde_json::json!(["EmulatedRealm"])).into_stack(state)
-}
-
 fn bubbles(state: &mut LuaState) -> LuaResult<u32> {
     use crate::lua_api::methods::*;
     let entries = sim(state)?.gameplay.chat_bubbles.clone();

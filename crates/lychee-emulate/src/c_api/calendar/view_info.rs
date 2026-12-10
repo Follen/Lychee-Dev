@@ -59,12 +59,8 @@ fn set_text(state: &mut LuaState, table: Val, key: &'static str, value: &str) {
 }
 
 fn holiday_info(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(row) = read_row(state, "GetHolidayInfo")? else {
-        return Ok(0);
-    };
-    let Some(holiday) = row.holiday else {
-        return Ok(0);
-    };
+    let row = some_or_return!(read_row(state, "GetHolidayInfo")?, Ok(0));
+    let holiday = some_or_return!(row.holiday, Ok(0));
     let table = create_table(state);
     state.push(table);
     set_text(state, table, "name", holiday.name.as_deref().unwrap_or(""));
@@ -88,15 +84,15 @@ fn holiday_info(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn raid_info(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(row) = read_row(state, "GetRaidInfo")? else {
-        return Ok(0);
-    };
+    let row = some_or_return!(read_row(state, "GetRaidInfo")?, Ok(0));
     let table = create_table(state);
     state.push(table);
     set_text(state, table, "name", row.raid_name.as_deref().unwrap_or(""));
     set_text(state, table, "calendarType", &row.calendar_type);
-    table_set_static(state, table, "raidID", Val::Num(f64::from(row.raid_id)));
-    table_set_static(state, table, "difficulty", Val::Num(row.difficulty));
+    lua_fields!(state, table, {
+        "raidID" => Val::Num(f64::from(row.raid_id)),
+        "difficulty" => Val::Num(row.difficulty),
+    });
     if !row.difficulty_name.is_empty() {
         set_text(state, table, "difficultyName", &row.difficulty_name);
     }

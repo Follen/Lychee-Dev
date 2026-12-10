@@ -10,11 +10,6 @@ pub struct SpeakTextRequest {
     pub volume: f64,
     pub overlap: bool,
 }
-fn stop_speaking_text(state: &mut LuaState) -> LuaResult<u32> {
-    borrow_state_mut(state)?.gameplay.voice.stop_count += 1;
-    Ok(0)
-}
-
 fn speak_text(state: &mut LuaState) -> LuaResult<u32> {
     reject_secret_arguments(state)?;
     let request = read_public_request(state)?;
@@ -84,13 +79,7 @@ fn read_finite_number(state: &LuaState, index: i32, name: &str) -> LuaResult<f64
         ))),
     }
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        state,
-        "C_VoiceChat",
-        &[
-            ("SpeakText", speak_text),
-            ("StopSpeakingText", stop_speaking_text),
-        ],
-    )
+c_ns_fns! { install, "C_VoiceChat";
+    "SpeakText" => speak_text,
+    "StopSpeakingText" => sim_set!(|h| h.gameplay.voice.stop_count += 1),
 }

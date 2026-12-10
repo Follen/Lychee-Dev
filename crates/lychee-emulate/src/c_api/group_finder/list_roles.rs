@@ -5,16 +5,10 @@ use crate::{
 };
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 const KEYS: [&str; 3] = ["tank", "healer", "dps"];
-pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    super::super::register_namespace(
-        s,
-        "C_LFGListRoles",
-        &[
-            ("GetRoles", |s| get(s, false)),
-            ("GetSavedRoles", |s| get(s, true)),
-            ("SetRoles", set),
-        ],
-    )
+c_ns_fns! { install, "C_LFGListRoles";
+    "GetRoles" => |s| get(s, false),
+    "GetSavedRoles" => |s| get(s, true),
+    "SetRoles" => set,
 }
 fn get(s: &mut LuaState, saved: bool) -> LuaResult<u32> {
     let h = sim(s)?;

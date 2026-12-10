@@ -23,126 +23,75 @@ impl Span {
     }
 }
 
-/// A token produced by the lexer.
-///
-/// Multi-token variants carry their own data (numeric value, string content,
-/// identifier name). Single-character tokens (like `+`, `-`, `(`) use the
-/// `Char(u8)` variant with the raw ASCII byte value, matching PUC-Rio's
-/// approach where single-char tokens are returned as their integer value.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Token {
-    // -- Reserved words (21, alphabetical order matching PUC-Rio) --
-    /// `and`
-    And,
-    /// `break`
-    Break,
-    /// `do`
-    Do,
-    /// `else`
-    Else,
-    /// `elseif`
-    ElseIf,
-    /// `end`
-    End,
-    /// `false`
-    False,
-    /// `for`
-    For,
-    /// `function`
-    Function,
-    /// `if`
-    If,
-    /// `in`
-    In,
-    /// `local`
-    Local,
-    /// `nil`
-    Nil,
-    /// `not`
-    Not,
-    /// `or`
-    Or,
-    /// `repeat`
-    Repeat,
-    /// `return`
-    Return,
-    /// `then`
-    Then,
-    /// `true`
-    True,
-    /// `until`
-    Until,
-    /// `while`
-    While,
+macro_rules! tokens {
+    ($($variant:ident => $spelling:literal),+ $(,)?) => {
+        /// Lua token. String literals retain raw bytes after escape processing.
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum Token {
+            $($variant,)+ Number(f64), Name(String), Str(Vec<u8>), Char(u8), Eos,
+        }
 
-    // -- Multi-character operators --
-    /// `..` (string concatenation)
-    Concat,
-    /// `...` (varargs)
-    Dots,
-    /// `==`
-    Eq,
-    /// `>=`
-    Ge,
-    /// `<=`
-    Le,
-    /// `~=`
-    Ne,
+        /// Token classification without cloning literal contents.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum TokenKind {
+            $($variant,)+ Number, Name, Str, Char(u8), Eos,
+        }
 
-    // -- Literals --
-    /// Numeric literal (always f64 in Lua 5.1).
-    Number(f64),
-    /// Identifier.
-    Name(String),
-    /// String literal (after escape processing). Stored as raw bytes
-    /// because Lua strings can contain arbitrary byte values including `\0`.
-    Str(Vec<u8>),
+        impl Token {
+            #[must_use]
+            pub fn kind(&self) -> TokenKind {
+                match self {
+                    $(Self::$variant => TokenKind::$variant,)+
+                    Self::Number(_) => TokenKind::Number,
+                    Self::Name(_) => TokenKind::Name,
+                    Self::Str(_) => TokenKind::Str,
+                    Self::Char(ch) => TokenKind::Char(*ch),
+                    Self::Eos => TokenKind::Eos,
+                }
+            }
 
-    // -- Single-character tokens --
-    /// Any single-character token (e.g., `+`, `-`, `(`, `)`, `=`, etc.).
-    /// Stored as the raw ASCII byte value.
-    Char(u8),
-
-    // -- End of stream --
-    /// End of input.
-    Eos,
+            fn label(&self) -> &'static str {
+                match self {
+                    $(Self::$variant => $spelling,)+
+                    Self::Number(_) => "<number>",
+                    Self::Name(_) => "<name>",
+                    Self::Str(_) => "<string>",
+                    Self::Eos => "<eof>",
+                    Self::Char(_) => unreachable!("characters are formatted directly"),
+                }
+            }
+        }
+    };
 }
 
-/// Cheap token classification for parser hot paths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TokenKind {
-    And,
-    Break,
-    Do,
-    Else,
-    ElseIf,
-    End,
-    False,
-    For,
-    Function,
-    If,
-    In,
-    Local,
-    Nil,
-    Not,
-    Or,
-    Repeat,
-    Return,
-    Then,
-    True,
-    Until,
-    While,
-    Concat,
-    Dots,
-    Eq,
-    Ge,
-    Le,
-    Ne,
-    Number,
-    Name,
-    Str,
-    Char(u8),
-    Eos,
+tokens! {
+    And => "and",
+    Break => "break",
+    Do => "do",
+    Else => "else",
+    ElseIf => "elseif",
+    End => "end",
+    False => "false",
+    For => "for",
+    Function => "function",
+    If => "if",
+    In => "in",
+    Local => "local",
+    Nil => "nil",
+    Not => "not",
+    Or => "or",
+    Repeat => "repeat",
+    Return => "return",
+    Then => "then",
+    True => "true",
+    Until => "until",
+    While => "while",
+    Concat => "..",
+    Dots => "...",
+    Eq => "==",
+    Ge => ">=",
+    Le => "<=",
+    Ne => "~=",
 }
 
 /// All 21 reserved words in PUC-Rio order (alphabetical).
@@ -234,94 +183,13 @@ pub(crate) fn lookup_keyword(bytes: &[u8]) -> Option<Token> {
 }
 
 impl Token {
-    #[must_use]
-    pub fn kind(&self) -> TokenKind {
-        match self {
-            Self::And => TokenKind::And,
-            Self::Break => TokenKind::Break,
-            Self::Do => TokenKind::Do,
-            Self::Else => TokenKind::Else,
-            Self::ElseIf => TokenKind::ElseIf,
-            Self::End => TokenKind::End,
-            Self::False => TokenKind::False,
-            Self::For => TokenKind::For,
-            Self::Function => TokenKind::Function,
-            Self::If => TokenKind::If,
-            Self::In => TokenKind::In,
-            Self::Local => TokenKind::Local,
-            Self::Nil => TokenKind::Nil,
-            Self::Not => TokenKind::Not,
-            Self::Or => TokenKind::Or,
-            Self::Repeat => TokenKind::Repeat,
-            Self::Return => TokenKind::Return,
-            Self::Then => TokenKind::Then,
-            Self::True => TokenKind::True,
-            Self::Until => TokenKind::Until,
-            Self::While => TokenKind::While,
-            Self::Concat => TokenKind::Concat,
-            Self::Dots => TokenKind::Dots,
-            Self::Eq => TokenKind::Eq,
-            Self::Ge => TokenKind::Ge,
-            Self::Le => TokenKind::Le,
-            Self::Ne => TokenKind::Ne,
-            Self::Number(_) => TokenKind::Number,
-            Self::Name(_) => TokenKind::Name,
-            Self::Str(_) => TokenKind::Str,
-            Self::Char(ch) => TokenKind::Char(*ch),
-            Self::Eos => TokenKind::Eos,
-        }
-    }
-
-    /// Returns the unquoted token name for error messages.
-    ///
-    /// Matches PUC-Rio's `luaX_token2str`: returns the raw string without
-    /// surrounding quotes.
-    /// - Reserved words: `and`, `break`, `do`, ...
-    /// - Multi-char operators: `..`, `...`, `==`, ...
-    /// - Literals: `<name>`, `<number>`, `<string>`
-    /// - Single chars: the character itself (`;`, `+`, `-`, ...)
-    /// - End of stream: `<eof>`
+    /// Unquoted PUC-Rio token name for diagnostics.
     #[must_use]
     pub fn token2str(&self) -> String {
         match self {
-            // Reserved words
-            Self::And => "and".into(),
-            Self::Break => "break".into(),
-            Self::Do => "do".into(),
-            Self::Else => "else".into(),
-            Self::ElseIf => "elseif".into(),
-            Self::End => "end".into(),
-            Self::False => "false".into(),
-            Self::For => "for".into(),
-            Self::Function => "function".into(),
-            Self::If => "if".into(),
-            Self::In => "in".into(),
-            Self::Local => "local".into(),
-            Self::Nil => "nil".into(),
-            Self::Not => "not".into(),
-            Self::Or => "or".into(),
-            Self::Repeat => "repeat".into(),
-            Self::Return => "return".into(),
-            Self::Then => "then".into(),
-            Self::True => "true".into(),
-            Self::Until => "until".into(),
-            Self::While => "while".into(),
-            // Multi-char operators
-            Self::Concat => "..".into(),
-            Self::Dots => "...".into(),
-            Self::Eq => "==".into(),
-            Self::Ge => ">=".into(),
-            Self::Le => "<=".into(),
-            Self::Ne => "~=".into(),
-            // Literals
-            Self::Number(_) => "<number>".into(),
-            Self::Name(_) => "<name>".into(),
-            Self::Str(_) => "<string>".into(),
-            // Single chars (iscntrl check matches PUC-Rio)
             Self::Char(c) if c.is_ascii_control() => format!("char({c})"),
-            Self::Char(c) => format!("{}", char::from(*c)),
-            // End of stream
-            Self::Eos => "<eof>".into(),
+            Self::Char(c) => char::from(*c).to_string(),
+            _ => self.label().to_owned(),
         }
     }
 
@@ -368,33 +236,6 @@ impl Token {
 impl fmt::Display for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::And => write!(f, "and"),
-            Self::Break => write!(f, "break"),
-            Self::Do => write!(f, "do"),
-            Self::Else => write!(f, "else"),
-            Self::ElseIf => write!(f, "elseif"),
-            Self::End => write!(f, "end"),
-            Self::False => write!(f, "false"),
-            Self::For => write!(f, "for"),
-            Self::Function => write!(f, "function"),
-            Self::If => write!(f, "if"),
-            Self::In => write!(f, "in"),
-            Self::Local => write!(f, "local"),
-            Self::Nil => write!(f, "nil"),
-            Self::Not => write!(f, "not"),
-            Self::Or => write!(f, "or"),
-            Self::Repeat => write!(f, "repeat"),
-            Self::Return => write!(f, "return"),
-            Self::Then => write!(f, "then"),
-            Self::True => write!(f, "true"),
-            Self::Until => write!(f, "until"),
-            Self::While => write!(f, "while"),
-            Self::Concat => write!(f, ".."),
-            Self::Dots => write!(f, "..."),
-            Self::Eq => write!(f, "=="),
-            Self::Ge => write!(f, ">="),
-            Self::Le => write!(f, "<="),
-            Self::Ne => write!(f, "~="),
             Self::Number(n) => write!(f, "{n}"),
             Self::Name(s) => write!(f, "{s}"),
             Self::Str(s) => {
@@ -402,7 +243,7 @@ impl fmt::Display for Token {
                 write!(f, "{lossy}")
             }
             Self::Char(c) => write!(f, "{}", char::from(*c)),
-            Self::Eos => write!(f, "<eof>"),
+            _ => f.write_str(self.label()),
         }
     }
 }

@@ -11,7 +11,7 @@ fn srv(f: &Frame, lookup: &mut Lookup<'_>) -> Option<u32> {
         lookup.resolve(path)
     } else {
         f.texture_file_data_id
-            .and_then(|n| lookup.resolve(&format!("filedataid:{n}")))
+            .and_then(|n| super::file_data_slot(lookup, n))
     }
 }
 pub(super) fn has_content(f: &Frame) -> bool {

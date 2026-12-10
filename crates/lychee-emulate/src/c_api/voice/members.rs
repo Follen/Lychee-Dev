@@ -35,24 +35,26 @@ fn lookup_id(
 }
 
 fn publish_number(state: &mut LuaState, number: Option<f64>, restricted: bool) -> LuaResult<u32> {
-    let value = match number {
-        Some(number) if restricted => wrap_host_secret_number(state, number),
-        Some(number) => Val::Num(number),
-        None => Val::Nil,
-    };
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        match number {
+            Some(number) if restricted => wrap_host_secret_number(state, number),
+            Some(number) => Val::Num(number),
+            None => Val::Nil,
+        },
+    )
 }
 
 fn publish_string(state: &mut LuaState, text: Option<String>) -> LuaResult<u32> {
     let restricted = borrow_state(state)?.gameplay.voice.messaging_lockdown;
-    let value = match text {
-        Some(text) if restricted => wrap_host_secret_string(state, &text),
-        Some(text) => create_string(state, &text),
-        None => Val::Nil,
-    };
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        match text {
+            Some(text) if restricted => wrap_host_secret_string(state, &text),
+            Some(text) => create_string(state, &text),
+            None => Val::Nil,
+        },
+    )
 }
 
 fn get_guid(state: &mut LuaState) -> LuaResult<u32> {
@@ -81,28 +83,20 @@ fn local_id(state: &mut LuaState) -> LuaResult<u32> {
     publish_number(state, id, false)
 }
 
-fn is_local(state: &mut LuaState) -> LuaResult<u32> {
-    let value = member(state)?.is_some_and(|member| member.is_local_player);
-    state.push(Val::Bool(value));
-    Ok(1)
-}
-
 fn is_silenced(state: &mut LuaState) -> LuaResult<u32> {
     let restricted = borrow_state(state)?.gameplay.voice.messaging_lockdown;
-    let value = match member(state)? {
-        Some(member) if restricted => wrap_host_secret_bool(state, member.is_silenced),
-        Some(member) => Val::Bool(member.is_silenced),
-        None => Val::Nil,
-    };
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        match member(state)? {
+            Some(member) if restricted => wrap_host_secret_bool(state, member.is_silenced),
+            Some(member) => Val::Bool(member.is_silenced),
+            None => Val::Nil,
+        },
+    )
 }
 
 fn get_info(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(member) = member(state)? else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let member = some_or_return!(member(state)?, lua_values!(state, Val::Nil));
     let restricted = borrow_state(state)?.gameplay.voice.messaging_lockdown;
     let row = create_table(state);
     state.push(row);
@@ -155,12 +149,6 @@ fn get_volume(state: &mut LuaState) -> LuaResult<u32> {
     publish_number(state, volume, false)
 }
 
-fn is_muted(state: &mut LuaState) -> LuaResult<u32> {
-    let value = by_location(state)?.map_or(Val::Nil, |member| Val::Bool(member.is_muted_for_me));
-    state.push(value);
-    Ok(1)
-}
-
 fn update_members(
     state: &mut LuaState,
     guid: &str,
@@ -179,9 +167,7 @@ fn update_members(
 }
 
 fn toggle_mute(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(member) = by_location(state)? else {
-        return Ok(0);
-    };
+    let member = some_or_return!(by_location(state)?, Ok(0));
     let muted = !member.is_muted_for_me;
     let changed = update_members(state, &member.guid, |member| {
         let old = std::mem::replace(&mut member.is_muted_for_me, muted);
@@ -206,9 +192,7 @@ fn set_volume(state: &mut LuaState) -> LuaResult<u32> {
     if !(0.0..=100.0).contains(&volume) {
         return Err(runtime_error("Member volume must be a number in [0, 100]"));
     }
-    let Some(member) = by_location(state)? else {
-        return Ok(0);
-    };
+    let member = some_or_return!(by_location(state)?, Ok(0));
     let changed = update_members(state, &member.guid, |member| {
         let old = std::mem::replace(&mut member.volume, volume);
         old != volume
@@ -243,21 +227,22 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     {
         return Ok(());
     }
-    crate::c_api::register_namespace(
-        state,
-        "C_VoiceChat",
-        &[
-            ("GetMemberGUID", get_guid),
-            ("GetMemberID", get_id),
-            ("GetMemberInfo", get_info),
-            ("GetMemberName", get_name),
-            ("GetLocalPlayerMemberID", local_id),
-            ("IsMemberLocalPlayer", is_local),
-            ("IsMemberSilenced", is_silenced),
-            ("GetMemberVolume", get_volume),
-            ("SetMemberVolume", set_volume),
-            ("IsMemberMuted", is_muted),
-            ("ToggleMemberMuted", toggle_mute),
-        ],
-    )
+    c_ns!(state, "C_VoiceChat", {
+        "GetMemberGUID" => get_guid,
+        "GetMemberID" => get_id,
+        "GetMemberInfo" => get_info,
+        "GetMemberName" => get_name,
+        "GetLocalPlayerMemberID" => local_id,
+        "IsMemberLocalPlayer" => lua_get!(|state| {
+            member(state)?.is_some_and(|member| member.is_local_player)
+        }),
+        "IsMemberSilenced" => is_silenced,
+        "GetMemberVolume" => get_volume,
+        "SetMemberVolume" => set_volume,
+        "IsMemberMuted" => lua_get!(|state| {
+            by_location(state)?
+                .map_or(Val::Nil, |member| Val::Bool(member.is_muted_for_me))
+        }),
+        "ToggleMemberMuted" => toggle_mute,
+    })
 }

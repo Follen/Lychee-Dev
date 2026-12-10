@@ -1,9 +1,7 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_azerite_essence.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
 use crate::lua_api::frame::event;
-use crate::lua_api::methods::{
-    call_function_state, create_string, create_table, create_table_with_fields, table_set_num,
-};
+use crate::lua_api::methods::{call_function_state, create_string, create_table_with_fields};
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -53,30 +51,18 @@ pub struct AzeriteEssenceInfo {
 
 fn get_milestones(state: &mut LuaState) -> LuaResult<u32> {
     let milestones = sim(state)?.gameplay.azerite_essence.milestones.clone();
-    let table_val = create_table(state);
-    let Val::Table(table_ref) = table_val else {
-        unreachable!("create_table must return a table");
-    };
-    for (index, milestone) in milestones.iter().enumerate() {
-        let entry = build_milestone_table(state, milestone);
-        table_set_num(state, table_ref, (index + 1) as f64, entry);
-    }
-    state.push(table_val);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, milestone in milestones.iter() => build_milestone_table(state, milestone)),
+    )
 }
 
 fn get_essences(state: &mut LuaState) -> LuaResult<u32> {
     let ordered = ordered_essences(state)?;
-    let table_val = create_table(state);
-    let Val::Table(table_ref) = table_val else {
-        unreachable!("create_table must return a table");
-    };
-    for (index, essence) in ordered.iter().enumerate() {
-        let entry = build_essence_table(state, essence);
-        table_set_num(state, table_ref, (index + 1) as f64, entry);
-    }
-    state.push(table_val);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, essence in ordered.iter() => build_essence_table(state, essence)),
+    )
 }
 
 fn ordered_essences(state: &LuaState) -> LuaResult<Vec<AzeriteEssenceInfo>> {
@@ -94,19 +80,16 @@ fn ordered_essences(state: &LuaState) -> LuaResult<Vec<AzeriteEssenceInfo>> {
 
 fn get_essence_info(state: &mut LuaState) -> LuaResult<u32> {
     let essence_id = i32::from_stack(state, 1)?;
-    let Some(essence) = sim(state)?
-        .gameplay
-        .azerite_essence
-        .essences
-        .get(&essence_id)
-        .cloned()
-    else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-    let entry = build_essence_table(state, &essence);
-    state.push(entry);
-    Ok(1)
+    let essence = some_or_return!(
+        sim(state)?
+            .gameplay
+            .azerite_essence
+            .essences
+            .get(&essence_id)
+            .cloned(),
+        lua_values!(state, Val::Nil)
+    );
+    lua_values!(state, build_essence_table(state, &essence))
 }
 
 fn get_milestone_essence(state: &mut LuaState) -> LuaResult<u32> {
@@ -120,54 +103,25 @@ fn get_milestone_essence(state: &mut LuaState) -> LuaResult<u32> {
             .find(|m| m.id == milestone_id)
             .and_then(|m| m.active_essence_id)
     };
-    state.push(optional_id_val(active));
-    Ok(1)
+    lua_values!(state, optional_id_val(active))
 }
 
 fn get_milestone_info(state: &mut LuaState) -> LuaResult<u32> {
     let milestone_id = i32::from_stack(state, 1)?;
-    let Some(milestone) = find_milestone(state, milestone_id)? else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-    let entry = build_milestone_table(state, &milestone);
-    state.push(entry);
-    Ok(1)
+    let milestone = some_or_return!(
+        find_milestone(state, milestone_id)?,
+        lua_values!(state, Val::Nil)
+    );
+    lua_values!(state, build_milestone_table(state, &milestone))
 }
 
 fn get_milestone_spell(state: &mut LuaState) -> LuaResult<u32> {
     let milestone_id = i32::from_stack(state, 1)?;
-    let Some(milestone) = find_milestone(state, milestone_id)? else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
-    state.push(Val::Num(milestone.spell_id as f64));
-    Ok(1)
-}
-
-fn get_num_unlocked_essences(state: &mut LuaState) -> LuaResult<u32> {
-    let count = sim(state)?.gameplay.azerite_essence.num_unlocked;
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-
-fn get_pending_activation_essence(state: &mut LuaState) -> LuaResult<u32> {
-    let pending = sim(state)?
-        .gameplay
-        .azerite_essence
-        .pending_activation_essence;
-    state.push(optional_id_val(pending));
-    Ok(1)
-}
-
-fn has_pending_activation_essence(state: &mut LuaState) -> LuaResult<u32> {
-    let has_pending = sim(state)?
-        .gameplay
-        .azerite_essence
-        .pending_activation_essence
-        .is_some();
-    state.push(Val::Bool(has_pending));
-    Ok(1)
+    let milestone = some_or_return!(
+        find_milestone(state, milestone_id)?,
+        lua_values!(state, Val::Nil)
+    );
+    lua_values!(state, Val::Num(milestone.spell_id as f64))
 }
 
 fn set_pending_activation_essence(state: &mut LuaState) -> LuaResult<u32> {
@@ -228,8 +182,7 @@ fn activate_essence(state: &mut LuaState) -> LuaResult<u32> {
         "AZERITE_ESSENCE_CHANGED",
         &[Val::Num(essence_id as f64), Val::Num(rank as f64)],
     )?;
-    state.push(Val::Bool(true));
-    Ok(1)
+    lua_values!(state, Val::Bool(true))
 }
 
 fn try_activate_essence(
@@ -259,14 +212,6 @@ fn try_activate_essence(
     Ok(Some(essence_rank))
 }
 
-fn can_activate_essence(state: &mut LuaState) -> LuaResult<u32> {
-    let essence_id = i32::from_stack(state, 1)?;
-    let milestone_id = i32::from_stack(state, 2)?;
-    let allowed = essence_activation_allowed(state, essence_id, milestone_id)?;
-    state.push(Val::Bool(allowed));
-    Ok(1)
-}
-
 fn essence_activation_allowed(
     state: &LuaState,
     essence_id: i32,
@@ -294,16 +239,9 @@ fn essence_activation_allowed(
     Ok(milestone.unlocked)
 }
 
-fn can_open_ui(state: &mut LuaState) -> LuaResult<u32> {
-    let allowed = sim(state)?.gameplay.azerite_essence.has_neck_equipped;
-    state.push(Val::Bool(allowed));
-    Ok(1)
-}
-
 fn is_at_forge(state: &mut LuaState) -> LuaResult<u32> {
     let at_forge = sim(state)?.gameplay.azerite_essence.is_at_forge;
-    state.push(Val::Bool(at_forge));
-    Ok(1)
+    lua_values!(state, Val::Bool(at_forge))
 }
 
 fn close_forge(state: &mut LuaState) -> LuaResult<u32> {
@@ -358,36 +296,26 @@ fn unlock_milestone(state: &mut LuaState) -> LuaResult<u32> {
         "AZERITE_ESSENCE_MILESTONE_UNLOCKED",
         &[Val::Num(milestone_id as f64)],
     )?;
-    state.push(Val::Bool(true));
-    Ok(1)
-}
-
-fn has_never_activated_any_essences(state: &mut LuaState) -> LuaResult<u32> {
-    let never = sim(state)?.gameplay.azerite_essence.has_never_activated;
-    state.push(Val::Bool(never));
-    Ok(1)
+    lua_values!(state, Val::Bool(true))
 }
 
 fn get_essence_hyperlink(state: &mut LuaState) -> LuaResult<u32> {
     let essence_id = i32::from_stack(state, 1)?;
     let rank = i32::from_stack(state, 2)?;
-    let Some(essence) = sim(state)?
-        .gameplay
-        .azerite_essence
-        .essences
-        .get(&essence_id)
-        .cloned()
-    else {
-        state.push(Val::Nil);
-        return Ok(1);
-    };
+    let essence = some_or_return!(
+        sim(state)?
+            .gameplay
+            .azerite_essence
+            .essences
+            .get(&essence_id)
+            .cloned(),
+        lua_values!(state, Val::Nil)
+    );
     let link = format!(
         "|cffa335ee|Hazessence:{}:{}|h[{}]|h|r",
         essence_id, rank, essence.name
     );
-    let link_val = create_string(state, &link);
-    state.push(link_val);
-    Ok(1)
+    lua_values!(state, create_string(state, &link))
 }
 
 fn find_milestone(
@@ -444,45 +372,33 @@ fn optional_id_val(value: Option<i32>) -> Val {
         None => Val::Nil,
     }
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_AzeriteEssence",
-        &[
-            ("GetMilestones", get_milestones),
-            ("GetEssences", get_essences),
-            ("GetEssenceInfo", get_essence_info),
-            ("GetMilestoneEssence", get_milestone_essence),
-            ("GetMilestoneInfo", get_milestone_info),
-            ("GetMilestoneSpell", get_milestone_spell),
-            ("GetNumUnlockedEssences", get_num_unlocked_essences),
-            (
-                "GetPendingActivationEssence",
-                get_pending_activation_essence,
-            ),
-            (
-                "HasPendingActivationEssence",
-                has_pending_activation_essence,
-            ),
-            (
-                "SetPendingActivationEssence",
-                set_pending_activation_essence,
-            ),
-            (
-                "ClearPendingActivationEssence",
-                clear_pending_activation_essence,
-            ),
-            ("ActivateEssence", activate_essence),
-            ("CanActivateEssence", can_activate_essence),
-            ("CanOpenUI", can_open_ui),
-            ("IsAtForge", is_at_forge),
-            ("CloseForge", close_forge),
-            ("UnlockMilestone", unlock_milestone),
-            (
-                "HasNeverActivatedAnyEssences",
-                has_never_activated_any_essences,
-            ),
-            ("GetEssenceHyperlink", get_essence_hyperlink),
-        ],
-    )
+c_ns_fns! { install, "C_AzeriteEssence";
+    "GetMilestones" => get_milestones,
+    "GetEssences" => get_essences,
+    "GetEssenceInfo" => get_essence_info,
+    "GetMilestoneEssence" => get_milestone_essence,
+    "GetMilestoneInfo" => get_milestone_info,
+    "GetMilestoneSpell" => get_milestone_spell,
+    "GetNumUnlockedEssences" => sim_get!(|h| h.gameplay.azerite_essence.num_unlocked as f64),
+    "GetPendingActivationEssence" => sim_get!(|h| {
+        optional_id_val(h.gameplay.azerite_essence.pending_activation_essence)
+    }),
+    "HasPendingActivationEssence" => sim_get!(|h| {
+        h.gameplay
+            .azerite_essence
+            .pending_activation_essence
+            .is_some()
+    }),
+    "SetPendingActivationEssence" => set_pending_activation_essence,
+    "ClearPendingActivationEssence" => clear_pending_activation_essence,
+    "ActivateEssence" => activate_essence,
+    "CanActivateEssence" => lua_get!(|state, essence_id: i32, milestone_id: i32| {
+        essence_activation_allowed(state, essence_id, milestone_id)?
+    }),
+    "CanOpenUI" => sim_get!(|h| h.gameplay.azerite_essence.has_neck_equipped),
+    "IsAtForge" => is_at_forge,
+    "CloseForge" => close_forge,
+    "UnlockMilestone" => unlock_milestone,
+    "HasNeverActivatedAnyEssences" => sim_get!(|h| h.gameplay.azerite_essence.has_never_activated),
+    "GetEssenceHyperlink" => get_essence_hyperlink,
 }

@@ -449,16 +449,12 @@ fn execute_xml(
     private: Val,
     active: &mut BTreeSet<String>,
 ) -> LuaResult<()> {
-    let text = crate::xml::preprocess_xml(text.trim_start_matches('\u{feff}'))
+    let doc = xml_stream::prepared_document(text, &mut *sim_mut(state)?)
         .map_err(|e| runtime_error(format!("{canonical}: {e}")))?;
-    for range in
-        xml_stream::elements(&text).map_err(|e| runtime_error(format!("{canonical}: {e}")))?
-    {
-        let fragment = xml_stream::expand(&text[range], &*sim(state)?)
+    for fragment in doc.iter() {
+        let node = xml_stream::prepared_node(fragment, &mut *sim_mut(state)?)
             .map_err(|e| runtime_error(format!("{canonical}: {e}")))?;
-        let el: crate::xml::XmlElement = quick_xml::de::from_str(&fragment)
-            .map_err(|e| runtime_error(format!("{canonical}: {e}")))?;
-        let el = &el;
+        let el = &node.element;
         match el {
             crate::xml::XmlElement::Include(i) | crate::xml::XmlElement::IncludeLower(i) => {
                 execute_file(state, addon, canonical, &i.file, private, active)?

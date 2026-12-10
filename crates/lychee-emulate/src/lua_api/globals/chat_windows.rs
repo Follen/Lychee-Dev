@@ -108,38 +108,31 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
             ("CanPlayerSpeakLanguage", super::languages::can_speak),
         ],
     )?;
-    lua.register_function("SetChatWindowAlpha", set_chat_window_alpha)?;
-    lua.register_function("SetChatWindowSize", set_chat_window_size)?;
-    lua.register_function("SetChatWindowColor", set_chat_window_color)?;
-    lua.register_function("SetChatWindowLocked", set_chat_window_locked)?;
-    lua.register_function(
-        "SetChatWindowUninteractable",
-        set_chat_window_uninteractable,
-    )?;
-    lua.register_function("AddChatWindowChannel", add_chat_window_channel)?;
-    lua.register_function("RemoveChatWindowChannel", remove_chat_window_channel)?;
-    lua.register_function("AddChatWindowMessages", add_chat_window_messages)?;
-    lua.register_function("RemoveChatWindowMessages", remove_chat_window_messages)?;
-    lua.register_function("ChangeChatColor", change_chat_color)?;
-    lua.register_function("GetChatWindowChannels", get_chat_window_channels)?;
-    lua.register_function("GetChatWindowMessages", get_chat_window_messages)?;
-    lua.register_function("RedockChatWindows", redock_chat_windows)?;
-    lua.register_function("ResetChatWindows", reset_chat_windows)?;
-    lua.register_function("ResetChatColors", reset_chat_colors)?;
-    lua.register_function("GetChatWindowInfo", get_chat_window_info)?;
-    lua.register_function("SetChatWindowName", set_chat_window_name)?;
-    lua.register_function("SetChatWindowShown", set_chat_window_shown)?;
-    lua.register_function("SetChatWindowDocked", set_chat_window_docked)?;
-    lua.register_function(
-        "GetChatWindowSavedDimensions",
-        get_chat_window_saved_dimensions,
-    )?;
-    lua.register_function(
-        "SetChatWindowSavedDimensions",
-        set_chat_window_saved_dimensions,
-    )?;
-    lua.register_function("GetChatWindowSavedPosition", get_chat_window_saved_position)?;
-    lua.register_function("SetChatWindowSavedPosition", set_chat_window_saved_position)?;
+    globals_table! { lua;
+        SetChatWindowAlpha => set_chat_window_alpha,
+        SetChatWindowSize => set_chat_window_size,
+        SetChatWindowColor => set_chat_window_color,
+        SetChatWindowLocked => set_chat_window_locked,
+        SetChatWindowUninteractable => set_chat_window_uninteractable,
+        AddChatWindowChannel => add_chat_window_channel,
+        RemoveChatWindowChannel => remove_chat_window_channel,
+        AddChatWindowMessages => add_chat_window_messages,
+        RemoveChatWindowMessages => remove_chat_window_messages,
+        ChangeChatColor => change_chat_color,
+        GetChatWindowChannels => get_chat_window_channels,
+        GetChatWindowMessages => get_chat_window_messages,
+        RedockChatWindows => redock_chat_windows,
+        ResetChatWindows => reset_chat_windows,
+        ResetChatColors => reset_chat_colors,
+        GetChatWindowInfo => get_chat_window_info,
+        SetChatWindowName => set_chat_window_name,
+        SetChatWindowShown => set_chat_window_shown,
+        SetChatWindowDocked => set_chat_window_docked,
+        GetChatWindowSavedDimensions => get_chat_window_saved_dimensions,
+        SetChatWindowSavedDimensions => set_chat_window_saved_dimensions,
+        GetChatWindowSavedPosition => get_chat_window_saved_position,
+        SetChatWindowSavedPosition => set_chat_window_saved_position,
+    }?;
     Ok(())
 }
 fn stack_i32(state: &mut LuaState, index: i32) -> Option<i32> {
@@ -172,42 +165,33 @@ fn stack_truthy(state: &mut LuaState, index: i32, default: bool) -> bool {
     }
 }
 
-fn window_entry<'a>(
-    state: &'a mut LuaState,
-    index: i32,
-) -> LuaResult<std::cell::RefMut<'a, crate::lua_api::SimState>> {
-    let mut st = borrow_state_mut(state)?;
-    let modern = st.profile.source_family.is_mainline_family();
-    st.gameplay
+fn window_entry(sim: &mut crate::SimState, index: i32) -> &mut ChatWindow {
+    let modern = sim.profile.source_family.is_mainline_family();
+    sim.gameplay
         .chat
         .windows
         .entry(index)
-        .or_insert_with(|| ChatWindow::for_index(index, modern));
-    Ok(st)
+        .or_insert_with(|| ChatWindow::for_index(index, modern))
 }
 
-fn set_chat_window_alpha(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(index) = stack_i32(state, 1) else {
-        return Ok(0);
-    };
-    let alpha = stack_f32(state, 2).unwrap_or(1.0).clamp(0.0, 1.0);
-    let mut st = window_entry(state, index)?;
-    if let Some(w) = st.gameplay.chat.windows.get_mut(&index) {
-        w.alpha = alpha;
-    }
-    Ok(0)
+macro_rules! window_setters {
+    ($($name:ident => $field:ident, |$state:ident| $value:expr);+ $(;)?) => {$(
+        fn $name($state: &mut LuaState) -> LuaResult<u32> {
+            let Some(index) = stack_i32($state, 1) else { return Ok(0) };
+            let value = $value;
+            let mut sim = borrow_state_mut($state)?;
+            window_entry(&mut sim, index).$field = value;
+            Ok(0)
+        }
+    )+};
 }
-
-fn set_chat_window_size(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(index) = stack_i32(state, 1) else {
-        return Ok(0);
-    };
-    let font_size = stack_f32(state, 2).unwrap_or(12.0).max(1.0);
-    let mut st = window_entry(state, index)?;
-    if let Some(w) = st.gameplay.chat.windows.get_mut(&index) {
-        w.font_size = font_size;
-    }
-    Ok(0)
+window_setters! {
+    set_chat_window_alpha => alpha, |s| stack_f32(s, 2).unwrap_or(1.0).clamp(0.0, 1.0);
+    set_chat_window_size => font_size, |s| stack_f32(s, 2).unwrap_or(12.0).max(1.0);
+    set_chat_window_locked => locked, |s| stack_truthy(s, 2, true);
+    set_chat_window_uninteractable => uninteractable, |s| stack_truthy(s, 2, true);
+    set_chat_window_shown => shown, |s| matches!(stack_val(s, 2), Val::Bool(true));
+    set_chat_window_docked => docked_index, |s| stack_i32(s, 2);
 }
 
 fn set_chat_window_color(state: &mut LuaState) -> LuaResult<u32> {
@@ -217,36 +201,9 @@ fn set_chat_window_color(state: &mut LuaState) -> LuaResult<u32> {
     let r = stack_f32(state, 2).unwrap_or(1.0).clamp(0.0, 1.0);
     let g = stack_f32(state, 3).unwrap_or(1.0).clamp(0.0, 1.0);
     let b = stack_f32(state, 4).unwrap_or(1.0).clamp(0.0, 1.0);
-    let mut st = window_entry(state, index)?;
-    if let Some(w) = st.gameplay.chat.windows.get_mut(&index) {
-        w.r = r;
-        w.g = g;
-        w.b = b;
-    }
-    Ok(0)
-}
-
-fn set_chat_window_locked(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(index) = stack_i32(state, 1) else {
-        return Ok(0);
-    };
-    let locked = stack_truthy(state, 2, true);
-    let mut st = window_entry(state, index)?;
-    if let Some(w) = st.gameplay.chat.windows.get_mut(&index) {
-        w.locked = locked;
-    }
-    Ok(0)
-}
-
-fn set_chat_window_uninteractable(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(index) = stack_i32(state, 1) else {
-        return Ok(0);
-    };
-    let uninteractable = stack_truthy(state, 2, true);
-    let mut st = window_entry(state, index)?;
-    if let Some(w) = st.gameplay.chat.windows.get_mut(&index) {
-        w.uninteractable = uninteractable;
-    }
+    let mut sim = borrow_state_mut(state)?;
+    let window = window_entry(&mut sim, index);
+    (window.r, window.g, window.b) = (r, g, b);
     Ok(0)
 }
 
@@ -254,15 +211,13 @@ fn add_chat_window_channel(state: &mut LuaState) -> LuaResult<u32> {
     let (Some(index), Some(channel)) = (stack_i32(state, 1), required_string(state, 2)) else {
         return Ok(0);
     };
-    let mut st = window_entry(state, index)?;
-    let zone_channel = window_channel_zone_id(&st, &channel);
-    if let Some(w) = st.gameplay.chat.windows.get_mut(&index) {
-        let is_new_channel = w.channel_names.insert(channel.clone());
-        if is_new_channel {
-            w.channels.push(channel);
-        }
+    let mut sim = borrow_state_mut(state)?;
+    let zone_channel = window_channel_zone_id(&sim, &channel);
+    let window = window_entry(&mut sim, index);
+    if window.channel_names.insert(channel.clone()) {
+        window.channels.push(channel);
     }
-    drop(st);
+    drop(sim);
     // The original ChatFrame:AddChannel stores this return in zoneChannelList.
     state.push(zone_channel.map(Val::Num).unwrap_or(Val::Nil));
     Ok(1)
@@ -284,11 +239,10 @@ fn add_chat_window_messages(state: &mut LuaState) -> LuaResult<u32> {
     let (Some(index), Some(group)) = (stack_i32(state, 1), required_string(state, 2)) else {
         return Ok(0);
     };
-    let mut st = window_entry(state, index)?;
-    if let Some(w) = st.gameplay.chat.windows.get_mut(&index)
-        && !w.messages.iter().any(|message| message == &group)
-    {
-        w.messages.push(group);
+    let mut sim = borrow_state_mut(state)?;
+    let messages = &mut window_entry(&mut sim, index).messages;
+    if !messages.contains(&group) {
+        messages.push(group);
     }
     Ok(0)
 }
@@ -297,10 +251,10 @@ fn remove_chat_window_messages(state: &mut LuaState) -> LuaResult<u32> {
     let (Some(index), Some(group)) = (stack_i32(state, 1), required_string(state, 2)) else {
         return Ok(0);
     };
-    let mut st = window_entry(state, index)?;
-    if let Some(w) = st.gameplay.chat.windows.get_mut(&index) {
-        w.messages.retain(|message| message != &group);
-    }
+    let mut sim = borrow_state_mut(state)?;
+    window_entry(&mut sim, index)
+        .messages
+        .retain(|message| message != &group);
     Ok(0)
 }
 
@@ -326,43 +280,8 @@ fn set_chat_window_name(state: &mut LuaState) -> LuaResult<u32> {
     let Some(name) = Option::<String>::from_stack(state, 2).ok().flatten() else {
         return Ok(0);
     };
-    window_entry(state, index)?
-        .gameplay
-        .chat
-        .windows
-        .get_mut(&index)
-        .unwrap()
-        .name = name;
-    Ok(0)
-}
-
-fn set_chat_window_shown(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(index) = stack_i32(state, 1) else {
-        return Ok(0);
-    };
-    let shown = matches!(stack_val(state, 2), Val::Bool(true));
-    window_entry(state, index)?
-        .gameplay
-        .chat
-        .windows
-        .get_mut(&index)
-        .unwrap()
-        .shown = shown;
-    Ok(0)
-}
-
-fn set_chat_window_docked(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(index) = stack_i32(state, 1) else {
-        return Ok(0);
-    };
-    let docked_index = stack_i32(state, 2);
-    window_entry(state, index)?
-        .gameplay
-        .chat
-        .windows
-        .get_mut(&index)
-        .unwrap()
-        .docked_index = docked_index;
+    let mut sim = borrow_state_mut(state)?;
+    window_entry(&mut sim, index).name = name;
     Ok(0)
 }
 
@@ -372,8 +291,8 @@ fn set_chat_window_saved_dimensions(state: &mut LuaState) -> LuaResult<u32> {
     };
     let width = stack_f32(state, 2);
     let height = stack_f32(state, 3);
-    let mut sim = window_entry(state, index)?;
-    let window = sim.gameplay.chat.windows.get_mut(&index).unwrap();
+    let mut sim = borrow_state_mut(state)?;
+    let window = window_entry(&mut sim, index);
     window.saved_width = width;
     window.saved_height = height;
     Ok(0)
@@ -405,8 +324,8 @@ fn set_chat_window_saved_position(state: &mut LuaState) -> LuaResult<u32> {
     let point = Option::<String>::from_stack(state, 2).ok().flatten();
     let x_offset = stack_f32(state, 3);
     let y_offset = stack_f32(state, 4);
-    let mut sim = window_entry(state, index)?;
-    let window = sim.gameplay.chat.windows.get_mut(&index).unwrap();
+    let mut sim = borrow_state_mut(state)?;
+    let window = window_entry(&mut sim, index);
     window.saved_point = point;
     window.saved_x_offset = x_offset;
     window.saved_y_offset = y_offset;

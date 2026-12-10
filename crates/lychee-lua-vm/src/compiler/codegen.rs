@@ -1,11 +1,8 @@
-//! Code generator: compiles an AST into a Proto (bytecode).
-//!
-//! Follows PUC-Rio's `lcode.c` and `lparser.c` compiler structure.
-//! Key data structures: `FuncState` tracks per-function compilation state,
-//! `ExprContext` (maps to PUC-Rio's `expdesc`) tracks expression state
-//! during code generation, and `BlockContext` tracks lexical scopes.
+//! Compile Lua syntax trees into register bytecode and nested function prototypes.
 
+use smallvec::SmallVec;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::error::{LuaError, LuaResult, SyntaxError};
 
@@ -23,16 +20,42 @@ use crate::vm::proto::{
 use crate::vm::string::lua_hash;
 use crate::vm::value::Val;
 
-// ---------------------------------------------------------------------------
+type ConstantMap<K, V> = HashMap<K, V, BuildHasherDefault<ConstantHasher>>;
+
+/// Keys are fixed-width numbers, boolean tags or already-computed Lua hashes.
+#[derive(Default)]
+struct ConstantHasher(u64);
+
+impl Hasher for ConstantHasher {
+    #[inline]
+    fn write_u64(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_u32(&mut self, word: u32) {
+        self.write_u64(u64::from(word));
+    }
+    fn write_u8(&mut self, byte: u8) {
+        self.write_u64(u64::from(byte));
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u8(*byte);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0.rotate_left(31)
+    }
+}
+
 // ExprContext (maps to PUC-Rio's expdesc)
-// ---------------------------------------------------------------------------
 
 /// Expression kind: what state is this expression in?
 ///
 /// Maps directly to PUC-Rio's `expkind` enum. The expression kind determines
 /// how `info` and `aux` are interpreted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Variants used in chunk 2i (full code generation)
+#[allow(dead_code)]
 pub(crate) enum ExprKind {
     /// No value (void expression).
     Void,
@@ -89,14 +112,7 @@ pub(crate) struct ExprContext {
 
 impl ExprContext {
     fn void() -> Self {
-        Self {
-            kind: ExprKind::Void,
-            info: 0,
-            aux: 0,
-            nval: 0.0,
-            t: NO_JUMP,
-            f: NO_JUMP,
-        }
+        Self::new(ExprKind::Void, 0)
     }
 
     fn new(kind: ExprKind, info: i32) -> Self {
@@ -112,12 +128,8 @@ impl ExprContext {
 
     fn number(val: f64) -> Self {
         Self {
-            kind: ExprKind::KNum,
-            info: 0,
-            aux: 0,
             nval: val,
-            t: NO_JUMP,
-            f: NO_JUMP,
+            ..Self::new(ExprKind::KNum, 0)
         }
     }
 
@@ -133,9 +145,7 @@ impl ExprContext {
     }
 }
 
-// ---------------------------------------------------------------------------
 // UpvalDesc
-// ---------------------------------------------------------------------------
 
 /// Describes how an upvalue is captured from a parent scope.
 #[derive(Debug, Clone)]
@@ -149,9 +159,7 @@ pub(crate) struct UpvalDesc {
     pub name: String,
 }
 
-// ---------------------------------------------------------------------------
 // BlockContext
-// ---------------------------------------------------------------------------
 
 /// Tracks a lexical block scope during compilation.
 ///
@@ -168,9 +176,7 @@ struct BlockContext {
     break_list: i32,
 }
 
-// ---------------------------------------------------------------------------
 // FuncState
-// ---------------------------------------------------------------------------
 
 /// Key for constant pool deduplication hash map.
 /// Uses bitwise equality for numbers (NaN != NaN, +0.0 != -0.0).
@@ -194,11 +200,6 @@ impl ConstantKey {
             bits: u64::from(value),
         }
     }
-}
-
-struct StringConstantEntry {
-    pool_pos: usize,
-    index: u32,
 }
 
 /// Per-function compilation state.
@@ -230,9 +231,9 @@ pub(crate) struct FuncState {
     /// O(1) constant pool dedup index. Maps constant values to their
     /// index in `proto.constants`. Mirrors PUC-Rio's `fs->h` hash table
     /// (`addk` in `lcode.c:224`).
-    constant_index: HashMap<ConstantKey, u32>,
+    constant_index: ConstantMap<ConstantKey, u32>,
     /// String constant dedup buckets keyed by cached Lua hash.
-    string_constant_index: HashMap<u32, Vec<StringConstantEntry>>,
+    string_constant_index: ConstantMap<u32, SmallVec<[usize; 1]>>,
 }
 
 impl FuncState {
@@ -247,8 +248,8 @@ impl FuncState {
             jpc: NO_JUMP,
             last_target: -1,
             nil_k: None,
-            constant_index: HashMap::new(),
-            string_constant_index: HashMap::new(),
+            constant_index: ConstantMap::default(),
+            string_constant_index: ConstantMap::default(),
         }
     }
 
@@ -258,9 +259,7 @@ impl FuncState {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Compiler
-// ---------------------------------------------------------------------------
 
 /// Top-level compiler state: manages the function state stack.
 pub struct Compiler {
@@ -314,8 +313,6 @@ impl Compiler {
             raw_message: None,
         })
     }
-
-    // -- Instruction emission --
 
     /// Emits an instruction and records line info. Returns the pc.
     pub(crate) fn emit(&mut self, instr: Instruction, line: u32) -> usize {
@@ -387,8 +384,6 @@ impl Compiler {
     pub(crate) fn set_instruction(&mut self, pc: usize, instr: Instruction) {
         self.fs_mut().proto.code[pc] = instr.raw();
     }
-
-    // -- Jump management --
 
     /// Emits a JMP instruction. Returns the pc of the jump.
     pub(crate) fn emit_jump(&mut self, line: u32) -> usize {
@@ -562,8 +557,6 @@ impl Compiler {
         self.emit_abc(OpCode::LoadBool, reg, b, jump, line)
     }
 
-    // -- Constant pool --
-
     /// Adds a value to the constant pool, deduplicating via hash map.
     /// Returns the constant index.
     ///
@@ -616,8 +609,9 @@ impl Compiler {
 
         let hash = lua_hash(s);
         if let Some(entries) = fs.string_constant_index.get(&hash) {
-            for entry in entries {
-                if fs.proto.string_pool[entry.pool_pos].bytes.as_slice() == s {
+            for &position in entries {
+                let entry = &fs.proto.string_pool[position];
+                if entry.bytes.as_slice() == s {
                     return Ok(entry.index);
                 }
             }
@@ -638,10 +632,7 @@ impl Compiler {
         fs.string_constant_index
             .entry(hash)
             .or_default()
-            .push(StringConstantEntry {
-                pool_pos,
-                index: idx,
-            });
+            .push(pool_pos);
         Ok(idx)
     }
 
@@ -671,8 +662,6 @@ impl Compiler {
         self.fs_mut().nil_k = Some(idx);
         Ok(idx)
     }
-
-    // -- Register allocation --
 
     /// Allocates one register. Returns its index.
     pub(crate) fn alloc_reg(&mut self) -> LuaResult<u32> {
@@ -716,8 +705,6 @@ impl Compiler {
         }
         Ok(())
     }
-
-    // -- Variable resolution --
 
     /// Searches for a local variable by name in the current function.
     /// Returns the register index if found.
@@ -850,8 +837,6 @@ impl Compiler {
         Ok(None) // Not found, will be global
     }
 
-    // -- Local variable management --
-
     /// Creates a new local variable entry and registers it (pushes to
     /// `active_vars`). The variable is not yet activated (visible) until
     /// `activate_locals` is called.
@@ -916,8 +901,6 @@ impl Compiler {
             }
         }
     }
-
-    // -- Block management --
 
     /// Enters a new block scope.
     pub(crate) fn enter_block(&mut self, is_breakable: bool) {
@@ -997,8 +980,6 @@ impl Compiler {
         }
         Err(self.syntax_error("no loop to break"))
     }
-
-    // -- Expression discharge --
 
     /// Converts variable expressions to values by emitting load instructions.
     pub(crate) fn discharge_vars(&mut self, e: &mut ExprContext, line: u32) {
@@ -1221,8 +1202,6 @@ impl Compiler {
         }
     }
 
-    // -- Variable store --
-
     /// Stores expression `ex` into variable `var`.
     /// Maps to PUC-Rio's `luaK_storevar`.
     pub(crate) fn storevar(
@@ -1256,8 +1235,6 @@ impl Compiler {
         self.free_expr(ex);
         Ok(())
     }
-
-    // -- Conditional jumps --
 
     /// Compiles a boolean condition expression, returning the false-list.
     /// Maps to PUC-Rio's `cond()` (lparser.c:963-970).
@@ -1374,8 +1351,6 @@ impl Compiler {
         Ok(self.emit_jump(line) as i32)
     }
 
-    // -- Expression value conversion --
-
     /// Discharges expression to a value form (not necessarily a register).
     /// Like `discharge_vars` but also handles jump patching.
     pub(crate) fn exp2val(&mut self, e: &mut ExprContext, line: u32) {
@@ -1406,8 +1381,6 @@ impl Compiler {
             e.kind = ExprKind::Relocable;
         }
     }
-
-    // -- Code generation for operators --
 
     /// Sets an expression to an indexed form: `info=table_reg, aux=key_rk`.
     pub(crate) fn set_indexed(
@@ -1729,66 +1702,30 @@ impl Compiler {
         self.fs_mut().free_reg = (base + 1) as u8;
     }
 
-    // -- Function state management --
-
     /// Pushes a new function state for compiling an inner function.
-    pub(crate) fn enter_function(&mut self, source: &str) {
-        let fs = FuncState::new(source);
+    fn enter_function(&mut self) {
+        let fs = FuncState::new(&self.source_name);
         self.func_states.push(fs);
     }
 
-    /// Pops the current function state and returns its completed Proto.
-    ///
-    /// # Panics
-    /// Panics if called when no function state exists.
+    /// Emit the implicit return and close debug ranges while the frame is active.
     #[allow(clippy::expect_used)]
-    pub(crate) fn leave_function(&mut self) -> Proto {
-        // Emit final return
+    fn finish_function(&mut self) -> (Proto, Vec<UpvalDesc>) {
         self.emit_abc(OpCode::Return, 0, 1, 0, self.current_line);
-        // Close remaining local variable debug info (PUC-Rio: removevars(ls, 0)).
         self.remove_locals(0);
-        let mut fs = self
-            .func_states
-            .pop()
-            .expect("cannot leave global function");
-        // Copy upvalue names to proto for debug info.
-        fs.proto.upvalue_names = fs.upvalues.iter().map(|uv| uv.name.clone()).collect();
-        fs.proto
-    }
-
-    /// Finalizes the main chunk's Proto.
-    ///
-    /// # Panics
-    /// Panics if called when no function state exists.
-    #[allow(clippy::expect_used)]
-    fn finish_main(&mut self) -> Proto {
-        // Emit final return for main chunk
-        self.emit_abc(OpCode::Return, 0, 1, 0, self.current_line);
-        // Close remaining local variable debug info (PUC-Rio: removevars(ls, 0)).
-        self.remove_locals(0);
-        let mut fs = self
-            .func_states
-            .pop()
-            .expect("cannot finish without main function");
-        // Copy upvalue names to proto for debug info.
-        fs.proto.upvalue_names = fs.upvalues.iter().map(|uv| uv.name.clone()).collect();
-        fs.proto
+        let mut frame = self.func_states.pop().expect("function being compiled");
+        frame.proto.upvalue_names = frame
+            .upvalues
+            .iter_mut()
+            .map(|uv| std::mem::take(&mut uv.name))
+            .collect();
+        (frame.proto, frame.upvalues)
     }
 }
 
 /// Compiles a Lua source string into a Proto (function prototype).
 pub fn compile(source: &[u8], name: &str) -> LuaResult<ProtoRef> {
-    let block = parser::parse(source, name)?;
-    let mut compiler = Compiler::new(name);
-
-    // Main chunk: vararg function with 0 params
-    compiler.fs_mut().proto.is_vararg = 2; // VARARG_ISVARARG
-    compiler.fs_mut().proto.num_params = 0;
-
-    compile_block(&mut compiler, &block)?;
-
-    let proto = compiler.finish_main();
-    Ok(ProtoRef::new(proto))
+    compile_with_lexer(Lexer::borrowed(source, name), name)
 }
 
 /// Compiles Lua source from a reader-based lexer into a Proto.
@@ -1805,7 +1742,7 @@ pub fn compile_with_lexer(lexer: Lexer<'_>, name: &str) -> LuaResult<ProtoRef> {
 
     compile_block(&mut compiler, &block)?;
 
-    let proto = compiler.finish_main();
+    let (proto, _) = compiler.finish_function();
     Ok(ProtoRef::new(proto))
 }
 
@@ -1930,8 +1867,6 @@ fn compile_stat(compiler: &mut Compiler, stat: &super::ast::Stat) -> LuaResult<(
         Stat::ExprStat { expr, .. } => compile_expr_stat(compiler, expr, line),
     }
 }
-
-// -- Statement compilation helpers --
 
 fn compile_assign(
     compiler: &mut Compiler,
@@ -2443,8 +2378,6 @@ fn compile_expr_stat(
     Ok(())
 }
 
-// -- Expression compilation --
-
 /// Compiles an expression list. Returns (count, last_expression).
 fn compile_exprlist(
     compiler: &mut Compiler,
@@ -2529,7 +2462,7 @@ fn compile_funcbody(
     need_self: bool,
     line: u32,
 ) -> LuaResult<ExprContext> {
-    compiler.enter_function(&compiler.source_name.clone());
+    compiler.enter_function();
     compiler.fs_mut().proto.line_defined = line;
 
     // Add 'self' parameter if needed
@@ -2577,14 +2510,7 @@ fn compile_funcbody(
     // PUC-Rio: close_func uses fs->ls->lastline for luaK_ret.
     compiler.current_line = body.end_line;
 
-    // Save child's upvalue descriptors before leave_function discards them.
-    // PUC-Rio accesses func->upvalues in pushclosure while the child
-    // FuncState is still alive; we save a copy because leave_function
-    // pops the FuncState entirely.
-    let child_upvalues = compiler.fs().upvalues.clone();
-
-    // Leave function — emits final RETURN and pops FuncState
-    let proto = compiler.leave_function();
+    let (proto, child_upvalues) = compiler.finish_function();
 
     // Add proto as a child of the current function
     let parent_fs = compiler.fs_mut();
@@ -2879,8 +2805,6 @@ pub(crate) fn int2fb(mut x: u32) -> u32 {
 mod tests {
     use super::*;
 
-    // -- Compiler construction --
-
     #[test]
     fn empty_program_compiles() {
         let proto = compile(b"", "test").unwrap();
@@ -2898,8 +2822,6 @@ mod tests {
         let instr = Instruction::from_raw(proto.code[0]);
         assert_eq!(instr.opcode(), OpCode::Return);
     }
-
-    // -- Constant pool --
 
     #[test]
     fn number_constant_dedup() {
@@ -2930,8 +2852,6 @@ mod tests {
         assert_eq!(k1, k2);
     }
 
-    // -- Register allocation --
-
     #[test]
     fn alloc_and_free_reg() {
         let mut compiler = Compiler::new("test");
@@ -2959,8 +2879,6 @@ mod tests {
         assert!(compiler.check_stack(2).is_err());
     }
 
-    // -- Variable resolution --
-
     #[test]
     fn resolve_global() {
         let mut compiler = Compiler::new("test");
@@ -2979,8 +2897,6 @@ mod tests {
         assert_eq!(e.kind, ExprKind::Local);
         assert_eq!(e.info, 0); // Register 0
     }
-
-    // -- Block management --
 
     #[test]
     fn enter_leave_block() {
@@ -3005,8 +2921,6 @@ mod tests {
         assert_eq!(compiler.fs().num_active_vars, 0);
     }
 
-    // -- Instruction emission --
-
     #[test]
     fn emit_instruction() {
         let mut compiler = Compiler::new("test");
@@ -3026,8 +2940,6 @@ mod tests {
         assert_eq!(compiler.fs().proto.line_info[0], 5);
         assert_eq!(compiler.fs().proto.line_info[1], 10);
     }
-
-    // -- Expression discharge --
 
     #[test]
     fn discharge_nil() {
@@ -3084,8 +2996,6 @@ mod tests {
         assert_eq!(instr.b(), 0);
     }
 
-    // -- Compile integration --
-
     #[test]
     fn compile_return_number() {
         let proto = compile(b"return 42", "test").unwrap();
@@ -3130,8 +3040,6 @@ mod tests {
         assert_eq!(loadk_count, 3);
     }
 
-    // -- Helper --
-
     /// Returns the sequence of opcodes in a compiled proto.
     fn opcodes(proto: &Proto) -> Vec<OpCode> {
         proto
@@ -3140,8 +3048,6 @@ mod tests {
             .map(|&raw| Instruction::from_raw(raw).opcode())
             .collect()
     }
-
-    // -- Statement compilation --
 
     #[test]
     fn compile_local_decl() {
@@ -3182,8 +3088,6 @@ mod tests {
         let proto = compile(b"do local x = 1 end; return", "test").unwrap();
         assert!(proto.code.len() >= 2);
     }
-
-    // -- Control flow --
 
     #[test]
     fn compile_while_loop() {
@@ -3263,8 +3167,6 @@ mod tests {
         // Break emits a JMP that gets patched to loop exit
         assert!(ops.contains(&OpCode::Jmp));
     }
-
-    // -- Expression compilation --
 
     #[test]
     fn compile_arithmetic() {
@@ -3349,8 +3251,6 @@ mod tests {
         );
     }
 
-    // -- Function compilation --
-
     #[test]
     fn compile_function_call() {
         let proto = compile(b"print(42)", "test").unwrap();
@@ -3403,8 +3303,6 @@ mod tests {
         assert!(child.is_vararg & 2 != 0); // VARARG_ISVARARG
     }
 
-    // -- Table construction --
-
     #[test]
     fn compile_empty_table() {
         let proto = compile(b"return {}", "test").unwrap();
@@ -3436,8 +3334,6 @@ mod tests {
         assert!(ops.contains(&OpCode::SetTable));
     }
 
-    // -- Table access --
-
     #[test]
     fn compile_table_field_access() {
         let proto = compile(b"local t = {}; return t.x", "test").unwrap();
@@ -3451,8 +3347,6 @@ mod tests {
         let ops = opcodes(&proto);
         assert!(ops.contains(&OpCode::GetTable));
     }
-
-    // -- Tail calls --
 
     #[test]
     fn compile_tail_call() {
@@ -3469,15 +3363,11 @@ mod tests {
         );
     }
 
-    // -- Line info --
-
     #[test]
     fn compile_line_info() {
         let proto = compile(b"return 42", "test").unwrap();
         assert_eq!(proto.code.len(), proto.line_info.len());
     }
-
-    // -- Edge cases --
 
     #[test]
     fn compile_return_string() {
@@ -3567,8 +3457,6 @@ mod tests {
             "{error}"
         );
     }
-
-    // -- int2fb --
 
     #[test]
     fn int2fb_small_values() {

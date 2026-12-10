@@ -1,8 +1,7 @@
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_allied_races.rs, GPL-3.0-only).
 use crate::bridge::FromStack;
 use crate::lua_api::methods::{
-    call_function_state, create_string, create_table, create_table_with_fields, table_set_num,
-    table_set_static,
+    call_function_state, create_string, create_table, create_table_with_fields,
 };
 use crate::lua_api::sim;
 use lychee_lua_vm::vm::state::LuaState;
@@ -35,29 +34,26 @@ fn get_race_info_by_id(state: &mut LuaState) -> LuaResult<u32> {
     let Ok(race_id) = i64::from_stack(state, 1) else {
         return Ok(0);
     };
-    let Some(info) = sim(state)?.gameplay.allied_races.get(&race_id).cloned() else {
-        return Ok(0);
-    };
-    let table = build_allied_race_info_table(state, &info);
-    state.push(table);
-    Ok(1)
+    let info = some_or_return!(
+        sim(state)?.gameplay.allied_races.get(&race_id).cloned(),
+        Ok(0)
+    );
+    lua_values!(state, build_allied_race_info_table(state, &info))
 }
 
 fn get_all_racial_abilities_from_id(state: &mut LuaState) -> LuaResult<u32> {
     let Ok(race_id) = i64::from_stack(state, 1) else {
         return Ok(0);
     };
-    let Some(abilities) = sim(state)?
-        .gameplay
-        .allied_races
-        .get(&race_id)
-        .map(|info| info.racial_abilities.clone())
-    else {
-        return Ok(0);
-    };
-    let table = build_racial_ability_sequence(state, &abilities);
-    state.push(table);
-    Ok(1)
+    let abilities = some_or_return!(
+        sim(state)?
+            .gameplay
+            .allied_races
+            .get(&race_id)
+            .map(|info| info.racial_abilities.clone()),
+        Ok(0)
+    );
+    lua_values!(state, build_racial_ability_sequence(state, &abilities))
 }
 
 fn build_allied_race_info_table(state: &mut LuaState, info: &AlliedRaceInfo) -> Val {
@@ -99,9 +95,11 @@ fn build_racial_ability_entry(state: &mut LuaState, ability: &AlliedRaceRacialAb
     let entry = create_table(state);
     let name = create_string(state, &ability.name);
     let description = create_string(state, &ability.description);
-    table_set_static(state, entry, "name", name);
-    table_set_static(state, entry, "description", description);
-    table_set_static(state, entry, "icon", Val::Num(ability.icon as f64));
+    lua_fields!(state, entry, {
+        "name" => name,
+        "description" => description,
+        "icon" => Val::Num(ability.icon as f64),
+    });
     entry
 }
 
@@ -113,15 +111,7 @@ pub(super) fn build_sequence<T, F>(state: &mut LuaState, items: &[T], mut to_val
 where
     F: FnMut(&mut LuaState, &T) -> Val,
 {
-    let sequence = create_table(state);
-    let Val::Table(sequence_ref) = sequence else {
-        unreachable!("create_table must return a table");
-    };
-    for (index, item) in items.iter().enumerate() {
-        let val = to_val(state, item);
-        table_set_num(state, sequence_ref, (index + 1) as f64, val);
-    }
-    sequence
+    lua_array!(state, item in items.iter() => to_val(state, item))
 }
 
 pub(crate) fn create_color_mixin(state: &mut LuaState, r: f64, g: f64, b: f64) -> Val {
@@ -153,16 +143,7 @@ fn fallback_color_table(state: &mut LuaState, r: f64, g: f64, b: f64) -> Val {
         ],
     )
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_AlliedRaces",
-        &[
-            ("GetRaceInfoByID", get_race_info_by_id),
-            (
-                "GetAllRacialAbilitiesFromID",
-                get_all_racial_abilities_from_id,
-            ),
-        ],
-    )
+c_ns_fns! { install, "C_AlliedRaces";
+    "GetRaceInfoByID" => get_race_info_by_id,
+    "GetAllRacialAbilitiesFromID" => get_all_racial_abilities_from_id,
 }

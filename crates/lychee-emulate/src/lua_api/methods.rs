@@ -332,11 +332,30 @@ pub(crate) fn frame_accessible(state: &LuaState, id: u64) -> LuaResult<bool> {
     let Some(f) = s.widgets.get(id) else {
         return Ok(false);
     };
+    Ok(can_read_frame(state, &s, f))
+}
+
+/// Read a field while the frame used for the access check is still borrowed.
+pub(super) fn read_frame<T>(
+    state: &LuaState,
+    read: impl FnOnce(&crate::widget::Frame) -> T,
+) -> LuaResult<T> {
+    let id = super::frame::id(state, crate::bridge::stack_val(state, 1))?;
+    let sim = super::sim(state)?;
+    let frame = sim
+        .widgets
+        .get(id)
+        .filter(|frame| can_read_frame(state, &sim, frame))
+        .ok_or_else(|| runtime_error("frame is forbidden"))?;
+    Ok(read(frame))
+}
+
+fn can_read_frame(state: &LuaState, s: &super::SimState, f: &crate::widget::Frame) -> bool {
     let restricted_auras = s.profile.caps.secret_values_12_0
         && s.profile.interface_version >= 120100
         && s.world.in_combat
         && f.access_restrictions & 1 != 0;
-    Ok((!f.forbidden || lychee_lua_vm::api::state_is_secure(state))
+    (!f.forbidden || lychee_lua_vm::api::state_is_secure(state))
         && !f.is_fully_locked_down()
-        && (!restricted_auras || lychee_lua_vm::api::state_is_secure(state)))
+        && (!restricted_auras || lychee_lua_vm::api::state_is_secure(state))
 }

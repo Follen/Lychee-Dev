@@ -17,13 +17,6 @@ pub struct InvasionDetails {
     seconds_left: Option<u32>,
 }
 
-fn invasion_for_map(state: &mut LuaState) -> LuaResult<u32> {
-    let map = i32::from_stack(state, 1)?;
-    let id = sim(state)?.gameplay.invasions.get(&map).copied();
-    state.push(optional_id(id));
-    Ok(1)
-}
-
 fn optional_id(id: Option<i32>) -> Val {
     id.map_or(Val::Nil, |id| Val::Num(f64::from(id)))
 }
@@ -31,9 +24,7 @@ fn optional_id(id: Option<i32>) -> Val {
 fn invasion_info(state: &mut LuaState) -> LuaResult<u32> {
     let id = i32::from_stack(state, 1)?;
     let details = sim(state)?.gameplay.invasion_details.get(&id).cloned();
-    let Some(details) = details else {
-        return Ok(0);
-    };
+    let details = some_or_return!(details, Ok(0));
     let factory =
         crate::lua_api::methods::table_get(state, Val::Table(state.global), "CreateVector2D");
     let position =
@@ -41,18 +32,19 @@ fn invasion_info(state: &mut LuaState) -> LuaResult<u32> {
     let name = create_string(state, &details.name);
     let atlas = create_string(state, &details.atlas_name);
     let reward = optional_id(details.reward_quest_id);
-    let info = create_table_with_fields(
+    lua_values!(
         state,
-        &[
-            ("invasionID", Val::Num(f64::from(id))),
-            ("name", name),
-            ("position", position),
-            ("atlasName", atlas),
-            ("rewardQuestID", reward),
-        ],
-    );
-    state.push(info);
-    Ok(1)
+        create_table_with_fields(
+            state,
+            &[
+                ("invasionID", Val::Num(f64::from(id))),
+                ("name", name),
+                ("position", position),
+                ("atlasName", atlas),
+                ("rewardQuestID", reward),
+            ],
+        ),
+    )
 }
 
 fn invasion_time_left(state: &mut LuaState) -> LuaResult<u32> {
@@ -63,19 +55,16 @@ fn invasion_time_left(state: &mut LuaState) -> LuaResult<u32> {
         .get(&id)
         .and_then(|row| row.seconds_left);
     // R88h146: the native timer truncates whole seconds to minutes.
-    let minutes = seconds.map_or(Val::Nil, |seconds| Val::Num(f64::from(seconds / 60)));
-    state.push(minutes);
-    Ok(1)
+    lua_values!(
+        state,
+        seconds.map_or(Val::Nil, |seconds| Val::Num(f64::from(seconds / 60)))
+    )
 }
 
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_InvasionInfo",
-        &[
-            ("GetInvasionForUiMapID", invasion_for_map),
-            ("GetInvasionInfo", invasion_info),
-            ("GetInvasionTimeLeft", invasion_time_left),
-        ],
-    )
+c_ns_fns! { install, "C_InvasionInfo";
+    "GetInvasionForUiMapID" => sim_get!(|h, map: i32| {
+        optional_id(h.gameplay.invasions.get(&map).copied())
+    }),
+    "GetInvasionInfo" => invasion_info,
+    "GetInvasionTimeLeft" => invasion_time_left,
 }

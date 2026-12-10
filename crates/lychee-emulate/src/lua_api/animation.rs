@@ -1,58 +1,32 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/animation.rs, GPL-3.0-only).
 //! Minimal animation state used by the current rilua-side create methods.
 
-use std::collections::HashMap;
+use crate::fx_hash::FxHashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnimationType {
-    Alpha,
-    Translation,
-    Scale,
-    Rotation,
-    LineTranslation,
-    LineScale,
-    Path,
-    FlipBook,
-    VertexColor,
-    TextureCoordTranslation,
-    RadialProgress,
-    Animation,
+macro_rules! animation_types {
+    ($($kind:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum AnimationType { $($kind,)+ Animation }
+
+        impl AnimationType {
+            pub fn parse(s: &str) -> Self {
+                $(if s.eq_ignore_ascii_case(stringify!($kind)) { return Self::$kind; })+
+                Self::Animation
+            }
+
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $(Self::$kind => stringify!($kind),)+
+                    Self::Animation => "Animation",
+                }
+            }
+        }
+    };
 }
 
-impl AnimationType {
-    pub fn parse(s: &str) -> Self {
-        match s.to_ascii_uppercase().as_str() {
-            "ALPHA" => Self::Alpha,
-            "TRANSLATION" => Self::Translation,
-            "SCALE" => Self::Scale,
-            "ROTATION" => Self::Rotation,
-            "LINETRANSLATION" => Self::LineTranslation,
-            "LINESCALE" => Self::LineScale,
-            "PATH" => Self::Path,
-            "FLIPBOOK" => Self::FlipBook,
-            "VERTEXCOLOR" => Self::VertexColor,
-            "TEXTURECOORDTRANSLATION" => Self::TextureCoordTranslation,
-            "RADIALPROGRESS" => Self::RadialProgress,
-            _ => Self::Animation,
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Alpha => "Alpha",
-            Self::Translation => "Translation",
-            Self::Scale => "Scale",
-            Self::Rotation => "Rotation",
-            Self::LineTranslation => "LineTranslation",
-            Self::LineScale => "LineScale",
-            Self::Path => "Path",
-            Self::FlipBook => "FlipBook",
-            Self::VertexColor => "VertexColor",
-            Self::RadialProgress => "RadialProgress",
-            Self::TextureCoordTranslation => "TextureCoordTranslation",
-            Self::Animation => "Animation",
-        }
-    }
+animation_types! {
+    Alpha, Translation, Scale, Rotation, LineTranslation, LineScale, Path, FlipBook,
+    VertexColor, TextureCoordTranslation, RadialProgress,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,10 +38,12 @@ pub enum LoopType {
 
 impl LoopType {
     pub fn parse(s: &str) -> Self {
-        match s.to_ascii_uppercase().as_str() {
-            "REPEAT" => Self::Repeat,
-            "BOUNCE" => Self::Bounce,
-            _ => Self::None,
+        if s.eq_ignore_ascii_case("REPEAT") {
+            Self::Repeat
+        } else if s.eq_ignore_ascii_case("BOUNCE") {
+            Self::Bounce
+        } else {
+            Self::None
         }
     }
 }
@@ -113,7 +89,7 @@ pub struct AnimState {
     pub flipbook_frames: u32,
     pub flipbook_frame_width: f64,
     pub flipbook_frame_height: f64,
-    pub scripts: HashMap<String, ()>,
+    pub scripts: FxHashMap<String, ()>,
 }
 
 impl AnimState {
@@ -148,7 +124,7 @@ impl AnimState {
             flipbook_frames: 0,
             flipbook_frame_width: 0.0,
             flipbook_frame_height: 0.0,
-            scripts: HashMap::new(),
+            scripts: FxHashMap::default(),
         }
     }
 
@@ -188,9 +164,9 @@ pub struct AnimGroupState {
     pub speed_multiplier: f64,
     pub set_to_final_alpha: bool,
     pub animations: Vec<AnimState>,
-    pub scripts: HashMap<String, ()>,
+    pub scripts: FxHashMap<String, ()>,
     /// Properties touched by this group, with their pre-play values for restoration.
-    pub(super) targets: HashMap<u64, super::animation_runtime::TargetPlayback>,
+    pub(super) targets: FxHashMap<u64, super::animation_runtime::TargetPlayback>,
 }
 
 impl AnimGroupState {
@@ -209,8 +185,8 @@ impl AnimGroupState {
             speed_multiplier: 1.0,
             set_to_final_alpha: false,
             animations: Vec::new(),
-            scripts: HashMap::new(),
-            targets: HashMap::new(),
+            scripts: FxHashMap::default(),
+            targets: FxHashMap::default(),
         }
     }
 

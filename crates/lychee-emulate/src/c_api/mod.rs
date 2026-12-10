@@ -1,3 +1,5 @@
+#[macro_use]
+mod bindings;
 mod account_info;
 mod account_store;
 mod achievement_telemetry;
@@ -5,62 +7,47 @@ mod allied_races;
 mod anima_diversion;
 mod ardenweald_gardening;
 mod arrow_callout_manager;
-mod artifact_relic_forge_ui;
 mod azerite_empowered_item;
 mod azerite_essence;
 mod barber_shop;
 mod black_market;
 mod blizz_con2026;
-mod browser;
+mod character_misc;
 mod cinematic_list;
-mod combat_log_internal;
+mod combat_misc;
 mod configuration_warnings;
-mod covenant_preview;
-mod debug;
 mod district_utils;
 mod encounter_events;
 mod encounter_warnings;
 mod event_toast_manager;
 mod flyout;
 mod generic_widget_display;
-mod guild;
 mod heirloom_info;
-mod house_exterior;
 mod housing_blueprint;
-mod housing_customize_mode;
 mod housing_expert_mode;
 mod housing_inspect_mode;
 mod housing_neighborhood;
-mod instance_leaver;
+mod inventory_misc;
 mod item_interaction;
 mod legendary_crafting;
-mod level_link;
-mod limited_input;
 mod login;
-mod loot_frame;
 mod lore_text;
 mod mac_options;
-mod name_util;
-mod neighborhood_initiative;
 mod perks_program;
 mod quest_choice;
-mod quest_hub;
-mod realm_list;
 mod reincarnation;
 mod remix_artifact_ui;
 mod report_system;
 mod scrapping_machine_ui;
-mod social_contract_glue;
-mod spectating_ui;
-mod spell_diminish;
+mod social_misc;
 mod talking_head;
-mod timerunning_ui;
 mod trade_info;
 mod trainer;
 mod trophy;
+mod ui_misc;
 mod warband_scene;
 mod weather;
-mod wow_token_ui;
+mod world_misc;
 use crate::{
     RuntimeProfile, SourceFamily, bridge::table_set_rust_fn_static, lua_api::ensure_namespace,
 };
@@ -78,17 +65,14 @@ mod character_services;
 mod chat_type;
 mod class_talents;
 mod click_bindings;
-mod client_scene;
 mod club;
 mod club_finder;
 mod color;
 mod combat_audio;
 pub(crate) mod combat_log;
-mod combat_text;
 mod container;
 pub(crate) mod cooldown_viewer;
 mod covenant;
-mod cursor;
 pub(crate) mod curve;
 mod cvar;
 mod damage_meter;
@@ -112,10 +96,8 @@ mod housing_catalog;
 mod instance_timers;
 mod intl;
 pub(crate) mod item;
-mod key_bindings;
 mod legacy;
 mod lobby;
-mod log;
 mod macros;
 mod major_factions;
 pub(crate) mod map;
@@ -144,11 +126,9 @@ pub(crate) mod spell;
 mod stable;
 pub(crate) mod string_encoding;
 mod swing_timer;
-mod system;
 mod taxi;
 pub(crate) mod timer;
 mod tooltip_info;
-mod toy_box_info;
 mod transmog_collection;
 mod transmog_sets;
 mod tts;
@@ -174,14 +154,11 @@ mod heirloom;
 mod invasion_info;
 mod islands_queue;
 mod item_upgrade;
-mod loot;
 mod loot_journal;
-mod new_items;
 mod prof_specs;
 mod raid_locks;
 pub(crate) mod secure_transfer;
 mod shared_character_services;
-mod social_friends;
 mod soulbinds;
 mod tutorial;
 pub(crate) mod video_options;
@@ -213,73 +190,42 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
     let state = lua.state_mut();
     secure_transfer::install_inbox(state)?;
     if profile.source_family.is_mainline_family() {
-        behavioral_messaging::install(state)?;
-        chromie_time::install(state)?;
-        loot::install(state)?;
-        loot_journal::install(state)?;
-        raid_locks::install(state)?;
-        invasion_info::install(state)?;
-        islands_queue::install(state)?;
-        contribution_collector::install(state)?;
-        character_creation::install(state)?;
-        video_options::install(state)?;
-        secure_transfer::install(state)?;
-        prof_specs::install(state)?;
-        allied_races::install(state)?;
-        anima_diversion::install(state)?;
-        ardenweald_gardening::install(state)?;
-        arrow_callout_manager::install(state)?;
-        artifact_relic_forge_ui::install(state)?;
-        azerite_empowered_item::install(state)?;
-        azerite_essence::install(state)?;
-        browser::install(state)?;
-        covenant_preview::install(state)?;
-        encounter_events::install(state)?;
-        encounter_warnings::install(state)?;
-        event_toast_manager::install(state)?;
-        generic_widget_display::install(state)?;
-        heirloom_info::install(state)?;
-        house_exterior::install(state)?;
-        housing_blueprint::install(state)?;
-        housing_customize_mode::install(state)?;
-        housing_expert_mode::install(state)?;
-        housing_inspect_mode::install(state)?;
-        housing_neighborhood::install(state)?;
-        instance_leaver::install(state)?;
-        item_interaction::install(state)?;
-        legendary_crafting::install(state)?;
-        level_link::install(state)?;
-        limited_input::install(state)?;
-        lore_text::install(state)?;
-        neighborhood_initiative::install(state)?;
-        perks_program::install(state)?;
-        quest_hub::install(state)?;
-        remix_artifact_ui::install(state)?;
-        scrapping_machine_ui::install(state)?;
-        spectating_ui::install(state)?;
-        spell_diminish::install(state)?;
-        warband_scene::install(state)?;
+        install_all!(state;
+            behavioral_messaging::install, chromie_time::install, inventory_misc::loot,
+            loot_journal::install, raid_locks::install, invasion_info::install,
+            islands_queue::install, contribution_collector::install, character_creation::install,
+            video_options::install, secure_transfer::install, prof_specs::install,
+            allied_races::install, anima_diversion::install, ardenweald_gardening::install,
+            arrow_callout_manager::install, character_misc::artifact_relic_forge_ui,
+            azerite_empowered_item::install, azerite_essence::install, ui_misc::browser,
+            character_misc::covenant_preview, encounter_events::install,
+            encounter_warnings::install, event_toast_manager::install,
+            generic_widget_display::install, heirloom_info::install, world_misc::house_exterior,
+            housing_blueprint::install, world_misc::housing_customize_mode,
+            housing_expert_mode::install, housing_inspect_mode::install,
+            housing_neighborhood::install, world_misc::instance_leaver, item_interaction::install,
+            legendary_crafting::install, character_misc::level_link, combat_misc::limited_input,
+            lore_text::install, world_misc::neighborhood_initiative, perks_program::install,
+            world_misc::quest_hub, remix_artifact_ui::install, scrapping_machine_ui::install,
+            combat_misc::spectating_ui, combat_misc::spell_diminish, warband_scene::install,
+        );
     }
-    soulbinds::install(state)?;
-    social_friends::install(state)?;
-    tutorial::install(state)?;
-    auction_house::install(state)?;
-    new_items::install(state)?;
-    creature_info::install(state)?;
-    heirloom::install(state)?;
-    item_upgrade::install(state)?;
+    install_all!(state;
+        soulbinds::install, social_misc::social_friends, tutorial::install, auction_house::install,
+        inventory_misc::new_items, creature_info::install, heirloom::install,
+        item_upgrade::install,
+    );
     if profile.source_family == crate::SourceFamily::Mainline {
         shared_character_services::install(state)?;
     }
-    account_store::install(state)?;
-    guild::install(state)?;
-    trade_info::install(state)?;
-    report_system::install(state)?;
+    install_all!(state;
+        account_store::install, social_misc::guild, trade_info::install, report_system::install,
+    );
     if profile.source_family != SourceFamily::WrathTitan {
-        achievement_telemetry::install(state)?;
-        configuration_warnings::install(state)?;
-        social_contract_glue::install(state)?;
-        mac_options::install(state)?;
+        install_all!(state;
+            achievement_telemetry::install, configuration_warnings::install,
+            social_misc::social_contract_glue, mac_options::install,
+        );
     }
     if matches!(
         profile.source_family,
@@ -297,19 +243,15 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
         black_market::install(state)?;
     }
     if profile.source_family == SourceFamily::Forever {
-        blizz_con2026::install(state)?;
-        combat_log_internal::install(state)?;
-        district_utils::install(state)?;
-        flyout::install(state)?;
-        loot_frame::install(state)?;
-        name_util::install(state)?;
-        realm_list::install(state)?;
-        reincarnation::install(state)?;
-        timerunning_ui::install(state)?;
-        trainer::install(state)?;
+        install_all!(state;
+            blizz_con2026::install, combat_misc::combat_log_internal, district_utils::install,
+            flyout::install, inventory_misc::loot_frame, social_misc::name_util,
+            world_misc::realm_list, reincarnation::install, character_misc::timerunning_ui,
+            trainer::install,
+        );
     }
     if profile.source_family != SourceFamily::Mainline {
-        debug::install(state)?;
+        ui_misc::debug(state)?;
     }
     login::install(state)?;
     if profile.source_family == SourceFamily::Forever
@@ -332,12 +274,12 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
             lychee_core::ChannelId::Ptr | lychee_core::ChannelId::Ptr2
         )
     {
-        wow_token_ui::install(state)?;
+        inventory_misc::wow_token_ui(state)?;
     }
-    curve::register(state)?;
-    timer::install(state)?;
-    date_time::register(state)?;
-    string_encoding::register_c_string_util(state)?;
+    install_all!(state;
+        curve::register, timer::install, date_time::register,
+        string_encoding::register_c_string_util,
+    );
     if profile.caps.c_intl_public {
         intl::install(state)?;
     }
@@ -350,32 +292,19 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
         swing_timer::install(state)?;
     }
     if profile.source_family == crate::SourceFamily::Mainline {
-        aura_container_util::install(state)?;
-        duration::install(state)?;
-        log::install(state)?;
-        death_recap::install(state)?;
-        click_bindings::install(state)?;
-        cooldown_viewer::install(state)?;
-        nameplate_manager::install(state)?;
-        key_bindings::install(state)?;
-        combat_text::install(state)?;
-        toy_box_info::install(state)?;
-        player_interaction_manager::install(state)?;
-        cursor::install(state)?;
-        ui_file_asset::install(state)?;
+        install_all!(state;
+            aura_container_util::install, duration::install, ui_misc::log, death_recap::install,
+            click_bindings::install, cooldown_viewer::install, nameplate_manager::install,
+            ui_misc::key_bindings, combat_misc::combat_text, character_misc::toy_box_info,
+            player_interaction_manager::install, ui_misc::cursor, ui_file_asset::install,
+        );
     }
-    system::install(state)?;
-    battle_net::install(state)?;
-    friend_list::install(state)?;
-    club::install(state)?;
-    perks_activities::install(state)?;
-    weekly_rewards::install(state)?;
-    scenario::install(state)?;
-    delves::install(state)?;
-    damage_meter::install(state)?;
-    group_finder::install(state)?;
-    combat_log::install(state)?;
-    instance_timers::install(state)?;
+    install_all!(state;
+        ui_misc::system, battle_net::install, friend_list::install, club::install,
+        perks_activities::install, weekly_rewards::install, scenario::install, delves::install,
+        damage_meter::install, group_finder::install, combat_log::install,
+        instance_timers::install,
+    );
     if crate::lua_api::sim(state)?
         .profile
         .source_family
@@ -383,66 +312,23 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
     {
         artifact::install(state)?;
     }
-    weapon_enchants::install(state)?;
-    wow_token::install(state)?;
-    world_loot::install(state)?;
-    taxi::install(state)?;
-    social_restrictions::install(state)?;
-    social_services::install(state)?;
-    secrets::install(state)?;
-    major_factions::install(state)?;
-    recent_allies::install(state)?;
-    social_queue::install(state)?;
-    reputation::install(state)?;
-    ping::install(state)?;
-    equipment_set::install(state)?;
-    transmog_collection::install(state)?;
-    transmog_sets::install(state)?;
-    calendar::install(state)?;
-    client_scene::install(state)?;
-    lobby::install(state)?;
-    legacy::install(state)?;
-    adventure::install(state)?;
-    covenant::install(state)?;
-    pet_journal::install(state)?;
-    stable::install(state)?;
-    encounter_journal::install(state)?;
-    class_talents::install(state)?;
-    specialization::install(state)?;
-    engraving::install(state)?;
-    chat_type::install(state)?;
-    macros::install(state)?;
-    container::install(state)?;
-    combat_audio::install(state)?;
-    unit_power_bars::install(state)?;
-    paper_doll::install(state)?;
-    bank::install(state)?;
-    discord::install(state)?;
-    voice::install(state)?;
-    guild_bank::install(state)?;
-    housing::install(state)?;
-    roleset::install(state)?;
-    tts::install(state)?;
-    skill_info::install(state)?;
-    club_finder::install(state)?;
-    product_choice::install(state)?;
-    abbreviated_number_formatter::register(state)?;
-    seconds_formatter::install(state)?;
-    character_services::install(state)?;
-    ui_widget_manager::install(state)?;
-    zone_ability::install(state)?;
-    activities::install(state)?;
-    addons::install(state)?;
-    color::install(state)?;
-    cvar::install(state)?;
-    game_rules::install(state)?;
-    item::install(state)?;
-    map::install(state)?;
-    quest::install(state)?;
-    social::install(state)?;
-    spell::install(state)?;
-    tooltip_info::install(state)?;
-    ui::install(state)?;
-    unit_auras::install(state)?;
+    install_all!(state;
+        weapon_enchants::install, wow_token::install, world_loot::install, taxi::install,
+        social_restrictions::install, social_services::install, secrets::install,
+        major_factions::install, recent_allies::install, social_queue::install,
+        reputation::install, ping::install, equipment_set::install, transmog_collection::install,
+        transmog_sets::install, calendar::install, ui_misc::client_scene, lobby::install,
+        legacy::install, adventure::install, covenant::install, pet_journal::install,
+        stable::install, encounter_journal::install, class_talents::install,
+        specialization::install, engraving::install, chat_type::install, macros::install,
+        container::install, combat_audio::install, unit_power_bars::install, paper_doll::install,
+        bank::install, discord::install, voice::install, guild_bank::install, housing::install,
+        roleset::install, tts::install, skill_info::install, club_finder::install,
+        product_choice::install, abbreviated_number_formatter::register,
+        seconds_formatter::install, character_services::install, ui_widget_manager::install,
+        zone_ability::install, activities::install, addons::install, color::install, cvar::install,
+        game_rules::install, item::install, map::install, quest::install, social::install,
+        spell::install, tooltip_info::install, ui::install, unit_auras::install,
+    );
     Ok(())
 }

@@ -12,129 +12,80 @@ mod outfit_slots;
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     catalog_shop::install(state)?;
     outfit_slots::install(state)?;
-    super::register_namespace(
-        state,
-        "C_PaperDollInfo",
-        &[
-            (
-                "GetInventorySlotInfo",
-                crate::lua_api::globals::inventory::slot_info,
-            ),
-            (
-                "IsInventorySlotEnabled",
-                crate::lua_api::globals::inventory::slot_enabled,
-            ),
-            ("OffhandHasWeapon", |s| {
-                let h = sim(s)?;
-                let id = h.equipment.get("player").and_then(|eq| eq.get(&17));
-                let weapon = id.is_some_and(|id| h.gameplay.inventory.weapon_items.contains(id));
-                drop(h);
-                weapon.into_stack(s)
-            }),
-            ("IsRangedSlotShown", |s| {
-                let shown = sim(s)?.profile.source_family != crate::SourceFamily::Mainline;
-                shown.into_stack(s)
-            }),
-        ],
-    )?;
+    c_ns!(state, "C_PaperDollInfo", {
+        "GetInventorySlotInfo" => crate::lua_api::globals::inventory::slot_info,
+        "IsInventorySlotEnabled" => crate::lua_api::globals::inventory::slot_enabled,
+        "OffhandHasWeapon" => sim_get!(|h| {
+            let id = h.equipment.get("player").and_then(|eq| eq.get(&17));
+            id.is_some_and(|id| h.gameplay.inventory.weapon_items.contains(id))
+        }),
+        "IsRangedSlotShown" => sim_get!(|h| h.profile.source_family != crate::SourceFamily::Mainline),
+    })?;
     let family = sim(state)?.profile.source_family;
-    super::register_namespace(
-        state,
-        "C_CurrencyInfo",
-        &[
-            ("GetCurrencyInfo", get_currency_info),
-            ("GetCurrencyListSize", |s| 0_u32.into_stack(s)),
-            ("GetMaxTransferableAmountFromQuantity", |s| {
-                let id = Option::<u32>::from_stack(s, 1)?;
-                let qty = Option::<u32>::from_stack(s, 2)?;
-                let h = sim(s)?;
-                let v = id.zip(qty).and_then(|(id, n)| {
-                    h.gameplay
-                        .currency_transfer_percent
-                        .get(&id)
-                        .filter(|p| **p > 0.)
-                        .map(|p| (p * 0.01 * n as f32) as u32)
-                });
-                drop(h);
-                v.into_stack(s)
-            }),
-        ],
-    )?;
+    c_ns!(state, "C_CurrencyInfo", {
+        "GetCurrencyInfo" => get_currency_info,
+        "GetCurrencyListSize" => |s| 0_u32.into_stack(s),
+        "GetMaxTransferableAmountFromQuantity" => sim_get!(|h, id: Option<u32>, qty: Option<u32>| id.zip(qty).and_then(|(id, n)| {
+            h.gameplay
+                .currency_transfer_percent
+                .get(&id)
+                .filter(|p| **p > 0.)
+                .map(|p| (p * 0.01 * n as f32) as u32)
+        })),
+    })?;
     if family.is_mainline_family() {
-        super::register_namespace(
-            state,
-            "C_PaperDollInfo",
-            &[("AmmoNeeded", |s| {
-                let needed = sim(s)?.gameplay.inventory.ammo_required;
-                needed.into_stack(s)
-            })],
-        )?;
+        c_ns!(state, "C_PaperDollInfo", {
+            "AmmoNeeded" => sim_get!(|h| h.gameplay.inventory.ammo_required),
+        })?;
     }
     if family.is_mainline_family() {
-        super::register_namespace(
-            state,
-            "C_MerchantFrame",
-            &[
-                ("GetItemInfo", get_item_info),
-                ("SellAllJunkItems", inventory::sell_junk),
-            ],
-        )?;
-        super::register_namespace(
-            state,
-            "C_PaperDollInfo",
-            &[(
-                "GetTemporaryEnchantmentInfo",
-                get_temporary_enchantment_info,
-            )],
-        )?;
+        c_ns!(state, "C_MerchantFrame", {
+            "GetItemInfo" => get_item_info,
+            "SellAllJunkItems" => inventory::sell_junk,
+        })?;
+        c_ns!(state, "C_PaperDollInfo", {
+            "GetTemporaryEnchantmentInfo" => get_temporary_enchantment_info,
+        })?;
     }
     if family.is_mainline_family() || family == crate::SourceFamily::Mists {
-        super::register_namespace(state, "C_ToyBox", &[("IsToyUsable", is_toy_usable)])?;
+        c_ns!(state, "C_ToyBox", { "IsToyUsable" => is_toy_usable })?;
     }
-    super::register_namespace(
-        state,
-        "C_Container",
-        &[
-            ("GetContainerItemID", get_container_item_id),
-            ("SortBags", inventory::sort_bags),
-            ("GetItemCooldown", inventory::item_cooldown),
-            ("GetContainerNumSlots", get_container_num_slots),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_Item",
-        &[
-            ("GetItemQualityColor", item_quality_color),
-            ("GetItemCount", get_item_count),
-            ("GetItemIconByID", get_item_icon_by_id),
-            ("GetItemNameByID", get_item_name_by_id),
-            ("GetItemInfo", |s| {
-                let info = item_id(s).and_then(|id| {
-                    match sim(s)
-                        .ok()?
-                        .data_provider
-                        .item_tooltip(crate::ItemTooltipQuery::Item(id))
-                    {
-                        DataLookup::Found { value, .. } => Some(value),
-                        _ => None,
-                    }
-                });
-                if let Some(info) = info {
-                    info.name.into_stack(s)?;
-                    info.link.into_stack(s)?;
-                    Ok(2)
-                } else {
-                    Val::Nil.into_stack(s)
+    c_ns!(state, "C_Container", {
+        "GetContainerItemID" => get_container_item_id,
+        "SortBags" => inventory::sort_bags,
+        "GetItemCooldown" => inventory::item_cooldown,
+        "GetContainerNumSlots" => get_container_num_slots,
+    })?;
+    c_ns!(state, "C_Item", {
+        "GetItemQualityColor" => item_quality_color,
+        "GetItemCount" => get_item_count,
+        "GetItemIconByID" => get_item_icon_by_id,
+        "GetItemNameByID" => get_item_name_by_id,
+        "GetItemInfo" => |s| {
+            let info = item_id(s).and_then(|id| {
+                match sim(s)
+                    .ok()?
+                    .data_provider
+                    .item_tooltip(crate::ItemTooltipQuery::Item(id))
+                {
+                    DataLookup::Found { value, .. } => Some(value),
+                    _ => None,
                 }
-            }),
-            ("GetItemSpell", item_spell),
-            ("GetItemInfoInstant", inventory::instant_info),
-            ("IsUsableItem", inventory::usable),
-            ("IsItemInRange", inventory::in_range),
-            ("RequestLoadItemDataByID", request_load_item_data_by_id),
-        ],
-    )?;
+            });
+            if let Some(info) = info {
+                info.name.into_stack(s)?;
+                info.link.into_stack(s)?;
+                Ok(2)
+            } else {
+                Val::Nil.into_stack(s)
+            }
+        },
+        "GetItemSpell" => item_spell,
+        "GetItemInfoInstant" => inventory::instant_info,
+        "IsUsableItem" => inventory::usable,
+        "IsItemInRange" => inventory::in_range,
+        "RequestLoadItemDataByID" => request_load_item_data_by_id,
+    })?;
     Ok(())
 }
 fn get_currency_info(state: &mut LuaState) -> LuaResult<u32> {

@@ -13,20 +13,20 @@ pub struct SecureTransferInputs {
 
 pub(crate) fn should_show_trade_offer_warning(state: &mut LuaState) -> LuaResult<u32> {
     let show_warning = sim(state)?.gameplay.show_trade_warning;
-    state.push(Val::Bool(show_warning));
-    Ok(1)
+    lua_values!(state, Val::Bool(show_warning))
 }
 fn get_trade_partner(state: &mut LuaState) -> LuaResult<u32> {
     let partner = sim(state)?.gameplay.trade_partner.clone();
     push_optional_string(state, partner)
 }
 fn push_optional_string(state: &mut LuaState, value: Option<String>) -> LuaResult<u32> {
-    let value = match value {
-        Some(text) => create_string(state, &text),
-        None => Val::Nil,
-    };
-    state.push(value);
-    Ok(1)
+    lua_values!(
+        state,
+        match value {
+            Some(text) => create_string(state, &text),
+            None => Val::Nil,
+        }
+    )
 }
 fn get_housing_purchase_cost(state: &mut LuaState) -> LuaResult<u32> {
     push_housing_input(state, "purchase cost", |input| input.housing_purchase_cost)
@@ -55,24 +55,7 @@ fn push_housing_input(
         .as_ref()
         .and_then(select)
         .ok_or_else(|| runtime_error(format!("secure transfer {field} is unavailable")))?;
-    state.push(Val::Num(value));
-    Ok(1)
-}
-
-fn accept_trade(state: &mut LuaState) -> LuaResult<u32> {
-    call_host_global(state, "AcceptTrade")
-}
-
-fn send_mail(state: &mut LuaState) -> LuaResult<u32> {
-    call_host_global(state, "SendMailFrame_SendMail")
-}
-
-fn cancel(state: &mut LuaState) -> LuaResult<u32> {
-    call_host_global(state, "CancelTrade")
-}
-
-fn complete_housing_purchase(state: &mut LuaState) -> LuaResult<u32> {
-    call_catalog_shop(state, "ConfirmHousingPurchase")
+    lua_values!(state, Val::Num(value))
 }
 
 fn complete_housing_vc_purchase(state: &mut LuaState) -> LuaResult<u32> {
@@ -149,8 +132,7 @@ fn push_mail_info(
     let name = create_string(state, &name);
     table_set_static(state, info, name_key, name);
     table_set_static(state, info, amount_key, Val::Num(amount as f64));
-    state.push(info);
-    Ok(1)
+    lua_values!(state, info)
 }
 fn take_mail_money(state: &mut LuaState) -> LuaResult<u32> {
     let index = open_mail_index(state)?;
@@ -173,12 +155,6 @@ fn take_mail_money(state: &mut LuaState) -> LuaResult<u32> {
     crate::lua_api::frame::event(state, "MAIL_INBOX_UPDATE", &[])?;
     Ok(0)
 }
-fn should_show_trade_rmt_warning(state: &mut LuaState) -> LuaResult<u32> {
-    let result = sim(state)?.gameplay.show_trade_rmt_warning;
-    state.push(Val::Bool(result));
-    Ok(1)
-}
-
 #[derive(Clone, Default)]
 pub struct InboxMessage {
     pub sender: String,
@@ -203,9 +179,7 @@ pub(super) fn install_inbox(state: &mut LuaState) -> LuaResult<()> {
         (n, n).into_stack(s)
     })?;
     state.register_function("GetInboxHeaderInfo", |s| {
-        let Some(mail) = message(s)? else {
-            return Ok(0);
-        };
+        let mail = some_or_return!(message(s)?, Ok(0));
         (Val::Nil, Val::Nil, mail.sender, mail.subject).into_stack(s)?;
         (mail.money as f64, 0, mail.days_left, Val::Nil).into_stack(s)?;
         (false, false, false, true).into_stack(s)?;
@@ -213,52 +187,32 @@ pub(super) fn install_inbox(state: &mut LuaState) -> LuaResult<()> {
         Ok(13)
     })?;
     state.register_function("GetInboxText", |s| {
-        let Some(mail) = message(s)? else {
-            return Ok(0);
-        };
+        let mail = some_or_return!(message(s)?, Ok(0));
         (mail.body, 0).into_stack(s)
     })
 }
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_SecureTransfer",
-        &[
-            ("AcceptTrade", accept_trade),
-            ("Cancel", cancel),
-            ("CompleteHousingPurchase", complete_housing_purchase),
-            ("CompleteHousingVCPurchase", complete_housing_vc_purchase),
-            ("GetHousingPurchaseCost", get_housing_purchase_cost),
-            ("GetHousingPurchaseQuantity", get_housing_purchase_quantity),
-            (
-                "GetHousingVCPurchaseProductID",
-                get_housing_vc_purchase_product_id,
-            ),
-            ("GetTradePartner", get_trade_partner),
-            ("SendMail", send_mail),
-            (
-                "ShouldShowTradeOfferWarning",
-                should_show_trade_offer_warning,
-            ),
-        ],
-    )?;
+    c_ns!(state, "C_SecureTransfer", {
+        "AcceptTrade" => |state| call_host_global(state, "AcceptTrade"),
+        "Cancel" => |state| call_host_global(state, "CancelTrade"),
+        "CompleteHousingPurchase" => |state| call_catalog_shop(state, "ConfirmHousingPurchase"),
+        "CompleteHousingVCPurchase" => complete_housing_vc_purchase,
+        "GetHousingPurchaseCost" => get_housing_purchase_cost,
+        "GetHousingPurchaseQuantity" => get_housing_purchase_quantity,
+        "GetHousingVCPurchaseProductID" => get_housing_vc_purchase_product_id,
+        "GetTradePartner" => get_trade_partner,
+        "SendMail" => |state| call_host_global(state, "SendMailFrame_SendMail"),
+        "ShouldShowTradeOfferWarning" => should_show_trade_offer_warning,
+    })?;
     if sim(state)?.profile.source_family == crate::SourceFamily::Mainline {
-        super::register_namespace(
-            state,
-            "C_SecureTransfer",
-            &[("GetMailInfo", get_mail_send_info)],
-        )
+        c_ns!(state, "C_SecureTransfer", { "GetMailInfo" => get_mail_send_info })
     } else {
-        super::register_namespace(
-            state,
-            "C_SecureTransfer",
-            &[
-                ("GetMailSendInfo", get_mail_send_info),
-                ("GetMailReceiveInfo", get_mail_receive_info),
-                ("ShouldShowTradeRMTWarning", should_show_trade_rmt_warning),
-                ("TakeMailMoney", take_mail_money),
-            ],
-        )
+        c_ns!(state, "C_SecureTransfer", {
+            "GetMailSendInfo" => get_mail_send_info,
+            "GetMailReceiveInfo" => get_mail_receive_info,
+            "ShouldShowTradeRMTWarning" => sim_get!(|h| h.gameplay.show_trade_rmt_warning),
+            "TakeMailMoney" => take_mail_money,
+        })
     }
 }

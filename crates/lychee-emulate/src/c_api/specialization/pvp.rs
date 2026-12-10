@@ -59,17 +59,10 @@ fn get_all_selected_pvp_talent_ids(state: &mut LuaState) -> LuaResult<u32> {
         .pvp_talents
         .selected_talent_ids
         .clone();
-    let result = create_table(state);
-    for (index, talent_id) in selected.iter().enumerate() {
-        crate::c_api::set_table_array(
-            state,
-            result,
-            index as i64 + 1,
-            Val::Num(f64::from(*talent_id)),
-        );
-    }
-    state.push(result);
-    Ok(1)
+    lua_values!(
+        state,
+        lua_array!(state, talent_id in selected.iter() => Val::Num(f64::from(*talent_id))),
+    )
 }
 
 fn get_inspect_selected_pvp_talent(state: &mut LuaState) -> LuaResult<u32> {
@@ -82,8 +75,10 @@ fn get_inspect_selected_pvp_talent(state: &mut LuaState) -> LuaResult<u32> {
         .inspect_selected_talent_ids
         .get(&(unit, slot))
         .copied();
-    state.push(selected.map_or(Val::Nil, |id| Val::Num(f64::from(id))));
-    Ok(1)
+    lua_values!(
+        state,
+        selected.map_or(Val::Nil, |id| Val::Num(f64::from(id)))
+    )
 }
 
 fn get_pvp_talent_slot_unlock_level(state: &mut LuaState) -> LuaResult<u32> {
@@ -99,8 +94,10 @@ fn get_pvp_talent_slot_unlock_level(state: &mut LuaState) -> LuaResult<u32> {
         .slot_unlock_levels
         .get(&talent_index)
         .copied();
-    state.push(level.map_or(Val::Nil, |level| Val::Num(f64::from(level))));
-    Ok(1)
+    lua_values!(
+        state,
+        level.map_or(Val::Nil, |level| Val::Num(f64::from(level)))
+    )
 }
 
 fn get_pvp_talent_unlock_level(state: &mut LuaState) -> LuaResult<u32> {
@@ -116,9 +113,10 @@ fn get_pvp_talent_unlock_level(state: &mut LuaState) -> LuaResult<u32> {
         .talent_unlock_levels
         .get(&talent_id)
         .copied();
-    let result = required_level.map_or(Val::Nil, |level| Val::Num(f64::from(level)));
-    state.push(result);
-    Ok(1)
+    lua_values!(
+        state,
+        required_level.map_or(Val::Nil, |level| Val::Num(f64::from(level)))
+    )
 }
 
 fn is_pvp_talent_locked(state: &mut LuaState) -> LuaResult<u32> {
@@ -133,8 +131,7 @@ fn is_pvp_talent_locked(state: &mut LuaState) -> LuaResult<u32> {
         .pvp_talents
         .locked_talent_ids
         .contains(&talent_id);
-    state.push(Val::Bool(locked));
-    Ok(1)
+    lua_values!(state, Val::Bool(locked))
 }
 
 fn set_pvp_talent_locked(state: &mut LuaState) -> LuaResult<u32> {
@@ -178,9 +175,7 @@ fn get_pvp_talent_info(state: &mut LuaState) -> LuaResult<u32> {
         .info_by_id
         .get(&talent_id)
         .cloned();
-    let Some(record) = record else {
-        return Ok(0);
-    };
+    let record = some_or_return!(record, Ok(0));
     push_pvp_talent_info(state, &record);
     Ok(1)
 }
@@ -237,9 +232,7 @@ fn can_use_pvp_talent_ui(state: &mut LuaState) -> LuaResult<u32> {
         )
     };
     let reason = state.gc.intern_string(failure_reason.as_bytes());
-    state.push(Val::Bool(can_use));
-    state.push(Val::Str(reason));
-    Ok(2)
+    lua_values!(state, Val::Bool(can_use), Val::Str(reason))
 }
 
 fn pvp_talent_alert_status(state: &mut LuaState) -> LuaResult<u32> {
@@ -250,9 +243,7 @@ fn pvp_talent_alert_status(state: &mut LuaState) -> LuaResult<u32> {
             sim.gameplay.pvp_talents.has_new_talent,
         )
     };
-    state.push(Val::Bool(unspent));
-    state.push(Val::Bool(new_talent));
-    Ok(2)
+    lua_values!(state, Val::Bool(unspent), Val::Bool(new_talent))
 }
 pub fn publish_pvp_talent_info_by_id(state: &mut LuaState) -> LuaResult<u32> {
     let talent_id = i32::from_stack(state, 1)
@@ -266,9 +257,7 @@ pub fn publish_pvp_talent_info_by_id(state: &mut LuaState) -> LuaResult<u32> {
         .info_by_id
         .get(&talent_id)
         .cloned();
-    let Some(record) = record else {
-        return Ok(0);
-    };
+    let record = some_or_return!(record, Ok(0));
 
     push_pvp_talent_info_by_id_result(state, &record);
     Ok(PVP_TALENT_INFO_BY_ID_RETURN_COUNT)
@@ -363,28 +352,15 @@ pub(crate) fn bad_argument(index: i32, function: &str, reason: &str) -> lychee_l
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     state.register_function(PVP_TALENT_INFO_BY_ID, publish_pvp_talent_info_by_id)?;
-    crate::c_api::register_namespace(
-        state,
-        "C_SpecializationInfo",
-        &[
-            (
-                "GetAllSelectedPvpTalentIDs",
-                get_all_selected_pvp_talent_ids,
-            ),
-            (
-                "GetInspectSelectedPvpTalent",
-                get_inspect_selected_pvp_talent,
-            ),
-            (
-                "GetPvpTalentSlotUnlockLevel",
-                get_pvp_talent_slot_unlock_level,
-            ),
-            ("GetPvpTalentUnlockLevel", get_pvp_talent_unlock_level),
-            ("IsPvpTalentLocked", is_pvp_talent_locked),
-            ("SetPvpTalentLocked", set_pvp_talent_locked),
-            ("GetPvpTalentAlertStatus", pvp_talent_alert_status),
-            ("CanPlayerUsePVPTalentUI", can_use_pvp_talent_ui),
-            ("GetPvpTalentInfo", get_pvp_talent_info),
-        ],
-    )
+    c_ns!(state, "C_SpecializationInfo", {
+        "GetAllSelectedPvpTalentIDs" => get_all_selected_pvp_talent_ids,
+        "GetInspectSelectedPvpTalent" => get_inspect_selected_pvp_talent,
+        "GetPvpTalentSlotUnlockLevel" => get_pvp_talent_slot_unlock_level,
+        "GetPvpTalentUnlockLevel" => get_pvp_talent_unlock_level,
+        "IsPvpTalentLocked" => is_pvp_talent_locked,
+        "SetPvpTalentLocked" => set_pvp_talent_locked,
+        "GetPvpTalentAlertStatus" => pvp_talent_alert_status,
+        "CanPlayerUsePVPTalentUI" => can_use_pvp_talent_ui,
+        "GetPvpTalentInfo" => get_pvp_talent_info,
+    })
 }

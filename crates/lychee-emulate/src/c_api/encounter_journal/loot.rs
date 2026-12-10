@@ -2,20 +2,20 @@
 use super::*;
 pub(super) fn get_loot_info(state: &mut LuaState) -> LuaResult<u32> {
     let item_id = u32::from_stack(state, 1)?;
-    let table = build_loot_table(state, item_id, 0);
-    state.push(table);
-    Ok(1)
+    lua_values!(state, build_loot_table(state, item_id, 0))
 }
 
 pub(super) fn get_loot_info_by_index(state: &mut LuaState) -> LuaResult<u32> {
     let index = u32::from_stack(state, 1)? as usize;
     let loot = selected_loot(state)?;
-    let Some(row) = index.checked_sub(1).and_then(|offset| loot.get(offset)) else {
-        return Ok(0);
-    };
-    let table = build_loot_table(state, row.item_id, row.encounter_id);
-    state.push(table);
-    Ok(1)
+    let row = some_or_return!(
+        index.checked_sub(1).and_then(|offset| loot.get(offset)),
+        Ok(0)
+    );
+    lua_values!(
+        state,
+        build_loot_table(state, row.item_id, row.encounter_id)
+    )
 }
 
 pub(super) fn instance_has_loot(state: &mut LuaState) -> LuaResult<u32> {
@@ -25,14 +25,12 @@ pub(super) fn instance_has_loot(state: &mut LuaState) -> LuaResult<u32> {
         .encounters_for_instance(instance_id)
         .iter()
         .any(|e| !data.loot_for_encounter(e.id).is_empty());
-    state.push(Val::Bool(has_loot));
-    Ok(1)
+    lua_values!(state, Val::Bool(has_loot))
 }
 
 pub(super) fn ej_get_num_loot(state: &mut LuaState) -> LuaResult<u32> {
     let count = selected_loot(state)?.len();
-    state.push(Val::Num(count as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(count as f64))
 }
 
 pub(super) fn ej_get_loot_info_by_index_global(state: &mut LuaState) -> LuaResult<u32> {
@@ -47,9 +45,11 @@ pub(super) fn ej_get_loot_filter(state: &mut LuaState) -> LuaResult<u32> {
             sim.gameplay.encounters.spec_filter,
         )
     };
-    state.push(Val::Num(class_filter as f64));
-    state.push(Val::Num(spec_filter as f64));
-    Ok(2)
+    lua_values!(
+        state,
+        Val::Num(class_filter as f64),
+        Val::Num(spec_filter as f64)
+    )
 }
 
 pub(super) fn ej_set_loot_filter(state: &mut LuaState) -> LuaResult<u32> {
@@ -100,27 +100,26 @@ pub(super) fn ej_get_inv_type_sort_order(state: &mut LuaState) -> LuaResult<u32>
         15 | 23 | 25 | 28 => 17,      // ranged/holdable/relic
         _ => 99,
     };
-    state.push(Val::Num(order as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(order as f64))
 }
 
 pub(super) fn ej_get_num_encounters_for_loot_by_index(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Num(1.0));
-    Ok(1)
+    lua_values!(state, Val::Num(1.0))
 }
 
 pub(super) fn ej_is_loot_list_out_of_date(state: &mut LuaState) -> LuaResult<u32> {
-    state.push(Val::Bool(false));
-    Ok(1)
+    lua_values!(state, Val::Bool(false))
 }
 
 fn publish_loot_display_flags(state: &mut LuaState, table: Val) {
-    table_set(state, table, "displayAsPerPlayerLoot", Val::Bool(false));
-    table_set(state, table, "displayAsExtremelyRare", Val::Bool(false));
-    table_set(state, table, "displayAsVeryRare", Val::Bool(false));
-    table_set(state, table, "handError", Val::Bool(false));
-    table_set(state, table, "weaponTypeError", Val::Bool(false));
-    table_set(state, table, "displaySeasonID", Val::Nil);
+    lua_fields!(state, table, {
+        "displayAsPerPlayerLoot" => Val::Bool(false),
+        "displayAsExtremelyRare" => Val::Bool(false),
+        "displayAsVeryRare" => Val::Bool(false),
+        "handError" => Val::Bool(false),
+        "weaponTypeError" => Val::Bool(false),
+        "displaySeasonID" => Val::Nil,
+    });
 }
 #[repr(i32)]
 enum SlotFilter {
@@ -211,9 +210,11 @@ fn selected_loot(s: &LuaState) -> LuaResult<Vec<catalog::Loot>> {
 fn build_loot_table(s: &mut LuaState, item: u32, encounter: u32) -> Val {
     let row = create_table(s);
     let link = create_string(s, &format!("item:{item}"));
-    table_set(s, row, "link", link);
-    table_set(s, row, "itemID", Val::Num(item.into()));
-    table_set(s, row, "encounterID", Val::Num(encounter.into()));
+    lua_fields!(s, row, {
+        "link" => link,
+        "itemID" => Val::Num(item.into()),
+        "encounterID" => Val::Num(encounter.into()),
+    });
     let metadata = borrow_state(s)
         .ok()
         .map(|host| (host.data_provider.clone(), loot_slot(&host, item)));
@@ -228,19 +229,15 @@ fn build_loot_table(s: &mut LuaState, item: u32, encounter: u32) -> Val {
                     _ => None,
                 },
             );
-            let label = create_string(
-                s,
-                localized
-                    .as_deref()
-                    .unwrap_or_else(|| inv_type_slot(value.inventory_type)),
-            );
-            table_set(s, row, "slot", label);
-            table_set(
-                s,
-                row,
-                "inventoryType",
-                Val::Num(value.inventory_type.into()),
-            );
+            lua_fields!(s, row, {
+                "slot" => create_string(
+                    s,
+                    localized
+                        .as_deref()
+                        .unwrap_or_else(|| inv_type_slot(value.inventory_type)),
+                ),
+                "inventoryType" => Val::Num(value.inventory_type.into()),
+            });
             let armor = create_string(s, &value.subclass_name);
             if value.class_id == 4 {
                 table_set(s, row, "armorType", armor);

@@ -119,17 +119,54 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         sim_mut(s)?.custom_cursor = cursor;
         true.into_stack(s)
     })?;
-    lua.register_function("GetCursorPosition", |s| {
-        let pos = sim(s)?.cursor_position();
-        pos.into_stack(s)
-    })?;
-    lua.register_function("GetCursorInfo", info)?;
+    globals_table! { lua;
+        GetCursorPosition => sim_global_get!(|host| host.cursor_position()),
+        GetCursorInfo => info,
+    }?;
     lua.register_function("ClearCursor", |s| {
         place(s, None)?;
         Ok(0)
     })?;
-    lua.register_function("CursorHasItem", |s| is_mode(s, 1))?;
-    lua.register_function("CursorHasMoney", |s| is_mode(s, 2))?;
-    lua.register_function("CursorHasSpell", |s| is_mode(s, 3))?;
-    lua.register_function("CursorHasMacro", |s| is_mode(s, 7))
+    globals_table! { lua;
+        CursorHasItem => |s| is_mode(s, 1),
+        CursorHasMoney => |s| is_mode(s, 2),
+        CursorHasSpell => |s| is_mode(s, 3),
+        CursorHasMacro => |s| is_mode(s, 7),
+    }
+}
+
+// Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (real/modifier_keys, GPL-3.0-only).
+pub(super) fn install_modifier_keys(lua: &mut Lua) -> LuaResult<()> {
+    for name in [
+        "IsShiftKeyDown",
+        "IsLeftShiftKeyDown",
+        "IsRightShiftKeyDown",
+    ] {
+        lua.register_function(name, sim_global_get!(|host| host.gameplay.keyboard.shift))?;
+    }
+    for name in ["IsAltKeyDown", "IsLeftAltKeyDown", "IsRightAltKeyDown"] {
+        lua.register_function(name, sim_global_get!(|host| host.gameplay.keyboard.alt))?;
+    }
+    for name in [
+        "IsControlKeyDown",
+        "IsLeftControlKeyDown",
+        "IsRightControlKeyDown",
+    ] {
+        lua.register_function(name, sim_global_get!(|host| host.gameplay.keyboard.control))?;
+    }
+    lua.register_function("IsModifierKeyDown", |s| {
+        let sim = sim(s)?;
+        let keys = &sim.gameplay.keyboard;
+        let down = keys.shift || keys.control || keys.alt;
+        drop(sim);
+        down.into_stack(s)
+    })?;
+    lua.register_function("IsKeyDown", |s| {
+        let key = String::from_stack(s, 1)?.to_ascii_uppercase();
+        if key.is_empty() {
+            return Ok(0);
+        }
+        let down = sim(s)?.gameplay.keyboard.pressed.contains(&key);
+        down.into_stack(s)
+    })
 }

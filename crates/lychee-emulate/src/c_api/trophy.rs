@@ -23,26 +23,17 @@ pub struct MonumentTrophy {
 
 pub const MATCH_CONDITION_SUCCESS: i32 = 57;
 
-fn load_list(state: &mut LuaState) -> LuaResult<u32> {
-    event(state, "GARRISON_MONUMENT_LIST_LOADED", &[])?;
-    Ok(0)
-}
-
-fn load_selected(state: &mut LuaState) -> LuaResult<u32> {
-    event(state, "GARRISON_MONUMENT_SELECTED_TROPHY_ID_LOADED", &[])?;
-    Ok(0)
-}
-
 fn count(state: &mut LuaState) -> LuaResult<u32> {
     let count = sim(state)?.gameplay.monument.trophies.len();
-    state.push(Val::Num(count as f64));
-    Ok(1)
+    lua_values!(state, Val::Num(count as f64))
 }
 
 fn selected(state: &mut LuaState) -> LuaResult<u32> {
     let selected = sim(state)?.gameplay.monument.saved_id;
-    state.push(selected.map_or(Val::Nil, |id| Val::Num(f64::from(id))));
-    Ok(1)
+    lua_values!(
+        state,
+        selected.map_or(Val::Nil, |id| Val::Num(f64::from(id)))
+    )
 }
 
 fn info_by_index(state: &mut LuaState) -> LuaResult<u32> {
@@ -109,19 +100,15 @@ fn revert_preview(state: &mut LuaState) -> LuaResult<u32> {
     sim.gameplay.monument.preview_id = sim.gameplay.monument.saved_id;
     Ok(0)
 }
-pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_Trophy",
-        &[
-            ("MonumentLoadList", load_list),
-            ("MonumentLoadSelectedTrophyID", load_selected),
-            ("MonumentGetCount", count),
-            ("MonumentGetSelectedTrophyID", selected),
-            ("MonumentGetTrophyInfoByIndex", info_by_index),
-            ("MonumentChangeAppearanceToTrophyID", change_preview),
-            ("MonumentSaveSelection", save_selection),
-            ("MonumentRevertAppearanceToSaved", revert_preview),
-        ],
-    )
+c_ns_fns! { install, "C_Trophy";
+    "MonumentLoadList" => lua_action!(|state| event(state, "GARRISON_MONUMENT_LIST_LOADED", &[])?),
+    "MonumentLoadSelectedTrophyID" => lua_action!(|state| {
+        event(state, "GARRISON_MONUMENT_SELECTED_TROPHY_ID_LOADED", &[])?
+    }),
+    "MonumentGetCount" => count,
+    "MonumentGetSelectedTrophyID" => selected,
+    "MonumentGetTrophyInfoByIndex" => info_by_index,
+    "MonumentChangeAppearanceToTrophyID" => change_preview,
+    "MonumentSaveSelection" => save_selection,
+    "MonumentRevertAppearanceToSaved" => revert_preview,
 }

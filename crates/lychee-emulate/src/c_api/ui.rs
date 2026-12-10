@@ -7,10 +7,8 @@ use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    super::register_namespace(
-        state,
-        "C_AuthChallenge",
-        &[("SetFrame", |s| {
+    c_ns!(state, "C_AuthChallenge", {
+        "SetFrame" => |s| {
             if !lychee_lua_vm::api::state_is_secure(s) {
                 return Ok(0);
             }
@@ -19,68 +17,38 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 sim_mut(s)?.gameplay.auth_challenge_frame = Some(id);
             }
             Ok(0)
-        })],
-    )?;
-    super::register_namespace(
-        state,
-        "C_ModelInfo",
-        &[("GetModelSceneInfoByID", model_scene_info)],
-    )?;
-    super::register_namespace(
-        state,
-        "C_SettingsUtil",
-        &[("OpenSettingsPanel", open_settings)],
-    )?;
+        },
+    })?;
+    c_ns!(state, "C_ModelInfo", { "GetModelSceneInfoByID" => model_scene_info })?;
+    c_ns!(state, "C_SettingsUtil", { "OpenSettingsPanel" => open_settings })?;
     if sim(state)?.profile.source_family.is_mainline_family() {
-        super::register_namespace(state, "C_Widget", &[("IsWidget", is_widget)])?;
-        super::register_namespace(
-            state,
-            "C_SettingsUtil",
-            &[("NotifySettingsLoaded", notify_settings)],
-        )?;
-        super::register_namespace(
-            state,
-            "C_FrameManager",
-            &[("GetFrameVisibilityState", managed_frame_visibility)],
-        )?;
-        super::register_namespace(
-            state,
-            "C_EditMode",
-            &[("GetEditModeDefaultLayout", |s| 0.into_stack(s))],
-        )?;
+        c_ns!(state, "C_Widget", { "IsWidget" => is_widget })?;
+        c_ns!(state, "C_SettingsUtil", {
+            "NotifySettingsLoaded" => lua_action!(|state| {
+                crate::lua_api::frame::event(state, "SETTINGS_LOADED", &[])?
+            }),
+        })?;
+        c_ns!(state, "C_FrameManager", { "GetFrameVisibilityState" => managed_frame_visibility })?;
+        c_ns!(state, "C_EditMode", { "GetEditModeDefaultLayout" => |s| 0.into_stack(s) })?;
     }
-    super::register_namespace(
-        state,
-        "C_ScriptedAnimations",
-        &[(
-            "GetAllScriptedAnimationEffects",
-            get_all_scripted_animation_effects,
-        )],
-    )?;
-    super::register_namespace(
-        state,
-        "C_Texture",
-        &[
-            ("GetAtlasInfo", get_atlas_info),
-            ("GetAtlasExists", get_atlas_exists),
-        ],
-    )?;
-    super::register_namespace(
-        state,
-        "C_XMLUtil",
-        &[("GetTemplateInfo", get_template_info)],
-    )?;
-    super::register_namespace(state, "C_Widget", &[("IsFrameWidget", is_frame_widget)])?;
-    super::register_namespace(state, "C_EventUtils", &[("IsEventValid", is_valid_event)])?;
-    super::register_namespace(
-        state,
-        "C_UI",
-        &[
-            ("GetUIParent", get_ui_parent),
-            ("GetWorldFrame", get_world_frame),
-            ("Reload", reload),
-        ],
-    )?;
+    c_ns!(state, "C_ScriptedAnimations", {
+        "GetAllScriptedAnimationEffects" => get_all_scripted_animation_effects,
+    })?;
+    c_ns!(state, "C_Texture", {
+        "GetAtlasInfo" => get_atlas_info,
+        "GetAtlasExists" => get_atlas_exists,
+    })?;
+    c_ns!(state, "C_XMLUtil", { "GetTemplateInfo" => get_template_info })?;
+    c_ns!(state, "C_Widget", {
+        "IsFrameWidget" => lua_get!(|state| crate::lua_api::frame::id(state, crate::bridge::stack_val(state, 1))
+        .is_ok_and(|id| sim(state).is_ok_and(|s| s.widgets.get(id).is_some()))),
+    })?;
+    c_ns!(state, "C_EventUtils", { "IsEventValid" => is_valid_event })?;
+    c_ns!(state, "C_UI", {
+        "GetUIParent" => get_ui_parent,
+        "GetWorldFrame" => get_world_frame,
+        "Reload" => sim_set!(|h| h.ui_reload_requested = true),
+    })?;
     Ok(())
 }
 fn get_all_scripted_animation_effects(state: &mut LuaState) -> LuaResult<u32> {
@@ -151,11 +119,6 @@ fn get_world_frame(state: &mut LuaState) -> LuaResult<u32> {
     v.into_stack(state)
 }
 
-fn reload(state: &mut LuaState) -> LuaResult<u32> {
-    sim_mut(state)?.ui_reload_requested = true;
-    Ok(0)
-}
-
 use crate::bridge::FromStack;
 fn is_valid_event(state: &mut LuaState) -> LuaResult<u32> {
     let event = String::from_stack(state, 1)?;
@@ -166,11 +129,6 @@ fn is_valid_event(state: &mut LuaState) -> LuaResult<u32> {
     valid.into_stack(state)
 }
 
-fn is_frame_widget(state: &mut LuaState) -> LuaResult<u32> {
-    let known = crate::lua_api::frame::id(state, crate::bridge::stack_val(state, 1))
-        .is_ok_and(|id| sim(state).is_ok_and(|s| s.widgets.get(id).is_some()));
-    known.into_stack(state)
-}
 pub(crate) fn enumerate_frames(state: &mut LuaState) -> LuaResult<u32> {
     let current = crate::bridge::stack_val(state, 1);
     let id = if current.is_nil() {
@@ -208,10 +166,6 @@ fn managed_frame_visibility(state: &mut LuaState) -> LuaResult<u32> {
         .copied()
         .ok_or_else(|| runtime_error("expected UIFrameType"))?;
     shown.into_stack(state)
-}
-fn notify_settings(state: &mut LuaState) -> LuaResult<u32> {
-    crate::lua_api::frame::event(state, "SETTINGS_LOADED", &[])?;
-    Ok(0)
 }
 fn open_settings(state: &mut LuaState) -> LuaResult<u32> {
     let id = Option::<f64>::from_stack(state, 1)?.unwrap_or_default();

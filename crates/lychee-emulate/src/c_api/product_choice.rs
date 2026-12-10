@@ -80,25 +80,21 @@ fn select(s: &mut LuaState) -> LuaResult<u32> {
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     if sim(s)?.profile.source_family.is_classic_family() {
-        super::register_namespace(
-            s,
-            "C_ProductChoice",
-            &[
-                ("GetChoices", choices),
-                ("GetNumSuppressed", |s| {
-                    let count = sim(s)?
-                        .gameplay
-                        .product_choices
-                        .choices
-                        .iter()
-                        .filter(|c| c.suppressed)
-                        .count();
-                    (count as u32).into_stack(s)
-                }),
-                ("GetProducts", products),
-                ("MakeSelection", select),
-            ],
-        )?;
+        c_ns!(s, "C_ProductChoice", {
+            "GetChoices" => choices,
+            "GetNumSuppressed" => |s| {
+                let count = sim(s)?
+                    .gameplay
+                    .product_choices
+                    .choices
+                    .iter()
+                    .filter(|c| c.suppressed)
+                    .count();
+                (count as u32).into_stack(s)
+            },
+            "GetProducts" => products,
+            "MakeSelection" => select,
+        })?;
     }
     Ok(())
 }

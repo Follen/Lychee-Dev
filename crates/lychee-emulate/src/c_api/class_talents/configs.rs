@@ -6,24 +6,20 @@ pub struct Loadout {
     pub node_selections: BTreeMap<u32, u32>,
 }
 const CAPACITY: usize = 40;
-pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    crate::c_api::register_namespace(
-        s,
-        "C_ClassTalents",
-        &[
-            ("CanCreateNewConfig", |s| {
-                let can = borrow_state(s)?.gameplay.talents.configs.len() < CAPACITY;
-                can.into_stack(s)
-            }),
-            ("RequestNewConfig", request),
-            ("ImportLoadout", import),
-            ("IsConfigPopulated", populated),
-            ("DeleteConfig", delete),
-            ("RenameConfig", rename_config),
-            ("SetUsesSharedActionBars", set_shared_action_bars),
-            ("CommitConfig", commit),
-        ],
-    )
+c_ns_fns! { install, "C_ClassTalents";
+    "CanCreateNewConfig" => sim_get!(|h| h.gameplay.talents.configs.len() < CAPACITY),
+    "RequestNewConfig" => request,
+    "ImportLoadout" => import,
+    "IsConfigPopulated" => sim_get!(|h, id: i32| h.gameplay.talents.configs.contains_key(&id)),
+    "DeleteConfig" => delete,
+    "RenameConfig" => lua_get!(|state, id: i32, name: String| {
+        !name.trim().is_empty()
+            && edit_saved_loadout(state, id, |row| row.name = name)?
+    }),
+    "SetUsesSharedActionBars" => lua_action!(|state, id: i32, shared: bool| {
+        edit_saved_loadout(state, id, |row| row.uses_shared_action_bars = shared)?
+    }),
+    "CommitConfig" => commit,
 }
 fn stage(state: &mut LuaState, source: i32, name: String, loadout: Loadout) -> LuaResult<bool> {
     let id = {
@@ -84,11 +80,6 @@ fn import(s: &mut LuaState) -> LuaResult<u32> {
     let name = String::from_stack(s, 3)?;
     let ok = stage(s, id, name, entries)?;
     (ok, if ok { "" } else { "Unable to import loadout" }).into_stack(s)
-}
-fn populated(s: &mut LuaState) -> LuaResult<u32> {
-    let id = i32::from_stack(s, 1)?;
-    let yes = borrow_state(s)?.gameplay.talents.configs.contains_key(&id);
-    yes.into_stack(s)
 }
 fn publish(s: &mut LuaState) -> LuaResult<u32> {
     let data = {
@@ -196,21 +187,6 @@ fn commit(s: &mut LuaState) -> LuaResult<u32> {
     }
     accepted.into_stack(s)
 }
-fn rename_config(state: &mut LuaState) -> LuaResult<u32> {
-    let id = i32::from_stack(state, 1)?;
-    let name = String::from_stack(state, 2)?;
-    let changed = !name.trim().is_empty() && edit_saved_loadout(state, id, |row| row.name = name)?;
-    state.push(Val::Bool(changed));
-    Ok(1)
-}
-
-fn set_shared_action_bars(state: &mut LuaState) -> LuaResult<u32> {
-    let id = i32::from_stack(state, 1)?;
-    let shared = bool::from_stack(state, 2)?;
-    edit_saved_loadout(state, id, |row| row.uses_shared_action_bars = shared)?;
-    Ok(0)
-}
-
 fn decode_entries(state: &mut LuaState) -> LuaResult<Loadout> {
     let Val::Table(list) = stack_val(state, 2) else {
         return Err(lychee_lua_vm::runtime_error(

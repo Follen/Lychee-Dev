@@ -36,7 +36,10 @@ pub(super) fn register(state: &mut LuaState, ns: GcRef<Table>) -> LuaResult<()> 
         ),
         ("GetEventInfo", event_info),
         ("GetGuildEventInfo", guild_info),
-        ("GetNumGuildEvents", guild_count),
+        (
+            "GetNumGuildEvents",
+            sim_get!(|h| guild_rows(&h).count() as f64),
+        ),
         ("GetMaxCreateDate", max_date),
         ("GetMinDate", min_date),
         ("OpenCalendar", open_calendar),
@@ -53,23 +56,22 @@ fn guild_filter(state: &mut LuaState) -> LuaResult<u32> {
         "GetMaxLevelForLatestExpansion",
     );
     let max = call_function_state(state, function, &[])?;
-    let table = crate::lua_api::methods::create_table_with_fields(
+    lua_values!(
         state,
-        &[
-            ("minLevel", Val::Num(1.0)),
-            ("maxLevel", max),
-            ("rank", Val::Num(1.0)),
-        ],
-    );
-    state.push(table);
-    Ok(1)
+        crate::lua_api::methods::create_table_with_fields(
+            state,
+            &[
+                ("minLevel", Val::Num(1.0)),
+                ("maxLevel", max),
+                ("rank", Val::Num(1.0)),
+            ],
+        ),
+    )
 }
 
 fn event_info(state: &mut LuaState) -> LuaResult<u32> {
     let record = selected_record(&*borrow_state(state)?);
-    let Some((row, details)) = record else {
-        return Ok(0);
-    };
+    let (row, details) = some_or_return!(record, Ok(0));
     let table = create_table(state);
     state.push(table);
     publish_event_fields(state, table, &row, &details);
@@ -171,12 +173,6 @@ fn guild_rows(host: &crate::SimState) -> impl Iterator<Item = &CalendarDayEventR
     })
 }
 
-fn guild_count(state: &mut LuaState) -> LuaResult<u32> {
-    let count = guild_rows(&*borrow_state(state)?).count();
-    state.push(Val::Num(count as f64));
-    Ok(1)
-}
-
 fn guild_info(state: &mut LuaState) -> LuaResult<u32> {
     let index = u32::from_stack(state, 1)? as usize;
     let row = {
@@ -186,9 +182,7 @@ fn guild_info(state: &mut LuaState) -> LuaResult<u32> {
             .and_then(|index| guild_rows(&host).nth(index))
             .cloned()
     };
-    let Some(row) = row else {
-        return Ok(0);
-    };
+    let row = some_or_return!(row, Ok(0));
     let table = create_table(state);
     state.push(table);
     publish_guild_fields(state, table, &row);
@@ -240,22 +234,23 @@ fn max_date(state: &mut LuaState) -> LuaResult<u32> {
     push_date(state, year, month as u8, day as u8)
 }
 fn push_date(state: &mut LuaState, year: i32, month: u8, day: u8) -> LuaResult<u32> {
-    let table = crate::lua_api::methods::create_table_with_fields(
+    lua_values!(
         state,
-        &[
-            ("year", Val::Num(f64::from(year))),
-            ("month", Val::Num(f64::from(month))),
-            ("monthDay", Val::Num(f64::from(day))),
-            (
-                "weekday",
-                Val::Num(f64::from(civil::weekday(year, month, day))),
-            ),
-            ("hour", Val::Num(0.0)),
-            ("minute", Val::Num(0.0)),
-        ],
-    );
-    state.push(table);
-    Ok(1)
+        crate::lua_api::methods::create_table_with_fields(
+            state,
+            &[
+                ("year", Val::Num(f64::from(year))),
+                ("month", Val::Num(f64::from(month))),
+                ("monthDay", Val::Num(f64::from(day))),
+                (
+                    "weekday",
+                    Val::Num(f64::from(civil::weekday(year, month, day))),
+                ),
+                ("hour", Val::Num(0.0)),
+                ("minute", Val::Num(0.0)),
+            ],
+        ),
+    )
 }
 fn open_calendar(state: &mut LuaState) -> LuaResult<u32> {
     // The simulator's calendar cache is already local; opening delivers its current list.
