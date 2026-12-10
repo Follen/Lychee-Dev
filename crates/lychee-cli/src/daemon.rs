@@ -842,14 +842,14 @@ mod tests {
     }
 
     #[test]
-    fn daemon_admission_keeps_mutations_and_emulation_local() {
+    fn daemon_admission_keeps_mutations_and_unlisted_groups_local() {
         for words in [
             &["cache", "clean"][..],
             &["source", "sync"],
             &["live", "run"],
             &["publish", "execute"],
-            &["emulate", "run"],
-            &["emulate", "status"],
+            &["other", "run"],
+            &["other", "status"],
             &["live", "doctor", "--fix"],
             &["data", "db2", "--refresh-dbd"],
             &["source", "export-defs", "--output=defs.lua"],

@@ -40,7 +40,7 @@
 | Release profile supports `sql.rs` `catch_unwind` | `contracts::release_profile_matches_unwind_requirement` |
 | Storage path helpers return `io::Result` (no `.expect`) | `contracts::core_storage_paths_avoid_expect` |
 | Source guard soundness & empty-TOC `--interface` error | `lychee-wow-lua` & `lychee-source` `audit_regressions` |
-| Live cleanup/dead-lock, Publish & Emulate idempotency | `lychee-live` / `lychee-publish` / `lychee-emulate*` tests + `scripts/verify-formal.ps1` (21 TLA+ models, 149 negative mutations) + crate `formal_invariants` proptests |
+| Live cleanup/dead-lock, Publish & Emulate idempotency | `lychee-live` / `lychee-publish` / `lychee-emulate*` tests + `scripts/verify-formal.ps1` (28 TLA+ models, 204 negative mutations) + crate `formal_invariants` proptests |
 | Emulate boundary isolation (no `lychee-live`, no `daemon.rs`, stdout-only `run`) | `contracts::emulate_crates_never_depend_on_lychee_live_or_enter_daemon` + `contracts::emulate_run_is_non_mutating_stdout_only_and_tags_emulated_evidence` |
 | Release version alignment across Cargo, npm, channel, and addon | `contracts::release_version_matches_binary` + `lychee-live::delivery::tests::compiled_in_payload_digest_matches_addon_and_templates` |
 | Opt-in live E2E isolation & publish hardening regressions | `lychee-publish` `contracts::live_e2e_tests_are_strictly_ignored_and_opt_in` + `hardening_regressions` |
