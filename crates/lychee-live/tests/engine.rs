@@ -2,12 +2,12 @@ mod support;
 
 use lychee_live::{
     channel::LiveChannel,
-    delivery::ManagedInstallation,
+    delivery::{ConnectionLock, ManagedInstallation},
     desktop::{InputDriver, MockInputDriver},
     doctor::{
         Discovery, DoctorRequest, DoctorTarget, Inventory, Owner, ProcessImage, Severity, doctor,
     },
-    journal::{IntentState, NotSentCode},
+    journal::{IntentState, JournalEntry, NotSentCode},
     memory::locate_mailbox,
     protocol::{
         AllowedKeyAction, Bootstrap, Connection, Diagnostic, InputSample, Mailbox, MailboxState,
@@ -24,6 +24,15 @@ use std::{
 };
 use support::{BASE, Fixture, IMAGE_SIZE, ROOT, sample, state, token};
 use tempfile::TempDir;
+
+impl Fixture {
+    fn reader(&self) -> lychee_live::memory::MemoryMailbox<'_> {
+        locate_mailbox(&self.memory, BASE, IMAGE_SIZE)
+            .unwrap()
+            .mailbox
+            .unwrap()
+    }
+}
 
 struct DiscoveryFixture {
     window: WindowIdentity,
@@ -111,8 +120,30 @@ impl Environment {
             input: MockInputDriver::new(window, 1000),
         }
     }
+    fn installed() -> Self {
+        let env = Self::new();
+        env.install();
+        env
+    }
+
+    fn journal_path(&self) -> PathBuf {
+        self.project.join("journal.json")
+    }
+
+    fn lock(&self) -> Option<ConnectionLock> {
+        self.installation().connection_lock().unwrap()
+    }
+
+    fn occupied(&self) -> Vec<u16> {
+        self.installation().slots().unwrap().occupied
+    }
+
+    fn diagnose(&self, fix: bool) -> lychee_live::doctor::DoctorReport {
+        doctor(&self.discovery, &self.request(fix))
+    }
+
     fn install(&self) {
-        let repaired = doctor(&self.discovery, &self.request(true));
+        let repaired = self.diagnose(true);
         assert!(repaired.addon_repaired, "{:?}", repaired.checks);
         assert_eq!(repaired.repaired_slots.len(), 128);
         assert_eq!(
@@ -143,6 +174,20 @@ impl Environment {
     }
 }
 
+fn skewed_sample(now: u64, start: u64, skew: i64, ticking: bool) -> InputSample {
+    let ticks = if ticking {
+        now.saturating_sub(start) / 200
+    } else {
+        0
+    };
+    let written = start + ticks * 200;
+    InputSample {
+        frame_sequence: Some(ticks as u32 + 1),
+        sample_millis: (i128::from(written) - i128::from(skew)) as u64,
+        ..sample()
+    }
+}
+
 struct MailboxFixture<'a> {
     clock: &'a MockInputDriver,
     sample: RefCell<InputSample>,
@@ -150,6 +195,7 @@ struct MailboxFixture<'a> {
     stale: Cell<bool>,
     receipt_error: Cell<bool>,
     input_reads: Cell<usize>,
+    skew: Option<(u64, i64, bool)>,
 }
 
 impl<'a> MailboxFixture<'a> {
@@ -161,6 +207,7 @@ impl<'a> MailboxFixture<'a> {
             stale: Cell::new(false),
             receipt_error: Cell::new(false),
             input_reads: Cell::new(0),
+            skew: None,
         }
     }
     fn complete(&self, ticket: &Token) {
@@ -193,6 +240,14 @@ impl<'a> MailboxFixture<'a> {
 impl Mailbox for MailboxFixture<'_> {
     fn input(&self) -> io::Result<Option<InputSample>> {
         self.input_reads.set(self.input_reads.get() + 1);
+        if let Some((start, skew_millis, ticking)) = self.skew {
+            return Ok(Some(skewed_sample(
+                self.clock.now_millis(),
+                start,
+                skew_millis,
+                ticking,
+            )));
+        }
         let mut sample = self.sample.borrow().clone();
         if !self.stale.get() {
             sample.sample_millis = self.clock.now_millis()
@@ -222,16 +277,15 @@ impl Mailbox for MailboxFixture<'_> {
 #[test]
 fn audit_lost_or_corrupt_locked_journal_blocks_replay() {
     for corrupt in [false, true] {
-        let env = Environment::new();
-        env.install();
+        let env = Environment::installed();
         let mailbox = MailboxFixture::new(&env.input);
         let channel = env.channel(&mailbox);
         let request = run(9, 4000);
         channel.submit(&request, &|| false).unwrap();
         mailbox.complete(&request.ticket);
         channel.resume(&request.ticket).unwrap();
-        let lock = env.installation().connection_lock().unwrap().unwrap();
-        let journal = env.project.join("journal.json");
+        let lock = env.lock().unwrap();
+        let journal = env.journal_path();
         if corrupt {
             fs::write(&journal, b"{").unwrap();
         } else {
@@ -245,8 +299,8 @@ fn audit_lost_or_corrupt_locked_journal_blocks_replay() {
             assert!(error.to_string().contains("journal recovery"), "{error}");
         }
         assert_eq!(env.input.events().len(), 6);
-        assert!(env.installation().slots().unwrap().occupied.is_empty());
-        assert_eq!(env.installation().connection_lock().unwrap(), Some(lock));
+        assert!(env.occupied().is_empty());
+        assert_eq!(env.lock(), Some(lock));
         assert_eq!(
             fs::read(&journal).ok().as_deref(),
             corrupt.then_some(&b"{"[..])
@@ -256,8 +310,7 @@ fn audit_lost_or_corrupt_locked_journal_blocks_replay() {
 
 #[test]
 fn audit_input_that_ages_after_quiet_wait_never_publishes() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     for (ticket, reads_before_aging) in [(9, 1), (10, 2)] {
         let mailbox = MailboxFixture::new(&env.input);
         mailbox.stale.set(true);
@@ -274,8 +327,8 @@ fn audit_input_that_ages_after_quiet_wait_never_publishes() {
             .unwrap();
         assert!(aged.get());
         assert_eq!(result.not_sent_code, Some(NotSentCode::Pending));
-        assert!(env.installation().slots().unwrap().occupied.is_empty());
-        assert!(env.installation().connection_lock().unwrap().is_none());
+        assert!(env.occupied().is_empty());
+        assert!(env.lock().is_none());
         assert!(env.input.events().is_empty());
         assert_eq!(result.state, IntentState::NotSent);
     }
@@ -283,8 +336,7 @@ fn audit_input_that_ages_after_quiet_wait_never_publishes() {
 
 #[test]
 fn audit_reload_recovers_when_original_receipt_disappears_with_runtime() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let original = MailboxFixture::new(&env.input);
     let request = Request {
         ticket: token(9),
@@ -315,10 +367,7 @@ fn audit_reload_recovers_when_original_receipt_disappears_with_runtime() {
     // A fresh replacement alone could be an unrelated manual reload.
     let mut manual = Fixture::new();
     manual.mailbox(ROOT, &fresh, &current, None);
-    let manual_mailbox = locate_mailbox(&manual.memory, BASE, IMAGE_SIZE)
-        .unwrap()
-        .mailbox
-        .unwrap();
+    let manual_mailbox = manual.reader();
     assert_eq!(
         env.channel(&manual_mailbox)
             .resume(&request.ticket)
@@ -345,20 +394,14 @@ fn audit_reload_recovers_when_original_receipt_disappears_with_runtime() {
     ] {
         let mut fixture = Fixture::new();
         fixture.mailbox(ROOT, &rejected, &current, None);
-        let mailbox = locate_mailbox(&fixture.memory, BASE, IMAGE_SIZE)
-            .unwrap()
-            .mailbox
-            .unwrap();
+        let mailbox = fixture.reader();
         let entry = env.channel(&mailbox).resume(&request.ticket).unwrap();
         assert_eq!(entry.state, IntentState::Submitted);
         assert!(entry.recovery_evidence.is_none());
     }
     let mut fixture = Fixture::new();
     fixture.mailbox(ROOT, &fresh, &current, None);
-    let mailbox = locate_mailbox(&fixture.memory, BASE, IMAGE_SIZE)
-        .unwrap()
-        .mailbox
-        .unwrap();
+    let mailbox = fixture.reader();
     let channel = env.channel(&mailbox);
     let result = channel.resume(&request.ticket).unwrap();
     assert_eq!(result.state, IntentState::Done);
@@ -369,7 +412,7 @@ fn audit_reload_recovers_when_original_receipt_disappears_with_runtime() {
         })
     );
     assert!(result.receipt.is_none());
-    assert!(env.installation().slots().unwrap().occupied.is_empty());
+    assert!(env.occupied().is_empty());
     assert!(channel.submit(&request, &|| false).is_err());
     assert_eq!(env.input.events().len(), 6);
     channel.release_replaced_runtime().unwrap();
@@ -379,8 +422,7 @@ fn audit_reload_recovers_when_original_receipt_disappears_with_runtime() {
 fn audit_pre_send_failure_keeps_only_preexisting_lock_and_leaves_slot_repairable() {
     for existing in [false, true] {
         for bad_identity in [false, true] {
-            let env = Environment::new();
-            env.install();
+            let env = Environment::installed();
             let mailbox = MailboxFixture::new(&env.input);
             let channel = env.channel(&mailbox);
             let index = if existing {
@@ -392,7 +434,7 @@ fn audit_pre_send_failure_keeps_only_preexisting_lock_and_leaves_slot_repairable
             } else {
                 1
             };
-            let before = env.installation().connection_lock().unwrap();
+            let before = env.lock();
             let messages = env.input.events().len();
             if bad_identity {
                 mailbox.sample.borrow_mut().guid = "Wrong player".into();
@@ -402,10 +444,10 @@ fn audit_pre_send_failure_keeps_only_preexisting_lock_and_leaves_slot_repairable
             let result = channel.submit(&run(9, 4000), &|| false).unwrap();
             assert_eq!(result.state, IntentState::NotSent);
             assert_eq!(env.input.events().len(), messages);
-            assert_eq!(env.installation().connection_lock().unwrap(), before);
-            assert!(env.installation().slots().unwrap().occupied.is_empty());
+            assert_eq!(env.lock(), before);
+            assert!(env.occupied().is_empty());
             if !bad_identity && !existing {
-                let repaired = doctor(&env.discovery, &env.request(true));
+                let repaired = env.diagnose(true);
                 assert_eq!(repaired.repaired_slots, [1]);
             }
         }
@@ -414,17 +456,13 @@ fn audit_pre_send_failure_keeps_only_preexisting_lock_and_leaves_slot_repairable
 
 #[test]
 fn audit_running_receipt_expires_and_cannot_be_replayed() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let mailbox = MailboxFixture::new(&env.input);
     let channel = env.channel(&mailbox);
     let request = run(9, 2500);
     channel.submit(&request, &|| false).unwrap();
     mailbox.set_head(&request.ticket, ReceiptState::Running, None);
-    assert_eq!(
-        channel.resume(&request.ticket).unwrap().state,
-        IntentState::Submitted
-    );
+    assert_state(channel.resume(&request.ticket), IntentState::Submitted);
     env.input.wait(Duration::from_secs(1));
     let expired = channel.resume(&request.ticket).unwrap();
     assert_eq!(expired.state, IntentState::Expired);
@@ -432,12 +470,12 @@ fn audit_running_receipt_expires_and_cannot_be_replayed() {
         expired.receipt.map(|receipt| receipt.head.state),
         Some(ReceiptState::Reported)
     );
-    assert!(env.installation().slots().unwrap().occupied.is_empty());
+    assert!(env.occupied().is_empty());
     assert!(channel.submit(&run(9, 4000), &|| false).is_err());
     assert_eq!(env.input.events().len(), 6);
-    assert_eq!(
-        channel.submit(&run(10, 4000), &|| false).unwrap().state,
-        IntentState::Submitted
+    assert_state(
+        channel.submit(&run(10, 4000), &|| false),
+        IntentState::Submitted,
     );
 }
 
@@ -449,7 +487,7 @@ fn audit_doctor_preserves_unrelated_directory_at_old_staging_name() {
     fs::create_dir_all(&stage).unwrap();
     let marker = stage.join("my-file.txt");
     fs::write(&marker, b"keep me").unwrap();
-    let report = doctor(&env.discovery, &env.request(true));
+    let report = env.diagnose(true);
     assert!(report.addon_repaired, "{:?}", report.checks);
     assert_eq!(fs::read(marker).unwrap(), b"keep me");
     assert!(install.addon_current().unwrap());
@@ -462,7 +500,7 @@ fn audit_doctor_reports_unmanaged_addon_as_user_action() {
     let addon = install.addons().join("Lychee Dev");
     fs::create_dir_all(&addon).unwrap();
     fs::write(addon.join("my-file.txt"), b"keep me").unwrap();
-    let report = doctor(&env.discovery, &env.request(false));
+    let report = env.diagnose(false);
     let check = report.checks.iter().find(|c| c.check == "addon").unwrap();
     assert_eq!(check.owner, Owner::UserAction);
     assert_eq!(check.action_code, "unmanaged_addon_conflict");
@@ -474,12 +512,17 @@ fn audit_doctor_reports_unmanaged_addon_as_user_action() {
     );
     assert!(check.user_instruction.is_some());
     assert!(check.suggested_command.is_none());
-    let repaired = doctor(&env.discovery, &env.request(true));
+    let repaired = env.diagnose(true);
     assert_eq!(
         repaired.user_action.as_deref(),
         Some("unmanaged_addon_conflict")
     );
     assert_eq!(fs::read(addon.join("my-file.txt")).unwrap(), b"keep me");
+}
+
+#[track_caller]
+fn assert_state(entry: io::Result<JournalEntry>, expected: IntentState) {
+    assert_eq!(entry.unwrap().state, expected);
 }
 
 fn run(ticket: u64, deadline: u64) -> Request {
@@ -495,8 +538,7 @@ fn run(ticket: u64, deadline: u64) -> Request {
 
 #[test]
 fn quiet_abort_writes_no_slot_and_can_retry_the_original_ticket() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let mailbox = MailboxFixture::new(&env.input);
     let channel = env.channel(&mailbox);
     env.input.set_physical_key_down(true);
@@ -507,19 +549,18 @@ fn quiet_abort_writes_no_slot_and_can_retry_the_original_ticket() {
     assert_eq!(result.state, IntentState::NotSent);
     assert!(!env.input.hook_installed());
     assert!(env.input.events().is_empty());
-    assert!(env.installation().slots().unwrap().occupied.is_empty());
+    assert!(env.occupied().is_empty());
     env.input.set_physical_key_down(false);
     assert!(env.input.now_millis() >= 1580);
     let result = channel.submit(&request, &|| false).unwrap();
     assert_eq!(result.state, IntentState::Submitted);
     assert!(env.input.now_millis() >= 2080);
-    assert_eq!(env.installation().slots().unwrap().occupied, [1]);
+    assert_eq!(env.occupied(), [1]);
 }
 
 #[test]
 fn stale_input_times_out_before_publication() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let mailbox = MailboxFixture::new(&env.input);
     mailbox.stale.set(true);
     mailbox.sample.borrow_mut().sample_millis = 500;
@@ -529,14 +570,13 @@ fn stale_input_times_out_before_publication() {
         .unwrap();
     assert_eq!(result.state, IntentState::NotSent);
     assert!(env.input.events().is_empty());
-    assert!(env.installation().slots().unwrap().occupied.is_empty());
+    assert!(env.occupied().is_empty());
     assert!(!env.input.hook_installed());
 }
 
 #[test]
 fn submitted_ticket_is_serialized_persisted_and_never_replayed() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let mailbox = MailboxFixture::new(&env.input);
     let request = run(9, 4000);
     assert_eq!(
@@ -551,13 +591,10 @@ fn submitted_ticket_is_serialized_persisted_and_never_replayed() {
     assert!(resumed_channel.submit(&request, &|| false).is_err());
     assert!(resumed_channel.submit(&run(10, 4000), &|| false).is_err());
     mailbox.complete(&request.ticket);
-    assert_eq!(
-        resumed_channel.resume(&request.ticket).unwrap().state,
-        IntentState::Done
-    );
+    assert_state(resumed_channel.resume(&request.ticket), IntentState::Done);
     assert!(resumed_channel.submit(&request, &|| false).is_err());
     assert_eq!(env.input.events().len(), 6);
-    assert!(env.installation().slots().unwrap().occupied.is_empty());
+    assert!(env.occupied().is_empty());
     resumed_channel.submit(&run(10, 4000), &|| false).unwrap();
     let next_payload = fs::read_to_string(env.payload(2)).unwrap();
     assert!(next_payload.contains(&format!("ackTicket=\"{}\"", request.ticket.as_str())));
@@ -575,11 +612,10 @@ fn submitted_ticket_is_serialized_persisted_and_never_replayed() {
 
 #[test]
 fn crash_in_sending_recovers_as_uncertain_and_never_emits_again() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let mailbox = MailboxFixture::new(&env.input);
     let request = run(9, 2500);
-    let journal_path = env.project.join("journal.json");
+    let journal_path = env.journal_path();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         env.channel(&mailbox).submit(&request, &|| {
             assert!(env.input.events().is_empty());
@@ -599,19 +635,13 @@ fn crash_in_sending_recovers_as_uncertain_and_never_emits_again() {
         })
     }));
     assert!(result.is_err());
-    assert_eq!(env.installation().slots().unwrap().occupied, [1]);
+    assert_eq!(env.occupied(), [1]);
     let channel = env.channel(&mailbox);
-    assert_eq!(
-        channel.resume(&request.ticket).unwrap().state,
-        IntentState::Uncertain
-    );
+    assert_state(channel.resume(&request.ticket), IntentState::Uncertain);
     assert!(channel.submit(&run(10, 4000), &|| false).is_err());
     env.input.wait(Duration::from_secs(2));
-    assert_eq!(
-        channel.resume(&request.ticket).unwrap().state,
-        IntentState::Expired
-    );
-    assert!(env.installation().slots().unwrap().occupied.is_empty());
+    assert_state(channel.resume(&request.ticket), IntentState::Expired);
+    assert!(env.occupied().is_empty());
     assert!(env.input.events().is_empty());
     assert!(!env.input.hook_installed());
 }
@@ -619,8 +649,7 @@ fn crash_in_sending_recovers_as_uncertain_and_never_emits_again() {
 #[test]
 fn midway_input_failure_and_cancellation_release_keys_and_hook() {
     for inject_failure in [false, true] {
-        let env = Environment::new();
-        env.install();
+        let env = Environment::installed();
         let mailbox = MailboxFixture::new(&env.input);
         let request = run(9, 4000);
         if inject_failure {
@@ -635,10 +664,7 @@ fn midway_input_failure_and_cancellation_release_keys_and_hook() {
         assert!(!env.input.hook_installed());
         assert!(channel.submit(&request, &|| false).is_err());
         mailbox.complete(&request.ticket);
-        assert_eq!(
-            channel.resume(&request.ticket).unwrap().state,
-            IntentState::Done
-        );
+        assert_state(channel.resume(&request.ticket), IntentState::Done);
         assert_eq!(env.input.events().len(), 4);
     }
 }
@@ -667,10 +693,10 @@ fn doctor_checks_disk_and_memory_and_preserves_active_connection_and_report() {
     channel.submit(&request, &|| false).unwrap();
     mailbox.complete(&request.ticket);
     fs::remove_file(env.payload(2).with_file_name("Loader.lua")).unwrap();
-    let expected_lock = env.installation().connection_lock().unwrap();
-    let journal = fs::read(env.project.join("journal.json")).unwrap();
+    let expected_lock = env.lock();
+    let journal = fs::read(env.journal_path()).unwrap();
     let occupied = fs::read(env.payload(1)).unwrap();
-    let check = doctor(&env.discovery, &env.request(true));
+    let check = env.diagnose(true);
     assert!(check.repaired_slots.is_empty());
     assert!(!check.zombie_lock_cleared);
     for name in [
@@ -706,8 +732,8 @@ fn doctor_checks_disk_and_memory_and_preserves_active_connection_and_report() {
             .any(|check| check.action_code == "in_combat")
     );
     assert_eq!(check.windows[0].errors[0].reason, "fixture_error");
-    assert_eq!(env.installation().connection_lock().unwrap(), expected_lock);
-    assert_eq!(fs::read(env.project.join("journal.json")).unwrap(), journal);
+    assert_eq!(env.lock(), expected_lock);
+    assert_eq!(fs::read(env.journal_path()).unwrap(), journal);
     assert_eq!(fs::read(env.payload(1)).unwrap(), occupied);
     assert_eq!(
         channel
@@ -720,12 +746,12 @@ fn doctor_checks_disk_and_memory_and_preserves_active_connection_and_report() {
     );
     assert_eq!(env.input.events().len(), 6);
     env.discovery.alive.set(false);
-    let journal = fs::read(env.project.join("journal.json")).unwrap();
-    let check = doctor(&env.discovery, &env.request(true));
+    let journal = fs::read(env.journal_path()).unwrap();
+    let check = env.diagnose(true);
     assert!(check.zombie_lock_cleared);
     assert_eq!(check.repaired_slots, [2]);
-    assert_eq!(fs::read(env.project.join("journal.json")).unwrap(), journal);
-    assert!(env.installation().connection_lock().unwrap().is_none());
+    assert_eq!(fs::read(env.journal_path()).unwrap(), journal);
+    assert!(env.lock().is_none());
 }
 
 #[test]
@@ -754,23 +780,21 @@ fn run_lua_suite(script: &str) {
 
 #[test]
 fn combat_observation_never_changes_files_or_emits_input() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let image = env.discovery.image(&env.connection.window).unwrap();
     let located = locate_mailbox(image.memory.as_ref(), image.base, image.size).unwrap();
     let observation = located.mailbox.unwrap().observe().unwrap();
     assert!(observation.state.in_combat);
     assert_eq!(observation.errors.len(), 1);
-    assert!(env.installation().slots().unwrap().occupied.is_empty());
-    assert!(env.installation().connection_lock().unwrap().is_none());
+    assert!(env.occupied().is_empty());
+    assert!(env.lock().is_none());
     assert!(env.input.events().is_empty());
     assert!(!env.input.hook_installed());
 }
 
 #[test]
 fn published_slot_roundtrips_through_lua_and_named_memory() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let before = MailboxFixture::new(&env.input);
     before.sample.borrow_mut().next_slot = 2;
     before.sample.borrow_mut().next_challenge = token(2);
@@ -790,7 +814,7 @@ fn published_slot_roundtrips_through_lua_and_named_memory() {
             .state,
         IntentState::Submitted
     );
-    assert_eq!(env.installation().slots().unwrap().occupied, [2]);
+    assert_eq!(env.occupied(), [2]);
     assert_eq!(env.input.events().len(), 6);
     let crate_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let head = env.project.join("head.fixture");
@@ -819,23 +843,19 @@ fn published_slot_roundtrips_through_lua_and_named_memory() {
             fs::read(body).unwrap(),
         )),
     );
-    let reader = locate_mailbox(&fixture.memory, BASE, IMAGE_SIZE)
-        .unwrap()
-        .mailbox
-        .unwrap();
+    let reader = fixture.reader();
     let entry = env.channel(&reader).resume(&request.ticket).unwrap();
     assert_eq!(entry.state, IntentState::Done);
     assert_eq!(
         entry.receipt.unwrap().report,
         Some(json!({"ok":true,"resourcesReleased":true,"result":result}))
     );
-    assert!(env.installation().slots().unwrap().occupied.is_empty());
+    assert!(env.occupied().is_empty());
 }
 
 #[test]
 fn competition_during_quiet_wait_cannot_publish_or_repair() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let mailbox = MailboxFixture::new(&env.input);
     let request = run(9, 3000);
     let channel = env.channel(&mailbox);
@@ -848,10 +868,10 @@ fn competition_during_quiet_wait_cannot_publish_or_repair() {
                         .submit(&run(10, 3000), &|| false)
                         .is_err()
                 );
-                let report = doctor(&env.discovery, &env.request(true));
+                let report = env.diagnose(true);
                 assert!(!report.zombie_lock_cleared);
                 assert!(report.repaired_slots.is_empty());
-                assert!(env.installation().slots().unwrap().occupied.is_empty());
+                assert!(env.occupied().is_empty());
             }
             false
         })
@@ -863,8 +883,7 @@ fn competition_during_quiet_wait_cannot_publish_or_repair() {
 
 #[test]
 fn reload_uses_its_effective_chord_and_exact_ticket() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let mailbox = MailboxFixture::new(&env.input);
     let request = Request {
         ticket: token(9),
@@ -872,10 +891,7 @@ fn reload_uses_its_effective_chord_and_exact_ticket() {
         operation: Operation::Reload,
     };
     let channel = env.channel(&mailbox);
-    assert_eq!(
-        channel.submit(&request, &|| false).unwrap().state,
-        IntentState::Submitted
-    );
+    assert_state(channel.submit(&request, &|| false), IntentState::Submitted);
     assert_eq!(env.input.events().len(), 6);
     assert!(
         env.input
@@ -887,30 +903,23 @@ fn reload_uses_its_effective_chord_and_exact_ticket() {
     mailbox.set_head(&token(8), ReceiptState::ReloadAccepted, None);
     assert!(channel.resume(&request.ticket).is_err());
     mailbox.set_head(&request.ticket, ReceiptState::ReloadAccepted, None);
-    assert_eq!(
-        channel.resume(&request.ticket).unwrap().state,
-        IntentState::Submitted
-    );
-    assert_eq!(env.installation().slots().unwrap().occupied, [1]);
+    assert_state(channel.resume(&request.ticket), IntentState::Submitted);
+    assert_eq!(env.occupied(), [1]);
     env.input.wait(Duration::from_secs(3));
-    assert_eq!(
-        channel.resume(&request.ticket).unwrap().state,
-        IntentState::Expired
-    );
-    assert!(env.installation().slots().unwrap().occupied.is_empty());
+    assert_state(channel.resume(&request.ticket), IntentState::Expired);
+    assert!(env.occupied().is_empty());
 }
 
 #[test]
 fn automatic_dead_connection_release_requires_settled_matching_journal() {
     use lychee_live::doctor::release_dead_connection;
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let install = env.installation();
     let mailbox = MailboxFixture::new(&env.input);
     let request = run(9, 4000);
     env.channel(&mailbox).submit(&request, &|| false).unwrap();
     let lock = install.connection_lock().unwrap().unwrap();
-    let path = env.project.join("journal.json");
+    let path = env.journal_path();
     let mut snapshot: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     env.discovery.alive.set(false);
@@ -953,21 +962,20 @@ fn automatic_dead_connection_release_requires_settled_matching_journal() {
 #[test]
 fn doctor_settles_dead_runtime_tickets_and_retires_their_slots() {
     for state in ["sending", "submitted", "uncertain"] {
-        let env = Environment::new();
-        env.install();
+        let env = Environment::installed();
         let mailbox = MailboxFixture::new(&env.input);
         let request = run(9, 4000);
         env.channel(&mailbox).submit(&request, &|| false).unwrap();
-        let path = env.project.join("journal.json");
+        let path = env.journal_path();
         let mut snapshot: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         snapshot["entries"][request.ticket.as_str()]["state"] = json!(state);
         fs::write(&path, snapshot.to_string()).unwrap();
-        assert_eq!(env.installation().slots().unwrap().occupied, [1]);
+        assert_eq!(env.occupied(), [1]);
         env.discovery.alive.set(false);
-        let repaired = doctor(&env.discovery, &env.request(true));
+        let repaired = env.diagnose(true);
         assert!(repaired.zombie_lock_cleared);
-        assert!(env.installation().slots().unwrap().occupied.is_empty());
+        assert!(env.occupied().is_empty());
         let entry = env
             .channel(&mailbox)
             .journal_entry(&request.ticket)
@@ -980,8 +988,7 @@ fn doctor_settles_dead_runtime_tickets_and_retires_their_slots() {
 
 #[test]
 fn doctor_without_journal_retires_only_slots_matching_the_dead_owner() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let mailbox = MailboxFixture::new(&env.input);
     env.channel(&mailbox)
         .submit(&run(9, 4000), &|| false)
@@ -991,17 +998,16 @@ fn doctor_without_journal_retires_only_slots_matching_the_dead_owner() {
         .replace("index=1,", "index=2,")
         .replace(env.connection.owner.as_str(), token(55).as_str());
     fs::write(env.payload(2), &foreign).unwrap();
-    fs::remove_file(env.project.join("journal.json")).unwrap();
+    fs::remove_file(env.journal_path()).unwrap();
     env.discovery.alive.set(false);
-    assert!(doctor(&env.discovery, &env.request(true)).zombie_lock_cleared);
-    assert_eq!(env.installation().slots().unwrap().occupied, [2]);
+    assert!(env.diagnose(true).zombie_lock_cleared);
+    assert_eq!(env.occupied(), [2]);
     assert_eq!(fs::read_to_string(env.payload(2)).unwrap(), foreign);
 }
 
 #[test]
 fn expired_initial_bind_with_unreadable_receipts_allows_a_new_bind() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let mailbox = MailboxFixture::new(&env.input);
     mailbox.sample.borrow_mut().owner.clear();
     mailbox.sample.borrow_mut().fence = 0;
@@ -1022,20 +1028,13 @@ fn expired_initial_bind_with_unreadable_receipts_allows_a_new_bind() {
         operation: Operation::Bind,
         ..run(10, 5000)
     };
-    assert_eq!(
-        channel.submit(&retry, &|| false).unwrap().state,
-        IntentState::Submitted
-    );
-    assert_eq!(
-        channel.journal_entry(&request.ticket).unwrap().state,
-        IntentState::Expired
-    );
+    assert_state(channel.submit(&retry, &|| false), IntentState::Submitted);
+    assert_state(channel.journal_entry(&request.ticket), IntentState::Expired);
 }
 
 #[test]
 fn desktop_release_failure_survives_successful_addon_readback() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let mailbox = MailboxFixture::new(&env.input);
     let channel = env.channel(&mailbox);
     let request = run(9, 4000);
@@ -1052,8 +1051,7 @@ fn desktop_release_failure_survives_successful_addon_readback() {
 
 #[test]
 fn upgrade_repairs_managed_payload_and_retires_excess_slots() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let install = env.installation();
     let addons = install.addons();
     let source = env.payload(128).parent().unwrap().to_path_buf();
@@ -1074,7 +1072,7 @@ fn upgrade_repairs_managed_payload_and_retires_excess_slots() {
     fs::write(addons.join("Lychee Dev/Bridge/SlotRuntime.lua"), "corrupt").unwrap();
     assert!(!install.addon_current().unwrap());
     assert_eq!(install.slots().unwrap().excess_managed, [129]);
-    let repaired = doctor(&env.discovery, &env.request(true));
+    let repaired = env.diagnose(true);
     assert!(repaired.addon_repaired);
     assert_eq!(repaired.retired_slots, [129]);
     assert!(install.addon_current().unwrap());
@@ -1088,8 +1086,7 @@ fn upgrade_repairs_managed_payload_and_retires_excess_slots() {
 
 #[test]
 fn replacement_runtime_releases_original_owner_only_after_recovery() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let original = MailboxFixture::new(&env.input);
     let request = run(9, 2000);
     env.channel(&original).submit(&request, &|| false).unwrap();
@@ -1101,35 +1098,25 @@ fn replacement_runtime_releases_original_owner_only_after_recovery() {
         ..state(false)
     };
     fixture.mailbox(ROOT, &sample(), &state, None);
-    let mailbox = locate_mailbox(&fixture.memory, BASE, IMAGE_SIZE)
-        .unwrap()
-        .mailbox
-        .unwrap();
+    let mailbox = fixture.reader();
     let channel = env.channel(&mailbox);
     assert!(channel.release_replaced_runtime().is_err());
     env.input.wait(Duration::from_secs(1));
-    assert_eq!(
-        channel.resume(&request.ticket).unwrap().state,
-        IntentState::Expired
-    );
+    assert_state(channel.resume(&request.ticket), IntentState::Expired);
     channel.release_replaced_runtime().unwrap();
-    assert!(env.installation().connection_lock().unwrap().is_none());
-    assert_eq!(
-        channel.journal_entry(&request.ticket).unwrap().state,
-        IntentState::Expired
-    );
+    assert!(env.lock().is_none());
+    assert_state(channel.journal_entry(&request.ticket), IntentState::Expired);
 }
 
 #[test]
 fn interrupted_terminal_cleanup_retires_only_the_original_payload() {
     for overwritten in [false, true] {
-        let env = Environment::new();
-        env.install();
+        let env = Environment::installed();
         let mailbox = MailboxFixture::new(&env.input);
         let channel = env.channel(&mailbox);
         let request = run(9, 4000);
         channel.submit(&request, &|| false).unwrap();
-        let path = env.project.join("journal.json");
+        let path = env.journal_path();
         let mut snapshot: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let entry = &mut snapshot["entries"][request.ticket.as_str()];
@@ -1162,17 +1149,13 @@ fn interrupted_terminal_cleanup_retires_only_the_original_payload() {
 
 #[test]
 fn cleanup_failure_preserves_report_blocks_next_run_and_unblocks_after_reload() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let mailbox = MailboxFixture::new(&env.input);
     let channel = env.channel(&mailbox);
 
     // 1. First probe completes with result=73, but in-game cleanup fails (resourcesReleased=false).
     let first = run(9, 4000);
-    assert_eq!(
-        channel.submit(&first, &|| false).unwrap().state,
-        IntentState::Submitted
-    );
+    assert_state(channel.submit(&first, &|| false), IntentState::Submitted);
     let failed_cleanup_report = json!({
         "ok": true,
         "result": 73,
@@ -1199,7 +1182,7 @@ fn cleanup_failure_preserves_report_blocks_next_run_and_unblocks_after_reload() 
         finished.receipt.as_ref().and_then(|r| r.report.as_ref()),
         Some(&failed_cleanup_report)
     );
-    assert!(env.installation().slots().unwrap().occupied.is_empty());
+    assert!(env.occupied().is_empty());
     let events_after_first = env.input.events().len();
     assert_eq!(events_after_first, 6);
 
@@ -1208,7 +1191,7 @@ fn cleanup_failure_preserves_report_blocks_next_run_and_unblocks_after_reload() 
     assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
     assert!(blocked.to_string().contains("reload"));
     assert_eq!(env.input.events().len(), events_after_first);
-    assert!(env.installation().slots().unwrap().occupied.is_empty());
+    assert!(env.occupied().is_empty());
     assert_eq!(
         channel
             .journal_entry(&first.ticket)
@@ -1227,10 +1210,7 @@ fn cleanup_failure_preserves_report_blocks_next_run_and_unblocks_after_reload() 
         deadline_millis: 4000,
         operation: Operation::Reload,
     };
-    assert_eq!(
-        channel.submit(&reload, &|| false).unwrap().state,
-        IntentState::Submitted
-    );
+    assert_state(channel.submit(&reload, &|| false), IntentState::Submitted);
     *mailbox.receipt.borrow_mut() = Some(Receipt {
         head: ReceiptHead {
             runtime: token(1),
@@ -1244,10 +1224,7 @@ fn cleanup_failure_preserves_report_blocks_next_run_and_unblocks_after_reload() 
         },
         report: None,
     });
-    assert_eq!(
-        channel.resume(&reload.ticket).unwrap().state,
-        IntentState::Submitted
-    );
+    assert_state(channel.resume(&reload.ticket), IntentState::Submitted);
     let replacement = token(5);
     let fresh = InputSample {
         runtime: replacement.clone(),
@@ -1267,10 +1244,7 @@ fn cleanup_failure_preserves_report_blocks_next_run_and_unblocks_after_reload() 
     };
     let mut reloaded_mem = Fixture::new();
     reloaded_mem.mailbox(ROOT, &fresh, &clean_state, None);
-    let reloaded_mailbox = locate_mailbox(&reloaded_mem.memory, BASE, IMAGE_SIZE)
-        .unwrap()
-        .mailbox
-        .unwrap();
+    let reloaded_mailbox = reloaded_mem.reader();
     let reload_done = env
         .channel(&reloaded_mailbox)
         .resume(&reload.ticket)
@@ -1287,7 +1261,7 @@ fn cleanup_failure_preserves_report_blocks_next_run_and_unblocks_after_reload() 
     env.channel(&reloaded_mailbox)
         .release_replaced_runtime()
         .unwrap();
-    assert!(env.installation().connection_lock().unwrap().is_none());
+    assert!(env.lock().is_none());
     assert_eq!(
         channel
             .journal_entry(&first.ticket)
@@ -1321,8 +1295,7 @@ fn cleanup_failure_preserves_report_blocks_next_run_and_unblocks_after_reload() 
 
 #[test]
 fn last_slot_is_reserved_for_reload_and_blocks_run_without_input() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let mut at_last = Fixture::new();
     let last_sample = InputSample {
         next_slot: 128,
@@ -1334,10 +1307,7 @@ fn last_slot_is_reserved_for_reload_and_blocks_run_without_input() {
         ..state(false)
     };
     at_last.mailbox(ROOT, &last_sample, &last_state, None);
-    let mailbox = locate_mailbox(&at_last.memory, BASE, IMAGE_SIZE)
-        .unwrap()
-        .mailbox
-        .unwrap();
+    let mailbox = at_last.reader();
     let channel = env.channel(&mailbox);
 
     // Run on slot 128 must be fast-blocked with 0 slots written and 0 keypresses.
@@ -1345,7 +1315,7 @@ fn last_slot_is_reserved_for_reload_and_blocks_run_without_input() {
     assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
     assert!(blocked.to_string().contains("reload"));
     assert!(env.input.events().is_empty());
-    assert!(env.installation().slots().unwrap().occupied.is_empty());
+    assert!(env.occupied().is_empty());
 
     // Reload on slot 128 remains authorized and publishes into slot 128.
     let reload = Request {
@@ -1353,18 +1323,14 @@ fn last_slot_is_reserved_for_reload_and_blocks_run_without_input() {
         deadline_millis: 4000,
         operation: Operation::Reload,
     };
-    assert_eq!(
-        channel.submit(&reload, &|| false).unwrap().state,
-        IntentState::Submitted
-    );
-    assert_eq!(env.installation().slots().unwrap().occupied, [128]);
+    assert_state(channel.submit(&reload, &|| false), IntentState::Submitted);
+    assert_eq!(env.occupied(), [128]);
     assert_eq!(env.input.events().len(), 6);
 }
 
 #[test]
 fn doctor_fix_upgrades_outdated_addon_while_preserving_active_connection_and_slots() {
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
     let mailbox = MailboxFixture::new(&env.input);
     let request = run(9, 4000);
     let channel = env.channel(&mailbox);
@@ -1381,11 +1347,11 @@ fn doctor_fix_upgrades_outdated_addon_while_preserving_active_connection_and_slo
     )
     .unwrap();
     fs::remove_file(env.payload(2).with_file_name("Loader.lua")).unwrap();
-    let expected_lock = env.installation().connection_lock().unwrap();
-    let expected_journal = fs::read(env.project.join("journal.json")).unwrap();
+    let expected_lock = env.lock();
+    let expected_journal = fs::read(env.journal_path()).unwrap();
     let expected_slot1 = fs::read(env.payload(1)).unwrap();
 
-    let report = doctor(&env.discovery, &env.request(true));
+    let report = env.diagnose(true);
     assert!(
         report.addon_repaired,
         "outdated addon must be upgraded in place"
@@ -1396,11 +1362,8 @@ fn doctor_fix_upgrades_outdated_addon_while_preserving_active_connection_and_slo
     );
     assert!(!report.zombie_lock_cleared);
     assert!(env.installation().addon_current().unwrap());
-    assert_eq!(env.installation().connection_lock().unwrap(), expected_lock);
-    assert_eq!(
-        fs::read(env.project.join("journal.json")).unwrap(),
-        expected_journal
-    );
+    assert_eq!(env.lock(), expected_lock);
+    assert_eq!(fs::read(env.journal_path()).unwrap(), expected_journal);
     assert_eq!(fs::read(env.payload(1)).unwrap(), expected_slot1);
 }
 
@@ -1412,6 +1375,7 @@ fn doctor_calibrates_skewed_live_input_and_reports_detail_for_frozen_input() {
         atomic::{AtomicU64, Ordering},
     };
 
+    #[derive(Clone)]
     struct DynamicMemory {
         host_now: Arc<AtomicU64>,
         skew_millis: i64,
@@ -1422,15 +1386,7 @@ fn doctor_calibrates_skewed_live_input_and_reports_detail_for_frozen_input() {
     impl DynamicMemory {
         fn snapshot(&self) -> Fixture {
             let now = self.host_now.load(Ordering::Relaxed);
-            let ticks = if self.live_ticking {
-                (now.saturating_sub(self.start_host)) / 200
-            } else {
-                0
-            };
-            let write_host = self.start_host + ticks * 200;
-            let mut input = sample();
-            input.frame_sequence = Some((ticks as u32) + 1);
-            input.sample_millis = (i128::from(write_host) - i128::from(self.skew_millis)) as u64;
+            let input = skewed_sample(now, self.start_host, self.skew_millis, self.live_ticking);
             let mut fixture = Fixture::new();
             fixture.mailbox(ROOT, &input, &state(false), None);
             fixture
@@ -1445,10 +1401,7 @@ fn doctor_calibrates_skewed_live_input_and_reports_detail_for_frozen_input() {
 
     struct SkewDiscovery {
         window: WindowIdentity,
-        host_now: Arc<AtomicU64>,
-        skew_millis: i64,
-        live_ticking: bool,
-        start_host: u64,
+        clock: DynamicMemory,
     }
 
     impl Discovery for SkewDiscovery {
@@ -1468,148 +1421,77 @@ fn doctor_calibrates_skewed_live_input_and_reports_detail_for_frozen_input() {
         }
         fn image(&self, _target: &WindowIdentity) -> io::Result<ProcessImage> {
             Ok(ProcessImage {
-                memory: Box::new(DynamicMemory {
-                    host_now: Arc::clone(&self.host_now),
-                    skew_millis: self.skew_millis,
-                    live_ticking: self.live_ticking,
-                    start_host: self.start_host,
-                }),
+                memory: Box::new(self.clock.clone()),
                 base: BASE,
                 size: IMAGE_SIZE,
             })
         }
         fn now_millis(&self) -> u64 {
-            self.host_now.load(Ordering::Relaxed)
+            self.clock.host_now.load(Ordering::Relaxed)
         }
         fn wait(&self, duration: Duration) {
-            self.host_now
+            self.clock
+                .host_now
                 .fetch_add(duration.as_millis() as u64, Ordering::Relaxed);
         }
     }
 
-    let env = Environment::new();
-    env.install();
+    let env = Environment::installed();
 
-    // Case 1: Live WoW client whose GetTime() is 1 hour behind GetTickCount64 (post-sleep skew).
-    let live_discovery = SkewDiscovery {
-        window: env.discovery.window.clone(),
-        host_now: Arc::new(AtomicU64::new(10_000_000)),
-        skew_millis: 3_600_000,
-        live_ticking: true,
-        start_host: 10_000_000,
-    };
-    let live_report = doctor(&live_discovery, &env.request(false));
-    let live_input = live_report
-        .checks
-        .iter()
-        .find(|c| c.check == "input")
-        .expect("input check");
-    assert_eq!(live_input.severity, Severity::Ok, "{live_input:?}");
-    assert!(
-        live_input.detail.contains("clock offset") && live_input.detail.contains("calibrated"),
-        "expected calibrated clock offset detail, got: {:?}",
-        live_input.detail
-    );
-
-    // Case 2: Frozen WoW client with skewed clock — must warn with non-empty diagnostic detail.
-    let frozen_discovery = SkewDiscovery {
-        window: env.discovery.window.clone(),
-        host_now: Arc::new(AtomicU64::new(10_000_000)),
-        skew_millis: 3_600_000,
-        live_ticking: false,
-        start_host: 10_000_000,
-    };
-    let frozen_report = doctor(&frozen_discovery, &env.request(false));
-    let frozen_input = frozen_report
-        .checks
-        .iter()
-        .find(|c| c.check == "input")
-        .expect("input check");
-    assert_eq!(frozen_input.severity, Severity::Warn, "{frozen_input:?}");
-    assert_eq!(frozen_input.action_code, "input_not_ready");
-    assert!(
-        !frozen_input.detail.is_empty()
-            && frozen_input.detail.contains("INPUT stale")
-            && frozen_input.detail.contains("sampleMillis=6400000"),
-        "expected non-empty stale detail, got: {:?}",
-        frozen_input.detail
-    );
+    for ticking in [true, false] {
+        let discovery = SkewDiscovery {
+            window: env.discovery.window.clone(),
+            clock: DynamicMemory {
+                host_now: Arc::new(AtomicU64::new(10_000_000)),
+                skew_millis: 3_600_000,
+                live_ticking: ticking,
+                start_host: 10_000_000,
+            },
+        };
+        let report = doctor(&discovery, &env.request(false));
+        let input = report
+            .checks
+            .iter()
+            .find(|c| c.check == "input")
+            .expect("input check");
+        if ticking {
+            assert_eq!(input.severity, Severity::Ok, "{input:?}");
+            assert!(
+                input.detail.contains("clock offset") && input.detail.contains("calibrated"),
+                "{input:?}"
+            );
+        } else {
+            assert_eq!(input.severity, Severity::Warn, "{input:?}");
+            assert_eq!(input.action_code, "input_not_ready");
+            assert!(
+                !input.detail.is_empty()
+                    && input.detail.contains("INPUT stale")
+                    && input.detail.contains("sampleMillis=6400000"),
+                "{input:?}"
+            );
+        }
+    }
 }
 
 #[test]
 fn skewed_clock_input_calibrates_submits_and_still_rejects_frozen_aging() {
-    struct SkewedMailbox<'a> {
-        clock: &'a MockInputDriver,
-        start_host: u64,
-        skew_millis: i64,
-        frozen: Cell<bool>,
-    }
-
-    impl Mailbox for SkewedMailbox<'_> {
-        fn input(&self) -> io::Result<Option<InputSample>> {
-            let now = self.clock.now_millis();
-            let ticks = if self.frozen.get() {
-                0
-            } else {
-                now.saturating_sub(self.start_host) / 200
-            };
-            let write_host = self.start_host + ticks * 200;
-            let mut s = sample();
-            s.frame_sequence = Some((ticks as u32) + 1);
-            s.sample_millis = (i128::from(write_host) - i128::from(self.skew_millis)) as u64;
-            Ok(Some(s))
-        }
-        fn receipt(&self, _: &Token, _: &Token) -> io::Result<Option<Receipt>> {
-            Ok(None)
-        }
-        fn bootstrap(&self) -> io::Result<Option<Bootstrap>> {
-            Ok(None)
-        }
-        fn state(&self) -> io::Result<Option<MailboxState>> {
-            Ok(Some(state(false)))
-        }
-        fn errors(&self) -> io::Result<Vec<Diagnostic>> {
-            Ok(Vec::new())
-        }
-        fn events(&self) -> io::Result<Vec<Diagnostic>> {
-            Ok(Vec::new())
+    for (ticket, ticking, deadline) in [(21, true, 3_000), (22, false, 1_000)] {
+        let env = Environment::installed();
+        env.input.wait(Duration::from_millis(9_999_000));
+        let start = env.input.now_millis();
+        let mut mailbox = MailboxFixture::new(&env.input);
+        mailbox.skew = Some((start, 3_600_000, ticking));
+        let entry = env
+            .channel(&mailbox)
+            .submit(&run(ticket, start + deadline), &|| false)
+            .unwrap();
+        if ticking {
+            assert_eq!(entry.state, IntentState::Submitted);
+            assert!(!env.input.events().is_empty());
+        } else {
+            assert_eq!(entry.state, IntentState::NotSent);
+            assert_eq!(entry.not_sent_code, Some(NotSentCode::Pending));
+            assert!(env.input.events().is_empty());
         }
     }
-
-    let env = Environment::new();
-    env.install();
-    // Advance host clock to 10_000_000 ms while client clock sits 1 hour behind (or 5s ahead).
-    env.input.wait(Duration::from_millis(9_999_000));
-    let start = env.input.now_millis();
-    let live_box = SkewedMailbox {
-        clock: &env.input,
-        start_host: start,
-        skew_millis: 3_600_000,
-        frozen: Cell::new(false),
-    };
-    let submitted = env
-        .channel(&live_box)
-        .submit(&run(21, start + 3_000), &|| false)
-        .unwrap();
-    assert_eq!(submitted.state, IntentState::Submitted);
-    assert!(!env.input.events().is_empty());
-
-    // Frozen skewed mailbox never advances and must time out as NotSent without sending keys.
-    let env2 = Environment::new();
-    env2.install();
-    env2.input.wait(Duration::from_millis(9_999_000));
-    let start2 = env2.input.now_millis();
-    let frozen_box = SkewedMailbox {
-        clock: &env2.input,
-        start_host: start2,
-        skew_millis: 3_600_000,
-        frozen: Cell::new(true),
-    };
-    let rejected = env2
-        .channel(&frozen_box)
-        .submit(&run(22, start2 + 1_000), &|| false)
-        .unwrap();
-    assert_eq!(rejected.state, IntentState::NotSent);
-    assert_eq!(rejected.not_sent_code, Some(NotSentCode::Pending));
-    assert!(env2.input.events().is_empty());
 }

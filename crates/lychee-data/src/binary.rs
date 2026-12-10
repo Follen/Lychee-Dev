@@ -1,6 +1,16 @@
 use crate::{Error, Result};
 use std::ops::Range;
 
+pub(crate) fn parallel_blake3(bytes: &[u8]) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    if bytes.len() >= (256 << 10) {
+        hasher.update_rayon(bytes);
+    } else {
+        hasher.update(bytes);
+    }
+    hasher.finalize()
+}
+
 pub(crate) fn range(offset: usize, length: usize, len: usize) -> Result<Range<usize>> {
     let end = offset
         .checked_add(length)

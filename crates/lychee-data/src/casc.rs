@@ -1,6 +1,6 @@
 //! Installed CASC storage and common encoding/root resolution.
 
-use crate::binary::{Cursor, array, hex, hex_string, product, range, u16, u32};
+use crate::binary::{Cursor, array, hex, hex_string, parallel_blake3, product, range, u16, u32};
 use crate::{Error, Result, blte, tact::Keyset};
 use bytes::Bytes;
 use md5::{Digest, Md5};
@@ -60,16 +60,6 @@ fn casc_cache_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-fn parallel_blake3(bytes: &[u8]) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new();
-    if bytes.len() >= (256 << 10) {
-        hasher.update_rayon(bytes);
-    } else {
-        hasher.update(bytes);
-    }
-    hasher.finalize()
-}
-
 fn reject_if_existing(path: &Path) -> std::io::Result<()> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -89,7 +79,7 @@ fn open_archive_read(path: &Path) -> std::io::Result<File> {
     opts.open(path)
 }
 
-fn open_shared_read(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_shared_read(path: &Path) -> std::io::Result<File> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(windows)]
@@ -108,78 +98,52 @@ fn map_readonly_file(file: &File) -> std::io::Result<memmap2::Mmap> {
 /// A 128-bit CASC content key or encoding key.
 pub type Key = [u8; 16];
 
-/// Recognized World of Warcraft CASC root locale identifiers and bitmasks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-pub enum Locale {
-    #[serde(rename = "enUS")]
-    EnUs,
-    #[serde(rename = "koKR")]
-    KoKr,
-    #[serde(rename = "frFR")]
-    FrFr,
-    #[serde(rename = "deDE")]
-    DeDe,
-    #[serde(rename = "zhCN")]
-    ZhCn,
-    #[serde(rename = "esES")]
-    EsEs,
-    #[serde(rename = "zhTW")]
-    ZhTw,
-    #[serde(rename = "enGB")]
-    EnGb,
-    #[serde(rename = "esMX")]
-    EsMx,
-    #[serde(rename = "ruRU")]
-    RuRu,
-    #[serde(rename = "ptBR")]
-    PtBr,
-    #[serde(rename = "itIT")]
-    ItIt,
-    #[serde(rename = "ptPT")]
-    PtPt,
+macro_rules! locales {
+    ($($variant:ident => ($code:literal, $lower:literal, $mask:literal)),+ $(,)?) => {
+        /// Recognized World of Warcraft CASC root locale identifiers and bitmasks.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+        pub enum Locale {
+            $(#[serde(rename = $code)] $variant),+
+        }
+
+        impl Locale {
+            /// Blizzard CASC root bitmask flag for this locale.
+            pub const fn mask(self) -> u32 {
+                match self { $(Self::$variant => $mask),+ }
+            }
+            /// Canonical WoW locale code such as `zhCN` or `enUS`.
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $code),+ }
+            }
+            fn from_normalized(code: &str) -> Result<Self> {
+                match code {
+                    $($lower => Ok(Self::$variant)),+,
+                    _ => Err(Error::Invalid("CASC locale")),
+                }
+            }
+        }
+    }
+}
+
+locales! {
+    EnUs => ("enUS", "enus", 0x0000_0002),
+    KoKr => ("koKR", "kokr", 0x0000_0004),
+    FrFr => ("frFR", "frfr", 0x0000_0010),
+    DeDe => ("deDE", "dede", 0x0000_0020),
+    ZhCn => ("zhCN", "zhcn", 0x0000_0040),
+    EsEs => ("esES", "eses", 0x0000_0080),
+    ZhTw => ("zhTW", "zhtw", 0x0000_0100),
+    EnGb => ("enGB", "engb", 0x0000_0200),
+    EsMx => ("esMX", "esmx", 0x0000_1000),
+    RuRu => ("ruRU", "ruru", 0x0000_2000),
+    PtBr => ("ptBR", "ptbr", 0x0000_4000),
+    ItIt => ("itIT", "itit", 0x0000_8000),
+    PtPt => ("ptPT", "ptpt", 0x0001_0000),
 }
 
 impl Locale {
     /// Locale-neutral bitmask matching all locales in CASC root blocks.
     pub const ALL_MASK: u32 = 0xFFFF_FFFF;
-
-    /// Blizzard CASC root bitmask flag for this locale.
-    pub const fn mask(self) -> u32 {
-        match self {
-            Self::EnUs => 0x0000_0002,
-            Self::KoKr => 0x0000_0004,
-            Self::FrFr => 0x0000_0010,
-            Self::DeDe => 0x0000_0020,
-            Self::ZhCn => 0x0000_0040,
-            Self::EsEs => 0x0000_0080,
-            Self::ZhTw => 0x0000_0100,
-            Self::EnGb => 0x0000_0200,
-            Self::EsMx => 0x0000_1000,
-            Self::RuRu => 0x0000_2000,
-            Self::PtBr => 0x0000_4000,
-            Self::ItIt => 0x0000_8000,
-            Self::PtPt => 0x0001_0000,
-        }
-    }
-
-    /// Canonical WoW locale code such as `zhCN` or `enUS`.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::EnUs => "enUS",
-            Self::KoKr => "koKR",
-            Self::FrFr => "frFR",
-            Self::DeDe => "deDE",
-            Self::ZhCn => "zhCN",
-            Self::EsEs => "esES",
-            Self::ZhTw => "zhTW",
-            Self::EnGb => "enGB",
-            Self::EsMx => "esMX",
-            Self::RuRu => "ruRU",
-            Self::PtBr => "ptBR",
-            Self::ItIt => "itIT",
-            Self::PtPt => "ptPT",
-        }
-    }
 
     /// Parse a locale code case-insensitively (e.g. `zhCN`, `enus`, `zh-CN`).
     pub fn parse(text: &str) -> Result<Self> {
@@ -189,22 +153,7 @@ impl Locale {
             .filter(|c| *c != '-' && *c != '_')
             .map(|c| c.to_ascii_lowercase())
             .collect();
-        match normalized.as_str() {
-            "enus" => Ok(Self::EnUs),
-            "kokr" => Ok(Self::KoKr),
-            "frfr" => Ok(Self::FrFr),
-            "dede" => Ok(Self::DeDe),
-            "zhcn" => Ok(Self::ZhCn),
-            "eses" => Ok(Self::EsEs),
-            "zhtw" => Ok(Self::ZhTw),
-            "engb" => Ok(Self::EnGb),
-            "esmx" => Ok(Self::EsMx),
-            "ruru" => Ok(Self::RuRu),
-            "ptbr" => Ok(Self::PtBr),
-            "itit" => Ok(Self::ItIt),
-            "ptpt" => Ok(Self::PtPt),
-            _ => Err(Error::Invalid("CASC locale")),
-        }
+        Self::from_normalized(&normalized)
     }
 
     /// Canonical default locale for a Blizzard region code.
@@ -789,6 +738,18 @@ enum GroupIds {
 }
 
 impl GroupIds {
+    fn encoded(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self {
+            Self::Mapped(bytes) => std::borrow::Cow::Borrowed(bytes),
+            Self::Owned(ids) => {
+                let mut bytes = Vec::with_capacity(ids.len() * 4);
+                for id in ids {
+                    bytes.extend_from_slice(&id.to_le_bytes());
+                }
+                std::borrow::Cow::Owned(bytes)
+            }
+        }
+    }
     fn len(&self) -> usize {
         match self {
             Self::Owned(v) => v.len(),
@@ -980,18 +941,7 @@ impl Root {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&header[..table_end]);
         for g in &self.0 {
-            match &g.ids {
-                GroupIds::Owned(ids) => {
-                    let mut chunk = Vec::with_capacity(ids.len() * 4);
-                    for &id in ids {
-                        chunk.extend_from_slice(&id.to_le_bytes());
-                    }
-                    hasher.update(&chunk);
-                }
-                GroupIds::Mapped(b) => {
-                    hasher.update(b);
-                }
-            }
+            hasher.update(&g.ids.encoded());
             hasher.update(&g.keys);
         }
         let digest = hasher.finalize();
@@ -999,16 +949,7 @@ impl Root {
         let _ = lychee_core::replace_output(path, |writer| {
             writer.write_all(&header)?;
             for g in &self.0 {
-                match &g.ids {
-                    GroupIds::Owned(ids) => {
-                        let mut chunk = Vec::with_capacity(ids.len() * 4);
-                        for &id in ids {
-                            chunk.extend_from_slice(&id.to_le_bytes());
-                        }
-                        writer.write_all(&chunk)?;
-                    }
-                    GroupIds::Mapped(b) => writer.write_all(b)?,
-                }
+                writer.write_all(&g.ids.encoded())?;
                 writer.write_all(&g.keys)?;
             }
             Ok::<(), std::io::Error>(())

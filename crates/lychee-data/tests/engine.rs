@@ -1,6 +1,14 @@
-use arrow::array::{Int64Array, UInt64Array};
+#[path = "support/wdc.rs"]
+mod wdc;
+use wdc::put;
+
+use arrow::{
+    array::{Array, Int64Array, UInt64Array},
+    record_batch::RecordBatch,
+};
 use bytes::Bytes;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool};
+use graph::EntityQuery::Id;
 use lychee_data::{Error, db2, dbd, graph, hotfix, sql};
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -12,34 +20,32 @@ use std::{
 const ACTOR: &str = "COLUMNS\nuint ID\nint<Kind::ID> KindID\nint Flags\n\nLAYOUT AABBCCDD\nBUILD 1.0.0.12345\n$id$ID<u32>\nKindID<u32>\nFlags<32>\n";
 const KIND: &str = "COLUMNS\nuint ID\nuint Value\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nValue<u32>\n";
 
-fn put(dest: &mut [u8], at: usize, val: u32) {
-    dest[at..at + 4].copy_from_slice(&val.to_le_bytes());
+fn definition(schema: &str) -> dbd::Definition {
+    dbd::parse(schema).unwrap().variants.remove(0).definition
+}
+
+fn statement(text: impl Into<String>) -> sql::Query {
+    sql::Query {
+        text: text.into(),
+        ..Default::default()
+    }
+}
+
+async fn run_sql(engine: &sql::Engine, text: impl Into<String>) -> sql::Output {
+    let query = statement(text);
+    engine
+        .query(&query)
+        .await
+        .unwrap_or_else(|err| panic!("{}: {err}", query.text))
+}
+
+fn column<T: Array + 'static>(batch: &RecordBatch, index: usize) -> &T {
+    batch.column(index).as_any().downcast_ref::<T>().unwrap()
 }
 
 fn fixed(rows: &[&[u32]], copies: &[(u32, u32)]) -> Bytes {
-    let count = rows[0].len();
-    let stride = count * 4;
-    let start = 112 + count * 28;
-    let mut data = vec![0_u8; start];
-    data[..4].copy_from_slice(b"WDC3");
-    for (offset, value) in [
-        (4, rows.len()),
-        (8, count),
-        (12, stride),
-        (24, 0xAABBCCDD),
-        (44, count),
-        (56, count * 24),
-        (68, 1),
-        (80, start),
-        (84, rows.len()),
-        (108, copies.len()),
-    ] {
-        put(&mut data, offset, value as u32);
-    }
-    for i in 0..count {
-        let at = 112 + count * 4 + i * 24;
-        put(&mut data, at, (i as u32 * 32) | (32 << 16));
-    }
+    let mut data = wdc::header(b"WDC3", &vec![4; rows[0].len()], rows.len(), copies.len());
+    put(&mut data, 24, 0xAABBCCDD);
     for row in rows {
         data.extend(row.iter().flat_map(|value| value.to_le_bytes()));
     }
@@ -86,6 +92,38 @@ fn bind(bytes: Bytes, dbd: &str) -> db2::Table {
     table.bind(def.clone()).unwrap()
 }
 
+fn missing_kind_section() -> db2::Db2 {
+    let mut bytes = fixed(&[&[1, 4]], &[]).to_vec();
+    let mut gap = vec![0; 132];
+    gap[0] = 5;
+    bytes[..4].copy_from_slice(b"WDC5");
+    bytes.splice(4..4, gap);
+    let start = 112 + 2 * 28 + 132 + 8;
+    put(&mut bytes, 80 + 132, start as u32);
+    bytes[72 + 132..80 + 132].copy_from_slice(&0x1020_3040_5060_7080_u64.to_le_bytes());
+    bytes.splice(
+        start - 8..start - 8,
+        [1_u32, 1].into_iter().flat_map(u32::to_le_bytes),
+    );
+    let missing = lychee_data::blte::Gap {
+        bytes: start..start + 8,
+        key: 0x1020_3040_5060_7080,
+    };
+    db2::parse_available(bytes.into(), &[missing]).unwrap()
+}
+
+fn fixed_table(schema: &str, rows: &[&[u32]]) -> db2::Table {
+    bind(fixed(rows, &[]), schema)
+}
+
+fn tables<const N: usize>(entries: [(&str, db2::Table); N]) -> graph::Catalog {
+    let mut catalog = graph::Catalog::default();
+    for (name, table) in entries {
+        catalog.insert(name, table).unwrap();
+    }
+    catalog
+}
+
 fn fixed_wdc5(rows: &[&[u32]]) -> Vec<u8> {
     let mut bytes = fixed(rows, &[]).to_vec();
     let start = bytes.len() - rows.len() * rows[0].len() * 4 + 132;
@@ -105,14 +143,11 @@ fn graph_keeps_each_unkeyed_row_even_when_the_fields_are_identical() {
         bytes.extend(word.to_le_bytes());
     }
     let schema = "COLUMNS\nuint Value\nuint<Kind::ID> Parent\nLAYOUT AABBCCDD\nValue\n$noninline,relation$Parent";
-    let mut catalog = graph::Catalog::default();
-    catalog.insert("Child", bind(bytes.into(), schema)).unwrap();
-    catalog
-        .insert("Kind", bind(fixed(&[&[1, 0]], &[]), KIND))
-        .unwrap();
-    let expanded = catalog
-        .expand_entity("Kind", &graph::EntityQuery::Id(1), 2, false)
-        .unwrap();
+    let catalog = tables([
+        ("Child", bind(bytes.into(), schema)),
+        ("Kind", fixed_table(KIND, &[&[1, 0]])),
+    ]);
+    let expanded = catalog.expand_entity("Kind", &Id(1), 2, false).unwrap();
     let children = &expanded.entities[0].links[0].entities;
     assert_eq!(
         children
@@ -122,9 +157,7 @@ fn graph_keeps_each_unkeyed_row_even_when_the_fields_are_identical() {
         [(0, 7), (0, 7), (0, 8)]
     );
     assert!(!expanded.truncated);
-    let direct = catalog
-        .expand_entity("Child", &graph::EntityQuery::Id(0), 1, false)
-        .unwrap();
+    let direct = catalog.expand_entity("Child", &Id(0), 1, false).unwrap();
     assert_eq!(direct.entities.len(), 3);
     assert!(direct.entities.iter().all(|e| !e.ref_only));
 }
@@ -136,16 +169,11 @@ fn graph_shares_one_fanout_limit_across_array_elements() {
     for count in [32, 34] {
         let rows: Vec<_> = (1..=count).map(|i| [i, 1 + i % 2]).collect();
         let refs: Vec<_> = rows.iter().map(|row| row.as_slice()).collect();
-        let mut catalog = graph::Catalog::default();
-        catalog
-            .insert("Parent", bind(fixed(&[&[1, 1 | (2 << 16)]], &[]), schema))
-            .unwrap();
-        catalog
-            .insert("Kind", bind(fixed(&refs, &[]), KIND))
-            .unwrap();
-        let result = catalog
-            .expand_entity("Parent", &graph::EntityQuery::Id(1), 1, false)
-            .unwrap();
+        let catalog = tables([
+            ("Parent", fixed_table(schema, &[&[1, 1 | (2 << 16)]])),
+            ("Kind", fixed_table(KIND, &refs)),
+        ]);
+        let result = catalog.expand_entity("Parent", &Id(1), 1, false).unwrap();
         assert_eq!(result.entities[0].links[0].entities.len(), 32);
         assert_eq!(result.truncated, count > 32);
     }
@@ -156,12 +184,9 @@ fn reverse_links_match_bounded_table_reads_in_both_views() {
     // The file has logical record IDs, but the DBD has no identity column.
     let schema =
         "COLUMNS\nuint Code\nuint<Parent::ID> Owners\nLAYOUT AABBCCDD\nCode\nOwners<u16>[2]";
-    let mut child = bind(
-        fixed(
-            &[&[8, 1 | (1 << 16)], &[2, 2 << 16], &[5, 1 | (2 << 16)]],
-            &[],
-        ),
+    let mut child = fixed_table(
         schema,
+        &[&[8, 1 | (1 << 16)], &[2, 2 << 16], &[5, 1 | (2 << 16)]],
     );
     let mut overlay = hotfix::Overlay::default();
     overlay.apply(5, hotfix::Patch::Removed);
@@ -176,14 +201,10 @@ fn reverse_links_match_bounded_table_reads_in_both_views() {
         );
     }
     child.set_overlay(overlay);
-    let mut catalog = graph::Catalog::default();
-    catalog.insert("Child", child).unwrap();
-    catalog
-        .insert(
-            "Parent",
-            bind(fixed(&[&[0, 0], &[1, 0], &[2, 0]], &[]), KIND),
-        )
-        .unwrap();
+    let catalog = tables([
+        ("Child", child),
+        ("Parent", fixed_table(KIND, &[&[0, 0], &[1, 0], &[2, 0]])),
+    ]);
     let child = catalog.table("child").unwrap();
     for effective in [true, false, true] {
         for parent in 0..3 {
@@ -191,7 +212,7 @@ fn reverse_links_match_bounded_table_reads_in_both_views() {
                 .foreign_key("Owners", &json!(parent), 33, effective)
                 .unwrap();
             let expansion = catalog
-                .expand_entity("Parent", &graph::EntityQuery::Id(parent), 1, effective)
+                .expand_entity("Parent", &Id(parent), 1, effective)
                 .unwrap();
             let actual: Vec<_> = expansion.entities[0]
                 .links
@@ -209,26 +230,17 @@ fn reverse_links_match_bounded_table_reads_in_both_views() {
 fn reverse_links_compare_float_cells_to_integers_and_preserve_raw_signed_ids() {
     let schema = "COLUMNS\nint ID\nfloat<Parent::Value> Score\nLAYOUT AABBCCDD\n$id$ID<8>\nScore";
     let five = 5_f32.to_bits();
-    let child = bind(
-        fixed(
-            &[
-                &[255, five],
-                &[130, five],
-                &[300, five],
-                &[7, f32::NAN.to_bits()],
-            ],
-            &[],
-        ),
+    let child = fixed_table(
         schema,
+        &[
+            &[255, five],
+            &[130, five],
+            &[300, five],
+            &[7, f32::NAN.to_bits()],
+        ],
     );
-    let mut catalog = graph::Catalog::default();
-    catalog.insert("Child", child).unwrap();
-    catalog
-        .insert("Parent", bind(fixed(&[&[1, 5]], &[]), KIND))
-        .unwrap();
-    let expansion = catalog
-        .expand_entity("Parent", &graph::EntityQuery::Id(1), 1, false)
-        .unwrap();
+    let catalog = tables([("Child", child), ("Parent", fixed_table(KIND, &[&[1, 5]]))]);
+    let expansion = catalog.expand_entity("Parent", &Id(1), 1, false).unwrap();
     let rows: Vec<_> = expansion.entities[0].links[0]
         .entities
         .iter()
@@ -242,20 +254,18 @@ fn reverse_links_stop_before_a_bad_cell_after_the_fanout_limit() {
     let mut rows: Vec<_> = (1..=34).map(|id| [id, 1, 3]).collect();
     rows[33][1] = 2;
     let refs: Vec<_> = rows.iter().map(|row| row.as_slice()).collect();
-    let mut actor = bind(fixed(&refs, &[]), ACTOR);
+    let mut actor = fixed_table(ACTOR, &refs);
     let mut overlay = hotfix::Overlay::default();
     overlay.apply(
         34,
         hotfix::Patch::Valid(json!({"KindID":"bad"}).as_object().unwrap().clone()),
     );
     actor.set_overlay(overlay);
-    let mut catalog = graph::Catalog::default();
-    catalog.insert("Actor", actor).unwrap();
-    catalog
-        .insert("Kind", bind(fixed(&[&[1, 0], &[2, 0]], &[]), KIND))
-        .unwrap();
-    let expand =
-        |id, effective| catalog.expand_entity("Kind", &graph::EntityQuery::Id(id), 1, effective);
+    let catalog = tables([
+        ("Actor", actor),
+        ("Kind", fixed_table(KIND, &[&[1, 0], &[2, 0]])),
+    ]);
+    let expand = |id, effective| catalog.expand_entity("Kind", &Id(id), 1, effective);
     let first = expand(1, true).unwrap();
     assert!(first.truncated);
     assert_eq!(first.entities[0].links[0].entities.len(), 32);
@@ -271,7 +281,6 @@ fn reverse_links_stop_before_a_bad_cell_after_the_fanout_limit() {
 
 #[test]
 fn catalog_hops_keep_source_and_field_order_across_late_registrations() {
-    let definition = |schema| dbd::parse(schema).unwrap().variants.remove(0).definition;
     let source = definition("COLUMNS\nuint<T::id> Owner\nLAYOUT AABBCCDD\nOwner");
     let mut catalog = graph::Catalog::default();
     catalog.register_definition("Z", source.clone()).unwrap();
@@ -346,15 +355,7 @@ fn wdc5_all_zero_listed_ids_keep_rows_and_section_relations() {
             )
             .unwrap();
         (0..2)
-            .map(|i| {
-                batch
-                    .column(i)
-                    .as_any()
-                    .downcast_ref::<UInt64Array>()
-                    .unwrap()
-                    .values()
-                    .to_vec()
-            })
+            .map(|i| column::<UInt64Array>(&batch, i).values().to_vec())
             .collect::<Vec<_>>()
     };
     for ids in [None, Some(vec![0, 0])] {
@@ -455,7 +456,7 @@ fn wdc_fixed_string_replaces_invalid_utf8_and_requires_terminator() {
 fn wago_nonfinite_floats_are_null_in_lookup_and_scan() {
     use arrow::array::{Array, Float64Array};
     let def = "COLUMNS\nuint ID\nfloat Value\nLAYOUT AABBCCDD\n$id$ID\nValue";
-    let mut table = bind(fixed(&[&[1, 0]], &[]), def);
+    let mut table = fixed_table(def, &[&[1, 0]]);
     let records: Vec<_> = ["NaN", "Infinity", "-Infinity", "0.5"].into_iter().enumerate().map(|(i, value)| {
         json!({"table_name":"T", "push_id":1, "record_id":i+1, "status":1, "data":{"Value":value}})
     }).collect();
@@ -468,11 +469,7 @@ fn wago_nonfinite_floats_are_null_in_lookup_and_scan() {
         .unwrap(),
     );
     let (batch, _) = table.scan(&db2::Scan::default(), true).unwrap();
-    let values = batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .unwrap();
+    let values = column::<Float64Array>(&batch, 1);
     for i in 0..3 {
         assert!(values.is_null(i));
         assert_eq!(
@@ -486,7 +483,7 @@ fn wago_nonfinite_floats_are_null_in_lookup_and_scan() {
 #[tokio::test]
 async fn signed_ids_agree_across_xfth_lookup_scan_and_sql_filter() {
     let schema = "COLUMNS\nint ID\nuint Value\nLAYOUT AABBCCDD\n$id$ID<32>\nValue<u32>";
-    let mut table = bind(fixed(&[&[u32::MAX, 7]], &[]), schema);
+    let mut table = fixed_table(schema, &[&[u32::MAX, 7]]);
     let fields = hotfix::decode_fields(
         &[u32::MAX.to_le_bytes(), 8_u32.to_le_bytes()].concat(),
         u32::MAX,
@@ -502,20 +499,13 @@ async fn signed_ids_agree_across_xfth_lookup_scan_and_sql_filter() {
         assert_eq!(row["ID"], -1);
         assert_eq!(row["Value"], if effective { 8 } else { 7 });
     }
-    let mut catalog = graph::Catalog::default();
-    catalog.insert("T", table).unwrap();
-    let result = sql::Engine::new(Arc::new(catalog))
-        .query(&sql::Query {
-            text: "SELECT ID FROM effective.T WHERE ID=-1".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let ids = result.batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
+    let catalog = tables([("T", table)]);
+    let result = run_sql(
+        &sql::Engine::new(Arc::new(catalog)),
+        "SELECT ID FROM effective.T WHERE ID=-1",
+    )
+    .await;
+    let ids = column::<Int64Array>(&result.batches[0], 0);
     assert_eq!(ids.values().as_ref(), &[-1]);
     assert_eq!(result.scans[0].scan.ids, Some(vec![u64::from(u32::MAX)]));
 }
@@ -538,8 +528,7 @@ async fn sql_id_ranges_seek_base_and_hotfix_rows_in_record_order() {
     );
     patches.apply(u64::MAX, hotfix::Patch::Valid(Default::default()));
     table.set_overlay(patches);
-    let mut catalog = graph::Catalog::default();
-    catalog.insert("T", table).unwrap();
+    let catalog = tables([("T", table)]);
     let engine = sql::Engine::new(Arc::new(catalog));
     for (predicate, expected) in [
         ("4 <= ID AND ID < 7", vec![4, 5, 6]),
@@ -561,25 +550,15 @@ async fn sql_id_ranges_seek_base_and_hotfix_rows_in_record_order() {
             vec![u64::MAX, 7],
         ),
     ] {
-        let out = engine
-            .query(&sql::Query {
-                text: format!("SELECT ID FROM effective.T WHERE {predicate}"),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let out = run_sql(
+            &engine,
+            format!("SELECT ID FROM effective.T WHERE {predicate}"),
+        )
+        .await;
         let ids: Vec<_> = out
             .batches
             .iter()
-            .flat_map(|b| {
-                b.column(0)
-                    .as_any()
-                    .downcast_ref::<UInt64Array>()
-                    .unwrap()
-                    .values()
-                    .iter()
-                    .copied()
-            })
+            .flat_map(|b| column::<UInt64Array>(b, 0).values().iter().copied())
             .collect();
         assert_eq!(ids, expected, "{predicate}");
         if !predicate.contains("LIMIT") {
@@ -594,36 +573,26 @@ async fn sql_id_ranges_seek_base_and_hotfix_rows_in_record_order() {
         ("static", vec![30, 50, 10]),
         ("effective", vec![40, 55, 10]),
     ] {
-        let out = engine
-            .query(&sql::Query {
-                text: format!("SELECT Value FROM {space}.T WHERE ID BETWEEN 2 AND 6"),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let values = out.batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .unwrap();
+        let out = run_sql(
+            &engine,
+            format!("SELECT Value FROM {space}.T WHERE ID BETWEEN 2 AND 6"),
+        )
+        .await;
+        let values = column::<UInt64Array>(&out.batches[0], 0);
         assert_eq!(values.values().as_ref(), expected, "{space}");
         assert_eq!((out.scans[0].rows, out.scans[0].cells), (3, 3));
     }
-    let out = engine
-        .query(&sql::Query {
-            text: "SELECT ID FROM static.T WHERE CAST(ID AS BIGINT) BETWEEN 2 AND 3".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let out = run_sql(
+        &engine,
+        "SELECT ID FROM static.T WHERE CAST(ID AS BIGINT) BETWEEN 2 AND 3",
+    )
+    .await;
     assert_eq!(out.scans[0].rows, 1);
-    let out = engine
-        .query(&sql::Query {
-            text: "SELECT ID FROM effective.T WHERE TRY_CAST(ID AS BIGINT) BETWEEN 2 AND 6".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let out = run_sql(
+        &engine,
+        "SELECT ID FROM effective.T WHERE TRY_CAST(ID AS BIGINT) BETWEEN 2 AND 6",
+    )
+    .await;
     assert_eq!(
         out.batches
             .iter()
@@ -636,23 +605,19 @@ async fn sql_id_ranges_seek_base_and_hotfix_rows_in_record_order() {
 #[tokio::test]
 async fn signed_id_ranges_cover_external_keys_and_preserve_raw_order() {
     let schema = "COLUMNS\nint ID\nuint Value\nLAYOUT AABBCCDD\n$id$ID<8>\nValue<u32>";
-    let table = bind(
-        fixed(
-            &[
-                &[0, 0],
-                &[127, 0],
-                &[128, 0],
-                &[254, 0],
-                &[255, 0],
-                &[256, 0],
-                &[300, 0],
-            ],
-            &[],
-        ),
+    let table = fixed_table(
         schema,
+        &[
+            &[0, 0],
+            &[127, 0],
+            &[128, 0],
+            &[254, 0],
+            &[255, 0],
+            &[256, 0],
+            &[300, 0],
+        ],
     );
-    let mut catalog = graph::Catalog::default();
-    catalog.insert("T", table).unwrap();
+    let catalog = tables([("T", table)]);
     let engine = sql::Engine::new(Arc::new(catalog));
     for (predicate, expected) in [
         ("ID BETWEEN -2 AND 127", vec![0, 127, -2, -1]),
@@ -664,25 +629,11 @@ async fn signed_id_ranges_cover_external_keys_and_preserve_raw_order() {
         ),
         ("ID BETWEEN 128 AND 255", vec![]),
     ] {
-        let out = engine
-            .query(&sql::Query {
-                text: format!("SELECT ID FROM T WHERE {predicate}"),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let out = run_sql(&engine, format!("SELECT ID FROM T WHERE {predicate}")).await;
         let ids: Vec<_> = out
             .batches
             .iter()
-            .flat_map(|b| {
-                b.column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .values()
-                    .iter()
-                    .copied()
-            })
+            .flat_map(|b| column::<Int64Array>(b, 0).values().iter().copied())
             .collect();
         assert_eq!(ids, expected, "{predicate}");
         assert_eq!(
@@ -697,12 +648,9 @@ async fn signed_id_ranges_cover_external_keys_and_preserve_raw_order() {
 fn wdc_nonfinite_floats_decode_as_null() {
     let def = "COLUMNS\nuint ID\nfloat Value\nLAYOUT AABBCCDD\n$id$ID\nValue";
     let rows = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5].map(f32::to_bits);
-    let table = bind(
-        fixed(
-            &[&[1, rows[0]], &[2, rows[1]], &[3, rows[2]], &[4, rows[3]]],
-            &[],
-        ),
+    let table = fixed_table(
         def,
+        &[&[1, rows[0]], &[2, rows[1]], &[3, rows[2]], &[4, rows[3]]],
     );
     for id in 1..=3 {
         assert_eq!(table.row(id, false).unwrap().unwrap()["Value"], Value::Null);
@@ -739,7 +687,7 @@ fn catalog() -> Arc<graph::Catalog> {
     actor.set_overlay(overlay);
     catalog.insert("Actor", actor).unwrap();
     catalog
-        .insert("Kind", bind(fixed(&[&[5, 50], &[6, 60]], &[]), KIND))
+        .insert("Kind", fixed_table(KIND, &[&[5, 50], &[6, 60]]))
         .unwrap();
     Arc::new(catalog)
 }
@@ -747,9 +695,7 @@ fn catalog() -> Arc<graph::Catalog> {
 #[test]
 fn graph_direction_copy_target_and_jsonl_end() {
     let catalog = catalog();
-    let expanded = catalog
-        .expand_entity("Actor", &graph::EntityQuery::Id(9), 2, true)
-        .unwrap();
+    let expanded = catalog.expand_entity("Actor", &Id(9), 2, true).unwrap();
     let actor = &expanded.entities[0];
     assert_eq!(actor.fields["ID"], 9);
     assert_eq!(actor.fields["Flags"], 11);
@@ -808,11 +754,7 @@ fn projection_never_reads_unselected_corrupt_column() {
             false,
         )
         .unwrap();
-    let values = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .unwrap();
+    let values = column::<UInt64Array>(&batch, 0);
     assert_eq!(values.value(0), 6);
     assert_eq!((stats.rows, stats.cells), (1, 1));
 }
@@ -833,17 +775,10 @@ async fn pushdown_params_joins_udf_and_csv() {
     assert_eq!(out.scans[0].scan.ids, Some(vec![2, 3, 4]));
     assert_eq!(out.scans[0].scan.limit, Some(1));
     assert_eq!((out.scans[0].rows, out.scans[0].cells), (1, 1));
-    let values = out.batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
+    let values = column::<Int64Array>(&out.batches[0], 0);
     assert_eq!(values.value(0), 1);
 
-    let out = engine.query(&sql::Query {
-        text: "SELECT a.ID, k.Value FROM effective.Actor AS a JOIN static.Kind AS k ON a.KindID = k.ID WHERE a.ID = 9 AND has_flag(a.Flags, 3)".into(),
-        ..Default::default()
-    }).await.unwrap();
+    let out = run_sql(&engine, "SELECT a.ID, k.Value FROM effective.Actor AS a JOIN static.Kind AS k ON a.KindID = k.ID WHERE a.ID = 9 AND has_flag(a.Flags, 3)").await;
     let rows = out
         .batches
         .iter()
@@ -865,18 +800,7 @@ async fn pushdown_params_joins_udf_and_csv() {
 #[tokio::test]
 async fn read_only_and_fuzzy_hints() {
     let engine = sql::Engine::new(catalog());
-    let run = |text: &str| {
-        let text = text.to_owned();
-        let engine = &engine;
-        async move {
-            engine
-                .query(&sql::Query {
-                    text,
-                    ..Default::default()
-                })
-                .await
-        }
-    };
+    let run = async |text: &str| engine.query(&statement(text)).await;
     for statement in [
         "CREATE TABLE t (x int)",
         "INSERT INTO Actor VALUES (1,2,3)",
@@ -968,10 +892,7 @@ async fn check_csv_scan_budget() {
 
     let records: Vec<_> = (1..=4096).map(|id| [id, 0]).collect();
     let rows: Vec<_> = records.iter().map(|record| record.as_slice()).collect();
-    let mut catalog = graph::Catalog::default();
-    catalog
-        .insert("Kind", bind(fixed(&rows, &[]), KIND))
-        .unwrap();
+    let catalog = tables([("Kind", fixed_table(KIND, &rows))]);
     let engine = sql::Engine::new(Arc::new(catalog));
     let query = sql::Query {
         text: "SELECT ID FROM Kind".into(),
@@ -1030,22 +951,17 @@ async fn datafusion_memory_exhaustion_is_a_limit_error() {
 
 #[test]
 fn incoming_hop_resolves_the_referenced_column_case() {
-    let mut catalog = graph::Catalog::default();
-    catalog
-        .insert(
+    let catalog = tables([
+        (
             "Actor",
-            bind(
-                fixed(&[&[1, 5, 3], &[2, 6, 1]], &[]),
+            fixed_table(
                 &ACTOR.replace("Kind::ID", "Kind::id"),
+                &[&[1, 5, 3], &[2, 6, 1]],
             ),
-        )
-        .unwrap();
-    catalog
-        .insert("Kind", bind(fixed(&[&[5, 50]], &[]), KIND))
-        .unwrap();
-    let expansion = catalog
-        .expand_entity("Kind", &graph::EntityQuery::Id(5), 1, false)
-        .unwrap();
+        ),
+        ("Kind", fixed_table(KIND, &[&[5, 50]])),
+    ]);
+    let expansion = catalog.expand_entity("Kind", &Id(5), 1, false).unwrap();
     assert_eq!(expansion.available_hops.len(), 1);
     let links = &expansion.entities[0].links;
     assert_eq!(links.len(), 1, "missing incoming link for Kind::id");
@@ -1245,12 +1161,7 @@ fn wdc_compression_unsigned_signed_common_palette_and_copy() {
         )
         .unwrap();
     assert_eq!(stats.rows, 3);
-    let item = arrow
-        .column(0)
-        .as_any()
-        .downcast_ref::<arrow::array::ListArray>()
-        .unwrap()
-        .value(1);
+    let item = column::<arrow::array::ListArray>(&arrow, 0).value(1);
     assert_eq!(
         item.as_any()
             .downcast_ref::<UInt64Array>()
@@ -1258,15 +1169,7 @@ fn wdc_compression_unsigned_signed_common_palette_and_copy() {
             .values(),
         &[101, 102]
     );
-    assert_eq!(
-        arrow
-            .column(1)
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .unwrap()
-            .values(),
-        &[77, 66, 99]
-    );
+    assert_eq!(column::<UInt64Array>(&arrow, 1).values(), &[77, 66, 99]);
 }
 
 #[test]
@@ -1310,25 +1213,9 @@ fn wdc_sparse_relation_strings_and_version_five_gap() {
         json!({"ID":45,"Label":"App\u{fffd}e","Value":-12,"Parent":19})
     );
 
-    let mut bytes = fixed(&[&[1, 4]], &[]).to_vec();
-    let mut gap = vec![0; 132];
-    gap[0] = 5;
-    bytes[..4].copy_from_slice(b"WDC5");
-    bytes.splice(4..4, gap);
-    let start = 112 + 2 * 28 + 132 + 8;
-    put(&mut bytes, 80 + 132, start as u32);
-    bytes[72 + 132..80 + 132].copy_from_slice(&0x1020_3040_5060_7080_u64.to_le_bytes());
-    bytes.splice(
-        start - 8..start - 8,
-        [1_u32, 1].into_iter().flat_map(u32::to_le_bytes),
-    );
-    let missing = lychee_data::blte::Gap {
-        bytes: start..start + 8,
-        key: 0x1020_3040_5060_7080,
-    };
-    let result = db2::parse_available(bytes.into(), &[missing]).unwrap();
+    let result = missing_kind_section();
     assert_eq!(result.metadata().gaps[0].ids, [1]);
-    let def = dbd::parse(KIND).unwrap().variants.remove(0).definition;
+    let def = definition(KIND);
     let table = result.bind(def).unwrap();
     assert!(table.row(1, false).unwrap().is_none());
 }
@@ -1341,8 +1228,7 @@ async fn count_uses_logical_rows_and_preserves_scan_evidence() {
     patches.apply(2, hotfix::Patch::Removed);
     patches.apply(4, hotfix::Patch::Valid(Default::default()));
     table.set_overlay(patches);
-    let mut catalog = graph::Catalog::default();
-    catalog.insert("T", table).unwrap();
+    let catalog = tables([("T", table)]);
     let engine = sql::Engine::new(Arc::new(catalog));
     for (sql, count, scanned, cells) in [
         ("SELECT COUNT(*) AS n FROM static.T", 3, 3, 0),
@@ -1361,19 +1247,9 @@ async fn count_uses_logical_rows_and_preserves_scan_evidence() {
             0,
         ),
     ] {
-        let out = engine
-            .query(&sql::Query {
-                text: sql.into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let out = run_sql(&engine, sql).await;
         assert_eq!(out.schema.field(0).name(), "n");
-        let values = out.batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let values = column::<Int64Array>(&out.batches[0], 0);
         assert_eq!(values.values().as_ref(), &[count], "{sql}");
         assert_eq!(
             (out.scans[0].rows, out.scans[0].cells),
@@ -1381,18 +1257,8 @@ async fn count_uses_logical_rows_and_preserves_scan_evidence() {
             "{sql}"
         );
     }
-    let explain = engine
-        .query(&sql::Query {
-            text: "EXPLAIN SELECT COUNT(*) FROM static.T".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let plans = explain.batches[0]
-        .column(1)
-        .as_any()
-        .downcast_ref::<arrow::array::StringArray>()
-        .unwrap();
+    let explain = run_sql(&engine, "EXPLAIN SELECT COUNT(*) FROM static.T").await;
+    let plans = column::<arrow::array::StringArray>(&explain.batches[0], 1);
     assert!(plans.value(1).contains("count_rows"), "{}", plans.value(1));
     assert!(explain.scans.is_empty());
 }
@@ -1401,28 +1267,16 @@ async fn count_uses_logical_rows_and_preserves_scan_evidence() {
 async fn count_ignores_untyped_null_literals_and_columns() {
     let rows: Vec<_> = (1..=34).map(|id| [id, id]).collect();
     let refs: Vec<_> = rows.iter().map(|r| r.as_slice()).collect();
-    let mut catalog = graph::Catalog::default();
-    catalog.insert("T", bind(fixed(&refs, &[]), KIND)).unwrap();
+    let catalog = tables([("T", fixed_table(KIND, &refs))]);
     let engine = sql::Engine::new(Arc::new(catalog));
     for (text, expected) in [
         ("SELECT COUNT(NULL)", 0),
         ("SELECT COUNT(v) FROM (SELECT NULL AS v FROM T) AS s", 0),
         ("SELECT COUNT(*) FROM T", 34),
     ] {
-        let out = engine
-            .query(&sql::Query {
-                text: text.into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let out = run_sql(&engine, text).await;
         assert_eq!(
-            out.batches[0]
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .value(0),
+            column::<Int64Array>(&out.batches[0], 0).value(0),
             expected,
             "{text}"
         );
@@ -1432,10 +1286,8 @@ async fn count_ignores_untyped_null_literals_and_columns() {
 #[tokio::test]
 async fn jsonl_requires_aliases_for_duplicate_join_columns() {
     let engine = sql::Engine::new(catalog());
-    let mut query = sql::Query {
-        text: "SELECT a.id, b.id FROM Actor a LEFT JOIN Kind b ON a.id=b.id WHERE a.id=1".into(),
-        ..Default::default()
-    };
+    let mut query =
+        statement("SELECT a.id, b.id FROM Actor a LEFT JOIN Kind b ON a.id=b.id WHERE a.id=1");
     let mut bytes = Vec::new();
     let err = engine
         .stream(&query, sql::StreamFormat::Jsonl, &mut bytes)
@@ -1462,7 +1314,7 @@ async fn jsonl_requires_aliases_for_duplicate_join_columns() {
 async fn meta_columns_reports_the_array_type_used_by_the_table() {
     let mut catalog = graph::Catalog::default();
     let schema = KIND.replace("Value<u32>", "Value<u16>[2]");
-    let table = bind(fixed(&[&[1, 2]], &[]), &schema);
+    let table = fixed_table(&schema, &[&[1, 2]]);
     let expected = table
         .definition()
         .arrow_schema(None)
@@ -1471,20 +1323,13 @@ async fn meta_columns_reports_the_array_type_used_by_the_table() {
         .data_type()
         .to_string();
     catalog.insert("Kind", table).unwrap();
-    let out = sql::Engine::new(Arc::new(catalog))
-        .query(&sql::Query {
-            text: "SELECT data_type FROM meta.columns WHERE column_name='Value'".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let out = run_sql(
+        &sql::Engine::new(Arc::new(catalog)),
+        "SELECT data_type FROM meta.columns WHERE column_name='Value'",
+    )
+    .await;
     assert_eq!(
-        out.batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::StringArray>()
-            .unwrap()
-            .value(0),
+        column::<arrow::array::StringArray>(&out.batches[0], 0).value(0),
         expected
     );
 }
@@ -1492,54 +1337,18 @@ async fn meta_columns_reports_the_array_type_used_by_the_table() {
 #[tokio::test]
 async fn cte_join_group_by_and_empty_count() {
     let engine = sql::Engine::new(catalog());
-    let result=engine.query(&sql::Query {
-        text: "WITH chosen AS (SELECT * FROM Actor WHERE ID IN (1,3,4)) SELECT k.ID, COUNT(*) AS n FROM chosen c JOIN Kind k ON c.KindID=k.ID GROUP BY k.ID".into(),
-        ..Default::default()
-    }).await.unwrap();
-    assert_eq!(
-        result.batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .unwrap()
-            .value(0),
-        5
-    );
-    assert_eq!(
-        result.batches[0]
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0),
-        3
-    );
-    let result = engine
-        .query(&sql::Query {
-            text: "SELECT COUNT(*) FROM Actor WHERE ID=114514".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        result.batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0),
-        0
-    );
+    let result=run_sql(&engine, "WITH chosen AS (SELECT * FROM Actor WHERE ID IN (1,3,4)) SELECT k.ID, COUNT(*) AS n FROM chosen c JOIN Kind k ON c.KindID=k.ID GROUP BY k.ID").await;
+    assert_eq!(column::<UInt64Array>(&result.batches[0], 0).value(0), 5);
+    assert_eq!(column::<Int64Array>(&result.batches[0], 1).value(0), 3);
+    let result = run_sql(&engine, "SELECT COUNT(*) FROM Actor WHERE ID=114514").await;
+    assert_eq!(column::<Int64Array>(&result.batches[0], 0).value(0), 0);
 }
 
 #[tokio::test]
 async fn streams_export_typed_rows_and_fail_before_an_end_on_budget_errors() {
     let engine = sql::Engine::new(catalog());
     let mut bytes = Vec::new();
-    let query = sql::Query {
-        text: "SELECT ID, Flags FROM Actor WHERE ID = 1".into(),
-        ..Default::default()
-    };
+    let query = statement("SELECT ID, Flags FROM Actor WHERE ID = 1");
     let summary = engine
         .stream(&query, sql::StreamFormat::Jsonl, &mut bytes)
         .await
@@ -1587,7 +1396,7 @@ async fn streams_export_typed_rows_and_fail_before_an_end_on_budget_errors() {
 
 #[test]
 fn provider_adapters_preserve_high_integers_and_prior_updates() {
-    let def = dbd::parse(KIND).unwrap().variants.remove(0).definition;
+    let def = definition(KIND);
     let raw = br#"{"props":{"hotfixes":{"data":[
       {"id":2,"push_id":2,"record_id":5,"status":"4","table_name":"Kind"},
       {"id":1,"push_id":"1","record_id":5,"status":1,"table_name":"Kind","data":[5,18446744073709551615]},
@@ -1612,12 +1421,12 @@ async fn meta_and_explain_keep_lazy_sources_unopened() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let opened = Arc::new(AtomicUsize::new(0));
     let mut catalog = graph::Catalog::default();
-    let definition = dbd::parse(KIND).unwrap().variants.remove(0).definition;
+    let definition = definition(KIND);
     let counter = Arc::clone(&opened);
     catalog
         .register("Kind", definition, move || {
             counter.fetch_add(1, Ordering::Relaxed);
-            Ok(bind(fixed(&[&[1, 2]], &[]), KIND))
+            Ok(fixed_table(KIND, &[&[1, 2]]))
         })
         .unwrap();
     let engine = sql::Engine::new(Arc::new(catalog));
@@ -1625,26 +1434,14 @@ async fn meta_and_explain_keep_lazy_sources_unopened() {
         "SELECT table_name FROM meta.tables",
         "EXPLAIN SELECT id FROM static.Kind",
     ] {
-        engine
-            .query(&sql::Query {
-                text: text.into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        run_sql(&engine, text).await;
     }
     assert_eq!(opened.load(Ordering::Relaxed), 0);
     for text in [
         "SELECT id FROM static.Kind",
         "SELECT id FROM effective.Kind",
     ] {
-        engine
-            .query(&sql::Query {
-                text: text.into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        run_sql(&engine, text).await;
     }
     assert_eq!(opened.load(Ordering::Relaxed), 1);
 }
@@ -1735,35 +1532,13 @@ async fn truncated_scan_counts_and_logical_row_count_match_sql() {
     assert!(!full_stats.truncated);
 
     let engine = sql::Engine::new(Arc::clone(&catalog));
-    let out = engine
-        .query(&sql::Query {
-            text: "SELECT ID FROM static.Actor".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let out = run_sql(&engine, "SELECT ID FROM static.Actor").await;
     assert_eq!(out.scans[0].rows, actor.metadata().row_count);
 }
 
 #[tokio::test]
 async fn compact_gap_summary_hex_keys_and_opt_in_details() {
-    let mut bytes = fixed(&[&[1, 4]], &[]).to_vec();
-    let mut header5 = vec![0; 132];
-    header5[0] = 5;
-    bytes[..4].copy_from_slice(b"WDC5");
-    bytes.splice(4..4, header5);
-    let start = 112 + 2 * 28 + 132 + 8;
-    put(&mut bytes, 80 + 132, start as u32);
-    bytes[72 + 132..80 + 132].copy_from_slice(&0x1020_3040_5060_7080_u64.to_le_bytes());
-    bytes.splice(
-        start - 8..start - 8,
-        [1_u32, 1].into_iter().flat_map(u32::to_le_bytes),
-    );
-    let missing = lychee_data::blte::Gap {
-        bytes: start..start + 8,
-        key: 0x1020_3040_5060_7080,
-    };
-    let db = db2::parse_available(bytes.into(), &[missing]).unwrap();
+    let db = missing_kind_section();
     let gap_json = serde_json::to_value(&db.metadata().gaps[0]).unwrap();
     assert_eq!(gap_json["key"], "1020304050607080");
     let meta_json = serde_json::to_value(db.metadata()).unwrap();
@@ -1775,7 +1550,7 @@ async fn compact_gap_summary_hex_keys_and_opt_in_details() {
         json!(["1020304050607080"])
     );
 
-    let def = dbd::parse(KIND).unwrap().variants.remove(0).definition;
+    let def = definition(KIND);
     let table = db.bind(def).unwrap();
     let (_, default_stats) = table.scan(&db2::Scan::default(), false).unwrap();
     assert!(default_stats.gaps.is_empty());
@@ -1784,46 +1559,28 @@ async fn compact_gap_summary_hex_keys_and_opt_in_details() {
     assert_eq!(full_stats.gaps.len(), 1);
     assert_eq!(full_stats.gaps[0].ids, [1]);
 
-    let mut cat = graph::Catalog::default();
-    cat.insert("Kind", table).unwrap();
-    cat.insert("Actor", bind(fixed(&[&[9, 1, 0]], &[]), ACTOR))
-        .unwrap();
-    let graph = cat
-        .expand_entity("Actor", &graph::EntityQuery::Id(9), 1, false)
-        .unwrap();
+    let cat = tables([
+        ("Kind", table),
+        ("Actor", fixed_table(ACTOR, &[&[9, 1, 0]])),
+    ]);
+    let graph = cat.expand_entity("Actor", &Id(9), 1, false).unwrap();
     let link = &graph.entities[0].links[0];
     assert!(link.entities.is_empty());
     assert_eq!(link.gap_summary.encrypted_rows, 1);
     let engine = sql::Engine::new(Arc::new(cat));
-    let compact = engine
-        .query(&sql::Query {
-            text: "SELECT ID FROM static.Kind".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let compact = run_sql(&engine, "SELECT ID FROM static.Kind").await;
     assert!(compact.scans[0].gaps.is_empty());
     assert_eq!(compact.scans[0].gap_summary.encrypted_sections, 1);
     let detailed = engine
-        .query_with_gaps(&sql::Query {
-            text: "SELECT ID FROM static.Kind".into(),
-            ..Default::default()
-        })
+        .query_with_gaps(&statement("SELECT ID FROM static.Kind"))
         .await
         .unwrap();
     assert_eq!(detailed.scans[0].gaps.len(), 1);
     let counted = engine
-        .query_with_gaps(&sql::Query {
-            text: "SELECT COUNT(*) FROM static.Kind".into(),
-            ..Default::default()
-        })
+        .query_with_gaps(&statement("SELECT COUNT(*) FROM static.Kind"))
         .await
         .unwrap();
-    let total = counted.batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
+    let total = column::<Int64Array>(&counted.batches[0], 0);
     assert_eq!(total.values().as_ref(), &[0]);
     assert_eq!((counted.scans[0].rows, counted.scans[0].cells), (0, 0));
     assert_eq!(counted.scans[0].gaps, detailed.scans[0].gaps);
@@ -1837,23 +1594,15 @@ fn graph_avoids_cycles_deduplicates_supports_projection_filters_and_depth_three(
     const BOSS: &str = "COLUMNS\nuint ID\nint<Group::ID> GroupID\nuint Health\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nGroupID<u32>\nHealth<u32>\n";
     const LOOT: &str = "COLUMNS\nuint ID\nint<Boss::ID> BossID\nuint ItemID\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nBossID<u32>\nItemID<u32>\n";
 
-    let mut cat = graph::Catalog::default();
-    cat.insert("Tier", bind(fixed(&[&[100, 7]], &[]), TIER))
-        .unwrap();
-    cat.insert("Group", bind(fixed(&[&[10, 100]], &[]), GROUP))
-        .unwrap();
-    cat.insert(
-        "Boss",
-        bind(fixed(&[&[1, 10, 500], &[2, 10, 600]], &[]), BOSS),
-    )
-    .unwrap();
-    cat.insert("Loot", bind(fixed(&[&[50, 1, 9001]], &[]), LOOT))
-        .unwrap();
+    let cat = tables([
+        ("Tier", fixed_table(TIER, &[&[100, 7]])),
+        ("Group", fixed_table(GROUP, &[&[10, 100]])),
+        ("Boss", fixed_table(BOSS, &[&[1, 10, 500], &[2, 10, 600]])),
+        ("Loot", fixed_table(LOOT, &[&[50, 1, 9001]])),
+    ]);
 
     // Depth 3: Loot#50 -> Boss#1 -> Group#10 -> Tier#100 (and sibling Boss#2), zero bounce-back!
-    let expanded = cat
-        .expand_entity("Loot", &graph::EntityQuery::Id(50), 3, false)
-        .unwrap();
+    let expanded = cat.expand_entity("Loot", &Id(50), 3, false).unwrap();
     let mut seen = std::collections::BTreeSet::new();
     fn collect_ids(entity: &graph::Entity, seen: &mut std::collections::BTreeSet<(String, u64)>) {
         assert!(
@@ -1878,16 +1627,13 @@ fn graph_avoids_cycles_deduplicates_supports_projection_filters_and_depth_three(
     assert!(seen.contains(&("boss".into(), 2)));
 
     // Depth 4 is still rejected.
-    assert!(
-        cat.expand_entity("Loot", &graph::EntityQuery::Id(50), 4, false)
-            .is_err()
-    );
+    assert!(cat.expand_entity("Loot", &Id(50), 4, false).is_err());
 
     // Projection keeps requested columns while still traversing via unprojected FK column.
     let projected = cat
         .expand_entity_with_options(
             "Boss",
-            &graph::EntityQuery::Id(1),
+            &Id(1),
             1,
             false,
             &graph::ExpandOptions {
@@ -1912,127 +1658,51 @@ fn graph_avoids_cycles_deduplicates_supports_projection_filters_and_depth_three(
 async fn sql_supports_uncorrelated_and_correlated_scalar_and_predicate_subqueries() {
     let engine = sql::Engine::new(catalog());
 
-    let scalar = engine
-        .query(&sql::Query {
-            text: "SELECT (SELECT COUNT(*) FROM Kind) AS total".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let total = scalar.batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap()
-        .value(0);
-    assert_eq!(total, 2);
-
-    let with_outer = engine
-        .query(&sql::Query {
-            text: "SELECT ID, (SELECT COUNT(*) FROM Kind) AS total FROM Actor WHERE ID = 1".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        with_outer.batches[0]
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0),
-        2
-    );
-
-    let in_subquery = engine
-        .query(&sql::Query {
-            text: "SELECT ID FROM Actor WHERE KindID IN (SELECT ID FROM Kind WHERE Value = 60) ORDER BY ID".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let ids: Vec<u64> = in_subquery.batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .unwrap()
-        .values()
-        .to_vec();
-    assert_eq!(ids, vec![2, 9]);
-
-    let exists_subquery = engine
-        .query(&sql::Query {
-            text: "SELECT a.ID FROM Actor a WHERE EXISTS (SELECT 1 FROM Kind k WHERE k.ID = a.KindID AND k.Value = 60) ORDER BY a.ID".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let ids: Vec<u64> = exists_subquery.batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .unwrap()
-        .values()
-        .to_vec();
-    assert_eq!(ids, vec![2, 9]);
-
-    let correlated = engine
-        .query(&sql::Query {
-            text: "SELECT a.ID, (SELECT COUNT(*) FROM Kind k WHERE k.ID = a.KindID) AS matches FROM Actor a WHERE a.ID = 1".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        correlated.batches[0]
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0),
-        1
-    );
+    for (text, index, expected) in [
+        ("SELECT (SELECT COUNT(*) FROM Kind) AS total", 0, 2),
+        (
+            "SELECT ID, (SELECT COUNT(*) FROM Kind) AS total FROM Actor WHERE ID = 1",
+            1,
+            2,
+        ),
+        (
+            "SELECT a.ID, (SELECT COUNT(*) FROM Kind k WHERE k.ID = a.KindID) AS matches FROM Actor a WHERE a.ID = 1",
+            1,
+            1,
+        ),
+    ] {
+        let out = run_sql(&engine, text).await;
+        assert_eq!(
+            column::<Int64Array>(&out.batches[0], index).value(0),
+            expected,
+            "{text}"
+        );
+    }
+    for text in [
+        "SELECT ID FROM Actor WHERE KindID IN (SELECT ID FROM Kind WHERE Value = 60) ORDER BY ID",
+        "SELECT a.ID FROM Actor a WHERE EXISTS (SELECT 1 FROM Kind k WHERE k.ID = a.KindID AND k.Value = 60) ORDER BY a.ID",
+    ] {
+        let out = run_sql(&engine, text).await;
+        assert_eq!(
+            column::<UInt64Array>(&out.batches[0], 0).values().as_ref(),
+            &[2, 9],
+            "{text}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn sql_default_effective_resolves_unqualified_tables_to_effective_while_keeping_static() {
     let engine = sql::Engine::new(catalog()).with_default_effective(true);
 
-    let unqualified = engine
-        .query(&sql::Query {
-            text: "SELECT Flags FROM Actor WHERE ID = 9".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let eff_flags = unqualified.batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap()
-        .value(0);
+    let unqualified = run_sql(&engine, "SELECT Flags FROM Actor WHERE ID = 9").await;
+    let eff_flags = column::<Int64Array>(&unqualified.batches[0], 0).value(0);
     assert_eq!(eff_flags, 11);
     assert!(unqualified.scans.iter().all(|s| s.effective));
 
-    let diff = engine
-        .query(&sql::Query {
-            text: "SELECT s.Flags AS static_flags, e.Flags AS eff_flags FROM static.Actor s JOIN effective.Actor e ON s.ID = e.ID WHERE s.ID = 9".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let static_flags = diff.batches[0]
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap()
-        .value(0);
-    let explicit_eff = diff.batches[0]
-        .column(1)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap()
-        .value(0);
+    let diff = run_sql(&engine, "SELECT s.Flags AS static_flags, e.Flags AS eff_flags FROM static.Actor s JOIN effective.Actor e ON s.ID = e.ID WHERE s.ID = 9").await;
+    let static_flags = column::<Int64Array>(&diff.batches[0], 0).value(0);
+    let explicit_eff = column::<Int64Array>(&diff.batches[0], 1).value(0);
     assert_eq!(static_flags, 1);
     assert_eq!(explicit_eff, 11);
 }
@@ -2040,16 +1710,12 @@ async fn sql_default_effective_resolves_unqualified_tables_to_effective_while_ke
 #[test]
 fn graph_omits_node_available_hops_filters_top_level_and_collapses_unavailable() {
     const AREA: &str = "COLUMNS\nuint ID\nint<Area::ID> ParentAreaID\nint<MissingA::ID> SoundA\nint<MissingA::ID> SoundA2\nint<MissingB::ID> SoundB\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nParentAreaID<u32>\nSoundA<u32>\nSoundA2<u32>\nSoundB<u32>\n";
-    let mut cat = graph::Catalog::default();
-    cat.insert(
+    let cat = tables([(
         "Area",
-        bind(fixed(&[&[2, 12, 1, 2, 3], &[12, 0, 4, 5, 6]], &[]), AREA),
-    )
-    .unwrap();
+        fixed_table(AREA, &[&[2, 12, 1, 2, 3], &[12, 0, 4, 5, 6]]),
+    )]);
 
-    let expanded = cat
-        .expand_entity("Area", &graph::EntityQuery::Id(2), 2, false)
-        .unwrap();
+    let expanded = cat.expand_entity("Area", &Id(2), 2, false).unwrap();
     let json = serde_json::to_value(&expanded).unwrap();
 
     // Top-level Expansion carries available_hops, while Entity nodes omit them.
@@ -2097,7 +1763,7 @@ fn graph_omits_node_available_hops_filters_top_level_and_collapses_unavailable()
     let filtered = cat
         .expand_entity_with_options(
             "Area",
-            &graph::EntityQuery::Id(2),
+            &Id(2),
             1,
             false,
             &graph::ExpandOptions {
@@ -2128,18 +1794,16 @@ fn graph_deduplicates_sibling_branches_with_compact_ref_only_stubs() {
     const SHARED: &str =
         "COLUMNS\nuint ID\nuint Payload\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nPayload<u32>\n";
 
-    let mut cat = graph::Catalog::default();
-    cat.insert("Root", bind(fixed(&[&[1, 10, 20]], &[]), ROOT))
-        .unwrap();
-    cat.insert("Branch", bind(fixed(&[&[10, 99], &[20, 99]], &[]), BRANCH))
-        .unwrap();
-    cat.insert("Shared", bind(fixed(&[&[99, 777]], &[]), SHARED))
-        .unwrap();
+    let cat = tables([
+        ("Root", fixed_table(ROOT, &[&[1, 10, 20]])),
+        ("Branch", fixed_table(BRANCH, &[&[10, 99], &[20, 99]])),
+        ("Shared", fixed_table(SHARED, &[&[99, 777]])),
+    ]);
 
     let expanded = cat
         .expand_entity_with_options(
             "Root",
-            &graph::EntityQuery::Id(1),
+            &Id(1),
             2,
             false,
             &graph::ExpandOptions {
@@ -2175,18 +1839,14 @@ fn graph_follows_zero_foreign_key_when_target_row_zero_exists() {
         "COLUMNS\nuint ID\nuint NameCode\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nNameCode<u32>\n";
     const ZONE: &str = "COLUMNS\nuint ID\nint<Map::ID> ContinentID\nint<Kind::ID> UnusedKindID\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nContinentID<u32>\nUnusedKindID<u32>\n";
 
-    let mut cat = graph::Catalog::default();
-    cat.insert("Map", bind(fixed(&[&[0, 1000], &[1, 2000]], &[]), MAP))
-        .unwrap();
-    cat.insert("Kind", bind(fixed(&[&[5, 50]], &[]), KIND))
-        .unwrap();
-    cat.insert("Zone", bind(fixed(&[&[2, 0, 0]], &[]), ZONE))
-        .unwrap();
+    let cat = tables([
+        ("Map", fixed_table(MAP, &[&[0, 1000], &[1, 2000]])),
+        ("Kind", fixed_table(KIND, &[&[5, 50]])),
+        ("Zone", fixed_table(ZONE, &[&[2, 0, 0]])),
+    ]);
 
     // Outgoing FK == 0 resolves Map#0 (exists), while Kind#0 (missing) is skipped cleanly.
-    let expanded = cat
-        .expand_entity("Zone", &graph::EntityQuery::Id(2), 1, false)
-        .unwrap();
+    let expanded = cat.expand_entity("Zone", &Id(2), 1, false).unwrap();
     let links = &expanded.entities[0].links;
     assert_eq!(links.len(), 1, "expected only Map#0 link, got {links:?}");
     assert_eq!(links[0].hop.table, "map");
@@ -2195,9 +1855,7 @@ fn graph_follows_zero_foreign_key_when_target_row_zero_exists() {
     assert_eq!(links[0].entities[0].fields["NameCode"], 1000);
 
     // Incoming FK == 0 from Map#0 resolves Zone#2.
-    let from_map = cat
-        .expand_entity("Map", &graph::EntityQuery::Id(0), 1, false)
-        .unwrap();
+    let from_map = cat.expand_entity("Map", &Id(0), 1, false).unwrap();
     let map_links = &from_map.entities[0].links;
     assert_eq!(map_links.len(), 1);
     assert_eq!(map_links[0].hop.table, "zone");
@@ -2211,20 +1869,18 @@ async fn graph_supports_table_qualified_columns_truncated_reason_and_meta_table_
         "COLUMNS\nuint ID\nuint MapName_lang\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nMapName_lang<u32>\n";
     const ZONE: &str = "COLUMNS\nuint ID\nint<Map::ID> ContinentID\nuint AreaName_lang\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nContinentID<u32>\nAreaName_lang<u32>\n";
 
-    let mut cat = graph::Catalog::default();
-    cat.insert("Map", bind(fixed(&[&[1, 100]], &[]), MAP))
-        .unwrap();
+    let mut cat = tables([("Map", fixed_table(MAP, &[&[1, 100]]))]);
     // Create 35 zones pointing at Map#1 to trigger MAX_MATCHES (32) truncation on incoming hop.
     let zone_rows_owned: Vec<[u32; 3]> = (1..=35).map(|i| [i, 1, 1000 + i]).collect();
     let zone_refs: Vec<&[u32]> = zone_rows_owned.iter().map(|r| r.as_slice()).collect();
-    cat.insert("AreaTable", bind(fixed(&zone_refs, &[]), ZONE))
+    cat.insert("AreaTable", fixed_table(ZONE, &zone_refs))
         .unwrap();
     cat.register_table_name("SpellName");
 
     let expanded = cat
         .expand_entity_with_options(
             "Map",
-            &graph::EntityQuery::Id(1),
+            &Id(1),
             1,
             false,
             &graph::ExpandOptions {
@@ -2265,13 +1921,11 @@ async fn graph_supports_table_qualified_columns_truncated_reason_and_meta_table_
 
     // meta.tables includes registered table names without polluting meta.columns.
     let engine = sql::Engine::new(Arc::new(cat));
-    let out = engine
-        .query(&sql::Query {
-            text: "SELECT table_name FROM meta.tables ORDER BY table_name".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let out = run_sql(
+        &engine,
+        "SELECT table_name FROM meta.tables ORDER BY table_name",
+    )
+    .await;
     let names = format!("{:?}", out.batches);
     assert!(names.contains("spellname"), "{names}");
     assert!(names.contains("map"), "{names}");
@@ -2280,10 +1934,7 @@ async fn graph_supports_table_qualified_columns_truncated_reason_and_meta_table_
 fn sort_with_tight_budget() -> (sql::Engine, sql::Query) {
     let records: Vec<_> = (1..=1024).map(|id| [id, 1025 - id]).collect();
     let rows: Vec<_> = records.iter().map(|row| row.as_slice()).collect();
-    let mut catalog = graph::Catalog::default();
-    catalog
-        .insert("Kind", bind(fixed(&rows, &[]), KIND))
-        .unwrap();
+    let catalog = tables([("Kind", fixed_table(KIND, &rows))]);
     let engine = sql::Engine::new(Arc::new(catalog));
     let query = sql::Query {
         text: "SELECT Value FROM Kind ORDER BY Value".into(),
@@ -2327,9 +1978,8 @@ async fn streaming_sort_reports_the_memory_limit_before_delivering_rows() {
 
 #[tokio::test]
 async fn sql_small_and_nullable_buffers() {
-    use arrow::array::Array;
     const SCHEMA: &str = "COLUMNS\nuint ID\nstring Label\nuint Value\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nLabel\nValue<u32>\n";
-    let mut table = bind(fixed(&[&[1, 0, 0]], &[]), SCHEMA);
+    let mut table = fixed_table(SCHEMA, &[&[1, 0, 0]]);
     let mut patches = hotfix::Overlay::default();
     for id in 1..=1024 {
         let fields = if id % 2 == 1 {
@@ -2343,17 +1993,14 @@ async fn sql_small_and_nullable_buffers() {
         );
     }
     table.set_overlay(patches);
-    let mut cat = graph::Catalog::default();
-    cat.insert("Items", table).unwrap();
+    let cat = tables([("Items", table)]);
     let engine = sql::Engine::new(Arc::new(cat));
     for (column, limit, nulls) in [("Label", 1, 0), ("Label", 1024, 512), ("Value", 1, 1)] {
-        let out = engine
-            .query(&sql::Query {
-                text: format!("SELECT {column} FROM effective.Items LIMIT {limit}"),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let out = run_sql(
+            &engine,
+            format!("SELECT {column} FROM effective.Items LIMIT {limit}"),
+        )
+        .await;
         assert_eq!(
             out.batches.iter().map(|b| b.num_rows()).sum::<usize>(),
             limit
@@ -2381,14 +2028,14 @@ fn unknown_pin_version_uses_layout_or_requests_build() {
 
 #[test]
 fn wago_rejects_truncated_positional_row() {
-    let def = dbd::parse(KIND).unwrap().variants.remove(0).definition;
+    let def = definition(KIND);
     let raw = br#"{"props":{"hotfixes":{"data":[{"id":1,"push_id":1,"record_id":5,"status":1,"table_name":"Kind","data":[]}]}}}"#;
     assert!(matches!(
         hotfix::wago_json(raw, "Kind", &def),
         Err(Error::Invalid("Wago positional row"))
     ));
     let external = KIND.replace("$id$ID", "$noninline,id$ID");
-    let def = dbd::parse(&external).unwrap().variants.remove(0).definition;
+    let def = definition(&external);
     for values in [json!([42]), json!([5, 42])] {
         let record = json!([{"id":1, "push_id":1, "record_id":5, "status":1, "table_name":"Kind", "data":values}]);
         let result =
@@ -2399,7 +2046,7 @@ fn wago_rejects_truncated_positional_row() {
 
 fn related_nodes() -> graph::Catalog {
     const NODE: &str = "COLUMNS\nuint ID\nint<Node::ID> Child\nint<Node::ID> Shortcut\nstring Label\n\nLAYOUT AABBCCDD\n$id$ID<u32>\nChild<u32>\nShortcut<u32>\nLabel\n";
-    let mut table = bind(fixed(&[&[1, 0, 0, 0]], &[]), NODE);
+    let mut table = fixed_table(NODE, &[&[1, 0, 0, 0]]);
     let mut overlay = hotfix::Overlay::default();
     for (id, row) in [
         (1, json!({"Child":2,"Shortcut":3,"Label":"match"})),
@@ -2410,9 +2057,7 @@ fn related_nodes() -> graph::Catalog {
         overlay.apply(id, hotfix::Patch::Valid(row.as_object().unwrap().clone()));
     }
     table.set_overlay(overlay);
-    let mut catalog = graph::Catalog::default();
-    catalog.insert("Node", table).unwrap();
-    catalog
+    tables([("Node", table)])
 }
 
 #[test]
@@ -2422,7 +2067,7 @@ fn shorter_graph_path_expands_beyond_previous_leaf() {
         ..Default::default()
     };
     let graph = related_nodes()
-        .expand_entity_with_options("Node", &graph::EntityQuery::Id(1), 2, true, &options)
+        .expand_entity_with_options("Node", &Id(1), 2, true, &options)
         .unwrap();
     let links = &graph.entities[0].links;
     assert_eq!(links[0].entities[0].links[0].entities[0].id, 3);

@@ -229,7 +229,7 @@ fn reserve_array_buffers(
         }
         let delta = buffer.capacity().saturating_sub(reservation.size());
         if delta != 0 {
-            reservation.try_grow(delta).map_err(sql_error)?;
+            reservation.try_grow(delta)?;
         }
         let owner = ReservedScanBuffer {
             registry: Arc::clone(registry),
@@ -395,7 +395,7 @@ impl Engine {
             flag: make_has_flag(),
             count: make_count(),
         };
-        let mut statements = DFParser::parse_sql(&query.text).map_err(sql_error)?;
+        let mut statements = DFParser::parse_sql(&query.text)?;
         let mut statement = statements
             .pop_front()
             .filter(|_| statements.is_empty())
@@ -406,18 +406,14 @@ impl Engine {
             ));
         }
         normalize_count(&mut statement);
-        let plan = SqlToRel::new(&context)
-            .statement_to_plan(statement)
-            .map_err(sql_error)?;
+        let plan = SqlToRel::new(&context).statement_to_plan(statement)?;
         let params = query
             .parameters
             .iter()
             .map(|(key, value)| Ok((key.clone(), parameter(value)?)))
             .collect::<Result<HashMap<_, _>>>()?;
-        let plan = plan.with_param_values(params).map_err(sql_error)?;
-        let plan = Analyzer::new()
-            .execute_and_check(plan, &context.options, |_, _| {})
-            .map_err(sql_error)?;
+        let plan = plan.with_param_values(params)?;
+        let plan = Analyzer::new().execute_and_check(plan, &context.options, |_, _| {})?;
         let mut optimizer_options = context.options.clone();
         optimizer_options.optimizer.filter_null_join_keys = true;
         optimizer_options
@@ -434,13 +430,10 @@ impl Engine {
             && table_count_literal(aggregate).is_some()
         {
             OptimizeProjections::new()
-                .rewrite(plan, &optimizer_context)
-                .map_err(sql_error)?
+                .rewrite(plan, &optimizer_context)?
                 .data
         } else {
-            Optimizer::new()
-                .optimize(plan, &optimizer_context, |_, _| {})
-                .map_err(sql_error)?
+            Optimizer::new().optimize(plan, &optimizer_context, |_, _| {})?
         };
         let reports: Reports = Arc::default();
         let builder = Physical {
@@ -449,7 +442,7 @@ impl Engine {
             include_gaps,
         };
         if let LogicalPlan::Explain(explain) = plan {
-            let physical = builder.build(&explain.plan).map_err(sql_error)?;
+            let physical = builder.build(&explain.plan)?;
             let schema = Arc::new(explain.schema.as_arrow().clone());
             let batch = RecordBatch::try_new(
                 Arc::clone(&schema),
@@ -484,12 +477,10 @@ impl Engine {
                 rows,
             ));
         }
-        let plan = builder.build(&plan).map_err(sql_error)?;
+        let plan = builder.build(&plan)?;
         let schema = plan.schema();
         let stores = Arc::new(DefaultObjectStoreRegistry::new());
-        stores
-            .deregister_store(ObjectStoreUrl::local_filesystem().as_ref())
-            .map_err(sql_error)?;
+        stores.deregister_store(ObjectStoreUrl::local_filesystem().as_ref())?;
         let pool = Arc::new(StrictMemoryPool::new(query.memory_bytes));
         let runtime = RuntimeEnvBuilder::new()
             .with_object_store_registry(stores)
@@ -497,8 +488,7 @@ impl Engine {
             .with_disk_manager_builder(
                 DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
             )
-            .build_arc()
-            .map_err(sql_error)?;
+            .build_arc()?;
         let scan_buffers = Arc::new(ScanBuffers::default());
         let task = Arc::new(TaskContext::new(
             None,
@@ -514,7 +504,7 @@ impl Engine {
             runtime,
         ));
         let retain = MemoryConsumer::new("SQL returned batches").register(task.memory_pool());
-        let mut output = datafusion_physical_plan::execute_stream(plan, task).map_err(sql_error)?;
+        let mut output = datafusion_physical_plan::execute_stream(plan, task)?;
         let mut batches = Vec::new();
         let mut rows = 0;
         if let Some((format, writer)) = &mut delivery {
@@ -524,13 +514,13 @@ impl Engine {
             if pool.exceeded() {
                 return Err(Error::Limit("SQL reservations"));
             }
-            let batch = batch.map_err(sql_error)?;
+            let batch = batch?;
             if batch.num_rows() > query.max_rows - rows {
                 return Err(Error::Limit("SQL result rows"));
             }
             rows += batch.num_rows();
             let bytes = scan_buffers.returned_bytes(&batch);
-            retain.try_grow(bytes).map_err(sql_error)?;
+            retain.try_grow(bytes)?;
             if let Some((format, writer)) = &mut delivery {
                 stream_batch(*writer, *format, &batch)?;
                 drop(batch);
@@ -702,39 +692,41 @@ fn parameter(value: &Value) -> Result<ScalarValue> {
     })
 }
 
-fn sql_error(err: DataFusionError) -> Error {
-    let root = err.find_root();
-    if matches!(root, DataFusionError::ResourcesExhausted(_)) {
-        return Error::Limit("SQL reservations");
-    }
-    if let DataFusionError::External(e) = root
-        && let Some(error) = e.downcast_ref::<Error>()
-    {
-        match error {
-            Error::Limit(what) => return Error::Limit(what),
-            Error::Sql { message, hints } => {
-                return Error::Sql {
-                    message: message.clone(),
-                    hints: hints.clone(),
-                };
-            }
-            _ => {}
+impl From<DataFusionError> for Error {
+    fn from(err: DataFusionError) -> Self {
+        let root = err.find_root();
+        if matches!(root, DataFusionError::ResourcesExhausted(_)) {
+            return Error::Limit("SQL reservations");
         }
-    }
-    let hints = if let DataFusionError::SchemaError(problem, _) = root
-        && let SchemaError::FieldNotFound {
-            field,
-            valid_fields,
-        } = problem.as_ref()
-    {
-        let choices: Vec<_> = valid_fields.iter().map(|col| col.name()).collect();
-        lychee_core::fuzzy_suggest(field.name(), &choices, 3)
-    } else {
-        Vec::new()
-    };
-    Error::Sql {
-        message: err.to_string(),
-        hints,
+        if let DataFusionError::External(e) = root
+            && let Some(error) = e.downcast_ref::<Error>()
+        {
+            match error {
+                Error::Limit(what) => return Error::Limit(what),
+                Error::Sql { message, hints } => {
+                    return Error::Sql {
+                        message: message.clone(),
+                        hints: hints.clone(),
+                    };
+                }
+                _ => {}
+            }
+        }
+        let hints = if let DataFusionError::SchemaError(problem, _) = root
+            && let SchemaError::FieldNotFound {
+                field,
+                valid_fields,
+            } = problem.as_ref()
+        {
+            let choices: Vec<_> = valid_fields.iter().map(|col| col.name()).collect();
+            lychee_core::fuzzy_suggest(field.name(), &choices, 3)
+        } else {
+            Vec::new()
+        };
+        Error::Sql {
+            message: err.to_string(),
+            hints,
+        }
     }
 }
 

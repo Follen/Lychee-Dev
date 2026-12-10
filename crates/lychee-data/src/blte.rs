@@ -87,11 +87,7 @@ fn verify_checksum(payload: &[u8], digest: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn check_chunks(encoded: &[u8], check: impl Fn(&[u8], &[u8]) -> Result<()>) -> Result<()> {
-    let header = header_size(encoded)?;
-    if header == 0 {
-        return check_fetched(&encoded[8..], 0, 1);
-    }
+fn frame_table(encoded: &[u8], header: usize) -> Result<(u32, &[[u8; FRAME_HEADER]])> {
     if encoded[8] != 0x0f {
         return Err(Error::Invalid("BLTE header flags"));
     }
@@ -99,8 +95,17 @@ fn check_chunks(encoded: &[u8], check: impl Fn(&[u8], &[u8]) -> Result<()>) -> R
     if count == 0 || 12 + product(count as usize, FRAME_HEADER)? != header {
         return Err(Error::Invalid("BLTE frame table"));
     }
+    Ok((count, encoded[12..header].as_chunks::<FRAME_HEADER>().0))
+}
+
+fn check_chunks(encoded: &[u8], check: impl Fn(&[u8], &[u8]) -> Result<()>) -> Result<()> {
+    let header = header_size(encoded)?;
+    if header == 0 {
+        return check_fetched(&encoded[8..], 0, 1);
+    }
+    let (count, entries) = frame_table(encoded, header)?;
     let mut offset = header;
-    for (index, entry) in (0..count).zip(encoded[12..header].as_chunks::<FRAME_HEADER>().0) {
+    for (index, entry) in (0..count).zip(entries) {
         let compressed = u32::from_be_bytes(array(entry, 0)?) as usize;
         let span = range(offset, compressed, encoded.len())
             .map_err(|_| Error::Invalid("truncated BLTE payload"))?;
@@ -147,14 +152,7 @@ fn container(
         check_fetched(&encoded[8..], 0, 1)?;
         return frame(encoded.slice(8..), keys, max_bytes, depth, 0, missing);
     }
-    if encoded[8] != 0x0f {
-        return Err(Error::Invalid("BLTE header flags"));
-    }
-    let count = u32::from_be_bytes([0, encoded[9], encoded[10], encoded[11]]);
-    if count == 0 || 12 + product(count as usize, FRAME_HEADER)? != header {
-        return Err(Error::Invalid("BLTE frame table"));
-    }
-    let entries = encoded[12..header].as_chunks::<FRAME_HEADER>().0;
+    let (count, entries) = frame_table(&encoded, header)?;
     let mut offset = header;
     let mut produced = 0;
     let mut spans = entries.iter().enumerate().map(|(index, entry)| {

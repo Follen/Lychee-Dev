@@ -26,7 +26,7 @@ pub enum IntentState {
 }
 
 impl IntentState {
-    fn in_flight(self) -> bool {
+    pub(crate) fn in_flight(self) -> bool {
         matches!(
             self,
             Self::Waiting | Self::Sending | Self::Submitted | Self::Uncertain
@@ -252,18 +252,12 @@ impl Journal {
         reason: Option<String>,
     ) -> io::Result<()> {
         let entry = self.entry_mut(ticket)?;
+        use IntentState::{Done, Expired, NotSent, Sending, Submitted, Uncertain, Waiting};
         let valid = matches!(
             (entry.state, state),
-            (
-                IntentState::Waiting,
-                IntentState::Sending | IntentState::NotSent
-            ) | (
-                IntentState::Sending,
-                IntentState::NotSent | IntentState::Submitted | IntentState::Uncertain
-            ) | (
-                IntentState::Submitted | IntentState::Uncertain,
-                IntentState::Done | IntentState::Expired
-            )
+            (Waiting, Sending | NotSent)
+                | (Sending, NotSent | Submitted | Uncertain)
+                | (Submitted | Uncertain, Done | Expired)
         );
         if !valid {
             return Err(invalid("invalid intent transition"));

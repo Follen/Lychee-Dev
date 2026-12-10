@@ -154,21 +154,6 @@ impl Storage {
         Ok(())
     }
 
-    fn skip_sparse_strings(&self, tail: &mut &[u8], offset: usize, count: usize) -> Result<()> {
-        if self.codec != 0 || !offset.is_multiple_of(8) {
-            return Err(Error::Invalid("WDC sparse string storage"));
-        }
-        let mut bytes = tail
-            .get(offset / 8..)
-            .ok_or(Error::Invalid("WDC sparse string offset"))?;
-        for _ in 0..count {
-            let nul = memchr::memchr(0, bytes).ok_or(Error::Invalid("WDC sparse string"))?;
-            bytes = &bytes[nul + 1..];
-        }
-        *tail = bytes;
-        Ok(())
-    }
-
     fn reader(&self, count: usize, sparse_width: Option<usize>) -> Result<NumberReader<'_>> {
         if self.codec == 0 {
             let width = match sparse_width {
@@ -1782,7 +1767,7 @@ impl<'a> BatchRows<'a> {
         if columns.is_empty() {
             for ((_, row), tail) in self.rows.iter().zip(&mut self.tails) {
                 if matches!(row, Row::Base(_)) {
-                    store.skip_sparse_strings(tail, offset, count)?;
+                    store.sparse_strings(tail, offset, count, |_| Ok(()))?;
                 }
             }
             return Ok(());

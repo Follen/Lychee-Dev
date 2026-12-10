@@ -1,6 +1,21 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (bin/wow_cli/gen_encounter_journal.rs, GPL-3.0-only).
 use super::*;
 use lychee_core::emulate::journal::*;
+// Keep the projected column list and the corresponding row reads in the same order.
+macro_rules! records {
+    ($db:expr, $table:literal, $record:ident { $($field:ident: $read:ident($column:literal)),+ $(,)? }) => {
+        $db.scan($table, &[$($column),+], false)?.iter().map(|row| {
+            Ok($record { $($field: row.$read($column)?),+ })
+        }).collect::<Result<Vec<_>>>()?
+    };
+}
+
+impl Row<'_> {
+    fn string(&self, name: &str) -> Result<String> {
+        self.text(name).map(str::to_owned)
+    }
+}
+
 pub fn project_encounter_journal(db: &ProjectionDb) -> Result<Catalog> {
     let mut data = Catalog::default();
     let mut map_types = BTreeMap::<u32, u8>::new();
@@ -56,138 +71,72 @@ pub fn project_encounter_journal(db: &ProjectionDb) -> Result<Catalog> {
             is_raid: map_types.get(&map_id) == Some(&2),
         });
     }
-    for row in db
-        .scan(
-            "JournalEncounter",
-            &[
-                "ID",
-                "Name_lang",
-                "Description_lang",
-                "JournalInstanceID",
-                "DungeonEncounterID",
-                "OrderIndex",
-                "FirstSectionID",
-                "Map_0",
-                "Map_1",
-                "UiMapID",
-                "Flags",
-                "DifficultyMask",
-            ],
-            false,
-        )?
-        .iter()
-    {
-        data.encounters.push(Encounter {
-            id: row.num("ID")?,
-            name: row.text("Name_lang")?.to_owned(),
-            description: row.text("Description_lang")?.to_owned(),
-            instance_id: row.num("JournalInstanceID")?,
-            dungeon_encounter_id: row.num("DungeonEncounterID")?,
-            order_index: row.num("OrderIndex")?,
-            first_section_id: row.num("FirstSectionID")?,
-            map_x: row.float("Map_0")?,
-            map_y: row.float("Map_1")?,
-            ui_map_id: row.num("UiMapID")?,
-            flags: row.num("Flags")?,
-            difficulty_mask: row.int("DifficultyMask")?,
-        });
-    }
-    for row in db
-        .scan(
-            "JournalEncounterCreature",
-            &[
-                "ID",
-                "JournalEncounterID",
-                "Name_lang",
-                "Description_lang",
-                "CreatureDisplayInfoID",
-                "FileDataID",
-                "OrderIndex",
-                "UiModelSceneID",
-            ],
-            false,
-        )?
-        .iter()
-    {
-        data.creatures.push(Creature {
-            id: row.num("ID")?,
-            encounter_id: row.num("JournalEncounterID")?,
-            name: row.text("Name_lang")?.to_owned(),
-            description: row.text("Description_lang")?.to_owned(),
-            display_id: row.num("CreatureDisplayInfoID")?,
-            icon_file_id: row.num("FileDataID")?,
-            order_index: row.num("OrderIndex")?,
-            model_scene_id: row.num("UiModelSceneID")?,
-        });
-    }
-    for row in db
-        .scan(
-            "JournalEncounterSection",
-            &[
-                "ID",
-                "JournalEncounterID",
-                "Title_lang",
-                "BodyText_lang",
-                "OrderIndex",
-                "ParentSectionID",
-                "FirstChildSectionID",
-                "NextSiblingSectionID",
-                "Type",
-                "IconCreatureDisplayInfoID",
-                "UiModelSceneID",
-                "SpellID",
-                "IconFileDataID",
-                "Flags",
-                "IconFlags",
-                "DifficultyMask",
-            ],
-            false,
-        )?
-        .iter()
-    {
-        data.sections.push(Section {
-            id: row.num("ID")?,
-            encounter_id: row.num("JournalEncounterID")?,
-            title: row.text("Title_lang")?.to_owned(),
-            body: row.text("BodyText_lang")?.to_owned(),
-            order_index: row.num("OrderIndex")?,
-            parent_id: row.num("ParentSectionID")?,
-            first_child_id: row.num("FirstChildSectionID")?,
-            next_sibling_id: row.num("NextSiblingSectionID")?,
-            kind: row.num("Type")?,
-            icon_creature_display_id: row.num("IconCreatureDisplayInfoID")?,
-            model_scene_id: row.num("UiModelSceneID")?,
-            spell_id: row.num("SpellID")?,
-            icon_file_id: row.num("IconFileDataID")?,
-            flags: row.num("Flags")?,
-            icon_flags: row.num("IconFlags")?,
-            difficulty_mask: row.int("DifficultyMask")?,
-        });
-    }
-    for row in db
-        .scan(
-            "JournalEncounterItem",
-            &[
-                "ID",
-                "JournalEncounterID",
-                "ItemID",
-                "FactionMask",
-                "Flags",
-                "DifficultyMask",
-            ],
-            false,
-        )?
-        .iter()
-    {
-        data.loot.push(Loot {
-            id: row.num("ID")?,
-            encounter_id: row.num("JournalEncounterID")?,
-            item_id: row.num("ItemID")?,
-            faction_mask: row.num("FactionMask")?,
-            flags: row.num("Flags")?,
-            difficulty_mask: row.num("DifficultyMask")?,
-        });
-    }
+    data.encounters = records!(
+        db,
+        "JournalEncounter",
+        Encounter {
+            id: num("ID"),
+            name: string("Name_lang"),
+            description: string("Description_lang"),
+            instance_id: num("JournalInstanceID"),
+            dungeon_encounter_id: num("DungeonEncounterID"),
+            order_index: num("OrderIndex"),
+            first_section_id: num("FirstSectionID"),
+            map_x: float("Map_0"),
+            map_y: float("Map_1"),
+            ui_map_id: num("UiMapID"),
+            flags: num("Flags"),
+            difficulty_mask: int("DifficultyMask"),
+        }
+    );
+    data.creatures = records!(
+        db,
+        "JournalEncounterCreature",
+        Creature {
+            id: num("ID"),
+            encounter_id: num("JournalEncounterID"),
+            name: string("Name_lang"),
+            description: string("Description_lang"),
+            display_id: num("CreatureDisplayInfoID"),
+            icon_file_id: num("FileDataID"),
+            order_index: num("OrderIndex"),
+            model_scene_id: num("UiModelSceneID"),
+        }
+    );
+    data.sections = records!(
+        db,
+        "JournalEncounterSection",
+        Section {
+            id: num("ID"),
+            encounter_id: num("JournalEncounterID"),
+            title: string("Title_lang"),
+            body: string("BodyText_lang"),
+            order_index: num("OrderIndex"),
+            parent_id: num("ParentSectionID"),
+            first_child_id: num("FirstChildSectionID"),
+            next_sibling_id: num("NextSiblingSectionID"),
+            kind: num("Type"),
+            icon_creature_display_id: num("IconCreatureDisplayInfoID"),
+            model_scene_id: num("UiModelSceneID"),
+            spell_id: num("SpellID"),
+            icon_file_id: num("IconFileDataID"),
+            flags: num("Flags"),
+            icon_flags: num("IconFlags"),
+            difficulty_mask: int("DifficultyMask"),
+        }
+    );
+    data.loot = records!(
+        db,
+        "JournalEncounterItem",
+        Loot {
+            id: num("ID"),
+            encounter_id: num("JournalEncounterID"),
+            item_id: num("ItemID"),
+            faction_mask: num("FactionMask"),
+            flags: num("Flags"),
+            difficulty_mask: num("DifficultyMask"),
+        }
+    );
     let tiers: BTreeMap<_, _> = data.tiers.iter().map(|r| (r.id, r.order)).collect();
     for row in db
         .scan(

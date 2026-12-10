@@ -199,15 +199,11 @@ impl Document {
 
     /// Choose an explicit matching layout first, falling back to an exact build or range.
     pub fn select(&self, layout: Option<u32>, build: Option<&str>) -> Result<&Definition> {
-        if let Some(layout) = layout {
-            let mut candidates = self.variants.iter().filter(|v| v.layouts.contains(&layout));
-            if let Some(first) = candidates.next() {
-                if candidates.any(|v| v.definition != first.definition) {
-                    return Err(Error::Invalid("ambiguous DBD layout"));
-                }
-                first.definition.validate()?;
-                return Ok(&first.definition);
-            }
+        if let Some(layout) = layout
+            && let Some(def) =
+                self.matching("ambiguous DBD layout", |v| v.layouts.contains(&layout))?
+        {
+            return Ok(def);
         }
         if build.is_some_and(|value| value.trim().is_empty()) {
             return Err(Error::Missing(
@@ -217,21 +213,32 @@ impl Document {
         if let Some(build) = build {
             let build = parse_build(build)?;
             for explicit in [true, false] {
-                let mut candidates = self.variants.iter().filter(|v| {
+                if let Some(def) = self.matching("ambiguous DBD build", |v| {
                     v.builds.iter().any(|&(low, high)| {
                         (low == high) == explicit && low <= build && build <= high
                     })
-                });
-                if let Some(first) = candidates.next() {
-                    if candidates.any(|v| v.definition != first.definition) {
-                        return Err(Error::Invalid("ambiguous DBD build"));
-                    }
-                    first.definition.validate()?;
-                    return Ok(&first.definition);
+                })? {
+                    return Ok(def);
                 }
             }
         }
         Err(Error::Missing("matching DBD layout or build".to_owned()))
+    }
+
+    fn matching(
+        &self,
+        ambiguous: &'static str,
+        matches: impl Fn(&Variant) -> bool,
+    ) -> Result<Option<&Definition>> {
+        let mut candidates = self.variants.iter().filter(|v| matches(v));
+        let Some(first) = candidates.next() else {
+            return Ok(None);
+        };
+        if candidates.any(|v| v.definition != first.definition) {
+            return Err(Error::Invalid(ambiguous));
+        }
+        first.definition.validate()?;
+        Ok(Some(&first.definition))
     }
 }
 

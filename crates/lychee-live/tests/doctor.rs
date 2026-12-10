@@ -49,12 +49,12 @@ impl Discovery for DiskOnly {
 }
 
 /// A probing discovery that finds no running client.
-struct NoClients(PathBuf);
+struct NoClients(Option<PathBuf>);
 
 impl Discovery for NoClients {
     fn inventory(&self) -> io::Result<Inventory> {
         Ok(Inventory {
-            installations: vec![self.0.clone()],
+            installations: self.0.iter().cloned().collect(),
             windows: Vec::new(),
         })
     }
@@ -69,6 +69,9 @@ impl Discovery for NoClients {
     }
     fn now_millis(&self) -> u64 {
         0
+    }
+    fn probes_processes(&self) -> bool {
+        true
     }
 }
 
@@ -156,7 +159,10 @@ fn fix_command_uses_live_subcommand_installation_flag_and_plain_path() {
     assert!(!json.contains(r"\\\\?\\"), "verbatim prefix leaked: {json}");
     assert_eq!(report.inventory.installations, [PathBuf::from(env.plain())]);
 
-    let probing = doctor(&NoClients(env.installation.clone()), &env.request(false));
+    let probing = doctor(
+        &NoClients(Some(env.installation.clone())),
+        &env.request(false),
+    );
     assert_eq!(
         check(&probing, "addon").suggested_command.as_deref(),
         Some(
@@ -207,7 +213,10 @@ fn fix_reports_post_repair_state_without_stale_warnings() {
 #[test]
 fn probed_fix_without_running_client_needs_no_reload() {
     let env = Env::new();
-    let report = doctor(&NoClients(env.installation.clone()), &env.request(true));
+    let report = doctor(
+        &NoClients(Some(env.installation.clone())),
+        &env.request(true),
+    );
     assert!(report.addon_repaired);
     let activation = check(&report, "activation");
     assert_eq!(activation.severity, Severity::Ok);
@@ -280,75 +289,34 @@ fn slot_details_use_compact_ranges() {
     );
 }
 
-/// A probing discovery that finds neither installations nor running clients.
-struct EmptyProbingDiscovery;
-
-impl Discovery for EmptyProbingDiscovery {
-    fn inventory(&self) -> io::Result<Inventory> {
-        Ok(Inventory::default())
-    }
-    fn verify(&self, _: &WindowIdentity) -> io::Result<()> {
-        Err(io::Error::other("window not found"))
-    }
-    fn process_alive(&self, _: &WindowIdentity) -> io::Result<bool> {
-        Ok(false)
-    }
-    fn image(&self, _: &WindowIdentity) -> io::Result<ProcessImage> {
-        Err(io::Error::other("window not found"))
-    }
-    fn now_millis(&self) -> u64 {
-        0
-    }
-    fn probes_processes(&self) -> bool {
-        true
-    }
-}
-
 #[test]
 fn probed_doctor_preserves_explicit_installation_without_os_error_zero() {
     let env = Env::new();
-    let report = doctor(&EmptyProbingDiscovery, &env.request(false));
-    assert!(
-        report
-            .checks
-            .iter()
-            .all(|check| !check.detail.contains("os error 0") && check.check != "discovery"),
-        "unexpected discovery/os-error-0 check: {:#?}",
-        report.checks
-    );
-    assert!(
-        report
-            .inventory
-            .installations
-            .contains(&PathBuf::from(env.plain())),
-        "explicit installation missing from inventory: {:?}",
-        report.inventory.installations
-    );
-    assert_eq!(check(&report, "window").action_code, "start_client");
-
-    #[cfg(windows)]
-    {
-        let windows_report = doctor(
-            &lychee_live::doctor::WindowsDiscovery::default(),
-            &env.request(false),
-        );
+    let assert_inventory = |report: &DoctorReport| {
+        let checks = &report.checks;
         assert!(
-            windows_report
-                .checks
+            checks
                 .iter()
-                .all(|check| !check.detail.contains("os error 0") && check.check != "discovery"),
-            "WindowsDiscovery produced discovery/os-error-0 blocker: {:#?}",
-            windows_report.checks
+                .all(|c| !c.detail.contains("os error 0") && c.check != "discovery"),
+            "{checks:#?}"
         );
         assert!(
-            windows_report
+            report
                 .inventory
                 .installations
                 .contains(&PathBuf::from(env.plain())),
-            "WindowsDiscovery dropped explicit installation: {:?}",
-            windows_report.inventory.installations
+            "{:?}",
+            report.inventory.installations
         );
-    }
+    };
+    let report = doctor(&NoClients(None), &env.request(false));
+    assert_inventory(&report);
+    assert_eq!(check(&report, "window").action_code, "start_client");
+    #[cfg(windows)]
+    assert_inventory(&doctor(
+        &lychee_live::doctor::WindowsDiscovery::default(),
+        &env.request(false),
+    ));
 }
 
 #[cfg(windows)]

@@ -358,6 +358,13 @@ fn avi_maps_vp9_track_after_audio_and_uses_stream_rate() {
     assert_eq!(&result.frames[0].payload(&raw).unwrap()[..], b"vp9");
 }
 
+fn append_mip(bytes: &mut Vec<u8>, level: usize, size: usize, fill: u8) {
+    let offset = bytes.len();
+    set32(bytes, 20 + 4 * level, offset as u32);
+    set32(bytes, 84 + 4 * level, size as u32);
+    bytes.resize(offset + size, fill);
+}
+
 #[test]
 fn blp2_gpu_preserves_bc_blocks_and_partial_tail_mips() {
     use asset::{Blp2Encoding as E, Blp2GpuFormat as F};
@@ -370,10 +377,7 @@ fn blp2_gpu_preserves_bc_blocks_and_partial_tail_mips() {
         set32(&mut raw, 12, 7);
         set32(&mut raw, 16, 5);
         for level in 1..3 {
-            let start = raw.len() as u32;
-            set32(&mut raw, 20 + 4 * level, start);
-            set32(&mut raw, 84 + 4 * level, block as u32);
-            raw.extend(vec![level as u8; block]);
+            append_mip(&mut raw, level, block, level as u8);
         }
         let header = asset::inspect_blp2_header(&raw[..148]).unwrap();
         assert_eq!(
@@ -412,10 +416,7 @@ fn blp2_gpu_keeps_complete_blocks_from_retail_panel_button() {
     set32(&mut raw, 12, 128);
     set32(&mut raw, 16, 32);
     for (level, size) in [1024, 256, 64, 16, 16, 16, 16].into_iter().enumerate() {
-        let off = raw.len() as u32;
-        set32(&mut raw, 24 + 4 * level, off);
-        set32(&mut raw, 88 + 4 * level, size);
-        raw.resize(raw.len() + size as usize, 0);
+        append_mip(&mut raw, level + 1, size, 0);
     }
     let payload = asset::extract_blp2_gpu_payload(&raw).unwrap();
     assert_eq!(
@@ -436,10 +437,7 @@ fn blp2_dalaran_loose_icon_has_an_extra_block_and_eof_sentinels() {
     set32(&mut raw, 12, 64);
     set32(&mut raw, 16, 64);
     for (i, size) in [1024, 256, 64, 16, 16, 16, 16].into_iter().enumerate() {
-        let offset = raw.len() as u32;
-        set32(&mut raw, 24 + i * 4, offset);
-        set32(&mut raw, 88 + i * 4, size);
-        raw.resize(raw.len() + size as usize, i as u8);
+        append_mip(&mut raw, i + 1, size, i as u8);
     }
     let end = raw.len() as u32;
     for i in 8..16 {

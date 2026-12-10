@@ -1,3 +1,7 @@
+#[path = "support/wdc.rs"]
+mod wdc;
+use wdc::put;
+
 use bytes::Bytes;
 use lychee_data::{
     db2,
@@ -6,10 +10,6 @@ use lychee_data::{
     hotfix,
 };
 use serde_json::{Value, json};
-
-fn put(raw: &mut [u8], at: usize, v: u32) {
-    raw[at..at + 4].copy_from_slice(&v.to_le_bytes());
-}
 
 // Uncompressed WDC4 with inline ID, optional strings, arrays, and a copy table.
 // Rows are deliberately written in caller order, including non-monotonic IDs.
@@ -37,37 +37,15 @@ fn fixture(columns: &str, rows: &[Value], copies: &[(u32, u32)]) -> (Vec<u8>, De
         })
         .collect();
     assert!(fields[0].identity);
-    let count = fields.len();
-    let stride = fields
-        .iter()
-        .map(|f| 4 * f.elements.unwrap_or(1))
-        .sum::<usize>();
-    let start = 112 + count * 28;
-    let mut raw = vec![0; start + stride * rows.len()];
-    raw[..4].copy_from_slice(b"WDC4");
-    for (at, v) in [
-        (4, rows.len()),
-        (8, count),
-        (12, stride),
-        (20, 7),
-        (44, count),
-        (56, 24 * count),
-        (68, 1),
-        (80, start),
-        (84, rows.len()),
-        (108, copies.len()),
-    ] {
-        put(&mut raw, at, v as u32);
-    }
+    let widths: Vec<_> = fields.iter().map(|f| 4 * f.elements.unwrap_or(1)).collect();
+    let stride = widths.iter().sum::<usize>();
+    let mut raw = wdc::header(b"WDC4", &widths, rows.len(), copies.len());
+    put(&mut raw, 20, 7);
+    let start = raw.len();
+    raw.resize(start + stride * rows.len(), 0);
     let mut strings = Vec::new();
     let mut offset = 0;
     for (col, field) in fields.iter().enumerate() {
-        let width = field.elements.unwrap_or(1) * 4;
-        put(
-            &mut raw,
-            112 + count * 4 + col * 24,
-            (offset * 8) as u32 | ((width * 8) as u32) << 16,
-        );
         for (row, values) in rows.iter().enumerate() {
             let at = start + stride * row + offset;
             let value = &values[col];
@@ -88,7 +66,7 @@ fn fixture(columns: &str, rows: &[Value], copies: &[(u32, u32)]) -> (Vec<u8>, De
                 put(&mut raw, at, value.as_i64().unwrap() as u32);
             }
         }
-        offset += width;
+        offset += widths[col];
     }
     put(&mut raw, 88, strings.len() as u32);
     raw.extend(strings);

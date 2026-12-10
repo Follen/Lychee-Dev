@@ -72,6 +72,36 @@ struct CachedIndex {
     full: Option<Bytes>,
 }
 
+impl CachedIndex {
+    fn from_full(full: Bytes, index: Key) -> Result<Self> {
+        let size = full.len();
+        if !(28..=FULL_INDEX_MAX).contains(&size) {
+            return Err(Error::Invalid("CDN index size"));
+        }
+        let footer = &full[size - 28..];
+        let layout = Index::parse(footer, index, size)?;
+        if layout.pages == 0 {
+            return Ok(Self {
+                size,
+                layout,
+                toc: Bytes::new(),
+                full: None,
+            });
+        }
+        let start = layout.pages * layout.page_size;
+        let toc = full.slice(start..start + layout.pages * 24);
+        if Md5::digest(&toc)[..8] != footer[..8] {
+            return Err(Error::Invalid("CDN index directory checksum"));
+        }
+        Ok(Self {
+            size,
+            layout,
+            toc,
+            full: Some(full),
+        })
+    }
+}
+
 /// Exact configured product and regional CDN route.
 #[derive(Debug)]
 pub struct Cdn {
@@ -503,21 +533,10 @@ impl Cdn {
 
     async fn load_index_meta(&self, index: Key, prefer_full: bool) -> Result<CachedIndex> {
         if let Some(full) = self.cached_index_part(index, ".index", FULL_INDEX_MAX)? {
-            let size = full.len();
-            let footer = full.slice(size.saturating_sub(28)..);
-            if let Ok(layout) = Index::parse(&footer, index, size)
-                && layout.pages > 0
+            if let Ok(cached) = CachedIndex::from_full(full, index)
+                && cached.layout.pages > 0
             {
-                let toc_start = layout.pages * layout.page_size;
-                let toc = full.slice(toc_start..toc_start + layout.pages * 24);
-                if Md5::digest(&toc)[..8] == footer[..8] {
-                    return Ok(CachedIndex {
-                        size,
-                        layout,
-                        toc,
-                        full: Some(full),
-                    });
-                }
+                return Ok(cached);
             }
             self.cache_remove("index", index, ".index");
         }
@@ -547,32 +566,11 @@ impl Cdn {
         if prefer_full {
             match self.fetch_full_index(index).await {
                 Ok(full) => {
-                    let size = full.len();
-                    if !(28..=FULL_INDEX_MAX).contains(&size) {
-                        return Err(Error::Invalid("CDN index size"));
+                    let cached = CachedIndex::from_full(full, index)?;
+                    if let Some(bytes) = &cached.full {
+                        self.cache_write("index", index, ".index", bytes);
                     }
-                    let footer = full.slice(size - 28..size);
-                    let layout = Index::parse(&footer, index, size)?;
-                    if layout.pages == 0 {
-                        return Ok(CachedIndex {
-                            size,
-                            layout,
-                            toc: Bytes::new(),
-                            full: None,
-                        });
-                    }
-                    let toc_start = layout.pages * layout.page_size;
-                    let toc = full.slice(toc_start..toc_start + layout.pages * 24);
-                    if Md5::digest(&toc)[..8] != footer[..8] {
-                        return Err(Error::Invalid("CDN index directory checksum"));
-                    }
-                    self.cache_write("index", index, ".index", &full);
-                    return Ok(CachedIndex {
-                        size,
-                        layout,
-                        toc,
-                        full: Some(full),
-                    });
+                    return Ok(cached);
                 }
                 Err(Error::Limit(_)) => {}
                 Err(error) => return Err(error),
@@ -1798,6 +1796,34 @@ mod tests {
         out
     }
 
+    fn data_path(key: Key) -> String {
+        let hex = hex_string(&key);
+        format!("/tpr/wow/data/{}/{}/{hex}", &hex[..2], &hex[2..4])
+    }
+
+    fn mock_cdn(bases: Vec<String>, host_names: &[&str]) -> Cdn {
+        Cdn {
+            client: client().unwrap(),
+            info: BuildInfo {
+                product: "wow".into(),
+                region: "us".into(),
+                version: "12.1.7.71238".into(),
+                build_key: [0; 16],
+                cdn_key: [0; 16],
+                cdn_path: "tpr/wow".into(),
+                cdn_hosts: host_names.iter().map(|s| s.to_string()).collect(),
+                default_locale: Some(Locale::EnUs),
+            },
+            hosts: HostPool::new(bases),
+            archives: Vec::new(),
+            archive_group: None,
+            archive_group_unavailable: AtomicBool::new(false),
+            file_index: None,
+            cache_dir: None,
+            index_cache: Mutex::default(),
+        }
+    }
+
     #[tokio::test]
     async fn demotes_forbidden_host_and_falls_back_past_missing_archive_group() {
         use std::sync::{
@@ -1836,18 +1862,8 @@ mod tests {
             http_response("403 Forbidden", b"forbidden", None)
         });
 
-        let index_path = format!(
-            "/tpr/wow/data/{}/{}/{}.index",
-            &hex_string(&archive_key)[..2],
-            &hex_string(&archive_key)[2..4],
-            hex_string(&archive_key)
-        );
-        let data_path = format!(
-            "/tpr/wow/data/{}/{}/{}",
-            &hex_string(&archive_key)[..2],
-            &hex_string(&archive_key)[2..4],
-            hex_string(&archive_key)
-        );
+        let data_path = data_path(archive_key);
+        let index_path = format!("{data_path}.index");
         let mut corrupt_index = index_bytes.to_vec();
         corrupt_index[0] ^= 1;
         let good_base = spawn_mock_http(move |path, range| {
@@ -1860,26 +1876,12 @@ mod tests {
             }
         });
 
-        let mut cdn = Cdn {
-            client: client().unwrap(),
-            info: BuildInfo {
-                product: "wow".into(),
-                region: "us".into(),
-                version: "12.1.7.71238".into(),
-                build_key: [0; 16],
-                cdn_key: [0; 16],
-                cdn_path: "tpr/wow".into(),
-                cdn_hosts: vec!["level3.blizzard.com".into(), "us.cdn.blizzard.com".into()],
-                default_locale: Some(Locale::EnUs),
-            },
-            hosts: HostPool::new(vec![bad_base, good_base.clone()]),
-            archives: vec![archive_key],
-            archive_group: Some(archive_group_key),
-            archive_group_unavailable: AtomicBool::new(false),
-            file_index: None,
-            cache_dir: None,
-            index_cache: Mutex::new(BTreeMap::new()),
-        };
+        let mut cdn = mock_cdn(
+            vec![bad_base, good_base.clone()],
+            &["level3.blizzard.com", "us.cdn.blizzard.com"],
+        );
+        cdn.archives.push(archive_key);
+        cdn.archive_group = Some(archive_group_key);
 
         let dir = tempfile::tempdir().unwrap();
         cdn.cache_dir = Some(dir.path().to_owned());
@@ -1952,12 +1954,7 @@ mod tests {
     async fn truncated_range_body_fails_over_to_healthy_host() {
         let payload = raw_blte(b"full loose blte payload for failover check");
         let key = blte::encoding_key(&payload).unwrap();
-        let data_path = format!(
-            "/tpr/wow/data/{}/{}/{}",
-            &hex_string(&key)[..2],
-            &hex_string(&key)[2..4],
-            hex_string(&key)
-        );
+        let data_path = data_path(key);
         let payload_flaky = payload.clone();
         let flaky_path = data_path.clone();
         let flaky_base = spawn_mock_http(move |path, range| {
@@ -1989,26 +1986,10 @@ mod tests {
             }
         });
 
-        let cdn = Cdn {
-            client: client().unwrap(),
-            info: BuildInfo {
-                product: "wow".into(),
-                region: "us".into(),
-                version: "12.1.7.71238".into(),
-                build_key: [0; 16],
-                cdn_key: [0; 16],
-                cdn_path: "tpr/wow".into(),
-                cdn_hosts: vec!["level3.blizzard.com".into(), "us.cdn.blizzard.com".into()],
-                default_locale: Some(Locale::EnUs),
-            },
-            hosts: HostPool::new(vec![flaky_base, good_base]),
-            archives: Vec::new(),
-            archive_group: None,
-            archive_group_unavailable: AtomicBool::new(false),
-            file_index: None,
-            cache_dir: None,
-            index_cache: Mutex::new(BTreeMap::new()),
-        };
+        let cdn = mock_cdn(
+            vec![flaky_base, good_base],
+            &["level3.blizzard.com", "us.cdn.blizzard.com"],
+        );
 
         let got = cdn.read_encoded(key, 4096).await.unwrap();
         assert_eq!(got, payload);
@@ -2022,12 +2003,7 @@ mod tests {
         }
         let payload = raw_blte(&raw);
         let key = blte::encoding_key(&payload).unwrap();
-        let data_path = format!(
-            "/tpr/wow/data/{}/{}/{}",
-            &hex_string(&key)[..2],
-            &hex_string(&key)[2..4],
-            hex_string(&key)
-        );
+        let data_path = data_path(key);
         let payload_clone = payload.clone();
         let base = spawn_mock_http(move |path, range| {
             if path == data_path {
@@ -2036,26 +2012,7 @@ mod tests {
                 http_response("404 Not Found", b"not found", None)
             }
         });
-        let cdn = Cdn {
-            client: client().unwrap(),
-            info: BuildInfo {
-                product: "wow".into(),
-                region: "us".into(),
-                version: "12.1.7.71238".into(),
-                build_key: [0; 16],
-                cdn_key: [0; 16],
-                cdn_path: "tpr/wow".into(),
-                cdn_hosts: vec!["us.cdn.blizzard.com".into()],
-                default_locale: Some(Locale::EnUs),
-            },
-            hosts: HostPool::new(vec![base]),
-            archives: Vec::new(),
-            archive_group: None,
-            archive_group_unavailable: AtomicBool::new(false),
-            file_index: None,
-            cache_dir: None,
-            index_cache: Mutex::new(BTreeMap::new()),
-        };
+        let cdn = mock_cdn(vec![base], &["us.cdn.blizzard.com"]);
         let got = cdn.read_encoded(key, payload.len() + 64).await.unwrap();
         assert_eq!(got, payload);
     }

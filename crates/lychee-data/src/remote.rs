@@ -1,3 +1,4 @@
+use crate::binary::parallel_blake3;
 use crate::{Error, Result, http::HttpClient, listfile, tact::Keyset};
 use lychee_core::{display_path, replace_output};
 use serde::{Deserialize, Serialize};
@@ -258,12 +259,7 @@ fn open_index(path: &Path, max: usize) -> Option<bytes::Bytes> {
             &self.map
         }
     }
-    use std::os::windows::fs::OpenOptionsExt;
-    let file = File::options()
-        .read(true)
-        .share_mode(1 | 4)
-        .open(path)
-        .ok()?;
+    let file = crate::casc::open_shared_read(path).ok()?;
     if file.metadata().ok()?.len() > max as u64 {
         return None;
     }
@@ -278,58 +274,24 @@ fn open_index(path: &Path, max: usize) -> Option<bytes::Bytes> {
     lychee_core::read_bounded(path, max).ok().map(Into::into)
 }
 
-// Full-file cryptographic BLAKE3 fingerprint (parallelized with Rayon on >= 256 KiB files).
-// Authenticates every byte of the listfile source so even mid-file edits that preserve
-// size and mtime invalidate the cached search index immediately.
-fn parallel_blake3(bytes: &[u8]) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new();
-    if bytes.len() >= (256 << 10) {
-        hasher.update_rayon(bytes);
-    } else {
-        hasher.update(bytes);
-    }
-    hasher.finalize()
-}
-
 fn source_fingerprint_bytes(bytes: &[u8]) -> u64 {
     let hash = parallel_blake3(bytes);
     u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap())
 }
 
-#[cfg(windows)]
 fn verified_source(path: &Path, max: usize) -> Option<(File, u64)> {
     use std::io::Read;
-    use std::os::windows::fs::OpenOptionsExt;
-    let mut file = File::options()
-        .read(true)
-        .share_mode(1 | 4)
-        .open(path)
-        .ok()?;
+    let mut file = crate::casc::open_shared_read(path).ok()?;
     let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
     if len > max {
         return None;
     }
-    if len == 0 {
-        return Some((file, source_fingerprint_bytes(&[])));
-    }
+    #[cfg(windows)]
     if len >= (256 << 10)
         // SAFETY: Windows denies concurrent write handles while this read-only mapping lives.
         && let Ok(map) = unsafe { memmap2::MmapOptions::new().map(&file) }
     {
         return Some((file, source_fingerprint_bytes(&map)));
-    }
-    let mut buf = vec![0; len];
-    file.read_exact(&mut buf).ok()?;
-    Some((file, source_fingerprint_bytes(&buf)))
-}
-
-#[cfg(not(windows))]
-fn verified_source(path: &Path, max: usize) -> Option<(File, u64)> {
-    use std::io::Read;
-    let mut file = File::open(path).ok()?;
-    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-    if len > max {
-        return None;
     }
     let mut buf = vec![0; len];
     file.read_exact(&mut buf).ok()?;
@@ -717,15 +679,7 @@ pub fn search_listfile(
         && let Ok(meta) = fs::metadata(source)
         && let Ok(size) = usize::try_from(meta.len())
         && let Some((_source, digest)) = verified_source(source, limits.bytes)
-        && let Some(map) = cached_open_index(
-            path,
-            digest,
-            size.min(limits.bytes)
-                .saturating_mul(16)
-                .saturating_add(60 + FILTER_BYTES + BIGRAM_BYTES),
-        )
-        && let Some(index) = SearchIndex::open(&map, digest)
-        && let Some(matches) = index.search(query)
+        && let Some(matches) = search_cached_index(path, digest, size.min(limits.bytes), query)
     {
         return Ok(matches);
     }
@@ -742,7 +696,30 @@ pub fn search_listfile(
         return Ok(matches);
     }
     let list = listfile::Listfile::parse_text(format, &bytes, &limits)?;
+    Ok(search_and_cache(list, query, Some(&path), digest))
+}
+
+fn search_cached_index(
+    path: &Path,
+    digest: u64,
+    size: usize,
+    query: &listfile::Query,
+) -> Option<listfile::Matches> {
+    let limit = size
+        .saturating_mul(16)
+        .saturating_add(60 + FILTER_BYTES + BIGRAM_BYTES);
+    let bytes = cached_open_index(path, digest, limit)?;
+    SearchIndex::open(&bytes, digest)?.search(query)
+}
+
+fn search_and_cache(
+    list: listfile::Listfile,
+    query: &listfile::Query,
+    path: Option<&Path>,
+    digest: u64,
+) -> listfile::Matches {
     let matches = list.search(query);
+    let Some(path) = path else { return matches };
     let rows = list.search(&listfile::Query {
         limit: usize::MAX,
         ..Default::default()
@@ -751,11 +728,11 @@ pub fn search_listfile(
     let mut builder = SearchIndexBuilder::new(digest);
     for row in rows.entries {
         if builder.push(row.id, &row.path).is_none() {
-            return Ok(matches);
+            return matches;
         }
     }
-    cache_index(&path, &builder.finish());
-    Ok(matches)
+    cache_index(path, &builder.finish());
+    matches
 }
 
 /// Search a `wow.export` binary listfile directory using a cached `LYCLST05` index when available.
@@ -786,16 +763,8 @@ pub fn search_listfile_binary(
     let cache = cache_dir.and_then(|dir| index_path(dir, dir_path, "search-bin-v5"));
     if all_verified
         && let Some(path) = &cache
-        && let Some(map) = cached_open_index(
-            path,
-            digest,
-            total_size
-                .min(limits.bytes)
-                .saturating_mul(16)
-                .saturating_add(60 + FILTER_BYTES + BIGRAM_BYTES),
-        )
-        && let Some(index) = SearchIndex::open(&map, digest)
-        && let Some(matches) = index.search(query)
+        && let Some(matches) =
+            search_cached_index(path, digest, total_size.min(limits.bytes), query)
     {
         return Ok(matches);
     }
@@ -817,22 +786,12 @@ pub fn search_listfile_binary(
         .map(|(name, bytes)| (name.clone(), bytes.as_slice()))
         .collect();
     let list = listfile::Listfile::parse_binary(&borrowed, &limits)?;
-    let matches = list.search(query);
-    if let Some(path) = cache {
-        let rows = list.search(&listfile::Query {
-            limit: usize::MAX,
-            ..Default::default()
-        });
-        drop(list);
-        let mut builder = SearchIndexBuilder::new(built_digest);
-        for row in rows.entries {
-            if builder.push(row.id, &row.path).is_none() {
-                return Ok(matches);
-            }
-        }
-        cache_index(&path, &builder.finish());
-    }
-    Ok(matches)
+    Ok(search_and_cache(
+        list,
+        query,
+        cache.as_deref(),
+        built_digest,
+    ))
 }
 
 fn normalize_casc_path(raw: &str) -> String {

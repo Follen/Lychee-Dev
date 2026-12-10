@@ -49,26 +49,21 @@ impl IndexedRow {
     }
 }
 
-enum ReverseMap {
+enum ReverseIndex {
     Int(HashMap<i64, Vec<IndexedRow>>),
     Uint(HashMap<u64, Vec<IndexedRow>>),
     Float(HashMap<u64, Vec<IndexedRow>>),
     Str(HashMap<Box<str>, Vec<IndexedRow>>),
 }
 
-struct ReverseIndex {
-    matches: ReverseMap,
-}
-
 impl ReverseIndex {
     fn new(kind: Kind) -> Self {
-        let matches = match kind {
-            Kind::Int => ReverseMap::Int(HashMap::new()),
-            Kind::Uint => ReverseMap::Uint(HashMap::new()),
-            Kind::Float => ReverseMap::Float(HashMap::new()),
-            Kind::String | Kind::Locstring => ReverseMap::Str(HashMap::new()),
-        };
-        Self { matches }
+        match kind {
+            Kind::Int => Self::Int(HashMap::new()),
+            Kind::Uint => Self::Uint(HashMap::new()),
+            Kind::Float => Self::Float(HashMap::new()),
+            Kind::String | Kind::Locstring => Self::Str(HashMap::new()),
+        }
     }
 
     fn build(table: &Table, column: usize, effective: bool) -> Result<Self> {
@@ -113,12 +108,8 @@ impl ReverseIndex {
                         }
                     }
                     None => {
-                        let ids = match &mut implicit_ids {
-                            Some(ids) => ids,
-                            None => {
-                                implicit_ids.insert(table.nonzero_record_ids(effective).into_iter())
-                            }
-                        };
+                        let ids = implicit_ids
+                            .get_or_insert_with(|| table.nonzero_record_ids(effective).into_iter());
                         rows.extend(
                             ids.by_ref()
                                 .take(batch.num_rows() - start)
@@ -164,29 +155,29 @@ impl ReverseIndex {
     }
 
     fn add_values<'a>(&mut self, rows: impl Iterator<Item = &'a IndexedRow>, values: &ArrayRef) {
-        match &mut self.matches {
-            ReverseMap::Int(map) => {
-                for (row, val) in rows.zip(values.as_primitive::<Int64Type>().iter()) {
-                    if let Some(v) = val {
-                        Self::push_row(map.entry(v).or_default(), row);
-                    }
+        fn add<'a, K: Eq + std::hash::Hash>(
+            map: &mut HashMap<K, Vec<IndexedRow>>,
+            rows: impl Iterator<Item = &'a IndexedRow>,
+            keys: impl Iterator<Item = Option<K>>,
+        ) {
+            for (row, key) in rows.zip(keys) {
+                if let Some(key) = key {
+                    ReverseIndex::push_row(map.entry(key).or_default(), row);
                 }
             }
-            ReverseMap::Uint(map) => {
-                for (row, val) in rows.zip(values.as_primitive::<UInt64Type>().iter()) {
-                    if let Some(v) = val {
-                        Self::push_row(map.entry(v).or_default(), row);
-                    }
-                }
-            }
-            ReverseMap::Float(map) => {
-                for (row, val) in rows.zip(values.as_primitive::<Float64Type>().iter()) {
-                    if let Some(bits) = val.and_then(Self::normalize_float_bits) {
-                        Self::push_row(map.entry(bits).or_default(), row);
-                    }
-                }
-            }
-            ReverseMap::Str(map) => {
+        }
+        match self {
+            Self::Int(map) => add(map, rows, values.as_primitive::<Int64Type>().iter()),
+            Self::Uint(map) => add(map, rows, values.as_primitive::<UInt64Type>().iter()),
+            Self::Float(map) => add(
+                map,
+                rows,
+                values
+                    .as_primitive::<Float64Type>()
+                    .iter()
+                    .map(|v| v.and_then(Self::normalize_float_bits)),
+            ),
+            Self::Str(map) => {
                 for (row, val) in rows.zip(values.as_string::<i32>().iter()) {
                     if let Some(s) = val {
                         if let Some(matches) = map.get_mut(s) {
@@ -200,21 +191,15 @@ impl ReverseIndex {
         }
     }
 
-    fn rows(
-        &self,
-        table: &Table,
-        _kind: Kind,
-        value: &Value,
-        effective: bool,
-    ) -> Result<Vec<(RowKey, Fields)>> {
-        let slice = match &self.matches {
-            ReverseMap::Int(map) => value.as_i64().and_then(|v| map.get(&v)),
-            ReverseMap::Uint(map) => value.as_u64().and_then(|v| map.get(&v)),
-            ReverseMap::Float(map) => value
+    fn rows(&self, table: &Table, value: &Value, effective: bool) -> Result<Vec<(RowKey, Fields)>> {
+        let slice = match self {
+            Self::Int(map) => value.as_i64().and_then(|v| map.get(&v)),
+            Self::Uint(map) => value.as_u64().and_then(|v| map.get(&v)),
+            Self::Float(map) => value
                 .as_f64()
                 .and_then(Self::normalize_float_bits)
                 .and_then(|bits| map.get(&bits)),
-            ReverseMap::Str(map) => value.as_str().and_then(|s| map.get(s)),
+            Self::Str(map) => value.as_str().and_then(|s| map.get(s)),
         };
         slice
             .into_iter()
@@ -428,7 +413,7 @@ impl Catalog {
             }
         };
         match index {
-            Some(index) => index.rows(table, field.kind, value, effective),
+            Some(index) => index.rows(table, value, effective),
             // A projected scan can encounter a bad cell beyond the bounded lookup's last match.
             None => table.foreign_key_rows(&field.name, value, MAX_MATCHES + 1, effective),
         }
@@ -476,17 +461,7 @@ impl Catalog {
             EntityQuery::Id(id) => table.rows_by_id(*id, MAX_MATCHES + 1, effective)?,
             EntityQuery::Search(text) => table.search_rows(text, MAX_MATCHES + 1, effective)?,
         };
-        let mut truncated = matches.len() > MAX_MATCHES;
-        let mut truncated_reasons = BTreeSet::new();
-        if truncated {
-            truncated_reasons.insert(format!("root match limit {MAX_MATCHES} reached"));
-        }
-        let roots: Vec<_> = matches.into_iter().take(MAX_MATCHES).collect();
         let mut entities = Vec::new();
-        let mut budget = MAX_NODES;
-        let mut ancestors = BTreeSet::new();
-        let mut expanded_depth = BTreeMap::new();
-        let mut reported_unavailable = BTreeSet::new();
         let include_tables = options.include_tables.as_ref().map(|tables| {
             tables
                 .iter()
@@ -500,12 +475,11 @@ impl Catalog {
         let mut traversal = Traversal {
             catalog: self,
             effective,
-            budget: &mut budget,
-            ancestors: &mut ancestors,
-            expanded_depth: &mut expanded_depth,
-            reported_unavailable: &mut reported_unavailable,
-            truncated: &mut truncated,
-            truncated_reasons: &mut truncated_reasons,
+            budget: MAX_NODES,
+            ancestors: BTreeSet::new(),
+            expanded_depth: BTreeMap::new(),
+            reported_unavailable: BTreeSet::new(),
+            truncated_reasons: BTreeSet::new(),
             extra: extra.as_ref().map(|hop| (name.as_str(), hop)),
             include_tables: include_tables.as_ref(),
             columns,
@@ -517,9 +491,13 @@ impl Catalog {
         } else {
             Vec::new()
         };
-        for (id, fields) in roots {
-            if *traversal.budget == 0 {
-                traversal.mark_truncated(format!("node budget limit {MAX_NODES} reached"));
+        if matches.len() > MAX_MATCHES {
+            traversal
+                .truncated_reasons
+                .insert(format!("root match limit {MAX_MATCHES} reached"));
+        }
+        for (id, fields) in matches.into_iter().take(MAX_MATCHES) {
+            if traversal.budget_exhausted() {
                 break;
             }
             entities.push(traversal.node(&name, id, fields, depth, &root_gaps)?);
@@ -536,13 +514,14 @@ impl Catalog {
             .filter(|c| !c.matched)
             .map(|c| c.raw.to_owned())
             .collect();
+        let truncated_reasons = traversal.truncated_reasons;
         let truncated_reason = (!truncated_reasons.is_empty())
             .then(|| truncated_reasons.into_iter().collect::<Vec<_>>().join("; "));
         Ok(Expansion {
             unmatched_columns,
             entities,
             available_hops,
-            truncated,
+            truncated: truncated_reason.is_some(),
             truncated_reason,
             gap_summary: table.metadata().gap_summary.clone(),
             gaps: root_gaps,
@@ -640,12 +619,11 @@ impl<'a> ColumnSpec<'a> {
 struct Traversal<'a> {
     catalog: &'a Catalog,
     effective: bool,
-    budget: &'a mut usize,
-    ancestors: &'a mut BTreeSet<(String, RowKey)>,
-    expanded_depth: &'a mut BTreeMap<(String, RowKey), u8>,
-    reported_unavailable: &'a mut BTreeSet<(String, String)>,
-    truncated: &'a mut bool,
-    truncated_reasons: &'a mut BTreeSet<String>,
+    budget: usize,
+    ancestors: BTreeSet<(String, RowKey)>,
+    expanded_depth: BTreeMap<(String, RowKey), u8>,
+    reported_unavailable: BTreeSet<(String, String)>,
+    truncated_reasons: BTreeSet<String>,
     extra: Option<(&'a str, &'a Hop)>,
     include_tables: Option<&'a BTreeSet<String>>,
     columns: Option<Vec<ColumnSpec<'a>>>,
@@ -654,9 +632,18 @@ struct Traversal<'a> {
 }
 
 impl Traversal<'_> {
-    fn mark_truncated(&mut self, reason: String) {
-        *self.truncated = true;
-        self.truncated_reasons.insert(reason);
+    fn budget_exhausted(&mut self) -> bool {
+        if self.budget > 0 {
+            return false;
+        }
+        self.truncated_reasons
+            .insert(format!("node budget limit {MAX_NODES} reached"));
+        true
+    }
+
+    fn mark_link_limit(&mut self) {
+        self.truncated_reasons
+            .insert(format!("max links per hop ({MAX_MATCHES}) reached"));
     }
 
     fn hops(&self, name: &str) -> Vec<Hop> {
@@ -671,17 +658,10 @@ impl Traversal<'_> {
     }
 
     fn allows_hop(&self, hop: &Hop) -> bool {
-        if let Some(direction) = &self.direction
-            && &hop.direction != direction
-        {
-            return false;
-        }
-        if let Some(tables) = self.include_tables
-            && !tables.contains(&hop.table)
-        {
-            return false;
-        }
-        true
+        self.direction.as_ref().is_none_or(|d| d == &hop.direction)
+            && self
+                .include_tables
+                .is_none_or(|tables| tables.contains(&hop.table))
     }
 
     fn project_fields(&mut self, table: &str, fields: Fields) -> Fields {
@@ -713,7 +693,7 @@ impl Traversal<'_> {
         remaining: u8,
         gaps: &[Gap],
     ) -> Result<Entity> {
-        *self.budget -= 1;
+        self.budget -= 1;
         let id = u64::from(key);
         let node_key = (name.to_owned(), key);
         // A ref-only entity carries only the public ID, which cannot identify an unkeyed row.
@@ -745,16 +725,15 @@ impl Traversal<'_> {
                 if !self.allows_hop(hop) {
                     continue;
                 }
-                if *self.budget == 0 {
-                    self.mark_truncated(format!("node budget limit {MAX_NODES} reached"));
+                if self.budget_exhausted() {
                     break;
                 }
                 let Some(value) = fields.get(&hop.field).filter(|v| !v.is_null()) else {
                     continue;
                 };
-                let values: Vec<_> = value
+                let values = value
                     .as_array()
-                    .map_or_else(|| vec![value], |a| a.iter().collect());
+                    .map_or(std::slice::from_ref(value), Vec::as_slice);
                 let mut linked = Link {
                     hop: hop.clone(),
                     entities: Vec::new(),
@@ -796,11 +775,9 @@ impl Traversal<'_> {
                         let remote = &target.definition().fields[remote_index];
                         let mut link_seen = BTreeSet::new();
                         if values.len() > MAX_MATCHES {
-                            self.mark_truncated(format!(
-                                "max links per hop ({MAX_MATCHES}) reached"
-                            ));
+                            self.mark_link_limit();
                         }
-                        'values: for value in values.into_iter().take(MAX_MATCHES) {
+                        'values: for value in values.iter().take(MAX_MATCHES) {
                             let rows = if remote.identity {
                                 let number = value
                                     .as_u64()
@@ -826,15 +803,10 @@ impl Traversal<'_> {
                                 )?
                             };
                             if rows.len() > MAX_MATCHES {
-                                self.mark_truncated(format!(
-                                    "max links per hop ({MAX_MATCHES}) reached"
-                                ));
+                                self.mark_link_limit();
                             }
                             for (child_id, row) in rows {
-                                if *self.budget == 0 {
-                                    self.mark_truncated(format!(
-                                        "node budget limit {MAX_NODES} reached"
-                                    ));
+                                if self.budget_exhausted() {
                                     break 'values;
                                 }
                                 let child_key = (hop.table.clone(), child_id);
@@ -844,9 +816,7 @@ impl Traversal<'_> {
                                     continue;
                                 }
                                 if linked.entities.len() == MAX_MATCHES {
-                                    self.mark_truncated(format!(
-                                        "max links per hop ({MAX_MATCHES}) reached"
-                                    ));
+                                    self.mark_link_limit();
                                     break 'values;
                                 }
                                 linked.entities.push(self.node(

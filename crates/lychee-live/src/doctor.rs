@@ -3,7 +3,7 @@
 use crate::{
     delivery::{ConnectionLock, ManagedInstallation, SlotIntegrity, VERSION},
     invalid,
-    journal::{IntentState, Journal, JournalEntry, read_json},
+    journal::{Journal, JournalEntry, read_json},
     memory::{MemoryReader, ScanEvidence, locate_mailbox},
     protocol::{
         AllowedKeyAction, CLOCK_CALIBRATION_WINDOW_MILLIS, Connection, Diagnostic, InputClock,
@@ -207,22 +207,13 @@ fn fix_command(installation: &Path, probing: bool) -> String {
 
 /// Compact slot list: `1..=3, 7 (4 slots)`. Input is ascending.
 fn slot_ranges(slots: &[u16]) -> String {
-    let mut parts = Vec::new();
-    let mut rest = slots;
-    while let Some((&start, tail)) = rest.split_first() {
-        let run = tail
-            .iter()
-            .zip(1..)
-            .take_while(|&(&slot, step)| u32::from(slot) == u32::from(start) + step)
-            .count();
-        let end = rest[run];
-        parts.push(if run == 0 {
-            start.to_string()
-        } else {
-            format!("{start}..={end}")
-        });
-        rest = &rest[run + 1..];
-    }
+    let parts: Vec<_> = slots
+        .chunk_by(|a, b| a.checked_add(1) == Some(*b))
+        .map(|run| match run {
+            [only] => only.to_string(),
+            _ => format!("{}..={}", run[0], run[run.len() - 1]),
+        })
+        .collect();
     let unit = if slots.len() == 1 { "slot" } else { "slots" };
     format!("{} ({} {unit})", parts.join(", "), slots.len())
 }
@@ -492,16 +483,12 @@ fn inspect_disk(
                 {
                     checks.ok("connection_lock", "original connection is active");
                 } else {
-                    checks
-                        .add(
-                            "connection_lock",
-                            Severity::Blocker,
-                            Owner::UserAction,
-                            "active_foreign_owner",
-                            "another project owns the active connection",
-                        )
-                        .user_instruction =
-                        Some("Use the owning project to recover its connection.".into());
+                    checks.user(
+                        "connection_lock",
+                        "active_foreign_owner",
+                        "another project owns the active connection",
+                        "Use the owning project to recover its connection.",
+                    );
                 }
             }
             Err(error) => checks.unavailable("connection_lock", error.to_string()),
@@ -561,11 +548,7 @@ pub fn release_dead_connection(
         return Err(invalid("journal connection identity mismatch"));
     }
     if journal.entries.values().any(|entry| {
-        !matches!(
-            entry.state,
-            IntentState::NotSent | IntentState::Done | IntentState::Expired
-        ) || entry.needs_cleanup()
-            || entry.cleanup_error.is_some()
+        entry.state.in_flight() || entry.needs_cleanup() || entry.cleanup_error.is_some()
     }) {
         return Err(crate::pending(
             "original journal requires recovery or slot cleanup",

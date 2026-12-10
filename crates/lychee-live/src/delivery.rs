@@ -787,10 +787,21 @@ fn check_file(path: &Path) -> io::Result<bool> {
 }
 
 fn read_bounded(path: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
+    read_file(path, 0..=max)
+}
+
+fn same_file(path: &Path, expected: &[u8]) -> io::Result<bool> {
+    Ok(read_file(path, expected.len()..=expected.len())?.as_deref() == Some(expected))
+}
+
+fn read_file(path: &Path, size: std::ops::RangeInclusive<usize>) -> io::Result<Option<Vec<u8>>> {
     let Some(meta) = check_kind_meta(path, false)? else {
         return Ok(None);
     };
-    if meta.len() > max as u64 {
+    let Ok(len) = usize::try_from(meta.len()) else {
+        return Ok(None);
+    };
+    if !size.contains(&len) {
         return Ok(None);
     }
     let file = match File::open(path) {
@@ -798,26 +809,9 @@ fn read_bounded(path: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max));
-    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
-    Ok((bytes.len() <= max).then_some(bytes))
-}
-
-fn same_file(path: &Path, bytes: &[u8]) -> io::Result<bool> {
-    let Some(meta) = check_kind_meta(path, false)? else {
-        return Ok(false);
-    };
-    if meta.len() != bytes.len() as u64 {
-        return Ok(false);
-    }
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let mut actual = Vec::with_capacity(bytes.len());
-    file.take(bytes.len() as u64 + 1).read_to_end(&mut actual)?;
-    Ok(actual.as_slice() == bytes)
+    let mut bytes = Vec::with_capacity(len);
+    file.take(*size.end() as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(size.contains(&bytes.len()).then_some(bytes))
 }
 
 fn addon_directory(name: &str) -> bool {
