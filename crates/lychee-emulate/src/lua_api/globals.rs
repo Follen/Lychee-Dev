@@ -8,7 +8,7 @@ use crate::{
 use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, RustFn, Val, runtime_error, vm::state::LuaState};
 
 mod account;
-mod bindings;
+pub(crate) mod bindings;
 pub(crate) mod cast;
 pub(crate) mod character;
 pub(crate) mod chat_windows;
@@ -16,6 +16,7 @@ mod cmd_option;
 pub(crate) mod combat_stats;
 pub(crate) mod companions;
 pub(crate) mod cursor;
+mod diagnostics;
 mod expansion;
 pub(crate) mod group;
 pub(crate) mod guild_control;
@@ -195,6 +196,7 @@ fn query(state: &mut LuaState) -> LuaResult<u32> {
     result.into_stack(state)
 }
 pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
+    diagnostics::install(lua)?;
     lua.register_function("StoreSecureReference", |s| {
         if lychee_lua_vm::api::state_is_secure(s) {
             let name = String::from_stack(s, 1)?;

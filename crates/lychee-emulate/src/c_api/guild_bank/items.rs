@@ -161,7 +161,7 @@ fn pickup(s: &mut LuaState) -> LuaResult<u32> {
     let Some(Cursor::Item {
         item_id,
         stack_count,
-        origin: ItemOrigin::Bag,
+        origin: ItemOrigin::Bag { .. },
     }) = host.gameplay.cursor
     else {
         return Ok(0);

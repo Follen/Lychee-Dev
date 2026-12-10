@@ -36,6 +36,23 @@ pub(super) fn has_any_access_restrictions(state: &mut LuaState) -> LuaResult<u32
     state.push(Val::Bool(has_any));
     Ok(1)
 }
+pub(super) fn has_any_forbidden_aspects(state: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id_from_stack(state, 1)?;
+    let filter = Option::<u32>::from_stack(state, 2)?.map_or(u64::MAX, u64::from);
+    let any = borrow_state(state)?
+        .widgets
+        .get(id)
+        .is_some_and(|frame| frame.forbidden_aspects & filter != 0);
+    any.into_stack(state)
+}
+pub(super) fn has_access_constraints(state: &mut LuaState) -> LuaResult<u32> {
+    let id = super::super::id(state, stack_val(state, 1))?;
+    let constrained = borrow_state(state)?
+        .widgets
+        .get(id)
+        .is_some_and(|frame| frame.forbidden || frame.access_restrictions != 0);
+    constrained.into_stack(state)
+}
 pub(super) fn can_be_accessed_in_context(state: &mut LuaState) -> LuaResult<u32> {
     let id = super::super::id(state, stack_val(state, 1))?;
     let accessible = super::super::super::methods::frame_accessible(state, id)?;

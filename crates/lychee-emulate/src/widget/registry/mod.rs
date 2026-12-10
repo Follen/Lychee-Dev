@@ -83,6 +83,27 @@ impl Default for WidgetRegistry {
 }
 
 impl WidgetRegistry {
+    /// Retail forbids addon layout scripts on this frame and its layout dependents.
+    pub(crate) fn restrict_layout_scripts(&mut self, id: u64) {
+        const LAYOUT: u64 = crate::widget::UNTRUSTED_LAYOUT_SCRIPT_EXECUTION;
+        let mut pending = vec![id];
+        while let Some(id) = pending.pop() {
+            let Some(frame) = self.widgets.get_mut(&id) else {
+                continue;
+            };
+            if frame.inheritable_forbidden_aspects_layout & LAYOUT != 0 {
+                continue;
+            }
+            frame.forbidden_aspects |= LAYOUT | 1;
+            frame.inheritable_forbidden_aspects_parent |= LAYOUT;
+            frame.inheritable_forbidden_aspects_layout |= LAYOUT;
+            pending.extend_from_slice(&frame.children);
+            if let Some(dependents) = self.anchor_dependents.get(&id) {
+                pending.extend(dependents);
+            }
+        }
+    }
+
     pub fn new() -> Self {
         Self::for_channel(lychee_core::ChannelId::Retail)
     }

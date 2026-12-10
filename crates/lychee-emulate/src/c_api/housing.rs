@@ -5,8 +5,22 @@ use crate::{
 use lychee_lua_vm::{LuaResult, vm::state::LuaState};
 use std::collections::BTreeMap;
 
+#[derive(Default, Clone, Copy)]
+pub struct PlacementBudget {
+    pub spent: Option<i32>,
+    pub maximum: Option<i32>,
+}
 #[derive(Default)]
 pub struct Housing {
+    pub inside_owned_house: bool,
+    pub inside_owned_plot: bool,
+    pub indoor_budget: PlacementBudget,
+    pub outdoor_budget: PlacementBudget,
+    pub room_budget: PlacementBudget,
+    pub occupied_floors: Option<(i32, i32)>,
+    pub item_dye_colors: BTreeMap<u32, Vec<i32>>,
+    pub catalog: super::housing_catalog::HousingCatalogState,
+    pub editor_mode: i32,
     pub enabled: bool,
     pub inside: bool,
     pub on_plot: bool,
@@ -20,10 +34,68 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
     if !sim(s)?.profile.source_family.is_mainline_family() {
         return Ok(());
     }
+    if sim(s)?.profile.source_family == crate::SourceFamily::Mainline {
+        super::housing_catalog::install(s)?;
+        super::dye_color::install(s)?;
+        super::register_namespace(
+            s,
+            "C_HousingLayout",
+            &[
+                ("GetRoomPlacementBudget", |s| {
+                    let v = sim(s)?.gameplay.housing.room_budget.maximum;
+                    v.into_stack(s)
+                }),
+                ("GetSpentPlacementBudget", |s| {
+                    let v = sim(s)?.gameplay.housing.room_budget.spent;
+                    v.into_stack(s)
+                }),
+                ("GetHighestOccupiedFloorIndex", |s| {
+                    let v = sim(s)?.gameplay.housing.occupied_floors.map(|(_, hi)| hi);
+                    v.into_stack(s)
+                }),
+                ("GetLowestOccupiedFloorIndex", |s| {
+                    let v = sim(s)?.gameplay.housing.occupied_floors.map(|(lo, _)| lo);
+                    v.into_stack(s)
+                }),
+            ],
+        )?;
+        super::register_namespace(
+            s,
+            "C_HousingDecor",
+            &[
+                ("GetMaxPlacementBudget", |s| {
+                    let v = placement_budget(&sim(s)?.gameplay.housing).maximum;
+                    v.into_stack(s)
+                }),
+                ("GetSpentPlacementBudget", |s| {
+                    let v = placement_budget(&sim(s)?.gameplay.housing).spent;
+                    v.into_stack(s)
+                }),
+            ],
+        )?;
+    }
+    super::register_namespace(
+        s,
+        "C_HouseEditor",
+        &[
+            ("GetActiveHouseEditorMode", |s| {
+                let mode = sim(s)?.gameplay.housing.editor_mode;
+                mode.into_stack(s)
+            }),
+            ("IsHouseEditorActive", |s| {
+                let active = sim(s)?.gameplay.housing.editor_mode != 0;
+                active.into_stack(s)
+            }),
+        ],
+    )?;
     super::register_namespace(
         s,
         "C_Housing",
         &[
+            ("IsInsideOwnedHouse", |s| {
+                let v = sim(s)?.gameplay.housing.inside_owned_house;
+                v.into_stack(s)
+            }),
             ("IsInsideHouseOrPlot", |s| {
                 let h = sim(s)?;
                 let v = h.gameplay.housing.inside || h.gameplay.housing.on_plot;
@@ -72,4 +144,14 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             }),
         ],
     )
+}
+
+fn placement_budget(h: &Housing) -> PlacementBudget {
+    if h.inside_owned_house {
+        h.indoor_budget
+    } else if h.inside_owned_plot {
+        h.outdoor_budget
+    } else {
+        PlacementBudget::default()
+    }
 }

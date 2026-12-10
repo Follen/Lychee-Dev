@@ -1,7 +1,7 @@
 use super::{AssetFailureKind, MissingAsset, source};
 use crate::error::{CliError, Result};
 use bytes::Bytes;
-use lychee_core::{ChannelId, ExitCode, resolve_channel};
+use lychee_core::{ChannelId, ExitCode};
 use lychee_data::{
     asset::{
         Blp2GpuFormat, TextureOptions, decode_blp2, extract_blp2_gpu_payload, inspect_blp2_header,
@@ -224,27 +224,8 @@ impl AssetTextureResolver {
         let data = self
             .data
             .get_or_init(|| {
-                let root = self
-                    .client
-                    .as_ref()
-                    .ok_or_else(|| failed("local CASC installation unavailable"))?;
-                let spec = resolve_channel(self.channel.as_str()).map_err(failed)?;
-                let local = Local::open(root, spec.cdn).map_err(failed)?;
-                let config = local.build_config().map_err(failed)?;
-                let mut keys = lychee_data::tact::Keyset::default();
-                if let Ok(cache) = crate::cache::cache_root() {
-                    if let Ok(txt) = fs::read_to_string(cache.join("tact/WoW.txt")) {
-                        lychee_data::remote::merge_wow_text_into(&mut keys, &txt);
-                    }
-                    if let Some(txt) = lychee_data::remote::read_cached_build_tact_keys(
-                        &cache,
-                        &local.info().build_key_hex(),
-                    ) {
-                        lychee_data::remote::merge_wow_text_into(&mut keys, &txt);
-                    }
-                }
-                crate::run(async { Ok(Data::open(local, &config, keys, 512 << 20).await?) })
-                    .map_err(|e| failed(e.message))
+                super::open_asset_casc(self.client.as_deref(), self.channel.as_str())
+                    .map_err(failed)
             })
             .as_ref()
             .map_err(Clone::clone)?;
@@ -388,11 +369,8 @@ impl AssetTextureResolver {
                     });
                     if !self.placeholder_uploaded {
                         let placeholder = GpuTextureUpload::Rgba8(TextureMips {
-                            size: [2, 2],
-                            levels: vec![vec![
-                                255, 0, 255, 255, 32, 32, 32, 255, 32, 32, 32, 255, 255, 0, 255,
-                                255,
-                            ]],
+                            size: [1, 1],
+                            levels: vec![vec![0; 4]],
                         });
                         upload(MISSING_SLOT, &placeholder)
                             .map_err(|e| CliError::new(ExitCode::Internal, e))?;
@@ -564,6 +542,7 @@ mod tests {
             .unwrap();
         assert_eq!(uploads.len(), 2);
         assert_eq!(uploads[0].1, [255; 4]);
+        assert_eq!(uploads[1], (MISSING_SLOT, vec![0; 4]));
         assert_eq!(ids, [2, 2, 1, 1, 1]);
         assert_eq!(
             resolver.missing.iter().map(|m| m.kind).collect::<Vec<_>>(),

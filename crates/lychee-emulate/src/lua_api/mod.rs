@@ -53,6 +53,7 @@ pub struct SimState {
     pub event_trace: Vec<crate::EventRecord>,
     pub prints: Vec<String>,
     pub lua_errors: Vec<String>,
+    pub error_callstack_height: Option<f64>,
     pub coverage: CoverageSummary,
     pub source: Arc<dyn SourceLayer>,
     pub data_provider: Arc<dyn DataProvider>,
@@ -81,6 +82,7 @@ pub struct SimState {
     pub hardcore_realm: bool,
     pub(crate) gamepad_free_look_hover: bool,
     pub gamepad_sticks: Option<Vec<(String, f64, f64)>>,
+    pub unit_map_positions: std::collections::BTreeMap<(u32, String), (f64, f64)>,
     pub unit_maps: std::collections::BTreeMap<String, u32>,
     pub(crate) spell_overlays: std::collections::BTreeSet<u32>,
     pub(crate) pet_battle: bool,
@@ -142,6 +144,11 @@ impl SimState {
         templates.register_intrinsic_templates();
         let addons = AddonCatalog::discover(source.as_ref(), &profile)?;
         let mut cvars = CVarStorage::default();
+        if profile.source_family == crate::SourceFamily::Mainline {
+            for &(name, value, _) in crate::cvars::RETAIL_UI_DEFAULTS {
+                cvars.register(name, value);
+            }
+        }
         cvars.register("lastTalkedToGM", "");
         if profile.source_family.is_mainline_family() {
             cvars.register("userFontScale", "1");
@@ -185,6 +192,7 @@ impl SimState {
             prints: Vec::new(),
             event_trace: Vec::new(),
             lua_errors: Vec::new(),
+            error_callstack_height: None,
             coverage: Default::default(),
             source,
             data_provider,
@@ -209,6 +217,7 @@ impl SimState {
             hardcore_realm: false,
             gamepad_free_look_hover: true,
             gamepad_sticks: None,
+            unit_map_positions: Default::default(),
             unit_maps: [(String::from("player"), player_map)].into(),
             spell_overlays: Default::default(),
             pet_battle: false,

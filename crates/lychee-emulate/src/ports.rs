@@ -104,6 +104,10 @@ pub trait SourceLayer: Send + Sync {
     fn list_addon_tocs(&self, origin: SourceOrigin, addon_folder: &str) -> Vec<String>;
     fn read_file(&self, origin: SourceOrigin, rel_path: &str) -> Option<Arc<[u8]>>;
     fn resolve_case_insensitive(&self, origin: SourceOrigin, rel_path: &str) -> Option<String>;
+    fn contains_loose_file(&self, path: &str) -> bool {
+        self.resolve_case_insensitive(SourceOrigin::Addon, path)
+            .is_some()
+    }
     fn read_file_checked(
         &self,
         origin: SourceOrigin,
@@ -170,6 +174,12 @@ pub struct ItemTooltipRecord {
 
 /// Narrow data query port implemented by local `lychee-data` projections or test fixtures.
 pub trait DataProvider: Send + Sync {
+    fn asset_file_id(&self, _path: &str) -> Option<u32> {
+        None
+    }
+    fn has_asset_file_id(&self, _id: u32) -> bool {
+        false
+    }
     fn global_string(&self, key: &str) -> DataLookup<Arc<str>>;
     fn encounter_journal(&self) -> DataLookup<Arc<lychee_core::emulate::journal::Catalog>> {
         DataLookup::Unavailable {

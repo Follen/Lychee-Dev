@@ -2,6 +2,17 @@
 use crate::{SourceFamily, bridge::stack_val, lua_api::methods::*};
 use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, Val, vm::state::LuaState};
 pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
+    if borrow_state(lua.state_mut())?.profile.source_family == crate::SourceFamily::Mainline {
+        lua.register_function("UnitCastingDuration", |s| {
+            cast_duration(s, CastSlot::Casting, false)
+        })?;
+        lua.register_function("UnitChannelDuration", |s| {
+            cast_duration(s, CastSlot::Channeling, false)
+        })?;
+        lua.register_function("UnitEmpoweredChannelDuration", |s| {
+            cast_duration(s, CastSlot::Channeling, true)
+        })?;
+    }
     lua.register_function("UnitCastingInfo", unit_casting_info)?;
     lua.register_function("UnitChannelInfo", unit_channel_info)
 }
@@ -21,6 +32,24 @@ pub struct CastInfoSnapshot {
     pub spell_id: u32,
     pub num_empower_stages: u32,
     pub delay_time: f64,
+}
+fn cast_duration(s: &mut LuaState, slot: CastSlot, empowered: bool) -> LuaResult<u32> {
+    if val_to_string(s, stack_val(s, 1)).as_deref() != Some("player") {
+        return Ok(0);
+    }
+    let host = borrow_state(s)?;
+    let cast = match slot {
+        CastSlot::Casting => host.gameplay.cast.as_ref(),
+        CastSlot::Channeling => host.gameplay.channel.as_ref(),
+    };
+    let times = cast
+        .filter(|c| (!empowered || c.num_empower_stages > 0) && c.end_time >= host.clock.seconds())
+        .map(|c| (c.start_time, c.end_time));
+    drop(host);
+    match times {
+        Some((start, end)) => crate::c_api::duration::push_cast(s, start, end),
+        None => Ok(0),
+    }
 }
 fn unit_casting_info(state: &mut LuaState) -> LuaResult<u32> {
     push_unit_cast_info(state, CastSlot::Casting)

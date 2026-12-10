@@ -870,11 +870,37 @@ struct ProjectedClientTables {
 /// Lazy, offline-safe `DataProvider` backed by local WoW CASC + cached DBDs via `lychee_data::emulate_proj`.
 /// Uses only local data and the command-scoped cache write policy.
 struct ClientDataProvider {
+    assets:
+        OnceLock<std::result::Result<lychee_data::casc::Data<lychee_data::casc::Local>, String>>,
     channel: String,
     locale: String,
     loaded: OnceLock<std::result::Result<ProjectedClientTables, String>>,
     items: OnceLock<std::result::Result<lychee_data::emulate_proj::ProjectionDb, String>>,
     item_spells: OnceLock<std::result::Result<BTreeMap<u32, u32>, String>>,
+}
+
+fn open_asset_casc(
+    root: Option<&Path>,
+    channel: &str,
+) -> std::result::Result<lychee_data::casc::Data<lychee_data::casc::Local>, String> {
+    use lychee_data::casc::{Data, Local};
+    let root = root.ok_or("local CASC installation unavailable")?;
+    let spec = resolve_channel(channel).map_err(|e| e.to_string())?;
+    let local = Local::open(root, spec.cdn).map_err(|e| e.to_string())?;
+    let config = local.build_config().map_err(|e| e.to_string())?;
+    let mut keys = lychee_data::tact::Keyset::default();
+    if let Ok(cache) = crate::cache::cache_root() {
+        if let Ok(txt) = fs::read_to_string(cache.join("tact/WoW.txt")) {
+            lychee_data::remote::merge_wow_text_into(&mut keys, &txt);
+        }
+        if let Some(txt) =
+            lychee_data::remote::read_cached_build_tact_keys(&cache, &local.info().build_key_hex())
+        {
+            lychee_data::remote::merge_wow_text_into(&mut keys, &txt);
+        }
+    }
+    crate::run(async { Ok(Data::open(local, &config, keys, 512 << 20).await?) })
+        .map_err(|e| e.message)
 }
 
 impl ClientDataProvider {
@@ -883,6 +909,7 @@ impl ClientDataProvider {
     }
     fn new(channel: &str, locale: &str) -> Self {
         Self {
+            assets: OnceLock::new(),
             channel: channel.to_owned(),
             locale: locale.to_owned(),
             loaded: OnceLock::new(),
@@ -1155,6 +1182,21 @@ impl ClientDataProvider {
 }
 
 impl DataProvider for ClientDataProvider {
+    fn asset_file_id(&self, path: &str) -> Option<u32> {
+        let cache = crate::cache::cache_root().ok()?;
+        let list = lychee_data::remote::cached_listfile(&cache).ok()??;
+        lychee_data::remote::lookup_cached_casc_path(&cache, &list, path).ok()
+    }
+
+    fn has_asset_file_id(&self, id: u32) -> bool {
+        self.assets
+            .get_or_init(|| {
+                open_asset_casc(crate::cache::discover_wow_root().as_deref(), &self.channel)
+            })
+            .as_ref()
+            .is_ok_and(|data| data.variants(id).next().is_some())
+    }
+
     fn model_scene(&self, id: u32) -> DataLookup<lychee_core::emulate::ModelSceneRecord> {
         match self.tables().ok().and_then(|t| t.model_scenes.as_ref()) {
             Some(table) => table

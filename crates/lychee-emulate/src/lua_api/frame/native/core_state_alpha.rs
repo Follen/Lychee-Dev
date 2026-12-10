@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) fn get_alpha(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id(state, 1)?;
+    super::secret_origin::require_aspect_readable(state, id, 128)?;
     let sim = borrow_state(state)?;
     let result = sim.widgets.get(id).map(|f| f.alpha).unwrap_or(1.0);
     drop(sim);
@@ -12,6 +13,7 @@ pub(super) fn get_alpha(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(super) fn get_effective_alpha(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id(state, 1)?;
+    super::secret_origin::require_aspect_readable(state, id, 128)?;
     let sim = borrow_state(state)?;
     let result = sim
         .widgets

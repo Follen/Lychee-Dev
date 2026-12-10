@@ -49,7 +49,7 @@ pub fn advance(state: &mut LuaState, delta: u64) -> LuaResult<()> {
     }
     let sizes = sim_mut(state)?.widgets.drain_size_changes();
     for (id, (w, h)) in sizes {
-        frame::fire(
+        frame::fire_async(
             state,
             id,
             "OnSizeChanged",
@@ -94,7 +94,7 @@ pub fn advance(state: &mut LuaState, delta: u64) -> LuaResult<()> {
             due
         };
         if run {
-            frame::fire(
+            frame::fire_async(
                 state,
                 index,
                 "OnUpdate",

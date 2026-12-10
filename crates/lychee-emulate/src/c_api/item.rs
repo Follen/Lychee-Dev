@@ -269,7 +269,7 @@ fn item_quality_color(state: &mut LuaState) -> LuaResult<u32> {
     (r, g, b, format!("{packed:08x}")).into_stack(state)
 }
 
-fn item_id(state: &LuaState) -> Option<u32> {
+pub(super) fn item_id(state: &LuaState) -> Option<u32> {
     let arg = crate::bridge::stack_val(state, 1);
     match arg {
         Val::Num(v) if v.fract() == 0.0 && v > 0. && v <= f64::from(u32::MAX) => Some(v as u32),

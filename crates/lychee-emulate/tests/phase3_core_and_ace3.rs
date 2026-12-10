@@ -176,7 +176,11 @@ fn lod_loads_reentrantly_and_reports_failures() -> LuaResult<()> {
     }
     files.add("Parent", "Parent.toc", "## LoadOnDemand: 1\nmain.lua");
     files.add("Parent", "main.lua", "assert(C_AddOns.LoadAddOn('Parent'))");
-    files.add("Follower", "Follower.toc", "## LoadOnDemand: 1\n## LoadWith: Parent\nmain.lua");
+    files.add(
+        "Follower",
+        "Follower.toc",
+        "## LoadOnDemand: 1\n## LoadWith: Parent\nmain.lua",
+    );
     files.add("Follower", "main.lua", "error('failed follower')");
     let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
     env.boot()?;
@@ -1121,7 +1125,13 @@ fn blizzard_file_environment_and_scoped_xml_methods_follow_their_partitions() ->
         r#"
         PrivateFixtureMixin={Read=function(self)return self.privateCount end,
             OnLoad=function(self)self.privateCount=self.privateCount+1 end}
-        InboundFixtureMixin={Value=function(self)return self:Read() end}
+        InboundFixtureMixin={
+            Value=function(self)return self:Read() end,
+            Inspect=function(self, child)
+                local internal=CreateFrame("Frame",nil,self)
+                return child==GetForbiddenObjectTable(child),child:GetParent()==self,internal:GetParent()==self,internal
+            end
+        }
     "#,
     );
     files.add("Blizzard_Partition","widgets.xml",r#"<Ui><ScopedModifier useForbiddenObjectTable="true"><Frame name="PartitionFixture">
@@ -1132,6 +1142,10 @@ fn blizzard_file_environment_and_scoped_xml_methods_follow_their_partitions() ->
     files.add("Ordinary","addon.lua",r#"
         assert(PrivateFixtureMixin==nil and PartitionFixture.Read==nil and PartitionFixture.privateCount==nil)
         assert(PartitionFixture:Value()==42)
+        local child=CreateFrame("Frame",nil,PartitionFixture)
+        local projected, parentMatches, related, returned=PartitionFixture:Inspect(child)
+        assert(projected and parentMatches and related and returned:GetParent()==PartitionFixture)
+        assert(returned:GetObjectTable()==returned)
         assert(not pcall(GetForbiddenObjectTable,PartitionFixture))
     "#);
     let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
@@ -1408,4 +1422,455 @@ fn conditional_state_drivers_and_script_support_follow_widget_and_player_state()
       assert(SecureCmdOptionParse("[unknown] ignored")==nil)"#)?;
     env.state.borrow_mut().world.in_combat = true;
     env.exec(r#"assert(SecureCmdOptionParse("[combat][mod:shift] hide;show")=="hide");assert(SecureCmdOptionParse("[nocombat] show;hide")=="hide")"#)
+}
+
+#[test]
+fn file_asset_distinguishes_mounted_media_from_shipped_and_unknown_files() -> LuaResult<()> {
+    struct Assets;
+    impl DataProvider for Assets {
+        fn asset_file_id(&self, path: &str) -> Option<u32> {
+            match path.to_ascii_lowercase().as_str() {
+                "interface/icons/engineering.blp" => Some(136243),
+                "interface/removed.blp" => Some(44),
+                _ => None,
+            }
+        }
+        fn has_asset_file_id(&self, id: u32) -> bool {
+            id == 136243
+        }
+        fn global_string(&self, _: &str) -> DataLookup<Arc<str>> {
+            DataLookup::NotFound
+        }
+        fn global_color(&self, _: &str) -> DataLookup<u32> {
+            DataLookup::NotFound
+        }
+        fn atlas_by_name(&self, _: &str) -> DataLookup<AtlasEntry> {
+            DataLookup::NotFound
+        }
+        fn spell_name(&self, _: u32) -> DataLookup<Arc<str>> {
+            DataLookup::NotFound
+        }
+        fn spell_aura_secrecy_mask(&self, _: u32) -> DataLookup<u32> {
+            DataLookup::NotFound
+        }
+        fn cvar_meta(&self, _: &str) -> DataLookup<CVarMetaRecord> {
+            DataLookup::NotFound
+        }
+    }
+    let mut files = Files::default();
+    files.add("EllesmereUI", "media/eg-logo.tga", [1, 2, 3]);
+    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    env.state.borrow_mut().data_provider = Arc::new(Assets);
+    env.exec(r#"
+        local a = C_UIFileAsset
+        local logo = [[Interface\AddOns\EllesmereUI\media\eg-logo.tga]]
+        assert(a.IsKnownFile(logo) and a.IsLooseFile(logo:upper()) and a.GetFileID(logo) == nil)
+        for _,missing in ipairs({"Interface/Unknown",logo..".missing","Interface/AddOns/EllesmereUI/../media/eg-logo.tga"}) do
+            assert(not a.IsKnownFile(missing) and not a.IsLooseFile(missing) and a.GetFileID(missing) == nil)
+        end
+        local shipped = "Interface/Icons/Engineering.blp"
+        assert(a.GetFileID(shipped) == 136243 and a.GetFileID(136243) == 136243)
+        assert(a.IsKnownFile(136243) and a.IsKnownFile(shipped) and not a.IsLooseFile(shipped))
+        assert(a.IsKnownFile("Interface/Icons/Engineering.tga"))
+        assert(a.GetFileID("Interface/Removed.blp") == 44 and not a.IsKnownFile("Interface/Removed.blp"))
+        assert(not a.IsKnownFile(44) and not a.IsLooseFile(136243) and a.GetFileID(-1) == nil)
+        assert(not pcall(a.GetFileID, {}))
+    "#)
+}
+
+#[test]
+fn retail_input_profiles_and_nameplate_insets_round_trip() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.state
+        .borrow_mut()
+        .gameplay
+        .binding_contexts
+        .insert("HOUSEEDIT".into(), 3);
+    env.exec(r#"
+        local click = C_ClickBindings
+        local profile = click.GetProfileInfo()
+        assert(click.GetBindingType("LeftButton", 0) == 3)
+        profile[1].button = "MiddleButton"
+        assert(click.GetBindingType("MiddleButton", 0) == 0)
+        click.SetProfileByInfo(profile)
+        assert(click.GetEffectiveInteractionButton("MiddleButton", 0) == "LeftButton")
+        click.ResetCurrentProfile()
+        assert(click.GetBindingType("MiddleButton", 0) == 0)
+        local keys = C_KeyBindings
+        assert(keys.GetBindingContextForAction("HOUSEEDIT") == 3 and keys.GetBindingContextForAction("UNKNOWN") == nil)
+        keys.ActivateBindingContext(3)
+        assert(keys.IsBindingContextActive(3))
+        keys.DeactivateBindingContext(3)
+        assert(not keys.IsBindingContextActive(3))
+        local plates = C_NamePlateManager
+        plates.SetNamePlateHitTestInsets(1,1280,-1280,0,2560)
+        local l,r,t,b = plates.GetNamePlateHitTestInsets(1)
+        assert(l==1 and r==-1 and t==0 and b==2 and plates.GetNamePlateHitTestInsets(0)==0)
+        assert(C_Cursor.GetCursorItem()==nil)
+        local f = CreateFrame("Frame")
+        assert(not f:HasAccessConstraints() and not f:HasAnyForbiddenAspects())
+        f:AddAccessRestrictions(1)
+        assert(f:HasAccessConstraints())
+    "#)
+}
+
+#[test]
+fn retail_world_queries_follow_simulated_state() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    {
+        let mut state = env.state.borrow_mut();
+        let game = &mut state.gameplay;
+        game.toy_fanfare.insert(19);
+        game.housing.editor_mode = 2;
+        game.display_season_expansion = Some(11);
+        game.active_player_interactions.insert(5);
+        game.current_combat_text = vec![event::EventArg::Number(73.)];
+        let cooldown = game.cooldown_viewer_cooldowns.entry(15).or_default();
+        cooldown.cooldown_id = 15;
+        cooldown.category = 2;
+        cooldown.spell_id = Some(101);
+    }
+    env.exec(r#"
+        assert(C_SwingTimer == nil)
+        assert(C_HouseEditor.IsHouseEditorActive() and C_HouseEditor.GetActiveHouseEditorMode()==2)
+        assert(C_InstanceEncounter.IsEncounterInProgress()==IsEncounterInProgress())
+        assert(C_SeasonInfo.GetCurrentDisplaySeasonExpansion()==11)
+        assert(C_PlayerInteractionManager.IsInteractingWithNpcOfType(5) and not C_PlayerInteractionManager.IsInteractingWithNpcOfType(6))
+        C_CombatText.SetActiveUnit("player")
+        assert(C_CombatText.GetActiveUnit()=="player" and C_CombatText.GetCurrentEventInfo()==73)
+        assert(C_ToyBoxInfo.NeedsFanfare(19))
+        C_ToyBoxInfo.ClearFanfare(19)
+        assert(not C_ToyBoxInfo.NeedsFanfare(19))
+        local cd=C_CooldownViewer
+        assert(#cd.GetCooldownViewerCategorySet(2)==0 and cd.GetCooldownViewerCategorySet(2,true)[1]==15)
+        assert(cd.GetCooldownViewerCooldownInfo(15).spellID==101 and cd.GetCooldownViewerCooldownInfo(16)==nil)
+        cd.SetLayoutData("layout")
+        assert(cd.GetLayoutData()=="layout")
+    "#)
+}
+
+#[test]
+fn protected_attribute_callbacks_use_the_registered_handler_owner() -> LuaResult<()> {
+    let mut files = Files::default();
+    files.add(
+        "Blizzard_Delegate",
+        "Blizzard_Delegate.toc",
+        "widget.xml\nsetup.lua\nprotected.xml",
+    );
+    files.add(
+        "Blizzard_Delegate",
+        "widget.xml",
+        r#"<Ui><Frame name="TestDelegate" protected="true"/></Ui>"#,
+    );
+    files.add(
+        "Blizzard_Delegate",
+        "setup.lua",
+        r#"
+        function DeclaredCallback() declaredWasSecure=issecure() end
+        TestDelegate:SetScript("OnAttributeChanged",function(_,key)
+            if key=="probe" then handlerWasSecure=issecure() end
+        end)
+    "#,
+    );
+    files.add("Blizzard_Delegate", "protected.xml", r#"<Ui><Frame name="DeclaredProtected" virtual="true" protected="true"><Scripts><OnAttributeChanged function="DeclaredCallback"/></Scripts></Frame></Ui>"#);
+    files.add("Observer", "Observer.toc", "observe.lua");
+    files.add(
+        "Observer",
+        "observe.lua",
+        r#"
+        assert(C_AddOns.DoesAddOnExist("Observer") and not C_AddOns.DoesAddOnExist("Missing"))
+        assert(select(2,TestDelegate:IsProtected()))
+        local named=CreateFrame("Frame",nil,nil,"DeclaredProtected")
+        named:SetAttribute("probe",true)
+        assert(declaredWasSecure)
+        local compiled=assert(loadstring_untainted("return issecure()"))
+        assert(not securecallfunction(compiled))
+        local function observe(v) return v, "ignored" end
+        assert(select('#',mapvalues(observe))==0)
+        local n1,n2,n3,n4=mapvalues(observe,nil,false,123,nil)
+        assert(n1==nil and n2==false and n3==123 and n4==nil and select('#',mapvalues(observe,nil,nil))==2)
+        local a,b,c,d=scrub(1,{},false,"t")
+        assert(a==1 and b==nil and c==false and d=="t")
+        TestDelegate:HookScript("OnAttributeChanged",function() hookWasSecure=issecure() end)
+        TestDelegate:SetAttribute("probe",true)
+        assert(handlerWasSecure and not hookWasSecure and not issecure())
+        TestDelegate:SetScript("OnAttributeChanged",function() replacementWasSecure=issecure() end)
+        TestDelegate:SetAttribute("probe",false)
+        assert(not replacementWasSecure)
+    "#,
+    );
+    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    env.load_addon("Blizzard_Delegate")?;
+    env.load_addon("Observer")
+}
+
+#[test]
+fn declared_frame_aspects_remain_effective_inside_an_addon() -> LuaResult<()> {
+    let mut files = Files::default();
+    files.add("AspectConsumer", "AspectConsumer.toc", "main.lua");
+    files.add(
+        "AspectConsumer",
+        "main.lua",
+        r#"
+        local tex=CreateFrame("Frame"):CreateTexture()
+        tex:AddForbiddenAspects(512,1024)
+        assert(not pcall(tex.SetParent,tex,UIParent))
+        tex:AddSecretAspect(32)
+        assert(tex:HasAnySecretAspect() and tex:HasSecretAspect(32))
+        assert(issecretvalue(tex:IsShown()))
+        local text=UIParent:CreateFontString()
+        text:SetText("private")
+        text:AddSecretAspect(8)
+        assert(issecretvalue(text:GetText()))
+    "#,
+    );
+    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    env.load_addon("AspectConsumer")
+}
+
+#[test]
+fn aura_layout_restriction_preserves_trusted_handlers_and_suppresses_addon_hooks() -> LuaResult<()>
+{
+    let mut files = Files::default();
+    files.add(
+        "Blizzard_Layout",
+        "Blizzard_Layout.toc",
+        "templates.xml\nsetup.lua",
+    );
+    files.add("Blizzard_Layout", "templates.xml", r#"<Ui><Frame name="LayoutRestricted" virtual="true"><ForbiddenAspects><ForbiddenAspect aspect="UntrustedLayoutScriptExecution"/></ForbiddenAspects></Frame></Ui>"#);
+    files.add(
+        "Blizzard_Layout",
+        "setup.lua",
+        r#"
+        AuraSource=CreateFrame("Frame")
+        LayoutChild=CreateFrame("Frame",nil,AuraSource)
+        LayoutChild:SetScript("OnSizeChanged",function() trustedResize=true end)
+        AnchorDependent=CreateFrame("Frame")
+        AnchorDependent:SetPoint("CENTER",LayoutChild)
+        AuraSource:AddForbiddenAspects(8)
+    "#,
+    );
+    files.add("LayoutConsumer", "LayoutConsumer.toc", "consumer.lua");
+    files.add("LayoutConsumer", "consumer.lua", r#"
+        for _,f in ipairs({AuraSource,LayoutChild,AnchorDependent,CreateFrame("Frame",nil,AuraSource)}) do
+            assert(f:GetForbiddenAspects()==9 and f:HasAnyForbiddenAspects(8) and not f:HasAnyForbiddenAspects(2))
+            assert(f:GetInheritableForbiddenAspects(0)==8 and f:GetInheritableForbiddenAspects(1)==8)
+        end
+        local outsider=CreateFrame("Frame")
+        assert(not pcall(outsider.SetPoint,outsider,"CENTER",AuraSource))
+        assert(not pcall(outsider.SetParent,outsider,AuraSource))
+        local optIn=CreateFrame("Frame",nil,nil,"LayoutRestricted")
+        optIn:SetPoint("CENTER",AuraSource)
+        optIn:SetParent(AuraSource)
+        LayoutChild:HookScript("OnSizeChanged",function() untrustedResize=true end)
+        LayoutChild:SetScript("OnShow",function() unrelatedHandler=true end)
+        LayoutChild:Hide()
+        LayoutChild:Show()
+    "#);
+    let mut env = environment(files, Arc::new(FallbackIntlProvider))?;
+    env.load_addon("Blizzard_Layout")?;
+    env.load_addon("LayoutConsumer")?;
+    env.exec("LayoutChild:SetSize(100,20)")?;
+    env.advance_us(16_667)?;
+    env.exec("assert(trustedResize and not untrustedResize and unrelatedHandler)")
+}
+
+#[test]
+fn friends_minimap_and_texture_read_host_state() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    {
+        let mut host = env.state.borrow_mut();
+        host.gameplay.garrison_landing_page.selected = Some(3);
+        host.gameplay
+            .garrison_landing_page
+            .minimap_records
+            .insert(3, true);
+        host.gameplay
+            .unit_status
+            .entry("player".to_owned())
+            .or_default()
+            .dnd = true;
+    }
+    env.exec(r#"
+        assert(UnitIsDND("player") and not UnitIsAFK("player"))
+        assert(C_Garrison.IsLandingPageMinimapButtonVisible(C_Garrison.GetLandingPageGarrisonType()))
+        assert(not C_Garrison.IsLandingPageMinimapButtonVisible(0))
+        assert(CreateFrame("Frame"):CreateTexture():IsForbidden()==false)
+    "#)?;
+    env.state.borrow_mut().gameplay.voice.messaging_lockdown = true;
+    env.exec("assert(issecretvalue(UnitIsDND('player')) and issecretvalue(UnitIsAFK('player')))")
+}
+
+#[test]
+fn timer_errors_are_recorded_individually_and_other_timers_run() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(
+        r#"
+        C_Timer.After(0, function() error("first timer failed") end)
+        C_Timer.After(0, function() otherTimerRan=true end)
+        C_Timer.After(0, function() error("last timer failed") end)
+    "#,
+    )?;
+    env.boot()?;
+    env.exec("assert(otherTimerRan)")?;
+    let state = env.state.borrow();
+    assert_eq!(state.lua_errors.len(), 2);
+    assert!(state.lua_errors[0].contains("first timer failed"));
+    assert!(state.lua_errors[1].contains("last timer failed"));
+    Ok(())
+}
+
+#[test]
+fn failing_login_listener_is_reported_and_later_listeners_run() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    env.exec(
+        r#"
+        for i=1,2 do
+            local f=CreateFrame("Frame","LoginListener"..i)
+            f:RegisterEvent("PLAYER_LOGIN")
+            f:SetScript("OnEvent",function()
+                if i==1 then error("login listener test") end
+                otherListenerRan=true
+            end)
+        end
+    "#,
+    )?;
+    env.boot()?;
+    env.exec("assert(otherListenerRan)")?;
+    let state = env.state.borrow();
+    assert_eq!(state.lua_errors.len(), 1);
+    assert!(state.lua_errors[0].contains("login listener test"));
+    Ok(())
+}
+
+#[test]
+fn retail_housing_queries_read_the_selected_plot_and_item() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    {
+        let mut host = env.state.borrow_mut();
+        host.equipment
+            .entry("player".into())
+            .or_default()
+            .insert(5, 410);
+        let house = &mut host.gameplay.housing;
+        house.item_dye_colors.insert(410, vec![31, 10]);
+        house.inside_owned_plot = true;
+        house.outdoor_budget.spent = Some(12);
+        house.outdoor_budget.maximum = Some(52);
+        house.room_budget.maximum = Some(21);
+        house.occupied_floors = Some((-1, 2));
+    }
+    env.exec(r#"
+        assert(C_HousingDecor.GetSpentPlacementBudget()==12 and C_HousingDecor.GetMaxPlacementBudget()==52)
+        assert(C_HousingLayout.GetRoomPlacementBudget()==21 and C_HousingLayout.GetSpentPlacementBudget()==nil)
+        assert(C_HousingLayout.GetLowestOccupiedFloorIndex()==-1 and C_HousingLayout.GetHighestOccupiedFloorIndex()==2)
+        assert(C_HousingCatalog.GetCatalogEntryInfoByRecordID(1,410)==nil)
+        assert(C_HousingCatalog.GetCatalogEntryInfo({recordID=410,entryType=1})==nil)
+        assert(not C_HousingBasicMode.IsPlacingNewDecor())
+        C_HousingBasicMode.StartPlacingNewDecor({recordID=410, entryType=1, variantIdentifier=0})
+        assert(not C_HousingBasicMode.IsPlacingNewDecor())
+        assert(C_DyeColor.GetDyeColorsForItem("item:410")[1]==31)
+        assert(C_DyeColor.GetDyeColorsForItemLocation({equipmentSlotIndex=5})[2]==10)
+        assert(#C_DyeColor.GetDyeColorsForItem(99)==0)
+        assert(not C_DeathRecap.HasRecapEvents() and C_DeathRecap.GetMostRecentDeathRecap()==nil)
+        assert(#C_DeathRecap.GetKillingBlows()==0)
+        C_Log.LogMessage("Housing test")
+    "#)?;
+    assert!(
+        env.state
+            .borrow()
+            .prints
+            .iter()
+            .any(|s| s == "Housing test")
+    );
+    Ok(())
+}
+
+#[test]
+fn retail_inventory_durability_threat_colors_and_cvar_info() -> LuaResult<()> {
+    let mut env = environment(Files::default(), Arc::new(FallbackIntlProvider))?;
+    {
+        let mut state = env.state.borrow_mut();
+        state
+            .equipment
+            .entry("player".into())
+            .or_default()
+            .insert(1, 123);
+        state
+            .gameplay
+            .inventory
+            .equipped_durability
+            .insert((1, 123), (23, 70));
+    }
+    env.exec(r#"
+        local cur,max=GetInventoryItemDurability(1)
+        assert(cur==23 and max==70 and GetInventoryItemDurability(2)==nil)
+        local b=C_DurationUtil.CreateDurationTextBinding()
+        local display={SetText=function(self,v) self.text=v end}
+        b:SetFontString(display)
+        b:SetFormatter({FormatNumber=function(self,v) return tostring(v) end})
+        b:SetDuration(12)
+        b:SetEnabled(true)
+        assert(display.text=="12" and b:IsEnabled())
+        local duration=C_DurationUtil.CreateDuration()
+        duration:SetTimeFromEnd(12,8,2)
+        assert(duration:GetStartTime()==8 and duration:GetEndTime()==12 and duration:GetTotalDuration()==4)
+        local options=C_AuraContainerUtil.ProcessCustomAuraButtonApplicationBarOptions({maxApplications=5,irrelevant=2})
+        assert(options.maxApplications==5 and options.minApplications==0 and options.irrelevant==nil)
+        assert(not pcall(C_AuraContainerUtil.ProcessCustomAuraButtonApplicationBarOptions,{}))
+        local cool=CreateFrame("Cooldown")
+        cool:SetCooldownFromDurationObject(duration)
+        local start,span=cool:GetCooldownTimes()
+        assert(start==8000 and span==4000)
+        local zero=C_DurationUtil.CreateDuration()
+        cool:SetCooldownFromDurationObject(zero,false)
+        assert(cool:GetCooldownTimes()==8000)
+        cool:SetCooldownFromDurationObject(zero)
+        assert(cool:GetCooldownTimes()==0)
+        local copy=duration:Copy()
+        duration:Reset()
+        assert(duration:IsZero() and copy:GetStartTime()==8)
+        assert(UnitCastingDuration("player")==nil and UnitChannelDuration("player")==nil)
+        assert(date("!%Y-%m-%d",0)=="1970-01-01")
+        local bar=CreateFrame("StatusBar")
+        assert(bar:GetOrientation()=="HORIZONTAL")
+        bar:SetOrientation("VERTICAL")
+        assert(bar:GetOrientation()=="VERTICAL" and not pcall(bar.SetOrientation,bar,"DIAGONAL"))
+        assert(canaccessvalue(1) and canaccessallvalues(nil,false))
+        local r,g,b=GetThreatStatusColor(3)
+        assert(r==1 and g==0 and b==0 and GetThreatStatusColor(4)==nil)
+        C_CVar.RegisterCVar("TestMetadata","initial")
+        C_CVar.SetCVar("TestMetadata","updated")
+        local cur,def,a,b,c,d,e=C_CVar.GetCVarInfo("TESTMETADATA")
+        assert(cur=="updated" and def=="initial" and a==false and b==false and c==false and d==false and e==false)
+        assert(select('#',C_CVar.GetCVarInfo("UnavailableMetadata"))==0)
+    "#)
+}
+
+#[test]
+fn swing_range_tracks_the_selected_forever_target() -> LuaResult<()> {
+    let profile = RuntimeProfile::from_channel_alias(
+        "forever",
+        "1.16.1",
+        70707,
+        16001,
+        "zhCN",
+        AlignmentLevel::InterfaceOnly,
+    )
+    .unwrap();
+    let mut env = WowLuaEnv::new(SimState::new(
+        profile,
+        Arc::new(Files::default()),
+        Arc::new(NullDataProvider),
+        Rc::new(FallbackTextMeasurer),
+        Arc::new(FallbackIntlProvider),
+    )?)?;
+    env.exec("C_SwingTimer.EnableRangeCheck(1,true);assert(C_SwingTimer.IsTargetWithinSwingRange(1)==nil)")?;
+    {
+        let mut state = env.state.borrow_mut();
+        assert!(state.gameplay.swing_range.enabled[1]);
+        state.gameplay.swing_range.observations[1] = Some(("Creature-1".into(), true));
+        state.world.target_guid = Some("Creature-1".into());
+    }
+    env.exec("assert(C_SwingTimer.IsTargetWithinSwingRange(1));assert(not pcall(C_SwingTimer.IsTargetWithinSwingRange,4))")
 }

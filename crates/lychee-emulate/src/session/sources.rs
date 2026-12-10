@@ -71,6 +71,7 @@ pub(super) struct DirectorySource {
     base: Option<Arc<dyn SourceLayer>>,
     pub(super) name: String,
     toc: String,
+    loose_files: std::collections::BTreeSet<String>,
     files: BTreeMap<String, (String, Arc<[u8]>)>,
 }
 
@@ -134,6 +135,7 @@ impl DirectorySource {
         let name = resolve_logical_addon_name(&root, &path).map_err(SessionError::Toc)?;
         let prefix = format!("Interface/AddOns/{name}/");
         let mut files = BTreeMap::new();
+        let mut loose_files = std::collections::BTreeSet::new();
         let mut pending = vec![root.clone()];
         while let Some(dir) = pending.pop() {
             for entry in fs::read_dir(dir)? {
@@ -147,6 +149,16 @@ impl DirectorySource {
                     pending.push(file);
                     continue;
                 }
+                let rel = file
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let key = format!("{prefix}{rel}");
+                let folded = key.to_ascii_lowercase();
+                if !loose_files.insert(folded.clone()) {
+                    return Err(SessionError::Toc(format!("ambiguous source path {rel}")));
+                }
                 if !file.extension().is_some_and(|ext| {
                     ["lua", "toc", "xml"]
                         .iter()
@@ -154,18 +166,7 @@ impl DirectorySource {
                 }) {
                     continue;
                 }
-                let rel = file
-                    .strip_prefix(&root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let key = format!("{prefix}{rel}");
-                if files
-                    .insert(key.to_ascii_lowercase(), (key, fs::read(&file)?.into()))
-                    .is_some()
-                {
-                    return Err(SessionError::Toc(format!("ambiguous source path {rel}")));
-                }
+                files.insert(folded, (key, fs::read(&file)?.into()));
             }
         }
         let toc = format!("{prefix}{}", path.file_name().unwrap().to_string_lossy());
@@ -175,6 +176,7 @@ impl DirectorySource {
                 name,
                 toc,
                 files,
+                loose_files,
             },
             path,
         ))
@@ -198,6 +200,13 @@ impl SourceLayer for DirectorySource {
         self.base
             .as_ref()
             .map_or_else(Vec::new, |b| b.list_addon_tocs(origin, folder))
+    }
+    fn contains_loose_file(&self, path: &str) -> bool {
+        self.loose_files.contains(&path.to_ascii_lowercase())
+            || self
+                .base
+                .as_ref()
+                .is_some_and(|base| base.contains_loose_file(path))
     }
     fn resolve_case_insensitive(&self, origin: SourceOrigin, path: &str) -> Option<String> {
         if origin == SourceOrigin::Addon

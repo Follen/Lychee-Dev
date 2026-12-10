@@ -22,23 +22,103 @@ pub(super) fn get_forbidden_aspects(state: &mut LuaState) -> LuaResult<u32> {
     state.push(Val::Num(mask as f64));
     Ok(1)
 }
+// Secret aspects used by Retail aura display elements.
+pub(super) fn add_secret_aspect(state: &mut LuaState) -> LuaResult<u32> {
+    let id = super::super::methods::frame_id_from_stack(state, 1)?;
+    let mask = u32::from_stack(state, 2)?;
+    const SUPPORTED: u32 = 8 | 32 | 128 | 2048 | 8192 | 16384 | 32768;
+    if mask & !SUPPORTED != 0 {
+        return Err(runtime_error(format!(
+            "unsupported secret aspect mask {mask}"
+        )));
+    }
+    let mut host = sim_mut(state)?;
+    let frame = host
+        .widgets
+        .get_mut(id)
+        .ok_or_else(|| runtime_error("unknown frame"))?;
+    if !frame.prevent_secret_values {
+        frame.explicit_secret_aspects |= mask;
+    }
+    Ok(0)
+}
+pub(super) fn has_secret_aspect(state: &mut LuaState) -> LuaResult<u32> {
+    let id = super::super::methods::frame_id_from_stack(state, 1)?;
+    let filter = if state.top == state.base + 1 {
+        u32::MAX
+    } else {
+        u32::from_stack(state, 2)?
+    };
+    let has = sim(state)?
+        .widgets
+        .get(id)
+        .is_some_and(|f| f.explicit_secret_aspects & filter != 0);
+    state.push(Val::Bool(has));
+    Ok(1)
+}
+pub(super) const REMOVE_SECRET_ASPECTS: u64 = 512;
+pub(super) const CHANGE_PARENT: u64 = 1024;
+
+pub(super) fn layout_script_allowed(state: &mut LuaState) -> LuaResult<u32> {
+    let frame = id(state, stack_val(state, 1))?;
+    let restricted = sim(state)?.widgets.get(frame).is_some_and(|f| {
+        f.forbidden_aspects & crate::widget::UNTRUSTED_LAYOUT_SCRIPT_EXECUTION != 0
+    });
+    let callback = stack_val(state, 2);
+    let allowed = !restricted
+        || matches!(callback, Val::Function(f) if lychee_lua_vm::stdlib::taint::get_closure_taint(state, f).is_none());
+    allowed.into_stack(state)
+}
+
+pub(super) fn inheritable_aspects(state: &mut LuaState) -> LuaResult<u32> {
+    let index = super::super::methods::frame_id_from_stack(state, 1)?;
+    let path = u32::from_stack(state, 2)?;
+    let host = sim(state)?;
+    let f = host.widgets.get(index).unwrap();
+    let mask = match path {
+        0 => f.inheritable_forbidden_aspects_parent,
+        1 => f.inheritable_forbidden_aspects_layout,
+        _ => return Err(runtime_error("invalid ScriptObjectPropagationPath")),
+    };
+    drop(host);
+    state.push(Val::Num(mask as f64));
+    Ok(1)
+}
+
+pub(super) fn require_aspect_absent(
+    state: &LuaState,
+    id: u64,
+    mask: u64,
+    name: &str,
+) -> LuaResult<()> {
+    if !lychee_lua_vm::api::state_is_secure(state)
+        && sim(state)?
+            .widgets
+            .get(id)
+            .is_some_and(|f| f.forbidden_aspects & mask != 0)
+    {
+        return Err(runtime_error(format!("forbidden aspect: {name}")));
+    }
+    Ok(())
+}
 pub(super) fn add_forbidden_aspects(state: &mut LuaState) -> LuaResult<u32> {
     let id = super::super::methods::frame_id_from_stack(state, 1)?;
     let mut mask = 0;
     for index in 2..=(state.top - state.base) as i32 {
         mask |= u32::from_stack(state, index)? as u64;
     }
-    if mask & !3 != 0 {
+    let layout = crate::widget::UNTRUSTED_LAYOUT_SCRIPT_EXECUTION;
+    if mask & !(3 | layout | REMOVE_SECRET_ASPECTS | CHANGE_PARENT) != 0 {
         return Err(runtime_error(format!(
             "unsupported forbidden aspect mask {mask}"
         )));
     }
     if mask != 0 {
-        sim_mut(state)?
-            .widgets
-            .get_mut(id)
-            .unwrap()
-            .forbidden_aspects |= mask | 1;
+        let mut host = sim_mut(state)?;
+        if mask & layout != 0 {
+            host.widgets.restrict_layout_scripts(id);
+        }
+        host.widgets.get_mut(id).unwrap().forbidden_aspects |= mask | 1;
     }
     Ok(0)
 }
@@ -100,11 +180,11 @@ pub(super) fn visibility(state: &mut LuaState) -> LuaResult<u32> {
     let visible = sim.widgets.is_ancestor_visible(index);
     let f = sim.widgets.get(index).unwrap();
     let shown = f.visible;
-    let secret = f.secret_shown;
+    let secret = f.secret_shown || f.explicit_secret_aspects & 32 != 0;
     let mut parent = f.parent_id;
     let mut secret_visible = secret;
     while let Some(f) = parent.and_then(|id| sim.widgets.get(id)) {
-        secret_visible |= f.secret_shown;
+        secret_visible |= f.secret_shown || f.explicit_secret_aspects & 32 != 0;
         parent = f.parent_id;
     }
     drop(sim);
@@ -176,6 +256,16 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
     let set = state.top - state.base >= 3;
     if set {
         guard(state)?;
+    } else {
+        let aspect = match key.as_str() {
+            "BarValue" | "BarMin" | "BarMax" => 16384,
+            "CooldownStart" | "CooldownDuration" | "CooldownRemaining" => 32768,
+            "Alpha" | "EffectiveAlpha" => 128,
+            _ => 0,
+        };
+        if aspect != 0 {
+            native::secret_origin::require_aspect_readable(state, index, aspect)?;
+        }
     }
     if set && matches!(key.as_str(), "Atlas" | "Texture" | "StatusBarTextureAsset") {
         let raw = stack_val(state, 3);
@@ -223,7 +313,7 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         }
         let h = sim(state)?;
         let f = h.widgets.get(index).unwrap();
-        let secret = f.secret_text;
+        let secret = f.secret_text || f.explicit_secret_aspects & 8 != 0;
         let text = f
             .text
             .clone()
@@ -252,7 +342,7 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
             sim(state)?
                 .widgets
                 .get(index)
-                .is_some_and(|f| f.secret_text),
+                .is_some_and(|f| f.secret_text || f.explicit_secret_aspects & 8 != 0),
         )?;
     }
     if set && key == "FitText" {
@@ -299,7 +389,9 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
     if !set {
         match key.as_str() {
             "Width" | "Height" => native::secret_origin::require_geometry_readable(state, index)?,
-            "CooldownRemaining" => native::secret_origin::require_timing_readable(state, index)?,
+            "CooldownStart" | "CooldownDuration" | "CooldownRemaining" => {
+                native::secret_origin::require_timing_readable(state, index)?
+            }
             "Texture" | "Atlas" => native::secret_origin::require_texture_readable(state, index)?,
             _ => {}
         }
@@ -498,7 +590,7 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         "NumPoints" => push!(f.anchors.len() as i32),
         "EffectiveAlpha" => push!(f.effective_alpha),
         "EffectiveScale" => push!(f.effective_scale),
-        "Protected" => push!(f.is_protected),
+        "Protected" => push!((f.is_protected, f.is_protected)),
         "Forbidden" => push!(f.forbidden),
         "StringWidth"
         | "StringHeight"

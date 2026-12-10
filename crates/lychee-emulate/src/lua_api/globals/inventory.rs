@@ -136,6 +136,24 @@ pub(super) fn install(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {
 fn register_equipment_queries(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {
     use crate::bridge::FromStack;
     use lychee_lua_vm::LuaApiMut;
+    lua.register_function("GetInventoryItemDurability", |s| {
+        let slot = u32::from_stack(s, 1)?;
+        let h = sim(s)?;
+        let durability = h
+            .equipment
+            .get("player")
+            .and_then(|eq| eq.get(&slot))
+            .and_then(|item| h.gameplay.inventory.equipped_durability.get(&(slot, *item)))
+            .copied();
+        let forever = h.profile.source_family == crate::SourceFamily::Forever;
+        drop(h);
+        match durability {
+            Some((_, 0)) if forever => Ok(0),
+            Some(pair) => pair.into_stack(s),
+            None if forever => Ok(0),
+            None => Val::Nil.into_stack(s),
+        }
+    })?;
     lua.register_function("GetInventoryAlertStatus", |s| {
         let slot = u32::from_stack(s, 1)?;
         let alert = sim(s)?

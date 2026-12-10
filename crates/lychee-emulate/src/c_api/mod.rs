@@ -5,26 +5,35 @@ mod activities;
 mod addons;
 mod adventure;
 mod artifact;
+mod aura_container_util;
 mod bank;
 mod battle_net;
 mod calendar;
 mod character_services;
 mod chat_type;
 mod class_talents;
+mod click_bindings;
 mod client_scene;
 mod club;
 mod club_finder;
 mod color;
 mod combat_audio;
 pub(crate) mod combat_log;
+mod combat_text;
 mod container;
+mod cooldown_viewer;
 mod covenant;
-mod curve;
+mod cursor;
+pub(crate) mod curve;
 mod cvar;
 mod damage_meter;
 mod date_time;
+mod death_recap;
 mod delves;
 mod discord;
+pub(crate) mod duration;
+mod duration_text_binding;
+mod dye_color;
 mod encounter_journal;
 mod engraving;
 mod equipment_set;
@@ -34,19 +43,24 @@ pub(crate) mod gameplay;
 mod group_finder;
 mod guild_bank;
 mod housing;
+mod housing_catalog;
 mod instance_timers;
 mod intl;
 pub(crate) mod item;
+mod key_bindings;
 mod legacy;
 mod lobby;
+mod log;
 mod macros;
 mod major_factions;
 pub(crate) mod map;
+mod nameplate_manager;
 pub(crate) mod on_update;
 mod paper_doll;
 mod perks_activities;
 mod pet_journal;
 mod ping;
+mod player_interaction_manager;
 mod product_choice;
 pub(crate) mod quest;
 mod recent_allies;
@@ -64,14 +78,17 @@ pub(crate) mod specialization;
 pub(crate) mod spell;
 mod stable;
 pub(crate) mod string_encoding;
+mod swing_timer;
 mod system;
 mod taxi;
 pub(crate) mod timer;
 mod tooltip_info;
+mod toy_box_info;
 mod transmog_collection;
 mod transmog_sets;
 mod tts;
 pub(crate) mod ui;
+mod ui_file_asset;
 mod ui_widget_manager;
 pub(crate) mod unit_auras;
 mod unit_power_bars;
@@ -113,6 +130,29 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
     string_encoding::register_c_string_util(state)?;
     if profile.caps.c_intl_public {
         intl::install(state)?;
+    }
+    if profile.source_family == crate::SourceFamily::Forever
+        || crate::lua_api::sim(state)?
+            .catalog
+            .namespaces
+            .contains_key("C_SwingTimer")
+    {
+        swing_timer::install(state)?;
+    }
+    if profile.source_family == crate::SourceFamily::Mainline {
+        aura_container_util::install(state)?;
+        duration::install(state)?;
+        log::install(state)?;
+        death_recap::install(state)?;
+        click_bindings::install(state)?;
+        cooldown_viewer::install(state)?;
+        nameplate_manager::install(state)?;
+        key_bindings::install(state)?;
+        combat_text::install(state)?;
+        toy_box_info::install(state)?;
+        player_interaction_manager::install(state)?;
+        cursor::install(state)?;
+        ui_file_asset::install(state)?;
     }
     system::install(state)?;
     battle_net::install(state)?;

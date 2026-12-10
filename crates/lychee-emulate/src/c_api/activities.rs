@@ -6,6 +6,37 @@ use crate::lua_api::encoding::json_to_lua_value;
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
+
+/// Selected landing page and its minimap records from the current player.
+#[derive(Default)]
+pub struct GarrisonLandingPage {
+    pub selected: Option<u32>,
+    pub minimap_records: std::collections::BTreeMap<u8, bool>,
+    pub covenant_condition_met: bool,
+    pub covenant_id: u32,
+}
+
+fn landing_page_minimap_visible(s: &mut LuaState) -> LuaResult<u32> {
+    use crate::bridge::FromStack;
+    let n = f64::from_stack(s, 1)?;
+    if !n.is_finite() {
+        return Err(lychee_lua_vm::runtime_error(
+            "expected a finite garrison type",
+        ));
+    }
+    let id = n.trunc().rem_euclid(256.) as u8;
+    let visible = {
+        let host = sim(s)?;
+        let page = &host.gameplay.garrison_landing_page;
+        match page.minimap_records.get(&id) {
+            Some(_) if id == 111 => page.covenant_condition_met && page.covenant_id != 0,
+            Some(visible) => *visible,
+            None => false,
+        }
+    };
+    visible.into_stack(s)
+}
+
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     achievement::install(state)?;
     battle_pets::install(state)?;
@@ -81,15 +112,26 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     super::register_namespace(
         state,
         "C_ChallengeMode",
-        &[("GetLeaverPenaltyWarningTimeLeft", |s| {
-            let h = sim(s)?;
-            let t = h
-                .gameplay
-                .challenge_penalty_deadline
-                .map_or(0., |d| (d - h.clock.seconds()).max(0.));
-            drop(h);
-            t.into_stack(s)
-        })],
+        &[
+            ("GetActiveChallengeMapID", |s| {
+                let host = sim(s)?;
+                let id = host
+                    .gameplay
+                    .active_challenge_map
+                    .filter(|_| host.challenge_active);
+                drop(host);
+                id.into_stack(s)
+            }),
+            ("GetLeaverPenaltyWarningTimeLeft", |s| {
+                let h = sim(s)?;
+                let t = h
+                    .gameplay
+                    .challenge_penalty_deadline
+                    .map_or(0., |d| (d - h.clock.seconds()).max(0.));
+                drop(h);
+                t.into_stack(s)
+            }),
+        ],
     )?;
     super::register_namespace(
         state,
@@ -664,7 +706,17 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         super::register_namespace(
             state,
             "C_Garrison",
-            &[("IsOnGarrisonMap", is_on_garrison_map)],
+            &[
+                ("IsOnGarrisonMap", is_on_garrison_map),
+                ("GetLandingPageGarrisonType", |s| {
+                    let selected = sim(s)?.gameplay.garrison_landing_page.selected.unwrap_or(0);
+                    selected.into_stack(s)
+                }),
+                (
+                    "IsLandingPageMinimapButtonVisible",
+                    landing_page_minimap_visible,
+                ),
+            ],
         )?;
     }
     super::register_namespace(

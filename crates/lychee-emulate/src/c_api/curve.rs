@@ -137,6 +137,25 @@ fn add_point(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(0)
 }
+pub(crate) fn sample_observation(s: &mut LuaState, obj: Val, ratio: f64) -> LuaResult<Val> {
+    let Val::Userdata(id) = obj else {
+        return Err(runtime_error("expected a curve"));
+    };
+    let sample =
+        s.gc.userdata
+            .get(id)
+            .and_then(|u| u.downcast_ref::<Curve>())
+            .ok_or_else(|| runtime_error("expected a curve"))?
+            .evaluate(ratio)?;
+    sample.publish(s)
+}
+pub(super) fn is_curve_object(s: &LuaState, obj: Val, name: &str) -> bool {
+    let Val::Userdata(id) = obj else { return false };
+    s.gc.userdata
+        .get(id)
+        .and_then(|u| u.downcast_ref::<Curve>())
+        .is_some_and(|curve| curve.color == (name == "LuaColorCurveObject"))
+}
 pub(super) fn numeric_sample(s: &LuaState, obj: Val, x: f64) -> LuaResult<f64> {
     let Val::Userdata(id) = obj else {
         return Err(runtime_error("expected a numeric curve"));

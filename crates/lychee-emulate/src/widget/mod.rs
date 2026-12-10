@@ -14,6 +14,7 @@ pub use clamp_geometry::{ClampGeometryAuxWord, ClampInsetAccessInput};
 pub use editbox::EditBoxPresentation;
 pub use frame::Frame;
 pub use registry::{AnchorCyclePath, RenderDirtyBatch, RenderDirtySource, WidgetRegistry};
+pub(crate) const UNTRUSTED_LAYOUT_SCRIPT_EXECUTION: u64 = 8;
 pub use types::{Anchor, AnchorPoint, DrawLayer, FrameStrata, WidgetType, frame_types::*};
 use types::{frame_enums, frame_types};
 

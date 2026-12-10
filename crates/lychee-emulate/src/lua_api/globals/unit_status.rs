@@ -15,6 +15,8 @@ pub struct Status {
     pub visible: bool,
     pub in_combat: bool,
     pub feigning: bool,
+    pub afk: bool,
+    pub dnd: bool,
     pub pvp: bool,
     pub ffa: bool,
     pub game_object: bool,
@@ -45,6 +47,8 @@ impl Default for Status {
             visible: true,
             in_combat: false,
             feigning: false,
+            afk: false,
+            dnd: false,
             pvp: false,
             ffa: false,
             game_object: false,
@@ -102,7 +106,113 @@ fn threat(s: &LuaState) -> LuaResult<Option<Threat>> {
     let host = sim(s)?;
     Ok(host.gameplay.unit_threat.get(&key).copied())
 }
+#[derive(Clone, Copy)]
+enum Resource {
+    Health,
+    Power,
+}
+
+fn unit_resource(s: &mut LuaState, kind: Resource, percent: bool) -> LuaResult<u32> {
+    let token = String::from_stack(s, 1)?;
+    let host = sim(s)?;
+    let unit = super::unit_identity::unit(&host, &token);
+    let (current, maximum) = match (kind, unit) {
+        (Resource::Health, Some(unit)) => {
+            let predicted = Option::<bool>::from_stack(s, 2)?.unwrap_or(false);
+            let heals = if predicted {
+                host.gameplay.unit_status.get(&token).map_or(0, |s| {
+                    s.incoming_heals.values().map(|n| i64::from(*n)).sum()
+                })
+            } else {
+                0
+            };
+            (
+                unit.health.saturating_add(heals).min(unit.max_health),
+                unit.max_health,
+            )
+        }
+        (Resource::Power, Some(unit))
+            if Option::<i32>::from_stack(s, 2)?
+                .is_none_or(|power| power == i32::from(unit.power_type)) =>
+        {
+            (unit.power, unit.max_power)
+        }
+        _ => (0, 0),
+    };
+    let secret = host.profile.caps.secret_values_12_0 && host.gameplay.secrecy.stats;
+    drop(host);
+    if !percent {
+        return stat(s, (maximum - current) as f64);
+    }
+    let ratio = if maximum > 0 {
+        current as f64 / maximum as f64
+    } else {
+        0.0
+    };
+    let curve = stack_val(
+        s,
+        match kind {
+            Resource::Health => 3,
+            Resource::Power => 4,
+        },
+    );
+    let result = if matches!(curve, Val::Nil) {
+        Val::Num(100. * ratio)
+    } else {
+        crate::c_api::curve::sample_observation(s, curve, ratio)?
+    };
+    let result = if secret {
+        lychee_lua_vm::table_security::wrap_secret(s, result)?
+    } else {
+        result
+    };
+    result.into_stack(s)
+}
+
+fn chat_status(s: &mut LuaState, flag: fn(&Status) -> bool) -> LuaResult<u32> {
+    let value = Val::Bool(snapshot(s)?.as_ref().is_some_and(flag));
+    let secret = {
+        let host = sim(s)?;
+        host.profile.caps.secret_values_12_0 && host.gameplay.voice.messaging_lockdown
+    };
+    let value = if secret {
+        lychee_lua_vm::table_security::wrap_secret(s, value)?
+    } else {
+        value
+    };
+    value.into_stack(s)
+}
+
 pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
+    lua.register_function("UnitIsAFK", |s| chat_status(s, |u| u.afk))?;
+    lua.register_function("UnitIsDND", |s| chat_status(s, |u| u.dnd))?;
+    lua.register_function("UnitHealthPercent", |s| {
+        unit_resource(s, Resource::Health, true)
+    })?;
+    lua.register_function("UnitHealthMissing", |s| {
+        unit_resource(s, Resource::Health, false)
+    })?;
+    lua.register_function("UnitPowerPercent", |s| {
+        unit_resource(s, Resource::Power, true)
+    })?;
+    lua.register_function("UnitPowerMissing", |s| {
+        unit_resource(s, Resource::Power, false)
+    })?;
+    lua.register_function("GetThreatStatusColor", |s| {
+        // The four threat levels use the upstream simulator's HUD palette.
+        const COLORS: [(f64, f64, f64); 4] = [
+            (0.69, 0.69, 0.69),
+            (1.0, 1.0, 0.47),
+            (1.0, 0.6, 0.0),
+            (1.0, 0.0, 0.0),
+        ];
+        match lychee_lua_vm::table_security::unwrap_secret(s, stack_val(s, 1))? {
+            Val::Num(n) if (0.0..=3.0).contains(&n) && n.fract() == 0.0 => {
+                COLORS[n as usize].into_stack(s)
+            }
+            _ => Val::Nil.into_stack(s),
+        }
+    })?;
     lua.register_function("CanBeRaidTarget", |s| {
         let token = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
         let h = sim(s)?;

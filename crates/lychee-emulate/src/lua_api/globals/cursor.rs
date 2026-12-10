@@ -2,7 +2,8 @@
 use super::*;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ItemOrigin {
-    Bag,
+    Bag { bag: i32, slot: u32 },
+    Equipped { slot: u32 },
     GuildBank,
 }
 #[derive(Debug, Clone, PartialEq)]

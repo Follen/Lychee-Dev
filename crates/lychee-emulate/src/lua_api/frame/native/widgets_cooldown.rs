@@ -2,6 +2,20 @@
 use super::*;
 const FORMATTER_ROOTS: &str = "__cooldown_countdown_formatter_roots";
 
+pub(super) fn set_from_duration_object(s: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id_from_stack(s, 1)?;
+    if !super::can_change_protected_state_for(s, id) {
+        super::emit_addon_action_blocked(s, id, "SetCooldownFromDurationObject");
+        return Ok(0);
+    }
+    let clear = if stack_val(s, 3).is_nil() {
+        true
+    } else {
+        bool::from_stack(s, 3)?
+    };
+    crate::c_api::duration::apply_to_cooldown(s, id, clear)?;
+    Ok(0)
+}
 pub(super) fn get_countdown_formatter(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let roots = crate::lua_api::methods::registry_get(state, FORMATTER_ROOTS);

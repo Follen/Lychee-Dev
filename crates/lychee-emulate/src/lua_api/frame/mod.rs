@@ -194,6 +194,51 @@ pub(crate) fn create(state: &mut LuaState) -> LuaResult<u32> {
     state.push(frame);
     Ok(1)
 }
+/// The client terminates a failing event handler and runs the remaining listeners.
+/// Keep the actual Lua error and stack in the session receipt.
+pub(crate) fn report_callback(
+    s: &mut LuaState,
+    context: &str,
+    result: LuaResult<()>,
+) -> LuaResult<()> {
+    match result {
+        Err(lychee_lua_vm::LuaError::Runtime(error)) => {
+            use std::fmt::Write;
+            let mut message = format!("{context}: {error}");
+            for frame in error.traceback.iter().take(12) {
+                let _ = write!(message, "\n  {}:{}", frame.source, frame.line);
+            }
+            sim_mut(s)?.lua_errors.push(message);
+            Ok(())
+        }
+        result => result,
+    }
+}
+pub(crate) fn fire_async(
+    s: &mut LuaState,
+    index: u64,
+    script: &str,
+    args: &[Val],
+) -> LuaResult<()> {
+    let result = fire(s, index, script, args);
+    if result.is_ok() {
+        return Ok(());
+    }
+    let frame = sim(s)?
+        .widgets
+        .get(index)
+        .and_then(|w| w.name.clone())
+        .unwrap_or_else(|| format!("frame {index}"));
+    let event = if script == "OnEvent" {
+        args.first()
+            .and_then(|v| val_to_string(s, *v))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    report_callback(s, &format!("{frame} {script} {event}"), result)
+}
+
 pub(crate) fn fire(state: &mut LuaState, index: u64, script: &str, args: &[Val]) -> LuaResult<()> {
     let Some(handler) = ScriptHandler::from_str(script) else {
         return Ok(());
@@ -256,6 +301,27 @@ pub(crate) fn event(state: &mut LuaState, name: &str, args: &[Val]) -> LuaResult
         });
         match name {
             "PET_BATTLE_OPENING_START" | "PET_BATTLE_OPENING_DONE" => s.pet_battle = true,
+            "PLAYER_INTERACTION_MANAGER_FRAME_SHOW" | "PLAYER_INTERACTION_MANAGER_FRAME_HIDE" => {
+                if let Some(EventArg::Number(kind)) = event.args.first() {
+                    if name.ends_with("SHOW") {
+                        s.gameplay.active_player_interactions.insert(*kind as i32);
+                    } else {
+                        s.gameplay
+                            .active_player_interactions
+                            .remove(&(*kind as i32));
+                    }
+                }
+            }
+            "NEW_TOY_ADDED" => {
+                if let Some(EventArg::Number(id)) = event.args.first() {
+                    s.gameplay.toy_fanfare.insert(*id as u32);
+                }
+            }
+            "GAME_PAD_ACTIVE_CHANGED" => {
+                if let Some(EventArg::Boolean(active)) = event.args.first() {
+                    s.gameplay.using_gamepad = *active;
+                }
+            }
             "MERCHANT_SHOW" => s.gameplay.inventory.merchant_open = true,
             "MERCHANT_CLOSED" => s.gameplay.inventory.merchant_open = false,
             "PET_BATTLE_CLOSE" => s.pet_battle = false,
@@ -288,7 +354,7 @@ pub(crate) fn event(state: &mut LuaState, name: &str, args: &[Val]) -> LuaResult
                 .is_some()
         };
         if has_handler {
-            fire(state, index, "OnEvent", &values)?;
+            fire_async(state, index, "OnEvent", &values)?;
         }
     }
     Ok(())
@@ -458,6 +524,16 @@ fn anchor(state: &mut LuaState) -> LuaResult<u32> {
         if target.is_some_and(|t| s.widgets.would_create_anchor_cycle(index, t)) {
             return Err(runtime_error("anchor cycle"));
         }
+        if let Some(relative) = target.or_else(|| s.widgets.get(index)?.parent_id)
+            && let Some(relative) = s.widgets.get(relative)
+            && relative.inheritable_forbidden_aspects_layout
+                & !s.widgets.get(index).unwrap().forbidden_aspects
+                != 0
+        {
+            return Err(runtime_error(
+                "anchor would inherit forbidden layout aspects",
+            ));
+        }
         s.widgets.get_mut_for_anchor_edit(index).unwrap().set_point(
             point,
             target.map(|v| v as usize),
@@ -477,12 +553,21 @@ fn anchor(state: &mut LuaState) -> LuaResult<u32> {
 fn parent(state: &mut LuaState) -> LuaResult<u32> {
     let index = super::methods::frame_id_from_stack(state, 1)?;
     if state.top - state.base > 1 {
+        properties::require_aspect_absent(state, index, properties::CHANGE_PARENT, "ChangeParent")?;
         let p = stack_val(state, 2);
         if p.is_nil() {
             sim_mut(state)?.widgets.detach_child(index);
         } else {
             let pid = id(state, p)?;
-            sim_mut(state)?.widgets.add_child(pid, index);
+            let mut host = sim_mut(state)?;
+            if host.widgets.get(pid).is_some_and(|p| {
+                p.inheritable_forbidden_aspects_parent
+                    & !host.widgets.get(index).unwrap().forbidden_aspects
+                    != 0
+            }) {
+                return Err(runtime_error("parent would grant forbidden aspects"));
+            }
+            host.widgets.add_child(pid, index);
         }
     }
     let pid = sim(state)?.widgets.get(index).and_then(|f| f.parent_id);
@@ -556,10 +641,25 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
         ("animation", super::animation_runtime::method as RustFn),
         ("native", native::register as RustFn),
         ("create", create as RustFn),
+        ("isPublicObject", |s| {
+            let value = stack_val(s, 1);
+            let canonical = id(s, value)
+                .ok()
+                .is_some_and(|index| reference(s, index) == value);
+            s.push(Val::Bool(canonical));
+            Ok(1)
+        }),
         ("bind", set_script),
         ("checkScriptBinding", properties::check_script_binding),
         ("getForbiddenAspects", properties::get_forbidden_aspects),
+        (
+            "getInheritableForbiddenAspects",
+            properties::inheritable_aspects,
+        ),
+        ("layoutScriptAllowed", properties::layout_script_allowed),
         ("addForbiddenAspects", properties::add_forbidden_aspects),
+        ("addSecretAspect", properties::add_secret_aspect),
+        ("hasSecretAspect", properties::has_secret_aspect),
         ("events", reg_event),
         ("children", children),
         ("rect", rect),

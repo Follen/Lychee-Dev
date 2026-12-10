@@ -454,6 +454,11 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
             ),
         ],
         "Cooldown" => &[
+            (
+                "SetCooldownFromDurationObject",
+                widgets_cooldown::set_from_duration_object,
+                0,
+            ),
             ("SetCountdownFont", widgets_cooldown::set_countdown_font, 0),
             (
                 "GetCountdownFontString",
@@ -827,6 +832,16 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
             ),
         ],
         "Frame" => &[
+            (
+                "HasAnyForbiddenAspects",
+                access_restrictions::has_any_forbidden_aspects,
+                120000,
+            ),
+            (
+                "HasAccessConstraints",
+                access_restrictions::has_access_constraints,
+                120000,
+            ),
             (
                 "GetOnUpdateMode",
                 |s| {
@@ -2055,6 +2070,15 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
         ],
         "MovieFrame" => &[("EnableSubtitles", widgets_movie::enable_subtitles, 0)],
         "Region" => &[
+            (
+                "GetObjectTable",
+                |s| {
+                    let id = frame_id_from_stack(s, 1)?;
+                    let object = crate::lua_api::methods::get_or_create_frame_fields(s, id);
+                    object.into_stack(s)
+                },
+                0,
+            ),
             ("HasScript", script_support::has_script, 0),
             (
                 "SetRoundLayoutToNearestPixel",
@@ -2247,6 +2271,8 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
             ),
         ],
         "StatusBar" => &[
+            ("SetOrientation", widgets_statusbar::set_orientation, 0),
+            ("GetOrientation", widgets_statusbar::get_orientation, 0),
             ("GetFillStyle", widgets_statusbar::get_fill_style, 0),
             (
                 "GetInterpolatedValue",

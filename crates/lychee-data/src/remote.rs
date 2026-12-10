@@ -176,7 +176,7 @@ pub async fn db2_file_id_map(cache_dir: &Path) -> Result<BTreeMap<String, u32>> 
         return Ok(cached.entries);
     }
 
-    let file = File::open(&csv_path)?;
+    let file = File::open(csv_path)?;
     let reader = BufReader::new(file);
     let mut entries = BTreeMap::new();
     for line in reader.lines() {
@@ -984,10 +984,16 @@ pub async fn resolve_casc_path_file_id(cache_dir: &Path, casc_path: &str) -> Res
         return Ok(id);
     }
     let csv_path = ensure_listfile(cache_dir).await?;
-    if let Some(id) = indexed_casc_id(cache_dir, &csv_path, &target) {
+    lookup_cached_casc_path(cache_dir, &csv_path, &target)
+}
+
+/// Look up a virtual path in an existing local listfile without fetching a listfile.
+pub fn lookup_cached_casc_path(cache_dir: &Path, csv_path: &Path, casc_path: &str) -> Result<u32> {
+    let target = normalize_casc_path(casc_path);
+    if let Some(id) = indexed_casc_id(cache_dir, csv_path, &target) {
         return id.ok_or_else(|| Error::Missing(format!("CASC path in listfile: {casc_path:?}")));
     }
-    let file = File::open(&csv_path)?;
+    let file = File::open(csv_path)?;
     let reader = BufReader::new(file);
     for line in reader.lines() {
         let line = line?;

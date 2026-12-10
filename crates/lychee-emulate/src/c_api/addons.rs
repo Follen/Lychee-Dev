@@ -26,6 +26,11 @@ fn dispatch(state: &mut LuaState, op: Operation) -> LuaResult<u32> {
     .unwrap_or_default();
     let addon = s.addons.get(&name);
     match op {
+        Operation::DoesAddOnExist => {
+            let exists = addon.is_some();
+            drop(s);
+            exists.into_stack(state)
+        }
         Operation::IsAddOnLoaded => {
             let loaded = s.addons.is_loaded(&name);
             let loading = s.addons.loading(&name);
@@ -146,6 +151,7 @@ fn dispatch(state: &mut LuaState, op: Operation) -> LuaResult<u32> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
+    DoesAddOnExist,
     GetNumAddOns,
     IsAddOnLoaded,
     LoadAddOn,
@@ -186,6 +192,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 let enabled = !sim(s)?.gameplay.skip_addon_version_check;
                 enabled.into_stack(s)
             }),
+            ("DoesAddOnExist", |s| dispatch(s, Operation::DoesAddOnExist)),
             ("GetNumAddOns", |s| dispatch(s, Operation::GetNumAddOns)),
             ("IsAddOnLoaded", |s| dispatch(s, Operation::IsAddOnLoaded)),
             ("LoadAddOn", |s| dispatch(s, Operation::LoadAddOn)),

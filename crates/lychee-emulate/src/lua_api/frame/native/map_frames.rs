@@ -256,6 +256,12 @@ pub(super) fn update_blips(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(super) fn set_to_defaults(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
+    super::super::properties::require_aspect_absent(
+        state,
+        id,
+        1 | super::super::properties::REMOVE_SECRET_ASPECTS,
+        "SetToDefaults",
+    )?;
     if !super::can_change_protected_state_for(state, id) {
         super::emit_addon_action_blocked(state, id, "SetToDefaults");
         return Ok(0);

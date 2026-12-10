@@ -5,6 +5,41 @@ use crate::{
 };
 use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, vm::state::LuaState};
 
+pub struct OverrideBinding {
+    pub owner: u64,
+    pub priority: bool,
+    pub key: String,
+    pub action: String,
+}
+
+fn set_override(s: &mut LuaState, click: bool) -> LuaResult<u32> {
+    let owner = crate::lua_api::methods::frame_id_from_stack(s, 1)?;
+    let priority = Option::<bool>::from_stack(s, 2)?.unwrap_or(false);
+    let key = String::from_stack(s, 3)?;
+    let mut action = Option::<String>::from_stack(s, 4)?.unwrap_or_default();
+    if click && !action.is_empty() {
+        let button = Option::<String>::from_stack(s, 5)?
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "LeftButton".into());
+        action = format!("CLICK {action}:{button}");
+    }
+    let mut host = sim_mut(s)?;
+    if host.world.in_combat || key.is_empty() {
+        return Ok(0);
+    }
+    let overrides = &mut host.gameplay.override_bindings;
+    overrides.retain(|b| b.owner != owner || b.key != key);
+    if !action.is_empty() {
+        overrides.push(OverrideBinding {
+            owner,
+            priority,
+            key,
+            action,
+        });
+    }
+    Ok(0)
+}
+
 const DEFAULT_KEYS: &[(&str, &str)] = &[
     ("ENTER", "OPENCHAT"),
     ("ESCAPE", "TOGGLEGAMEMENU"),
@@ -91,15 +126,32 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         }
         Ok(2 + count as u32)
     })?;
+    lua.register_function("SetOverrideBinding", |s| set_override(s, false))?;
+    lua.register_function("SetOverrideBindingClick", |s| set_override(s, true))?;
+    lua.register_function("ClearOverrideBindings", |s| {
+        let owner = crate::lua_api::methods::frame_id_from_stack(s, 1)?;
+        let mut host = sim_mut(s)?;
+        if !host.world.in_combat {
+            host.gameplay.override_bindings.retain(|b| b.owner != owner);
+        }
+        Ok(0)
+    })?;
     lua.register_function("GetBindingKey", keys)?;
     lua.register_function("GetBindingAction", |s| {
         let key = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
-        let action = sim(s)?
+        let include = Option::<bool>::from_stack(s, 2)?.unwrap_or(false);
+        let host = sim(s)?;
+        let action = host
             .gameplay
-            .bindings
-            .get(&key)
+            .override_bindings
+            .iter()
+            .filter(|b| include && b.key == key)
+            .max_by_key(|b| b.priority)
+            .map(|b| &b.action)
+            .or_else(|| host.gameplay.bindings.get(&key))
             .cloned()
             .unwrap_or_default();
+        drop(host);
         action.into_stack(s)
     })?;
     lua.register_function("GetBindingText", |s| {

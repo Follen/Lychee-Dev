@@ -46,6 +46,25 @@ impl Default for ZonePvp {
 }
 #[derive(Default)]
 pub struct GameplayState {
+    pub using_gamepad: bool,
+    pub gamepad_devices: BTreeMap<u32, super::game_rules::GamepadDevice>,
+    pub swing_range: super::swing_timer::SwingRangeState,
+    pub active_player_interactions: BTreeSet<i32>,
+    pub toy_fanfare: BTreeSet<u32>,
+    pub display_season_id: u32,
+    pub display_season_expansion: Option<u32>,
+    pub death_recaps: Vec<super::death_recap::DeathRecapEntry>,
+    pub combat_text_active_unit: Option<String>,
+    pub current_combat_text: Vec<crate::event::EventArg>,
+    pub active_binding_contexts: BTreeSet<i32>,
+    pub binding_contexts: BTreeMap<String, i32>,
+    pub nameplate_hit_test_insets: [[f32; 4]; 2],
+    pub cooldown_viewer_cooldowns: BTreeMap<i32, super::cooldown_viewer::CooldownViewerCooldown>,
+    pub cooldown_viewer_group_buffs: Vec<super::cooldown_viewer::GroupBuffItem>,
+    pub cooldown_viewer_layout_data: String,
+    pub cooldown_viewer_availability: super::cooldown_viewer::CooldownViewerAvailability,
+    pub click_binding_profile: Vec<super::click_bindings::ClickBindingInfo>,
+    pub click_binding_tutorial_shown: bool,
     pub stable: super::stable::Stable,
     pub unit_position_frames: BTreeMap<u64, super::map::overlays::UnitPositionFrameState>,
     pub quest_blobs: BTreeMap<u64, super::map::overlays::QuestBlob>,
@@ -163,6 +182,7 @@ pub struct GameplayState {
     pub inventory: Inventory,
 
     pub bindings: BTreeMap<String, String>,
+    pub override_bindings: Vec<crate::lua_api::globals::bindings::OverrideBinding>,
     pub available_unit_roles: BTreeMap<String, [bool; 3]>,
     pub user_waypoint: Option<(u32, f64, f64)>,
     pub area_pois: BTreeMap<i32, super::map::area_poi::AreaPoiInfo>,
@@ -241,6 +261,7 @@ pub struct GameplayState {
     pub corruption: u32,
     pub background_loading: u32,
     pub waiting_player_choice: bool,
+    pub active_challenge_map: Option<u32>,
     pub challenge_penalty_deadline: Option<f64>,
     pub summon_deadline: Option<f64>,
     pub guild_party_requested: bool,
@@ -288,10 +309,15 @@ pub struct GameplayState {
     pub active_quests: Vec<Value>,
     pub currency_info: BTreeMap<u32, Value>,
     pub usable_toys: BTreeSet<u32>,
+    pub pet_known_spells: BTreeSet<u32>,
+    /// Spellbook entries and observed overrides, indexed by SpellBookSpellBank.
+    pub spellbook_entries: BTreeMap<u32, BTreeSet<u32>>,
+    pub spellbook_overrides: BTreeMap<(u32, u32), u32>,
     pub known_spells: BTreeMap<u32, u32>,
     pub temporary_enchantments: BTreeMap<u32, Value>,
     pub raid_targets: BTreeMap<String, u8>,
     pub garrison_maps: BTreeSet<u32>,
+    pub garrison_landing_page: super::activities::GarrisonLandingPage,
     /// None selects the family default, or supply a PremadeGroupFinderStyle value.
     pub premade_group_finder_style: Option<u8>,
     pub arena: crate::lua_api::globals::group::Arena,
@@ -360,6 +386,8 @@ pub struct Inventory {
     pub item_links: BTreeMap<u32, String>,
     pub item_quality: BTreeMap<u32, u32>,
     pub alerts: BTreeMap<u32, u32>,
+    /// Current and maximum durability for the item in an equipment slot.
+    pub equipped_durability: BTreeMap<(u32, u32), (u32, u32)>,
     /// Item stat labels and amounts supplied for the exact item and override level.
     pub ammo_required: bool,
     pub profession_bag_items: BTreeSet<u32>,

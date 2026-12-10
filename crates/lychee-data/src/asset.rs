@@ -151,7 +151,7 @@ fn mip_spans(raw: &[u8], info: &Blp2Header) -> Result<[std::ops::Range<usize>; 1
     for i in 0..mip_directory_slots(raw, info.width, info.height) {
         let start = u32(raw, 20 + i * 4)? as usize;
         let size = u32(raw, 84 + i * 4)? as usize;
-        if start == 0 && size == 0 {
+        if size == 0 && (start == 0 || start == raw.len()) {
             continue;
         }
         let span = range(start, size, raw.len())?;
@@ -192,7 +192,7 @@ pub struct Blp2GpuPayload {
     pub mips: Vec<Blp2GpuMip>,
 }
 
-/// Retain every populated BC mip, including tails smaller than a block.
+/// Retain the contiguous, GPU-representable BC levels up to the first 1×1 mip.
 /// Paletted and BGRA images use decoded RGBA pixels for the base level.
 pub fn extract_blp2_gpu_payload(raw: &[u8]) -> Result<Blp2GpuPayload> {
     let header = inspect_blp2_header(raw)?;
@@ -223,6 +223,8 @@ pub fn extract_blp2_gpu_payload(raw: &[u8]) -> Result<Blp2GpuPayload> {
         return Err(Error::Invalid("BLP2 base mip"));
     }
     let mut mips = Vec::with_capacity(usize::from(header.mip_count.unwrap_or(1)));
+    let max_level = header.width.max(header.height).ilog2() as usize;
+    let mut full_blocks = true;
     for (level, span) in spans
         .into_iter()
         .enumerate()
@@ -232,7 +234,23 @@ pub fn extract_blp2_gpu_payload(raw: &[u8]) -> Result<Blp2GpuPayload> {
         let height = (header.height >> level).max(1);
         let blocks = product(width.div_ceil(4) as usize, height.div_ceil(4) as usize)?;
         if span.len() != product(blocks, block_bytes)? {
-            return Err(Error::Invalid("BLP2 mip length"));
+            // Legacy rectangular BC textures can store sub-block tails by pixel area.
+            // These bytes are valid in the file, but cannot form a GPU mip at this size.
+            let tail_blocks = product(width as usize, height as usize)?.div_ceil(16);
+            if level == 0
+                || !width.is_power_of_two()
+                || !height.is_power_of_two()
+                || width.min(height) >= 4
+                || span.len() != product(tail_blocks, block_bytes)?
+            {
+                return Err(Error::Invalid("BLP2 mip length"));
+            }
+            full_blocks = false;
+        }
+        // Some exporters append another block after 1×1. Validate the stored
+        // extent above, but a GPU texture cannot contain this extra level.
+        if !full_blocks || level > max_level {
+            continue;
         }
         mips.push(Blp2GpuMip {
             width,

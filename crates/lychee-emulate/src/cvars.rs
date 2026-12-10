@@ -1,6 +1,13 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/cvars.rs, GPL-3.0-only).
 use crate::{DataLookup, DataProvider, WorldState};
 use std::collections::BTreeMap;
+// Osso/wow-ui-sim: src/cvars.yaml and sim-data-profile/data/cvar_info_retail.rs.
+pub(crate) const RETAIL_UI_DEFAULTS: &[(&str, &str, u32)] = &[
+    ("loadDeprecationFallbacks", "1", 8),
+    ("ActionButtonUseKeyDown", "1", 9),
+    ("cameraDistanceMaxZoomFactor", "1.900000", 1),
+];
+
 /// Runtime registrations store defaults. The world's map owns current overrides.
 #[derive(Default)]
 pub struct CVarStorage {
@@ -12,6 +19,9 @@ impl CVarStorage {
         self.defaults
             .entry(name.to_ascii_lowercase())
             .or_insert_with(|| (name.to_owned(), default.to_owned()));
+    }
+    pub(crate) fn is_registered(&self, name: &str) -> bool {
+        self.defaults.contains_key(&name.to_ascii_lowercase())
     }
     pub(crate) fn names(&self, world: &WorldState) -> Vec<String> {
         let mut names: BTreeMap<_, _> = world

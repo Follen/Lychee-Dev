@@ -24,8 +24,58 @@ end
 "#;
 
 pub(crate) fn register_environment_helpers(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {
+    lua.register_function("loadstring_untainted", loadstring_with_caller_origin)?;
+    lua.register_function("scrub", scrub)?;
+    lua.register_function("canaccessvalue", |s| {
+        let value = crate::bridge::stack_val(s, 1);
+        s.push(Val::Bool(
+            lychee_lua_vm::table_security::unwrap_secret(s, value).is_ok(),
+        ));
+        Ok(1)
+    })?;
+    lua.register_function("canaccessallvalues", |s| {
+        let accessible = (s.base..s.top)
+            .all(|i| lychee_lua_vm::table_security::unwrap_secret(s, s.stack_get(i)).is_ok());
+        s.push(Val::Bool(accessible));
+        Ok(1)
+    })?;
+    lua.register_function("mapvalues", |s| {
+        let callback = crate::bridge::stack_val(s, 1);
+        let inputs = s.base + 1..s.top;
+        for i in inputs.clone() {
+            let value = s.stack_get(i);
+            let result = super::methods::call_function_state(s, callback, &[value])?;
+            s.push(result);
+        }
+        Ok(inputs.len() as u32)
+    })?;
     LuaApiMut::register_function(lua, "IsInGlobalEnvironment", is_in_global_environment)?;
     lua.exec(ENVIRONMENT_HELPERS_LUA)
+}
+
+// A chunk compiled on behalf of an addon retains its origin when called later.
+fn loadstring_with_caller_origin(state: &mut LuaState) -> LuaResult<u32> {
+    let origin = lychee_lua_vm::api::stack_taint_origin(state).map(str::to_owned);
+    let count = lychee_lua_vm::stdlib::base::lua_loadstring(state)?;
+    if count == 1
+        && let Val::Function(f) = state.stack_get(state.top - 1)
+    {
+        lychee_lua_vm::stdlib::taint::set_closure_taint(state, f, origin.as_deref())?;
+    }
+    Ok(count)
+}
+
+fn scrub(state: &mut LuaState) -> LuaResult<u32> {
+    let count = state.top - state.base;
+    for index in state.base..state.top {
+        let value = state.stack_get(index);
+        if !matches!(value, Val::Bool(_) | Val::Num(_) | Val::Str(_))
+            || lychee_lua_vm::table_security::is_secret_value(state, value)
+        {
+            state.stack_set(index, Val::Nil);
+        }
+    }
+    Ok(count as u32)
 }
 
 fn is_in_global_environment(state: &mut LuaState) -> LuaResult<u32> {

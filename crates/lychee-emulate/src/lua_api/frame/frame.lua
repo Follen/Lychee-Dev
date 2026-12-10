@@ -1,5 +1,14 @@
 -- Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/mod.rs, GPL-3.0-only).
 local host = ...
+local secureCall, isSecure = securecallfunction, issecure
+local type, rawget, select, unpack, setmetatable, pairs = type, rawget, select, unpack, setmetatable, pairs
+local privateObject
+local privateObjects=setmetatable({}, {__mode="k"})
+local publicObjects=setmetatable({}, {__mode="k"})
+local function relatedObject(receiver, object)
+    if object and publicObjects[receiver] then return privateObject(object) end
+    return object
+end
 local function copy(source)
     local out = {}
     for k,v in pairs(source) do out[k]=v end
@@ -19,10 +28,15 @@ function Region:SetSize(w,h) self:SetWidth(w);self:SetHeight(h) end
 function Region:IsMouseOver() return host.property(self,"MouseOver") end
 function Region:IsMouseMotionFocus() return host.property(self,"MouseOver") end
 if host.hasForbiddenAspects then
+    Region.AddSecretAspect = host.addSecretAspect
+    Region.HasSecretAspect = host.hasSecretAspect
+    Region.HasAnySecretAspect = function(self) return host.hasSecretAspect(self) end
     Region.AddForbiddenAspects = host.addForbiddenAspects
     Region.GetForbiddenAspects = host.getForbiddenAspects
+    Region.GetInheritableForbiddenAspects = host.getInheritableForbiddenAspects
 end
-Region.GetParent=host.parent
+property(Region,"Forbidden","Forbidden","IsForbidden",false)
+function Region:GetParent() return relatedObject(self,host.parent(self)) end
 function Region:SetParent(p) host.guard(self);if type(p)=="string" then p=_G[p] end;host.parent(self,p) end
 Region.GetRect=host.rect
 function Region:GetScaledRect() return host.rect(self,true) end
@@ -53,19 +67,28 @@ local function fields(f)
     if not data[k] then data[k]={scripts={},hooks={}} end
     return data[k]
 end
+local function callScript(f,name,fn,...)
+    if fn and (name~="OnSizeChanged" or host.layoutScriptAllowed(f,fn)) then fn(f,...) end
+end
 local function runScript(f,name,main,hooks,...)
     local d=fields(f)
     local before=d.precall and d.precall[name]
     local after=d.postcall and d.postcall[name]
-    if before then before(f,...) end
-    if main then main(f,...) end
-    if hooks then for i=1,#hooks do hooks[i](f,...) end end
-    if after then after(f,...) end
+    callScript(f,name,before,...)
+    if main and name=="OnAttributeChanged" and d.protectedAttributeOwner==f and d.scripts[name]==main then
+        secureCall(main,f,...)
+    else
+        callScript(f,name,main,...)
+    end
+    if hooks then
+        for i=1,#hooks do callScript(f,name,hooks[i],...) end
+    end
+    callScript(f,name,after,...)
 end
 local function handler(f,name,main,hooks)
     local d=fields(f)
     if not hooks and not (d.precall and d.precall[name]) and not (d.postcall and d.postcall[name]) then
-        return main
+        if not main or name~="OnSizeChanged" then return main end
     end
     return function(self,...) runScript(self,name,main,hooks,...) end
 end
@@ -78,6 +101,9 @@ function Region:SetScript(name,fn)
     local d=fields(self)
     bind(self,name,fn,d.hooks[name])
     d.scripts[name]=fn
+    if name=="OnAttributeChanged" then
+        d.protectedAttributeOwner = isSecure() and host.property(self,"Protected") and self or nil
+    end
 end
 function Region:GetScript(name)
     host.checkScriptBinding(self)
@@ -106,7 +132,6 @@ for key,names in pairs({Mouse={"IsMouseEnabled","EnableMouse"},Wheel={"IsMouseWh
 end
 property(Frame,"PropagateKeyboardInput")
 property(Frame,"Protected","Protected","IsProtected",false)
-property(Frame,"Forbidden","Forbidden","IsForbidden",false)
 function Frame:SetForbidden() host.property(self,"Forbidden",true) end
 function Frame:RegisterEvent(name) return host.events(self,"register",name) end
 function Frame:UnregisterEvent(name) host.events(self,"remove",name) end
@@ -393,7 +418,7 @@ function CreateFrame(kind,name,parent,template,id)
     assert(kind~="WorldFrame","cannot create WorldFrame")
     local f=host.create(kind,name,parent,template)
     if id then f:SetID(id) end
-    return f
+    return relatedObject(parent,f)
 end
 function CreateForbiddenFrame(kind,name,parent,template,id)
     assert(kind~="WorldFrame" and name~="WorldFrame" and name~="UIParent","reserved root frame")
@@ -418,21 +443,30 @@ for name,methods in pairs(types) do
 end
 -- XML with useForbiddenObjectTable keeps independent fields behind the same native identity.
 -- Only declarations from Blizzard XML can bind a method across these two tables.
-local privateObjects=setmetatable({}, {__mode="k"})
-local publicObjects=setmetatable({}, {__mode="k"})
-local trustedCaller=issecure
-local function privateObject(object)
+local privateTypes={}
+for name, methods in pairs(types) do privateTypes[name]=copy(methods) end
+privateObject=function(object)
     if publicObjects[object] then return object end
     if privateObjects[object] then return privateObjects[object] end
-    local methods=types[host.property(object,"ObjectType")] or Frame
+    local methods=privateTypes[host.property(object,"ObjectType")] or privateTypes.Frame
     local private=setmetatable({[0]=rawget(object,0)}, {__index=methods, __metatable=false})
     privateObjects[object]=private
     publicObjects[private]=object
     return private
 end
 function GetForbiddenObjectTable(object)
-    if not trustedCaller() then error("forbidden object table requires secure execution",2) end
+    if not isSecure() then error("forbidden object table requires secure execution",2) end
     return privateObject(object)
+end
+-- Marshal native frames only across the delegate declared by Blizzard XML.
+-- A Lua table with copied native fields stays an ordinary argument.
+local function inboundArguments(...)
+    local count=select("#",...)
+    local args={...}
+    for i=1,count do
+        if host.isPublicObject(args[i]) then args[i]=privateObject(args[i]) end
+    end
+    return unpack(args,1,count)
 end
 local function publicResults(...)
     local count=select("#",...)
@@ -465,6 +499,9 @@ local function xml(op,self,a,b,c)
         elseif old and c=="append" then d.scripts[a]=function(...) b(...); old(...) end
         else d.scripts[a]=b end
         return handler(self,a,d.scripts[a],d.hooks[a])
+    elseif op=="declaredAttributeScript" then
+        Region.SetScript(self,a,b)
+        fields(self).protectedAttributeOwner=self
     elseif op=="script" then
         local old=self:GetScript(a)
         -- inherit specifies the position of the inherited handler.
@@ -480,7 +517,11 @@ local function xml(op,self,a,b,c)
             if type(value)=="function" and (inbound or b>=4) then
                 local fn=value
                 local receiver=inbound and privateObject(self) or target
-                target[key]=function(_,...) return publicResults(fn(receiver,...)) end
+                if inbound and b>=4 then
+                    target[key]=function(_,...) return publicResults(secureCall(fn,receiver,inboundArguments(...))) end
+                else
+                    target[key]=function(_,...) return publicResults(fn(receiver,...)) end
+                end
             else
                 target[key]=value
             end

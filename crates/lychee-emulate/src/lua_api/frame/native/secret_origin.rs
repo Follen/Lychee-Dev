@@ -10,6 +10,19 @@ pub(crate) fn require_readable(state: &LuaState, secret: bool) -> LuaResult<()> 
     Ok(())
 }
 
+pub(crate) fn require_aspect_readable(state: &LuaState, id: u64, aspect: u32) -> LuaResult<()> {
+    let host = borrow_state(state)?;
+    let mut current = Some(id);
+    while let Some(frame) = current.and_then(|id| host.widgets.get(id)) {
+        require_readable(state, frame.explicit_secret_aspects & aspect != 0)?;
+        current = if aspect == 128 && !frame.ignore_parent_alpha {
+            frame.parent_id
+        } else {
+            None
+        };
+    }
+    Ok(())
+}
 pub(crate) fn require_geometry_readable(state: &LuaState, id: u64) -> LuaResult<()> {
     if lychee_lua_vm::api::state_is_secure(state) {
         return Ok(());
@@ -48,6 +61,7 @@ pub(crate) fn require_texture_readable(state: &LuaState, id: u64) -> LuaResult<(
 }
 
 pub(crate) fn require_timing_readable(state: &LuaState, id: u64) -> LuaResult<()> {
+    require_aspect_readable(state, id, 16384 | 32768)?;
     let secret = borrow_state(state)?
         .widgets
         .get(id)

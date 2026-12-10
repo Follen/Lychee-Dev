@@ -47,6 +47,7 @@ pub(super) fn remap_tex_coords(
 
 pub(super) fn get_tex_coord(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
+    super::secret_origin::require_aspect_readable(state, id, 8192)?;
     let sim = borrow_state(state)?;
     if let Some(frame) = sim.widgets.get(id) {
         if let Some(quad) = frame.tex_coords_quad {

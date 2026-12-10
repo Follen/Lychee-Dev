@@ -508,6 +508,8 @@ pub fn new_metatable(state: &mut LuaState, name: &str) -> LuaResult<GcRef<Table>
         })
     })?;
     reg_table.raw_set(Val::Str(key_ref), Val::Table(mt), &state.gc.string_arena)?;
+    // A named metatable can be created after this cycle has marked the registry.
+    state.gc.barrier_back(registry);
     Ok(mt)
 }
 

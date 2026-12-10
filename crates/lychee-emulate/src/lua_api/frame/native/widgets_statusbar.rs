@@ -93,6 +93,32 @@ pub(super) fn get_status_bar_texture(state: &mut LuaState) -> LuaResult<u32> {
     Ok(1)
 }
 
+pub(super) fn set_orientation(s: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id_from_stack(s, 1)?;
+    let axis = String::from_stack(s, 2)?;
+    let axis = if axis.eq_ignore_ascii_case("VERTICAL") {
+        "VERTICAL"
+    } else if axis.eq_ignore_ascii_case("HORIZONTAL") {
+        "HORIZONTAL"
+    } else {
+        return Err(lychee_lua_vm::runtime_error(
+            "expected HORIZONTAL or VERTICAL",
+        ));
+    };
+    if let Some(frame) = borrow_state_mut(s)?.widgets.get_mut_visual(id) {
+        frame.statusbar_orientation = axis.into();
+    }
+    Ok(0)
+}
+pub(super) fn get_orientation(s: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id_from_stack(s, 1)?;
+    let value = borrow_state(s)?
+        .widgets
+        .get(id)
+        .map(|f| f.statusbar_orientation.clone());
+    value.into_stack(s)
+}
+
 pub(super) fn set_fill_style(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let style = match stack_val(state, 2) {

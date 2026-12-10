@@ -110,6 +110,7 @@ pub(super) fn require_rgba_color(
 
 pub(super) fn get_vertex_color(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
+    super::secret_origin::require_aspect_readable(state, id, 2048)?;
     let (r, g, b, a) = borrow_state(state)?
         .widgets
         .get(id)

@@ -407,6 +407,59 @@ fn blp2_gpu_preserves_bc_blocks_and_partial_tail_mips() {
 }
 
 #[test]
+fn blp2_gpu_keeps_complete_blocks_from_retail_panel_button() {
+    let mut raw = blp(2, 8, 1, &[0; 4096]);
+    set32(&mut raw, 12, 128);
+    set32(&mut raw, 16, 32);
+    for (level, size) in [1024, 256, 64, 16, 16, 16, 16].into_iter().enumerate() {
+        let off = raw.len() as u32;
+        set32(&mut raw, 24 + 4 * level, off);
+        set32(&mut raw, 88 + 4 * level, size);
+        raw.resize(raw.len() + size as usize, 0);
+    }
+    let payload = asset::extract_blp2_gpu_payload(&raw).unwrap();
+    assert_eq!(
+        payload
+            .mips
+            .iter()
+            .map(|m| (m.width, m.height))
+            .collect::<Vec<_>>(),
+        [(128, 32), (64, 16), (32, 8), (16, 4)]
+    );
+    set32(&mut raw, 84 + 4 * 5, 15);
+    assert!(asset::extract_blp2_gpu_payload(&raw).is_err());
+}
+
+#[test]
+fn blp2_dalaran_loose_icon_has_an_extra_block_and_eof_sentinels() {
+    let mut raw = blp(2, 8, 7, &[0; 4096]);
+    set32(&mut raw, 12, 64);
+    set32(&mut raw, 16, 64);
+    for (i, size) in [1024, 256, 64, 16, 16, 16, 16].into_iter().enumerate() {
+        let offset = raw.len() as u32;
+        set32(&mut raw, 24 + i * 4, offset);
+        set32(&mut raw, 88 + i * 4, size);
+        raw.resize(raw.len() + size as usize, i as u8);
+    }
+    let end = raw.len() as u32;
+    for i in 8..16 {
+        set32(&mut raw, 20 + i * 4, end);
+    }
+    assert_eq!(
+        asset::decode_blp2(&raw, &Default::default())
+            .unwrap()
+            .rgba
+            .len(),
+        64 * 64 * 4
+    );
+    let gpu = asset::extract_blp2_gpu_payload(&raw).unwrap();
+    assert_eq!(gpu.mips.len(), 7);
+    assert_eq!(gpu.mips.last().unwrap().bytes, [5; 16]);
+    set32(&mut raw, 20 + 8 * 4, end - 1);
+    assert!(asset::extract_blp2_gpu_payload(&raw).is_err());
+}
+
+#[test]
 fn blp2_uploads_one_stored_image_when_all_mips_alias_the_base() {
     // Some addon exporters repeat the full BC3 image in every directory slot.
     let mut raw = blp(2, 8, 7, &[0x66; 1024]);

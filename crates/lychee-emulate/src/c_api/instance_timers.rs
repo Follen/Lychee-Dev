@@ -48,6 +48,30 @@ pub struct Mirror {
     pub spell: u32,
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
+    if sim(s)?.profile.source_family.is_mainline_family() {
+        super::register_namespace(
+            s,
+            "C_InstanceEncounter",
+            &[("IsEncounterInProgress", |s| {
+                let active = sim(s)?.encounter_active;
+                active.into_stack(s)
+            })],
+        )?;
+        super::register_namespace(
+            s,
+            "C_SeasonInfo",
+            &[
+                ("GetCurrentDisplaySeasonExpansion", |s| {
+                    let expansion = sim(s)?.gameplay.display_season_expansion;
+                    expansion.into_stack(s)
+                }),
+                ("GetCurrentDisplaySeasonID", |s| {
+                    let id = sim(s)?.gameplay.display_season_id;
+                    id.into_stack(s)
+                }),
+            ],
+        )?;
+    }
     s.register_function("GetNumSavedWorldBosses", |s| {
         let n = sim(s)?.gameplay.instance_timers.saved_bosses.len() as u32;
         n.into_stack(s)

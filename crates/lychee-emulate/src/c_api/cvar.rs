@@ -5,6 +5,9 @@ use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
+    if sim(state)?.profile.source_family.is_mainline_family() {
+        super::register_namespace(state, "C_CVar", &[("GetCVarInfo", get_cvar_info)])?;
+    }
     if sim(state)?.profile.source_family == crate::SourceFamily::Forever {
         super::register_namespace(
             state,
@@ -53,6 +56,39 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     )?;
     Ok(())
 }
+fn get_cvar_info(state: &mut LuaState) -> LuaResult<u32> {
+    use crate::bridge::FromStack;
+    let input = stack_val(state, 1);
+    if lychee_lua_vm::table_security::is_secret_value(state, input) {
+        return Err(lychee_lua_vm::runtime_error(
+            "C_CVar.GetCVarInfo: secret name",
+        ));
+    }
+    let name = String::from_stack(state, 1)?;
+    let s = sim(state)?;
+    let provider = &*s.data_provider;
+    let flags = match provider.cvar_meta(&name) {
+        crate::DataLookup::Found { value, .. } => value.flags,
+        _ if s.cvars.is_registered(&name) => crate::cvars::RETAIL_UI_DEFAULTS
+            .iter()
+            .find(|(key, _, _)| {
+                s.profile.source_family == crate::SourceFamily::Mainline
+                    && key.eq_ignore_ascii_case(&name)
+            })
+            .map_or(0, |entry| entry.2),
+        _ => return Ok(0),
+    };
+    let value = s.cvars.get(&s.world, provider, &name);
+    let default = s.cvars.default_value(provider, &name);
+    drop(s);
+    value.into_stack(state)?;
+    default.into_stack(state)?;
+    for mask in [1, 2, 4, 8, 16] {
+        state.push(Val::Bool(flags & mask != 0));
+    }
+    Ok(7)
+}
+
 fn get_c_var(state: &mut LuaState) -> LuaResult<u32> {
     let key = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
     let s = sim(state)?;

@@ -4,9 +4,21 @@ use crate::bridge::{FromStack, IntoStack};
 use crate::lua_api::encoding::json_to_lua_value;
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
-use lychee_lua_vm::{LuaResult, Val};
+use lychee_lua_vm::{LuaApiMut, LuaResult, Val};
+#[derive(Default, Debug)]
+pub struct GamepadDevice {
+    pub name: String,
+    pub vendor_id: u32,
+    pub product_id: u32,
+    pub buttons: Vec<bool>,
+    pub axes: Vec<f64>,
+}
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     console::install(state)?;
+    state.register_function("IsUsingGamepad", |s| {
+        let using = sim(s)?.gameplay.using_gamepad;
+        using.into_stack(s)
+    })?;
     let kiosk = crate::lua_api::ensure_namespace(state, "Kiosk")?;
     crate::bridge::table_set_rust_fn_static(state, kiosk, "IsEnabled", |s| {
         let active = sim(s)?.gameplay.kiosk_enabled;
@@ -118,6 +130,8 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 set_allow_hover_events_with_free_look,
             ),
             ("IsEnabled", is_enabled),
+            ("GetAllDeviceIDs", device_ids),
+            ("GetDeviceRawState", device_raw_state),
             ("GetDeviceMappedState", get_device_mapped_state),
             ("StickIndexToConfigName", stick_index_to_config_name),
         ],
@@ -168,6 +182,30 @@ fn is_enabled(state: &mut LuaState) -> LuaResult<u32> {
     result.into_stack(state)
 }
 
+fn device_ids(state: &mut LuaState) -> LuaResult<u32> {
+    let ids: Vec<_> = sim(state)?
+        .gameplay
+        .gamepad_devices
+        .keys()
+        .copied()
+        .collect();
+    json_to_lua_value(state, serde_json::json!(ids)).into_stack(state)
+}
+fn device_raw_state(state: &mut LuaState) -> LuaResult<u32> {
+    let id = u32::from_stack(state, 1)?;
+    let host = sim(state)?;
+    let Some(device) = host.gameplay.gamepad_devices.get(&id) else {
+        drop(host);
+        return Val::Nil.into_stack(state);
+    };
+    let data = serde_json::json!({
+        "name": device.name, "vendorID": device.vendor_id, "productID": device.product_id,
+        "rawButtonCount": device.buttons.len(), "rawButtons": device.buttons,
+        "rawAxisCount": device.axes.len(), "rawAxes": device.axes,
+    });
+    drop(host);
+    json_to_lua_value(state, data).into_stack(state)
+}
 fn get_device_mapped_state(state: &mut LuaState) -> LuaResult<u32> {
     let s = sim(state)?;
     let Some(sticks) = s.gamepad_sticks.as_ref() else {
@@ -283,5 +321,3 @@ fn restriction_state(state: &mut LuaState) -> LuaResult<u32> {
 fn restriction_active(state: &mut LuaState) -> LuaResult<u32> {
     restriction(state)?.into_stack(state)
 }
-
-use lychee_lua_vm::LuaApiMut;

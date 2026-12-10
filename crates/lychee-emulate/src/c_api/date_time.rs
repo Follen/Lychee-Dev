@@ -48,6 +48,20 @@ struct CalendarTime {
 }
 
 pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
+    crate::bridge::table_set_rust_fn_static(state, state.global, "date", |s| {
+        if stack_val(s, 2).is_nil() {
+            let timestamp = now(s)?;
+            if s.top == s.base {
+                s.push(Val::Nil);
+            }
+            if s.top == s.base + 1 {
+                s.push(Val::Num(timestamp as f64));
+            } else {
+                s.stack_set(s.base + 1, Val::Num(timestamp as f64));
+            }
+        }
+        lychee_lua_vm::stdlib::os::os_date(s)
+    })?;
     crate::bridge::table_set_rust_fn_static(state, state.global, "time", |s| {
         let val = stack_val(s, 1);
         let stamp = if val.is_nil() {

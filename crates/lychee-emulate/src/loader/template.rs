@@ -40,6 +40,33 @@ fn scoped_element(state: &mut LuaState, el: &XmlElement, addon: &Addon, ctx: Val
     if let Some((xml, kind)) = el.as_frame_data() {
         if xml.is_virtual == Some(true) || xml.intrinsic == Some(true) {
             if let Some(name) = &xml.name {
+                if addon.origin == crate::SourceOrigin::Blizzard
+                    && let Some(scripts) = xml.scripts()
+                {
+                    let env = env_of(state, ctx);
+                    for handler in &scripts.on_attribute_changed {
+                        if let Some(path) = &handler.function
+                            && !path.contains('.')
+                            && let Val::Table(t) = env
+                            && state
+                                .gc
+                                .tables
+                                .get(t)
+                                .is_some_and(|t| t.get_slot_taint_str(path.as_bytes()).is_none())
+                            && let Val::Function(f) = resolve(state, env, path)
+                            && lychee_lua_vm::stdlib::taint::get_closure_taint(state, f).is_none()
+                        {
+                            // Keep the original callback from the Blizzard template declaration.
+                            // Addons can instantiate this template after the global has changed.
+                            table_set(
+                                state,
+                                ctx,
+                                &format!("attributeCallback:{path}"),
+                                Val::Function(f),
+                            );
+                        }
+                    }
+                }
                 sim_mut(state)?
                     .templates
                     .register_template_with_local_source(
@@ -370,6 +397,14 @@ fn apply_properties(
     xml: &FrameXml,
     ctx: Val,
 ) -> LuaResult<()> {
+    if xml.forbidden_aspects().is_some_and(|declaration| {
+        declaration
+            .aspects
+            .iter()
+            .any(|aspect| aspect.aspect == "UntrustedLayoutScriptExecution")
+    }) {
+        sim_mut(state)?.widgets.restrict_layout_scripts(id);
+    }
     if !ctx.is_nil() {
         let hidden = table_get(state, ctx, "hide") == Val::Bool(true);
         let secure = table_get(state, ctx, "secure") == Val::Bool(true)
@@ -444,7 +479,7 @@ fn apply_properties(
             );
             let flags = (if private { 1 } else { 0 })
                 + (if inbound { 2 } else { 0 })
-                + (if entry.secure_delegates == Some(true) {
+                + (if sourced && entry.secure_delegates == Some(true) {
                     4
                 } else {
                     0
@@ -852,7 +887,19 @@ fn script(
         let callback = xml_op(state, "declaredLockedScript", obj, &[n, fun, order])?;
         frame::store_script(state, id, name, callback)?;
     } else {
-        xml_op(state, "script", obj, &[n, fun, order])?;
+        let original_attribute_callback = builtin
+            && name == "OnAttributeChanged"
+            && order.is_nil()
+            && sim(state)?.widgets.get(id).is_some_and(|f| f.is_protected)
+            && s.function.as_ref().is_some_and(|path| {
+                table_get(state, ctx, &format!("attributeCallback:{path}")) == fun
+            });
+        let op = if original_attribute_callback {
+            "declaredAttributeScript"
+        } else {
+            "script"
+        };
+        xml_op(state, op, obj, &[n, fun, order])?;
     }
     Ok(())
 }

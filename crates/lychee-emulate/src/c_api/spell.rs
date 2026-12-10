@@ -83,7 +83,17 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         ],
     )?;
     let family = sim(state)?.profile.source_family;
-    super::register_namespace(state, "C_SpellBook", &[("IsSpellKnown", is_spell_known)])?;
+    super::register_namespace(
+        state,
+        "C_SpellBook",
+        &[
+            ("IsSpellKnown", is_spell_known),
+            ("IsSpellInSpellBook", |s| {
+                spellbook_contains(s, Option::<bool>::from_stack(s, 3)?.unwrap_or(false))
+            }),
+            ("IsSpellKnownOrInSpellBook", |s| spellbook_contains(s, true)),
+        ],
+    )?;
     super::register_namespace(
         state,
         "C_Spell",
@@ -112,14 +122,41 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     Ok(())
 }
 fn is_spell_known(state: &mut LuaState) -> LuaResult<u32> {
-    let s = sim(state)?;
-    let result = Val::Bool(
-        s.gameplay
-            .known_spells
-            .contains_key(&u32::from_stack(state, 1)?),
-    );
-    drop(s);
-    result.into_stack(state)
+    let id = u32::from_stack(state, 1)?;
+    let bank = Option::<u32>::from_stack(state, 2)?.unwrap_or(0);
+    let host = sim(state)?;
+    let known = match bank {
+        0 => host.gameplay.known_spells.contains_key(&id),
+        1 => host.gameplay.pet_known_spells.contains(&id),
+        _ => false,
+    };
+    drop(host);
+    known.into_stack(state)
+}
+fn spellbook_contains(state: &mut LuaState, include_overrides: bool) -> LuaResult<u32> {
+    let id = u32::from_stack(state, 1)?;
+    let bank = Option::<u32>::from_stack(state, 2)?.unwrap_or(0);
+    let host = sim(state)?;
+    let g = &host.gameplay;
+    let contains = |id: &u32| {
+        g.spellbook_entries
+            .get(&bank)
+            .is_some_and(|set| set.contains(id))
+            || match bank {
+                0 => g.known_spells.contains_key(id),
+                1 => g.pet_known_spells.contains(id),
+                _ => false,
+            }
+    };
+    let known = contains(&id)
+        || (include_overrides
+            && g.spellbook_overrides
+                .iter()
+                .any(|(&(source, base), mapped)| {
+                    source == bank && mapped == &id && contains(&base)
+                }));
+    drop(host);
+    known.into_stack(state)
 }
 
 fn get_spell_level_learned(state: &mut LuaState) -> LuaResult<u32> {

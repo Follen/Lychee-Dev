@@ -125,6 +125,18 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             ("GetMapInfoAtPosition", map_at_position),
             ("GetMapArtLayers", map_art_layers),
             ("GetBestMapForUnit", get_best_map_for_unit),
+            ("GetPlayerMapPosition", |s| {
+                use crate::lua_api::methods::{call_function_state, table_get_static};
+                use lychee_lua_vm::Val;
+                let map = u32::from_stack(s, 1)?;
+                let token = String::from_stack(s, 2)?;
+                let host = sim(s)?;
+                let position = host.unit_map_positions.get(&(map, token)).copied();
+                drop(host);
+                let Some((x, y)) = position else { return Ok(0) };
+                let factory = table_get_static(s, Val::Table(s.global), "CreateVector2D");
+                call_function_state(s, factory, &[Val::Num(x), Val::Num(y)])?.into_stack(s)
+            }),
         ],
     )?;
     Ok(())

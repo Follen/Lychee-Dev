@@ -188,7 +188,9 @@ pub(crate) fn advance(state: &mut LuaState) -> LuaResult<()> {
         } else {
             call_function_state(state, callback, &[handle])
         };
-        if let Err(error) = result {
+        if let Err(error) =
+            crate::lua_api::frame::report_callback(state, "C_Timer callback", result.map(|_| ()))
+        {
             failure.get_or_insert(error);
         }
         let t = timer(state, handle)?;
