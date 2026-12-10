@@ -305,56 +305,71 @@ impl Journal {
     }
 
     fn replace<T: Serialize>(&self, id: &str, stage: &str, data: &T) -> Result<(), PublishError> {
-        let directory = self.directory(id)?;
-        let bytes = serde_json::to_vec(data).map_err(|_| invalid_record())?;
-        if bytes.len() as u64 > MAX_RECORD {
-            return Err(invalid_record());
-        }
-        fs::create_dir_all(&directory).map_err(journal_io)?;
-        let (path, mut file) = stage_file(&directory).map_err(journal_io)?;
-        let result = (|| {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            replace_file(&path, &directory.join(format!("{stage}.json")))?;
-            #[cfg(unix)]
-            for parent in directory.ancestors().take(3) {
-                File::open(parent)?.sync_all()?;
-            }
-            Ok(())
-        })();
-        let _ = fs::remove_file(path);
-        result.map_err(journal_io)
+        self.write_record(id, stage, data, RecordMode::Replace)
+            .map(|_| ())
     }
 
     fn write<T: Serialize>(&self, id: &str, stage: &str, data: &T) -> Result<bool, PublishError> {
+        self.write_record(id, stage, data, RecordMode::Claim)
+    }
+
+    fn write_record<T: Serialize>(
+        &self,
+        id: &str,
+        stage: &str,
+        data: &T,
+        mode: RecordMode,
+    ) -> Result<bool, PublishError> {
         let directory = self.directory(id)?;
         let bytes = serde_json::to_vec(data).map_err(|_| invalid_record())?;
         if bytes.len() as u64 > MAX_RECORD {
             return Err(invalid_record());
         }
         fs::create_dir_all(&directory).map_err(journal_io)?;
-        let (path, mut file) = stage_file(&directory).map_err(journal_io)?;
-        let result = (|| {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            // Atomic install makes the flushed record the winner across concurrent processes.
-            match install(&path, &directory.join(format!("{stage}.json"))) {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    for parent in directory.ancestors().take(3) {
-                        File::open(parent)?.sync_all()?;
-                    }
-                    Ok(true)
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-                Err(error) => Err(error),
-            }
-        })();
-        let _ = fs::remove_file(path);
-        result.map_err(journal_io)
+        persist_bytes(
+            &directory,
+            &directory.join(format!("{stage}.json")),
+            &bytes,
+            mode,
+            3,
+        )
+        .map_err(journal_io)
     }
+}
+
+pub(super) enum RecordMode {
+    Claim,
+    Replace,
+}
+
+pub(super) fn persist_bytes(
+    directory: &Path,
+    destination: &Path,
+    bytes: &[u8],
+    mode: RecordMode,
+    _sync_parents: usize,
+) -> io::Result<bool> {
+    let (path, mut file) = stage_file(directory)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        match mode {
+            RecordMode::Claim => match install(&path, destination) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(error) => return Err(error),
+            },
+            RecordMode::Replace => replace_file(&path, destination)?,
+        }
+        #[cfg(unix)]
+        for parent in directory.ancestors().take(_sync_parents) {
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(true)
+    })();
+    let _ = fs::remove_file(path);
+    result
 }
 
 #[cfg(not(windows))]
@@ -385,7 +400,7 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub(super) fn move_file(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
+fn move_file(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let wide = |path: &Path| {
@@ -404,7 +419,7 @@ pub(super) fn move_file(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
     }
 }
 
-pub(super) fn stage_file(directory: &Path) -> io::Result<(PathBuf, File)> {
+fn stage_file(directory: &Path) -> io::Result<(PathBuf, File)> {
     loop {
         let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
         let path = directory.join(format!(".stage-{}-{sequence}", std::process::id()));

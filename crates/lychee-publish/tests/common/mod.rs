@@ -1,13 +1,35 @@
 use std::collections::BTreeMap;
-use std::io::{Cursor, Write};
+pub mod archives;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::Value;
+use lychee_publish::{Outcome, PlanMode, PublishEngine, PublishPlatform, PublishRequest, Run};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
-use zip::write::SimpleFileOptions;
+
+// Each route returns a 200 JSON envelope or a custom response (status, headers or body).
+macro_rules! mock_routes {
+    (|$req:ident, $base:pat_param| $key:expr; $($arms:tt)+) => {
+        $crate::common::mock_routes!(|$req, $base| let route = $key; $($arms)+)
+    };
+    (|$req:ident, $base:pat_param| let $route:ident = $key:expr;
+        $($pattern:pat $(if $guard:expr)? => $kind:ident $body:tt),+ $(,)?) => {
+        $crate::common::Server::start(move |$req, $base| {
+            let $route = $key;
+            match $route {
+                $($pattern $(if $guard)? => $crate::common::mock_routes!(@reply $kind $body),)+
+                other => panic!("unexpected {} mock route {other:?}", $req.method),
+            }
+        }).await
+    };
+    (@reply send ($response:expr)) => { $response };
+    (@reply send $response:block) => { $response };
+    (@reply $kind:ident ($value:expr)) => { $crate::common::Response::$kind($value) };
+    (@reply $kind:ident $json:tt) => { $crate::common::Response::$kind(serde_json::json!($json)) };
+}
+pub(crate) use mock_routes;
 
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -15,6 +37,26 @@ pub struct Request {
     pub path: String,
     pub body: Vec<u8>,
     pub headers: BTreeMap<String, String>,
+}
+
+impl Request {
+    pub fn route(&self) -> &str {
+        self.path.split('?').next().unwrap()
+    }
+
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+}
+
+pub async fn execute(
+    engine: &PublishEngine<'_, impl PublishPlatform>,
+    request: &PublishRequest,
+) -> Outcome {
+    let Run::Execute(outcome) = engine.run(PlanMode::Execute, request).await.unwrap() else {
+        panic!("execute returned a plan");
+    };
+    outcome
 }
 
 pub struct Response {
@@ -25,6 +67,22 @@ pub struct Response {
 }
 
 impl Response {
+    pub fn ok(body: Value) -> Self {
+        Self::json(200, body)
+    }
+
+    pub fn dd(result: Value) -> Self {
+        Self::ok(json!({"code": 0, "result": result}))
+    }
+
+    pub fn modus(data: Value) -> Self {
+        Self::ok(json!({"code": 200, "data": data}))
+    }
+
+    pub fn blackbox(result: Value) -> Self {
+        Self::ok(json!({"status": "ok", "result": result}))
+    }
+
     pub fn json(status: u16, body: Value) -> Self {
         Self::bytes(status, serde_json::to_vec(&body).unwrap())
             .header("Content-Type", "application/json".into())
@@ -171,12 +229,8 @@ async fn write_response(mut socket: TcpStream, response: Response) {
 }
 
 pub fn archive() -> Vec<u8> {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    writer
-        .start_file("Fixture/Fixture.toc", SimpleFileOptions::default())
-        .unwrap();
-    writer
-        .write_all(b"## Interface: 120105\n## Version: fixture-1\n")
-        .unwrap();
-    writer.finish().unwrap().into_inner()
+    archives::zip(&[(
+        "Fixture/Fixture.toc",
+        b"## Interface: 120105\n## Version: fixture-1\n",
+    )])
 }

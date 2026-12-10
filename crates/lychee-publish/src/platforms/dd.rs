@@ -29,10 +29,9 @@ use crate::journal::SubmissionEvidence;
 use crate::metadata::{Fields, non_blank};
 
 use crate::{
-    Action, Artifact, CatalogReport, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX, Operation,
-    PlatformId, PreflightCheck, PreflightReport, ProblemDetail, PublishError, PublishPlatform,
-    PublishRequest, Readback, ReadbackOutcome, Receipt, Resource, Submission, SweepCandidate,
-    SweepFailure, SweepReport,
+    Action, Artifact, CatalogReport, Deletion, DiagnosticStage, Operation, PlatformId,
+    PreflightReport, ProblemDetail, PublishError, PublishPlatform, PublishRequest, Readback,
+    ReadbackOutcome, Receipt, Resource, Submission, SweepReport,
 };
 
 pub const ORIGIN: &str = "https://uiapi.w.163.com";
@@ -277,6 +276,14 @@ impl<S: DdSigner> Dd<S> {
         })
     }
 
+    async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, PublishError> {
+        self.call(path, query, None).await
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> Result<Value, PublishError> {
+        self.call(path, &[], Some(body)).await
+    }
+
     async fn call(
         &self,
         path: &str,
@@ -377,40 +384,38 @@ impl<S: DdSigner> Dd<S> {
         if resource == Resource::Plugin {
             query.push(("file_name", ""));
         }
-        let value = self.call("/file/upload", &query, None).await?;
-        let grant = &value["result"];
-        let upload = self.storage(&grant["url"])?;
-        let download = self.storage(&grant["d_url"])?;
-        if download.query().is_some()
-            || number(&grant["maxSize"])
-                .is_some_and(|limit| limit > 0 && limit < image.bytes.len() as u64)
-        {
-            return Err(protocol("invalid DD media grant"));
-        }
-        Ok((upload, download))
+        self.file_grant(&query, image.bytes.len(), "invalid DD media grant")
+            .await
     }
 
     async fn plugin_grant(&self, artifact: &Artifact) -> Result<(Url, Url), PublishError> {
-        let value = self
-            .call(
-                "/file/upload",
-                &[
-                    ("file_type", "a19-ui-res"),
-                    ("business_id", "addon"),
-                    ("mime_type", ZIP_MIME),
-                    ("file_name", "addon.zip"),
-                ],
-                None,
-            )
-            .await?;
+        self.file_grant(
+            &[
+                ("file_type", "a19-ui-res"),
+                ("business_id", "addon"),
+                ("mime_type", ZIP_MIME),
+                ("file_name", "addon.zip"),
+            ],
+            artifact.bytes().len(),
+            "invalid DD archive grant",
+        )
+        .await
+    }
+
+    async fn file_grant(
+        &self,
+        query: &[(&str, &str)],
+        size: usize,
+        invalid: &str,
+    ) -> Result<(Url, Url), PublishError> {
+        let value = self.get("/file/upload", query).await?;
         let grant = &value["result"];
         let upload = self.storage(&grant["url"])?;
         let download = self.storage(&grant["d_url"])?;
         if download.query().is_some()
-            || number(&grant["maxSize"])
-                .is_some_and(|limit| limit > 0 && limit < artifact.bytes().len() as u64)
+            || number(&grant["maxSize"]).is_some_and(|limit| limit > 0 && limit < size as u64)
         {
-            return Err(protocol("invalid DD archive grant"));
+            return Err(protocol(invalid));
         }
         Ok((upload, download))
     }
@@ -425,7 +430,7 @@ impl<S: DdSigner> Dd<S> {
     }
 
     async fn backup_rows(&self) -> Result<Vec<Value>, PublishError> {
-        let reply = self.call("/backup/list", &[], None).await?;
+        let reply = self.get("/backup/list", &[]).await?;
         let rows = items(&reply["result"])?;
         let mut ids = HashSet::new();
         for row in rows {
@@ -444,7 +449,7 @@ impl<S: DdSigner> Dd<S> {
         remote_id: &str,
         backups: &[Value],
     ) -> Result<(), PublishError> {
-        let games = self.call("/game_type/list", &[], None).await?;
+        let games = self.get("/game_type/list", &[]).await?;
         let mut game_types = BTreeSet::new();
         let catalog = items(&games["result"])?;
         if total(&games)?.is_some_and(|n| n != catalog.len() as u64) {
@@ -492,17 +497,17 @@ impl<S: DdSigner> Dd<S> {
         }
         let mut all = Vec::new();
         let mut seen = HashSet::new();
-        let mut expected = None;
+        let mut total_seen = http::PageTotal::default();
         for page in 1..=1000 {
             let reply = if resource == Resource::Plugin {
-                self.call("/addon/addon_list",&[],Some(&json!({"game_type":game.parse::<u64>().map_err(|_|input("invalid DD game type"))?, "category":0,"name_or_author_name_or_share_code":"","sort_type":1,"origin":"created","page":page,"size":100}))).await?
+                self.post("/addon/addon_list", &json!({"game_type":game.parse::<u64>().map_err(|_|input("invalid DD game type"))?, "category":0,"name_or_author_name_or_share_code":"","sort_type":1,"origin":"created","page":page,"size":100})).await?
             } else {
                 let path = match resource {
                     Resource::WeakAura => "/wa/list",
                     Resource::Share => "/share/list",
                     _ => return Err(input("unsupported DD author list")),
                 };
-                self.call(
+                self.get(
                     path,
                     &[
                         ("game_type", game),
@@ -512,31 +517,22 @@ impl<S: DdSigner> Dd<S> {
                         ("search_type", "title_or_author_nick_or_share_code"),
                         ("sort_type", "mtime"),
                     ],
-                    None,
                 )
                 .await?
             };
             let rows = items(&reply["result"])?;
-            if let Some(count) = total(&reply)? {
-                if expected.is_some_and(|n| n != count) {
-                    return Err(protocol("DD author list total changed"));
-                }
-                expected = Some(count);
-            }
+            total_seen.observe(total(&reply)?, || protocol("DD author list total changed"))?;
             for row in rows {
                 if !seen.insert(resource_id(row)?) {
                     return Err(protocol("DD author list repeats identities"));
                 }
             }
             all.extend_from_slice(rows);
-            if rows.len() > 100
-                || expected.is_some_and(|n| {
-                    all.len() as u64 > n || rows.is_empty() && (all.len() as u64) < n
-                })
-            {
-                return Err(protocol("inconsistent DD author list"));
+            let invalid = || protocol("inconsistent DD author list");
+            if rows.len() > 100 {
+                return Err(invalid());
             }
-            if expected.map_or(rows.len() < 100, |n| all.len() as u64 == n) {
+            if total_seen.complete(all.len(), rows.len(), rows.len() < 100, invalid)? {
                 return Ok(all);
             }
         }
@@ -560,7 +556,7 @@ impl<S: DdSigner> Dd<S> {
             Resource::Backup => "/backup/detail",
             Resource::Project => return Err(input("unsupported DD resource")),
         };
-        let mut reply = self.call(path, &query, None).await?;
+        let mut reply = self.get(path, &query).await?;
         let mut value = reply["result"].take();
         if value.as_array().is_some_and(|v| v.len() == 1) {
             value = value[0].take();
@@ -578,10 +574,9 @@ impl<S: DdSigner> Dd<S> {
         for page in 1..=20 {
             let page_str = page.to_string();
             let reply = self
-                .call(
+                .get(
                     "/addon/addon_versions",
                     &[("sn", sn), ("game_type", game), ("page", &page_str)],
-                    None,
                 )
                 .await?;
             let rows = items(&reply["result"])?;
@@ -645,25 +640,22 @@ impl<S: DdSigner> Dd<S> {
                 && detail["game_type"].is_null()
                 && detail["game_types"].is_null())
         {
-            return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
-                DiagnosticStage::Readback,
+            return Ok(ReadbackOutcome::mismatch(
                 vec!["game_type".into()],
                 "DD resource game_type does not match target.project",
-            )));
+            ));
         }
         if resource == Resource::Backup {
             if !operation.finalizing {
-                return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                    DiagnosticStage::Readback,
+                return Ok(ReadbackOutcome::not_visible(
                     "DD backup finalization has not been recorded",
-                )));
+                ));
             }
             if !backup_components_match(&detail, operation.backup_components.as_ref()) {
-                return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
-                    DiagnosticStage::Readback,
+                return Ok(ReadbackOutcome::mismatch(
                     vec!["backup_components".into()],
                     "DD backup component digests do not match local archive",
-                )));
+                ));
             }
             let projection_ok = backup_projection(&detail).is_some_and(|projection| {
                 let expected = operation.evidence.as_ref();
@@ -671,11 +663,10 @@ impl<S: DdSigner> Dd<S> {
                     || expected == Some(&http::fingerprint(&projection["groups"]))
             });
             if !projection_ok {
-                return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
-                    DiagnosticStage::Readback,
+                return Ok(ReadbackOutcome::mismatch(
                     vec!["backup_manifest".into()],
                     "DD backup manifest projection does not match uploaded manifest",
-                )));
+                ));
             }
             let listed = self
                 .backup_rows()
@@ -685,51 +676,48 @@ impl<S: DdSigner> Dd<S> {
             return Ok(if listed {
                 ReadbackOutcome::verified(receipt)
             } else {
-                ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                    DiagnosticStage::Readback,
-                    "DD backup is not yet visible in /backup/list",
-                ))
+                ReadbackOutcome::not_visible("DD backup is not yet visible in /backup/list")
             });
         }
         let mut fields = detail
             .as_object()
             .cloned()
             .ok_or_else(|| protocol("invalid DD detail"))?;
+        let author_list = async || -> Result<std::borrow::Cow<'_, [Value]>, PublishError> {
+            match author_rows {
+                Some(rows) => Ok(std::borrow::Cow::Borrowed(rows)),
+                None => self
+                    .author_rows(resource, game)
+                    .await
+                    .map(std::borrow::Cow::Owned),
+            }
+        };
         if resource == Resource::Plugin {
             project_latest(&mut fields);
             if number(&detail["status"]) == Some(3)
                 && !fields.get("detail_url").is_some_and(non_blank)
             {
                 if operation.action == Action::Update {
-                    return Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                        DiagnosticStage::Readback,
+                    return Ok(ReadbackOutcome::awaiting_review(
                         Some("status=3".into()),
                         "DD plugin update is awaiting moderation review (status 3)",
-                    )));
+                    ));
                 }
                 if !operation.finalizing || operation.evidence.is_none() {
-                    return Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                        DiagnosticStage::Readback,
+                    return Ok(ReadbackOutcome::awaiting_review(
                         Some("status=3".into()),
                         "DD plugin submission is awaiting moderation review (status 3)",
-                    )));
+                    ));
                 }
-                let owned;
-                let rows = if let Some(rows) = author_rows {
-                    rows
-                } else {
-                    owned = self.author_rows(resource, game).await?;
-                    &owned
-                };
+                let rows = author_list().await?;
                 if !rows
                     .iter()
                     .any(|v| identifier(&v["sn"]).as_deref() == Some(sn))
                 {
-                    return Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                        DiagnosticStage::Readback,
+                    return Ok(ReadbackOutcome::awaiting_review(
                         Some("status=3".into()),
                         "DD plugin awaiting review is not yet visible in author list",
-                    )));
+                    ));
                 }
                 let versions = self.plugin_versions(sn, game).await?;
                 // Review hides latest_version until approval. A version row proves submission visibility.
@@ -745,32 +733,24 @@ impl<S: DdSigner> Dd<S> {
                 return Ok(if matched {
                     ReadbackOutcome::verified(receipt)
                 } else {
-                    ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                        DiagnosticStage::Readback,
+                    ReadbackOutcome::awaiting_review(
                         Some("status=3".into()),
                         "DD plugin is awaiting moderation review (status 3)",
-                    ))
+                    )
                 });
             }
         }
         if resource == Resource::Share {
-            let owned;
-            let rows = if let Some(rows) = author_rows {
-                rows
-            } else {
-                owned = self.author_rows(resource, game).await?;
-                &owned
-            };
+            let rows = author_list().await?;
             if detail["audit_state"] == "rejected"
                 || rows.iter().any(|row| {
                     resource_id(row).ok().as_deref() == Some(sn) && row["audit_state"] == "rejected"
                 })
             {
-                return Ok(ReadbackOutcome::rejected(ProblemDetail::rejected(
-                    DiagnosticStage::Readback,
+                return Ok(ReadbackOutcome::remote_rejection(
                     Some("audit_state=rejected".into()),
                     "DD share was rejected during moderation review",
-                )));
+                ));
             }
             if detail["audit_state"] == "not_ready"
                 || !rows.iter().any(|row| {
@@ -778,39 +758,33 @@ impl<S: DdSigner> Dd<S> {
                         && row["audit_state"] != "not_ready"
                 })
             {
-                return Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                    DiagnosticStage::Readback,
+                return Ok(ReadbackOutcome::awaiting_review(
                     Some("audit_state=not_ready".into()),
                     "DD share is awaiting moderation review (audit_state not_ready)",
-                )));
+                ));
             }
         }
         let fields = Value::Object(fields);
         if let Err(mismatched) = evidence_diff(operation, &fields) {
             if resource == Resource::Plugin && number(&detail["status"]) == Some(3) {
-                return Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                    DiagnosticStage::Readback,
+                return Ok(ReadbackOutcome::awaiting_review(
                     Some("status=3".into()),
                     format!(
                         "DD plugin update is awaiting moderation review (status 3; pending fields: {})",
                         mismatched.join(", ")
                     ),
-                )));
+                ));
             }
-            return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
-                DiagnosticStage::Readback,
+            return Ok(ReadbackOutcome::mismatch(
                 mismatched,
                 "DD readback metadata does not yet match submitted fields",
-            )));
+            ));
         }
         let Some(digest) = &operation.artifact else {
             return Ok(if operation.evidence.is_some() {
                 ReadbackOutcome::verified(receipt)
             } else {
-                ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                    DiagnosticStage::Readback,
-                    "DD operation has no recorded evidence fingerprint",
-                ))
+                ReadbackOutcome::not_visible("DD operation has no recorded evidence fingerprint")
             });
         };
         match resource {
@@ -830,10 +804,9 @@ impl<S: DdSigner> Dd<S> {
                     .await?
                 };
                 let Some(path) = path else {
-                    return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                        DiagnosticStage::Readback,
+                    return Ok(ReadbackOutcome::not_visible(
                         "DD plugin readback omitted detail_url and version file_path",
-                    )));
+                    ));
                 };
                 let url = self.storage(&json!(path))?;
                 if url.query().is_some() {
@@ -842,61 +815,44 @@ impl<S: DdSigner> Dd<S> {
                 if http::matches_bytes(self.http.client.get(url), digest).await? {
                     Ok(ReadbackOutcome::verified(receipt))
                 } else if number(&detail["status"]) == Some(3) {
-                    Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                        DiagnosticStage::Readback,
+                    Ok(ReadbackOutcome::awaiting_review(
                         Some("status=3".into()),
                         "DD plugin archive update is awaiting moderation review (status 3)",
-                    )))
+                    ))
                 } else {
-                    Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
-                        DiagnosticStage::Readback,
+                    Ok(ReadbackOutcome::mismatch(
                         vec!["artifact".into()],
                         "DD hosted plugin archive bytes do not match uploaded ZIP",
-                    )))
+                    ))
                 }
             }
             Resource::WeakAura => {
                 let text = fields["content"].as_str().unwrap_or("");
                 if !text.is_empty() {
-                    let raw_match =
-                        blake3::hash(text.as_bytes()).to_hex().as_str() == digest.blake3;
-                    let lf_match = !raw_match
-                        && blake3::hash(http::normalize_newlines(text).as_bytes())
-                            .to_hex()
-                            .as_str()
-                            == digest.blake3;
-                    if raw_match || lf_match {
+                    if http::matches_text(text, digest) {
                         Ok(ReadbackOutcome::verified(receipt))
                     } else {
-                        Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
-                            DiagnosticStage::Readback,
+                        Ok(ReadbackOutcome::mismatch(
                             vec!["content".into()],
                             "DD WeakAura content does not match uploaded text",
-                        )))
+                        ))
                     }
                 } else if fields["state"] == "not_ready"
                     && fields["audit_state"] == "init"
                     && operation.finalizing
                     && operation.evidence.is_some()
                 {
-                    let owned;
-                    let rows = if let Some(rows) = author_rows {
-                        rows
-                    } else {
-                        owned = self.author_rows(resource, game).await?;
-                        &owned
-                    };
+                    let rows = author_list().await?;
                     if rows
                         .iter()
                         .any(|row| resource_id(row).ok().as_deref() == Some(sn))
                     {
                         Ok(ReadbackOutcome::verified(receipt))
                     } else {
-                        Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                            DiagnosticStage::Readback,
+                        Ok(ReadbackOutcome::awaiting_review(
                             Some("audit_state=init".into()),
                             "DD WeakAura is awaiting moderation review",
-                        )))
+                        ))
                     }
                 } else if fields["state"] == "not_ready"
                     || matches!(
@@ -904,25 +860,22 @@ impl<S: DdSigner> Dd<S> {
                         Some("init" | "pending" | "auditing" | "not_ready")
                     )
                 {
-                    Ok(ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                        DiagnosticStage::Readback,
+                    Ok(ReadbackOutcome::awaiting_review(
                         fields["audit_state"]
                             .as_str()
                             .map(|s| format!("audit_state={s}")),
                         "DD WeakAura is awaiting moderation review",
-                    )))
+                    ))
                 } else {
-                    Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
-                        DiagnosticStage::Readback,
+                    Ok(ReadbackOutcome::mismatch(
                         vec!["content".into()],
                         "DD WeakAura readback omitted content",
-                    )))
+                    ))
                 }
             }
-            _ => Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                DiagnosticStage::Readback,
+            _ => Ok(ReadbackOutcome::not_visible(
                 "unsupported DD readback resource",
-            ))),
+            )),
         }
     }
 
@@ -965,10 +918,9 @@ impl<S: DdSigner> Dd<S> {
             match outcome.readback {
                 Readback::Verified(receipt) => {
                     if found.is_some() {
-                        return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                            DiagnosticStage::Readback,
+                        return Ok(ReadbackOutcome::not_visible(
                             "multiple DD author records matched the submitted operation",
-                        )));
+                        ));
                     }
                     found = Some(receipt);
                 }
@@ -1009,9 +961,7 @@ impl<S: DdSigner> Dd<S> {
         if let Some(obj) = pre_create.as_object_mut() {
             obj.remove("name");
         }
-        let reply = self
-            .call("/backup/pre_create", &[], Some(&pre_create))
-            .await?;
+        let reply = self.post("/backup/pre_create", &pre_create).await?;
         let grant = &reply["result"];
         let receipt = Receipt {
             remote_id: publication_id(grant)
@@ -1028,18 +978,13 @@ impl<S: DdSigner> Dd<S> {
             }
         }
         submission.mark_finalizing()?;
-        self.call(
-            "/backup/finish_create",
-            &[],
-            Some(&json!({"sn": receipt.remote_id})),
-        )
-        .await?;
+        self.post("/backup/finish_create", &json!({"sn": receipt.remote_id}))
+            .await?;
         if let Some(name) = backup.manifest["name"].as_str().filter(|s| !s.is_empty())
             && self
-                .call(
+                .post(
                     "/backup/modify_name",
-                    &[],
-                    Some(&json!({"sn": receipt.remote_id, "name": name})),
+                    &json!({"sn": receipt.remote_id, "name": name}),
                 )
                 .await
                 .is_err()
@@ -1057,13 +1002,7 @@ impl<S: DdSigner> Dd<S> {
 }
 
 impl<S: DdSigner> PublishPlatform for Dd<S> {
-    fn id(&self) -> PlatformId {
-        PlatformId::Dd
-    }
-
-    fn binding(&self) -> &str {
-        &self.binding
-    }
+    platform_identity_and_readback!(Dd);
 
     fn validate(
         &self,
@@ -1500,20 +1439,19 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
             );
         }
         let planned_evidence = submission.operation().evidence.as_deref();
-        let resolved_evidence = if share_rebuilt
-            || (!resolved_media_keys.is_empty() && planned_evidence.is_some())
-        {
-            Some(resolve_submission_evidence(
-                resource,
-                request.action,
-                planned_evidence,
-                &fields,
-                &resolved_media_keys,
-                share_rebuilt,
-            )?)
-        } else {
-            None
-        };
+        let resolved_evidence =
+            if share_rebuilt || (!resolved_media_keys.is_empty() && planned_evidence.is_some()) {
+                Some(resolve_submission_evidence(
+                    resource,
+                    request.action,
+                    planned_evidence,
+                    &fields,
+                    &resolved_media_keys,
+                    share_rebuilt,
+                )?)
+            } else {
+                None
+            };
         let baseline = if sn.is_none() {
             let ids = self
                 .author_rows(resource, game)
@@ -1549,7 +1487,7 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         submission.mark_finalizing()?;
         let verb = if sn.is_some() { "modify" } else { "create" };
         let path = format!("/{}/{verb}", resource_path(resource)?);
-        let result = self.call(&path, &[], Some(&Value::Object(fields))).await?;
+        let result = self.post(&path, &Value::Object(fields)).await?;
         let returned = publication_id(&result["result"]);
         if sn
             .zip(returned.as_deref())
@@ -1578,16 +1516,6 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         ))
     }
 
-    async fn readback(
-        &self,
-        operation: &Operation,
-        receipt: Option<&Receipt>,
-    ) -> Result<Readback, PublishError> {
-        self.readback_with_diagnostic(operation, receipt)
-            .await
-            .map(|outcome| outcome.readback)
-    }
-
     async fn readback_with_diagnostic(
         &self,
         operation: &Operation,
@@ -1603,10 +1531,9 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         {
             return self.correlate_with_diagnostic(operation, ids).await;
         }
-        Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-            DiagnosticStage::Readback,
+        Ok(ReadbackOutcome::not_visible(
             "DD operation has no saved receipt or finalized baseline",
-        )))
+        ))
     }
 
     async fn preflight_online(
@@ -1614,17 +1541,17 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         request: &PublishRequest,
         _artifact: Option<&Artifact>,
     ) -> Result<PreflightReport, PublishError> {
-        let mut checks = Vec::new();
-        let mut ok = true;
-        let games = self.call("/game_type/list", &[], None).await?;
+        let mut report = PreflightReport::new(self);
+
+        let games = self.get("/game_type/list", &[]).await?;
         let catalog = items(&games["result"])?;
         let game_id = request.target.project.parse::<u64>().ok();
         let game_found =
             game_id.is_some_and(|id| catalog.iter().any(|row| game_type(row) == Some(id)));
-        checks.push(PreflightCheck {
-            name: "dd_game_catalog".into(),
-            ok: game_found,
-            detail: if game_found {
+        report.check(
+            "dd_game_catalog",
+            game_found,
+            if game_found {
                 format!(
                     "DD game_type {} is present in live catalog",
                     request.target.project
@@ -1635,8 +1562,7 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                     request.target.project
                 )
             },
-        });
-        ok &= game_found;
+        );
 
         let mut current = None;
         if let Some(sn) = request.target.id.as_deref() {
@@ -1648,10 +1574,10 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                 || (request.target.resource == Resource::Share
                     && detail["game_type"].is_null()
                     && detail["game_types"].is_null());
-            checks.push(PreflightCheck {
-                name: "dd_target_ownership".into(),
-                ok: owner_ok && game_ok,
-                detail: if owner_ok && game_ok {
+            report.check(
+                "dd_target_ownership",
+                owner_ok && game_ok,
+                if owner_ok && game_ok {
                     format!(
                         "DD target {sn} is readable and owned for game {}",
                         request.target.project
@@ -1661,8 +1587,8 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                 } else {
                     format!("DD target {sn} belongs to another game_type")
                 },
-            });
-            ok &= owner_ok && game_ok;
+            );
+
             current = Some(detail);
         }
         if request.target.resource == Resource::Share {
@@ -1676,7 +1602,7 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                 .get("backup_sn")
                 .and_then(Value::as_str)
                 .ok_or_else(|| input("missing DD backup_sn"))?;
-            let (backup_check, form) = match self
+            let form = match self
                 .detail(Resource::Backup, &request.target.project, sn)
                 .await
             {
@@ -1690,62 +1616,49 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
                             .iter()
                             .any(|row| identifier(&row["sn"]).as_deref() == Some(sn)),
                     };
-                    let check = PreflightCheck {
-                        name: "dd_share_backup".into(),
-                        ok: game_ok && owned,
-                        detail: format!(
-                            "DD backup {sn}: owned={owned}, matches target game={game_ok}"
-                        ),
-                    };
-                    let form = share::build_share_form(
+                    report.check(
+                        "dd_share_backup",
+                        game_ok && owned,
+                        format!("DD backup {sn}: owned={owned}, matches target game={game_ok}"),
+                    );
+                    share::build_share_form(
                         current,
                         &backup,
                         patch,
                         game_id.ok_or_else(|| input("invalid DD game type"))?,
                         &mut fields,
-                    );
-                    (check, form)
+                    )
                 }
-                Err(error @ (PublishError::Rejected(_) | PublishError::Protocol(_))) => (
-                    PreflightCheck {
-                        name: "dd_share_backup".into(),
-                        ok: false,
-                        detail: error.to_string(),
-                    },
-                    Err(input("DD share form requires a readable backup detail")),
-                ),
+                Err(error @ (PublishError::Rejected(_) | PublishError::Protocol(_))) => {
+                    report.check("dd_share_backup", false, error.to_string());
+                    Err(input("DD share form requires a readable backup detail"))
+                }
                 Err(error) => return Err(error),
             };
-            ok &= backup_check.ok && form.is_ok();
-            checks.push(backup_check);
-            checks.push(PreflightCheck {
-                name: "dd_share_form".into(),
-                ok: form.is_ok(),
-                detail: form.map_or_else(
+
+            report.check(
+                "dd_share_form",
+                form.is_ok(),
+                form.map_or_else(
                     |e| e.to_string(),
                     |()| "DD share form validated against backup detail".into(),
                 ),
-            });
+            );
         } else if current.is_none() {
             let rows = self
                 .author_rows(request.target.resource, &request.target.project)
                 .await?;
-            checks.push(PreflightCheck {
-                name: "dd_author_list".into(),
-                ok: true,
-                detail: format!(
+            report.check(
+                "dd_author_list",
+                true,
+                format!(
                     "DD {} author list readable ({} item(s))",
                     request.target.resource,
                     rows.len()
                 ),
-            });
+            );
         }
-        Ok(PreflightReport {
-            platform: PlatformId::Dd,
-            ok,
-            binding: self.binding.clone(),
-            checks,
-        })
+        Ok(report)
     }
 
     async fn catalog(
@@ -1753,10 +1666,10 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         resource: Option<Resource>,
         project: Option<&str>,
     ) -> Result<CatalogReport, PublishError> {
-        let game_types = self.call("/game_type/list", &[], None).await?;
+        let game_types = self.get("/game_type/list", &[]).await?;
         let game_versions = if let Some(game) = project {
             let versions = self
-                .call("/game_versions/list", &[("game_type", game)], None)
+                .get("/game_versions/list", &[("game_type", game)])
                 .await?;
             http::scrub_json(&json!({
                 "game_types": game_types["result"],
@@ -1769,12 +1682,12 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         };
         let categories = match resource {
             Some(Resource::WeakAura) => {
-                let cats = self.call("/wa/categories", &[], None).await?;
+                let cats = self.get("/wa/categories", &[]).await?;
                 http::scrub_json(&cats["result"])
             }
             Some(Resource::Backup | Resource::Share) => Value::Null,
             _ => {
-                let cats = self.call("/addon/category", &[], None).await?;
+                let cats = self.get("/addon/category", &[]).await?;
                 http::scrub_json(&cats["result"])
             }
         };
@@ -1813,141 +1726,66 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
         prefix: &str,
         dry_run: bool,
     ) -> Result<SweepReport, PublishError> {
-        if !prefix.starts_with(E2E_SWEEP_PREFIX) {
-            return Err(PublishError::Selection(format!(
-                "DD sweeper requires prefix starting with '{E2E_SWEEP_PREFIX}'"
-            )));
+        let mut report = SweepReport::new(self.id(), "DD", prefix, dry_run)?;
+        let games = self.get("/game_type/list", &[]).await?;
+        let mut games: BTreeSet<_> = items(&games["result"])?
+            .iter()
+            .filter_map(game_type)
+            .map(|id| id.to_string())
+            .collect();
+        if games.is_empty() {
+            games.insert("10001".into());
         }
-        let mut matched = Vec::new();
-        let mut deleted = Vec::new();
-        let mut failed = Vec::new();
-
-        let games = self.call("/game_type/list", &[], None).await?;
-        let mut game_types = BTreeSet::new();
-        for row in items(&games["result"])? {
-            if let Some(id) = game_type(row) {
-                game_types.insert(id.to_string());
-            }
-        }
-        if game_types.is_empty() {
-            game_types.insert("10001".into());
-        }
-        // Delete Shares before Backups so backup reference checks pass.
-        for game in &game_types {
-            for (resource, label_keys) in [
+        for game in games {
+            for (resource, keys) in [
                 (Resource::Share, ["title", "name"]),
                 (Resource::WeakAura, ["name", "title"]),
                 (Resource::Plugin, ["name", "title"]),
             ] {
-                let rows = match self.author_rows(resource, game).await {
-                    Ok(rows) => rows,
-                    Err(_) => continue,
-                };
-                for row in rows {
-                    let label = label_keys
-                        .iter()
-                        .find_map(|key| row[*key].as_str())
-                        .unwrap_or("");
-                    if !label.starts_with(prefix) {
-                        continue;
-                    }
-                    if let Ok(remote_id) = resource_id(&row) {
-                        matched.push(SweepCandidate {
-                            resource,
-                            project: game.clone(),
-                            remote_id,
-                            label: label.to_owned(),
-                        });
+                if let Ok(rows) = self.author_rows(resource, &game).await {
+                    for row in rows {
+                        let label = keys.iter().find_map(|key| row[*key].as_str());
+                        report.consider(resource, &game, resource_id(&row).ok(), label);
                     }
                 }
             }
         }
         for row in self.backup_rows().await? {
-            let label = row["name"].as_str().unwrap_or("");
-            if !label.starts_with(prefix) {
-                continue;
-            }
-            if let Some(remote_id) = identifier(&row["sn"]) {
-                let project = game_type(&row)
-                    .map(|g| g.to_string())
-                    .unwrap_or_else(|| "10001".into());
-                matched.push(SweepCandidate {
-                    resource: Resource::Backup,
-                    project,
-                    remote_id,
-                    label: label.to_owned(),
-                });
-            }
+            let game = game_type(&row).unwrap_or(10001).to_string();
+            report.consider(
+                Resource::Backup,
+                &game,
+                identifier(&row["sn"]),
+                row["name"].as_str(),
+            );
         }
-        if !dry_run {
-            for candidate in &matched {
-                if !candidate.label.starts_with(prefix) {
-                    continue;
-                }
-                let path = match resource_path(candidate.resource) {
-                    Ok(path) => format!("/{path}/delete"),
-                    Err(error) => {
-                        failed.push(SweepFailure {
-                            candidate: candidate.clone(),
-                            reason: error.to_string(),
-                        });
-                        continue;
-                    }
-                };
-                match self
-                    .call(&path, &[], Some(&json!({"sn": candidate.remote_id})))
-                    .await
-                {
-                    Ok(_) => {
-                        let gone = match candidate.resource {
-                            Resource::Backup => {
-                                let in_list = self
-                                    .backup_rows()
-                                    .await
-                                    .map(|rows| {
-                                        rows.iter().any(|r| {
-                                            identifier(&r["sn"]).as_deref()
-                                                == Some(candidate.remote_id.as_str())
-                                        })
-                                    })
-                                    .unwrap_or(true);
-                                !in_list
-                            }
-                            other => self
-                                .author_rows(other, &candidate.project)
-                                .await
-                                .map(|rows| {
-                                    !rows.iter().any(|r| {
-                                        resource_id(r).ok().as_deref()
-                                            == Some(candidate.remote_id.as_str())
-                                    })
-                                })
-                                .unwrap_or(false),
-                        };
-                        if gone {
-                            deleted.push(candidate.clone());
-                        } else {
-                            failed.push(SweepFailure {
-                                candidate: candidate.clone(),
-                                reason: "resource remained visible after delete call".into(),
-                            });
-                        }
-                    }
-                    Err(error) => failed.push(SweepFailure {
-                        candidate: candidate.clone(),
-                        reason: error.to_string(),
+        Ok(report
+            .finish(|candidate| async move {
+                let path = format!("/{}/delete", resource_path(candidate.resource)?);
+                self.post(&path, &json!({"sn": candidate.remote_id}))
+                    .await?;
+                let absent = match candidate.resource {
+                    Resource::Backup => self.backup_rows().await.is_ok_and(|rows| {
+                        !rows.iter().any(|row| {
+                            identifier(&row["sn"]).as_ref() == Some(&candidate.remote_id)
+                        })
                     }),
+                    resource => self
+                        .author_rows(resource, &candidate.project)
+                        .await
+                        .is_ok_and(|rows| {
+                            !rows.iter().any(|row| {
+                                resource_id(row).ok().as_ref() == Some(&candidate.remote_id)
+                            })
+                        }),
+                };
+                if absent {
+                    Ok(())
+                } else {
+                    Err(protocol("resource remained visible after delete call"))
                 }
-            }
-        }
-        Ok(SweepReport {
-            platform: PlatformId::Dd,
-            prefix: prefix.to_owned(),
-            dry_run,
-            matched,
-            deleted,
-            failed,
-        })
+            })
+            .await)
     }
 
     async fn check_delete(
@@ -1999,12 +1837,8 @@ impl<S: DdSigner> PublishPlatform for Dd<S> {
             "/{}/delete",
             resource_path(deletion.operation().target.resource)?
         );
-        self.call(
-            &path,
-            &[],
-            Some(&json!({"sn":deletion.receipt().remote_id})),
-        )
-        .await?;
+        self.post(&path, &json!({"sn":deletion.receipt().remote_id}))
+            .await?;
         Ok(())
     }
 
@@ -2475,41 +2309,35 @@ fn evidence_diff(op: &Operation, fields: &Value) -> Result<(), Vec<String>> {
     Err(tracked)
 }
 
-fn normalize_share_group(value: &Value) -> Option<Value> {
-    if value.is_null() {
-        return Some(json!({"items": [], "inner_version": {}}));
+/// DD returns absent and null component lists for empty groups.
+fn component_rows<'a>(group: &'a Value, key: &str) -> Option<&'a [Value]> {
+    match group.get(key) {
+        None | Some(Value::Null) => Some(&[]),
+        Some(value) => value.as_array().map(Vec::as_slice),
     }
-    let map = value.as_object()?;
-    let items = match map.get("items") {
-        None | Some(Value::Null) => Value::Array(Vec::new()),
-        Some(Value::Array(items)) => Value::Array(items.clone()),
-        _ => return None,
-    };
-    let inner_version = match map.get("inner_version") {
-        None | Some(Value::Null) => Value::Object(Map::new()),
-        Some(Value::Object(inner)) => Value::Object(inner.clone()),
-        _ => return None,
+}
+
+fn normalize_share_group(value: &Value) -> Option<Value> {
+    if !value.is_null() && !value.is_object() {
+        return None;
+    }
+    let items = component_rows(value, "items")?;
+    let inner_version = match value.get("inner_version") {
+        None | Some(Value::Null) => Map::new(),
+        Some(value) => value.as_object()?.clone(),
     };
     Some(json!({"items": items, "inner_version": inner_version}))
 }
 
 fn normalize_share_wtf(value: &Value) -> Option<Value> {
-    if value.is_null() {
-        return Some(json!({"accounts": []}));
+    if !value.is_null() && !value.is_object() {
+        return None;
     }
-    let map = value.as_object()?;
-    let accounts = match map.get("accounts") {
-        None | Some(Value::Null) => Value::Array(Vec::new()),
-        Some(Value::Array(accounts)) => Value::Array(accounts.clone()),
-        _ => return None,
-    };
-    Some(json!({"accounts": accounts}))
+    Some(json!({"accounts": component_rows(value, "accounts")?}))
 }
 
 fn publication_id(v: &Value) -> Option<String> {
-    identifier(&v["sn"])
-        .or_else(|| identifier(&v["share_sn"]))
-        .or_else(|| identifier(v))
+    http::id_field(v, &["sn", "share_sn"]).or_else(|| identifier(v))
 }
 
 fn resource_id(value: &Value) -> Result<String, PublishError> {
@@ -2539,14 +2367,11 @@ fn total(reply: &Value) -> Result<Option<u64>, PublishError> {
 }
 
 fn items(value: &Value) -> Result<&Vec<Value>, PublishError> {
-    value
-        .as_array()
-        .or_else(|| {
-            ["data_list", "list", "rows", "items", "wa_list", "shares"]
-                .into_iter()
-                .find_map(|key| value[key].as_array())
-        })
-        .ok_or_else(|| protocol("DD response omitted a recognized list"))
+    http::list_or_field(
+        value,
+        &["data_list", "list", "rows", "items", "wa_list", "shares"],
+    )
+    .ok_or_else(|| protocol("DD response omitted a recognized list"))
 }
 
 fn metadata_projection(value: &Value) -> Option<Value> {
@@ -3135,7 +2960,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
 
-    use crate::fixture::{Response, Server, archive};
+    use crate::common::{Response, Server, archive, execute, mock_routes};
 
     struct TestSigner;
 
@@ -3190,39 +3015,41 @@ mod tests {
         }
     }
 
-    fn result(v: Value) -> Response {
-        Response::json(200, json!({"code":0,"result":v}))
-    }
-
     #[tokio::test]
     async fn dd_envelope_distinguishes_ack_rejection_signature_and_uncertain_writes() {
-        let server=Server::start(|req,_|match req.path.as_str() {
-            "/legacy"=>Response::json(200,json!({"code":200})),
-            "/ok"=>Response::json(200,json!({"code":0,"msg":"ok"})),
-            "/moderation"=>Response::json(200,json!({"code":4,"msg":"Content needs review","result":{"user_ip":"192.0.2.9","user_account":"private_user"}})),
-            "/private"=>Response::json(200,json!({"code":4,"msg":"error from private_user","user_account":"private_user"})),
-            "/signature"=>Response::json(200,json!({"code":409,"msg":"bad signature"})),
-            "/invalid"=>Response::json(200,json!({"code":-9,"msg":"Invalid field"})),
-            "/unprocessable"=>Response::bytes(422,b"<html>private validation details</html>".to_vec()).header("Content-Type","text/html".into()),
-            "/html"=>Response::bytes(502,b"<html>internal details</html>".to_vec()).header("Content-Type","text/html; charset=utf-8".into()),
-            "/empty"=>Response::bytes(200,vec![]),
-            "/reflected-media"=>Response::bytes(503,vec![]).header("Content-Type","application/opaque-header-value".into()),
-            "/rotated"=>Response::json(200,json!({"code":4,"msg":"error for new-session-value"})).header("Set-Cookie","sid=new-session-value; Path=/".into()),
-            _=>panic!("unexpected request"),
-        }).await;
+        let server = mock_routes! { |req, _| req.path.as_str();
+            "/legacy" => ok {"code":200},
+            "/ok" => ok {"code":0,"msg":"ok"},
+            "/moderation" => ok {"code":4,"msg":"Content needs review","result":{"user_ip":"192.0.2.9","user_account":"private_user"}},
+            "/private" => ok {"code":4,"msg":"error from private_user","user_account":"private_user"},
+            "/signature" => ok {"code":409,"msg":"bad signature"},
+            "/invalid" => ok {"code":-9,"msg":"Invalid field"},
+            "/unprocessable" => send {
+                Response::bytes(422, b"<html>private validation details</html>".to_vec())
+                    .header("Content-Type", "text/html".into())
+            },
+            "/html" => send {
+                Response::bytes(502, b"<html>internal details</html>".to_vec())
+                    .header("Content-Type", "text/html; charset=utf-8".into())
+            },
+            "/empty" => send (Response::bytes(200, vec![])),
+            "/reflected-media" => send (Response::bytes(503, vec![]).header("Content-Type", "application/opaque-header-value".into())),
+            "/rotated" => send {
+                Response::ok(json!({"code":4,"msg":"error for new-session-value"}))
+                    .header("Set-Cookie", "sid=new-session-value; Path=/".into())
+            },
+        };
         let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
         assert!(matches!(
-            dd.call("/legacy", &[], None).await,
+            dd.get("/legacy", &[]).await,
             Err(PublishError::Rejected(_))
         ));
-        assert!(dd.call("/ok", &[], Some(&json!({}))).await.is_ok());
+        assert!(dd.post("/ok", &json!({})).await.is_ok());
+        assert!(matches!(dd.post("/unprocessable", &json!({})).await,
+            Err(PublishError::Rejected(ref s)) if s.contains("422") && s.contains("HTML") && !s.contains("private")));
+        let error = dd.get("/reflected-media", &[]).await.unwrap_err();
         assert!(
-            matches!(dd.call("/unprocessable", &[], Some(&json!({}))).await,
-            Err(PublishError::Rejected(ref s)) if s.contains("422") && s.contains("HTML") && !s.contains("private"))
-        );
-        let error = dd.call("/reflected-media", &[], None).await.unwrap_err();
-        assert!(
-            !dd.call("/rotated", &[], None)
+            !dd.get("/rotated", &[])
                 .await
                 .unwrap_err()
                 .to_string()
@@ -3232,23 +3059,31 @@ mod tests {
             matches!(error, PublishError::Pending(ref s) if !s.contains("opaque-header-value"))
         );
         assert!(
-            matches!(dd.call("/moderation",&[],None).await,Err(PublishError::Rejected(ref s)) if s=="DD code 4: Content needs review")
+            matches!(dd.get("/moderation", &[]).await,Err(PublishError::Rejected(ref s)) if s=="DD code 4: Content needs review")
         );
         assert!(
-            matches!(dd.call("/private",&[],None).await,Err(PublishError::Rejected(ref s)) if !s.contains("private_user"))
+            matches!(dd.get("/private", &[]).await,Err(PublishError::Rejected(ref s)) if !s.contains("private_user"))
         );
         assert!(
-            matches!(dd.call("/invalid",&[],None).await,Err(PublishError::Rejected(ref s)) if s.contains("-9") && s.contains("Invalid field"))
+            matches!(dd.get("/invalid", &[]).await,Err(PublishError::Rejected(ref s)) if s.contains("-9") && s.contains("Invalid field"))
         );
         assert!(
-            matches!(dd.call("/signature",&[],Some(&json!({}))).await,Err(PublishError::Capability(ref s)) if s=="DD rejected request signature")
+            matches!(dd.post("/signature", &json!({})).await,Err(PublishError::Capability(ref s)) if s=="DD rejected request signature")
         );
-        assert!(
-            matches!(dd.call("/html",&[],Some(&json!({}))).await,Err(PublishError::Pending(ref s)) if s.contains("502") && s.contains("text/html") && !s.contains("internal details"))
-        );
-        assert!(
-            matches!(dd.call("/empty",&[],Some(&json!({}))).await,Err(PublishError::Pending(ref s)) if s.contains("200") && s.contains("empty"))
-        );
+        for (route, required, forbidden) in [
+            ("/html", ["502", "text/html"], Some("internal details")),
+            ("/empty", ["200", "empty"], None),
+        ] {
+            let Err(PublishError::Pending(message)) = dd.post(route, &json!({})).await else {
+                panic!("{route} should leave the write pending");
+            };
+            for part in required {
+                assert!(message.contains(part), "{route}: {message}");
+            }
+            if let Some(private) = forbidden {
+                assert!(!message.contains(private), "{route}: {message}");
+            }
+        }
         assert!(
             server
                 .calls()
@@ -3263,7 +3098,7 @@ mod tests {
     async fn incomplete_game_catalog_blocks_backup_reference_check() {
         let server = Server::start(|req, _| {
             assert_eq!(req.path, "/game_type/list");
-            result(json!({"list":[{"game_type":1}],"total":2}))
+            Response::dd(json!({"list":[{"game_type":1}],"total":2}))
         })
         .await;
         let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
@@ -3278,27 +3113,25 @@ mod tests {
     async fn upload_recovers_a_committed_string_after_transient_business_error() {
         for gateway in [503, 429] {
             let saved = Mutex::new(None::<Value>);
-            let server = Server::start(move |r, _| match r.path.split('?').next().unwrap() {
-                "/wa/list" => {
+            let server = mock_routes! { |r, _| r.route();
+                "/wa/list" => send {
                     let mut ids = vec![json!({"sn":"old"})];
                     if saved.lock().unwrap().is_some() {
                         ids.push(json!({"sn":"new"}));
                     }
-                    result(json!({"wa_list":ids}))
-                }
-                "/wa/create" => {
-                    let mut b: Value = serde_json::from_slice(&r.body).unwrap();
+                    Response::dd(json!({"wa_list":ids}))
+                },
+                "/wa/create" => send {
+                    let mut b: Value = r.json();
                     b["sn"] = json!("new");
                     *saved.lock().unwrap() = Some(b);
                     Response::json(gateway, json!({"code":4,"msg":"gateway"}))
-                }
-                "/wa/detail" => {
+                },
+                "/wa/detail" => send {
                     assert!(r.path.contains("sn=new"));
-                    result(saved.lock().unwrap().clone().unwrap())
-                }
-                path => panic!("unexpected path {path}"),
-            })
-            .await;
+                    Response::dd(saved.lock().unwrap().clone().unwrap())
+                },
+            };
             let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
             let tmp = tempdir().unwrap();
             let engine = PublishEngine::new(&dd, &tmp.path().join("journal"), &[]).unwrap();
@@ -3311,9 +3144,7 @@ mod tests {
                 json!({"name":"Fixture","version":"1"}),
             );
             req.artifact = Some(file);
-            let Run::Execute(out) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
-                panic!("expected execution")
-            };
+            let out = execute(&engine, &req).await;
             assert_eq!(out.operation.state, State::Unknown);
             assert_eq!(out.operation.baseline, Some(vec!["old".into()]));
             let recovered = engine.status(&req.op_id).await.unwrap();
@@ -3330,16 +3161,16 @@ mod tests {
         let visible = listed.clone();
         let uploaded = archive();
         let server=Server::start(move |req,base|{
-            let path=req.path.split('?').next().unwrap();
+            let path=req.route();
             match path {
                 "/addon/addon_list"=>{
-                    let body:Value=serde_json::from_slice(&req.body).unwrap();
+                    let body:Value=req.json();
                     assert_eq!(body["origin"],"created");
                     assert_eq!(body["game_type"],10001);
                     let rows=if created.load(Ordering::SeqCst) && visible.load(Ordering::SeqCst) {json!([{"sn":"previous"},{"sn":"new"}])} else {json!([{"sn":"previous"}])};
-                    result(rows)
+                    Response::dd(rows)
                 }
-                "/file/upload"=>result(json!({"url":format!("{base}/upload?signed=test"),"d_url":format!("{base}/download")})),
+                "/file/upload"=>Response::dd(json!({"url":format!("{base}/upload?signed=test"),"d_url":format!("{base}/download")})),
                 "/upload"=>{
                     assert_eq!(req.method,"PUT");
                     assert_eq!(req.headers["x-amz-acl"],"public-read");
@@ -3349,19 +3180,19 @@ mod tests {
                     Response::bytes(200,vec![])
                 }
                 "/addon/create"=>{
-                    let body:Value=serde_json::from_slice(&req.body).unwrap();
+                    let body:Value=req.json();
                     assert_eq!(body["release_type"],1);
                     assert_eq!(body["detail_url"],format!("{base}/download"));
                     assert!(!created.swap(true,Ordering::SeqCst));
-                    Response::json(200,json!({"code":0,"msg":"ok"}))
+                    Response::ok(json!({"code":0,"msg":"ok"}))
                 }
                 "/addon/detail_v2"=>{
                     assert!(req.path.contains("sn=new") && req.path.contains("game_type=10001"));
-                    result(json!({"sn":"new","name":"Fixture","status":3,"game_types":[200,10001],"latest_version":{"file_path":null,"release_type":null,"version":null}}))
+                    Response::dd(json!({"sn":"new","name":"Fixture","status":3,"game_types":[200,10001],"latest_version":{"file_path":null,"release_type":null,"version":null}}))
                 }
                 "/addon/addon_versions"=>{
                     assert!(req.path.contains("sn=new") && req.path.contains("game_type=10001") && req.path.contains("page=1"));
-                    result(json!([{"sn":"version-1","version":"1.0","release_type":1}]))
+                    Response::dd(json!([{"sn":"version-1","version":"1.0","release_type":1}]))
                 }
                 _=>panic!("unexpected path {path}"),
             }
@@ -3379,9 +3210,7 @@ mod tests {
         std::fs::write(&zip, archive()).unwrap();
         req.artifact = Some(zip);
         let engine = PublishEngine::new(&dd, &journal, &[]).unwrap();
-        let Run::Execute(before) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
-            panic!("expected execute")
-        };
+        let before = execute(&engine, &req).await;
         assert_eq!(before.exit_code(), 6);
         assert_eq!(before.operation.baseline, Some(vec!["previous".into()]));
         assert!(before.receipt.is_none());
@@ -3434,22 +3263,20 @@ mod tests {
             "brief_desc":"B","display_imgs":["url"],"material":{"items":[{"name":"Old"}],"inner_version":{"Old":1}}}),
         ));
         let state = detail.clone();
-        let server = Server::start(move |req, _| match req.path.split('?').next().unwrap() {
-            "/game_type/list" => result(json!({"list":[{"game_type":10001}]})),
-            "/share/detail" => result(state.lock().unwrap().clone()),
-            "/share/list" => result(json!({"shares":[{"sn":"share","audit_state":"ready"}]})),
-            "/backup/list" => result(json!({"list":[{"sn":"new"},{"sn":"wrong"}]})),
-            "/backup/detail" if req.path.contains("wrong") => {
-                result(json!({"sn":"wrong","game_type":7}))
-            }
-            "/backup/detail" if req.path.contains("missing") => result(Value::Null),
-            "/backup/detail" => {
+        let server = mock_routes! { |req, _| req.route();
+            "/game_type/list" => dd {"list":[{"game_type":10001}]},
+            "/share/detail" => dd (state.lock().unwrap().clone()),
+            "/share/list" => dd {"shares":[{"sn":"share","audit_state":"ready"}]},
+            "/backup/list" => dd {"list":[{"sn":"new"},{"sn":"wrong"}]},
+            "/backup/detail" if req.path.contains("wrong") => dd {"sn":"wrong","game_type":7},
+            "/backup/detail" if req.path.contains("missing") => dd (Value::Null),
+            "/backup/detail" => send {
                 assert!(req.path.contains("sn=new"));
-                result(json!({"sn":"new","game_type":10001,
-                    "material":{"items":[{"name":"Icons"},{"name":"Buttons"}]}}))
-            }
-            "/share/modify" => {
-                let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+                Response::dd(json!({"sn":"new","game_type":10001,
+                                "material":{"items":[{"name":"Icons"},{"name":"Buttons"}]}}))
+            },
+            "/share/modify" => send {
+                let mut body: Value = req.json();
                 assert_eq!(
                     body["material"],
                     json!({
@@ -3463,11 +3290,9 @@ mod tests {
                 // DD acknowledged the title and backup change but kept the old component.
                 body["material"] = json!({"items":[{"name":"Old"}],"inner_version":{"Old":1}});
                 *state.lock().unwrap() = body;
-                result(json!({"sn":"share"}))
-            }
-            other => panic!("unexpected DD path {other}"),
-        })
-        .await;
+                Response::dd(json!({"sn":"share"}))
+            },
+        };
         let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
         let tmp = tempdir().unwrap();
         let journal = tmp.path().join("journal");
@@ -3501,9 +3326,7 @@ mod tests {
         let planned: Value = serde_json::from_str(&dd.evidence(&req, None).unwrap()).unwrap();
         assert_eq!(planned["fields"], json!(["backup_sn", "title"]));
         assert_eq!(planned["selections"]["material_names"], json!(["Icons"]));
-        let Run::Execute(out) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
-            panic!()
-        };
+        let out = execute(&engine, &req).await;
         assert_ne!(out.operation.state, State::Verified);
         {
             let mut d = detail.lock().unwrap();
@@ -3531,25 +3354,37 @@ mod tests {
             json!({"sn":"share","game_type":10001,"backup_sn":"backup","title":"Before","brief_desc":"brief","desc":"desc","display_imgs":["https://test.invalid/image"],"need_buy":0,"wtf":{"accounts":[{"name":"A","servers":[]}]},"known_wa":{"items":[{"uid":"kept"}],"inner_version":{}}}),
         );
         let deleted = AtomicBool::new(false);
-        let server=Server::start(move |req,_|match req.path.split('?').next().unwrap() {
-            "/backup/detail"=>result(json!({"sn":"backup","game_type":10001})),
-            "/share/detail"=>result(state.lock().unwrap().clone()),
-            "/share/modify"=>{
-                let mut body:Value=serde_json::from_slice(&req.body).unwrap();
-                assert_eq!(body["share_sn"],"share"); assert!(body.get("sn").is_none());
-                assert_eq!(body["need_buy"],1);
-                for group in SHARE_GROUPS {assert!(body[group]["items"].is_array() && body[group]["inner_version"].is_object());}
-                assert_eq!(body["known_wa"]["items"][0]["uid"],"kept");
-                body["sn"]=json!("share"); body["game_type"]=json!(10001); *state.lock().unwrap()=body;
-                Response::json(200,json!({"code":0}))
-            }
-            "/share/list"=>{
-                let rows=if deleted.load(Ordering::SeqCst) {json!([])} else {json!([{"sn":"share","audit_state":if pending.load(Ordering::SeqCst) {"not_ready"} else {"ready"}}])};
-                result(json!({"shares":rows}))
-            }
-            "/share/delete"=>{assert_eq!(serde_json::from_slice::<Value>(&req.body).unwrap(),json!({"sn":"share"}));deleted.store(true,Ordering::SeqCst);Response::json(200,json!({"code":0}))}
-            _=>panic!("unexpected share call"),
-        }).await;
+        let server = mock_routes! { |req, _| req.route();
+            "/backup/detail" => dd {"sn":"backup","game_type":10001},
+            "/share/detail" => dd (state.lock().unwrap().clone()),
+            "/share/modify" => send {
+                let mut body: Value = req.json();
+                assert_eq!(body["share_sn"], "share");
+                assert!(body.get("sn").is_none());
+                assert_eq!(body["need_buy"], 1);
+                for group in SHARE_GROUPS {
+                    assert!(body[group]["items"].is_array() && body[group]["inner_version"].is_object());
+                }
+                assert_eq!(body["known_wa"]["items"][0]["uid"], "kept");
+                body["sn"] = json!("share");
+                body["game_type"] = json!(10001);
+                *state.lock().unwrap() = body;
+                Response::ok(json!({"code":0}))
+            },
+            "/share/list" => send {
+                let rows = if deleted.load(Ordering::SeqCst) {
+                    json!([])
+                } else {
+                    json!([{"sn":"share","audit_state":if pending.load(Ordering::SeqCst) {"not_ready"} else {"ready"}}])
+                };
+                Response::dd(json!({"shares":rows}))
+            },
+            "/share/delete" => send {
+                assert_eq!(req.json(), json!({"sn":"share"}));
+                deleted.store(true, Ordering::SeqCst);
+                Response::ok(json!({"code":0}))
+            },
+        };
         let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
         let tmp = tempdir().unwrap();
         let engine = PublishEngine::new(&dd, &tmp.path().join("journal"), &[]).unwrap();
@@ -3559,9 +3394,7 @@ mod tests {
             Some("share"),
             json!({"title":"After","need_buy":true}),
         );
-        let Run::Execute(before) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
-            panic!("expected execute")
-        };
+        let before = execute(&engine, &req).await;
         assert_eq!(before.exit_code(), 6);
         reviewing.store(false, Ordering::SeqCst);
         assert_eq!(
@@ -3578,40 +3411,37 @@ mod tests {
     #[tokio::test]
     async fn dd_qr_round_trip_and_account_bound_renewal() {
         let polls = AtomicUsize::new(0);
-        let server = Server::start(move |req, base| match req.path.split('?').next().unwrap() {
-            "/qrcode/getqrcodeid" => {
+        let server = mock_routes! { |req, base| req.route();
+            "/qrcode/getqrcodeid" => send {
                 assert!(req.path.contains("product=cc_team"));
                 Response::bytes(200, br#"qr({"l":{"i":"uuid123"}});"#.to_vec())
-            }
-            "/qrcode/qrcodeauth" => {
+            },
+            "/qrcode/qrcodeauth" => send {
                 assert!(req.path.contains("uuid=uuid123") && req.path.contains("newQrCode=1"));
-                Response::json(
-                    200,
-                    match polls.fetch_add(1, Ordering::SeqCst) {
-                        0 => json!({"retCode":"408"}),
-                        1 => json!({"retCode":409}),
-                        _ => json!({"retCode":200,"crossSetCookieUrl":format!("{base}/cross")}),
-                    },
+                Response::ok(match polls.fetch_add(1, Ordering::SeqCst) {
+                    0 => json!({"retCode":"408"}),
+                    1 => json!({"retCode":409}),
+                    _ => json!({"retCode":200,"crossSetCookieUrl":format!("{base}/cross")}),
+                })
+            },
+            "/cross" => send (Response::bytes(302, vec![]).header("Location", "/complete".into())),
+            "/complete" => send {
+                Response::bytes(200, vec![]).header(
+                    "Set-Cookie",
+                    "NTES_YD_SESS=fixture-cookie; Path=/; HttpOnly".into(),
                 )
-            }
-            "/cross" => Response::bytes(302, vec![]).header("Location", "/complete".into()),
-            "/complete" => Response::bytes(200, vec![]).header(
-                "Set-Cookie",
-                "NTES_YD_SESS=fixture-cookie; Path=/; HttpOnly".into(),
-            ),
-            "/server/ts" => {
+            },
+            "/server/ts" => send {
                 assert!(!req.headers.contains_key("cookie"));
-                result(json!({"ts":12000,"duration":300}))
-            }
-            "/login/dflogin" => {
+                Response::dd(json!({"ts":12000,"duration":300}))
+            },
+            "/login/dflogin" => send {
                 assert_eq!(req.headers["cookie"], "NTES_YD_SESS=fixture-cookie");
                 assert_eq!(req.headers["x-w163-token"], "");
                 assert_eq!(req.headers["x-timestamp"], "12000");
-                result(json!({"uid":123,"token":"fixture-token"}))
-            }
-            _ => panic!("unexpected auth endpoint"),
-        })
-        .await;
+                Response::dd(json!({"uid":123,"token":"fixture-token"}))
+            },
+        };
         let auth = DdAuthClient::with_endpoints(&server.url, &server.url).unwrap();
         let qr = auth.start_qr().await.unwrap();
         assert!(qr.qr_url.starts_with(QR_ORIGIN) && qr.qr_url.ends_with("uuid=uuid123"));
@@ -3697,14 +3527,14 @@ mod tests {
                 "latest_version":{"sn":57,"file_path":"","version":"4.1","release_type":2,"game_versions":["12.1"]}}),
         );
         let deleted = AtomicBool::new(false);
-        let server = Server::start(move |req, _| match req.path.split('?').next().unwrap() {
-            "/addon/detail_v2" => result(saved.lock().unwrap().clone()),
-            "/addon/addon_versions" => result(json!([
+        let server = mock_routes! { |req, _| req.route();
+            "/addon/detail_v2" => dd (saved.lock().unwrap().clone()),
+            "/addon/addon_versions" => dd [
                 {"sn":56, "version":"4.1", "file_path":"https://uires.w.163.com/old.zip"},
                 {"sn":"57", "version":"4.1", "file_path":"https://uires.w.163.com/addon.zip"}
-            ])),
-            "/addon/modify" => {
-                let v: Value = serde_json::from_slice(&req.body).unwrap();
+            ],
+            "/addon/modify" => send {
+                let v: Value = req.json();
                 assert_eq!(v["extension"], json!({"value":7}));
                 assert_eq!(v["detail_url"], "https://uires.w.163.com/addon.zip");
                 assert_eq!(v["version"], "4.1");
@@ -3722,24 +3552,19 @@ mod tests {
                 existing["update_desc"] = json!("one\r\ntwo");
                 existing["html_desc"] = json!("one\ntwo");
                 existing["latest_version"]["release_type"] = v["release_type"].clone();
-                Response::json(200, json!({"code":0}))
-            }
-            "/addon/addon_list" => result(if deleted.load(Ordering::SeqCst) {
+                Response::ok(json!({"code":0}))
+            },
+            "/addon/addon_list" => dd (if deleted.load(Ordering::SeqCst) {
                 json!([])
             } else {
                 json!([{"sn":"addon"}])
             }),
-            "/addon/delete" => {
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&req.body).unwrap(),
-                    json!({"sn":"addon"})
-                );
+            "/addon/delete" => send {
+                assert_eq!(req.json(), json!({"sn":"addon"}));
                 deleted.store(true, Ordering::SeqCst);
-                Response::json(200, json!({"code":0}))
-            }
-            _ => panic!("unexpected metadata-only request"),
-        })
-        .await;
+                Response::ok(json!({"code":0}))
+            },
+        };
         let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
         let tmp = tempdir().unwrap();
         let engine = PublishEngine::new(&dd, &tmp.path().join("journal"), &[]).unwrap();
@@ -3749,9 +3574,7 @@ mod tests {
             Some("addon"),
             json!({"name":"After","release_type":"alpha", "update_desc":"one\ntwo", "html_desc":"one\r\ntwo"}),
         );
-        let Run::Execute(outcome) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
-            panic!("expected execute")
-        };
+        let outcome = execute(&engine, &req).await;
         assert_eq!(outcome.operation.state, State::Verified);
         assert_eq!(server.count("GET", "/file/upload"), 0);
         let mut legacy = outcome.operation;
@@ -3772,30 +3595,35 @@ mod tests {
     #[tokio::test]
     async fn dd_string_create_edit_and_delete_use_version_and_content_evidence() {
         let stored = Mutex::new(None::<Value>);
-        let server=Server::start(move |req,_|match req.path.split('?').next().unwrap() {
-            "/wa/list"=>result(json!({"wa_list":if stored.lock().unwrap().is_some() {json!([{"sn":"string"}])} else {json!([])}})),
-            "/wa/detail"=>result(stored.lock().unwrap().clone().unwrap()),
-            "/wa/create"|"/wa/modify"=>{
-                let mut body:Value=serde_json::from_slice(&req.body).unwrap();
-                if req.path=="/wa/create" {
-                    assert_eq!(body["version"],"0");
-                    assert_eq!(body["category_ids"],json!(["ui_original"]));
-                    assert_eq!(body["file_install_path"],"Interface/Addons");
-                    assert_eq!(body["parse_wa_id"],""); assert_eq!(body["parse_wa_uid"],"");
-                    assert_eq!(body["content"],"EditMode:example");
+        let server = mock_routes! { |req, _| req.route();
+            "/wa/list" => dd {"wa_list":if stored.lock().unwrap().is_some() {json!([{"sn":"string"}])} else {json!([])}},
+            "/wa/detail" => dd (stored.lock().unwrap().clone().unwrap()),
+            "/wa/create"|"/wa/modify" => send {
+                let mut body: Value = req.json();
+                if req.path == "/wa/create" {
+                    assert_eq!(body["version"], "0");
+                    assert_eq!(body["category_ids"], json!(["ui_original"]));
+                    assert_eq!(body["file_install_path"], "Interface/Addons");
+                    assert_eq!(body["parse_wa_id"], "");
+                    assert_eq!(body["parse_wa_uid"], "");
+                    assert_eq!(body["content"], "EditMode:example");
                 } else {
-                    assert_eq!(body["version"],"10000000000000000000000000000");
-                    assert_eq!(body["sn"],"string");
-                    assert_eq!(body["parse_wa_id"],"FixtureWA"); assert_eq!(body["parse_wa_uid"],"wa-uid");
-                    assert_eq!(body["content"],"!WA:2!Fixture");
+                    assert_eq!(body["version"], "10000000000000000000000000000");
+                    assert_eq!(body["sn"], "string");
+                    assert_eq!(body["parse_wa_id"], "FixtureWA");
+                    assert_eq!(body["parse_wa_uid"], "wa-uid");
+                    assert_eq!(body["content"], "!WA:2!Fixture");
                 }
-                body["sn"]=json!("string");
-                *stored.lock().unwrap()=Some(body);
-                Response::json(200,json!({"code":0}))
-            }
-            "/wa/delete"=>{assert_eq!(serde_json::from_slice::<Value>(&req.body).unwrap(),json!({"sn":"string"}));*stored.lock().unwrap()=None; Response::json(200,json!({"code":0}))}
-            _=>panic!("unexpected DD string request"),
-        }).await;
+                body["sn"] = json!("string");
+                *stored.lock().unwrap() = Some(body);
+                Response::ok(json!({"code":0}))
+            },
+            "/wa/delete" => send {
+                assert_eq!(req.json(), json!({"sn":"string"}));
+                *stored.lock().unwrap() = None;
+                Response::ok(json!({"code":0}))
+            },
+        };
         let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
         let tmp = tempdir().unwrap();
         let engine = PublishEngine::new(&dd, &tmp.path().join("journal"), &[]).unwrap();
@@ -3808,9 +3636,7 @@ mod tests {
         let file = tmp.path().join("string.txt");
         std::fs::write(&file, "EditMode:example").unwrap();
         create.artifact = Some(file.clone());
-        let Run::Execute(out) = engine.run(PlanMode::Execute, &create).await.unwrap() else {
-            panic!("expected execute")
-        };
+        let out = execute(&engine, &create).await;
         assert_eq!(out.operation.state, State::Verified);
         let mut update = request(
             Resource::WeakAura,
@@ -3828,9 +3654,7 @@ mod tests {
         update.metadata = json!({"version":"10000000000000000000000000000","parse_wa_id":"FixtureWA","parse_wa_uid":"wa-uid"});
         std::fs::write(&file, "!WA:2!Fixture").unwrap();
         update.artifact = Some(file);
-        let Run::Execute(out) = engine.run(PlanMode::Execute, &update).await.unwrap() else {
-            panic!("expected execute")
-        };
+        let out = execute(&engine, &update).await;
         assert_eq!(out.operation.state, State::Verified);
         assert_eq!(
             engine.delete(&update.op_id).await.unwrap().operation.state,
@@ -3841,20 +3665,18 @@ mod tests {
     #[tokio::test]
     async fn dd_share_create_correlates_without_an_ack_id() {
         let saved = Mutex::new(None::<Value>);
-        let server = Server::start(move |req, _| match req.path.split('?').next().unwrap() {
-            "/share/list" => {
+        let server = mock_routes! { |req, _| req.route();
+            "/share/list" => send {
                 let rows = if saved.lock().unwrap().is_some() {
                     json!([{"sn":"share"}])
                 } else {
                     json!([])
                 };
-                result(json!({"shares":rows}))
-            }
-            "/backup/detail" => result(
-                json!({"sn":"backup","game_type":10001,"material":{"items":[{"name":"Icons"}]}}),
-            ),
-            "/share/create" => {
-                let mut body: Value = serde_json::from_slice(&req.body).unwrap();
+                Response::dd(json!({"shares":rows}))
+            },
+            "/backup/detail" => dd {"sn":"backup","game_type":10001,"material":{"items":[{"name":"Icons"}]}},
+            "/share/create" => send {
+                let mut body: Value = req.json();
                 assert!(
                     body.get("game_type").is_none()
                         && body.get("sn").is_none()
@@ -3866,12 +3688,10 @@ mod tests {
                 assert_eq!(body["retail_ui_config"]["enable_dd_setup_wizard"], true);
                 body["sn"] = json!("share");
                 *saved.lock().unwrap() = Some(body);
-                Response::json(200, json!({"code":0}))
-            }
-            "/share/detail" => result(saved.lock().unwrap().clone().unwrap()),
-            _ => panic!("unexpected DD share request"),
-        })
-        .await;
+                Response::ok(json!({"code":0}))
+            },
+            "/share/detail" => dd (saved.lock().unwrap().clone().unwrap()),
+        };
         let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
         let tmp = tempdir().unwrap();
         let engine = PublishEngine::new(&dd, &tmp.path().join("journal"), &[]).unwrap();
@@ -3881,9 +3701,7 @@ mod tests {
             None,
             json!({"title":"Fixture","brief_desc":"brief","desc":"body","display_imgs":["https://test.invalid/preview"],"backup_sn":"backup","retail_ui_config":{"enable_dd_setup_wizard":true}}),
         );
-        let Run::Execute(out) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
-            panic!("expected execute")
-        };
+        let out = execute(&engine, &req).await;
         assert_eq!(out.operation.state, State::Verified);
         assert_eq!(out.receipt.unwrap().remote_id, "share");
         assert_eq!(server.count("POST", "/share/create"), 1);
@@ -3916,57 +3734,46 @@ mod tests {
             let deleted = AtomicBool::new(false);
             let content_matches = Arc::new(AtomicBool::new(!reject));
             let remote_matches = content_matches.clone();
-            let server =
-                Server::start(move |req, base| match req.path.split('?').next().unwrap() {
-                    "/backup/pre_create" => {
-                        let body: Value = serde_json::from_slice(&req.body).unwrap();
-                        assert!(
-                            body.get("name").is_none(),
-                            "/backup/pre_create rejects a top-level name field"
-                        );
-                        result(json!({"sn":"backup","known_addon":{
-                            "u_url":format!("{base}/backup-file")},"material":{"u_url":""}}))
+            let server = mock_routes! { |req, base| req.route();
+                "/backup/pre_create" => send {
+                    let body: Value = req.json();
+                    assert!(
+                        body.get("name").is_none(),
+                        "/backup/pre_create rejects a top-level name field"
+                    );
+                    Response::dd(json!({"sn":"backup","known_addon":{
+                                            "u_url":format!("{base}/backup-file")},"material":{"u_url":""}}))
+                },
+                "/backup-file" => send {
+                    assert_eq!(req.headers["content-type"], ZIP_MIME);
+                    assert_eq!(req.headers["x-amz-acl"], "public-read");
+                    assert_eq!(req.body, component);
+                    assert!(!req.headers.contains_key("cookie") && !req.headers.contains_key("x-w163-token"));
+                    Response::bytes(200, vec![])
+                },
+                "/backup/finish_create" => ok {"code":0},
+                "/backup/modify_name" => ok {"code":if reject { 4 } else { 0 }},
+                "/game_type/list" => dd [{"game_type":10001}],
+                "/share/list" => dd [],
+                "/backup/delete" => send {
+                    deleted.store(true, Ordering::SeqCst);
+                    Response::dd(Value::Null)
+                },
+                "/backup/detail" => send {
+                    let mut detail = manifest.clone();
+                    detail["sn"] = json!("backup");
+                    if reject || detail["name"] == "" {
+                        detail["name"] = json!("server label");
                     }
-                    "/backup-file" => {
-                        assert_eq!(req.headers["content-type"], ZIP_MIME);
-                        assert_eq!(req.headers["x-amz-acl"], "public-read");
-                        assert_eq!(req.body, component);
-                        assert!(
-                            !req.headers.contains_key("cookie")
-                                && !req.headers.contains_key("x-w163-token")
-                        );
-                        Response::bytes(200, vec![])
+                    if !remote_matches.load(Ordering::SeqCst) {
+                        detail["material"]["items"] = json!(["other"]);
                     }
-                    "/backup/finish_create" => Response::json(200, json!({"code":0})),
-                    "/backup/modify_name" => {
-                        Response::json(200, json!({"code":if reject { 4 } else { 0 }}))
-                    }
-                    "/game_type/list" => result(json!([{"game_type":10001}])),
-                    "/share/list" => result(json!([])),
-                    "/backup/delete" => {
-                        deleted.store(true, Ordering::SeqCst);
-                        result(Value::Null)
-                    }
-                    "/backup/detail" => {
-                        let mut detail = manifest.clone();
-                        detail["sn"] = json!("backup");
-                        if reject || detail["name"] == "" {
-                            detail["name"] = json!("server label");
-                        }
-                        if !remote_matches.load(Ordering::SeqCst) {
-                            detail["material"]["items"] = json!(["other"]);
-                        }
-                        result(detail)
-                    }
-                    "/backup/list"
-                        if deleted.load(Ordering::SeqCst) && !remote_matches.load(Ordering::SeqCst) =>
-                    {
-                        result(json!([]))
-                    }
-                    "/backup/list" => result(json!([{"sn":"backup"}])),
-                    route => panic!("unexpected backup call {route}"),
-                })
-                .await;
+                    Response::dd(detail)
+                },
+                "/backup/list"
+                    if deleted.load(Ordering::SeqCst) && !remote_matches.load(Ordering::SeqCst) => dd [],
+                "/backup/list" => dd [{"sn":"backup"}],
+            };
             let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
             let engine = PublishEngine::new(&dd, &tmp.path().join("journal"), &[]).unwrap();
             let mut req = request(Resource::Backup, Action::Upload, None, json!({}));
@@ -3978,9 +3785,7 @@ mod tests {
                 assert!(server.calls().is_empty());
                 continue;
             }
-            let Run::Execute(out) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
-                panic!("expected execute")
-            };
+            let out = execute(&engine, &req).await;
             assert_eq!(out.receipt.unwrap().remote_id, "backup");
             assert_eq!(
                 server.count("POST", "/backup/modify_name"),
@@ -4077,22 +3882,22 @@ mod tests {
 
     #[tokio::test]
     async fn live_dd_private_plugin_uses_addon_versions_and_init_wa_verifies() {
-        let bytes = crate::fixture::archive();
+        let bytes = crate::common::archive();
         let archive_bytes = bytes.clone();
-        let server = Server::start(move |req, base| match req.path.split('?').next().unwrap() {
-            "/addon/detail_v2" => result(json!({
+        let server = mock_routes! { |req, base| req.route();
+            "/addon/detail_v2" => dd {
                 "sn": "p1",
                 "name": "Demo",
                 "game_type": 10001,
                 "addon_type": 0,
                 "status": 1,
                 "latest_version": {"version": "0.0.1", "file_path": ""}
-            })),
-            "/addon/addon_versions" => result(json!([
+            },
+            "/addon/addon_versions" => dd [
                 {"version": "0.0.1", "file_path": format!("{base}/files/addon.zip")}
-            ])),
-            "/files/addon.zip" => Response::bytes(200, archive_bytes.clone()),
-            "/wa/detail" => result(json!({
+            ],
+            "/files/addon.zip" => send (Response::bytes(200, archive_bytes.clone())),
+            "/wa/detail" => dd {
                 "sn": "w1",
                 "name": "LiveWA",
                 "version": "1",
@@ -4101,11 +3906,9 @@ mod tests {
                 "content": "",
                 "state": "not_ready",
                 "audit_state": "init"
-            })),
-            "/wa/list" => result(json!([{"sn": "w1", "name": "LiveWA"}])),
-            route => panic!("unexpected route {route}"),
-        })
-        .await;
+            },
+            "/wa/list" => dd [{"sn": "w1", "name": "LiveWA"}],
+        };
         let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let zip = dir.path().join("demo.zip");
@@ -4156,27 +3959,27 @@ mod tests {
 
     #[tokio::test]
     async fn dd_plugin_create_defaults_second_category_ids_and_omitted_vip_levels_verifies() {
-        let bytes = crate::fixture::archive();
+        let bytes = crate::common::archive();
         let archive_bytes = bytes.clone();
         let seen_second_cats = Arc::new(Mutex::new(Vec::<Value>::new()));
         let cats_ref = seen_second_cats.clone();
-        let server = Server::start(move |req, base| match req.path.split('?').next().unwrap() {
-            "/file/upload" => result(json!({
+        let server = mock_routes! { |req, base| req.route();
+            "/file/upload" => dd {
                 "url": format!("{base}/upload.zip"),
                 "d_url": format!("{base}/files/addon.zip")
-            })),
-            "/upload.zip" => Response::bytes(200, vec![]),
-            "/files/addon.zip" => Response::bytes(200, archive_bytes.clone()),
-            "/addon/addon_list" => result(json!([])),
-            "/addon/create" => {
-                let body: Value = serde_json::from_slice(&req.body).unwrap();
+            },
+            "/upload.zip" => send (Response::bytes(200, vec![])),
+            "/files/addon.zip" => send (Response::bytes(200, archive_bytes.clone())),
+            "/addon/addon_list" => dd [],
+            "/addon/create" => send {
+                let body: Value = req.json();
                 cats_ref
                     .lock()
                     .unwrap()
                     .push(body["second_category_ids"].clone());
-                result(json!({"sn": "p-cat"}))
-            }
-            "/addon/detail_v2" => result(json!({
+                Response::dd(json!({"sn": "p-cat"}))
+            },
+            "/addon/detail_v2" => dd {
                 "sn": "p-cat",
                 "name": "Demo",
                 "game_type": 10001,
@@ -4188,10 +3991,8 @@ mod tests {
                     "release_type": 1,
                     "file_path": format!("{base}/files/addon.zip")
                 }
-            })),
-            route => panic!("unexpected route {route}"),
-        })
-        .await;
+            },
+        };
         let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let zip = dir.path().join("demo.zip");
@@ -4205,9 +4006,7 @@ mod tests {
             json!({"name": "Demo", "version": "0.0.1", "release_type": "release"}),
         );
         create_req.artifact = Some(zip);
-        let Run::Execute(out) = engine.run(PlanMode::Execute, &create_req).await.unwrap() else {
-            panic!("expected execute")
-        };
+        let out = execute(&engine, &create_req).await;
         assert_eq!(out.operation.state, State::Verified);
         assert_eq!(*seen_second_cats.lock().unwrap(), vec![json!([])]);
 
@@ -4234,32 +4033,27 @@ mod tests {
 
     #[tokio::test]
     async fn dd_qr_supports_ntes_sess_and_skips_deleted_yd_cookie() {
-        let server = Server::start(move |req, base| match req.path.split('?').next().unwrap() {
-            "/qrcode/getqrcodeid" => {
-                Response::bytes(200, br#"qr({"l":{"i":"uuid-ntes"}});"#.to_vec())
-            }
-            "/qrcode/qrcodeauth" => Response::json(
-                200,
-                json!({"retCode": 200, "crossSetCookieUrl": format!("{base}/cross")}),
-            ),
-            "/cross" => Response::bytes(200, vec![])
-                .header(
-                    "Set-Cookie",
-                    "NTES_YD_SESS=deleted; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/".into(),
-                )
-                .header(
-                    "Set-Cookie",
-                    "NTES_SESS=\"fixture-ntes-cookie\"; Path=/; HttpOnly".into(),
-                )
-                .header("Set-Cookie", "NTES_YD_SESS=stale; Max-Age=0; Path=/".into()),
-            "/server/ts" => result(json!({"ts": 12000, "duration": 300})),
-            "/login/dflogin" => {
+        let server = mock_routes! { |req, base| req.route();
+            "/qrcode/getqrcodeid" => send (Response::bytes(200, br#"qr({"l":{"i":"uuid-ntes"}});"#.to_vec())),
+            "/qrcode/qrcodeauth" => ok {"retCode": 200, "crossSetCookieUrl": format!("{base}/cross")},
+            "/cross" => send {
+                Response::bytes(200, vec![])
+                    .header(
+                        "Set-Cookie",
+                        "NTES_YD_SESS=deleted; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/".into(),
+                    )
+                    .header(
+                        "Set-Cookie",
+                        "NTES_SESS=\"fixture-ntes-cookie\"; Path=/; HttpOnly".into(),
+                    )
+                    .header("Set-Cookie", "NTES_YD_SESS=stale; Max-Age=0; Path=/".into())
+            },
+            "/server/ts" => dd {"ts": 12000, "duration": 300},
+            "/login/dflogin" => send {
                 assert_eq!(req.headers["cookie"], "NTES_SESS=fixture-ntes-cookie");
-                result(json!({"uid": 456, "token": "ntes-token"}))
-            }
-            route => panic!("unexpected route {route}"),
-        })
-        .await;
+                Response::dd(json!({"uid": 456, "token": "ntes-token"}))
+            },
+        };
         let auth = DdAuthClient::with_endpoints(&server.url, &server.url).unwrap();
         let qr = auth.start_qr().await.unwrap();
         let (state, cookie) = auth.poll_qr(&qr).await.unwrap();
@@ -4326,23 +4120,16 @@ mod tests {
 
     #[tokio::test]
     async fn dd_qr_falls_back_to_auth_cookie_and_reports_observed_names_without_values() {
-        let auth_only_server =
-            Server::start(move |req, base| match req.path.split('?').next().unwrap() {
-                "/qrcode/getqrcodeid" => {
-                    Response::bytes(200, br#"qr({"l":{"i":"uuid-auth"}});"#.to_vec())
-                }
-                "/qrcode/qrcodeauth" => Response::json(
-                    200,
-                    json!({"retCode": 200, "crossSetCookieUrl": format!("{base}/cross")}),
-                )
-                .header(
+        let auth_only_server = mock_routes! { |req, base| req.route();
+            "/qrcode/getqrcodeid" => send (Response::bytes(200, br#"qr({"l":{"i":"uuid-auth"}});"#.to_vec())),
+            "/qrcode/qrcodeauth" => send {
+                Response::ok(json!({"retCode": 200, "crossSetCookieUrl": format!("{base}/cross")})).header(
                     "Set-Cookie",
                     "NTES_SESS=auth-header-cookie; Path=/; HttpOnly".into(),
-                ),
-                "/cross" => Response::bytes(200, vec![]),
-                route => panic!("unexpected route {route}"),
-            })
-            .await;
+                )
+            },
+            "/cross" => send (Response::bytes(200, vec![])),
+        };
         let auth =
             DdAuthClient::with_endpoints(&auth_only_server.url, &auth_only_server.url).unwrap();
         let qr = auth.start_qr().await.unwrap();
@@ -4352,21 +4139,15 @@ mod tests {
         assert_eq!(cookie.name, DdSessionCookieName::NtesSess);
         assert_eq!(cookie.value, "auth-header-cookie");
 
-        let missing_server =
-            Server::start(move |req, base| match req.path.split('?').next().unwrap() {
-                "/qrcode/getqrcodeid" => {
-                    Response::bytes(200, br#"qr({"l":{"i":"uuid-miss"}});"#.to_vec())
-                }
-                "/qrcode/qrcodeauth" => Response::json(
-                    200,
-                    json!({"retCode": 200, "crossSetCookieUrl": format!("{base}/cross")}),
-                ),
-                "/cross" => Response::bytes(200, vec![])
+        let missing_server = mock_routes! { |req, base| req.route();
+            "/qrcode/getqrcodeid" => send (Response::bytes(200, br#"qr({"l":{"i":"uuid-miss"}});"#.to_vec())),
+            "/qrcode/qrcodeauth" => ok {"retCode": 200, "crossSetCookieUrl": format!("{base}/cross")},
+            "/cross" => send {
+                Response::bytes(200, vec![])
                     .header("Set-Cookie", "P_INFO=secret-pinfo-val; Path=/".into())
-                    .header("Set-Cookie", "S_INFO=secret-sinfo-val; Path=/".into()),
-                route => panic!("unexpected route {route}"),
-            })
-            .await;
+                    .header("Set-Cookie", "S_INFO=secret-sinfo-val; Path=/".into())
+            },
+        };
         let auth = DdAuthClient::with_endpoints(&missing_server.url, &missing_server.url).unwrap();
         let qr = auth.start_qr().await.unwrap();
         let err = auth.poll_qr(&qr).await.unwrap_err().to_string();
@@ -4403,7 +4184,7 @@ mod tests {
 
     #[tokio::test]
     async fn dd_plugin_uploads_local_logo_and_detail_images_and_catalog_works() {
-        let bytes = crate::fixture::archive();
+        let bytes = crate::common::archive();
         let archive_bytes = bytes.clone();
         let dir = tempdir().unwrap();
         let zip = dir.path().join("addon.zip");
@@ -4418,38 +4199,38 @@ mod tests {
         let media_puts = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
         let puts_ref = Arc::clone(&media_puts);
         let grant_seq = AtomicUsize::new(0);
-        let server = Server::start(move |req, base| match req.path.split('?').next().unwrap() {
-            "/file/upload" => {
+        let server = mock_routes! { |req, base| req.route();
+            "/file/upload" => send {
                 if req.path.contains("file_type=a19-ui-media") {
                     assert!(req.path.contains("business_id=img"));
                     let n = grant_seq.fetch_add(1, Ordering::SeqCst);
-                    result(json!({
+                    Response::dd(json!({
                         "url": format!("{base}/put-media/{n}"),
                         "d_url": format!("{base}/media/{n}.img")
                     }))
                 } else {
-                    result(json!({
+                    Response::dd(json!({
                         "url": format!("{base}/put-addon"),
                         "d_url": format!("{base}/files/addon.zip")
                     }))
                 }
-            }
-            "/put-addon" => Response::bytes(200, vec![]),
-            p if p.starts_with("/put-media/") => {
+            },
+            "/put-addon" => send (Response::bytes(200, vec![])),
+            p if p.starts_with("/put-media/") => send {
                 puts_ref.lock().unwrap().push((
                     req.headers.get("content-type").cloned().unwrap_or_default(),
                     req.body.clone(),
                 ));
                 Response::bytes(200, vec![])
-            }
-            "/files/addon.zip" => Response::bytes(200, archive_bytes.clone()),
-            "/addon/addon_list" => result(json!([])),
-            "/addon/create" => {
-                let body: Value = serde_json::from_slice(&req.body).unwrap();
+            },
+            "/files/addon.zip" => send (Response::bytes(200, archive_bytes.clone())),
+            "/addon/addon_list" => dd [],
+            "/addon/create" => send {
+                let body: Value = req.json();
                 *created_ref.lock().unwrap() = Some(body);
-                result(json!({"sn": "p-media"}))
-            }
-            "/addon/detail_v2" => result(json!({
+                Response::dd(json!({"sn": "p-media"}))
+            },
+            "/addon/detail_v2" => dd {
                 "sn": "p-media",
                 "name": "MediaAddon",
                 "game_type": 7,
@@ -4461,13 +4242,11 @@ mod tests {
                     "release_type": 1,
                     "file_path": format!("{base}/files/addon.zip")
                 }
-            })),
-            "/game_type/list" => result(json!([{"game_type": 7, "name": "无限服"}])),
-            "/game_versions/list" => result(json!(["1.60.1"])),
-            "/addon/category" => result(json!([{"id": 1014, "name": "副本"}])),
-            route => panic!("unexpected DD route: {route}"),
-        })
-        .await;
+            },
+            "/game_type/list" => dd [{"game_type": 7, "name": "无限服"}],
+            "/game_versions/list" => dd ["1.60.1"],
+            "/addon/category" => dd [{"id": 1014, "name": "副本"}],
+        };
 
         let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
         let engine = PublishEngine::new(&dd, &dir.path().join("journal"), &[]).unwrap();
@@ -4503,9 +4282,7 @@ mod tests {
         );
         req.target.project = "7".into();
         req.artifact = Some(zip);
-        let Run::Execute(out) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
-            panic!("expected execute");
-        };
+        let out = execute(&engine, &req).await;
         assert_eq!(out.operation.state, State::Verified);
         let body = created.lock().unwrap().clone().unwrap();
         assert!(body.get("logo_file").is_none());
@@ -4578,92 +4355,89 @@ mod tests {
         })));
         let state_ref = Arc::clone(&state);
         let grant_seq = AtomicUsize::new(0);
-        let server = Server::start(move |req, base| {
-            let route = req.path.split('?').next().unwrap();
-            match route {
-                "/file/upload" => {
-                    let n = grant_seq.fetch_add(1, Ordering::SeqCst);
-                    result(json!({
-                        "url": format!("{base}/put-media/{n}"),
-                        "d_url": format!("{base}/media/{n}.png")
-                    }))
+        let server = mock_routes! { |req, base| let route = req.route();
+            "/file/upload" => send {
+                let n = grant_seq.fetch_add(1, Ordering::SeqCst);
+                Response::dd(json!({
+                    "url": format!("{base}/put-media/{n}"),
+                    "d_url": format!("{base}/media/{n}.png")
+                }))
+            },
+            p if p.starts_with("/put-media/") => send (Response::bytes(200, vec![])),
+            "/backup/detail" => send {
+                let sn = if req.path.contains("sn=b2") {
+                    "b2"
+                } else {
+                    "b1"
+                };
+                let mat = if sn == "b2" { "Buttons" } else { "Icons" };
+                Response::dd(json!({
+                    "sn": sn,
+                    "game_type": 7,
+                    "is_owner": true,
+                    "material": {"items": [{"name": mat, "desc": ""}]},
+                    "wtf": {"accounts": [{"name": "A", "servers": [{"name": "S", "items": ["Role"]}]}]}
+                }))
+            },
+            "/share/list" => send {
+                let s = state_ref.lock().unwrap();
+                let sn = s["share_detail"]["sn"].clone();
+                Response::dd(json!([{"sn": sn, "audit_state": "pass"}]))
+            },
+            "/share/create" => send {
+                let body: Value = req.json();
+                let mut s = state_ref.lock().unwrap();
+                let mut detail = body;
+                detail["sn"] = json!("sh-new");
+                detail["game_type"] = json!(7);
+                detail["is_owner"] = json!(true);
+                detail["audit_state"] = json!("pass");
+                if s["stale_media"] == true {
+                    detail["display_imgs"] = json!(["https://uires.w.163.com/img/img/keep"]);
                 }
-                p if p.starts_with("/put-media/") => Response::bytes(200, vec![]),
-                "/backup/detail" => {
-                    let sn = if req.path.contains("sn=b2") { "b2" } else { "b1" };
-                    let mat = if sn == "b2" { "Buttons" } else { "Icons" };
-                    result(json!({
-                        "sn": sn,
-                        "game_type": 7,
-                        "is_owner": true,
-                        "material": {"items": [{"name": mat, "desc": ""}]},
-                        "wtf": {"accounts": [{"name": "A", "servers": [{"name": "S", "items": ["Role"]}]}]}
-                    }))
+                s["share_detail"] = detail;
+                Response::dd(json!({"sn": "sh-new"}))
+            },
+            "/share/modify" => send {
+                let body: Value = req.json();
+                let mut s = state_ref.lock().unwrap();
+                let mut detail = body;
+                detail["sn"] = detail["share_sn"].clone();
+                detail["game_type"] = json!(7);
+                detail["is_owner"] = json!(true);
+                detail["audit_state"] = json!("pass");
+                if s["stale_media"] == true {
+                    detail["display_imgs"] = json!(["https://uires.w.163.com/img/img/keep"]);
                 }
-                "/share/list" => {
-                    let s = state_ref.lock().unwrap();
-                    let sn = s["share_detail"]["sn"].clone();
-                    result(json!([{"sn": sn, "audit_state": "pass"}]))
+                s["share_detail"] = detail;
+                Response::dd(json!({"sn": s["share_detail"]["sn"]}))
+            },
+            "/share/detail" => dd (state_ref.lock().unwrap()["share_detail"].clone()),
+            "/addon/detail_v2" => dd (state_ref.lock().unwrap()["plugin_detail"].clone()),
+            "/addon/modify" => send {
+                let body: Value = req.json();
+                let mut s = state_ref.lock().unwrap();
+                if s["stale_media"] == true {
+                    s["plugin_detail"]["detail_imgs"] = json!(["https://uires.w.163.com/img/img/keep-plugin"]);
+                } else {
+                    s["plugin_detail"]["detail_imgs"] = body["detail_imgs"].clone();
+                    s["plugin_detail"]["logo"] = body["logo"].clone();
                 }
-                "/share/create" => {
-                    let body: Value = serde_json::from_slice(&req.body).unwrap();
-                    let mut s = state_ref.lock().unwrap();
-                    let mut detail = body;
-                    detail["sn"] = json!("sh-new");
-                    detail["game_type"] = json!(7);
-                    detail["is_owner"] = json!(true);
-                    detail["audit_state"] = json!("pass");
-                    if s["stale_media"] == true {
-                        detail["display_imgs"] = json!(["https://uires.w.163.com/img/img/keep"]);
-                    }
-                    s["share_detail"] = detail;
-                    result(json!({"sn": "sh-new"}))
+                Response::dd(json!({"sn": "pl-1"}))
+            },
+            "/wa/detail" => dd (state_ref.lock().unwrap()["wa_detail"].clone()),
+            "/wa/modify" => send {
+                let body: Value = req.json();
+                let mut s = state_ref.lock().unwrap();
+                s["wa_detail"]["version"] = body["version"].clone();
+                if s["stale_media"] == true {
+                    s["wa_detail"]["display_imgs"] = json!(["https://uires.w.163.com/img/img/keep-wa"]);
+                } else {
+                    s["wa_detail"]["display_imgs"] = body["display_imgs"].clone();
                 }
-                "/share/modify" => {
-                    let body: Value = serde_json::from_slice(&req.body).unwrap();
-                    let mut s = state_ref.lock().unwrap();
-                    let mut detail = body;
-                    detail["sn"] = detail["share_sn"].clone();
-                    detail["game_type"] = json!(7);
-                    detail["is_owner"] = json!(true);
-                    detail["audit_state"] = json!("pass");
-                    if s["stale_media"] == true {
-                        detail["display_imgs"] = json!(["https://uires.w.163.com/img/img/keep"]);
-                    }
-                    s["share_detail"] = detail;
-                    result(json!({"sn": s["share_detail"]["sn"]}))
-                }
-                "/share/detail" => result(state_ref.lock().unwrap()["share_detail"].clone()),
-                "/addon/detail_v2" => result(state_ref.lock().unwrap()["plugin_detail"].clone()),
-                "/addon/modify" => {
-                    let body: Value = serde_json::from_slice(&req.body).unwrap();
-                    let mut s = state_ref.lock().unwrap();
-                    if s["stale_media"] == true {
-                        s["plugin_detail"]["detail_imgs"] =
-                            json!(["https://uires.w.163.com/img/img/keep-plugin"]);
-                    } else {
-                        s["plugin_detail"]["detail_imgs"] = body["detail_imgs"].clone();
-                        s["plugin_detail"]["logo"] = body["logo"].clone();
-                    }
-                    result(json!({"sn": "pl-1"}))
-                }
-                "/wa/detail" => result(state_ref.lock().unwrap()["wa_detail"].clone()),
-                "/wa/modify" => {
-                    let body: Value = serde_json::from_slice(&req.body).unwrap();
-                    let mut s = state_ref.lock().unwrap();
-                    s["wa_detail"]["version"] = body["version"].clone();
-                    if s["stale_media"] == true {
-                        s["wa_detail"]["display_imgs"] =
-                            json!(["https://uires.w.163.com/img/img/keep-wa"]);
-                    } else {
-                        s["wa_detail"]["display_imgs"] = body["display_imgs"].clone();
-                    }
-                    result(json!({"sn": "wa-1"}))
-                }
-                route => panic!("unexpected DD route: {route}"),
-            }
-        })
-        .await;
+                Response::dd(json!({"sn": "wa-1"}))
+            },
+        };
 
         let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
         let engine = PublishEngine::new(&dd, &dir.path().join("journal"), &[]).unwrap();
@@ -4684,9 +4458,7 @@ mod tests {
         );
         create_share.op_id = "op-share-create-mixed".into();
         create_share.target.project = "7".into();
-        let Run::Execute(out) = engine.run(PlanMode::Execute, &create_share).await.unwrap() else {
-            panic!("expected execute");
-        };
+        let out = execute(&engine, &create_share).await;
         assert_eq!(out.operation.state, State::Verified);
         assert_eq!(
             state.lock().unwrap()["share_detail"]["display_imgs"],
@@ -4708,13 +4480,7 @@ mod tests {
         );
         preserve_share.op_id = "op-share-preserve-mixed".into();
         preserve_share.target.project = "7".into();
-        let Run::Execute(out) = engine
-            .run(PlanMode::Execute, &preserve_share)
-            .await
-            .unwrap()
-        else {
-            panic!("expected execute");
-        };
+        let out = execute(&engine, &preserve_share).await;
         assert_eq!(out.operation.state, State::Verified);
 
         // 3. Share backup swap + mixed display_img_files catches stale URL-only readback.
@@ -4731,9 +4497,7 @@ mod tests {
         );
         stale_swap.op_id = "op-share-swap-stale-media".into();
         stale_swap.target.project = "7".into();
-        let Run::Execute(out) = engine.run(PlanMode::Execute, &stale_swap).await.unwrap() else {
-            panic!("expected execute");
-        };
+        let out = execute(&engine, &stale_swap).await;
         assert_eq!(out.operation.state, State::Unknown);
         // Once remote readback converges to merged URLs, status settles Verified.
         state.lock().unwrap()["stale_media"] = json!(false);
@@ -4758,9 +4522,7 @@ mod tests {
         );
         plugin_upd.op_id = "op-plugin-mixed-media".into();
         plugin_upd.target.project = "7".into();
-        let Run::Execute(out) = engine.run(PlanMode::Execute, &plugin_upd).await.unwrap() else {
-            panic!("expected execute");
-        };
+        let out = execute(&engine, &plugin_upd).await;
         assert_eq!(out.operation.state, State::Verified);
 
         // 5. WeakAura update with mixed display_imgs + display_img_files verifies and rejects stale readback.
@@ -4777,9 +4539,7 @@ mod tests {
         );
         wa_upd.op_id = "op-wa-mixed-media".into();
         wa_upd.target.project = "7".into();
-        let Run::Execute(out) = engine.run(PlanMode::Execute, &wa_upd).await.unwrap() else {
-            panic!("expected execute");
-        };
+        let out = execute(&engine, &wa_upd).await;
         assert_eq!(out.operation.state, State::Unknown);
         state.lock().unwrap()["stale_media"] = json!(false);
         state.lock().unwrap()["wa_detail"]["display_imgs"] = json!([
@@ -4801,13 +4561,7 @@ mod tests {
         );
         files_only_share.op_id = "op-share-files-only".into();
         files_only_share.target.project = "7".into();
-        let Run::Execute(out) = engine
-            .run(PlanMode::Execute, &files_only_share)
-            .await
-            .unwrap()
-        else {
-            panic!("expected execute");
-        };
+        let out = execute(&engine, &files_only_share).await;
         assert_eq!(out.operation.state, State::Unknown);
         state.lock().unwrap()["stale_media"] = json!(false);
         state.lock().unwrap()["share_detail"]["display_imgs"] = json!([
@@ -4840,18 +4594,18 @@ mod tests {
             }
         })));
         let state_ref = Arc::clone(&state);
-        let server = Server::start(move |req, _| match req.path.split('?').next().unwrap() {
-            "/backup/detail" => result(json!({
+        let server = mock_routes! { |req, _| req.route();
+            "/backup/detail" => dd {
                 "sn": "b2",
                 "game_type": 7,
                 "is_owner": true,
                 "material": {"items": [{"name": "Buttons", "desc": ""}]},
                 "wtf": {"accounts": [{"name": "A", "servers": [{"name": "S", "items": ["Role"]}]}]}
-            })),
-            "/share/list" => result(json!([{"sn": "sh-legacy", "audit_state": "pass"}])),
-            "/share/detail" => result(state_ref.lock().unwrap()["detail"].clone()),
-            "/share/modify" => {
-                let body: Value = serde_json::from_slice(&req.body).unwrap();
+            },
+            "/share/list" => dd [{"sn": "sh-legacy", "audit_state": "pass"}],
+            "/share/detail" => dd (state_ref.lock().unwrap()["detail"].clone()),
+            "/share/modify" => send {
+                let body: Value = req.json();
                 let mut s = state_ref.lock().unwrap();
                 if s["stale"] == false {
                     let mut detail = body;
@@ -4861,11 +4615,9 @@ mod tests {
                     detail["audit_state"] = json!("pass");
                     s["detail"] = detail;
                 }
-                result(json!({"sn": "sh-legacy"}))
-            }
-            route => panic!("unexpected DD route: {route}"),
-        })
-        .await;
+                Response::dd(json!({"sn": "sh-legacy"}))
+            },
+        };
 
         let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
         let journal = dir.path().join("journal");
@@ -4879,9 +4631,7 @@ mod tests {
         );
         req.op_id = "op-legacy-dd-share-key".into();
         req.target.project = "7".into();
-        let Run::Execute(out) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
-            panic!("expected execute");
-        };
+        let out = execute(&engine, &req).await;
         assert_eq!(out.operation.state, State::Unknown);
 
         // Rewrite submitted.json to the PR #41 (`dd_share`) tag spelling and verify recovery works.
@@ -4922,7 +4672,7 @@ mod tests {
     #[tokio::test]
     async fn dd_upload_paths_verify_resolved_media_with_identity_and_artifact() {
         let dir = tempdir().unwrap();
-        let zip_bytes = crate::fixture::archive();
+        let zip_bytes = crate::common::archive();
         let zip_ref = zip_bytes.clone();
         let zip = dir.path().join("addon.zip");
         let wa_file = dir.path().join("aura.txt");
@@ -4961,77 +4711,72 @@ mod tests {
         })));
         let state_ref = Arc::clone(&state);
         let grant_seq = AtomicUsize::new(0);
-        let server = Server::start(move |req, base| {
-            let route = req.path.split('?').next().unwrap();
-            match route {
-                "/file/upload" => {
-                    if req.path.contains("file_type=a19-ui-media") {
-                        let n = grant_seq.fetch_add(1, Ordering::SeqCst);
-                        result(json!({
-                            "url": format!("{base}/put-media/{n}"),
-                            "d_url": format!("{base}/media/{n}.png")
-                        }))
-                    } else {
-                        result(json!({
-                            "url": format!("{base}/put-addon"),
-                            "d_url": format!("{base}/files/addon.zip")
-                        }))
-                    }
+        let server = mock_routes! { |req, base| let route = req.route();
+            "/file/upload" => send {
+                if req.path.contains("file_type=a19-ui-media") {
+                    let n = grant_seq.fetch_add(1, Ordering::SeqCst);
+                    Response::dd(json!({
+                        "url": format!("{base}/put-media/{n}"),
+                        "d_url": format!("{base}/media/{n}.png")
+                    }))
+                } else {
+                    Response::dd(json!({
+                        "url": format!("{base}/put-addon"),
+                        "d_url": format!("{base}/files/addon.zip")
+                    }))
                 }
-                "/put-addon" => Response::bytes(200, vec![]),
-                p if p.starts_with("/put-media/") => Response::bytes(200, vec![]),
-                "/files/addon.zip" => Response::bytes(200, zip_ref.clone()),
-                "/addon/addon_list" => result(json!([])),
-                "/wa/list" => result(json!([])),
-                "/addon/create" | "/addon/modify" => {
-                    let body: Value = serde_json::from_slice(&req.body).unwrap();
-                    let mut s = state_ref.lock().unwrap();
-                    let mut detail = json!({
-                        "sn": "pl-up",
-                        "name": body["name"],
-                        "game_type": 7,
-                        "is_owner": true,
-                        "logo": body["logo"],
-                        "detail_imgs": body["detail_imgs"],
-                        "latest_version": {
-                            "sn": "ver-2",
-                            "version": body["version"],
-                            "release_type": 1,
-                            "file_path": format!("{base}/files/addon.zip")
-                        }
-                    });
-                    if s["stale_media"] == true {
-                        detail["detail_imgs"] = json!(["https://uires.w.163.com/img/img/keep"]);
-                    }
-                    s["plugin_detail"] = detail;
-                    s["plugin_expected_imgs"] = body["detail_imgs"].clone();
-                    result(json!({"sn": "pl-up"}))
-                }
-                "/addon/detail_v2" => result(state_ref.lock().unwrap()["plugin_detail"].clone()),
-                "/wa/create" => {
-                    let body: Value = serde_json::from_slice(&req.body).unwrap();
-                    let mut s = state_ref.lock().unwrap();
-                    let mut detail = json!({
-                        "sn": "wa-up",
-                        "name": body["name"],
-                        "game_type": 7,
-                        "is_owner": true,
+            },
+            "/put-addon" => send (Response::bytes(200, vec![])),
+            p if p.starts_with("/put-media/") => send (Response::bytes(200, vec![])),
+            "/files/addon.zip" => send (Response::bytes(200, zip_ref.clone())),
+            "/addon/addon_list" => dd [],
+            "/wa/list" => dd [],
+            "/addon/create" | "/addon/modify" => send {
+                let body: Value = req.json();
+                let mut s = state_ref.lock().unwrap();
+                let mut detail = json!({
+                    "sn": "pl-up",
+                    "name": body["name"],
+                    "game_type": 7,
+                    "is_owner": true,
+                    "logo": body["logo"],
+                    "detail_imgs": body["detail_imgs"],
+                    "latest_version": {
+                        "sn": "ver-2",
                         "version": body["version"],
-                        "content": body["content"],
-                        "display_imgs": body["display_imgs"]
-                    });
-                    if s["stale_media"] == true {
-                        detail["display_imgs"] = json!(["https://uires.w.163.com/img/img/keep"]);
+                        "release_type": 1,
+                        "file_path": format!("{base}/files/addon.zip")
                     }
-                    s["wa_detail"] = detail;
-                    s["wa_expected_imgs"] = body["display_imgs"].clone();
-                    result(json!({"sn": "wa-up"}))
+                });
+                if s["stale_media"] == true {
+                    detail["detail_imgs"] = json!(["https://uires.w.163.com/img/img/keep"]);
                 }
-                "/wa/detail" => result(state_ref.lock().unwrap()["wa_detail"].clone()),
-                route => panic!("unexpected DD route: {route}"),
-            }
-        })
-        .await;
+                s["plugin_detail"] = detail;
+                s["plugin_expected_imgs"] = body["detail_imgs"].clone();
+                Response::dd(json!({"sn": "pl-up"}))
+            },
+            "/addon/detail_v2" => send (Response::dd(state_ref.lock().unwrap()["plugin_detail"].clone())),
+            "/wa/create" => send {
+                let body: Value = req.json();
+                let mut s = state_ref.lock().unwrap();
+                let mut detail = json!({
+                    "sn": "wa-up",
+                    "name": body["name"],
+                    "game_type": 7,
+                    "is_owner": true,
+                    "version": body["version"],
+                    "content": body["content"],
+                    "display_imgs": body["display_imgs"]
+                });
+                if s["stale_media"] == true {
+                    detail["display_imgs"] = json!(["https://uires.w.163.com/img/img/keep"]);
+                }
+                s["wa_detail"] = detail;
+                s["wa_expected_imgs"] = body["display_imgs"].clone();
+                Response::dd(json!({"sn": "wa-up"}))
+            },
+            "/wa/detail" => dd (state_ref.lock().unwrap()["wa_detail"].clone()),
+        };
 
         let dd = Dd::with_endpoint("fixture", &server.url, TestSigner).unwrap();
         let engine = PublishEngine::new(&dd, &dir.path().join("journal"), &[]).unwrap();
@@ -5064,9 +4809,7 @@ mod tests {
             req.op_id = op_id.into();
             req.target.project = "7".into();
             req.artifact = Some(zip.clone());
-            let Run::Execute(out) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
-                panic!("expected execute");
-            };
+            let out = execute(&engine, &req).await;
             assert_eq!(out.operation.state, State::Unknown, "{op_id}");
 
             {
@@ -5094,9 +4837,7 @@ mod tests {
         wa_upload.op_id = "op-wa-upload-media".into();
         wa_upload.target.project = "7".into();
         wa_upload.artifact = Some(wa_file);
-        let Run::Execute(out) = engine.run(PlanMode::Execute, &wa_upload).await.unwrap() else {
-            panic!("expected execute");
-        };
+        let out = execute(&engine, &wa_upload).await;
         assert_eq!(out.operation.state, State::Unknown);
         {
             let mut s = state.lock().unwrap();

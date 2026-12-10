@@ -14,9 +14,9 @@ use super::http::{
 use super::{archive, http};
 use crate::metadata::{Fields, non_blank, non_empty_array, one_of, positive_integer};
 use crate::{
-    Action, Artifact, CatalogReport, DiagnosticStage, Operation, PlatformId, PreflightCheck,
-    PreflightReport, ProblemDetail, PublishError, PublishPlatform, PublishRequest, Readback,
-    ReadbackOutcome, Receipt, Resource, Submission,
+    Action, Artifact, CatalogReport, DiagnosticStage, Operation, PlatformId, PreflightReport,
+    ProblemDetail, PublishError, PublishPlatform, PublishRequest, ReadbackOutcome, Receipt,
+    Resource, Submission,
 };
 
 const CORE: &str = "https://api.curseforge.com";
@@ -238,13 +238,7 @@ impl CurseForge {
 }
 
 impl PublishPlatform for CurseForge {
-    fn id(&self) -> PlatformId {
-        PlatformId::Curseforge
-    }
-
-    fn binding(&self) -> &str {
-        &self.binding
-    }
+    platform_identity_and_readback!(Curseforge);
 
     fn validate(
         &self,
@@ -376,42 +370,29 @@ impl PublishPlatform for CurseForge {
         Ok(Receipt { remote_id })
     }
 
-    async fn readback(
-        &self,
-        operation: &Operation,
-        receipt: Option<&Receipt>,
-    ) -> Result<Readback, PublishError> {
-        self.readback_with_diagnostic(operation, receipt)
-            .await
-            .map(|outcome| outcome.readback)
-    }
-
     async fn readback_with_diagnostic(
         &self,
         operation: &Operation,
         receipt: Option<&Receipt>,
     ) -> Result<ReadbackOutcome, PublishError> {
         let Some(artifact) = &operation.artifact else {
-            return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                DiagnosticStage::Readback,
+            return Ok(ReadbackOutcome::not_visible(
                 "CurseForge operation has no recorded artifact digest",
-            )));
+            ));
         };
         let project = &operation.target.project;
         let Some(baseline) = &operation.baseline else {
-            return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                DiagnosticStage::Readback,
+            return Ok(ReadbackOutcome::not_visible(
                 "CurseForge operation has no recorded file baseline",
-            )));
+            ));
         };
         if let Some(receipt) = receipt {
             let id = &receipt.remote_id;
             if baseline.contains(id) {
-                return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
-                    DiagnosticStage::Readback,
+                return Ok(ReadbackOutcome::mismatch(
                     vec!["remote_id".into()],
                     "CurseForge receipt ID matches a pre-existing baseline file",
-                )));
+                ));
             }
             let endpoint = self.core.route(&format!("/v1/mods/{project}/files/{id}"));
             let reply = http::raw(
@@ -422,21 +403,19 @@ impl PublishPlatform for CurseForge {
             )
             .await?;
             if reply.status == 404 {
-                return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                    DiagnosticStage::Readback,
+                return Ok(ReadbackOutcome::not_visible(
                     "CurseForge uploaded file is not yet propagated (HTTP 404)",
-                )));
+                ));
             }
             let response = cf_json(&reply, false)?;
             let file = &response["data"];
             if identifier(&file["id"]).as_ref() != Some(id)
                 || identifier(&file["modId"]).as_deref() != Some(project)
             {
-                return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
-                    DiagnosticStage::Readback,
+                return Ok(ReadbackOutcome::mismatch(
                     vec!["id".into(), "modId".into()],
                     "CurseForge file detail identity does not match receipt",
-                )));
+                ));
             }
             return Ok(classify_file_outcome(
                 file,
@@ -453,10 +432,9 @@ impl PublishPlatform for CurseForge {
                 && file_diff(&file, project, artifact, operation.evidence.as_deref()).is_empty()
             {
                 if found.is_some() {
-                    return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                        DiagnosticStage::Readback,
+                    return Ok(ReadbackOutcome::not_visible(
                         "multiple CurseForge files matched the uploaded artifact",
-                    )));
+                    ));
                 }
                 found = Some(classify_file_outcome(
                     &file,
@@ -468,10 +446,9 @@ impl PublishPlatform for CurseForge {
             }
         }
         Ok(found.unwrap_or_else(|| {
-            ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                DiagnosticStage::Readback,
+            ReadbackOutcome::not_visible(
                 "CurseForge uploaded file is not yet visible in project file list",
-            ))
+            )
         }))
     }
 
@@ -480,14 +457,14 @@ impl PublishPlatform for CurseForge {
         request: &PublishRequest,
         _artifact: Option<&Artifact>,
     ) -> Result<PreflightReport, PublishError> {
-        let mut checks = Vec::new();
+        let mut report = PreflightReport::new(self);
         let versions = self.game_versions().await?;
         let count = versions.as_array().map_or(0, Vec::len);
-        checks.push(PreflightCheck {
-            name: "curseforge_game_versions".into(),
-            ok: count > 0,
-            detail: format!("CurseForge upload token verified ({count} game version(s))"),
-        });
+        report.check(
+            "curseforge_game_versions",
+            count > 0,
+            format!("CurseForge upload token verified ({count} game version(s))"),
+        );
         let endpoint = self
             .core
             .route(&format!("/v1/mods/{}/files", request.target.project));
@@ -501,21 +478,16 @@ impl PublishPlatform for CurseForge {
         .await?;
         let body = cf_json(&reply, false)?;
         let total = number(&body["pagination"]["totalCount"]).unwrap_or(0);
-        let ok = count > 0 && body["data"].is_array();
-        checks.push(PreflightCheck {
-            name: "curseforge_project_files".into(),
-            ok: body["data"].is_array(),
-            detail: format!(
+
+        report.check(
+            "curseforge_project_files",
+            body["data"].is_array(),
+            format!(
                 "CurseForge Core API key verified for project {} ({total} file(s))",
                 request.target.project
             ),
-        });
-        Ok(PreflightReport {
-            platform: PlatformId::Curseforge,
-            ok,
-            binding: self.binding.clone(),
-            checks,
-        })
+        );
+        Ok(report)
     }
 
     async fn catalog(
@@ -673,13 +645,10 @@ fn classify_file_outcome(
 ) -> ReadbackOutcome {
     match number(&file["fileStatus"]) {
         // Rejected, MalwareDetected, Deleted, FailedPublishing, CookingFailed, ContentModerationSuspended.
-        Some(status @ (5 | 6 | 7 | 15 | 17 | 18)) => {
-            ReadbackOutcome::rejected(ProblemDetail::rejected(
-                DiagnosticStage::Readback,
-                Some(format!("fileStatus={status}")),
-                format!("CurseForge rejected file with fileStatus {status}"),
-            ))
-        }
+        Some(status @ (5 | 6 | 7 | 15 | 17 | 18)) => ReadbackOutcome::remote_rejection(
+            Some(format!("fileStatus={status}")),
+            format!("CurseForge rejected file with fileStatus {status}"),
+        ),
         // Processing, Baking, Cooking.
         Some(status @ (1 | 13 | 16)) => ReadbackOutcome::pending(ProblemDetail::processing(
             DiagnosticStage::Readback,
@@ -687,23 +656,19 @@ fn classify_file_outcome(
             format!("CurseForge file is processing (fileStatus {status})"),
         )),
         // ChangesRequired, UnderReview, ReadyForReview, AwaitingPublishing.
-        Some(status @ (2 | 3 | 11 | 14)) => {
-            ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                DiagnosticStage::Readback,
-                Some(format!("fileStatus={status}")),
-                format!("CurseForge file is awaiting review or publication (fileStatus {status})"),
-            ))
-        }
+        Some(status @ (2 | 3 | 11 | 14)) => ReadbackOutcome::awaiting_review(
+            Some(format!("fileStatus={status}")),
+            format!("CurseForge file is awaiting review or publication (fileStatus {status})"),
+        ),
         _ => {
             let mismatched = file_diff(file, project, artifact, display_name);
             if mismatched.is_empty() {
                 ReadbackOutcome::verified(receipt)
             } else {
-                ReadbackOutcome::pending(ProblemDetail::mismatch(
-                    DiagnosticStage::Readback,
+                ReadbackOutcome::mismatch(
                     mismatched,
                     "CurseForge file metadata or digest does not yet match uploaded ZIP",
-                ))
+                )
             }
         }
     }
@@ -712,8 +677,8 @@ fn classify_file_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture::{Response, Server, archive};
-    use crate::{PlanMode, PublishEngine, Run, State};
+    use crate::common::{Response, Server, archive, execute};
+    use crate::{PublishEngine, State};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -738,7 +703,7 @@ mod tests {
             assert!((1..=50).contains(&size) && index + size <= 10_000);
             let count = if index == 0 { 1 } else { size };
             let rows: Vec<_> = (index..index + count).map(|i| json!({"id": i+1, "modId": 23})).collect();
-            Response::json(200, json!({"data":rows,"pagination":{"index":index,"resultCount":count,"totalCount":10_000}}))
+            Response::ok(json!({"data":rows,"pagination":{"index":index,"resultCount":count,"totalCount":10_000}}))
         }).await;
         let files = adapter(&server).files("23").await.unwrap();
         assert_eq!(files.len(), 10_000);
@@ -748,7 +713,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_history_reports_the_limit_on_the_first_page() {
         let server = Server::start(|_, _| {
-            Response::json(200, json!({"data":[{"id":1,"modId":23}],"pagination":{"index":0,"resultCount":1,"totalCount":10_001}}))
+            Response::ok(json!({"data":[{"id":1,"modId":23}],"pagination":{"index":0,"resultCount":1,"totalCount":10_001}}))
         }).await;
         let error = adapter(&server).files("23").await.unwrap_err();
         assert!(
@@ -776,7 +741,7 @@ mod tests {
         for status in [7, 15] {
             let reads = AtomicUsize::new(0);
             let server = Server::start(move |request, _| {
-                match (request.method.as_str(), request.path.split('?').next().unwrap()) {
+                match (request.method.as_str(), request.route()) {
                     ("POST", "/api/projects/23/upload-file") => {
                         let payload = String::from_utf8_lossy(&request.body);
                         let line = payload.lines().find(|s| s.starts_with('{')).unwrap();
@@ -785,14 +750,13 @@ mod tests {
                             "isMarkedForManualRelease":false,
                             "relations":{"projects":[{"slug":"dep", "type":"requiredDependency"}]}
                         }));
-                        Response::json(200, json!({"id":81}))
+                        Response::ok(json!({"id":81}))
                     }
-                    ("GET", "/v1/mods/23/files") => Response::json(200, json!({"data":[],
+                    ("GET", "/v1/mods/23/files") => Response::ok(json!({"data":[],
                         "pagination":{"index":0,"resultCount":0,"totalCount":0}})),
                     ("GET", "/v1/mods/23/files/81") if reads.fetch_add(1, Ordering::Relaxed) < 2 =>
                         Response::bytes(404, b"not propagated".to_vec()),
-                    ("GET", "/v1/mods/23/files/81") => Response::json(200,
-                        json!({"data":{"id":81, "modId":23, "fileStatus":status}})),
+                    ("GET", "/v1/mods/23/files/81") => Response::ok(json!({"data":{"id":81, "modId":23, "fileStatus":status}})),
                     _ => panic!("unexpected CurseForge request: {}", request.path),
                 }
             }).await;
@@ -808,10 +772,7 @@ mod tests {
                     "relations":{"projects":[{"slug":"dep", "type":"requiredDependency", "projectID":null}]}}
             })).unwrap();
             let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
-            let Run::Execute(outcome) = engine.run(PlanMode::Execute, &request).await.unwrap()
-            else {
-                panic!("expected execution")
-            };
+            let outcome = execute(&engine, &request).await;
             assert_eq!(
                 outcome.receipt,
                 Some(Receipt {
@@ -823,7 +784,7 @@ mod tests {
                     .readback(&outcome.operation, outcome.receipt.as_ref())
                     .await
                     .unwrap(),
-                Readback::Pending
+                crate::Readback::Pending
             );
             assert_eq!(
                 engine.resume("upload").await.unwrap().operation.state,

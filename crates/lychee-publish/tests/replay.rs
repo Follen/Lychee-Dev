@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use common::{Response, Server, archive};
+use common::{Response, Server, archive, execute, mock_routes};
 use lychee_publish::platforms::blackbox::Blackbox;
 use lychee_publish::platforms::curseforge::CurseForge;
 use lychee_publish::platforms::dd::{Dd, DdSigner, SignedRequest};
@@ -62,28 +62,15 @@ fn cf(server: &Server) -> CurseForge {
     .unwrap()
 }
 
-async fn execute(
-    engine: &PublishEngine<'_, impl PublishPlatform>,
-    request: &PublishRequest,
-) -> Outcome {
-    let Run::Execute(outcome) = engine.run(PlanMode::Execute, request).await.unwrap() else {
-        panic!("execute mode returned a plan");
-    };
-    outcome
-}
-
 fn file_row(bytes: &[u8]) -> Value {
     json!({"id": 81, "modId": 23, "fileLength": bytes.len(),
         "hashes": [{"algo": 1, "value": hex::encode(Sha1::digest(bytes))}]})
 }
 
 fn list(files: &[Value]) -> Response {
-    Response::json(
-        200,
-        json!({"data": files, "pagination": {
-            "index": 0, "resultCount": files.len(), "totalCount": files.len()
-        }}),
-    )
+    Response::ok(json!({"data": files, "pagination": {
+        "index": 0, "resultCount": files.len(), "totalCount": files.len()
+    }}))
 }
 
 #[tokio::test]
@@ -99,16 +86,12 @@ async fn curseforge_checks_baseline_and_requested_display_name_even_with_a_recei
         if let Some(name) = displayed {
             row["displayName"] = json!(name);
         }
-        let server = Server::start(move |r, _| {
-            match (r.method.as_str(), r.path.split('?').next().unwrap()) {
-                ("GET", "/v1/mods/23/files") if old => list(std::slice::from_ref(&row)),
-                ("GET", "/v1/mods/23/files") => list(&[]),
-                ("GET", "/v1/mods/23/files/81") => Response::json(200, json!({"data":row})),
-                ("POST", "/api/projects/23/upload-file") => Response::json(200, json!({"id":81})),
-                route => panic!("unexpected request {route:?}"),
-            }
-        })
-        .await;
+        let server = mock_routes! { |r, _| (r.method.as_str(), r.route());
+            ("GET", "/v1/mods/23/files") if old => send (list(std::slice::from_ref(&row))),
+            ("GET", "/v1/mods/23/files") => send (list(&[])),
+            ("GET", "/v1/mods/23/files/81") => ok {"data":row},
+            ("POST", "/api/projects/23/upload-file") => ok {"id":81},
+        };
         let dir = tempdir().unwrap();
         let platform = cf(&server);
         let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
@@ -132,21 +115,12 @@ async fn curseforge_checks_baseline_and_requested_display_name_even_with_a_recei
 }
 
 async fn backup_server_with_uncertain_delete() -> Server {
-    Server::start(|r, _| match r.path.as_str() {
-        "/api/system/user/backup/detail/81" => Response::json(
-            200,
-            json!({"code":200,"data":{"id":81,"serverType":0,"backupName":"same"}}),
-        ),
-        "/api/system/user/backup/list" => {
-            Response::json(200, json!({"code":200,"data":[{"id":81}]}))
-        }
-        "/api/system/user/share/list" => {
-            Response::json(200, json!({"code":200,"data":{"list":[],"total":0}}))
-        }
-        "/api/system/user/backup/delete/81" => Response::bytes(503, vec![]),
-        route => panic!("unexpected request {route}"),
-    })
-    .await
+    mock_routes! { |r, _| r.path.as_str();
+        "/api/system/user/backup/detail/81" => modus {"id":81,"serverType":0,"backupName":"same"},
+        "/api/system/user/backup/list" => modus [{"id":81}],
+        "/api/system/user/share/list" => modus {"list":[],"total":0},
+        "/api/system/user/backup/delete/81" => send (Response::bytes(503, vec![])),
+    }
 }
 
 #[tokio::test]
@@ -321,7 +295,7 @@ async fn cancelled_caller_after_submit_leaves_one_remote_write() {
     let mock = Server::start(move |request, _| {
         if request.method == "POST" {
             uploaded.store(true, Ordering::SeqCst);
-            Response::json(200, json!({"id": 81})).delayed(Duration::from_secs(10))
+            Response::ok(json!({"id": 81})).delayed(Duration::from_secs(10))
         } else if uploaded.load(Ordering::SeqCst) {
             list(std::slice::from_ref(&file))
         } else {
@@ -363,9 +337,9 @@ async fn concurrent_callers_share_one_submission_claim() {
     let file = file_row(&bytes);
     let mock = Server::start(move |request, _| {
         if request.method == "POST" {
-            Response::json(200, json!({"id": 81})).delayed(Duration::from_millis(20))
+            Response::ok(json!({"id": 81})).delayed(Duration::from_millis(20))
         } else if request.path == "/v1/mods/23/files/81" {
-            Response::json(200, json!({"data": file}))
+            Response::ok(json!({"data": file}))
         } else {
             list(&[])
         }
@@ -415,7 +389,7 @@ async fn rejected_never_resumes_or_deletes() {
 async fn curseforge_reads_official_game_versions() {
     let mock = Server::start(|request, _| {
         assert_eq!(request.path, "/api/game/versions");
-        Response::json(200, json!([{"id": 11, "name": "fixture"}]))
+        Response::ok(json!([{"id": 11, "name": "fixture"}]))
     })
     .await;
     assert_eq!(cf(&mock).game_versions().await.unwrap()[0]["id"], 11);
@@ -433,10 +407,6 @@ fn blackbox(server: &Server) -> Blackbox {
         })
     })
     .unwrap()
-}
-
-fn blackbox_reply(value: Value) -> Response {
-    Response::json(200, json!({"status": "ok", "result": value}))
 }
 
 fn query(request: &common::Request, field: &str) -> usize {
@@ -457,7 +427,7 @@ async fn blackbox_total_zero_inherits_first_page_for_133_173_205() {
             let rows: Vec<_> = (offset + 1..=(offset + 100).min(total))
                 .map(|id| json!({"id": id, "moduleId": 23}))
                 .collect();
-            blackbox_reply(
+            Response::blackbox(
                 json!({"total": if offset == 0 { total } else { 0 }, "versionList": rows}),
             )
         })
@@ -486,9 +456,9 @@ async fn blackbox_rejects_invalid_continuation_pages() {
     ] {
         let server = Server::start(move |request, _| {
             if query(request, "offset") == 0 {
-                blackbox_reply(json!({"total": 101, "versionList": (1..=100).map(|id| json!({"id": id})).collect::<Vec<_>>()}))
+                Response::blackbox(json!({"total": 101, "versionList": (1..=100).map(|id| json!({"id": id})).collect::<Vec<_>>()}))
             } else {
-                blackbox_reply(continuation.clone())
+                Response::blackbox(continuation.clone())
             }
         }).await;
         assert!(blackbox(&server).versions("23").await.is_err());
@@ -499,7 +469,7 @@ async fn blackbox_rejects_invalid_continuation_pages() {
 async fn blackbox_delete_readback_finds_target_on_continuation_page() {
     let server = Server::start(|request, _| {
         let offset = query(request, "offset");
-        blackbox_reply(json!({"total": if offset == 0 { 101 } else { 0 },
+        Response::blackbox(json!({"total": if offset == 0 { 101 } else { 0 },
             "versionList": (offset + 1..=(offset + 100).min(101)).map(|id| json!({"id": id})).collect::<Vec<_>>()}))
     }).await;
     let platform = blackbox(&server);
@@ -552,7 +522,7 @@ async fn check_blackbox_delete(reference: Reference) {
     let deleted = AtomicBool::new(false);
     let details = AtomicUsize::new(0);
     let server = Server::start(move |request, _| {
-        let path = request.path.split('?').next().unwrap();
+        let path = request.route();
         match path {
             "/wow/get_user_configuration_backup_list/" => {
                 let rows = if deleted.load(Ordering::SeqCst) {
@@ -565,31 +535,31 @@ async fn check_blackbox_delete(reference: Reference) {
                     };
                     json!([{"ID": "backup", "IsClassic": matches!(reference, Reference::AmbiguousClassic), "Name": name}])
                 };
-                blackbox_reply(json!({"backupList": rows}))
+                Response::blackbox(json!({"backupList": rows}))
             }
             "/wow/rename_user_configuration_backup/" => {
                 renamed.store(true, Ordering::SeqCst);
-                blackbox_reply(json!({}))
+                Response::blackbox(json!({}))
             }
             "/wow/v2/share/list/" => match reference {
                 Reference::Active => {
-                    blackbox_reply(json!({"shares": [{"ShareID": "public", "BackupID": "backup"}]}))
+                    Response::blackbox(json!({"shares": [{"ShareID": "public", "BackupID": "backup"}]}))
                 }
-                Reference::Broken => blackbox_reply(
+                Reference::Broken => Response::blackbox(
                     json!({"shares": [{"ShareID": "same", "BackupID": "unrelated"}]}),
                 ),
                 Reference::AmbiguousClassic => panic!("attempted to guess branch scope"),
-                Reference::Clear => blackbox_reply(json!({"shares": []})),
+                Reference::Clear => Response::blackbox(json!({"shares": []})),
             },
             "/wow/remove_user_configuration_backup/" => {
                 deleted.store(true, Ordering::SeqCst);
-                blackbox_reply(json!({}))
+                Response::blackbox(json!({}))
             }
             "/wow/download_user_configuration/" => {
                 assert!(request.path.contains("backup_id=backup"));
                 assert!(deleted.load(Ordering::SeqCst));
                 match details.fetch_add(1, Ordering::SeqCst) {
-                    0 => blackbox_reply(json!({"ID":"backup"})),
+                    0 => Response::blackbox(json!({"ID":"backup"})),
                     1 => Response::json(403, json!({})),
                     2 => Response::json(404, json!({"status":"failed","msg":"component not found"})),
                     _ => Response::json(404, json!({"status":"failed","msg":"backup not found"})),
@@ -685,13 +655,13 @@ async fn dd_weakaura_author_submission_and_content_readback() {
         let result = if request.path.starts_with("/wa/list?") {
             json!({"wa_list":[]})
         } else if request.path == "/wa/create" {
-            assert_eq!(serde_json::from_slice::<Value>(&request.body).unwrap()["content"], code);
+            assert_eq!(request.json()["content"], code);
             json!({"sn": "fixture"})
         } else {
             assert_eq!(request.path, "/wa/detail?sn=fixture");
             json!({"sn": "fixture", "game_type": 1, "name": "Fixture", "version": "1.0", "content": code})
         };
-        Response::json(200, json!({"code": 0, "result": result}))
+        Response::dd(json!(result))
     }).await;
     let platform = Dd::with_endpoint("fixture", &server.url, MockDdSigner).unwrap();
     let dir = tempdir().unwrap();
@@ -715,7 +685,7 @@ async fn modus_release_uses_reserved_identity_and_verified_archive() {
         let value = match request.path.as_str() {
             "/api/game/data/author/project/fileId/200000023" => json!({"fileId": 81}),
             "/api/game/data/author/project/upload" => {
-                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let body: Value = request.json();
                 assert!(body.get("fileId").is_none());
                 assert_eq!(body["tocVersion"], "fixture-1");
                 assert_eq!(body["type"], "Release");
@@ -736,7 +706,7 @@ async fn modus_release_uses_reserved_identity_and_verified_archive() {
             "/object" => return Response::bytes(200, published.clone()),
             _ => panic!("unexpected fixture request {:?}", request.path),
         };
-        Response::json(200, json!({"code": 200, "data": value}))
+        Response::modus(json!(value))
     })
     .await;
     let platform = Modus::with_endpoint("fixture", None, &server.url, fixture_key).unwrap();
@@ -759,7 +729,7 @@ async fn modus_release_uses_reserved_identity_and_verified_archive() {
 async fn modus_image_mutations_stay_pending_without_image_readback() {
     let server = Server::start(|request, _| {
         assert_eq!(request.path, "/api/game/data/author/project/update");
-        Response::json(200, json!({"code": 200, "data": {}}))
+        Response::modus(json!({}))
     })
     .await;
     let platform = Modus::with_endpoint("fixture", None, &server.url, fixture_key).unwrap();
@@ -833,14 +803,25 @@ process.stdout.write(JSON.stringify(value));
     assert_eq!(engine.resume(&request.op_id).await.unwrap(), result);
 }
 
-fn newbee_push_fixture(root: &Path, reply: &Value, exit: i32) -> NewBee {
-    fs::write(
-        root.join("push.json"),
-        json!({"reply": reply, "exit": exit}).to_string(),
-    )
-    .unwrap();
-    let cli = root.join("ncc.cjs");
-    fs::write(
+fn write_json(path: impl AsRef<Path>, value: &Value) {
+    fs::write(path, value.to_string()).unwrap();
+}
+
+struct NewbeeReplay {
+    dir: tempfile::TempDir,
+    platform: NewBee,
+}
+
+impl NewbeeReplay {
+    fn push(resource: Resource, reply: &Value, exit: i32) -> (Self, PublishRequest) {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_json(
+            root.join("push.json"),
+            &json!({"reply": reply, "exit": exit}),
+        );
+        let cli = root.join("ncc.cjs");
+        fs::write(
         &cli,
         r#"
 const fs = require("node:fs");
@@ -879,59 +860,61 @@ process.stdout.write(JSON.stringify(value));
 "#,
     )
     .unwrap();
-    NewBee::new(
-        "15",
-        Options {
-            cli_path: Some(cli),
-            profile: Some(root.to_owned()),
-        },
-    )
-    .unwrap()
-}
+        let platform = NewBee::new(
+            "15",
+            Options {
+                cli_path: Some(cli),
+                profile: Some(root.to_owned()),
+            },
+        )
+        .unwrap();
+        let mut request = request(PlatformId::Newbee, resource, "23");
+        let artifact = if resource == Resource::Plugin {
+            let dir = root.join("project");
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("ncc.json"), r#"{"id":23}"#).unwrap();
+            dir
+        } else {
+            let file = root.join("wa.txt");
+            fs::write(&file, "!WA:fixture").unwrap();
+            file
+        };
+        request.artifact = Some(artifact);
+        request.metadata = json!({"version": "1.0.1", "changelog": "Fixture"});
+        (Self { dir, platform }, request)
+    }
 
-fn newbee_push_request(root: &Path, resource: Resource) -> PublishRequest {
-    let mut request = request(PlatformId::Newbee, resource, "23");
-    let artifact = if resource == Resource::Plugin {
-        let dir = root.join("project");
-        fs::create_dir(&dir).unwrap();
-        fs::write(dir.join("ncc.json"), r#"{"id":23}"#).unwrap();
-        dir
-    } else {
-        let file = root.join("wa.txt");
-        fs::write(&file, "!WA:fixture").unwrap();
-        file
-    };
-    request.artifact = Some(artifact);
-    request.metadata = json!({"version": "1.0.1", "changelog": "Fixture"});
-    request
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn engine(&self) -> PublishEngine<'_, NewBee> {
+        PublishEngine::new(&self.platform, &self.path("journal"), &[]).unwrap()
+    }
 }
 
 #[tokio::test]
 async fn newbee_plugin_resolves_nested_top_level_and_absent_file_ids() {
     for location in ["nested", "top", "absent"] {
-        let dir = tempdir().unwrap();
         let mut response = json!({"uploaded":true,"mod_id":23,"version":"1.0.1","server_result":{},"zip_bytes":125});
         match location {
             "nested" => response["server_result"]["data"] = json!({"file_id":81}),
             "top" => response["file_id"] = json!(81),
             _ => (),
         }
-        let platform = newbee_push_fixture(dir.path(), &response, 0);
-        let mut request = newbee_push_request(dir.path(), Resource::Plugin);
+        let (fixture, mut request) = NewbeeReplay::push(Resource::Plugin, &response, 0);
         request.metadata["changelog"] = json!("one\rtwo");
-        fs::write(
-            dir.path().join("before.json"),
-            json!([{"file_id":80,"version_name":"older"}]).to_string(),
-        )
-        .unwrap();
+        write_json(
+            fixture.path("before.json"),
+            &json!([{"file_id":80,"version_name":"older"}]),
+        );
         let row = |id, size| json!({"file_id":id, "version_name":"1.0.1","file_size":size,"changelog":"one\r\ntwo"});
         let other_size = if location == "absent" { 126 } else { 125 };
-        fs::write(
-            dir.path().join("after.json"),
-            json!([row(80, 125), row(81, 125), row(82, other_size)]).to_string(),
-        )
-        .unwrap();
-        let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+        write_json(
+            fixture.path("after.json"),
+            &json!([row(80, 125), row(81, 125), row(82, other_size)]),
+        );
+        let engine = fixture.engine();
         let result = execute(&engine, &request).await;
         assert_eq!(result.operation.state, State::Verified, "{location}");
         assert_eq!(result.receipt.unwrap().remote_id, "81");
@@ -940,34 +923,27 @@ async fn newbee_plugin_resolves_nested_top_level_and_absent_file_ids() {
 
 #[tokio::test]
 async fn newbee_receiptless_plugin_waits_for_one_matching_file_across_restart() {
-    let dir = tempdir().unwrap();
     let digest = "0123456789abcdef0123456789abcdef";
-    let platform = newbee_push_fixture(
-        dir.path(),
+    let (fixture, request) = NewbeeReplay::push(
+        Resource::Plugin,
         &json!({"uploaded":true,"mod_id":23,"version":"1.0.1",
         "server_result":{"data":{"md5":digest}}}),
         0,
     );
-    let request = newbee_push_request(dir.path(), Resource::Plugin);
-    let journal = dir.path().join("journal");
-    let after = dir.path().join("after.json");
+    let after = fixture.path("after.json");
     let row = |id, md5| json!({"file_id":id,"version_name":"1.0.1","md5":md5});
-    fs::write(
-        &after,
-        json!([row(81, digest), row(82, digest)]).to_string(),
-    )
-    .unwrap();
-    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    write_json(&after, &json!([row(81, digest), row(82, digest)]));
+    let engine = fixture.engine();
     let result = execute(&engine, &request).await;
     assert!(result.receipt.is_none());
     assert_eq!(result.operation.state, State::Unknown);
-    let reopened = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let reopened = fixture.engine();
     for (rows, expected) in [
         (json!([]), State::Unknown),
         (json!([row(81, "other")]), State::Unknown),
         (json!([row(82, digest)]), State::Verified),
     ] {
-        fs::write(&after, rows.to_string()).unwrap();
+        write_json(&after, &rows);
         let result = reopened.status(&request.op_id).await.unwrap();
         assert_eq!(result.operation.state, expected);
         if expected == State::Verified {
@@ -978,14 +954,12 @@ async fn newbee_receiptless_plugin_waits_for_one_matching_file_across_restart() 
 
 #[tokio::test]
 async fn newbee_verifies_official_pushed_weakaura_receipt_with_null_error() {
-    let dir = tempdir().unwrap();
-    let platform = newbee_push_fixture(
-        dir.path(),
+    let (fixture, request) = NewbeeReplay::push(
+        Resource::WeakAura,
         &json!({"error":null, "pushed": true, "wa_id": 23, "version": "1.0.1"}),
         0,
     );
-    let request = newbee_push_request(dir.path(), Resource::WeakAura);
-    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let engine = fixture.engine();
     let result = execute(&engine, &request).await;
     assert_eq!(result.operation.state, State::Verified);
     assert_eq!(result.receipt.unwrap().remote_id, "23");
@@ -993,22 +967,20 @@ async fn newbee_verifies_official_pushed_weakaura_receipt_with_null_error() {
 
 #[tokio::test]
 async fn newbee_requires_explicit_wa_version_on_readback_and_acknowledgement() {
-    let dir = tempdir().unwrap();
-    let platform = newbee_push_fixture(dir.path(), &json!({"updated":true,"wa_id":23}), 0);
-    let request = newbee_push_request(dir.path(), Resource::WeakAura);
-    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
-    fs::write(
-        dir.path().join("pull.json"),
-        json!({"wa_id":23,"wa_str":"!WA:fixture"}).to_string(),
-    )
-    .unwrap();
+    let (fixture, request) =
+        NewbeeReplay::push(Resource::WeakAura, &json!({"updated":true,"wa_id":23}), 0);
+    let engine = fixture.engine();
+    write_json(
+        fixture.path("pull.json"),
+        &json!({"wa_id":23,"wa_str":"!WA:fixture"}),
+    );
     let initial = execute(&engine, &request).await;
     assert!(initial.receipt.is_none());
     assert_eq!(
         engine.status(&request.op_id).await.unwrap().operation.state,
         State::Unknown
     );
-    fs::remove_file(dir.path().join("pull.json")).unwrap();
+    fs::remove_file(fixture.path("pull.json")).unwrap();
     assert_eq!(
         engine.status(&request.op_id).await.unwrap().operation.state,
         State::Verified
@@ -1017,32 +989,29 @@ async fn newbee_requires_explicit_wa_version_on_readback_and_acknowledgement() {
 
 #[tokio::test]
 async fn newbee_checks_release_metadata_and_packed_file_evidence_after_restart() {
-    let dir = tempdir().unwrap();
     let digest = "0123456789abcdef0123456789abcdef";
-    let platform = newbee_push_fixture(
-        dir.path(),
+    let (fixture, mut request) = NewbeeReplay::push(
+        Resource::Plugin,
         &json!({"uploaded":true,"mod_id":23,"version":"1.0.1",
         "zip_bytes":125,"server_result":{"file_id":81,"file_size":125,"md5":digest}}),
         0,
     );
-    let mut request = newbee_push_request(dir.path(), Resource::Plugin);
     request.metadata["game_versions"] = json!("1,2");
     request.metadata["changelog"] = json!("First\nSecond");
-    let journal = dir.path().join("journal");
-    let path = dir.path().join("version-row.json");
-    fs::write(&path, json!({"changelog":"other"}).to_string()).unwrap();
-    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let path = fixture.path("version-row.json");
+    write_json(&path, &json!({"changelog":"other"}));
+    let engine = fixture.engine();
     assert_eq!(
         execute(&engine, &request).await.operation.state,
         State::Unknown
     );
-    let reopened = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let reopened = fixture.engine();
     for row in [
         json!({"game_versions":["1"]}),
         json!({"file_size":126}),
         json!({"md5":"ffffffffffffffffffffffffffffffff"}),
     ] {
-        fs::write(&path, row.to_string()).unwrap();
+        write_json(&path, &row);
         assert_eq!(
             reopened
                 .status(&request.op_id)
@@ -1053,12 +1022,10 @@ async fn newbee_checks_release_metadata_and_packed_file_evidence_after_restart()
             State::Unknown
         );
     }
-    fs::write(
+    write_json(
         path,
-        json!({"file_size":125,"md5":digest,"game_versions":["2","1"],"changelog":"First\r\nSecond"})
-            .to_string(),
-    )
-    .unwrap();
+        &json!({"file_size":125,"md5":digest,"game_versions":["2","1"],"changelog":"First\r\nSecond"}),
+    );
     assert_eq!(
         reopened
             .status(&request.op_id)
@@ -1072,9 +1039,8 @@ async fn newbee_checks_release_metadata_and_packed_file_evidence_after_restart()
 
 #[tokio::test]
 async fn newbee_verifies_unique_version_when_server_repacks_zip_size() {
-    let dir = tempdir().unwrap();
-    let platform = newbee_push_fixture(
-        dir.path(),
+    let (fixture, mut request) = NewbeeReplay::push(
+        Resource::Plugin,
         &json!({
             "uploaded": true,
             "mod_id": 23,
@@ -1084,17 +1050,15 @@ async fn newbee_verifies_unique_version_when_server_repacks_zip_size() {
         }),
         0,
     );
-    let mut request = newbee_push_request(dir.path(), Resource::Plugin);
     request.metadata["game_versions"] = json!("1.60.1");
     request.metadata["changelog"] = json!("Line 1\nLine 2");
-    fs::write(
-        dir.path().join("before.json"),
-        json!([{"file_id": 844769, "version_name": "1.0.0"}]).to_string(),
-    )
-    .unwrap();
-    fs::write(
-        dir.path().join("after.json"),
-        json!([
+    write_json(
+        fixture.path("before.json"),
+        &json!([{"file_id": 844769, "version_name": "1.0.0"}]),
+    );
+    write_json(
+        fixture.path("after.json"),
+        &json!([
             {"file_id": 844769, "version_name": "1.0.0", "file_size": 16_551_194},
             {
                 "file_id": 844808,
@@ -1103,12 +1067,9 @@ async fn newbee_verifies_unique_version_when_server_repacks_zip_size() {
                 "game_versions": ["1.60.1"],
                 "changelog": "Line 1\r\nLine 2"
             }
-        ])
-        .to_string(),
-    )
-    .unwrap();
-    let journal = dir.path().join("journal");
-    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+        ]),
+    );
+    let engine = fixture.engine();
     let result = execute(&engine, &request).await;
     assert_eq!(result.operation.state, State::Verified);
     assert_eq!(result.receipt.unwrap().remote_id, "844808");
@@ -1116,28 +1077,24 @@ async fn newbee_verifies_unique_version_when_server_repacks_zip_size() {
 
 #[tokio::test]
 async fn newbee_does_not_verify_a_weakaura_receipt_for_another_version() {
-    let dir = tempdir().unwrap();
-    let platform = newbee_push_fixture(
-        dir.path(),
+    let (fixture, request) = NewbeeReplay::push(
+        Resource::WeakAura,
         &json!({"updated": true, "wa_id": 23, "version": "1.0.2"}),
         0,
     );
-    let request = newbee_push_request(dir.path(), Resource::WeakAura);
-    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let engine = fixture.engine();
     assert_eq!(execute(&engine, &request).await.exit_code(), 6);
     assert_eq!(engine.resume(&request.op_id).await.unwrap().exit_code(), 6);
 }
 
 #[tokio::test]
 async fn newbee_explicit_push_rejection_is_terminal() {
-    let dir = tempdir().unwrap();
-    let platform = newbee_push_fixture(
-        dir.path(),
+    let (fixture, request) = NewbeeReplay::push(
+        Resource::Plugin,
         &json!({"error": "version_conflict", "message": "Version already exists"}),
         1,
     );
-    let request = newbee_push_request(dir.path(), Resource::Plugin);
-    let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+    let engine = fixture.engine();
     let result = execute(&engine, &request).await;
     assert_eq!(
         (result.operation.state, result.exit_code()),
@@ -1154,10 +1111,8 @@ async fn newbee_recovers_transport_and_crash_responses_by_pulling_the_original_w
         json!({"error": "api_error", "message": "unconfirmed response"}),
         Value::Null,
     ] {
-        let dir = tempdir().unwrap();
-        let platform = newbee_push_fixture(dir.path(), &reply, 3);
-        let request = newbee_push_request(dir.path(), Resource::WeakAura);
-        let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
+        let (fixture, request) = NewbeeReplay::push(Resource::WeakAura, &reply, 3);
+        let engine = fixture.engine();
         let result = execute(&engine, &request).await;
         assert_eq!(
             (result.operation.state, result.exit_code()),
@@ -1172,12 +1127,9 @@ async fn newbee_recovers_transport_and_crash_responses_by_pulling_the_original_w
 
 #[tokio::test]
 async fn newbee_receiptless_wa_requires_matching_changelog_even_when_version_and_content_changed() {
-    let dir = tempdir().unwrap();
-    let platform = newbee_push_fixture(dir.path(), &Value::Null, 3);
-    let mut request = newbee_push_request(dir.path(), Resource::WeakAura);
+    let (fixture, mut request) = NewbeeReplay::push(Resource::WeakAura, &Value::Null, 3);
     request.metadata["changelog"] = json!("Requested\nchange");
-    let journal = dir.path().join("journal");
-    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let engine = fixture.engine();
     let initial = execute(&engine, &request).await;
     assert_eq!(
         (initial.operation.state, initial.exit_code()),
@@ -1185,8 +1137,8 @@ async fn newbee_receiptless_wa_requires_matching_changelog_even_when_version_and
     );
     assert!(initial.receipt.is_none());
 
-    let pull = dir.path().join("pull.json");
-    let reopened = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let pull = fixture.path("pull.json");
+    let reopened = fixture.engine();
     for (row, expected) in [
         (
             json!({"wa_id": 23, "version": "1.0.1", "wa_str": "!WA:fixture", "wa_log": "Other change"}),
@@ -1201,7 +1153,7 @@ async fn newbee_receiptless_wa_requires_matching_changelog_even_when_version_and
             State::Verified,
         ),
     ] {
-        fs::write(&pull, row.to_string()).unwrap();
+        write_json(&pull, &row);
         let status = reopened.status(&request.op_id).await.unwrap();
         assert_eq!(status.operation.state, expected, "{row}");
         if expected == State::Unknown {
@@ -1214,18 +1166,15 @@ async fn newbee_receiptless_wa_requires_matching_changelog_even_when_version_and
 
 #[tokio::test]
 async fn newbee_failed_before_send_keeps_unchanged_wa_pending_after_restart() {
-    let dir = tempdir().unwrap();
-    let platform = newbee_push_fixture(dir.path(), &Value::Null, 3);
-    let request = newbee_push_request(dir.path(), Resource::WeakAura);
-    let journal = dir.path().join("journal");
+    let (fixture, request) = NewbeeReplay::push(Resource::WeakAura, &Value::Null, 3);
     let baseline =
         json!({"wa_id": 23, "version": "1.0.1", "wa_str": "!WA:fixture", "wa_log": "Previous"});
-    let pull = dir.path().join("remote-wa.json");
-    fs::write(&pull, baseline.to_string()).unwrap();
-    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let pull = fixture.path("remote-wa.json");
+    write_json(&pull, &baseline);
+    let engine = fixture.engine();
     let initial = execute(&engine, &request).await;
     assert!(initial.receipt.is_none());
-    let reopened = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let reopened = fixture.engine();
     for (log, expected) in [
         (Some("Previous"), State::Unknown),
         (None, State::Unknown),
@@ -1238,7 +1187,7 @@ async fn newbee_failed_before_send_keeps_unchanged_wa_pending_after_restart() {
         } else {
             row.as_object_mut().unwrap().remove("wa_log");
         }
-        fs::write(&pull, row.to_string()).unwrap();
+        write_json(&pull, &row);
         assert_eq!(
             reopened
                 .status(&request.op_id)
@@ -1259,16 +1208,14 @@ async fn newbee_matching_wa_after_receipt_loss_needs_an_observed_change() {
         json!({"wa_id": 23, "version": "1.0.1", "wa_str": "!WA:fixture"}),
         json!({"wa_id": 23, "version": "1.0.1", "wa_str": "!WA:fixture", "changelog": "First\nSecond"}),
     ] {
-        let dir = tempdir().unwrap();
-        let platform = newbee_push_fixture(dir.path(), &Value::Null, 3);
-        let mut request = newbee_push_request(dir.path(), Resource::WeakAura);
+        let (fixture, mut request) = NewbeeReplay::push(Resource::WeakAura, &Value::Null, 3);
         request.metadata["changelog"] = json!("First\nSecond");
-        let engine = PublishEngine::new(&platform, &dir.path().join("journal"), &[]).unwrap();
-        let remote = dir.path().join("remote-wa.json");
-        fs::write(&remote, baseline.to_string()).unwrap();
+        let engine = fixture.engine();
+        let remote = fixture.path("remote-wa.json");
+        write_json(&remote, &baseline);
         assert!(execute(&engine, &request).await.receipt.is_none());
         let visible = json!({"wa_id":23, "version":"1.0.1", "wa_str":"!WA:fixture", "changelog":"First\r\nSecond"});
-        fs::write(&remote, visible.to_string()).unwrap();
+        write_json(&remote, &visible);
         let outcome = engine.resume(&request.op_id).await.unwrap();
         assert_eq!(outcome.operation.state, State::Unknown, "{baseline}");
         assert!(outcome.receipt.is_none());
@@ -1287,12 +1234,10 @@ async fn newbee_resumes_legacy_wa_journals_with_raw_changelog_hashes() {
         ("before", "one\r\ntwo", "one\r\ntwo", State::Verified),
         ("one\r\ntwo", "one\ntwo", "one\ntwo", State::Unknown),
     ] {
-        let dir = tempdir().unwrap();
-        let platform = newbee_push_fixture(dir.path(), &Value::Null, 3);
-        let mut request = newbee_push_request(dir.path(), Resource::WeakAura);
+        let (fixture, mut request) = NewbeeReplay::push(Resource::WeakAura, &Value::Null, 3);
         request.metadata["changelog"] = json!(requested_log);
-        let journal = dir.path().join("journal");
-        let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+        let journal = fixture.path("journal");
+        let engine = fixture.engine();
         assert_eq!(
             execute(&engine, &request).await.operation.state,
             State::Unknown
@@ -1301,15 +1246,16 @@ async fn newbee_resumes_legacy_wa_journals_with_raw_changelog_hashes() {
         let persisted = slot.join("persisted.json");
         let mut operation: Value = serde_json::from_slice(&fs::read(&persisted).unwrap()).unwrap();
         operation["evidence"] = json!(json!({"version":hash(&json!("1.0.1")), "changelog":hash(&json!(requested_log)), "game_versions":null}).to_string());
-        fs::write(persisted, operation.to_string()).unwrap();
-        fs::write(slot.join("submitted.json"), json!({"baseline":[hash(&json!("1.0.1")),hash(&json!("!WA:fixture")),hash(&json!(old_log))]}).to_string()).unwrap();
-        fs::write(
-            dir.path().join("pull.json"),
-            json!({"wa_id":23,"version":"1.0.1","wa_str":"!WA:fixture","changelog":readback_log})
-                .to_string(),
-        )
-        .unwrap();
-        let reopened = PublishEngine::new(&platform, &journal, &[]).unwrap();
+        write_json(persisted, &operation);
+        write_json(
+            slot.join("submitted.json"),
+            &json!({"baseline":[hash(&json!("1.0.1")),hash(&json!("!WA:fixture")),hash(&json!(old_log))]}),
+        );
+        write_json(
+            fixture.path("pull.json"),
+            &json!({"wa_id":23,"version":"1.0.1","wa_str":"!WA:fixture","changelog":readback_log}),
+        );
+        let reopened = fixture.engine();
         assert_eq!(
             reopened
                 .status(&request.op_id)
@@ -1324,18 +1270,15 @@ async fn newbee_resumes_legacy_wa_journals_with_raw_changelog_hashes() {
 
 #[tokio::test]
 async fn newbee_wrong_project_receipt_blocks_version_name_recovery() {
-    let dir = tempdir().unwrap();
-    let platform = newbee_push_fixture(
-        dir.path(),
+    let (fixture, request) = NewbeeReplay::push(
+        Resource::Plugin,
         &json!({"uploaded": true, "mod_id": 24, "version": "1.0.1", "server_result": {"file_id": 81}}),
         0,
     );
-    let request = newbee_push_request(dir.path(), Resource::Plugin);
-    let journal = dir.path().join("journal");
-    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let engine = fixture.engine();
     let result = execute(&engine, &request).await;
     assert_eq!(result.exit_code(), 6);
-    let reopened = PublishEngine::new(&platform, &journal, &[]).unwrap();
+    let reopened = fixture.engine();
     assert_eq!(reopened.resume(&request.op_id).await.unwrap(), result);
     let operation = serde_json::to_value(&result.operation).unwrap();
     assert_eq!(operation["receipt_conflict"]["reported_project"], "24");
@@ -1348,10 +1291,7 @@ async fn status_cannot_settle_a_live_submission_before_its_explicit_rejection() 
         if request.method == "POST" {
             Response::json(403, json!({})).delayed(Duration::from_millis(100))
         } else {
-            Response::json(
-                200,
-                json!({"code": 200, "data": {"projectId": 200000023, "name": "existing"}}),
-            )
+            Response::modus(json!({"projectId": 200000023, "name": "existing"}))
         }
     })
     .await;
@@ -1388,17 +1328,17 @@ async fn blackbox_cos_upload_and_final_module_readback() {
     let bytes = archive();
     let data = bytes.clone();
     let mock = Server::start(move |request, base| {
-        let path = request.path.split('?').next().unwrap();
+        let path = request.route();
         if path == "/wow/open_platform/module_version/list/" && uploaded.load(Ordering::SeqCst) {
-            return blackbox_reply(json!({"total": 1, "versionList": [{
+            return Response::blackbox(json!({"total": 1, "versionList": [{
                 "id": 81, "moduleId": 23, "name": "fixture", "type": 1, "gameVersions": "23",
                 "fileUrlHeybox": format!("{base}/wow/wow_module_file/wowretail/fixture.zip"),
                 "fileUrl": format!("{base}/obsolete.zip"),
             }]}));
         }
         match path {
-            "/wow/open_platform/module_version/list/" => blackbox_reply(json!({"total": 0, "versionList": []})),
-            "/wow/cos/upload/token/" => blackbox_reply(json!({
+            "/wow/open_platform/module_version/list/" => Response::blackbox(json!({"total": 0, "versionList": []})),
+            "/wow/cos/upload/token/" => Response::blackbox(json!({
                 "info": {"bucket": "fixture-123", "region": "ap-shanghai", "host": "wow.max-c.com",
                     "Credentials": {"TmpSecretID": "fixture-id", "TmpSecretKey": "fixture-key", "Token": "fixture-token"}},
                 "files": [{"key": "wow/module/fixture.zip"}]
@@ -1411,11 +1351,11 @@ async fn blackbox_cos_upload_and_final_module_readback() {
                 assert!(request.headers["authorization"].starts_with("q-sign-algorithm=sha1&"));
                 Response::bytes(200, vec![]).header("ETag", format!("\"{}\"", hex::encode(md5::Md5::digest(&data))))
             }
-            "/wow/open_platform/plugin/package/inspect/" => blackbox_reply(json!({"isValid":true})),
+            "/wow/open_platform/plugin/package/inspect/" => Response::blackbox(json!({"isValid":true})),
             "/wow/open_platform/module_version/upsert/" => {
                 assert!(String::from_utf8_lossy(&request.body).contains("moduleId=23"));
                 uploaded.store(true, Ordering::SeqCst);
-                blackbox_reply(json!({"versionId": 81}))
+                Response::blackbox(json!({"versionId": 81}))
             }
             "/wow/wow_module_file/wowretail/fixture.zip" => Response::bytes(200, data.clone()),
             _ => panic!("unexpected fixture route {path}"),
@@ -1448,7 +1388,7 @@ async fn http_timeout_after_commit_does_not_replay() {
     let mock = Server::start(move |request, _| {
         if request.method == "POST" {
             committed.store(true, Ordering::SeqCst);
-            Response::json(200, json!({"id": 81})).delayed(Duration::from_secs(5))
+            Response::ok(json!({"id": 81})).delayed(Duration::from_secs(5))
         } else if committed.load(Ordering::SeqCst) {
             list(std::slice::from_ref(&file))
         } else {
@@ -1510,7 +1450,7 @@ fn dd_backup_zip(component: &[u8]) -> (Vec<u8>, Value) {
         "material": {"items": [], "size": 0, "md5": ""},
         "font": {"items": [], "size": 0, "md5": ""},
     });
-    let bytes = zip_members(&[
+    let bytes = common::archives::zip(&[
         ("manifest.json", manifest.to_string().as_bytes()),
         ("known_addon.zip", component),
     ]);
@@ -1544,7 +1484,7 @@ async fn dd_backup_replay(
     let finalized = AtomicBool::new(false);
     let deleted = AtomicBool::new(false);
     let mock = Server::start(move |request, base| {
-        let path = request.path.split('?').next().unwrap();
+        let path = request.route();
         let result = match path {
             "/backup/pre_create" => {
                 json!({"sn": "81", "known_addon": {"u_url": format!("{base}/object?mock=1")}})
@@ -1581,7 +1521,7 @@ async fn dd_backup_replay(
             }
             _ => panic!("unexpected route {path}"),
         };
-        Response::json(200, json!({"code": 0, "result": result}))
+        Response::dd(json!(result))
     })
     .await;
     let platform = Dd::with_endpoint("fixture", &mock.url, MockDdSigner).unwrap();
@@ -1607,7 +1547,7 @@ async fn modus_backup_rename_skips_equal_name_and_references_still_block_delete(
             }
             "/api/system/user/backup/list" => json!([{"id": 81}]),
             "/api/system/user/share/list" => {
-                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let body: Value = request.json();
                 if body["server"] == 4 {
                     json!({"list": [{"shareId": 20}], "total": 1})
                 } else {
@@ -1617,7 +1557,7 @@ async fn modus_backup_rename_skips_equal_name_and_references_still_block_delete(
             "/api/system/user/share/detail" => json!([{"shareId": 20, "backupId": 81}]),
             _ => panic!("unexpected request {:?}", request.path),
         };
-        Response::json(200, json!({"code": 200, "data": value}))
+        Response::modus(json!(value))
     })
     .await;
     let platform =
@@ -1650,11 +1590,10 @@ async fn modus_delete_stays_pending_until_detail_confirms_not_found() {
             "/api/system/user/backup/detail/81" if deleted.load(Ordering::SeqCst) => {
                 return match readbacks.fetch_add(1, Ordering::SeqCst) {
                     0 => Response::json(403, json!({})),
-                    1 => Response::json(200, json!({"code": 403, "success": false})),
-                    2 => Response::json(
-                        200,
-                        json!({"code":500,"msg":"cache entry not found","data":null}),
-                    ),
+                    1 => Response::ok(json!({"code": 403, "success": false})),
+                    2 => {
+                        Response::ok(json!({"code":500,"msg":"cache entry not found","data":null}))
+                    }
                     _ => Response::json(404, json!({})),
                 };
             }
@@ -1671,7 +1610,7 @@ async fn modus_delete_stays_pending_until_detail_confirms_not_found() {
             }
             _ => panic!("unexpected request {:?}", request.path),
         };
-        Response::json(200, json!({"code": 200, "data": value}))
+        Response::modus(json!(value))
     })
     .await;
     let platform =
@@ -1702,11 +1641,11 @@ async fn curseforge_readback_rejection_is_terminal() {
     let file = file_row(&bytes);
     let readback_ready = AtomicBool::new(false);
     let server = Server::start(move |request, _| match request.path.as_str() {
-        "/api/projects/23/upload-file" => Response::json(200, json!({"id": 81})),
+        "/api/projects/23/upload-file" => Response::ok(json!({"id": 81})),
         "/v1/mods/23/files/81" if readback_ready.swap(true, Ordering::SeqCst) => {
             let mut file = file.clone();
             file["fileStatus"] = json!(5);
-            Response::json(200, json!({"data": file}))
+            Response::ok(json!({"data": file}))
         }
         "/v1/mods/23/files/81" => Response::json(404, json!({})),
         _ => list(&[]),
@@ -1731,13 +1670,11 @@ async fn curseforge_readback_rejection_is_terminal() {
 async fn exact_execute_recovers_persisted_only_operation_for_one_write() {
     let bytes = archive();
     let file = file_row(&bytes);
-    let server = Server::start(move |request, _| match request.path.as_str() {
-        "/api/projects/23/upload-file" => Response::json(200, json!({"id": 81})),
-        "/v1/mods/23/files/81" => Response::json(200, json!({"data": file})),
-        "/v1/mods/23/files?index=0&pageSize=50" => list(&[]),
-        _ => panic!("unexpected request {:?}", request.path),
-    })
-    .await;
+    let server = mock_routes! { |request, _| request.path.as_str();
+        "/api/projects/23/upload-file" => ok {"id": 81},
+        "/v1/mods/23/files/81" => ok {"data": file},
+        "/v1/mods/23/files?index=0&pageSize=50" => send (list(&[])),
+    };
     let platform = cf(&server);
     let dir = tempdir().unwrap();
     let request = cf_request(dir.path(), &bytes);
@@ -1790,16 +1727,12 @@ async fn curseforge_baseline_503_leaves_first_write_available() {
     let file = file_row(&bytes);
     let baseline_unavailable = Arc::new(AtomicBool::new(true));
     let unavailable = Arc::clone(&baseline_unavailable);
-    let server = Server::start(move |request, _| match request.path.as_str() {
-        "/api/projects/23/upload-file" => Response::json(200, json!({"id": 81})),
-        "/v1/mods/23/files/81" => Response::json(200, json!({"data": file})),
-        "/v1/mods/23/files?index=0&pageSize=50" if unavailable.load(Ordering::SeqCst) => {
-            Response::json(503, json!({}))
-        }
-        "/v1/mods/23/files?index=0&pageSize=50" => list(&[]),
-        _ => panic!("unexpected request {:?}", request.path),
-    })
-    .await;
+    let server = mock_routes! { |request, _| request.path.as_str();
+        "/api/projects/23/upload-file" => ok {"id": 81},
+        "/v1/mods/23/files/81" => ok {"data": file},
+        "/v1/mods/23/files?index=0&pageSize=50" if unavailable.load(Ordering::SeqCst) => send (Response::json(503, json!({}))),
+        "/v1/mods/23/files?index=0&pageSize=50" => send (list(&[])),
+    };
     let platform = cf(&server);
     let dir = tempdir().unwrap();
     let request = cf_request(dir.path(), &bytes);
@@ -1820,18 +1753,6 @@ async fn curseforge_baseline_503_leaves_first_write_available() {
     assert_eq!(server.count("POST", "/api/projects/23/upload-file"), 1);
 }
 
-fn zip_members(members: &[(&str, &[u8])]) -> Vec<u8> {
-    use std::io::{Cursor, Write as _};
-
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for &(name, bytes) in members {
-        zip.start_file(name, zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(bytes).unwrap();
-    }
-    zip.finish().unwrap().into_inner()
-}
-
 async fn check_curseforge_zip_plan(bytes: &[u8]) -> Result<Run, PublishError> {
     let server =
         Server::start(|request, _| panic!("plan made a request to {:?}", request.path)).await;
@@ -1844,7 +1765,7 @@ async fn check_curseforge_zip_plan(bytes: &[u8]) -> Result<Run, PublishError> {
 
 #[tokio::test]
 async fn archive_plan_rejects_duplicate_zip_members() {
-    let mut zip = zip_members(&[("Fixture/a.txt", b"a"), ("Fixture/b.txt", b"b")]);
+    let mut zip = common::archives::zip(&[("Fixture/a.txt", b"a"), ("Fixture/b.txt", b"b")]);
     let original = b"Fixture/b.txt";
     let replacement = b"Fixture/a.txt";
     let duplicates: Vec<_> = zip
@@ -1866,7 +1787,7 @@ async fn archive_plan_rejects_duplicate_zip_members() {
 async fn archive_plan_rejects_windows_forbidden_member_characters() {
     for forbidden in ['?', '*', '<', '>', ':', '"', '|', '\u{001f}', '\u{007f}'] {
         let name = format!("Fixture/item{forbidden}.txt");
-        let zip = zip_members(&[(&name, b"fixture")]);
+        let zip = common::archives::zip(&[(&name, b"fixture")]);
         assert!(
             matches!(
                 check_curseforge_zip_plan(&zip).await,
@@ -1879,12 +1800,10 @@ async fn archive_plan_rejects_windows_forbidden_member_characters() {
 
 #[tokio::test]
 async fn newbee_preclaim_conflict_stays_rejected_when_version_disappears() {
-    let dir = tempdir().unwrap();
-    let platform = newbee_push_fixture(dir.path(), &json!({}), 0);
-    let request = newbee_push_request(dir.path(), Resource::Plugin);
-    let journal = dir.path().join("journal");
-    let engine = PublishEngine::new(&platform, &journal, &[]).unwrap();
-    let conflict = dir.path().join("existing-version");
+    let (fixture, request) = NewbeeReplay::push(Resource::Plugin, &json!({}), 0);
+    let journal = fixture.path("journal");
+    let engine = fixture.engine();
+    let conflict = fixture.path("existing-version");
     fs::write(&conflict, b"").unwrap();
     let original = execute(&engine, &request).await;
     assert_eq!(original.operation.state, State::Rejected);
@@ -1892,7 +1811,7 @@ async fn newbee_preclaim_conflict_stays_rejected_when_version_disappears() {
     assert_eq!(execute(&engine, &request).await, original);
     assert_eq!(engine.resume(&request.op_id).await.unwrap(), original);
     assert!(!journal.join(&request.op_id).join("submitted.json").exists());
-    assert!(!dir.path().join("push.called").exists());
+    assert!(!fixture.path("push.called").exists());
 }
 
 #[tokio::test]
@@ -1909,7 +1828,7 @@ async fn modus_grant_or_storage_rejection_prevents_registration_and_replay() {
                 }
                 _ => return Response::json(403, json!({})),
             };
-            Response::json(200, json!({"code":200,"data":data}))
+            Response::modus(json!(data))
         })
         .await;
         let dir = tempdir().unwrap();

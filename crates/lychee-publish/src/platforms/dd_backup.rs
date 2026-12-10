@@ -27,18 +27,20 @@ pub(super) fn backup_bundle(bytes: &[u8]) -> Result<BackupBundle, PublishError> 
     archive::check_bytes(bytes)?;
     let invalid = || input("invalid DD backup manifest or component archive");
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| invalid())?;
-    let manifest = {
+    let mut read_member = |name: &str, limit: u64| -> Result<Vec<u8>, PublishError> {
         let mut raw = Vec::new();
-        zip.by_name("manifest.json")
+        zip.by_name(name)
             .map_err(|_| invalid())?
-            .take(MANIFEST_BYTE_LIMIT + 1)
+            .take(limit + 1)
             .read_to_end(&mut raw)
             .map_err(|_| invalid())?;
-        if raw.len() as u64 > MANIFEST_BYTE_LIMIT {
+        if raw.len() as u64 > limit {
             return Err(invalid());
         }
-        serde_json::from_slice::<Value>(&raw).map_err(|_| invalid())?
+        Ok(raw)
     };
+    let raw = read_member("manifest.json", MANIFEST_BYTE_LIMIT)?;
+    let manifest: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
     if manifest["name"]
         .as_str()
         .is_some_and(|name| name.chars().count() > 14)
@@ -71,12 +73,7 @@ pub(super) fn backup_bundle(bytes: &[u8]) -> Result<BackupBundle, PublishError> 
             return Err(invalid());
         }
         remaining -= size;
-        let mut bytes = Vec::new();
-        zip.by_name(&format!("{group}.zip"))
-            .map_err(|_| invalid())?
-            .take(size + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| invalid())?;
+        let bytes = read_member(&format!("{group}.zip"), size)?;
         let md5 = hex::encode(Md5::digest(&bytes));
         if bytes.len() as u64 != size
             || spec["md5"]
@@ -122,15 +119,8 @@ pub(super) fn backup_projection(value: &Value) -> Option<Value> {
     let mut groups = serde_json::Map::new();
     for group in BACKUP_GROUPS {
         let key = if group == "wtf" { "accounts" } else { "items" };
-        let entries = match value.get(group) {
-            None | Some(Value::Null) => Vec::new(),
-            Some(group_obj) => match group_obj.get(key) {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(items)) => items.clone(),
-                _ => return None,
-            },
-        };
-        groups.insert(group.into(), Value::Array(entries));
+        let entries = super::component_rows(&value[group], key)?;
+        groups.insert(group.into(), json!(entries));
     }
     let name = match value.get("name") {
         None | Some(Value::Null) => "",

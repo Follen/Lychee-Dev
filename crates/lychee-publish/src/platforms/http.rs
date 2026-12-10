@@ -544,6 +544,16 @@ pub(super) fn positive(s: &str) -> bool {
         .is_ok_and(|number| number > 0 && number.to_string() == s)
 }
 
+pub(super) fn id_field(value: &Value, aliases: &[&str]) -> Option<String> {
+    aliases.iter().find_map(|key| identifier(&value[*key]))
+}
+
+pub(super) fn list_or_field<'a>(value: &'a Value, aliases: &[&str]) -> Option<&'a Vec<Value>> {
+    value
+        .as_array()
+        .or_else(|| aliases.iter().find_map(|key| value[*key].as_array()))
+}
+
 pub(super) fn identifier(value: &Value) -> Option<String> {
     let id = match value {
         Value::String(id) => id.clone(),
@@ -634,6 +644,11 @@ pub(super) fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+pub(super) fn matches_text(text: &str, digest: &crate::ArtifactDigest) -> bool {
+    let matches = |bytes| blake3::hash(bytes).to_hex().as_str() == digest.blake3;
+    matches(text.as_bytes()) || matches(normalize_newlines(text).as_bytes())
+}
+
 pub(super) fn fingerprint(value: &Value) -> String {
     blake3::hash(value.to_string().as_bytes())
         .to_hex()
@@ -668,8 +683,44 @@ pub(super) async fn matches_bytes(
 }
 
 #[derive(Default)]
+pub(super) struct PageTotal(Option<u64>);
+
+impl PageTotal {
+    pub fn observe(
+        &mut self,
+        next: Option<u64>,
+        error: impl FnOnce() -> PublishError,
+    ) -> Result<(), PublishError> {
+        if let Some(next) = next {
+            if self.0.is_some_and(|previous| previous != next) {
+                return Err(error());
+            }
+            self.0 = Some(next);
+        }
+        Ok(())
+    }
+
+    pub fn complete(
+        &self,
+        seen: usize,
+        rows: usize,
+        end_without_total: bool,
+        error: impl FnOnce() -> PublishError,
+    ) -> Result<bool, PublishError> {
+        let Some(total) = self.0 else {
+            return Ok(end_without_total);
+        };
+        match (seen as u64).cmp(&total) {
+            std::cmp::Ordering::Equal => Ok(true),
+            std::cmp::Ordering::Less if rows != 0 => Ok(false),
+            _ => Err(error()),
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct PageCoverage {
-    total: Option<u64>,
+    total: PageTotal,
     ids: std::collections::HashSet<String>,
 }
 
@@ -683,20 +734,16 @@ impl PageCoverage {
     ) -> Result<bool, PublishError> {
         let invalid = || protocol("platform pagination is incomplete or inconsistent");
         let total = number(total).ok_or_else(invalid)?;
-        if self.total.is_some_and(|previous| previous != total) || rows > limit {
+        self.total.observe(Some(total), invalid)?;
+        if rows > limit {
             return Err(invalid());
         }
-        self.total = Some(total);
         for id in ids {
             if !self.ids.insert(id?) {
                 return Err(invalid());
             }
         }
-        let count = self.ids.len() as u64;
-        if count > total || (rows == 0 && count < total) {
-            return Err(invalid());
-        }
-        Ok(count == total)
+        self.total.complete(self.ids.len(), rows, false, invalid)
     }
 }
 

@@ -1,8 +1,11 @@
 //! Transactional add-on publishing with durable readback and local planning.
 
 #[cfg(test)]
+extern crate self as lychee_publish;
+
+#[cfg(test)]
 #[path = "../tests/common/mod.rs"]
-mod fixture;
+mod common;
 
 mod engine;
 mod journal;

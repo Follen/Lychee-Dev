@@ -17,10 +17,9 @@ use super::http::{self, Http, identifier, input, positive, protocol, required_id
 use crate::metadata::{Fields, non_blank, non_empty_array};
 use crate::session::{QrPollState, SessionCookie, StoredSession};
 use crate::{
-    Action, Artifact, CatalogReport, Deletion, DiagnosticStage, E2E_SWEEP_PREFIX, Operation,
-    PlatformId, PreflightCheck, PreflightReport, ProblemDetail, PublishError, PublishPlatform,
-    PublishRequest, Readback, ReadbackOutcome, Receipt, Resource, Submission, SweepCandidate,
-    SweepFailure, SweepReport,
+    Action, Artifact, CatalogReport, Deletion, DiagnosticStage, Operation, PlatformId,
+    PreflightReport, ProblemDetail, PublishError, PublishPlatform, PublishRequest, Readback,
+    ReadbackOutcome, Receipt, Resource, Submission, SweepReport,
 };
 
 pub const ORIGIN: &str = "https://workshopapi.xiaoheihe.cn";
@@ -800,6 +799,23 @@ impl Blackbox {
         Ok((builder, context))
     }
 
+    async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, PublishError> {
+        self.call(Method::GET, path, query, None).await
+    }
+
+    async fn post(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, PublishError> {
+        self.call(Method::POST, path, query, None).await
+    }
+
+    async fn post_form(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        form: &Value,
+    ) -> Result<Value, PublishError> {
+        self.call(Method::POST, path, query, Some(form)).await
+    }
+
     async fn call(
         &self,
         method: Method,
@@ -873,11 +889,10 @@ impl Blackbox {
             form["mode"] = json!(mode);
         }
         let result = self
-            .call(
-                Method::POST,
+            .post_form(
                 "/wow/open_platform/plugin/package/inspect/",
                 &[("_notip", "1")],
-                Some(&form),
+                &form,
             )
             .await?;
         if result["isValid"] != true {
@@ -897,21 +912,19 @@ impl Blackbox {
         }
         let mut rows = Vec::new();
         let mut seen = HashSet::new();
-        let mut total = None;
+        let mut total = http::PageTotal::default();
         let mut first_total = None;
         for page in 0..100 {
             let offset = rows.len().to_string();
             let limit = VERSION_LIMIT.to_string();
             let value = self
-                .call(
-                    Method::GET,
+                .get(
                     VERSIONS,
                     &[
                         ("moduleId", module_id),
                         ("offset", &offset),
                         ("limit", &limit),
                     ],
-                    None,
                 )
                 .await?;
             let chunk = value["versionList"].as_array().ok_or_else(invalid_page)?;
@@ -938,12 +951,7 @@ impl Blackbox {
                 && count == Some(0)
                 && count_fields == 1
                 && value.get("total").is_some();
-            if let Some(count) = count.filter(|_| !placeholder) {
-                if total.is_some_and(|known| known != count) {
-                    return Err(invalid_page());
-                }
-                total = Some(count);
-            }
+            total.observe(count.filter(|_| !placeholder), invalid_page)?;
             for row in chunk {
                 let id = required_id(&row["id"])?;
                 if !positive(&id)
@@ -956,20 +964,8 @@ impl Blackbox {
                 }
             }
             rows.extend(chunk.iter().cloned());
-            if let Some(total) = total {
-                if rows.len() as u64 > total {
-                    return Err(invalid_page());
-                }
-                if rows.len() as u64 == total {
-                    return Ok(rows);
-                }
-            }
-            if chunk.is_empty() {
-                return if total.is_none() {
-                    Ok(rows)
-                } else {
-                    Err(invalid_page())
-                };
+            if total.complete(rows.len(), chunk.len(), chunk.is_empty(), invalid_page)? {
+                return Ok(rows);
             }
         }
         Err(invalid_page())
@@ -977,12 +973,11 @@ impl Blackbox {
 
     /// Fetch the current WeakAura tag groups accepted by Blackbox.
     pub async fn wa_tags(&self) -> Result<Value, PublishError> {
-        self.call(Method::POST, "/wow/get_wa_tag_list/", &[], None)
-            .await
+        self.post("/wow/get_wa_tag_list/", &[]).await
     }
 
     async fn backups(&self) -> Result<Vec<Value>, PublishError> {
-        let response = self.call(Method::POST, BACKUPS, &[], None).await?;
+        let response = self.post(BACKUPS, &[]).await?;
         let rows = response["backupList"].as_array().ok_or_else(invalid_page)?;
         let ids = identities(rows, "ID")?;
         if response
@@ -1018,9 +1013,7 @@ impl Blackbox {
                 SHARE_LIMIT,
             ),
             Resource::Plugin | Resource::Project => {
-                let result = self
-                    .call(Method::GET, "/wow/open_platform/module/list/", &[], None)
-                    .await?;
+                let result = self.get("/wow/open_platform/module/list/", &[]).await?;
                 let rows = result["moduleList"].as_array().ok_or_else(invalid_page)?;
                 identities(rows, "id")?;
                 return Ok(rows.clone());
@@ -1029,13 +1022,12 @@ impl Blackbox {
         };
         let mut all = vec![];
         let mut seen = HashSet::new();
-        let mut total = None;
+        let mut total = http::PageTotal::default();
         for _ in 0..1000 {
             let offset = seen.len().to_string();
             let limit = page_size.to_string();
             let response = self
-                .call(
-                    Method::POST,
+                .post(
                     route,
                     &[
                         ("strappid", branch),
@@ -1044,7 +1036,6 @@ impl Blackbox {
                         (order, sort),
                         ("my_publish", "1"),
                     ],
-                    None,
                 )
                 .await?;
             let rows = response[field].as_array().ok_or_else(invalid_page)?;
@@ -1053,17 +1044,7 @@ impl Blackbox {
             }
             if let Some(count) = response.get("total") {
                 let count = count.as_u64().ok_or_else(invalid_page)?;
-                if total.is_some_and(|previous| previous != count) {
-                    return Err(invalid_page());
-                }
-                total = Some(count);
-            }
-            if rows.is_empty() {
-                return if total.is_none_or(|total| seen.len() as u64 == total) {
-                    Ok(all)
-                } else {
-                    Err(invalid_page())
-                };
+                total.observe(Some(count), invalid_page)?;
             }
             for row in rows {
                 let id = required_id(&row[id_key])?;
@@ -1082,12 +1063,7 @@ impl Blackbox {
                     id
                 } else {
                     let detail = self
-                        .call(
-                            Method::POST,
-                            "/wow/v2/share/detail/",
-                            &[("share_id", &id)],
-                            None,
-                        )
+                        .post("/wow/v2/share/detail/", &[("share_id", &id)])
                         .await?;
                     if required_id(&detail["ShareID"])? != id {
                         return Err(invalid_page());
@@ -1100,10 +1076,7 @@ impl Blackbox {
                     ));
                 }
             }
-            if total.is_some_and(|total| seen.len() as u64 > total) {
-                return Err(invalid_page());
-            }
-            if total == Some(seen.len() as u64) {
+            if total.complete(seen.len(), rows.len(), rows.is_empty(), invalid_page)? {
                 return Ok(all);
             }
         }
@@ -1128,30 +1101,18 @@ impl Blackbox {
         let mut detail = match resource {
             Resource::WeakAura => {
                 let version = required_id(&row["LatestVersion"]["Version"])?;
-                self.call(
-                    Method::POST,
+                self.post(
                     "/wow/get_wa_detail/",
                     &[("slug", &id), ("version_id", &version)],
-                    None,
                 )
                 .await?
             }
             Resource::Share => {
-                self.call(
-                    Method::POST,
-                    "/wow/v2/share/detail/",
-                    &[("share_id", &id)],
-                    None,
-                )
-                .await?
+                self.post("/wow/v2/share/detail/", &[("share_id", &id)])
+                    .await?
             }
             _ => self
-                .call(
-                    Method::GET,
-                    "/wow/open_platform/module/detail/",
-                    &[("moduleId", &id)],
-                    None,
-                )
+                .get("/wow/open_platform/module/detail/", &[("moduleId", &id)])
                 .await?["module"]
                 .take(),
         };
@@ -1319,11 +1280,7 @@ impl Blackbox {
                     form["proofUrls"] = json!(urls);
                 }
                 if let Some(artifact) = artifact {
-                    let digest = submission
-                        .operation()
-                        .artifact
-                        .as_ref()
-                        .ok_or_else(|| protocol("missing package digest"))?;
+                    let digest = submission.artifact_digest("missing package digest")?;
                     form["packageUrl"] = json!(self.upload_module(artifact, digest).await?);
                 }
                 ("/wow/open_platform/plugin/submit/", form)
@@ -1354,7 +1311,7 @@ impl Blackbox {
             }
             _ => return Err(input("unexpected Blackbox publication")),
         };
-        let result = self.call(Method::POST, route, &query, Some(&form)).await?;
+        let result = self.post_form(route, &query, &form).await?;
         let remote = identifier(&result[key]).or_else(|| {
             if matches!(resource, Resource::Project | Resource::Plugin) {
                 identifier(&result["module_id"])
@@ -1394,23 +1351,20 @@ impl Blackbox {
     ) -> Result<ReadbackOutcome, PublishError> {
         let evidence = AuthorEvidence::parse(op.evidence.as_deref().unwrap_or_default());
         if evidence.uploaded_logo_blake3.is_some() && op.blackbox_logo.is_none() {
-            return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                DiagnosticStage::Readback,
+            return Ok(ReadbackOutcome::not_visible(
                 "Blackbox local icon upload was not recorded before submission",
-            )));
+            ));
         }
         let Some(baseline) = &op.baseline else {
-            return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                DiagnosticStage::Readback,
+            return Ok(ReadbackOutcome::not_visible(
                 "Blackbox operation has no recorded author baseline",
-            )));
+            ));
         };
         Ok(self.find_author(op, receipt, baseline).await?.map_or_else(
             || {
-                ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                    DiagnosticStage::Readback,
+                ReadbackOutcome::not_visible(
                     "Blackbox publication is not yet uniquely matched in author list",
-                ))
+                )
             },
             |(_, audit)| audit,
         ))
@@ -1501,57 +1455,45 @@ impl Blackbox {
             }
             let receipt = Receipt { remote_id: id };
             let audit = match resource {
-                Resource::Plugin if version_rejected => {
-                    ReadbackOutcome::rejected(ProblemDetail::rejected(
-                        DiagnosticStage::Readback,
-                        Some("auditState=rejected".into()),
-                        "Blackbox initial module version was rejected during review",
-                    ))
-                }
-                Resource::Plugin if version_reviewing => {
-                    ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                        DiagnosticStage::Readback,
-                        Some("auditState=1".into()),
-                        "Blackbox initial module version is awaiting moderation review (auditState 1)",
-                    ))
-                }
+                Resource::Plugin if version_rejected => ReadbackOutcome::remote_rejection(
+                    Some("auditState=rejected".into()),
+                    "Blackbox initial module version was rejected during review",
+                ),
+                Resource::Plugin if version_reviewing => ReadbackOutcome::awaiting_review(
+                    Some("auditState=1".into()),
+                    "Blackbox initial module version is awaiting moderation review (auditState 1)",
+                ),
                 Resource::WeakAura | Resource::Share => match http::number(&detail["AuditState"]) {
                     Some(2) => ReadbackOutcome::verified(receipt.clone()),
-                    Some(3) => ReadbackOutcome::rejected(ProblemDetail::rejected(
-                        DiagnosticStage::Readback,
+                    Some(3) => ReadbackOutcome::remote_rejection(
                         Some("AuditState=3".into()),
                         "Blackbox publication was rejected during moderation review (AuditState 3)",
-                    )),
+                    ),
                     None if resource == Resource::Share && detail["Open"] == false => {
                         ReadbackOutcome::verified(receipt.clone())
                     }
-                    Some(1) => ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                        DiagnosticStage::Readback,
+                    Some(1) => ReadbackOutcome::awaiting_review(
                         Some("AuditState=1".into()),
                         "Blackbox publication is awaiting moderation review (AuditState 1)",
-                    )),
-                    Some(5) => ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                        DiagnosticStage::Readback,
+                    ),
+                    Some(5) => ReadbackOutcome::awaiting_review(
                         Some("AuditState=5".into()),
                         "Blackbox publication is awaiting manual moderation review (AuditState 5)",
-                    )),
-                    other => ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                        DiagnosticStage::Readback,
-                        format!("Blackbox publication AuditState is {other:?}"),
+                    ),
+                    other => ReadbackOutcome::not_visible(format!(
+                        "Blackbox publication AuditState is {other:?}"
                     )),
                 },
                 _ => match http::number(&detail["status"]) {
                     Some(1) => ReadbackOutcome::verified(receipt.clone()),
-                    Some(4) => ReadbackOutcome::rejected(ProblemDetail::rejected(
-                        DiagnosticStage::Readback,
+                    Some(4) => ReadbackOutcome::remote_rejection(
                         Some("status=4".into()),
                         "Blackbox module was rejected during review (status 4)",
-                    )),
-                    other => ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                        DiagnosticStage::Readback,
+                    ),
+                    other => ReadbackOutcome::awaiting_review(
                         other.map(|s| format!("status={s}")),
                         "Blackbox module is awaiting moderation review",
-                    )),
+                    ),
                 },
             };
             if found.replace((receipt, audit)).is_some() {
@@ -1570,7 +1512,7 @@ impl Blackbox {
         let mut plan = backup_plan(req, artifact)?;
         submission.claim()?;
         let allocation = self
-            .call(Method::POST, "/wow/create_backup/", &[], Some(&json!({})))
+            .post_form("/wow/create_backup/", &[], &json!({}))
             .await?;
         let receipt = Receipt {
             remote_id: required_id(&allocation["ID"])?,
@@ -1584,17 +1526,11 @@ impl Blackbox {
             ));
         }
         if let (Some(file), Some((field, kind))) = (artifact, plan.archive) {
-            let digest = submission
-                .operation()
-                .artifact
-                .as_ref()
-                .ok_or_else(|| protocol("missing backup archive digest"))?;
+            let digest = submission.artifact_digest("missing backup archive digest")?;
             let grant = self
-                .call(
-                    Method::POST,
+                .post(
                     "/wow/get_user_backup_credential/",
                     &[("backup_id", &receipt.remote_id), ("file_type", kind)],
-                    None,
                 )
                 .await?;
             let host = grant["host"]
@@ -1634,11 +1570,10 @@ impl Blackbox {
         plan.manifest["ID"] = allocation["ID"].clone();
         let config = STANDARD.encode(plan.manifest.to_string().as_bytes());
         submission.mark_finalizing()?;
-        self.call(
-            Method::POST,
+        self.post_form(
             "/wow/save_user_configuration/",
             &[("backup_id", &receipt.remote_id)],
-            Some(&json!({"configuration":config})),
+            &json!({"configuration":config}),
         )
         .await?;
         Ok(receipt)
@@ -1682,11 +1617,10 @@ impl Blackbox {
         }]})
         .to_string();
         let token = self
-            .call(
-                Method::POST,
+            .post_form(
                 "/wow/cos/upload/token/",
                 &[],
-                Some(&json!({"jsonData": metadata})),
+                &json!({"jsonData": metadata}),
             )
             .await?;
         let info = &token["info"];
@@ -1809,13 +1743,7 @@ impl Blackbox {
 }
 
 impl PublishPlatform for Blackbox {
-    fn id(&self) -> PlatformId {
-        PlatformId::Blackbox
-    }
-
-    fn binding(&self) -> &str {
-        &self.binding
-    }
+    platform_identity_and_readback!(Blackbox);
 
     fn preflight(&self, _: &PublishRequest) -> Result<(), PublishError> {
         self.login_context().map(|_| ())
@@ -1985,11 +1913,9 @@ impl PublishPlatform for Blackbox {
                 .ok_or_else(|| input("missing new backup name"))?;
             submission.claim()?;
             submission.remember(&receipt)?;
-            self.call(
-                Method::POST,
+            self.post(
                 "/wow/rename_user_configuration_backup/",
                 &[("backup_id", &receipt.remote_id), ("new_name", new_name)],
-                None,
             )
             .await?;
             return Ok(receipt);
@@ -2007,11 +1933,7 @@ impl PublishPlatform for Blackbox {
             ));
         }
         let artifact = artifact.ok_or_else(|| input("missing Blackbox module archive"))?;
-        let digest = submission
-            .operation()
-            .artifact
-            .as_ref()
-            .ok_or_else(|| protocol("missing artifact fingerprint"))?;
+        let digest = submission.artifact_digest("missing artifact fingerprint")?;
         submission
             .claim_with_evidence(crate::journal::SubmissionEvidence::Baseline(ids.clone()))?;
         let url = self.upload_module(artifact, digest).await?;
@@ -2040,12 +1962,7 @@ impl PublishPlatform for Blackbox {
             })?;
         }
         let result = self
-            .call(
-                Method::POST,
-                "/wow/open_platform/module_version/upsert/",
-                &[],
-                Some(&body),
-            )
+            .post_form("/wow/open_platform/module_version/upsert/", &[], &body)
             .await?;
         let remote_id = match identifier(&result["versionId"])
             .or_else(|| identifier(&result["id"]))
@@ -2083,16 +2000,6 @@ impl PublishPlatform for Blackbox {
         Ok(Receipt { remote_id })
     }
 
-    async fn readback(
-        &self,
-        operation: &Operation,
-        receipt: Option<&Receipt>,
-    ) -> Result<Readback, PublishError> {
-        self.readback_with_diagnostic(operation, receipt)
-            .await
-            .map(|outcome| outcome.readback)
-    }
-
     async fn readback_with_diagnostic(
         &self,
         operation: &Operation,
@@ -2103,20 +2010,18 @@ impl PublishPlatform for Blackbox {
         }
         if operation.target.resource == Resource::Backup {
             let Some(receipt) = receipt else {
-                return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                    DiagnosticStage::Readback,
+                return Ok(ReadbackOutcome::not_visible(
                     "Blackbox backup operation has no saved receipt",
-                )));
+                ));
             };
             let rows = self.backups().await?;
             let Some(mut row) = rows
                 .into_iter()
                 .find(|row| identifier(&row["ID"]).as_ref() == Some(&receipt.remote_id))
             else {
-                return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                    DiagnosticStage::Readback,
+                return Ok(ReadbackOutcome::not_visible(
                     "Blackbox backup is not yet visible in backup list",
-                )));
+                ));
             };
             if operation.action == Action::Update {
                 return Ok(
@@ -2125,29 +2030,26 @@ impl PublishPlatform for Blackbox {
                     {
                         ReadbackOutcome::verified(receipt.clone())
                     } else {
-                        ReadbackOutcome::pending(ProblemDetail::mismatch(
-                            DiagnosticStage::Readback,
+                        ReadbackOutcome::mismatch(
                             vec!["Name".into()],
                             "Blackbox backup Name does not match requested rename",
-                        ))
+                        )
                     },
                 );
             }
             if !operation.finalizing {
-                return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                    DiagnosticStage::Readback,
+                return Ok(ReadbackOutcome::not_visible(
                     "Blackbox backup finalization has not been recorded",
-                )));
+                ));
             }
             for key in ["UnknownAddons", "Fonts", "Materials"] {
                 if let Some(desc) = row.get_mut(key)
                     && !strip_storage(desc, operation.artifact.as_ref())
                 {
-                    return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
-                        DiagnosticStage::Readback,
+                    return Ok(ReadbackOutcome::mismatch(
                         vec![key.into()],
                         format!("Blackbox backup {key} storage metadata did not match"),
-                    )));
+                    ));
                 }
             }
             if let Some(wtf) = row["WTFList"].as_array_mut()
@@ -2155,27 +2057,24 @@ impl PublishPlatform for Blackbox {
                     .iter_mut()
                     .all(|desc| strip_storage(desc, operation.artifact.as_ref()))
             {
-                return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
-                    DiagnosticStage::Readback,
+                return Ok(ReadbackOutcome::mismatch(
                     vec!["WTFList".into()],
                     "Blackbox backup WTFList storage metadata did not match",
-                )));
+                ));
             }
             return Ok(if matches_fields(operation.evidence.as_deref(), &row) {
                 ReadbackOutcome::verified(receipt.clone())
             } else {
-                ReadbackOutcome::pending(ProblemDetail::mismatch(
-                    DiagnosticStage::Readback,
+                ReadbackOutcome::mismatch(
                     vec!["backup_manifest".into()],
                     "Blackbox backup readback fields do not match uploaded manifest",
-                ))
+                )
             });
         }
         let (Some(digest), Some(baseline)) = (&operation.artifact, &operation.baseline) else {
-            return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                DiagnosticStage::Readback,
+            return Ok(ReadbackOutcome::not_visible(
                 "Blackbox module version has no artifact digest or baseline",
-            )));
+            ));
         };
         let mut matched = None;
         let mut saw_reviewing = false;
@@ -2191,11 +2090,10 @@ impl PublishPlatform for Blackbox {
             }
             match http::number(&row["auditState"]) {
                 Some(3) if selected.is_some() => {
-                    return Ok(ReadbackOutcome::rejected(ProblemDetail::rejected(
-                        DiagnosticStage::Readback,
+                    return Ok(ReadbackOutcome::remote_rejection(
                         Some("auditState=3".into()),
                         "Blackbox module version was rejected during review (auditState 3)",
-                    )));
+                    ));
                 }
                 Some(1) => {
                     saw_reviewing = true;
@@ -2209,25 +2107,22 @@ impl PublishPlatform for Blackbox {
             }) && self.matches_artifact(&row, digest).await?
             {
                 if matched.is_some() {
-                    return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                        DiagnosticStage::Readback,
+                    return Ok(ReadbackOutcome::not_visible(
                         "multiple Blackbox module versions matched the same release evidence",
-                    )));
+                    ));
                 }
                 matched = Some(Receipt { remote_id: id });
             }
         }
         Ok(match matched {
             Some(receipt) => ReadbackOutcome::verified(receipt),
-            None if saw_reviewing => ReadbackOutcome::pending(ProblemDetail::awaiting_review(
-                DiagnosticStage::Readback,
+            None if saw_reviewing => ReadbackOutcome::awaiting_review(
                 Some("auditState=1".into()),
                 "Blackbox module version is awaiting moderation review (auditState 1)",
-            )),
-            None => ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                DiagnosticStage::Readback,
+            ),
+            None => ReadbackOutcome::not_visible(
                 "Blackbox module version is not yet confirmed in version list",
-            )),
+            ),
         })
     }
 
@@ -2236,8 +2131,8 @@ impl PublishPlatform for Blackbox {
         request: &PublishRequest,
         _artifact: Option<&Artifact>,
     ) -> Result<PreflightReport, PublishError> {
-        let mut checks = Vec::new();
-        let mut ok = true;
+        let mut report = PreflightReport::new(self);
+
         match request.target.resource {
             Resource::Backup => {
                 let rows = self.backups().await?;
@@ -2245,22 +2140,21 @@ impl PublishPlatform for Blackbox {
                     let found = rows
                         .iter()
                         .any(|row| identifier(&row["ID"]).as_deref() == Some(id));
-                    checks.push(PreflightCheck {
-                        name: "blackbox_backup_ownership".into(),
-                        ok: found,
-                        detail: if found {
+                    report.check(
+                        "blackbox_backup_ownership",
+                        found,
+                        if found {
                             format!("Blackbox backup {id} exists in owned backups")
                         } else {
                             format!("Blackbox backup {id} was not found in owned backups")
                         },
-                    });
-                    ok &= found;
+                    );
                 } else {
-                    checks.push(PreflightCheck {
-                        name: "blackbox_backups_readable".into(),
-                        ok: true,
-                        detail: format!("Blackbox backup list readable ({} item(s))", rows.len()),
-                    });
+                    report.check(
+                        "blackbox_backups_readable",
+                        true,
+                        format!("Blackbox backup list readable ({} item(s))", rows.len()),
+                    );
                 }
             }
             Resource::Plugin if request.action != Action::Create => {
@@ -2269,10 +2163,10 @@ impl PublishPlatform for Blackbox {
                     rows.iter()
                         .any(|row| identifier(&row["id"]).as_deref() == Some(id))
                 });
-                checks.push(PreflightCheck {
-                    name: "blackbox_module_versions".into(),
-                    ok: id_ok,
-                    detail: if id_ok {
+                report.check(
+                    "blackbox_module_versions",
+                    id_ok,
+                    if id_ok {
                         format!(
                             "Blackbox module {} readable ({} version(s))",
                             request.target.project,
@@ -2281,8 +2175,7 @@ impl PublishPlatform for Blackbox {
                     } else {
                         "target Blackbox version ID was not found in module versions".into()
                     },
-                });
-                ok &= id_ok;
+                );
             }
             resource => {
                 let rows = self
@@ -2300,22 +2193,21 @@ impl PublishPlatform for Blackbox {
                 {
                     let valid_logo =
                         blackbox_hosted_image_url(&self.detail(resource, row).await?["logoUrl"]);
-                    checks.push(PreflightCheck {
-                        name: "blackbox_module_logo".into(),
-                        ok: valid_logo,
-                        detail: if valid_logo {
+                    report.check(
+                        "blackbox_module_logo",
+                        valid_logo,
+                        if valid_logo {
                             "module icon is hosted on Heybox"
                         } else {
                             LEGACY_LOGO_REMEDIATION
                         }
                         .into(),
-                    });
-                    ok &= valid_logo;
+                    );
                 }
-                checks.push(PreflightCheck {
-                    name: "blackbox_author_rows".into(),
-                    ok: id_ok,
-                    detail: if id_ok {
+                report.check(
+                    "blackbox_author_rows",
+                    id_ok,
+                    if id_ok {
                         format!(
                             "Blackbox {resource} author list readable ({} item(s))",
                             rows.len()
@@ -2323,16 +2215,10 @@ impl PublishPlatform for Blackbox {
                     } else {
                         format!("target Blackbox {resource} ID was not found in author list")
                     },
-                });
-                ok &= id_ok;
+                );
             }
         }
-        Ok(PreflightReport {
-            platform: PlatformId::Blackbox,
-            ok,
-            binding: self.binding.clone(),
-            checks,
-        })
+        Ok(report)
     }
 
     async fn catalog(
@@ -2340,9 +2226,7 @@ impl PublishPlatform for Blackbox {
         resource: Option<Resource>,
         project: Option<&str>,
     ) -> Result<CatalogReport, PublishError> {
-        let dynamic = self
-            .call(Method::GET, "/wow/v2/dynamic_conf/", &[], None)
-            .await?;
+        let dynamic = self.get("/wow/v2/dynamic_conf/", &[]).await?;
         let mut game_versions = dynamic
             .get("strappidInfos")
             .cloned()
@@ -2366,20 +2250,16 @@ impl PublishPlatform for Blackbox {
                         return Err(input("Blackbox module ID must be a positive integer"));
                     }
                     let detail = self
-                        .call(
-                            Method::GET,
+                        .get(
                             "/wow/open_platform/module/detail/",
                             &[("moduleId", module_id)],
-                            None,
                         )
                         .await?;
                     collect_categories(&mut extra_categories, &detail);
                     let first_page = self
-                        .call(
-                            Method::GET,
+                        .get(
                             VERSIONS,
                             &[("moduleId", module_id), ("offset", "0"), ("limit", "1")],
-                            None,
                         )
                         .await?;
                     if let Some(infos) = first_page.get("strappidInfos").filter(|v| !v.is_null()) {
@@ -2392,23 +2272,19 @@ impl PublishPlatform for Blackbox {
                         "versions": versions,
                     }))]
                 } else {
-                    let listed = self
-                        .call(Method::GET, "/wow/open_platform/module/list/", &[], None)
-                        .await?;
+                    let listed = self.get("/wow/open_platform/module/list/", &[]).await?;
                     collect_categories(&mut extra_categories, &listed);
                     let rows = listed["moduleList"].as_array().ok_or_else(invalid_page)?;
                     identities(rows, "id")?;
                     if let Some(first_id) = rows.first().and_then(|row| identifier(&row["id"])) {
                         if let Ok(first_page) = self
-                            .call(
-                                Method::GET,
+                            .get(
                                 VERSIONS,
                                 &[
                                     ("moduleId", first_id.as_str()),
                                     ("offset", "0"),
                                     ("limit", "1"),
                                 ],
-                                None,
                             )
                             .await
                         {
@@ -2420,11 +2296,9 @@ impl PublishPlatform for Blackbox {
                             collect_categories(&mut extra_categories, &first_page);
                         }
                         if let Ok(detail) = self
-                            .call(
-                                Method::GET,
+                            .get(
                                 "/wow/open_platform/module/detail/",
                                 &[("moduleId", first_id.as_str())],
-                                None,
                             )
                             .await
                         {
@@ -2479,150 +2353,72 @@ impl PublishPlatform for Blackbox {
         prefix: &str,
         dry_run: bool,
     ) -> Result<SweepReport, PublishError> {
-        if !prefix.starts_with(E2E_SWEEP_PREFIX) {
-            return Err(PublishError::Selection(format!(
-                "Blackbox sweeper requires prefix starting with '{E2E_SWEEP_PREFIX}'"
-            )));
-        }
-        let mut matched = Vec::new();
-        let mut deleted = Vec::new();
-        let mut failed = Vec::new();
-        // Sweep Shares before Backups so backup reference checks pass.
-        for &b in BLACKBOX_BRANCHES {
-            if let Ok(rows) = self.author_rows(Resource::Share, b, None).await {
-                for row in rows {
-                    let label = row["Title"]
-                        .as_str()
-                        .or_else(|| row["Name"].as_str())
-                        .unwrap_or("");
-                    if !label.starts_with(prefix) {
-                        continue;
-                    }
-                    if let Some(remote_id) = identifier(&row["ShareID"]) {
-                        matched.push(SweepCandidate {
-                            resource: Resource::Share,
-                            project: b.into(),
-                            remote_id,
-                            label: label.to_owned(),
-                        });
-                    }
-                }
-            }
-            if let Ok(rows) = self.author_rows(Resource::WeakAura, b, None).await {
-                for row in rows {
-                    let label = row["Name"].as_str().unwrap_or("");
-                    if !label.starts_with(prefix) {
-                        continue;
-                    }
-                    if let Some(remote_id) = identifier(&row["Slug"]) {
-                        matched.push(SweepCandidate {
-                            resource: Resource::WeakAura,
-                            project: b.into(),
-                            remote_id,
-                            label: label.to_owned(),
-                        });
+        let mut report = SweepReport::new(self.id(), "Blackbox", prefix, dry_run)?;
+        // Shares must be deleted before the backups they reference.
+        for &branch in BLACKBOX_BRANCHES {
+            for (resource, id_key, label_key) in [
+                (Resource::Share, "ShareID", "Title"),
+                (Resource::WeakAura, "Slug", "Name"),
+            ] {
+                if let Ok(rows) = self.author_rows(resource, branch, None).await {
+                    for row in rows {
+                        let label = row[label_key].as_str().or_else(|| row["Name"].as_str());
+                        report.consider(resource, branch, identifier(&row[id_key]), label);
                     }
                 }
             }
         }
         for row in self.backups().await? {
-            let label = row["Name"].as_str().unwrap_or("");
-            if !label.starts_with(prefix) {
-                continue;
-            }
-            if let Some(remote_id) = identifier(&row["ID"]) {
-                let project = identifier(&row["Strappid"])
-                    .filter(|s| branch(s))
-                    .unwrap_or_else(|| "wowretail".into());
-                matched.push(SweepCandidate {
-                    resource: Resource::Backup,
-                    project,
-                    remote_id,
-                    label: label.to_owned(),
-                });
-            }
+            let project = identifier(&row["Strappid"]).filter(|id| branch(id));
+            report.consider(
+                Resource::Backup,
+                project.as_deref().unwrap_or("wowretail"),
+                identifier(&row["ID"]),
+                row["Name"].as_str(),
+            );
         }
-        if !dry_run {
-            for candidate in &matched {
-                if !candidate.label.starts_with(prefix) {
-                    continue;
-                }
-                let result = match candidate.resource {
+        Ok(report
+            .finish(|candidate| async move {
+                let id = candidate.remote_id.as_str();
+                match candidate.resource {
                     Resource::Share => {
-                        match self
+                        let rows = self
                             .author_rows(Resource::Share, &candidate.project, None)
-                            .await
-                        {
-                            Ok(rows) => {
-                                if let Some(row) = rows.into_iter().find(|r| {
-                                    identifier(&r["ShareID"]).as_deref()
-                                        == Some(candidate.remote_id.as_str())
-                                }) {
-                                    match self.detail(Resource::Share, &row).await {
-                                        Ok(detail) => match required_id(&detail["BackupID"]) {
-                                            Ok(backup_id) => self
-                                                .call(
-                                                    Method::POST,
-                                                    "/wow/update_config_share/",
-                                                    &[
-                                                        ("share_id", candidate.remote_id.as_str()),
-                                                        ("backup_id", backup_id.as_str()),
-                                                        ("delete", "1"),
-                                                    ],
-                                                    None,
-                                                )
-                                                .await
-                                                .map(|_| ()),
-                                            Err(e) => Err(e),
-                                        },
-                                        Err(e) => Err(e),
-                                    }
-                                } else {
-                                    Ok(())
-                                }
-                            }
-                            Err(e) => Err(e),
-                        }
+                            .await?;
+                        let Some(row) = rows
+                            .iter()
+                            .find(|row| identifier(&row["ShareID"]).as_deref() == Some(id))
+                        else {
+                            return Ok(());
+                        };
+                        let detail = self.detail(Resource::Share, row).await?;
+                        let backup = required_id(&detail["BackupID"])?;
+                        self.post(
+                            "/wow/update_config_share/",
+                            &[("share_id", id), ("backup_id", &backup), ("delete", "1")],
+                        )
+                        .await?;
                     }
-                    Resource::WeakAura => self
-                        .call(
-                            Method::POST,
-                            "/wow/update_wa/",
-                            &[("slug", candidate.remote_id.as_str()), ("delete", "1")],
-                            None,
-                        )
-                        .await
-                        .map(|_| ()),
-                    Resource::Backup => self
-                        .call(
-                            Method::POST,
+                    Resource::WeakAura => {
+                        self.post("/wow/update_wa/", &[("slug", id), ("delete", "1")])
+                            .await?;
+                    }
+                    Resource::Backup => {
+                        self.post(
                             "/wow/remove_user_configuration_backup/",
-                            &[("backup_id", candidate.remote_id.as_str())],
-                            None,
+                            &[("backup_id", id)],
                         )
-                        .await
-                        .map(|_| ()),
-                    _ => Err(PublishError::Capability(
-                        "unsupported Blackbox sweep resource".into(),
-                    )),
-                };
-                match result {
-                    Ok(()) => deleted.push(candidate.clone()),
-                    Err(error) => failed.push(SweepFailure {
-                        candidate: candidate.clone(),
-                        reason: error.to_string(),
-                    }),
+                        .await?;
+                    }
+                    _ => {
+                        return Err(PublishError::Capability(
+                            "unsupported Blackbox sweep resource".into(),
+                        ));
+                    }
                 }
-            }
-        }
-        Ok(SweepReport {
-            platform: PlatformId::Blackbox,
-            prefix: prefix.to_owned(),
-            dry_run,
-            matched,
-            deleted,
-            failed,
-        })
+                Ok(())
+            })
+            .await)
     }
 
     async fn check_delete(
@@ -2698,23 +2494,19 @@ impl PublishPlatform for Blackbox {
         let operation = deletion.operation();
         match operation.target.resource {
             Resource::Plugin if operation.action != Action::Create => {
-                self.call(
-                    Method::POST,
+                self.post_form(
                     "/wow/open_platform/module_version/delete/",
                     &[],
-                    Some(
-                        &json!({"moduleId":operation.target.project,"versionId":receipt.remote_id}),
-                    ),
+                    &json!({"moduleId":operation.target.project,"versionId":receipt.remote_id}),
                 )
                 .await?;
                 return Ok(());
             }
             Resource::WeakAura => {
-                self.call(
-                    Method::POST,
+                self.post_form(
                     "/wow/update_wa/",
                     &[("slug", &receipt.remote_id), ("delete", "1")],
-                    Some(&json!({})),
+                    &json!({}),
                 )
                 .await?;
                 return Ok(());
@@ -2724,15 +2516,14 @@ impl PublishPlatform for Blackbox {
                     .detail(Resource::Share, &json!({"ShareID": &receipt.remote_id}))
                     .await?;
                 let backup_id = required_id(&detail["BackupID"])?;
-                self.call(
-                    Method::POST,
+                self.post_form(
                     "/wow/update_config_share/",
                     &[
                         ("share_id", &receipt.remote_id),
                         ("backup_id", &backup_id),
                         ("delete", "1"),
                     ],
-                    Some(&json!({})),
+                    &json!({}),
                 )
                 .await?;
                 return Ok(());
@@ -2744,11 +2535,10 @@ impl PublishPlatform for Blackbox {
                 ));
             }
         }
-        self.call(
-            Method::POST,
+        self.post_form(
             "/wow/remove_user_configuration_backup/",
             &[("backup_id", &receipt.remote_id)],
-            Some(&json!({})),
+            &json!({}),
         )
         .await?;
         Ok(())
@@ -3686,7 +3476,7 @@ fn module_metadata(value: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture::{Request, Response, Server, archive as test_archive};
+    use crate::common::{Request, Response, Server, archive as test_archive, execute, mock_routes};
     use crate::{PlanMode, PublishEngine, Run, State, Target};
     use std::sync::{
         Arc, Mutex,
@@ -3722,9 +3512,6 @@ mod tests {
     fn client(server: &Server) -> Blackbox {
         Blackbox::from_session_provider("42", &server.url, || Ok(session())).unwrap()
     }
-    fn ok(result: Value) -> Response {
-        Response::json(200, json!({"status":"ok","result":result}))
-    }
 
     fn cos_put_reply(request: &Request) -> Response {
         assert_eq!(request.method, "PUT");
@@ -3734,7 +3521,7 @@ mod tests {
     }
 
     fn module_grant(key: &str) -> Response {
-        ok(json!({
+        Response::blackbox(json!({
             "info":{
                 "bucket":"fixture-12345",
                 "host":"wow.max-c.com",
@@ -3742,9 +3529,6 @@ mod tests {
             },
             "files":[{"key":key}]
         }))
-    }
-    fn path(r: &Request) -> &str {
-        r.path.split('?').next().unwrap()
     }
     fn query(r: &Request) -> BTreeMap<String, String> {
         url::form_urlencoded::parse(r.path.split_once('?').unwrap().1.as_bytes())
@@ -3755,7 +3539,7 @@ mod tests {
         url::form_urlencoded::parse(&r.body).into_owned().collect()
     }
     fn check_signature(r: &Request) -> String {
-        let (want_origin, want_referer) = if path(r).starts_with("/account/") {
+        let (want_origin, want_referer) = if r.route().starts_with("/account/") {
             (LOGIN_ORIGIN, LOGIN_REFERER)
         } else {
             (PORTAL_ORIGIN, PORTAL_REFERER)
@@ -3782,7 +3566,7 @@ mod tests {
         );
         assert_eq!(
             q["hkey"],
-            sign_hkey(path(r), q["_time"].parse().unwrap(), &q["nonce"])
+            sign_hkey(r.route(), q["_time"].parse().unwrap(), &q["nonce"])
         );
         q["nonce"].clone()
     }
@@ -3794,20 +3578,20 @@ mod tests {
             assert_eq!(r.method,"GET");
             assert_eq!(r.headers["origin"], LOGIN_ORIGIN);
             assert_eq!(r.headers["referer"], LOGIN_REFERER);
-            match path(r) {
+            match r.route() {
                 "/account/get_qrcode_url/"=>{
                     assert!(!r.headers.contains_key("cookie"));
                     assert_eq!(query(r)["app"],"web");
-                    ok(json!({"qr_url":"heybox://scan?qr=test%2Btoken","expire":130})).header("Set-Cookie","flow=issued; Path=/account; HttpOnly; Secure".into())
+                    Response::blackbox(json!({"qr_url":"heybox://scan?qr=test%2Btoken","expire":130})).header("Set-Cookie","flow=issued; Path=/account; HttpOnly; Secure".into())
                 }
                 "/account/qr_state/"=>{
                     assert_eq!(query(r)["qr"],"test+token");
                     assert_eq!(query(r)["app"],"web");
                     assert!(r.headers["cookie"].contains("flow=issued"));
                     match polls.fetch_add(1,Ordering::SeqCst) {
-                        0=>ok(json!({"error":"wait"})),
-                        1=>ok(json!({"error":"ready"})),
-                        _=>ok(json!({"error":"ok","account_detail":{"userid":42},"pkey":"qr-key","expire_at":"1900000000"})),
+                        0=>Response::blackbox(json!({"error":"wait"})),
+                        1=>Response::blackbox(json!({"error":"ready"})),
+                        _=>Response::blackbox(json!({"error":"ok","account_detail":{"userid":42},"pkey":"qr-key","expire_at":"1900000000"})),
                     }
                 }
                 "/account/restore_login"=>{
@@ -3815,12 +3599,12 @@ mod tests {
                     let cookie=&r.headers["cookie"];
                     assert!(cookie.contains("flow=issued") && cookie.contains("user_heybox_id=42") && cookie.contains("user_pkey=qr-key"));
                     let id=if restores.fetch_add(1,Ordering::SeqCst)==0 {42} else {43};
-                    ok(json!({"profile":{"heybox_id":id},"pkey":"renewed","expire_at":1900000200}))
+                    Response::blackbox(json!({"profile":{"heybox_id":id},"pkey":"renewed","expire_at":1900000200}))
                 }
                 "/account/logout"=>{
                     assert_eq!(query(r)["heybox_id"],"42");
                     assert!(r.headers["cookie"].contains("user_pkey=renewed"));
-                    ok(Value::Null)
+                    Response::blackbox(Value::Null)
                 }
                 other=>panic!("unexpected route {other}"),
             }
@@ -3886,17 +3670,17 @@ mod tests {
     #[tokio::test]
     async fn qr_verification_expiry_and_authoritative_login_failure() {
         let index = AtomicUsize::new(0);
-        let server = Server::start(move |r, _| match path(r) {
-            "/account/get_qrcode_url/" => ok(json!({"qr_url":"heybox://scan?qr=q"})),
-            "/account/qr_state/" if index.fetch_add(1, Ordering::SeqCst) == 0 => Response::json(
-                403,
-                json!({"status":"need_google_check","result":{"new_secret":"never-display"}}),
-            ),
-            "/account/qr_state/" => ok(json!({"error":"cancel","error_msg":"cancelled by user"})),
-            "/account/restore_login" => Response::json(200, json!({"status":"relogin"})),
-            other => panic!("unexpected route {other}"),
-        })
-        .await;
+        let server = mock_routes! { |r, _| r.route();
+            "/account/get_qrcode_url/" => blackbox {"qr_url":"heybox://scan?qr=q"},
+            "/account/qr_state/" if index.fetch_add(1, Ordering::SeqCst) == 0 => send {
+                Response::json(
+                    403,
+                    json!({"status":"need_google_check","result":{"new_secret":"never-display"}}),
+                )
+            },
+            "/account/qr_state/" => blackbox {"error":"cancel","error_msg":"cancelled by user"},
+            "/account/restore_login" => ok {"status":"relogin"},
+        };
         let auth = BlackboxAuthClient::with_endpoint(&server.url).unwrap();
         let (state, s) = auth
             .poll_app_qr(&mut auth.start_app_qr().await.unwrap())
@@ -3959,17 +3743,16 @@ mod tests {
     #[tokio::test]
     async fn qr_errors_redact_sent_rotated_and_challenge_values() {
         for echoed in ["old-private", "new-private", "qr-private"] {
-            let server = Server::start(move |r, _| match path(r) {
-                "/account/get_qrcode_url/" => ok(json!({"qr_url":"heybox://scan?qr=qr-private"}))
-                    .header("Set-Cookie", "sid=old-private; Path=/".into()),
-                "/account/qr_state/" => Response::json(
-                    200,
-                    json!({"status":"failed","msg":format!("error {echoed}")}),
-                )
-                .header("Set-Cookie", "sid=new-private; Path=/".into()),
-                _ => panic!("unexpected route"),
-            })
-            .await;
+            let server = mock_routes! { |r, _| r.route();
+                "/account/get_qrcode_url/" => send {
+                    Response::blackbox(json!({"qr_url":"heybox://scan?qr=qr-private"}))
+                        .header("Set-Cookie", "sid=old-private; Path=/".into())
+                },
+                "/account/qr_state/" => send {
+                    Response::ok(json!({"status":"failed","msg":format!("error {echoed}")}))
+                        .header("Set-Cookie", "sid=new-private; Path=/".into())
+                },
+            };
             let auth = BlackboxAuthClient::with_endpoint(&server.url).unwrap();
             let mut challenge = auth.start_app_qr().await.unwrap();
             let err = auth.poll_app_qr(&mut challenge).await.unwrap_err();
@@ -4004,10 +3787,10 @@ mod tests {
             json!("null"),
             json!("undefined"),
         ] {
-            let server = Server::start(move |r, _| match path(r) {
-                "/account/get_qrcode_url/" => ok(json!({"qr_url":"heybox://scan?qr=issued"})),
-                "/account/qr_state/" => {
-                    ok(json!({"error":"ok","profile":{"heybox_id":identity},"pkey":"qr-key"}))
+            let server = mock_routes! { |r, _| r.route();
+                "/account/get_qrcode_url/" => blackbox {"qr_url":"heybox://scan?qr=issued"},
+                "/account/qr_state/" => send {
+                    Response::blackbox(json!({"error":"ok","profile":{"heybox_id":identity},"pkey":"qr-key"}))
                         .header(
                             "Set-Cookie",
                             "heybox_id=42; Domain=.xiaoheihe.cn; Path=/".into(),
@@ -4016,15 +3799,13 @@ mod tests {
                             "Set-Cookie",
                             "bootstrap=same-jar; Path=/account; Secure".into(),
                         )
-                }
-                "/account/restore_login" => {
+                },
+                "/account/restore_login" => send {
                     assert!(r.headers["cookie"].contains("bootstrap=same-jar"));
                     assert_eq!(query(r)["heybox_id"], "42");
-                    ok(json!({"profile":{"heybox_id":"42"},"pkey":"renewed"}))
-                }
-                other => panic!("unexpected route {other}"),
-            })
-            .await;
+                    Response::blackbox(json!({"profile":{"heybox_id":"42"},"pkey":"renewed"}))
+                },
+            };
             let auth = BlackboxAuthClient::with_endpoint(&server.url).unwrap();
             let (state, session) = auth
                 .poll_app_qr(&mut auth.start_app_qr().await.unwrap())
@@ -4038,20 +3819,18 @@ mod tests {
 
     #[tokio::test]
     async fn package_inspection_rejects_archive_before_upsert() {
-        let server = Server::start(|r, _| match path(r) {
-            VERSIONS => ok(json!({"versionList":[],"total":0})),
-            "/wow/cos/upload/token/" => module_grant("wow/module/fixture.zip"),
-            "/wow/module/fixture.zip" => cos_put_reply(r),
-            "/wow/open_platform/plugin/package/inspect/" => {
+        let server = mock_routes! { |r, _| r.route();
+            VERSIONS => blackbox {"versionList":[],"total":0},
+            "/wow/cos/upload/token/" => send (module_grant("wow/module/fixture.zip")),
+            "/wow/module/fixture.zip" => send (cos_put_reply(r)),
+            "/wow/open_platform/plugin/package/inspect/" => send {
                 assert_eq!(query(r)["_notip"], "1");
                 assert_eq!(form(r)["gameVersionIds"], "23");
                 assert_eq!(form(r)["moduleId"], "17");
                 assert!(form(r)["packageUrl"].contains("wow/module/fixture.zip"));
-                ok(json!({"isValid":false,"errorMessage":"missing TOC"}))
-            }
-            other => panic!("unexpected route {other}"),
-        })
-        .await;
+                Response::blackbox(json!({"isValid":false,"errorMessage":"missing TOC"}))
+            },
+        };
         let bb = client(&server);
         let err = bb
             .package_inspect(
@@ -4128,24 +3907,24 @@ mod tests {
             let module = Mutex::new(Value::Null);
             let server=Server::start(move|r,_|{
             let mut m=module.lock().unwrap();
-            match path(r) {
-                "/wow/open_platform/module/list/"=>ok(json!({"moduleList":if m.is_null(){json!([])}else{json!([{"id":73,"status":1}])}})),
+            match r.route() {
+                "/wow/open_platform/module/list/"=>Response::blackbox(json!({"moduleList":if m.is_null(){json!([])}else{json!([{"id":73,"status":1}])}})),
                 "/wow/open_platform/plugin/submit/"=>{
                     let f=form(r);assert_eq!(f["categoryIds"],"5,6");assert_eq!(f["gameVersionIds"],"18,19");assert_eq!(f["proofUrls"],"");assert_eq!(f["packageUrl"],FILE);
                     *m=json!({"id":73,"status":1,"name":f["pluginName"],"logoUrl":f["iconUrl"],"desc":f["pluginSummary"],"coreFolders":["Addon","Library"],"categoryIds":[5,6]});
-                    ok(json!({"module_id":73}))
+                    Response::blackbox(json!({"module_id":73}))
                 }
-                "/wow/open_platform/module/detail/"=>{assert_eq!(query(r)["moduleId"],"73");ok(json!({"module":*m}))}
+                "/wow/open_platform/module/detail/"=>{assert_eq!(query(r)["moduleId"],"73");Response::blackbox(json!({"module":*m}))}
                 VERSIONS=>{
                     assert_eq!(query(r)["moduleId"],"73");
-                    ok(json!({"total":1,"versionList":[{"id":12,"name":"1.0","type":1,"gameVersions":["18","19"],"fileUrlHeybox":FILE,"auditState":audit}]}))
+                    Response::blackbox(json!({"total":1,"versionList":[{"id":12,"name":"1.0","type":1,"gameVersions":["18","19"],"fileUrlHeybox":FILE,"auditState":audit}]}))
                 }
                 "/wow/open_platform/module/update/"=>{
                     let f=form(r);
                     assert_eq!(f["id"],"73");assert_eq!(f["coreFolders"],"Addon,Library");assert_eq!(f["desc"],"The summary");
                     let categories:Vec<_>=url::form_urlencoded::parse(&r.body).filter(|(k,_)|k=="categoryIds").map(|(_,v)|v.into_owned()).collect();
                     assert_eq!(categories,["5","6"]);
-                    m["name"]=json!(f["name"]);ok(json!({}))
+                    m["name"]=json!(f["name"]);Response::blackbox(json!({}))
                 }
                 other=>panic!("unexpected route {other}"),
             }
@@ -4225,14 +4004,14 @@ mod tests {
         let created = Mutex::new(false);
         let server = Server::start(move |r,_| {
             let mut created = created.lock().unwrap();
-            match path(r) {
-                "/wow/open_platform/module/list/" => ok(json!({"moduleList": if *created { json!([{"id":73}]) } else { json!([]) }})),
+            match r.route() {
+                "/wow/open_platform/module/list/" => Response::blackbox(json!({"moduleList": if *created { json!([{"id":73}]) } else { json!([]) }})),
                 "/wow/cos/upload/token/" => {
                     assert!(op_dir.join("submitted.json").exists());
                     image_grant(r, if record.exists() {5} else {TEST_ICON.len()})
                 }
                 "/wow/img/icon.png" | "/wow/img/proof.png" => {
-                    let expected = if path(r).ends_with("proof.png") {
+                    let expected = if r.route().ends_with("proof.png") {
                         assert_eq!(serde_json::from_slice::<String>(&std::fs::read(&record).unwrap()).unwrap(), UPLOADED_ICON);
                         &b"proof"[..]
                     } else { TEST_ICON };
@@ -4247,10 +4026,10 @@ mod tests {
                     assert_eq!(fields["proofUrls"], "https://wow.max-c.com/wow/img/existing.png,https://wow.max-c.com/wow/img/proof.png");
                     assert!(!fields.contains_key("iconFile") && !fields.contains_key("proofFiles"));
                     *created = true;
-                    ok(json!({}))
+                    Response::blackbox(json!({}))
                 }
-                "/wow/open_platform/module/detail/" => ok(json!({"module":{"id":73,"name":"Plugin","logoUrl":UPLOADED_ICON,"status":1}})),
-                VERSIONS => ok(json!({"total":1,"versionList":[{"id":12,"name":"1.0","type":1,"gameVersions":["23"],"fileUrlHeybox":"https://cdn.example/plugin.zip","auditState":2}]})),
+                "/wow/open_platform/module/detail/" => Response::blackbox(json!({"module":{"id":73,"name":"Plugin","logoUrl":UPLOADED_ICON,"status":1}})),
+                VERSIONS => Response::blackbox(json!({"total":1,"versionList":[{"id":12,"name":"1.0","type":1,"gameVersions":["23"],"fileUrlHeybox":"https://cdn.example/plugin.zip","auditState":2}]})),
                 other => panic!("unexpected {other}")
             }
         }).await;
@@ -4290,14 +4069,10 @@ mod tests {
     #[tokio::test]
     async fn unclaimed_retry_uses_the_original_icon_digest() {
         let attempts = AtomicUsize::new(0);
-        let server = Server::start(move |r, _| match path(r) {
-            "/wow/open_platform/module/list/" if attempts.fetch_add(1, Ordering::SeqCst) == 0 => {
-                Response::bytes(503, vec![])
-            }
-            "/wow/open_platform/module/list/" => ok(json!({"moduleList":[{"id":73}]})),
-            other => panic!("unexpected route {other}"),
-        })
-        .await;
+        let server = mock_routes! { |r, _| r.route();
+            "/wow/open_platform/module/list/" if attempts.fetch_add(1, Ordering::SeqCst) == 0 => send (Response::bytes(503, vec![])),
+            "/wow/open_platform/module/list/" => blackbox {"moduleList":[{"id":73}]},
+        };
         let bb = client(&server);
         let dir = tempfile::tempdir().unwrap();
         let icon = dir.path().join("icon.png");
@@ -4335,30 +4110,33 @@ mod tests {
         ] {
             let remote = Arc::new(Mutex::new("https://external.example/icon.png"));
             let visible = remote.clone();
-            let server = Server::start(move |r,_| match path(r) {
-                "/wow/open_platform/module/list/" => ok(json!({"moduleList":[{"id":73}]})),
-                "/wow/open_platform/module/detail/" => ok(json!({"module":{"id":73,"name":"Same name","status":1,"logoUrl":*visible.lock().unwrap()}})),
-                "/wow/cos/upload/token/" => image_grant(r, TEST_ICON.len()),
-                "/wow/img/icon.png" => match reply {
-                    ProjectReply::ForbiddenPut => Response::bytes(403, Vec::new()),
-                    ProjectReply::LostPut => Response::bytes(503, Vec::new()),
-                    _ => cos_put_reply(r),
+            let server = mock_routes! { |r, _| r.route();
+                "/wow/open_platform/module/list/" => blackbox {"moduleList":[{"id":73}]},
+                "/wow/open_platform/module/detail/" => blackbox {"module":{"id":73,"name":"Same name","status":1,"logoUrl":*visible.lock().unwrap()}},
+                "/wow/cos/upload/token/" => send (image_grant(r, TEST_ICON.len())),
+                "/wow/img/icon.png" => send {
+                    match reply {
+                        ProjectReply::ForbiddenPut => Response::bytes(403, Vec::new()),
+                        ProjectReply::LostPut => Response::bytes(503, Vec::new()),
+                        _ => cos_put_reply(r),
+                    }
                 },
-                "/wow/open_platform/module/update/" => {
+                "/wow/open_platform/module/update/" => send {
                     let fields = form(r);
                     assert_eq!(fields["logoUrl"], UPLOADED_ICON);
                     assert!(!fields.contains_key("logoFile"));
-                    if reply == ProjectReply::LostUpdate { return Response::bytes(503, Vec::new()); }
+                    if reply == ProjectReply::LostUpdate {
+                        return Response::bytes(503, Vec::new());
+                    }
                     *visible.lock().unwrap() = UPLOADED_ICON;
-                    ok(json!({}))
-                }
-                "/wow/img/other.png" => Response::bytes(200, b"other image".to_vec()),
-                "/wow/img/plugin-logo-999.png" => {
+                    Response::blackbox(json!({}))
+                },
+                "/wow/img/other.png" => send (Response::bytes(200, b"other image".to_vec())),
+                "/wow/img/plugin-logo-999.png" => send {
                     assert!(!r.headers.contains_key("cookie") && !r.headers.contains_key("authorization"));
                     Response::bytes(200, TEST_ICON.to_vec())
-                }
-                other => panic!("unexpected {other}")
-            }).await;
+                },
+            };
             let bb = client(&server);
             let dir = tempfile::tempdir().unwrap();
             let journal = dir.path().join("journal");
@@ -4449,20 +4227,31 @@ mod tests {
         let bytes = test_archive();
         let uploaded = bytes.clone();
         let state = AtomicUsize::new(0);
-        let server=Server::start(move|r,base|match path(r) {
-            VERSIONS=>{
-                let phase=state.load(Ordering::Relaxed);
-                let row=json!({"id":9,"name":"v","type":1,"gameVersions":[4],"fileUrlHeybox":format!("{base}/wow/module/file.zip"),"auditState":if phase==2{4}else{2}});
-                ok(if phase==0 {json!({"total":0,"versionList":[]})}else{json!({"total":1,"versionList":[row]})})
-            }
-            "/wow/cos/upload/token/" => module_grant("wow/module/file.zip"),
-            "/wow/module/file.zip" if r.method=="PUT" => cos_put_reply(r),
-            "/wow/module/file.zip"=>Response::bytes(200,uploaded.clone()),
-            "/wow/open_platform/plugin/package/inspect/"=>ok(json!({"isValid":true})),
-            "/wow/open_platform/module_version/upsert/"=>{state.store(1,Ordering::Relaxed);ok(json!({"versionId":9}))},
-            "/wow/open_platform/module_version/delete/"=>{assert_eq!(form(r)["moduleId"],"32");assert_eq!(form(r)["versionId"],"9");state.store(2,Ordering::Relaxed);ok(Value::Null)},
-            other=>panic!("unexpected route {other}"),
-        }).await;
+        let server = mock_routes! { |r, base| r.route();
+            VERSIONS => send {
+                let phase = state.load(Ordering::Relaxed);
+                let row = json!({"id":9,"name":"v","type":1,"gameVersions":[4],"fileUrlHeybox":format!("{base}/wow/module/file.zip"),"auditState":if phase==2{4}else{2}});
+                Response::blackbox(if phase == 0 {
+                    json!({"total":0,"versionList":[]})
+                } else {
+                    json!({"total":1,"versionList":[row]})
+                })
+            },
+            "/wow/cos/upload/token/" => send (module_grant("wow/module/file.zip")),
+            "/wow/module/file.zip" if r.method=="PUT" => send (cos_put_reply(r)),
+            "/wow/module/file.zip" => send (Response::bytes(200, uploaded.clone())),
+            "/wow/open_platform/plugin/package/inspect/" => blackbox {"isValid":true},
+            "/wow/open_platform/module_version/upsert/" => send {
+                state.store(1, Ordering::Relaxed);
+                Response::blackbox(json!({"versionId":9}))
+            },
+            "/wow/open_platform/module_version/delete/" => send {
+                assert_eq!(form(r)["moduleId"], "32");
+                assert_eq!(form(r)["versionId"], "9");
+                state.store(2, Ordering::Relaxed);
+                Response::blackbox(Value::Null)
+            },
+        };
         let bb = client(&server);
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("v.zip");
@@ -4509,12 +4298,6 @@ mod tests {
             metadata,
         }
     }
-    async fn execute(engine: &PublishEngine<'_, Blackbox>, req: &PublishRequest) -> crate::Outcome {
-        match engine.run(PlanMode::Execute, req).await.unwrap() {
-            Run::Execute(out) => out,
-            _ => panic!("expected execute"),
-        }
-    }
 
     #[tokio::test]
     async fn wa_create_without_id_recovers_slug_and_follows_moderation() {
@@ -4524,24 +4307,24 @@ mod tests {
         let server=Server::start(move|r,_|{
             check_signature(r);
             let mut item=item.lock().unwrap();
-            match path(r) {
+            match r.route() {
                 "/wow/get_wa_list/"=>{
                     let q=query(r);assert_eq!(q["my_publish"],"1");assert_eq!(q["strappid"],"wowforever");
                     let rows=if item.is_some() && q["offset"]=="0" {json!([{"Slug":"abc","LatestVersion":{"Version":8},"HeyboxId":42,"AuditState":status.load(Ordering::Relaxed)}])}else{json!([])};
-                    ok(json!({"waList":rows}))
+                    Response::blackbox(json!({"waList":rows}))
                 }
                 "/wow/create_wa/"|"/wow/update_wa/"=>{
                     if query(r).contains_key("delete"){assert_eq!(query(r)["slug"],"abc");*item=None;}
                     else{
-                        if path(r)=="/wow/update_wa/"{assert_eq!(query(r)["slug"],"abc");}
+                        if r.route()=="/wow/update_wa/"{assert_eq!(query(r)["slug"],"abc");}
                         let c:Value=serde_json::from_str(&form(r)["configuration"]).unwrap();
                         assert_eq!(c["open"],true);assert_eq!(c["subscribeLevel"],0);assert_eq!(c["strappid"],"wowforever");
                         assert!(c.get("thumbList").is_none());assert_eq!(c["screens"][0]["src"],c["screens"][0]["thumb"]);
                         *item=Some(json!({"Slug":"abc","Name":c["name"],"Description":c["descriptionHeybox"],"Encoded":c["encoded"],"Categories":c["categories"],"ThumbList":[c["screens"][0]["src"]]}));
                     }
-                    ok(json!({}))
+                    Response::blackbox(json!({}))
                 }
-                "/wow/get_wa_detail/"=>{let q=query(r);assert_eq!(q["slug"],"abc");assert_eq!(q["version_id"],"8");ok(item.clone().unwrap())}
+                "/wow/get_wa_detail/"=>{let q=query(r);assert_eq!(q["slug"],"abc");assert_eq!(q["version_id"],"8");Response::blackbox(item.clone().unwrap())}
                 other=>panic!("unexpected route {other}"),
             }
         }).await;
@@ -4582,8 +4365,8 @@ mod tests {
         let current = Mutex::new(None::<Value>);
         let server = Server::start(move |r, _| {
             let mut current = current.lock().unwrap();
-            match path(r) {
-                BACKUPS => ok(json!({"backupList":[{"ID":7,"Strappid":"wowretail","KnownAddons":[{"ID":4,"Name":"Addon","VersionID":6}]},{"ID":8,"Strappid":"wowretail","KnownAddons":[{"ID":4,"Name":"Addon","VersionID":7}]}]})),
+            match r.route() {
+                BACKUPS => Response::blackbox(json!({"backupList":[{"ID":7,"Strappid":"wowretail","KnownAddons":[{"ID":4,"Name":"Addon","VersionID":6}]},{"ID":8,"Strappid":"wowretail","KnownAddons":[{"ID":4,"Name":"Addon","VersionID":7}]}]})),
             "/wow/v2/share/list/" => {
                     let q = query(r);
                     assert_eq!(q["my_publish"], "1");
@@ -4593,14 +4376,14 @@ mod tests {
                     } else {
                         json!([])
                     };
-                    ok(json!({"shares":rows,"total":usize::from(current.is_some())}))
+                    Response::blackbox(json!({"shares":rows,"total":usize::from(current.is_some())}))
                 }
                 "/wow/create_config_share/" | "/wow/update_config_share/" => {
                     let q = query(r);
                     let mut c: Value = serde_json::from_str(&form(r)["configuration"]).unwrap();
                     assert_eq!(q["backup_id"], required_id(&c["ID"]).unwrap());
                     assert_eq!(c["Title"], "配置");
-                    if path(r) == "/wow/update_config_share/" {
+                    if r.route() == "/wow/update_config_share/" {
                         assert_eq!(q["share_id"], "21");
                         assert_eq!(c["NeedsPush"], true);
                     } else {
@@ -4610,11 +4393,11 @@ mod tests {
                     c["ShareID"] = json!(21);
                     c["SubscribeLevel"] = json!({"level":0,"name":""});
                     *current = Some(c);
-                    ok(json!({"go_to_review":false}))
+                    Response::blackbox(json!({"go_to_review":false}))
                 }
                 "/wow/v2/share/detail/" => {
                     assert_eq!(query(r)["share_id"], "21");
-                    ok(current.clone().unwrap())
+                    Response::blackbox(current.clone().unwrap())
                 }
                 other => panic!("unexpected route {other}"),
             }
@@ -4658,36 +4441,51 @@ mod tests {
         let manifest = saved.clone();
         let damaged = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let wrong = damaged.clone();
-        let server=Server::start(move|r,_|{
-            match path(r){
-                "/wow/create_backup/"=>ok(json!({"ID":99,"MaxSize":10000})),
-                "/wow/get_user_backup_credential/"=>{
-                    let q=query(r);assert_eq!(q["backup_id"],"99");assert_eq!(q["file_type"],"unknownModules");
-                    ok(json!({"cos":"https://fixture-12345.cos.ap-shanghai.myqcloud.com","host":"wow.max-c.com","path":"backup/99.zip",
-                        "StartTime":now().unwrap()-5,"ExpiredTime":now().unwrap()+60,"Credentials":{"TmpSecretID":"key","TmpSecretKey":"secret","Token":"grant-token"}}))
+        let server = mock_routes! { |r, _| r.route();
+            "/wow/create_backup/" => blackbox {"ID":99,"MaxSize":10000},
+            "/wow/get_user_backup_credential/" => send {
+                let q = query(r);
+                assert_eq!(q["backup_id"], "99");
+                assert_eq!(q["file_type"], "unknownModules");
+                Response::blackbox(
+                    json!({"cos":"https://fixture-12345.cos.ap-shanghai.myqcloud.com","host":"wow.max-c.com","path":"backup/99.zip",
+                                    "StartTime":now().unwrap()-5,"ExpiredTime":now().unwrap()+60,"Credentials":{"TmpSecretID":"key","TmpSecretKey":"secret","Token":"grant-token"}}),
+                )
+            },
+            "/backup/99.zip" => send {
+                assert_eq!(r.method, "PUT");
+                assert_eq!(r.body, content);
+                assert!(!r.headers.contains_key("cookie"));
+                assert!(!r.path.contains("hkey"));
+                assert_eq!(r.headers["x-cos-security-token"], "grant-token");
+                cos_put_reply(r)
+            },
+            "/wow/save_user_configuration/" => send {
+                assert_eq!(query(r)["backup_id"], "99");
+                let decoded = STANDARD.decode(&form(r)["configuration"]).unwrap();
+                let c: Value = serde_json::from_slice(&decoded).unwrap();
+                assert_eq!(c["ID"], 99);
+                assert_eq!(c["Name"], "无限服备份");
+                assert_eq!(c["Strappid"], "wowforever");
+                assert_eq!(c["IsClassic"], true);
+                assert_eq!(c["UnknownAddons"]["Files"][0]["Name"], "Fixture");
+                assert_eq!(c["UnknownAddons"]["Size"], content.len() as u64);
+                assert_eq!(
+                    c["UnknownAddons"]["MD5"],
+                    hex::encode(Md5::digest(&content))
+                );
+                assert_eq!(c["UnknownAddons"]["Path"], "backup/99.zip");
+                *manifest.lock().unwrap() = c;
+                Response::blackbox(json!({}))
+            },
+            BACKUPS => send {
+                let mut c = manifest.lock().unwrap().clone();
+                if wrong.load(Ordering::Relaxed) {
+                    c["UnknownAddons"]["MD5"] = json!("wrong");
                 }
-                "/backup/99.zip"=>{
-                    assert_eq!(r.method,"PUT");assert_eq!(r.body,content);assert!(!r.headers.contains_key("cookie"));
-                    assert!(!r.path.contains("hkey"));assert_eq!(r.headers["x-cos-security-token"],"grant-token");
-                    cos_put_reply(r)
-                }
-                "/wow/save_user_configuration/"=>{
-                    assert_eq!(query(r)["backup_id"],"99");
-                    let decoded=STANDARD.decode(&form(r)["configuration"]).unwrap();
-                    let c:Value=serde_json::from_slice(&decoded).unwrap();
-                    assert_eq!(c["ID"],99);assert_eq!(c["Name"],"无限服备份");assert_eq!(c["Strappid"],"wowforever");assert_eq!(c["IsClassic"],true);
-                    assert_eq!(c["UnknownAddons"]["Files"][0]["Name"],"Fixture");assert_eq!(c["UnknownAddons"]["Size"],content.len() as u64);
-                    assert_eq!(c["UnknownAddons"]["MD5"],hex::encode(Md5::digest(&content)));assert_eq!(c["UnknownAddons"]["Path"],"backup/99.zip");
-                    *manifest.lock().unwrap()=c;ok(json!({}))
-                }
-                BACKUPS=>{
-                    let mut c=manifest.lock().unwrap().clone();
-                    if wrong.load(Ordering::Relaxed){c["UnknownAddons"]["MD5"]=json!("wrong");}
-                    ok(json!({"backupList":[c]}))
-                }
-                other=>panic!("unexpected route {other}"),
-            }
-        }).await;
+                Response::blackbox(json!({"backupList":[c]}))
+            },
+        };
         let bb = client(&server);
         let dir = tempfile::tempdir().unwrap();
         let engine = PublishEngine::new(&bb, &dir.path().join("journal"), &[]).unwrap();
@@ -4728,36 +4526,36 @@ mod tests {
     async fn live_blackbox_dotted_versions_share_delete_and_rehosted_cdn_403() {
         let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let is_deleted = deleted.clone();
-        let server = Server::start(move |req, base| match path(req) {
-            "/wow/v2/share/list/" => {
+        let server = mock_routes! { |req, base| req.route();
+            "/wow/v2/share/list/" => send {
                 if is_deleted.load(Ordering::SeqCst) {
-                    ok(json!({"shares": [], "total": 0}))
+                    Response::blackbox(json!({"shares": [], "total": 0}))
                 } else {
-                    ok(json!({"shares": [{"ShareID": 21, "BackupID": 7, "HeyboxId": 42}], "total": 1}))
+                    Response::blackbox(
+                        json!({"shares": [{"ShareID": 21, "BackupID": 7, "HeyboxId": 42}], "total": 1}),
+                    )
                 }
-            }
-            "/wow/v2/share/detail/" => ok(json!({"ShareID": 21, "BackupID": 7, "HeyboxId": 42})),
-            "/wow/update_config_share/" => {
+            },
+            "/wow/v2/share/detail/" => blackbox {"ShareID": 21, "BackupID": 7, "HeyboxId": 42},
+            "/wow/update_config_share/" => send {
                 let q = query(req);
                 assert_eq!(q["share_id"], "21");
                 assert_eq!(q["backup_id"], "7");
                 assert_eq!(q["delete"], "1");
                 is_deleted.store(true, Ordering::SeqCst);
-                ok(json!({}))
-            }
-            "/wow/wow_module_file/wowretail/rehosted.zip" => Response::bytes(403, Vec::new()),
-            "/wow/module/private.zip" => Response::bytes(403, Vec::new()),
-            "/wow/open_platform/module_version/list/" => ok(json!({"total": 1, "versionList": [{
+                Response::blackbox(json!({}))
+            },
+            "/wow/wow_module_file/wowretail/rehosted.zip" => send (Response::bytes(403, Vec::new())),
+            "/wow/module/private.zip" => send (Response::bytes(403, Vec::new())),
+            "/wow/open_platform/module_version/list/" => blackbox {"total": 1, "versionList": [{
                 "id": 301,
                 "name": "0.1.0",
                 "type": 1,
                 "gameVersions": ["12.1.7", "beta"],
                 "auditState": 2,
                 "fileUrlHeybox": format!("{base}/wow/wow_module_file/wowretail/rehosted.zip")
-            }]})),
-            other => panic!("unexpected route {other}"),
-        })
-        .await;
+            }]},
+        };
         let bb = client(&server);
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("pkg.zip");
@@ -4823,25 +4621,23 @@ mod tests {
 
     #[tokio::test]
     async fn blackbox_catalog_returns_game_versions_categories_and_modules() {
-        let server = Server::start(move |r, _| match path(r) {
-            "/wow/v2/dynamic_conf/" => ok(json!({
+        let server = mock_routes! { |r, _| r.route();
+            "/wow/v2/dynamic_conf/" => blackbox {
                 "strappidInfos": [{"strappid": "wowforever", "name": "无限服"}]
-            })),
-            "/wow/open_platform/module/list/" => ok(json!({
+            },
+            "/wow/open_platform/module/list/" => blackbox {
                 "moduleList": [{"id": 211855824, "name": "DemoAddon", "status": 1}]
-            })),
-            "/wow/open_platform/module_version/list/" => ok(json!({
+            },
+            "/wow/open_platform/module_version/list/" => blackbox {
                 "total": 1,
                 "strappidInfos": [{"strappid": "wowforever", "name": "无限服", "gameVersions": ["1.60.1"]}],
                 "versionList": [{"id": 900, "name": "1.0.0", "type": 1, "gameVersions": ["1.60.1"]}]
-            })),
-            "/wow/open_platform/module/detail/" => ok(json!({
+            },
+            "/wow/open_platform/module/detail/" => blackbox {
                 "module": {"id": 211855824, "name": "DemoAddon"},
                 "categoryList": [{"Id": 1001, "Name": "聊天社交"}]
-            })),
-            route => panic!("unexpected Blackbox catalog route: {route}"),
-        })
-        .await;
+            },
+        };
         let bb = client(&server);
         let report = bb.catalog(None, None).await.unwrap();
         assert_eq!(report.platform, PlatformId::Blackbox);

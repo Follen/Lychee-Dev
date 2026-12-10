@@ -17,9 +17,9 @@ use crate::journal::SubmissionEvidence;
 use crate::metadata::{Fields, non_blank};
 use crate::platform::ReceiptConflict;
 use crate::{
-    Action, Artifact, CatalogReport, DiagnosticStage, Operation, PlatformId, PreflightCheck,
-    PreflightReport, ProblemDetail, PublishError, PublishPlatform, PublishRequest, Readback,
-    ReadbackOutcome, Receipt, Resource, Submission,
+    Action, Artifact, CatalogReport, Operation, PlanMode, PlatformId, PreflightReport,
+    PublishError, PublishPlatform, PublishRequest, Readback, ReadbackOutcome, Receipt, Resource,
+    Submission,
 };
 
 /// Optional exact official CLI entrypoint and explicitly selected login profile.
@@ -37,6 +37,32 @@ pub struct ReleaseOptions {
     pub version: String,
     pub changelog: Option<String>,
     pub game_versions: Option<String>,
+}
+
+impl ReleaseOptions {
+    fn addon_push(&self, project: &str, path: &Path, mode: PlanMode) -> Vec<OsString> {
+        let mut command = args(["wow", "addons", "push"]);
+        if mode == PlanMode::Plan {
+            command.push("--dry-run".into());
+        }
+        command.push(path.as_os_str().into());
+        command.extend(args(["--id", project, "--version", &self.version]));
+        append(&mut command, "--changelog", self.changelog.as_deref());
+        append(
+            &mut command,
+            "--game-versions",
+            self.game_versions.as_deref(),
+        );
+        command
+    }
+}
+
+fn artifact_path(artifact: &Artifact) -> Result<PathBuf, PublishError> {
+    artifact
+        .path()
+        .canonicalize()
+        .map(|path| command_path(&path))
+        .map_err(|_| input("NewBee artifact is not readable"))
 }
 
 /// NewBee publisher backed by the installed official CLI.
@@ -148,9 +174,7 @@ impl NewBee {
 
     async fn check_account(&self) -> Result<(), PublishError> {
         let reply = self.run(&["whoami".into()]).await?;
-        let id = ["uid", "author_id", "user_id", "id"]
-            .iter()
-            .find_map(|key| identifier(&reply[*key]));
+        let id = http::id_field(&reply, &["uid", "author_id", "user_id", "id"]);
         if id.as_deref() != Some(&self.account) {
             return Err(PublishError::Capability(
                 "official ncc login differs from selected author".into(),
@@ -255,13 +279,7 @@ impl NewBee {
 }
 
 impl PublishPlatform for NewBee {
-    fn id(&self) -> PlatformId {
-        PlatformId::Newbee
-    }
-
-    fn binding(&self) -> &str {
-        &self.binding
-    }
+    platform_identity_and_readback!(Newbee);
 
     fn validate(
         &self,
@@ -348,11 +366,7 @@ impl PublishPlatform for NewBee {
         artifact: Option<&Artifact>,
     ) -> Result<Receipt, PublishError> {
         let artifact = artifact.ok_or_else(|| input("missing NewBee artifact"))?;
-        let path = artifact
-            .path()
-            .canonicalize()
-            .map_err(|_| input("NewBee artifact is not readable"))?;
-        let path = command_path(&path);
+        let path = artifact_path(artifact)?;
         let metadata = release_options(request)?;
         self.check_account().await?;
         let project = &request.target.project;
@@ -367,15 +381,7 @@ impl PublishPlatform for NewBee {
                 ));
             }
             let baseline = previous.iter().map(version_id).collect::<Result<_, _>>()?;
-            let mut command = args(["wow", "addons", "push"]);
-            command.push(path.as_os_str().into());
-            command.extend(args(["--id", project, "--version", &metadata.version]));
-            append(&mut command, "--changelog", metadata.changelog.as_deref());
-            append(
-                &mut command,
-                "--game-versions",
-                metadata.game_versions.as_deref(),
-            );
+            let command = metadata.addon_push(project, &path, PlanMode::Execute);
             (command, baseline)
         } else {
             let previous = self
@@ -483,16 +489,6 @@ impl PublishPlatform for NewBee {
         }
     }
 
-    async fn readback(
-        &self,
-        operation: &Operation,
-        receipt: Option<&Receipt>,
-    ) -> Result<Readback, PublishError> {
-        self.readback_with_diagnostic(operation, receipt)
-            .await
-            .map(|outcome| outcome.readback)
-    }
-
     async fn readback_with_diagnostic(
         &self,
         operation: &Operation,
@@ -504,10 +500,9 @@ impl PublishPlatform for NewBee {
         let project = &operation.target.project;
         if operation.target.resource == Resource::Plugin {
             let Some(baseline) = &operation.baseline else {
-                return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                    DiagnosticStage::Readback,
+                return Ok(ReadbackOutcome::not_visible(
                     "NewBee plugin operation has no recorded version baseline",
-                )));
+                ));
             };
             self.check_account().await?;
             let matched = self
@@ -515,37 +510,29 @@ impl PublishPlatform for NewBee {
                 .await?;
             return Ok(match matched {
                 Some(verified) => ReadbackOutcome::verified(verified),
-                None => ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                    DiagnosticStage::Readback,
+                None => ReadbackOutcome::not_visible(
                     "NewBee plugin version is not yet uniquely matched in version list",
-                )),
+                ),
             });
         }
 
         if receipt.is_some_and(|receipt| &receipt.remote_id != project) {
-            return Ok(ReadbackOutcome::pending(ProblemDetail::mismatch(
-                DiagnosticStage::Readback,
+            return Ok(ReadbackOutcome::mismatch(
                 vec!["remote_id".into()],
                 "NewBee WeakAura receipt does not match target.project",
-            )));
+            ));
         }
         self.check_account().await?;
         let Some(readback) = self.pull_wa(project).await? else {
-            return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                DiagnosticStage::Readback,
+            return Ok(ReadbackOutcome::not_visible(
                 "official ncc pull returned no WeakAura record",
-            )));
+            ));
         };
         let mut mismatched = release_diff(&readback, operation, receipt.is_none());
-        let code_matches = readback["wa_str"].as_str().is_some_and(|code| {
-            operation.artifact.as_ref().is_some_and(|digest| {
-                blake3::hash(code.as_bytes()).to_hex().as_str() == digest.blake3
-                    || blake3::hash(http::normalize_newlines(code).as_bytes())
-                        .to_hex()
-                        .as_str()
-                        == digest.blake3
-            })
-        });
+        let code_matches = readback["wa_str"]
+            .as_str()
+            .zip(operation.artifact.as_ref())
+            .is_some_and(|(text, digest)| http::matches_text(text, digest));
         if !code_matches {
             mismatched.push("wa_str".into());
         }
@@ -571,16 +558,12 @@ impl PublishPlatform for NewBee {
                 remote_id: project.clone(),
             })
         } else if !mismatched.is_empty() {
-            ReadbackOutcome::pending(ProblemDetail::mismatch(
-                DiagnosticStage::Readback,
+            ReadbackOutcome::mismatch(
                 mismatched,
                 "NewBee WeakAura readback fields do not match submitted release",
-            ))
+            )
         } else {
-            ReadbackOutcome::pending(ProblemDetail::pending_visibility(
-                DiagnosticStage::Readback,
-                "NewBee WeakAura baseline has not yet changed",
-            ))
+            ReadbackOutcome::not_visible("NewBee WeakAura baseline has not yet changed")
         })
     }
 
@@ -589,14 +572,14 @@ impl PublishPlatform for NewBee {
         request: &PublishRequest,
         artifact: Option<&Artifact>,
     ) -> Result<PreflightReport, PublishError> {
-        let mut checks = Vec::new();
-        let mut ok = true;
+        let mut report = PreflightReport::new(self);
+
         self.check_account().await?;
-        checks.push(PreflightCheck {
-            name: "ncc_whoami".into(),
-            ok: true,
-            detail: format!("ncc authenticated for account {}", self.account),
-        });
+        report.check(
+            "ncc_whoami",
+            true,
+            format!("ncc authenticated for account {}", self.account),
+        );
         let project = &request.target.project;
         let metadata = release_options(request)?;
         if request.target.resource == Resource::Plugin {
@@ -604,10 +587,10 @@ impl PublishPlatform for NewBee {
             let dup = previous
                 .iter()
                 .any(|row| version_name(row) == Some(metadata.version.as_str()));
-            checks.push(PreflightCheck {
-                name: "ncc_version_unused".into(),
-                ok: !dup,
-                detail: if dup {
+            report.check(
+                "ncc_version_unused",
+                !dup,
+                if dup {
                     format!(
                         "NewBee version {} already exists on project {project}",
                         metadata.version
@@ -619,59 +602,36 @@ impl PublishPlatform for NewBee {
                         metadata.version
                     )
                 },
-            });
-            ok &= !dup;
+            );
+
             if let Some(artifact) = artifact {
-                let path = artifact
-                    .path()
-                    .canonicalize()
-                    .map_err(|_| input("NewBee artifact is not readable"))?;
-                let path = command_path(&path);
-                let mut command = args(["wow", "addons", "push", "--dry-run"]);
-                command.push(path.as_os_str().into());
-                command.extend(args(["--id", project, "--version", &metadata.version]));
-                append(&mut command, "--changelog", metadata.changelog.as_deref());
-                append(
-                    &mut command,
-                    "--game-versions",
-                    metadata.game_versions.as_deref(),
-                );
+                let path = artifact_path(artifact)?;
+                let command = metadata.addon_push(project, &path, PlanMode::Plan);
                 match self.run(&command).await {
-                    Ok(_) => checks.push(PreflightCheck {
-                        name: "ncc_push_dry_run".into(),
-                        ok: true,
-                        detail: "ncc wow addons push --dry-run succeeded".into(),
-                    }),
+                    Ok(_) => report.check(
+                        "ncc_push_dry_run",
+                        true,
+                        "ncc wow addons push --dry-run succeeded".into(),
+                    ),
                     Err(error) => {
-                        ok = false;
-                        checks.push(PreflightCheck {
-                            name: "ncc_push_dry_run".into(),
-                            ok: false,
-                            detail: error.to_string(),
-                        });
+                        report.check("ncc_push_dry_run", false, error.to_string());
                     }
                 }
             }
         } else {
             let previous = self.pull_wa(project).await?;
             let exists = previous.is_some();
-            checks.push(PreflightCheck {
-                name: "ncc_wa_pull".into(),
-                ok: exists,
-                detail: if exists {
+            report.check(
+                "ncc_wa_pull",
+                exists,
+                if exists {
                     format!("NewBee WeakAura {project} is readable")
                 } else {
                     format!("NewBee WeakAura {project} was not found")
                 },
-            });
-            ok &= exists;
+            );
         }
-        Ok(PreflightReport {
-            platform: PlatformId::Newbee,
-            ok,
-            binding: self.binding.clone(),
-            checks,
-        })
+        Ok(report)
     }
 
     async fn catalog(
@@ -718,17 +678,13 @@ fn wa_changelog(row: &Value) -> Option<&Value> {
         .find_map(|key| row.get(key).filter(|value| !value.is_null()))
 }
 
-fn normalize_newlines(text: &str) -> String {
-    http::normalize_newlines(text)
-}
-
 fn changelog_hash(text: &str) -> String {
-    http::fingerprint(&json!(normalize_newlines(text)))
+    http::fingerprint(&json!(http::normalize_newlines(text)))
 }
 
 // Previous WA baselines stored the raw log. A change in line endings alone cannot prove a push.
 fn legacy_log_matches(hash: &str, text: &str) -> bool {
-    let lf = normalize_newlines(text);
+    let lf = http::normalize_newlines(text);
     lf.contains('\n')
         && [
             text.to_owned(),
@@ -999,9 +955,7 @@ fn public_detail(value: &str) -> Option<&str> {
 }
 
 fn version_id(row: &Value) -> Result<String, PublishError> {
-    ["file_id", "t_id", "id"]
-        .iter()
-        .find_map(|key| identifier(&row[*key]))
+    http::id_field(row, &["file_id", "t_id", "id"])
         .filter(|id| positive(id))
         .ok_or_else(|| protocol("ncc version omitted file ID"))
 }

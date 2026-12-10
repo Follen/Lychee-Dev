@@ -1,6 +1,9 @@
+#[allow(dead_code)]
+mod common;
+
+use common::{Response, execute, mock_routes};
 use std::fs;
 use std::future::pending;
-use std::io::Cursor;
 use std::sync::Mutex;
 
 use lychee_publish::platforms::blackbox::Blackbox;
@@ -8,14 +11,12 @@ use lychee_publish::platforms::cos::{CosSigningInput, sign_v5};
 use lychee_publish::platforms::curseforge::CurseForge;
 use lychee_publish::session::{SessionCipher, SessionStore, StoredSession};
 use lychee_publish::{
-    Action, Artifact, Deletion, Operation, Outcome, PlanMode, PlatformId, PublishEngine,
-    PublishError, PublishPlatform, PublishRequest, Readback, Receipt, Resource, Run, State,
-    Submission, Target,
+    Action, Artifact, Deletion, Operation, PlanMode, PlatformId, PublishEngine, PublishError,
+    PublishPlatform, PublishRequest, Readback, Receipt, Resource, Run, State, Submission, Target,
 };
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use serde_json::json;
-use zip::{ZipWriter, write::SimpleFileOptions};
 
 fn signing_input(secret: &str) -> CosSigningInput {
     CosSigningInput {
@@ -262,9 +263,7 @@ proptest! {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let plan = |name: &str| {
             // Each ZIP contains just one empty entry and is only opened for validation.
-            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-            zip.start_file(name, SimpleFileOptions::default()).unwrap();
-            fs::write(&archive_path, zip.finish().unwrap().into_inner()).unwrap();
+            fs::write(&archive_path, common::archives::zip(&[(name, b"")])).unwrap();
             rt.block_on(engine.run(PlanMode::Plan, &req))
         };
         let safe = format!("{folder}/{file}");
@@ -513,13 +512,6 @@ fn request(action: Action) -> PublishRequest {
     }
 }
 
-async fn execute(engine: &PublishEngine<'_, OfflinePlatform>, request: &PublishRequest) -> Outcome {
-    match engine.run(PlanMode::Execute, request).await.unwrap() {
-        Run::Execute(outcome) => outcome,
-        Run::Plan(_) => panic!("execute returned a plan"),
-    }
-}
-
 #[tokio::test]
 async fn planning_leaves_the_filesystem_and_remote_platform_untouched() {
     let dir = tempfile::tempdir().unwrap();
@@ -681,59 +673,6 @@ impl lychee_publish::platforms::dd::DdSigner for PassThroughSigner {
     }
 }
 
-async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
-    use tokio::io::AsyncReadExt;
-
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 4096];
-    let header_end = loop {
-        let n = stream.read(&mut buf).await.unwrap();
-        if n == 0 {
-            return (String::new(), Vec::new());
-        }
-        raw.extend_from_slice(&buf[..n]);
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-    };
-    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-    let path = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("")
-        .to_owned();
-    let content_len = head
-        .lines()
-        .find_map(|line| {
-            let (name, val) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| val.trim().parse::<usize>().ok())
-                .flatten()
-        })
-        .unwrap_or(0);
-    while raw.len() < header_end + content_len {
-        let n = stream.read(&mut buf).await.unwrap();
-        if n == 0 {
-            break;
-        }
-        raw.extend_from_slice(&buf[..n]);
-    }
-    (path, raw[header_end..header_end + content_len].to_vec())
-}
-
-async fn write_http_response(stream: &mut tokio::net::TcpStream, body: &[u8]) {
-    use tokio::io::AsyncWriteExt;
-
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(body).await.unwrap();
-    let _ = stream.shutdown().await;
-}
-
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 32,
@@ -777,17 +716,7 @@ proptest! {
                 .map(|i| format!("https://uires.w.163.com/img/img/{seed}-keep-{i}"))
                 .collect();
 
-            let zip_bytes = {
-                let mut cursor = Cursor::new(Vec::new());
-                {
-                    let mut writer = ZipWriter::new(&mut cursor);
-                    writer.start_file("Demo/Demo.toc", SimpleFileOptions::default()).unwrap();
-                    use std::io::Write;
-                    writer.write_all(b"## Interface: 16001\n## Title: Demo\n").unwrap();
-                    writer.finish().unwrap();
-                }
-                cursor.into_inner()
-            };
+            let zip_bytes = common::archives::zip(&[("Demo/Demo.toc", b"## Interface: 16001\n## Title: Demo\n")]);
             let zip_path = dir.path().join("addon.zip");
             fs::write(&zip_path, &zip_bytes).unwrap();
             let wa_path = dir.path().join("aura.txt");
@@ -800,9 +729,6 @@ proptest! {
                 3 => (Resource::Plugin, Action::Upload, None, Some(zip_path.clone()), "detail_imgs", "detail_img_files"),
                 _ => (Resource::WeakAura, Action::Upload, None, Some(wa_path.clone()), "display_imgs", "display_img_files"),
             };
-
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
             let stale = Arc::new(AtomicBool::new(true));
             let grant_seq = Arc::new(AtomicUsize::new(0));
             let put_count = Arc::new(AtomicUsize::new(0));
@@ -812,159 +738,81 @@ proptest! {
             let grant_srv = Arc::clone(&grant_seq);
             let put_srv = Arc::clone(&put_count);
             let sub_srv = Arc::clone(&submitted_urls);
-            let base_srv = base.clone();
             let existing_srv = existing_urls.clone();
             let seed_srv = seed.clone();
             let zip_srv = zip_bytes.clone();
 
-            let server_task = tokio::spawn(async move {
-                while let Ok((mut stream, _)) = listener.accept().await {
-                    let (path, body) = read_http_request(&mut stream).await;
-                    let route = path.split('?').next().unwrap_or("");
-                    if route == "/files/addon.zip" {
-                        use tokio::io::AsyncWriteExt;
-                        let head = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            zip_srv.len()
-                        );
-                        stream.write_all(head.as_bytes()).await.unwrap();
-                        stream.write_all(&zip_srv).await.unwrap();
-                        let _ = stream.shutdown().await;
-                        continue;
-                    }
-                    let payload = match route {
-                        "/file/upload" => {
-                            if path.contains("file_type=a19-ui-media") {
-                                let n = grant_srv.fetch_add(1, Ordering::SeqCst);
-                                json!({
-                                    "code": 0,
-                                    "result": {
-                                        "url": format!("{base_srv}/put/{n}"),
-                                        "d_url": format!("{base_srv}/media/{seed_srv}/{n}.png")
-                                    }
-                                })
-                            } else {
-                                json!({
-                                    "code": 0,
-                                    "result": {
-                                        "url": format!("{base_srv}/put-addon"),
-                                        "d_url": format!("{base_srv}/files/addon.zip")
-                                    }
-                                })
-                            }
-                        }
-                        "/put-addon" => json!({}),
-                        p if p.starts_with("/put/") => {
-                            put_srv.fetch_add(1, Ordering::SeqCst);
-                            json!({})
-                        }
-                        "/backup/detail" => json!({
-                            "code": 0,
-                            "result": {
-                                "sn": "b1",
-                                "game_type": 7,
-                                "is_owner": true,
-                                "material": {"items": [{"name": "Icons", "desc": ""}]},
-                                "wtf": {"accounts": [{"name": "A", "servers": [{"name": "S", "items": ["Role"]}]}]}
-                            }
-                        }),
-                        "/share/list" => json!({
-                            "code": 0,
-                            "result": [{"sn": "item-1", "audit_state": "pass"}]
-                        }),
-                        "/addon/addon_list" | "/wa/list" => json!({"code": 0, "result": []}),
-                        "/share/detail" => {
-                            let imgs = if stale_srv.load(Ordering::SeqCst) {
-                                existing_srv.clone()
-                            } else {
-                                sub_srv.lock().unwrap().clone()
-                            };
-                            json!({
-                                "code": 0,
-                                "result": {
-                                    "sn": "item-1",
-                                    "game_type": 7,
-                                    "is_owner": true,
-                                    "audit_state": "pass",
-                                    "backup_sn": "b1",
-                                    "title": "PropShare",
-                                    "brief_desc": "Brief",
-                                    "desc": "Desc",
-                                    "display_imgs": imgs,
-                                    "need_buy": 0,
-                                    "material": {"items": [{"name": "Icons", "desc": ""}], "inner_version": {"Icons": 1}},
-                                    "wtf": {"accounts": [{"name": "A", "servers": [{"name": "S", "items": ["Role"]}]}]}
-                                }
-                            })
-                        }
-                        "/addon/detail_v2" => {
-                            let imgs = if stale_srv.load(Ordering::SeqCst) {
-                                existing_srv.clone()
-                            } else {
-                                sub_srv.lock().unwrap().clone()
-                            };
-                            json!({
-                                "code": 0,
-                                "result": {
-                                    "sn": "item-1",
-                                    "name": "PropPlugin",
-                                    "game_type": 7,
-                                    "is_owner": true,
-                                    "detail_imgs": imgs,
-                                    "latest_version": {
-                                        "sn": "v1",
-                                        "version": "1.0.0",
-                                        "release_type": 1,
-                                        "file_path": format!("{base_srv}/files/addon.zip")
-                                    }
-                                }
-                            })
-                        }
-                        "/wa/detail" => {
-                            let imgs = if stale_srv.load(Ordering::SeqCst) {
-                                existing_srv.clone()
-                            } else {
-                                sub_srv.lock().unwrap().clone()
-                            };
-                            let ver = if action == Action::Upload
-                                || sub_srv.lock().unwrap().is_empty()
-                            {
-                                "1"
-                            } else {
-                                "2"
-                            };
-                            json!({
-                                "code": 0,
-                                "result": {
-                                    "sn": "item-1",
-                                    "name": "PropWa",
-                                    "game_type": 7,
-                                    "is_owner": true,
-                                    "version": ver,
-                                    "content": "!WA:2!PropBody",
-                                    "display_imgs": imgs
-                                }
-                            })
-                        }
-                        "/share/modify" | "/addon/modify" | "/addon/create" | "/wa/modify" | "/wa/create" => {
-                            let parsed: Value = serde_json::from_slice(&body).unwrap();
-                            let urls: Vec<String> = parsed[urls_key]
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .map(|v| v.as_str().unwrap().to_owned())
-                                .collect();
-                            *sub_srv.lock().unwrap() = urls;
-                            json!({"code": 0, "result": {"sn": "item-1"}})
-                        }
-                        other => panic!("unexpected mock route: {other}"),
-                    };
-                    let bytes = serde_json::to_vec(&payload).unwrap();
-                    write_http_response(&mut stream, &bytes).await;
+            let read_imgs = {
+                let submitted = sub_srv.clone();
+                move || if stale_srv.load(Ordering::SeqCst) {
+                    existing_srv.clone()
+                } else {
+                    submitted.lock().unwrap().clone()
                 }
-            });
-
-            let dd = Dd::with_endpoint("fixture", &base, PassThroughSigner).unwrap();
+            };
+            let server = mock_routes! { |request, base_srv| request.route();
+                "/files/addon.zip" => send (Response::bytes(200, zip_srv.clone()).header("Content-Type", "application/zip".into())),
+                "/file/upload" if request.path.contains("file_type=a19-ui-media") => send {
+                    let n = grant_srv.fetch_add(1, Ordering::SeqCst);
+                    Response::dd(json!({
+                        "url": format!("{base_srv}/put/{n}"),
+                        "d_url": format!("{base_srv}/media/{seed_srv}/{n}.png")
+                    }))
+                },
+                "/file/upload" => dd {
+                    "url": format!("{base_srv}/put-addon"), "d_url": format!("{base_srv}/files/addon.zip")
+                },
+                "/put-addon" => ok {},
+                path if path.starts_with("/put/") => send {
+                    put_srv.fetch_add(1, Ordering::SeqCst);
+                    Response::ok(json!({}))
+                },
+                "/backup/detail" => dd {
+                    "sn": "b1", "game_type": 7, "is_owner": true,
+                    "material": {"items": [{"name": "Icons", "desc": ""}]},
+                    "wtf": {"accounts": [{"name": "A", "servers": [{"name": "S", "items": ["Role"]}]}]}
+                },
+                "/share/list" => dd [{"sn": "item-1", "audit_state": "pass"}],
+                "/addon/addon_list" | "/wa/list" => dd [],
+                "/share/detail" => dd {
+                    "sn": "item-1", "game_type": 7, "is_owner": true, "audit_state": "pass",
+                    "backup_sn": "b1", "title": "PropShare", "brief_desc": "Brief", "desc": "Desc",
+                    "display_imgs": read_imgs(), "need_buy": 0,
+                    "material": {"items": [{"name": "Icons", "desc": ""}], "inner_version": {"Icons": 1}},
+                    "wtf": {"accounts": [{"name": "A", "servers": [{"name": "S", "items": ["Role"]}]}]}
+                },
+                "/addon/detail_v2" => dd {
+                    "sn": "item-1", "name": "PropPlugin", "game_type": 7, "is_owner": true,
+                    "detail_imgs": read_imgs(),
+                    "latest_version": {
+                        "sn": "v1", "version": "1.0.0", "release_type": 1,
+                        "file_path": format!("{base_srv}/files/addon.zip")
+                    }
+                },
+                "/wa/detail" => send {
+                    let imgs = read_imgs();
+                    let version = if action == Action::Upload || sub_srv.lock().unwrap().is_empty() {
+                        "1"
+                    } else {
+                        "2"
+                    };
+                    Response::dd(json!({
+                        "sn": "item-1", "name": "PropWa", "game_type": 7, "is_owner": true,
+                        "version": version, "content": "!WA:2!PropBody", "display_imgs": imgs
+                    }))
+                },
+                "/share/modify" | "/addon/modify" | "/addon/create" | "/wa/modify" | "/wa/create" => send {
+                    let parsed = request.json();
+                    *sub_srv.lock().unwrap() = parsed[urls_key]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_owned())
+                        .collect();
+                    Response::dd(json!({"sn": "item-1"}))
+                },
+            };
+            let dd = Dd::with_endpoint("fixture", &server.url, PassThroughSigner).unwrap();
             let journal = dir.path().join("journal");
             let engine = PublishEngine::new(&dd, &journal, &[]).unwrap();
 
@@ -1001,9 +849,7 @@ proptest! {
                 metadata: Value::Object(meta),
             };
 
-            let Run::Execute(first) = engine.run(PlanMode::Execute, &req).await.unwrap() else {
-                panic!("expected execute");
-            };
+            let first = execute(&engine, &req).await;
             let claim_text = fs::read_dir(&journal)
                 .unwrap()
                 .filter_map(Result::ok)
@@ -1015,7 +861,6 @@ proptest! {
             let settled = engine.status(&req.op_id).await.unwrap();
             let puts = put_count.load(Ordering::SeqCst);
             let sent_len = submitted_urls.lock().unwrap().len();
-            server_task.abort();
             (first.operation.state, settled.operation.state, claim_text, puts, sent_len)
         });
 

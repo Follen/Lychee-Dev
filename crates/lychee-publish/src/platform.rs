@@ -10,92 +10,48 @@ use serde_json::Value;
 
 use crate::journal::{Journal, SubmissionEvidence};
 
-/// Publisher identity recorded before submission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum PlatformId {
-    Curseforge,
-    Blackbox,
-    Dd,
-    Newbee,
-    Modus,
-}
-
-impl PlatformId {
-    /// Wire `snake_case` name matching JSON serialization.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Curseforge => "curseforge",
-            Self::Blackbox => "blackbox",
-            Self::Dd => "dd",
-            Self::Newbee => "newbee",
-            Self::Modus => "modus",
+macro_rules! wire_enum {
+    ($(#[$attr:meta])* pub enum $name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
+        $(#[$attr])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+        pub enum $name {
+            $(#[serde(rename = $wire)] $variant),+
         }
-    }
-}
 
-impl fmt::Display for PlatformId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Recorded mutation. Deletion is a separate transition on a verified operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Action {
-    Upload,
-    Create,
-    Update,
-}
-
-impl Action {
-    /// Wire `snake_case` name matching JSON serialization.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Upload => "upload",
-            Self::Create => "create",
-            Self::Update => "update",
+        impl $name {
+            /// Wire name used by JSON serialization.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $wire),+ }
+            }
         }
-    }
-}
 
-impl fmt::Display for Action {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Remote resource kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Resource {
-    Plugin,
-    WeakAura,
-    Backup,
-    Project,
-    Share,
-}
-
-impl Resource {
-    /// Wire `snake_case` name matching JSON serialization.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Plugin => "plugin",
-            Self::WeakAura => "weak_aura",
-            Self::Backup => "backup",
-            Self::Project => "project",
-            Self::Share => "share",
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
         }
+    };
+}
+
+wire_enum! {
+    /// Publisher identity recorded before submission.
+    pub enum PlatformId {
+        Curseforge => "curseforge", Blackbox => "blackbox", Dd => "dd", Newbee => "newbee", Modus => "modus",
     }
 }
 
-impl fmt::Display for Resource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+wire_enum! {
+    /// Recorded mutation. Deletion is a separate transition on a verified operation.
+    pub enum Action {
+        Upload => "upload", Create => "create", Update => "update",
+    }
+}
+
+wire_enum! {
+    /// Remote resource kind.
+    pub enum Resource {
+        Plugin => "plugin", WeakAura => "weak_aura", Backup => "backup", Project => "project", Share => "share",
     }
 }
 
@@ -290,27 +246,34 @@ pub struct ProblemDetail {
 }
 
 impl ProblemDetail {
+    fn new(stage: DiagnosticStage, kind: &str, state: RemoteState, detail: String) -> Self {
+        Self {
+            stage,
+            kind: kind.into(),
+            remote_state: Some(state),
+            detail,
+            http_status: None,
+            remote_code: None,
+            mismatched_fields: Vec::new(),
+        }
+    }
+
     #[must_use]
     pub fn from_error(stage: DiagnosticStage, error: &PublishError) -> Self {
         let (kind, remote_state) = match error {
-            PublishError::Selection(_) => ("selection", Some(RemoteState::ProtocolError)),
-            PublishError::Input(_) => ("input", Some(RemoteState::Rejected)),
-            PublishError::Capability(_) => ("capability", Some(RemoteState::AuthRequired)),
-            PublishError::Protocol(_) => ("protocol", Some(RemoteState::ProtocolError)),
-            PublishError::Rejected(_) => ("rejected", Some(RemoteState::Rejected)),
-            PublishError::Pending(_) => ("pending", Some(RemoteState::TransportError)),
-            PublishError::Journal(_) => ("journal", Some(RemoteState::ProtocolError)),
+            PublishError::Selection(_) => ("selection", RemoteState::ProtocolError),
+            PublishError::Input(_) => ("input", RemoteState::Rejected),
+            PublishError::Capability(_) => ("capability", RemoteState::AuthRequired),
+            PublishError::Protocol(_) => ("protocol", RemoteState::ProtocolError),
+            PublishError::Rejected(_) => ("rejected", RemoteState::Rejected),
+            PublishError::Pending(_) => ("pending", RemoteState::TransportError),
+            PublishError::Journal(_) => ("journal", RemoteState::ProtocolError),
         };
         let detail = error.to_string();
         let http_status = extract_http_status(&detail);
         Self {
-            stage,
-            kind: kind.into(),
-            remote_state,
             http_status,
-            remote_code: None,
-            mismatched_fields: Vec::new(),
-            detail,
+            ..Self::new(stage, kind, remote_state, detail)
         }
     }
 
@@ -321,13 +284,8 @@ impl ProblemDetail {
         detail: impl Into<String>,
     ) -> Self {
         Self {
-            stage,
-            kind: "pending".into(),
-            remote_state: Some(RemoteState::AwaitingReview),
-            http_status: None,
             remote_code,
-            mismatched_fields: Vec::new(),
-            detail: detail.into(),
+            ..Self::new(stage, "pending", RemoteState::AwaitingReview, detail.into())
         }
     }
 
@@ -338,27 +296,19 @@ impl ProblemDetail {
         detail: impl Into<String>,
     ) -> Self {
         Self {
-            stage,
-            kind: "pending".into(),
-            remote_state: Some(RemoteState::Processing),
-            http_status: None,
             remote_code,
-            mismatched_fields: Vec::new(),
-            detail: detail.into(),
+            ..Self::new(stage, "pending", RemoteState::Processing, detail.into())
         }
     }
 
     #[must_use]
     pub fn pending_visibility(stage: DiagnosticStage, detail: impl Into<String>) -> Self {
-        Self {
+        Self::new(
             stage,
-            kind: "pending".into(),
-            remote_state: Some(RemoteState::PendingVisibility),
-            http_status: None,
-            remote_code: None,
-            mismatched_fields: Vec::new(),
-            detail: detail.into(),
-        }
+            "pending",
+            RemoteState::PendingVisibility,
+            detail.into(),
+        )
     }
 
     #[must_use]
@@ -370,13 +320,8 @@ impl ProblemDetail {
         mismatched_fields.sort();
         mismatched_fields.dedup();
         Self {
-            stage,
-            kind: "pending".into(),
-            remote_state: Some(RemoteState::Mismatch),
-            http_status: None,
-            remote_code: None,
             mismatched_fields,
-            detail: detail.into(),
+            ..Self::new(stage, "pending", RemoteState::Mismatch, detail.into())
         }
     }
 
@@ -387,13 +332,8 @@ impl ProblemDetail {
         detail: impl Into<String>,
     ) -> Self {
         Self {
-            stage,
-            kind: "rejected".into(),
-            remote_state: Some(RemoteState::Rejected),
-            http_status: None,
             remote_code,
-            mismatched_fields: Vec::new(),
-            detail: detail.into(),
+            ..Self::new(stage, "rejected", RemoteState::Rejected, detail.into())
         }
     }
 
@@ -430,6 +370,37 @@ pub struct ReadbackOutcome {
 }
 
 impl ReadbackOutcome {
+    pub(crate) fn not_visible(detail: impl Into<String>) -> Self {
+        Self::pending(ProblemDetail::pending_visibility(
+            DiagnosticStage::Readback,
+            detail,
+        ))
+    }
+
+    pub(crate) fn awaiting_review(code: Option<String>, detail: impl Into<String>) -> Self {
+        Self::pending(ProblemDetail::awaiting_review(
+            DiagnosticStage::Readback,
+            code,
+            detail,
+        ))
+    }
+
+    pub(crate) fn mismatch(fields: Vec<String>, detail: impl Into<String>) -> Self {
+        Self::pending(ProblemDetail::mismatch(
+            DiagnosticStage::Readback,
+            fields,
+            detail,
+        ))
+    }
+
+    pub(crate) fn remote_rejection(code: Option<String>, detail: impl Into<String>) -> Self {
+        Self::rejected(ProblemDetail::rejected(
+            DiagnosticStage::Readback,
+            code,
+            detail,
+        ))
+    }
+
     #[must_use]
     pub fn from_readback(readback: Readback) -> Self {
         Self {
@@ -488,6 +459,26 @@ pub struct PreflightReport {
     pub checks: Vec<PreflightCheck>,
 }
 
+impl PreflightReport {
+    pub(crate) fn new(platform: &impl PublishPlatform) -> Self {
+        Self {
+            platform: platform.id(),
+            binding: platform.binding().to_owned(),
+            ok: true,
+            checks: Vec::new(),
+        }
+    }
+
+    pub(crate) fn check(&mut self, name: &str, ok: bool, detail: String) {
+        self.ok &= ok;
+        self.checks.push(PreflightCheck {
+            name: name.into(),
+            ok,
+            detail,
+        });
+    }
+}
+
 /// Hard-coded synthetic prefix required for orphan test resource sweeping.
 pub const E2E_SWEEP_PREFIX: &str = "lychee-e2e-";
 
@@ -536,6 +527,69 @@ pub struct SweepReport {
     pub matched: Vec<SweepCandidate>,
     pub deleted: Vec<SweepCandidate>,
     pub failed: Vec<SweepFailure>,
+}
+
+impl SweepReport {
+    pub(crate) fn new(
+        platform: PlatformId,
+        name: &str,
+        prefix: &str,
+        dry_run: bool,
+    ) -> Result<Self, PublishError> {
+        if !prefix.starts_with(E2E_SWEEP_PREFIX) {
+            return Err(PublishError::Selection(format!(
+                "{name} sweeper requires prefix starting with '{E2E_SWEEP_PREFIX}'"
+            )));
+        }
+        Ok(Self {
+            platform,
+            prefix: prefix.into(),
+            dry_run,
+            matched: Vec::new(),
+            deleted: Vec::new(),
+            failed: Vec::new(),
+        })
+    }
+
+    pub(crate) fn consider(
+        &mut self,
+        resource: Resource,
+        project: &str,
+        id: Option<String>,
+        label: Option<&str>,
+    ) {
+        if let (Some(remote_id), Some(label)) = (id, label)
+            && label.starts_with(&self.prefix)
+        {
+            self.matched.push(SweepCandidate {
+                resource,
+                project: project.into(),
+                remote_id,
+                label: label.into(),
+            });
+        }
+    }
+
+    pub(crate) async fn finish<F>(mut self, delete: impl Fn(SweepCandidate) -> F) -> Self
+    where
+        F: Future<Output = Result<(), PublishError>>,
+    {
+        if !self.dry_run {
+            for candidate in &self.matched {
+                if !candidate.label.starts_with(&self.prefix) {
+                    continue;
+                }
+                match delete(candidate.clone()).await {
+                    Ok(()) => self.deleted.push(candidate.clone()),
+                    Err(error) => self.failed.push(SweepFailure {
+                        candidate: candidate.clone(),
+                        reason: error.to_string(),
+                    }),
+                }
+            }
+        }
+        self
+    }
 }
 
 /// Platform readback evidence for the original mutation.
@@ -658,6 +712,13 @@ pub struct Submission<'journal> {
 impl Submission<'_> {
     pub fn operation(&self) -> &Operation {
         self.operation
+    }
+
+    pub(crate) fn artifact_digest(&self, missing: &str) -> Result<&ArtifactDigest, PublishError> {
+        self.operation
+            .artifact
+            .as_ref()
+            .ok_or_else(|| PublishError::Protocol(missing.into()))
     }
 
     /// Record the durable claim immediately before the first remote mutation.

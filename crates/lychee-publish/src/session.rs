@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -436,32 +436,15 @@ impl SessionStore {
 }
 
 fn atomic_replace(directory: &Path, path: &Path, bytes: &[u8]) -> Result<(), PublishError> {
-    let (stage, mut file) = crate::journal::stage_file(directory).map_err(session_io)?;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::Storage::FileSystem::{
-                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-            };
-            crate::journal::move_file(
-                &stage,
-                path,
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )?;
-        }
-        #[cfg(not(windows))]
-        fs::rename(&stage, path)?;
-        #[cfg(unix)]
-        fs::File::open(directory)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&stage);
-    }
-    result.map_err(session_io)
+    crate::journal::persist_bytes(
+        directory,
+        path,
+        bytes,
+        crate::journal::RecordMode::Replace,
+        1,
+    )
+    .map(|_| ())
+    .map_err(session_io)
 }
 
 fn entropy(platform: PlatformId, account: &str) -> String {

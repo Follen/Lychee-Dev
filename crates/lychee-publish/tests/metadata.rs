@@ -1,5 +1,6 @@
+#[path = "common/archives.rs"]
+mod archives;
 use std::fs;
-use std::io::{Cursor, Write};
 use std::path::Path;
 
 use lychee_publish::platforms::blackbox::Blackbox;
@@ -14,17 +15,11 @@ use lychee_publish::{
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 use url::Url;
-use zip::write::SimpleFileOptions;
 
 const LOOPBACK: &str = "http://127.0.0.1:9";
 
 fn archive_entry(name: &str, content: &[u8]) -> Vec<u8> {
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    writer
-        .start_file(name, SimpleFileOptions::default())
-        .unwrap();
-    writer.write_all(content).unwrap();
-    writer.finish().unwrap().into_inner()
+    archives::zip(&[(name, content)])
 }
 
 fn never() -> Result<String, PublishError> {
@@ -151,6 +146,18 @@ impl Planner {
         }
     }
 
+    async fn invalid_upload(
+        &self,
+        platform: PlatformId,
+        resource: Resource,
+        metadata: Value,
+        expected: &[&str],
+    ) -> PublishRequest {
+        let request = self.request(platform, resource, Action::Upload, metadata);
+        contains_all(&self.error(&request).await, expected);
+        request
+    }
+
     async fn error(&self, request: &PublishRequest) -> String {
         match self.plan(request).await {
             Ok(_) => panic!("plan accepted {:?}", request.metadata),
@@ -175,42 +182,38 @@ fn contains_all(message: &str, parts: &[&str]) {
 #[tokio::test]
 async fn curseforge_metadata_errors_name_fields_and_formats() {
     let planner = Planner::new();
-    let request = planner.request(
-        PlatformId::Curseforge,
-        Resource::Plugin,
-        Action::Upload,
-        json!({"releaseType": "nightly", "gameVersion": [1]}),
-    );
-    contains_all(
-        &planner.error(&request).await,
-        &[
-            "CurseForge upload metadata requires changelog (string",
-            "releaseType (alpha|beta|release)",
-            "missing: changelog",
-            "invalid: releaseType (expected alpha|beta|release)",
-            "unknown fields: gameVersion",
-            "gameVersions",
-        ],
-    );
+    planner
+        .invalid_upload(
+            PlatformId::Curseforge,
+            Resource::Plugin,
+            json!({"releaseType": "nightly", "gameVersion": [1]}),
+            &[
+                "CurseForge upload metadata requires changelog (string",
+                "releaseType (alpha|beta|release)",
+                "missing: changelog",
+                "invalid: releaseType (expected alpha|beta|release)",
+                "unknown fields: gameVersion",
+                "gameVersions",
+            ],
+        )
+        .await;
 }
 
 #[tokio::test]
 async fn blackbox_metadata_errors_name_fields_and_formats() {
     let planner = Planner::new();
-    let request = planner.request(
-        PlatformId::Blackbox,
-        Resource::Plugin,
-        Action::Upload,
-        json!({"name": "1.0", "gameVersions": []}),
-    );
-    contains_all(
-        &planner.error(&request).await,
-        &[
-            "Blackbox module version metadata requires name",
-            "missing: type",
-            "invalid: gameVersions (expected non-empty array",
-        ],
-    );
+    planner
+        .invalid_upload(
+            PlatformId::Blackbox,
+            Resource::Plugin,
+            json!({"name": "1.0", "gameVersions": []}),
+            &[
+                "Blackbox module version metadata requires name",
+                "missing: type",
+                "invalid: gameVersions (expected non-empty array",
+            ],
+        )
+        .await;
 }
 
 #[tokio::test]
@@ -317,21 +320,18 @@ async fn blackbox_icon_and_proof_fields_accept_only_supported_sources() {
 #[tokio::test]
 async fn modus_metadata_and_target_errors_name_fields_and_formats() {
     let planner = Planner::new();
-    let request = planner.request(
-        PlatformId::Modus,
-        Resource::Plugin,
-        Action::Upload,
-        json!({"version": "1.0", "extra": true}),
-    );
-    contains_all(
-        &planner.error(&request).await,
-        &[
-            "ModUs release metadata requires version",
-            "missing: type, supportedGameVersionsReqs",
-            "unknown fields: extra",
-        ],
-    );
-    let mut request = request;
+    let mut request = planner
+        .invalid_upload(
+            PlatformId::Modus,
+            Resource::Plugin,
+            json!({"version": "1.0", "extra": true}),
+            &[
+                "ModUs release metadata requires version",
+                "missing: type, supportedGameVersionsReqs",
+                "unknown fields: extra",
+            ],
+        )
+        .await;
     request.target.project = "23".into();
     contains_all(
         &planner.error(&request).await,
@@ -342,43 +342,39 @@ async fn modus_metadata_and_target_errors_name_fields_and_formats() {
 #[tokio::test]
 async fn newbee_metadata_errors_name_fields_and_formats() {
     let planner = Planner::new();
-    let request = planner.request(
-        PlatformId::Newbee,
-        Resource::Plugin,
-        Action::Upload,
-        json!({"changelog": "notes", "gameVersions": "12.0"}),
-    );
-    contains_all(
-        &planner.error(&request).await,
-        &[
-            "NewBee release metadata requires version",
-            "missing: version",
-            "unknown fields: gameVersions",
-        ],
-    );
-    let request = planner.request(
-        PlatformId::Newbee,
-        Resource::WeakAura,
-        Action::Upload,
-        json!({"version": "1.0"}),
-    );
-    contains_all(&planner.error(&request).await, &["changelog"]);
+    planner
+        .invalid_upload(
+            PlatformId::Newbee,
+            Resource::Plugin,
+            json!({"changelog": "notes", "gameVersions": "12.0"}),
+            &[
+                "NewBee release metadata requires version",
+                "missing: version",
+                "unknown fields: gameVersions",
+            ],
+        )
+        .await;
+    planner
+        .invalid_upload(
+            PlatformId::Newbee,
+            Resource::WeakAura,
+            json!({"version": "1.0"}),
+            &["changelog"],
+        )
+        .await;
 }
 
 #[tokio::test]
 async fn dd_metadata_errors_name_fields_and_formats() {
     let planner = Planner::new();
-    let request = planner.request(
-        PlatformId::Dd,
-        Resource::Plugin,
-        Action::Upload,
-        json!({"version": "1.0", "sn": "x"}),
-    );
-    contains_all(
-        &planner.error(&request).await,
-        &["DD add-on metadata requires name", "missing: name", "sn"],
-    );
-    let mut request = request;
+    let mut request = planner
+        .invalid_upload(
+            PlatformId::Dd,
+            Resource::Plugin,
+            json!({"version": "1.0", "sn": "x"}),
+            &["DD add-on metadata requires name", "missing: name", "sn"],
+        )
+        .await;
     request.metadata = json!({"name": "Fixture", "version": "1.0"});
     request.target.id = Some("81".into());
     contains_all(&planner.error(&request).await, &["target.id", "update"]);

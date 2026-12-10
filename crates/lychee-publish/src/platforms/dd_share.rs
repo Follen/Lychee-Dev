@@ -206,11 +206,7 @@ impl ShareFormMode {
 }
 
 fn rows<'a>(v: &'a Value, field: &str) -> Result<&'a [Value], PublishError> {
-    match v.get(field) {
-        None | Some(Value::Null) => Ok(&[]),
-        Some(Value::Array(a)) => Ok(a),
-        _ => Err(input(&format!("invalid DD {field} array"))),
-    }
+    super::component_rows(v, field).ok_or_else(|| input(&format!("invalid DD {field} array")))
 }
 
 fn unique_match<T>(

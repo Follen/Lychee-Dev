@@ -11,7 +11,8 @@
 //! - Follows the Finalizer rule: removes temp state only after remote deletion is confirmed;
 //!   otherwise writes a redacted leak manifest into `.tmp/` and fails loudly.
 
-use std::io::{Cursor, Write};
+#[path = "common/archives.rs"]
+mod archives;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,7 +32,10 @@ use lychee_publish::{
 use md5::{Digest as _, Md5};
 use serde_json::json;
 use tempfile::tempdir;
-use zip::write::SimpleFileOptions;
+
+#[macro_use]
+#[path = "common/requests.rs"]
+mod requests;
 
 fn require_live_opt_in() -> String {
     assert_eq!(
@@ -112,64 +116,47 @@ fn export_cassettes_if_requested(name: &str, entries: &[lychee_publish::Cassette
     }
 }
 
+fn finish_recording(name: &str, recorder: &lychee_publish::CassetteRecorder) {
+    let entries = recorder.snapshot();
+    record_cassettes(false);
+    export_cassettes_if_requested(name, &entries);
+}
+
 fn minimal_wow_addon_zip(addon_name: &str, version: &str) -> Vec<u8> {
-    let mut cursor = Cursor::new(Vec::new());
-    {
-        let mut zip = zip::ZipWriter::new(&mut cursor);
-        let opts = SimpleFileOptions::default();
-        zip.start_file(format!("{addon_name}/{addon_name}.toc"), opts)
-            .unwrap();
-        let toc = format!(
-            "## Interface: 120001\n## Title: {addon_name}\n## Version: {version}\nmain.lua\n"
-        );
-        zip.write_all(toc.as_bytes()).unwrap();
-        zip.start_file(format!("{addon_name}/main.lua"), opts)
-            .unwrap();
-        zip.write_all(b"-- synthetic e2e test package\n").unwrap();
-        zip.finish().unwrap();
-    }
-    cursor.into_inner()
+    let toc =
+        format!("## Interface: 120001\n## Title: {addon_name}\n## Version: {version}\nmain.lua\n");
+    archives::zip(&[
+        (&format!("{addon_name}/{addon_name}.toc"), toc.as_bytes()),
+        (
+            &format!("{addon_name}/main.lua"),
+            b"-- synthetic e2e test package\n",
+        ),
+    ])
 }
 
 fn minimal_dd_backup_zip(label: &str) -> Vec<u8> {
-    let mut mat_cursor = Cursor::new(Vec::new());
-    {
-        let mut inner = zip::ZipWriter::new(&mut mat_cursor);
-        let opts = SimpleFileOptions::default();
-        inner.start_file("Textures/readme.txt", opts).unwrap();
-        inner
-            .write_all(b"synthetic e2e backup component\n")
-            .unwrap();
-        inner.finish().unwrap();
-    }
-    let mat_bytes = mat_cursor.into_inner();
+    let content = b"synthetic e2e backup component\n";
+    let mat_bytes = archives::zip(&[("Textures/readme.txt", content)]);
     let mat_md5 = hex::encode(Md5::digest(&mat_bytes));
-    let item_md5 = hex::encode(Md5::digest(b"synthetic e2e backup component\n"));
-    let mut cursor = Cursor::new(Vec::new());
-    {
-        let mut zip = zip::ZipWriter::new(&mut cursor);
-        let opts = SimpleFileOptions::default();
-        zip.start_file("manifest.json", opts).unwrap();
-        let manifest = json!({
-            "name": label,
-            "game_type": 2,
-            "known_addon": {"size": 0, "md5": "", "items": []},
-            "unknown_addon": {"size": 0, "md5": "", "dir_md5": {}, "items": []},
-            "wtf": {"size": 0, "md5": "", "accounts": []},
-            "material": {
-                "size": mat_bytes.len(),
-                "md5": mat_md5,
-                "dir_md5": {"Textures": item_md5},
-                "items": [{"name": "Textures", "desc": ""}]
-            },
-            "font": {"size": 0, "md5": "", "dir_md5": {}, "items": []}
-        });
-        zip.write_all(manifest.to_string().as_bytes()).unwrap();
-        zip.start_file("material.zip", opts).unwrap();
-        zip.write_all(&mat_bytes).unwrap();
-        zip.finish().unwrap();
-    }
-    cursor.into_inner()
+    let item_md5 = hex::encode(Md5::digest(content));
+    let manifest = json!({
+        "name": label,
+        "game_type": 2,
+        "known_addon": {"size": 0, "md5": "", "items": []},
+        "unknown_addon": {"size": 0, "md5": "", "dir_md5": {}, "items": []},
+        "wtf": {"size": 0, "md5": "", "accounts": []},
+        "material": {
+            "size": mat_bytes.len(),
+            "md5": mat_md5,
+            "dir_md5": {"Textures": item_md5},
+            "items": [{"name": "Textures", "desc": ""}]
+        },
+        "font": {"size": 0, "md5": "", "dir_md5": {}, "items": []}
+    });
+    archives::zip(&[
+        ("manifest.json", manifest.to_string().as_bytes()),
+        ("material.zip", mat_bytes.as_slice()),
+    ])
 }
 
 fn write_leak_manifest(prefix: &str, platform: &str, report: &lychee_publish::SweepReport) {
@@ -178,6 +165,71 @@ fn write_leak_manifest(prefix: &str, platform: &str, report: &lychee_publish::Sw
     let path = dir.join(format!("e2e-leak-{platform}-{prefix}.json"));
     let _ = std::fs::write(&path, serde_json::to_vec_pretty(report).unwrap());
     eprintln!("LEAK MANIFEST SAVED (redacted): {}", path.display());
+}
+
+async fn finish_sweep(
+    engine: &PublishEngine<'_, impl lychee_publish::PublishPlatform>,
+    prefix: &str,
+    platform: &str,
+    cassette: &str,
+    recorder: &lychee_publish::CassetteRecorder,
+) -> (lychee_publish::SweepReport, lychee_publish::SweepReport) {
+    let sweep = engine.sweep_orphans(prefix, false).await.unwrap();
+    let verify = engine.sweep_orphans(prefix, true).await.unwrap();
+    finish_recording(cassette, recorder);
+    if !verify.matched.is_empty() || !sweep.failed.is_empty() {
+        write_leak_manifest(prefix, platform, &verify);
+        panic!(
+            "{platform} E2E left remote traces! matched={:?} failed={:?}",
+            verify.matched, sweep.failed
+        );
+    }
+    (sweep, verify)
+}
+
+fn verified_receipt(
+    run: &Result<Run, lychee_publish::PublishError>,
+) -> Option<&lychee_publish::Receipt> {
+    match run {
+        Ok(Run::Execute(out)) if out.operation.state == State::Verified => out.receipt.as_ref(),
+        _ => None,
+    }
+}
+
+fn modus_credentials() -> (String, Option<String>, String) {
+    let account = resolve_account(PlatformId::Modus, "LYCHEEDEV_E2E_MODUS_ACCOUNT");
+    let store = default_session_store();
+    let session = store
+        .load(PlatformId::Modus, &account)
+        .expect("load ModUs session")
+        .expect("saved ModUs session missing");
+    let StoredSession::Modus {
+        token, device_id, ..
+    } = session
+    else {
+        panic!("expected ModUs session");
+    };
+    (account, device_id, token)
+}
+
+async fn open_blackbox_live() -> (Blackbox, lychee_publish::CassetteRecorder) {
+    let account = resolve_account(PlatformId::Blackbox, "LYCHEEDEV_E2E_BLACKBOX_ACCOUNT");
+    let store = default_session_store();
+    let mut session = store
+        .load(PlatformId::Blackbox, &account)
+        .expect("load Blackbox session")
+        .expect("saved Blackbox session missing");
+    if matches!(session, StoredSession::Blackbox { expire_at: Some(end), .. } if end <= SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().saturating_add(300))
+    {
+        let auth = BlackboxAuthClient::with_endpoint(blackbox::ACCOUNT).unwrap();
+        session = auth.restore_session(&session).await.unwrap();
+    }
+    let recorder = record_cassettes(true).expect("cassette recorder");
+    let shared = Arc::new(session);
+    let bb =
+        Blackbox::from_session_provider(&account, blackbox::ORIGIN, move || Ok((*shared).clone()))
+            .unwrap();
+    (bb, recorder)
 }
 
 async fn open_dd_live() -> Dd<DdSessionSigner<NepDllSigner>> {
@@ -217,17 +269,9 @@ async fn live_e2e_dd_private_backup_and_disposable_plugin() {
     let backup_label = prefix.clone();
     let backup_path = dir.path().join("backup.zip");
     std::fs::write(&backup_path, minimal_dd_backup_zip(&backup_label)).unwrap();
-    let backup_req = PublishRequest {
-        op_id: format!("op-{prefix}-backup"),
-        platform: PlatformId::Dd,
-        action: Action::Upload,
-        target: Target {
-            project: "2".into(),
-            resource: Resource::Backup,
-            id: None,
-        },
-        artifact: Some(backup_path),
-        backup_output: None,
+    let backup_req = publish_request! { Dd Upload Backup,
+        op: format!("op-{prefix}-backup"), project: "2".into(),
+        file: backup_path,
         metadata: json!({"name": backup_label}),
     };
     let preflight = engine.preflight_online(&backup_req).await.unwrap();
@@ -256,17 +300,9 @@ async fn live_e2e_dd_private_backup_and_disposable_plugin() {
         let addon_name = format!("{prefix}-addon");
         let zip_v1 = dir.path().join("v1.zip");
         std::fs::write(&zip_v1, minimal_wow_addon_zip("LycheeE2ETest", "0.0.1")).unwrap();
-        let create_req = PublishRequest {
-            op_id: format!("op-{prefix}-plugin-create"),
-            platform: PlatformId::Dd,
-            action: Action::Create,
-            target: Target {
-                project: "10001".into(),
-                resource: Resource::Plugin,
-                id: None,
-            },
-            artifact: Some(zip_v1),
-            backup_output: None,
+        let create_req = publish_request! { Dd Create Plugin,
+            op: format!("op-{prefix}-plugin-create"), project: "10001".into(),
+            file: zip_v1,
             metadata: json!({
                 "name": addon_name,
                 "version": "0.0.1",
@@ -323,17 +359,10 @@ async fn live_e2e_dd_private_backup_and_disposable_plugin() {
             if let Some(remote_id) = remote_id {
                 let zip_v2 = dir.path().join("v2.zip");
                 std::fs::write(&zip_v2, minimal_wow_addon_zip("LycheeE2ETest", "0.0.2")).unwrap();
-                let update_req = PublishRequest {
-                    op_id: format!("op-{prefix}-plugin-update"),
-                    platform: PlatformId::Dd,
-                    action: Action::Update,
-                    target: Target {
-                        project: "10001".into(),
-                        resource: Resource::Plugin,
-                        id: Some(remote_id),
-                    },
-                    artifact: Some(zip_v2),
-                    backup_output: None,
+                let update_req = publish_request! { Dd Update Plugin,
+                    op: format!("op-{prefix}-plugin-update"), project: "10001".into(),
+                    id: remote_id,
+                    file: zip_v2,
                     metadata: json!({
                         "version": "0.0.2",
                         "release_type": 1,
@@ -363,19 +392,7 @@ async fn live_e2e_dd_private_backup_and_disposable_plugin() {
     }
 
     // Guaranteed Teardown + Sweeper + Finalizer verification.
-    let sweep = engine.sweep_orphans(&prefix, false).await.unwrap();
-    let verify_clean = engine.sweep_orphans(&prefix, true).await.unwrap();
-    let entries = recorder.snapshot();
-    record_cassettes(false);
-    export_cassettes_if_requested("dd_live_e2e", &entries);
-
-    if !verify_clean.matched.is_empty() || !sweep.failed.is_empty() {
-        write_leak_manifest(&prefix, "dd", &verify_clean);
-        panic!(
-            "DD E2E left remote traces! matched={:?} failed={:?}",
-            verify_clean.matched, sweep.failed
-        );
-    }
+    let (sweep, _) = finish_sweep(&engine, &prefix, "dd", "dd_live_e2e", &recorder).await;
     assert!(
         backup_result.is_ok(),
         "DD backup run failed: {backup_result:?}"
@@ -451,7 +468,10 @@ async fn dd_share_lifecycle<P: lychee_publish::PublishPlatform>(
             addon_dir.join(format!("{addon}.toc")),
             format!("## Interface: 16001\n## Title: {addon}\nmain.lua\n"),
         )?;
-        std::fs::write(addon_dir.join("main.lua"), format!("-- {label} {version}\n"))?;
+        std::fs::write(
+            addon_dir.join("main.lua"),
+            format!("-- {label} {version}\n"),
+        )?;
         for name in materials {
             let material = root.join("Interface").join(name);
             std::fs::create_dir_all(&material)?;
@@ -461,7 +481,10 @@ async fn dd_share_lifecycle<P: lychee_publish::PublishPlatform>(
         std::fs::create_dir_all(&fonts_dir)?;
         std::fs::write(fonts_dir.join(font), format!("font-{label}-{version}"))?;
         let wtf_dir = root.join("WTF");
-        let sv_dir = wtf_dir.join("Account").join("E2EACC#1").join("SavedVariables");
+        let sv_dir = wtf_dir
+            .join("Account")
+            .join("E2EACC#1")
+            .join("SavedVariables");
         let role_dir = wtf_dir
             .join("Account")
             .join("E2EACC#1")
@@ -683,9 +706,7 @@ async fn live_e2e_dd_backup_and_share() {
             Err(error) => cleanup.push(format!("{label} cleanup readback: {error}")),
         }
     }
-    let entries = recorder.snapshot();
-    record_cassettes(false);
-    export_cassettes_if_requested("dd_share_live_e2e", &entries);
+    finish_recording("dd_share_live_e2e", &recorder);
     if !cleanup.is_empty() {
         let retained = dir.keep();
         panic!(
@@ -719,17 +740,9 @@ async fn live_e2e_newbee_readonly_contract_probe() {
     .unwrap();
     std::fs::write(addon_dir.join("main.lua"), "-- read-only dry-run probe\n").unwrap();
 
-    let req = PublishRequest {
-        op_id: "newbee-readonly-probe".into(),
-        platform: PlatformId::Newbee,
-        action: Action::Upload,
-        target: Target {
-            project,
-            resource: Resource::Plugin,
-            id: None,
-        },
-        artifact: Some(addon_dir),
-        backup_output: None,
+    let req = publish_request! { Newbee Upload Plugin,
+        op: "newbee-readonly-probe".into(), project: project,
+        file: addon_dir,
         metadata: json!({
             "version": "99.99.99-e2e",
             "changelog": "line1\nline2",
@@ -747,22 +760,7 @@ async fn live_e2e_newbee_readonly_contract_probe() {
 #[ignore = "opt-in live E2E test; requires LYCHEEDEV_LIVE_E2E=1"]
 async fn live_e2e_blackbox_private_backup_and_share() {
     let prefix = require_live_opt_in();
-    let account = resolve_account(PlatformId::Blackbox, "LYCHEEDEV_E2E_BLACKBOX_ACCOUNT");
-    let store = default_session_store();
-    let mut session = store
-        .load(PlatformId::Blackbox, &account)
-        .expect("load Blackbox session")
-        .expect("saved Blackbox session missing");
-    if matches!(session, StoredSession::Blackbox { expire_at: Some(end), .. } if end <= SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().saturating_add(300))
-    {
-        let auth = BlackboxAuthClient::with_endpoint(blackbox::ACCOUNT).unwrap();
-        session = auth.restore_session(&session).await.unwrap();
-    }
-    let recorder = record_cassettes(true).expect("cassette recorder");
-    let shared = Arc::new(session);
-    let bb =
-        Blackbox::from_session_provider(&account, blackbox::ORIGIN, move || Ok((*shared).clone()))
-            .unwrap();
+    let (bb, recorder) = open_blackbox_live().await;
     let dir = tempdir().unwrap();
     let engine = PublishEngine::new(&bb, &dir.path().join("journal"), &[]).unwrap();
 
@@ -771,17 +769,9 @@ async fn live_e2e_blackbox_private_backup_and_share() {
     let renamed = format!("{prefix}-backup-renamed");
     let zip_path = dir.path().join("bb_backup.zip");
     std::fs::write(&zip_path, minimal_wow_addon_zip("LycheeE2ETest", "0.0.1")).unwrap();
-    let create_req = PublishRequest {
-        op_id: format!("op-{prefix}-bb-create"),
-        platform: PlatformId::Blackbox,
-        action: Action::Create,
-        target: Target {
-            project: "wowretail".into(),
-            resource: Resource::Backup,
-            id: None,
-        },
-        artifact: Some(zip_path),
-        backup_output: None,
+    let create_req = publish_request! { Blackbox Create Backup,
+        op: format!("op-{prefix}-bb-create"), project: "wowretail".into(),
+        file: zip_path,
         metadata: json!({
             "name": backup_name,
             "file_type": "unknownModules"
@@ -796,21 +786,10 @@ async fn live_e2e_blackbox_private_backup_and_share() {
     let mut share_deleted = false;
     let mut backup_deleted = false;
     let mut backup_blocked_while_shared = false;
-    if let Ok(Run::Execute(ref out)) = created
-        && out.operation.state == State::Verified
-        && let Some(ref receipt) = out.receipt
-    {
-        let rename_req = PublishRequest {
-            op_id: format!("op-{prefix}-bb-rename"),
-            platform: PlatformId::Blackbox,
-            action: Action::Update,
-            target: Target {
-                project: "wowretail".into(),
-                resource: Resource::Backup,
-                id: Some(receipt.remote_id.clone()),
-            },
-            artifact: None,
-            backup_output: None,
+    if let Some(receipt) = verified_receipt(&created) {
+        let rename_req = publish_request! { Blackbox Update Backup,
+            op: format!("op-{prefix}-bb-rename"), project: "wowretail".into(),
+            id: receipt.remote_id.clone(),
             metadata: json!({"name": renamed}),
         };
         let updated = engine.run(PlanMode::Execute, &rename_req).await;
@@ -821,17 +800,8 @@ async fn live_e2e_blackbox_private_backup_and_share() {
             .remote_id
             .parse()
             .expect("numeric Blackbox backup ID");
-        let share_req = PublishRequest {
-            op_id: format!("op-{prefix}-bb-share"),
-            platform: PlatformId::Blackbox,
-            action: Action::Create,
-            target: Target {
-                project: "wowretail".into(),
-                resource: Resource::Share,
-                id: None,
-            },
-            artifact: None,
-            backup_output: None,
+        let share_req = publish_request! { Blackbox Create Share,
+            op: format!("op-{prefix}-bb-share"), project: "wowretail".into(),
             metadata: json!({
                 "configuration": {
                     "ID": bk_id_num,
@@ -846,26 +816,15 @@ async fn live_e2e_blackbox_private_backup_and_share() {
         };
         let share_created = engine.run(PlanMode::Execute, &share_req).await;
         println!("Blackbox Private Share create: {share_created:?}");
-        if let Ok(Run::Execute(ref share_out)) = share_created
-            && share_out.operation.state == State::Verified
-            && let Some(ref share_rcpt) = share_out.receipt
-        {
+        if let Some(share_rcpt) = verified_receipt(&share_created) {
             let blocked = engine.delete(&create_req.op_id).await;
             println!("Blackbox Backup delete while shared (must be rejected): {blocked:?}");
             backup_blocked_while_shared =
                 matches!(blocked, Err(lychee_publish::PublishError::Rejected(_)));
 
-            let share_upd_req = PublishRequest {
-                op_id: format!("op-{prefix}-bb-share-upd"),
-                platform: PlatformId::Blackbox,
-                action: Action::Update,
-                target: Target {
-                    project: "wowretail".into(),
-                    resource: Resource::Share,
-                    id: Some(share_rcpt.remote_id.clone()),
-                },
-                artifact: None,
-                backup_output: None,
+            let share_upd_req = publish_request! { Blackbox Update Share,
+                op: format!("op-{prefix}-bb-share-upd"), project: "wowretail".into(),
+                id: share_rcpt.remote_id.clone(),
                 metadata: json!({
                     "configuration": {
                         "ID": bk_id_num,
@@ -894,19 +853,7 @@ async fn live_e2e_blackbox_private_backup_and_share() {
         backup_deleted = matches!(del, Ok(ref out) if out.operation.state == State::Deleted);
     }
 
-    let sweep = engine.sweep_orphans(&prefix, false).await.unwrap();
-    let verify_clean = engine.sweep_orphans(&prefix, true).await.unwrap();
-    let entries = recorder.snapshot();
-    record_cassettes(false);
-    export_cassettes_if_requested("blackbox_live_e2e", &entries);
-
-    if !verify_clean.matched.is_empty() || !sweep.failed.is_empty() {
-        write_leak_manifest(&prefix, "blackbox", &verify_clean);
-        panic!(
-            "Blackbox E2E left remote traces! matched={:?} failed={:?}",
-            verify_clean.matched, sweep.failed
-        );
-    }
+    let _ = finish_sweep(&engine, &prefix, "blackbox", "blackbox_live_e2e", &recorder).await;
     assert!(created.is_ok(), "Blackbox backup run failed: {created:?}");
     assert!(
         backup_blocked_while_shared,
@@ -930,18 +877,7 @@ async fn live_e2e_blackbox_private_backup_and_share() {
 #[ignore = "opt-in live E2E test; requires LYCHEEDEV_LIVE_E2E=1"]
 async fn live_e2e_modus_private_and_disposable_project() {
     let prefix = require_live_opt_in();
-    let account = resolve_account(PlatformId::Modus, "LYCHEEDEV_E2E_MODUS_ACCOUNT");
-    let store = default_session_store();
-    let session = store
-        .load(PlatformId::Modus, &account)
-        .expect("load ModUs session")
-        .expect("saved ModUs session missing");
-    let StoredSession::Modus {
-        token, device_id, ..
-    } = session
-    else {
-        panic!("expected ModUs session");
-    };
+    let (account, device_id, token) = modus_credentials();
     let recorder = record_cassettes(true).expect("cassette recorder");
     let modus = Modus::new(&account, device_id.as_deref(), move || Ok(token.clone())).unwrap();
     let dir = tempdir().unwrap();
@@ -951,24 +887,14 @@ async fn live_e2e_modus_private_and_disposable_project() {
     let bk_name = format!("{prefix}-backup");
     let manifest_path = dir.path().join("manifest.json");
     std::fs::write(&manifest_path, b"{}").unwrap();
-    let bk_req = PublishRequest {
-        op_id: format!("op-{prefix}-modus-bk"),
-        platform: PlatformId::Modus,
-        action: Action::Upload,
-        target: Target {
-            project: "0".into(),
-            resource: Resource::Backup,
-            id: None,
-        },
-        artifact: Some(manifest_path),
-        backup_output: None,
+    let bk_req = publish_request! { Modus Upload Backup,
+        op: format!("op-{prefix}-modus-bk"), project: "0".into(),
+        file: manifest_path,
         metadata: json!({"backupName": bk_name}),
     };
     let preflight = engine.preflight_online(&bk_req).await;
     if let Err(ref err) = preflight {
-        let entries = recorder.snapshot();
-        record_cassettes(false);
-        export_cassettes_if_requested("modus_live_e2e", &entries);
+        finish_recording("modus_live_e2e", &recorder);
         panic!("ModUs preflight error: {err:?}");
     }
     let preflight = preflight.unwrap();
@@ -983,17 +909,9 @@ async fn live_e2e_modus_private_and_disposable_project() {
         && out.operation.state == State::Verified
     {
         if let Some(ref receipt) = out.receipt {
-            let rename_req = PublishRequest {
-                op_id: format!("op-{prefix}-modus-bk-rename"),
-                platform: PlatformId::Modus,
-                action: Action::Update,
-                target: Target {
-                    project: "0".into(),
-                    resource: Resource::Backup,
-                    id: Some(receipt.remote_id.clone()),
-                },
-                artifact: None,
-                backup_output: None,
+            let rename_req = publish_request! { Modus Update Backup,
+                op: format!("op-{prefix}-modus-bk-rename"), project: "0".into(),
+                id: receipt.remote_id.clone(),
                 metadata: json!({"backupName": format!("{prefix}-backup-renamed")}),
             };
             let renamed = engine.run(PlanMode::Execute, &rename_req).await;
@@ -1001,17 +919,8 @@ async fn live_e2e_modus_private_and_disposable_project() {
 
             // 1b. Private Config Share (isPublic: 0) referencing this Backup -> Update -> Delete.
             let bk_id_num: u64 = receipt.remote_id.parse().expect("numeric ModUs backup ID");
-            let share_req = PublishRequest {
-                op_id: format!("op-{prefix}-modus-share"),
-                platform: PlatformId::Modus,
-                action: Action::Create,
-                target: Target {
-                    project: "0".into(),
-                    resource: Resource::Share,
-                    id: None,
-                },
-                artifact: None,
-                backup_output: None,
+            let share_req = publish_request! { Modus Create Share,
+                op: format!("op-{prefix}-modus-share"), project: "0".into(),
                 metadata: json!({
                     "title": format!("{prefix}-share"),
                     "content": "Synthetic E2E share (auto-deleted)",
@@ -1023,21 +932,10 @@ async fn live_e2e_modus_private_and_disposable_project() {
             };
             let share_res = engine.run(PlanMode::Execute, &share_req).await;
             println!("ModUs Private Share create: {share_res:?}");
-            if let Ok(Run::Execute(ref share_out)) = share_res
-                && share_out.operation.state == State::Verified
-                && let Some(ref share_rcpt) = share_out.receipt
-            {
-                let share_upd_req = PublishRequest {
-                    op_id: format!("op-{prefix}-modus-share-upd"),
-                    platform: PlatformId::Modus,
-                    action: Action::Update,
-                    target: Target {
-                        project: "0".into(),
-                        resource: Resource::Share,
-                        id: Some(share_rcpt.remote_id.clone()),
-                    },
-                    artifact: None,
-                    backup_output: None,
+            if let Some(share_rcpt) = verified_receipt(&share_res) {
+                let share_upd_req = publish_request! { Modus Update Share,
+                    op: format!("op-{prefix}-modus-share-upd"), project: "0".into(),
+                    id: share_rcpt.remote_id.clone(),
                     metadata: json!({
                         "title": format!("{prefix}-share-v2"),
                         "isPublic": 0
@@ -1057,17 +955,8 @@ async fn live_e2e_modus_private_and_disposable_project() {
     }
 
     // 1c. Private WeakAura (isPublic: 0) -> Update -> Delete.
-    let wa_req = PublishRequest {
-        op_id: format!("op-{prefix}-modus-wa"),
-        platform: PlatformId::Modus,
-        action: Action::Create,
-        target: Target {
-            project: "0".into(),
-            resource: Resource::WeakAura,
-            id: None,
-        },
-        artifact: None,
-        backup_output: None,
+    let wa_req = publish_request! { Modus Create WeakAura,
+        op: format!("op-{prefix}-modus-wa"), project: "0".into(),
         metadata: json!({
             "title": format!("{prefix}-wa"),
             "content": "Synthetic E2E WA (auto-deleted)",
@@ -1082,21 +971,10 @@ async fn live_e2e_modus_private_and_disposable_project() {
     };
     let wa_res = engine.run(PlanMode::Execute, &wa_req).await;
     println!("ModUs Private WeakAura create: {wa_res:?}");
-    if let Ok(Run::Execute(ref wa_out)) = wa_res
-        && wa_out.operation.state == State::Verified
-        && let Some(ref wa_rcpt) = wa_out.receipt
-    {
-        let wa_upd_req = PublishRequest {
-            op_id: format!("op-{prefix}-modus-wa-upd"),
-            platform: PlatformId::Modus,
-            action: Action::Update,
-            target: Target {
-                project: "0".into(),
-                resource: Resource::WeakAura,
-                id: Some(wa_rcpt.remote_id.clone()),
-            },
-            artifact: None,
-            backup_output: None,
+    if let Some(wa_rcpt) = verified_receipt(&wa_res) {
+        let wa_upd_req = publish_request! { Modus Update WeakAura,
+            op: format!("op-{prefix}-modus-wa-upd"), project: "0".into(),
+            id: wa_rcpt.remote_id.clone(),
             metadata: json!({
                 "version": "1.0.1",
                 "codeText": "!WA:2!LycheeE2EV2",
@@ -1114,193 +992,62 @@ async fn live_e2e_modus_private_and_disposable_project() {
 
     // 2. Option B Disposable Project + Plugin file cycle (when LYCHEEDEV_E2E_MODUS_PROJECT=1).
     let run_project = std::env::var("LYCHEEDEV_E2E_MODUS_PROJECT").as_deref() == Ok("1");
-    let mut proj_create_ok = false;
-    let mut proj_update_ok = false;
-    let mut rel_upload_ok = false;
-    let mut rel_update_ok = false;
-    let mut rel_deleted = false;
-    let mut proj_deleted = false;
-    if run_project {
-        let proj_req = PublishRequest {
-            op_id: format!("op-{prefix}-modus-proj"),
-            platform: PlatformId::Modus,
-            action: Action::Create,
-            target: Target {
-                project: "0".into(),
-                resource: Resource::Project,
-                id: None,
-            },
-            artifact: None,
-            backup_output: None,
-            metadata: json!({
-                "name": format!("{prefix}-proj"),
-                "summary": "Synthetic E2E test project (auto-deleted)",
-                "description": "line1\nline2",
-                "categories": "1000",
-                "license": "{\"type\":\"MIT\"}",
-                "synchronizationType": 1,
-                "images": 0,
-                "screenshotBase64sReqs": {
-                    "name": "logo.png",
-                    "screenshotBase64s": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
-                }
-            }),
-        };
-        let proj = engine.run(PlanMode::Execute, &proj_req).await;
-        println!("ModUs Disposable Project create: {proj:?}");
-        if let Ok(Run::Execute(ref out)) = proj
-            && let Some(ref proj_receipt) = out.receipt
-        {
-            proj_create_ok = matches!(out.operation.state, State::Verified | State::Unknown);
-            {
-                let proj_upd_req = PublishRequest {
-                    op_id: format!("op-{prefix}-modus-proj-upd"),
-                    platform: PlatformId::Modus,
-                    action: Action::Update,
-                    target: Target {
-                        project: "0".into(),
-                        resource: Resource::Project,
-                        id: Some(proj_receipt.remote_id.clone()),
-                    },
-                    artifact: None,
-                    backup_output: None,
-                    metadata: json!({
-                        "summary": "Synthetic E2E test project v2 (auto-deleted)",
-                        "description": "line1\nline2\nline3"
-                    }),
-                };
-                let proj_upd = engine.run(PlanMode::Execute, &proj_upd_req).await;
-                println!("ModUs Disposable Project update: {proj_upd:?}");
-                proj_update_ok = matches!(
-                    proj_upd,
-                    Ok(Run::Execute(ref upd)) if upd.operation.state == State::Verified
-                );
+    let result = if run_project {
+        Some(modus_project_lifecycle(&engine, &modus, dir.path(), &prefix, false).await)
+    } else {
+        None
+    };
 
-                let zip_path = dir.path().join("modus_e2e.zip");
-                std::fs::write(&zip_path, minimal_wow_addon_zip("LycheeE2ETest", "0.0.1")).unwrap();
-                let retail_ver = modus
-                    .wow_builds()
-                    .await
-                    .ok()
-                    .and_then(|b| {
-                        b.get("wow_retail")
-                            .and_then(|g| g.versions.first().cloned())
-                    })
-                    .unwrap_or_else(|| "12.1.7".into());
-                let rel_req = PublishRequest {
-                    op_id: format!("op-{prefix}-modus-rel"),
-                    platform: PlatformId::Modus,
-                    action: Action::Upload,
-                    target: Target {
-                        project: proj_receipt.remote_id.clone(),
-                        resource: Resource::Plugin,
-                        id: None,
-                    },
-                    artifact: Some(zip_path),
-                    backup_output: None,
-                    metadata: json!({
-                        "version": "0.0.1",
-                        "type": "Release",
-                        "changelog": "line1\nline2",
-                        "supportedGameVersionsReqs": [{"server": "wow_retail", "gameVersion": retail_ver}]
-                    }),
-                };
-                let rel = engine.run(PlanMode::Execute, &rel_req).await;
-                println!("ModUs Disposable Plugin upload: {rel:?}");
-                if let Ok(Run::Execute(ref rel_out)) = rel
-                    && rel_out.operation.state == State::Verified
-                    && let Some(ref rel_rcpt) = rel_out.receipt
-                {
-                    rel_upload_ok = true;
-                    let zip_v2 = dir.path().join("modus_e2e_v2.zip");
-                    std::fs::write(&zip_v2, minimal_wow_addon_zip("LycheeE2ETest", "0.0.2"))
-                        .unwrap();
-                    let rel_upd_req = PublishRequest {
-                        op_id: format!("op-{prefix}-modus-rel-upd"),
-                        platform: PlatformId::Modus,
-                        action: Action::Update,
-                        target: Target {
-                            project: proj_receipt.remote_id.clone(),
-                            resource: Resource::Plugin,
-                            id: Some(rel_rcpt.remote_id.clone()),
-                        },
-                        artifact: Some(zip_v2),
-                        backup_output: None,
-                        metadata: json!({
-                            "version": "0.0.2",
-                            "type": "Release",
-                            "changelog": "v2 line1\nv2 line2",
-                            "supportedGameVersionsReqs": [{"server": "wow_retail", "gameVersion": retail_ver}]
-                        }),
-                    };
-                    let rel_upd = engine.run(PlanMode::Execute, &rel_upd_req).await;
-                    println!("ModUs Disposable Plugin update: {rel_upd:?}");
-                    rel_update_ok = matches!(
-                        rel_upd,
-                        Ok(Run::Execute(ref upd)) if upd.operation.state == State::Verified
-                    );
-
-                    let del_rel = engine.delete(&rel_req.op_id).await;
-                    println!("ModUs Disposable Plugin delete: {del_rel:?}");
-                    rel_deleted = matches!(
-                        del_rel,
-                        Ok(ref out) if out.operation.state == State::Deleted
-                    );
-                }
-            }
-            let del_proj = engine.delete(&proj_req.op_id).await;
-            println!("ModUs Disposable Project delete: {del_proj:?}");
-            proj_deleted = matches!(
-                del_proj,
-                Ok(ref out) if out.operation.state == State::Deleted
-            );
-        }
-    }
-
-    let sweep = engine.sweep_orphans(&prefix, false).await.unwrap();
-    let verify_clean = engine.sweep_orphans(&prefix, true).await.unwrap();
-    let entries = recorder.snapshot();
-    record_cassettes(false);
-    export_cassettes_if_requested("modus_live_e2e", &entries);
-
-    if !verify_clean.matched.is_empty() || !sweep.failed.is_empty() {
-        write_leak_manifest(&prefix, "modus", &verify_clean);
-        panic!(
-            "ModUs E2E left remote traces! matched={:?} failed={:?}",
-            verify_clean.matched, sweep.failed
-        );
-    }
+    let _ = finish_sweep(&engine, &prefix, "modus", "modus_live_e2e", &recorder).await;
     assert!(
         bk_created.is_ok(),
         "ModUs backup run failed: {bk_created:?}"
     );
     assert!(share_ok, "ModUs private share create+update did not verify");
     assert!(wa_ok, "ModUs private WeakAura create+update did not verify");
-    if run_project {
+    if let Some(result) = result {
         assert!(
-            proj_create_ok,
+            result.project_created,
             "ModUs disposable project create did not verify"
         );
         assert!(
-            proj_update_ok,
+            result.project_updated,
             "ModUs disposable project update did not verify"
         );
         assert!(
-            rel_upload_ok,
+            result.release_uploaded,
             "ModUs disposable plugin upload did not verify"
         );
         assert!(
-            rel_update_ok,
+            result.release_updated,
             "ModUs disposable plugin update did not verify"
         );
         assert!(
-            rel_deleted,
+            result.release_deleted,
             "ModUs disposable plugin delete did not settle Deleted"
         );
         assert!(
-            proj_deleted,
+            result.project_deleted,
             "ModUs disposable project delete did not settle Deleted"
         );
+    }
+}
+
+async fn poll_blackbox(
+    engine: &PublishEngine<'_, Blackbox>,
+    request: &PublishRequest,
+    outcome: &mut lychee_publish::Outcome,
+    attempts: usize,
+    seconds: u64,
+    settled: impl Fn(&lychee_publish::Outcome) -> bool,
+) {
+    for attempt in 1..=attempts {
+        if settled(outcome) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+        *outcome = engine.status(&request.op_id).await.unwrap();
+        println!("{} status poll #{attempt}: {outcome:?}", request.op_id);
     }
 }
 
@@ -1312,38 +1059,15 @@ async fn live_e2e_blackbox_plugin_version_lifecycle() {
         .expect("set LYCHEEDEV_E2E_BLACKBOX_MODULE to a dedicated Blackbox test module ID");
     let addon_folder = std::env::var("LYCHEEDEV_E2E_BLACKBOX_ADDON_FOLDER")
         .unwrap_or_else(|_| "LycheeE2ETest".into());
-    let account = resolve_account(PlatformId::Blackbox, "LYCHEEDEV_E2E_BLACKBOX_ACCOUNT");
-    let store = default_session_store();
-    let mut session = store
-        .load(PlatformId::Blackbox, &account)
-        .expect("load Blackbox session")
-        .expect("saved Blackbox session missing");
-    if matches!(session, StoredSession::Blackbox { expire_at: Some(end), .. } if end <= SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().saturating_add(300))
-    {
-        let auth = BlackboxAuthClient::with_endpoint(blackbox::ACCOUNT).unwrap();
-        session = auth.restore_session(&session).await.unwrap();
-    }
-    let recorder = record_cassettes(true).expect("cassette recorder");
-    let shared = Arc::new(session);
-    let bb =
-        Blackbox::from_session_provider(&account, blackbox::ORIGIN, move || Ok((*shared).clone()))
-            .unwrap();
+    let (bb, recorder) = open_blackbox_live().await;
     let dir = tempdir().unwrap();
     let engine = PublishEngine::new(&bb, &dir.path().join("journal"), &[]).unwrap();
 
     let zip_v1 = dir.path().join("bb_plugin_v1.zip");
     std::fs::write(&zip_v1, minimal_wow_addon_zip(&addon_folder, "0.0.1")).unwrap();
-    let upload_req = PublishRequest {
-        op_id: format!("op-{prefix}-bb-plugin-upload"),
-        platform: PlatformId::Blackbox,
-        action: Action::Upload,
-        target: Target {
-            project: module_id.clone(),
-            resource: Resource::Plugin,
-            id: None,
-        },
-        artifact: Some(zip_v1),
-        backup_output: None,
+    let upload_req = publish_request! { Blackbox Upload Plugin,
+        op: format!("op-{prefix}-bb-plugin-upload"), project: module_id.clone(),
+        file: zip_v1,
         metadata: json!({
             "name": format!("0.0.1-{prefix}"),
             "type": 3,
@@ -1362,14 +1086,10 @@ async fn live_e2e_blackbox_plugin_version_lifecycle() {
         Ok(Run::Execute(out)) => out,
         other => panic!("Blackbox plugin upload failed: {other:?}"),
     };
-    for attempt in 1..=10 {
-        if upload_out.operation.state == State::Verified && upload_out.receipt.is_some() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        upload_out = engine.status(&upload_req.op_id).await.unwrap();
-        println!("Blackbox Plugin upload status poll #{attempt}: {upload_out:?}");
-    }
+    poll_blackbox(&engine, &upload_req, &mut upload_out, 10, 2, |out| {
+        out.operation.state == State::Verified && out.receipt.is_some()
+    })
+    .await;
     let upload_ok = upload_out.operation.state == State::Verified && upload_out.receipt.is_some();
     let mut update_ok = false;
     let mut deleted_ok = false;
@@ -1377,17 +1097,10 @@ async fn live_e2e_blackbox_plugin_version_lifecycle() {
         if upload_ok {
             let zip_v2 = dir.path().join("bb_plugin_v2.zip");
             std::fs::write(&zip_v2, minimal_wow_addon_zip(&addon_folder, "0.0.2")).unwrap();
-            let upd_req = PublishRequest {
-                op_id: format!("op-{prefix}-bb-plugin-update"),
-                platform: PlatformId::Blackbox,
-                action: Action::Update,
-                target: Target {
-                    project: module_id.clone(),
-                    resource: Resource::Plugin,
-                    id: Some(rcpt.remote_id.clone()),
-                },
-                artifact: Some(zip_v2),
-                backup_output: None,
+            let upd_req = publish_request! { Blackbox Update Plugin,
+                op: format!("op-{prefix}-bb-plugin-update"), project: module_id.clone(),
+                id: rcpt.remote_id.clone(),
+                file: zip_v2,
                 metadata: json!({
                     "name": format!("0.0.2-{prefix}"),
                     "type": 3,
@@ -1397,14 +1110,10 @@ async fn live_e2e_blackbox_plugin_version_lifecycle() {
             let updated = engine.run(PlanMode::Execute, &upd_req).await;
             println!("Blackbox Plugin update (initial): {updated:?}");
             if let Ok(Run::Execute(mut upd_out)) = updated {
-                for attempt in 1..=10 {
-                    if upd_out.operation.state == State::Verified {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    upd_out = engine.status(&upd_req.op_id).await.unwrap();
-                    println!("Blackbox Plugin update status poll #{attempt}: {upd_out:?}");
-                }
+                poll_blackbox(&engine, &upd_req, &mut upd_out, 10, 2, |out| {
+                    out.operation.state == State::Verified
+                })
+                .await;
                 update_ok = upd_out.operation.state == State::Verified;
             }
         }
@@ -1423,17 +1132,10 @@ async fn live_e2e_blackbox_plugin_version_lifecycle() {
         {
             let cleanup_zip = dir.path().join(format!("cleanup_{ver_id}.zip"));
             std::fs::write(&cleanup_zip, minimal_wow_addon_zip(&addon_folder, "0.0.9")).unwrap();
-            let cleanup_req = PublishRequest {
-                op_id: format!("op-{prefix}-bb-cleanup-{ver_id}"),
-                platform: PlatformId::Blackbox,
-                action: Action::Update,
-                target: Target {
-                    project: module_id.clone(),
-                    resource: Resource::Plugin,
-                    id: Some(ver_id.clone()),
-                },
-                artifact: Some(cleanup_zip),
-                backup_output: None,
+            let cleanup_req = publish_request! { Blackbox Update Plugin,
+                op: format!("op-{prefix}-bb-cleanup-{ver_id}"), project: module_id.clone(),
+                id: ver_id.clone(),
+                file: cleanup_zip,
                 metadata: json!({
                     "name": format!("0.0.9-{prefix}"),
                     "type": 3,
@@ -1471,9 +1173,7 @@ async fn live_e2e_blackbox_plugin_version_lifecycle() {
         .collect();
     println!("Blackbox test module remaining active lychee-e2e versions: {active_e2e:?}");
 
-    let entries = recorder.snapshot();
-    record_cassettes(false);
-    export_cassettes_if_requested("blackbox_plugin_live_e2e", &entries);
+    finish_recording("blackbox_plugin_live_e2e", &recorder);
 
     assert!(
         active_e2e.is_empty(),
@@ -1488,39 +1188,16 @@ async fn live_e2e_blackbox_plugin_version_lifecycle() {
 #[ignore = "opt-in live E2E test; requires LYCHEEDEV_LIVE_E2E=1"]
 async fn live_e2e_dd_public_wa() {
     let prefix = require_live_opt_in();
-    let account = resolve_account(PlatformId::Dd, "LYCHEEDEV_E2E_DD_ACCOUNT");
-    let store = default_session_store();
-    let session = store
-        .load(PlatformId::Dd, &account)
-        .expect("load DD session")
-        .expect("saved DD session missing");
-    let dd_root = match &session {
-        StoredSession::Dd { dd_root, .. } => dd_root.clone(),
-        _ => panic!("expected DD session"),
-    };
     let recorder = record_cassettes(true).expect("cassette recorder");
-    let native = NepDllSigner::open(dd_root.as_deref()).expect("open DD libnep_wrapper");
-    let auth = DdAuthClient::with_endpoints(dd::QR_ORIGIN, dd::ORIGIN).unwrap();
-    let signer = DdSessionSigner::open(auth, native, session, None)
-        .await
-        .expect("open DD session signer");
-    let dd = Dd::with_endpoint(&account, dd::ORIGIN, signer).unwrap();
+    let dd = open_dd_live().await;
     let dir = tempdir().unwrap();
     let engine = PublishEngine::new(&dd, &dir.path().join("journal"), &[]).unwrap();
 
     let wa_v1 = dir.path().join("dd_wa_v1.txt");
     std::fs::write(&wa_v1, format!("EditMode:{prefix}-v1")).unwrap();
-    let create_req = PublishRequest {
-        op_id: format!("op-{prefix}-dd-wa-create"),
-        platform: PlatformId::Dd,
-        action: Action::Create,
-        target: Target {
-            project: "2".into(),
-            resource: Resource::WeakAura,
-            id: None,
-        },
-        artifact: Some(wa_v1),
-        backup_output: None,
+    let create_req = publish_request! { Dd Create WeakAura,
+        op: format!("op-{prefix}-dd-wa-create"), project: "2".into(),
+        file: wa_v1,
         metadata: json!({
             "name": format!("{prefix}-wa"),
             "version": "1",
@@ -1555,17 +1232,10 @@ async fn live_e2e_dd_public_wa() {
         create_ok = matches!(out.operation.state, State::Verified | State::Unknown);
         let wa_v2 = dir.path().join("dd_wa_v2.txt");
         std::fs::write(&wa_v2, format!("EditMode:{prefix}-v2")).unwrap();
-        let upd_req = PublishRequest {
-            op_id: format!("op-{prefix}-dd-wa-update"),
-            platform: PlatformId::Dd,
-            action: Action::Update,
-            target: Target {
-                project: "2".into(),
-                resource: Resource::WeakAura,
-                id: Some(rcpt.remote_id.clone()),
-            },
-            artifact: Some(wa_v2),
-            backup_output: None,
+        let upd_req = publish_request! { Dd Update WeakAura,
+            op: format!("op-{prefix}-dd-wa-update"), project: "2".into(),
+            id: rcpt.remote_id.clone(),
+            file: wa_v2,
             metadata: json!({
                 "version": "2",
                 "update_desc": "Synthetic E2E v2"
@@ -1582,19 +1252,7 @@ async fn live_e2e_dd_public_wa() {
         delete_ok = matches!(del, Ok(ref d) if d.operation.state == State::Deleted);
     }
 
-    let sweep = engine.sweep_orphans(&prefix, false).await.unwrap();
-    let verify_clean = engine.sweep_orphans(&prefix, true).await.unwrap();
-    let entries = recorder.snapshot();
-    record_cassettes(false);
-    export_cassettes_if_requested("dd_wa_live_e2e", &entries);
-
-    if !verify_clean.matched.is_empty() || !sweep.failed.is_empty() {
-        write_leak_manifest(&prefix, "dd", &verify_clean);
-        panic!(
-            "DD Public WA E2E left remote traces! matched={:?} failed={:?}",
-            verify_clean.matched, sweep.failed
-        );
-    }
+    let (_, verify_clean) = finish_sweep(&engine, &prefix, "dd", "dd_wa_live_e2e", &recorder).await;
     assert!(create_ok, "DD Public WA create failed: {created:?}");
     assert!(update_ok, "DD Public WA update failed");
     assert!(
@@ -1607,22 +1265,7 @@ async fn live_e2e_dd_public_wa() {
 #[ignore = "opt-in live E2E test; requires LYCHEEDEV_LIVE_E2E=1"]
 async fn live_e2e_blackbox_public_wa() {
     let prefix = require_live_opt_in();
-    let account = resolve_account(PlatformId::Blackbox, "LYCHEEDEV_E2E_BLACKBOX_ACCOUNT");
-    let store = default_session_store();
-    let mut session = store
-        .load(PlatformId::Blackbox, &account)
-        .expect("load Blackbox session")
-        .expect("saved Blackbox session missing");
-    if matches!(session, StoredSession::Blackbox { expire_at: Some(end), .. } if end <= SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().saturating_add(300))
-    {
-        let auth = BlackboxAuthClient::with_endpoint(blackbox::ACCOUNT).unwrap();
-        session = auth.restore_session(&session).await.unwrap();
-    }
-    let recorder = record_cassettes(true).expect("cassette recorder");
-    let shared = Arc::new(session);
-    let bb =
-        Blackbox::from_session_provider(&account, blackbox::ORIGIN, move || Ok((*shared).clone()))
-            .unwrap();
+    let (bb, recorder) = open_blackbox_live().await;
     let dir = tempdir().unwrap();
     let engine = PublishEngine::new(&bb, &dir.path().join("journal"), &[]).unwrap();
 
@@ -1658,17 +1301,8 @@ async fn live_e2e_blackbox_public_wa() {
         )
         .to_owned();
 
-    let create_req = PublishRequest {
-        op_id: format!("op-{prefix}-bb-wa-create"),
-        platform: PlatformId::Blackbox,
-        action: Action::Create,
-        target: Target {
-            project: "wowretail".into(),
-            resource: Resource::WeakAura,
-            id: None,
-        },
-        artifact: None,
-        backup_output: None,
+    let create_req = publish_request! { Blackbox Create WeakAura,
+        op: format!("op-{prefix}-bb-wa-create"), project: "wowretail".into(),
         metadata: json!({
             "configuration": {
                 "strappid": "wowretail",
@@ -1685,9 +1319,7 @@ async fn live_e2e_blackbox_public_wa() {
     let mut create_out = match created {
         Ok(Run::Execute(out)) => out,
         other => {
-            let entries = recorder.snapshot();
-            record_cassettes(false);
-            export_cassettes_if_requested("blackbox_wa_live_e2e", &entries);
+            finish_recording("blackbox_wa_live_e2e", &recorder);
             panic!("Blackbox Public WA create failed: {other:?}");
         }
     };
@@ -1701,17 +1333,15 @@ async fn live_e2e_blackbox_public_wa() {
                 .and_then(|d| d.remote_code.as_deref())
                 == Some("AuditState=5")
     };
-    for attempt in 1..=24 {
-        if reached_review_settled(&create_out) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        create_out = engine.status(&create_req.op_id).await.unwrap();
-        println!(
-            "Blackbox Public WA create poll #{attempt}: state={:?} receipt={:?} diag={:?}",
-            create_out.operation.state, create_out.receipt, create_out.diagnostic
-        );
-    }
+    poll_blackbox(
+        &engine,
+        &create_req,
+        &mut create_out,
+        24,
+        5,
+        reached_review_settled,
+    )
+    .await;
     let create_settled = reached_review_settled(&create_out);
     let created_slug = match create_out.receipt.as_ref().map(|r| r.remote_id.clone()) {
         Some(slug) => Some(slug),
@@ -1724,17 +1354,9 @@ async fn live_e2e_blackbox_public_wa() {
     let mut update_settled = false;
     let mut delete_ok = false;
     if let Some(ref slug) = created_slug {
-        let upd_req = PublishRequest {
-            op_id: format!("op-{prefix}-bb-wa-update"),
-            platform: PlatformId::Blackbox,
-            action: Action::Update,
-            target: Target {
-                project: "wowretail".into(),
-                resource: Resource::WeakAura,
-                id: Some(slug.clone()),
-            },
-            artifact: None,
-            backup_output: None,
+        let upd_req = publish_request! { Blackbox Update WeakAura,
+            op: format!("op-{prefix}-bb-wa-update"), project: "wowretail".into(),
+            id: slug.clone(),
             metadata: json!({
                 "configuration": {
                     "strappid": "wowretail",
@@ -1750,17 +1372,15 @@ async fn live_e2e_blackbox_public_wa() {
         let upd = engine.run(PlanMode::Execute, &upd_req).await;
         println!("Blackbox Public WA update (initial): {upd:?}");
         if let Ok(Run::Execute(mut upd_out)) = upd {
-            for attempt in 1..=24 {
-                if reached_review_settled(&upd_out) {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                upd_out = engine.status(&upd_req.op_id).await.unwrap();
-                println!(
-                    "Blackbox Public WA update poll #{attempt}: state={:?} diag={:?}",
-                    upd_out.operation.state, upd_out.diagnostic
-                );
-            }
+            poll_blackbox(
+                &engine,
+                &upd_req,
+                &mut upd_out,
+                24,
+                5,
+                reached_review_settled,
+            )
+            .await;
             update_settled = reached_review_settled(&upd_out);
         }
         if create_out.operation.state == State::Verified {
@@ -1775,9 +1395,7 @@ async fn live_e2e_blackbox_public_wa() {
     if create_out.operation.state != State::Verified {
         delete_ok = !sweep.deleted.is_empty() && verify_clean.matched.is_empty();
     }
-    let entries = recorder.snapshot();
-    record_cassettes(false);
-    export_cassettes_if_requested("blackbox_wa_live_e2e", &entries);
+    finish_recording("blackbox_wa_live_e2e", &recorder);
 
     if !verify_clean.matched.is_empty() || !sweep.failed.is_empty() {
         write_leak_manifest(&prefix, "blackbox", &verify_clean);
@@ -1798,18 +1416,7 @@ async fn live_e2e_blackbox_public_wa() {
 #[ignore = "opt-in live E2E test; requires LYCHEEDEV_LIVE_E2E=1"]
 async fn live_e2e_modus_disposable_plugin() {
     let prefix = require_live_opt_in();
-    let account = resolve_account(PlatformId::Modus, "LYCHEEDEV_E2E_MODUS_ACCOUNT");
-    let store = default_session_store();
-    let session = store
-        .load(PlatformId::Modus, &account)
-        .expect("load ModUs session")
-        .expect("saved ModUs session missing");
-    let StoredSession::Modus {
-        token, device_id, ..
-    } = session
-    else {
-        panic!("expected ModUs session");
-    };
+    let (account, device_id, token) = modus_credentials();
     let recorder = record_cassettes(true).expect("cassette recorder");
     let tok = token.clone();
     let modus = Modus::with_endpoint(
@@ -1822,17 +1429,54 @@ async fn live_e2e_modus_disposable_plugin() {
     let dir = tempdir().unwrap();
     let engine = PublishEngine::new(&modus, &dir.path().join("journal"), &[]).unwrap();
 
-    let proj_req = PublishRequest {
-        op_id: format!("op-{prefix}-modus-proj"),
-        platform: PlatformId::Modus,
-        action: Action::Create,
-        target: Target {
-            project: "0".into(),
-            resource: Resource::Project,
-            id: None,
-        },
-        artifact: None,
-        backup_output: None,
+    let result = modus_project_lifecycle(&engine, &modus, dir.path(), &prefix, true).await;
+    finish_recording("modus_plugin_live_e2e", &recorder);
+
+    assert!(
+        result.project_created,
+        "ModUs disposable project create failed"
+    );
+    assert!(
+        result.project_updated,
+        "ModUs disposable project update failed"
+    );
+    assert!(
+        result.release_uploaded,
+        "ModUs disposable plugin upload failed"
+    );
+    assert!(
+        result.release_updated,
+        "ModUs disposable plugin update failed"
+    );
+    assert!(
+        result.release_deleted,
+        "ModUs disposable plugin delete did not settle Deleted"
+    );
+    assert!(
+        result.project_deleted,
+        "ModUs disposable project delete did not settle Deleted"
+    );
+}
+
+#[derive(Default)]
+struct ModusLifecycle {
+    project_created: bool,
+    project_updated: bool,
+    release_uploaded: bool,
+    release_updated: bool,
+    release_deleted: bool,
+    project_deleted: bool,
+}
+
+async fn modus_project_lifecycle(
+    engine: &PublishEngine<'_, Modus>,
+    modus: &Modus,
+    dir: &std::path::Path,
+    prefix: &str,
+    require_verified: bool,
+) -> ModusLifecycle {
+    let proj_req = publish_request! { Modus Create Project,
+        op: format!("op-{prefix}-modus-proj"), project: "0".into(),
         metadata: json!({
             "name": format!("{prefix}-proj"),
             "summary": "Synthetic E2E test project (auto-deleted)",
@@ -1849,28 +1493,15 @@ async fn live_e2e_modus_disposable_plugin() {
     };
     let proj = engine.run(PlanMode::Execute, &proj_req).await;
     println!("ModUs Disposable Project create: {proj:?}");
-    let mut proj_create_ok = false;
-    let mut proj_update_ok = false;
-    let mut rel_upload_ok = false;
-    let mut rel_update_ok = false;
-    let mut rel_deleted = false;
-    let mut proj_deleted = false;
-    if let Ok(Run::Execute(ref out)) = proj
-        && out.operation.state == State::Verified
-        && let Some(ref proj_receipt) = out.receipt
+    let mut result = ModusLifecycle::default();
+    if let Ok(Run::Execute(out)) = proj
+        && (!require_verified || out.operation.state == State::Verified)
+        && let Some(proj_receipt) = out.receipt
     {
-        proj_create_ok = true;
-        let proj_upd_req = PublishRequest {
-            op_id: format!("op-{prefix}-modus-proj-upd"),
-            platform: PlatformId::Modus,
-            action: Action::Update,
-            target: Target {
-                project: "0".into(),
-                resource: Resource::Project,
-                id: Some(proj_receipt.remote_id.clone()),
-            },
-            artifact: None,
-            backup_output: None,
+        result.project_created = matches!(out.operation.state, State::Verified | State::Unknown);
+        let proj_upd_req = publish_request! { Modus Update Project,
+            op: format!("op-{prefix}-modus-proj-upd"), project: "0".into(),
+            id: proj_receipt.remote_id.clone(),
             metadata: json!({
                 "summary": "Synthetic E2E test project v2 (auto-deleted)",
                 "description": "line1\nline2\nline3"
@@ -1878,12 +1509,12 @@ async fn live_e2e_modus_disposable_plugin() {
         };
         let proj_upd = engine.run(PlanMode::Execute, &proj_upd_req).await;
         println!("ModUs Disposable Project update: {proj_upd:?}");
-        proj_update_ok = matches!(
+        result.project_updated = matches!(
             proj_upd,
             Ok(Run::Execute(ref upd)) if upd.operation.state == State::Verified
         );
 
-        let zip_path = dir.path().join("modus_e2e.zip");
+        let zip_path = dir.join("modus_e2e.zip");
         std::fs::write(&zip_path, minimal_wow_addon_zip("LycheeE2ETest", "0.0.1")).unwrap();
         let retail_ver = modus
             .wow_builds()
@@ -1894,17 +1525,9 @@ async fn live_e2e_modus_disposable_plugin() {
                     .and_then(|g| g.versions.first().cloned())
             })
             .unwrap_or_else(|| "12.1.7".into());
-        let rel_req = PublishRequest {
-            op_id: format!("op-{prefix}-modus-rel"),
-            platform: PlatformId::Modus,
-            action: Action::Upload,
-            target: Target {
-                project: proj_receipt.remote_id.clone(),
-                resource: Resource::Plugin,
-                id: None,
-            },
-            artifact: Some(zip_path),
-            backup_output: None,
+        let rel_req = publish_request! { Modus Upload Plugin,
+            op: format!("op-{prefix}-modus-rel"), project: proj_receipt.remote_id.clone(),
+            file: zip_path,
             metadata: json!({
                 "version": "0.0.1",
                 "type": "Release",
@@ -1914,24 +1537,14 @@ async fn live_e2e_modus_disposable_plugin() {
         };
         let rel = engine.run(PlanMode::Execute, &rel_req).await;
         println!("ModUs Disposable Plugin upload: {rel:?}");
-        if let Ok(Run::Execute(ref rel_out)) = rel
-            && rel_out.operation.state == State::Verified
-            && let Some(ref rel_rcpt) = rel_out.receipt
-        {
-            rel_upload_ok = true;
-            let zip_v2 = dir.path().join("modus_e2e_v2.zip");
+        if let Some(rel_rcpt) = verified_receipt(&rel) {
+            result.release_uploaded = true;
+            let zip_v2 = dir.join("modus_e2e_v2.zip");
             std::fs::write(&zip_v2, minimal_wow_addon_zip("LycheeE2ETest", "0.0.2")).unwrap();
-            let rel_upd_req = PublishRequest {
-                op_id: format!("op-{prefix}-modus-rel-upd"),
-                platform: PlatformId::Modus,
-                action: Action::Update,
-                target: Target {
-                    project: proj_receipt.remote_id.clone(),
-                    resource: Resource::Plugin,
-                    id: Some(rel_rcpt.remote_id.clone()),
-                },
-                artifact: Some(zip_v2),
-                backup_output: None,
+            let rel_upd_req = publish_request! { Modus Update Plugin,
+                op: format!("op-{prefix}-modus-rel-upd"), project: proj_receipt.remote_id.clone(),
+                id: rel_rcpt.remote_id.clone(),
+                file: zip_v2,
                 metadata: json!({
                     "version": "0.0.2",
                     "type": "Release",
@@ -1941,34 +1554,20 @@ async fn live_e2e_modus_disposable_plugin() {
             };
             let rel_upd = engine.run(PlanMode::Execute, &rel_upd_req).await;
             println!("ModUs Disposable Plugin update: {rel_upd:?}");
-            rel_update_ok = matches!(
+            result.release_updated = matches!(
                 rel_upd,
                 Ok(Run::Execute(ref upd)) if upd.operation.state == State::Verified
             );
 
             let del_rel = engine.delete(&rel_req.op_id).await;
             println!("ModUs Disposable Plugin delete: {del_rel:?}");
-            rel_deleted = matches!(del_rel, Ok(ref out) if out.operation.state == State::Deleted);
+            result.release_deleted =
+                matches!(del_rel, Ok(ref out) if out.operation.state == State::Deleted);
         }
         let del_proj = engine.delete(&proj_req.op_id).await;
         println!("ModUs Disposable Project delete: {del_proj:?}");
-        proj_deleted = matches!(del_proj, Ok(ref out) if out.operation.state == State::Deleted);
+        result.project_deleted =
+            matches!(del_proj, Ok(ref out) if out.operation.state == State::Deleted);
     }
-
-    let entries = recorder.snapshot();
-    record_cassettes(false);
-    export_cassettes_if_requested("modus_plugin_live_e2e", &entries);
-
-    assert!(proj_create_ok, "ModUs disposable project create failed");
-    assert!(proj_update_ok, "ModUs disposable project update failed");
-    assert!(rel_upload_ok, "ModUs disposable plugin upload failed");
-    assert!(rel_update_ok, "ModUs disposable plugin update failed");
-    assert!(
-        rel_deleted,
-        "ModUs disposable plugin delete did not settle Deleted"
-    );
-    assert!(
-        proj_deleted,
-        "ModUs disposable project delete did not settle Deleted"
-    );
+    result
 }

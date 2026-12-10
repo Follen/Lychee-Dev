@@ -82,50 +82,27 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
             .platform
             .submit(&submission, request, artifact.as_ref())
             .await;
-        if self.journal.submission(id)?.is_none() {
-            return match result {
-                Err(error @ PublishError::Rejected(_)) => {
-                    self.journal.record_diagnostic(
-                        id,
-                        &ProblemDetail::from_error(DiagnosticStage::Submit, &error),
-                    )?;
-                    self.journal.settle(id, "outcome", &Readback::Rejected)?;
-                    self.outcome(operation).map(Run::Execute)
-                }
-                Err(error @ PublishError::Pending(_)) => {
-                    self.journal.record_diagnostic(
-                        id,
-                        &ProblemDetail::from_error(DiagnosticStage::Submit, &error),
-                    )?;
-                    self.outcome(operation).map(Run::Execute)
-                }
-                Err(error) => Err(error),
-                Ok(_) => Err(invalid_record()),
-            };
-        }
-        match result {
-            Ok(receipt) => {
+        let claimed = self.journal.submission(id)?.is_some();
+        let error = match result {
+            Ok(receipt) if claimed => {
                 self.journal.remember(id, &receipt)?;
                 drop(lease);
-                self.status(id).await.map(Run::Execute)
+                return self.status(id).await.map(Run::Execute);
             }
-            Err(error @ PublishError::Rejected(_)) => {
-                self.journal.record_diagnostic(
-                    id,
-                    &ProblemDetail::from_error(DiagnosticStage::Submit, &error),
-                )?;
-                self.journal.settle(id, "outcome", &Readback::Rejected)?;
-                self.outcome(operation).map(Run::Execute)
-            }
-            Err(error) => {
-                self.journal.record_diagnostic(
-                    id,
-                    &ProblemDetail::from_error(DiagnosticStage::Submit, &error),
-                )?;
-                self.journal.mark(id, "unknown")?;
-                self.outcome(operation).map(Run::Execute)
-            }
+            Ok(_) => return Err(invalid_record()),
+            Err(error) => error,
+        };
+
+        if !claimed && !matches!(error, PublishError::Rejected(_) | PublishError::Pending(_)) {
+            return Err(error);
         }
+        self.record_error(id, DiagnosticStage::Submit, &error)?;
+        if matches!(error, PublishError::Rejected(_)) {
+            self.journal.settle(id, "outcome", &Readback::Rejected)?;
+        } else if claimed {
+            self.journal.mark(id, "unknown")?;
+        }
+        self.outcome(operation).map(Run::Execute)
     }
 
     /// Run read-only online preflight checks without writing any journal state or remote mutation.
@@ -213,10 +190,7 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
                     )?;
                 }
                 Err(error) => {
-                    self.journal.record_diagnostic(
-                        id,
-                        &ProblemDetail::from_error(DiagnosticStage::DeleteReadback, &error),
-                    )?;
+                    self.record_error(id, DiagnosticStage::DeleteReadback, &error)?;
                 }
             }
         } else if matches!(current.operation.state, State::Submitted | State::Unknown)
@@ -263,10 +237,7 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
                     self.journal.mark(id, "unknown")?;
                 }
                 Err(error) => {
-                    self.journal.record_diagnostic(
-                        id,
-                        &ProblemDetail::from_error(DiagnosticStage::Readback, &error),
-                    )?;
+                    self.record_error(id, DiagnosticStage::Readback, &error)?;
                     self.journal.mark(id, "unknown")?;
                 }
             }
@@ -329,23 +300,25 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
                 drop(lease);
                 self.status(id).await
             }
-            Err(error @ PublishError::Rejected(_)) => {
-                self.journal.record_diagnostic(
-                    id,
-                    &ProblemDetail::from_error(DiagnosticStage::Delete, &error),
-                )?;
-                self.journal
-                    .settle(id, "delete-outcome", &Readback::Rejected)?;
-                self.original(id)
-            }
             Err(error) => {
-                self.journal.record_diagnostic(
-                    id,
-                    &ProblemDetail::from_error(DiagnosticStage::Delete, &error),
-                )?;
+                self.record_error(id, DiagnosticStage::Delete, &error)?;
+                if matches!(error, PublishError::Rejected(_)) {
+                    self.journal
+                        .settle(id, "delete-outcome", &Readback::Rejected)?;
+                }
                 self.original(id)
             }
         }
+    }
+
+    fn record_error(
+        &self,
+        id: &str,
+        stage: DiagnosticStage,
+        error: &PublishError,
+    ) -> Result<(), PublishError> {
+        self.journal
+            .record_diagnostic(id, &ProblemDetail::from_error(stage, error))
     }
 
     fn prepare(&self, request: &PublishRequest) -> Result<(Plan, Option<Artifact>), PublishError> {
@@ -354,8 +327,8 @@ impl<'platform, P: PublishPlatform> PublishEngine<'platform, P> {
         if request.platform != self.platform.id() {
             return selection(format!(
                 "request platform {} does not match the configured platform {}",
-                platform_name(request.platform),
-                platform_name(self.platform.id())
+                request.platform,
+                self.platform.id()
             ));
         }
         if !valid_id(&request.op_id) {
@@ -709,14 +682,4 @@ fn artifact_error() -> PublishError {
     PublishError::Input(
         "artifact is empty, changed, too large or not a readable regular file".into(),
     )
-}
-
-fn platform_name(platform: PlatformId) -> &'static str {
-    match platform {
-        PlatformId::Curseforge => "curseforge",
-        PlatformId::Blackbox => "blackbox",
-        PlatformId::Dd => "dd",
-        PlatformId::Newbee => "newbee",
-        PlatformId::Modus => "modus",
-    }
 }
