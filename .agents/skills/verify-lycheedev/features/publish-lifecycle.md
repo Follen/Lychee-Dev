@@ -38,4 +38,4 @@ Preconditions:
 - CurseForge requires both an upload `token` and a Core API `key` in `--config`. Report it honestly as skipped when live credentials are not configured.
 - Blackbox re-hosts accepted plugin archives under `/wow/wow_module_file/` behind CDN HTTP 403, does not support CLI deletion of created plugins, and leaves newly created WAs in `AuditState=1` (`exit 6`).
 - ModUs project `create` verifies when `project/detail` publishes a non-empty `logo` alongside all text fields; `update` image mutations (`imagesOps`, `screenshotBase64sReqs`, `images`) remain `exit 6` by contract until image-byte readback is available.
-- DD backup creation rejects a top-level `name` in `/backup/pre_create`. The CLI strips it and applies the name via `/backup/modify_name`. Deletion readback uses platform-specific list absence and detail/tombstone checks where available.
+- DD backup creation rejects a top-level `name` in `/backup/pre_create`. The CLI strips it and applies the name via `/backup/modify_name`. Live DD retains `/backup/detail` as an immutable snapshot after `/backup/delete`, so DD backup deletion readback verifies absence from the complete `/backup/list`.

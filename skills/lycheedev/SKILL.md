@@ -69,6 +69,7 @@ lycheedev asset export --product 正式服 --path interface/icons/inv_misc_quest
 
 # Local Live v2 workbench & addon publishing
 lycheedev live doctor --installation "D:/Game/World of Warcraft/_retail_"
+lycheedev publish backup-pack --platform dd --product 无限服 --scan-only
 lycheedev publish plan --request release.json
 ```
 

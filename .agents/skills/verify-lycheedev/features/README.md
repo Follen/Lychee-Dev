@@ -39,4 +39,5 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [CLI contracts](./cli-contracts.md) covers `describe`, `lycheedev.result.v2`, exit codes, and zero-IO `publish plan`.
 - [Publish authentication](./publish-auth.md) covers QR login, Windows DPAPI session status, and logout across DD, Blackbox, and ModUs.
 - [Publish lifecycle](./publish-lifecycle.md) covers plugin, WeakAura, backup, and share creation, update, readback, reference-guarded deletion, and platform limits.
+- [DD backup packing and share publishing](./dd-backup-share.md) covers local `publish backup-pack` scanning/packing, game-root containment, `manifest.json` upload planning, and live DD share `backup_sn` swapping.
 - [Formal verification](./formal-verification.md) covers TLC model checking and negative mutation proofs across `formal/*.tla`.
