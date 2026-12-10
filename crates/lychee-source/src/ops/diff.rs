@@ -179,6 +179,10 @@ fn category_matches_topic(category: &str, topic: &str) -> bool {
     }
 }
 
+fn json_items(value: Option<&Value>) -> impl Iterator<Item = &Value> {
+    value.and_then(Value::as_array).into_iter().flatten()
+}
+
 fn summarize_change(
     category: &str,
     kind: ChangeKind,
@@ -199,45 +203,22 @@ fn summarize_change(
             let mut parts = Vec::new();
             match category {
                 "xml_template" => {
-                    let inherits = |v: Option<&Value>| -> BTreeSet<String> {
-                        v.and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .flat_map(|f| {
-                                f.get("inherits")
-                                    .and_then(Value::as_array)
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(|s| s.as_str().map(str::to_owned))
-                            })
-                            .collect()
-                    };
-                    if let Some(delta) = diff_sets("inherits", &inherits(before), &inherits(after))
-                    {
-                        parts.push(delta);
-                    }
-                    let mixins = |v: Option<&Value>| -> BTreeSet<String> {
-                        v.and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .flat_map(|f| {
-                                f.get("mixins")
-                                    .and_then(Value::as_array)
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(|s| s.as_str().map(str::to_owned))
-                            })
-                            .collect()
-                    };
-                    if let Some(delta) = diff_sets("mixins", &mixins(before), &mixins(after)) {
-                        parts.push(delta);
+                    for field in ["inherits", "mixins"] {
+                        let names = |value| {
+                            json_items(value)
+                                .flat_map(|frame| json_items(frame.get(field)))
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        };
+                        if let Some(delta) = diff_sets(field, &names(before), &names(after)) {
+                            parts.push(delta);
+                        }
                     }
                 }
                 "mixin" => {
                     let set = |v: Option<&Value>| -> BTreeSet<String> {
-                        v.and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
+                        json_items(v)
                             .filter_map(|s| s.as_str().map(str::to_owned))
                             .collect()
                     };
@@ -248,30 +229,22 @@ fn summarize_change(
                 _ => {
                     for section in ["arguments", "returns", "payload", "fields"] {
                         let names = |v: Option<&Value>| -> BTreeSet<String> {
-                            v.and_then(|obj| obj.get("declarations"))
-                                .and_then(Value::as_array)
-                                .into_iter()
-                                .flatten()
+                            json_items(v.and_then(|obj| obj.get("declarations")))
                                 .flat_map(|decl| {
-                                    decl.get(section)
-                                        .and_then(Value::as_array)
-                                        .into_iter()
-                                        .flatten()
-                                        .filter_map(|slot| {
-                                            let n = slot.get("name")?.as_str()?;
-                                            let ty = slot
-                                                .get("lua_type")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("");
-                                            let opt = if slot.get("nilable")
-                                                == Some(&Value::Bool(true))
-                                            {
-                                                "?"
-                                            } else {
-                                                ""
-                                            };
-                                            Some(format!("{n}:{ty}{opt}"))
-                                        })
+                                    json_items(decl.get(section)).filter_map(|slot| {
+                                        let n = slot.get("name")?.as_str()?;
+                                        let ty = slot
+                                            .get("lua_type")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        let opt = if slot.get("nilable") == Some(&Value::Bool(true))
+                                        {
+                                            "?"
+                                        } else {
+                                            ""
+                                        };
+                                        Some(format!("{n}:{ty}{opt}"))
+                                    })
                                 })
                                 .collect()
                         };
@@ -297,21 +270,12 @@ fn diff_sets(label: &str, left: &BTreeSet<String>, right: &BTreeSet<String>) -> 
     if left == right {
         return None;
     }
-    let added: Vec<String> = right
-        .difference(left)
-        .take(6)
-        .map(|s| format!("+{s}"))
-        .collect();
-    let removed: Vec<String> = left
-        .difference(right)
-        .take(6)
-        .map(|s| format!("-{s}"))
-        .collect();
     let mut items = Vec::new();
-    items.extend(added);
-    items.extend(removed);
-    let extra = (right.difference(left).count().saturating_sub(6))
-        + (left.difference(right).count().saturating_sub(6));
+    let mut extra = 0;
+    for (prefix, mut difference) in [('+', right.difference(left)), ('-', left.difference(right))] {
+        items.extend(difference.by_ref().take(6).map(|s| format!("{prefix}{s}")));
+        extra += difference.count();
+    }
     if extra > 0 {
         items.push(format!("(+{extra} more)"));
     }

@@ -1,5 +1,6 @@
 //! Locale operations from the copy of ICU installed with Windows.
 mod api;
+pub(crate) use api::Collation;
 use api::{Api, Close, Handle, Out, Status};
 use std::{
     ffi::{CStr, CString},

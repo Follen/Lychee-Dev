@@ -1,18 +1,10 @@
-use crate::intl::{Icu, NumberStyle};
-use std::{
-    cmp::Ordering,
-    ffi::{CString, c_char, c_void},
-    ptr,
-};
-use windows_sys::Win32::{
-    Foundation::{FreeLibrary, HMODULE},
-    System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-};
+use crate::intl::{Collation, Icu, NumberStyle};
+use std::{cmp::Ordering, ffi::CString};
 
 // Windows' ICU module handles stay on the thread that acquired them.
 thread_local! {
     static ICU: Option<Icu> = Icu::load().ok();
-    static COLLATION: Option<Collation> = Collation::load();
+    static COLLATION: Option<Collation> = Collation::load().ok();
 }
 
 #[derive(Default)]
@@ -53,54 +45,7 @@ impl lychee_emulate::IntlProvider for WinIcuIntlProvider {
     }
 }
 
-struct Module(HMODULE);
-impl Drop for Module {
-    fn drop(&mut self) {
-        unsafe {
-            FreeLibrary(self.0);
-        }
-    }
-}
-
-type Open = unsafe extern "C" fn(*const c_char, *mut i32) -> *mut c_void;
-type Compare =
-    unsafe extern "C" fn(*const c_void, *const c_char, i32, *const c_char, i32, *mut i32) -> i32;
-type Close = unsafe extern "C" fn(*mut c_void);
-
-struct Collation {
-    _module: Module,
-    open: Open,
-    compare_utf8: Compare,
-    close: Close,
-}
-
 impl Collation {
-    fn load() -> Option<Self> {
-        // SAFETY: we retain the System32 module until all pointers with the ICU C ABI expire.
-        unsafe {
-            let module = LoadLibraryExW(
-                windows_sys::w!("icu.dll"),
-                ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
-            if module.is_null() {
-                return None;
-            }
-            let module = Module(module);
-            let open = GetProcAddress(module.0, c"ucol_open".as_ptr().cast())?;
-            let compare = GetProcAddress(module.0, c"ucol_strcollUTF8".as_ptr().cast())?;
-            let close = GetProcAddress(module.0, c"ucol_close".as_ptr().cast())?;
-            Some(Self {
-                _module: module,
-                open: std::mem::transmute::<unsafe extern "system" fn() -> isize, Open>(open),
-                compare_utf8: std::mem::transmute::<unsafe extern "system" fn() -> isize, Compare>(
-                    compare,
-                ),
-                close: std::mem::transmute::<unsafe extern "system" fn() -> isize, Close>(close),
-            })
-        }
-    }
-
     fn compare(&self, locale: &str, a: &str, b: &str) -> Option<Ordering> {
         let bytes = locale.as_bytes();
         let locale = if bytes.len() == 4
@@ -116,11 +61,11 @@ impl Collation {
         let mut status = 0;
         // SAFETY: slices are valid UTF-8, lengths are in bytes, and the collator is local to this call.
         unsafe {
-            let collator = (self.open)(locale.as_ptr(), &mut status);
+            let collator = (self.ucol_open)(locale.as_ptr(), &mut status);
             if collator.is_null() {
                 return None;
             }
-            let result = (self.compare_utf8)(
+            let result = (self.ucol_strcollUTF8)(
                 collator,
                 a.as_ptr().cast(),
                 a_len,
@@ -128,7 +73,7 @@ impl Collation {
                 b_len,
                 &mut status,
             );
-            (self.close)(collator);
+            (self.ucol_close)(collator);
             (status <= 0).then(|| result.cmp(&0))
         }
     }

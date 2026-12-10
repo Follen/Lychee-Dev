@@ -252,12 +252,15 @@ impl Workbench {
             }));
             let ptr = Rc::as_ptr(&state.0).cast();
             let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-            let mut outer = RECT {
+            let dimension =
+                |n| i32::try_from(n).map_err(|_| windows::Win32::Foundation::E_INVALIDARG);
+            let client = RECT {
                 left: 0,
                 top: 0,
-                right: i32::try_from(size[0]).map_err(|_| windows::Win32::Foundation::E_INVALIDARG)?,
-                bottom: i32::try_from(size[1]).map_err(|_| windows::Win32::Foundation::E_INVALIDARG)?,
+                right: dimension(size[0])?,
+                bottom: dimension(size[1])?,
             };
+            let mut outer = client;
             let _ = AdjustWindowRectExForDpi(&mut outer, style, 0, 0, GetDpiForSystem());
             let root = CreateWindowExW(
                 0,
@@ -280,12 +283,7 @@ impl Workbench {
             let win_dpi = GetDpiForWindow(root);
             state.dpi.set(win_dpi);
             if win_dpi != GetDpiForSystem() {
-                let mut adj = RECT {
-                    left: 0,
-                    top: 0,
-                    right: i32::try_from(size[0]).unwrap_or(1600),
-                    bottom: i32::try_from(size[1]).unwrap_or(900),
-                };
+                let mut adj = client;
                 if AdjustWindowRectExForDpi(&mut adj, style, 0, 0, win_dpi) != 0 {
                     SetWindowPos(
                         root,
@@ -298,34 +296,12 @@ impl Workbench {
                     );
                 }
             }
-            let canvas = CreateWindowExW(
-                0,
-                class,
-                w!("Canvas"),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                0,
-                0,
-                1,
-                1,
-                root,
-                null_mut(),
-                instance,
-                ptr,
-            );
-            if canvas.is_null() {
-                return Err(windows::core::Error::from_win32());
-            }
-            state.canvas.set(canvas);
-            if panel_width_dip > 0 {
-                let panel = CreateWindowExW(
-                    WS_EX_CLIENTEDGE,
-                    w!("EDIT"),
-                    w!(""),
-                    WS_CHILD
-                        | WS_VISIBLE
-                        | WS_TABSTOP
-                        | WS_VSCROLL
-                        | (ES_MULTILINE | ES_AUTOVSCROLL) as u32,
+            let child = |class, title, ex_style, style, data| {
+                let hwnd = CreateWindowExW(
+                    ex_style,
+                    class,
+                    title,
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
                     0,
                     0,
                     1,
@@ -333,12 +309,21 @@ impl Workbench {
                     root,
                     null_mut(),
                     instance,
-                    null(),
+                    data,
                 );
-                if panel.is_null() {
-                    return Err(windows::core::Error::from_win32());
+                if hwnd.is_null() {
+                    Err(windows::core::Error::from_win32())
+                } else {
+                    Ok(hwnd)
                 }
-                state.panel.set(panel);
+            };
+            let canvas = child(class, w!("Canvas"), 0, 0, ptr)?;
+            state.canvas.set(canvas);
+            if panel_width_dip > 0 {
+                let style = WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL) as u32;
+                state
+                    .panel
+                    .set(child(w!("EDIT"), w!(""), WS_EX_CLIENTEDGE, style, null())?);
             }
             state.arrange();
             let texture_size = state.size.get().map(|n| n.max(1));

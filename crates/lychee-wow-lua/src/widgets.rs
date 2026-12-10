@@ -9,154 +9,90 @@ struct Widget {
     name: &'static str,
     parent: Option<&'static str>,
     classes: &'static [&'static str],
+    create_frame_overload: bool,
 }
 
-const fn widget(
-    name: &'static str,
-    parent: Option<&'static str>,
-    classes: &'static [&'static str],
-) -> Widget {
-    Widget {
-        name,
-        parent,
-        classes,
-    }
+macro_rules! widgets {
+    ($( $name:ident $(: $parent:ident)? => [$($class:ident),+] $($overload:ident)?; )+) => {
+        &[$(Widget {
+            name: stringify!($name),
+            parent: widgets!(@parent $($parent)?),
+            classes: &[$(stringify!($class)),+],
+            create_frame_overload: widgets!(@overload $($overload)?),
+        }),+]
+    };
+    (@overload create_frame) => { true };
+    (@overload) => { false };
+    (@parent $name:ident) => { Some(stringify!($name)) };
+    (@parent) => { None };
 }
 
-const WIDGETS: &[Widget] = &[
-    widget("Object", None, &["SimpleObjectAPI"]),
-    widget(
-        "FrameScriptObject",
-        Some("Object"),
-        &["SimpleFrameScriptObjectAPI"],
-    ),
-    widget(
-        "ScriptRegion",
-        Some("FrameScriptObject"),
-        &[
-            "SimpleScriptRegionAPI",
-            "SimpleScriptRegionResizingAPI",
-            "SimpleAnimatableObjectAPI",
-        ],
-    ),
-    widget("Region", Some("ScriptRegion"), &["SimpleRegionAPI"]),
-    widget("TextureBase", Some("Region"), &["SimpleTextureBaseAPI"]),
-    widget("Texture", Some("TextureBase"), &["SimpleTextureAPI"]),
-    widget(
-        "MaskTexture",
-        Some("TextureBase"),
-        &["SimpleMaskTextureAPI"],
-    ),
-    widget("Line", Some("TextureBase"), &["SimpleLineAPI"]),
-    widget("FontString", Some("Region"), &["SimpleFontStringAPI"]),
-    widget(
-        "VectorGraphics",
-        Some("Region"),
-        &["SimpleVectorGraphicsAPI"],
-    ),
-    widget("Font", Some("FrameScriptObject"), &["SimpleFontAPI"]),
-    widget("Frame", Some("ScriptRegion"), &["SimpleFrameAPI"]),
-    widget("Button", Some("Frame"), &["SimpleButtonAPI"]),
-    widget("CheckButton", Some("Button"), &["SimpleCheckboxAPI"]),
-    widget("StatusBar", Some("Frame"), &["SimpleStatusBarAPI"]),
-    widget("Slider", Some("Frame"), &["SimpleSliderAPI"]),
-    widget("EditBox", Some("Frame"), &["SimpleEditBoxAPI"]),
-    widget("ScrollFrame", Some("Frame"), &["SimpleScrollFrameAPI"]),
-    widget("MessageFrame", Some("Frame"), &["SimpleMessageFrameAPI"]),
-    widget("SimpleHTML", Some("Frame"), &["SimpleHTMLAPI"]),
-    widget("ColorSelect", Some("Frame"), &["SimpleColorSelectAPI"]),
-    widget("Cooldown", Some("Frame"), &["FrameAPICooldown"]),
-    widget("GameTooltip", Some("Frame"), &["FrameAPITooltip"]),
-    widget("Model", Some("Frame"), &["SimpleModelAPI"]),
-    widget(
-        "PlayerModel",
-        Some("Model"),
-        &["FrameAPICharacterModelBase"],
-    ),
-    widget(
-        "DressUpModel",
-        Some("PlayerModel"),
-        &["FrameAPIDressUpModel"],
-    ),
-    widget(
-        "TabardModel",
-        Some("PlayerModel"),
-        &["FrameAPITabardModel", "FrameAPITabardModelBase"],
-    ),
-    widget(
-        "CinematicModel",
-        Some("PlayerModel"),
-        &["FrameAPICinematicModel"],
-    ),
-    widget("ModelFFX", Some("Model"), &["SimpleModelFFXAPI"]),
-    widget("ModelScene", Some("Frame"), &["FrameAPIModelSceneFrame"]),
-    widget(
-        "ModelSceneActor",
-        Some("Object"),
-        &[
-            "FrameAPIModelSceneFrameActor",
-            "FrameAPIModelSceneFrameActorBase",
-        ],
-    ),
-    widget("Browser", Some("Frame"), &["SimpleBrowserAPI"]),
-    widget("Minimap", Some("Frame"), &["MinimapFrameAPI"]),
-    widget("MovieFrame", Some("Frame"), &["SimpleMovieAPI"]),
-    widget(
-        "OffScreenFrame",
-        Some("Frame"),
-        &["SimpleOffScreenFrameAPI"],
-    ),
-    widget("FogOfWarFrame", Some("Frame"), &["FrameAPIFogOfWarFrame"]),
-    widget(
-        "UnitPositionFrame",
-        Some("Frame"),
-        &["FrameAPIUnitPositionFrame"],
-    ),
-    widget("MapScene", Some("Frame"), &["SimpleMapSceneAPI"]),
-    widget("Blob", Some("Frame"), &["FrameAPIBlob"]),
-    widget("QuestPOIFrame", Some("Blob"), &["FrameAPIQuestPOI"]),
-    widget("ScenarioPOIFrame", Some("Blob"), &["FrameAPIScenarioPOI"]),
-    widget(
-        "ArchaeologyDigSiteFrame",
-        Some("Blob"),
-        &["FrameAPIArchaeologyDigSiteFrame"],
-    ),
-    widget("Checkout", Some("Frame"), &["FrameAPISimpleCheckout"]),
-    widget("AnimationGroup", Some("Object"), &["SimpleAnimGroupAPI"]),
-    widget("Animation", Some("Object"), &["SimpleAnimAPI"]),
-    widget("Alpha", Some("Animation"), &["SimpleAnimAlphaAPI"]),
-    widget("Rotation", Some("Animation"), &["SimpleAnimRotationAPI"]),
-    widget("Scale", Some("Animation"), &["SimpleAnimScaleAPI"]),
-    widget("LineScale", Some("Animation"), &["SimpleAnimScaleLineAPI"]),
-    widget(
-        "Translation",
-        Some("Animation"),
-        &["SimpleAnimTranslationAPI"],
-    ),
-    widget(
-        "LineTranslation",
-        Some("Animation"),
-        &["SimpleAnimTranslationLineAPI"],
-    ),
-    widget("Path", Some("Animation"), &["SimpleAnimPathAPI"]),
-    widget("FlipBook", Some("Animation"), &["SimpleAnimFlipBookAPI"]),
-    widget(
-        "TextureCoordTranslation",
-        Some("Animation"),
-        &["SimpleAnimTextureCoordTranslationAPI"],
-    ),
-    widget(
-        "VertexColor",
-        Some("Animation"),
-        &["SimpleAnimVertexColorAPI"],
-    ),
-    widget(
-        "RadialProgress",
-        Some("Animation"),
-        &["SimpleAnimRadialProgressAPI"],
-    ),
-    widget("ControlPoint", Some("Object"), &["SimpleControlPointAPI"]),
-];
+const WIDGETS: &[Widget] = widgets! {
+    Object => [SimpleObjectAPI];
+    FrameScriptObject: Object => [SimpleFrameScriptObjectAPI];
+    ScriptRegion: FrameScriptObject => [SimpleScriptRegionAPI, SimpleScriptRegionResizingAPI, SimpleAnimatableObjectAPI];
+    Region: ScriptRegion => [SimpleRegionAPI];
+    TextureBase: Region => [SimpleTextureBaseAPI];
+    Texture: TextureBase => [SimpleTextureAPI];
+    MaskTexture: TextureBase => [SimpleMaskTextureAPI];
+    Line: TextureBase => [SimpleLineAPI];
+    FontString: Region => [SimpleFontStringAPI];
+    VectorGraphics: Region => [SimpleVectorGraphicsAPI];
+    Font: FrameScriptObject => [SimpleFontAPI];
+    Frame: ScriptRegion => [SimpleFrameAPI] create_frame;
+    Button: Frame => [SimpleButtonAPI] create_frame;
+    CheckButton: Button => [SimpleCheckboxAPI] create_frame;
+    StatusBar: Frame => [SimpleStatusBarAPI] create_frame;
+    Slider: Frame => [SimpleSliderAPI] create_frame;
+    EditBox: Frame => [SimpleEditBoxAPI] create_frame;
+    ScrollFrame: Frame => [SimpleScrollFrameAPI] create_frame;
+    MessageFrame: Frame => [SimpleMessageFrameAPI] create_frame;
+    SimpleHTML: Frame => [SimpleHTMLAPI] create_frame;
+    ColorSelect: Frame => [SimpleColorSelectAPI] create_frame;
+    Cooldown: Frame => [FrameAPICooldown] create_frame;
+    GameTooltip: Frame => [FrameAPITooltip] create_frame;
+    Model: Frame => [SimpleModelAPI] create_frame;
+    PlayerModel: Model => [FrameAPICharacterModelBase] create_frame;
+    DressUpModel: PlayerModel => [FrameAPIDressUpModel] create_frame;
+    TabardModel: PlayerModel => [FrameAPITabardModel, FrameAPITabardModelBase];
+    CinematicModel: PlayerModel => [FrameAPICinematicModel];
+    ModelFFX: Model => [SimpleModelFFXAPI];
+    ModelScene: Frame => [FrameAPIModelSceneFrame] create_frame;
+    ModelSceneActor: Object => [FrameAPIModelSceneFrameActor, FrameAPIModelSceneFrameActorBase];
+    Browser: Frame => [SimpleBrowserAPI];
+    Minimap: Frame => [MinimapFrameAPI] create_frame;
+    MovieFrame: Frame => [SimpleMovieAPI];
+    OffScreenFrame: Frame => [SimpleOffScreenFrameAPI];
+    FogOfWarFrame: Frame => [FrameAPIFogOfWarFrame];
+    UnitPositionFrame: Frame => [FrameAPIUnitPositionFrame];
+    MapScene: Frame => [SimpleMapSceneAPI];
+    Blob: Frame => [FrameAPIBlob];
+    QuestPOIFrame: Blob => [FrameAPIQuestPOI];
+    ScenarioPOIFrame: Blob => [FrameAPIScenarioPOI];
+    ArchaeologyDigSiteFrame: Blob => [FrameAPIArchaeologyDigSiteFrame];
+    Checkout: Frame => [FrameAPISimpleCheckout];
+    AnimationGroup: Object => [SimpleAnimGroupAPI];
+    Animation: Object => [SimpleAnimAPI];
+    Alpha: Animation => [SimpleAnimAlphaAPI];
+    Rotation: Animation => [SimpleAnimRotationAPI];
+    Scale: Animation => [SimpleAnimScaleAPI];
+    LineScale: Animation => [SimpleAnimScaleLineAPI];
+    Translation: Animation => [SimpleAnimTranslationAPI];
+    LineTranslation: Animation => [SimpleAnimTranslationLineAPI];
+    Path: Animation => [SimpleAnimPathAPI];
+    FlipBook: Animation => [SimpleAnimFlipBookAPI];
+    TextureCoordTranslation: Animation => [SimpleAnimTextureCoordTranslationAPI];
+    VertexColor: Animation => [SimpleAnimVertexColorAPI];
+    RadialProgress: Animation => [SimpleAnimRadialProgressAPI];
+    ControlPoint: Object => [SimpleControlPointAPI];
+};
+
+pub(crate) fn create_frame_overloads() -> impl Iterator<Item = &'static str> {
+    WIDGETS
+        .iter()
+        .filter(|widget| widget.create_frame_overload)
+        .map(|widget| widget.name)
+}
 
 /// XML intrinsic tags and `CreateFrame` types that behave like a native widget.
 const ALIASES: &[(&str, &str)] = &[
@@ -186,6 +122,19 @@ fn find(name: &str) -> Option<&'static Widget> {
 /// The canonical native widget type for a `CreateFrame` type or XML tag.
 pub fn canonical_widget(name: &str) -> Option<&'static str> {
     find(name).map(|widget| widget.name)
+}
+
+pub(crate) fn factory_widget(method: &str) -> Option<&'static str> {
+    Some(match method {
+        "CreateFontString" => "FontString",
+        "CreateTexture" => "Texture",
+        "CreateMaskTexture" => "MaskTexture",
+        "CreateLine" => "Line",
+        "CreateAnimationGroup" => "AnimationGroup",
+        "CreateControlPoint" => "ControlPoint",
+        "CreateAnimation" => "Animation",
+        _ => return None,
+    })
 }
 
 /// API classes implementing a widget, from the most specific to `SimpleObjectAPI`.

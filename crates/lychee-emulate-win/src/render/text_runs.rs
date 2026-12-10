@@ -77,26 +77,88 @@ impl GpuAtlasPage {
     }
 }
 
+#[derive(Default)]
+struct AtlasPages<K> {
+    pages: Vec<GpuAtlasPage>,
+    views: HashMap<u32, ID3D11ShaderResourceView>,
+    sprites: HashMap<K, Sprite>,
+}
+
+impl<K: Eq + std::hash::Hash> AtlasPages<K> {
+    fn clear(&mut self) {
+        self.pages.clear();
+        self.views.clear();
+        self.sprites.clear();
+    }
+
+    fn sprite(
+        &mut self,
+        key: K,
+        upload: &AtlasUpload<'_>,
+        format: DXGI_FORMAT,
+        other_views: &HashMap<u32, ID3D11ShaderResourceView>,
+        next_id: &mut u32,
+    ) -> Result<Sprite> {
+        if let Some(&sprite) = self.sprites.get(&key) {
+            return Ok(sprite);
+        }
+        let (page, pos, sprite) = if let Some(page) = self.pages.last_mut()
+            && let Some((pos, sprite)) = page.allocate(upload.size)
+        {
+            (page, pos, sprite)
+        } else {
+            if self.pages.len() >= MAX_ATLAS_PAGES {
+                self.clear();
+            }
+            let id = (0..4096)
+                .find_map(|_| {
+                    let id = *next_id;
+                    *next_id = id.wrapping_sub(1);
+                    (!upload.reserved.contains_key(&id)
+                        && !self.views.contains_key(&id)
+                        && !other_views.contains_key(&id))
+                    .then_some(id)
+                })
+                .ok_or(E_INVALIDARG)?;
+            let mut page = GpuAtlasPage::new(upload.device, id, upload.size, format)?;
+            let (pos, sprite) = page.allocate(upload.size).ok_or(E_INVALIDARG)?;
+            self.views.insert(id, page.srv.clone());
+            (self.pages.push_mut(page), pos, sprite)
+        };
+        let bpp = if format == DXGI_FORMAT_R8_UNORM { 1 } else { 4 };
+        upload_subbox(
+            upload.context,
+            &page.texture,
+            pos,
+            upload.size,
+            upload.pixels,
+            bpp,
+        );
+        self.sprites.insert(key, sprite);
+        Ok(sprite)
+    }
+}
+
+struct AtlasUpload<'a> {
+    device: &'a ID3D11Device,
+    context: &'a ID3D11DeviceContext,
+    reserved: &'a HashMap<u32, ID3D11ShaderResourceView>,
+    size: [u32; 2],
+    pixels: &'a [u8],
+}
+
 pub(super) struct TextAtlasCache {
     next_id: u32,
-    glyph_pages: Vec<GpuAtlasPage>,
-    glyph_srvs: HashMap<u32, ID3D11ShaderResourceView>,
-    glyph_sprites: HashMap<(u64, bool), Sprite>,
-    color_pages: Vec<GpuAtlasPage>,
-    color_srvs: HashMap<u32, ID3D11ShaderResourceView>,
-    color_sprites: HashMap<u64, Sprite>,
+    glyph: AtlasPages<(u64, bool)>,
+    color: AtlasPages<u64>,
 }
 
 impl Default for TextAtlasCache {
     fn default() -> Self {
         Self {
             next_id: u32::MAX,
-            glyph_pages: Vec::new(),
-            glyph_srvs: HashMap::new(),
-            glyph_sprites: HashMap::new(),
-            color_pages: Vec::new(),
-            color_srvs: HashMap::new(),
-            color_sprites: HashMap::new(),
+            glyph: AtlasPages::default(),
+            color: AtlasPages::default(),
         }
     }
 }
@@ -104,124 +166,41 @@ impl Default for TextAtlasCache {
 impl TextAtlasCache {
     pub(super) fn clear(&mut self) {
         self.next_id = u32::MAX;
-        self.glyph_pages.clear();
-        self.glyph_srvs.clear();
-        self.glyph_sprites.clear();
-        self.color_pages.clear();
-        self.color_srvs.clear();
-        self.color_sprites.clear();
+        self.glyph.clear();
+        self.color.clear();
     }
 
     pub(super) fn contains_id(&self, id: u32) -> bool {
-        self.glyph_srvs.contains_key(&id) || self.color_srvs.contains_key(&id)
+        self.glyph.views.contains_key(&id) || self.color.views.contains_key(&id)
     }
 
     pub(super) fn glyph_srv(&self, id: u32) -> Option<&ID3D11ShaderResourceView> {
-        self.glyph_srvs.get(&id)
+        self.glyph.views.get(&id)
     }
 
     pub(super) fn color_srv(&self, id: u32) -> Option<&ID3D11ShaderResourceView> {
-        self.color_srvs.get(&id)
+        self.color.views.get(&id)
     }
+}
 
-    fn alloc_id(&mut self, reserved: &HashMap<u32, ID3D11ShaderResourceView>) -> Result<u32> {
-        for _ in 0..4096 {
-            let id = self.next_id;
-            self.next_id = self.next_id.wrapping_sub(1);
-            if !reserved.contains_key(&id) && !self.contains_id(id) {
-                return Ok(id);
-            }
-        }
-        Err(E_INVALIDARG.into())
-    }
-
-    fn upload_subbox(
-        context: &ID3D11DeviceContext,
-        texture: &ID3D11Texture2D,
-        [x, y]: [u32; 2],
-        [w, h]: [u32; 2],
-        pixels: &[u8],
-        bpp: u32,
-    ) {
-        let bx = D3D11_BOX {
-            left: x,
-            top: y,
-            front: 0,
-            right: x + w,
-            bottom: y + h,
-            back: 1,
-        };
-        unsafe {
-            context.UpdateSubresource(texture, 0, Some(&bx), pixels.as_ptr().cast(), w * bpp, 0);
-        }
-    }
-
-    fn get_or_upload_glyph(
-        &mut self,
-        device: &ID3D11Device,
-        context: &ID3D11DeviceContext,
-        reserved: &HashMap<u32, ID3D11ShaderResourceView>,
-        key: (u64, bool),
-        size: [u32; 2],
-        pixels: &[u8],
-    ) -> Result<Sprite> {
-        if let Some(&sprite) = self.glyph_sprites.get(&key) {
-            return Ok(sprite);
-        }
-        if let Some(page) = self.glyph_pages.last_mut()
-            && let Some((pos, sprite)) = page.allocate(size)
-        {
-            Self::upload_subbox(context, &page.texture, pos, size, pixels, 1);
-            self.glyph_sprites.insert(key, sprite);
-            return Ok(sprite);
-        }
-        if self.glyph_pages.len() >= MAX_ATLAS_PAGES {
-            self.glyph_pages.clear();
-            self.glyph_srvs.clear();
-            self.glyph_sprites.clear();
-        }
-        let id = self.alloc_id(reserved)?;
-        let mut page = GpuAtlasPage::new(device, id, size, DXGI_FORMAT_R8_UNORM)?;
-        let (pos, sprite) = page.allocate(size).ok_or(E_INVALIDARG)?;
-        Self::upload_subbox(context, &page.texture, pos, size, pixels, 1);
-        self.glyph_srvs.insert(id, page.srv.clone());
-        self.glyph_pages.push(page);
-        self.glyph_sprites.insert(key, sprite);
-        Ok(sprite)
-    }
-
-    fn get_or_upload_color(
-        &mut self,
-        device: &ID3D11Device,
-        context: &ID3D11DeviceContext,
-        reserved: &HashMap<u32, ID3D11ShaderResourceView>,
-        atlas_id: u64,
-        size: [u32; 2],
-        pixels: &[u8],
-    ) -> Result<Sprite> {
-        if let Some(&sprite) = self.color_sprites.get(&atlas_id) {
-            return Ok(sprite);
-        }
-        if let Some(page) = self.color_pages.last_mut()
-            && let Some((pos, sprite)) = page.allocate(size)
-        {
-            Self::upload_subbox(context, &page.texture, pos, size, pixels, 4);
-            self.color_sprites.insert(atlas_id, sprite);
-            return Ok(sprite);
-        }
-        if self.color_pages.len() >= MAX_ATLAS_PAGES {
-            self.color_pages.clear();
-            self.color_srvs.clear();
-            self.color_sprites.clear();
-        }
-        let id = self.alloc_id(reserved)?;
-        let mut page = GpuAtlasPage::new(device, id, size, DXGI_FORMAT_R8G8B8A8_UNORM)?;
-        let (pos, sprite) = page.allocate(size).ok_or(E_INVALIDARG)?;
-        Self::upload_subbox(context, &page.texture, pos, size, pixels, 4);
-        self.color_srvs.insert(id, page.srv.clone());
-        self.color_pages.push(page);
-        self.color_sprites.insert(atlas_id, sprite);
-        Ok(sprite)
+fn upload_subbox(
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    [x, y]: [u32; 2],
+    [w, h]: [u32; 2],
+    pixels: &[u8],
+    bpp: u32,
+) {
+    let bx = D3D11_BOX {
+        left: x,
+        top: y,
+        front: 0,
+        right: x + w,
+        bottom: y + h,
+        back: 1,
+    };
+    unsafe {
+        context.UpdateSubresource(texture, 0, Some(&bx), pixels.as_ptr().cast(), w * bpp, 0);
     }
 }
 
@@ -256,15 +235,22 @@ impl D3D11UiRenderer {
                 ];
                 let has_shadow = run.shadow_color[3] > 0.
                     && (run.shadow_offset[0] != 0. || run.shadow_offset[1] != 0.);
+                let upload = |pixels| AtlasUpload {
+                    device: &self.device,
+                    context: &self.context,
+                    reserved: &self.textures,
+                    size: atlas.size,
+                    pixels,
+                };
+                let cache = &mut self.text_atlases;
                 let need_ink = has_shadow || atlas.rgba.is_none();
                 let ink = if need_ink {
-                    Some(self.text_atlases.get_or_upload_glyph(
-                        &self.device,
-                        &self.context,
-                        &self.textures,
+                    Some(cache.glyph.sprite(
                         (atlas.id, false),
-                        atlas.size,
-                        &atlas.coverage,
+                        &upload(&atlas.coverage),
+                        DXGI_FORMAT_R8_UNORM,
+                        &cache.color.views,
+                        &mut cache.next_id,
                     )?)
                 } else {
                     None
@@ -280,13 +266,12 @@ impl D3D11UiRenderer {
                     )?;
                 }
                 if let Some(ref stroke) = atlas.stroke {
-                    let sprite = self.text_atlases.get_or_upload_glyph(
-                        &self.device,
-                        &self.context,
-                        &self.textures,
+                    let sprite = cache.glyph.sprite(
                         (atlas.id, true),
-                        atlas.size,
-                        stroke,
+                        &upload(stroke),
+                        DXGI_FORMAT_R8_UNORM,
+                        &cache.color.views,
+                        &mut cache.next_id,
                     )?;
                     quad(
                         scene,
@@ -298,13 +283,12 @@ impl D3D11UiRenderer {
                     )?;
                 }
                 if let Some(pixels) = &atlas.rgba {
-                    let sprite = self.text_atlases.get_or_upload_color(
-                        &self.device,
-                        &self.context,
-                        &self.textures,
+                    let sprite = cache.color.sprite(
                         atlas.id,
-                        atlas.size,
-                        pixels,
+                        &upload(pixels),
+                        DXGI_FORMAT_R8G8B8A8_UNORM,
+                        &cache.glyph.views,
+                        &mut cache.next_id,
                     )?;
                     quad(scene, sprite, pos, size, [1.; 4], run.scissor_rect)?;
                 } else {

@@ -332,27 +332,11 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
                 .iter()
                 .take_while(|e| e.to.as_str().starts_with(&namespace_prefix)),
         ) {
-            let file = index
-                .files()
-                .get(edge.file.to_native() as usize)
-                .ok_or_else(|| invalid("reference file is outside the archive"))?;
-            if Topic::from(&file.topic) == Topic::Api {
-                continue;
-            }
-            if let Some(product) = request.product
-                && !path_matches_product(file.path.as_str(), product)
-            {
-                continue;
-            }
-            let relation =
-                decode_edge(edge, file).ok_or_else(|| invalid("unknown relationship encoding"))?;
-            let rank = (
-                path_penalty(&relation.location.path),
-                usize::from(relation.from == "<file>"),
-                usize::from(relation.kind != RelationshipKind::Call),
-                usize::from(!relation.from.contains('.')),
-            );
-            candidates.push((rank, edge.file.to_native(), relation));
+            candidates.extend(ranked_usage(index, edge, |path| {
+                request
+                    .product
+                    .is_none_or(|product| path_matches_product(path, product))
+            })?);
         }
     }
     // For resolved widget aliases (`Frame:SetPoint` -> `SimpleScriptRegionResizingAPI.SetPoint`),
@@ -375,25 +359,9 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
     {
         for id in lookup.method_calls(index, method) {
             let edge = &index.edges()[id];
-            let file = index
-                .files()
-                .get(edge.file.to_native() as usize)
-                .ok_or_else(|| invalid("reference file is outside the archive"))?;
-            if Topic::from(&file.topic) == Topic::Api {
-                continue;
-            }
-            if !path_allowed_for_query(file.path.as_str(), request.product) {
-                continue;
-            }
-            let relation =
-                decode_edge(edge, file).ok_or_else(|| invalid("unknown relationship encoding"))?;
-            let rank = (
-                path_penalty(&relation.location.path),
-                usize::from(relation.from == "<file>"),
-                usize::from(relation.kind != RelationshipKind::Call),
-                usize::from(!relation.from.contains('.')),
-            );
-            candidates.push((rank, edge.file.to_native(), relation));
+            candidates.extend(ranked_usage(index, edge, |path| {
+                path_allowed_for_query(path, request.product)
+            })?);
         }
     }
     // When product was not explicitly pinned, still drop deprecated/glue/other-flavor examples
@@ -788,6 +756,29 @@ fn xml_frame_end_line(index: &SnapshotFile, path: &str, name: &str, line: usize)
 }
 
 type RankedUsage = ((usize, usize, usize, usize), u32, Relationship);
+
+fn ranked_usage(
+    index: &SnapshotFile,
+    edge: &ArchivedEdgeRow,
+    allowed: impl FnOnce(&str) -> bool,
+) -> Result<Option<RankedUsage>> {
+    let file = index
+        .files()
+        .get(edge.file.to_native() as usize)
+        .ok_or_else(|| invalid("reference file is outside the archive"))?;
+    if Topic::from(&file.topic) == Topic::Api || !allowed(file.path.as_str()) {
+        return Ok(None);
+    }
+    let relation =
+        decode_edge(edge, file).ok_or_else(|| invalid("unknown relationship encoding"))?;
+    let rank = (
+        path_penalty(&relation.location.path),
+        usize::from(relation.from == "<file>"),
+        usize::from(relation.kind != RelationshipKind::Call),
+        usize::from(!relation.from.contains('.')),
+    );
+    Ok(Some((rank, edge.file.to_native(), relation)))
+}
 
 fn diversify_examples(candidates: Vec<RankedUsage>, max: usize) -> Vec<(u32, Relationship)> {
     let mut chosen = Vec::with_capacity(max);

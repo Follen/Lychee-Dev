@@ -38,6 +38,13 @@ fn render(g: &mut D3D11UiRenderer, s: &FrameScene) -> RgbaImage {
     g.render(s).unwrap();
     RgbaImage::from_raw(16, 16, g.readback_rgba8().unwrap()).unwrap()
 }
+fn rgba(bytes: Vec<u8>, size: [u32; 2]) -> GpuTextureUpload {
+    GpuTextureUpload::Rgba8(TextureMips {
+        size,
+        levels: vec![bytes],
+    })
+}
+
 fn fingerprint() -> RenderFingerprint {
     RenderFingerprint {
         build: "test".into(),
@@ -100,12 +107,11 @@ fn six_blends_match_exact_pixels_across_backgrounds() {
     }
     // AlphaKey threshold is 128/255 (~0.501961) per Wow.exe ui_alphatest.bls:
     // 0.50 (127.5/255) clips; 128/255 passes!
-    let mut s = quad([1., 0., 0., 128. / 255.]);
-    s.runs[0].blend_mode = AlphaKey;
-    assert_eq!(render(&mut g, &s).get_pixel(15, 15).0, [255, 0, 0, 255]);
-    let mut s_clip = quad([1., 0., 0., 127. / 255.]);
-    s_clip.runs[0].blend_mode = AlphaKey;
-    assert_eq!(render(&mut g, &s_clip).get_pixel(15, 15).0, [0, 0, 0, 0]);
+    for (alpha, expected) in [(128., [255, 0, 0, 255]), (127., [0; 4])] {
+        let mut scene = quad([1., 0., 0., alpha / 255.]);
+        scene.runs[0].blend_mode = AlphaKey;
+        assert_eq!(render(&mut g, &scene).get_pixel(15, 15).0, expected);
+    }
 }
 #[test]
 fn nested_clip_has_no_leaks_and_png_round_trips() {
@@ -209,12 +215,6 @@ fn clock_sweep_covers_correct_quadrants_in_both_directions() {
 #[test]
 fn masks_circle_tiling_and_continuous_linear_luminance() {
     let mut g = gpu();
-    let rgba = |v: Vec<u8>, size| {
-        GpuTextureUpload::Rgba8(TextureMips {
-            size,
-            levels: vec![v],
-        })
-    };
     g.upload(0, &rgba(vec![0, 0, 0, 128], [1, 1])).unwrap();
     g.upload(1, &rgba(vec![128, 128, 128, 255], [1, 1]))
         .unwrap();
@@ -373,12 +373,6 @@ fn visual_oracle_rejects_injected_faults_and_mismatched_captures() {
 #[test]
 fn three_masks_six_wrap_modes_filters_and_post_process_match_wow_shaders() {
     let mut g = gpu();
-    let rgba = |v: Vec<u8>, size| {
-        GpuTextureUpload::Rgba8(TextureMips {
-            size,
-            levels: vec![v],
-        })
-    };
     // 1. Three simultaneous MaskTextures (0..3 masks verified in Wow.exe ps_ui.bls PERM 0..3).
     g.upload(10, &rgba(vec![0, 0, 0, 200], [1, 1])).unwrap();
     g.upload(11, &rgba(vec![0, 0, 0, 180], [1, 1])).unwrap();
@@ -409,19 +403,17 @@ fn three_masks_six_wrap_modes_filters_and_post_process_match_wow_shaders() {
         }
         render(g, &s).get_pixel(15, 8).0
     };
-    assert_eq!(test_wrap(&mut g, TexWrapMode::Clamp), [0, 0, 255, 255]);
-    assert_eq!(test_wrap(&mut g, TexWrapMode::Repeat), [0, 0, 255, 255]);
-    assert_eq!(test_wrap(&mut g, TexWrapMode::ClampToBlack), [0, 0, 0, 255]);
-    assert_eq!(
-        test_wrap(&mut g, TexWrapMode::ClampToBlackAdditive),
-        [0, 0, 0, 0]
-    );
-    assert_eq!(
-        test_wrap(&mut g, TexWrapMode::ClampToWhite),
-        [255, 255, 255, 255]
-    );
-    // Mirror at u=1.9375 reflects to 0.0625 -> left red texel!
-    assert_eq!(test_wrap(&mut g, TexWrapMode::Mirror), [255, 0, 0, 255]);
+    for (mode, expected) in [
+        (TexWrapMode::Clamp, [0, 0, 255, 255]),
+        (TexWrapMode::Repeat, [0, 0, 255, 255]),
+        (TexWrapMode::ClampToBlack, [0, 0, 0, 255]),
+        (TexWrapMode::ClampToBlackAdditive, [0; 4]),
+        (TexWrapMode::ClampToWhite, [255; 4]),
+        // At u=1.9375, Mirror reflects to the left red texel at 0.0625.
+        (TexWrapMode::Mirror, [255, 0, 0, 255]),
+    ] {
+        assert_eq!(test_wrap(&mut g, mode), expected, "{mode:?}");
+    }
 
     // 3. NEAREST vs LINEAR sampler filtering across a 2x1 Red/Blue transition at center (x=8).
     let sample_center = |g: &mut D3D11UiRenderer, filter: TexFilterMode| -> [u8; 4] {
@@ -432,7 +424,11 @@ fn three_masks_six_wrap_modes_filters_and_post_process_match_wow_shaders() {
     };
     let nearest_px = sample_center(&mut g, TexFilterMode::Nearest);
     let linear_px = sample_center(&mut g, TexFilterMode::Linear);
-    assert_eq!(nearest_px, [0, 0, 255, 255], "NEAREST must snap to right texel");
+    assert_eq!(
+        nearest_px,
+        [0, 0, 255, 255],
+        "NEAREST must snap to right texel"
+    );
     assert!(
         linear_px[0] > 40 && linear_px[2] > 40,
         "LINEAR must blend red and blue at seam, got {linear_px:?}"

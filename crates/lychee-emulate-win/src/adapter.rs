@@ -1,6 +1,23 @@
 //! Adapter bridging pure-logic `lychee_emulate` scenes/input to native D3D11/Win32 types.
 use crate::scene as win_scene;
 
+fn render_flags(input: u32) -> u32 {
+    use lychee_emulate::vertex_flags as src;
+    use win_scene as dst;
+    const FLAGS: &[(u32, u32)] = &[
+        (src::CIRCLE_CLIP, dst::FLAG_CIRCLE_CLIP),
+        (src::COOLDOWN_SWIPE, dst::FLAG_COOLDOWN_SWIPE),
+        (src::COOLDOWN_REVERSE, dst::FLAG_COOLDOWN_REVERSE),
+        (src::MASK0_LUMINANCE, dst::FLAG_MASK_LUMINANCE),
+        (src::MASK1_LUMINANCE, dst::FLAG_MASK1_LUMINANCE),
+        (src::SNAP_PIXEL_GRID, dst::FLAG_SNAP_PIXEL_GRID),
+    ];
+    FLAGS.iter().fold(
+        0,
+        |flags, &(from, to)| if input & from != 0 { flags | to } else { flags },
+    )
+}
+
 /// Convert a frozen `lychee_emulate::FrameScene` into the GPU-ready `win_scene::FrameScene`.
 pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScene {
     let batches = &src.strata_batches;
@@ -18,25 +35,6 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
         let base_index = out.indices.len() as u32;
 
         for v in &strata.vertices {
-            let mut flags = 0u32;
-            if v.flags & lychee_emulate::vertex_flags::CIRCLE_CLIP != 0 {
-                flags |= win_scene::FLAG_CIRCLE_CLIP;
-            }
-            if v.flags & lychee_emulate::vertex_flags::COOLDOWN_SWIPE != 0 {
-                flags |= win_scene::FLAG_COOLDOWN_SWIPE;
-            }
-            if v.flags & lychee_emulate::vertex_flags::COOLDOWN_REVERSE != 0 {
-                flags |= win_scene::FLAG_COOLDOWN_REVERSE;
-            }
-            if v.flags & lychee_emulate::vertex_flags::MASK0_LUMINANCE != 0 {
-                flags |= win_scene::FLAG_MASK_LUMINANCE;
-            }
-            if v.flags & lychee_emulate::vertex_flags::MASK1_LUMINANCE != 0 {
-                flags |= win_scene::FLAG_MASK1_LUMINANCE;
-            }
-            if v.flags & lychee_emulate::vertex_flags::SNAP_PIXEL_GRID != 0 {
-                flags |= win_scene::FLAG_SNAP_PIXEL_GRID;
-            }
             out.vertices.push(win_scene::UiVertex {
                 position: v.position,
                 uv: v.tex_coords,
@@ -44,7 +42,7 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
                 local_uv: v.local_uv,
                 mask_uv: [v.mask0_uv, v.mask1_uv, v.mask2_uv],
                 uv_rect: v.cell_bounds,
-                flags,
+                flags: render_flags(v.flags),
                 desaturation: v.desat_and_progress[0],
                 cooldown_progress: v.desat_and_progress[1],
                 texel_snapping_bias: v.texel_snapping_bias,
@@ -246,11 +244,7 @@ pub fn append_editbox_caret_and_selection(
                 color,
                 local_uv: uv,
                 mask_uv: [uv, uv, uv],
-                uv_rect: [0.0, 0.0, 1.0, 1.0],
-                flags: 0,
-                desaturation: 0.0,
-                cooldown_progress: 0.0,
-                texel_snapping_bias: 0.3,
+                ..Default::default()
             });
         }
         win_scene
@@ -270,37 +264,29 @@ pub fn append_editbox_caret_and_selection(
     if ov.highlight_start != ov.highlight_end {
         let a = ov.highlight_start.min(ov.highlight_end).min(total_chars);
         let b = ov.highlight_start.max(ov.highlight_end).min(total_chars);
-        if !ov.multi_line {
-            let ab = char_to_byte(&ov.text, a);
-            let bb = char_to_byte(&ov.text, b);
-            let (x0, _) = measure_advance(&ov.text[..ab]);
-            let (x1, _) = measure_advance(&ov.text[..bb]);
+        let mut highlight = |line: &str, start, end, y: f32| {
+            let (x0, _) = measure_advance(&line[..char_to_byte(line, start)]);
+            let (x1, _) = measure_advance(&line[..char_to_byte(line, end)]);
             push_rect(
                 (ov.rect.x + x0).round(),
-                base_y.round(),
+                y.round(),
                 (x1 - x0).max(2.0).round(),
                 line_h.round(),
                 [0.835, 0.235, 0.285, 0.34],
             );
+        };
+        if !ov.multi_line {
+            highlight(&ov.text, a, b, base_y);
         } else {
-            let lines: Vec<&str> = ov.text.split('\n').collect();
             let mut ch_cursor = 0usize;
-            for (li, line) in lines.iter().enumerate() {
+            for (li, line) in ov.text.split('\n').enumerate() {
                 let line_chars = line.chars().count();
                 let line_start = ch_cursor;
                 let line_end = ch_cursor + line_chars;
                 if b > line_start && a < line_end {
                     let s0 = a.saturating_sub(line_start);
                     let s1 = b.min(line_end).saturating_sub(line_start);
-                    let (x0, _) = measure_advance(&line[..char_to_byte(line, s0)]);
-                    let (x1, _) = measure_advance(&line[..char_to_byte(line, s1)]);
-                    push_rect(
-                        (ov.rect.x + x0).round(),
-                        (base_y + li as f32 * line_h).round(),
-                        (x1 - x0).max(2.0).round(),
-                        line_h.round(),
-                        [0.835, 0.235, 0.285, 0.34],
-                    );
+                    highlight(line, s0, s1, base_y + li as f32 * line_h);
                 }
                 ch_cursor = line_end + 1;
             }

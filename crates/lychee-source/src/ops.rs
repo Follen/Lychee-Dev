@@ -194,9 +194,41 @@ fn src_secondary_cache_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+fn read_secondary_cache(path: &Path, magic: &[u8; 8], digest: blake3::Hash) -> Option<Vec<u8>> {
+    lychee_core::reject_symlink_or_reparse(path).ok()?;
+    let mut bytes = fs::read(path).ok()?;
+    if bytes.len() < 80 || &bytes[..8] != magic || &bytes[8..40] != digest.as_bytes() {
+        return None;
+    }
+    let payload_len = bytes.len() - 32;
+    if blake3::hash(&bytes[..payload_len]).as_bytes() != &bytes[payload_len..] {
+        return None;
+    }
+    bytes.truncate(payload_len);
+    Some(bytes)
+}
+
+fn publish_secondary_cache(path: &Path, mut buf: Vec<u8>) {
+    if lychee_core::is_read_only_mode() {
+        return;
+    }
+    let checksum = blake3::hash(&buf);
+    buf.extend_from_slice(checksum.as_bytes());
+    let _ = lychee_core::replace_output(path, |w| w.write_all(&buf));
+}
+
 struct RegistrationsCsr {
     offsets: Vec<u32>,
     edges: Vec<u32>,
+}
+
+fn read_words(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&word| u32::from_le_bytes(word))
+        .collect()
 }
 
 impl RegistrationsCsr {
@@ -261,15 +293,8 @@ impl RegistrationsCsr {
     }
 
     fn try_load(path: &Path, digest: blake3::Hash, n_files: usize, n_edges: usize) -> Option<Self> {
-        lychee_core::reject_symlink_or_reparse(path).ok()?;
-        let bytes = fs::read(path).ok()?;
-        if bytes.len() < 80 || &bytes[..8] != Self::MAGIC || &bytes[8..40] != digest.as_bytes() {
-            return None;
-        }
-        let payload_len = bytes.len() - 32;
-        if blake3::hash(&bytes[..payload_len]).as_bytes() != &bytes[payload_len..] {
-            return None;
-        }
+        let bytes = read_secondary_cache(path, Self::MAGIC, digest)?;
+        let payload_len = bytes.len();
         let stored_files = u32::from_le_bytes(bytes[40..44].try_into().ok()?) as usize;
         let stored_edges = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;
         if stored_files != n_files || stored_edges > n_edges {
@@ -282,24 +307,14 @@ impl RegistrationsCsr {
             return None;
         }
         let off_end = 48 + (stored_files + 1) * 4;
-        let offsets: Vec<u32> = bytes[48..off_end]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
+        let offsets: Vec<u32> = read_words(&bytes[48..off_end]);
         if *offsets.first()? != 0
             || *offsets.last()? as usize != stored_edges
             || offsets.windows(2).any(|w| w[0] > w[1])
         {
             return None;
         }
-        let edges: Vec<u32> = bytes[off_end..payload_len]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
+        let edges: Vec<u32> = read_words(&bytes[off_end..payload_len]);
         if edges.iter().any(|&id| (id as usize) >= n_edges) {
             return None;
         }
@@ -317,18 +332,10 @@ impl RegistrationsCsr {
         buf.extend_from_slice(digest.as_bytes());
         buf.extend_from_slice(&(n_files as u32).to_le_bytes());
         buf.extend_from_slice(&(n_edges as u32).to_le_bytes());
-        for &v in &self.offsets {
+        for &v in self.offsets.iter().chain(&self.edges) {
             buf.extend_from_slice(&v.to_le_bytes());
         }
-        for &v in &self.edges {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        if lychee_core::is_read_only_mode() {
-            return;
-        }
-        let checksum = blake3::hash(&buf);
-        buf.extend_from_slice(checksum.as_bytes());
-        let _ = lychee_core::replace_output(path, |w| w.write_all(&buf));
+        publish_secondary_cache(path, buf);
     }
 }
 
@@ -456,15 +463,8 @@ impl FoldedNames {
     }
 
     fn try_load(path: &Path, digest: blake3::Hash, n_symbols: usize) -> Option<Self> {
-        lychee_core::reject_symlink_or_reparse(path).ok()?;
-        let bytes = fs::read(path).ok()?;
-        if bytes.len() < 80 || &bytes[..8] != Self::MAGIC || &bytes[8..40] != digest.as_bytes() {
-            return None;
-        }
-        let payload_len = bytes.len() - 32;
-        if blake3::hash(&bytes[..payload_len]).as_bytes() != &bytes[payload_len..] {
-            return None;
-        }
+        let bytes = read_secondary_cache(path, Self::MAGIC, digest)?;
+        let payload_len = bytes.len();
         let n_starts = u32::from_le_bytes(bytes[40..44].try_into().ok()?) as usize;
         let text_len = u32::from_le_bytes(bytes[44..48].try_into().ok()?) as usize;
         let starts_end = 48usize.checked_add(n_starts.checked_mul(8)?)?;
@@ -518,12 +518,7 @@ impl FoldedNames {
             buf.extend_from_slice(&(row as u32).to_le_bytes());
         }
         buf.extend_from_slice(&self.text);
-        if lychee_core::is_read_only_mode() {
-            return;
-        }
-        let checksum = blake3::hash(&buf);
-        buf.extend_from_slice(checksum.as_bytes());
-        let _ = lychee_core::replace_output(path, |w| w.write_all(&buf));
+        publish_secondary_cache(path, buf);
     }
 
     fn matching(&self, folded: &str, mut visit: impl FnMut(usize)) {
@@ -672,65 +667,25 @@ pub(crate) fn path_matches_flavor(path: &str, product: ProductId) -> bool {
 }
 
 fn path_matches_flavor_lower(lower: &str, product: ProductId) -> bool {
+    // Expand the constant path checks so the hot lookup keeps its short-circuit order.
+    macro_rules! excludes {
+        ($($directory:literal),+) => { $(!lower.contains(concat!("/", $directory, "/")))&&+ };
+    }
     match product {
-        // Retail (`live`, 12.x): Mainline + Standard.
-        ProductId::Retail => {
-            !lower.contains("/classic/")
-                && !lower.contains("/vanilla/")
-                && !lower.contains("/tbc/")
-                && !lower.contains("/wrath/")
-                && !lower.contains("/cata/")
-                && !lower.contains("/mists/")
-                && !lower.contains("/camelot/")
-                && !lower.contains("/titan/")
-        }
-        // Forever (`forever`, 1.60.x): Mainline + Camelot.
-        ProductId::Forever => {
-            !lower.contains("/classic/")
-                && !lower.contains("/vanilla/")
-                && !lower.contains("/tbc/")
-                && !lower.contains("/wrath/")
-                && !lower.contains("/cata/")
-                && !lower.contains("/mists/")
-                && !lower.contains("/standard/")
-                && !lower.contains("/titan/")
-        }
-        // Classic Era (`classic_era`, 1.15.x): Classic + Vanilla.
-        ProductId::ClassicEra => {
-            !lower.contains("/mainline/")
-                && !lower.contains("/standard/")
-                && !lower.contains("/camelot/")
-                && !lower.contains("/tbc/")
-                && !lower.contains("/wrath/")
-                && !lower.contains("/cata/")
-                && !lower.contains("/mists/")
-                && !lower.contains("/titan/")
-        }
-        // Anniversary (`classic_anniversary`, 2.5.x): Classic + Vanilla + TBC.
-        ProductId::Anniversary => {
-            !lower.contains("/mainline/")
-                && !lower.contains("/standard/")
-                && !lower.contains("/camelot/")
-                && !lower.contains("/wrath/")
-                && !lower.contains("/cata/")
-                && !lower.contains("/mists/")
-                && !lower.contains("/titan/")
-        }
-        // Titan (`classic_titan`, 3.80.x): Classic + Vanilla + TBC + Wrath (+ Titan).
-        ProductId::Titan => {
-            !lower.contains("/mainline/")
-                && !lower.contains("/standard/")
-                && !lower.contains("/camelot/")
-                && !lower.contains("/cata/")
-                && !lower.contains("/mists/")
-        }
-        // Classic Mists (`classic`, 5.5.x): Classic + Vanilla + TBC + Wrath + Cata + Mists.
-        ProductId::Classic => {
-            !lower.contains("/mainline/")
-                && !lower.contains("/standard/")
-                && !lower.contains("/camelot/")
-                && !lower.contains("/titan/")
-        }
+        ProductId::Retail => excludes!(
+            "classic", "vanilla", "tbc", "wrath", "cata", "mists", "camelot", "titan"
+        ),
+        ProductId::Forever => excludes!(
+            "classic", "vanilla", "tbc", "wrath", "cata", "mists", "standard", "titan"
+        ),
+        ProductId::ClassicEra => excludes!(
+            "mainline", "standard", "camelot", "tbc", "wrath", "cata", "mists", "titan"
+        ),
+        ProductId::Anniversary => excludes!(
+            "mainline", "standard", "camelot", "wrath", "cata", "mists", "titan"
+        ),
+        ProductId::Titan => excludes!("mainline", "standard", "camelot", "cata", "mists"),
+        ProductId::Classic => excludes!("mainline", "standard", "camelot", "titan"),
     }
 }
 
@@ -791,37 +746,35 @@ pub(crate) fn kind_rank(kind: &str) -> usize {
     }
 }
 
-/// Zero-copy extraction of a single 1-based line matching `Document::lines()` exactly.
+// Start directly at the requested line, preserving Document's final empty line.
+fn utf8_lines_from(bytes: &[u8], skip: usize) -> Option<impl Iterator<Item = &str>> {
+    let raw = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let text = std::str::from_utf8(raw).ok()?;
+    let mut ends = memchr::memchr2_iter(b'\n', b'\r', raw)
+        .filter(|&i| raw[i] != b'\r' || raw.get(i + 1) != Some(&b'\n'));
+    let mut start = match skip.checked_sub(1) {
+        None => 0,
+        Some(n) => ends.nth(n).map_or(raw.len() + 1, |i| i + 1),
+    };
+    Some(
+        ends.chain(std::iter::once(raw.len()))
+            .map_while(move |end| {
+                let line = text.get(start..end)?;
+                start = end + 1;
+                Some(line.trim_end_matches('\r'))
+            }),
+    )
+}
+
 fn raw_line_at(bytes: &[u8], line_no: usize) -> Option<Cow<'_, str>> {
-    if line_no == 0 {
-        return None;
+    let skip = line_no.checked_sub(1)?;
+    if let Some(mut lines) = utf8_lines_from(bytes, skip) {
+        return lines.next().map(Cow::Borrowed);
     }
-    let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    if let Ok(text) = std::str::from_utf8(body) {
-        let raw = text.as_bytes();
-        let mut cur_line = 1usize;
-        let mut start = 0usize;
-        for pos in memchr::memchr2_iter(b'\n', b'\r', raw) {
-            if raw[pos] == b'\r' && raw.get(pos + 1) == Some(&b'\n') {
-                continue;
-            }
-            if cur_line == line_no {
-                return Some(Cow::Borrowed(
-                    text[start..pos].trim_end_matches(['\r', '\n']),
-                ));
-            }
-            cur_line += 1;
-            start = pos + 1;
-        }
-        if cur_line == line_no {
-            return Some(Cow::Borrowed(text[start..].trim_end_matches(['\r', '\n'])));
-        }
-        return None;
-    }
-    let doc = Document::new(bytes.to_vec());
-    doc.lines()
-        .nth(line_no - 1)
-        .map(|s| Cow::Owned(s.to_owned()))
+    Document::new(bytes.to_vec())
+        .lines()
+        .nth(skip)
+        .map(|line| Cow::Owned(line.into()))
 }
 
 /// Detect `local X = X` / `local X = SomeTable.X` upvalue caches or function-indented
@@ -1474,59 +1427,24 @@ pub fn inspect(index: &SnapshotFile, path: &str, first: usize, last: usize) -> R
     let bytes = index
         .file(path)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no source file {path}")))?;
-    let want = last
-        .saturating_sub(first)
-        .saturating_add(1)
-        .min(MAX_LINES + 1);
-    let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    if let Ok(text) = std::str::from_utf8(body) {
-        let raw = text.as_bytes();
-        let mut lines = Vec::with_capacity(want.min(MAX_LINES + 1));
-        let mut cur_line = 1usize;
-        let mut start = 0usize;
-        for pos in memchr::memchr2_iter(b'\n', b'\r', raw) {
-            if raw[pos] == b'\r' && raw.get(pos + 1) == Some(&b'\n') {
-                continue;
-            }
-            if cur_line >= first {
-                lines.push(text[start..pos].trim_end_matches(['\r', '\n']).to_owned());
-                if lines.len() >= want {
-                    break;
-                }
-            }
-            cur_line += 1;
-            start = pos + 1;
-        }
-        if lines.len() < want && cur_line >= first && cur_line <= last {
-            lines.push(text[start..].trim_end_matches(['\r', '\n']).to_owned());
-        }
-        let truncated = lines.len() > MAX_LINES;
-        lines.truncate(MAX_LINES);
-        return Ok(Inspection {
-            path: path.into(),
-            first_line: first,
-            lines,
-            hash: blake3::hash(bytes).to_hex().to_string(),
-            encoding: None,
-            truncated,
-        });
-    }
-    let doc = Document::new(bytes.to_vec());
-    let mut lines = doc
-        .lines()
-        .skip(first - 1)
-        .take(last.saturating_sub(first).saturating_add(1))
-        .take(MAX_LINES + 1)
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+    let want = (last - first + 1).min(MAX_LINES + 1);
+    let mut lines = Vec::with_capacity(want);
+    let encoding = if let Some(source) = utf8_lines_from(bytes, first - 1) {
+        lines.extend(source.take(want).map(str::to_owned));
+        None
+    } else {
+        let doc = Document::new(bytes.to_vec());
+        lines.extend(doc.lines().skip(first - 1).take(want).map(str::to_owned));
+        doc.warning()
+    };
     let truncated = lines.len() > MAX_LINES;
     lines.truncate(MAX_LINES);
     Ok(Inspection {
         path: path.into(),
         first_line: first,
         lines,
-        hash: doc.hash(),
-        encoding: doc.warning(),
+        hash: blake3::hash(bytes).to_hex().to_string(),
+        encoding,
         truncated,
     })
 }
@@ -1807,6 +1725,28 @@ pub use validate::*;
 
 #[cfg(test)]
 mod boundary_tests {
+    #[test]
+    fn borrowed_lines_match_document_for_mixed_terminators_and_out_of_range_offsets() {
+        for text in [
+            "",
+            "\r",
+            "\n",
+            "\r\n",
+            "a\r\r\nb\n\n中",
+            "\u{feff}a\r\n中\n",
+        ] {
+            let document = super::Document::new(text.as_bytes().to_vec());
+            for skip in 0..=text.len() + 1 {
+                assert!(
+                    super::utf8_lines_from(text.as_bytes(), skip)
+                        .unwrap()
+                        .eq(document.lines().skip(skip)),
+                    "skip {skip} in {text:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn unicode_occurrence_inside_word() {
         assert!(!super::is_word_boundary_match("aäb", "ä"));

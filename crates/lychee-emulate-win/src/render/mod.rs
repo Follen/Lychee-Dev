@@ -445,11 +445,6 @@ impl D3D11UiRenderer {
             D3D11_BIND_INDEX_BUFFER,
         )?;
         let ctx = &self.context;
-        let samplers = [
-            Some(self.samplers[0].clone()),
-            Some(self.samplers[1].clone()),
-            Some(self.samplers[2].clone()),
-        ];
         unsafe {
             ctx.ClearRenderTargetView(&draw_rtv, &scene.clear);
             ctx.IASetVertexBuffers(
@@ -466,14 +461,7 @@ impl D3D11UiRenderer {
             ctx.PSSetShader(&self.ps, None);
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
-            ctx.PSSetSamplers(0, Some(&samplers));
-            ctx.RSSetState(&self.raster);
-            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: self.size[0] as f32,
-                Height: self.size[1] as f32,
-                MaxDepth: 1.,
-                ..Default::default()
-            }]));
+            self.bind_raster_and_samplers();
             ctx.OMSetRenderTargets(Some(&[Some(draw_rtv)]), None);
             let mut previous_constants = None;
             let mut previous_textures = None;
@@ -508,31 +496,22 @@ impl D3D11UiRenderer {
                     bits = self.bind_textures(textures)?;
                     previous_textures = Some(textures);
                 }
-                let wu = if run.wrap_u == TexWrapMode::Clamp
-                    && matches!(
-                        run.address_mode,
-                        TexAddressMode::TileU | TexAddressMode::TileUV
-                    ) {
-                    TexWrapMode::Repeat
-                } else {
-                    run.wrap_u
+                let wrap = |axis, tile| {
+                    if axis == TexWrapMode::Clamp
+                        && (run.address_mode == tile || run.address_mode == TexAddressMode::TileUV)
+                    {
+                        TexWrapMode::Repeat
+                    } else {
+                        axis
+                    }
                 };
-                let wv = if run.wrap_v == TexWrapMode::Clamp
-                    && matches!(
-                        run.address_mode,
-                        TexAddressMode::TileV | TexAddressMode::TileUV
-                    ) {
-                    TexWrapMode::Repeat
-                } else {
-                    run.wrap_v
-                };
-                let base_wrap = (wu as u32) | ((wv as u32) << 4);
-                let mask_wrap = (run.mask_wrap[0][0] as u32)
-                    | ((run.mask_wrap[0][1] as u32) << 4)
-                    | ((run.mask_wrap[1][0] as u32) << 8)
-                    | ((run.mask_wrap[1][1] as u32) << 12)
-                    | ((run.mask_wrap[2][0] as u32) << 16)
-                    | ((run.mask_wrap[2][1] as u32) << 20);
+                let pack = |[u, v]: [TexWrapMode; 2]| (u as u32) | ((v as u32) << 4);
+                let base_wrap = pack([
+                    wrap(run.wrap_u, TexAddressMode::TileU),
+                    wrap(run.wrap_v, TexAddressMode::TileV),
+                ]);
+                let [a, b, c] = run.mask_wrap.map(pack);
+                let mask_wrap = a | (b << 8) | (c << 16);
                 let data = [
                     (self.size[0] as f32).to_bits(),
                     (self.size[1] as f32).to_bits(),
@@ -559,6 +538,20 @@ impl D3D11UiRenderer {
             self.run_post_process(scene.post_process);
         }
         Ok(())
+    }
+
+    fn bind_raster_and_samplers(&self) {
+        let ctx = &self.context;
+        unsafe {
+            ctx.RSSetState(&self.raster);
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: self.size[0] as f32,
+                Height: self.size[1] as f32,
+                MaxDepth: 1.,
+                ..Default::default()
+            }]));
+            ctx.PSSetSamplers(0, Some(&self.samplers.each_ref().map(|s| Some(s.clone()))));
+        }
     }
 
     fn bind_textures(&self, ids: [Option<u32>; 4]) -> Result<u32> {
@@ -604,13 +597,7 @@ impl D3D11UiRenderer {
         ];
         unsafe {
             ctx.OMSetRenderTargets(Some(&[Some(self.rtv.clone())]), None);
-            ctx.RSSetState(&self.raster);
-            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: self.size[0] as f32,
-                Height: self.size[1] as f32,
-                MaxDepth: 1.,
-                ..Default::default()
-            }]));
+            self.bind_raster_and_samplers();
             ctx.RSSetScissorRects(Some(&[RECT {
                 left: 0,
                 top: 0,
@@ -623,14 +610,6 @@ impl D3D11UiRenderer {
             ctx.PSSetShader(&self.post_ps, None);
             ctx.UpdateSubresource(&self.post_constants, 0, None, data.as_ptr().cast(), 0, 0);
             ctx.PSSetConstantBuffers(1, Some(&[Some(self.post_constants.clone())]));
-            ctx.PSSetSamplers(
-                0,
-                Some(&[
-                    Some(self.samplers[0].clone()),
-                    Some(self.samplers[1].clone()),
-                    Some(self.samplers[2].clone()),
-                ]),
-            );
             ctx.PSSetShaderResources(0, Some(&[Some(src_srv.clone())]));
             ctx.OMSetBlendState(&self.blends[UiBlendMode::Disable as usize], None, u32::MAX);
             ctx.Draw(3, 0);

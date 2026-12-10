@@ -69,6 +69,16 @@ pub struct ApiRecord {
     pub attributes: BTreeMap<String, Value>,
 }
 
+impl ApiRecord {
+    fn slots(&self) -> impl Iterator<Item = &ApiSlot> {
+        self.arguments
+            .iter()
+            .chain(&self.returns)
+            .chain(&self.fields)
+            .chain(&self.payload)
+    }
+}
+
 /// Source location where metadata could not be resolved statically.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ApiIssue {
@@ -830,13 +840,7 @@ fn reachable_records<'a>(records: &[&'a ApiRecord], uses: &ApiUses<'a>) -> Vec<b
             {
                 keep[i] = true;
                 expanded |= names.insert(&record.name);
-                for slot in record
-                    .arguments
-                    .iter()
-                    .chain(&record.returns)
-                    .chain(&record.fields)
-                    .chain(&record.payload)
-                {
+                for slot in record.slots() {
                     expanded |= names.insert(&slot.lua_type);
                     if let Some(inner) = &slot.inner_type {
                         expanded |= names.insert(inner);
@@ -926,13 +930,7 @@ fn definition_chunks(
     let mut namespaces = BTreeSet::new();
     let mut emitted = BTreeSet::new();
     for record in combined.clone() {
-        for slot in record
-            .arguments
-            .iter()
-            .chain(&record.returns)
-            .chain(&record.fields)
-            .chain(&record.payload)
-        {
+        for slot in record.slots() {
             for ty in [Some(slot.lua_type.as_str()), slot.inner_type.as_deref()]
                 .into_iter()
                 .flatten()
@@ -1044,32 +1042,11 @@ fn definition_chunks(
                     );
                 }
                 if record.name == "CreateFrame" {
-                    for (widget, _, _) in crate::widgets::hierarchy() {
-                        if matches!(
-                            widget,
-                            "Frame"
-                                | "Button"
-                                | "CheckButton"
-                                | "StatusBar"
-                                | "Slider"
-                                | "EditBox"
-                                | "ScrollFrame"
-                                | "MessageFrame"
-                                | "SimpleHTML"
-                                | "ColorSelect"
-                                | "Cooldown"
-                                | "GameTooltip"
-                                | "Model"
-                                | "PlayerModel"
-                                | "DressUpModel"
-                                | "ModelScene"
-                                | "Minimap"
-                        ) {
-                            let _ = writeln!(
-                                out,
-                                "---@overload fun(frameType: '{widget}', name?: string, parent?: Frame, template?: string, id?: number): {widget}"
-                            );
-                        }
+                    for widget in crate::widgets::create_frame_overloads() {
+                        let _ = writeln!(
+                            out,
+                            "---@overload fun(frameType: '{widget}', name?: string, parent?: Frame, template?: string, id?: number): {widget}"
+                        );
                     }
                 }
                 let params: Vec<_> = record
@@ -1331,6 +1308,7 @@ pub(crate) fn slot_type(slot: &ApiSlot) -> String {
 
 fn is_type_name(name: &str) -> bool {
     is_lua_name(name)
+        && map_primitive_type(name).is_none()
         && !matches!(
             name,
             "any"
@@ -1342,19 +1320,6 @@ fn is_type_name(name: &str) -> bool {
                 | "table"
                 | "thread"
                 | "userdata"
-                | "bool"
-                | "cstring"
-                | "stringView"
-                | "luaString"
-                | "luaFunction"
-                | "luaTable"
-                | "int"
-                | "int32"
-                | "int64"
-                | "uint32"
-                | "uint64"
-                | "float"
-                | "double"
                 | "self"
         )
 }

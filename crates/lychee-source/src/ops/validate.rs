@@ -130,11 +130,7 @@ pub fn validate_with_interfaces(
     options: &ValidateDetail,
     interfaces: &[u32],
 ) -> Result<Validation> {
-    let docs = addon
-        .files
-        .iter()
-        .map(|(path, bytes)| (path.clone(), Document::new(bytes.clone())))
-        .collect();
+    let docs = addon_documents(addon);
     validate_prepared(addon, &docs, index, target, options, interfaces)
 }
 
@@ -148,11 +144,7 @@ pub fn validate_matrix(
     options: &ValidateOptions,
 ) -> Result<Vec<Validation>> {
     let detail = ValidateDetail::from(options);
-    let docs = addon
-        .files
-        .iter()
-        .map(|(path, bytes)| (path.clone(), Document::new(bytes.clone())))
-        .collect();
+    let docs = addon_documents(addon);
     targets
         .iter()
         .map(|(target, index)| {
@@ -165,6 +157,14 @@ pub fn validate_matrix(
                 product_interfaces(target.product),
             )
         })
+        .collect()
+}
+
+fn addon_documents(addon: &AddonTree) -> BTreeMap<String, Document> {
+    addon
+        .files
+        .iter()
+        .map(|(path, bytes)| (path.clone(), Document::new(bytes.clone())))
         .collect()
 }
 

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use lychee_core::ProductId;
 use lychee_wow_lua::{
     analyzer::{Confidence, LuaUnit, RelationshipKind, WowLuaAnalyzer, scan_lua},
-    api_doc::{export_api_definitions, extract_api},
+    api_doc::{ApiRecord, export_api_definitions, extract_api},
     encoding::Document,
     flow::{FindingKind, FlowOptions, FlowReport, ValueState, analyze_flow, analyze_flow_with},
     toc::{LoadContext, LoadStatus, load_closure, parse_toc},
@@ -12,6 +12,14 @@ use lychee_wow_lua::{
 
 fn document(text: &str) -> Document {
     Document::new(text.as_bytes().to_vec())
+}
+
+fn lua_file(path: &str, code: impl Into<Vec<u8>>) -> LuaUnit {
+    LuaUnit::file(path.into(), code.into())
+}
+
+fn file_flow(path: &str, code: impl Into<Vec<u8>>, api: &[ApiRecord]) -> FlowReport {
+    analyze_flow(&[lua_file(path, code)], api)
 }
 
 fn xml(text: &str) -> lychee_wow_lua::xml::XmlDocument {
@@ -35,7 +43,7 @@ fn flow_with(text: &str, options: &FlowOptions) -> FlowReport {
         })"#,
     );
     analyze_flow_with(
-        &[LuaUnit::file("addon.lua".into(), text.as_bytes().to_vec())],
+        &[lua_file("addon.lua", text)],
         &extract_api("api.lua", &metadata).records,
         options,
     )
@@ -50,44 +58,51 @@ fn finding_lines(report: &FlowReport, kind: FindingKind, state: ValueState) -> V
         .collect()
 }
 
-#[test]
-fn positional_insert_shifts_integer_slots() {
-    let report = flow(
-        "local t = {0, Source(), 0}
+fn flow_unknown(code: &str) -> FlowReport {
+    flow_with(
+        code,
+        &FlowOptions {
+            include_unknown: true,
+            ..Default::default()
+        },
+    )
+}
+
+macro_rules! flow_case {
+    ($name:ident, $analyze:ident, $code:literal, $( $kind:ident / $state:ident => $lines:expr ),+ $(,)?) => {
+        #[test]
+        fn $name() {
+            let report = $analyze($code);
+            $(assert_eq!(finding_lines(&report, FindingKind::$kind, ValueState::$state), $lines, "{report:#?}");)+
+        }
+    };
+}
+
+flow_case!(
+    positional_insert_shifts_integer_slots, flow,
+    "local t = {0, Source(), 0}
 table.insert(t, 1, 7)
 Sink(t[1])
 Sink(t[2])
 Sink(t[3])
 Sink(t[4])",
-    );
-    assert_eq!(
-        finding_lines(&report, FindingKind::SecretArgument, ValueState::Secret),
-        [5],
-        "{report:#?}"
-    );
-}
+    SecretArgument / Secret => [5],
+);
 
-#[test]
-fn positional_insert_at_parameter_preserves_a_shifted_secret() {
-    let report = flow(
-        "local t = {0, Source()}
+flow_case!(
+    positional_insert_at_parameter_preserves_a_shifted_secret, flow,
+    "local t = {0, Source()}
 local function insert(pos) tinsert(t, pos, 7) end
 insert(index)
 Sink(t[2])
 Sink(t[3])
 Sink(t.label)",
-    );
-    assert_eq!(
-        finding_lines(&report, FindingKind::SecretArgument, ValueState::Secret),
-        [4, 5],
-        "{report:#?}"
-    );
-}
+    SecretArgument / Secret => [4, 5],
+);
 
-#[test]
-fn sort_checks_default_comparisons_and_permutes_elements_with_either_comparator() {
-    let report = flow_with(
-        "local t = {0, Source(), label=0}
+flow_case!(
+    sort_checks_default_comparisons_and_permutes_elements_with_either_comparator, flow_unknown,
+    "local t = {0, Source(), label=0}
 table.sort(t)
 Sink(t[1])
 Sink(t.label)
@@ -102,88 +117,38 @@ Sink(w[1])
 local x = {0}
 tinsert(x, Source())
 sort(x)",
-        &FlowOptions {
-            include_unknown: true,
-            ..Default::default()
-        },
-    );
-    assert_eq!(
-        finding_lines(&report, FindingKind::SecretOperation, ValueState::Secret),
-        [2, 15],
-        "{report:#?}"
-    );
-    assert_eq!(
-        finding_lines(&report, FindingKind::SecretOperation, ValueState::Unknown),
-        [11],
-        "{report:#?}"
-    );
-    assert_eq!(
-        finding_lines(&report, FindingKind::SecretArgument, ValueState::Secret),
-        [3, 7],
-        "{report:#?}"
-    );
-    assert_eq!(
-        finding_lines(&report, FindingKind::SecretArgument, ValueState::Unknown),
-        [12],
-        "{report:#?}"
-    );
-}
+    SecretOperation / Secret => [2, 15],
+    SecretOperation / Unknown => [11],
+    SecretArgument / Secret => [3, 7],
+    SecretArgument / Unknown => [12],
+);
 
-#[test]
-fn aliased_metatable_marks_each_possible_table_opaque() {
-    let report = flow_with(
-        "local a, b, other = {}, {}, {}
+flow_case!(
+    aliased_metatable_marks_each_possible_table_opaque, flow_unknown,
+    "local a, b, other = {}, {}, {}
 local t = cond and a or b
 setmetatable(t, {})
 Sink(a.field)
 Sink(b.field)
 Sink(other.field)",
-        &FlowOptions {
-            include_unknown: true,
-            ..Default::default()
-        },
-    );
-    assert_eq!(
-        finding_lines(&report, FindingKind::SecretArgument, ValueState::Unknown),
-        [4, 5],
-        "{report:#?}"
-    );
-}
+    SecretArgument / Unknown => [4, 5],
+);
 
-#[test]
-fn dynamic_global_index_reports_boundary_and_propagates_unknown() {
-    let report = flow_with(
-        "local globals = _G
+flow_case!(
+    dynamic_global_index_reports_boundary_and_propagates_unknown, flow_unknown,
+    "local globals = _G
 Sink(globals[k])
 Sink(globals.known)
 globals.hidden = Source()
 Sink(globals[k])",
-        &FlowOptions {
-            include_unknown: true,
-            ..Default::default()
-        },
-    );
-    assert_eq!(
-        finding_lines(&report, FindingKind::Boundary, ValueState::Unknown),
-        [2, 5],
-        "{report:#?}"
-    );
-    assert_eq!(
-        finding_lines(&report, FindingKind::SecretArgument, ValueState::Unknown),
-        [2],
-        "{report:#?}"
-    );
-    assert_eq!(
-        finding_lines(&report, FindingKind::SecretArgument, ValueState::Secret),
-        [5],
-        "{report:#?}"
-    );
-}
+    Boundary / Unknown => [2, 5],
+    SecretArgument / Unknown => [2],
+    SecretArgument / Secret => [5],
+);
 
-#[test]
-fn secret_index_operands_and_numeric_for_bounds_are_restricted() {
-    let report = flow(
-        "local t, secret = {}, secretwrap({})
+flow_case!(
+    secret_index_operands_and_numeric_for_bounds_are_restricted, flow,
+    "local t, secret = {}, secretwrap({})
 secret[1] = 'clean'
 local v = t[Source()]
 t[Source()] = 'clean'
@@ -192,13 +157,8 @@ for i = Source(), 10 do end
 for i = 1, 10, Source() do end
 t[1] = Source()
 for i = 1, 10, 2 do end",
-    );
-    assert_eq!(
-        finding_lines(&report, FindingKind::SecretOperation, ValueState::Secret),
-        [2, 3, 4, 5, 6, 7],
-        "{report:#?}"
-    );
-}
+    SecretOperation / Secret => [2, 3, 4, 5, 6, 7],
+);
 
 #[test]
 fn parallel_assignment_captures_table_before_changing_binding() {
@@ -256,72 +216,35 @@ fn dep_alias_preserves_account_store_load_conditions() {
     assert_eq!(era_closure.trace[4].status, LoadStatus::Excluded);
     assert_eq!(era_closure.trace[5].status, LoadStatus::Loaded);
 
-    // Forever uses Mainline family + Camelot game type, while Titan uses Classic + Wrath.
-    let forever_ctx = LoadContext::from(ProductId::Forever);
-    assert_eq!(
-        (forever_ctx.family.as_str(), forever_ctx.game.as_str()),
-        ("Mainline", "Camelot")
-    );
-    let titan_ctx = LoadContext::from(ProductId::Titan);
-    assert_eq!(
-        (titan_ctx.family.as_str(), titan_ctx.game.as_str()),
-        ("Classic", "Wrath")
-    );
-    assert_eq!(
-        forever_ctx.resolve_load("[Game]\\ActionButtonOverrides.lua [AllowLoadGameType camelot]"),
-        (
-            "Camelot\\ActionButtonOverrides.lua".into(),
-            LoadStatus::Loaded
-        )
-    );
-    assert_eq!(
-        forever_ctx
-            .resolve_load("[Family]\\MainMenuBarEndCaps.xml [ExcludeLoadGameType camelot, classic]")
-            .1,
-        LoadStatus::Excluded
-    );
-    assert_eq!(
-        forever_ctx
-            .resolve_load("ExternalDefensivesFrame.lua [AllowLoadGameType standard]")
-            .1,
-        LoadStatus::Excluded
-    );
-    assert_eq!(
-        LoadContext::from(ProductId::Retail)
-            .resolve_load("ExternalDefensivesFrame.lua [AllowLoadGameType standard]")
-            .1,
-        LoadStatus::Loaded
-    );
-    assert_eq!(
-        titan_ctx
-            .resolve_load("Wrath\\CharacterFrame.lua [AllowLoadGameType wrath]")
-            .1,
-        LoadStatus::Loaded
-    );
-    assert_eq!(
-        titan_ctx
-            .resolve_load("ExternalDefensivesFrame.lua [AllowLoadGameType standard]")
-            .1,
-        LoadStatus::Excluded
-    );
-    // Adjacent condition brackets without whitespace (used in real BugSack / Auctionator TOCs)
-    // and locale load directives (`[AllowLoadTextLocale enUS]`).
-    assert_eq!(
-        LoadContext::from(ProductId::Retail).resolve_load(
-            "forever.lua [ExcludeLoadGameType standard, classic][AllowLoadGameType camelot]"
-        ),
-        ("forever.lua".into(), LoadStatus::Excluded)
-    );
-    assert_eq!(
-        forever_ctx.resolve_load(
-            "forever.lua [ExcludeLoadGameType standard, classic][AllowLoadGameType camelot]"
-        ),
-        ("forever.lua".into(), LoadStatus::Loaded)
-    );
-    assert_eq!(
-        forever_ctx.resolve_load("Locales\\enUS.lua [AllowLoadTextLocale enUS]"),
-        ("Locales\\enUS.lua".into(), LoadStatus::Loaded)
-    );
+    let forever = LoadContext::from(ProductId::Forever);
+    let titan = LoadContext::from(ProductId::Titan);
+    let retail = LoadContext::from(ProductId::Retail);
+    for (ctx, expected) in [
+        (&forever, ("Mainline", "Camelot")),
+        (&titan, ("Classic", "Wrath")),
+    ] {
+        assert_eq!((ctx.family.as_str(), ctx.game.as_str()), expected);
+    }
+
+    macro_rules! check_loads {
+        ($( $ctx:ident $status:ident $rule:literal $(=> $path:literal)?; )+) => {$({
+            let (actual_path, status) = $ctx.resolve_load($rule);
+            assert_eq!(status, LoadStatus::$status, "{}: {actual_path}", $rule);
+            $(assert_eq!(actual_path, $path, "{}", $rule);)?
+        })+};
+    }
+    check_loads! {
+        forever Loaded "[Game]\\ActionButtonOverrides.lua [AllowLoadGameType camelot]" => "Camelot\\ActionButtonOverrides.lua";
+        forever Excluded "[Family]\\MainMenuBarEndCaps.xml [ExcludeLoadGameType camelot, classic]";
+        forever Excluded "ExternalDefensivesFrame.lua [AllowLoadGameType standard]";
+        retail Loaded "ExternalDefensivesFrame.lua [AllowLoadGameType standard]";
+        titan Loaded "Wrath\\CharacterFrame.lua [AllowLoadGameType wrath]";
+        titan Excluded "ExternalDefensivesFrame.lua [AllowLoadGameType standard]";
+        // Adjacent condition brackets appear in BugSack and Auctionator manifests.
+        retail Excluded "forever.lua [ExcludeLoadGameType standard, classic][AllowLoadGameType camelot]" => "forever.lua";
+        forever Loaded "forever.lua [ExcludeLoadGameType standard, classic][AllowLoadGameType camelot]" => "forever.lua";
+        forever Loaded "Locales\\enUS.lua [AllowLoadTextLocale enUS]" => "Locales\\enUS.lua";
+    }
 }
 
 #[test]
@@ -331,8 +254,8 @@ fn xml_frame_mixes_in_methods_from_each_declared_mixin() {
     let lua = b"WidgetMixin = {}\nfunction WidgetMixin:Refresh() end\n\
                 OtherMixin = {}\nfunction OtherMixin:Reset() end\n\
                 Widget:Refresh()\nWidget:Reset()\nWidget:Missing()";
-    let report = WowLuaAnalyzer::new(Vec::new(), layout.frames)
-        .analyze(&[LuaUnit::file("widget.lua".into(), lua.to_vec())]);
+    let report =
+        WowLuaAnalyzer::new(Vec::new(), layout.frames).analyze(&[lua_file("widget.lua", lua)]);
     assert!(report.facts[0].diagnostics.is_empty(), "{report:#?}");
     for (name, definition_line) in [("Widget.Refresh", 2), ("Widget.Reset", 4)] {
         assert!(
@@ -596,13 +519,7 @@ fn secret_allowed_when_tainted_predicates_and_widget_receivers() {
             end
         end)
     "#;
-    let clean_report = analyze_flow(
-        &[LuaUnit::file(
-            "clean.lua".into(),
-            clean_lua.as_bytes().to_vec(),
-        )],
-        &extracted.records,
-    );
+    let clean_report = file_flow("clean.lua", clean_lua, &extracted.records);
     assert!(clean_report.findings.is_empty(), "{clean_report:#?}");
 
     let buggy_lua = r#"
@@ -610,13 +527,7 @@ fn secret_allowed_when_tainted_predicates_and_widget_receivers() {
         local formatted = string.format("Name: %s", info.secretName)
         C_Demo.Send(formatted)
     "#;
-    let buggy_report = analyze_flow(
-        &[LuaUnit::file(
-            "buggy.lua".into(),
-            buggy_lua.as_bytes().to_vec(),
-        )],
-        &extracted.records,
-    );
+    let buggy_report = file_flow("buggy.lua", buggy_lua, &extracted.records);
     assert!(
         buggy_report.findings.iter().any(|f| {
             f.kind == FindingKind::SecretArgument
@@ -661,10 +572,7 @@ fn combat_lockdown_tracks_protected_frames_only() {
             secure:Show()
         end)
     "#;
-    let report = analyze_flow(
-        &[LuaUnit::file("combat.lua".into(), lua.as_bytes().to_vec())],
-        &api,
-    );
+    let report = file_flow("combat.lua", lua, &api);
     let combat_lines: Vec<usize> = report
         .findings
         .iter()
@@ -676,13 +584,9 @@ fn combat_lockdown_tracks_protected_frames_only() {
 
 #[test]
 fn create_from_mixins_allows_adding_methods_and_fields() {
-    let units = [LuaUnit::file(
-        "mixin.lua".into(),
-        b"BaseMixin = {}\nfunction BaseMixin:BaseMethod() return 1 end\n\
+    let units = [lua_file("mixin.lua", b"BaseMixin = {}\nfunction BaseMixin:BaseMethod() return 1 end\n\
           MyMixin = CreateFromMixins(BaseMixin)\n\
-          function MyMixin:HandleEvent()\n  self.lastTarget = nil\n  return self:BaseMethod()\nend\n"
-            .to_vec(),
-    )];
+          function MyMixin:HandleEvent()\n  self.lastTarget = nil\n  return self:BaseMethod()\nend\n")];
     let analysis = WowLuaAnalyzer::new(Vec::new(), Vec::new()).analyze(&units);
     assert!(
         analysis.facts[0].diagnostics.is_empty(),
@@ -726,8 +630,7 @@ fn fallback_reads_remain_visible_in_advisory_diagnostics() {
             return nil
         end
     "#;
-    let analysis = WowLuaAnalyzer::new(api, Vec::new())
-        .analyze(&[LuaUnit::file("compat.lua".into(), lua.as_bytes().to_vec())]);
+    let analysis = WowLuaAnalyzer::new(api, Vec::new()).analyze(&[lua_file("compat.lua", lua)]);
     let diags = &analysis.facts[0].diagnostics;
     for name in ["LegacyCursorSlot", "C_PetInfo", "UnitUsesAmmo"] {
         assert!(diags.iter().any(|d| d.code == "undefined-global"
@@ -764,13 +667,7 @@ fn combat_lockdown_preserves_protected_frame_across_register_unit_watch_script_s
             end
         end)
     "#;
-    let r1 = analyze_flow(
-        &[LuaUnit::file(
-            "buggy1.lua".into(),
-            buggy_self.as_bytes().to_vec(),
-        )],
-        &api,
-    );
+    let r1 = file_flow("buggy1.lua", buggy_self, &api);
     assert!(
         r1.findings
             .iter()
@@ -791,13 +688,7 @@ fn combat_lockdown_preserves_protected_frame_across_register_unit_watch_script_s
             self:Show()
         end)
     "#;
-    let r2 = analyze_flow(
-        &[LuaUnit::file(
-            "buggy2.lua".into(),
-            buggy_scripts.as_bytes().to_vec(),
-        )],
-        &api,
-    );
+    let r2 = file_flow("buggy2.lua", buggy_scripts, &api);
     let r2_lines: Vec<usize> = r2
         .findings
         .iter()
@@ -824,13 +715,7 @@ fn combat_lockdown_preserves_protected_frame_across_register_unit_watch_script_s
             end
         end)
     "#;
-    let r3 = analyze_flow(
-        &[LuaUnit::file(
-            "buggy3.lua".into(),
-            buggy_helper.as_bytes().to_vec(),
-        )],
-        &api,
-    );
+    let r3 = file_flow("buggy3.lua", buggy_helper, &api);
     assert!(
         r3.findings
             .iter()
@@ -854,13 +739,7 @@ fn combat_lockdown_preserves_protected_frame_across_register_unit_watch_script_s
             end
         end)
     "#;
-    let r4 = analyze_flow(
-        &[LuaUnit::file(
-            "clean4.lua".into(),
-            clean_helper.as_bytes().to_vec(),
-        )],
-        &api,
-    );
+    let r4 = file_flow("clean4.lua", clean_helper, &api);
     assert!(
         !r4.findings.iter().any(|f| f.kind == FindingKind::Combat),
         "guarded helper should have no Combat finding: {r4:#?}"
@@ -947,8 +826,7 @@ fn enum_comparison_and_export_defs_optional_param_have_no_spurious_diagnostics()
             print("world quest")
         end
     "#;
-    let analysis = WowLuaAnalyzer::new(api, Vec::new())
-        .analyze(&[LuaUnit::file("quest.lua".into(), lua.as_bytes().to_vec())]);
+    let analysis = WowLuaAnalyzer::new(api, Vec::new()).analyze(&[lua_file("quest.lua", lua)]);
     assert!(
         analysis.facts[0].diagnostics.is_empty(),
         "enum comparison must not emit enum-value-mismatch: {:#?}",
@@ -996,13 +874,7 @@ fn unit_identity_restricted_is_clean_for_player_controlled_literals_only() {
             print("controlled")
         end
     "#;
-    let clean = analyze_flow(
-        &[LuaUnit::file(
-            "clean.lua".into(),
-            clean_lua.as_bytes().to_vec(),
-        )],
-        &api,
-    );
+    let clean = file_flow("clean.lua", clean_lua, &api);
     assert!(
         clean.findings.is_empty(),
         "player-controlled literals must be clean for unit identity predicates: {clean:#?}"
@@ -1023,13 +895,7 @@ fn unit_identity_restricted_is_clean_for_player_controlled_literals_only() {
         check(UnknownUnit)
         if UnitName("playerpet") == "P" then print("not a player token") end
     "#;
-    let restricted = analyze_flow(
-        &[LuaUnit::file(
-            "restricted.lua".into(),
-            restricted_lua.as_bytes().to_vec(),
-        )],
-        &api,
-    );
+    let restricted = file_flow("restricted.lua", restricted_lua, &api);
     let op_lines: Vec<usize> = restricted
         .findings
         .iter()
@@ -1091,10 +957,7 @@ fn existence_prefixed_compound_secret_guard_narrows_elseif_and_else() {
             print(m, o or 0)
         end
     "#;
-    let report = analyze_flow(
-        &[LuaUnit::file("dual.lua".into(), lua.as_bytes().to_vec())],
-        &api,
-    );
+    let report = file_flow("dual.lua", lua, &api);
     assert!(
         report.findings.is_empty(),
         "existence-prefixed compound secret guard must narrow in elseif/else: {report:#?}"
@@ -1128,10 +991,7 @@ fn mixin_on_created_frame_preserves_widget_methods() {
             f:MyMethod()
         end)
     "#;
-    let clean = WowLuaAnalyzer::new(api, Vec::new()).analyze(&[LuaUnit::file(
-        "clean.lua".into(),
-        clean_lua.as_bytes().to_vec(),
-    )]);
+    let clean = WowLuaAnalyzer::new(api, Vec::new()).analyze(&[lua_file("clean.lua", clean_lua)]);
     assert!(
         clean.facts[0].diagnostics.is_empty(),
         "Mixin(frame, PanelMixin) must preserve Frame widget methods: {:#?}",
@@ -1148,12 +1008,11 @@ fn mixin_on_created_frame_preserves_widget_methods() {
 
 #[test]
 fn recursion_in_one_unit_leaves_budget_for_later_callbacks() {
-    let recursive = LuaUnit::file(
-        "tree.lua".into(),
-        b"local function tree(t) for _,node in pairs(t) do tree(node) end end; tree(InputTree)"
-            .to_vec(),
+    let recursive = lua_file(
+        "tree.lua",
+        b"local function tree(t) for _,node in pairs(t) do tree(node) end end; tree(InputTree)",
     );
-    let callback = LuaUnit::file("click.lua".into(), b"local b=CreateFrame('Button',nil,UIParent,'SecureActionButtonTemplate'); b:SetScript('OnClick',function(self) self:SetAttribute('unit','target') end)".to_vec());
+    let callback = lua_file("click.lua", b"local b=CreateFrame('Button',nil,UIParent,'SecureActionButtonTemplate'); b:SetScript('OnClick',function(self) self:SetAttribute('unit','target') end)");
     let report = analyze_flow(&[recursive, callback], &[]);
     assert!(report.limited);
     assert!(
@@ -1205,10 +1064,7 @@ fn array_contents_unit_arguments_and_repeated_slots_keep_secrets() {
         Tables={{Name="Aura",Type="Structure",Fields={{Name="auraInstanceID",Type="number"}}}}
     })"#)).records;
     let lua = "local a=GetAuras()\nprint(a[2].auraInstanceID > 0)\nprint(a[n].auraInstanceID > 0)\nif UnitIsUnit('player','target') then print(1) end\nif UnitIsUnit('player','pet') then print(2) end\nChecked(1,secretwrap(1))\nif UnitCanAttack('player','nameplate1') then print(3) end";
-    let report = analyze_flow(
-        &[LuaUnit::file("probe.lua".into(), lua.as_bytes().to_vec())],
-        &api,
-    );
+    let report = file_flow("probe.lua", lua, &api);
     let lines: std::collections::BTreeSet<_> = report
         .findings
         .iter()
@@ -1258,8 +1114,7 @@ fn guards_cover_direct_tests_only() {
         ("if not X then X() end", false),
         ("if Other then return end X()", false),
     ] {
-        let report = WowLuaAnalyzer::default()
-            .analyze(&[LuaUnit::file("test.lua".into(), condition.into())]);
+        let report = WowLuaAnalyzer::default().analyze(&[lua_file("test.lua", condition)]);
         assert_eq!(
             report.facts[0]
                 .guards
@@ -1284,13 +1139,10 @@ fn xml_declared_protection_and_event_owner_share_runtime_identity() {
     let api = extract_api("demo.doc.lua",&document(r#"APIDocumentation:AddDocumentationTable({
         Events={{Name="Tick",Type="Event",LiteralName="TEST_TICK",SecretPayloads=true,Payload={{Name="n",Type="number"}}}}
     })"#)).records;
-    let lua = LuaUnit::file(
-        "before.lua".into(),
-        b"Owner:RegisterEvent('TEST_TICK')".to_vec(),
-    );
-    let mut handler = LuaUnit::file(
-        "handle.xml".into(),
-        b"local n=...\nprint(n+1)\nself:SetAttribute('a',1)".to_vec(),
+    let lua = lua_file("before.lua", b"Owner:RegisterEvent('TEST_TICK')");
+    let mut handler = lua_file(
+        "handle.xml",
+        b"local n=...\nprint(n+1)\nself:SetAttribute('a',1)",
     );
     handler.owner = Some("Owner".into());
     handler.handler = Some("Owner.OnEvent".into());
@@ -1327,16 +1179,7 @@ fn limited_reports_distinguish_completed_repeat_from_capped_exploration() {
         ),
     )
     .records;
-    assert!(
-        analyze_flow(
-            &[LuaUnit::file(
-                "test.lua".into(),
-                b"local node=GetNode()".to_vec()
-            )],
-            &api
-        )
-        .limited
-    );
+    assert!(file_flow("test.lua", b"local node=GetNode()", &api).limited);
 }
 
 #[test]
@@ -1352,7 +1195,7 @@ fn conditional_secret_unit_class_uses_the_documented_unit_predicate() {
         ),
     )
     .records;
-    let unit = LuaUnit::file("unit.lua".into(), b"local player = UnitClass('player') == 'Mage'\nlocal target = UnitClass('target') == 'Mage'".to_vec());
+    let unit = lua_file("unit.lua", b"local player = UnitClass('player') == 'Mage'\nlocal target = UnitClass('target') == 'Mage'");
     let report = analyze_flow(&[unit], &api);
     let findings: Vec<_> = report
         .findings
@@ -1385,11 +1228,10 @@ fn global_tinsert_taints_array_elements_and_respects_local_shadowing() {
 fn nested_script_registration_reaches_xml_parent_key_after_global_reassignment() {
     use lychee_wow_lua::flow::{FlowOptions, analyze_flow_with};
     let frames = xml(r#"<Ui><Frame name="Panel"><Frames><Button name="$parentButton" parentKey="action" protected="true"/></Frames></Frame></Ui>"#).frames;
-    let mut handler = LuaUnit::file("Panel.xml".into(),
-        b"local button = self.action\nbutton:HookScript('OnClick',function() button:SetAttribute('unit','target') end)".to_vec());
+    let mut handler = lua_file("Panel.xml", b"local button = self.action\nbutton:HookScript('OnClick',function() button:SetAttribute('unit','target') end)");
     handler.owner = Some("Panel".into());
     handler.handler = Some("Panel.OnShow".into());
-    let reassign = LuaUnit::file("Panel.lua".into(), b"PanelButton = {}\nPanel = {}".to_vec());
+    let reassign = lua_file("Panel.lua", b"PanelButton = {}\nPanel = {}");
     let report = analyze_flow_with(
         &[handler, reassign],
         &[],
@@ -1420,10 +1262,7 @@ fn unknown_method_receiver_does_not_borrow_blizzard_widget_rules() {
     let code = "local value=secretwrap(5)\nThirdParty:SetValue(value)\nCreateFrame('Slider'):SetValue(value)";
     let mut with_predicate = api;
     with_predicate.extend(extract_api("pred.lua",&document(r#"APIDocumentation:AddDocumentationTable({Predicates={{Name="SecretWhenInCombat",Type="Secret"}}})"#)).records);
-    let report = analyze_flow(
-        &[LuaUnit::file("addon.lua".into(), code.as_bytes().to_vec())],
-        &with_predicate,
-    );
+    let report = file_flow("addon.lua", code, &with_predicate);
     let findings: Vec<_> = report
         .findings
         .iter()
@@ -1472,10 +1311,7 @@ fn player_controlled_unit_predicates_match_documented_unit_scopes() {
             print("clean")
         end
     "#;
-    let clean_report = analyze_flow(
-        &[LuaUnit::file("clean.lua".into(), clean.as_bytes().to_vec())],
-        &api,
-    );
+    let clean_report = file_flow("clean.lua", clean, &api);
     assert!(
         clean_report.findings.is_empty(),
         "documented player-controlled unit scopes must have no confirmed findings: {clean_report:#?}"
@@ -1495,13 +1331,7 @@ fn player_controlled_unit_predicates_match_documented_unit_scopes() {
         local tHp = UnitHealthMax("target")
         local _ = tHp > 0
     "#;
-    let secret_report = analyze_flow(
-        &[LuaUnit::file(
-            "secret.lua".into(),
-            secret_code.as_bytes().to_vec(),
-        )],
-        &api,
-    );
+    let secret_report = file_flow("secret.lua", secret_code, &api);
     let lines: Vec<usize> = secret_report
         .findings
         .iter()
@@ -1527,13 +1357,7 @@ fn deferred_player_regen_enabled_registration_clears_combat_unless_other_or_dyna
             ClearOverrideBindings(self)
         end)
     "#;
-    let clean = analyze_flow(
-        &[LuaUnit::file(
-            "clean.lua".into(),
-            deferred_only.as_bytes().to_vec(),
-        )],
-        &[],
-    );
+    let clean = file_flow("clean.lua", deferred_only, &[]);
     assert!(
         clean.findings.is_empty(),
         "PLAYER_REGEN_ENABLED-only deferred registration must not flag Combat: {clean:#?}"
@@ -1549,13 +1373,7 @@ fn deferred_player_regen_enabled_registration_clears_combat_unless_other_or_dyna
             ClearOverrideBindings(self)
         end)
     "#;
-    let mixed = analyze_flow(
-        &[LuaUnit::file(
-            "mixed.lua".into(),
-            with_other_event.as_bytes().to_vec(),
-        )],
-        &[],
-    );
+    let mixed = file_flow("mixed.lua", with_other_event, &[]);
     assert!(
         mixed
             .findings
@@ -1574,13 +1392,7 @@ fn deferred_player_regen_enabled_registration_clears_combat_unless_other_or_dyna
             ClearOverrideBindings(self)
         end)
     "#;
-    let dynamic = analyze_flow(
-        &[LuaUnit::file(
-            "dynamic.lua".into(),
-            with_dynamic_event.as_bytes().to_vec(),
-        )],
-        &[],
-    );
+    let dynamic = file_flow("dynamic.lua", with_dynamic_event, &[]);
     assert!(
         dynamic
             .findings
@@ -1604,11 +1416,9 @@ fn empty_api_snapshot_omits_secret_builtins() {
             .any(|r| r.name == "secretwrap"),
         "empty API snapshot must not enable 12.x secret builtins"
     );
-    let report = analyze_flow(
-        &[LuaUnit::file(
-            "classic.lua".into(),
-            b"local v = secretwrap(1)\nlocal n = v + 1".to_vec(),
-        )],
+    let report = file_flow(
+        "classic.lua",
+        b"local v = secretwrap(1)\nlocal n = v + 1",
         &[],
     );
     assert!(
@@ -1683,10 +1493,7 @@ fn large_event_registrations_isolate_secret_and_regen_events_from_clean_events()
     let guarded = format!(
         "{reg}frame:SetScript('OnEvent', function(self, event, value)\n  if event == 'EVENT_1' or event == 'EVENT_2' then return end\n  local n = value + 1\n  local _ = n\nend)\n"
     );
-    let clean_report = analyze_flow(
-        &[LuaUnit::file("guarded.lua".into(), guarded.into_bytes())],
-        &api,
-    );
+    let clean_report = file_flow("guarded.lua", guarded, &api);
     assert!(
         clean_report.findings.is_empty(),
         "isolated secret events should let clean events pass without false positives: {clean_report:#?}"
@@ -1695,13 +1502,7 @@ fn large_event_registrations_isolate_secret_and_regen_events_from_clean_events()
     let unguarded = format!(
         "{reg}frame:SetScript('OnEvent', function(self, event, value)\n  if event == 'EVENT_2' then return end\n  local n = value + 1\n  local _ = n\nend)\n"
     );
-    let bad_report = analyze_flow(
-        &[LuaUnit::file(
-            "unguarded.lua".into(),
-            unguarded.into_bytes(),
-        )],
-        &api,
-    );
+    let bad_report = file_flow("unguarded.lua", unguarded, &api);
     assert!(
         bad_report
             .findings
@@ -1801,9 +1602,9 @@ fn deferred_callbacks_share_captures_globals_and_namespace_in_either_order() {
             } else {
                 [write, read]
             };
-            let mut unit = LuaUnit::file(
-                "Addon.lua".into(),
-                format!("local _,ns=...; local x; {}", pair.join(";")).into_bytes(),
+            let mut unit = lua_file(
+                "Addon.lua",
+                format!("local _,ns=...; local x; {}", pair.join(";")),
             );
             unit.namespace = Some("Addon".into());
             let report = analyze_flow(&[unit], &metadata.records);
@@ -1822,9 +1623,9 @@ fn opaque_calls_fill_every_requested_slot_and_record_the_boundary() {
         ),
     );
     for call in ["external:Read()", "pcall(S)"] {
-        let unit = LuaUnit::file(
-            "probe.lua".into(),
-            format!("local a,b,c,d,e={call}; Check(a,b,c,d,e)").into_bytes(),
+        let unit = lua_file(
+            "probe.lua",
+            format!("local a,b,c,d,e={call}; Check(a,b,c,d,e)"),
         );
         let r = analyze_flow_with(
             &[unit],
@@ -1848,10 +1649,7 @@ fn opaque_calls_fill_every_requested_slot_and_record_the_boundary() {
         );
     }
     let r = analyze_flow_with(
-        &[LuaUnit::file(
-            "probe.lua".into(),
-            b"Cast('player')".to_vec(),
-        )],
+        &[lua_file("probe.lua", b"Cast('player')")],
         &metadata.records,
         &FlowOptions {
             include_unknown: true,
@@ -1950,18 +1748,11 @@ fn load_order_tracks_same_line_and_both_for_loop_forms() {
         "for k in F() do end; function F() end",
         "for k in pairs({}) do F() end; function F() end",
     ] {
-        let issues =
-            check_load_order(&[LuaUnit::file("test.lua".into(), code.as_bytes().to_vec())]);
+        let issues = check_load_order(&[lua_file("test.lua", code)]);
         assert_eq!(issues.len(), 1, "{code}: {issues:?}");
         assert!(issues[0].detail.contains("F called before definition"));
     }
-    assert!(
-        check_load_order(&[LuaUnit::file(
-            "test.lua".into(),
-            b"function F() end; F()".to_vec()
-        )])
-        .is_empty()
-    );
+    assert!(check_load_order(&[lua_file("test.lua", b"function F() end; F()")]).is_empty());
 }
 
 #[test]
@@ -1991,10 +1782,7 @@ fn load_order_checks_loop_bodies_and_only_keeps_definite_writes() {
             vec![4],
         ),
     ] {
-        let mut unit = LuaUnit::file(
-            "main.lua".into(),
-            format!("local _, ns = ...\n{code}").into_bytes(),
-        );
+        let mut unit = lua_file("main.lua", format!("local _, ns = ...\n{code}"));
         unit.namespace = Some("Addon".into());
         let issues = check_load_order(&[unit]);
         assert_eq!(

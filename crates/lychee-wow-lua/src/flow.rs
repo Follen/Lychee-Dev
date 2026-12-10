@@ -184,22 +184,17 @@ impl Abstract {
     fn join(mut self, other: Self) -> Self {
         self.protected |= other.protected;
         self.event_parameter &= other.event_parameter;
-        if self.native != other.native {
-            self.native = None;
+        fn keep_agreement<T: PartialEq>(left: &mut Option<T>, right: &Option<T>) {
+            if left != right {
+                *left = None;
+            }
         }
-        if self.truthy != other.truthy {
-            self.truthy = None;
-        }
+        keep_agreement(&mut self.native, &other.native);
+        keep_agreement(&mut self.truthy, &other.truthy);
+        keep_agreement(&mut self.integer, &other.integer);
+        keep_agreement(&mut self.callable, &other.callable);
+        keep_agreement(&mut self.literal, &other.literal);
         self.objects.extend(&other.objects);
-        if self.integer != other.integer {
-            self.integer = None;
-        }
-        if self.callable != other.callable {
-            self.callable = None;
-        }
-        if self.literal != other.literal {
-            self.literal = None;
-        }
         self.join_state(&other)
     }
 
@@ -1426,8 +1421,7 @@ impl Interpreter<'_> {
                     (function.get_func_name(), function.get_closure())
                 {
                     let expression = target.to_expr();
-                    let implicit_self = matches!(&expression, LuaExpr::IndexExpr(index) if
-                        index.get_index_token().is_some_and(|token| token.get_text() == ":"));
+                    let implicit_self = syntax::method_target(&expression);
                     let value = self.function(closure, state, implicit_self);
                     self.write(&expression, value, state, location);
                 }
@@ -2731,19 +2725,13 @@ impl Interpreter<'_> {
         args: &[Abstract],
         protected: bool,
     ) -> Option<Vec<Abstract>> {
-        let widget = match method {
-            "CreateFontString" => "FontString",
-            "CreateTexture" => "Texture",
-            "CreateMaskTexture" => "MaskTexture",
-            "CreateLine" => "Line",
-            "CreateAnimationGroup" => "AnimationGroup",
-            "CreateControlPoint" => "ControlPoint",
-            "CreateAnimation" => args
+        let widget = match widgets::factory_widget(method)? {
+            "Animation" => args
                 .first()
                 .and_then(Abstract::string)
                 .and_then(widgets::canonical_widget)
                 .unwrap_or("Animation"),
-            _ => return None,
+            widget => widget,
         };
         Some(vec![self.widget_object(ObjectInfo {
             widget: Some(widget),
@@ -3096,32 +3084,21 @@ const INPUT_DEPENDENT: &[&str] = &[
 ];
 
 fn unit_predicate_secrecy(predicate: &str, token: &str) -> ValueState {
+    let player = || token.eq_ignore_ascii_case("player");
+    let player_or_pet = || player() || token.eq_ignore_ascii_case("pet");
+    let controlled = || player_or_pet() || token.eq_ignore_ascii_case("vehicle");
     match predicate {
         "SecretWhenUnitIdentityRestricted"
         | "SecretWhenUnitNameIdentityRestricted"
         | "SecretWhenUnitHealthMaxRestricted"
         | "SecretWhenUnitPossessionRestricted"
-            if token.eq_ignore_ascii_case("player")
-                || token.eq_ignore_ascii_case("pet")
-                || token.eq_ignore_ascii_case("vehicle") =>
+            if controlled() =>
         {
             ValueState::Clean
         }
-        "SecretWhenLossOfControlInfoRestricted" if token.eq_ignore_ascii_case("player") => {
-            ValueState::Clean
-        }
-        "SecretWhenUnitSpellCastRestricted"
-            if token.eq_ignore_ascii_case("player") || token.eq_ignore_ascii_case("pet") =>
-        {
-            ValueState::Unknown
-        }
-        "SecretWhenUnitPowerMaxRestricted"
-            if token.eq_ignore_ascii_case("player")
-                || token.eq_ignore_ascii_case("pet")
-                || token.eq_ignore_ascii_case("vehicle") =>
-        {
-            ValueState::Unknown
-        }
+        "SecretWhenLossOfControlInfoRestricted" if player() => ValueState::Clean,
+        "SecretWhenUnitSpellCastRestricted" if player_or_pet() => ValueState::Unknown,
+        "SecretWhenUnitPowerMaxRestricted" if controlled() => ValueState::Unknown,
         _ => ValueState::Secret,
     }
 }
@@ -3196,10 +3173,11 @@ fn resolve_captured_path(
         .chain(std::iter::once(body_syntax.clone()))
         .collect();
     for _ in 0..8 {
-        let (root, suffix) = match current_path.split_once('.') {
-            Some((root, suffix)) => (root, Some(suffix)),
-            None => (current_path.as_str(), None),
-        };
+        let (root, suffix) = current_path
+            .split_once('.')
+            .map_or((current_path.as_str(), None), |(root, tail)| {
+                (root, Some(tail))
+            });
         let mut aliased = None;
         for ancestor in &ancestors {
             if let Some(block) = LuaBlock::cast(ancestor.clone()) {
@@ -3214,10 +3192,7 @@ fn resolve_captured_path(
                     }
                 }
             }
-            if aliased.is_some() {
-                break;
-            }
-            if ancestor == body_syntax {
+            if aliased.is_some() || ancestor == body_syntax {
                 break;
             }
             if let Some(closure) = LuaClosureExpr::cast(ancestor.clone())
@@ -3232,9 +3207,7 @@ fn resolve_captured_path(
             }
             if root == "self"
                 && let Some(func_stat) = LuaFuncStat::cast(ancestor.clone())
-                && func_stat.get_func_name().is_some_and(|name| {
-                    matches!(name.to_expr(), LuaExpr::IndexExpr(index) if index.get_index_token().is_some_and(|t| t.get_text() == ":"))
-                })
+                && syntax::is_method(&func_stat)
             {
                 return None;
             }

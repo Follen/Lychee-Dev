@@ -1,6 +1,6 @@
 use emmylua_parser::{
-    LuaAstNode, LuaAstToken, LuaCallExpr, LuaExpr, LuaIndexKey, LuaLanguageLevel, LuaLexer,
-    LuaLiteralToken, LuaParser, LuaSyntaxTree, LuaTokenKind, ParserConfig, Reader,
+    LuaAstNode, LuaAstToken, LuaCallExpr, LuaExpr, LuaFuncStat, LuaIndexKey, LuaLanguageLevel,
+    LuaLexer, LuaLiteralToken, LuaParser, LuaSyntaxTree, LuaTokenKind, ParserConfig, Reader,
 };
 
 pub(crate) const COMPLEXITY_LIMIT: &str = "Lua input exceeds the syntax complexity limit";
@@ -150,4 +150,14 @@ pub(crate) fn start(node: &impl LuaAstNode) -> usize {
 
 pub(crate) fn end(node: &impl LuaAstNode) -> usize {
     u32::from(node.get_range().end()) as usize
+}
+
+pub(crate) fn method_target(expr: &LuaExpr) -> bool {
+    matches!(expr, LuaExpr::IndexExpr(index) if index.get_index_token().is_some_and(|token| token.get_text() == ":"))
+}
+
+pub(crate) fn is_method(function: &LuaFuncStat) -> bool {
+    function
+        .get_func_name()
+        .is_some_and(|name| method_target(&name.to_expr()))
 }

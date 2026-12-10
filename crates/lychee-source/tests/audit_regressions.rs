@@ -5,11 +5,98 @@ use lychee_source::{
     git_store::{AddonTree, read_addon},
     index::{Snapshot, SnapshotFile, Topic},
     ops::{
-        ChangeKind, ContextQuery, DEFAULT_DEF_CHUNK_BYTES, DiffOptions, Direction, Query, RefQuery,
-        ValidateOptions, ValidateTarget, context, diff, diff_with, export_defs, export_defs_files,
-        export_defs_to_dir, query, refs, validate,
+        ChangeKind, Context, ContextQuery, DEFAULT_DEF_CHUNK_BYTES, DiffOptions, Direction, Hit,
+        Page, Query, RefQuery, ValidateOptions, ValidateTarget, context, diff, diff_with,
+        export_defs, export_defs_files, export_defs_to_dir, query, refs, validate,
     },
 };
+
+macro_rules! files {
+    ($( $path:expr => $contents:expr ),+ $(,)?) => {
+        &[$(($path, $contents)),+]
+    };
+}
+
+fn write_files(root: &std::path::Path, files: &[(&str, &str)]) {
+    for (name, text) in files {
+        fs::write(root.join(name), text).unwrap();
+    }
+}
+
+fn addon_fixture(manifest: &str, files: &[(&str, &str)]) -> AddonTree {
+    AddonTree {
+        manifests: vec![manifest.into()],
+        files: files
+            .iter()
+            .map(|&(path, text)| (path.into(), text.as_bytes().to_vec()))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn validate_retail(addon: &AddonTree, index: &SnapshotFile) -> lychee_source::ops::Validation {
+    validate_product(addon, index, ProductId::Retail, Some(120105), false)
+}
+
+fn validate_product(
+    addon: &AddonTree,
+    index: &SnapshotFile,
+    product: ProductId,
+    interface: Option<u32>,
+    flow: bool,
+) -> lychee_source::ops::Validation {
+    validate(
+        addon,
+        index,
+        &validation_target(product, interface),
+        &ValidateOptions { flow },
+    )
+    .unwrap()
+}
+
+fn validation_target(product: ProductId, interface: Option<u32>) -> ValidateTarget {
+    ValidateTarget {
+        product,
+        interface,
+        manifest: None,
+    }
+}
+
+fn lookup_context(
+    index: &SnapshotFile,
+    name: &str,
+    examples: usize,
+    product: Option<ProductId>,
+) -> Context {
+    context(
+        index,
+        &ContextQuery {
+            name: name.into(),
+            examples: Some(examples),
+            product,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn search(
+    index: &SnapshotFile,
+    text: &str,
+    topic: Option<Topic>,
+    limit: Option<usize>,
+) -> Page<Hit> {
+    query(
+        index,
+        &Query {
+            text: text.into(),
+            topic,
+            limit,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
 
 fn snapshot(dir: &std::path::Path, revision: &str, files: &[(&str, &str)]) -> SnapshotFile {
     let path = dir.join(format!("{revision}.index"));
@@ -86,37 +173,19 @@ fn validate_fixture(lua: &str) -> lychee_source::ops::Validation {
     let index = snapshot(
         dir.path(),
         "client",
-        &[
-            (
-                "Interface/AddOns/Blizzard_UnitFrame/Mainline/PlayerFrame.xml",
-                r#"<Ui><Frame name="PlayerFrame"/></Ui>"#,
-            ),
-            ("api.lua", metadata),
-        ],
-    );
-    let addon = AddonTree {
-        manifests: vec!["Fixture/Fixture.toc".into()],
-        files: [
-            (
-                "Fixture/Fixture.toc".into(),
-                b"## Interface: 120105\nMain.lua".to_vec(),
-            ),
-            ("Fixture/Main.lua".into(), lua.as_bytes().to_vec()),
-        ]
-        .into(),
-        ..AddonTree::default()
-    };
-    validate(
-        &addon,
-        &index,
-        &ValidateTarget {
-            product: ProductId::Retail,
-            manifest: None,
-            interface: Some(120105),
+        files! {
+            "Interface/AddOns/Blizzard_UnitFrame/Mainline/PlayerFrame.xml" => r#"<Ui><Frame name="PlayerFrame"/></Ui>"#,
+            "api.lua" => metadata,
         },
-        &ValidateOptions::default(),
-    )
-    .unwrap()
+    );
+    let addon = addon_fixture(
+        "Fixture/Fixture.toc",
+        files! {
+            "Fixture/Fixture.toc" => "## Interface: 120105\nMain.lua",
+            "Fixture/Main.lua" => lua,
+        },
+    );
+    validate_retail(&addon, &index)
 }
 
 #[test]
@@ -183,7 +252,10 @@ fn duplicate_callable_metadata_across_files_is_a_snapshot_gap() {
     let index = snapshot(
         dir.path(),
         "duplicates",
-        &[("first.lua", duplicate), ("second.lua", duplicate)],
+        files! {
+            "first.lua" => duplicate,
+            "second.lua" => duplicate,
+        },
     );
     assert_eq!(index.coverage().metadata_issues, 1);
     assert!(
@@ -199,54 +271,24 @@ fn validate_resolves_blizzard_deps_savedvars_xml_mixins_load_order_and_deprecati
     let index = snapshot(
         dir.path(),
         "retail",
-        &[
-            (
-                "Interface/AddOns/Blizzard_SharedXML/Blizzard_SharedXML_Mainline.toc",
-                "## Interface: 120105\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/SpellDoc.lua",
-                r#"APIDocumentation:AddDocumentationTable({
+        files! {
+            "Interface/AddOns/Blizzard_SharedXML/Blizzard_SharedXML_Mainline.toc" => "## Interface: 120105\n",
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/SpellDoc.lua" => r#"APIDocumentation:AddDocumentationTable({
                     Namespace = "C_Spell",
                     Functions = { { Name = "GetSpellInfo", Type = "Function" } },
                 })"#,
-            ),
-        ],
-    );
-    let addon = AddonTree {
-        manifests: vec!["Demo/Demo.toc".into()],
-        files: [
-            (
-                "Demo/Demo.toc".into(),
-                b"## Interface: 120105\n## Dep: Blizzard_SharedXML\n## SavedVariables: DemoDB\nUI.lua\nData.lua\nUI.xml\n".to_vec(),
-            ),
-            (
-                "Demo/UI.lua".into(),
-                b"local _, ns = ...\nns.Data:Init()\nDemoDB = DemoDB or {}\nMyGoodMixin = {}\nfunction MyGoodMixin:OnLoad() end\nlocal s = GetSpellInfo(123)\nprint(s)\n".to_vec(),
-            ),
-            (
-                "Demo/Data.lua".into(),
-                b"local _, ns = ...\nns.Data = {}\nfunction ns.Data:Init() end\n".to_vec(),
-            ),
-            (
-                "Demo/UI.xml".into(),
-                b"<Ui>\n<Frame name=\"GoodFrame\" mixin=\"MyGoodMixin\"><Scripts><OnLoad method=\"OnLoad\"/></Scripts></Frame>\n<Frame name=\"BadFrame\" mixin=\"NoSuchMixin\"><Scripts><OnShow method=\"MissingMethod\"/></Scripts></Frame>\n</Ui>\n".to_vec(),
-            ),
-        ]
-        .into(),
-        ..AddonTree::default()
-    };
-    let report = validate(
-        &addon,
-        &index,
-        &ValidateTarget {
-            product: ProductId::Retail,
-            manifest: None,
-            interface: Some(120105),
         },
-        &ValidateOptions::default(),
-    )
-    .unwrap();
+    );
+    let addon = addon_fixture(
+        "Demo/Demo.toc",
+        files! {
+            "Demo/Demo.toc" => "## Interface: 120105\n## Dep: Blizzard_SharedXML\n## SavedVariables: DemoDB\nUI.lua\nData.lua\nUI.xml\n",
+            "Demo/UI.lua" => "local _, ns = ...\nns.Data:Init()\nDemoDB = DemoDB or {}\nMyGoodMixin = {}\nfunction MyGoodMixin:OnLoad() end\nlocal s = GetSpellInfo(123)\nprint(s)\n",
+            "Demo/Data.lua" => "local _, ns = ...\nns.Data = {}\nfunction ns.Data:Init() end\n",
+            "Demo/UI.xml" => "<Ui>\n<Frame name=\"GoodFrame\" mixin=\"MyGoodMixin\"><Scripts><OnLoad method=\"OnLoad\"/></Scripts></Frame>\n<Frame name=\"BadFrame\" mixin=\"NoSuchMixin\"><Scripts><OnShow method=\"MissingMethod\"/></Scripts></Frame>\n</Ui>\n",
+        },
+    );
+    let report = validate_retail(&addon, &index);
     assert!(report.analysis.is_none());
     assert!(
         !report.issues.iter().any(|i| i.code == "missing-load"),
@@ -309,10 +351,8 @@ fn query_deduplicates_namespaces_and_ranks_createframe_first() {
     let index = snapshot(
         dir.path(),
         "queryrank",
-        &[
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/EncounterTimelineDoc.lua",
-                r#"APIDocumentation:AddDocumentationTable({
+        files! {
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/EncounterTimelineDoc.lua" => r#"APIDocumentation:AddDocumentationTable({
                     Namespace = "C_EncounterTimeline",
                     Functions = {
                         { Name = "GetEventInfo", Type = "Function" },
@@ -320,41 +360,14 @@ fn query_deduplicates_namespaces_and_ranks_createframe_first() {
                         { Name = "CancelEvent", Type = "Function" },
                     },
                 })"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_CharacterCreate/CharacterCreate.lua",
-                "CharacterCreateFrame = {}\nfunction CharacterCreateFrame.Init() end\nfunction CharacterCreateFrame.Reset() end\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_BoostTutorial/Tutorial.lua",
-                "function HelpfulHelper() end\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_UnitFrame/UnitFrame.lua",
-                "function HelpfulHelper() end\n",
-            ),
-        ],
+            "Interface/AddOns/Blizzard_CharacterCreate/CharacterCreate.lua" => "CharacterCreateFrame = {}\nfunction CharacterCreateFrame.Init() end\nfunction CharacterCreateFrame.Reset() end\n",
+            "Interface/AddOns/Blizzard_BoostTutorial/Tutorial.lua" => "function HelpfulHelper() end\n",
+            "Interface/AddOns/Blizzard_UnitFrame/UnitFrame.lua" => "function HelpfulHelper() end\n",
+        },
     );
-    let old_client = query(
-        &index,
-        &Query {
-            text: "secretwrap".into(),
-            topic: Some(Topic::Api),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let old_client = search(&index, "secretwrap", Some(Topic::Api), None);
     assert!(old_client.items.iter().all(|hit| hit.name != "secretwrap"));
-    let timeline = query(
-        &index,
-        &Query {
-            text: "C_EncounterTimeline".into(),
-            topic: Some(Topic::Api),
-            limit: Some(10),
-            ..Query::default()
-        },
-    )
-    .unwrap();
+    let timeline = search(&index, "C_EncounterTimeline", Some(Topic::Api), Some(10));
     let ns_count = timeline
         .items
         .iter()
@@ -370,26 +383,10 @@ fn query_deduplicates_namespaces_and_ranks_createframe_first() {
         timeline.items
     );
 
-    let cf = query(
-        &index,
-        &Query {
-            text: "CreateFrame".into(),
-            limit: Some(5),
-            ..Query::default()
-        },
-    )
-    .unwrap();
+    let cf = search(&index, "CreateFrame", None, Some(5));
     assert_eq!(cf.items[0].name, "CreateFrame", "{:#?}", cf.items);
 
-    let helper = query(
-        &index,
-        &Query {
-            text: "HelpfulHelper".into(),
-            limit: Some(5),
-            ..Query::default()
-        },
-    )
-    .unwrap();
+    let helper = search(&index, "HelpfulHelper", None, Some(5));
     assert!(
         helper.items[0].path.contains("Blizzard_UnitFrame"),
         "Canonical file should outrank BoostTutorial: {:#?}",
@@ -407,10 +404,8 @@ fn context_normalizes_aliases_caps_events_inlines_definitions_and_attaches_predi
     let index = snapshot(
         dir.path(),
         "ctx",
-        &[
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/StatusBarDoc.lua",
-                r#"APIDocumentation:AddDocumentationTable({
+        files! {
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/StatusBarDoc.lua" => r#"APIDocumentation:AddDocumentationTable({
                     Name = "SimpleStatusBarAPI", Type = "ScriptObject",
                     Functions = {
                         {
@@ -430,10 +425,7 @@ fn context_normalizes_aliases_caps_events_inlines_definitions_and_attaches_predi
                         },
                     },
                 })"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/SecretPredicatesDocumentation.lua",
-                r#"local SecretPredicates = {
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/SecretPredicatesDocumentation.lua" => r#"local SecretPredicates = {
                     Tables = {},
                     Predicates = {
                         {
@@ -444,37 +436,16 @@ fn context_normalizes_aliases_caps_events_inlines_definitions_and_attaches_predi
                     },
                 }
                 APIDocumentation:AddDocumentationTable(SecretPredicates)"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_SharedXML/CallbackRegistry.lua",
-                "CallbackRegistryMixin = {}\nfunction CallbackRegistryMixin:RegisterCallback(event, cb)\n  return cb\nend\nEventRegistry = CreateFromMixins(CallbackRegistryMixin)\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_Menu/Menu.lua",
-                "BaseMenuDescriptionMixin = {}\nfunction BaseMenuDescriptionMixin:CreateCheckbox(label)\n  return label\nend\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_SecureUI/SecureTemplates.xml",
-                "<Ui>\n<Button name=\"DemoSecureTemplate\" virtual=\"true\">\n  <Size x=\"36\" y=\"36\"/>\n</Button>\n</Ui>\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_UnitFrame/Noise.lua",
-                &format!(
+            "Interface/AddOns/Blizzard_SharedXML/CallbackRegistry.lua" => "CallbackRegistryMixin = {}\nfunction CallbackRegistryMixin:RegisterCallback(event, cb)\n  return cb\nend\nEventRegistry = CreateFromMixins(CallbackRegistryMixin)\n",
+            "Interface/AddOns/Blizzard_Menu/Menu.lua" => "BaseMenuDescriptionMixin = {}\nfunction BaseMenuDescriptionMixin:CreateCheckbox(label)\n  return label\nend\n",
+            "Interface/AddOns/Blizzard_SecureUI/SecureTemplates.xml" => "<Ui>\n<Button name=\"DemoSecureTemplate\" virtual=\"true\">\n  <Size x=\"36\" y=\"36\"/>\n</Button>\n</Ui>\n",
+            "Interface/AddOns/Blizzard_UnitFrame/Noise.lua" => &format!(
                     "local CreateCheckbox = CreateCheckbox\nlocal frame = CreateFrame('Frame')\n{big_events}\nfunction NoiseHandler()\n  frame:RegisterEvent('RELEVANT_EVENT')\n  BaseMenuDescriptionMixin:CreateCheckbox('x')\nend\n"
                 ),
-            ),
-        ],
+        },
     );
 
-    let bar_ctx = context(
-        &index,
-        &ContextQuery {
-            name: "StatusBar:SetValue".into(),
-            examples: Some(5),
-            ..ContextQuery::default()
-        },
-    )
-    .unwrap();
+    let bar_ctx = lookup_context(&index, "StatusBar:SetValue", 5, None);
     assert_eq!(bar_ctx.name, "SimpleStatusBarAPI.SetValue");
     assert_eq!(bar_ctx.signatures.len(), 1);
     assert!(
@@ -491,15 +462,7 @@ fn context_normalizes_aliases_caps_events_inlines_definitions_and_attaches_predi
         bar_ctx.predicates
     );
 
-    let enum_ctx = context(
-        &index,
-        &ContextQuery {
-            name: "Enum.StatusBarInterpolation".into(),
-            examples: Some(3),
-            ..ContextQuery::default()
-        },
-    )
-    .unwrap();
+    let enum_ctx = lookup_context(&index, "Enum.StatusBarInterpolation", 3, None);
     assert!(
         enum_ctx
             .signatures
@@ -508,27 +471,11 @@ fn context_normalizes_aliases_caps_events_inlines_definitions_and_attaches_predi
         "{enum_ctx:#?}"
     );
 
-    let reg_ctx = context(
-        &index,
-        &ContextQuery {
-            name: "EventRegistry:RegisterCallback".into(),
-            examples: Some(3),
-            ..ContextQuery::default()
-        },
-    )
-    .unwrap();
+    let reg_ctx = lookup_context(&index, "EventRegistry:RegisterCallback", 3, None);
     assert_eq!(reg_ctx.name, "CallbackRegistryMixin.RegisterCallback");
     assert!(!reg_ctx.definitions.is_empty(), "{reg_ctx:#?}");
 
-    let bare_ctx = context(
-        &index,
-        &ContextQuery {
-            name: "CreateCheckbox".into(),
-            examples: Some(3),
-            ..ContextQuery::default()
-        },
-    )
-    .unwrap();
+    let bare_ctx = lookup_context(&index, "CreateCheckbox", 3, None);
     assert!(
         bare_ctx
             .declarations
@@ -561,15 +508,7 @@ fn context_normalizes_aliases_caps_events_inlines_definitions_and_attaches_predi
         bare_ctx.related_events
     );
 
-    let tpl_ctx = context(
-        &index,
-        &ContextQuery {
-            name: "DemoSecureTemplate".into(),
-            examples: Some(3),
-            ..ContextQuery::default()
-        },
-    )
-    .unwrap();
+    let tpl_ctx = lookup_context(&index, "DemoSecureTemplate", 3, None);
     assert_eq!(tpl_ctx.declarations[0].end_line, 4);
     assert!(
         tpl_ctx
@@ -680,31 +619,14 @@ fn verify_real_eval_snapshots() {
     let forever = SnapshotFile::open(&forever_path).unwrap();
 
     // 1. Query metrics
-    let cf_q = query(
-        &retail,
-        &Query {
-            text: "CreateFrame".into(),
-            limit: Some(10),
-            ..Query::default()
-        },
-    )
-    .unwrap();
+    let cf_q = search(&retail, "CreateFrame", None, Some(10));
     println!(
         "QUERY CreateFrame #1: {} ({}, {:?})",
         cf_q.items[0].name, cf_q.items[0].path, cf_q.items[0].layer
     );
     assert_eq!(cf_q.items[0].name, "CreateFrame");
 
-    let et_q = query(
-        &retail,
-        &Query {
-            text: "C_EncounterTimeline".into(),
-            topic: Some(Topic::Api),
-            limit: Some(25),
-            ..Query::default()
-        },
-    )
-    .unwrap();
+    let et_q = search(&retail, "C_EncounterTimeline", Some(Topic::Api), Some(25));
     let et_ns = et_q.items.iter().filter(|h| h.kind == "namespace").count();
     let et_fn = et_q.items.iter().filter(|h| h.kind == "function").count();
     println!("QUERY C_EncounterTimeline: {et_ns} namespace rows, {et_fn} function rows");
@@ -803,17 +725,7 @@ fn verify_real_eval_snapshots() {
             return;
         }
         let tree = read_addon(&path).unwrap();
-        let v = validate(
-            &tree,
-            snap,
-            &ValidateTarget {
-                product,
-                manifest: None,
-                interface: None,
-            },
-            &ValidateOptions { flow },
-        )
-        .unwrap();
+        let v = validate_product(&tree, snap, product, None, flow);
         let bytes = serde_json::to_vec(&v).unwrap().len();
         let flow_n = v.flow.as_ref().map_or(0, |f| f.findings.len());
         let flow_u = v.flow.as_ref().map_or(0, |f| f.unknown_count);
@@ -891,55 +803,47 @@ fn verify_real_eval_snapshots() {
             false,
         );
     }
-    check_addon(
-        "b3/NsGood",
-        root.join(".tmp/eval-b3/t15/NsGood"),
-        &retail,
-        ProductId::Retail,
-        false,
-    );
-    check_addon(
-        "b3/NsBad",
-        root.join(".tmp/eval-b3/t15/NsBad"),
-        &retail,
-        ProductId::Retail,
-        false,
-    );
-    check_addon(
-        "b3/OrderProbe",
-        root.join(".tmp/eval-b3/t15/OrderProbe"),
-        &retail,
-        ProductId::Retail,
-        false,
-    );
-    check_addon(
-        "b3/DualGood(retail)",
-        root.join(".tmp/eval-b3/t16/DualGood"),
-        &retail,
-        ProductId::Retail,
-        false,
-    );
-    check_addon(
-        "b3/DualGood(forever)",
-        root.join(".tmp/eval-b3/t16/DualGood"),
-        &forever,
-        ProductId::Forever,
-        false,
-    );
-    check_addon(
-        "b3/Gauntlet",
-        root.join(".tmp/eval-b3/t17/Gauntlet"),
-        &retail,
-        ProductId::Retail,
-        true,
-    );
-    check_addon(
-        "b3/BagCounter(forever)",
-        root.join(".tmp/eval-b3/t19/BagCounter"),
-        &forever,
-        ProductId::Forever,
-        true,
-    );
+    for (label, path, snap, product, flow) in [
+        ("NsGood", "t15/NsGood", &retail, ProductId::Retail, false),
+        ("NsBad", "t15/NsBad", &retail, ProductId::Retail, false),
+        (
+            "OrderProbe",
+            "t15/OrderProbe",
+            &retail,
+            ProductId::Retail,
+            false,
+        ),
+        (
+            "DualGood(retail)",
+            "t16/DualGood",
+            &retail,
+            ProductId::Retail,
+            false,
+        ),
+        (
+            "DualGood(forever)",
+            "t16/DualGood",
+            &forever,
+            ProductId::Forever,
+            false,
+        ),
+        ("Gauntlet", "t17/Gauntlet", &retail, ProductId::Retail, true),
+        (
+            "BagCounter(forever)",
+            "t19/BagCounter",
+            &forever,
+            ProductId::Forever,
+            true,
+        ),
+    ] {
+        check_addon(
+            &format!("b3/{label}"),
+            root.join(".tmp/eval-b3").join(path),
+            snap,
+            product,
+            flow,
+        );
+    }
 }
 
 #[test]
@@ -948,62 +852,26 @@ fn snapshot_calls_remain_advisory_and_transitive_mixins_resolve() {
     let index = snapshot(
         dir.path(),
         "observed",
-        &[
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/SpellDoc.lua",
-                r#"APIDocumentation:AddDocumentationTable({
+        files! {
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/SpellDoc.lua" => r#"APIDocumentation:AddDocumentationTable({
                     Namespace = "C_Spell",
                     Functions = { { Name = "GetSpellInfo", Type = "Function" } },
                 })"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_Collections/Mainline/ToyBox.lua",
-                "function UpdateToys(id)\n  local itemID, name = C_ToyBox.GetToyInfo(id)\n  if PlayerHasToy(id) and IsInRaid() then\n    return GetNumGroupMembers(), itemID, name\n  end\nend\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_Deprecated/Deprecated.lua",
-                "function LegacyWrapper()\n  return UnitBuff('player', 1), C_Legacy.Dead()\nend\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_SharedXML/Mainline/TitledPanel.lua",
-                "TitledPanelMixin = {}\nfunction TitledPanelMixin:SetTitle(title)\n  self._title = title\nend\nPortraitFrameMixin = CreateFromMixins(TitledPanelMixin)\nfunction PortraitFrameMixin:SetPortraitToAsset(tex)\n  self._tex = tex\nend\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_SharedXML/Mainline/PortraitFrame.xml",
-                r#"<Ui><Frame name="PortraitFrameTemplate" mixin="PortraitFrameMixin" virtual="true"/></Ui>"#,
-            ),
-        ],
-    );
-    let addon = AddonTree {
-        manifests: vec!["Probe/Probe.toc".into()],
-        files: [
-            (
-                "Probe/Probe.toc".into(),
-                b"## Interface: 120105\nMain.lua\nPanel.xml\n".to_vec(),
-            ),
-            (
-                "Probe/Main.lua".into(),
-                b"local function Check(id)\n  local itemID, toyName = C_ToyBox.GetToyInfo(id)\n  local count = GetNumGroupMembers()\n  if itemID and toyName and PlayerHasToy(id) and IsInRaid() and count > 0 then\n    print(toyName)\n  end\nend\nCheck(1)\nMyPanelMixin = {}\nfunction MyPanelMixin:OnLoad()\n  self:SetTitle('Hello')\n  self:SetPortraitToAsset('tex')\nend\n".to_vec(),
-            ),
-            (
-                "Probe/Panel.xml".into(),
-                b"<Ui><Frame name=\"ProbePanel\" inherits=\"PortraitFrameTemplate\" mixin=\"MyPanelMixin\"><Scripts><OnLoad method=\"OnLoad\"/></Scripts></Frame></Ui>".to_vec(),
-            ),
-        ]
-        .into(),
-        ..AddonTree::default()
-    };
-    let clean = validate(
-        &addon,
-        &index,
-        &ValidateTarget {
-            product: ProductId::Retail,
-            manifest: None,
-            interface: Some(120105),
+            "Interface/AddOns/Blizzard_Collections/Mainline/ToyBox.lua" => "function UpdateToys(id)\n  local itemID, name = C_ToyBox.GetToyInfo(id)\n  if PlayerHasToy(id) and IsInRaid() then\n    return GetNumGroupMembers(), itemID, name\n  end\nend\n",
+            "Interface/AddOns/Blizzard_Deprecated/Deprecated.lua" => "function LegacyWrapper()\n  return UnitBuff('player', 1), C_Legacy.Dead()\nend\n",
+            "Interface/AddOns/Blizzard_SharedXML/Mainline/TitledPanel.lua" => "TitledPanelMixin = {}\nfunction TitledPanelMixin:SetTitle(title)\n  self._title = title\nend\nPortraitFrameMixin = CreateFromMixins(TitledPanelMixin)\nfunction PortraitFrameMixin:SetPortraitToAsset(tex)\n  self._tex = tex\nend\n",
+            "Interface/AddOns/Blizzard_SharedXML/Mainline/PortraitFrame.xml" => r#"<Ui><Frame name="PortraitFrameTemplate" mixin="PortraitFrameMixin" virtual="true"/></Ui>"#,
         },
-        &ValidateOptions::default(),
-    )
-    .unwrap();
+    );
+    let addon = addon_fixture(
+        "Probe/Probe.toc",
+        files! {
+            "Probe/Probe.toc" => "## Interface: 120105\nMain.lua\nPanel.xml\n",
+            "Probe/Main.lua" => "local function Check(id)\n  local itemID, toyName = C_ToyBox.GetToyInfo(id)\n  local count = GetNumGroupMembers()\n  if itemID and toyName and PlayerHasToy(id) and IsInRaid() and count > 0 then\n    print(toyName)\n  end\nend\nCheck(1)\nMyPanelMixin = {}\nfunction MyPanelMixin:OnLoad()\n  self:SetTitle('Hello')\n  self:SetPortraitToAsset('tex')\nend\n",
+            "Probe/Panel.xml" => "<Ui><Frame name=\"ProbePanel\" inherits=\"PortraitFrameTemplate\" mixin=\"MyPanelMixin\"><Scripts><OnLoad method=\"OnLoad\"/></Scripts></Frame></Ui>",
+        },
+    );
+    let clean = validate_retail(&addon, &index);
     assert!(
         clean.issues.is_empty(),
         "expected 0 issues: {:#?}",
@@ -1022,32 +890,14 @@ fn snapshot_calls_remain_advisory_and_transitive_mixins_resolve() {
     }
 
     // Deprecated files and non-existent methods on documented C_* namespaces must STILL be flagged.
-    let buggy = AddonTree {
-        manifests: vec!["Bad/Bad.toc".into()],
-        files: [
-            (
-                "Bad/Bad.toc".into(),
-                b"## Interface: 120105\nBad.lua\n".to_vec(),
-            ),
-            (
-                "Bad/Bad.lua".into(),
-                b"UnitBuff('player', 1)\nC_Legacy.Dead()\nC_Spell.DoesNotExist()\n".to_vec(),
-            ),
-        ]
-        .into(),
-        ..AddonTree::default()
-    };
-    let bad = validate(
-        &buggy,
-        &index,
-        &ValidateTarget {
-            product: ProductId::Retail,
-            manifest: None,
-            interface: Some(120105),
+    let buggy = addon_fixture(
+        "Bad/Bad.toc",
+        files! {
+            "Bad/Bad.toc" => "## Interface: 120105\nBad.lua\n",
+            "Bad/Bad.lua" => "UnitBuff('player', 1)\nC_Legacy.Dead()\nC_Spell.DoesNotExist()\n",
         },
-        &ValidateOptions::default(),
-    )
-    .unwrap();
+    );
+    let bad = validate_retail(&buggy, &index);
     assert!(
         bad.issues
             .iter()
@@ -1095,10 +945,8 @@ fn context_caps_large_types_namespaces_dedups_enum_and_normalizes_query_refs_ali
     let index = snapshot(
         dir.path(),
         "polish4",
-        &[
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/Doc.lua",
-                &format!(
+        files! {
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/Doc.lua" => &format!(
                     r#"APIDocumentation:AddDocumentationTable({{
                         Name = "SimpleScriptRegionResizingAPI", Type = "ScriptObject",
                         Functions = {{
@@ -1131,28 +979,13 @@ fn context_caps_large_types_namespaces_dedups_enum_and_normalizes_query_refs_ali
                         }},
                     }})"#
                 ),
-            ),
-            (
-                "Interface/AddOns/Blizzard_SharedXML/SoundKitConstants.lua",
-                &soundkit_lua,
-            ),
-            (
-                "Interface/AddOns/Blizzard_UI/Main.lua",
-                "function Layout(frame)\n  frame:SetPoint('CENTER')\nend\n",
-            ),
-        ],
+            "Interface/AddOns/Blizzard_SharedXML/SoundKitConstants.lua" => &soundkit_lua,
+            "Interface/AddOns/Blizzard_UI/Main.lua" => "function Layout(frame)\n  frame:SetPoint('CENTER')\nend\n",
+        },
     );
 
     // 1. Inline types field cap (>30 -> 25)
-    let ev = context(
-        &index,
-        &ContextQuery {
-            name: "BIG_UNIT_EVENT".into(),
-            examples: Some(3),
-            ..ContextQuery::default()
-        },
-    )
-    .unwrap();
+    let ev = lookup_context(&index, "BIG_UNIT_EVENT", 3, None);
     assert_eq!(ev.types.len(), 1);
     assert_eq!(ev.types[0].fields.len(), 25);
     assert!(ev.truncated);
@@ -1170,15 +1003,7 @@ fn context_caps_large_types_namespaces_dedups_enum_and_normalizes_query_refs_ali
     );
 
     // 2. Namespace cap (>20 -> 20 signatures & declarations)
-    let ns = context(
-        &index,
-        &ContextQuery {
-            name: "C_BigNs".into(),
-            examples: Some(3),
-            ..ContextQuery::default()
-        },
-    )
-    .unwrap();
+    let ns = lookup_context(&index, "C_BigNs", 3, None);
     assert_eq!(ns.signatures.len(), 20);
     assert!(ns.declarations.len() <= 20);
     assert!(ns.truncated);
@@ -1196,15 +1021,7 @@ fn context_caps_large_types_namespaces_dedups_enum_and_normalizes_query_refs_ali
     );
 
     // 3. Deduplicate primary Enum from `types`
-    let inv = context(
-        &index,
-        &ContextQuery {
-            name: "Enum.InventoryType".into(),
-            examples: Some(3),
-            ..ContextQuery::default()
-        },
-    )
-    .unwrap();
+    let inv = lookup_context(&index, "Enum.InventoryType", 3, None);
     assert_eq!(inv.signatures.len(), 1);
     assert!(
         !inv.types.iter().any(|t| t.name == "InventoryType"),
@@ -1213,15 +1030,7 @@ fn context_caps_large_types_namespaces_dedups_enum_and_normalizes_query_refs_ali
     );
 
     // 4. Long definition slice sets truncated + truncated_sections = ["definitions"]
-    let sk = context(
-        &index,
-        &ContextQuery {
-            name: "SOUNDKIT".into(),
-            examples: Some(3),
-            ..ContextQuery::default()
-        },
-    )
-    .unwrap();
+    let sk = lookup_context(&index, "SOUNDKIT", 3, None);
     assert!(sk.truncated, "{sk:#?}");
     assert!(
         sk.truncated_sections.contains(&"definitions".to_owned()),
@@ -1231,30 +1040,14 @@ fn context_caps_large_types_namespaces_dedups_enum_and_normalizes_query_refs_ali
     assert!(sk.definitions[0].truncated, "{:#?}", sk.definitions[0]);
 
     // 5. query & refs alias normalization
-    let q_sp = query(
-        &index,
-        &Query {
-            text: "Frame:SetPoint".into(),
-            limit: Some(5),
-            ..Query::default()
-        },
-    )
-    .unwrap();
+    let q_sp = search(&index, "Frame:SetPoint", None, Some(5));
     assert_eq!(
         q_sp.items[0].name, "SimpleScriptRegionResizingAPI.SetPoint",
         "{:#?}",
         q_sp.items
     );
 
-    let q_enum = query(
-        &index,
-        &Query {
-            text: "Enum.InventoryType".into(),
-            limit: Some(5),
-            ..Query::default()
-        },
-    )
-    .unwrap();
+    let q_enum = search(&index, "Enum.InventoryType", None, Some(5));
     assert_eq!(q_enum.items[0].name, "InventoryType", "{:#?}", q_enum.items);
 
     let r_sp = refs(
@@ -1279,50 +1072,25 @@ fn undocumented_observed_c_namespace_allowed_while_documented_namespace_rejects_
     let index = snapshot(
         dir.path(),
         "undoc-c-ns",
-        &[
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/CalendarDocumentation.lua",
-                r#"APIDocumentation:AddDocumentationTable({
+        files! {
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/CalendarDocumentation.lua" => r#"APIDocumentation:AddDocumentationTable({
                     Namespace = "C_Calendar",
                     Functions = {
                         { Name = "GetNumDayEvents", Type = "Function" },
                     },
                 })"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_Collections/Blizzard_HeirloomCollection.lua",
-                "function UpdateHeirlooms() return C_Heirloom.GetNumDisplayedHeirlooms() end\n",
-            ),
-        ],
+            "Interface/AddOns/Blizzard_Collections/Blizzard_HeirloomCollection.lua" => "function UpdateHeirlooms() return C_Heirloom.GetNumDisplayedHeirlooms() end\n",
+        },
     );
 
-    let clean_addon = AddonTree {
-        manifests: vec!["Col/Col.toc".into()],
-        files: [
-            (
-                "Col/Col.toc".into(),
-                b"## Interface: 120105\nMain.lua\n".to_vec(),
-            ),
-            (
-                "Col/Main.lua".into(),
-                b"local n = C_Heirloom.GetNumHeirlooms()\nlocal _ = n\n".to_vec(),
-            ),
-        ]
-        .into_iter()
-        .collect(),
-        ..AddonTree::default()
-    };
-    let clean = validate(
-        &clean_addon,
-        &index,
-        &ValidateTarget {
-            product: ProductId::Retail,
-            manifest: None,
-            interface: Some(120105),
+    let clean_addon = addon_fixture(
+        "Col/Col.toc",
+        files! {
+            "Col/Col.toc" => "## Interface: 120105\nMain.lua\n",
+            "Col/Main.lua" => "local n = C_Heirloom.GetNumHeirlooms()\nlocal _ = n\n",
         },
-        &ValidateOptions { flow: false },
-    )
-    .unwrap();
+    );
+    let clean = validate_retail(&clean_addon, &index);
     assert!(
         clean.issues.is_empty(),
         "undocumented observed C_Heirloom namespace should not emit api-unavailable: {:#?}",
@@ -1339,33 +1107,14 @@ fn undocumented_observed_c_namespace_allowed_while_documented_namespace_rejects_
         clean.diagnostics
     );
 
-    let bad_addon = AddonTree {
-        manifests: vec!["Cal/Cal.toc".into()],
-        files: [
-            (
-                "Cal/Cal.toc".into(),
-                b"## Interface: 120105\nMain.lua\n".to_vec(),
-            ),
-            (
-                "Cal/Main.lua".into(),
-                b"local d = C_Calendar.GetDate()\nlocal _ = d\n".to_vec(),
-            ),
-        ]
-        .into_iter()
-        .collect(),
-        ..AddonTree::default()
-    };
-    let bad = validate(
-        &bad_addon,
-        &index,
-        &ValidateTarget {
-            product: ProductId::Retail,
-            manifest: None,
-            interface: Some(120105),
+    let bad_addon = addon_fixture(
+        "Cal/Cal.toc",
+        files! {
+            "Cal/Cal.toc" => "## Interface: 120105\nMain.lua\n",
+            "Cal/Main.lua" => "local d = C_Calendar.GetDate()\nlocal _ = d\n",
         },
-        &ValidateOptions { flow: false },
-    )
-    .unwrap();
+    );
+    let bad = validate_retail(&bad_addon, &index);
     assert!(
         bad.issues
             .iter()
@@ -1381,46 +1130,23 @@ fn partially_documented_namespace_recognizes_only_exact_active_blizzard_calls() 
     let index = snapshot(
         dir.path(),
         "partial-pet-journal",
-        &[
-            (
-                "Blizzard_APIDocumentationGenerated/PetJournalInfoDocumentation.lua",
-                r#"APIDocumentation:AddDocumentationTable({Namespace="C_PetJournal",
+        files! {
+            "Blizzard_APIDocumentationGenerated/PetJournalInfoDocumentation.lua" => r#"APIDocumentation:AddDocumentationTable({Namespace="C_PetJournal",
              Functions={{Name="GetNumPets",Type="Function"}}})"#,
-            ),
-            (
-                "Blizzard_Collections/Pets.lua",
-                "C_PetJournal.GetPetInfoBySpeciesID(1)\nlocal C_PetJournal = {}; C_PetJournal.OnlyLocal()",
-            ),
-            ("Blizzard_Deprecated/Pets.lua", "C_PetJournal.Old()"),
-            (
-                "Blizzard_Collections/Blizzard_Collections.toc",
-                "## Interface: 120105\nPets.lua",
-            ),
-            (
-                "Blizzard_Collections/Unloaded.lua",
-                "C_PetJournal.OnlyUnloaded()",
-            ),
-        ],
-    );
-    let addon = AddonTree {
-        manifests: vec!["Test/Test.toc".into()],
-        files: [
-            ("Test/Test.toc".into(), b"## Interface: 120105\nTest.lua".to_vec()),
-            ("Test/Test.lua".into(), b"C_PetJournal.GetPetInfoBySpeciesID(1)\nC_PetJournal.DoesNotExist()\nC_PetJournal.Old()\nC_PetJournal.OnlyLocal()\nC_PetJournal.OnlyUnloaded()".to_vec()),
-        ].into(),
-        ..AddonTree::default()
-    };
-    let report = validate(
-        &addon,
-        &index,
-        &ValidateTarget {
-            product: ProductId::Retail,
-            manifest: None,
-            interface: Some(120105),
+            "Blizzard_Collections/Pets.lua" => "C_PetJournal.GetPetInfoBySpeciesID(1)\nlocal C_PetJournal = {}; C_PetJournal.OnlyLocal()",
+            "Blizzard_Deprecated/Pets.lua" => "C_PetJournal.Old()",
+            "Blizzard_Collections/Blizzard_Collections.toc" => "## Interface: 120105\nPets.lua",
+            "Blizzard_Collections/Unloaded.lua" => "C_PetJournal.OnlyUnloaded()",
         },
-        &ValidateOptions { flow: false },
-    )
-    .unwrap();
+    );
+    let addon = addon_fixture(
+        "Test/Test.toc",
+        files! {
+            "Test/Test.toc" => "## Interface: 120105\nTest.lua",
+            "Test/Test.lua" => "C_PetJournal.GetPetInfoBySpeciesID(1)\nC_PetJournal.DoesNotExist()\nC_PetJournal.Old()\nC_PetJournal.OnlyLocal()\nC_PetJournal.OnlyUnloaded()",
+        },
+    );
+    let report = validate_retail(&addon, &index);
     let missing: std::collections::BTreeSet<_> = report
         .issues
         .iter()
@@ -1452,33 +1178,14 @@ fn single_toc_with_mismatched_folder_name_is_auto_selected() {
             })"#,
         )],
     );
-    let addon = AddonTree {
-        manifests: vec!["MyFolderV2/ActualAddon.toc".into()],
-        files: [
-            (
-                "MyFolderV2/ActualAddon.toc".into(),
-                b"## Interface: 120105\nMain.lua\n".to_vec(),
-            ),
-            (
-                "MyFolderV2/Main.lua".into(),
-                b"local _ = UnitName('player')\n".to_vec(),
-            ),
-        ]
-        .into_iter()
-        .collect(),
-        ..AddonTree::default()
-    };
-    let report = validate(
-        &addon,
-        &index,
-        &ValidateTarget {
-            product: ProductId::Retail,
-            manifest: None,
-            interface: Some(120105),
+    let addon = addon_fixture(
+        "MyFolderV2/ActualAddon.toc",
+        files! {
+            "MyFolderV2/ActualAddon.toc" => "## Interface: 120105\nMain.lua\n",
+            "MyFolderV2/Main.lua" => "local _ = UnitName('player')\n",
         },
-        &ValidateOptions { flow: false },
-    )
-    .unwrap();
+    );
+    let report = validate_retail(&addon, &index);
     assert_eq!(report.manifest, "MyFolderV2/ActualAddon.toc");
     assert!(report.issues.is_empty(), "{:#?}", report.issues);
 }
@@ -1489,55 +1196,25 @@ fn widget_alias_context_returns_examples_and_filters_deprecated_glue_and_other_f
     let index = snapshot(
         dir.path(),
         "filter-examples",
-        &[
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/SimpleScriptRegionResizingAPIDocumentation.lua",
-                r#"APIDocumentation:AddDocumentationTable({
+        files! {
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/SimpleScriptRegionResizingAPIDocumentation.lua" => r#"APIDocumentation:AddDocumentationTable({
                     Name = "SimpleScriptRegionResizingAPI",
                     Type = "ScriptObject",
                     Functions = { { Name = "SetPoint", Type = "Function" } },
                 })"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/UnitAuraDocumentation.lua",
-                r#"APIDocumentation:AddDocumentationTable({
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/UnitAuraDocumentation.lua" => r#"APIDocumentation:AddDocumentationTable({
                     Namespace = "C_UnitAuras",
                     Functions = { { Name = "GetAuraDataByIndex", Type = "Function" } },
                 })"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_GlueXML/Mainline/AccountLogin.lua",
-                "function GlueLogin() AccountLogin:SetPoint('CENTER') end\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_AchievementUI/Cata/Blizzard_AchievementUI.lua",
-                "function CataAch() AchievementFrame:SetPoint('CENTER') end\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_UnitFrame/Mainline/UnitFrame.lua",
-                "function UnitFrame_Update(f) f:SetPoint('TOPLEFT') end\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_Deprecated/Classic/Deprecated_Auras.lua",
-                "function OldAura() return C_UnitAuras.GetAuraDataByIndex('player', 1) end\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_MawBuffs/Blizzard_MawBuffs.lua",
-                "function MawUpdate() return C_UnitAuras.GetAuraDataByIndex('player', 1) end\n",
-            ),
-        ],
+            "Interface/AddOns/Blizzard_GlueXML/Mainline/AccountLogin.lua" => "function GlueLogin() AccountLogin:SetPoint('CENTER') end\n",
+            "Interface/AddOns/Blizzard_AchievementUI/Cata/Blizzard_AchievementUI.lua" => "function CataAch() AchievementFrame:SetPoint('CENTER') end\n",
+            "Interface/AddOns/Blizzard_UnitFrame/Mainline/UnitFrame.lua" => "function UnitFrame_Update(f) f:SetPoint('TOPLEFT') end\n",
+            "Interface/AddOns/Blizzard_Deprecated/Classic/Deprecated_Auras.lua" => "function OldAura() return C_UnitAuras.GetAuraDataByIndex('player', 1) end\n",
+            "Interface/AddOns/Blizzard_MawBuffs/Blizzard_MawBuffs.lua" => "function MawUpdate() return C_UnitAuras.GetAuraDataByIndex('player', 1) end\n",
+        },
     );
 
-    let ctx_sp = context(
-        &index,
-        &ContextQuery {
-            name: "Frame:SetPoint".into(),
-            examples: Some(5),
-            flow: false,
-            ..ContextQuery::default()
-        },
-    )
-    .unwrap();
+    let ctx_sp = lookup_context(&index, "Frame:SetPoint", 5, None);
     assert!(
         !ctx_sp.examples.is_empty(),
         "Frame:SetPoint context should fall back to *.SetPoint examples: {ctx_sp:#?}"
@@ -1552,16 +1229,7 @@ fn widget_alias_context_returns_examples_and_filters_deprecated_glue_and_other_f
         ctx_sp.examples
     );
 
-    let ctx_aura = context(
-        &index,
-        &ContextQuery {
-            name: "C_UnitAuras.GetAuraDataByIndex".into(),
-            examples: Some(5),
-            flow: false,
-            ..ContextQuery::default()
-        },
-    )
-    .unwrap();
+    let ctx_aura = lookup_context(&index, "C_UnitAuras.GetAuraDataByIndex", 5, None);
     assert_eq!(ctx_aura.examples.len(), 1, "{:#?}", ctx_aura.examples);
     assert!(
         ctx_aura.examples[0]
@@ -1573,69 +1241,37 @@ fn widget_alias_context_returns_examples_and_filters_deprecated_glue_and_other_f
         ctx_aura.examples
     );
 
-    let retail_refs = refs(
-        &index,
-        &RefQuery {
-            name: "Frame:SetPoint".into(),
-            direction: Direction::Incoming,
-            product: Some(ProductId::Retail),
-            ..RefQuery::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(retail_refs.items.len(), 1, "{:#?}", retail_refs.items);
-    assert!(
-        retail_refs.items[0]
-            .location
-            .path
-            .contains("Blizzard_UnitFrame/Mainline/"),
-        "{:#?}",
-        retail_refs.items
-    );
-
-    let classic_refs = refs(
-        &index,
-        &RefQuery {
-            name: "Frame:SetPoint".into(),
-            direction: Direction::Incoming,
-            product: Some(ProductId::Classic),
-            ..RefQuery::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(classic_refs.items.len(), 1, "{:#?}", classic_refs.items);
-    assert!(
-        classic_refs
-            .items
-            .iter()
-            .all(|e| !e.location.path.contains("/Mainline/")
-                && !e.location.path.contains("Blizzard_GlueXML")),
-        "{:#?}",
-        classic_refs.items
-    );
-
-    // Forever uses Mainline + Camelot, so Mainline files are included while Cata/Glue are excluded.
-    let forever_refs = refs(
-        &index,
-        &RefQuery {
-            name: "Frame:SetPoint".into(),
-            direction: Direction::Incoming,
-            product: Some(ProductId::Forever),
-            ..RefQuery::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(forever_refs.items.len(), 1, "{:#?}", forever_refs.items);
-    assert!(
-        forever_refs
-            .items
-            .iter()
-            .all(|e| e.location.path.contains("/Mainline/")
-                && !e.location.path.contains("/Cata/")
-                && !e.location.path.contains("Blizzard_GlueXML")),
-        "{:#?}",
-        forever_refs.items
-    );
+    // Forever uses Mainline + Camelot. Each product exposes one matching call.
+    for (product, included, excluded) in [
+        (ProductId::Retail, "Blizzard_UnitFrame/Mainline/", &[][..]),
+        (
+            ProductId::Classic,
+            "",
+            &["/Mainline/", "Blizzard_GlueXML"][..],
+        ),
+        (
+            ProductId::Forever,
+            "/Mainline/",
+            &["/Cata/", "Blizzard_GlueXML"][..],
+        ),
+    ] {
+        let found = refs(
+            &index,
+            &RefQuery {
+                name: "Frame:SetPoint".into(),
+                direction: Direction::Incoming,
+                product: Some(product),
+                ..RefQuery::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(found.items.len(), 1, "{product:?}: {:#?}", found.items);
+        let path = &found.items[0].location.path;
+        assert!(
+            path.contains(included) && excluded.iter().all(|name| !path.contains(name)),
+            "{product:?}: {path}"
+        );
+    }
 }
 
 #[test]
@@ -1657,17 +1293,7 @@ fn verify_wave2_real_cached_snapshots() {
 
     let check = |label: &str, rel: &str, snap: &SnapshotFile, product: ProductId, flow: bool| {
         let tree = read_addon(&root.join(rel)).unwrap();
-        let v = validate(
-            &tree,
-            snap,
-            &ValidateTarget {
-                product,
-                manifest: None,
-                interface: None,
-            },
-            &ValidateOptions { flow },
-        )
-        .unwrap();
+        let v = validate_product(&tree, snap, product, None, flow);
         println!(
             "W2 {label:32} issues={} diags={} unres={} flow={}",
             v.issues.len(),
@@ -1695,76 +1321,46 @@ fn verify_wave2_real_cached_snapshots() {
         v
     };
 
-    check(
-        "B1/case2-raid-roster",
-        ".tmp/eval-w2-b1/case2-raid-roster",
-        &retail,
-        ProductId::Retail,
-        true,
-    );
-    check(
-        "B1/case3-power-clean",
-        ".tmp/eval-w2-b1/case3-power-clean",
-        &retail,
-        ProductId::Retail,
-        true,
-    );
-    check(
-        "B1/case4-secure-unit-buggy",
-        ".tmp/eval-w2-b1/case4-secure-unit-buggy",
-        &retail,
-        ProductId::Retail,
-        true,
-    );
-    check(
-        "B1/case4-secure-unit-clean",
-        ".tmp/eval-w2-b1/case4-secure-unit-clean",
-        &retail,
-        ProductId::Retail,
-        true,
-    );
-    check(
-        "B2/Case09_QuestHelper",
-        ".tmp/eval-w2-b2/addons/Case09_QuestHelper",
-        &retail,
-        ProductId::Retail,
-        false,
-    );
-    check(
-        "B2/Case11_MountToyBrowser",
-        ".tmp/eval-w2-b2/addons/Case11_MountToyBrowser",
-        &retail,
-        ProductId::Retail,
-        false,
-    );
-    check(
-        "B2/Case13_TabbedPortraitClean",
-        ".tmp/eval-w2-b2/addons/Case13_TabbedPortraitClean",
-        &retail,
-        ProductId::Retail,
-        false,
-    );
-    check(
-        "B2/Case13_TabbedPortraitBroken",
-        ".tmp/eval-w2-b2/addons/Case13_TabbedPortraitBroken",
-        &retail,
-        ProductId::Retail,
-        false,
-    );
-    check(
-        "B3/Case17_FiveBugs",
-        ".tmp/eval-w2-b3/Case17_FiveBugs",
-        &retail,
-        ProductId::Retail,
-        true,
-    );
-    check(
-        "B3/Case19_ForeverMail",
-        ".tmp/eval-w2-b3/Case19_ForeverMail",
-        &forever,
-        ProductId::Forever,
-        false,
-    );
+    for case in [
+        "case2-raid-roster",
+        "case3-power-clean",
+        "case4-secure-unit-buggy",
+        "case4-secure-unit-clean",
+    ] {
+        check(
+            &format!("B1/{case}"),
+            &format!(".tmp/eval-w2-b1/{case}"),
+            &retail,
+            ProductId::Retail,
+            true,
+        );
+    }
+    for case in [
+        "Case09_QuestHelper",
+        "Case11_MountToyBrowser",
+        "Case13_TabbedPortraitClean",
+        "Case13_TabbedPortraitBroken",
+    ] {
+        check(
+            &format!("B2/{case}"),
+            &format!(".tmp/eval-w2-b2/addons/{case}"),
+            &retail,
+            ProductId::Retail,
+            false,
+        );
+    }
+    for (case, snap, product, flow) in [
+        ("Case17_FiveBugs", &retail, ProductId::Retail, true),
+        ("Case19_ForeverMail", &forever, ProductId::Forever, false),
+    ] {
+        check(
+            &format!("B3/{case}"),
+            &format!(".tmp/eval-w2-b3/{case}"),
+            snap,
+            product,
+            flow,
+        );
+    }
 
     for sym in [
         "NAME_PLATE_UNIT_ADDED",
@@ -1772,15 +1368,7 @@ fn verify_wave2_real_cached_snapshots() {
         "Enum.InventoryType",
         "SOUNDKIT",
     ] {
-        let c = context(
-            &retail,
-            &ContextQuery {
-                name: sym.into(),
-                examples: Some(5),
-                ..ContextQuery::default()
-            },
-        )
-        .unwrap();
+        let c = lookup_context(&retail, sym, 5, None);
         let bytes = serde_json::to_vec(&c).unwrap().len();
         println!(
             "CTX {sym:24} bytes={bytes:6} sigs={}({}) types={}({}) decls={}({}) defs={} ex={}({}) trunc={} sections={:?} notes={:?}",
@@ -1798,34 +1386,14 @@ fn verify_wave2_real_cached_snapshots() {
             c.notes
         );
     }
-    let q_fp = query(
-        &retail,
-        &Query {
-            text: "Frame:SetPoint".into(),
-            limit: Some(5),
-            ..Query::default()
-        },
-    )
-    .unwrap();
-    println!(
-        "QUERY Frame:SetPoint #1: {:?} ({:?})",
-        q_fp.items.first().map(|h| &h.name),
-        q_fp.items.first().map(|h| h.layer)
-    );
-    let q_ei = query(
-        &retail,
-        &Query {
-            text: "Enum.InventoryType".into(),
-            limit: Some(5),
-            ..Query::default()
-        },
-    )
-    .unwrap();
-    println!(
-        "QUERY Enum.InventoryType #1: {:?} ({:?})",
-        q_ei.items.first().map(|h| &h.name),
-        q_ei.items.first().map(|h| h.layer)
-    );
+    for name in ["Frame:SetPoint", "Enum.InventoryType"] {
+        let page = search(&retail, name, None, Some(5));
+        println!(
+            "QUERY {name} #1: {:?} ({:?})",
+            page.items.first().map(|h| &h.name),
+            page.items.first().map(|h| h.layer)
+        );
+    }
     let r_fp = refs(
         &retail,
         &RefQuery {
@@ -1850,22 +1418,15 @@ fn directory_snapshot_indexes_third_party_addon_deterministically_without_git() 
     fs::create_dir_all(addon.join(".git")).unwrap();
     fs::create_dir_all(addon.join("node_modules/pkg")).unwrap();
     fs::create_dir_all(addon.join("Core")).unwrap();
-    fs::write(addon.join(".git/ignored.lua"), "IgnoredGlobal = 1\n").unwrap();
-    fs::write(
-        addon.join("node_modules/pkg/ignored.lua"),
-        "IgnoredNpm = 1\n",
-    )
-    .unwrap();
-    fs::write(
-        addon.join("MyThirdParty.toc"),
-        "## Interface: 120105\nCore\\Search.lua\n",
-    )
-    .unwrap();
-    fs::write(
-        addon.join("Core/Search.lua"),
-        "MyAddonSearch = {}\nfunction MyAddonSearch:RunQuery(term)\n  return term\nend\n",
-    )
-    .unwrap();
+    write_files(
+        &addon,
+        files! {
+            ".git/ignored.lua" => "IgnoredGlobal = 1\n",
+            "node_modules/pkg/ignored.lua" => "IgnoredNpm = 1\n",
+            "MyThirdParty.toc" => "## Interface: 120105\nCore\\Search.lua\n",
+            "Core/Search.lua" => "MyAddonSearch = {}\nfunction MyAddonSearch:RunQuery(term)\n  return term\nend\n",
+        },
+    );
 
     let tree1 = lychee_source::git_store::SourceTree::from_directory(&addon).unwrap();
     let tree2 = lychee_source::git_store::SourceTree::from_directory(&addon).unwrap();
@@ -1879,14 +1440,7 @@ fn directory_snapshot_indexes_third_party_addon_deterministically_without_git() 
         .publish(&snap_path)
         .unwrap();
     let index = SnapshotFile::open(&snap_path).unwrap();
-    let hits = query(
-        &index,
-        &Query {
-            text: "MyAddonSearch".into(),
-            ..Query::default()
-        },
-    )
-    .unwrap();
+    let hits = search(&index, "MyAddonSearch", None, None);
     assert!(
         hits.items
             .iter()
@@ -1894,14 +1448,7 @@ fn directory_snapshot_indexes_third_party_addon_deterministically_without_git() 
         "{:#?}",
         hits.items
     );
-    let ignored = query(
-        &index,
-        &Query {
-            text: "IgnoredGlobal".into(),
-            ..Query::default()
-        },
-    )
-    .unwrap();
+    let ignored = search(&index, "IgnoredGlobal", None, None);
     assert!(ignored.items.is_empty(), "{:#?}", ignored.items);
 }
 
@@ -1911,68 +1458,33 @@ fn multi_flavor_choose_toc_and_classic_legacy_globals_work_across_all_six_produc
     let index = snapshot(
         dir.path(),
         "six-products",
-        &[
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/UnitDocumentation.lua",
-                r#"APIDocumentation:AddDocumentationTable({
+        files! {
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/UnitDocumentation.lua" => r#"APIDocumentation:AddDocumentationTable({
                     Functions = { { Name = "UnitName", Type = "Function" } },
                 })"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_Collections/Classic/MountCollection.lua",
-                "function GetSpellInfo(id) return id end\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_Deprecated/Blizzard_Deprecated.toc",
-                "Classic/Deprecated_1_15_8.lua [AllowLoadGameType classic]\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_Deprecated/Classic/Deprecated_1_15_8.lua",
-                "UnitBuff = function(unit, i) return unit, i end\n",
-            ),
-        ],
+            "Interface/AddOns/Blizzard_Collections/Classic/MountCollection.lua" => "function GetSpellInfo(id) return id end\n",
+            "Interface/AddOns/Blizzard_Deprecated/Blizzard_Deprecated.toc" => "Classic/Deprecated_1_15_8.lua [AllowLoadGameType classic]\n",
+            "Interface/AddOns/Blizzard_Deprecated/Classic/Deprecated_1_15_8.lua" => "UnitBuff = function(unit, i) return unit, i end\n",
+        },
     );
 
     let addon_root = dir.path().join("AddOns");
     let multi = addon_root.join("MultiFlavor");
     fs::create_dir_all(&multi).unwrap();
-    fs::write(multi.join("dd_author.toc"), "## Author: Manager\n").unwrap();
-    fs::write(
-        multi.join("MultiFlavor_Mainline.toc"),
-        "## Interface: 120105\nMain.lua\n",
-    )
-    .unwrap();
-    fs::write(
-        multi.join("MultiFlavor-Mists.toc"),
-        "## Interface: 50504\nClassic.lua\n",
-    )
-    .unwrap();
-    fs::write(
-        multi.join("MultiFlavor-Vanilla.toc"),
-        "## Interface: 11509\nClassic.lua\n",
-    )
-    .unwrap();
-    fs::write(
-        multi.join("MultiFlavor-BCC.toc"),
-        "## Interface: 20506\nClassic.lua\n",
-    )
-    .unwrap();
-    fs::write(
-        multi.join("MultiFlavor-WOTLKC.toc"),
-        "## Interface: 38002\nClassic.lua\n",
-    )
-    .unwrap();
-    fs::write(
-        multi.join("MultiFlavor_Forever.toc"),
-        "## Interface: 16001\nMain.lua\n",
-    )
-    .unwrap();
-    fs::write(multi.join("Main.lua"), "local _ = UnitName('player')\n").unwrap();
-    fs::write(
-        multi.join("Classic.lua"),
-        "local a = GetSpellInfo(133)\nlocal b = UnitBuff('player', 1)\nlocal _ = a, b\n",
-    )
-    .unwrap();
+    write_files(
+        &multi,
+        files! {
+            "dd_author.toc" => "## Author: Manager\n",
+            "MultiFlavor_Mainline.toc" => "## Interface: 120105\nMain.lua\n",
+            "MultiFlavor-Mists.toc" => "## Interface: 50504\nClassic.lua\n",
+            "MultiFlavor-Vanilla.toc" => "## Interface: 11509\nClassic.lua\n",
+            "MultiFlavor-BCC.toc" => "## Interface: 20506\nClassic.lua\n",
+            "MultiFlavor-WOTLKC.toc" => "## Interface: 38002\nClassic.lua\n",
+            "MultiFlavor_Forever.toc" => "## Interface: 16001\nMain.lua\n",
+            "Main.lua" => "local _ = UnitName('player')\n",
+            "Classic.lua" => "local a = GetSpellInfo(133)\nlocal b = UnitBuff('player', 1)\nlocal _ = a, b\n",
+        },
+    );
 
     let tree = read_addon(&multi).unwrap();
     for (product, expected_toc) in [
@@ -1983,17 +1495,7 @@ fn multi_flavor_choose_toc_and_classic_legacy_globals_work_across_all_six_produc
         (ProductId::Titan, "MultiFlavor/MultiFlavor-WOTLKC.toc"),
         (ProductId::Forever, "MultiFlavor/MultiFlavor_Forever.toc"),
     ] {
-        let report = validate(
-            &tree,
-            &index,
-            &ValidateTarget {
-                product,
-                manifest: None,
-                interface: None,
-            },
-            &ValidateOptions::default(),
-        )
-        .unwrap();
+        let report = validate_product(&tree, &index, product, None, false);
         assert_eq!(report.manifest, expected_toc, "{product:?}");
         assert!(
             report.issues.is_empty(),
@@ -2008,33 +1510,15 @@ fn multi_flavor_choose_toc_and_classic_legacy_globals_work_across_all_six_produc
     }
 
     // Retail and Forever MUST still flag GetSpellInfo and UnitBuff as api-deprecated.
-    let retail_bad = AddonTree {
-        manifests: vec!["Legacy/Legacy.toc".into()],
-        files: [
-            (
-                "Legacy/Legacy.toc".into(),
-                b"## Interface: 120105, 16001\nBad.lua\n".to_vec(),
-            ),
-            (
-                "Legacy/Bad.lua".into(),
-                b"GetSpellInfo(133)\nUnitBuff('player', 1)\n".to_vec(),
-            ),
-        ]
-        .into(),
-        ..AddonTree::default()
-    };
+    let retail_bad = addon_fixture(
+        "Legacy/Legacy.toc",
+        files! {
+            "Legacy/Legacy.toc" => "## Interface: 120105, 16001\nBad.lua\n",
+            "Legacy/Bad.lua" => "GetSpellInfo(133)\nUnitBuff('player', 1)\n",
+        },
+    );
     for product in [ProductId::Retail, ProductId::Forever] {
-        let report = validate(
-            &retail_bad,
-            &index,
-            &ValidateTarget {
-                product,
-                manifest: None,
-                interface: None,
-            },
-            &ValidateOptions::default(),
-        )
-        .unwrap();
+        let report = validate_product(&retail_bad, &index, product, None, false);
         assert!(
             report
                 .issues
@@ -2072,58 +1556,38 @@ fn validate_satisfies_sibling_addons_and_exports_library_globals_without_polluti
     let libstub = addons.join("LibStub");
     fs::create_dir_all(&libstub).unwrap();
     // Deliberately older interface in sibling to prove sibling interface mismatch doesn't fail primary!
-    fs::write(
-        libstub.join("LibStub.toc"),
-        "## Interface: 100000\nLibStub.lua\n",
-    )
-    .unwrap();
-    fs::write(
-        libstub.join("LibStub.lua"),
-        "LibStub = {}\nfunction LibStub:GetLibrary(name) return name end\n",
-    )
-    .unwrap();
+    write_files(
+        &libstub,
+        files! {
+            "LibStub.toc" => "## Interface: 100000\nLibStub.lua\n",
+            "LibStub.lua" => "LibStub = {}\nfunction LibStub:GetLibrary(name) return name end\n",
+        },
+    );
 
     let sibling_only = addons.join("BigWigs_Core");
     fs::create_dir_all(&sibling_only).unwrap();
-    fs::write(
-        sibling_only.join("BigWigs_Core_Mainline.toc"),
-        "## Interface: 120105\nCore.lua\n",
-    )
-    .unwrap();
-    fs::write(
-        sibling_only.join("Core.lua"),
-        "BigWigs = {}\nfunction BigWigs:RegisterBoss(name) return name end\n",
-    )
-    .unwrap();
-
-    fs::write(sibling_only.join("Unloaded.lua"), "OnlyInUnloadedFile = {}").unwrap();
+    write_files(
+        &sibling_only,
+        files! {
+            "BigWigs_Core_Mainline.toc" => "## Interface: 120105\nCore.lua\n",
+            "Core.lua" => "BigWigs = {}\nfunction BigWigs:RegisterBoss(name) return name end\n",
+            "Unloaded.lua" => "OnlyInUnloadedFile = {}",
+        },
+    );
     let primary = addons.join("MyBossMod");
     fs::create_dir_all(&primary).unwrap();
-    fs::write(
-        primary.join("MyBossMod.toc"),
-        "## Interface: 120105\n## Dependencies: BigWigs_Core\n## OptionalDeps: LibStub\nBoss.lua\n",
-    )
-    .unwrap();
-    fs::write(
-        primary.join("Boss.lua"),
-        "local lib = LibStub:GetLibrary('AceAddon-3.0')\nBigWigs:RegisterBoss(lib)\nlocal _ = UnitName('player')\nprint(OnlyInUnloadedFile)\n",
-    )
-    .unwrap();
+    write_files(
+        &primary,
+        files! {
+            "MyBossMod.toc" => "## Interface: 120105\n## Dependencies: BigWigs_Core\n## OptionalDeps: LibStub\nBoss.lua\n",
+            "Boss.lua" => "local lib = LibStub:GetLibrary('AceAddon-3.0')\nBigWigs:RegisterBoss(lib)\nlocal _ = UnitName('player')\nprint(OnlyInUnloadedFile)\n",
+        },
+    );
 
     let tree = read_addon(&primary).unwrap();
     assert!(tree.sibling_addons.contains("libstub"));
     assert!(tree.sibling_addons.contains("bigwigs_core"));
-    let report = validate(
-        &tree,
-        &index,
-        &ValidateTarget {
-            product: ProductId::Retail,
-            manifest: None,
-            interface: None,
-        },
-        &ValidateOptions::default(),
-    )
-    .unwrap();
+    let report = validate_product(&tree, &index, ProductId::Retail, None, false);
     assert!(report.issues.is_empty(), "{:#?}", report.issues);
     assert_eq!(report.diagnostics.len(), 1, "{:#?}", report.diagnostics);
     assert_eq!(report.diagnostics[0].code, "undefined-global");
@@ -2137,24 +1601,12 @@ fn validation_uses_snapshot_and_addon_environment_without_masking_typos() {
     let index = snapshot(
         dir.path(),
         "ptr",
-        &[
-            (
-                "Interface/AddOns/Blizzard_Example/Blizzard_Example.toc",
-                "## Interface: 130000\nExample.lua\nExample.xml",
-            ),
-            (
-                "Interface/AddOns/Blizzard_Example/NotLoaded.lua",
-                "UNEXPORTED_SYMBOL = 3",
-            ),
-            (
-                "Interface/AddOns/Blizzard_Example/Example.lua",
-                "local PRIVATE_CAPS='unused'\nfunction supportedApi() return LOCALIZED_LABEL end\nif SomeSiblingGlobal then SomeSiblingGlobal() end\nif optionalToggle then ConditionalTable = {} end",
-            ),
-            (
-                "Interface/AddOns/Blizzard_Example/Example.xml",
-                r#"<Ui><FontFamily name="SnapshotFont" virtual="true"/><Button name="SnapshotWidget" text="TOKEN_FROM_XML"/></Ui>"#,
-            ),
-        ],
+        files! {
+            "Interface/AddOns/Blizzard_Example/Blizzard_Example.toc" => "## Interface: 130000\nExample.lua\nExample.xml",
+            "Interface/AddOns/Blizzard_Example/NotLoaded.lua" => "UNEXPORTED_SYMBOL = 3",
+            "Interface/AddOns/Blizzard_Example/Example.lua" => "local PRIVATE_CAPS='unused'\nfunction supportedApi() return LOCALIZED_LABEL end\nif SomeSiblingGlobal then SomeSiblingGlobal() end\nif optionalToggle then ConditionalTable = {} end",
+            "Interface/AddOns/Blizzard_Example/Example.xml" => r#"<Ui><FontFamily name="SnapshotFont" virtual="true"/><Button name="SnapshotWidget" text="TOKEN_FROM_XML"/></Ui>"#,
+        },
     );
     let source = r#"local dict={COPIED_KEY="copied"}
 for k,v in pairs(dict) do _G[k]=v end
@@ -2173,18 +1625,17 @@ if not AddonFrame then GetSpellInfo(133) end
 if not SnapshotWidget then GetSpellInfo(133) end
 if not ConditionalTable then GetSpellInfo(133) end
 "#;
-    let addon=AddonTree{manifests:vec!["Probe/Probe.toc".into()],files:[
-        ("Probe/Probe.toc".into(),b"## Interface: 130000\n## OptionalDeps: Embedded\nProbe.lua\nProbe.xml".to_vec()),
-        ("Probe/Libs/Embedded/Embedded.toc".into(),b"Missing.lua".to_vec()),
-        ("Probe/Probe.lua".into(),source.as_bytes().to_vec()),
-        ("Peer/Peer.lua".into(),b"SomeSiblingGlobal = {}".to_vec()),
-        ("Probe/Probe.xml".into(),br#"<Ui><Frame name="AddonFrame"/><Frame name="ChildTemplate" virtual="true"><Scripts><OnLoad method="ProvidedByChild"/><OnMouseDown>print(self,button,...) if supportedApi then supportedApi() else GetSpellInfo(133) end</OnMouseDown><OnSizeChanged>print(width,height)</OnSizeChanged></Scripts></Frame></Ui>"#.to_vec()),
-    ].into(),..AddonTree::default()};
-    let target = ValidateTarget {
-        product: ProductId::Retail,
-        manifest: None,
-        interface: None,
-    };
+    let addon = addon_fixture(
+        "Probe/Probe.toc",
+        files! {
+            "Probe/Probe.toc" => "## Interface: 130000\n## OptionalDeps: Embedded\nProbe.lua\nProbe.xml",
+            "Probe/Libs/Embedded/Embedded.toc" => "Missing.lua",
+            "Probe/Probe.lua" => source,
+            "Peer/Peer.lua" => "SomeSiblingGlobal = {}",
+            "Probe/Probe.xml" => r#"<Ui><Frame name="AddonFrame"/><Frame name="ChildTemplate" virtual="true"><Scripts><OnLoad method="ProvidedByChild"/><OnMouseDown>print(self,button,...) if supportedApi then supportedApi() else GetSpellInfo(133) end</OnMouseDown><OnSizeChanged>print(width,height)</OnSizeChanged></Scripts></Frame></Ui>"#,
+        },
+    );
+    let target = validation_target(ProductId::Retail, None);
     let report =
         validate_with_interfaces(&addon, &index, &target, &ValidateDetail::default(), &[]).unwrap();
     let globals: Vec<_> = report
@@ -2251,32 +1702,14 @@ fn optional_frames_do_not_publish_virtual_children_or_dynamic_prefixes() {
     let index = snapshot(
         dir.path(),
         "optional",
-        &[
-            (
-                "Interface/AddOns/Blizzard_AuctionHouseUI/Blizzard_AuctionHouseUI.toc",
-                "## LoadOnDemand: 1\nFrames.xml\nInit.lua",
-            ),
-            (
-                "Interface/AddOns/Blizzard_AuctionHouseUI/Init.lua",
-                "AuctionHelper = {}",
-            ),
-            (
-                "Interface/AddOns/Blizzard_AuctionHouseUI/Frames.xml",
-                r#"<Ui><Frame name="AuctionHouseFrame"/><Frame name="MyTemplate" virtual="true"><Frames><Button name="$parentCloseButton"/></Frames><Font name="TemplateFont"/></Frame></Ui>"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/SpellDocumentation.lua",
-                r#"APIDocumentation:AddDocumentationTable({Namespace="C_Spell",Functions={{Name="Known",Type="Function"},{Name="Old",Type="Function",Deprecated=true}}})"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/Blizzard_APIDocumentationGenerated.toc",
-                "SpellDocumentation.lua",
-            ),
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/Unused.lua",
-                r#"APIDocumentation:AddDocumentationTable({Namespace="C_Spell",Functions={{Name="Inactive",Type="Function"}}})"#,
-            ),
-        ],
+        files! {
+            "Interface/AddOns/Blizzard_AuctionHouseUI/Blizzard_AuctionHouseUI.toc" => "## LoadOnDemand: 1\nFrames.xml\nInit.lua",
+            "Interface/AddOns/Blizzard_AuctionHouseUI/Init.lua" => "AuctionHelper = {}",
+            "Interface/AddOns/Blizzard_AuctionHouseUI/Frames.xml" => r#"<Ui><Frame name="AuctionHouseFrame"/><Frame name="MyTemplate" virtual="true"><Frames><Button name="$parentCloseButton"/></Frames><Font name="TemplateFont"/></Frame></Ui>"#,
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/SpellDocumentation.lua" => r#"APIDocumentation:AddDocumentationTable({Namespace="C_Spell",Functions={{Name="Known",Type="Function"},{Name="Old",Type="Function",Deprecated=true}}})"#,
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/Blizzard_APIDocumentationGenerated.toc" => "SpellDocumentation.lua",
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/Unused.lua" => r#"APIDocumentation:AddDocumentationTable({Namespace="C_Spell",Functions={{Name="Inactive",Type="Function"}}})"#,
+        },
     );
     let lua = r#"if AuctionHouseFrame then print(1) else BrokenCall() end
 if AuctionHelper then print(1) else MissingHelperFallback() end
@@ -2303,26 +1736,14 @@ holder.good=C_Spell.Known
 local ok=CompatibilityName or holder.good
 if C_Spell.Old then print(1) else MissingDeprecatedFallback() end
 if C_Spell.Inactive then print(1) else MissingInactiveFallback() end"#;
-    let tree = AddonTree {
-        manifests: vec!["Probe/Probe.toc".into()],
-        files: [
-            ("Probe/Probe.toc".into(), b"Probe.lua".to_vec()),
-            ("Probe/Probe.lua".into(), lua.as_bytes().to_vec()),
-        ]
-        .into(),
-        ..AddonTree::default()
-    };
-    let report = validate(
-        &tree,
-        &index,
-        &ValidateTarget {
-            product: ProductId::Retail,
-            manifest: None,
-            interface: None,
+    let tree = addon_fixture(
+        "Probe/Probe.toc",
+        files! {
+            "Probe/Probe.toc" => "Probe.lua",
+            "Probe/Probe.lua" => lua,
         },
-        &ValidateOptions::default(),
-    )
-    .unwrap();
+    );
+    let report = validate_product(&tree, &index, ProductId::Retail, None, false);
     let undefined: Vec<_> = report
         .diagnostics
         .iter()
@@ -2412,35 +1833,19 @@ fn mists_uses_base_before_family_and_accepts_lone_cata_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let index = snapshot(dir.path(), "ui", &[("Blizzard.lua", "print(1)")]);
     let primary = "Primary/Primary.toc";
-    let mut tree = AddonTree {
-        manifests: vec![primary.into()],
-        files: [
-            (primary.into(), b"## Dependencies: Peer".to_vec()),
-            (
-                "Primary/Primary_Cata.toc".into(),
-                b"## Interface: 50500".to_vec(),
-            ),
-            ("Peer/Peer.toc".into(), Vec::new()),
-            ("Peer/Peer_Classic.toc".into(), Vec::new()),
-            ("Peer/Peer_Cata.toc".into(), Vec::new()),
-        ]
-        .into(),
-        ..AddonTree::default()
-    };
+    let mut tree = addon_fixture(
+        primary,
+        files! {
+            primary => "## Dependencies: Peer",
+            "Primary/Primary_Cata.toc" => "## Interface: 50500",
+            "Peer/Peer.toc" => "",
+            "Peer/Peer_Classic.toc" => "",
+            "Peer/Peer_Cata.toc" => "",
+        },
+    );
     tree.manifests.push("Primary/Primary_Cata.toc".into());
-    let validate_tree = |tree: &AddonTree| {
-        validate(
-            tree,
-            &index,
-            &ValidateTarget {
-                product: ProductId::Classic,
-                interface: Some(50500),
-                manifest: None,
-            },
-            &ValidateOptions::default(),
-        )
-        .unwrap()
-    };
+    let validate_tree =
+        |tree: &AddonTree| validate_product(tree, &index, ProductId::Classic, Some(50500), false);
     let result = validate_tree(&tree);
     assert_eq!(result.manifest, primary);
     assert!(result.closure.files.iter().any(|f| f == "Peer/Peer.toc"));
@@ -2467,10 +1872,10 @@ fn diff_matches_security_to_the_declaration_signature() {
         snapshot(
             dir.path(),
             revision,
-            &[
-                ("Blizzard_Deprecated/API.lua", &decl("string", swap)),
-                ("Z_API.lua", &decl("number", !swap)),
-            ],
+            files! {
+                "Blizzard_Deprecated/API.lua" => &decl("string", swap),
+                "Z_API.lua" => &decl("number", !swap),
+            },
         )
     };
     let result = diff(&build("a", false), &build("b", true), 0, None).unwrap();
@@ -2512,34 +1917,20 @@ fn inactive_snapshot_mixin_edges_do_not_supply_xml_handlers() {
     let index = snapshot(
         dir.path(),
         "active",
-        &[
-            (
-                "Interface/AddOns/Blizzard_Test/Blizzard_Test.toc",
-                "Test.lua",
-            ),
-            (
-                "Interface/AddOns/Blizzard_Test/Test.lua",
-                "Child = {}\nfunction Child:Present() end\nBase = {}\nfunction Base:Hidden() end",
-            ),
-            (
-                "Interface/AddOns/Blizzard_Test/Inactive.lua",
-                "Child = CreateFromMixins(Base)",
-            ),
-        ],
+        files! {
+            "Interface/AddOns/Blizzard_Test/Blizzard_Test.toc" => "Test.lua",
+            "Interface/AddOns/Blizzard_Test/Test.lua" => "Child = {}\nfunction Child:Present() end\nBase = {}\nfunction Base:Hidden() end",
+            "Interface/AddOns/Blizzard_Test/Inactive.lua" => "Child = CreateFromMixins(Base)",
+        },
     );
-    let tree = AddonTree {
-        manifests: vec!["Probe/Probe.toc".into()],
-        files: [
-            ("Probe/Probe.toc".into(), b"## Interface: 120105\nFrame.xml".to_vec()),
-            ("Probe/Frame.xml".into(), br#"<Ui><Frame name="ProbeFrame" mixin="Child"><Scripts><OnLoad method="Present"/><OnShow method="Hidden"/></Scripts></Frame></Ui>"#.to_vec()),
-        ].into(),
-        ..Default::default()
-    };
-    let target = ValidateTarget {
-        product: ProductId::Retail,
-        manifest: None,
-        interface: Some(120105),
-    };
+    let tree = addon_fixture(
+        "Probe/Probe.toc",
+        files! {
+            "Probe/Probe.toc" => "## Interface: 120105\nFrame.xml",
+            "Probe/Frame.xml" => r#"<Ui><Frame name="ProbeFrame" mixin="Child"><Scripts><OnLoad method="Present"/><OnShow method="Hidden"/></Scripts></Frame></Ui>"#,
+        },
+    );
+    let target = validation_target(ProductId::Retail, Some(120105));
     let report = validate(&tree, &index, &target, &ValidateOptions::default()).unwrap();
     let missing: Vec<_> = report
         .issues
@@ -2564,20 +1955,14 @@ fn validate_detail_text_locale_loads_matching_allow_load_text_locale_files() {
             "## Interface: 120105\n",
         )],
     );
-    let tree = AddonTree {
-        manifests: vec!["LocaleProbe/LocaleProbe.toc".into()],
-        files: [(
-            "LocaleProbe/LocaleProbe.toc".into(),
-            b"## Interface: 120105\nLocale/zhCN.lua [AllowLoadTextLocale zhCN]".to_vec(),
-        )]
-        .into(),
-        ..Default::default()
-    };
-    let target = ValidateTarget {
-        product: ProductId::Retail,
-        manifest: None,
-        interface: Some(120105),
-    };
+    let tree = addon_fixture(
+        "LocaleProbe/LocaleProbe.toc",
+        &[(
+            "LocaleProbe/LocaleProbe.toc",
+            "## Interface: 120105\nLocale/zhCN.lua [AllowLoadTextLocale zhCN]",
+        )],
+    );
+    let target = validation_target(ProductId::Retail, Some(120105));
     let default_en = validate_with(&tree, &index, &target, &ValidateDetail::default()).unwrap();
     assert!(
         default_en.issues.is_empty(),
@@ -2606,39 +1991,22 @@ fn snapshot_locale_and_product_select_the_available_api_and_events() {
     let index = snapshot(
         dir.path(),
         "languages",
-        &[
-            (
-                "Blizzard_APIDocumentationGenerated/Blizzard_APIDocumentationGenerated_Mainline.toc",
-                "[TextLocale].lua",
-            ),
-            (
-                "Blizzard_APIDocumentationGenerated/Blizzard_APIDocumentationGenerated_Vanilla.toc",
-                "Era.lua",
-            ),
-            (
-                "Blizzard_APIDocumentationGenerated/frFR.lua",
-                r#"APIDocumentation:AddDocumentationTable({ Namespace="C_Probe", Functions={{Name="French"}}, Events={{Name="FR_EVENT"}} })"#,
-            ),
-            (
-                "Blizzard_APIDocumentationGenerated/enUS.lua",
-                r#"APIDocumentation:AddDocumentationTable({ Namespace="C_Probe", Functions={{Name="English"}}, Events={{Name="EN_EVENT"}} })"#,
-            ),
-            (
-                "Blizzard_APIDocumentationGenerated/Era.lua",
-                r#"APIDocumentation:AddDocumentationTable({ Namespace="C_Era", Functions={{Name="Era"}} })"#,
-            ),
-        ],
+        files! {
+            "Blizzard_APIDocumentationGenerated/Blizzard_APIDocumentationGenerated_Mainline.toc" => "[TextLocale].lua",
+            "Blizzard_APIDocumentationGenerated/Blizzard_APIDocumentationGenerated_Vanilla.toc" => "Era.lua",
+            "Blizzard_APIDocumentationGenerated/frFR.lua" => r#"APIDocumentation:AddDocumentationTable({ Namespace="C_Probe", Functions={{Name="French"}}, Events={{Name="FR_EVENT"}} })"#,
+            "Blizzard_APIDocumentationGenerated/enUS.lua" => r#"APIDocumentation:AddDocumentationTable({ Namespace="C_Probe", Functions={{Name="English"}}, Events={{Name="EN_EVENT"}} })"#,
+            "Blizzard_APIDocumentationGenerated/Era.lua" => r#"APIDocumentation:AddDocumentationTable({ Namespace="C_Era", Functions={{Name="Era"}} })"#,
+        },
     );
-    let addon=AddonTree{
-        manifests:vec!["Addon/Addon.toc".into()],
-        files:[("Addon/Addon.toc".into(),b"Main.lua".to_vec()),("Addon/Main.lua".into(),b"C_Probe.French(); C_Probe.English(); C_Era.Era(); f:RegisterEvent('FR_EVENT'); f:RegisterEvent('EN_EVENT')".to_vec())].into(),
-        ..Default::default()
-    };
-    let target = ValidateTarget {
-        product: ProductId::Retail,
-        manifest: None,
-        interface: Some(120105),
-    };
+    let addon = addon_fixture(
+        "Addon/Addon.toc",
+        files! {
+            "Addon/Addon.toc" => "Main.lua",
+            "Addon/Main.lua" => "C_Probe.French(); C_Probe.English(); C_Era.Era(); f:RegisterEvent('FR_EVENT'); f:RegisterEvent('EN_EVENT')",
+        },
+    );
+    let target = validation_target(ProductId::Retail, Some(120105));
     let r = validate_with(
         &addon,
         &index,
@@ -2668,37 +2036,25 @@ fn event_availability_requires_active_event_docs() {
     let index = snapshot(
         dir.path(),
         "flavors",
-        &[
-            ("Blizzard_Docs/Blizzard_Docs_Mainline.toc", "Retail.lua"),
-            ("Blizzard_Docs/Blizzard_Docs_Vanilla.toc", "Era.lua"),
-            ("Blizzard_Docs/Retail.lua", ""),
-            (
-                "Blizzard_Docs/Era.lua",
-                r#"APIDocumentation:AddDocumentationTable({Events={{Name="ERA_EVENT"}}})"#,
-            ),
-        ],
+        files! {
+            "Blizzard_Docs/Blizzard_Docs_Mainline.toc" => "Retail.lua",
+            "Blizzard_Docs/Blizzard_Docs_Vanilla.toc" => "Era.lua",
+            "Blizzard_Docs/Retail.lua" => "",
+            "Blizzard_Docs/Era.lua" => r#"APIDocumentation:AddDocumentationTable({Events={{Name="ERA_EVENT"}}})"#,
+        },
     );
-    let tree = AddonTree {
-        manifests: vec!["Addon/Addon.toc".into()],
-        files: [
-            ("Addon/Addon.toc".into(), b"Main.lua".to_vec()),
-            (
-                "Addon/Main.lua".into(),
-                b"f:RegisterEvent('PLAYER_LOGIN')".to_vec(),
-            ),
-        ]
-        .into(),
-        ..Default::default()
-    };
+    let tree = addon_fixture(
+        "Addon/Addon.toc",
+        files! {
+            "Addon/Addon.toc" => "Main.lua",
+            "Addon/Main.lua" => "f:RegisterEvent('PLAYER_LOGIN')",
+        },
+    );
     for (product, expected) in [
         (ProductId::Retail, vec![]),
         (ProductId::ClassicEra, vec!["PLAYER_LOGIN"]),
     ] {
-        let target = ValidateTarget {
-            product,
-            interface: Some(120105),
-            manifest: None,
-        };
+        let target = validation_target(product, Some(120105));
         let report = validate(&tree, &index, &target, &ValidateOptions::default()).unwrap();
         let missing: Vec<_> = report
             .issues
@@ -2721,15 +2077,7 @@ fn per_file_example_limit_reports_omitted_matches() {
             "function Example() end\nExample()\nExample()\nExample()",
         )],
     );
-    let r = context(
-        &index,
-        &ContextQuery {
-            name: "Example".into(),
-            examples: Some(10),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let r = lookup_context(&index, "Example", 10, None);
     assert_eq!(r.examples.len(), 2);
     assert!(
         r.truncated && r.truncated_sections.iter().any(|s| s == "examples"),
@@ -2769,30 +2117,18 @@ fn top_level_xml_script_shares_namespace_before_the_next_lua_file() {
             r#"APIDocumentation:AddDocumentationTable({Functions={{Name="Source",SecretReturns=true},{Name="Sink",SecretArguments="NotAllowed"}}})"#,
         )],
     );
-    let tree = AddonTree {
-        manifests: vec!["Probe/Probe.toc".into()],
-        files: [
-            ("Probe/Probe.toc".into(), b"Ui.xml\nAfter.lua".to_vec()),
-            (
-                "Probe/Ui.xml".into(),
-                b"<Ui><Script>local _, ns=...; ns.value=Source()</Script></Ui>".to_vec(),
-            ),
-            (
-                "Probe/After.lua".into(),
-                b"local _, ns=...; Sink(ns.value)".to_vec(),
-            ),
-        ]
-        .into(),
-        ..Default::default()
-    };
+    let tree = addon_fixture(
+        "Probe/Probe.toc",
+        files! {
+            "Probe/Probe.toc" => "Ui.xml\nAfter.lua",
+            "Probe/Ui.xml" => "<Ui><Script>local _, ns=...; ns.value=Source()</Script></Ui>",
+            "Probe/After.lua" => "local _, ns=...; Sink(ns.value)",
+        },
+    );
     let r = validate_with(
         &tree,
         &index,
-        &ValidateTarget {
-            product: ProductId::Retail,
-            manifest: None,
-            interface: Some(120105),
-        },
+        &validation_target(ProductId::Retail, Some(120105)),
         &ValidateDetail {
             flow: true,
             ..Default::default()
@@ -2864,10 +2200,8 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
     let index = snapshot(
         dir.path(),
         "aci-retail",
-        &[
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/UnitAuraDocumentation.lua",
-                r#"local UnitAura = {
+        files! {
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/UnitAuraDocumentation.lua" => r#"local UnitAura = {
                     Name = "UnitAuras",
                     Type = "System",
                     Namespace = "C_UnitAuras",
@@ -2898,10 +2232,7 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
                     },
                 }
                 APIDocumentation:AddDocumentationTable(UnitAura)"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/UnitConstantsDocumentation.lua",
-                r#"APIDocumentation:AddDocumentationTable({
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/UnitConstantsDocumentation.lua" => r#"APIDocumentation:AddDocumentationTable({
                     Tables = {
                         {
                             Name = "UnitAuraUpdateInfo",
@@ -2913,10 +2244,7 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
                         },
                     },
                 })"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/BagIndexConstantsDocumentation.lua",
-                r#"APIDocumentation:AddDocumentationTable({
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/BagIndexConstantsDocumentation.lua" => r#"APIDocumentation:AddDocumentationTable({
                     Tables = {
                         {
                             Name = "BagIndex",
@@ -2934,57 +2262,31 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
                         },
                     },
                 })"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/SimpleStatusBarAPIDocumentation.lua",
-                r#"APIDocumentation:AddDocumentationTable({
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/SimpleStatusBarAPIDocumentation.lua" => r#"APIDocumentation:AddDocumentationTable({
                     Name = "SimpleStatusBarAPI",
                     Type = "ScriptObject",
                     Functions = {
                         { Name = "SetValue", Type = "Function", Arguments = { { Name = "value", Type = "number" } } },
                     },
                 })"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/SimpleFrameAPIDocumentation.lua",
-                r#"APIDocumentation:AddDocumentationTable({
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/SimpleFrameAPIDocumentation.lua" => r#"APIDocumentation:AddDocumentationTable({
                     Name = "SimpleFrameAPI",
                     Type = "ScriptObject",
                     Functions = {
                         { Name = "Show", Type = "Function" },
                     },
                 })"#,
-            ),
-            (
-                "Interface/AddOns/Blizzard_FrameXMLUtil/EditModeAuraDataProvider.lua",
-                "local editModeAuraDataProvider = {\n  GetAuraDataBySlot = function() return nil end,\n}\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_AuraContainer/Blizzard_AuraContainerShared.lua",
-                "AuraContainerAuraDataType = {\n  Aura = 0,\n}\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_FrameXMLUtil/AuraUtil.lua",
-                "AuraUtil = {}\nAuraUtil.AuraFilters = {\n  Helpful = 'HELPFUL',\n}\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_Menu/MenuTemplates.lua",
-                "MenuTemplates = {}\nfunction MenuTemplates.CreateCheckbox() end\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_Menu/MenuUtil.lua",
-                "MenuUtil = {}\nfunction MenuUtil.CreateCheckbox() end\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_GarrisonTemplates/Mission.lua",
-                "GarrisonMission = {}\nfunction GarrisonMission:SetEnemies(enemies)\n  local Frame = enemies[1]\n  return Frame\nend\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_Deprecated/Classic/Deprecated_1_15_8.lua",
-                "function UnitBuff() end\nfunction UnitAura() end\n",
-            ),
-        ],
+            "Interface/AddOns/Blizzard_FrameXMLUtil/EditModeAuraDataProvider.lua" => "local editModeAuraDataProvider = {\n  GetAuraDataBySlot = function() return nil end,\n}\n",
+            "Interface/AddOns/Blizzard_AuraContainer/Blizzard_AuraContainerShared.lua" => "AuraContainerAuraDataType = {\n  Aura = 0,\n}\n",
+            "Interface/AddOns/Blizzard_FrameXMLUtil/AuraUtil.lua" => "AuraUtil = {}\nAuraUtil.AuraFilters = {\n  Helpful = 'HELPFUL',\n}\n",
+            "Interface/AddOns/Blizzard_Menu/MenuTemplates.lua" => "MenuTemplates = {}\nfunction MenuTemplates.CreateCheckbox() end\n",
+            "Interface/AddOns/Blizzard_Menu/MenuUtil.lua" => "MenuUtil = {}\nfunction MenuUtil.CreateCheckbox() end\n",
+            "Interface/AddOns/Blizzard_GarrisonTemplates/Mission.lua" => "GarrisonMission = {}\nfunction GarrisonMission:SetEnemies(enemies)\n  local Frame = enemies[1]\n  return Frame\nend\n",
+            "Interface/AddOns/Blizzard_Deprecated/Classic/Deprecated_1_15_8.lua" => "function UnitBuff() end\nfunction UnitAura() end\n",
+        },
     );
+
+    let retail_context = |name: &str| lookup_context(&index, name, 0, Some(ProductId::Retail));
 
     // 1. Primary repro + MR1: every type emitted by `context(F)` resolves identically as Exact.
     for entry in [
@@ -2992,28 +2294,10 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
         "UNIT_AURA",
         "UnitAuraUpdateInfo",
     ] {
-        let parent = context(
-            &index,
-            &ContextQuery {
-                name: entry.into(),
-                product: Some(ProductId::Retail),
-                examples: Some(0),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let parent = retail_context(entry);
         assert_eq!(parent.resolution, ContextResolution::Exact, "{entry}");
         for ty in &parent.types {
-            let child = context(
-                &index,
-                &ContextQuery {
-                    name: ty.name.clone(),
-                    product: Some(ProductId::Retail),
-                    examples: Some(0),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+            let child = retail_context(&ty.name);
             assert_eq!(
                 child.resolution,
                 ContextResolution::Exact,
@@ -3037,56 +2321,20 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
         "UnitTokenRestrictedForAddOns",
         "UnitAuraUpdateInfo",
     ] {
-        let page = query(
-            &index,
-            &Query {
-                text: needle.into(),
-                topic: Some(Topic::Api),
-                limit: Some(5),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let page = search(&index, needle, Some(Topic::Api), Some(5));
         assert_eq!(page.items[0].name, needle, "{page:#?}");
         assert_eq!(page.items[0].layer, MatchLayer::Exact, "{page:#?}");
-        let ctx = context(
-            &index,
-            &ContextQuery {
-                name: page.items[0].name.clone(),
-                product: Some(ProductId::Retail),
-                examples: Some(0),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let ctx = retail_context(&page.items[0].name);
         assert_eq!(ctx.resolution, ContextResolution::Exact, "{needle}");
     }
 
     // 3. Valid vs invalid aliases (Enum, Constants, Widget class/method, indented local noise).
-    let enum_ok = context(
-        &index,
-        &ContextQuery {
-            name: "Enum.BagIndex.Backpack".into(),
-            product: Some(ProductId::Retail),
-            examples: Some(0),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let enum_ok = retail_context("Enum.BagIndex.Backpack");
     assert_eq!(enum_ok.resolution, ContextResolution::Alias);
     assert_eq!(enum_ok.name, "BagIndex");
     assert_eq!(enum_ok.signatures.len(), 1);
 
-    let enum_missing_field = context(
-        &index,
-        &ContextQuery {
-            name: "Enum.BagIndex.NoSuchField".into(),
-            product: Some(ProductId::Retail),
-            examples: Some(0),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let enum_missing_field = retail_context("Enum.BagIndex.NoSuchField");
     assert_eq!(enum_missing_field.resolution, ContextResolution::NotFound);
     assert_eq!(enum_missing_field.name, "Enum.BagIndex.NoSuchField");
     assert!(enum_missing_field.signatures.is_empty());
@@ -3096,16 +2344,7 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
         "Constants.UnitAuraUpdateInfo",
         "Enum.NonExistent999",
     ] {
-        let bad = context(
-            &index,
-            &ContextQuery {
-                name: invalid_alias.into(),
-                product: Some(ProductId::Retail),
-                examples: Some(0),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let bad = retail_context(invalid_alias);
         assert_eq!(
             bad.resolution,
             ContextResolution::NotFound,
@@ -3113,15 +2352,7 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
         );
         assert_eq!(bad.name, invalid_alias);
         assert!(bad.signatures.is_empty() && bad.declarations.is_empty());
-        let q = query(
-            &index,
-            &Query {
-                text: invalid_alias.into(),
-                topic: Some(Topic::Api),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let q = search(&index, invalid_alias, Some(Topic::Api), None);
         assert!(
             q.items.iter().all(|h| h.layer != MatchLayer::Exact),
             "invalid alias {invalid_alias} must not yield exact query hit: {q:#?}"
@@ -3129,44 +2360,17 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
     }
 
     // Indented `local Frame = ...` must not hijack `Frame` -> `SimpleFrameAPI`.
-    let frame_ctx = context(
-        &index,
-        &ContextQuery {
-            name: "Frame".into(),
-            product: Some(ProductId::Retail),
-            examples: Some(0),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let frame_ctx = retail_context("Frame");
     assert_eq!(frame_ctx.resolution, ContextResolution::Alias);
     assert_eq!(frame_ctx.name, "SimpleFrameAPI");
 
-    let sb_ctx = context(
-        &index,
-        &ContextQuery {
-            name: "StatusBar".into(),
-            product: Some(ProductId::Retail),
-            examples: Some(0),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let sb_ctx = retail_context("StatusBar");
     assert_eq!(sb_ctx.resolution, ContextResolution::Alias);
     assert_eq!(sb_ctx.name, "SimpleStatusBarAPI");
 
     // 4. Flavor filtering + API doc wrapper suppression for removed Retail globals.
     for removed in ["UnitBuff", "UnitAura"] {
-        let retail_ctx = context(
-            &index,
-            &ContextQuery {
-                name: removed.into(),
-                product: Some(ProductId::Retail),
-                examples: Some(0),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let retail_ctx = retail_context(removed);
         assert_eq!(
             retail_ctx.resolution,
             ContextResolution::NotFound,
@@ -3180,29 +2384,11 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
             "{retail_ctx:#?}"
         );
     }
-    let classic_buff = context(
-        &index,
-        &ContextQuery {
-            name: "UnitBuff".into(),
-            product: Some(ProductId::ClassicEra),
-            examples: Some(0),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let classic_buff = lookup_context(&index, "UnitBuff", 0, Some(ProductId::ClassicEra));
     assert_eq!(classic_buff.resolution, ContextResolution::Exact);
 
     // 5. MR4: Ambiguous and fuzzy fallbacks never masquerade as exact hits.
-    let amb = context(
-        &index,
-        &ContextQuery {
-            name: "CreateCheckbox".into(),
-            product: Some(ProductId::Retail),
-            examples: Some(0),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let amb = retail_context("CreateCheckbox");
     assert_eq!(amb.resolution, ContextResolution::Ambiguous);
     assert_eq!(amb.name, "CreateCheckbox");
     assert_eq!(amb.candidates.len(), 2);
@@ -3212,16 +2398,7 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
             .all(|d| d.layer == MatchLayer::Declaration)
     );
 
-    let single_member = context(
-        &index,
-        &ContextQuery {
-            name: "AuraFilters".into(),
-            product: Some(ProductId::Retail),
-            examples: Some(0),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let single_member = retail_context("AuraFilters");
     assert_eq!(single_member.resolution, ContextResolution::Fuzzy);
     assert_eq!(single_member.name, "AuraFilters");
     assert_eq!(single_member.candidates, ["AuraUtil.AuraFilters"]);
@@ -3232,16 +2409,7 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
             .all(|d| d.layer == MatchLayer::Declaration)
     );
 
-    let fuzzy = context(
-        &index,
-        &ContextQuery {
-            name: "Aura".into(),
-            product: Some(ProductId::Retail),
-            examples: Some(0),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let fuzzy = retail_context("Aura");
     assert_eq!(fuzzy.resolution, ContextResolution::Fuzzy);
     assert_eq!(fuzzy.name, "Aura");
     assert!(!fuzzy.candidates.is_empty());
@@ -3263,54 +2431,28 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
     }
 
     // 7. MR6: Open-world coverage notes on empty `refs`.
-    let aura_refs = refs(
-        &index,
-        &RefQuery {
-            name: "AuraData".into(),
-            product: Some(ProductId::Retail),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(aura_refs.items.is_empty());
-    assert!(
-        aura_refs
-            .notes
-            .iter()
-            .any(|n| n.contains("builtin structure") && n.contains("source query")),
-        "{aura_refs:#?}"
-    );
-    let enum_refs = refs(
-        &index,
-        &RefQuery {
-            name: "Enum.BagIndex".into(),
-            product: Some(ProductId::Retail),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(enum_refs.items.is_empty());
-    assert!(
-        enum_refs
-            .notes
-            .iter()
-            .any(|n| n.contains("enumeration") && n.contains("source query")),
-        "{enum_refs:#?}"
-    );
-    let missing_refs = refs(
-        &index,
-        &RefQuery {
-            name: "CompletelyMissing999".into(),
-            product: Some(ProductId::Retail),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(missing_refs.items.is_empty());
-    assert!(
-        missing_refs.notes.iter().any(|n| n.contains("No symbol")),
-        "{missing_refs:#?}"
-    );
+    for (name, fragments) in [
+        ("AuraData", &["builtin structure", "source query"][..]),
+        ("Enum.BagIndex", &["enumeration", "source query"]),
+        ("CompletelyMissing999", &["No symbol"]),
+    ] {
+        let page = refs(
+            &index,
+            &RefQuery {
+                name: name.into(),
+                product: Some(ProductId::Retail),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(page.items.is_empty(), "{name}");
+        assert!(
+            page.notes
+                .iter()
+                .any(|note| fragments.iter().all(|&fragment| note.contains(fragment))),
+            "{name}: {page:#?}"
+        );
+    }
 
     // 8. Snapshot API declaration always takes precedence over builtin typedef of the same name.
     let override_index = snapshot(
@@ -3329,15 +2471,7 @@ fn source_aci_lookup_resolution_aliases_and_metamorphic_round_trips() {
             })"#,
         )],
     );
-    let overridden = context(
-        &override_index,
-        &ContextQuery {
-            name: "AuraData".into(),
-            examples: Some(0),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let overridden = lookup_context(&override_index, "AuraData", 0, None);
     assert_eq!(overridden.resolution, ContextResolution::Exact);
     assert_eq!(overridden.signatures.len(), 1);
     assert_ne!(overridden.signatures[0].path, builtins::BUILTIN_PATH);
@@ -3351,47 +2485,23 @@ fn validate_accepts_retail_120107_and_newer_snapshot_interfaces() {
     let index = snapshot(
         dir.path(),
         "retail-120108",
-        &[
-            (
-                "Interface/AddOns/Blizzard_SharedXML/Blizzard_SharedXML_Mainline.toc",
-                "## Interface: 120108\n",
-            ),
-            (
-                "Interface/AddOns/Blizzard_APIDocumentationGenerated/SpellDoc.lua",
-                r#"APIDocumentation:AddDocumentationTable({
+        files! {
+            "Interface/AddOns/Blizzard_SharedXML/Blizzard_SharedXML_Mainline.toc" => "## Interface: 120108\n",
+            "Interface/AddOns/Blizzard_APIDocumentationGenerated/SpellDoc.lua" => r#"APIDocumentation:AddDocumentationTable({
                     Namespace = "C_Spell",
                     Functions = { { Name = "GetSpellInfo", Type = "Function" } },
                 })"#,
-            ),
-        ],
+        },
     );
     let check_interface = |declared: u32| {
-        let addon = AddonTree {
-            manifests: vec!["Sample/Sample.toc".into()],
-            files: [
-                (
-                    "Sample/Sample.toc".into(),
-                    format!("## Interface: {declared}\nCore.lua\n").into_bytes(),
-                ),
-                (
-                    "Sample/Core.lua".into(),
-                    b"local _ = C_Spell.GetSpellInfo\n".to_vec(),
-                ),
-            ]
-            .into(),
-            ..AddonTree::default()
-        };
-        validate(
-            &addon,
-            &index,
-            &ValidateTarget {
-                product: ProductId::Retail,
-                manifest: None,
-                interface: None,
+        let addon = addon_fixture(
+            "Sample/Sample.toc",
+            files! {
+                "Sample/Sample.toc" => &format!("## Interface: {declared}\nCore.lua\n"),
+                "Sample/Core.lua" => "local _ = C_Spell.GetSpellInfo\n",
             },
-            &ValidateOptions::default(),
-        )
-        .unwrap()
+        );
+        validate_product(&addon, &index, ProductId::Retail, None, false)
     };
 
     for ok_interface in [120107, 120108] {

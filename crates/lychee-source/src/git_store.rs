@@ -71,31 +71,11 @@ impl SourceTree {
             ));
         }
         let root = root.canonicalize()?;
-        let mut pending = vec![root.clone()];
         let mut paths = Vec::new();
-        while let Some(dir) = pending.pop() {
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                let kind = entry.file_type()?;
-                if kind.is_dir() {
-                    if !should_skip_dir(&entry.file_name()) {
-                        pending.push(path);
-                    }
-                } else if kind.is_file() && is_source_file(&path) {
-                    let relative = path
-                        .strip_prefix(&root)
-                        .ok()
-                        .and_then(Path::to_str)
-                        .ok_or_else(|| invalid("source file path cannot be represented"))?
-                        .replace('\\', "/");
-                    if entry.metadata()?.len() > MAX_BLOB_BYTES as u64 {
-                        return Err(invalid(format!("oversized source file {relative}")));
-                    }
-                    paths.push((relative, path));
-                }
-            }
-        }
+        visit_source_files(&root, &root, "source", |relative, path| {
+            paths.push((relative, path));
+            Ok(())
+        })?;
         if paths.is_empty() {
             return Err(invalid(
                 "source directory contains no .lua, .xml, or .toc files",
@@ -409,8 +389,21 @@ pub fn read_addon(root: &Path) -> Result<AddonTree> {
 }
 
 fn walk_addon(parent: &Path, directory: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut pending = vec![directory.to_owned()];
     let mut files = BTreeMap::new();
+    visit_source_files(parent, directory, "addon", |relative, path| {
+        files.insert(relative, fs::read(path)?);
+        Ok(())
+    })?;
+    Ok(files)
+}
+
+fn visit_source_files(
+    parent: &Path,
+    directory: &Path,
+    label: &str,
+    mut visit: impl FnMut(String, PathBuf) -> Result<()>,
+) -> Result<()> {
+    let mut pending = vec![directory.to_owned()];
     while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -425,14 +418,14 @@ fn walk_addon(parent: &Path, directory: &Path) -> Result<BTreeMap<String, Vec<u8
                     .strip_prefix(parent)
                     .ok()
                     .and_then(Path::to_str)
-                    .ok_or_else(|| invalid("addon file path cannot be represented"))?
+                    .ok_or_else(|| invalid(format!("{label} file path cannot be represented")))?
                     .replace('\\', "/");
                 if entry.metadata()?.len() > MAX_BLOB_BYTES as u64 {
-                    return Err(invalid(format!("oversized addon file {relative}")));
+                    return Err(invalid(format!("oversized {label} file {relative}")));
                 }
-                files.insert(relative, fs::read(path)?);
+                visit(relative, path)?;
             }
         }
     }
-    Ok(files)
+    Ok(())
 }

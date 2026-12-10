@@ -27,24 +27,41 @@ impl Drop for Module {
 }
 
 macro_rules! api {
-    ($($name:ident($($arg:ty),*) $(-> $ret:ty)?;)+)=>{
+    ($vis:vis $table:ident { $($name:ident($($arg:ty),*) $(-> $ret:ty)?;)+ }) => {
         #[allow(non_snake_case)]
-        pub(super) struct Api{_module:Module,$(pub $name:unsafe extern "C" fn($($arg),*) $(->$ret)?,)+}
-        impl Api{
-            pub fn load()->io::Result<Self>{unsafe{
-                let dll=LoadLibraryExW(w!("icu.dll"),null_mut(),LOAD_LIBRARY_SEARCH_SYSTEM32);
-                if dll.is_null(){return Err(io::Error::last_os_error());}
-                let module=Module(dll);
-                Ok(Self{$($name:{
-                    let name=CStr::from_bytes_with_nul(concat!(stringify!($name),"\0").as_bytes()).expect("static ICU export name");
-                    let ptr=GetProcAddress(dll,name.as_ptr().cast()).ok_or_else(||io::Error::new(io::ErrorKind::Unsupported,stringify!($name)))?;
-                    std::mem::transmute::<unsafe extern "system" fn()->isize,unsafe extern "C" fn($($arg),*) $(->$ret)?>(ptr)
-                },)+_module:module})
-            }}
+        $vis struct $table {
+            _module: Module,
+            $(pub $name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)+
         }
-    }
+        impl $table {
+            pub fn load() -> io::Result<Self> {
+                // SAFETY: the table owns the System32 DLL backing its typed ICU exports.
+                unsafe {
+                    let dll = LoadLibraryExW(w!("icu.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+                    if dll.is_null() { return Err(io::Error::last_os_error()); }
+                    let module = Module(dll);
+                    Ok(Self {
+                        $($name: {
+                            let name = CStr::from_bytes_with_nul(concat!(stringify!($name), "\0").as_bytes())
+                                .expect("static ICU export name");
+                            let ptr = GetProcAddress(dll, name.as_ptr().cast())
+                                .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, stringify!($name)))?;
+                            std::mem::transmute::<unsafe extern "system" fn() -> isize,
+                                                 unsafe extern "C" fn($($arg),*) $(-> $ret)?>(ptr)
+                        },)+
+                        _module: module,
+                    })
+                }
+            }
+        }
+    };
 }
-api! {
+api! { pub(crate) Collation {
+    ucol_open(Locale,Status)->Handle;
+    ucol_strcollUTF8(*const c_void,Locale,i32,Locale,i32,Status)->i32;
+    ucol_close(Handle);
+}}
+api! { pub(super) Api {
     u_getVersion(*mut u8);
     u_errorName(i32)->Locale;
     uloc_forLanguageTag(Locale,*mut c_char,i32,Status,Status)->i32;
@@ -84,4 +101,4 @@ api! {
     usearch_first(Handle,Status)->i32;
     usearch_next(Handle,Status)->i32;
     usearch_getMatchedLength(Handle)->i32;
-}
+}}

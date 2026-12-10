@@ -527,14 +527,17 @@ fn parse_file(path: String, bytes: Vec<u8>) -> Result<Parsed> {
                 });
             }
             for script in xml.scripts {
+                let source_line = |line: usize| {
+                    script
+                        .line_map
+                        .get(line.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(script.line)
+                };
                 let inline = Document::new(script.code.into_bytes());
                 let found = scan_lua("", &inline);
                 for mut edge in found.relationships {
-                    edge.location = at(script
-                        .line_map
-                        .get(edge.location.line - 1)
-                        .copied()
-                        .unwrap_or(script.line));
+                    edge.location = at(source_line(edge.location.line));
                     if edge.from == "<file>" {
                         edge.from = script.owner.as_ref().map_or_else(
                             || format!("{}:{}", file.path, script.tag),
@@ -544,16 +547,8 @@ fn parse_file(path: String, bytes: Vec<u8>) -> Result<Parsed> {
                     facts.relationships.push(edge);
                 }
                 for mut declaration in found.declarations {
-                    declaration.end_line = script
-                        .line_map
-                        .get(declaration.end_line.saturating_sub(1))
-                        .copied()
-                        .unwrap_or(script.line);
-                    declaration.location = at(script
-                        .line_map
-                        .get(declaration.location.line - 1)
-                        .copied()
-                        .unwrap_or(script.line));
+                    declaration.end_line = source_line(declaration.end_line);
+                    declaration.location = at(source_line(declaration.location.line));
                     facts.declarations.push(declaration);
                 }
                 file.syntax_issues = file
@@ -1202,52 +1197,33 @@ fn map_snapshot(path: &Path) -> Result<(Mmap, File)> {
     Ok((copy.make_read_only()?, file))
 }
 
-fn encode_edge(kind: RelationshipKind) -> u8 {
-    match kind {
-        RelationshipKind::Call => 0,
-        RelationshipKind::EventRegistration => 1,
-        RelationshipKind::Hook => 2,
-        RelationshipKind::Mixin => 3,
-        RelationshipKind::XmlInheritance => 4,
-        RelationshipKind::XmlHandler => 5,
-        RelationshipKind::Load => 6,
+// Both directions use the same stable archive tags.
+macro_rules! archive_tags {
+    ($ty:ident, $encode:ident, $decode:ident, {$($variant:ident = $tag:literal),+ $(,)?}) => {
+        fn $encode(value: $ty) -> u8 {
+            match value { $($ty::$variant => $tag),+ }
+        }
+        fn $decode(tag: u8) -> Option<$ty> {
+            match tag { $($tag => Some($ty::$variant),)+ _ => None }
+        }
     }
 }
 
-fn encode_confidence(value: Confidence) -> u8 {
-    match value {
-        Confidence::Exact => 0,
-        Confidence::Inferred => 1,
-        Confidence::Ambiguous => 2,
-    }
-}
+archive_tags!(RelationshipKind, encode_edge, edge_kind, {
+    Call = 0, EventRegistration = 1, Hook = 2, Mixin = 3, XmlInheritance = 4, XmlHandler = 5, Load = 6
+});
+archive_tags!(Confidence, encode_confidence, edge_confidence, { Exact = 0, Inferred = 1, Ambiguous = 2 });
 
 pub(crate) fn decode_edge(
     edge: &ArchivedEdgeRow,
     file: &ArchivedIndexedFile,
 ) -> Option<Relationship> {
-    let kind = match edge.kind {
-        0 => RelationshipKind::Call,
-        1 => RelationshipKind::EventRegistration,
-        2 => RelationshipKind::Hook,
-        3 => RelationshipKind::Mixin,
-        4 => RelationshipKind::XmlInheritance,
-        5 => RelationshipKind::XmlHandler,
-        6 => RelationshipKind::Load,
-        _ => return None,
-    };
-    let confidence = match edge.confidence {
-        0 => Confidence::Exact,
-        1 => Confidence::Inferred,
-        2 => Confidence::Ambiguous,
-        _ => return None,
-    };
     Some(Relationship {
         parser_offset: None,
         from: edge.from.as_str().into(),
         to: edge.to.as_str().into(),
-        kind,
-        confidence,
+        kind: edge_kind(edge.kind)?,
+        confidence: edge_confidence(edge.confidence)?,
         location: Location {
             path: file.path.as_str().into(),
             line: edge.line.to_native() as usize,

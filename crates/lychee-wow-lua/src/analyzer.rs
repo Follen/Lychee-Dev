@@ -269,11 +269,7 @@ fn bindings(
             }
         }
         if let Some(function) = closure.syntax().parent().and_then(LuaFuncStat::cast)
-            && let Some(LuaExpr::IndexExpr(index)) =
-                function.get_func_name().map(|var| var.to_expr())
-            && index
-                .get_index_token()
-                .is_some_and(|token| token.get_text() == ":")
+            && syntax::is_method(&function)
         {
             bind("self", start, end);
         }
@@ -1355,13 +1351,23 @@ struct LoadOrderCtx<'a> {
 }
 
 impl LoadOrderCtx<'_> {
+    fn walk_exprs(&mut self, exprs: impl IntoIterator<Item = LuaExpr>) {
+        for expr in exprs {
+            self.walk_expr(&expr, None);
+        }
+    }
+
+    fn walk_body(&mut self, body: Option<LuaBlock>) {
+        if let Some(body) = body {
+            self.walk_block(&body);
+        }
+    }
+
     fn walk_block(&mut self, block: &LuaBlock) {
         for stat in block.get_stats() {
             match stat {
                 LuaStat::LocalStat(local) => {
-                    for expr in local.get_value_exprs() {
-                        self.walk_expr(&expr, None);
-                    }
+                    self.walk_exprs(local.get_value_exprs());
                 }
                 LuaStat::AssignStat(assign) => {
                     let (vars, exprs) = assign.get_var_and_expr_list();
@@ -1412,56 +1418,34 @@ impl LoadOrderCtx<'_> {
                     }
                 }
                 LuaStat::IfStat(if_stat) => {
-                    if let Some(cond) = if_stat.get_condition_expr() {
-                        self.walk_expr(&cond, None);
-                    }
-                    if let Some(b) = if_stat.get_block() {
-                        self.walk_block(&b);
-                    }
+                    self.walk_exprs(if_stat.get_condition_expr());
+                    self.walk_body(if_stat.get_block());
                     for clause in if_stat.get_all_clause() {
-                        if let Some(cond) = clause.get_condition_expr() {
-                            self.walk_expr(&cond, None);
-                        }
-                        if let Some(b) = clause.get_block() {
-                            self.walk_block(&b);
-                        }
+                        self.walk_exprs(clause.get_condition_expr());
+                        self.walk_body(clause.get_block());
                     }
                 }
                 LuaStat::ForStat(stat) => {
-                    for expr in stat.get_iter_expr() {
-                        self.walk_expr(&expr, None);
-                    }
+                    self.walk_exprs(stat.get_iter_expr());
                     self.walk_optional_loop(stat.get_block());
                 }
                 LuaStat::ForRangeStat(stat) => {
-                    for expr in stat.get_expr_list() {
-                        self.walk_expr(&expr, None);
-                    }
+                    self.walk_exprs(stat.get_expr_list());
                     self.walk_optional_loop(stat.get_block());
                 }
                 LuaStat::WhileStat(stat) => {
-                    if let Some(cond) = stat.get_condition_expr() {
-                        self.walk_expr(&cond, None);
-                    }
+                    self.walk_exprs(stat.get_condition_expr());
                     self.walk_optional_loop(stat.get_block());
                 }
                 LuaStat::RepeatStat(stat) => {
-                    if let Some(body) = stat.get_block() {
-                        self.walk_block(&body);
-                    }
-                    if let Some(cond) = stat.get_condition_expr() {
-                        self.walk_expr(&cond, None);
-                    }
+                    self.walk_body(stat.get_block());
+                    self.walk_exprs(stat.get_condition_expr());
                 }
                 LuaStat::DoStat(do_stat) => {
-                    if let Some(b) = do_stat.get_block() {
-                        self.walk_block(&b);
-                    }
+                    self.walk_body(do_stat.get_block());
                 }
                 LuaStat::ReturnStat(ret) => {
-                    for expr in ret.get_expr_list() {
-                        self.walk_expr(&expr, None);
-                    }
+                    self.walk_exprs(ret.get_expr_list());
                 }
                 _ => {}
             }
@@ -1815,7 +1799,7 @@ fn semantic_sources(
     defs.push_str(&schema.defs);
     let mut mixin_id = 0;
     let mut frame_id = 0;
-    let mut global_widget_bases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut global_widget_bases: BTreeMap<String, String> = BTreeMap::new();
     parsed.units
         .iter()
         .zip(&parsed.docs)
@@ -1828,7 +1812,7 @@ fn semantic_sources(
                 };
             };
             let mut patches = Vec::new();
-            let mut unit_widget_bases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut unit_widget_bases: BTreeMap<String, String> = BTreeMap::new();
             let chunk = tree.get_chunk_node();
             if let Some(namespace) = &unit.namespace
                 && let Some(block) = chunk.get_block()
@@ -1899,6 +1883,16 @@ fn semantic_sources(
                 let Some(callee) = syntax::path(&prefix) else {
                     continue;
                 };
+                let mut bind_widget = |widget: &str| {
+                    let Some(parent) = call.syntax().parent().and_then(LuaStat::cast) else { return };
+                    let global = matches!(parent, LuaStat::AssignStat(_));
+                    if let Some(name) = first_binding(parent) {
+                        unit_widget_bases.insert(name.clone(), widget.to_owned());
+                        if global {
+                            global_widget_bases.insert(name, widget.to_owned());
+                        }
+                    }
+                };
                 if callee == "CreateFrame" && lexical_binding(&locals, &callee, syntax::start(&call)).is_none() {
                     let args = syntax::args(&call);
                     let widget = args
@@ -1929,43 +1923,22 @@ fn semantic_sources(
                             created_class = class;
                         }
                     }
-                    let parent_stat = call.syntax().parent().and_then(LuaStat::cast);
-                    if let Some(binding) = parent_stat.clone().and_then(first_binding) {
-                        unit_widget_bases.insert(binding.clone(), vec![created_class.clone()]);
-                        if matches!(parent_stat, Some(LuaStat::AssignStat(_))) {
-                            global_widget_bases.insert(binding, vec![created_class.clone()]);
-                        }
-                    }
+                    bind_widget(&created_class);
                     if let Some(global_name) = args
                         .get(1)
                         .and_then(syntax::literal_string)
                         .filter(|name| is_lua_name(name))
                     {
                         let _ = writeln!(defs, "---@type {created_class}\n{global_name} = {global_name}");
-                        global_widget_bases.insert(global_name, vec![created_class]);
+                        global_widget_bases.insert(global_name, created_class);
                     }
                     continue;
                 }
                 if call.is_colon_call()
                     && let Some((_, method)) = callee.rsplit_once('.')
-                    && let Some(widget) = match method {
-                        "CreateFontString" => Some("FontString"),
-                        "CreateTexture" => Some("Texture"),
-                        "CreateMaskTexture" => Some("MaskTexture"),
-                        "CreateLine" => Some("Line"),
-                        "CreateAnimationGroup" => Some("AnimationGroup"),
-                        "CreateControlPoint" => Some("ControlPoint"),
-                        "CreateAnimation" => Some("Animation"),
-                        _ => None,
-                    }
+                    && let Some(widget) = crate::widgets::factory_widget(method)
                 {
-                    let parent_stat = call.syntax().parent().and_then(LuaStat::cast);
-                    if let Some(binding) = parent_stat.clone().and_then(first_binding) {
-                        unit_widget_bases.insert(binding.clone(), vec![widget.to_owned()]);
-                        if matches!(parent_stat, Some(LuaStat::AssignStat(_))) {
-                            global_widget_bases.insert(binding, vec![widget.to_owned()]);
-                        }
-                    }
+                    bind_widget(widget);
                     continue;
                 }
                 if !matches!(callee.as_str(), "CreateFromMixins" | "Mixin") {
@@ -2001,53 +1974,36 @@ fn semantic_sources(
                     .as_ref()
                     .and_then(|name| mixin_types.get(name).cloned())
                     .unwrap_or_else(|| format!("LycheeCombined_{mixin_id}"));
-                let mut all_bases = Vec::new();
-                if let Some(ref target) = mixin_target {
-                    let existing = unit_widget_bases
-                        .get(target)
+                let existing = mixin_target.as_ref().and_then(|target| {
+                    unit_widget_bases.get(target)
                         .or_else(|| global_widget_bases.get(target))
-                        .cloned()
-                        .or_else(|| schema.layouts.get(target).map(|c| vec![c.clone()]));
-                    if let Some(existing) = existing {
-                        for base in existing {
-                            if base != class && !all_bases.contains(&base) {
-                                all_bases.push(base);
-                            }
-                        }
-                    }
-                }
-                for base in bases {
-                    if base != class && !all_bases.contains(&base) {
-                        all_bases.push(base);
-                    }
-                }
-                let mut extra_fields = Vec::new();
-                if let Some(ref name) = assigned {
-                    if let Some((xbases, xfields)) = schema.mixin_extras.get(name) {
-                        for base in xbases {
-                            if base != &class && !all_bases.contains(base) {
-                                all_bases.push(base.clone());
-                            }
-                        }
-                        extra_fields.extend(xfields.iter().map(|(k, v)| (k.clone(), v.clone())));
-                    }
-                    if let Some(methods) = addon_methods.get(name) {
-                        for m in methods {
-                            extra_fields.push((m.clone(), "function".into()));
-                        }
+                        .or_else(|| schema.layouts.get(target))
+                });
+                let extras = assigned.as_ref().and_then(|name| schema.mixin_extras.get(name));
+                let mut all_bases = Vec::new();
+                for base in existing.into_iter().chain(&bases).chain(extras.into_iter().flat_map(|(bases, _)| bases)) {
+                    if base != &class && !all_bases.contains(&base.as_str()) {
+                        all_bases.push(base.as_str());
                     }
                 }
                 mixin_id += 1;
                 let _ = writeln!(defs, "\n---@class {class}: {}", all_bases.join(", "));
-                for (k, ty) in extra_fields {
-                    let _ = writeln!(defs, "---@field {k} {ty}");
+                if let Some((_, fields)) = extras {
+                    for (name, ty) in fields {
+                        let _ = writeln!(defs, "---@field {name} {ty}");
+                    }
+                }
+                if let Some(methods) = assigned.as_ref().and_then(|name| addon_methods.get(name)) {
+                    for name in methods {
+                        let _ = writeln!(defs, "---@field {name} function");
+                    }
                 }
                 let _ = writeln!(defs, "---@return {class}\nfunction {factory}(...) end");
                 patches.push((syntax::start(&prefix), syntax::end(&prefix), factory));
                 if let Some(ref target) = mixin_target {
-                    unit_widget_bases.insert(target.clone(), vec![class.clone()]);
-                    if global_widget_bases.contains_key(target) {
-                        global_widget_bases.insert(target.clone(), vec![class.clone()]);
+                    unit_widget_bases.insert(target.clone(), class.clone());
+                    if let Some(existing) = global_widget_bases.get_mut(target) {
+                        existing.clone_from(&class);
                     }
                 }
                 if callee == "Mixin"

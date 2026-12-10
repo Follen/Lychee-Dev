@@ -432,12 +432,10 @@ const BUILTIN_TYPEDEFS: &[(&str, &str, &str)] = &[
     ("normalizedValue", "number", "Scalar value normalized to the [0, 1] range."),
 ];
 
-fn make_builtin_typedef(ty_name: &str, lua_type: &str, doc: &str) -> ApiRecord {
-    let mut attributes = BTreeMap::new();
-    attributes.insert("AliasOf".into(), Value::String(lua_type.into()));
+fn builtin_record(kind: ApiKind, name: &str, doc: &str) -> ApiRecord {
     ApiRecord {
-        kind: ApiKind::Structure,
-        name: ty_name.into(),
+        kind,
+        name: name.into(),
         namespace: None,
         system: Some("Builtin".into()),
         path: BUILTIN_PATH.into(),
@@ -448,8 +446,16 @@ fn make_builtin_typedef(ty_name: &str, lua_type: &str, doc: &str) -> ApiRecord {
         payload: Vec::new(),
         fields: Vec::new(),
         security: BTreeMap::new(),
-        attributes,
+        attributes: BTreeMap::new(),
     }
+}
+
+fn make_builtin_typedef(name: &str, lua_type: &str, doc: &str) -> ApiRecord {
+    let mut record = builtin_record(ApiKind::Structure, name, doc);
+    record
+        .attributes
+        .insert("AliasOf".into(), Value::String(lua_type.into()));
+    record
 }
 
 /// Synthesize a documented typedef record for well-known C++ API type aliases.
@@ -500,25 +506,15 @@ fn build_builtin_records(include_secret_builtins: bool) -> Vec<ApiRecord> {
                 security: BTreeMap::new(),
                 documentation: Vec::new(),
             };
-            let mut security = BTreeMap::new();
+            let mut record = builtin_record(ApiKind::Function, builtin.name, builtin.doc);
+            record.arguments = builtin.args.iter().map(slot).collect();
+            record.returns = builtin.returns.iter().map(slot).collect();
             if builtin.protected {
-                security.insert("IsProtectedFunction".into(), Value::Bool(true));
+                record
+                    .security
+                    .insert("IsProtectedFunction".into(), Value::Bool(true));
             }
-            ApiRecord {
-                kind: ApiKind::Function,
-                name: builtin.name.into(),
-                namespace: None,
-                system: Some("Builtin".into()),
-                path: BUILTIN_PATH.into(),
-                line: 0,
-                documentation: vec![builtin.doc.into()],
-                arguments: builtin.args.iter().map(slot).collect(),
-                returns: builtin.returns.iter().map(slot).collect(),
-                payload: Vec::new(),
-                fields: Vec::new(),
-                security,
-                attributes: BTreeMap::new(),
-            }
+            record
         })
         .collect()
 }
