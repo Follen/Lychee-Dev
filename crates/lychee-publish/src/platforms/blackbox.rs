@@ -708,6 +708,30 @@ fn sensitive_cookie(raw: &str) -> Result<HeaderValue, PublishError> {
     Ok(value)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlackboxCosKind {
+    Module,
+    Image,
+}
+
+impl BlackboxCosKind {
+    fn api_type(self) -> &'static str {
+        match self {
+            Self::Module => "module",
+            Self::Image => "img",
+        }
+    }
+
+    fn key_prefix(self) -> &'static str {
+        match self {
+            Self::Module => "wow/module/",
+            Self::Image => "wow/img/",
+        }
+    }
+}
+
+const LEGACY_LOGO_REMEDIATION: &str = "Blackbox module has no Heybox-hosted icon; supply metadata.logoFile (local image) or a https://wow.max-c.com/wow/img/... logoUrl";
+
 /// Blackbox workshop client with an explicit authorization provider.
 pub struct Blackbox {
     http: Http,
@@ -1169,6 +1193,30 @@ impl Blackbox {
             .await?;
         let key = author_key(resource);
         let id = req.target.id.as_deref();
+        let mut module = match resource {
+            Resource::Plugin => Some(plugin_submission(req, artifact.is_some())?),
+            Resource::Project => Some(project_form(req)?),
+            _ => None,
+        };
+        let (logo, proofs) = module
+            .as_ref()
+            .map(ModuleForm::read_images)
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(image) = &logo {
+            let evidence = AuthorEvidence::parse(
+                submission
+                    .operation()
+                    .evidence
+                    .as_deref()
+                    .unwrap_or_default(),
+            );
+            if evidence.uploaded_logo_blake3 != Some(blake3::hash(&image.bytes).to_hex().as_str()) {
+                return Err(input(
+                    "local icon content changed since the operation was prepared; use a new operation ID",
+                ));
+            }
+        }
         let mut original_project = None;
         let share = if resource == Resource::Share {
             let mut config = share_configuration(req)?;
@@ -1194,7 +1242,14 @@ impl Blackbox {
                     PublishError::Rejected("Blackbox publication absent from owned list".into())
                 })?;
             if resource == Resource::Project {
-                original_project = Some(self.detail(resource, row).await?);
+                let original = self.detail(resource, row).await?;
+                if req.metadata["logoUrl"].is_null()
+                    && logo.is_none()
+                    && !blackbox_hosted_image_url(&original["logoUrl"])
+                {
+                    return Err(PublishError::Rejected(LEGACY_LOGO_REMEDIATION.into()));
+                }
+                original_project = Some(original);
             } else if matches!(resource, Resource::WeakAura | Resource::Share) {
                 let detail = self.detail(resource, row).await?;
                 if http::number(&detail["AuditState"]) == Some(1) {
@@ -1211,6 +1266,18 @@ impl Blackbox {
             submission.remember(&Receipt {
                 remote_id: id.into(),
             })?;
+        }
+        let mut uploaded_logo = None;
+        if let (Some(image), Some(module)) = (logo, &mut module) {
+            let url = self.upload_image(&image).await?;
+            submission.remember_blackbox_logo(&url)?;
+            let field = if resource == Resource::Plugin {
+                "iconUrl"
+            } else {
+                "logoUrl"
+            };
+            module.form[field] = json!(url);
+            uploaded_logo = Some(url);
         }
         let mut query = Vec::new();
         let backup;
@@ -1240,7 +1307,17 @@ impl Blackbox {
                 (route, json!({"configuration":config.to_string()}))
             }
             Resource::Plugin => {
-                let mut form = plugin_submission(req, artifact.is_some())?;
+                let mut form = module.ok_or_else(|| protocol("missing plugin form"))?.form;
+                if !proofs.is_empty() {
+                    let mut urls = form["proofUrls"].as_str().unwrap_or_default().to_owned();
+                    for proof in proofs {
+                        if !urls.is_empty() {
+                            urls.push(',');
+                        }
+                        urls.push_str(&self.upload_image(&proof).await?);
+                    }
+                    form["proofUrls"] = json!(urls);
+                }
                 if let Some(artifact) = artifact {
                     let digest = submission
                         .operation()
@@ -1252,7 +1329,7 @@ impl Blackbox {
                 ("/wow/open_platform/plugin/submit/", form)
             }
             Resource::Project => {
-                let mut form = project_form(req)?;
+                let mut form = module.ok_or_else(|| protocol("missing project form"))?.form;
                 if let Some(original) = original_project {
                     for key in [
                         "logoUrl",
@@ -1297,7 +1374,9 @@ impl Blackbox {
         }
         // WA and share create commonly acknowledge without an ID. Correlate by
         // the pre-write list and the exact editable fields before recording one.
-        self.find_author(submission.operation(), None, &ids)
+        let mut op = submission.operation().clone();
+        op.blackbox_logo = uploaded_logo;
+        self.find_author(&op, None, &ids)
             .await
             .map_err(|_| {
                 PublishError::Pending("acknowledged Blackbox publication awaits readback".into())
@@ -1313,6 +1392,13 @@ impl Blackbox {
         op: &Operation,
         receipt: Option<&Receipt>,
     ) -> Result<ReadbackOutcome, PublishError> {
+        let evidence = AuthorEvidence::parse(op.evidence.as_deref().unwrap_or_default());
+        if evidence.uploaded_logo_blake3.is_some() && op.blackbox_logo.is_none() {
+            return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
+                DiagnosticStage::Readback,
+                "Blackbox local icon upload was not recorded before submission",
+            )));
+        }
         let Some(baseline) = &op.baseline else {
             return Ok(ReadbackOutcome::pending(ProblemDetail::pending_visibility(
                 DiagnosticStage::Readback,
@@ -1337,6 +1423,7 @@ impl Blackbox {
         baseline: &[String],
     ) -> Result<Option<(Receipt, ReadbackOutcome)>, PublishError> {
         let resource = op.target.resource;
+        let evidence = AuthorEvidence::parse(op.evidence.as_deref().unwrap_or_default());
         let selected = receipt.map(|r| &r.remote_id).or(op.target.id.as_ref());
         let mut found = None;
         for row in self.author_rows(resource, &op.target.project, None).await? {
@@ -1347,11 +1434,38 @@ impl Blackbox {
                 continue;
             }
             let detail = self.detail(resource, &row).await?;
-            let evidence = op.evidence.as_deref();
-            let (fields, initial_version) = evidence
-                .and_then(|s| s.split_once('|'))
-                .map_or((evidence, None), |(m, v)| (Some(m), Some(v)));
-            if !matches_fields(fields, &detail) {
+            if let Some(hash) = evidence.uploaded_logo_blake3 {
+                let Some(expected_url) = &op.blackbox_logo else {
+                    return Ok(None);
+                };
+                let mismatch = match self
+                    .matches_uploaded_logo(&detail["logoUrl"], expected_url, hash)
+                    .await
+                {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        Some("Blackbox module logoUrl does not match uploaded icon".to_owned())
+                    }
+                    Err(error) => Some(format!(
+                        "Blackbox module logoUrl could not be verified against uploaded icon: {error}"
+                    )),
+                };
+                if let Some(reason) = mismatch {
+                    if selected.is_some() {
+                        let diagnostic = ProblemDetail::mismatch(
+                            DiagnosticStage::Readback,
+                            vec!["logoUrl".into()],
+                            reason,
+                        );
+                        return Ok(Some((
+                            Receipt { remote_id: id },
+                            ReadbackOutcome::pending(diagnostic),
+                        )));
+                    }
+                    continue;
+                }
+            }
+            if !matches_fields(Some(evidence.fields), &detail) {
                 continue;
             }
             let mut version_rejected = false;
@@ -1365,7 +1479,7 @@ impl Blackbox {
                     if op.artifact.is_none() {
                         published["packageUrl"] = json!(version_url(&version));
                     }
-                    if Some(http::fingerprint(&published).as_str()) != initial_version {
+                    if Some(http::fingerprint(&published).as_str()) != evidence.initial_version {
                         continue;
                     }
                     if let Some(digest) = &op.artifact
@@ -1535,9 +1649,38 @@ impl Blackbox {
         artifact: &Artifact,
         digest: &crate::ArtifactDigest,
     ) -> Result<String, PublishError> {
+        self.upload_cos_object(
+            BlackboxCosKind::Module,
+            artifact.name(),
+            artifact.bytes(),
+            &digest.md5,
+            None,
+        )
+        .await
+    }
+
+    async fn upload_image(&self, image: &http::LocalImage) -> Result<String, PublishError> {
+        let md5 = hex::encode(Md5::digest(&image.bytes));
+        self.upload_cos_object(
+            BlackboxCosKind::Image,
+            &image.file_name,
+            &image.bytes,
+            &md5,
+            Some(image.mime),
+        )
+        .await
+    }
+
+    async fn cos_upload_grant(
+        &self,
+        kind: BlackboxCosKind,
+        file_name: &str,
+        byte_len: u64,
+    ) -> Result<(CosObject, TemporaryCredential), PublishError> {
         let metadata = json!({"upload_infos": [{
-            "filename": artifact.name(), "file_size": digest.bytes as f64 / 1048576.0, "type": "module"
-        }]}).to_string();
+            "filename": file_name, "file_size": byte_len as f64 / 1048576.0, "type": kind.api_type()
+        }]})
+        .to_string();
         let token = self
             .call(
                 Method::POST,
@@ -1557,18 +1700,83 @@ impl Blackbox {
         let region = info["region"].as_str().unwrap_or("ap-shanghai");
         let key = files[0]["key"]
             .as_str()
-            .filter(|key| key.starts_with("wow/module/"))
+            .filter(|key| key.starts_with(kind.key_prefix()))
             .ok_or_else(|| protocol("invalid Blackbox COS key"))?;
         if info["host"] != "wow.max-c.com" {
             return Err(protocol("invalid Blackbox public download origin"));
         }
         let object = CosObject::new(&format!("https://{bucket}.cos.{region}.myqcloud.com"), key)?;
         let credentials = TemporaryCredential::from_grant(info)?;
-        cos::put(&self.http, &object, credentials, artifact, digest).await?;
+        Ok((object, credentials))
+    }
+
+    /// Request an image grant and return only its validated public host and object key.
+    ///
+    /// # Errors
+    /// Returns an error if the session, grant request, or returned object is invalid.
+    pub async fn probe_image_upload_grant(
+        &self,
+        file_name: &str,
+        byte_len: u64,
+    ) -> Result<(String, String), PublishError> {
+        let (object, _) = self
+            .cos_upload_grant(BlackboxCosKind::Image, file_name, byte_len)
+            .await?;
+        Ok(("wow.max-c.com".into(), object.key))
+    }
+
+    async fn upload_cos_object(
+        &self,
+        kind: BlackboxCosKind,
+        file_name: &str,
+        bytes: &[u8],
+        md5_hex: &str,
+        content_type: Option<&str>,
+    ) -> Result<String, PublishError> {
+        let (object, credentials) = self
+            .cos_upload_grant(kind, file_name, bytes.len() as u64)
+            .await?;
+        cos::put_bytes(
+            &self.http,
+            &object,
+            credentials,
+            bytes,
+            md5_hex,
+            content_type,
+        )
+        .await?;
         let mut url = object.url()?;
         url.set_host(Some("wow.max-c.com"))
             .map_err(|_| protocol("invalid public object URL"))?;
         Ok(url.to_string())
+    }
+
+    async fn matches_uploaded_logo(
+        &self,
+        remote: &Value,
+        expected_url: &str,
+        hash: &str,
+    ) -> Result<bool, PublishError> {
+        if !blackbox_hosted_image_url(remote) {
+            return Ok(false);
+        }
+        let Some(raw) = remote.as_str() else {
+            return Ok(false);
+        };
+        if raw == expected_url {
+            return Ok(true);
+        }
+        // The loopback workshop serves the public storage routes in replay tests.
+        let url = if http::is_loopback(&self.http.origin) {
+            let parsed =
+                url::Url::parse(raw).map_err(|_| protocol("invalid Blackbox image URL"))?;
+            self.http.route(parsed.path())
+        } else {
+            self.http.storage_url(raw, &["wow.max-c.com"])?
+        };
+        let reply = http::send(self.http.client.get(url)).await?;
+        let bytes = http::bytes(reply, http::MAX_LOCAL_IMAGE_BYTES).await?;
+        Ok(blake3::hash(&bytes).to_hex().as_str() == hash)
     }
 
     async fn matches_artifact(
@@ -1667,10 +1875,10 @@ impl PublishPlatform for Blackbox {
                 if let Some(file) = artifact {
                     archive::check(file)?;
                 }
-                plugin_submission(request, artifact.is_some())?;
+                plugin_submission(request, artifact.is_some())?.read_images()?;
             }
             (Resource::Project, Action::Update, None) => {
-                project_form(request)?;
+                project_form(request)?.read_images()?;
             }
             (Resource::WeakAura, Action::Create | Action::Update, None) => {
                 wa_configuration(request)?;
@@ -1698,7 +1906,7 @@ impl PublishPlatform for Blackbox {
     fn evidence(&self, request: &PublishRequest, artifact: Option<&Artifact>) -> Option<String> {
         if author_publication(request.target.resource, request.action) {
             let fields = field_evidence(&author_fields(request).ok()?)?;
-            if request.target.resource == Resource::Plugin {
+            let initial_version = if request.target.resource == Resource::Plugin {
                 let m = &request.metadata;
                 let mut expected = module_metadata(
                     &json!({"name":m["versionName"].as_str()?.trim(),"type":m["type"],"gameVersions":m["gameVersionIds"]}),
@@ -1706,9 +1914,29 @@ impl PublishPlatform for Blackbox {
                 if artifact.is_none() {
                     expected["packageUrl"] = m["packageUrl"].clone();
                 }
-                return Some(format!("{fields}|{}", http::fingerprint(&expected)));
-            }
-            return Some(fields);
+                Some(http::fingerprint(&expected))
+            } else {
+                None
+            };
+            let logo_file = match request.target.resource {
+                Resource::Plugin => request.metadata["iconFile"].as_str(),
+                Resource::Project => request.metadata["logoFile"].as_str(),
+                _ => None,
+            };
+            let digest = logo_file
+                .map(|path| {
+                    http::read_local_image(path).map(|image| blake3::hash(&image.bytes).to_hex())
+                })
+                .transpose()
+                .ok()?;
+            return Some(
+                AuthorEvidence {
+                    fields: &fields,
+                    initial_version: initial_version.as_deref(),
+                    uploaded_logo_blake3: digest.as_ref().map(|hash| hash.as_str()),
+                }
+                .encode(),
+            );
         }
         if request.target.resource == Resource::Backup && request.action != Action::Update {
             let mut manifest = backup_plan(request, artifact).ok()?.manifest;
@@ -2060,10 +2288,30 @@ impl PublishPlatform for Blackbox {
                 let rows = self
                     .author_rows(resource, &request.target.project, None)
                     .await?;
-                let id_ok = request.target.id.as_deref().is_none_or(|id| {
+                let selected = request.target.id.as_deref().and_then(|id| {
                     rows.iter()
-                        .any(|row| identifier(&row[author_key(resource)]).as_deref() == Some(id))
+                        .find(|row| identifier(&row[author_key(resource)]).as_deref() == Some(id))
                 });
+                let id_ok = request.target.id.is_none() || selected.is_some();
+                if resource == Resource::Project
+                    && request.metadata["logoUrl"].is_null()
+                    && request.metadata["logoFile"].is_null()
+                    && let Some(row) = selected
+                {
+                    let valid_logo =
+                        blackbox_hosted_image_url(&self.detail(resource, row).await?["logoUrl"]);
+                    checks.push(PreflightCheck {
+                        name: "blackbox_module_logo".into(),
+                        ok: valid_logo,
+                        detail: if valid_logo {
+                            "module icon is hosted on Heybox"
+                        } else {
+                            LEGACY_LOGO_REMEDIATION
+                        }
+                        .into(),
+                    });
+                    ok &= valid_logo;
+                }
                 checks.push(PreflightCheck {
                     name: "blackbox_author_rows".into(),
                     ok: id_ok,
@@ -2800,6 +3048,36 @@ fn image_url(v: &Value) -> bool {
         .is_some_and(|u| u.scheme() == "https" && u.has_host() && http::clean_url(&u))
 }
 
+fn blackbox_hosted_image_url(v: &Value) -> bool {
+    let Some(raw) = v.as_str() else { return false };
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    let Some((authority, path)) = raw
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('/'))
+    else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.port().is_none()
+        && http::clean_url(&url)
+        && url.query().is_none()
+        && url.host_str() == Some("wow.max-c.com")
+        && authority.eq_ignore_ascii_case("wow.max-c.com")
+        && path.strip_prefix("wow/img/").is_some_and(|key| {
+            key.split('/').all(|part| {
+                percent_encoding::percent_decode_str(part)
+                    .decode_utf8()
+                    .is_ok_and(|part| {
+                        !matches!(&*part, "" | "." | "..")
+                            && !part.contains(['/', '\\'])
+                            && !part.chars().any(char::is_control)
+                    })
+            })
+        })
+}
+
 fn title(v: &Value) -> bool {
     v.as_str().is_some_and(|s| {
         !s.trim().is_empty()
@@ -3048,31 +3326,106 @@ fn project_share_selection(config: &mut Value) {
     }
 }
 
-fn plugin_submission(req: &PublishRequest, local_package: bool) -> Result<Value, PublishError> {
+struct ModuleForm<'a> {
+    form: Value,
+    logo_file: Option<&'a str>,
+    proof_files: Vec<&'a str>,
+}
+
+impl ModuleForm<'_> {
+    fn read_images(
+        &self,
+    ) -> Result<(Option<http::LocalImage>, Vec<http::LocalImage>), PublishError> {
+        Ok((
+            self.logo_file.map(http::read_local_image).transpose()?,
+            self.proof_files
+                .iter()
+                .map(|path| http::read_local_image(path))
+                .collect::<Result<_, _>>()?,
+        ))
+    }
+}
+
+fn logo_input<'a>(
+    m: &'a Value,
+    file: &str,
+    url: &str,
+    aliases: &[&str],
+    required: bool,
+) -> Result<Option<&'a str>, PublishError> {
+    if let Some(alias) = aliases.iter().find(|k| !m[**k].is_null()) {
+        return Err(input(&format!("unexpected {alias}; use {file} or {url}")));
+    }
+    let has_url = !m[url].is_null();
+    let has_file = !m[file].is_null();
+    if (has_file && has_url)
+        || (required && !has_file && !has_url)
+        || (has_url && !blackbox_hosted_image_url(&m[url]))
+    {
+        return Err(input(&format!(
+            "supply exactly one of {file} (local image) or {url} (https://wow.max-c.com/wow/img/...)"
+        )));
+    }
+    has_file.then(|| string_field(m, file)).transpose()
+}
+
+fn proof_array<'a>(m: &'a Value, field: &str) -> Result<&'a [Value], PublishError> {
+    if m[field].is_null() {
+        return Ok(&[]);
+    }
+    m[field]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| input(&format!("{field} must be an array")))
+}
+
+fn plugin_submission(
+    req: &PublishRequest,
+    local_package: bool,
+) -> Result<ModuleForm<'_>, PublishError> {
     let m = &req.metadata;
     let mode = string_field(m, "mode")?;
-    if !matches!(mode, "ORIGINAL" | "MODIFIED")
-        || !version_type(&m["type"])
-        || !image_url(&m["iconUrl"])
-    {
+    if !matches!(mode, "ORIGINAL" | "MODIFIED") || !version_type(&m["type"]) {
         return Err(input(
-            "plugin submission requires mode, iconUrl and type (1..3)",
+            "plugin submission requires mode (ORIGINAL or MODIFIED) and type (1..3)",
         ));
     }
+    let logo_file = logo_input(
+        m,
+        "iconFile",
+        "iconUrl",
+        &["icon_file", "logo_file", "logoFile"],
+        true,
+    )?;
     let name = string_field(m, "pluginName")?.trim();
     let summary = string_field(m, "pluginSummary")?.trim();
     if name.encode_utf16().count() > 24 || summary.encode_utf16().count() > 80 {
         return Err(input("plugin name or summary exceeds portal limit"));
     }
-    let proof = m["proofUrls"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if (mode == "MODIFIED") == proof.is_empty() || !proof.iter().all(image_url) {
+    if !m["proof_files"].is_null() {
+        return Err(input("unexpected proof_files; use proofFiles or proofUrls"));
+    }
+    let proof = proof_array(m, "proofUrls")?;
+    let files = proof_array(m, "proofFiles")?;
+    let count = proof.len() + files.len();
+    if count > 10 || (mode == "MODIFIED") != (count > 0) {
         return Err(input(
-            "modified plugins require authorization proof URLs; original plugins use none",
+            "MODIFIED requires 1 to 10 images across proofFiles and proofUrls; ORIGINAL requires none",
         ));
     }
+    if !proof.iter().all(blackbox_hosted_image_url) {
+        return Err(input(
+            "proofUrls requires https://wow.max-c.com/wow/img/... URLs; use proofFiles for local images",
+        ));
+    }
+    let proof_files = files
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| input("proofFiles requires non-blank local image paths"))
+        })
+        .collect::<Result<_, _>>()?;
     let mut form = json!({"mode":mode,"pluginName":name,"pluginSummary":summary,"iconUrl":m["iconUrl"],"type":m["type"],
         "versionName":string_field(m,"versionName")?.trim(),"categoryIds":csv_ids(m, "categoryIds")?,"gameVersionIds":csv_game_versions(m, "gameVersionIds")?,
         "proofUrls":proof.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")});
@@ -3084,10 +3437,14 @@ fn plugin_submission(req: &PublishRequest, local_package: bool) -> Result<Value,
         }
         form["packageUrl"] = m["packageUrl"].clone();
     }
-    Ok(form)
+    Ok(ModuleForm {
+        form,
+        logo_file,
+        proof_files,
+    })
 }
 
-fn project_form(req: &PublishRequest) -> Result<Value, PublishError> {
+fn project_form(req: &PublishRequest) -> Result<ModuleForm<'_>, PublishError> {
     let id = req
         .target
         .id
@@ -3098,7 +3455,17 @@ fn project_form(req: &PublishRequest) -> Result<Value, PublishError> {
         })?;
     let m = &req.metadata;
     let mut form = json!({"id":id,"name":string_field(m,"name")?});
-    for k in ["desc", "official", "officialUrl", "logoUrl"] {
+    let logo_file = logo_input(
+        m,
+        "logoFile",
+        "logoUrl",
+        &["logo_file", "icon_file", "iconFile"],
+        false,
+    )?;
+    if !m["logoUrl"].is_null() {
+        form["logoUrl"] = m["logoUrl"].clone();
+    }
+    for k in ["desc", "official", "officialUrl"] {
         if let Some(value) = m.get(k) {
             if !value.is_string() {
                 return Err(input("invalid Blackbox module text"));
@@ -3133,7 +3500,46 @@ fn project_form(req: &PublishRequest) -> Result<Value, PublishError> {
             _ => return Err(input("invalid module coreFolders")),
         };
     }
-    Ok(form)
+    Ok(ModuleForm {
+        form,
+        logo_file,
+        proof_files: Vec::new(),
+    })
+}
+
+struct AuthorEvidence<'a> {
+    fields: &'a str,
+    initial_version: Option<&'a str>,
+    uploaded_logo_blake3: Option<&'a str>,
+}
+
+impl<'a> AuthorEvidence<'a> {
+    fn parse(raw: &'a str) -> Self {
+        let (base, uploaded_logo_blake3) = raw
+            .split_once("#logo_upload:")
+            .map_or((raw, None), |(base, hash)| (base, Some(hash)));
+        let (fields, initial_version) = base
+            .split_once('|')
+            .map_or((base, None), |(fields, version)| (fields, Some(version)));
+        Self {
+            fields,
+            initial_version,
+            uploaded_logo_blake3,
+        }
+    }
+
+    fn encode(&self) -> String {
+        let mut text = self.fields.to_owned();
+        if let Some(version) = self.initial_version {
+            text.push('|');
+            text.push_str(version);
+        }
+        if let Some(hash) = self.uploaded_logo_blake3 {
+            text.push_str("#logo_upload:");
+            text.push_str(hash);
+        }
+        text
+    }
 }
 
 // Keep the field names and one digest in the journal so status can compare exactly
@@ -3224,11 +3630,15 @@ fn author_fields(req: &PublishRequest) -> Result<Value, PublishError> {
             }
             Ok(fields)
         }
-        Resource::Plugin => Ok(
-            json!({"name":string_field(&req.metadata,"pluginName")?.trim(),"logoUrl":req.metadata["iconUrl"]}),
-        ),
+        Resource::Plugin => {
+            let mut fields = json!({"name":string_field(&req.metadata,"pluginName")?.trim()});
+            if !req.metadata["iconUrl"].is_null() {
+                fields["logoUrl"] = req.metadata["iconUrl"].clone();
+            }
+            Ok(fields)
+        }
         Resource::Project => {
-            let mut fields = project_form(req)?;
+            let mut fields = project_form(req)?.form;
             if let Some(m) = fields.as_object_mut() {
                 m.remove("id");
             }
@@ -3747,7 +4157,7 @@ mod tests {
                 Resource::Plugin,
                 Action::Create,
                 "new",
-                json!({"mode":"ORIGINAL","pluginName":"My Addon","pluginSummary":"The summary","iconUrl":"https://cdn.example/addon.png",
+                json!({"mode":"ORIGINAL","pluginName":"My Addon","pluginSummary":"The summary","iconUrl":"https://wow.max-c.com/wow/img/addon.png",
             "versionName":"1.0","type":1,"gameVersionIds":[18,"19"],"categoryIds":[5,6],"packageUrl":FILE}),
             );
             let created = execute(&engine, &req).await;
@@ -3773,6 +4183,263 @@ mod tests {
             assert_eq!(
                 execute(&engine, &edit).await.operation.state,
                 State::Verified
+            );
+        }
+    }
+
+    const TEST_ICON: &[u8] = b"\x89PNG\r\n\x1a\nicon";
+    const UPLOADED_ICON: &str = "https://wow.max-c.com/wow/img/icon.png";
+    const REHOSTED_ICON: &str = "https://wow.max-c.com/wow/img/plugin-logo-999.png";
+
+    fn image_grant(r: &Request, size: usize) -> Response {
+        let data: Value = serde_json::from_str(&form(r)["jsonData"]).unwrap();
+        let files = data["upload_infos"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["type"], "img");
+        assert_eq!(files[0]["file_size"], size as f64 / 1048576.0);
+        let filename = files[0]["filename"].as_str().unwrap();
+        module_grant(&format!("wow/img/{filename}"))
+    }
+
+    #[tokio::test]
+    async fn modified_plugin_uploads_and_records_icon_before_proofs_and_submission() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        let icon = dir.path().join("icon.png");
+        let proof = dir.path().join("proof.png");
+        std::fs::write(&icon, TEST_ICON).unwrap();
+        std::fs::write(&proof, b"proof").unwrap();
+        let req = request(
+            Resource::Plugin,
+            Action::Create,
+            "new",
+            json!({
+                "mode":"MODIFIED","pluginName":"Plugin","pluginSummary":"Summary","iconFile":icon,
+                "versionName":"1.0","categoryIds":[1],"gameVersionIds":[23],"type":1,
+                "packageUrl":"https://cdn.example/plugin.zip","proofFiles":[proof],
+                "proofUrls":["https://wow.max-c.com/wow/img/existing.png"]
+            }),
+        );
+        let op_dir = journal.join(blake3::hash(req.op_id.as_bytes()).to_hex().as_str());
+        let record = op_dir.join("blackbox-logo.json");
+        let created = Mutex::new(false);
+        let server = Server::start(move |r,_| {
+            let mut created = created.lock().unwrap();
+            match path(r) {
+                "/wow/open_platform/module/list/" => ok(json!({"moduleList": if *created { json!([{"id":73}]) } else { json!([]) }})),
+                "/wow/cos/upload/token/" => {
+                    assert!(op_dir.join("submitted.json").exists());
+                    image_grant(r, if record.exists() {5} else {TEST_ICON.len()})
+                }
+                "/wow/img/icon.png" | "/wow/img/proof.png" => {
+                    let expected = if path(r).ends_with("proof.png") {
+                        assert_eq!(serde_json::from_slice::<String>(&std::fs::read(&record).unwrap()).unwrap(), UPLOADED_ICON);
+                        &b"proof"[..]
+                    } else { TEST_ICON };
+                    assert_eq!(r.body, expected);
+                    assert_eq!(r.headers["content-type"], "image/png");
+                    assert_eq!(r.headers["content-md5"], STANDARD.encode(Md5::digest(expected)));
+                    cos_put_reply(r)
+                }
+                "/wow/open_platform/plugin/submit/" => {
+                    let fields = form(r);
+                    assert_eq!(fields["iconUrl"], UPLOADED_ICON);
+                    assert_eq!(fields["proofUrls"], "https://wow.max-c.com/wow/img/existing.png,https://wow.max-c.com/wow/img/proof.png");
+                    assert!(!fields.contains_key("iconFile") && !fields.contains_key("proofFiles"));
+                    *created = true;
+                    ok(json!({}))
+                }
+                "/wow/open_platform/module/detail/" => ok(json!({"module":{"id":73,"name":"Plugin","logoUrl":UPLOADED_ICON,"status":1}})),
+                VERSIONS => ok(json!({"total":1,"versionList":[{"id":12,"name":"1.0","type":1,"gameVersions":["23"],"fileUrlHeybox":"https://cdn.example/plugin.zip","auditState":2}]})),
+                other => panic!("unexpected {other}")
+            }
+        }).await;
+        let bb = client(&server);
+        let engine = PublishEngine::new(&bb, &journal, &[]).unwrap();
+        let outcome = execute(&engine, &req).await;
+        assert_eq!(outcome.operation.state, State::Verified, "{outcome:?}");
+        assert_eq!(
+            outcome.operation.blackbox_logo.as_deref(),
+            Some(UPLOADED_ICON)
+        );
+        let records = crate::journal::Journal::new(journal);
+        records
+            .remember_blackbox_logo(&req.op_id, UPLOADED_ICON)
+            .unwrap();
+        assert!(
+            records
+                .remember_blackbox_logo(&req.op_id, REHOSTED_ICON)
+                .is_err()
+        );
+        assert_eq!(
+            execute(&engine, &req).await.operation.state,
+            State::Verified
+        );
+        assert_eq!(server.count("POST", "/wow/cos/upload/token/"), 2);
+        assert_eq!(server.count("POST", "/wow/open_platform/plugin/submit/"), 1);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ProjectReply {
+        Accept,
+        ForbiddenPut,
+        LostPut,
+        LostUpdate,
+    }
+
+    #[tokio::test]
+    async fn unclaimed_retry_uses_the_original_icon_digest() {
+        let attempts = AtomicUsize::new(0);
+        let server = Server::start(move |r, _| match path(r) {
+            "/wow/open_platform/module/list/" if attempts.fetch_add(1, Ordering::SeqCst) == 0 => {
+                Response::bytes(503, vec![])
+            }
+            "/wow/open_platform/module/list/" => ok(json!({"moduleList":[{"id":73}]})),
+            other => panic!("unexpected route {other}"),
+        })
+        .await;
+        let bb = client(&server);
+        let dir = tempfile::tempdir().unwrap();
+        let icon = dir.path().join("icon.png");
+        std::fs::write(&icon, TEST_ICON).unwrap();
+        let engine = PublishEngine::new(&bb, &dir.path().join("journal"), &[]).unwrap();
+        let mut req = request(
+            Resource::Project,
+            Action::Update,
+            "73",
+            json!({"name":"Same", "logoFile":icon}),
+        );
+        req.target.id = Some("73".into());
+        assert_eq!(
+            execute(&engine, &req).await.operation.state,
+            State::Persisted
+        );
+        std::fs::write(&icon, b"changed").unwrap();
+        assert!(
+            matches!(engine.run(PlanMode::Execute, &req).await, Err(PublishError::Input(message)) if message.contains("content changed"))
+        );
+        assert_eq!(
+            engine.status(&req.op_id).await.unwrap().operation.state,
+            State::Persisted
+        );
+        assert_eq!(server.count("POST", "/wow/cos/upload/token/"), 0);
+    }
+
+    #[tokio::test]
+    async fn legacy_project_icon_repair_checks_original_and_recovers_by_readback_only() {
+        for reply in [
+            ProjectReply::Accept,
+            ProjectReply::ForbiddenPut,
+            ProjectReply::LostPut,
+            ProjectReply::LostUpdate,
+        ] {
+            let remote = Arc::new(Mutex::new("https://external.example/icon.png"));
+            let visible = remote.clone();
+            let server = Server::start(move |r,_| match path(r) {
+                "/wow/open_platform/module/list/" => ok(json!({"moduleList":[{"id":73}]})),
+                "/wow/open_platform/module/detail/" => ok(json!({"module":{"id":73,"name":"Same name","status":1,"logoUrl":*visible.lock().unwrap()}})),
+                "/wow/cos/upload/token/" => image_grant(r, TEST_ICON.len()),
+                "/wow/img/icon.png" => match reply {
+                    ProjectReply::ForbiddenPut => Response::bytes(403, Vec::new()),
+                    ProjectReply::LostPut => Response::bytes(503, Vec::new()),
+                    _ => cos_put_reply(r),
+                },
+                "/wow/open_platform/module/update/" => {
+                    let fields = form(r);
+                    assert_eq!(fields["logoUrl"], UPLOADED_ICON);
+                    assert!(!fields.contains_key("logoFile"));
+                    if reply == ProjectReply::LostUpdate { return Response::bytes(503, Vec::new()); }
+                    *visible.lock().unwrap() = UPLOADED_ICON;
+                    ok(json!({}))
+                }
+                "/wow/img/other.png" => Response::bytes(200, b"other image".to_vec()),
+                "/wow/img/plugin-logo-999.png" => {
+                    assert!(!r.headers.contains_key("cookie") && !r.headers.contains_key("authorization"));
+                    Response::bytes(200, TEST_ICON.to_vec())
+                }
+                other => panic!("unexpected {other}")
+            }).await;
+            let bb = client(&server);
+            let dir = tempfile::tempdir().unwrap();
+            let journal = dir.path().join("journal");
+            let engine = PublishEngine::new(&bb, &journal, &[]).unwrap();
+            let mut req = request(
+                Resource::Project,
+                Action::Update,
+                "73",
+                json!({"name":"Same name"}),
+            );
+            req.target.id = Some("73".into());
+            let preflight = engine.preflight_online(&req).await.unwrap();
+            assert!(
+                !preflight.ok
+                    && preflight
+                        .checks
+                        .iter()
+                        .any(|c| c.name == "blackbox_module_logo"
+                            && !c.ok
+                            && c.detail.contains("logoFile"))
+            );
+            let rejected = execute(&engine, &req).await;
+            assert_eq!(rejected.operation.state, State::Rejected);
+            assert!(rejected.diagnostic.unwrap().detail.contains("logoFile"));
+            assert!(
+                !journal
+                    .join(blake3::hash(req.op_id.as_bytes()).to_hex().as_str())
+                    .join("submitted.json")
+                    .exists()
+            );
+            assert_eq!(server.count("POST", "/wow/open_platform/module/update/"), 0);
+            req.op_id = "repair".into();
+            let icon = dir.path().join("icon.png");
+            std::fs::write(&icon, TEST_ICON).unwrap();
+            req.metadata["logoFile"] = json!(icon);
+            assert!(engine.preflight_online(&req).await.unwrap().ok);
+            let outcome = execute(&engine, &req).await;
+            let expected = match reply {
+                ProjectReply::Accept => State::Verified,
+                ProjectReply::ForbiddenPut => State::Rejected,
+                ProjectReply::LostPut | ProjectReply::LostUpdate => State::Unknown,
+            };
+            assert_eq!(outcome.operation.state, expected, "{outcome:?}");
+            std::fs::remove_file(icon).unwrap();
+            match reply {
+                ProjectReply::LostPut => {
+                    *remote.lock().unwrap() = UPLOADED_ICON;
+                    let status = engine.status(&req.op_id).await.unwrap();
+                    assert_eq!(status.operation.state, State::Unknown);
+                    assert!(status.diagnostic.unwrap().detail.contains("not recorded"));
+                }
+                ProjectReply::LostUpdate => {
+                    for old in [
+                        "https://external.example/icon.png",
+                        "https://wow.max-c.com/wow/img/other.png",
+                    ] {
+                        *remote.lock().unwrap() = old;
+                        let status = engine.status(&req.op_id).await.unwrap();
+                        assert_eq!(status.operation.state, State::Unknown);
+                        assert_eq!(status.diagnostic.unwrap().mismatched_fields, ["logoUrl"]);
+                    }
+                    *remote.lock().unwrap() = REHOSTED_ICON;
+                    assert_eq!(
+                        engine.status(&req.op_id).await.unwrap().operation.state,
+                        State::Verified
+                    );
+                    assert_eq!(server.count("GET", "/wow/img/plugin-logo-999.png"), 1);
+                }
+                _ => assert_eq!(
+                    engine.status(&req.op_id).await.unwrap().operation.state,
+                    expected
+                ),
+            }
+            assert_eq!(server.count("POST", "/wow/cos/upload/token/"), 1);
+            assert_eq!(server.count("PUT", "/wow/img/icon.png"), 1);
+            assert_eq!(
+                server.count("POST", "/wow/open_platform/module/update/"),
+                usize::from(matches!(
+                    reply,
+                    ProjectReply::Accept | ProjectReply::LostUpdate
+                ))
             );
         }
     }

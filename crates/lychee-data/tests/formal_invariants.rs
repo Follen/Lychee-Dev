@@ -18,6 +18,47 @@ use std::{
 
 const DBD: &str = "COLUMNS\nuint ID\nuint Value\n\nLAYOUT 00000001\n$id$ID<u32>\nValue<u32>\n";
 
+proptest! {
+    #[test]
+    fn wago_parse_is_total_on_untrusted_html(noise in ".{0,512}") {
+        let html=format!("<div data-page='{noise}' id='app'>");
+        let _ = lychee_data::wago::parse_page(&html,"https://wago.tools",None);
+        let _ = lychee_data::wago::parse_page(&noise,"https://wago.tools",None);
+    }
+
+    #[test]
+    fn wago_narrowing_is_always_a_provider_substring(mask in 0u8..32, push in -10i32..1000, record in any::<u32>(), build in 1u32..90000) {
+        use lychee_data::{casc::Locale, wago::{BuildFilter, Filters}};
+        let filters=Filters{
+            locale:(mask&1!=0).then_some(Locale::EnUs),push_id:(mask&2!=0).then_some(push),
+            record_id:(mask&4!=0).then_some(record),build:(mask&8!=0).then_some(BuildFilter::Number(build)),
+            table:(mask&16!=0).then(||"SpellName".into()),..Default::default()
+        };
+        let text=format!("enus {push} {record} {build} spellname []");
+        if let Some(needle)=filters.effective_search() {
+            prop_assert!(text.contains(&needle.to_ascii_lowercase()));
+            prop_assert!(!needle.contains('-'));
+        }
+    }
+
+    #[test]
+    fn wago_consecutive_pages_preserve_static_provider_order(ids in prop::collection::btree_set(any::<u64>(),1..45), size in 1usize..10) {
+        use serde_json::json;
+        let ids:Vec<_>=ids.into_iter().collect();
+        let read=|size:usize| {
+            let last=ids.len().div_ceil(size);
+            ids.chunks(size).enumerate().flat_map(|(i,chunk)| {
+                let data:Vec<_>=chunk.iter().map(|id|json!({"id":id,"push_id":1,"record_id":5,"status":1,"build":7,"table_name":"T","created_at":"2026-12-01 12:00:00","data":null})).collect();
+                let page=json!({"component":"Hotfixes","props":{"hotfixes":{"data":data, "per_page":size,"current_page":i+1,"last_page":last,"total":ids.len(),"next_page_url":(i+1<last).then(||format!("/hotfixes?page={}",i+2))}}});
+                let html=format!("<div id='app' data-page='{page}'>");
+                lychee_data::wago::parse_page(&html,"https://wago.tools",None).unwrap().data.into_iter().map(|r|r.id)
+            }).collect::<Vec<_>>()
+        };
+        prop_assert_eq!(read(size),read(ids.len()));
+        prop_assert_eq!(read(size),ids);
+    }
+}
+
 fn definition() -> dbd::Definition {
     dbd::parse(DBD)
         .unwrap()

@@ -214,6 +214,107 @@ async fn blackbox_metadata_errors_name_fields_and_formats() {
 }
 
 #[tokio::test]
+async fn blackbox_icon_and_proof_fields_accept_only_supported_sources() {
+    let planner = Planner::new();
+    let hosted = "https://wow.max-c.com/wow/img/icon.png";
+    let icon = planner.root().join("icon.png");
+    fs::write(&icon, b"image").unwrap();
+    let mut plugin = planner.request(
+        PlatformId::Blackbox,
+        Resource::Plugin,
+        Action::Create,
+        json!({"mode":"ORIGINAL","pluginName":"Addon","pluginSummary":"Summary","type":1,
+            "versionName":"1","categoryIds":[1],"gameVersionIds":[23]}),
+    );
+    let mut project = planner.request(
+        PlatformId::Blackbox,
+        Resource::Project,
+        Action::Update,
+        json!({"name":"Addon"}),
+    );
+    contains_all(&planner.error(&plugin).await, &["iconFile", "iconUrl"]);
+    for (req, file, url, aliases) in [
+        (
+            &mut plugin,
+            "iconFile",
+            "iconUrl",
+            ["icon_file", "logo_file", "logoFile"],
+        ),
+        (
+            &mut project,
+            "logoFile",
+            "logoUrl",
+            ["logo_file", "icon_file", "iconFile"],
+        ),
+    ] {
+        for bad in [
+            "",
+            "http://wow.max-c.com/wow/img/a",
+            "https://external.example/icon.png",
+            "https://wow.max-c.com:8443/wow/img/a",
+            "https://wow.max-c.com/wow/img/",
+            "https://wow.max-c.com/wow/img/a//b",
+            "https://wow.max-c.com/wow/img/a/../b",
+            "https://wow.max-c.com/wow/img/%2e/a",
+            "https://wow.max-c.com/wow/img/%5C",
+            "https://wow.max-c.com/wow/img/%0A",
+            "https://wow.max-c.com/wow/img/a?key=1",
+            "https://wow.max-c.com/wow/img/a#b",
+            r"https://wow.max-c.com/wow/img/a\b",
+        ] {
+            req.metadata[url] = json!(bad);
+            contains_all(
+                &planner.error(req).await,
+                &[file, "https://wow.max-c.com/wow/img/"],
+            );
+        }
+        req.metadata[url] = json!(hosted);
+        req.metadata[file] = json!(icon);
+        contains_all(&planner.error(req).await, &[file, url]);
+        req.metadata[url] = Value::Null;
+        for alias in aliases {
+            req.metadata[alias] = json!(icon);
+            contains_all(&planner.error(req).await, &[alias, file, url]);
+            req.metadata.as_object_mut().unwrap().remove(alias);
+        }
+        planner.plan(req).await.unwrap();
+        req.metadata[file] = json!(planner.root().join("missing.png"));
+        contains_all(&planner.error(req).await, &["cannot open local image"]);
+        req.metadata[file] = json!(42);
+        contains_all(&planner.error(req).await, &[file]);
+        req.metadata[file] = Value::Null;
+        req.metadata[url] = json!(hosted);
+        planner.plan(req).await.unwrap();
+    }
+    plugin.metadata["proof_files"] = json!([icon]);
+    contains_all(&planner.error(&plugin).await, &["proofFiles", "proofUrls"]);
+    plugin.metadata["proof_files"] = Value::Null;
+    plugin.metadata["proofUrls"] = json!([hosted]);
+    contains_all(&planner.error(&plugin).await, &["ORIGINAL"]);
+    plugin.metadata["mode"] = json!("MODIFIED");
+    plugin.metadata["proofUrls"] = json!([]);
+    contains_all(&planner.error(&plugin).await, &["MODIFIED"]);
+    for (field, value) in [
+        ("proofUrls", json!("url")),
+        ("proofUrls", json!(["https://external.example/p"])),
+        ("proofFiles", json!("path")),
+        ("proofFiles", json!([false])),
+    ] {
+        plugin.metadata[field] = value;
+        contains_all(&planner.error(&plugin).await, &[field]);
+        plugin.metadata[field] = Value::Null;
+    }
+    plugin.metadata["proofFiles"] = json!([icon]);
+    plugin.metadata["proofUrls"] = json!(vec![hosted; 9]);
+    planner.plan(&plugin).await.unwrap();
+    plugin.metadata["proofUrls"] = json!(vec![hosted; 10]);
+    contains_all(
+        &planner.error(&plugin).await,
+        &["10", "proofFiles", "proofUrls"],
+    );
+}
+
+#[tokio::test]
 async fn modus_metadata_and_target_errors_name_fields_and_formats() {
     let planner = Planner::new();
     let request = planner.request(
@@ -650,4 +751,67 @@ async fn modus_upload_identifies_corrupt_archive_and_invalid_toc_entries() {
         planner.plan(&request).await.unwrap(),
         Run::Plan(_)
     ));
+}
+#[test]
+fn dd_manifest_and_share_selectors_are_published_with_request_examples() {
+    use lychee_publish::platforms::dd::backup::DdBackupManifest;
+    let variants = published_variants();
+    let schema = |resource, action| {
+        &variants
+            .iter()
+            .find(|(p, r, a, _)| *p == PlatformId::Dd && *r == resource && a.contains(&action))
+            .unwrap()
+            .3
+    };
+    let upload = schema(Resource::Backup, Action::Upload);
+    assert_eq!(upload["examples"], json!([{}]));
+    let manifest = &upload["x-artifact-files"]["manifest.json"];
+    let example: DdBackupManifest =
+        serde_json::from_value(manifest["examples"][0].clone()).unwrap();
+    assert_eq!(example.material.items[0].name, "Icons");
+    assert_eq!(example.game_type, 7);
+    assert!(
+        manifest["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("wtf"))
+    );
+    for action in [Action::Create, Action::Update] {
+        let schema = schema(Resource::Share, action);
+        for key in [
+            "backup_sn",
+            "known_addon_ids",
+            "unknown_addon_ids",
+            "wtf_role_ids",
+            "material_names",
+            "font_names",
+            "known_wa_ids",
+            "unknown_wa_ids",
+            "known_addon_update_ids",
+            "unknown_addon_update_ids",
+            "material_update_names",
+            "font_update_names",
+            "known_wa_update_ids",
+            "unknown_wa_update_ids",
+            "known_addon",
+            "unknown_addon",
+            "known_wa",
+            "unknown_wa",
+            "material",
+            "font",
+            "wtf",
+            "retail_ui_config",
+            "associated_acts",
+            "with_associate",
+        ] {
+            assert!(schema["properties"][key].is_object(), "{key}");
+        }
+        assert_eq!(
+            schema["properties"]["retail_ui_config"]["properties"]["edit_mode_selectors"]["maxItems"],
+            5
+        );
+    }
+    let update = schema(Resource::Share, Action::Update);
+    assert!(update["examples"][0]["backup_sn"].is_string());
+    assert!(update["examples"][0]["material_names"].is_array());
 }

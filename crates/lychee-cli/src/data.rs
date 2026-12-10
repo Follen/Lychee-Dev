@@ -25,6 +25,7 @@ use lychee_data::{
     remote::{self, DbdRefresh},
     sql,
     tact::Keyset,
+    wago,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,9 @@ $noninline,id$ID<32>
 TACTID<u8>[8]
 ";
 
+mod online;
+use online::{OnlineHotfixInput, online_hotfix, online_hotfix_hints};
+
 commands! {
     "data", "db2 --product 正式服 SpellName --limit 5", DataCommand, DataAction;
     /// Show the selected local or CDN build identity.
@@ -73,6 +77,10 @@ commands! {
     "listfile" Listfile(ListInput) -> listfile::Matches, false, listfile,
         "--extension db2 --query SpellName",
         "--file listfile.csv --extension blp --limit 20";
+    /// Search Wago hotfix records and optionally decode their DBD fields.
+    "online-hotfix" OnlineHotfix(OnlineHotfixInput) -> wago::Lookup, false, online_hotfix + online_hotfix_hints,
+        "SpellName --record-id 1335595 --build 71346",
+        "--table SpellEffect --push-id 114835 --locale enUS --decode";
     /// Decode DB2 records with managed or explicit DBD schemas and optional hotfixes.
     "db2" Db2(Db2Input) -> Db2Output, false, db2[cache],
         "--product 正式服 SpellName --limit 10",
@@ -111,6 +119,8 @@ impl From<Error> for CliError {
                 ExitCode::CapabilityOrEnv
             }
             Error::Http(ref error) if error.is_timeout() => ExitCode::Pending,
+            Error::Timeout(_) => ExitCode::Pending,
+            Error::Protocol(_) => ExitCode::InvalidInputOrProtocol,
             Error::Http(_) => ExitCode::ExternalOrBusinessFailure,
             Error::Invalid(_) | Error::Json(_) | Error::Arrow(_) | Error::Image(_) => {
                 ExitCode::InvalidInputOrProtocol
@@ -142,7 +152,7 @@ fn parse_locale(value: &str) -> std::result::Result<Locale, String> {
     })
 }
 
-#[derive(Args, Deserialize, JsonSchema)]
+#[derive(Args, Default, Deserialize, JsonSchema)]
 struct StorageInput {
     /// Explicit Battle.net TACT product code for remote CDN access.
     #[arg(long, requires = "cdn", conflicts_with_all = ["product","client"], value_parser = tact_product)]

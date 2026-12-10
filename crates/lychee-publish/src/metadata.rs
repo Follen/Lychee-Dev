@@ -530,9 +530,8 @@ const VARIANTS: &[Variant] = &[
         resource: Resource::Backup,
         actions: &[Action::Upload],
         artifact: "backup ZIP with manifest.json",
-        description: "DD backup upload. metadata is ignored; manifest.json inside the ZIP \
-            supplies the name and game type.",
-        schema: || json!({"type": "object"}),
+        description: "Use publish backup-pack to generate manifest.json plus one ZIP per nonempty component. The manifest supplies game_type, name, item identities, ZIP sizes and MD5 digests. The request accepts empty metadata.",
+        schema: dd_backup_schema,
         example: || json!({}),
     },
     Variant {
@@ -549,9 +548,9 @@ const VARIANTS: &[Variant] = &[
         resource: Resource::Share,
         actions: &[Action::Update],
         artifact: "none",
-        description: "Edit fields on the existing share selected by target.id.",
+        description: "Swap backup_sn to select all components from that backup, or specify selector arrays to choose a subset. An empty array clears that group. On the same backup, omitted groups keep their selection.",
         schema: || dd_share_schema(true),
-        example: || json!({"title":"Updated raid UI"}),
+        example: || json!({"backup_sn":"82","material_names":["Icons"],"font_names":[]}),
     },
     Variant {
         platform: PlatformId::Blackbox,
@@ -602,17 +601,22 @@ const VARIANTS: &[Variant] = &[
         resource: Resource::Plugin,
         actions: &[Action::Create],
         artifact: "ZIP archive or metadata.packageUrl",
-        description: "Submit a new plugin. Modified plugins require HTTPS proofUrls.",
+        description: "Submit a new plugin with either iconFile or a Heybox-hosted iconUrl. Modified plugins require 1 to 10 authorization images across proofFiles and proofUrls.",
         schema: || {
-            json!({"type":"object","required":["mode","pluginName","pluginSummary","iconUrl","type","versionName","categoryIds","gameVersionIds"],
+            json!({"type":"object","required":["mode","pluginName","pluginSummary","type","versionName","categoryIds","gameVersionIds"],
             "properties":{"mode":{"enum":["ORIGINAL","MODIFIED"]},"pluginName":{"type":"string","maxLength":24},"pluginSummary":{"type":"string","maxLength":80},
-            "iconUrl":{"type":"string","format":"uri"},"packageUrl":{"type":"string","format":"uri"},"type":{"type":"integer","minimum":1,"maximum":3},
+            "iconFile":blackbox_local_image_schema(),"iconUrl":blackbox_image_url_schema(),"packageUrl":{"type":"string","format":"uri"},"type":{"type":"integer","minimum":1,"maximum":3},
             "versionName":{"type":"string","pattern":NON_BLANK},"categoryIds":{"type":"array","minItems":1},"gameVersionIds":{"type":"array","minItems":1,"items":blackbox_game_version_schema()},
-            "proofUrls":{"type":"array","items":{"type":"string","format":"uri"}}},
-            "if":{"properties":{"mode":{"const":"MODIFIED"}}},"then":{"required":["proofUrls"],"properties":{"proofUrls":{"minItems":1}}}})
+            "proofUrls":{"type":"array","maxItems":10,"items":blackbox_image_url_schema()},
+            "proofFiles":{"type":"array","maxItems":10,"items":blackbox_local_image_schema()}},
+            "oneOf":[{"required":["iconUrl"]},{"required":["iconFile"]}],
+            "if":{"properties":{"mode":{"const":"MODIFIED"}}},
+            "then":{"anyOf":[{"required":["proofFiles"],"properties":{"proofFiles":{"minItems":1}}},
+                             {"required":["proofUrls"],"properties":{"proofUrls":{"minItems":1}}}]},
+            "else":{"properties":{"proofFiles":{"maxItems":0},"proofUrls":{"maxItems":0}}}})
         },
         example: || {
-            json!({"mode":"ORIGINAL","pluginName":"Raid frames","pluginSummary":"Shows raid frames","iconUrl":"https://example.org/icon.png","type":1,
+            json!({"mode":"ORIGINAL","pluginName":"Raid frames","pluginSummary":"Shows raid frames","iconUrl":"https://wow.max-c.com/wow/img/example-icon.png","type":1,
             "versionName":"1.0","categoryIds":[1],"gameVersionIds":[23],"packageUrl":"https://example.org/plugin.zip"})
         },
     },
@@ -621,10 +625,12 @@ const VARIANTS: &[Variant] = &[
         resource: Resource::Project,
         actions: &[Action::Update],
         artifact: "none",
-        description: "Update the module whose ID matches both target.project and target.id.",
+        description: "Update the module whose ID matches both target.project and target.id. Supply logoFile or a Heybox-hosted logoUrl to replace an external icon.",
         schema: || {
             json!({"type":"object","required":["name"],"properties":{"name":{"type":"string","pattern":NON_BLANK},"type":{"enum":[1,9]},
-            "desc":{"type":"string"},"official":{"type":"string"},"officialUrl":{"type":"string"},"logoUrl":{"type":"string"},"categoryIds":{"type":"array"}}})
+            "desc":{"type":"string"},"official":{"type":"string"},"officialUrl":{"type":"string"},"logoUrl":blackbox_image_url_schema(),"logoFile":blackbox_local_image_schema(),
+            "categoryIds":{"type":"array"},"coreFolders":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]}},
+            "not":{"required":["logoUrl","logoFile"]}})
         },
         example: || json!({"name":"Raid frames"}),
     },
@@ -771,9 +777,32 @@ fn dd_resource_schema(update: bool) -> Value {
     schema
 }
 
+fn blackbox_image_url_schema() -> Value {
+    json!({"type":"string","format":"uri","pattern":r"^https://wow\.max-c\.com/wow/img/[^?#]+$",
+        "description":"Heybox-uploaded image URL under https://wow.max-c.com/wow/img/..."})
+}
+
+fn blackbox_local_image_schema() -> Value {
+    json!({"type":"string","pattern":NON_BLANK,"description":"Local PNG, JPEG, GIF or WebP path (up to 10 MiB), automatically uploaded to Blackbox COS."})
+}
+
 fn blackbox_game_version_schema() -> Value {
     json!({"anyOf":[{"type":"integer","minimum":0,"maximum":u64::MAX},
         {"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._-]+$","not":{"pattern":r"\.\."}}]})
+}
+
+fn dd_backup_schema() -> Value {
+    let mut manifest = inline::<crate::platforms::dd::backup::DdBackupManifest>();
+    // Generated from Interface/Icons/demo.txt containing the two bytes "DD".
+    manifest["examples"] = json!([{
+        "game_type":7,"name":"Raid UI",
+        "known_addon":{"items":[],"md5":"","size":0},
+        "unknown_addon":{"items":[],"md5":"","size":0,"dir_md5":{}},
+        "material":{"items":[{"name":"Icons","desc":""}],"size":130,"md5":"fd61929c8ff91a74bfe1b55d61b959c3","dir_md5":{"Icons":"630de6ec754bffd4967f5b527e2bee62"}},
+        "font":{"items":[],"md5":"","size":0,"dir_md5":{}},
+        "wtf":{"accounts":[],"md5":"","size":0}
+    }]);
+    json!({"type":"object","x-artifact-files":{"manifest.json":manifest}})
 }
 
 fn dd_share_schema(update: bool) -> Value {
@@ -784,6 +813,74 @@ fn dd_share_schema(update: bool) -> Value {
         "display_img_files":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","pattern":NON_BLANK}},
         "need_buy":{"enum":[0,1,"0","1",true,false]}
     }});
+    use crate::platforms::dd::{DD_SHARE_WRITABLE_FIELDS, share::GROUPS};
+    let selectors =
+        json!({"type":"array","uniqueItems":true,"items":{"type":"string","pattern":NON_BLANK}});
+    let props = schema["properties"]
+        .as_object_mut()
+        .expect("share schema has properties");
+    for &field in DD_SHARE_WRITABLE_FIELDS {
+        props.entry(field).or_insert_with(|| match field {
+            "jump_room" | "sync_room" | "need_anchor_vip" | "with_associate" => {
+                json!({"type":"boolean"})
+            }
+            "vip_levels"
+            | "detail_imgs"
+            | "category_ids"
+            | "second_category_ids" => json!({"type":"array"}),
+            "associated_acts" => json!({"type":"array","items":{"type":"object","properties":{"sn":{"type":"string","pattern":NON_BLANK},"act_type":{"enum":["addon","share","wa"]}},"required":["sn","act_type"]}}),
+            "price_fen" => json!({"type":"integer","minimum":0}),
+            "name"|"description"|"html_desc"|"update_desc"|"channel_id"|"channel_type"|"room_id"|"creation_statement"|"buy_life_type"|"share_code_life_type"|"video_url"|"remark" => json!({"type":"string"}),
+            "scope" => json!({"enum":["private","public"]}),
+            _ => json!({}),
+        });
+    }
+    props.insert(
+        "detail_img_files".into(),
+        json!({"type":"array","maxItems":8,"items":{"type":"string","pattern":NON_BLANK}}),
+    );
+    let mut conflicts = Vec::new();
+    for group in &GROUPS {
+        props.insert(group.name.into(),json!({"type":["object","null"],"properties":{"items":{"type":"array"},"inner_version":{"type":"object"}}}));
+        let mut ids = selectors.clone();
+        if group.name == "known_addon" {
+            ids["items"] = json!({"oneOf":[{"type":"integer","minimum":0},{"type":"string","pattern":NON_BLANK}]});
+        }
+        ids["description"] = json!(format!(
+            "Select {} items from backup detail by unique identity. An empty array clears this group.",
+            group.name
+        ));
+        props.insert(group.selector.into(), ids);
+        let mut updates = selectors.clone();
+        updates["description"] = json!("Increment inner_version for these selected items.");
+        props.insert(group.updates.into(), updates);
+        conflicts.extend([
+            json!({"required":[group.name,group.selector]}),
+            json!({"required":[group.name,group.updates]}),
+        ]);
+    }
+    props.insert(
+        "wtf".into(),
+        json!({"type":["object","null"],"properties":{"accounts":{"type":"array"}}}),
+    );
+    let mut roles = selectors.clone();
+    roles["description"] = json!(
+        "Select WTF roles by account/server/name, backup-bound wtf_ hash, or unambiguous role id."
+    );
+    props.insert("wtf_role_ids".into(), roles);
+    conflicts.push(json!({"required":["wtf","wtf_role_ids"]}));
+    props.insert("retail_ui_config".into(),json!({
+        "description":"Retail (10001) layouts. Use account/name or em_/cd_ selectors. Select one default among at most five edit layouts and at most one cooldown per spec_tag. Null clears layouts.",
+        "type":["object","null"],"properties":{
+            "edit_mode_selectors":{"type":"array","uniqueItems":true,"maxItems":5,"items":selectors["items"]},
+            "cool_down_selectors":selectors,"default_edit_mode_selector":{"type":"string","pattern":NON_BLANK},
+            "enable_dd_setup_wizard":{"type":"boolean"},"edit_mode":{"type":"object"},"cool_down":{"type":"object"}
+        }
+    }));
+    schema["not"]["anyOf"]
+        .as_array_mut()
+        .expect("share exclusion list")
+        .extend(conflicts);
     for key in ["backup_sn", "title", "brief_desc", "desc"] {
         schema["properties"][key] = json!({"type":"string","pattern":NON_BLANK});
     }

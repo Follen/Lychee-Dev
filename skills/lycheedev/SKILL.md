@@ -60,6 +60,10 @@ lycheedev data sql --product 正式服 --hotfix "SELECT ID, Name_lang FROM effec
 lycheedev data sql --product 正式服 "SELECT * FROM meta.tables LIMIT 10"
 lycheedev data graph --product 正式服 --table SpellName --id 133 --depth 1
 
+# Wago hotfix records across regions, with optional DBD field names
+lycheedev data online-hotfix SpellName --record-id 1335595 --build 71346
+lycheedev data online-hotfix SpellName --build 1.60.1.71346 --locale enUS --decode
+
 # Asset export (resolves CASC path via managed listfile; enforces game-root guard)
 lycheedev asset export --product 正式服 --path interface/icons/inv_misc_questionmark.blp --output icon.png
 
@@ -73,6 +77,7 @@ lycheedev emulate visual-diff --reference ./ref.png --candidate ./cand.png --hea
 
 # Local Live v2 workbench & addon publishing
 lycheedev live doctor --installation "D:/Game/World of Warcraft/_retail_"
+lycheedev publish backup-pack --platform dd --product 无限服 --scan-only
 lycheedev publish plan --request release.json
 ```
 
@@ -109,7 +114,14 @@ unqualified table names to `effective`.
 
 Use `cache status` for file counts, bytes and registered roots, `cache prune`
 to discard unreachable snapshots and CDN objects, and `cache clean --scope
-<cdn|snapshots|mirrors|dbd|listfile|tact|emulate|all>` to clear a selected scope.
+<cdn|snapshots|mirrors|dbd|listfile|tact|emulate|wago|all>` to clear a selected scope.
+
+Wago queries include all builds and locales by default. Use `--product`,
+`--client` or `--cdn` to resolve a build, or pass a full `--build a.b.c.d`
+to select the DBD for that branch. Raw records retain their Wago IDs and
+payloads. Each query reads up to two pages by default. Pass the returned
+`next_page` to `--page` to continue. Offline replay requires the same
+provider search, starting page and page count.
 
 ## Evidence Routing (Never Conflate Domains)
 

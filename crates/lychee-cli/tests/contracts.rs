@@ -267,6 +267,7 @@ fn all_commands_have_valid_schemas() {
         "data db2",
         "data graph",
         "data listfile",
+        "data online-hotfix",
         "data sql",
         "describe",
         "live",
@@ -294,6 +295,7 @@ fn all_commands_have_valid_schemas() {
             "publish auth-login",
             "publish auth-logout",
             "publish auth-status",
+            "publish backup-pack",
             "publish catalog",
             "publish delete",
             "publish plan",
@@ -364,6 +366,7 @@ fn all_commands_have_valid_schemas() {
                     | "source sync"
                     | "publish auth-login"
                     | "publish auth-logout"
+                    | "publish backup-pack"
                     | "publish delete"
                     | "publish run"
                     | "publish status"
@@ -612,6 +615,51 @@ fn input_schemas_enforce_argument_groups() {
     use serde_json::json;
 
     let cases = [
+        (
+            "data online-hotfix",
+            vec![
+                (
+                    json!({"build":"71346","product":"retail"}),
+                    vec!["--build", "71346", "--product", "retail"],
+                    false,
+                ),
+                (
+                    json!({"build":"71346","client":"wow"}),
+                    vec!["--build", "71346", "--client", "wow"],
+                    false,
+                ),
+                (
+                    json!({"build":"71346","cdn":"us"}),
+                    vec!["--build", "71346", "--cdn"],
+                    false,
+                ),
+                (
+                    json!({"client":"wow","cdn":"us"}),
+                    vec!["--client", "wow", "--cdn=us"],
+                    false,
+                ),
+                (
+                    json!({"table":"A","table_pos":"A"}),
+                    vec!["A", "--table", "A"],
+                    false,
+                ),
+                (json!({"decode":true}), vec!["--decode"], false),
+                (json!({"dbd":"a.dbd"}), vec!["--dbd", "a.dbd"], false),
+                (json!({"pages":0}), vec!["--pages", "0"], false),
+                (json!({"pages":21}), vec!["--pages", "21"], false),
+                (json!({"page":0}), vec!["--page", "0"], false),
+                (
+                    json!({"table_pos":"A","decode":true}),
+                    vec!["A", "--decode"],
+                    true,
+                ),
+                (
+                    json!({"table":"A","dbd":"A.dbd"}),
+                    vec!["--table", "A", "--dbd", "A.dbd"],
+                    true,
+                ),
+            ],
+        ),
         (
             "source build",
             vec![

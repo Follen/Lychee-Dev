@@ -89,6 +89,10 @@ async fn dd_field_ownership_strips_unknown_readonly_fields_on_wa_and_share_updat
                 *wa_out.lock().unwrap() = Some(body);
                 Response::json(200, json!({"code": 0, "result": {"sn": "wa1"}}))
             }
+            "/backup/detail" => Response::json(
+                200,
+                json!({"code":0,"result":{"sn":"bk1","game_type":10001}}),
+            ),
             "/share/detail" => Response::json(
                 200,
                 json!({
@@ -629,6 +633,7 @@ async fn dd_share_create_defaults_room_fields_and_modify_strips_null_retail_ui_c
                     }
                 }),
             ),
+            "/backup/detail" => Response::json(200,json!({"code":0,"result":{"sn":"bk-live","game_type":2,"font":{"items":["Raid.ttf"]}}})),
             "/share/create" => {
                 *created_cap.lock().unwrap() = Some(serde_json::from_slice(&request.body).unwrap());
                 Response::json(200, json!({"code": 0, "result": {"sn": "sh-live"}}))

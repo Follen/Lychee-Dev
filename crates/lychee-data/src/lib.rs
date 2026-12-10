@@ -13,6 +13,7 @@ pub mod listfile;
 pub mod remote;
 pub mod sql;
 pub mod tact;
+pub mod wago;
 
 mod binary;
 mod error;

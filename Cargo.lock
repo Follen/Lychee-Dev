@@ -2725,6 +2725,7 @@ dependencies = [
  "hmac",
  "lychee-core",
  "md-5",
+ "percent-encoding",
  "proptest",
  "reqwest",
  "schemars 1.2.3",

@@ -24,6 +24,11 @@ pub(crate) enum SubmissionClaim {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SubmissionEvidence {
     Baseline(Vec<String>),
+    #[serde(alias = "dd_share")]
+    Resolved {
+        baseline: Option<Vec<String>>,
+        evidence: String,
+    },
     BackupComponents(BTreeMap<String, BackupComponentDigest>),
 }
 
@@ -135,7 +140,13 @@ impl Journal {
         id: &str,
         evidence: Option<SubmissionEvidence>,
     ) -> Result<(), PublishError> {
-        if let Some(SubmissionEvidence::Baseline(ids)) = &evidence
+        if let Some(
+            SubmissionEvidence::Baseline(ids)
+            | SubmissionEvidence::Resolved {
+                baseline: Some(ids),
+                ..
+            },
+        ) = &evidence
             && !ids.iter().all(|id| valid_id(id))
         {
             return Err(invalid_record());
@@ -174,6 +185,15 @@ impl Journal {
             return Err(invalid_record());
         }
         Ok(())
+    }
+
+    pub(crate) fn remember_blackbox_logo(&self, id: &str, url: &str) -> Result<(), PublishError> {
+        if self.write(id, "blackbox-logo", &url)?
+            || self.read::<String>(id, "blackbox-logo")?.as_deref() == Some(url)
+        {
+            return Ok(());
+        }
+        Err(invalid_record())
     }
 
     pub(crate) fn remember_newbee_file(

@@ -54,6 +54,56 @@ try {
         Write-Host "`n=== Running Negative Mutation Proofs (each must report its expected violation) ==="
         $mutations = @(
             @{
+                Name = "BlackboxIconLifecycle"
+                Desc = "send an external URL in the module form"
+                Find = 'submittedLogo'' = FormLogo'
+                Repl = 'submittedLogo'' = "external"'
+                Expect = "ExternalIconNeverSubmitted"
+            },
+            @{
+                Name = "BlackboxIconLifecycle"
+                Desc = "accept both a local file and a URL"
+                Find = 'ValidInput == source # "both"'
+                Repl = 'ValidInput == TRUE'
+                Expect = "AmbiguousInputRejectedLocally"
+            },
+            @{
+                Name = "BlackboxIconLifecycle"
+                Desc = "continue submission after a failed image PUT"
+                Find = 'THEN phase = "recorded" ELSE phase'
+                Repl = 'THEN phase \in {"recorded", "failed"} ELSE phase'
+                Expect = "FailedImageUploadBlocksSubmit"
+            },
+            @{
+                Name = "BlackboxIconLifecycle"
+                Desc = "repeat the COS upload before recording its URL"
+                Find = 'phase = "claimed" /\ source = "local"'
+                Repl = 'phase \in {"claimed", "uploaded"} /\ source = "local"'
+                Expect = "NoDuplicateUploadOrSubmit"
+            },
+            @{
+                Name = "BlackboxIconLifecycle"
+                Desc = "verify unchanged fields without local icon evidence"
+                Find = 'THEN LocalMatch ELSE remoteLogo'
+                Repl = 'THEN TRUE ELSE remoteLogo'
+                Expect = "LocalIconVerifyRequiresUploadedMatch"
+            },
+            @{
+                Name = "BlackboxIconLifecycle"
+                Desc = "claim an update with an external inherited logo"
+                Find = 'claimed'' = UsableOriginal'
+                Repl = 'claimed'' = TRUE'
+                Expect = "PoisonedLegacyModuleNeverClaimedWithoutIcon"
+            },
+            @{
+                Name = "BlackboxIconLifecycle"
+                Desc = "reopen a rejected operation"
+                Find = 'Next == Validate'
+                Repl = 'Next == (phase = "rejected" /\ Stop("input")) \/ Validate'
+                Expect = "RejectionIsTerminal"
+                ExpectedExit = 13
+            },
+            @{
                 Name = "LiveV2Protocol"
                 Desc = "allow retrying an uncertain intent (replay bug)"
                 Find = "NoInFlightOp ==`n    \A x \in Ops : intentState[x] \notin {`"waiting`", `"sending`", `"submitted`", `"uncertain`"}"
@@ -996,6 +1046,84 @@ try {
                 Find = 'LET id == lastId + 1 IN'
                 Repl = 'LET id == IF lastId = 0 THEN 1 ELSE lastId IN'
                 Expect = "SlotNeverAliased"
+            },
+            @{
+                Name = "DdBackupSharePipeline"
+                Desc = "pack backup writes inside protected game root"
+                Find = "RejectUnsafePackOutput ==`n    /\ packPhase = `"idle`"`n    /\ packPhase' = `"aborted`"`n    /\ outputSafe' = FALSE`n    /\ tmpExists' = FALSE`n    /\ UNCHANGED <<bundleChecked, gameRootTouched, shareGame, backupGame,"
+                Repl = "RejectUnsafePackOutput ==`n    /\ packPhase = `"idle`"`n    /\ packPhase' = `"aborted`"`n    /\ outputSafe' = FALSE`n    /\ tmpExists' = FALSE`n    /\ gameRootTouched' = TRUE`n    /\ UNCHANGED <<bundleChecked, shareGame, backupGame,"
+                Expect = "PackNeverTouchesGameRoot"
+            },
+            @{
+                Name = "DdBackupSharePipeline"
+                Desc = "publish packed backup ZIP without backup_bundle self-verification"
+                Find = "AtomicPublishBackupZip ==`n    /\ packPhase = `"verified_zip`"`n    /\ outputSafe = TRUE`n    /\ bundleChecked = TRUE"
+                Repl = "AtomicPublishBackupZip ==`n    /\ packPhase \in {`"staging`", `"verified_zip`"}`n    /\ outputSafe = TRUE`n    /\ TRUE"
+                Expect = "PackPublishedOnlyAfterSelfVerify"
+            },
+            @{
+                Name = "DdBackupSharePipeline"
+                Desc = "submit stale v1 components with new v2 backup_sn (Issue #39 1201 bug)"
+                Find = "    /\ submittedBackup' = `"v2`"`n    /\ submittedComponents' = `"v2`""
+                Repl = "    /\ submittedBackup' = `"v2`"`n    /\ submittedComponents' = `"v1`""
+                Expect = "NoStaleComponentOnBackupSwap"
+            },
+            @{
+                Name = "DdBackupSharePipeline"
+                Desc = "allow swapping share to backup from a different game_type"
+                Find = "BuildShareSwapForm ==`n    /\ sharePhase = `"created`"`n    /\ backupGame = shareGame"
+                Repl = "BuildShareSwapForm ==`n    /\ sharePhase = `"created`"`n    /\ TRUE"
+                Expect = "CrossGameAndRetailScopeSafe"
+            },
+            @{
+                Name = "DdBackupSharePipeline"
+                Desc = "forward retail_ui_config on non-retail (forever) share"
+                Find = "    /\ submittedRetailUi' = (shareGame = `"retail`")"
+                Repl = "    /\ submittedRetailUi' = TRUE"
+                Expect = "CrossGameAndRetailScopeSafe"
+            },
+            @{
+                Name = "DdBackupSharePipeline"
+                Desc = "submit /share/modify before claiming resolved v2 evidence in journal"
+                Find = "SubmitSwapLanded ==`n    /\ sharePhase = `"swap_claimed`"`n    /\ claimEvidence = `"v2`""
+                Repl = "SubmitSwapLanded ==`n    /\ sharePhase \in {`"swap_built`", `"swap_claimed`"}`n    /\ TRUE"
+                Expect = "ResolvedEvidenceClaimedBeforeSwapWrite"
+            },
+            @{
+                Name = "DdBackupSharePipeline"
+                Desc = "verify share swap when readback still holds stale v1 components"
+                Find = "VerifySwapReadback ==`n    /\ sharePhase = `"swap_submitted`"`n    /\ activeBackup = claimEvidence`n    /\ remoteComponents = claimEvidence"
+                Repl = "VerifySwapReadback ==`n    /\ sharePhase = `"swap_submitted`"`n    /\ activeBackup = claimEvidence`n    /\ TRUE"
+                Expect = "VerifiedSwapRequiresMatchingRemoteComponents"
+            },
+            @{
+                Name = "DdBackupSharePipeline"
+                Desc = "abort backup pack without removing staging temp file"
+                Find = "AbortPackCleanup ==`n    /\ packPhase \in {`"staging`", `"verified_zip`"}`n    /\ packPhase' = `"aborted`"`n    /\ tmpExists' = FALSE"
+                Repl = "AbortPackCleanup ==`n    /\ packPhase \in {`"staging`", `"verified_zip`"}`n    /\ packPhase' = `"aborted`"`n    /\ tmpExists' = TRUE"
+                Expect = "PackTempCleanedOnExit"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "DdBackupSharePipeline"
+                Desc = "claim resolved evidence before media_grant merges display_img_files (PR #41 mixed-media bug)"
+                Find = "ClaimResolvedSwapEvidence ==`n    /\ sharePhase = `"swap_built`"`n    /\ mediaGranted = TRUE"
+                Repl = "ClaimResolvedSwapEvidence ==`n    /\ sharePhase = `"swap_built`"`n    /\ TRUE"
+                Expect = "MediaEvidenceMatchesSubmittedForm"
+            },
+            @{
+                Name = "DdBackupSharePipeline"
+                Desc = "upload media bytes before claiming resolved evidence in journal"
+                Find = "UploadMediaBytes ==`n    /\ sharePhase = `"swap_claimed`""
+                Repl = "UploadMediaBytes ==`n    /\ sharePhase \in {`"swap_built`", `"swap_claimed`"}"
+                Expect = "MediaUploadedAfterClaimBeforeWrite"
+            },
+            @{
+                Name = "DdBackupSharePipeline"
+                Desc = "verify share swap when readback still echoes urls_only instead of merged media URLs"
+                Find = "VerifySwapReadback ==`n    /\ sharePhase = `"swap_submitted`"`n    /\ activeBackup = claimEvidence`n    /\ remoteComponents = claimEvidence`n    /\ remoteMedia = claimMedia"
+                Repl = "VerifySwapReadback ==`n    /\ sharePhase = `"swap_submitted`"`n    /\ activeBackup = claimEvidence`n    /\ remoteComponents = claimEvidence`n    /\ TRUE"
+                Expect = "VerifiedSwapRequiresMatchingRemoteComponents"
             }
         )
 

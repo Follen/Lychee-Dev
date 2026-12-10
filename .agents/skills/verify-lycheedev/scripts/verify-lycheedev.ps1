@@ -1,11 +1,11 @@
-<#
+﻿<#
 .SYNOPSIS
     Verification harness for Lychee Dev CLI contracts, auth status, formal proofs, and cleanup.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet("doctor", "drive-contracts", "drive-auth", "drive-formal", "cleanup")]
+    [ValidateSet("doctor", "drive-contracts", "drive-auth", "drive-dd-pack", "drive-formal", "cleanup")]
     [string]$Action,
 
     [string]$Binary = "target/debug/lycheedev.exe",
@@ -248,6 +248,117 @@ switch ($Action) {
         Save-Proof "publish-auth-$Platform.json" $proof
         Write-Host ("[PASS] publish-auth | platform={0} account={1} authenticated={2}" -f `
             $proof.platform, $proof.account, $proof.authenticated)
+    }
+
+    "drive-dd-pack" {
+        if ([string]::IsNullOrWhiteSpace($WorkDir)) {
+            throw "-WorkDir is required for drive-dd-pack"
+        }
+        $exe = Resolve-Binary $Binary
+        Ensure-Dir $WorkDir
+        $wowRoot = Join-Path $WorkDir "World of Warcraft"
+        $flavorRoot = Join-Path $wowRoot "_forever_"
+        $addonDir = Join-Path $flavorRoot "Interface\AddOns\VerifyAddon"
+        $matDir = Join-Path $flavorRoot "Interface\Textures"
+        $fontsDir = Join-Path $flavorRoot "Fonts"
+        $roleDir = Join-Path $flavorRoot "WTF\Account\VERIFY#1\白银之手\测试角色"
+        Ensure-Dir $addonDir
+        Ensure-Dir $matDir
+        Ensure-Dir $fontsDir
+        Ensure-Dir $roleDir
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText((Join-Path $addonDir "VerifyAddon.toc"), "## Interface: 16001`n## Title: VerifyAddon`nmain.lua`n", $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $addonDir "main.lua"), "-- verify`n", $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $matDir "panel.txt"), "verify-material", $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $fontsDir "Verify.ttf"), "verify-font", $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $flavorRoot "WTF\Config.wtf"), "SET portal `"CN`"`n", $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $roleDir "layout.txt"), "verify-wtf", $utf8)
+
+        $descPack = Invoke-Cli $exe @("--no-daemon", "describe", "publish", "backup-pack")
+        if ($descPack.exit_code -ne 0) { throw "describe publish backup-pack failed: $($descPack.stdout) $($descPack.stderr)" }
+
+        $scan = Invoke-Cli $exe @("--no-daemon", "publish", "backup-pack", "--root", $flavorRoot, "--scan-only")
+        if ($scan.exit_code -ne 0) { throw "publish backup-pack --scan-only failed: $($scan.stdout) $($scan.stderr)" }
+        $scanEnv = $scan.stdout | ConvertFrom-Json
+        if (-not $scanEnv.ok -or $scanEnv.data.kind -ne "scan" -or ($scanEnv.data.addons -notcontains "VerifyAddon")) {
+            throw "unexpected scan result: $($scan.stdout)"
+        }
+
+        $escapePath = Join-Path $flavorRoot "escape.zip"
+        $guard = Invoke-Cli $exe @("--no-daemon", "publish", "backup-pack", "--root", $flavorRoot, "--game-type", "7", "--all", "--output", $escapePath)
+        if ($guard.exit_code -ne 4 -or (Test-Path $escapePath)) {
+            throw "game-root containment guard failed: exit=$($guard.exit_code) exists=$(Test-Path $escapePath) out=$($guard.stdout)"
+        }
+
+        $packedZip = Join-Path $WorkDir "dd-forever-backup.zip"
+        $pack = Invoke-Cli $exe @("--no-daemon", "publish", "backup-pack", "--root", $flavorRoot, "--game-type", "7", "--name", "VerifyDD", "--all", "--output", $packedZip)
+        if ($pack.exit_code -ne 0) { throw "publish backup-pack failed: $($pack.stdout) $($pack.stderr)" }
+        $packEnv = $pack.stdout | ConvertFrom-Json
+        if (-not $packEnv.ok -or $packEnv.data.kind -ne "packed" -or -not (Test-Path $packedZip)) {
+            throw "unexpected pack output: $($pack.stdout)"
+        }
+
+        $journalDir = Join-Path $WorkDir "dd-pack-journal"
+        $ddCfg = Join-Path $WorkDir "dd-pack-config.json"
+        $uploadReq = Join-Path $WorkDir "dd-upload-req.json"
+        $swapReq = Join-Path $WorkDir "dd-swap-req.json"
+        [System.IO.File]::WriteAllText($ddCfg, (@{ platform = "dd"; author = "1" } | ConvertTo-Json -Depth 4), $utf8)
+        [System.IO.File]::WriteAllText($uploadReq, (@{
+            op_id    = "verify-dd-backup-upload"
+            platform = "dd"
+            action   = "upload"
+            target   = @{ project = "7"; resource = "backup" }
+            artifact = $packedZip
+            metadata = @{}
+        } | ConvertTo-Json -Depth 6), $utf8)
+        [System.IO.File]::WriteAllText($swapReq, (@{
+            op_id    = "verify-dd-share-swap"
+            platform = "dd"
+            action   = "update"
+            target   = @{ project = "7"; resource = "share"; id = "b34e067ccc6e4fc192e953b879b72c8a" }
+            metadata = @{
+                backup_sn         = "327d819e862c49dd9e1f2eb2e4a31572"
+                title             = "Verify Forever UI"
+                brief_desc        = "Verify swap"
+                desc              = "<p>Verify swap</p>"
+                need_buy          = $false
+                unknown_addon_ids = @("VerifyAddon")
+                material_names    = @("Textures")
+                wtf_role_ids      = @("VERIFY#1/白银之手/测试角色")
+            }
+        } | ConvertTo-Json -Depth 6), $utf8)
+
+        $uploadPlan = Invoke-Cli $exe @("--no-daemon", "publish", "plan", "--request", $uploadReq, "--config", $ddCfg, "--journal", $journalDir)
+        if ($uploadPlan.exit_code -ne 0) { throw "DD backup upload plan failed: $($uploadPlan.stdout)" }
+        $uploadPlanEnv = $uploadPlan.stdout | ConvertFrom-Json
+        $blake3Matches = ($uploadPlanEnv.data.operation.artifact.blake3 -eq $packEnv.data.archive_blake3)
+        if (-not $blake3Matches) {
+            throw "BLAKE3 mismatch between backup-pack ($($packEnv.data.archive_blake3)) and publish plan ($($uploadPlanEnv.data.operation.artifact.blake3))"
+        }
+
+        $swapPlan = Invoke-Cli $exe @("--no-daemon", "publish", "plan", "--request", $swapReq, "--config", $ddCfg, "--journal", $journalDir)
+        if ($swapPlan.exit_code -ne 0) { throw "DD share swap plan failed: $($swapPlan.stdout)" }
+        $swapPlanEnv = $swapPlan.stdout | ConvertFrom-Json
+        $journalCreated = Test-Path $journalDir
+        if ($journalCreated) { throw "publish plan created journal directory (violates zero-IO contract)" }
+
+        $proof = [ordered]@{
+            feature              = "dd-backup-share"
+            entry_points         = @("describe publish backup-pack", "publish backup-pack --scan-only", "publish backup-pack (game-root guard)", "publish backup-pack --all", "publish plan (dd backup upload)", "publish plan (dd share swap)")
+            commands             = @($descPack.command, $scan.command, $guard.command, $pack.command, $uploadPlan.command, $swapPlan.command)
+            scan_exit            = $scan.exit_code
+            game_root_guard_exit = $guard.exit_code
+            pack_exit            = $pack.exit_code
+            archive_bytes        = $packEnv.data.archive_bytes
+            archive_blake3       = $packEnv.data.archive_blake3
+            upload_plan_exit     = $uploadPlan.exit_code
+            blake3_matches       = $blake3Matches
+            share_swap_plan_exit = $swapPlan.exit_code
+            share_swap_state     = $swapPlanEnv.data.operation.state
+            journal_created      = $journalCreated
+        }
+        Save-Proof "dd-backup-pack.json" $proof
+        Write-Host "[PASS] dd-backup-pack | scan=0 guard=4 pack=0 upload_plan=0 blake3_match=$blake3Matches swap_plan=0 journal_created=$journalCreated"
     }
 
     "drive-formal" {

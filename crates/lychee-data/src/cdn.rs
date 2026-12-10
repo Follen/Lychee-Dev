@@ -87,6 +87,13 @@ pub struct Cdn {
 }
 
 impl Cdn {
+    /// Read the current regional version label without opening CDN storage.
+    pub async fn discover_version(region: Region, product: &str) -> Result<String> {
+        validate_product(product)?;
+        let bytes = manifest_document(&client()?, region, product, "versions").await?;
+        Ok(resolve_version(&bytes, region, None, None)?.2)
+    }
+
     /// Discover the current regional release and open its pinned CDN configuration.
     pub async fn discover(region: Region, product: &str) -> Result<Self> {
         Self::discover_with_cache(region, product, None).await
@@ -110,13 +117,7 @@ impl Cdn {
         cdn_key: Option<Key>,
         cache_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        if product.is_empty()
-            || !product
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        {
-            return Err(Error::Invalid("CDN product"));
-        }
+        validate_product(product)?;
         let client = client()?;
         let route_file = Path::new("routes").join(region.code()).join(product);
         let route_doc = async {
@@ -871,6 +872,17 @@ fn archive_error(error: Error) -> Error {
         }
         error => error,
     }
+}
+
+fn validate_product(product: &str) -> Result<()> {
+    if product.is_empty()
+        || !product
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return Err(Error::Invalid("CDN product"));
+    }
+    Ok(())
 }
 
 fn resolve_version(
