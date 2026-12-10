@@ -1,112 +1,71 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/button_anchor_hierarchy/animations/runtime.rs, GPL-3.0-only).
-use super::resolve_anim_target_id;
-struct FlipbookUpdate {
-    child_key: Option<String>,
-    frame_index: u32,
-    rows: u32,
-    columns: u32,
-    frames: u32,
+use crate::lua_api::animation::AnimState;
+use crate::widget::Frame;
+
+type UvRect = (f32, f32, f32, f32);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct TextureCoords {
+    rect: Option<UvRect>,
+    quad: Option<[f32; 8]>,
 }
 
-pub(super) fn apply_group_flipbook_state(sim: &mut crate::lua_api::SimState, group_id: u64) {
-    let Some(group) = sim.animation_groups.get(&group_id) else {
-        return;
-    };
-    let owner_id = group.owner_frame_id;
-    let updates = collect_group_flipbook_updates(group);
-    apply_group_flipbook_updates(sim, owner_id, &updates);
-}
-
-fn collect_group_flipbook_updates(
-    group: &crate::lua_api::animation::AnimGroupState,
-) -> Vec<FlipbookUpdate> {
-    group
-        .animations
-        .iter()
-        .filter_map(|animation| {
-            flipbook_frame_index(animation).map(|frame_index| FlipbookUpdate {
-                child_key: animation.child_key.clone(),
-                frame_index,
-                rows: animation.flipbook_rows,
-                columns: animation.flipbook_columns,
-                frames: animation.flipbook_frames,
-            })
-        })
-        .collect()
-}
-
-fn apply_group_flipbook_updates(
-    sim: &mut crate::lua_api::SimState,
-    owner_id: u64,
-    updates: &[FlipbookUpdate],
-) {
-    for update in updates {
-        let Some(target_id) = resolve_anim_target_id(sim, owner_id, update.child_key.as_deref())
-        else {
-            continue;
-        };
-        let Some(frame) = sim.widgets.get_mut_visual(target_id) else {
-            continue;
-        };
-        if let Some(tex_coords) = flipbook_tex_coords(
-            frame.atlas_tex_coords.or(frame.tex_coords),
-            update.rows,
-            update.columns,
-            update.frames,
-            update.frame_index,
-        ) {
-            frame.tex_coords = Some(tex_coords);
-            frame.tex_coords_quad = None;
+impl TextureCoords {
+    pub(super) fn read(frame: &Frame) -> Self {
+        Self {
+            rect: frame.tex_coords,
+            quad: frame.tex_coords_quad,
         }
     }
-}
 
-fn flipbook_frame_index(animation: &crate::lua_api::animation::AnimState) -> Option<u32> {
-    if !matches!(
-        animation.anim_type,
-        crate::lua_api::animation::AnimationType::FlipBook
-    ) {
-        return None;
+    pub(super) fn write(self, frame: &mut Frame) {
+        frame.tex_coords = self.rect;
+        frame.tex_coords_quad = self.quad;
     }
-    let frames = animation.flipbook_frames;
-    let columns = animation.flipbook_columns;
-    let rows = animation.flipbook_rows;
-    if frames == 0 || columns == 0 || rows == 0 {
-        return None;
-    }
-    let duration = animation.duration.max(0.0);
-    let frame_index = if duration <= 0.0 {
-        0
-    } else {
-        let progress = (animation.elapsed / duration).clamp(0.0, 1.0);
-        let candidate = (progress * frames as f64).floor() as u32;
-        candidate.min(frames.saturating_sub(1))
-    };
-    Some(frame_index)
-}
 
-fn flipbook_tex_coords(
-    atlas_tex_coords: Option<(f32, f32, f32, f32)>,
-    rows: u32,
-    columns: u32,
-    frames: u32,
-    frame_index: u32,
-) -> Option<(f32, f32, f32, f32)> {
-    let (al, ar, at, ab) = atlas_tex_coords?;
-    if rows == 0 || columns == 0 || frames == 0 {
-        return None;
+    pub(super) fn translate(&mut self, [u, v]: [f32; 2], atlas: Option<UvRect>) {
+        if u == 0. && v == 0. {
+            return;
+        }
+        if let Some(quad) = &mut self.quad {
+            for corner in quad.as_chunks_mut::<2>().0 {
+                corner[0] += u;
+                corner[1] += v;
+            }
+        }
+        if self.rect.is_some() || self.quad.is_none() {
+            let (l, r, t, b) = self.rect.or(atlas).unwrap_or((0., 1., 0., 1.));
+            self.rect = Some((l + u, r + u, t + v, b + v));
+        }
     }
-    let frame_index = frame_index.min(frames.saturating_sub(1));
-    let row = frame_index / columns;
-    if row >= rows {
-        return None;
+
+    pub(super) fn flipbook(&mut self, anim: &AnimState, progress: f64, atlas: Option<UvRect>) {
+        let (rows, cols) = (anim.flipbook_rows, anim.flipbook_columns);
+        let frames = anim.flipbook_frames.min(rows.saturating_mul(cols));
+        if frames == 0 {
+            return;
+        }
+        let cell = ((progress * f64::from(frames)) as u32).min(frames - 1);
+        let (x, y) = (cell % cols, cell / cols);
+        let (u0, u1) = (x as f32 / cols as f32, (x + 1) as f32 / cols as f32);
+        let (v0, v1) = (y as f32 / rows as f32, (y + 1) as f32 / rows as f32);
+        if let Some(quad) = self.quad {
+            let corners = [[u0, v0], [u0, v1], [u1, v0], [u1, v1]];
+            self.quad = Some(std::array::from_fn(|index| {
+                let axis = index % 2;
+                let [u, v] = corners[index / 2];
+                let top = quad[axis] + u * (quad[4 + axis] - quad[axis]);
+                let bottom = quad[2 + axis] + u * (quad[6 + axis] - quad[2 + axis]);
+                top + v * (bottom - top)
+            }));
+        } else {
+            let (l, r, t, b) = self.rect.or(atlas).unwrap_or((0., 1., 0., 1.));
+            self.rect = Some((
+                l + u0 * (r - l),
+                l + u1 * (r - l),
+                t + v0 * (b - t),
+                t + v1 * (b - t),
+            ));
+        }
     }
-    let col = frame_index % columns;
-    let width = (ar - al) / columns as f32;
-    let height = (ab - at) / rows as f32;
-    let left = al + col as f32 * width;
-    let right = left + width;
-    let top = at + row as f32 * height;
-    let bottom = top + height;
-    Some((left, right, top, bottom))
 }

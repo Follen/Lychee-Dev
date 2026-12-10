@@ -10,12 +10,19 @@ pub(crate) fn flush(state: &mut LuaState) -> LuaResult<()> {
         let mut s = sim_mut(state)?;
         let family = s.profile.source_family;
         let f = s.widgets.get(id).unwrap();
+        let has_text_change = f
+            .editbox_presentation
+            .as_ref()
+            .is_some_and(|p| p.has_text_change(false));
         let size = s.widgets.resolved_size(id);
         let cached = f
             .editbox_presentation
             .as_ref()
             .and_then(|p| p.input.as_ref())
             .is_some_and(|i| i.matches_frame(f, size, family));
+        if cached && !has_text_change {
+            continue;
+        }
         let mut changed_cursor = None;
         if !cached {
             let input = EditBoxLayoutInput::from_frame(f, size, family);
@@ -48,19 +55,26 @@ pub(crate) fn flush(state: &mut LuaState) -> LuaResult<()> {
                 1.,
                 height,
             );
-            let pres = s.widgets.get_mut(id).unwrap().editbox_presentation_mut();
+            let pres = s
+                .widgets
+                .get_mut_layout(id)
+                .unwrap()
+                .editbox_presentation_mut();
             if pres.cursor_geometry != Some(cursor) {
                 pres.cursor_geometry = Some(cursor);
                 changed_cursor = Some(cursor);
             }
             pres.input = Some(input);
         }
-        let changed = s
-            .widgets
-            .get_mut(id)
-            .unwrap()
-            .editbox_presentation_mut()
-            .take_text_change(false);
+        let changed = if has_text_change {
+            s.widgets
+                .get_mut_layout(id)
+                .unwrap()
+                .editbox_presentation_mut()
+                .take_text_change(false)
+        } else {
+            None
+        };
         drop(s);
         if let Some(user) = changed {
             frame::fire(state, id, "OnTextChanged", &[Val::Bool(user)])?;

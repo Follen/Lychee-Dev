@@ -72,6 +72,14 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 let value = rule(s)?.unwrap_or_default();
                 value.text.into_stack(s)
             }),
+            ("GetGameRuleAsFrameStrata", |s| {
+                let text = rule(s)?
+                    .map(|v| v.text)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "UNKNOWN".to_owned());
+                text.into_stack(s)
+            }),
+            ("IsRewardsShopEnabled", |s| false.into_stack(s)),
             ("GetGameModeGlueScreenName", |s| {
                 let sim = sim(s)?;
                 let name = sim.gameplay.glue_screen.clone().or_else(|| {
@@ -88,11 +96,47 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "C_Glue",
         &[("IsOnGlueScreen", |s| false.into_stack(s))],
     )?;
-    super::register_namespace(
-        state,
-        "C_Sound",
-        &[("PlaySound", |s| (false, Val::Nil).into_stack(s))],
-    )?;
+    {
+        let mut host = sim_mut(state)?;
+        for (name, value) in [
+            ("Sound_EnableAllSound", "1"),
+            ("Sound_MasterVolume", "1.0"),
+            ("Sound_SFXVolume", "1.0"),
+            ("Sound_MusicVolume", "0.4"),
+            ("Sound_AmbienceVolume", "0.6"),
+            ("Sound_DialogVolume", "1.0"),
+        ] {
+            host.cvars.register(name, value);
+        }
+    }
+    super::register_namespace(state, "C_Sound", &[("PlaySound", play_sound)])?;
+    state.register_function("PlaySound", play_sound)?;
+    state.register_function("PlaySoundFile", |s| {
+        let file = if matches!(crate::bridge::stack_val(s, 1), Val::Num(_)) {
+            u32::from_stack(s, 1)?.to_string()
+        } else {
+            String::from_stack(s, 1)?
+        };
+        enqueue_sound(s, None, Some(file))
+    })?;
+    state.register_function("StopSound", |s| {
+        let handle = u32::from_stack(s, 1)?;
+        let mut host = sim_mut(s)?;
+        host.pending_sounds.retain(|sound| sound.handle != handle);
+        if host.stopped_sounds.len() == 64 {
+            host.stopped_sounds.remove(0);
+        }
+        host.stopped_sounds.push(handle);
+        Ok(0)
+    })?;
+    state.register_function("CombatLogGetCurrentEventInfo", |s| {
+        let values = sim(s)?.combat_log_event.clone();
+        let count = values.len();
+        for value in values {
+            json_to_lua_value(s, value).into_stack(s)?;
+        }
+        Ok(count as u32)
+    })?;
     super::register_namespace(
         state,
         "C_InputInterfaceStyle",
@@ -138,6 +182,46 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     )?;
     Ok(())
 }
+fn play_sound(s: &mut LuaState) -> LuaResult<u32> {
+    let kit = u32::from_stack(s, 1)?;
+    enqueue_sound(s, Some(kit), None)
+}
+
+fn enqueue_sound(
+    s: &mut LuaState,
+    sound_kit_id: Option<u32>,
+    file: Option<String>,
+) -> LuaResult<u32> {
+    let channel = Option::<String>::from_stack(s, 2)?.unwrap_or_else(|| "SFX".to_owned());
+    let mut host = sim_mut(s)?;
+    if host
+        .cvars
+        .get(
+            &host.world,
+            host.data_provider.as_ref(),
+            "Sound_EnableAllSound",
+        )
+        .as_deref()
+        == Some("0")
+    {
+        drop(host);
+        return (false, Val::Nil).into_stack(s);
+    }
+    let handle = host.next_sound_handle;
+    host.next_sound_handle = handle.wrapping_add(1);
+    if host.pending_sounds.len() >= 64 {
+        host.pending_sounds.remove(0);
+    }
+    host.pending_sounds.push(crate::SoundRequest {
+        handle,
+        sound_kit_id,
+        file,
+        channel,
+    });
+    drop(host);
+    (true, handle).into_stack(s)
+}
+
 fn is_hardcore_active(state: &mut LuaState) -> LuaResult<u32> {
     let s = sim(state)?;
     let result = Val::Bool(s.hardcore_realm);

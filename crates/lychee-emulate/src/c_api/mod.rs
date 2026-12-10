@@ -86,7 +86,7 @@ mod combat_audio;
 pub(crate) mod combat_log;
 mod combat_text;
 mod container;
-mod cooldown_viewer;
+pub(crate) mod cooldown_viewer;
 mod covenant;
 mod cursor;
 pub(crate) mod curve;
@@ -164,7 +164,7 @@ mod world_loot;
 mod wow_token;
 mod zone_ability;
 
-mod auction_house;
+pub(crate) mod auction_house;
 mod behavioral_messaging;
 mod character_creation;
 mod chromie_time;
@@ -179,7 +179,7 @@ mod loot_journal;
 mod new_items;
 mod prof_specs;
 mod raid_locks;
-mod secure_transfer;
+pub(crate) mod secure_transfer;
 mod shared_character_services;
 mod social_friends;
 mod soulbinds;
@@ -211,6 +211,7 @@ pub(crate) fn register_namespace(
 pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> {
     crate::lua_api::stub_api::install(lua)?;
     let state = lua.state_mut();
+    secure_transfer::install_inbox(state)?;
     if profile.source_family.is_mainline_family() {
         behavioral_messaging::install(state)?;
         chromie_time::install(state)?;

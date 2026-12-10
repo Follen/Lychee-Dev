@@ -34,9 +34,9 @@ pub use profile::{
     AlignmentLevel, ApiCapabilitySet, BlizzardBootMode, RuntimeProfile, SourceFamily,
 };
 pub use scene::{
-    DrawRun, FontOutlineMode, FrameScene, HitRegion, SceneInlineIcon, StrataDrawList,
-    TexAddressMode, TextDrawRun, UiBlendMode, UiPoint, UiRect, UiSize, UiVertex,
-    Unsupported3dRegion, vertex_flags,
+    DrawRun, FontOutlineMode, FrameScene, HitRegion, PostProcessConfig, SceneInlineIcon,
+    StrataDrawList, TexAddressMode, TexFilterMode, TexWrapMode, TextDrawRun, UiBlendMode, UiPoint,
+    UiRect, UiSize, UiVertex, Unsupported3dRegion, vertex_flags,
 };
 pub use session::{
     ApplyReceipt, EmulateSession, EventRecord, FrameSummary, LoadedAddonReport, SessionConfig,
@@ -55,4 +55,4 @@ pub mod lua_api;
 pub mod saved_vars;
 pub mod startup;
 pub mod toc;
-pub use lua_api::{SimState, WowLuaEnv};
+pub use lua_api::{CursorShape, ResizeAnchor, SimState, SoundRequest, WowLuaEnv};

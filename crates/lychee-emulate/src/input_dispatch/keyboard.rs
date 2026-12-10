@@ -1,7 +1,17 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (lua_api/key_dispatch, GPL-3.0-only).
 use super::{ClipboardPort, focused};
-use crate::lua_api::{frame, methods::create_string, sim, sim_mut};
-use crate::{HostInputEvent, SourceFamily, layout::char_to_byte_index, widget::Frame};
+use crate::lua_api::{
+    frame,
+    globals::bindings,
+    methods::{self, create_string},
+    sim, sim_mut,
+};
+use crate::{
+    HostInputEvent, SourceFamily,
+    layout::char_to_byte_index,
+    scene_emit::enabled,
+    widget::{Frame, WidgetType},
+};
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 
 pub(crate) fn selection(f: &Frame) -> (usize, usize) {
@@ -187,11 +197,23 @@ pub(super) fn dispatch(
     Ok(true)
 }
 fn dispatch_frames(state: &mut LuaState, event: &HostInputEvent) -> LuaResult<bool> {
-    let (script, key) = match event {
-        HostInputEvent::KeyDown { key, .. } => ("OnKeyDown", key),
-        HostInputEvent::KeyUp { key, .. } => ("OnKeyUp", key),
+    let (key, shift, ctrl, alt) = match event {
+        HostInputEvent::KeyDown {
+            key,
+            shift,
+            ctrl,
+            alt,
+        }
+        | HostInputEvent::KeyUp {
+            key,
+            shift,
+            ctrl,
+            alt,
+        } => (key, *shift, *ctrl, *alt),
         _ => return Ok(false),
     };
+    let down = matches!(event, HostInputEvent::KeyDown { .. });
+    let script = if down { "OnKeyDown" } else { "OnKeyUp" };
     let mut ordered = {
         let s = sim(state)?;
         s.widgets
@@ -219,21 +241,118 @@ fn dispatch_frames(state: &mut LuaState, event: &HostInputEvent) -> LuaResult<bo
             continue;
         }
         frame::fire(state, id, script, &[value])?;
-        if sim(state)?
-            .widgets
+        let s = sim(state)?;
+        if s.widgets
             .get(id)
             .is_some_and(|f| f.keyboard_enabled && !f.propagate_keyboard_input)
+            || focused(&s).is_some()
         {
             return Ok(true);
         }
     }
-    if matches!(event, HostInputEvent::KeyDown { .. }) && key.eq_ignore_ascii_case("ESCAPE") {
-        let invoke = crate::lua_api::methods::registry_get(state, "frame.xml");
-        let op = create_string(state, "escape");
-        return Ok(matches!(
-            crate::lua_api::methods::call_function_state(state, invoke, &[op])?,
-            Val::Bool(true)
-        ));
+    let chord = bindings::format_chord(key, shift, ctrl, alt);
+    let action = bindings::resolve_binding(&*sim(state)?, &chord);
+    let Some(action) = action.as_deref() else {
+        return if down && key == "/" && !ctrl && !alt {
+            ui_binding(state, "binding", "/")
+        } else {
+            Ok(false)
+        };
+    };
+    if let Some(target) = action.strip_prefix("CLICK ") {
+        let (name, button) = target.split_once(':').unwrap_or((target, "LeftButton"));
+        return click_binding(state, name, button, down);
     }
-    Ok(false)
+    if let Some(name) = action_button(action) {
+        return click_binding(state, &name, "LeftButton", down);
+    }
+    if !down {
+        return Ok(false);
+    }
+    let handler = match action {
+        "TOGGLEGAMEMENU" => return ui_binding(state, "escape", ""),
+        "OPENCHAT" => "ENTER",
+        "OPENCHATSLASH" => "OPENCHATSLASH",
+        "TOGGLEBACKPACK" => "ToggleBackpack",
+        "OPENALLBAGS" => "ToggleAllBags",
+        "TOGGLECHARACTER0" => "ToggleCharacter",
+        "TOGGLESPELLBOOK" => "ToggleSpellBook",
+        "TOGGLETALENTS" => "ToggleTalentFrame",
+        "TOGGLEWORLDMAP" => "ToggleWorldMap",
+        "TOGGLEQUESTLOG" => "ToggleQuestLog",
+        _ => return Ok(false),
+    };
+    ui_binding(state, "binding", handler)
+}
+
+fn action_button(action: &str) -> Option<String> {
+    let (bar, slot) = action.rsplit_once("BUTTON")?;
+    let name = match bar {
+        "ACTION" | "BONUSACTION" => "ActionButton",
+        "MULTIACTIONBAR1" => "MultiBarBottomLeftButton",
+        "MULTIACTIONBAR2" => "MultiBarBottomRightButton",
+        "MULTIACTIONBAR3" => "MultiBarRightButton",
+        "MULTIACTIONBAR4" => "MultiBarLeftButton",
+        _ => return None,
+    };
+    match slot {
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" => {
+            Some(format!("{name}{slot}"))
+        }
+        _ => None,
+    }
+}
+
+fn click_binding(state: &mut LuaState, name: &str, button: &str, down: bool) -> LuaResult<bool> {
+    let s = sim(state)?;
+    let Some(f) = s.widgets.get_by_name(name) else {
+        return Ok(false);
+    };
+    if !matches!(f.widget_type, WidgetType::Button | WidgetType::CheckButton)
+        || !enabled(f)
+        || f.forbidden
+        || f.is_fully_locked_down()
+    {
+        return Ok(false);
+    }
+    let on_down = s
+        .cvars
+        .get(&s.world, &*s.data_provider, "ActionButtonUseKeyDown")
+        .is_none_or(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    if down != on_down {
+        return Ok(false);
+    }
+    let edge = if down { "Down" } else { "Up" };
+    let specific = format!("{button}{edge}");
+    let any = format!("Any{edge}");
+    if !f
+        .registered_click_buttons
+        .iter()
+        .any(|mask| mask.eq_ignore_ascii_case(&specific) || mask.eq_ignore_ascii_case(&any))
+    {
+        return Ok(false);
+    }
+    let id = f.id;
+    drop(s);
+    let object = frame::reference(state, id);
+    let invoke = methods::registry_get(state, "frame.xml");
+    let call = create_string(state, "call");
+    let click = create_string(state, "Click");
+    let button = create_string(state, button);
+    methods::call_function_state(
+        state,
+        invoke,
+        &[call, object, click, button, Val::Bool(down)],
+    )?;
+    Ok(true)
+}
+
+fn ui_binding(state: &mut LuaState, op: &str, arg: &str) -> LuaResult<bool> {
+    let invoke = methods::registry_get(state, "frame.xml");
+    let op = create_string(state, op);
+    let arg = create_string(state, arg);
+    Ok(matches!(
+        methods::call_function_state(state, invoke, &[op, arg])?,
+        Val::Bool(true)
+    ))
 }

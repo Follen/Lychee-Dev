@@ -48,6 +48,9 @@ fn by_index(
         .nth(index.checked_sub(1)? as usize)
 }
 fn current(s: &LuaState) -> LuaResult<Option<u32>> {
+    if let Some(index) = borrow_state(s)?.gameplay.specialization_index {
+        return Ok(Some(index));
+    }
     let id = borrow_state(s)?.gameplay.talents.active_spec;
     let class = class_id(s)?;
     Ok(catalog(s)?

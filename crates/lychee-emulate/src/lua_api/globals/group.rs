@@ -446,6 +446,68 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         }
         drop(host);
         json_to_lua_value(s, serde_json::json!(counts)).into_stack(s)
+    })?;
+    lua.register_function("GetRaidRosterInfo", |s| {
+        let index = i32::from_stack(s, 1)?;
+        if index < 1 {
+            return Ok(0);
+        }
+        let host = sim(s)?;
+        let unit = format!("raid{index}");
+        let Some(u) = host.world.units.get(&unit).or_else(|| {
+            if host.gameplay.group.raid && index == 1 {
+                host.world.units.get("player")
+            } else {
+                None
+            }
+        }) else {
+            return Ok(0);
+        };
+        let name = u.name.clone();
+        let rank: u32 = if host.gameplay.group.leader.as_deref() == Some(unit.as_str()) {
+            2
+        } else if host.gameplay.group.assistants.contains(&unit)
+            || host.gameplay.group.everyone_assistant
+        {
+            1
+        } else {
+            0
+        };
+        let subgroup = ((index - 1) / 5 + 1) as u32;
+        let level = u.level;
+        let file_name = u.class_file.clone();
+        let class = file_name.clone();
+        let zone = host.world.zone_name.clone();
+        let status = host.gameplay.unit_status.get(&unit);
+        let online = status.is_none_or(|st| st.connected);
+        let is_dead = u.health <= 0;
+        let combat_role = host
+            .gameplay
+            .group
+            .roles
+            .get(&unit)
+            .cloned()
+            .unwrap_or_else(|| "NONE".into());
+        let role = if combat_role == "TANK" {
+            "MAINTANK"
+        } else {
+            ""
+        };
+        let is_ml = host.gameplay.group.raid_loot_master == Some(index as u32);
+        drop(host);
+        name.into_stack(s)?;
+        rank.into_stack(s)?;
+        subgroup.into_stack(s)?;
+        level.into_stack(s)?;
+        class.into_stack(s)?;
+        file_name.into_stack(s)?;
+        zone.into_stack(s)?;
+        online.into_stack(s)?;
+        is_dead.into_stack(s)?;
+        role.into_stack(s)?;
+        is_ml.into_stack(s)?;
+        combat_role.into_stack(s)?;
+        Ok(12)
     })
 }
 

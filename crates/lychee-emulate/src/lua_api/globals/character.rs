@@ -35,15 +35,27 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
     lua.register_function("UnitSex", |s| {
         let unit = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
         let sim = sim(s)?;
-        let sex = sim
-            .gameplay
-            .unit_sex
-            .get(&unit)
-            .copied()
-            .or_else(|| sim.world.units.contains_key(&unit).then_some(2))
-            .unwrap_or(0);
+        let sex = super::unit_identity::unit(&sim, &unit).map(|row| {
+            let player = sim
+                .world
+                .units
+                .get("player")
+                .is_some_and(|p| p.guid == row.guid);
+            sim.gameplay
+                .unit_sex
+                .get(&unit)
+                .copied()
+                .or_else(|| {
+                    sim.world.units.iter().find_map(|(token, alias)| {
+                        (alias.guid == row.guid)
+                            .then(|| sim.gameplay.unit_sex.get(token).copied())
+                            .flatten()
+                    })
+                })
+                .unwrap_or(if player { 2 } else { 1 })
+        });
         drop(sim);
-        u32::from(sex).into_stack(s)
+        sex.map(u32::from).into_stack(s)
     })?;
     lua.register_function("GetText", |s| {
         let token = crate::bridge::stack_val(s, 1);
@@ -57,6 +69,9 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
     lua.register_function("UnitGetAvailableRoles", |s| {
         let unit = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
         available_roles(s, &unit)
+    })?;
+    lua.register_function("GetAverageItemLevel", |s| {
+        (0.0_f64, 0.0_f64, 0.0_f64).into_stack(s)
     })?;
     lua.register_function("UnitIsDead", |s| {
         let (dead, ghost) = death_state(s)?;

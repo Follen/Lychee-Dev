@@ -93,18 +93,17 @@ fn adapter_info(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn set_size(state: &mut LuaState) -> LuaResult<u32> {
-    let width = f64::from_stack(state, 1)?;
-    let height = f64::from_stack(state, 2)?;
-    if !(width as f32).is_finite() || !(height as f32).is_finite() || width <= 0.0 || height <= 0.0
-    {
+    let width = f32::from_stack(state, 1)?;
+    let height = f32::from_stack(state, 2)?;
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return Err(runtime_error(
             "window dimensions must be finite and positive",
         ));
     }
     let mut host = sim_mut(state)?;
-    host.viewport.width = width as f32;
-    host.viewport.height = height as f32;
-    host.widgets.set_layout_physical_height(height as f32);
+    host.viewport.width = width;
+    host.viewport.height = height;
+    host.widgets.set_layout_physical_height(height);
     host.widgets.clear_all_layout_rects();
     host.widgets.invalidate_editbox_presentations();
     Ok(0)

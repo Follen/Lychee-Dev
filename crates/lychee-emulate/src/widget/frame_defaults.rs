@@ -59,6 +59,7 @@ macro_rules! frame_defaults {
             anim_offset_x: 0.0,
             anim_offset_y: 0.0,
             scale: 1.0,
+            anim_scale: None,
             ignore_parent_scale: false,
             round_layout_to_nearest_pixel: false,
             effective_scale: 1.0,
@@ -161,8 +162,13 @@ macro_rules! frame_defaults {
             three_slice_h: None,
             alpha_mode: None,
             blend_mode: BlendMode::Alpha,
-            snap_to_pixel_grid: false,
-            texel_snapping_bias: 0.0,
+            snap_to_pixel_grid: true,
+            texel_snapping_bias: 0.3,
+            wrap_h: crate::scene::TexWrapMode::Clamp,
+            wrap_v: crate::scene::TexWrapMode::Clamp,
+            tex_filter: crate::scene::TexFilterMode::Trilinear,
+            font_monochrome: false,
+            font_slug: false,
             texture_slice_margins: (0.0, 0.0, 0.0, 0.0),
             texture_slice_mode: 0,
             register_all_events: false,
@@ -320,6 +326,8 @@ macro_rules! frame_defaults {
             tooltip_owner_id: None,
             blocking_loads_requested: false,
             vertex_offsets: None,
+            color_select_hsv: (0.0, 0.0, 1.0),
+            animated_radial_progress: None,
         }
     };
 }

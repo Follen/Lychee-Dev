@@ -23,6 +23,7 @@ pub enum Action {
 }
 pub struct ActionSlot {
     pub action: Action,
+    pub sub_type: Option<String>,
     pub text: Option<String>,
     pub auto_repeat: bool,
     pub press_hold: bool,
@@ -218,20 +219,22 @@ fn info(s: &mut LuaState) -> LuaResult<u32> {
             .action_bar
             .slots
             .get(&key)
-            .map(|slot| slot.action.clone())
+            .map(|slot| (slot.action.clone(), slot.sub_type.clone()))
     });
-    let (kind, id) = match action {
-        Some(Action::Spell(id)) => ("spell", id),
-        Some(Action::Item(id)) => ("item", id),
-        Some(Action::Macro(id)) => ("macro", id),
-        Some(Action::Flyout(id)) => ("flyout", id),
-        Some(Action::EquipmentSet(id)) => ("equipmentset", id),
-        Some(Action::Outfit(id)) => ("outfit", id),
-        Some(Action::Mount(id)) => ("summonmount", id),
-        Some(Action::Pet(guid)) => return ("summonpet", guid, Val::Nil).into_stack(s),
-        None => return (Val::Nil, Val::Nil, Val::Nil).into_stack(s),
+    let Some((action, sub_type)) = action else {
+        return (Val::Nil, Val::Nil, Val::Nil).into_stack(s);
     };
-    (kind, id, Val::Nil).into_stack(s)
+    let (kind, id) = match action {
+        Action::Spell(id) => ("spell", id),
+        Action::Item(id) => ("item", id),
+        Action::Macro(id) => ("macro", id),
+        Action::Flyout(id) => ("flyout", id),
+        Action::EquipmentSet(id) => ("equipmentset", id),
+        Action::Outfit(id) => ("outfit", id),
+        Action::Mount(id) => ("summonmount", id),
+        Action::Pet(guid) => return ("summonpet", guid, sub_type).into_stack(s),
+    };
+    (kind, id, sub_type).into_stack(s)
 }
 fn texture(s: &mut LuaState) -> LuaResult<u32> {
     let sim = sim(s)?;

@@ -183,6 +183,41 @@ fn should_show_trade_rmt_warning(state: &mut LuaState) -> LuaResult<u32> {
 pub struct InboxMessage {
     pub sender: String,
     pub money: u64,
+    pub subject: String,
+    pub body: String,
+    pub days_left: f64,
+}
+
+pub(super) fn install_inbox(state: &mut LuaState) -> LuaResult<()> {
+    use crate::bridge::{FromStack, IntoStack};
+    use lychee_lua_vm::LuaApiMut;
+
+    fn message(state: &LuaState) -> LuaResult<Option<InboxMessage>> {
+        let index = u32::from_stack(state, 1)?;
+        Ok(index
+            .checked_sub(1)
+            .and_then(|i| sim(state).ok()?.gameplay.inbox.get(i as usize).cloned()))
+    }
+    state.register_function("GetInboxNumItems", |s| {
+        let n = sim(s)?.gameplay.inbox.len() as u32;
+        (n, n).into_stack(s)
+    })?;
+    state.register_function("GetInboxHeaderInfo", |s| {
+        let Some(mail) = message(s)? else {
+            return Ok(0);
+        };
+        (Val::Nil, Val::Nil, mail.sender, mail.subject).into_stack(s)?;
+        (mail.money as f64, 0, mail.days_left, Val::Nil).into_stack(s)?;
+        (false, false, false, true).into_stack(s)?;
+        false.into_stack(s)?;
+        Ok(13)
+    })?;
+    state.register_function("GetInboxText", |s| {
+        let Some(mail) = message(s)? else {
+            return Ok(0);
+        };
+        (mail.body, 0).into_stack(s)
+    })
 }
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {

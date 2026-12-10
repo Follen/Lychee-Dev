@@ -55,6 +55,11 @@ pub enum HostInputEvent {
         x: f32,
         y: f32,
     },
+    MouseWheelHorizontal {
+        delta: f32,
+        x: f32,
+        y: f32,
+    },
     KeyDown {
         key: String,
         shift: bool,

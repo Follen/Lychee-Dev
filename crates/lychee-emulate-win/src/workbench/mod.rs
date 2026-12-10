@@ -6,6 +6,7 @@ use crate::{
     scene::{FrameScene, HostInputEvent, MouseButton},
 };
 use input::InputState;
+use lychee_emulate::CursorShape;
 use std::{
     cell::{Cell, RefCell},
     io,
@@ -132,6 +133,7 @@ struct State {
     size: Cell<[u32; 2]>,
     dpi: Cell<u32>,
     caret: Cell<[i32; 2]>,
+    cursor: Cell<CursorShape>,
     input: RefCell<InputState>,
 }
 pub struct Workbench {
@@ -141,6 +143,20 @@ pub struct Workbench {
     state: NativeWindow,
 }
 impl State {
+    fn apply_cursor(&self) {
+        let id = match self.cursor.get() {
+            CursorShape::Arrow => IDC_ARROW,
+            CursorShape::IBeam => IDC_IBEAM,
+            CursorShape::Hand => IDC_HAND,
+            CursorShape::SizeAll => IDC_SIZEALL,
+            CursorShape::SizeNwSe => IDC_SIZENWSE,
+            CursorShape::SizeNeSw => IDC_SIZENESW,
+            CursorShape::SizeWe => IDC_SIZEWE,
+            CursorShape::SizeNs => IDC_SIZENS,
+        };
+        unsafe { SetCursor(LoadCursorW(null_mut(), id)) };
+    }
+
     fn arrange(&self) {
         unsafe {
             let mut rect = std::mem::zeroed();
@@ -231,6 +247,7 @@ impl Workbench {
                 size: Cell::new([0, 0]),
                 dpi: Cell::new(96),
                 caret: Cell::new([0, 0]),
+                cursor: Cell::new(CursorShape::Arrow),
                 input: RefCell::default(),
             }));
             let ptr = Rc::as_ptr(&state.0).cast();
@@ -347,10 +364,20 @@ impl Workbench {
     pub fn is_open(&self) -> bool {
         !self.state.root.get().is_null()
     }
+    pub fn set_title(&self, title: &str) {
+        let text: Vec<_> = title.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: The workbench owns the root HWND and the terminated text lives through the call.
+        unsafe { SetWindowTextW(self.state.root.get(), text.as_ptr()) };
+    }
     pub fn set_ime_caret(&self, position: [i32; 2]) {
         self.state.caret.set(position);
         if !self.state.canvas.get().is_null() {
             set_composition_position(self.state.canvas.get(), position);
+        }
+    }
+    pub fn set_cursor(&self, shape: CursorShape) {
+        if self.state.cursor.replace(shape) != shape {
+            self.state.apply_cursor();
         }
     }
     pub fn set_panel_text(&self, text: &str) -> io::Result<()> {
@@ -475,11 +502,36 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 _ => {}
             }
         }
+        // Before the first canvas click, keyboard focus can still be on the root.
+        match msg {
+            WM_SYSKEYDOWN | WM_SYSKEYUP if w == usize::from(VK_F4) && l & (1 << 29) != 0 => {
+                // SAFETY: Route the close shortcut to the owning top-level window.
+                return DefWindowProcW(state.root.get(), msg, w, l);
+            }
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+                state
+                    .input
+                    .borrow_mut()
+                    .key(w as u32, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN));
+                return 0;
+            }
+            WM_CHAR => {
+                state.input.borrow_mut().character(w as u16);
+                return 0;
+            }
+            // TranslateMessage can emit this for an Alt shortcut already delivered above.
+            WM_SYSCHAR => return 0,
+            _ => {}
+        }
         if hwnd != state.canvas.get() {
             return DefWindowProcW(hwnd, msg, w, l);
         }
         let pos = [(l as u16 as i16) as i32, ((l >> 16) as u16 as i16) as i32];
         match msg {
+            WM_SETCURSOR if l as u16 == HTCLIENT as u16 => {
+                state.apply_cursor();
+                return 1;
+            }
             WM_MOUSEMOVE => {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -553,16 +605,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     state.input.borrow_mut().blur();
                 }
             }
-            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
-                state
-                    .input
-                    .borrow_mut()
-                    .key(w as u32, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN));
-                if matches!(msg, WM_SYSKEYDOWN | WM_SYSKEYUP) {
-                    return DefWindowProcW(hwnd, msg, w, l);
-                }
-            }
-            WM_CHAR => state.input.borrow_mut().character(w as u16),
             WM_IME_STARTCOMPOSITION => {
                 state.input.borrow_mut().start();
                 set_composition_position(hwnd, state.caret.get());
@@ -593,5 +635,79 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             _ => return DefWindowProcW(hwnd, msg, w, l),
         }
         0
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    #[test]
+    fn workbench_delivers_system_shortcuts_and_updates_its_root_title() {
+        let wb = Workbench::new("bindings", [200, 150], 0, RendererAdapter::Warp, false).unwrap();
+        let root = wb.state.root.get();
+        let canvas = wb.state.canvas.get();
+        wb.set_title("[Reloading...] 魔兽");
+        let mut title = [0; 64];
+        // SAFETY: The hidden workbench owns both HWNDs and title is a writable UTF-16 buffer.
+        unsafe {
+            let n = GetWindowTextW(root, title.as_mut_ptr(), title.len() as i32);
+            assert_eq!(
+                String::from_utf16_lossy(&title[..n as usize]),
+                "[Reloading...] 魔兽"
+            );
+            SendMessageW(root, WM_SYSKEYDOWN, usize::from(VK_F10), 0);
+            SendMessageW(root, WM_SYSKEYUP, usize::from(VK_F10), 0);
+            SendMessageW(canvas, WM_SYSKEYDOWN, 0x41, 1 << 29);
+            SendMessageW(canvas, WM_SYSCHAR, 0x61, 1 << 29);
+            SendMessageW(canvas, WM_SYSKEYUP, 0x41, 1 << 29);
+        }
+        assert!(wb.state.input.borrow().events.ends_with(&[
+            HostInputEvent::KeyDown(u32::from(VK_F10)),
+            HostInputEvent::KeyUp(u32::from(VK_F10)),
+            HostInputEvent::KeyDown(0x41),
+            HostInputEvent::KeyUp(0x41),
+        ]));
+        // SAFETY: All HWNDs belong to this test thread. Windows routes Alt+F4 to its active window.
+        unsafe {
+            let previous = SetActiveWindow(root);
+            SendMessageW(canvas, WM_SYSKEYDOWN, usize::from(VK_F4), 0x203e_0001);
+            let mut msg = std::mem::zeroed();
+            let posted = PeekMessageW(&mut msg, root, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE);
+            SetActiveWindow(previous);
+            assert_ne!(posted, 0);
+            assert_eq!(msg.wParam, SC_CLOSE as usize);
+        }
+    }
+
+    #[test]
+    fn canvas_applies_and_restores_the_selected_system_cursor() {
+        let wb =
+            Workbench::new("cursor test", [200, 150], 0, RendererAdapter::Warp, false).unwrap();
+        let canvas = wb.state.canvas.get();
+        unsafe {
+            let previous = GetCursor();
+            for (shape, resource) in [
+                (CursorShape::IBeam, IDC_IBEAM),
+                (CursorShape::Hand, IDC_HAND),
+                (CursorShape::SizeAll, IDC_SIZEALL),
+                (CursorShape::SizeNwSe, IDC_SIZENWSE),
+                (CursorShape::SizeNeSw, IDC_SIZENESW),
+                (CursorShape::SizeWe, IDC_SIZEWE),
+                (CursorShape::SizeNs, IDC_SIZENS),
+                (CursorShape::Arrow, IDC_ARROW),
+            ] {
+                let expected = LoadCursorW(null_mut(), resource);
+                wb.set_cursor(shape);
+                assert_eq!(GetCursor(), expected);
+                SetCursor(null_mut());
+                assert_eq!(
+                    SendMessageW(canvas, WM_SETCURSOR, canvas as usize, HTCLIENT as isize),
+                    1
+                );
+                assert_eq!(GetCursor(), expected);
+            }
+            SetCursor(previous);
+        }
     }
 }

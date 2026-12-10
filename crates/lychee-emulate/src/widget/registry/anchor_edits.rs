@@ -78,9 +78,10 @@ impl WidgetRegistry {
     /// An unchanged anchor list can still move the frame when an anchor
     /// target or ancestor moved, so compare a freshly resolved rect.
     fn resolved_rect_changed(&self, id: u64, baseline_rect: Option<LayoutRect>) -> bool {
-        let Some(resolve) = self.rect_resolver else {
-            return true;
-        };
-        baseline_rect.is_none() || resolve(self, id) != baseline_rect
+        if let Some(resolve) = self.rect_resolver {
+            return baseline_rect.is_none() || resolve(self, id) != baseline_rect;
+        }
+        let current = self.widgets.get(&id).and_then(|f| f.layout_rect);
+        baseline_rect.is_none() || current != baseline_rect
     }
 }

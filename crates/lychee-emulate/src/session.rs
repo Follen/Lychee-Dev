@@ -14,6 +14,7 @@ use std::{
     sync::Arc,
 };
 use thiserror::Error;
+mod admin_actions;
 mod sources;
 use sources::DirectorySource;
 
@@ -143,6 +144,8 @@ pub struct EmulateSession {
     base: Arc<dyn SourceLayer>,
     inputs: Vec<InputSource>,
     roots: BTreeMap<String, PathBuf>,
+    saved_variables_output: Option<PathBuf>,
+    free_nameplates: Vec<u64>,
     generation: u64,
     revision: u64,
     requested_mode: BlizzardBootMode,
@@ -196,6 +199,8 @@ impl EmulateSession {
             env,
             base: source,
             catalog_override: None,
+            saved_variables_output: None,
+            free_nameplates: Vec::new(),
             inputs: Vec::new(),
             generation: 1,
             revision: 0,
@@ -266,26 +271,53 @@ impl EmulateSession {
         }
     }
 
+    fn cooldown_is_visually_active(f: &Frame, now: f64) -> bool {
+        if f.cooldown_duration <= 0.0 || f.cooldown_paused {
+            return false;
+        }
+        let mod_rate = if f.cooldown_mod_rate > 0.0 {
+            f.cooldown_mod_rate
+        } else {
+            1.0
+        };
+        let real_duration = f.cooldown_duration / mod_rate;
+        let bling_tail = if f.cooldown_draw_bling { 0.40 } else { 0.05 };
+        let has_visual =
+            f.cooldown_draw_swipe || !f.cooldown_hide_countdown || f.cooldown_draw_bling;
+        has_visual
+            && now >= f.cooldown_start
+            && now <= f.cooldown_start + real_duration + bling_tail
+    }
+
     pub fn has_pending_tick(&self) -> bool {
-        use crate::{c_api::on_update::OnUpdateMode, event::ScriptHandler};
         let s = self.env.state.borrow();
-        !s.events.is_empty()
+        let now = s.clock.seconds();
+        s.ui_reload_requested
+            || !s.events.is_empty()
             || s.pending_timers
             || s.gameplay
                 .timed_signal_maps
                 .values()
                 .any(|map| !map.signals.is_empty())
             || s.animation_groups.values().any(|g| g.playing && !g.paused)
-            || s.widgets.iter_ids().any(|id| {
-                let f = s.widgets.get(id).unwrap();
-                (f.on_update_mode != OnUpdateMode::Disabled
-                    && s.scripts.get(id, ScriptHandler::OnUpdate).is_some()
-                    && (!f.on_update_mode.requires_visibility()
-                        || s.widgets.is_ancestor_visible(id)))
-                    || (f.cooldown_duration > 0.
-                        && f.cooldown_start + f.cooldown_duration > s.clock.seconds()
-                        && s.widgets.is_ancestor_visible(id))
+            || !s.active_on_update_ids().is_empty()
+            || s.widgets.cooldown_ids().any(|id| {
+                s.widgets.get(id).is_some_and(|f| {
+                    Self::cooldown_is_visually_active(f, now) && s.widgets.is_ancestor_visible(id)
+                })
             })
+    }
+    pub fn visual_epoch(&self) -> u64 {
+        self.env.state.borrow().visual_epoch()
+    }
+    pub fn has_active_visible_cooldown(&self) -> bool {
+        let s = self.env.state.borrow();
+        let now = s.clock.seconds();
+        s.widgets.cooldown_ids().any(|id| {
+            s.widgets.get(id).is_some_and(|f| {
+                Self::cooldown_is_visually_active(f, now) && s.widgets.is_ancestor_visible(id)
+            })
+        })
     }
     pub fn generation(&self) -> u64 {
         self.generation
@@ -295,6 +327,9 @@ impl EmulateSession {
     }
     pub fn has_focused_editbox(&self) -> bool {
         input_dispatch::focused(&self.env.state.borrow()).is_some()
+    }
+    pub fn desired_cursor(&self) -> CursorShape {
+        input_dispatch::desired_cursor(&self.env.state.borrow())
     }
     pub fn focused_editbox_selected_text(&self) -> Option<String> {
         let s = self.env.state.borrow();
@@ -336,10 +371,98 @@ impl EmulateSession {
         self.env.lua.cancel_handle()
     }
 
+    /// Import disk images for subsequent addon loads, without enabling disk writes.
+    pub fn load_saved_variables_dir(&mut self, dir: &Path) -> std::io::Result<usize> {
+        self.env
+            .state
+            .borrow_mut()
+            .saved_variables
+            .load_from_dir(dir)
+    }
+
+    /// Opt a persistent host into flushing its saved images on Lua UI reloads.
+    pub fn set_saved_variables_output(&mut self, dir: PathBuf) {
+        self.saved_variables_output = Some(dir);
+    }
+
+    /// Read live WTF files into this session for subsequent addon loads.
+    pub fn load_saved_variables_wtf_readonly(
+        &mut self,
+        account_sv_dir: &Path,
+        char_sv_dir: Option<&Path>,
+    ) -> std::io::Result<usize> {
+        self.env
+            .state
+            .borrow_mut()
+            .saved_variables
+            .load_from_wtf_readonly(account_sv_dir, char_sv_dir)
+    }
+
+    /// Capture declared addon globals and replace their disk images.
+    pub fn save_saved_variables_dir(&mut self, dir: &Path) -> std::io::Result<usize> {
+        self.env.capture_all_saved_variables().save_to_dir(dir)
+    }
+
+    /// Drain sound requests in playback order.
+    pub fn take_pending_sounds(&mut self) -> Vec<SoundRequest> {
+        std::mem::take(&mut self.env.state.borrow_mut().pending_sounds)
+    }
+
+    /// Drain cancellation requests, including handles already delivered to the audio host.
+    pub fn take_stopped_sounds(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.env.state.borrow_mut().stopped_sounds)
+    }
+
+    /// Effective linear playback gain for a WoW sound channel.
+    pub fn sound_gain(&self, channel: &str) -> f32 {
+        let s = self.env.state.borrow();
+        let cvar = |name: &str| s.cvars.get(&s.world, s.data_provider.as_ref(), name);
+        if cvar("Sound_EnableAllSound").as_deref() == Some("0") {
+            return 0.;
+        }
+        let volume = |name: &str| {
+            cvar(name)
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(1.)
+        };
+        let channel_gain = match channel.to_ascii_lowercase().as_str() {
+            "sfx" => volume("Sound_SFXVolume"),
+            "music" => volume("Sound_MusicVolume"),
+            "ambience" => volume("Sound_AmbienceVolume"),
+            "dialog" => volume("Sound_DialogVolume"),
+            _ => 1.,
+        };
+        (volume("Sound_MasterVolume") * channel_gain).clamp(0., 1.)
+    }
+
+    pub fn fstack_enabled(&self) -> bool {
+        self.env.state.borrow().fstack_enabled
+    }
+
+    pub fn set_fstack(&mut self, enabled: bool) {
+        self.env.state.borrow_mut().fstack_enabled = enabled;
+    }
+
+    pub fn toggle_fstack(&mut self) -> bool {
+        let enabled = !self.fstack_enabled();
+        self.set_fstack(enabled);
+        enabled
+    }
+
     pub fn load_addon_dir(
         &mut self,
         root: &Path,
         toc: Option<&Path>,
+    ) -> Result<LoadedAddonReport, SessionError> {
+        self.load_addon_dir_with_enabled(root, toc, None)
+    }
+
+    fn load_addon_dir_with_enabled(
+        &mut self,
+        root: &Path,
+        toc: Option<&Path>,
+        enabled_override: Option<bool>,
     ) -> Result<LoadedAddonReport, SessionError> {
         let (layer, path) = DirectorySource::mount(
             self.env.state.borrow().source.clone(),
@@ -348,10 +471,14 @@ impl EmulateSession {
             &self.config.profile,
         )?;
         let catalog = loader::AddonCatalog::discover(&layer, &self.config.profile)?;
-        let addon = catalog
+        let mut addon = catalog
             .get(&layer.name)
             .ok_or_else(|| SessionError::Toc("missing selected addon".into()))?
             .clone();
+        if let Some(enabled) = enabled_override {
+            addon.manifest.enabled = enabled;
+        }
+        let should_load = addon.manifest.enabled;
         let name = addon.name.clone();
         let count = addon.manifest.files.len();
         let start = {
@@ -360,8 +487,10 @@ impl EmulateSession {
             s.source = Arc::new(layer);
             s.lua_errors.len()
         };
-        self.env.lua.reset_instruction_count();
-        self.env.load_addon(&name)?;
+        if should_load {
+            self.env.lua.reset_instruction_count();
+            self.env.load_addon(&name)?;
+        }
         self.roots
             .insert(name.clone(), path.parent().unwrap().to_owned());
         self.inputs
@@ -370,7 +499,7 @@ impl EmulateSession {
         Ok(LoadedAddonReport {
             addon_name: name,
             toc_path: path.display().to_string(),
-            files_loaded: count,
+            files_loaded: if should_load { count } else { 0 },
             lua_errors: self.env.state.borrow().lua_errors[start..].to_vec(),
         })
     }
@@ -390,8 +519,8 @@ impl EmulateSession {
         Ok(())
     }
     pub fn apply_actions(&mut self, actions: &[AdminAction]) -> Result<ApplyReceipt, SessionError> {
-        let trace_start = self.env.state.borrow().event_trace.len();
-        let err_start = self.env.state.borrow().lua_errors.len();
+        let mut trace_start = self.env.state.borrow().event_trace.len();
+        let mut err_start = self.env.state.borrow().lua_errors.len();
         for action in actions {
             match action {
                 AdminAction::SetUnitHealth { unit, current, max } => {
@@ -481,6 +610,27 @@ impl EmulateSession {
                         self.fire_event(ev, &[])?;
                     }
                 }
+                AdminAction::CombatLogEvent {
+                    subevent,
+                    source_guid,
+                    source_name,
+                    dest_guid,
+                    dest_name,
+                    spell_id,
+                    spell_name,
+                    amount,
+                    critical,
+                } => {
+                    self.fire_combat_log(
+                        subevent,
+                        (source_guid, source_name),
+                        (dest_guid, dest_name),
+                        (*spell_id, spell_name),
+                        *amount,
+                        *critical,
+                    )?;
+                }
+                AdminAction::SimulateCombatTick { step } => self.simulate_combat_tick(*step)?,
                 AdminAction::SetTarget { unit_guid } => {
                     self.env.state.borrow_mut().world.target_guid = unit_guid.clone();
                     self.fire_event("PLAYER_TARGET_CHANGED", &[])?;
@@ -562,20 +712,111 @@ impl EmulateSession {
                 AdminAction::Slash { command, args } => {
                     self.run_slash_command(command, args)?;
                 }
+                action => self.apply_gameplay_action(action)?,
             }
+            if self.service_ui_reload()? {
+                trace_start = 0;
+                err_start = 0;
+            }
+        }
+        if self.service_ui_reload()? {
+            trace_start = 0;
+            err_start = 0;
         }
         self.revision += 1;
         let status = self.status();
         let s = self.env.state.borrow();
+        let events_fired = s.event_trace.len().saturating_sub(trace_start);
+        let lua_errors = s.lua_errors.get(err_start..).unwrap_or_default().to_vec();
         Ok(ApplyReceipt {
             generation: self.generation,
             revision: self.revision,
             world_hash: status.world_hash,
             scene_hash: status.scene_hash,
             event_trace_hash: status.event_trace_hash,
-            events_fired: s.event_trace.len() - trace_start,
-            lua_errors: s.lua_errors[err_start..].to_vec(),
+            events_fired,
+            lua_errors,
         })
+    }
+    fn fire_combat_log(
+        &mut self,
+        subevent: &str,
+        source: (&str, &str),
+        dest: (&str, &str),
+        spell: (u32, &str),
+        amount: i64,
+        critical: bool,
+    ) -> Result<(), SessionError> {
+        let now = self.env.state.borrow().clock.seconds();
+        self.env.state.borrow_mut().combat_log_event = vec![
+            now.into(),
+            subevent.into(),
+            false.into(),
+            source.0.into(),
+            source.1.into(),
+            0x511.into(),
+            0.into(),
+            dest.0.into(),
+            dest.1.into(),
+            0x10a48.into(),
+            0.into(),
+            spell.0.into(),
+            spell.1.into(),
+            1.into(),
+            amount.into(),
+            (-1).into(),
+            1.into(),
+            0.into(),
+            0.into(),
+            0.into(),
+            critical.into(),
+        ];
+        let result = self.fire_event("COMBAT_LOG_EVENT_UNFILTERED", &[]);
+        self.env.state.borrow_mut().combat_log_event.clear();
+        result
+    }
+
+    fn simulate_combat_tick(&mut self, step: u32) -> Result<(), SessionError> {
+        let mut sim = self.env.state.borrow_mut();
+        let now = sim.clock.seconds();
+        let world = &mut sim.world;
+        let entered_combat = !std::mem::replace(&mut world.in_combat, true);
+        // A triangular wave advances in equal increments even when the step counter wraps.
+        let wave = i64::from((step % 32).abs_diff(16));
+        let source = world.tick_demo_unit("player", wave, now);
+        let dest = world.tick_demo_unit("target", 16 - wave, now);
+        let target_changed = world.target_guid.as_ref() != Some(&dest.0);
+        world.target_guid = Some(dest.0.clone());
+        drop(sim);
+        if entered_combat {
+            self.fire_event("PLAYER_REGEN_DISABLED", &[])?;
+        }
+        if target_changed {
+            self.fire_event("PLAYER_TARGET_CHANGED", &[])?;
+        }
+        for unit in ["player", "target"] {
+            self.fire_event("UNIT_HEALTH", &[unit.into()])?;
+            self.fire_event("UNIT_POWER_UPDATE", &[unit.into(), "MANA".into()])?;
+            self.fire_event(
+                "UNIT_AURA",
+                &[unit.into(), serde_json::json!({"isFullUpdate": true})],
+            )?;
+        }
+        self.fire_combat_log(
+            "SPELL_DAMAGE",
+            (&source.0, &source.1),
+            (&dest.0, &dest.1),
+            (133, "Fireball"),
+            40 + wave * 3,
+            step.is_multiple_of(5),
+        )
+    }
+
+    fn resolve_pending_layout(&self) {
+        let mut s = self.env.state.borrow_mut();
+        if s.widgets.has_pending_layout_work() {
+            scene_emit::resolve_layout(&mut s);
+        }
     }
     pub fn fire_event(
         &mut self,
@@ -590,6 +831,7 @@ impl EmulateSession {
             .map(|value| json_to_lua_value(state, value))
             .collect::<Vec<_>>();
         frame::event(state, name, &args)?;
+        self.resolve_pending_layout();
         self.revision += 1;
         Ok(())
     }
@@ -613,6 +855,7 @@ impl EmulateSession {
     ) -> input_dispatch::InputDispatchResult {
         self.env.lua.reset_instruction_count();
         let result = self.env.dispatch_input_with_clipboard(input, clipboard);
+        self.resolve_pending_layout();
         if result.dirty {
             self.revision += 1;
         }
@@ -621,13 +864,23 @@ impl EmulateSession {
     pub fn dispatch_input(&mut self, input: HostInputEvent) -> Result<(), SessionError> {
         self.env.lua.reset_instruction_count();
         self.env.dispatch_input(&input)?;
+        self.resolve_pending_layout();
         self.revision += 1;
         Ok(())
     }
     pub fn run_slash_command(&mut self, command: &str, args: &str) -> Result<bool, SessionError> {
         self.env.lua.reset_instruction_count();
-        let handled = self.env.dispatch_slash(&format!("{command} {args}"))?;
+        let command = command.trim();
+        let mut handled = self.env.dispatch_slash(&format!("{command} {args}"))?;
+        if !handled
+            && (command.eq_ignore_ascii_case("/fstack")
+                || command.eq_ignore_ascii_case("/framestack"))
+        {
+            self.toggle_fstack();
+            handled = true;
+        }
         crate::c_api::timer::advance(self.env.lua.state_mut())?;
+        self.resolve_pending_layout();
         self.revision += 1;
         Ok(handled)
     }
@@ -646,6 +899,7 @@ impl EmulateSession {
         let vals = self.env.lua.call_function_traced(&f, &[])?;
         let result = format_lua_vals(&self.env.lua, &vals);
         crate::c_api::timer::advance(self.env.lua.state_mut())?;
+        self.resolve_pending_layout();
         self.revision += 1;
         Ok(result)
     }
@@ -666,6 +920,9 @@ impl EmulateSession {
             .ok_or_else(|| SessionError::InvalidState("unknown frame".into()))
     }
     pub fn probe_restricted_lua(&mut self, code: &str) -> Result<String, SessionError> {
+        use crate::bridge::{FromStack, IntoStack};
+        use crate::lua_api::globals::bindings::{normalize_chord, resolve_binding};
+        use serde_json::json;
         // The probe runs in a separate VM with a read-only copy of world state.
         let mut lua = Lua::new_with(
             lychee_lua_vm::StdLib::BASE
@@ -686,16 +943,164 @@ impl EmulateSession {
             lua.set_global_val(global, Val::Nil)?;
         }
         lua.set_instruction_budget(self.config.instruction_budget);
-        let snapshot = serde_json::to_value(self.world_state())
+        let mut snapshot = serde_json::to_value(self.world_state())
             .map_err(|e| SessionError::InvalidState(e.to_string()))?;
+        let s = self.env.state.borrow();
+        let game = &s.gameplay;
+        let group = &game.group;
+        let overrides: BTreeMap<_, _> = game
+            .override_bindings
+            .iter()
+            .filter_map(|b| Some((b.key.clone(), resolve_binding(&s, &b.key)?)))
+            .collect();
+        let fields = json!({
+            "api_stubs": s.stubs.rules,
+            "clock_sec": s.clock.seconds(), "generation": self.generation, "revision": self.revision,
+            "viewport": {"width": self.config.viewport_width, "height": self.config.viewport_height},
+            "ui_scale": self.config.ui_scale, "money": game.inventory.money,
+            "specialization_index": game.specialization_index, "encounter_active": s.encounter_active,
+            "challenge_active": s.challenge_active, "is_raid": group.raid, "group_roles": group.roles,
+            "instance_name": game.instance.as_ref().map(|i| &i.name),
+            "cast": game.cast, "channel": game.channel, "unit_casts": game.unit_casts, "unit_channels": game.unit_channels,
+            "nameplates": s.nameplates.keys().collect::<Vec<_>>(), "bindings": game.bindings, "override_bindings": overrides,
+            "pending_sounds_count": s.pending_sounds.len(), "lua_errors_count": s.lua_errors.len(),
+            "frame_count": s.widgets.iter_ids().count(), "fstack_enabled": s.fstack_enabled,
+        });
+        if let (Some(target), serde_json::Value::Object(fields)) =
+            (snapshot.as_object_mut(), fields)
+        {
+            target.extend(fields);
+        }
+
+        // Only immutable lookup inputs cross into the probe VM. Provider-only CVar
+        // defaults can then be resolved by name without borrowing the addon VM.
+        struct ProbeCVars(crate::cvars::CVarStorage, Arc<dyn DataProvider>);
+        let mut effective = crate::cvars::CVarStorage::default();
+        for name in s
+            .cvars
+            .names(&s.world)
+            .iter()
+            .chain(s.cvars.temporary.keys())
+        {
+            if let Some(value) = s.cvars.get(&s.world, s.data_provider.as_ref(), name) {
+                effective.register(name, &value);
+            }
+        }
+        lua.state_mut()
+            .set_app_data(ProbeCVars(effective, s.data_provider.clone()));
+        drop(s);
+        lua.register_function("GetCVar", |state| {
+            let name = String::from_stack(state, 1)?;
+            let value = state
+                .app_data::<ProbeCVars>()
+                .and_then(|c| c.0.default_value(c.1.as_ref(), &name));
+            value.into_stack(state)
+        })?;
+        lua.register_function("__normalize_chord", |s| {
+            normalize_chord(&String::from_stack(s, 1)?).into_stack(s)
+        })?;
+        let classes = json_to_lua_value(
+            lua.state_mut(),
+            json!(crate::c_api::specialization::CLASS_FILES),
+        );
+        lua.set_global_val("__class_files", classes)?;
         let world = json_to_lua_value(lua.state_mut(), snapshot);
         lua.set_global_val("A_Admin", world)?;
-        lua.exec("local units=A_Admin.units; function UnitHealth(u) return units[u] and units[u].health end; function UnitHealthMax(u) return units[u] and units[u].max_health end; function InCombatLockdown() return A_Admin.in_combat end")?;
+        if let Val::Table(root) = world {
+            // The JSON snapshot forms a tree. Protect each table, including arrays
+            // reached through the Lua table library, while keeping normal GC tracing.
+            let mut pending = vec![root];
+            while let Some(id) = pending.pop() {
+                let Some(table) = lua.state_mut().gc.tables.get_mut(id) else {
+                    continue;
+                };
+                table.make_read_only();
+                let values = table
+                    .array_slice()
+                    .iter()
+                    .copied()
+                    .chain(table.hash_entries().into_iter().map(|(_, v)| v));
+                pending.extend(
+                    values.filter_map(|v| if let Val::Table(t) = v { Some(t) } else { None }),
+                );
+            }
+        }
+        lua.exec(r#"
+            local a, classes, normalize = A_Admin, __class_files, __normalize_chord
+            __class_files, __normalize_chord = nil, nil
+            local function unit(token)
+                if a.units[token] then return a.units[token] end
+                if token == "target" and a.target_guid then
+                    for _, u in pairs(a.units) do if u.guid == a.target_guid then return u end end
+                end
+            end
+            for name, field in pairs({UnitHealth="health", UnitHealthMax="max_health",
+                    UnitPower="power", UnitPowerMax="max_power", UnitName="name", UnitLevel="level"}) do
+                _G[name] = function(token) local u = unit(token); return u and u[field] end
+            end
+            function UnitClass(token)
+                local u = unit(token)
+                if u then
+                    for id, class in ipairs(classes) do if class == u.class_file then return class, class, id end end
+                    return u.class_file, u.class_file, nil
+                end
+            end
+            function InCombatLockdown() return a.in_combat end
+            function GetMoney() return a.money end
+            function GetZoneText() return a.zone_name end
+            function GetSubZoneText() return a.subzone_name end
+            function GetSpecialization() return a.specialization_index end
+            function IsInGroup() return next(a.group_roles) ~= nil end
+            function IsInRaid() return a.is_raid end
+            function GetNumGroupMembers()
+                local n = 0
+                for _ in pairs(a.group_roles) do n = n + 1 end
+                return n
+            end
+            function GetBindingAction(key, include_overrides)
+                key = normalize(key)
+                return (include_overrides and a.override_bindings[key]) or a.bindings[key] or ""
+            end
+        "#)?;
+        let state = lua.state_mut();
+        if let Some(globals) = state.gc.tables.get_mut(state.global) {
+            globals.make_read_only();
+        }
         let f = lua.load_bytes(format!("return {code}").as_bytes(), "=(probe)")?;
         let vals = lua.call_function_traced(&f, &[])?;
         Ok(format_lua_vals(&lua, &vals))
     }
+    pub fn ui_reload_requested(&self) -> bool {
+        self.env.state.borrow().ui_reload_requested
+    }
+
+    pub fn service_ui_reload(&mut self) -> Result<bool, SessionError> {
+        if !self.ui_reload_requested() {
+            return Ok(false);
+        }
+        self.env.state.borrow_mut().ui_reload_requested = false;
+        let _ = self.fire_event("PLAYER_LOGOUT", &[]);
+        let saved_variables = self.env.capture_all_saved_variables();
+        if let Some(dir) = &self.saved_variables_output {
+            saved_variables.save_to_dir(dir)?;
+        }
+        let enabled_overrides = self.env.addon_enabled_overrides();
+        let next = self.build_reload_candidate_with_state(saved_variables, &enabled_overrides)?;
+        *self = next;
+        Ok(true)
+    }
+
     pub fn build_reload_candidate(&self) -> Result<Self, SessionError> {
+        let saved_variables = self.env.state.borrow().saved_variables.clone();
+        let enabled_overrides = self.env.addon_enabled_overrides();
+        self.build_reload_candidate_with_state(saved_variables, &enabled_overrides)
+    }
+
+    fn build_reload_candidate_with_state(
+        &self,
+        saved_variables: crate::saved_vars::SavedVariables,
+        enabled_overrides: &BTreeMap<String, bool>,
+    ) -> Result<Self, SessionError> {
         let source = self
             .base
             .refreshed()
@@ -711,7 +1116,15 @@ impl EmulateSession {
             self.requested_mode,
             s.cache_policy.clone(),
         )?;
-        next.env.state.borrow_mut().seed_bytecode(&s.chunks);
+        {
+            let mut next_state = next.env.state.borrow_mut();
+            next_state.seed_bytecode(&s.chunks);
+            next_state.saved_variables = saved_variables;
+            next_state.fstack_enabled = s.fstack_enabled;
+            for (name, &enabled) in enabled_overrides {
+                next_state.addons.set_enabled(name, enabled);
+            }
+        }
         drop(s);
         if let Some(catalog) = &self.catalog_override {
             next.install_api_catalog(catalog.clone())?;
@@ -719,7 +1132,14 @@ impl EmulateSession {
         for input in &self.inputs {
             match input {
                 InputSource::Directory(root, toc) => {
-                    next.load_addon_dir(root, Some(toc))?;
+                    let key = toc
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase());
+                    let enabled_override = key
+                        .as_deref()
+                        .and_then(|k| enabled_overrides.get(k).copied());
+                    next.load_addon_dir_with_enabled(root, Some(toc), enabled_override)?;
                 }
                 InputSource::Fragment(xml) => next.load_xml_fragment(xml)?,
             }
@@ -728,6 +1148,7 @@ impl EmulateSession {
         if !next.env.state.borrow().lua_errors.is_empty() {
             return Err(SessionError::Lua(next.lua_errors().join("\n")));
         }
+        next.saved_variables_output = self.saved_variables_output.clone();
         next.generation = self.generation + 1;
         next.revision = self.revision + 1;
         Ok(next)
@@ -751,6 +1172,12 @@ impl EmulateSession {
         resolver: &mut dyn SceneTextureLookup,
     ) -> FrameScene {
         self.stamp_scene(self.env.emit_scene_with_lookup(resolver))
+    }
+    pub fn snapshot_visual_scene_with_resolver(
+        &self,
+        resolver: &mut dyn SceneTextureLookup,
+    ) -> FrameScene {
+        self.stamp_scene(self.env.emit_scene_visual_with_lookup(resolver))
     }
     pub fn frames_summary(&self) -> Vec<FrameSummary> {
         let mut s = self.env.state.borrow_mut();

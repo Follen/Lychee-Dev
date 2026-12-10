@@ -350,7 +350,7 @@ fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
 }
 
 /// Backdrop configuration for frames.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Backdrop {
     /// Whether backdrop is enabled.
     pub enabled: bool,
@@ -364,8 +364,34 @@ pub struct Backdrop {
     pub border_color: Color,
     /// Edge size (border thickness).
     pub edge_size: f32,
-    /// Insets from frame edges.
+    /// Uniform inset fallback from frame edges.
     pub insets: f32,
+    /// Per-side insets from frame edges: `(left, right, top, bottom)`.
+    pub inset_sides: (f32, f32, f32, f32),
+    /// Whether the background texture tiles.
+    pub tile: bool,
+    /// Tile size in UI units (0 = texture natural size).
+    pub tile_size: f32,
+    /// Whether edge strips tile (default true in WoW backdrops).
+    pub tile_edge: bool,
+}
+
+impl Default for Backdrop {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bg_file: None,
+            edge_file: None,
+            bg_color: Color::default(),
+            border_color: Color::default(),
+            edge_size: 0.0,
+            insets: 0.0,
+            inset_sides: (0.0, 0.0, 0.0, 0.0),
+            tile: false,
+            tile_size: 0.0,
+            tile_edge: true,
+        }
+    }
 }
 
 /// Anchor for Line widget start/end points.

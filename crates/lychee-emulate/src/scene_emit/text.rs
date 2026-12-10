@@ -32,10 +32,59 @@ fn text_run(f: &Frame, rect: UiRect, clip: [i32; 4], before_run: usize) -> TextD
             TextOutline::Outline => FontOutlineMode::Outline,
             TextOutline::ThickOutline => FontOutlineMode::ThickOutline,
         },
-        monochrome: false,
+        monochrome: f.font_monochrome,
         word_wrap: f.word_wrap
             && (f.widget_type != WidgetType::FontString || f.text_width_is_constrained()),
         inline_icons: vec![],
+    }
+}
+
+pub(super) fn cooldown_countdown(
+    s: &SimState,
+    f: &Frame,
+    rect: UiRect,
+    clip: [i32; 4],
+    list: &mut StrataDrawList,
+) {
+    let now = s.clock.seconds();
+    if now < f.cooldown_start {
+        return;
+    }
+    let Some(remaining) = f.cooldown_remaining_seconds(now) else {
+        return;
+    };
+    let label = f
+        .cooldown_countdown_font_string_id
+        .and_then(|id| s.widgets.get(id))
+        .unwrap_or(f);
+    if !label.is_displayed() || label.effective_alpha <= 0. {
+        return;
+    }
+    let mut run = text_run(label, rect, clip, list.runs.len());
+    run.text = f
+        .cooldown_formatted_countdown_text
+        .clone()
+        .unwrap_or_else(|| {
+            let fractional = match f.cooldown_countdown_milliseconds_threshold_seconds {
+                configured if configured > 0. => configured,
+                _ => 3.,
+            };
+            let abbrev = f.cooldown_countdown_abbrev_threshold_seconds.max(60.);
+            if remaining >= abbrev && remaining >= 3600. {
+                format!("{}h", (remaining / 3600.).ceil())
+            } else if remaining >= abbrev {
+                format!("{}m", (remaining / 60.).ceil())
+            } else if remaining < fractional {
+                format!("{:.1}", remaining.max(0.1))
+            } else {
+                format!("{}", remaining.ceil())
+            }
+        });
+    run.justify_h = "CENTER".into();
+    run.justify_v = "MIDDLE".into();
+    run.word_wrap = false;
+    if !run.text.is_empty() {
+        list.text_runs.push(run);
     }
 }
 
@@ -185,6 +234,16 @@ fn parse_markup(
                     raw = &raw[end + 4..];
                     continue;
                 }
+            }
+            Some(b'H') => {
+                if let Some(end) = raw[2..].find("|h") {
+                    raw = &raw[end + 4..];
+                    continue;
+                }
+            }
+            Some(b'h') => {
+                raw = &raw[2..];
+                continue;
             }
             Some(b'|') => {
                 raw = &raw[1..];
@@ -460,6 +519,112 @@ fn html_rows(
     rows
 }
 
+fn extract_wow_links(
+    s: &SimState,
+    raw: &str,
+    row_template: &TextDrawRun,
+    scale: f32,
+) -> Vec<(std::ops::Range<usize>, String, String)> {
+    let mut links = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = raw[cursor..].find("|H") {
+        let link_start = cursor + rel;
+        let target_start = link_start + 2;
+        let Some(target_end_rel) = raw[target_start..].find("|h") else {
+            break;
+        };
+        let target_end = target_start + target_end_rel;
+        let label_start = target_end + 2;
+        let Some(label_end_rel) = raw[label_start..].find("|h") else {
+            break;
+        };
+        let label_end = label_start + label_end_rel;
+        let target = raw[target_start..target_end].to_owned();
+        let mut prefix = row_template.clone();
+        prefix.text.clear();
+        prefix.color_spans.clear();
+        prefix.inline_icons.clear();
+        markup(s, &raw[..label_start], &mut prefix, scale, &mut |_: &str| None);
+        let disp_start = prefix.text.len();
+        prefix.text.clear();
+        markup(
+            s,
+            &raw[label_start..label_end],
+            &mut prefix,
+            scale,
+            &mut |_: &str| None,
+        );
+        let disp_end = disp_start + prefix.text.len();
+        if disp_end > disp_start {
+            links.push((disp_start..disp_end, target, prefix.text));
+        }
+        cursor = label_end + 2;
+    }
+    links
+}
+
+fn hit_test_link_span(
+    s: &SimState,
+    row: &TextDrawRun,
+    req: &TextMeasureRequest<'_>,
+    span: std::ops::Range<usize>,
+    down: UiPoint,
+    up: UiPoint,
+) -> bool {
+    let Some(slice) = row.text.get(span.clone()) else {
+        return false;
+    };
+    let mut hit_down = false;
+    let mut hit_up = false;
+    for (offset, ch) in slice.char_indices() {
+        let i = span.start + offset;
+        let a = s.text_measurer.caret(req, i);
+        let b = s.text_measurer.caret(req, i + ch.len_utf8());
+        let width = if a.y == b.y {
+            (a.x - b.x).abs()
+        } else {
+            (row.rect.width - a.x).max(0.)
+        };
+        let cell = UiRect::new(
+            row.rect.x.round() + a.x.min(if a.y == b.y { b.x } else { a.x }),
+            row.rect.y + a.y,
+            width,
+            a.height,
+        );
+        hit_down |= cell.contains(down);
+        hit_up |= cell.contains(up);
+    }
+    hit_down && hit_up
+}
+
+fn hit_test_wow_links_in_row(
+    s: &SimState,
+    raw: &str,
+    row: &TextDrawRun,
+    scale: f32,
+    down: UiPoint,
+    up: UiPoint,
+) -> Option<(String, String)> {
+    if !raw.contains("|H") || !row.rect.contains(down) || !row.rect.contains(up) {
+        return None;
+    }
+    let req = TextMeasureRequest {
+        text: &row.text,
+        font_key: &row.font_key,
+        font_height: row.font_height,
+        line_spacing: row.line_spacing,
+        justify_h: crate::widget::TextJustify::from_wow_str(&row.justify_h),
+        max_width: row.word_wrap.then_some(row.rect.width),
+        word_wrap: row.word_wrap,
+    };
+    for (span, target, label) in extract_wow_links(s, raw, row, scale) {
+        if hit_test_link_span(s, row, &req, span, down, up) {
+            return Some((target, label));
+        }
+    }
+    None
+}
+
 pub(crate) fn clicked_link(
     s: &SimState,
     id: u64,
@@ -467,73 +632,101 @@ pub(crate) fn clicked_link(
     up: UiPoint,
 ) -> Option<(String, String)> {
     let f = s.widgets.get(id)?;
-    if f.widget_type != WidgetType::SimpleHTML
-        || f.simple_html
-            .as_ref()
-            .is_some_and(|d| !d.hyperlinks_enabled)
-    {
-        return None;
-    }
     let rect = super::screen_rect(s, f);
-    for (row, block) in html_rows(s, f, rect, scissor(rect), 0, &mut |_: &str| None) {
-        if !row.rect.contains(down) || !row.rect.contains(up) {
-            continue;
-        }
-        let req = TextMeasureRequest {
-            text: &row.text,
-            font_key: &row.font_key,
-            font_height: row.font_height,
-            line_spacing: row.line_spacing,
-            justify_h: crate::widget::TextJustify::from_wow_str(&row.justify_h),
-            max_width: Some(row.rect.width),
-            word_wrap: true,
-        };
-        for link in block.anchors {
-            let mut hit_down = false;
-            let mut hit_up = false;
-            // Markup can change the byte position in the displayed block.
-            let mut prefix = row.clone();
-            prefix.text.clear();
-            prefix.color_spans.clear();
-            prefix.inline_icons.clear();
-            markup(
-                s,
-                &block.text[..link.range.start],
-                &mut prefix,
-                f.effective_scale,
-                &mut |_: &str| None,
-            );
-            let start = prefix.text.len();
-            prefix.text.clear();
-            markup(
-                s,
-                &block.text[link.range],
-                &mut prefix,
-                f.effective_scale,
-                &mut |_: &str| None,
-            );
-            for (offset, ch) in prefix.text.char_indices() {
-                let i = start + offset;
-                let a = s.text_measurer.caret(&req, i);
-                let b = s.text_measurer.caret(&req, i + ch.len_utf8());
-                let width = if a.y == b.y {
-                    (a.x - b.x).abs()
-                } else {
-                    rect.width - a.x
+    match f.widget_type {
+        WidgetType::SimpleHTML => {
+            if f.simple_html
+                .as_ref()
+                .is_some_and(|d| !d.hyperlinks_enabled)
+            {
+                return None;
+            }
+            for (row, block) in html_rows(s, f, rect, scissor(rect), 0, &mut |_: &str| None) {
+                if !row.rect.contains(down) || !row.rect.contains(up) {
+                    continue;
+                }
+                let req = TextMeasureRequest {
+                    text: &row.text,
+                    font_key: &row.font_key,
+                    font_height: row.font_height,
+                    line_spacing: row.line_spacing,
+                    justify_h: crate::widget::TextJustify::from_wow_str(&row.justify_h),
+                    max_width: Some(row.rect.width),
+                    word_wrap: true,
                 };
-                let cell = UiRect::new(
-                    row.rect.x.round() + a.x.min(if a.y == b.y { b.x } else { a.x }),
-                    row.rect.y + a.y,
-                    width,
-                    a.height,
-                );
-                hit_down |= cell.contains(down);
-                hit_up |= cell.contains(up);
+                for link in block.anchors {
+                    let mut prefix = row.clone();
+                    prefix.text.clear();
+                    prefix.color_spans.clear();
+                    prefix.inline_icons.clear();
+                    markup(
+                        s,
+                        &block.text[..link.range.start],
+                        &mut prefix,
+                        f.effective_scale,
+                        &mut |_: &str| None,
+                    );
+                    let start = prefix.text.len();
+                    prefix.text.clear();
+                    markup(
+                        s,
+                        &block.text[link.range],
+                        &mut prefix,
+                        f.effective_scale,
+                        &mut |_: &str| None,
+                    );
+                    let end = start + prefix.text.len();
+                    if hit_test_link_span(s, &row, &req, start..end, down, up) {
+                        return Some((link.target, link.label));
+                    }
+                }
+                if let Some(hit) =
+                    hit_test_wow_links_in_row(s, &block.text, &row, f.effective_scale, down, up)
+                {
+                    return Some(hit);
+                }
             }
-            if hit_down && hit_up {
-                return Some((link.target, link.label));
-            }
+            None
         }
+        WidgetType::MessageFrame => {
+            let data = s.message_frames.get(&f.id)?;
+            let run = text_run(f, rect, scissor(rect), 0);
+            let h = (run.font_height * 1.25).max(1.);
+            let rows = (rect.height / h).ceil() as usize;
+            let end = data
+                .messages
+                .len()
+                .saturating_sub(data.scroll_offset.max(0) as usize);
+            let messages = &data.messages[end.saturating_sub(rows)..end];
+            for (i, msg) in messages.iter().enumerate() {
+                if !msg.text.contains("|H") {
+                    continue;
+                }
+                let mut row = run.clone();
+                row.rect.y += if data.insert_mode == "TOP" {
+                    i as f32 * h
+                } else {
+                    rect.height - (messages.len() - i) as f32 * h
+                };
+                row.rect.height = h;
+                markup(s, &msg.text, &mut row, f.effective_scale, &mut |_: &str| None);
+                if let Some(hit) =
+                    hit_test_wow_links_in_row(s, &msg.text, &row, f.effective_scale, down, up)
+                {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        WidgetType::FontString => {
+            let raw = f.text.as_deref()?;
+            if !raw.contains("|H") {
+                return None;
+            }
+            let mut row = text_run(f, rect, scissor(rect), 0);
+            markup(s, raw, &mut row, f.effective_scale, &mut |_: &str| None);
+            hit_test_wow_links_in_row(s, raw, &row, f.effective_scale, down, up)
+        }
+        _ => None,
     }
-    None
 }

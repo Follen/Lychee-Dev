@@ -653,6 +653,20 @@ fn apply_contents(
             attach_declared_region(state, id, obj, set, region, ctx)?;
         }
     }
+    for child_el in &xml.children {
+        let (set, texture) = match child_el {
+            FrameChildElement::ColorWheelTexture(t) => ("SetColorWheelTexture", t),
+            FrameChildElement::ColorWheelThumbTexture(t) => ("SetColorWheelThumbTexture", t),
+            FrameChildElement::ColorValueTexture(t) => ("SetColorValueTexture", t),
+            FrameChildElement::ColorValueThumbTexture(t) => ("SetColorValueThumbTexture", t),
+            FrameChildElement::ColorAlphaTexture(t) => ("SetColorAlphaTexture", t),
+            FrameChildElement::ColorAlphaThumbTexture(t) => ("SetColorAlphaThumbTexture", t),
+            _ => continue,
+        };
+        let child = region_texture(state, id, texture, "Texture", ctx)?;
+        let region = frame::reference(state, child);
+        attach_declared_region(state, id, obj, set, region, ctx)?;
+    }
     if xml.text.is_some() {
         let mut host = sim_mut(state)?;
         if let Some((font, text)) = host

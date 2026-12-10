@@ -1,7 +1,7 @@
 // Ported from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (crates/sim-event/src/lib.rs, GPL-3.0-only).
 //! Event system for WoW-style event dispatch.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 mod known_events;
 mod profile;
@@ -320,6 +320,10 @@ const SCRIPT_HANDLERS_BY_NAME: &[(&'static str, ScriptHandler)] = &[
 pub struct ScriptRegistry {
     /// Map of widget ID -> handler type -> Lua registry key
     handlers: HashMap<u64, HashMap<ScriptHandler, i32>>,
+    /// Ordered set of widget IDs with an active `OnUpdate` handler.
+    on_update_ids: BTreeSet<u64>,
+    /// Monotonic counter bumped whenever `on_update_ids` changes.
+    on_update_epoch: u64,
 }
 
 impl ScriptRegistry {
@@ -332,6 +336,9 @@ impl ScriptRegistry {
             .entry(widget_id)
             .or_default()
             .insert(handler, registry_key);
+        if handler == ScriptHandler::OnUpdate && self.on_update_ids.insert(widget_id) {
+            self.on_update_epoch = self.on_update_epoch.wrapping_add(1);
+        }
     }
 
     pub fn get(&self, widget_id: u64, handler: ScriptHandler) -> Option<i32> {
@@ -341,6 +348,9 @@ impl ScriptRegistry {
     }
 
     pub fn remove(&mut self, widget_id: u64, handler: ScriptHandler) -> Option<i32> {
+        if handler == ScriptHandler::OnUpdate && self.on_update_ids.remove(&widget_id) {
+            self.on_update_epoch = self.on_update_epoch.wrapping_add(1);
+        }
         self.handlers
             .get_mut(&widget_id)
             .and_then(|h| h.remove(&handler))
@@ -348,6 +358,18 @@ impl ScriptRegistry {
 
     /// Remove all script handlers for a widget.
     pub fn remove_all(&mut self, widget_id: u64) {
+        if self.on_update_ids.remove(&widget_id) {
+            self.on_update_epoch = self.on_update_epoch.wrapping_add(1);
+        }
         self.handlers.remove(&widget_id);
+    }
+
+    /// Widget IDs that currently have an `OnUpdate` script handler, in ascending ID order.
+    pub fn on_update_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.on_update_ids.iter().copied()
+    }
+
+    pub fn on_update_epoch(&self) -> u64 {
+        self.on_update_epoch
     }
 }

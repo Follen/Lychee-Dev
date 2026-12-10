@@ -90,6 +90,94 @@ pub enum TexAddressMode {
     TileUv,
 }
 
+/// All 6 WoW texture wrap modes verified from `Wow.exe` `ps_ui.bls` (lines 285-329).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum TexWrapMode {
+    #[default]
+    Clamp = 0,
+    Repeat = 1,
+    ClampToBlack = 2,
+    ClampToBlackAdditive = 3,
+    ClampToWhite = 4,
+    Mirror = 5,
+}
+
+impl TexWrapMode {
+    pub fn from_wow_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("REPEAT") {
+            Self::Repeat
+        } else if s.eq_ignore_ascii_case("CLAMPTOBLACKADDITIVE") {
+            Self::ClampToBlackAdditive
+        } else if s.eq_ignore_ascii_case("CLAMPTOBLACK") {
+            Self::ClampToBlack
+        } else if s.eq_ignore_ascii_case("CLAMPTOWHITE") {
+            Self::ClampToWhite
+        } else if s.eq_ignore_ascii_case("MIRROR") {
+            Self::Mirror
+        } else {
+            Self::Clamp
+        }
+    }
+}
+
+/// Texture sampler filter mode matching `Texture:SetTexture(..., filterMode)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum TexFilterMode {
+    #[default]
+    Trilinear = 0,
+    Linear = 1,
+    Nearest = 2,
+}
+
+impl TexFilterMode {
+    pub fn from_wow_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("NEAREST") {
+            Self::Nearest
+        } else if s.eq_ignore_ascii_case("LINEAR") {
+            Self::Linear
+        } else {
+            Self::Trilinear
+        }
+    }
+}
+
+/// Full-screen post-processing configuration matching `Wow.exe` `ps_ffxcolorcorrection.bls`
+/// (`contrast`, `brightness`, `gamma`) and `colorblindSimulator` / `colorblindWeaknessFactor`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PostProcessConfig {
+    pub contrast: f32,
+    pub brightness: f32,
+    pub gamma: f32,
+    /// `0` = off, `1` = Protanopia, `2` = Deuteranopia, `3` = Tritanopia.
+    pub colorblind_mode: u8,
+    pub colorblind_strength: f32,
+}
+
+impl Default for PostProcessConfig {
+    fn default() -> Self {
+        Self {
+            contrast: 1.0,
+            brightness: 0.0,
+            gamma: 1.0,
+            colorblind_mode: 0,
+            colorblind_strength: 1.0,
+        }
+    }
+}
+
+impl PostProcessConfig {
+    pub fn is_identity(self) -> bool {
+        (self.contrast - 1.0).abs() <= 1e-4
+            && self.brightness.abs() <= 1e-4
+            && (self.gamma - 1.0).abs() <= 1e-4
+            && (self.colorblind_mode == 0 || self.colorblind_strength <= 1e-4)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FontOutlineMode {
@@ -110,6 +198,7 @@ pub mod vertex_flags {
     pub const TILE_U: u32 = 1 << 13;
     pub const TILE_V: u32 = 1 << 14;
     pub const GLYPH_MONOCHROME: u32 = 1 << 15;
+    pub const SNAP_PIXEL_GRID: u32 = 1 << 16;
 }
 
 /// Platform-neutral GPU vertex matching D3D11 input layout.
@@ -122,16 +211,19 @@ pub struct UiVertex {
     pub local_uv: [f32; 2],
     pub mask0_uv: [f32; 2],
     pub mask1_uv: [f32; 2],
+    pub mask2_uv: [f32; 2],
     pub desat_and_progress: [f32; 2],
     pub tex_slot: i32,
     pub mask0_slot: i32,
     pub mask1_slot: i32,
+    pub mask2_slot: i32,
     pub flags: u32,
     pub cell_bounds: [f32; 4],
+    pub texel_snapping_bias: f32,
 }
 
 // Compile-time layout assertions matching D3D11_INPUT_ELEMENT_DESC (no hand-counted drift).
-const _: () = assert!(std::mem::size_of::<UiVertex>() == 96);
+const _: () = assert!(std::mem::size_of::<UiVertex>() == 112);
 const _: () = assert!(std::mem::align_of::<UiVertex>() == 4);
 const _: () = assert!(std::mem::offset_of!(UiVertex, position) == 0);
 const _: () = assert!(std::mem::offset_of!(UiVertex, tex_coords) == 8);
@@ -139,12 +231,15 @@ const _: () = assert!(std::mem::offset_of!(UiVertex, color) == 16);
 const _: () = assert!(std::mem::offset_of!(UiVertex, local_uv) == 32);
 const _: () = assert!(std::mem::offset_of!(UiVertex, mask0_uv) == 40);
 const _: () = assert!(std::mem::offset_of!(UiVertex, mask1_uv) == 48);
-const _: () = assert!(std::mem::offset_of!(UiVertex, desat_and_progress) == 56);
-const _: () = assert!(std::mem::offset_of!(UiVertex, tex_slot) == 64);
-const _: () = assert!(std::mem::offset_of!(UiVertex, mask0_slot) == 68);
-const _: () = assert!(std::mem::offset_of!(UiVertex, mask1_slot) == 72);
-const _: () = assert!(std::mem::offset_of!(UiVertex, flags) == 76);
-const _: () = assert!(std::mem::offset_of!(UiVertex, cell_bounds) == 80);
+const _: () = assert!(std::mem::offset_of!(UiVertex, mask2_uv) == 56);
+const _: () = assert!(std::mem::offset_of!(UiVertex, desat_and_progress) == 64);
+const _: () = assert!(std::mem::offset_of!(UiVertex, tex_slot) == 72);
+const _: () = assert!(std::mem::offset_of!(UiVertex, mask0_slot) == 76);
+const _: () = assert!(std::mem::offset_of!(UiVertex, mask1_slot) == 80);
+const _: () = assert!(std::mem::offset_of!(UiVertex, mask2_slot) == 84);
+const _: () = assert!(std::mem::offset_of!(UiVertex, flags) == 88);
+const _: () = assert!(std::mem::offset_of!(UiVertex, cell_bounds) == 92);
+const _: () = assert!(std::mem::offset_of!(UiVertex, texel_snapping_bias) == 108);
 
 /// Explicit batch key; adjacent draws merge only when every key matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -157,6 +252,16 @@ pub struct DrawRun {
     pub texture_srv_id: Option<u32>,
     pub mask0_srv_id: Option<u32>,
     pub mask1_srv_id: Option<u32>,
+    #[serde(default)]
+    pub mask2_srv_id: Option<u32>,
+    #[serde(default)]
+    pub filter_mode: TexFilterMode,
+    #[serde(default)]
+    pub wrap_u: TexWrapMode,
+    #[serde(default)]
+    pub wrap_v: TexWrapMode,
+    #[serde(default)]
+    pub mask_wrap: [[TexWrapMode; 2]; 3],
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -289,12 +394,15 @@ impl StrataDrawList {
             local_uv: [u, v],
             mask0_uv: [0.0, 0.0],
             mask1_uv: [0.0, 0.0],
+            mask2_uv: [0.0, 0.0],
             desat_and_progress: [desat, 0.0],
             tex_slot,
             mask0_slot: -1,
             mask1_slot: -1,
+            mask2_slot: -1,
             flags,
             cell_bounds,
+            texel_snapping_bias: 0.0,
         };
         let x0 = rect.x;
         let y0 = rect.y;
@@ -324,6 +432,42 @@ impl StrataDrawList {
         texture_srv_id: Option<u32>,
         masks: [Option<u32>; 2],
     ) {
+        let wrap_u = if matches!(address_mode, TexAddressMode::TileU | TexAddressMode::TileUv) {
+            TexWrapMode::Repeat
+        } else {
+            TexWrapMode::Clamp
+        };
+        let wrap_v = if matches!(address_mode, TexAddressMode::TileV | TexAddressMode::TileUv) {
+            TexWrapMode::Repeat
+        } else {
+            TexWrapMode::Clamp
+        };
+        self.push_wow_quad(
+            vertices,
+            blend_mode,
+            scissor_rect,
+            address_mode,
+            texture_srv_id,
+            [masks[0], masks[1], None],
+            TexFilterMode::Trilinear,
+            [wrap_u, wrap_v],
+            [[TexWrapMode::ClampToBlackAdditive; 2]; 3],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_wow_quad(
+        &mut self,
+        vertices: [UiVertex; 4],
+        blend_mode: UiBlendMode,
+        scissor_rect: [i32; 4],
+        address_mode: TexAddressMode,
+        texture_srv_id: Option<u32>,
+        masks: [Option<u32>; 3],
+        filter_mode: TexFilterMode,
+        base_wrap: [TexWrapMode; 2],
+        mask_wrap: [[TexWrapMode; 2]; 3],
+    ) {
         let base = self.vertices.len() as u32;
         self.vertices.extend(vertices);
         let index_start = self.indices.len() as u32;
@@ -338,6 +482,11 @@ impl StrataDrawList {
             texture_srv_id,
             mask0_srv_id: masks[0],
             mask1_srv_id: masks[1],
+            mask2_srv_id: masks[2],
+            filter_mode,
+            wrap_u: base_wrap[0],
+            wrap_v: base_wrap[1],
+            mask_wrap,
         });
     }
 
@@ -354,6 +503,11 @@ impl StrataDrawList {
             && prev.texture_srv_id == run.texture_srv_id
             && prev.mask0_srv_id == run.mask0_srv_id
             && prev.mask1_srv_id == run.mask1_srv_id
+            && prev.mask2_srv_id == run.mask2_srv_id
+            && prev.filter_mode == run.filter_mode
+            && prev.wrap_u == run.wrap_u
+            && prev.wrap_v == run.wrap_v
+            && prev.mask_wrap == run.mask_wrap
             && prev.index_start + prev.index_count == run.index_start
         {
             prev.index_count += run.index_count;
@@ -361,6 +515,10 @@ impl StrataDrawList {
         }
         self.runs.push(run);
     }
+}
+
+fn default_hit_alpha() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -375,6 +533,8 @@ pub struct HitRegion {
     pub creation_seq: u64,
     pub mouse_enabled: bool,
     pub mouse_wheel_enabled: bool,
+    #[serde(default = "default_hit_alpha")]
+    pub alpha: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -423,6 +583,8 @@ pub struct FrameScene {
     pub unsupported_3d: Vec<Unsupported3dRegion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_editbox: Option<FocusedEditBoxOverlay>,
+    #[serde(default)]
+    pub post_process: PostProcessConfig,
 }
 
 impl FrameScene {
@@ -440,6 +602,7 @@ impl FrameScene {
             hit_regions: Vec::new(),
             unsupported_3d: Vec::new(),
             focused_editbox: None,
+            post_process: PostProcessConfig::default(),
         }
     }
 
@@ -467,6 +630,15 @@ impl FrameScene {
         for c in self.clear_color {
             h.update(&c.to_le_bytes());
         }
+        for f in [
+            self.post_process.contrast,
+            self.post_process.brightness,
+            self.post_process.gamma,
+            self.post_process.colorblind_strength,
+        ] {
+            h.update(&f.to_le_bytes());
+        }
+        h.update(&[self.post_process.colorblind_mode]);
         for t in &self.texture_table {
             h.update(t.as_bytes());
             h.update(&[0]);
@@ -482,8 +654,10 @@ impl FrameScene {
                     .chain(v.local_uv)
                     .chain(v.mask0_uv)
                     .chain(v.mask1_uv)
+                    .chain(v.mask2_uv)
                     .chain(v.desat_and_progress)
                     .chain(v.cell_bounds)
+                    .chain([v.texel_snapping_bias])
                 {
                     h.update(&f.to_le_bytes());
                 }
@@ -498,8 +672,25 @@ impl FrameScene {
                 for s in r.scissor_rect {
                     h.update(&s.to_le_bytes());
                 }
-                h.update(&[r.blend_mode as u8, r.address_mode as u8]);
-                for id in [r.texture_srv_id, r.mask0_srv_id, r.mask1_srv_id] {
+                h.update(&[
+                    r.blend_mode as u8,
+                    r.address_mode as u8,
+                    r.filter_mode as u8,
+                    r.wrap_u as u8,
+                    r.wrap_v as u8,
+                    r.mask_wrap[0][0] as u8,
+                    r.mask_wrap[0][1] as u8,
+                    r.mask_wrap[1][0] as u8,
+                    r.mask_wrap[1][1] as u8,
+                    r.mask_wrap[2][0] as u8,
+                    r.mask_wrap[2][1] as u8,
+                ]);
+                for id in [
+                    r.texture_srv_id,
+                    r.mask0_srv_id,
+                    r.mask1_srv_id,
+                    r.mask2_srv_id,
+                ] {
                     h.update(&[u8::from(id.is_some())]);
                     h.update(&id.unwrap_or_default().to_le_bytes());
                 }

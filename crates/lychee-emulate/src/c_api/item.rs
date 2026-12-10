@@ -43,6 +43,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "C_CurrencyInfo",
         &[
             ("GetCurrencyInfo", get_currency_info),
+            ("GetCurrencyListSize", |s| 0_u32.into_stack(s)),
             ("GetMaxTransferableAmountFromQuantity", |s| {
                 let id = Option::<u32>::from_stack(s, 1)?;
                 let qty = Option::<u32>::from_stack(s, 2)?;

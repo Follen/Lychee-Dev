@@ -65,6 +65,8 @@ lycheedev asset export --product 正式服 --path interface/icons/inv_misc_quest
 
 # Offline Windows 2D UI emulation (`evidence_kind = "emulated"`, never substitutes for `live`)
 lycheedev emulate inspect --kind doctor
+lycheedev emulate inspect --kind actions
+lycheedev emulate start --addon ./addon --headed --watch --fstack --audio --import-wtf "D:/Game/World of Warcraft/_retail_/WTF" --saved-vars ./sandbox/saved --scenario raid-demo
 lycheedev emulate run --addon ./addon --channel retail --viewport 2560x1440 --ui-scale 1.0 --slash /dev
 lycheedev emulate screenshot --addon ./addon --slash /dev --out ./dev.png
 lycheedev emulate visual-diff --reference ./ref.png --candidate ./cand.png --heatmap ./diff.png
@@ -119,6 +121,7 @@ to discard unreachable snapshots and CDN objects, and `cache clean --scope
 
 ## Safety boundaries
 
+- `--import-wtf` reads account and character settings without writing to WoW installations. Use `--saved-vars` for sandbox output.
 - Keep inspection offline when the task only needs command or product metadata.
 - Use the returned safe destination for exports. Keep output outside game
   installations and use the managed addon path for installation changes.

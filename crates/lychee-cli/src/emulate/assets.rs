@@ -75,9 +75,45 @@ fn read_loose(path: &Path) -> std::result::Result<(Bytes, bool), Failure> {
     Ok((fs::read(path).map_err(failed)?.into(), tga))
 }
 
+fn sanitize_blp2_trailing_mips(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 148 || !raw.starts_with(b"BLP2") {
+        return None;
+    }
+    let w = u32::from_le_bytes(raw[12..16].try_into().ok()?);
+    let h = u32::from_le_bytes(raw[16..20].try_into().ok()?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let levels = (w.max(h).ilog2() as usize + 1).min(16);
+    if levels >= 16 {
+        return None;
+    }
+    let off_tail = &raw[20 + levels * 4..84];
+    let sz_tail = &raw[84 + levels * 4..148];
+    if off_tail.iter().all(|&b| b == 0) && sz_tail.iter().all(|&b| b == 0) {
+        return None;
+    }
+    let mut cleaned = raw.to_vec();
+    cleaned[20 + levels * 4..84].fill(0);
+    cleaned[84 + levels * 4..148].fill(0);
+    Some(cleaned)
+}
+
 fn decode(raw: &[u8], tga: bool) -> std::result::Result<GpuTextureUpload, Failure> {
     if raw.starts_with(b"BLP2") {
-        let payload = extract_blp2_gpu_payload(raw).map_err(failed)?;
+        let cleaned;
+        let blp = match extract_blp2_gpu_payload(raw) {
+            Ok(payload) => (raw, payload),
+            Err(orig_err) => match sanitize_blp2_trailing_mips(raw) {
+                Some(buf) => {
+                    cleaned = buf;
+                    let payload = extract_blp2_gpu_payload(&cleaned).map_err(failed)?;
+                    (cleaned.as_slice(), payload)
+                }
+                None => return Err(failed(orig_err)),
+            },
+        };
+        let (raw, payload) = blp;
         let mut mips = TextureMips {
             size: [payload.width, payload.height],
             levels: payload
@@ -180,11 +216,54 @@ struct Slot {
     last_used: u64,
 }
 
-pub(super) struct AssetTextureResolver {
+pub(super) struct CascAssets {
     channel: ChannelId,
     selection: FileSelection,
     client: Option<PathBuf>,
     data: OnceLock<std::result::Result<Data<Local>, Failure>>,
+}
+
+impl CascAssets {
+    pub(super) fn new(channel: ChannelId, locale: &str) -> Self {
+        Self {
+            channel,
+            selection: Locale::parse(locale)
+                .map(FileSelection::with_locale)
+                .unwrap_or_default(),
+            client: crate::cache::discover_wow_root().and_then(|p| p.canonicalize().ok()),
+            data: OnceLock::new(),
+        }
+    }
+
+    fn data(&self) -> std::result::Result<&Data<Local>, Failure> {
+        self.data
+            .get_or_init(|| {
+                super::open_asset_casc(self.client.as_deref(), self.channel.as_str())
+                    .map_err(failed)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    pub(super) fn read_casc_file(&self, id: u32) -> std::result::Result<Bytes, Failure> {
+        let data = self.data()?;
+        crate::run(async { Ok(data.file(id, self.selection).await) })
+            .map_err(|e| failed(e.message))?
+            .map_err(|e| match e {
+                lychee_data::Error::Missing(_) => missing(e),
+                _ => failed(e),
+            })
+    }
+
+    #[cfg(feature = "emulate-gui")]
+    pub(super) fn db2(&self, id: u32) -> Option<lychee_data::db2::Db2> {
+        let data = self.data().ok()?;
+        crate::run(async { Ok(data.db2(id, self.selection).await?) }).ok()
+    }
+}
+
+pub(super) struct AssetTextureResolver {
+    casc: CascAssets,
     list: OnceLock<std::result::Result<HashMap<String, u32>, Failure>>,
     generation: Option<u64>,
     tick: u64,
@@ -198,12 +277,7 @@ pub(super) struct AssetTextureResolver {
 impl AssetTextureResolver {
     pub fn new(channel: ChannelId, locale: &str) -> Self {
         Self {
-            channel,
-            selection: Locale::parse(locale)
-                .map(FileSelection::with_locale)
-                .unwrap_or_default(),
-            client: crate::cache::discover_wow_root().and_then(|p| p.canonicalize().ok()),
-            data: OnceLock::new(),
+            casc: CascAssets::new(channel, locale),
             list: OnceLock::new(),
             generation: None,
             tick: 0,
@@ -220,31 +294,13 @@ impl AssetTextureResolver {
         self.generation
     }
 
-    fn casc(&self, id: u32) -> std::result::Result<(Bytes, bool), Failure> {
-        let data = self
-            .data
-            .get_or_init(|| {
-                super::open_asset_casc(self.client.as_deref(), self.channel.as_str())
-                    .map_err(failed)
-            })
-            .as_ref()
-            .map_err(Clone::clone)?;
-        let bytes = crate::run(async { Ok(data.file(id, self.selection).await) })
-            .map_err(|e| failed(e.message))?
-            .map_err(|e| match e {
-                lychee_data::Error::Missing(_) => missing(e),
-                _ => failed(e),
-            })?;
-        Ok((bytes, false))
-    }
-
     fn read(
         &self,
         key: &str,
         roots: &BTreeMap<String, PathBuf>,
     ) -> std::result::Result<(Bytes, bool), Failure> {
         if let Some(id) = numeric(key)? {
-            return self.casc(id);
+            return self.casc.read_casc_file(id).map(|bytes| (bytes, false));
         }
         let path = source::relative_path(key).map_err(|e| failed(format!("{e:?}")))?;
         let lower = path.to_ascii_lowercase();
@@ -273,8 +329,8 @@ impl AssetTextureResolver {
                 &result.ok_or_else(|| missing("relative texture absent from mounted addons"))?,
             );
         }
-        if let Some(client) = &self.client {
-            let dir = client.join(super::wow_flavor_folder(self.channel));
+        if let Some(client) = &self.casc.client {
+            let dir = client.join(super::wow_flavor_folder(self.casc.channel));
             if dir.is_dir()
                 && let Some(found) = loose(
                     &source::contained(client, &dir).map_err(|e| failed(format!("{e:?}")))?,
@@ -292,7 +348,7 @@ impl AssetTextureResolver {
         let id = candidates(&lower)
             .find_map(|p| list.get(&p))
             .ok_or_else(|| missing("no FileDataID in the local listfile"))?;
-        self.casc(*id)
+        self.casc.read_casc_file(*id).map(|bytes| (bytes, false))
     }
 
     fn texture(
@@ -436,7 +492,7 @@ impl AssetTextureResolver {
             paths: Vec::new(),
             slots: HashMap::new(),
         };
-        let mut scene = session.snapshot_scene_with_resolver(&mut lookup);
+        let mut scene = session.snapshot_visual_scene_with_resolver(&mut lookup);
         scene.texture_table = lookup.paths;
         scene
     }
@@ -461,6 +517,7 @@ impl AssetTextureResolver {
             run.texture_srv_id = run.texture_srv_id.map(remap).transpose()?;
             run.mask0_srv_id = run.mask0_srv_id.map(remap).transpose()?;
             run.mask1_srv_id = run.mask1_srv_id.map(remap).transpose()?;
+            run.mask2_srv_id = run.mask2_srv_id.map(remap).transpose()?;
         }
         for icon in out.text.iter_mut().flat_map(|run| &mut run.inline_icons) {
             icon.texture_srv_id = remap(icon.texture_srv_id)?;
@@ -513,6 +570,28 @@ mod tests {
             assert_eq!(mips.size, [4, 4]);
             assert_eq!(mips.levels, vec![vec![37; top], vec![91; tail]]);
         }
+        // Trailing garbage beyond the 1x1 mip slot (seen in real addon BLP2 exporters) is ignored.
+        let mut raw = vec![0; 148 + 16 + 16 + 16];
+        raw[..4].copy_from_slice(b"BLP2");
+        raw[4] = 1;
+        raw[8..12].copy_from_slice(&[2, 8, 1, 1]);
+        raw[12..16].copy_from_slice(&4u32.to_le_bytes());
+        raw[16..20].copy_from_slice(&4u32.to_le_bytes());
+        for (i, (off, sz)) in [(148u32, 16u32), (164, 16), (180, 16)]
+            .into_iter()
+            .enumerate()
+        {
+            raw[20 + i * 4..24 + i * 4].copy_from_slice(&off.to_le_bytes());
+            raw[84 + i * 4..88 + i * 4].copy_from_slice(&sz.to_le_bytes());
+        }
+        let raw_len = raw.len() as u32;
+        raw[20 + 3 * 4..24 + 3 * 4].copy_from_slice(&raw_len.to_le_bytes());
+        raw[84 + 3 * 4..88 + 3 * 4].copy_from_slice(&4294964732u32.to_le_bytes());
+        let GpuTextureUpload::Bc2Srgb(mips) = decode(&raw, false).unwrap() else {
+            panic!("expected BC2");
+        };
+        assert_eq!(mips.size, [4, 4]);
+        assert_eq!(mips.levels.len(), 3);
     }
 
     #[test]

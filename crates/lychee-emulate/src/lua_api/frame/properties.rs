@@ -293,7 +293,7 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
                 _ => return Err(runtime_error("expected text")),
             };
             let mut h = sim_mut(state)?;
-            let f = h.widgets.get_mut_visual(index).unwrap();
+            let f = h.widgets.get_mut_layout(index).unwrap();
             if f.widget_type == WidgetType::EditBox
                 && f.editbox_security_disable_set_text
                 && !lychee_lua_vm::api::state_is_secure(state)
@@ -302,6 +302,9 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
             }
             if secret && f.prevent_secret_values {
                 return Err(runtime_error("widget prevents secret values"));
+            }
+            if f.text == text && f.secret_text == secret {
+                return Ok(0);
             }
             f.text = text;
             f.secret_text = secret;
@@ -396,8 +399,13 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
     let mut sim = sim_mut(state)?;
     macro_rules! set_fields{
         ($frame:ident,$($name:literal:$field:ident:$ty:ty),* $(,)?)=>{match key.as_str(){
-            $($name=>{ $frame.$field=<$ty>::from_stack(state,3)?; true },)*
-            _=>false
+            $($name=>{
+                let next = <$ty>::from_stack(state,3)?;
+                let changed = $frame.$field != next;
+                $frame.$field = next;
+                Some(changed)
+            },)*
+            _=>None
         }}
     }
     macro_rules! get_fields{
@@ -467,21 +475,36 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
     if set {
         let f = sim
             .widgets
-            .get_mut(index)
+            .get_mut_layout(index)
             .ok_or_else(|| runtime_error("unknown frame"))?;
-        if !frame_fields!(set_fields, f) {
-            match key.as_str() {
+        let mut changed = match frame_fields!(set_fields, f) {
+            Some(c) => c,
+            None => match key.as_str() {
                 "FontFlags" => {
-                    f.font_outline =
-                        crate::widget::TextOutline::from_wow_str(&String::from_stack(state, 3)?);
+                    let flags = String::from_stack(state, 3)?;
+                    let outline = crate::widget::TextOutline::from_wow_str(&flags);
+                    let upper = flags.to_ascii_uppercase();
+                    let mono = upper.contains("MONOCHROME");
+                    let slug = upper.contains("SLUG");
+                    let c = f.font_outline != outline
+                        || f.font_monochrome != mono
+                        || f.font_slug != slug;
+                    f.font_outline = outline;
+                    f.font_monochrome = mono;
+                    f.font_slug = slug;
+                    c
                 }
                 "JustifyH" | "JustifyV" => {
                     let value =
                         crate::widget::TextJustify::from_wow_str(&String::from_stack(state, 3)?);
                     if key == "JustifyH" {
-                        f.justify_h = value
+                        let c = f.justify_h != value;
+                        f.justify_h = value;
+                        c
                     } else {
-                        f.justify_v = value
+                        let c = f.justify_v != value;
+                        f.justify_v = value;
+                        c
                     }
                 }
                 "TextColor" | "ShadowColor" => {
@@ -492,42 +515,65 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
                         Option::<f32>::from_stack(state, 6)?.unwrap_or(1.),
                     );
                     if key == "TextColor" {
-                        f.text_color = c
+                        let diff = f.text_color != c;
+                        f.text_color = c;
+                        diff
                     } else {
-                        f.shadow_color = c
+                        let diff = f.shadow_color != c;
+                        f.shadow_color = c;
+                        diff
                     }
                 }
                 "ShadowOffset" => {
-                    f.shadow_offset = (f32::from_stack(state, 3)?, f32::from_stack(state, 4)?);
+                    let next = (f32::from_stack(state, 3)?, f32::from_stack(state, 4)?);
+                    let diff = f.shadow_offset != next;
+                    f.shadow_offset = next;
+                    diff
                 }
                 "Enabled" => {
+                    let enabled = bool::from_stack(state, 3)?;
+                    let diff = !matches!(
+                        f.attributes.get("__enabled"),
+                        Some(crate::widget::AttributeValue::Boolean(prev)) if *prev == enabled
+                    );
                     f.attributes.insert(
                         "__enabled".into(),
-                        crate::widget::AttributeValue::Boolean(bool::from_stack(state, 3)?),
+                        crate::widget::AttributeValue::Boolean(enabled),
                     );
+                    diff
                 }
                 "ButtonState" => {
-                    f.button_state =
+                    let next =
                         u8::from(String::from_stack(state, 3)?.eq_ignore_ascii_case("PUSHED"));
+                    let diff = f.button_state != next;
+                    f.button_state = next;
+                    diff
                 }
                 "FrameStrata" => {
-                    f.frame_strata =
+                    let next =
                         crate::widget::FrameStrata::from_str(&String::from_stack(state, 3)?)
-                            .ok_or_else(|| runtime_error("invalid strata"))?
+                            .ok_or_else(|| runtime_error("invalid strata"))?;
+                    let diff = f.frame_strata != next;
+                    f.frame_strata = next;
+                    diff
                 }
                 "DrawLayer" => {
-                    f.draw_layer =
-                        crate::widget::DrawLayer::from_str(&String::from_stack(state, 3)?)
-                            .ok_or_else(|| runtime_error("invalid draw layer"))?
+                    let next = crate::widget::DrawLayer::from_str(&String::from_stack(state, 3)?)
+                        .ok_or_else(|| runtime_error("invalid draw layer"))?;
+                    let diff = f.draw_layer != next;
+                    f.draw_layer = next;
+                    diff
                 }
                 _ => return Err(runtime_error("read-only frame property")),
-            }
-        }
-        if key == "Width" {
+            },
+        };
+        if key == "Width" && f.width_is_text_auto {
             f.width_is_text_auto = false;
+            changed = true;
         }
-        if key == "Height" {
+        if key == "Height" && f.height_is_text_auto {
             f.height_is_text_auto = false;
+            changed = true;
         }
         if key == "FrameLevel" || key == "FrameStrata" {
             if key == "FrameLevel" {
@@ -535,17 +581,70 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
             } else {
                 f.has_fixed_frame_strata = true;
             }
-            native::propagate_frame_order(&mut sim.widgets, index);
+            if changed {
+                native::propagate_frame_order(&mut sim.widgets, index);
+                if sim.widgets.is_ancestor_visible(index) {
+                    sim.widgets.bump_hit_epoch();
+                }
+            }
+        } else if !changed {
+            return Ok(0);
         } else if matches!(
             key.as_str(),
-            "Alpha" | "Scale" | "IgnoreParentScale" | "IgnoreParentAlpha"
+            "Alpha" | "IgnoreParentAlpha"
         ) {
-            let p = f.parent_id.and_then(|p| sim.widgets.get(p));
-            let (a, s) = p.map_or((1., 1.), |f| (f.effective_alpha, f.effective_scale));
+            let a = f
+                .parent_id
+                .and_then(|p| sim.widgets.get(p))
+                .map_or(1., |p| p.effective_alpha);
             sim.widgets.propagate_effective_alpha(index, a);
+        } else if matches!(key.as_str(), "Scale" | "IgnoreParentScale") {
+            let s = f
+                .parent_id
+                .and_then(|p| sim.widgets.get(p))
+                .map_or(1., |p| p.effective_scale);
             sim.widgets.propagate_effective_scale(index, s);
+            sim.widgets.mark_rect_dirty(index);
+        } else if matches!(key.as_str(), "VerticalScroll" | "HorizontalScroll") {
+            sim.widgets.mark_scroll_dirty(index);
+        } else if matches!(
+            key.as_str(),
+            "Width"
+                | "Height"
+                | "Font"
+                | "FontSize"
+                | "FontFlags"
+                | "WordWrap"
+                | "Spacing"
+                | "Value"
+                | "Min"
+                | "Max"
+                | "ValueStep"
+                | "Orientation"
+                | "CursorPosition"
+                | "MultiLine"
+                | "Password"
+                | "Focus"
+        ) {
+            sim.widgets.mark_rect_dirty(index);
+        } else if matches!(
+            key.as_str(),
+            "Mouse"
+                | "Wheel"
+                | "Keyboard"
+                | "PropagateKeyboardInput"
+                | "Movable"
+                | "Resizable"
+                | "ClampedToScreen"
+                | "UserPlaced"
+                | "Toplevel"
+        ) {
+            if sim.widgets.is_ancestor_visible(index) {
+                sim.widgets.bump_hit_epoch();
+            }
+        } else {
+            sim.widgets.mark_visual_dirty(index);
         }
-        sim.widgets.mark_rect_dirty(index);
 
         return Ok(0);
     }
@@ -643,6 +742,16 @@ pub(crate) fn apply_atlas_to_frame(
     f.texture_source_dimensions = Some((atlas.width, atlas.height));
     f.horiz_tile = atlas.tiles_horizontally;
     f.vert_tile = atlas.tiles_vertically;
+    f.wrap_h = if atlas.tiles_horizontally {
+        crate::scene::TexWrapMode::Repeat
+    } else {
+        crate::scene::TexWrapMode::Clamp
+    };
+    f.wrap_v = if atlas.tiles_vertically {
+        crate::scene::TexWrapMode::Repeat
+    } else {
+        crate::scene::TexWrapMode::Clamp
+    };
     if let Some(slice) = slice {
         f.texture_slice_margins = (
             slice.left as f32,
@@ -697,6 +806,21 @@ fn apply_atlas_or_texture_from_stack(
             return Ok(0);
         }
     }
+    let h_wrap = if key == "Texture" {
+        Option::<String>::from_stack(state, 4).ok().flatten()
+    } else {
+        None
+    };
+    let v_wrap = if key == "Texture" {
+        Option::<String>::from_stack(state, 5).ok().flatten()
+    } else {
+        None
+    };
+    let filter_mode = if key == "Texture" {
+        Option::<String>::from_stack(state, 6).ok().flatten()
+    } else {
+        None
+    };
     let f = s.widgets.get_mut_visual(index).unwrap();
     f.secret_texture = secret;
     f.color_texture = None;
@@ -709,6 +833,19 @@ fn apply_atlas_or_texture_from_stack(
         f.texture_file_data_id = Some(n as i64);
     } else {
         f.texture = text;
+    }
+    if let Some(hw) = h_wrap {
+        let m = crate::scene::TexWrapMode::from_wow_str(&hw);
+        f.wrap_h = m;
+        f.horiz_tile = m == crate::scene::TexWrapMode::Repeat;
+    }
+    if let Some(vw) = v_wrap {
+        let m = crate::scene::TexWrapMode::from_wow_str(&vw);
+        f.wrap_v = m;
+        f.vert_tile = m == crate::scene::TexWrapMode::Repeat;
+    }
+    if let Some(fm) = filter_mode {
+        f.tex_filter = crate::scene::TexFilterMode::from_wow_str(&fm);
     }
     s.widgets.mark_rect_dirty(index);
     Ok(0)

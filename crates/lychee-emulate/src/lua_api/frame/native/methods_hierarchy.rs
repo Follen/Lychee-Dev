@@ -77,6 +77,7 @@ pub(super) fn update_child_parent_link(
     };
     frame.parent_id = new_parent_id;
     if same_parent {
+        widgets.sync_root_membership(child_id, new_parent_id);
         return;
     }
     if let Some((parent_strata, parent_level, _, _)) = parent_props {
@@ -88,6 +89,7 @@ pub(super) fn update_child_parent_link(
             frame.frame_level = parent_level + offset;
         }
     }
+    widgets.sync_root_membership(child_id, new_parent_id);
 }
 
 pub(super) fn attach_to_new_parent(

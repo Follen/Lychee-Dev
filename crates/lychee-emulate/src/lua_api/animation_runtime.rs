@@ -9,14 +9,18 @@ use crate::bridge::{FromStack, IntoStack, stack_val};
 use lychee_lua_vm::{LuaResult, Val, runtime_error, vm::state::LuaState};
 use std::collections::BTreeMap;
 mod flipbook;
+mod line;
+mod transforms;
+use crate::widget::WidgetRegistry;
+pub(super) use transforms::TargetPlayback;
 mod path_runtime;
 mod vertex_color;
 
-fn resolve_anim_target_id(sim: &super::SimState, owner: u64, key: Option<&str>) -> Option<u64> {
+fn resolve_anim_target_id(widgets: &WidgetRegistry, owner: u64, key: Option<&str>) -> Option<u64> {
     match key {
         None => Some(owner),
         Some(key) => key.split('.').try_fold(owner, |id, member| {
-            sim.widgets.get(id)?.children_keys.get(member).copied()
+            widgets.get(id)?.children_keys.get(member).copied()
         }),
     }
 }
@@ -51,7 +55,7 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
         let target = s.anim_frame_to_anim.get(&id).and_then(|(g, i)| {
             let group = s.animation_groups.get(g)?;
             resolve_anim_target_id(
-                &s,
+                &s.widgets,
                 group.owner_frame_id,
                 group.animations.get(*i)?.child_key.as_deref(),
             )
@@ -69,6 +73,8 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
             | "SetEndDelay"
             | "SetFromAlpha"
             | "SetToAlpha"
+            | "SetFromPercent"
+            | "SetToPercent"
             | "SetSpeedMultiplier"
     ) {
         let n = f64::from_stack(state, 3)?;
@@ -128,6 +134,16 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
                 Val::Nil
             }
             "GetToAlpha" => Val::Num(a.to_alpha),
+            "SetFromPercent" => {
+                a.from_percent = number.min(1.);
+                Val::Nil
+            }
+            "GetFromPercent" => Val::Num(a.from_percent),
+            "SetToPercent" => {
+                a.to_percent = number.min(1.);
+                Val::Nil
+            }
+            "GetToPercent" => Val::Num(a.to_percent),
             "SetSmoothing" => {
                 a.smoothing = String::from_stack(state, 3)?;
                 Val::Nil
@@ -154,7 +170,7 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
             "Play" => {
                 if !g.playing && !g.paused {
                     g.elapsed = 0.;
-                    g.saved_alphas.clear();
+                    g.reverse = false;
                 }
                 g.playing = true;
                 g.paused = false;
@@ -238,19 +254,9 @@ fn stop(state: &mut LuaState, id: u64) -> LuaResult<()> {
     for a in &mut group.animations {
         a.elapsed = 0.;
     }
-    let alphas = std::mem::take(&mut group.saved_alphas);
-    for (id, alpha) in alphas {
-        if let Some(f) = s.widgets.get_mut(id) {
-            f.alpha = alpha;
-            let p = f.parent_id;
-            let inherited = p
-                .and_then(|p| s.widgets.get(p))
-                .map_or(1., |f| f.effective_alpha);
-            s.widgets.propagate_effective_alpha(id, inherited);
-        }
+    for (target, playback) in std::mem::take(&mut group.targets) {
+        playback.restore(&mut s.widgets, target, false);
     }
-    vertex_color::restore_group_vertex_colors(&mut s, id);
-    path_runtime::restore_group_motion_offsets(&mut s, id);
     drop(s);
     frame::fire(state, id, "OnStop", &[])
 }
@@ -270,8 +276,8 @@ pub(crate) fn stop_owner(state: &mut LuaState, owner: u64) -> LuaResult<()> {
 pub(crate) fn advance(state: &mut LuaState, dt: f64) -> LuaResult<()> {
     let ids = sim(state)?
         .animation_groups
-        .keys()
-        .copied()
+        .iter()
+        .filter_map(|(&id, g)| (g.playing || g.pending_finish).then_some(id))
         .collect::<Vec<_>>();
     for id in ids {
         advance_group(state, id, dt)?;
@@ -283,20 +289,33 @@ fn advance_group(state: &mut LuaState, id: u64, dt: f64) -> LuaResult<()> {
     let super::SimState {
         animation_groups,
         widgets,
+        viewport,
         ..
     } = &mut *s;
     let group = animation_groups.get_mut(&id).unwrap();
     if !group.playing && !group.pending_finish {
         return Ok(());
     }
-    let duration = group.total_duration();
+    let mut orders = BTreeMap::<u32, (f64, Vec<usize>)>::new();
+    for (index, animation) in group.animations.iter().enumerate() {
+        let (duration, indices) = orders.entry(animation.order).or_default();
+        *duration = duration.max(animation.total_time());
+        indices.push(index);
+    }
+    let duration = orders.values().map(|(length, _)| length).sum::<f64>();
     let distance = dt * group.speed_multiplier;
     let moved = if group.reverse {
         group.elapsed - distance
     } else {
         group.elapsed + distance
     };
-    let at_edge = duration == 0. || moved >= duration || moved < 0.;
+    let at_edge = duration == 0.
+        || distance > 0.
+            && if group.reverse {
+                moved <= 0.
+            } else {
+                moved >= duration
+            };
     let finished =
         group.pending_finish || at_edge && (group.looping == LoopType::None || duration == 0.);
     if finished {
@@ -306,56 +325,61 @@ fn advance_group(state: &mut LuaState, id: u64, dt: f64) -> LuaResult<()> {
         group.pending_finish = false;
         group.done = true;
     } else if at_edge && group.looping == LoopType::Bounce {
-        let phase = moved.rem_euclid(2. * duration);
-        group.reverse = (phase >= duration) != group.reverse;
+        let phase = (if group.reverse { -moved } else { moved }).rem_euclid(2. * duration);
+        group.reverse = phase >= duration;
         group.elapsed = duration - (phase - duration).abs();
-    } else {
+    } else if at_edge {
         group.elapsed = moved.rem_euclid(duration);
+    } else {
+        group.elapsed = moved;
     }
-    let mut offsets = BTreeMap::<u32, f64>::new();
-    for a in &group.animations {
-        let order = offsets.entry(a.order).or_default();
-        *order = order.max(a.total_time());
+    for playback in group.targets.values_mut() {
+        playback.begin_sample();
     }
-    let mut total = 0.;
-    for offset in offsets.values_mut() {
-        let duration = *offset;
-        *offset = total;
-        total += duration;
-    }
-    let owner = group.owner_frame_id;
-    for a in &mut group.animations {
-        let time = group.elapsed - offsets[&a.order] - a.start_delay;
-        a.elapsed = time.clamp(0., a.duration);
-        if a.anim_type == AnimationType::Alpha && time >= 0. {
-            let target = a
-                .child_key
-                .as_ref()
-                .and_then(|key| widgets.get(owner)?.children_keys.get(key).copied())
-                .unwrap_or(owner);
-            if let Some(f) = widgets.get_mut(target) {
-                let old = *group.saved_alphas.entry(target).or_insert(f.alpha);
-                let fraction = if a.duration == 0. {
-                    1.
-                } else {
-                    vertex_color::animation_progress(a, time + a.start_delay)
-                };
-                f.alpha = if finished && !group.set_to_final_alpha {
-                    old
-                } else {
-                    (a.from_alpha + (a.to_alpha - a.from_alpha) * fraction) as f32
-                };
-                let parent = f.parent_id;
-                let inherited = parent
-                    .and_then(|p| widgets.get(p))
-                    .map_or(1., |p| p.effective_alpha);
-                widgets.propagate_effective_alpha(target, inherited);
+    let mut order_start = 0.;
+    for (order_duration, indices) in orders.into_values() {
+        for index in indices {
+            let a = &mut group.animations[index];
+            let time = group.elapsed - order_start - a.start_delay;
+            a.elapsed = time.clamp(0., a.duration);
+            if time < 0.
+                || a.anim_type == AnimationType::Animation
+                || (finished && !(group.set_to_final_alpha && a.anim_type == AnimationType::Alpha))
+            {
+                continue;
             }
+            let Some(id) =
+                resolve_anim_target_id(widgets, group.owner_frame_id, a.child_key.as_deref())
+            else {
+                continue;
+            };
+            let Some(frame) = widgets.get(id) else {
+                continue;
+            };
+            let progress = if a.duration == 0. {
+                1.
+            } else {
+                a.elapsed / a.duration
+            };
+            group.targets.entry(id).or_default().sample(
+                a,
+                smooth_progress(progress, &a.smoothing),
+                frame,
+                widgets,
+                *viewport,
+            );
+        }
+        order_start += order_duration;
+    }
+    if finished {
+        for (id, playback) in group.targets.drain() {
+            playback.restore(widgets, id, group.set_to_final_alpha);
+        }
+    } else {
+        for (id, playback) in &group.targets {
+            playback.apply(widgets, *id);
         }
     }
-    flipbook::apply_group_flipbook_state(&mut s, id);
-    vertex_color::apply_group_vertex_color_state(&mut s, id);
-    path_runtime::apply_group_motion_state(&mut s, id);
     let mut done = Vec::new();
     if finished {
         done.extend(
@@ -375,4 +399,14 @@ fn advance_group(state: &mut LuaState, id: u64, dt: f64) -> LuaResult<()> {
         frame::fire(state, id, "OnLoop", &[])?;
     }
     Ok(())
+}
+
+fn smooth_progress(progress: f64, smoothing: &str) -> f64 {
+    match smoothing {
+        "IN" => progress * progress,
+        "OUT" => 1.0 - (1.0 - progress).powi(2),
+        "IN_OUT" if progress < 0.5 => 2.0 * progress * progress,
+        "IN_OUT" => 1.0 - 2.0 * (1.0 - progress).powi(2),
+        _ => progress,
+    }
 }

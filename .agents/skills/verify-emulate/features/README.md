@@ -12,3 +12,4 @@ This index maps user-facing `lycheedev emulate` journeys to their verification s
 | Installed RurutiaSuite | [rurutiasuite-real-addon.md](rurutiasuite-real-addon.md) | Load the installed retail addon unchanged and use its actual slash command and minimap launcher. |
 | Six bound Base UI products | [six-product-boot.md](six-product-boot.md) | Boot each product directly with its own installed data and bound source archive. |
 | Native headed workbenches | [headed-workbench.md](headed-workbench.md) | Operate both addon windows inside the native Win32 workbench and capture the currently running host. |
+| Full 2D UI render pipeline | [render-pipeline.md](render-pipeline.md) | All six builds, 3-mask/6-wrap/filter/texel-bias, font flags, `ps_ffxcolorcorrection` + colorblind post-process, and frame-step/hover latency. |

@@ -2,6 +2,14 @@
 GameTooltip = CreateFrame("GameTooltip", "GameTooltip", UIParent)
 GameTooltip:Hide()
 
+local Vector2D = {}
+Vector2D.__index = Vector2D
+function Vector2D:GetXY() return self.x, self.y end
+function Vector2D:SetXY(x, y) self.x, self.y = x, y end
+function CreateVector2D(x, y)
+    return setmetatable({ x = x, y = y }, Vector2D)
+end
+
 Enum.PowerType = Enum.PowerType or {Mana=0, Rage=1, Focus=2, Energy=3, ComboPoints=4, Runes=5, RunicPower=6}
 TableUtil = { Contains = table.contains }
 GetSpellInfo = C_Spell and C_Spell.GetSpellName

@@ -14,6 +14,13 @@ mod assets;
 ))]
 mod minimap_warp_tests;
 #[cfg(all(
+    feature = "emulate-gui",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+mod overlay;
+#[cfg(all(
     test,
     feature = "emulate-render",
     windows,
@@ -21,7 +28,15 @@ mod minimap_warp_tests;
     target_env = "msvc"
 ))]
 mod phase3_boot_tests;
+#[cfg(all(
+    feature = "emulate-gui",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+mod sound;
 mod source;
+mod wtf;
 use lychee_emulate::{
     AdminAction, ApplyReceipt, CoverageSummary, DataProvenance, EmulateSession, RuntimeProfile,
     SessionConfig, SessionStatus,
@@ -82,19 +97,19 @@ commands! {
 
     /// Run a deterministic, stdout-only headless WoW UI emulation pass.
     "run" Run(RunInput) -> RunOutput, false, run,
-        "--addon addon --slash /dev", "--addon addon --channel retail --blizzard-ui minimal --frames 4";
+        "--addon addon --slash /dev", "--addon addon --import-wtf copied/WTF --wtf-account Demo --wtf-character Realm/Hero --saved-vars sandbox";
 
     /// Start a detached local emulate session listening on a hardened Named Pipe.
     "start" Start(StartInput) -> StartOutput, true, start,
-        "--addon addon --channel retail", "--addon addon --blizzard-ui full --headed --viewport 2560x1440";
+        "--addon addon --channel retail", "--addon addon --headed --watch --fstack --audio --import-wtf copied/WTF --saved-vars sandbox --scenario raid-demo";
 
     /// Apply an idempotent transaction batch, slash command, Lua eval, or atomic reload to a session.
     "apply" Apply(ApplyInput) -> ApplyOutput, true, apply,
         "--session demo --request-id req-1 --slash /dev", "--session demo --request-id req-2 --reload";
 
-    /// Inspect local prerequisites or a running emulate session (frames, point, state, trace, coverage).
+    /// Inspect prerequisites or the action catalog offline, or query a running session.
     "inspect" Inspect(InspectInput) -> InspectOutput, false, inspect,
-        "--kind doctor", "--session demo --kind status";
+        "--kind actions", "--session demo --kind status";
 
     /// Render a deterministic D3D11/WARP PNG screenshot and atomic companion manifest.
     "screenshot" Screenshot(ScreenshotInput) -> ScreenshotOutput, true, screenshot,
@@ -122,11 +137,277 @@ enum AdapterChoice {
     Auto,
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Deserialize, Serialize, JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+enum ScenarioChoice {
+    #[default]
+    None,
+    CombatDemo,
+    PartyDemo,
+    RaidDemo,
+}
+
+#[cfg(all(
+    feature = "emulate-gui",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+impl ScenarioChoice {
+    fn members(self) -> impl Iterator<Item = lychee_emulate::world::GroupMemberSpec> {
+        use lychee_emulate::world::GroupMemberSpec;
+        let raid = self == Self::RaidDemo;
+        let roster = [
+            ("Brann", "WARRIOR", "TANK"),
+            ("Liora", "PRIEST", "HEALER"),
+            ("Arin", "MAGE", "DAMAGER"),
+            ("Fen", "HUNTER", "DAMAGER"),
+            ("Ash", "ROGUE", "DAMAGER"),
+            ("Mira", "PALADIN", "TANK"),
+            ("Rin", "MONK", "HEALER"),
+            ("Tala", "SHAMAN", "HEALER"),
+            ("Leaf", "DRUID", "HEALER"),
+            ("Vex", "WARLOCK", "DAMAGER"),
+            ("Kara", "DEATHKNIGHT", "DAMAGER"),
+            ("Ori", "EVOKER", "DAMAGER"),
+            ("Nyx", "DEMONHUNTER", "DAMAGER"),
+            ("Tarn", "WARRIOR", "DAMAGER"),
+            ("Sol", "PRIEST", "DAMAGER"),
+            ("Iris", "MAGE", "DAMAGER"),
+            ("Fennel", "DRUID", "DAMAGER"),
+            ("Grey", "HUNTER", "DAMAGER"),
+            ("Alba", "PALADIN", "DAMAGER"),
+            ("Rem", "SHAMAN", "DAMAGER"),
+        ];
+        roster
+            .into_iter()
+            .take(if raid { 20 } else { 5 })
+            .enumerate()
+            .map(move |(i, (name, class_file, role))| GroupMemberSpec {
+                unit: if raid {
+                    format!("raid{}", i + 1)
+                } else if i == 0 {
+                    "player".into()
+                } else {
+                    format!("party{i}")
+                },
+                name: name.into(),
+                class_file: class_file.into(),
+                role: Some(role.into()),
+                level: 80,
+                online: true,
+                health: Some(100),
+                max_health: Some(100),
+            })
+    }
+
+    fn boot(self) -> Vec<AdminAction> {
+        use AdminAction::*;
+        let raid = match self {
+            Self::RaidDemo => true,
+            Self::PartyDemo => false,
+            _ => return Vec::new(),
+        };
+        let (name, kind, difficulty_id, map_id, max_players) = if raid {
+            ("Citadel of Embers", "raid", 16, 2657, 20)
+        } else {
+            ("Ember Vault", "party", 8, 2521, 5)
+        };
+        let mut actions = vec![
+            SetInstance {
+                name: name.into(),
+                instance_type: kind.into(),
+                difficulty_id,
+                map_id,
+                max_players,
+            },
+            SetGroup {
+                is_raid: raid,
+                leader: Some(if raid { "raid1" } else { "player" }.into()),
+                members: self.members().collect(),
+            },
+            SetCombat { in_combat: true },
+        ];
+        if raid {
+            actions.push(SetUnitIdentity {
+                unit: "boss1".into(),
+                name: "Ember Warden".into(),
+                class_file: "WARRIOR".into(),
+                level: 83,
+                guid: Some("Creature-0000-Ember1".into()),
+                race_index: None,
+                sex: None,
+                effective_level: None,
+            });
+            actions.push(SetEncounter {
+                active: true,
+                encounter_id: 1,
+                encounter_name: "Ember Warden".into(),
+                difficulty_id,
+                group_size: max_players,
+                success: false,
+            });
+        } else {
+            actions.push(SetChallengeMode {
+                active: true,
+                map_id: 399,
+                level: 12,
+            });
+        }
+        for (index, name) in ["Ember Warden", "Ashcaller", "Cinder Guard"]
+            .into_iter()
+            .take(if raid { 3 } else { 2 })
+            .enumerate()
+        {
+            let n = index + 1;
+            actions.push(SpawnNameplate {
+                unit: format!("nameplate{n}"),
+                name: name.into(),
+                guid: Some(format!("Creature-0000-Ember{n}")),
+                class_file: None,
+                level: 82,
+                health: 100,
+                max_health: 100,
+            });
+        }
+        actions
+    }
+
+    fn tick(self, step: u32) -> Vec<AdminAction> {
+        use AdminAction::*;
+        match self {
+            Self::None => return Vec::new(),
+            Self::CombatDemo => return vec![SimulateCombatTick { step }],
+            Self::RaidDemo | Self::PartyDemo => {}
+        }
+        let raid = self == Self::RaidDemo;
+        let (spell_id, name) = if step.is_multiple_of(2) {
+            (348, "Immolate")
+        } else {
+            (2120, "Flamestrike")
+        };
+        let enemy = if raid {
+            "boss1"
+        } else if step.is_multiple_of(2) {
+            "nameplate1"
+        } else {
+            "nameplate2"
+        };
+        let mut actions = Vec::new();
+        if step != 0 {
+            let previous = if raid {
+                "boss1"
+            } else if enemy == "nameplate1" {
+                "nameplate2"
+            } else {
+                "nameplate1"
+            };
+            actions.push(StopCast {
+                unit: previous.into(),
+                interrupted: false,
+                is_channel: false,
+            });
+        }
+        actions.push(StartCast {
+            unit: enemy.into(),
+            spell_id,
+            name: name.into(),
+            duration_sec: 0.9,
+            icon: String::new(),
+            is_channel: false,
+            empower_stages: 0,
+        });
+        actions.push(CombatLogEvent {
+            subevent: "SPELL_DAMAGE".into(),
+            source_guid: format!(
+                "Creature-0000-Ember{}",
+                if enemy == "nameplate2" { 2 } else { 1 }
+            ),
+            source_name: if enemy == "nameplate2" {
+                "Ashcaller"
+            } else {
+                "Ember Warden"
+            }
+            .into(),
+            dest_guid: if raid {
+                "Player-0000-raid1"
+            } else {
+                "Player-0000-00000001"
+            }
+            .into(),
+            dest_name: "Brann".into(),
+            spell_id,
+            spell_name: name.into(),
+            amount: i64::from(10 + step % 21),
+            critical: step.is_multiple_of(5),
+        });
+        for (i, member) in self.members().enumerate() {
+            let phase = i64::from((step % 12 + i as u32) % 12);
+            actions.push(SetUnitHealth {
+                unit: member.unit.clone(),
+                current: 100 - 7 * (6 - (phase - 6).abs()),
+                max: 100,
+            });
+            if !raid {
+                actions.push(SetUnitPower {
+                    unit: member.unit.clone(),
+                    power_type: match member.class_file.as_str() {
+                        "WARRIOR" => 1,
+                        "HUNTER" => 2,
+                        "ROGUE" => 3,
+                        _ => 0,
+                    },
+                    current: 40 + 5 * phase,
+                    max: 100,
+                });
+            }
+            if step.is_multiple_of(4) {
+                actions.push(ApplyAura {
+                    unit: member.unit,
+                    spell_id: 1943,
+                    name: "Burning Embers".into(),
+                    applications: 1,
+                    duration_sec: 2.,
+                    is_helpful: false,
+                    secret_fields: Vec::new(),
+                });
+            } else if step % 4 == 2 {
+                actions.push(RemoveAura {
+                    unit: member.unit,
+                    aura_instance_id: None,
+                    spell_id: Some(1943),
+                });
+            }
+        }
+        if !raid {
+            match step % 6 {
+                0 => actions.push(SetLossOfControl {
+                    unit: "player".into(),
+                    loc_type: "STUN".into(),
+                    spell_id: 853,
+                    display_text: "Stunned".into(),
+                    duration_sec: 2.,
+                    icon_texture: 135963,
+                    priority: 1,
+                }),
+                2 => actions.push(ClearLossOfControl {
+                    unit: "player".into(),
+                }),
+                _ => {}
+            }
+        }
+        actions
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, ValueEnum, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 enum InspectKind {
     #[default]
     Doctor,
+    Actions,
     Status,
     Frames,
     Frame,
@@ -198,6 +479,12 @@ impl From<BlizzardUi> for lychee_emulate::BlizzardBootMode {
 #[derive(Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RunInput {
+    #[command(flatten)]
+    #[serde(flatten)]
+    wtf: wtf::WtfImport,
+    /// Read sandbox SavedVariables after --import-wtf. This headless run never flushes them.
+    #[arg(long, value_name = "DIR")]
+    saved_vars: Option<PathBuf>,
     /// Blizzard UI startup set. An unbound channel uses the offline minimal UI.
     #[arg(long,value_enum,default_value_t=BlizzardUi::Full)]
     #[serde(default)]
@@ -235,7 +522,7 @@ struct RunInput {
     /// Optional addon-context Lua expression to evaluate (`A_Admin` is unavailable).
     #[arg(long)]
     eval: Option<String>,
-    /// Optional JSON array of `AdminAction` items to apply.
+    /// JSON array of admin actions. Discover all operations with `lycheedev emulate inspect --kind actions`.
     #[arg(long)]
     actions_json: Option<String>,
     /// Optional path to a JSON file containing an array of `AdminAction` items.
@@ -266,6 +553,24 @@ struct RunOutput {
 #[derive(Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct StartInput {
+    #[command(flatten)]
+    #[serde(flatten)]
+    wtf: wtf::WtfImport,
+    /// Read sandbox SavedVariables after --import-wtf and flush here on ReloadUI or graceful shutdown.
+    #[arg(long, value_name = "DIR")]
+    saved_vars: Option<PathBuf>,
+    /// Show the frame stack under the cursor in the headed window (Ctrl+Shift+F or /fstack to toggle).
+    #[arg(long)]
+    #[serde(default)]
+    fstack: bool,
+    /// Play game and addon audio in the headed window using locally available assets.
+    #[arg(long)]
+    #[serde(default)]
+    audio: bool,
+    /// Run a combat loop, five-player Mythic+12 dungeon, or twenty-player Mythic raid in the headed window.
+    #[arg(long, value_enum, default_value_t = ScenarioChoice::None)]
+    #[serde(default)]
+    scenario: ScenarioChoice,
     /// Blizzard UI startup set. An unbound channel uses the offline minimal UI.
     #[arg(long,value_enum,default_value_t=BlizzardUi::Full)]
     #[serde(default)]
@@ -303,7 +608,7 @@ struct StartInput {
     #[arg(long)]
     #[serde(default)]
     headed: bool,
-    /// Watch addon directories for automatic atomic hot reload.
+    /// Watch addon directories for automatic atomic reload. Ctrl+Shift+R reloads the headed UI manually.
     #[arg(long)]
     #[serde(default)]
     watch: bool,
@@ -336,7 +641,7 @@ struct ApplyInput {
     /// Optional optimistic concurrency precondition matching the current session revision.
     #[arg(long)]
     if_revision: Option<u64>,
-    /// Optional JSON array of `AdminAction` items.
+    /// JSON array of admin actions. Discover all operations with `lycheedev emulate inspect --kind actions`.
     #[arg(long)]
     actions_json: Option<String>,
     /// Optional path to a JSON file containing an array of `AdminAction` items.
@@ -371,11 +676,11 @@ struct ApplyOutput {
 #[derive(Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct InspectInput {
-    /// Inspection view to query.
+    /// Inspection view. Use actions for the complete AdminAction schema and examples.
     #[arg(long, value_enum, default_value_t = InspectKind::Doctor)]
     #[serde(default)]
     kind: InspectKind,
-    /// Running session identifier (required for all kinds except `doctor`).
+    /// Running session identifier (required for all kinds except `doctor` and `actions`).
     #[arg(long)]
     session: Option<String>,
     /// Frame id or global name when `--kind frame`.
@@ -434,7 +739,7 @@ struct ScreenshotInput {
     /// Optional addon Lua snippet for one-shot capture.
     #[arg(long)]
     eval: Option<String>,
-    /// Optional JSON array of `AdminAction` items for one-shot capture.
+    /// JSON array of admin actions for one-shot capture. See `lycheedev emulate inspect --kind actions`.
     #[arg(long)]
     actions_json: Option<String>,
     /// Render adapter (`warp`, `hardware`, `auto`).
@@ -1779,6 +2084,8 @@ impl DataProvider for ClientDataProvider {
 }
 
 struct SessionBootArgs<'a> {
+    wtf: Option<&'a wtf::WtfImport>,
+    saved_vars_dir: Option<&'a Path>,
     blizzard_ui: BlizzardUi,
     addons: &'a [PathBuf],
     toc: Option<&'a Path>,
@@ -1951,6 +2258,21 @@ fn build_session_from_args(
         lychee_emulate::BytecodeCachePolicy::Disabled,
     )
     .map_err(|e| CliError::new(ExitCode::ExternalOrBusinessFailure, e.to_string()))?;
+    if let Some(wtf) = args.wtf
+        && let Some((account, character)) = wtf.resolve(args.saved_vars_dir)?
+    {
+        session.load_saved_variables_wtf_readonly(&account, character.as_deref())?;
+    }
+    if let Some(dir) = args.saved_vars_dir {
+        session.load_saved_variables_dir(dir).map_err(|e| {
+            path_io_error(
+                "--saved-vars",
+                dir,
+                e,
+                "Choose a directory outside a game installation.",
+            )
+        })?;
+    }
     session.fire_startup_events().map_err(|e| {
         let reason = if source.snapshot_commit().is_none() {
             format!(
@@ -1976,6 +2298,8 @@ fn run(input: RunInput) -> Result<RunOutput> {
     let _restore = RestoreReadOnly(lychee_core::is_read_only_mode());
     lychee_core::set_read_only_mode(true);
     let (mut session, source) = build_session_from_args(SessionBootArgs {
+        wtf: Some(&input.wtf),
+        saved_vars_dir: input.saved_vars.as_deref(),
         blizzard_ui: input.blizzard_ui,
         addons: &input.addons,
         toc: input.toc.as_deref(),
@@ -2057,6 +2381,16 @@ struct SessionDescriptor {
 ))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HostLaunchSpec {
+    #[serde(default)]
+    wtf: wtf::WtfImport,
+    #[serde(default)]
+    fstack: bool,
+    #[serde(default)]
+    saved_vars_dir: Option<PathBuf>,
+    #[serde(default)]
+    audio: bool,
+    #[serde(default)]
+    scenario: ScenarioChoice,
     #[serde(default)]
     blizzard_ui: BlizzardUi,
     session_id: String,
@@ -2140,6 +2474,13 @@ fn start(input: StartInput) -> Result<StartOutput> {
     }
     let _ = parse_viewport(&input.viewport)?;
     resolve_channel(&input.channel).map_err(|e| CliError::args(e.to_string()))?;
+    let saved_vars_dir = input
+        .saved_vars
+        .as_deref()
+        .map(lychee_emulate::saved_vars::SavedVariables::validate_dir)
+        .transpose()?;
+
+    input.wtf.resolve(saved_vars_dir.as_deref())?;
 
     let session_id = match input.session {
         Some(sid) => {
@@ -2159,6 +2500,11 @@ fn start(input: StartInput) -> Result<StartOutput> {
     fs::create_dir_all(&state_dir)?;
     let launch_path = state_dir.join(format!("{session_id}.launch.json"));
     let launch = HostLaunchSpec {
+        wtf: input.wtf,
+        fstack: input.fstack,
+        saved_vars_dir,
+        audio: input.audio,
+        scenario: input.scenario,
         blizzard_ui: input.blizzard_ui,
         session_id: session_id.clone(),
         addons: input.addons,
@@ -2411,7 +2757,86 @@ fn apply(_input: ApplyInput) -> Result<ApplyOutput> {
     ))
 }
 
+fn action_catalog() -> Value {
+    let examples = json!({
+            "units": [
+                {"op":"set_unit_identity","unit":"player","name":"Ada","class_file":"MAGE","level":80},
+                {"op":"remove_unit","unit":"target"},
+                {"op":"set_unit_status","unit":"player","afk":true},
+                {"op":"set_unit_threat","unit":"player","target":"target","status":3},
+                {"op":"set_unit_health","unit":"player","current":80,"max":100},
+                {"op":"set_unit_power","unit":"player","power_type":0,"current":50,"max":100},
+                {"op":"set_target","unit_guid":null},
+                {"op":"set_specialization","spec_index":1}
+            ],
+            "combat": [
+                {"op":"set_combat","in_combat":true},
+                {"op":"combat_log_event","subevent":"SPELL_DAMAGE","source_guid":"Player-1","source_name":"Ada","dest_guid":"Creature-1","dest_name":"Warden","spell_id":116,"spell_name":"Frostbolt","amount":42},
+                {"op":"simulate_combat_tick","step":1},
+                {"op":"apply_aura","unit":"player","spell_id":1459,"name":"Arcane Intellect","applications":1,"duration_sec":60,"is_helpful":true},
+                {"op":"remove_aura","unit":"player","spell_id":1459},
+                {"op":"clear_auras","unit":"player"},
+                {"op":"start_cast","spell_id":116,"name":"Frostbolt","duration_sec":2},
+                {"op":"stop_cast","interrupted":true},
+                {"op":"set_spell_overlay","spell_id":116,"active":true},
+                {"op":"set_combo_points","points":3},
+                {"op":"set_stagger","amount":25},
+                {"op":"set_totem","slot":1,"name":"Healing Stream","spell_id":5394,"duration_sec":15},
+                {"op":"set_loss_of_control","loc_type":"STUN","spell_id":853,"display_text":"Stunned","duration_sec":2},
+                {"op":"clear_loss_of_control","unit":"player"}
+            ],
+            "world": [
+                {"op":"set_group","is_raid":false,"members":[{"unit":"player","name":"Ada","class_file":"MAGE"}]},
+                {"op":"set_raid_target","unit":"target","marker":8},
+                {"op":"set_encounter","active":true,"encounter_id":1,"encounter_name":"Warden"},
+                {"op":"set_challenge_mode","active":true,"map_id":399,"level":12},
+                {"op":"set_instance","name":"Dungeon","instance_type":"party","difficulty_id":8,"map_id":2521,"max_players":5},
+                {"op":"set_zone","zone_name":"Dornogal"},
+                {"op":"spawn_nameplate","unit":"nameplate1","name":"Warden"},
+                {"op":"remove_nameplate","unit":"nameplate1"}
+            ],
+            "inventory": [
+                {"op":"set_money","copper":1000},
+                {"op":"set_bag_slot","bag":0,"slot":1,"item_id":6948,"count":1},
+                {"op":"set_equipment_slot","slot":16,"item_id":19019},
+                {"op":"set_currency","currency_id":2003,"quantity":10},
+                {"op":"set_merchant","open":true},
+                {"op":"add_owned_auction","auction_id":1,"item_id":2770,"quantity":1,"buyout_amount":500}
+            ],
+            "social": [
+                {"op":"add_mail_message","sender":"Ada","subject":"Ready check"},
+                {"op":"receive_chat_message","event":"CHAT_MSG_PARTY","message":"Ready","sender":"Ada"},
+                {"op":"receive_addon_message","prefix":"DEMO","message":"hello"}
+            ],
+            "ui": [
+                {"op":"set_action_slot","slot":1,"action_type":"spell","id":116},
+                {"op":"set_cooldown_viewer","cooldown_id":1,"spell_id":116},
+                {"op":"set_c_var","name":"uiScale","value":"1"},
+                {"op":"dispatch_input","input":{"kind":"mouse_move","x":100,"y":80}},
+                {"op":"slash","command":"/fstack"}
+            ],
+            "runtime": [
+                {"op":"step_clock","delta_us":16667},
+                {"op":"step_frames","frames":1},
+                {"op":"fire_event","name":"PLAYER_TARGET_CHANGED"},
+                {"op":"eval_addon_lua","code":"return UnitName(\"player\")"},
+                {"op":"stub_api","api":"UnitLevel","returns":[80]},
+                {"op":"clear_api_stub","api":"UnitLevel"},
+                {"op":"set_secrecy","stats":true},
+                {"op":"set_game_rule","name":"Demo","integer":1}
+            ]
+    });
+    json!({ "schema": schemars::schema_for!(AdminAction), "categories": examples })
+}
+
 fn inspect(input: InspectInput) -> Result<InspectOutput> {
+    if matches!(input.kind, InspectKind::Actions) {
+        return Ok(InspectOutput {
+            evidence_kind: EvidenceKind::Emulated,
+            kind: InspectKind::Actions,
+            payload: action_catalog(),
+        });
+    }
     if matches!(input.kind, InspectKind::Doctor) {
         let checks = check_windows_runtime();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -2442,7 +2867,7 @@ fn inspect(input: InspectInput) -> Result<InspectOutput> {
 
         let Some(ref sid) = input.session else {
             return Err(CliError::args(
-                "--session is required for `emulate inspect` unless --kind doctor",
+                "--session is required for `emulate inspect` unless --kind is doctor or actions",
             ));
         };
         let desc = load_descriptor(sid)?;
@@ -2939,6 +3364,8 @@ fn screenshot(input: ScreenshotInput) -> Result<ScreenshotOutput> {
     }
     let (mut session, source) = build_session_from_args(SessionBootArgs {
         blizzard_ui: BlizzardUi::Full,
+        wtf: None,
+        saved_vars_dir: None,
         addons: &input.addons,
         toc: input.toc.as_deref(),
         channel: &input.channel,
@@ -3312,7 +3739,12 @@ fn stop(input: StopInput) -> Result<StopOutput> {
         payload: json!({ "cmd": "shutdown" }),
     };
     let stopped = match send_pipe_request(&desc, &req) {
-        Ok(_) => true,
+        Ok(reply) => {
+            if let Some(error) = reply.get("error").and_then(Value::as_str) {
+                return Err(CliError::new(ExitCode::ExternalOrBusinessFailure, error));
+            }
+            true
+        }
         Err(_) if input.force => true,
         Err(e) => return Err(e),
     };
@@ -3408,6 +3840,8 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
         return ExitCode::InvalidInputOrProtocol;
     };
     let Ok((mut session, source)) = build_session_from_args(SessionBootArgs {
+        wtf: Some(&spec.wtf),
+        saved_vars_dir: spec.saved_vars_dir.as_deref(),
         blizzard_ui: spec.blizzard_ui,
         addons: &spec.addons,
         toc: spec.toc.as_deref(),
@@ -3420,6 +3854,16 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
     }) else {
         return ExitCode::ExternalOrBusinessFailure;
     };
+    session.set_fstack(spec.fstack);
+    if let Some(dir) = &spec.saved_vars_dir {
+        session.set_saved_variables_output(dir.clone());
+    }
+    if !spec.headed
+        && let Err(error) = session.service_ui_reload()
+    {
+        eprintln!("{error}");
+        return ExitCode::ExternalOrBusinessFailure;
+    }
     let addon_roots = source.addon_roots();
     let Ok(mut server) = PipeServer::bind(&spec.session_id) else {
         return ExitCode::CapabilityOrEnv;
@@ -3434,8 +3878,8 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
 
     #[cfg(feature = "emulate-gui")]
     let mut watchers: Vec<lychee_emulate_win::workbench::DirectoryWatcher> = if spec.watch {
-        spec.addons
-            .iter()
+        addon_roots
+            .values()
             .filter_map(|p| lychee_emulate_win::workbench::DirectoryWatcher::new(p).ok())
             .collect()
     } else {
@@ -3460,9 +3904,12 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
         let cmd = req.payload.get("cmd").and_then(Value::as_str).unwrap_or("");
         match cmd {
             "shutdown" => {
-                let _ = write_frame(conn.stream(), &json!({ "ok": true }));
+                let resp = shutdown_response(&mut session, spec.saved_vars_dir.as_deref());
+                let _ = write_frame(conn.stream(), &resp);
                 let _ = conn.finish();
-                break;
+                if resp["ok"] == true {
+                    break;
+                }
             }
             "inspect" => {
                 let resp = handle_host_inspect(&mut session, &req.payload);
@@ -3507,6 +3954,24 @@ pub(crate) fn serve_host_args(_args: &[OsString]) -> ExitCode {
 }
 
 #[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+fn shutdown_response(session: &mut EmulateSession, dir: Option<&Path>) -> Value {
+    if let Some(dir) = dir {
+        let result = session
+            .fire_event("PLAYER_LOGOUT", &[])
+            .and_then(|()| Ok(session.save_saved_variables_dir(dir)?));
+        if let Err(error) = result {
+            return json!({ "error": format!("could not save SavedVariables to {}: {error}", dir.display()) });
+        }
+    }
+    json!({ "ok": true })
+}
+
+#[cfg(all(
     feature = "emulate-gui",
     windows,
     target_arch = "x86_64",
@@ -3545,8 +4010,22 @@ fn serve_headed_host(
     let Ok(mut wb) = Workbench::new(&title, [w, h], 0, gpu_adapter, true) else {
         return ExitCode::CapabilityOrEnv;
     };
-    if let Some(bytes) = fallback_font_bytes(session.channel())
-        && let Err(e) = wb.renderer_mut().set_fallback_font(&bytes)
+    let font_bytes = match fallback_font_bytes(session.channel())
+        .map(Ok)
+        .unwrap_or_else(|| {
+            resolve_font_bytes_for_key("FRIZQT__.TTF", session.channel(), None, &addon_roots)
+                .map(|(bytes, _)| bytes)
+        }) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("{}", e.message);
+            return e.code;
+        }
+    };
+    let renderer = wb.renderer_mut();
+    if let Err(e) = renderer
+        .set_fallback_font(&font_bytes)
+        .and_then(|()| renderer.load_font(overlay::FONT, &font_bytes))
     {
         eprintln!("{}", fallback_font_error(e).message);
         return ExitCode::CapabilityOrEnv;
@@ -3557,16 +4036,23 @@ fn serve_headed_host(
     }
 
     let mut watchers: Vec<DirectoryWatcher> = if spec.watch {
-        spec.addons
-            .iter()
+        addon_roots
+            .values()
             .filter_map(|p| DirectoryWatcher::new(p).ok())
             .collect()
     } else {
         Vec::new()
     };
 
+    let boot = spec.scenario.boot();
+    if !boot.is_empty()
+        && let Err(error) = session.apply_actions(&boot)
+    {
+        eprintln!("{error}");
+        return ExitCode::ExternalOrBusinessFailure;
+    }
     let (req_tx, req_rx) = mpsc::channel::<(Request, mpsc::Sender<Value>)>();
-    std::thread::spawn(move || {
+    let pipe_thread = std::thread::spawn(move || {
         loop {
             let Ok(mut conn) = server.accept() else {
                 continue;
@@ -3580,45 +4066,117 @@ fn serve_headed_host(
                 break;
             }
             if let Ok(resp) = resp_rx.recv() {
+                let stopped = is_shutdown && resp["ok"] == true;
                 let _ = write_frame(conn.stream(), &resp);
                 let _ = conn.finish();
-            }
-            if is_shutdown {
-                break;
+                if stopped {
+                    break;
+                }
             }
         }
     });
 
     let mut resolver = assets::AssetTextureResolver::new(session.channel(), &spec.locale);
-    let mut loaded_fonts: BTreeSet<String> = BTreeSet::new();
+    let mut attempted_fonts: BTreeSet<String> = BTreeSet::new();
+    let mut scene_for_window = |wb: &mut Workbench,
+                                resolver: &mut assets::AssetTextureResolver,
+                                session: &EmulateSession,
+                                caret_visible: bool|
+     -> Result<lychee_emulate_win::scene::FrameScene> {
+        let scene = resolver.snapshot(session, &addon_roots);
+        let channel = session.channel();
+        let mut win_scene = to_render_scene(&scene);
+        resolver.upload_scene(&scene, &mut win_scene, &addon_roots, wb.renderer_mut())?;
+        for tr in &win_scene.text {
+            if attempted_fonts.insert(tr.font_key.clone())
+                && let Ok((font_bytes, _)) =
+                    resolve_font_bytes_for_key(&tr.font_key, channel, None, &addon_roots)
+            {
+                let _ = wb.renderer_mut().load_font(&tr.font_key, &font_bytes);
+            }
+        }
+        if let Some(ref ov) = scene.focused_editbox
+            && attempted_fonts.insert(ov.font_key.clone())
+            && let Ok((font_bytes, _)) =
+                resolve_font_bytes_for_key(&ov.font_key, channel, None, &addon_roots)
+        {
+            let _ = wb.renderer_mut().load_font(&ov.font_key, &font_bytes);
+        }
+        align_text_runs_with_renderer(&scene, &mut win_scene, wb.renderer_mut());
+        if let Some(ime_pos) = append_editbox_caret_and_selection(
+            &scene,
+            &mut win_scene,
+            wb.renderer_mut(),
+            caret_visible,
+        ) {
+            wb.set_ime_caret(ime_pos);
+        }
+        Ok(win_scene)
+    };
+    let mut last_scene = match scene_for_window(&mut wb, &mut resolver, &session, false) {
+        Ok(scene) => scene,
+        Err(e) => {
+            eprintln!("{}", e.message);
+            return e.code;
+        }
+    };
+    let _ = wb.draw(&last_scene);
+    let mut last_cursor = None;
+    let mut displayed_cursor = None;
+    let mut pressed = BTreeSet::new();
+    let mut shortcuts = BTreeSet::new();
+    let mut audio = spec.audio.then(|| {
+        sound::SoundAssetResolver::new(
+            session.channel(),
+            spec.locale.clone(),
+            addon_roots.clone(),
+            session.generation(),
+        )
+    });
+    let mut scenario_generation = session.generation();
     let frame_period = Duration::from_micros(16_667);
+    let min_draw_interval = Duration::from_millis(8);
     let mut last_tick = Instant::now();
+    let scenario_active = spec.scenario != ScenarioChoice::None;
+    let mut last_combat_tick = last_tick;
+    let mut combat_step = 0u32;
+    let mut last_draw_at = Instant::now() - frame_period;
     let mut last_input_at = Instant::now();
-    let mut last_drawn_fp: Option<[u8; 32]> = None;
+    let mut last_drawn_epoch: Option<u64> = None;
     let mut last_drawn_size: [u32; 2] = [0, 0];
     let mut last_drawn_caret: Option<bool> = None;
 
     while wb.is_open() {
         // 1. Drain native Win32 events, coalescing high-frequency MouseMove and MouseWheel.
+        let mut manual_reload = false;
         let mut had_input = false;
         let mut pending_move: Option<[i32; 2]> = None;
-        let mut pending_wheel: Option<([i32; 2], i32)> = None;
+        let mut pending_wheel: Option<([i32; 2], [i32; 2])> = None;
         let flush_coalesced =
             |session: &mut EmulateSession,
              pending_move: &mut Option<[i32; 2]>,
-             pending_wheel: &mut Option<([i32; 2], i32)>| {
+             pending_wheel: &mut Option<([i32; 2], [i32; 2])>| {
                 if let Some([mx, my]) = pending_move.take() {
                     let _ = session.dispatch_input(EmuInput::MouseMove {
                         x: mx as f32,
                         y: my as f32,
                     });
                 }
-                if let Some(([wx, wy], dy)) = pending_wheel.take() {
-                    let _ = session.dispatch_input(EmuInput::MouseWheel {
-                        delta: dy as f32 / 120.0,
-                        x: wx as f32,
-                        y: wy as f32,
-                    });
+                if let Some(([wx, wy], [dx, dy])) = pending_wheel.take() {
+                    if dy != 0 {
+                        let _ = session.dispatch_input(EmuInput::MouseWheel {
+                            delta: dy as f32 / 120.0,
+                            x: wx as f32,
+                            y: wy as f32,
+                        });
+                    }
+                    if dx != 0 {
+                        let _ = session.dispatch_input(EmuInput::MouseWheelHorizontal {
+                            delta: dx as f32 / 120.0,
+                            x: wx as f32,
+                            y: wy as f32,
+                        });
+                    }
                 }
             };
 
@@ -3631,19 +4189,55 @@ fn serve_headed_host(
                     }
                 }
                 WinInput::MouseMove(pos) => {
+                    last_cursor = Some(pos.map(|n| n as f32));
                     pending_move = Some(pos);
                     had_input = true;
                 }
                 WinInput::MouseWheel { position, delta } => {
-                    if let Some((prev_pos, prev_dy)) = pending_wheel {
-                        pending_wheel = Some((prev_pos, prev_dy + delta[1]));
+                    if let Some((prev_pos, [prev_dx, prev_dy])) = pending_wheel {
+                        pending_wheel = Some((prev_pos, [prev_dx + delta[0], prev_dy + delta[1]]));
                     } else {
-                        pending_wheel = Some((position, delta[1]));
+                        pending_wheel = Some((position, delta));
                     }
                     had_input = true;
                 }
                 other => {
                     flush_coalesced(&mut session, &mut pending_move, &mut pending_wheel);
+                    match &other {
+                        WinInput::KeyDown(key) => {
+                            let first = pressed.insert(*key);
+                            let held = |keys: &[u32]| keys.iter().any(|k| pressed.contains(k));
+                            if first
+                                && matches!(*key, 0x46 | 0x52)
+                                && held(&[0x10, 0xa0, 0xa1])
+                                && held(&[0x11, 0xa2, 0xa3])
+                                && !held(&[0x12, 0xa4, 0xa5])
+                                && !session.has_focused_editbox()
+                            {
+                                shortcuts.insert(*key);
+                                if *key == 0x46 {
+                                    session.toggle_fstack();
+                                } else {
+                                    manual_reload = true;
+                                }
+                            }
+                            if shortcuts.contains(key) {
+                                continue;
+                            }
+                        }
+                        WinInput::KeyUp(key) => {
+                            pressed.remove(key);
+                            if shortcuts.remove(key) {
+                                continue;
+                            }
+                        }
+                        WinInput::FocusLost => {
+                            pressed.clear();
+                            shortcuts.clear();
+                            last_cursor = None;
+                        }
+                        _ => {}
+                    }
                     if let Some(mapped) = from_win_input(other) {
                         had_input = true;
                         let mut clipboard = lychee_emulate::input_dispatch::ClipboardCallbacks {
@@ -3671,9 +4265,15 @@ fn serve_headed_host(
         if watchers
             .iter_mut()
             .any(|w| w.poll(Duration::ZERO).ok().flatten().is_some())
-            && session.reload_atomic().is_ok()
+            || manual_reload
         {
+            let result = overlay::with_reload_banner(&mut wb, &title, &last_scene, || {
+                session.reload_atomic()
+            });
             host_mutated = true;
+            if let Err(error) = result {
+                eprintln!("{error}");
+            }
         }
 
         // 3. Process pending Named Pipe commands without blocking the 60fps UI loop.
@@ -3682,8 +4282,9 @@ fn serve_headed_host(
             let cmd = req.payload.get("cmd").and_then(Value::as_str).unwrap_or("");
             let resp = match cmd {
                 "shutdown" => {
-                    shutdown = true;
-                    json!({ "ok": true })
+                    let resp = shutdown_response(&mut session, spec.saved_vars_dir.as_deref());
+                    shutdown = resp["ok"] == true;
+                    resp
                 }
                 "inspect"
                     if req.payload.get("kind").and_then(Value::as_str) == Some("coverage") =>
@@ -3695,7 +4296,15 @@ fn serve_headed_host(
                 "inspect" => handle_host_inspect(&mut session, &req.payload),
                 "screenshot" => handle_host_screenshot(&session, &addon_roots, &req.payload),
                 "apply" => match journal.apply(req, |payload| {
-                    execute_host_apply(&mut session, payload).map_err(std::io::Error::other)
+                    let result = if payload["reload"] == true {
+                        host_mutated = true;
+                        overlay::with_reload_banner(&mut wb, &title, &last_scene, || {
+                            execute_host_apply(&mut session, payload)
+                        })
+                    } else {
+                        execute_host_apply(&mut session, payload)
+                    };
+                    result.map_err(std::io::Error::other)
                 }) {
                     Ok(reply) => match persist_journal(jpath.as_deref(), &journal) {
                         Ok(()) => {
@@ -3714,14 +4323,16 @@ fn serve_headed_host(
             }
         }
         if shutdown {
-            break;
+            // Keep the process alive until the pipe has delivered the shutdown receipt.
+            let _ = pipe_thread.join();
+            return ExitCode::Complete;
         }
 
         // 4. Advance virtual clock only when timers/OnUpdate/animations are active,
         //    and only snapshot/draw when input, animation, resize, or caret blink changed state.
         let now = Instant::now();
         let elapsed = now.duration_since(last_tick);
-        let pending_tick = session.has_pending_tick();
+        let pending_tick = scenario_active || session.has_pending_tick();
         let ticked = if pending_tick && elapsed >= frame_period {
             let dt_us = elapsed.as_micros().min(50_000) as u64;
             last_tick = now;
@@ -3734,75 +4345,102 @@ fn serve_headed_host(
             false
         };
 
+        if session.ui_reload_requested() {
+            let result = overlay::with_reload_banner(&mut wb, &title, &last_scene, || {
+                session.service_ui_reload()
+            });
+            host_mutated = true;
+            if let Err(error) = result {
+                eprintln!("{error}");
+            }
+        }
+        if scenario_generation != session.generation() {
+            let actions = spec.scenario.boot();
+            if !actions.is_empty() {
+                if let Err(error) = session.apply_actions(&actions) {
+                    eprintln!("{error}");
+                    return ExitCode::ExternalOrBusinessFailure;
+                }
+                combat_step = 0;
+                last_combat_tick = now;
+                host_mutated = true;
+            }
+            scenario_generation = session.generation();
+        }
+        if scenario_active && now.duration_since(last_combat_tick) >= Duration::from_secs(1) {
+            last_combat_tick = now;
+            match session.apply_actions(&spec.scenario.tick(combat_step)) {
+                Ok(_) => host_mutated = true,
+                Err(error) => eprintln!("{error}"),
+            }
+            combat_step = combat_step.wrapping_add(1);
+        }
+        if let Some(audio) = &mut audio {
+            audio.tick(&mut session);
+        } else {
+            session.take_pending_sounds();
+            session.take_stopped_sounds();
+        }
+        wb.set_cursor(session.desired_cursor());
+
         let canvas_sz = wb.canvas_size();
         let has_focus = session.has_focused_editbox();
         let caret_visible =
             has_focus && (now.duration_since(last_input_at).as_millis() / 530).is_multiple_of(2);
-        let must_check_scene = last_drawn_fp.is_none()
-            || had_input
+        let cur_epoch = session.visual_epoch();
+        let active_cooldown = ticked && session.has_active_visible_cooldown();
+        let inspector_cursor = last_cursor.filter(|_| session.fstack_enabled());
+        let dirty_visual = displayed_cursor != inspector_cursor
+            || last_drawn_epoch != Some(cur_epoch)
+            || resolver.generation() != Some(session.generation())
+            || last_drawn_size != canvas_sz
+            || last_drawn_caret != Some(caret_visible)
+            || active_cooldown
+            || host_mutated;
+        let can_draw_now = last_drawn_epoch.is_none()
             || host_mutated
             || ticked
             || last_drawn_size != canvas_sz
-            || last_drawn_caret != Some(caret_visible);
+            || now.duration_since(last_draw_at) >= min_draw_interval;
+        let needs_redraw = dirty_visual && can_draw_now;
 
-        if must_check_scene {
-            let scene = resolver.snapshot(&session, &addon_roots);
-            let fp = scene.visual_fingerprint();
-            let needs_redraw = resolver.generation() != Some(scene.generation)
-                || last_drawn_fp != Some(fp)
-                || last_drawn_size != canvas_sz
-                || last_drawn_caret != Some(caret_visible);
-
-            if needs_redraw {
-                let channel = session.channel();
-                let mut win_scene = to_render_scene(&scene);
-                if let Err(e) =
-                    resolver.upload_scene(&scene, &mut win_scene, &addon_roots, wb.renderer_mut())
-                {
+        if needs_redraw {
+            let win_scene = match scene_for_window(&mut wb, &mut resolver, &session, caret_visible)
+            {
+                Ok(mut scene) => {
+                    if let Some([mx, my]) = inspector_cursor {
+                        let hits = session.inspect_point(mx, my);
+                        overlay::append_fstack_overlay(
+                            &mut scene,
+                            canvas_sz,
+                            [mx, my],
+                            &hits,
+                            wb.renderer_mut(),
+                        );
+                    }
+                    scene
+                }
+                Err(e) => {
                     eprintln!("{}", e.message);
                     return e.code;
                 }
-                for tr in &win_scene.text {
-                    if !loaded_fonts.contains(&tr.font_key)
-                        && let Ok((font_bytes, _)) =
-                            resolve_font_bytes_for_key(&tr.font_key, channel, None, &addon_roots)
-                        && wb
-                            .renderer_mut()
-                            .load_font(&tr.font_key, &font_bytes)
-                            .is_ok()
-                    {
-                        loaded_fonts.insert(tr.font_key.clone());
-                    }
-                }
-                if let Some(ref ov) = scene.focused_editbox
-                    && !loaded_fonts.contains(&ov.font_key)
-                    && let Ok((font_bytes, _)) =
-                        resolve_font_bytes_for_key(&ov.font_key, channel, None, &addon_roots)
-                    && wb
-                        .renderer_mut()
-                        .load_font(&ov.font_key, &font_bytes)
-                        .is_ok()
-                {
-                    loaded_fonts.insert(ov.font_key.clone());
-                }
-                align_text_runs_with_renderer(&scene, &mut win_scene, wb.renderer_mut());
-                if let Some(ime_pos) = append_editbox_caret_and_selection(
-                    &scene,
-                    &mut win_scene,
-                    wb.renderer_mut(),
-                    caret_visible,
-                ) {
-                    wb.set_ime_caret(ime_pos);
-                }
-                if wb.draw(&win_scene).is_ok() {
-                    last_drawn_fp = Some(fp);
-                    last_drawn_size = canvas_sz;
-                    last_drawn_caret = Some(caret_visible);
-                }
+            };
+            if wb.draw(&win_scene).is_ok() {
+                last_drawn_epoch = Some(session.visual_epoch());
+                last_drawn_size = canvas_sz;
+                displayed_cursor = inspector_cursor;
+                last_scene = win_scene;
+                last_drawn_caret = Some(caret_visible);
+                last_draw_at = Instant::now();
             }
         } else {
-            std::thread::sleep(Duration::from_millis(4));
+            std::thread::sleep(Duration::from_millis(2));
         }
+    }
+    let resp = shutdown_response(&mut session, spec.saved_vars_dir.as_deref());
+    if let Some(error) = resp["error"].as_str() {
+        eprintln!("{error}");
+        return ExitCode::ExternalOrBusinessFailure;
     }
     ExitCode::Complete
 }

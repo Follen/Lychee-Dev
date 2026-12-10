@@ -33,7 +33,6 @@ IsPlayerInWorld=IsLoggedIn
 GetNormalizedRealmName=GetRealmName
 function UnitFullName(unit) local name=UnitName(unit);if name then return name,GetRealmName() end end
 function UnitIsUnit(a,b) local guid=UnitGUID(a);return guid~=nil and guid==UnitGUID(b) end
-function UnitSex(unit) if UnitIsUnit(unit,"player") then return 2 end;if UnitExists(unit) then return 1 end end
 function FillLocalizedClassList(target,female) for token,name in pairs(LocalizedClassList(female)) do target[token]=name end end
 local gamepadCursor=false
 function SetGamePadCursorControl(enabled) gamepadCursor=not not enabled end
@@ -69,8 +68,8 @@ table.keys = table.keys or function(t) local result={}; for k in pairs(t) do res
 table.values = table.values or function(t) local result={}; for _,v in pairs(t) do result[#result+1]=v end; return result end
 wipe = table.wipe
 tinsert, tremove = table.insert, table.remove
-string.join, string.split = strjoin, strsplit
-format, strmatch = string.format, string.match
+string.join, string.split, string.splittable, string.trim = strjoin, strsplit, strsplittable, strtrim
+format, strmatch, strgsub = string.format, string.match, string.gsub
 local defaultErrorHandler = function(message) host.luaError(tostring(message)) end
 local errorHandler = defaultErrorHandler
 function geterrorhandler() return errorHandler end

@@ -3,8 +3,18 @@
 use crate::scene::{FontOutline, InlineIcon, TextDrawRun};
 use lychee_emulate::widget::TextJustify;
 use std::{
-    cell::RefCell, collections::HashMap, ffi::c_void, marker::PhantomData, rc::Rc, sync::Arc,
+    cell::RefCell,
+    collections::HashMap,
+    ffi::c_void,
+    marker::PhantomData,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+static NEXT_ATLAS_ID: AtomicU64 = AtomicU64::new(1);
 use windows::{
     Win32::{
         Foundation::{BOOL, E_INVALIDARG, RPC_E_CHANGED_MODE},
@@ -48,13 +58,16 @@ struct TextCacheKey {
     spacing_bits: u32,
     outline: u8,
     monochrome: bool,
+    base_color_bits: [u32; 4],
+    color_spans: Vec<(u32, u32, [u32; 4])>,
 }
 
 impl TextCacheKey {
     fn from_run(run: &TextDrawRun) -> Option<Self> {
-        if !run.inline_icons.is_empty() || !run.color_spans.is_empty() {
+        if !run.inline_icons.is_empty() {
             return None;
         }
+        let has_spans = !run.color_spans.is_empty();
         Some(Self {
             font_key: run.font_key.clone(),
             text: run.text.clone(),
@@ -69,6 +82,19 @@ impl TextCacheKey {
                 FontOutline::ThickOutline => 2,
             },
             monochrome: run.monochrome,
+            base_color_bits: if has_spans {
+                run.color.map(f32::to_bits)
+            } else {
+                [0; 4]
+            },
+            color_spans: if has_spans {
+                run.color_spans
+                    .iter()
+                    .map(|s| (s.start, s.length, s.color.map(f32::to_bits)))
+                    .collect()
+            } else {
+                Vec::new()
+            },
         })
     }
 }
@@ -105,6 +131,7 @@ pub struct TextMetrics {
 }
 #[derive(Debug)]
 pub struct GlyphAtlas {
+    pub id: u64,
     pub size: [u32; 2],
     pub coverage: Vec<u8>,
     pub rgba: Option<Vec<u8>>,
@@ -507,6 +534,7 @@ impl TextEngine {
                 icons.push((slot.clone(), [x, y + hit.height - slot.size[1]]));
             }
             Ok(GlyphAtlas {
+                id: NEXT_ATLAS_ID.fetch_add(1, Ordering::Relaxed),
                 size: [width, height],
                 rgba: (!run.color_spans.is_empty()).then(|| {
                     bgra.as_chunks::<4>()

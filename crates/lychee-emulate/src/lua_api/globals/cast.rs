@@ -14,14 +14,62 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         })?;
     }
     lua.register_function("UnitCastingInfo", unit_casting_info)?;
-    lua.register_function("UnitChannelInfo", unit_channel_info)
+    lua.register_function("UnitChannelInfo", unit_channel_info)?;
+    lua.register_function("SpellStopCasting", |s| {
+        let mut host = borrow_state_mut(s)?;
+        let stopped = host.gameplay.cast.take().is_some() || host.gameplay.channel.take().is_some();
+        drop(host);
+        s.push(Val::Bool(stopped));
+        Ok(1)
+    })?;
+    lua.register_function("SpellStopTargeting", |s| {
+        s.push(Val::Bool(false));
+        Ok(1)
+    })
 }
 #[derive(Clone, Copy)]
-enum CastSlot {
+pub(crate) enum CastSlot {
     Casting,
     Channeling,
 }
-#[derive(Clone, Debug, Default)]
+impl CastSlot {
+    pub(crate) fn for_channel(channel: bool) -> Self {
+        if channel {
+            Self::Channeling
+        } else {
+            Self::Casting
+        }
+    }
+
+    fn get<'a>(self, game: &'a crate::GameplayState, unit: &str) -> Option<&'a CastInfoSnapshot> {
+        match (self, unit) {
+            (Self::Casting, "player") => game.cast.as_ref(),
+            (Self::Channeling, "player") => game.channel.as_ref(),
+            (Self::Casting, _) => game.unit_casts.get(unit),
+            (Self::Channeling, _) => game.unit_channels.get(unit),
+        }
+    }
+
+    pub(crate) fn replace(
+        self,
+        game: &mut crate::GameplayState,
+        unit: &str,
+        next: Option<CastInfoSnapshot>,
+    ) -> Option<CastInfoSnapshot> {
+        let map = match (self, unit) {
+            (Self::Casting, "player") => return std::mem::replace(&mut game.cast, next),
+            (Self::Channeling, "player") => return std::mem::replace(&mut game.channel, next),
+            (Self::Casting, _) => &mut game.unit_casts,
+            (Self::Channeling, _) => &mut game.unit_channels,
+        };
+        match next {
+            Some(cast) => map.insert(unit.to_owned(), cast),
+            None => map.remove(unit),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct CastInfoSnapshot {
     pub spell_name: String,
     pub spell_subtext: String,
@@ -34,14 +82,9 @@ pub struct CastInfoSnapshot {
     pub delay_time: f64,
 }
 fn cast_duration(s: &mut LuaState, slot: CastSlot, empowered: bool) -> LuaResult<u32> {
-    if val_to_string(s, stack_val(s, 1)).as_deref() != Some("player") {
-        return Ok(0);
-    }
+    let unit = val_to_string(s, stack_val(s, 1)).unwrap_or_default();
     let host = borrow_state(s)?;
-    let cast = match slot {
-        CastSlot::Casting => host.gameplay.cast.as_ref(),
-        CastSlot::Channeling => host.gameplay.channel.as_ref(),
-    };
+    let cast = slot.get(&host.gameplay, &unit);
     let times = cast
         .filter(|c| (!empowered || c.num_empower_stages > 0) && c.end_time >= host.clock.seconds())
         .map(|c| (c.start_time, c.end_time));
@@ -68,16 +111,11 @@ fn push_unit_cast_info(state: &mut LuaState, slot: CastSlot) -> LuaResult<u32> {
         return Err(lychee_lua_vm::runtime_error(usage));
     }
     let unit = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
-    if unit != "player" {
-        return Ok(0);
-    }
     let Some(cast_info) = ({
         let s = borrow_state(state)?;
-        match slot {
-            CastSlot::Casting => s.gameplay.cast.clone(),
-            CastSlot::Channeling => s.gameplay.channel.clone(),
-        }
-        .filter(|cast| !wrath(state) || cast.end_time > s.clock.seconds())
+        slot.get(&s.gameplay, &unit)
+            .filter(|cast| !wrath(state) || cast.end_time > s.clock.seconds())
+            .cloned()
     }) else {
         return Ok(0);
     };

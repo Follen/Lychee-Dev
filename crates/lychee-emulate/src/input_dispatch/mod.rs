@@ -47,6 +47,33 @@ pub struct InputDispatchResult {
     pub lua_errors: Vec<String>,
 }
 
+/// Cursor for the canvas at the current pointer position.
+pub fn desired_cursor(s: &SimState) -> CursorShape {
+    if s.active_drag_frame.is_some() {
+        return CursorShape::SizeAll;
+    }
+    if let Some((_, anchor)) = s.active_size_frame {
+        return anchor.cursor_shape();
+    }
+    if s.pointer.hovered_hyperlink.is_some() {
+        return CursorShape::Hand;
+    }
+    if s.pointer
+        .hover
+        .and_then(|id| s.widgets.get(id))
+        .is_some_and(|f| f.widget_type == widget::WidgetType::EditBox)
+    {
+        return CursorShape::IBeam;
+    }
+    match s.custom_cursor.as_deref() {
+        Some(name) if name.eq_ignore_ascii_case("TEXT") || name.eq_ignore_ascii_case("IBEAM") => {
+            CursorShape::IBeam
+        }
+        Some(name) if !name.is_empty() => CursorShape::Hand,
+        _ => CursorShape::Arrow,
+    }
+}
+
 /// The index owns the frozen rectangles and stores their indices in 64 pixel cells.
 #[derive(Default)]
 pub struct HitGrid {
@@ -60,7 +87,7 @@ impl HitGrid {
         ordered.sort_by_key(|r| (r.strata, r.frame_level, r.creation_seq));
         Self::ordered(ordered)
     }
-    fn from_state(s: &SimState) -> Self {
+    pub(crate) fn from_state(s: &SimState) -> Self {
         Self::ordered(scene_emit::hit_regions(s))
     }
     pub fn from_scene(scene: &FrameScene) -> Self {
@@ -196,10 +223,12 @@ pub fn dispatch_input(
     let state = env.lua.state_mut();
     let outcome: LuaResult<(bool, bool)> = (|| {
         let old_hover = env.state.borrow().pointer.hover;
+        let old_epoch = env.state.borrow().visual_epoch();
         if let Some(handled) = mouse::dispatch(state, event)? {
             let s = env.state.borrow();
             let dirty = if matches!(event, HostInputEvent::MouseMove { .. }) {
                 old_hover != s.pointer.hover
+                    || old_epoch != s.visual_epoch()
                     || s.active_drag_frame.is_some()
                     || s.pointer.slider.is_some()
             } else {
@@ -241,7 +270,8 @@ impl WowLuaEnv {
     pub fn hit_test(&self, point: UiPoint) -> Option<u64> {
         let mut s = self.state.borrow_mut();
         scene_emit::resolve_layout(&mut s);
-        HitGrid::from_state(&s).pick(point, |r| r.mouse_enabled || r.mouse_wheel_enabled)
+        s.hit_grid()
+            .pick(point, |r| r.mouse_enabled || r.mouse_wheel_enabled)
     }
     pub fn dispatch_input(&mut self, event: &HostInputEvent) -> LuaResult<bool> {
         let mut memory = std::mem::take(&mut self.state.borrow_mut().clipboard);

@@ -116,6 +116,11 @@ pub(super) fn set_horiz_tile(state: &mut LuaState) -> LuaResult<u32> {
     let mut sim = borrow_state_mut(state)?;
     if let Some(frame) = sim.widgets.get_mut_visual(id) {
         frame.horiz_tile = enabled;
+        frame.wrap_h = if enabled {
+            crate::scene::TexWrapMode::Repeat
+        } else {
+            crate::scene::TexWrapMode::Clamp
+        };
     }
     Ok(0)
 }
@@ -137,6 +142,11 @@ pub(super) fn set_vert_tile(state: &mut LuaState) -> LuaResult<u32> {
     let mut sim = borrow_state_mut(state)?;
     if let Some(frame) = sim.widgets.get_mut_visual(id) {
         frame.vert_tile = enabled;
+        frame.wrap_v = if enabled {
+            crate::scene::TexWrapMode::Repeat
+        } else {
+            crate::scene::TexWrapMode::Clamp
+        };
     }
     Ok(0)
 }
@@ -157,7 +167,7 @@ pub(super) fn set_texel_snapping_bias(state: &mut LuaState) -> LuaResult<u32> {
     let bias = super::widgets_shared::opt_f32(state, 2).unwrap_or(0.0);
     let mut sim = borrow_state_mut(state)?;
     if let Some(frame) = sim.widgets.get_mut_visual(id) {
-        frame.texel_snapping_bias = bias;
+        frame.texel_snapping_bias = bias.clamp(0.0, 1.0);
     }
     Ok(0)
 }

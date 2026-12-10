@@ -202,11 +202,29 @@ fn apply_texture(
         if let Some(v) = t.thickness {
             f.line_thickness = v;
         }
-        if t.horiz_tile.is_some() || t.h_wrap_mode.is_some() {
+        if let Some(ref mode) = t.h_wrap_mode {
+            let wrap = crate::scene::TexWrapMode::from_wow_str(mode);
+            f.wrap_h = wrap;
+            f.horiz_tile = wrap == crate::scene::TexWrapMode::Repeat;
+        } else if t.horiz_tile.is_some() {
             f.horiz_tile = t.wants_horiz_tile();
+            f.wrap_h = if f.horiz_tile {
+                crate::scene::TexWrapMode::Repeat
+            } else {
+                crate::scene::TexWrapMode::Clamp
+            };
         }
-        if t.vert_tile.is_some() || t.v_wrap_mode.is_some() {
+        if let Some(ref mode) = t.v_wrap_mode {
+            let wrap = crate::scene::TexWrapMode::from_wow_str(mode);
+            f.wrap_v = wrap;
+            f.vert_tile = wrap == crate::scene::TexWrapMode::Repeat;
+        } else if t.vert_tile.is_some() {
             f.vert_tile = t.wants_vert_tile();
+            f.wrap_v = if f.vert_tile {
+                crate::scene::TexWrapMode::Repeat
+            } else {
+                crate::scene::TexWrapMode::Clamp
+            };
         }
         if let Some(mode) = t.effective_blend_mode() {
             f.blend_mode = crate::widget::BlendMode::from_token(mode);

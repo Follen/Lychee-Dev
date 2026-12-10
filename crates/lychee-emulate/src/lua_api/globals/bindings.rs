@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (globals/keybindings, GPL-3.0-only).
 use crate::{
+    SimState,
     bridge::{FromStack, IntoStack},
     lua_api::{sim, sim_mut},
 };
@@ -12,17 +13,85 @@ pub struct OverrideBinding {
     pub action: String,
 }
 
+pub(crate) fn normalize_chord(raw: &str) -> String {
+    format_chord(raw, false, false, false)
+}
+
+pub(crate) fn format_chord(key: &str, mut shift: bool, mut ctrl: bool, mut alt: bool) -> String {
+    let upper = key.to_ascii_uppercase();
+    let mut key = upper.as_str();
+    while let Some((modifier, rest)) = key.split_once('-') {
+        match modifier {
+            "ALT" => alt = true,
+            "CTRL" => ctrl = true,
+            "SHIFT" => shift = true,
+            _ => break,
+        }
+        key = rest;
+    }
+    if key.is_empty() {
+        return String::new();
+    }
+    let mut chord = String::new();
+    if alt {
+        chord.push_str("ALT-");
+    }
+    if ctrl {
+        chord.push_str("CTRL-");
+    }
+    if shift {
+        chord.push_str("SHIFT-");
+    }
+    chord.push_str(if key == "RETURN" { "ENTER" } else { key });
+    chord
+}
+
+pub(crate) fn resolve_binding(host: &SimState, chord: &str) -> Option<String> {
+    host.gameplay
+        .override_bindings
+        .iter()
+        .filter(|b| b.key == chord)
+        // max_by_key returns the last entry at the winning priority.
+        .max_by_key(|b| b.priority)
+        .map(|b| &b.action)
+        .or_else(|| host.gameplay.bindings.get(chord))
+        .cloned()
+}
+
+fn binding_action(s: &LuaState, index: i32, click: bool) -> LuaResult<String> {
+    let action = Option::<String>::from_stack(s, index)?.unwrap_or_default();
+    if !click || action.is_empty() {
+        return Ok(action);
+    }
+    let button = Option::<String>::from_stack(s, index + 1)?;
+    let button = button
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .unwrap_or("LeftButton");
+    Ok(format!("CLICK {action}:{button}"))
+}
+
+fn set_binding(s: &mut LuaState, click: bool) -> LuaResult<u32> {
+    let key = normalize_chord(&Option::<String>::from_stack(s, 1)?.unwrap_or_default());
+    let action = binding_action(s, 2, click)?;
+    let mut host = sim_mut(s)?;
+    let allowed = !key.is_empty() && !host.world.in_combat;
+    if allowed {
+        if action.is_empty() {
+            host.gameplay.bindings.remove(&key);
+        } else {
+            host.gameplay.bindings.insert(key, action);
+        }
+    }
+    drop(host);
+    allowed.into_stack(s)
+}
+
 fn set_override(s: &mut LuaState, click: bool) -> LuaResult<u32> {
     let owner = crate::lua_api::methods::frame_id_from_stack(s, 1)?;
     let priority = Option::<bool>::from_stack(s, 2)?.unwrap_or(false);
-    let key = String::from_stack(s, 3)?;
-    let mut action = Option::<String>::from_stack(s, 4)?.unwrap_or_default();
-    if click && !action.is_empty() {
-        let button = Option::<String>::from_stack(s, 5)?
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "LeftButton".into());
-        action = format!("CLICK {action}:{button}");
-    }
+    let key = normalize_chord(&String::from_stack(s, 3)?);
+    let action = binding_action(s, 4, click)?;
     let mut host = sim_mut(s)?;
     if host.world.in_combat || key.is_empty() {
         return Ok(0);
@@ -138,21 +207,16 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
     })?;
     lua.register_function("GetBindingKey", keys)?;
     lua.register_function("GetBindingAction", |s| {
-        let key = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
+        let key = normalize_chord(&Option::<String>::from_stack(s, 1)?.unwrap_or_default());
         let include = Option::<bool>::from_stack(s, 2)?.unwrap_or(false);
         let host = sim(s)?;
-        let action = host
-            .gameplay
-            .override_bindings
-            .iter()
-            .filter(|b| include && b.key == key)
-            .max_by_key(|b| b.priority)
-            .map(|b| &b.action)
-            .or_else(|| host.gameplay.bindings.get(&key))
-            .cloned()
-            .unwrap_or_default();
+        let action = if include {
+            resolve_binding(&host, &key)
+        } else {
+            host.gameplay.bindings.get(&key).cloned()
+        };
         drop(host);
-        action.into_stack(s)
+        action.unwrap_or_default().into_stack(s)
     })?;
     lua.register_function("GetBindingText", |s| {
         Option::<String>::from_stack(s, 1)?
@@ -166,21 +230,8 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
             .is_some_and(|key| key.starts_with("PAD"))
             .into_stack(s)
     })?;
-    lua.register_function("SetBinding", |s| {
-        let key = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
-        let action = Option::<String>::from_stack(s, 2)?.unwrap_or_default();
-        if key.is_empty() || sim(s)?.world.in_combat {
-            return false.into_stack(s);
-        }
-        let mut world = sim_mut(s)?;
-        if action.is_empty() {
-            world.gameplay.bindings.remove(&key);
-        } else {
-            world.gameplay.bindings.insert(key, action);
-        }
-        drop(world);
-        true.into_stack(s)
-    })
+    lua.register_function("SetBinding", |s| set_binding(s, false))?;
+    lua.register_function("SetBindingClick", |s| set_binding(s, true))
 }
 fn keys(s: &mut LuaState) -> LuaResult<u32> {
     let action = Option::<String>::from_stack(s, 1)?.unwrap_or_default();

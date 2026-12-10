@@ -1,23 +1,11 @@
 //! Adapter bridging pure-logic `lychee_emulate` scenes/input to native D3D11/Win32 types.
 use crate::scene as win_scene;
 
-fn srgb_to_linear(v: f32) -> f32 {
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).max(0.0).powf(2.4)
-    }
-}
-
 /// Convert a frozen `lychee_emulate::FrameScene` into the GPU-ready `win_scene::FrameScene`.
 pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScene {
     let mut out = win_scene::FrameScene {
-        clear: [
-            srgb_to_linear(src.clear_color[0]),
-            srgb_to_linear(src.clear_color[1]),
-            srgb_to_linear(src.clear_color[2]),
-            src.clear_color[3],
-        ],
+        clear: src.clear_color,
+        post_process: src.post_process,
         ..Default::default()
     };
 
@@ -42,16 +30,20 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
             if v.flags & lychee_emulate::vertex_flags::MASK1_LUMINANCE != 0 {
                 flags |= win_scene::FLAG_MASK1_LUMINANCE;
             }
+            if v.flags & lychee_emulate::vertex_flags::SNAP_PIXEL_GRID != 0 {
+                flags |= win_scene::FLAG_SNAP_PIXEL_GRID;
+            }
             out.vertices.push(win_scene::UiVertex {
                 position: v.position,
                 uv: v.tex_coords,
                 color: v.color,
                 local_uv: v.local_uv,
-                mask_uv: [v.mask0_uv, v.mask1_uv],
+                mask_uv: [v.mask0_uv, v.mask1_uv, v.mask2_uv],
                 uv_rect: v.cell_bounds,
                 flags,
                 desaturation: v.desat_and_progress[0],
                 cooldown_progress: v.desat_and_progress[1],
+                texel_snapping_bias: v.texel_snapping_bias,
             });
         }
 
@@ -82,6 +74,11 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
                 texture_srv_id: r.texture_srv_id,
                 mask0_srv_id: r.mask0_srv_id,
                 mask1_srv_id: r.mask1_srv_id,
+                mask2_srv_id: r.mask2_srv_id,
+                filter_mode: r.filter_mode,
+                wrap_u: r.wrap_u,
+                wrap_v: r.wrap_v,
+                mask_wrap: r.mask_wrap,
             });
         }
 
@@ -244,11 +241,12 @@ pub fn append_editbox_caret_and_selection(
                 uv,
                 color,
                 local_uv: uv,
-                mask_uv: [uv, uv],
+                mask_uv: [uv, uv, uv],
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
                 flags: 0,
                 desaturation: 0.0,
                 cooldown_progress: 0.0,
+                texel_snapping_bias: 0.3,
             });
         }
         win_scene
@@ -260,9 +258,7 @@ pub fn append_editbox_caret_and_selection(
             blend_mode: win_scene::UiBlendMode::Blend,
             scissor_rect: ov.scissor_rect,
             address_mode: win_scene::TexAddressMode::Clamp,
-            texture_srv_id: None,
-            mask0_srv_id: None,
-            mask1_srv_id: None,
+            ..Default::default()
         });
     };
 
@@ -351,6 +347,14 @@ pub fn from_win_input(ev: win_scene::HostInputEvent) -> Option<lychee_emulate::H
             x: x as f32,
             y: y as f32,
         },
+        Src::MouseWheel {
+            position,
+            delta: [dx, 0],
+        } if dx != 0 => Dst::MouseWheelHorizontal {
+            delta: dx as f32 / 120.0,
+            x: position[0] as f32,
+            y: position[1] as f32,
+        },
         Src::MouseWheel { position, delta } => Dst::MouseWheel {
             delta: delta[1] as f32 / 120.0,
             x: position[0] as f32,
@@ -405,6 +409,10 @@ fn vk_to_wow_key(vk: u32) -> String {
         0x28 => "DOWN".to_owned(),
         0x2E => "DELETE".to_owned(),
         0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
+        0xBB => "=".to_owned(),
+        0xBD => "-".to_owned(),
+        0xBF => "/".to_owned(),
         other => format!("VK_{other:02X}"),
     }
 }
@@ -415,6 +423,51 @@ mod tests {
     use lychee_emulate::{
         FontOutlineMode, FrameScene, SceneInlineIcon, TextDrawRun, UiBlendMode, UiRect,
     };
+
+    #[test]
+    fn physical_shortcut_keys_use_wow_binding_names() {
+        for (vk, name) in [
+            (0x70, "F1"),
+            (0x75, "F6"),
+            (0x79, "F10"),
+            (0x7b, "F12"),
+            (0x87, "F24"),
+            (0xbd, "-"),
+            (0xbb, "="),
+            (0xbf, "/"),
+        ] {
+            assert_eq!(vk_to_wow_key(vk), name);
+        }
+    }
+
+    #[test]
+    fn mouse_wheel_preserves_axis_position_and_fractional_notches() {
+        use lychee_emulate::HostInputEvent::{MouseWheel, MouseWheelHorizontal};
+        for (delta, expected) in [
+            (
+                [0, -120],
+                MouseWheel {
+                    delta: -1.,
+                    x: 5.,
+                    y: -3.,
+                },
+            ),
+            (
+                [60, 0],
+                MouseWheelHorizontal {
+                    delta: 0.5,
+                    x: 5.,
+                    y: -3.,
+                },
+            ),
+        ] {
+            let event = win_scene::HostInputEvent::MouseWheel {
+                position: [5, -3],
+                delta,
+            };
+            assert_eq!(from_win_input(event), Some(expected));
+        }
+    }
 
     #[test]
     fn middle_centers_painted_button_labels() {

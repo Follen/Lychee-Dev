@@ -49,7 +49,8 @@ impl AnimationType {
             Self::FlipBook => "FlipBook",
             Self::VertexColor => "VertexColor",
             Self::RadialProgress => "RadialProgress",
-            Self::TextureCoordTranslation | Self::Animation => "Animation",
+            Self::TextureCoordTranslation => "TextureCoordTranslation",
+            Self::Animation => "Animation",
         }
     }
 }
@@ -162,6 +163,16 @@ impl AnimState {
     }
 }
 
+/// A scale about a pivot moves the top left by a fraction of the original
+/// rectangle plus a fixed offset in frame units. Both survive layout changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AnimationScale {
+    pub local_scale: f32,
+    pub factors: [f32; 2],
+    pub origin_shift: [f32; 2],
+    pub offset_shift: [f32; 2],
+}
+
 #[derive(Debug, Clone)]
 pub struct AnimGroupState {
     pub owner_frame_id: u64,
@@ -178,11 +189,8 @@ pub struct AnimGroupState {
     pub set_to_final_alpha: bool,
     pub animations: Vec<AnimState>,
     pub scripts: HashMap<String, ()>,
-    pub saved_alphas: HashMap<u64, f32>,
-    /// INFERRED restoration policy, preserving absence of an explicit tint.
-    pub saved_vertex_colors: HashMap<u64, Option<crate::widget::Color>>,
-    /// Simulator policy: Path/Translation restore pre-play presentation offsets.
-    pub saved_motion_offsets: HashMap<u64, [f32; 2]>,
+    /// Properties touched by this group, with their pre-play values for restoration.
+    pub(super) targets: HashMap<u64, super::animation_runtime::TargetPlayback>,
 }
 
 impl AnimGroupState {
@@ -202,9 +210,7 @@ impl AnimGroupState {
             set_to_final_alpha: false,
             animations: Vec::new(),
             scripts: HashMap::new(),
-            saved_alphas: HashMap::new(),
-            saved_vertex_colors: HashMap::new(),
-            saved_motion_offsets: HashMap::new(),
+            targets: HashMap::new(),
         }
     }
 

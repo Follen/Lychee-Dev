@@ -102,17 +102,23 @@ fn has_item(s: &mut LuaState) -> LuaResult<u32> {
     bag_item(s)?.is_some().into_stack(s)
 }
 fn link(s: &mut LuaState) -> LuaResult<u32> {
-    let result = bag_item(s)?.and_then(|(id, _)| {
-        match borrow_state(s)
-            .ok()?
-            .data_provider
-            .item_tooltip(ItemTooltipQuery::Item(id))
-        {
-            DataLookup::Found { value, .. } => value.link,
-            _ => None,
-        }
-    });
+    let host = borrow_state(s)?;
+    let result = bag_item(s)?.and_then(|(id, _)| item_link(&host, id));
+    drop(host);
     result.into_stack(s)
+}
+fn item_link(host: &SimState, id: u32) -> Option<String> {
+    host.gameplay
+        .inventory
+        .item_links
+        .get(&id)
+        .cloned()
+        .or_else(
+            || match host.data_provider.item_tooltip(ItemTooltipQuery::Item(id)) {
+                DataLookup::Found { value, .. } => value.link,
+                _ => None,
+            },
+        )
 }
 fn bag_name(s: &mut LuaState) -> LuaResult<u32> {
     let bag = i32::from_stack(s, 1)?;
@@ -179,7 +185,8 @@ fn info(s: &mut LuaState) -> LuaResult<u32> {
     let hidden = filtered(&host, id);
     let icon = host.data_provider.item_icon(id);
     let vendor = host.data_provider.item_vendor_value(id);
-    let tooltip = host.data_provider.item_tooltip(ItemTooltipQuery::Item(id));
+    let quality = host.gameplay.inventory.item_quality.get(&id).copied();
+    let link = item_link(&host, id);
     drop(host);
     let table = create_table_with_fields(
         s,
@@ -194,16 +201,21 @@ fn info(s: &mut LuaState) -> LuaResult<u32> {
         table_set(s, table, "iconFileID", Val::Num(value.into()))
     }
     if let DataLookup::Found {
-        value: (quality, price),
+        value: (provider_quality, price),
         ..
     } = vendor
     {
-        table_set(s, table, "quality", Val::Num(quality.into()));
+        table_set(
+            s,
+            table,
+            "quality",
+            Val::Num(quality.unwrap_or(provider_quality).into()),
+        );
         table_set(s, table, "hasNoValue", Val::Bool(price == 0));
+    } else if let Some(quality) = quality {
+        table_set(s, table, "quality", Val::Num(quality.into()));
     }
-    if let DataLookup::Found { value, .. } = tooltip
-        && let Some(link) = value.link
-    {
+    if let Some(link) = link {
         let text = create_string(s, &link);
         table_set(s, table, "hyperlink", text);
     }

@@ -73,7 +73,7 @@ pub fn advance(state: &mut LuaState, delta: u64) -> LuaResult<()> {
         frame::event(state, &event.name, &args)?;
     }
     crate::c_api::timer::advance(state)?;
-    let ids = sim(state)?.widgets.iter_ids().collect::<Vec<_>>();
+    let ids = sim(state)?.active_on_update_ids();
     for index in ids {
         let run = {
             use crate::c_api::on_update::OnUpdateMode;
@@ -87,9 +87,12 @@ pub fn advance(state: &mut LuaState, delta: u64) -> LuaResult<()> {
             drop(host);
             if due
                 && mode.is_one_shot()
-                && let Some(f) = sim_mut(state)?.widgets.get_mut(index)
             {
-                f.on_update_mode = OnUpdateMode::Disabled;
+                let mut h = sim_mut(state)?;
+                if let Some(f) = h.widgets.get_mut_layout(index) {
+                    f.on_update_mode = OnUpdateMode::Disabled;
+                }
+                h.widgets.bump_visibility_epoch();
             }
             due
         };
@@ -100,6 +103,12 @@ pub fn advance(state: &mut LuaState, delta: u64) -> LuaResult<()> {
                 "OnUpdate",
                 &[Val::Num(delta as f64 / 1_000_000.)],
             )?;
+        }
+    }
+    {
+        let mut s = sim_mut(state)?;
+        if s.widgets.has_pending_layout_work() {
+            crate::scene_emit::resolve_layout(&mut s);
         }
     }
     Ok(())

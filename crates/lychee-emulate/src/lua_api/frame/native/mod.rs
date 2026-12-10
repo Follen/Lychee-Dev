@@ -29,6 +29,7 @@ mod misc_alpha_gradient;
 mod misc_bounds;
 mod misc_drag_input;
 pub(crate) use misc_drag_input::finish_movement;
+pub(crate) use widgets_slider_colorselect::set_color_select_hsv;
 mod misc_draw_layer;
 mod misc_frame_buffer;
 mod misc_frame_level;
@@ -860,8 +861,10 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
                 |s| {
                     let id = frame_id(s, 1)?;
                     let mode = crate::c_api::on_update::OnUpdateMode::from_value(stack_val(s, 2))?;
-                    if let Some(f) = borrow_state_mut(s)?.widgets.get_mut(id) {
-                        f.on_update_mode = mode
+                    let mut sim = borrow_state_mut(s)?;
+                    if let Some(f) = sim.widgets.get_mut_layout(id) {
+                        f.on_update_mode = mode;
+                        sim.widgets.bump_visibility_epoch();
                     }
                     Ok(0)
                 },

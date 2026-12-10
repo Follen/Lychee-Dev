@@ -1,6 +1,9 @@
 //! D3D11 immediate-context renderer shared by headless and windowed hosts.
 use crate::{scene::*, text::TextEngine};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 use windows::{
     Win32::{
         Foundation::{E_INVALIDARG, E_POINTER, HWND, RECT},
@@ -16,6 +19,8 @@ use windows::{
 mod text_runs;
 const VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.vs"));
 const PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.ps"));
+const POST_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/post.vs"));
+const POST_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/post.ps"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RendererAdapter {
@@ -29,14 +34,23 @@ pub struct D3D11UiRenderer {
     context: ID3D11DeviceContext,
     target: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
+    post_target: Option<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView)>,
+    staging: Option<(ID3D11Texture2D, [u32; 2])>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
+    post_vs: ID3D11VertexShader,
+    post_ps: ID3D11PixelShader,
     layout: ID3D11InputLayout,
     raster: ID3D11RasterizerState,
-    sampler: ID3D11SamplerState,
+    samplers: [ID3D11SamplerState; 3],
     blends: Vec<ID3D11BlendState>,
     constants: ID3D11Buffer,
+    post_constants: ID3D11Buffer,
+    vb: Option<(ID3D11Buffer, usize)>,
+    ib: Option<(ID3D11Buffer, usize)>,
     textures: HashMap<u32, ID3D11ShaderResourceView>,
+    opaque_textures: HashSet<u32>,
+    text_atlases: text_runs::TextAtlasCache,
     size: [u32; 2],
     text: Option<TextEngine>,
 }
@@ -70,7 +84,8 @@ fn target(
     device: &ID3D11Device,
     size: [u32; 2],
 ) -> Result<(ID3D11Texture2D, ID3D11RenderTargetView)> {
-    let mut desc = texture_desc(size, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)?;
+    // Verified from Wow.exe SwapChain creation (0x3a4f5cb): 0x1c = DXGI_FORMAT_R8G8B8A8_UNORM.
+    let mut desc = texture_desc(size, DXGI_FORMAT_R8G8B8A8_UNORM)?;
     desc.BindFlags = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
     unsafe {
         let tex = created(|out| device.CreateTexture2D(&desc, None, Some(out)))?;
@@ -80,17 +95,21 @@ fn target(
 }
 
 fn blend_desc(mode: UiBlendMode) -> D3D11_BLEND_DESC {
+    // Verified from Wow.exe CGxDeviceD3D11 blend tables (0x3a4a8d0 / 0x5283e10..0x5283e58).
     use UiBlendMode::*;
     let (src, dst) = match mode {
         Disable | AlphaKey => (D3D11_BLEND_ONE, D3D11_BLEND_ZERO),
-        Blend => (D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA),
-        Add => (D3D11_BLEND_ONE, D3D11_BLEND_ONE),
+        Blend => (D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA),
+        Add => (D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ONE),
         Mod => (D3D11_BLEND_DEST_COLOR, D3D11_BLEND_ZERO),
         Mod2x => (D3D11_BLEND_DEST_COLOR, D3D11_BLEND_SRC_COLOR),
     };
     let alpha = match mode {
-        Mod | Mod2x | Add => (D3D11_BLEND_ZERO, D3D11_BLEND_ONE),
-        _ => (D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA),
+        Disable | AlphaKey => (D3D11_BLEND_ONE, D3D11_BLEND_ZERO),
+        Blend => (D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA),
+        Add => (D3D11_BLEND_ZERO, D3D11_BLEND_ONE),
+        Mod => (D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_ZERO),
+        Mod2x => (D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_SRC_ALPHA),
     };
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
@@ -137,6 +156,8 @@ impl D3D11UiRenderer {
         unsafe {
             let vs = created(|o| device.CreateVertexShader(VS, None, Some(o)))?;
             let ps = created(|o| device.CreatePixelShader(PS, None, Some(o)))?;
+            let post_vs = created(|o| device.CreateVertexShader(POST_VS, None, Some(o)))?;
+            let post_ps = created(|o| device.CreatePixelShader(POST_PS, None, Some(o)))?;
             let v2 = DXGI_FORMAT_R32G32_FLOAT;
             let v4 = DXGI_FORMAT_R32G32B32A32_FLOAT;
             let t = s!("TEXCOORD");
@@ -147,10 +168,12 @@ impl D3D11UiRenderer {
                 (t, 1, v2, 32),
                 (t, 2, v2, 40),
                 (t, 3, v2, 48),
-                (t, 4, v4, 56),
-                (s!("FLAGS"), 0, DXGI_FORMAT_R32_UINT, 72),
-                (t, 5, DXGI_FORMAT_R32_FLOAT, 76),
-                (t, 6, DXGI_FORMAT_R32_FLOAT, 80),
+                (t, 4, v2, 56),
+                (t, 5, v4, 64),
+                (s!("FLAGS"), 0, DXGI_FORMAT_R32_UINT, 80),
+                (t, 6, DXGI_FORMAT_R32_FLOAT, 84),
+                (t, 7, DXGI_FORMAT_R32_FLOAT, 88),
+                (t, 8, DXGI_FORMAT_R32_FLOAT, 92),
             ];
             let fields = fields.map(|(name, index, format, offset)| D3D11_INPUT_ELEMENT_DESC {
                 SemanticName: name,
@@ -173,50 +196,70 @@ impl D3D11UiRenderer {
                 )
             })?;
             let addr = D3D11_TEXTURE_ADDRESS_CLAMP;
-            let sampler = created(|o| {
-                device.CreateSamplerState(
-                    &D3D11_SAMPLER_DESC {
-                        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                        AddressU: addr,
-                        AddressV: addr,
-                        AddressW: addr,
-                        ComparisonFunc: D3D11_COMPARISON_NEVER,
-                        MaxAnisotropy: 1,
-                        MaxLOD: f32::MAX,
-                        ..Default::default()
-                    },
-                    Some(o),
-                )
-            })?;
+            let make_sampler = |filter| {
+                created(|o| {
+                    device.CreateSamplerState(
+                        &D3D11_SAMPLER_DESC {
+                            Filter: filter,
+                            AddressU: addr,
+                            AddressV: addr,
+                            AddressW: addr,
+                            ComparisonFunc: D3D11_COMPARISON_NEVER,
+                            MaxAnisotropy: 1,
+                            MaxLOD: f32::MAX,
+                            ..Default::default()
+                        },
+                        Some(o),
+                    )
+                })
+            };
+            let samplers = [
+                make_sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR)?,
+                make_sampler(D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT)?,
+                make_sampler(D3D11_FILTER_MIN_MAG_MIP_POINT)?,
+            ];
             use UiBlendMode::*;
             let blends = [Disable, Blend, AlphaKey, Add, Mod, Mod2x]
                 .into_iter()
                 .map(|m| created(|o| device.CreateBlendState(&blend_desc(m), Some(o))))
                 .collect::<Result<_>>()?;
-            let constants = created(|o| {
-                device.CreateBuffer(
-                    &D3D11_BUFFER_DESC {
-                        ByteWidth: 32,
-                        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                        ..Default::default()
-                    },
-                    None,
-                    Some(o),
-                )
-            })?;
+            let make_cb = || {
+                created(|o| {
+                    device.CreateBuffer(
+                        &D3D11_BUFFER_DESC {
+                            ByteWidth: 32,
+                            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                            ..Default::default()
+                        },
+                        None,
+                        Some(o),
+                    )
+                })
+            };
+            let constants = make_cb()?;
+            let post_constants = make_cb()?;
             Ok(Self {
                 device,
                 context,
                 target,
                 rtv,
+                post_target: None,
+                staging: None,
                 vs,
                 ps,
+                post_vs,
+                post_ps,
                 layout,
                 raster,
-                sampler,
+                samplers,
                 blends,
                 constants,
+                post_constants,
+                vb: None,
+                ib: None,
                 textures: HashMap::new(),
+                opaque_textures: HashSet::new(),
+                text_atlases: text_runs::TextAtlasCache::default(),
                 size,
                 text: None,
             })
@@ -226,6 +269,8 @@ impl D3D11UiRenderer {
     pub fn resize(&mut self, size: [u32; 2]) -> Result<()> {
         if self.size != size {
             (self.target, self.rtv) = target(&self.device, size)?;
+            self.post_target = None;
+            self.staging = None;
             self.size = size;
         }
         Ok(())
@@ -237,9 +282,11 @@ impl D3D11UiRenderer {
         self.text.as_mut().ok_or_else(|| E_POINTER.into())
     }
     pub fn set_fallback_font(&mut self, bytes: &[u8]) -> Result<()> {
+        self.text_atlases.clear();
         self.text_engine()?.set_fallback_font(bytes)
     }
     pub fn load_font(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.text_atlases.clear();
         self.text_engine()?.load_font(key, bytes)
     }
     pub fn measure_text(&self, run: &TextDrawRun) -> Result<crate::text::TextMetrics> {
@@ -250,14 +297,30 @@ impl D3D11UiRenderer {
     }
     pub fn upload(&mut self, id: u32, upload: &GpuTextureUpload) -> Result<()> {
         use GpuTextureUpload::*;
+        if self.text_atlases.contains_id(id) {
+            self.text_atlases.clear();
+        }
+        let is_opaque = match upload {
+            Rgba8(m) => m
+                .levels
+                .first()
+                .is_some_and(|lvl| lvl.as_chunks::<4>().0.iter().all(|px| px[3] == 255)),
+            Bc1Srgb(_) => false,
+            Bc2Srgb(_) | Bc3Srgb(_) => false,
+        };
         let (mips, format, block, bytes) = match upload {
-            Rgba8(m) => (m, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 1, 4),
-            Bc1Srgb(m) => (m, DXGI_FORMAT_BC1_UNORM_SRGB, 4, 8),
-            Bc2Srgb(m) => (m, DXGI_FORMAT_BC2_UNORM_SRGB, 4, 16),
-            Bc3Srgb(m) => (m, DXGI_FORMAT_BC3_UNORM_SRGB, 4, 16),
+            Rgba8(m) => (m, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 4),
+            Bc1Srgb(m) => (m, DXGI_FORMAT_BC1_UNORM, 4, 8),
+            Bc2Srgb(m) => (m, DXGI_FORMAT_BC2_UNORM, 4, 16),
+            Bc3Srgb(m) => (m, DXGI_FORMAT_BC3_UNORM, 4, 16),
         };
         let view = self.upload_mips(mips, format, block, bytes)?;
         self.textures.insert(id, view);
+        if is_opaque {
+            self.opaque_textures.insert(id);
+        } else {
+            self.opaque_textures.remove(&id);
+        }
         Ok(())
     }
     fn upload_mips(
@@ -311,9 +374,14 @@ impl D3D11UiRenderer {
             {
                 return Err(invalid("invalid draw indices"));
             }
-            for id in [run.texture_srv_id, run.mask0_srv_id, run.mask1_srv_id]
-                .into_iter()
-                .flatten()
+            for id in [
+                run.texture_srv_id,
+                run.mask0_srv_id,
+                run.mask1_srv_id,
+                run.mask2_srv_id,
+            ]
+            .into_iter()
+            .flatten()
             {
                 if !self.textures.contains_key(&id) {
                     return Err(invalid("draw references unknown texture"));
@@ -321,16 +389,50 @@ impl D3D11UiRenderer {
             }
         }
         let expanded = self.prepare_text(scene)?;
-        let scene = expanded.as_ref().map_or(scene, |e| &e.scene);
-        let ctx = &self.context;
-        unsafe {
-            if scene.runs.iter().all(|r| r.index_count == 0) {
-                ctx.ClearRenderTargetView(&self.rtv, &scene.clear);
-                return Ok(());
+        let scene = expanded.as_ref().unwrap_or(scene);
+        let needs_post = !scene.post_process.is_identity();
+        let draw_rtv = if needs_post {
+            if self.post_target.is_none() {
+                let (tex, rtv) = target(&self.device, self.size)?;
+                let srv =
+                    unsafe { created(|o| self.device.CreateShaderResourceView(&tex, None, Some(o))) }?;
+                self.post_target = Some((tex, rtv, srv));
             }
-            let vb = self.buffer(&scene.vertices, D3D11_BIND_VERTEX_BUFFER)?;
-            let ib = self.buffer(&scene.indices, D3D11_BIND_INDEX_BUFFER)?;
-            ctx.ClearRenderTargetView(&self.rtv, &scene.clear);
+            self.post_target.as_ref().expect("post target").1.clone()
+        } else {
+            self.rtv.clone()
+        };
+        if scene.runs.iter().all(|r| r.index_count == 0) {
+            unsafe {
+                self.context.ClearRenderTargetView(&draw_rtv, &scene.clear);
+            }
+            if needs_post {
+                self.run_post_process(scene.post_process);
+            }
+            return Ok(());
+        }
+        let vb = Self::update_dynamic_buffer(
+            &self.device,
+            &self.context,
+            &mut self.vb,
+            &scene.vertices,
+            D3D11_BIND_VERTEX_BUFFER,
+        )?;
+        let ib = Self::update_dynamic_buffer(
+            &self.device,
+            &self.context,
+            &mut self.ib,
+            &scene.indices,
+            D3D11_BIND_INDEX_BUFFER,
+        )?;
+        let ctx = &self.context;
+        let samplers = [
+            Some(self.samplers[0].clone()),
+            Some(self.samplers[1].clone()),
+            Some(self.samplers[2].clone()),
+        ];
+        unsafe {
+            ctx.ClearRenderTargetView(&draw_rtv, &scene.clear);
             ctx.IASetVertexBuffers(
                 0,
                 1,
@@ -345,7 +447,7 @@ impl D3D11UiRenderer {
             ctx.PSSetShader(&self.ps, None);
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
-            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.PSSetSamplers(0, Some(&samplers));
             ctx.RSSetState(&self.raster);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: self.size[0] as f32,
@@ -353,7 +455,7 @@ impl D3D11UiRenderer {
                 MaxDepth: 1.,
                 ..Default::default()
             }]));
-            ctx.OMSetRenderTargets(Some(&[Some(self.rtv.clone())]), None);
+            ctx.OMSetRenderTargets(Some(&[Some(draw_rtv)]), None);
             for run in scene.runs.iter().filter(|r| r.index_count != 0) {
                 let [left, top, right, bottom] = intersect_clip(
                     run.scissor_rect,
@@ -368,20 +470,34 @@ impl D3D11UiRenderer {
                     right,
                     bottom,
                 }]));
-                let mut views = [None, None, None];
-                let mut bits = 0;
-                for (n, id) in [run.texture_srv_id, run.mask0_srv_id, run.mask1_srv_id]
-                    .into_iter()
-                    .enumerate()
+                let mut views = [None, None, None, None];
+                let mut bits = 0u32;
+                for (n, id) in [
+                    run.texture_srv_id,
+                    run.mask0_srv_id,
+                    run.mask1_srv_id,
+                    run.mask2_srv_id,
+                ]
+                .into_iter()
+                .enumerate()
                 {
                     if let Some(id) = id {
-                        let atlas = expanded.as_ref().and_then(|e| e.atlases.get(&id));
-                        if atlas.is_some() && n == 0 {
-                            bits |= 8;
+                        let glyph = self.text_atlases.glyph_srv(id);
+                        if glyph.is_some() && n == 0 {
+                            bits |= 16;
+                        }
+                        if n == 1 && self.opaque_textures.contains(&id) {
+                            bits |= 32;
+                        }
+                        if n == 2 && self.opaque_textures.contains(&id) {
+                            bits |= 64;
+                        }
+                        if n == 3 && self.opaque_textures.contains(&id) {
+                            bits |= 128;
                         }
                         views[n] = Some(
-                            atlas
-                                .or_else(|| expanded.as_ref().and_then(|e| e.colored.get(&id)))
+                            glyph
+                                .or_else(|| self.text_atlases.color_srv(id))
                                 .or_else(|| self.textures.get(&id))
                                 .ok_or_else(|| invalid("draw references unknown texture"))?
                                 .clone(),
@@ -389,51 +505,152 @@ impl D3D11UiRenderer {
                         bits |= 1 << n;
                     }
                 }
+                let wu = if run.wrap_u == TexWrapMode::Clamp
+                    && matches!(run.address_mode, TexAddressMode::TileU | TexAddressMode::TileUV)
+                {
+                    TexWrapMode::Repeat
+                } else {
+                    run.wrap_u
+                };
+                let wv = if run.wrap_v == TexWrapMode::Clamp
+                    && matches!(run.address_mode, TexAddressMode::TileV | TexAddressMode::TileUV)
+                {
+                    TexWrapMode::Repeat
+                } else {
+                    run.wrap_v
+                };
+                let base_wrap = (wu as u32) | ((wv as u32) << 4);
+                let mask_wrap = (run.mask_wrap[0][0] as u32)
+                    | ((run.mask_wrap[0][1] as u32) << 4)
+                    | ((run.mask_wrap[1][0] as u32) << 8)
+                    | ((run.mask_wrap[1][1] as u32) << 12)
+                    | ((run.mask_wrap[2][0] as u32) << 16)
+                    | ((run.mask_wrap[2][1] as u32) << 20);
                 let data = [
                     (self.size[0] as f32).to_bits(),
                     (self.size[1] as f32).to_bits(),
                     run.blend_mode as u32,
                     run.address_mode as u32,
                     bits,
-                    0,
-                    0,
-                    0,
+                    run.filter_mode as u32,
+                    base_wrap,
+                    mask_wrap,
                 ];
                 ctx.UpdateSubresource(&self.constants, 0, None, data.as_ptr().cast(), 0, 0);
                 ctx.PSSetShaderResources(0, Some(&views));
                 ctx.OMSetBlendState(&self.blends[run.blend_mode as usize], None, u32::MAX);
                 ctx.DrawIndexed(run.index_count, run.index_start, 0);
             }
-            Ok(())
+            ctx.PSSetShaderResources(0, Some(&[None, None, None, None]));
+        }
+        if needs_post {
+            self.run_post_process(scene.post_process);
+        }
+        Ok(())
+    }
+
+    fn run_post_process(&self, post: PostProcessConfig) {
+        let Some((_, _, src_srv)) = &self.post_target else {
+            return;
+        };
+        let ctx = &self.context;
+        let data = [
+            post.contrast.to_bits(),
+            post.brightness.to_bits(),
+            post.gamma.to_bits(),
+            u32::from(post.colorblind_mode),
+            post.colorblind_strength.to_bits(),
+            0,
+            0,
+            0,
+        ];
+        unsafe {
+            ctx.OMSetRenderTargets(Some(&[Some(self.rtv.clone())]), None);
+            ctx.RSSetState(&self.raster);
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: self.size[0] as f32,
+                Height: self.size[1] as f32,
+                MaxDepth: 1.,
+                ..Default::default()
+            }]));
+            ctx.RSSetScissorRects(Some(&[RECT {
+                left: 0,
+                top: 0,
+                right: self.size[0] as i32,
+                bottom: self.size[1] as i32,
+            }]));
+            ctx.IASetInputLayout(None);
+            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.post_vs, None);
+            ctx.PSSetShader(&self.post_ps, None);
+            ctx.UpdateSubresource(&self.post_constants, 0, None, data.as_ptr().cast(), 0, 0);
+            ctx.PSSetConstantBuffers(1, Some(&[Some(self.post_constants.clone())]));
+            ctx.PSSetSamplers(
+                0,
+                Some(&[
+                    Some(self.samplers[0].clone()),
+                    Some(self.samplers[1].clone()),
+                    Some(self.samplers[2].clone()),
+                ]),
+            );
+            ctx.PSSetShaderResources(0, Some(&[Some(src_srv.clone())]));
+            ctx.OMSetBlendState(&self.blends[UiBlendMode::Disable as usize], None, u32::MAX);
+            ctx.Draw(3, 0);
+            ctx.PSSetShaderResources(0, Some(&[None]));
         }
     }
-    fn buffer<T>(&self, items: &[T], bind: D3D11_BIND_FLAG) -> Result<ID3D11Buffer> {
-        let len = u32::try_from(std::mem::size_of_val(items))
-            .map_err(|_| invalid("geometry buffer too large"))?;
-        let desc = D3D11_BUFFER_DESC {
-            ByteWidth: len,
-            BindFlags: bind.0 as u32,
-            Usage: D3D11_USAGE_IMMUTABLE,
-            ..Default::default()
-        };
-        let data = D3D11_SUBRESOURCE_DATA {
-            pSysMem: items.as_ptr().cast(),
-            ..Default::default()
-        };
-        unsafe { created(|o| self.device.CreateBuffer(&desc, Some(&data), Some(o))) }
+    fn update_dynamic_buffer<T>(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        slot: &mut Option<(ID3D11Buffer, usize)>,
+        items: &[T],
+        bind: D3D11_BIND_FLAG,
+    ) -> Result<ID3D11Buffer> {
+        let len = std::mem::size_of_val(items);
+        if len == 0 {
+            return Err(invalid("empty geometry buffer"));
+        }
+        let needs_alloc = slot.as_ref().is_none_or(|(_, cap)| *cap < len);
+        if needs_alloc {
+            let cap = len.next_power_of_two().max(4096);
+            let byte_width =
+                u32::try_from(cap).map_err(|_| invalid("geometry buffer too large"))?;
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: byte_width,
+                BindFlags: bind.0 as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
+            let buf = unsafe { created(|o| device.CreateBuffer(&desc, None, Some(o))) }?;
+            *slot = Some((buf, cap));
+        }
+        let buf = slot.as_ref().expect("dynamic buffer initialized").0.clone();
+        unsafe {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+            std::ptr::copy_nonoverlapping(items.as_ptr().cast::<u8>(), mapped.pData.cast::<u8>(), len);
+            context.Unmap(&buf, 0);
+        }
+        Ok(buf)
     }
-    pub fn readback_rgba8(&self) -> Result<Vec<u8>> {
-        let mut desc = texture_desc(self.size, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)?;
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+    pub fn readback_rgba8(&mut self) -> Result<Vec<u8>> {
+        let needs_alloc = self.staging.as_ref().is_none_or(|(_, sz)| *sz != self.size);
+        if needs_alloc {
+            let mut desc = texture_desc(self.size, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let tex = unsafe { created(|o| self.device.CreateTexture2D(&desc, None, Some(o))) }?;
+            self.staging = Some((tex, self.size));
+        }
+        let staging = &self.staging.as_ref().expect("staging initialized").0;
         let pitch = self.size[0] as usize * 4;
         let mut bytes = vec![0; pitch * self.size[1] as usize];
         unsafe {
-            let staging = created(|o| self.device.CreateTexture2D(&desc, None, Some(o)))?;
-            self.context.CopyResource(&staging, &self.target);
+            self.context.CopyResource(staging, &self.target);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             for (row, out) in bytes.chunks_exact_mut(pitch).enumerate() {
                 let addr = mapped
                     .pData
@@ -441,11 +658,11 @@ impl D3D11UiRenderer {
                     .add(row * mapped.RowPitch as usize);
                 out.copy_from_slice(std::slice::from_raw_parts(addr, pitch));
             }
-            self.context.Unmap(&staging, 0);
+            self.context.Unmap(staging, 0);
         }
         Ok(bytes)
     }
-    pub fn save_png(&self, path: &Path) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    pub fn save_png(&mut self, path: &Path) -> std::result::Result<(), Box<dyn std::error::Error>> {
         image::save_buffer_with_format(
             path,
             &self.readback_rgba8()?,
@@ -496,7 +713,9 @@ impl D3D11UiRenderer {
                 return Err(invalid("incompatible swap chain"));
             }
             self.context.CopyResource(&tex, &self.target);
-            chain.Present(1, DXGI_PRESENT(0)).ok()
+            // Non-blocking flip: the headed host loop paces frames at 60 FPS so the Win32
+            // message pump never stalls on DWM VSync during drag/resize or occlusion.
+            chain.Present(0, DXGI_PRESENT(0)).ok()
         }
     }
 }

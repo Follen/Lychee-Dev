@@ -1029,6 +1029,133 @@ fn expanded_c_apis_data_provider_and_catalog_tracking() {
 }
 
 #[test]
+fn reload_ui_persists_saved_variables_and_addon_enable_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_dir = dir.path().join("MainReloadAddon");
+    let opt_dir = dir.path().join("OptionalModule");
+    std::fs::create_dir_all(&main_dir).unwrap();
+    std::fs::create_dir_all(&opt_dir).unwrap();
+
+    std::fs::write(
+        main_dir.join("MainReloadAddon.toc"),
+        "## Interface: 120107\n## Title: MainReloadAddon\n## SavedVariables: MainReloadDB\n## SavedVariablesPerCharacter: MainReloadCharDB\nMain.lua\n",
+    )
+    .unwrap();
+    std::fs::write(
+        main_dir.join("Main.lua"),
+        r#"
+local f = CreateFrame("Frame", "MainReloadDriver", UIParent)
+f:RegisterEvent("ADDON_LOADED")
+f:RegisterEvent("PLAYER_LOGOUT")
+f:SetScript("OnEvent", function(_, event, arg1)
+    if event == "ADDON_LOADED" and arg1 == "MainReloadAddon" then
+        MainReloadDB = MainReloadDB or { bootCount = 0 }
+        MainReloadDB.bootCount = (MainReloadDB.bootCount or 0) + 1
+        MainReloadCharDB = MainReloadCharDB or {}
+        MainReloadCharDB.lastBoot = MainReloadDB.bootCount
+    elseif event == "PLAYER_LOGOUT" then
+        MainReloadDB.loggedOut = true
+        MainReloadDB.transientFn = function() end
+    end
+end)
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        opt_dir.join("OptionalModule.toc"),
+        "## Interface: 120107\n## Title: OptionalModule\nOptional.lua\n",
+    )
+    .unwrap();
+    std::fs::write(opt_dir.join("Optional.lua"), "OPTIONAL_MODULE_LOADED = true\n").unwrap();
+
+    let mut session = EmulateSession::new(SessionConfig::default(), None, None).unwrap();
+    session.load_addon_dir(&main_dir, None).unwrap();
+    session.load_addon_dir(&opt_dir, None).unwrap();
+    session.fire_startup_events().unwrap();
+    assert_eq!(session.generation(), 1);
+    assert_eq!(
+        session
+            .eval_addon_lua("return tostring(MainReloadDB.bootCount), tostring(OPTIONAL_MODULE_LOADED)")
+            .unwrap(),
+        "1\ttrue"
+    );
+
+    let receipt = session
+        .apply_actions(&[AdminAction::EvalAddonLua {
+            code: r#"
+                MainReloadDB.firstInstallPopupShown = true
+                C_UI.Reload()
+                C_AddOns.DisableAddOn("OptionalModule")
+            "#
+            .to_owned(),
+        }])
+        .unwrap();
+    assert_eq!(receipt.generation, 2);
+    assert_eq!(session.generation(), 2);
+    assert!(session.lua_errors().is_empty(), "{:?}", session.lua_errors());
+    assert_eq!(
+        session
+            .eval_addon_lua(
+                r#"
+                return tostring(MainReloadDB.bootCount),
+                    tostring(MainReloadDB.firstInstallPopupShown),
+                    tostring(MainReloadDB.loggedOut),
+                    tostring(MainReloadDB.transientFn),
+                    tostring(MainReloadCharDB.lastBoot),
+                    tostring(OPTIONAL_MODULE_LOADED),
+                    tostring(C_AddOns.GetAddOnEnableState("OptionalModule"))
+                "#,
+            )
+            .unwrap(),
+        "2\ttrue\ttrue\tnil\t2\tnil\t0"
+    );
+}
+
+#[test]
+fn hookscript_taint_does_not_taint_secure_main_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    let addon_dir = dir.path().join("TaintHookCheck");
+    std::fs::create_dir_all(&addon_dir).unwrap();
+    std::fs::write(
+        addon_dir.join("TaintHookCheck.toc"),
+        "## Interface: 120107\n## Title: TaintHookCheck\nMain.lua\n",
+    )
+    .unwrap();
+    std::fs::write(
+        addon_dir.join("Main.lua"),
+        r#"
+HookCheckTarget:HookScript("OnEvent", function()
+    HOOK_WAS_SECURE = issecure()
+end)
+"#,
+    )
+    .unwrap();
+
+    let mut session = EmulateSession::new(SessionConfig::default(), None, None).unwrap();
+    session
+        .eval_addon_lua(
+            r#"
+local f = CreateFrame("Frame", "HookCheckTarget", UIParent)
+f:RegisterEvent("PLAYER_ENTERING_WORLD")
+f:SetScript("OnEvent", function()
+    MAIN_WAS_SECURE = issecure()
+end)
+"#,
+        )
+        .unwrap();
+    session.load_addon_dir(&addon_dir, None).unwrap();
+    session.fire_startup_events().unwrap();
+    assert!(session.lua_errors().is_empty(), "{:?}", session.lua_errors());
+    assert_eq!(
+        session
+            .eval_addon_lua("return tostring(MAIN_WAS_SECURE), tostring(HOOK_WAS_SECURE)")
+            .unwrap(),
+        "true\tfalse"
+    );
+}
+
+#[test]
 fn emulate_sources_contain_zero_catch_unwind() {
     let mut dirs = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
     while let Some(dir) = dirs.pop() {

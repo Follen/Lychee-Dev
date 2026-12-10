@@ -15,8 +15,9 @@ impl SimState {
         if visible && self.widgets.get(id).is_some_and(|f| f.toplevel) {
             self.show_sequence = self.show_sequence.saturating_add(1);
             self.top_levels.insert(id, self.show_sequence);
-        } else {
-            self.top_levels.remove(&id);
+            self.widgets.bump_hit_epoch();
+        } else if self.top_levels.remove(&id).is_some() {
+            self.widgets.bump_hit_epoch();
         }
     }
     pub(crate) fn raise_frame(&mut self, id: u64) {
@@ -29,15 +30,22 @@ impl SimState {
         let Some(f) = self.widgets.get(id) else {
             return;
         };
-        let siblings = self
-            .widgets
-            .iter_ids()
+        let parent_id = f.parent_id;
+        let strata = f.frame_strata;
+        let level = f.frame_level;
+        let toplevel = f.toplevel && f.visible;
+        let candidate_ids: Vec<u64> = match parent_id.and_then(|pid| self.widgets.get(pid)) {
+            Some(parent) => parent.children.clone(),
+            None => self.widgets.root_ids().collect(),
+        };
+        let siblings = candidate_ids
+            .into_iter()
             .filter(|&other| other != id)
             .filter_map(|i| self.widgets.get(i))
             .filter(|other| {
-                other.parent_id == f.parent_id
-                    && other.frame_strata == f.frame_strata
-                    && other.frame_level == f.frame_level
+                other.parent_id == parent_id
+                    && other.frame_strata == strata
+                    && other.frame_level == level
             })
             .map(|f| f.raise_order);
         let order = if raise {
@@ -45,10 +53,10 @@ impl SimState {
         } else {
             siblings.min().unwrap_or(0).saturating_sub(1)
         };
-        let toplevel = f.toplevel && f.visible;
         if let Some(f) = self.widgets.get_mut_visual(id) {
             f.raise_order = order;
         }
+        self.widgets.bump_hit_epoch();
         if raise && toplevel {
             self.top_level_visibility(id, true);
         }

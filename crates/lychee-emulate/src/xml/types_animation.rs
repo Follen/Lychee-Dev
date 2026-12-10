@@ -43,6 +43,7 @@ pub enum AnimationElement {
     FlipBook(AnimationXml),
     VertexColor(AnimationXml),
     TextureCoordTranslation(AnimationXml),
+    RadialProgress(AnimationXml),
     Scripts(Box<ScriptsXml>),
     KeyValues(KeyValuesXml),
     #[serde(other)]
@@ -125,6 +126,11 @@ pub struct AnimationXml {
     pub offset_u: Option<f32>,
     #[serde(rename = "@offsetV")]
     pub offset_v: Option<f32>,
+    // RadialProgress
+    #[serde(rename = "@fromPercent")]
+    pub from_percent: Option<f32>,
+    #[serde(rename = "@toPercent")]
+    pub to_percent: Option<f32>,
     // Path
     #[serde(rename = "@curve")]
     pub curve: Option<String>,

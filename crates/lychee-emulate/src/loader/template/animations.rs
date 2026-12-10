@@ -81,6 +81,7 @@ fn apply_group(
             LineScale(a) => ("LineScale", a),
             FlipBook(a) => ("FlipBook", a),
             TextureCoordTranslation(a) => ("TextureCoordTranslation", a),
+            RadialProgress(a) => ("RadialProgress", a),
             VertexColor(a) => ("VertexColor", a),
             Path(a) => ("Path", a),
             Scripts(s) => {
@@ -126,7 +127,8 @@ fn apply_group(
                 (&mut anim.end_delay, xml.end_delay),
                 (&mut anim.from_alpha, xml.from_alpha),
                 (&mut anim.to_alpha, xml.to_alpha),
-                (&mut anim.rotation_degrees, xml.degrees),
+                (&mut anim.from_percent, xml.from_percent),
+                (&mut anim.to_percent, xml.to_percent),
             ] {
                 if let Some(v) = val {
                     if !v.is_finite() {
@@ -142,7 +144,15 @@ fn apply_group(
                 anim.end_color = end;
             }
             if let Some(degrees) = xml.degrees {
+                if !degrees.is_finite() {
+                    return Err(runtime_error("invalid animation value"));
+                }
                 anim.rotation_degrees = f64::from(degrees);
+            } else if let Some(radians) = xml.radians {
+                if !radians.is_finite() {
+                    return Err(runtime_error("invalid animation value"));
+                }
+                anim.rotation_degrees = f64::from(radians).to_degrees();
             }
             for (pair, x, y) in [
                 (

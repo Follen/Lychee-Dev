@@ -192,6 +192,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 let enabled = !sim(s)?.gameplay.skip_addon_version_check;
                 enabled.into_stack(s)
             }),
+            ("GetScriptsDisallowedForBeta", |s| false.into_stack(s)),
             ("DoesAddOnExist", |s| dispatch(s, Operation::DoesAddOnExist)),
             ("GetNumAddOns", |s| dispatch(s, Operation::GetNumAddOns)),
             ("IsAddOnLoaded", |s| dispatch(s, Operation::IsAddOnLoaded)),

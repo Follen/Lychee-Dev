@@ -8,7 +8,7 @@ use crate::{
 use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, RustFn, Val, runtime_error, vm::state::LuaState};
 mod attributes;
 mod native;
-pub(crate) use native::finish_movement;
+pub(crate) use native::{finish_movement, set_color_select_hsv};
 pub(crate) use native::{can_change_protected_state_for, emit_addon_action_blocked};
 mod ordering;
 pub(crate) mod properties;
@@ -99,6 +99,11 @@ pub(crate) fn allocate(
         frame.frame_level = p.1.saturating_add(1);
     }
     frame.is_mask = kind == "MaskTexture";
+    if frame.is_mask {
+        // Verified from Wow.exe ps_ui.bls: MaskTextures default to CLAMPTOBLACKADDITIVE (3).
+        frame.wrap_h = crate::scene::TexWrapMode::ClampToBlackAdditive;
+        frame.wrap_v = crate::scene::TexWrapMode::ClampToBlackAdditive;
+    }
     frame.object_type_name = Some(kind.into());
     let index = sim_mut(state)?.widgets.register(frame);
     if let Some(p) = parent {
@@ -625,6 +630,98 @@ fn set_focus(state: &mut LuaState) -> LuaResult<u32> {
     crate::input_dispatch::set_focus(state, index, focus)?;
     Ok(0)
 }
+fn backdrop_method(state: &mut LuaState) -> LuaResult<u32> {
+    let index = super::methods::frame_id_from_stack(state, 1)?;
+    let op = String::from_stack(state, 2)?;
+    match op.as_str() {
+        "set" => {
+            let val = stack_val(state, 3);
+            if val.is_nil() {
+                let mut s = sim_mut(state)?;
+                if let Some(f) = s.widgets.get_mut_visual(index) {
+                    f.backdrop.enabled = false;
+                    f.backdrop.bg_file = None;
+                    f.backdrop.edge_file = None;
+                }
+                return Ok(0);
+            }
+            let str_field = |state: &mut LuaState, tbl: Val, key: &str| -> Option<String> {
+                let v = table_get(state, tbl, key);
+                match v {
+                    Val::Str(_) => val_to_string(state, v).filter(|s| !s.is_empty()),
+                    Val::Num(n) => Some(format!("filedataid:{}", n as i64)),
+                    _ => None,
+                }
+            };
+            let num_field = |state: &mut LuaState, tbl: Val, key: &str| -> Option<f32> {
+                match table_get(state, tbl, key) {
+                    Val::Num(n) if n.is_finite() => Some(n as f32),
+                    _ => None,
+                }
+            };
+            let bool_field = |state: &mut LuaState, tbl: Val, key: &str, default: bool| -> bool {
+                match table_get(state, tbl, key) {
+                    Val::Bool(b) => b,
+                    Val::Nil => default,
+                    _ => true,
+                }
+            };
+            let bg_file = str_field(state, val, "bgFile");
+            let edge_file = str_field(state, val, "edgeFile");
+            let edge_size = num_field(state, val, "edgeSize")
+                .unwrap_or(if edge_file.is_some() { 16.0 } else { 0.0 });
+            let tile = bool_field(state, val, "tile", false);
+            let tile_size = num_field(state, val, "tileSize").unwrap_or(0.0);
+            let tile_edge = bool_field(state, val, "tileEdge", true);
+            let insets_tbl = table_get(state, val, "insets");
+            let inset_sides = if matches!(insets_tbl, Val::Table(_)) {
+                (
+                    num_field(state, insets_tbl, "left").unwrap_or(0.0),
+                    num_field(state, insets_tbl, "right").unwrap_or(0.0),
+                    num_field(state, insets_tbl, "top").unwrap_or(0.0),
+                    num_field(state, insets_tbl, "bottom").unwrap_or(0.0),
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            let mut s = sim_mut(state)?;
+            if let Some(f) = s.widgets.get_mut_visual(index) {
+                f.backdrop.enabled = bg_file.is_some() || edge_file.is_some();
+                f.backdrop.bg_file = bg_file;
+                f.backdrop.edge_file = edge_file;
+                f.backdrop.edge_size = edge_size;
+                f.backdrop.tile = tile;
+                f.backdrop.tile_size = tile_size;
+                f.backdrop.tile_edge = tile_edge;
+                f.backdrop.inset_sides = inset_sides;
+                f.backdrop.insets = inset_sides.0;
+                if f.backdrop.bg_color == crate::widget::Color::default() {
+                    f.backdrop.bg_color = crate::widget::Color::new(1.0, 1.0, 1.0, 1.0);
+                }
+                if f.backdrop.border_color == crate::widget::Color::default() {
+                    f.backdrop.border_color = crate::widget::Color::new(1.0, 1.0, 1.0, 1.0);
+                }
+            }
+        }
+        "color" | "border" => {
+            let r = Option::<f64>::from_stack(state, 3)?.unwrap_or(1.0) as f32;
+            let g = Option::<f64>::from_stack(state, 4)?.unwrap_or(1.0) as f32;
+            let b = Option::<f64>::from_stack(state, 5)?.unwrap_or(1.0) as f32;
+            let a = Option::<f64>::from_stack(state, 6)?.unwrap_or(1.0) as f32;
+            let color = crate::widget::Color::new(r, g, b, a);
+            let mut s = sim_mut(state)?;
+            if let Some(f) = s.widgets.get_mut_visual(index) {
+                if op == "color" {
+                    f.backdrop.bg_color = color;
+                } else {
+                    f.backdrop.border_color = color;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(0)
+}
 pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
     let host = lua.create_table();
     registry_set(
@@ -668,6 +765,7 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
         ("property", properties::property),
         ("point", properties::get_point),
         ("visible", properties::visibility),
+        ("backdrop", backdrop_method),
         ("guard", properties::guard),
     ] {
         bridge::table_set_rust_fn(lua.state_mut(), host.gc_ref(), name, fun)?;

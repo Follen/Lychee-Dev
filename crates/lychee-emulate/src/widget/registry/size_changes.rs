@@ -62,6 +62,14 @@ impl WidgetRegistry {
         self.size_changed_ids.insert(id);
     }
 
+    /// Take a single queued size change for `id`, removing it from the set.
+    pub(crate) fn take_size_change(&mut self, id: u64) -> Option<(f32, f32)> {
+        self.size_changed_ids
+            .remove(&id)
+            .then(|| self.get(id).map(|frame| frame.reported_size))
+            .flatten()
+    }
+
     /// Take queued size changes in id order, with the size each reports.
     pub(crate) fn drain_size_changes(&mut self) -> Vec<(u64, (f32, f32))> {
         if self.size_changed_ids.is_empty() {

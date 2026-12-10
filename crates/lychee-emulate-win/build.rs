@@ -46,6 +46,8 @@ mod compiler {
             for (entry, target, name) in [
                 (s!("vs_main"), s!("vs_5_0"), "quad.vs"),
                 (s!("ps_main"), s!("ps_5_0"), "quad.ps"),
+                (s!("vs_post"), s!("vs_5_0"), "post.vs"),
+                (s!("ps_post"), s!("ps_5_0"), "post.ps"),
             ] {
                 let mut code = std::ptr::null_mut();
                 let mut errors = std::ptr::null_mut();

@@ -65,6 +65,22 @@ pub struct UnitRecord {
     pub power_type: u8,
 }
 
+impl UnitRecord {
+    fn player() -> Self {
+        Self {
+            guid: "Player-0000-00000001".into(),
+            name: "LycheeTester".into(),
+            class_file: "MAGE".into(),
+            level: 80,
+            health: 100,
+            max_health: 100,
+            power: 100,
+            max_power: 100,
+            power_type: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AuraRecord {
     pub aura_instance_id: u64,
@@ -94,21 +110,7 @@ pub struct WorldState {
 
 impl Default for WorldState {
     fn default() -> Self {
-        let mut units = BTreeMap::new();
-        units.insert(
-            "player".to_owned(),
-            UnitRecord {
-                guid: "Player-0000-00000001".to_owned(),
-                name: "LycheeTester".to_owned(),
-                class_file: "MAGE".to_owned(),
-                level: 80,
-                health: 100,
-                max_health: 100,
-                power: 100,
-                max_power: 100,
-                power_type: 0,
-            },
-        );
+        let units = BTreeMap::from([("player".to_owned(), UnitRecord::player())]);
         let mut cvars = BTreeMap::new();
         cvars.insert("uiScale".to_owned(), "1.0".to_owned());
         cvars.insert("useUiScale".to_owned(), "1".to_owned());
@@ -128,16 +130,405 @@ impl Default for WorldState {
 }
 
 impl WorldState {
+    pub(crate) fn tick_demo_unit(&mut self, unit: &str, phase: i64, now: f64) -> (String, String) {
+        let player = unit == "player";
+        let record = self.units.entry(unit.into()).or_insert_with(|| {
+            if player {
+                UnitRecord::player()
+            } else {
+                UnitRecord {
+                    guid: "Creature-0000-00000002".into(),
+                    name: "Training Dummy".into(),
+                    class_file: "WARRIOR".into(),
+                    ..UnitRecord::player()
+                }
+            }
+        });
+        let scaled = |max: i64, percent: i64| (i128::from(max) * i128::from(percent) / 100) as i64;
+        if record.max_health <= 0 {
+            record.max_health = 100;
+        }
+        if record.max_power <= 0 {
+            record.max_power = 100;
+        }
+        record.health = scaled(record.max_health, 20 + phase * 5);
+        record.power_type = 0;
+        record.power = scaled(record.max_power, 100 - phase * 5);
+
+        let (spell_id, name) = if player {
+            (1459, "Arcane Intellect")
+        } else {
+            (12654, "Ignite")
+        };
+        let auras = self.auras.entry(unit.into()).or_default();
+        if let Some(aura) = auras
+            .iter_mut()
+            .find(|a| a.spell_id == spell_id && a.is_helpful == player)
+        {
+            aura.duration_sec = 8.;
+            aura.expiration_time_sec = now + aura.duration_sec;
+        } else {
+            let id = self.next_aura_instance_id;
+            self.next_aura_instance_id += 1;
+            auras.push(AuraRecord {
+                aura_instance_id: id,
+                spell_id,
+                name: name.into(),
+                applications: 1,
+                duration_sec: 8.,
+                expiration_time_sec: now + 8.,
+                is_helpful: player,
+                secret_fields: Vec::new(),
+            });
+        }
+        (record.guid.clone(), record.name.clone())
+    }
+
     pub fn deterministic_hash(&self) -> String {
         let bytes = serde_json::to_vec(self).unwrap_or_default();
         blake3::hash(&bytes).to_hex().to_string()
     }
 }
 
+fn default_player() -> String {
+    "player".into()
+}
+fn default_target() -> String {
+    "target".into()
+}
+fn default_party() -> String {
+    "PARTY".into()
+}
+fn default_level() -> i32 {
+    80
+}
+fn default_hp() -> i64 {
+    100
+}
+fn default_true() -> bool {
+    true
+}
+
+/// One member of the complete party or raid roster supplied by the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GroupMemberSpec {
+    pub unit: String,
+    pub name: String,
+    pub class_file: String,
+    #[serde(default = "default_level")]
+    pub level: i32,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default = "default_true")]
+    pub online: bool,
+    #[serde(default)]
+    pub health: Option<i64>,
+    #[serde(default)]
+    pub max_health: Option<i64>,
+}
+
 /// Typed `A_Admin` / CLI `apply` / Workbench panel transaction action.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AdminAction {
+    SetUnitIdentity {
+        unit: String,
+        name: String,
+        class_file: String,
+        level: i32,
+        #[serde(default)]
+        guid: Option<String>,
+        #[serde(default)]
+        race_index: Option<usize>,
+        #[serde(default)]
+        sex: Option<u8>,
+        #[serde(default)]
+        effective_level: Option<i32>,
+    },
+    RemoveUnit {
+        unit: String,
+    },
+    SetUnitStatus {
+        unit: String,
+        #[serde(default)]
+        dead: Option<bool>,
+        #[serde(default)]
+        ghost: Option<bool>,
+        #[serde(default)]
+        afk: Option<bool>,
+        #[serde(default)]
+        dnd: Option<bool>,
+        #[serde(default)]
+        connected: Option<bool>,
+        #[serde(default)]
+        resting: Option<bool>,
+        #[serde(default)]
+        in_range: Option<bool>,
+    },
+    SetUnitThreat {
+        unit: String,
+        target: String,
+        status: u8,
+        #[serde(default)]
+        scaled_pct: f64,
+        #[serde(default)]
+        raw_pct: f64,
+        #[serde(default)]
+        threat_value: i64,
+    },
+    RemoveAura {
+        unit: String,
+        #[serde(default)]
+        aura_instance_id: Option<u64>,
+        #[serde(default)]
+        spell_id: Option<u32>,
+    },
+    ClearAuras {
+        unit: String,
+    },
+    SetSpecialization {
+        spec_index: u32,
+    },
+    StartCast {
+        #[serde(default = "default_player")]
+        unit: String,
+        spell_id: u32,
+        name: String,
+        duration_sec: f64,
+        #[serde(default)]
+        icon: String,
+        #[serde(default)]
+        is_channel: bool,
+        #[serde(default)]
+        empower_stages: u32,
+    },
+    StopCast {
+        #[serde(default = "default_player")]
+        unit: String,
+        #[serde(default)]
+        interrupted: bool,
+        #[serde(default)]
+        is_channel: bool,
+    },
+    SetSpellOverlay {
+        spell_id: u32,
+        active: bool,
+    },
+    SetComboPoints {
+        #[serde(default = "default_player")]
+        unit: String,
+        #[serde(default = "default_target")]
+        target: String,
+        points: u32,
+    },
+    SetStagger {
+        amount: f64,
+    },
+    SetTotem {
+        slot: usize,
+        name: String,
+        spell_id: u32,
+        duration_sec: f64,
+        #[serde(default)]
+        icon: u32,
+    },
+    SetActionSlot {
+        slot: u32,
+        action_type: String,
+        id: u32,
+        #[serde(default)]
+        sub_type: Option<String>,
+    },
+    SetCooldownViewer {
+        cooldown_id: i32,
+        spell_id: u32,
+        #[serde(default)]
+        category: i32,
+        #[serde(default)]
+        charges: u32,
+    },
+    SetGroup {
+        is_raid: bool,
+        #[serde(default)]
+        leader: Option<String>,
+        members: Vec<GroupMemberSpec>,
+    },
+    SetRaidTarget {
+        unit: String,
+        #[serde(default)]
+        marker: Option<u8>,
+    },
+    SetEncounter {
+        active: bool,
+        #[serde(default)]
+        encounter_id: u32,
+        #[serde(default)]
+        encounter_name: String,
+        #[serde(default)]
+        difficulty_id: u32,
+        #[serde(default)]
+        group_size: u32,
+        #[serde(default)]
+        success: bool,
+    },
+    SetChallengeMode {
+        active: bool,
+        #[serde(default)]
+        map_id: u32,
+        #[serde(default)]
+        level: u32,
+    },
+    SetInstance {
+        name: String,
+        instance_type: String,
+        difficulty_id: u32,
+        map_id: u32,
+        #[serde(default)]
+        max_players: u32,
+    },
+    SetZone {
+        zone_name: String,
+        #[serde(default)]
+        subzone_name: Option<String>,
+        #[serde(default)]
+        map_id: Option<u32>,
+        #[serde(default)]
+        x: Option<f64>,
+        #[serde(default)]
+        y: Option<f64>,
+        #[serde(default)]
+        pvp_territory: Option<String>,
+    },
+    SpawnNameplate {
+        unit: String,
+        name: String,
+        #[serde(default)]
+        guid: Option<String>,
+        #[serde(default)]
+        class_file: Option<String>,
+        #[serde(default = "default_level")]
+        level: i32,
+        #[serde(default = "default_hp")]
+        health: i64,
+        #[serde(default = "default_hp")]
+        max_health: i64,
+    },
+    RemoveNameplate {
+        unit: String,
+    },
+    SetMoney {
+        copper: u64,
+    },
+    SetBagSlot {
+        bag: i32,
+        slot: usize,
+        #[serde(default)]
+        item_id: Option<u32>,
+        #[serde(default)]
+        count: u32,
+        #[serde(default)]
+        item_link: Option<String>,
+        #[serde(default)]
+        quality: Option<u32>,
+    },
+    SetEquipmentSlot {
+        #[serde(default = "default_player")]
+        unit: String,
+        slot: u32,
+        #[serde(default)]
+        item_id: Option<u32>,
+        #[serde(default)]
+        item_link: Option<String>,
+        #[serde(default)]
+        quality: Option<u32>,
+        #[serde(default)]
+        durability: Option<(u32, u32)>,
+    },
+    SetCurrency {
+        currency_id: u32,
+        quantity: i32,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        max_quantity: Option<i32>,
+    },
+    SetMerchant {
+        open: bool,
+        #[serde(default)]
+        items: Vec<serde_json::Value>,
+    },
+    AddOwnedAuction {
+        auction_id: u32,
+        item_id: u32,
+        quantity: u32,
+        buyout_amount: u64,
+        #[serde(default)]
+        status: u32,
+    },
+    AddMailMessage {
+        sender: String,
+        subject: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        money: u64,
+        #[serde(default)]
+        days_left: f64,
+    },
+    ReceiveChatMessage {
+        event: String,
+        message: String,
+        sender: String,
+        #[serde(default)]
+        language: String,
+        #[serde(default)]
+        channel_name: String,
+    },
+    ReceiveAddonMessage {
+        prefix: String,
+        message: String,
+        #[serde(default = "default_party")]
+        distribution: String,
+        #[serde(default)]
+        sender: String,
+    },
+    SetLossOfControl {
+        #[serde(default = "default_player")]
+        unit: String,
+        loc_type: String,
+        spell_id: u32,
+        display_text: String,
+        duration_sec: f64,
+        #[serde(default)]
+        icon_texture: u32,
+        #[serde(default)]
+        priority: u32,
+    },
+    ClearLossOfControl {
+        #[serde(default = "default_player")]
+        unit: String,
+    },
+    SetSecrecy {
+        #[serde(default)]
+        stats: Option<bool>,
+        #[serde(default)]
+        cooldowns: Option<bool>,
+        #[serde(default)]
+        auras: Option<bool>,
+        #[serde(default)]
+        hide_unit_guid: Option<String>,
+        #[serde(default)]
+        own_unit_guid: Option<String>,
+    },
+    SetGameRule {
+        name: String,
+        #[serde(default)]
+        integer: i64,
+        #[serde(default)]
+        number: f64,
+        #[serde(default)]
+        text: String,
+    },
     SetUnitHealth {
         unit: String,
         current: i64,
@@ -151,6 +542,25 @@ pub enum AdminAction {
     },
     SetCombat {
         in_combat: bool,
+    },
+    CombatLogEvent {
+        subevent: String,
+        source_guid: String,
+        source_name: String,
+        dest_guid: String,
+        dest_name: String,
+        #[serde(default)]
+        spell_id: u32,
+        #[serde(default)]
+        spell_name: String,
+        #[serde(default)]
+        amount: i64,
+        #[serde(default)]
+        critical: bool,
+    },
+    SimulateCombatTick {
+        #[serde(default)]
+        step: u32,
     },
     SetTarget {
         unit_guid: Option<String>,

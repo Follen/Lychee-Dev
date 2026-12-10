@@ -977,12 +977,165 @@ fn emulate_crates_never_depend_on_lychee_live_or_enter_daemon() {
 
 #[cfg(feature = "emulate")]
 #[test]
+fn emulate_action_catalog_covers_every_schema_discriminator_offline() {
+    use std::collections::BTreeSet;
+    let result = envelope(&["emulate", "inspect", "--kind", "actions"], 0);
+    let catalog = &result["data"]["payload"];
+    let schema = &catalog["schema"];
+    let validator = jsonschema::validator_for(schema).unwrap();
+    let mut listed = BTreeSet::new();
+    for examples in catalog["categories"].as_object().unwrap().values() {
+        for example in examples.as_array().unwrap() {
+            assert!(validator.is_valid(example), "{example}");
+            let action: lychee_emulate::AdminAction =
+                serde_json::from_value(example.clone()).unwrap();
+            assert!(
+                listed.insert(
+                    serde_json::to_value(action).unwrap()["op"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                )
+            );
+        }
+    }
+    let defined: BTreeSet<_> = schema["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|variant| {
+            variant["properties"]["op"]["const"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(listed, defined);
+    for op in [
+        "set_unit_identity",
+        "spawn_nameplate",
+        "start_cast",
+        "set_group",
+        "set_secrecy",
+    ] {
+        assert!(defined.contains(op));
+    }
+}
+
+#[cfg(feature = "emulate")]
+#[test]
+fn emulate_describe_exposes_wtf_workbench_and_scenarios() {
+    for leaf in ["start", "run"] {
+        let result = envelope(&["describe", "emulate", leaf], 0);
+        let detail = &result["data"];
+        let args = detail["cli_args"].as_array().unwrap();
+        let flag = |name: &str| args.iter().find(|arg| arg["flag"] == name).unwrap();
+        for name in [
+            "--import-wtf",
+            "--wtf-account",
+            "--wtf-character",
+            "--saved-vars",
+        ] {
+            flag(name);
+            assert!(!detail["input_schema"]["properties"][name[2..].replace('-', "_")].is_null());
+        }
+        if leaf == "start" {
+            flag("--fstack");
+            flag("--audio");
+            flag("--scenario");
+            assert_eq!(
+                detail["input_schema"]["$defs"]["ScenarioChoice"]["enum"],
+                serde_json::json!(["none", "combat-demo", "party-demo", "raid-demo"])
+            );
+        } else {
+            assert!(
+                flag("--actions-json")["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("inspect --kind actions")
+            );
+        }
+    }
+}
+
+#[cfg(feature = "emulate")]
+#[test]
+fn emulate_wtf_import_reads_both_scopes_and_preserves_source() {
+    use std::{collections::BTreeMap, time::SystemTime};
+    fn tree(dir: &Path) -> BTreeMap<PathBuf, (SystemTime, Option<Vec<u8>>)> {
+        let mut files = BTreeMap::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                files.extend(tree(&path));
+            }
+            let bytes = path.is_file().then(|| fs::read(&path).unwrap());
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            files.insert(path, (modified, bytes));
+        }
+        files
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let wtf = temp.path().join("WTF");
+    let acct = wtf.join("Account/Demo");
+    let toon = acct.join("Realm/Hero/SavedVariables");
+    let store = temp.path().join("sandbox");
+    for dir in [&acct.join("SavedVariables"), &toon, &store] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let addon = temp.path().join("Probe");
+    fs::create_dir(&addon).unwrap();
+    fs::write(addon.join("Probe.toc"),"## Interface: 120000\n## SavedVariables: AccountDB\n## SavedVariablesPerCharacter: HeroDB\n").unwrap();
+    fs::write(
+        acct.join("SavedVariables/Probe.lua"),
+        "AccountDB = 'account'",
+    )
+    .unwrap();
+    fs::write(toon.join("Probe.lua"), "HeroDB = 'hero'").unwrap();
+    fs::write(store.join("Probe.lua"), "AccountDB = 'sandbox'").unwrap();
+    let before = tree(&wtf);
+    for (extra, expected) in [
+        (vec![], "account\thero"),
+        (
+            vec!["--saved-vars", store.to_str().unwrap()],
+            "sandbox\thero",
+        ),
+    ] {
+        let mut args = vec![
+            "emulate",
+            "run",
+            "--blizzard-ui",
+            "minimal",
+            "--addon",
+            addon.to_str().unwrap(),
+            "--import-wtf",
+            wtf.to_str().unwrap(),
+            "--wtf-account",
+            "Demo",
+            "--wtf-character",
+            "Realm/Hero",
+            "--eval",
+            "AccountDB, HeroDB",
+        ];
+        args.extend(extra);
+        assert_eq!(envelope(&args, 0)["data"]["eval_result"], expected);
+        assert_eq!(before, tree(&wtf));
+    }
+}
+
+#[cfg(feature = "emulate")]
+#[test]
 fn emulate_run_is_non_mutating_stdout_only_and_tags_emulated_evidence() {
     let desc = envelope(&["describe", "emulate", "run"], 0);
     assert_eq!(desc["data"]["command"]["mutating"], false);
 
     let home = tempfile::tempdir().unwrap();
     let cache = home.path().join("cache");
+    let store = tempfile::tempdir().unwrap();
+    let account = store.path().join("Lychee Dev.lua");
+    let seed = "LycheeToolkitDB = { schema = 1, contractProbe = 'from disk' }\n";
+    fs::write(&account, seed).unwrap();
     let addon = root().join("addon");
     let output = Command::new(BINARY)
         .env("LYCHEEDEV_HOME", home.path())
@@ -994,10 +1147,14 @@ fn emulate_run_is_non_mutating_stdout_only_and_tags_emulated_evidence() {
             "run",
             "--addon",
             addon.to_str().unwrap(),
+            "--saved-vars",
+            store.path().to_str().unwrap(),
+            "--actions-json",
+            r#"[{"op":"eval_addon_lua","code":"assert(LycheeToolkitDB.contractProbe=='from disk'); LycheeToolkitDB.contractProbe='memory'; ReloadUI()"}]"#,
             "--slash",
             "/dev",
             "--eval",
-            "type(A_Admin)",
+            "type(A_Admin), LycheeToolkitDB.contractProbe",
             "--viewport",
             "2560x1440",
             "--ui-scale",
@@ -1008,7 +1165,9 @@ fn emulate_run_is_non_mutating_stdout_only_and_tags_emulated_evidence() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let val: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(val["data"]["evidence_kind"], "emulated");
-    assert_eq!(val["data"]["eval_result"], "nil");
+    assert_eq!(val["data"]["eval_result"], "nil\tmemory");
+    assert_eq!(fs::read_to_string(account).unwrap(), seed);
+    assert_eq!(fs::read_dir(store.path()).unwrap().count(), 1);
     assert_eq!(val["data"]["lua_errors"].as_array().unwrap().len(), 0);
     assert_eq!(
         fs::read_dir(home.path()).unwrap().count(),
@@ -1042,6 +1201,7 @@ fn emulate_e2e_session_lifecycle_2560x1440_screenshot_and_visual_diff() {
 
     // 1. Start detached session, apply idempotent transaction, verify replay + conflict, inspect, screenshot, stop.
     let sid = format!("e2e_{}", std::process::id());
+    let store = out_dir.path().join("saved");
     let started = run_cli(&[
         "emulate",
         "start",
@@ -1049,6 +1209,8 @@ fn emulate_e2e_session_lifecycle_2560x1440_screenshot_and_visual_diff() {
         &sid,
         "--addon",
         addon.to_str().unwrap(),
+        "--saved-vars",
+        store.to_str().unwrap(),
         "--viewport",
         "2560x1440",
         "--ui-scale",
@@ -1138,7 +1300,10 @@ fn emulate_e2e_session_lifecycle_2560x1440_screenshot_and_visual_diff() {
     assert_eq!(shot2.status.code(), Some(0), "{shot2:?}");
     let s1: Value = serde_json::from_slice(&shot1.stdout).unwrap();
     let s2: Value = serde_json::from_slice(&shot2.stdout).unwrap();
-    assert_eq!(s1["data"]["manifest"]["viewport"], serde_json::json!([2560, 1440]));
+    assert_eq!(
+        s1["data"]["manifest"]["viewport"],
+        serde_json::json!([2560, 1440])
+    );
     assert_eq!(
         s1["data"]["manifest"]["pixel_sha256"],
         s2["data"]["manifest"]["pixel_sha256"]
@@ -1161,7 +1326,40 @@ fn emulate_e2e_session_lifecycle_2560x1440_screenshot_and_visual_diff() {
     assert_eq!(diff_json["data"]["passed"], true);
     assert!(heatmap.is_file());
 
-    // Stop detached session cleanly.
+    let reload = run_cli(&[
+        "emulate",
+        "apply",
+        "--session",
+        &sid,
+        "--request-id",
+        "persist-reload",
+        "--eval",
+        "LycheeToolkitDB.contractProbe='reload-marker'; ReloadUI()",
+    ]);
+    assert_eq!(reload.status.code(), Some(0), "{reload:?}");
+    let account = store.join("Lychee Dev.lua");
+    assert!(
+        fs::read_to_string(&account)
+            .unwrap()
+            .contains("reload-marker")
+    );
+    let change = run_cli(&[
+        "emulate",
+        "apply",
+        "--session",
+        &sid,
+        "--request-id",
+        "persist-stop",
+        "--eval",
+        "LycheeToolkitDB.contractProbe='shutdown-marker'",
+    ]);
+    assert_eq!(change.status.code(), Some(0), "{change:?}");
+    // A successful stop acknowledges that the latest state reached disk.
     let stopped = run_cli(&["emulate", "stop", "--session", &sid]);
     assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
+    assert!(
+        fs::read_to_string(account)
+            .unwrap()
+            .contains("shutdown-marker")
+    );
 }

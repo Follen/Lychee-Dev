@@ -19,11 +19,15 @@ impl SourceLayer for Empty {
     }
 }
 pub fn env() -> WowLuaEnv {
+    env_for_channel("retail", "12.0.5", 120005)
+}
+
+pub fn env_for_channel(alias: &str, build_version: &str, interface_version: u32) -> WowLuaEnv {
     let profile = RuntimeProfile::from_channel_alias(
-        "retail",
-        "12.0.5",
+        alias,
+        build_version,
         123,
-        120005,
+        interface_version,
         "enUS",
         AlignmentLevel::InterfaceOnly,
     )

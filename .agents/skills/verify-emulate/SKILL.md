@@ -33,7 +33,7 @@ Check `doctor.json` for both renderer and GUI features and all three System32 DL
 
 ```powershell
 try {
-    foreach ($action in 'arch-gates','drive-slice','drive-replay','drive-rurutia','drive-six-products','drive-headed-smoke') {
+    foreach ($action in 'arch-gates','drive-slice','drive-replay','drive-rurutia','drive-six-products','drive-render-pipeline','drive-headed-smoke') {
         & $driver $action @params
     }
 } finally {
@@ -53,6 +53,7 @@ try {
 | `drive-replay` | `replay-3proc.json` groups nine independent processes by boot environment. Each `*-io.json` records write notifications and a recursive content/mtime comparison for the isolated home including its cache. |
 | `drive-rurutia` | `rurutia-run.json` and its I/O proof, launcher rectangle, hover target, observed click, stub rules, `rurutia-2560x1440.png` with manifest and a second capture for comparison. |
 | `drive-six-products` | `six-products.json` gives the bound commit, boot result, Lua errors and elapsed milliseconds for each product. Each timing includes process launch and CLI output parsing, excluding input staging and filesystem checks. |
+| `drive-render-pipeline` | `render-pipeline-six-builds.json` verifies 3-mask, 6-wrap, sampler filter, `texelSnappingBias`, font flags and post-process CVars across all six bound builds with zero disk writes. `render-pipeline-base.png`, `render-pipeline-post.png`, `render-pipeline-post-diff.json` and `render-pipeline-perf.json` prove live `ps_ffxcolorcorrection` + colorblind GPU output and frame/hover performance. |
 | `drive-headed-smoke` | `headed-lychee.png`, `headed-rurutia.png`, manifests and per-window JSON for startup, interaction, visible canvas, Escape readback and stop. |
 
 These are emulated results produced by the executable. A read-only pass covers the watched home/cache tree for that invocation. All captured scenes must have an empty missing-asset list. The headed driver advances 65 frames to catch delayed errors after boot.

@@ -27,6 +27,114 @@ pub(super) fn serialize_assignment(
     Ok(())
 }
 
+/// Serialize one owned global for UI reload, omitting unsupported entries
+/// (functions, userdata, cycles, non-finite numbers, or nesting beyond 64).
+pub(super) fn serialize_assignment_lossy(
+    out: &mut String,
+    state: &LuaState,
+    name: &str,
+    value: Val,
+) {
+    if !valid_global_name(name) {
+        return;
+    }
+    let start = out.len();
+    let _ = write!(out, "{name} = ");
+    if serialize_value_lossy(out, state, value, 0, &mut Vec::new()) {
+        out.push('\n');
+    } else {
+        out.truncate(start);
+    }
+}
+
+fn serialize_value_lossy(
+    out: &mut String,
+    state: &LuaState,
+    value: Val,
+    depth: usize,
+    seen: &mut Vec<GcRef<Table>>,
+) -> bool {
+    match value {
+        Val::Nil => out.push_str("nil"),
+        Val::Bool(value) => out.push_str(if value { "true" } else { "false" }),
+        Val::Num(value) if value.is_finite() => {
+            let _ = write!(out, "{value}");
+        }
+        Val::Str(value) => {
+            let Some(string) = state.gc.string_arena.get(value) else {
+                return false;
+            };
+            write_bytes(out, string.data());
+        }
+        Val::Table(table) => return serialize_table_lossy(out, state, table, depth, seen),
+        _ => return false,
+    }
+    true
+}
+
+fn serialize_table_lossy(
+    out: &mut String,
+    state: &LuaState,
+    table_ref: GcRef<Table>,
+    depth: usize,
+    seen: &mut Vec<GcRef<Table>>,
+) -> bool {
+    if seen.contains(&table_ref) || depth >= 64 {
+        return false;
+    }
+    let Some(table) = state.gc.tables.get(table_ref) else {
+        return false;
+    };
+    seen.push(table_ref);
+    out.push_str("{\n");
+    let indent = "\t".repeat(depth + 1);
+    let array_values = table.array_slice();
+    let mut dense_ok = true;
+    let mut sparse = Vec::new();
+    for (index, &value) in array_values.iter().enumerate() {
+        if matches!(value, Val::Nil) {
+            dense_ok = false;
+            continue;
+        }
+        if dense_ok {
+            let entry_start = out.len();
+            let _ = write!(out, "{indent}");
+            if serialize_value_lossy(out, state, value, depth + 1, seen) {
+                let _ = writeln!(out, ", -- [{}]", index + 1);
+            } else {
+                out.truncate(entry_start);
+                dense_ok = false;
+            }
+        } else {
+            sparse.push((SavedVarKey::Number((index + 1) as f64), value));
+        }
+    }
+    for (key, value) in table.hash_entries() {
+        if matches!(value, Val::Nil) {
+            continue;
+        }
+        if let Ok(key) = classify_key(state, key) {
+            sparse.push((key, value));
+        }
+    }
+    sparse.sort_by(|left, right| left.0.cmp(&right.0));
+    for (key, value) in sparse {
+        let entry_start = out.len();
+        let _ = write!(out, "{indent}[");
+        if write_key(out, &key).is_ok() {
+            out.push_str("] = ");
+            if serialize_value_lossy(out, state, value, depth + 1, seen) {
+                out.push_str(",\n");
+                continue;
+            }
+        }
+        out.truncate(entry_start);
+    }
+    let _ = write!(out, "{}}}", "\t".repeat(depth));
+    seen.pop();
+    true
+}
+
 fn valid_global_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     matches!(bytes.next(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))

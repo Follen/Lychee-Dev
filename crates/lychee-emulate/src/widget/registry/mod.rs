@@ -12,8 +12,8 @@ mod storage;
 
 use super::Frame;
 pub use anchor::AnchorCyclePath;
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RenderDirtySource {
@@ -41,6 +41,14 @@ pub struct WidgetRegistry {
     names: HashMap<String, u64>,
     /// Widget IDs in creation order (monotonically increasing, always sorted).
     ordered_ids: Vec<u64>,
+    /// Root widget IDs (`parent_id == None`) in ascending ID order.
+    root_ids: BTreeSet<u64>,
+    /// Monotonic counter bumped whenever widget geometry/hierarchy/input state may change.
+    hit_epoch: u64,
+    /// Monotonic counter bumped whenever any visible/rendered widget property may change.
+    visual_epoch: Cell<u64>,
+    /// Monotonic counter bumped whenever widget visibility/parentage/on_update_mode changes.
+    visibility_epoch: u64,
     /// Existing parent-child edges for O(1) duplicate checks.
     child_links: HashSet<(u64, u64)>,
     /// Reverse event index for frames registered for a specific event.
@@ -65,6 +73,8 @@ pub struct WidgetRegistry {
     hit_grid_dirty_ids: HashSet<u64>,
     /// Frames with `layout_rect = None` that need layout computation.
     pending_layout_ids: HashSet<u64>,
+    /// True after `clear_all_layout_rects()` so layout only walks currently visible frames.
+    all_layout_cleared: bool,
     /// Cooldown widget IDs, so per-tick cooldown checks skip the full registry.
     cooldown_ids: Vec<u64>,
     /// EditBox widget IDs, so presentation updates skip the full registry.
@@ -121,6 +131,10 @@ impl WidgetRegistry {
             widgets: HashMap::new(),
             names: HashMap::new(),
             ordered_ids: Vec::new(),
+            root_ids: BTreeSet::new(),
+            hit_epoch: 0,
+            visual_epoch: Cell::new(0),
+            visibility_epoch: 0,
             child_links: HashSet::new(),
             event_listeners: HashMap::new(),
             all_event_listeners: HashSet::new(),
@@ -133,6 +147,7 @@ impl WidgetRegistry {
             rect_dirty_ids: HashSet::new(),
             hit_grid_dirty_ids: HashSet::new(),
             pending_layout_ids: HashSet::new(),
+            all_layout_cleared: false,
             cooldown_ids: Vec::new(),
             editbox_ids: Vec::new(),
             anchor_edit_baselines: RefCell::new(HashMap::new()),
@@ -183,10 +198,19 @@ impl WidgetRegistry {
         if widget.register_all_events {
             self.all_event_listeners.insert(id);
         }
+        let is_visible = widget.is_displayed()
+            && parent.is_none_or(|p| self.is_ancestor_visible(p));
         self.widgets.insert(id, widget);
         self.ordered_ids.push(id);
+        self.visibility_epoch = self.visibility_epoch.wrapping_add(1);
+        if is_visible {
+            self.hit_epoch = self.hit_epoch.wrapping_add(1);
+            self.bump_visual_epoch();
+        }
         if let Some(parent) = parent {
             self.add_child(parent, id);
+        } else {
+            self.root_ids.insert(id);
         }
         for child in children {
             self.add_child(id, child);
@@ -237,6 +261,12 @@ impl WidgetRegistry {
     /// config, animation offsets, layout cache, parent-child bookkeeping).
     /// For visual mutations, use `get_mut_visual()` instead.
     pub fn get_mut(&mut self, id: u64) -> Option<&mut Frame> {
+        self.hit_epoch = self.hit_epoch.wrapping_add(1);
+        self.widgets.get_mut(&id)
+    }
+
+    /// Mutable access for layout cache updates without invalidating `HitGrid`.
+    pub(crate) fn get_mut_layout(&mut self, id: u64) -> Option<&mut Frame> {
         self.widgets.get_mut(&id)
     }
 
@@ -247,6 +277,64 @@ impl WidgetRegistry {
     pub fn get_mut_visual(&mut self, id: u64) -> Option<&mut Frame> {
         self.record_visual_dirty(id);
         self.widgets.get_mut(&id)
+    }
+
+    /// Current structural/input cache epoch for invalidating cached `HitGrid`s.
+    pub fn hit_epoch(&self) -> u64 {
+        self.hit_epoch
+    }
+
+    pub fn bump_hit_epoch(&mut self) {
+        self.hit_epoch = self.hit_epoch.wrapping_add(1);
+        self.bump_visual_epoch();
+    }
+
+    pub(crate) fn bump_hit_epoch_only(&mut self) {
+        self.hit_epoch = self.hit_epoch.wrapping_add(1);
+    }
+
+    pub fn visual_epoch(&self) -> u64 {
+        self.visual_epoch.get()
+    }
+
+    pub fn bump_visual_epoch(&self) {
+        self.visual_epoch.set(self.visual_epoch.get().wrapping_add(1));
+    }
+
+    pub fn visibility_epoch(&self) -> u64 {
+        self.visibility_epoch
+    }
+
+    pub fn bump_visibility_epoch(&mut self) {
+        self.visibility_epoch = self.visibility_epoch.wrapping_add(1);
+    }
+
+    /// Record a scroll offset change: invalidates `HitGrid` and visual output
+    /// without re-running layout on the entire scrolled subtree.
+    pub fn mark_scroll_dirty(&mut self, id: u64) {
+        if self.widgets.contains_key(&id) {
+            self.hit_grid_dirty_ids.insert(id);
+            if self.is_ancestor_visible(id) {
+                self.hit_epoch = self.hit_epoch.wrapping_add(1);
+            }
+            self.record_visual_dirty(id);
+        }
+    }
+
+    pub(crate) fn sync_root_membership(&mut self, id: u64, parent_id: Option<u64>) {
+        if parent_id.is_some() {
+            self.root_ids.remove(&id);
+        } else if self.widgets.contains_key(&id) {
+            self.root_ids.insert(id);
+        }
+        self.hit_epoch = self.hit_epoch.wrapping_add(1);
+        self.visibility_epoch = self.visibility_epoch.wrapping_add(1);
+        self.bump_visual_epoch();
+    }
+
+    /// Root widget IDs (`parent_id == None`) in ascending ID order.
+    pub fn root_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.root_ids.iter().copied()
     }
 
     /// Mark a frame as visually dirty (needs re-render).
@@ -263,6 +351,7 @@ impl WidgetRegistry {
         // Insert a sentinel value that consumers check via has_dirty_frames().
         // Avoids iterating all 50K frames just to insert their IDs.
         self.render_dirty_ids.borrow_mut().insert(u64::MAX);
+        self.bump_visual_epoch();
     }
 
     pub fn set_render_dirty_source(&self, source: Option<RenderDirtySource>) {
@@ -484,6 +573,7 @@ impl WidgetRegistry {
             if let Some(frame) = self.get_mut(id) {
                 frame.parent_id = None;
             }
+            self.root_ids.insert(id);
             self.propagate_effective_scale(id, 1.);
             self.propagate_effective_alpha(id, 1.);
             self.mark_rect_dirty(id);
@@ -508,6 +598,8 @@ impl WidgetRegistry {
             if let Some(child) = self.widgets.get_mut(&child_id) {
                 child.parent_id = Some(parent_id);
             }
+            self.root_ids.remove(&child_id);
+            self.hit_epoch = self.hit_epoch.wrapping_add(1);
         }
     }
 
@@ -579,6 +671,7 @@ impl WidgetRegistry {
     /// Clear all cached layout rects (e.g. after screen resize).
     pub fn clear_all_layout_rects(&mut self) {
         self.pending_layout_ids.clear();
+        self.rect_dirty_ids.clear();
         for (&id, frame) in self.widgets.iter_mut() {
             frame.layout_rect = None;
             frame.rect_valid = false;
@@ -587,7 +680,13 @@ impl WidgetRegistry {
                 self.pending_layout_ids.insert(id);
             }
         }
+        self.all_layout_cleared = true;
+        self.hit_epoch = self.hit_epoch.wrapping_add(1);
         self.mark_all_visual_dirty();
+    }
+
+    pub(crate) fn take_all_layout_cleared(&mut self) -> bool {
+        std::mem::replace(&mut self.all_layout_cleared, false)
     }
 
     /// Check whether any frames have been visually dirtied since last drain.
@@ -697,11 +796,25 @@ impl WidgetRegistry {
     ///
     /// Prefer `SimState::set_frame_visible` which also updates the OnUpdate cache.
     pub fn set_visible(&mut self, id: u64, visible: bool) {
+        let parent_visible = self
+            .widgets
+            .get(&id)
+            .and_then(|f| f.parent_id)
+            .is_none_or(|pid| self.is_ancestor_visible(pid));
         if let Some(f) = self.widgets.get_mut(&id)
             && f.visible != visible
         {
             f.visible = visible;
-            self.mark_visual_dirty(id);
+            self.visibility_epoch = self.visibility_epoch.wrapping_add(1);
+            if parent_visible {
+                self.hit_epoch = self.hit_epoch.wrapping_add(1);
+                self.bump_visual_epoch();
+            }
+            if visible {
+                self.rect_dirty_ids.insert(id);
+            }
+            self.render_dirty_ids.borrow_mut().insert(id);
+            self.record_dirty_source(id);
         }
     }
 
@@ -754,7 +867,11 @@ impl WidgetRegistry {
         let children: Vec<u64> = f.children.clone();
         let _ = f;
         if became_dirty {
-            self.record_visual_dirty(id);
+            if self.is_ancestor_visible(id) {
+                self.bump_visual_epoch();
+            }
+            self.render_dirty_ids.borrow_mut().insert(id);
+            self.record_dirty_source(id);
         }
         for child_id in children {
             self.propagate_effective_alpha(child_id, eff);
@@ -815,8 +932,42 @@ impl WidgetRegistry {
         if self.widgets.contains_key(&id) {
             self.rect_dirty_ids.insert(id);
             self.hit_grid_dirty_ids.insert(id);
+            if self.is_ancestor_visible(id) {
+                self.hit_epoch = self.hit_epoch.wrapping_add(1);
+            }
             self.record_visual_dirty(id);
         }
+    }
+
+    /// Collect all frames that need layout resolution, walking only dirty roots,
+    /// their subtrees, and transitive anchor dependents instead of all widgets.
+    pub fn dirty_layout_ids(&self) -> Vec<u64> {
+        let mut visited = HashSet::with_capacity(self.rect_dirty_ids.len() + self.pending_layout_ids.len());
+        let mut stack = Vec::with_capacity(self.rect_dirty_ids.len() + self.pending_layout_ids.len());
+        for &id in self.rect_dirty_ids.iter().chain(self.pending_layout_ids.iter()) {
+            if self.widgets.contains_key(&id) && visited.insert(id) {
+                stack.push(id);
+            }
+        }
+        while let Some(id) = stack.pop() {
+            if let Some(f) = self.widgets.get(&id) {
+                for &child in &f.children {
+                    if visited.insert(child) {
+                        stack.push(child);
+                    }
+                }
+            }
+            if let Some(deps) = self.anchor_dependents.get(&id) {
+                for &dep in deps {
+                    if visited.insert(dep) {
+                        stack.push(dep);
+                    }
+                }
+            }
+        }
+        let mut ids: Vec<u64> = visited.into_iter().collect();
+        ids.sort_unstable();
+        ids
     }
 
     pub fn drain_hit_grid_dirty(&mut self) -> HashSet<u64> {
@@ -917,8 +1068,16 @@ impl WidgetRegistry {
         self.pending_layout_ids.remove(&id);
     }
 
-    fn record_visual_dirty(&self, id: u64) {
-        self.render_dirty_ids.borrow_mut().insert(id);
+    fn is_visibly_rendered(&self, id: u64) -> bool {
+        id == u64::MAX
+            || (self.is_ancestor_visible(id)
+                && self
+                    .widgets
+                    .get(&id)
+                    .is_some_and(|f| f.effective_alpha > 0.0 || !f.children.is_empty()))
+    }
+
+    fn record_dirty_source(&self, id: u64) {
         let Some(source) = self.current_dirty_source.borrow().clone() else {
             return;
         };
@@ -927,6 +1086,14 @@ impl WidgetRegistry {
             .entry(id)
             .or_default()
             .insert(source);
+    }
+
+    fn record_visual_dirty(&self, id: u64) {
+        if self.is_visibly_rendered(id) {
+            self.bump_visual_epoch();
+        }
+        self.render_dirty_ids.borrow_mut().insert(id);
+        self.record_dirty_source(id);
     }
 }
 

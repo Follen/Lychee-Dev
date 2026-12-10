@@ -683,6 +683,108 @@ try {
                 Find = "lodLoaded' = ok"
                 Repl = "lodLoaded' = TRUE"
                 Expect = "FailedLodNeverMarkedLoaded"
+            },
+            @{
+                Name = "RenderPipelineState"
+                Desc = "serve cached HitGrid without checking hitEpoch"
+                Find = "LET cacheHit == cacheValid /\ cacheEpoch = hitEpoch /\ cacheViewport = viewport IN"
+                Repl = "LET cacheHit == cacheValid /\ cacheViewport = viewport IN"
+                Expect = "NoStaleHitGrid"
+            },
+            @{
+                Name = "RenderPipelineState"
+                Desc = "resolve only direct dirty roots without dependent BFS closure"
+                Find = "LET visited == IF rectDirty[1] THEN {1, 2}"
+                Repl = "LET visited == IF rectDirty[1] THEN {1}"
+                Expect = "DirtyLayoutClosureComplete"
+            },
+            @{
+                Name = "RenderPipelineState"
+                Desc = "user texture upload forgets to clear colliding GPU text atlas page"
+                Find = "atlasIds' = IF id \in atlasIds THEN {} ELSE atlasIds"
+                Repl = "atlasIds' = atlasIds"
+                Expect = "AtlasPageNoIdCollision"
+            },
+            @{
+                Name = "RenderPipelineState"
+                Desc = "skip Wow.exe blend promotion for semi-transparent AlphaKey"
+                Find = 'LET promoted == IF ~opaque /\ mode \in {"Disable", "AlphaKey"} THEN "Blend" ELSE mode IN'
+                Repl = 'LET promoted == IF ~opaque /\ mode = "Disable" THEN "Blend" ELSE mode IN'
+                Expect = "BlendPromotionExact"
+            },
+            @{
+                Name = "RenderPipelineState"
+                Desc = "run fullscreen post-process pass even when CVar config is identity"
+                Find = "postPassRan' = ~isIdentity"
+                Repl = "postPassRan' = TRUE"
+                Expect = "PostProcessBypassWhenIdentity"
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "wtf_write_leak"
+                Find = 'LET dest == writeTarget IN'
+                Repl = 'LET dest == IF wtfBound THEN "game" ELSE writeTarget IN'
+                Expect = "NeverWriteToGameWtf"
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "headless_run_writes_on_reload"
+                Find = 'CanFlush == mode = "start" /\ safeStoreBound'
+                Repl = 'CanFlush == (mode = "start" \/ phase = "reloading") /\ safeStoreBound'
+                Expect = "HeadlessRunNeverWrites"
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "non_atomic_partial_commit"
+                Find = 'phase \in Saving /\ stagingTmp = "synced"'
+                Repl = 'phase \in Saving /\ stagingTmp \in {"partial", "synced"}'
+                Expect = "AtomicWriteNoTornFile"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "crash_overwrites_committed_file"
+                Find = 'UNCHANGED <<bindings, disks, writeTarget, memState, savedImage>>'
+                Repl = "safeDisk' = savedImage /\ UNCHANGED <<bindings, wtfDisk, writeTarget, memState, savedImage>>"
+                Expect = "AtomicWriteNoTornFile"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "reload_drops_captured_mem"
+                Find = "memState' = savedImage`n    /\ phase' = `"reloaded`""
+                Repl = "memState' = `"empty`"`n    /\ phase' = `"reloaded`""
+                Expect = "ReloadPreservesInMemoryState"
+                ExpectedExit = 13
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "wtf_overrides_safe_store"
+                Find = 'THEN safeDisk ELSE savedImage IN'
+                Repl = 'THEN (IF wtfBound THEN wtfDisk ELSE safeDisk) ELSE savedImage IN'
+                Expect = "PrecedenceSafeOverWtf"
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "symlink_store_bypass"
+                Find = 'Admits(target) == target = "safe"'
+                Repl = 'Admits(target) == target \in {"safe", "linked"}'
+                Expect = "NeverWriteToGameWtf"
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "invalid_staging_state"
+                Find = "stagingTmp' = `"synced`""
+                Repl = "stagingTmp' = `"syncing`""
+                Expect = "TypeOK"
+            },
+            @{
+                Name = "SavedVarsWtfIsolation"
+                Desc = "reload_clones_stale_image"
+                Find = "savedImage' = memState`n    /\ phase' = `"reloading`""
+                Repl = "savedImage' = savedImage`n    /\ phase' = `"reloading`""
+                Expect = "ReloadPreservesInMemoryState"
+                ExpectedExit = 13
             }
         )
 

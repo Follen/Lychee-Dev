@@ -37,6 +37,65 @@ use std::{
     sync::Arc,
 };
 
+type CachedHitGrid = (u64, u32, u32, Arc<crate::input_dispatch::HitGrid>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CursorShape {
+    #[default]
+    Arrow,
+    IBeam,
+    Hand,
+    SizeAll,
+    SizeNwSe,
+    SizeNeSw,
+    SizeWe,
+    SizeNs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeAnchor {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+impl ResizeAnchor {
+    pub fn from_wow_str(point: &str) -> Self {
+        match point.trim().to_ascii_uppercase().as_str() {
+            "TOPLEFT" => Self::TopLeft,
+            "TOP" => Self::Top,
+            "TOPRIGHT" => Self::TopRight,
+            "RIGHT" => Self::Right,
+            "BOTTOM" => Self::Bottom,
+            "BOTTOMLEFT" => Self::BottomLeft,
+            "LEFT" => Self::Left,
+            _ => Self::BottomRight,
+        }
+    }
+
+    pub const fn cursor_shape(self) -> CursorShape {
+        match self {
+            Self::TopLeft | Self::BottomRight => CursorShape::SizeNwSe,
+            Self::TopRight | Self::BottomLeft => CursorShape::SizeNeSw,
+            Self::Left | Self::Right => CursorShape::SizeWe,
+            Self::Top | Self::Bottom => CursorShape::SizeNs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoundRequest {
+    pub handle: u32,
+    pub sound_kit_id: Option<u32>,
+    pub file: Option<String>,
+    pub channel: String,
+}
+
 pub struct SimState {
     pub profile: RuntimeProfile,
     pub gameplay: crate::GameplayState,
@@ -96,15 +155,76 @@ pub struct SimState {
     pub anim_frame_to_anim: std::collections::HashMap<u64, (u64, usize)>,
     pub(crate) pointer: crate::input_dispatch::mouse::PointerState,
     pub(crate) clipboard: crate::input_dispatch::MemoryClipboard,
+    cached_hit_grid: RefCell<Option<CachedHitGrid>>,
+    cached_active_on_update: RefCell<Option<(u64, u64, Vec<u64>)>>,
+    visual_epoch: u64,
     top_levels: std::collections::HashMap<u64, u64>,
     show_sequence: u64,
     pub(crate) active_drag_frame: Option<u64>,
+    pub(crate) active_size_frame: Option<(u64, ResizeAnchor)>,
+    pub(crate) custom_cursor: Option<String>,
+    pub(crate) pending_sounds: Vec<SoundRequest>,
+    pub(crate) stopped_sounds: Vec<u32>,
+    pub(crate) fstack_enabled: bool,
+    pub(crate) next_sound_handle: u32,
+    pub(crate) combat_log_event: Vec<serde_json::Value>,
     pub(crate) clamp_inset_access_input: crate::widget::ClampInsetAccessInput,
     pub(crate) next_script: i32,
     pub(crate) construction_depth: u16,
 }
 
 impl SimState {
+    pub(crate) fn bump_visual_epoch(&mut self) {
+        self.visual_epoch = self.visual_epoch.wrapping_add(1);
+    }
+
+    pub fn visual_epoch(&self) -> u64 {
+        self.visual_epoch
+            .wrapping_add(self.widgets.visual_epoch())
+            .wrapping_add(self.cvars.epoch())
+    }
+
+    pub(crate) fn active_on_update_ids(&self) -> Vec<u64> {
+        use crate::c_api::on_update::OnUpdateMode;
+        let key = (
+            self.widgets.visibility_epoch(),
+            self.scripts.on_update_epoch(),
+        );
+        if let Some((ve, oe, ref ids)) = *self.cached_active_on_update.borrow()
+            && (ve, oe) == key
+        {
+            return ids.clone();
+        }
+        let ids: Vec<u64> = self
+            .scripts
+            .on_update_ids()
+            .filter(|&id| {
+                self.widgets.get(id).is_some_and(|f| {
+                    f.on_update_mode != OnUpdateMode::Disabled
+                        && (!f.on_update_mode.requires_visibility()
+                            || self.widgets.is_ancestor_visible(id))
+                })
+            })
+            .collect();
+        *self.cached_active_on_update.borrow_mut() = Some((key.0, key.1, ids.clone()));
+        ids
+    }
+
+    pub(crate) fn hit_grid(&self) -> Arc<crate::input_dispatch::HitGrid> {
+        let key = (
+            self.widgets.hit_epoch(),
+            self.viewport.width.to_bits(),
+            self.viewport.height.to_bits(),
+        );
+        if let Some((e, w, h, ref grid)) = *self.cached_hit_grid.borrow()
+            && (e, w, h) == key
+        {
+            return Arc::clone(grid);
+        }
+        let grid = Arc::new(crate::input_dispatch::HitGrid::from_state(self));
+        *self.cached_hit_grid.borrow_mut() = Some((key.0, key.1, key.2, Arc::clone(&grid)));
+        grid
+    }
     pub(crate) fn modules_enabled(&self) -> bool {
         self.profile.source_family.is_mainline_family()
             || self.profile.source_family == crate::SourceFamily::WrathTitan
@@ -236,8 +356,18 @@ impl SimState {
             anim_frame_to_group: Default::default(),
             anim_frame_to_anim: Default::default(),
             active_drag_frame: None,
+            active_size_frame: None,
+            custom_cursor: None,
+            pending_sounds: Vec::new(),
+            stopped_sounds: Vec::new(),
+            fstack_enabled: false,
+            next_sound_handle: 1,
+            combat_log_event: Vec::new(),
             pointer: Default::default(),
             clipboard: Default::default(),
+            cached_hit_grid: RefCell::new(None),
+            cached_active_on_update: RefCell::new(None),
+            visual_epoch: 0,
             top_levels: Default::default(),
             show_sequence: 0,
             clamp_inset_access_input: Default::default(),
@@ -360,6 +490,52 @@ impl WowLuaEnv {
         s.saved_variables.import(addon, false, account);
         s.saved_variables.import(addon, true, character);
         Ok(())
+    }
+    pub fn capture_all_saved_variables(&mut self) -> SavedVariables {
+        let (mut snapshot, targets) = {
+            let s = self.state.borrow();
+            let targets = s
+                .addons
+                .iter()
+                .filter(|a| {
+                    s.addons.is_loaded(&a.name)
+                        && (!a.manifest.saved_variables.is_empty()
+                            || !a.manifest.character_variables.is_empty())
+                })
+                .map(|a| {
+                    (
+                        a.name.clone(),
+                        a.manifest.saved_variables.clone(),
+                        a.manifest.character_variables.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (s.saved_variables.clone(), targets)
+        };
+        for (name, account_vars, character_vars) in targets {
+            if !account_vars.is_empty() {
+                let encoded = SavedVariables::encode_lossy(self.lua.state_mut(), &account_vars);
+                if !encoded.is_empty() {
+                    snapshot.import(&name, false, encoded);
+                }
+            }
+            if !character_vars.is_empty() {
+                let encoded = SavedVariables::encode_lossy(self.lua.state_mut(), &character_vars);
+                if !encoded.is_empty() {
+                    snapshot.import(&name, true, encoded);
+                }
+            }
+        }
+        self.state.borrow_mut().saved_variables = snapshot.clone();
+        snapshot
+    }
+    pub fn addon_enabled_overrides(&self) -> std::collections::BTreeMap<String, bool> {
+        self.state
+            .borrow()
+            .addons
+            .iter()
+            .map(|a| (a.name.to_ascii_lowercase(), a.manifest.enabled))
+            .collect()
     }
     pub fn load_addon(&mut self, name: &str) -> LuaResult<()> {
         crate::loader::load(self.lua.state_mut(), name)

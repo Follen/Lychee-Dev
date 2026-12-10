@@ -48,7 +48,7 @@ pub(super) fn get_offset(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn set_scale(state: &mut LuaState) -> LuaResult<u32> {
-    set_pair(state, |animation| &mut animation.scale)
+    set_scale_to(state)
 }
 
 pub(super) fn get_scale(state: &mut LuaState) -> LuaResult<u32> {
@@ -64,7 +64,15 @@ pub(super) fn get_scale_from(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(super) fn set_scale_to(state: &mut LuaState) -> LuaResult<u32> {
-    set_pair(state, |animation| &mut animation.scale_to)
+    let to = [f64::from_stack(state, 2)?, f64::from_stack(state, 3)?];
+    super::button_anchor_hierarchy_animations_fields::with_animation_state_mut(
+        state,
+        |animation| {
+            animation.scale_to = to;
+            animation.scale = to;
+        },
+    )?;
+    Ok(0)
 }
 
 pub(super) fn get_scale_to(state: &mut LuaState) -> LuaResult<u32> {

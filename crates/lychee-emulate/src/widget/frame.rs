@@ -113,6 +113,8 @@ pub struct Frame {
     pub anim_offset_y: f32,
     /// Scale factor (affects visible size; default 1.0).
     pub scale: f32,
+    /// Presentation transform applied after resolving the authored anchors and size.
+    pub(crate) anim_scale: Option<crate::lua_api::animation::AnimationScale>,
     /// Whether this frame ignores its parent's effective scale.
     pub ignore_parent_scale: bool,
     /// Round requested dimensions and anchor offsets during layout, retaining raw inputs.
@@ -309,6 +311,16 @@ pub struct Frame {
     pub snap_to_pixel_grid: bool,
     /// Bias applied to texel snapping for textures.
     pub texel_snapping_bias: f32,
+    /// Horizontal texture wrap mode (all 6 WoW wrap modes).
+    pub wrap_h: crate::scene::TexWrapMode,
+    /// Vertical texture wrap mode (all 6 WoW wrap modes).
+    pub wrap_v: crate::scene::TexWrapMode,
+    /// Texture sampler filter mode (`NEAREST`, `LINEAR`, `TRILINEAR`).
+    pub tex_filter: crate::scene::TexFilterMode,
+    /// Whether font rasterization uses aliased monochrome mode (`MONOCHROME`).
+    pub font_monochrome: bool,
+    /// Whether font flags requested WoW `SLUG` vector curve rendering (`SLUG`).
+    pub font_slug: bool,
     /// Manually configured nine-slice margins (left, right, top, bottom).
     pub texture_slice_margins: (f32, f32, f32, f32),
     /// Manually configured nine-slice mode.
@@ -627,6 +639,12 @@ pub struct Frame {
     /// Index 0..3 correspond to the four corners (TL, BL, TR, BR).
     /// None when no overrides have been set.
     pub vertex_offsets: Option<[(f32, f32); 4]>,
+
+    /// Selected color for ColorSelect widgets: `(hue_deg, saturation_0_1, value_0_1)`.
+    pub color_select_hsv: (f32, f32, f32),
+
+    /// RadialProgress animation override `[0.0..=1.0]` for Cooldown swipe progress.
+    pub animated_radial_progress: Option<f32>,
 }
 
 // The `frame_defaults!` macro lives in `frame_defaults.rs` (included here

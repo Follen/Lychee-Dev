@@ -235,11 +235,10 @@ fn resolve_anchor_target(
         relative_rect.width,
         relative_rect.height,
     );
+    let scale = authored_layout_scale(registry, frame);
     (
-        anchor_x
-            + registry.round_layout_displacement(frame, anchor.x_offset) * frame.effective_scale,
-        anchor_y
-            - registry.round_layout_displacement(frame, anchor.y_offset) * frame.effective_scale,
+        anchor_x + registry.round_layout_displacement(frame, anchor.x_offset) * scale,
+        anchor_y - registry.round_layout_displacement(frame, anchor.y_offset) * scale,
     )
 }
 
@@ -485,6 +484,20 @@ fn coordinate_root_layout(screen_width: f32, screen_height: f32) -> CachedFrameL
     }
 }
 
+fn authored_layout_scale(registry: &WidgetRegistry, frame: &crate::widget::Frame) -> f32 {
+    frame.anim_scale.map_or(frame.effective_scale, |animation| {
+        if frame.ignore_parent_scale {
+            animation.local_scale
+        } else {
+            animation.local_scale
+                * frame
+                    .parent_id
+                    .and_then(|id| registry.get(id))
+                    .map_or(1., |p| p.effective_scale)
+        }
+    })
+}
+
 fn resolve_uncached_frame_layout(
     registry: &WidgetRegistry,
     id: u64,
@@ -499,15 +512,24 @@ fn resolve_uncached_frame_layout(
 
     let parent_rect = resolve_parent_rect(registry, frame, screen_width, screen_height, cache);
     let scale = frame.effective_scale;
-    let base_rect = resolve_frame_layout_rect(
+    let layout_scale = authored_layout_scale(registry, frame);
+    let mut base_rect = resolve_frame_layout_rect(
         registry,
         frame,
         parent_rect,
-        scale,
+        layout_scale,
         screen_width,
         screen_height,
         cache,
     );
+    if let Some(animation) = frame.anim_scale {
+        base_rect.x +=
+            animation.origin_shift[0] * base_rect.width + animation.offset_shift[0] * layout_scale;
+        base_rect.y +=
+            animation.origin_shift[1] * base_rect.height + animation.offset_shift[1] * layout_scale;
+        base_rect.width *= animation.factors[0];
+        base_rect.height *= animation.factors[1];
+    }
     let mut rect = apply_frame_layout_adjustments(
         base_rect,
         registry,

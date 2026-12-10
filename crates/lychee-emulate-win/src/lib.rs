@@ -2,6 +2,7 @@
 #![cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 
 pub mod adapter;
+pub mod audio;
 pub mod intl;
 mod intl_adapter;
 pub use intl_adapter::WinIcuIntlProvider;

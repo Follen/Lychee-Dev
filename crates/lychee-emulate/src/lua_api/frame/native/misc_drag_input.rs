@@ -1,5 +1,6 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/misc/drag_input.rs, GPL-3.0-only).
 use super::*;
+use crate::ResizeAnchor;
 use crate::widget::AnchorPoint;
 use crate::widget::clamp_geometry::COORDINATE_ROOT;
 
@@ -8,6 +9,9 @@ pub(super) fn abort_drag(state: &mut LuaState) -> LuaResult<u32> {
     let mut sim = borrow_state_mut(state)?;
     if sim.active_drag_frame == Some(id) {
         sim.active_drag_frame = None;
+    }
+    if sim.active_size_frame.is_some_and(|(frame, _)| frame == id) {
+        sim.cancel_sizing();
     }
     Ok(0)
 }
@@ -42,7 +46,10 @@ pub(super) fn resolve_intercept(
 
 pub(super) fn is_dragging(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
-    let is_dragging = borrow_state(state)?.active_drag_frame == Some(id);
+    let sim = borrow_state(state)?;
+    let is_dragging = sim.active_drag_frame == Some(id)
+        || sim.active_size_frame.is_some_and(|(frame, _)| frame == id);
+    drop(sim);
     state.push(Val::Bool(is_dragging));
     Ok(1)
 }
@@ -141,16 +148,15 @@ pub(super) fn start_sizing(state: &mut LuaState) -> LuaResult<u32> {
         emit_addon_action_blocked(state, id, "StartSizing");
         return Ok(0);
     }
-    let sizing_point = val_to_string(state, stack_val(state, 2))
-        .and_then(|value| AnchorPoint::from_str(&value))
-        .unwrap_or(AnchorPoint::BottomRight);
+    let point = val_to_string(state, stack_val(state, 2)).unwrap_or_default();
+    let anchor = ResizeAnchor::from_wow_str(&point);
     let mut sim = borrow_state_mut(state)?;
-    if let Some(frame) = sim.widgets.get_mut_visual(id)
-        && frame.resizable
-    {
+    if sim.widgets.get(id).is_some_and(|f| f.resizable) {
+        sim.cancel_sizing();
+        let frame = sim.widgets.get_mut_visual(id).unwrap();
         frame.is_sizing = true;
-        frame.sizing_point = sizing_point;
-        sim.active_drag_frame = Some(id);
+        frame.sizing_point = anchor.into();
+        sim.active_size_frame = Some((id, anchor));
     }
     Ok(0)
 }
@@ -164,11 +170,16 @@ pub(super) fn stop_moving_or_sizing(state: &mut LuaState) -> LuaResult<u32> {
 pub(crate) fn finish_movement(state: &mut LuaState, id: u64) -> LuaResult<()> {
     if !can_change_protected_state_for(state, id) {
         emit_addon_action_blocked(state, id, "StopMovingOrSizing");
+        let mut sim = borrow_state_mut(state)?;
+        if sim.active_size_frame.is_some_and(|(frame, _)| frame == id) {
+            sim.cancel_sizing();
+        }
         return Ok(());
     }
     let mut sim = borrow_state_mut(state)?;
+    let sizing = sim.active_size_frame.is_some_and(|(frame, _)| frame == id);
     if sim.widgets.retail_clamp
-        && sim.active_drag_frame == Some(id)
+        && (sim.active_drag_frame == Some(id) || sizing)
         && sim
             .widgets
             .get(id)
@@ -187,7 +198,25 @@ pub(crate) fn finish_movement(state: &mut LuaState, id: u64) -> LuaResult<()> {
     if sim.active_drag_frame == Some(id) {
         sim.active_drag_frame = None;
     }
+    if sizing {
+        sim.cancel_sizing();
+    }
     Ok(())
+}
+
+impl From<ResizeAnchor> for AnchorPoint {
+    fn from(value: ResizeAnchor) -> Self {
+        match value {
+            ResizeAnchor::TopLeft => Self::TopLeft,
+            ResizeAnchor::Top => Self::Top,
+            ResizeAnchor::TopRight => Self::TopRight,
+            ResizeAnchor::Right => Self::Right,
+            ResizeAnchor::BottomRight => Self::BottomRight,
+            ResizeAnchor::Bottom => Self::Bottom,
+            ResizeAnchor::BottomLeft => Self::BottomLeft,
+            ResizeAnchor::Left => Self::Left,
+        }
+    }
 }
 
 pub(super) fn anchor_movement_to_coordinate_root(sim: &mut crate::lua_api::SimState, id: u64) {

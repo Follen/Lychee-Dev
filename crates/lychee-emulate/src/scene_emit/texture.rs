@@ -14,14 +14,29 @@ fn srv(f: &Frame, lookup: &mut Lookup<'_>) -> Option<u32> {
             .and_then(|n| lookup.resolve(&format!("filedataid:{n}")))
     }
 }
+pub(super) fn has_content(f: &Frame) -> bool {
+    f.texture.as_deref().is_some_and(|p| !p.is_empty())
+        || f.texture_file_data_id.is_some()
+        || f.color_texture.is_some()
+        || f.gradient.is_some()
+}
 fn blend(f: &Frame) -> UiBlendMode {
-    match f.blend_mode {
+    // Verified from Wow.exe (0x66a987 / 0x8e609a): effective_alpha < 255/255 promotes
+    // DISABLE and ALPHAKEY to BLEND so semi-transparent UI elements fade cleanly.
+    let mode = match f.blend_mode {
         BlendMode::Alpha => UiBlendMode::Blend,
         BlendMode::Opaque => UiBlendMode::Disable,
         BlendMode::AlphaKey => UiBlendMode::AlphaKey,
         BlendMode::Additive => UiBlendMode::Add,
         BlendMode::Modulate => UiBlendMode::Mod,
         BlendMode::Mod2x => UiBlendMode::Mod2x,
+    };
+    if f.effective_alpha < 254.5 / 255.0
+        && matches!(mode, UiBlendMode::Disable | UiBlendMode::AlphaKey)
+    {
+        UiBlendMode::Blend
+    } else {
+        mode
     }
 }
 fn address(u: bool, v: bool) -> TexAddressMode {
@@ -68,16 +83,53 @@ fn uv_at(f: &Frame, u: f32, v: f32) -> [f32; 2] {
         .unwrap_or((0., 1., 0., 1.));
     [mix(l, r, u), mix(t, b, v)]
 }
-fn mask_uv(mask: Option<(&Frame, UiRect, u32)>, [x, y]: [f32; 2]) -> [f32; 2] {
-    mask.map_or([0.; 2], |(f, r, _)| {
+fn slice_remap_axis(
+    t: f32,
+    screen_len: f32,
+    natural_len: f32,
+    first: f32,
+    last: f32,
+    scale: f32,
+) -> f32 {
+    if !(0.0..=1.0).contains(&t)
+        || (first <= 0.0 && last <= 0.0)
+        || screen_len <= 0.0
+        || natural_len <= 0.0
+    {
+        return t;
+    }
+    let sf = first * scale;
+    let sl = last * scale;
+    let margin_scale = if sf + sl > 0.0 {
+        (screen_len / (sf + sl)).min(1.0)
+    } else {
+        1.0
+    };
+    let sf = sf * margin_scale;
+    let sl = sl * margin_scale;
+    let uf = (first / natural_len).clamp(0.0, 1.0);
+    let ul = (1.0 - last / natural_len).clamp(uf, 1.0);
+    let px = t * screen_len;
+    if sf > 0.0 && px < sf {
+        (px / sf) * uf
+    } else if sl > 0.0 && px > screen_len - sl {
+        ul + ((px - (screen_len - sl)) / sl) * (1.0 - ul)
+    } else {
+        let mid = (screen_len - sf - sl).max(1e-5);
+        uf + ((px - sf) / mid) * (ul - uf)
+    }
+}
+fn mask_uv(mask: Option<(&Frame, UiRect, u32, [f32; 2])>, [x, y]: [f32; 2]) -> [f32; 2] {
+    mask.map_or([0.; 2], |(f, r, _, [sw, sh])| {
         let (sin, cos) = f.rotation.sin_cos();
         let dx = x - r.x - r.width * 0.5;
         let dy = y - r.y - r.height * 0.5;
-        uv_at(
-            f,
-            0.5 + (cos * dx - sin * dy) / r.width,
-            0.5 + (sin * dx + cos * dy) / r.height,
-        )
+        let raw_u = 0.5 + (cos * dx - sin * dy) / r.width;
+        let raw_v = 0.5 + (sin * dx + cos * dy) / r.height;
+        let (ml, mr, mt, mb) = f.texture_slice_margins;
+        let u = slice_remap_axis(raw_u, r.width, sw, ml, mr, f.effective_scale);
+        let v = slice_remap_axis(raw_v, r.height, sh, mt, mb, f.effective_scale);
+        uv_at(f, u, v)
     })
 }
 fn is_hairline(size: f32) -> bool {
@@ -155,10 +207,16 @@ pub(super) fn emit(
     let texture = match f.widget_type {
         WidgetType::Cooldown => {
             let elapsed = f.cooldown_elapsed_since_start(s.clock.seconds());
-            if !f.cooldown_draw_swipe || elapsed < 0. || elapsed >= f.cooldown_duration {
+            if !f.cooldown_draw_swipe {
                 return;
             }
-            progress = (elapsed / f.cooldown_duration) as f32;
+            progress = if let Some(p) = f.animated_radial_progress {
+                p.clamp(0., 1.)
+            } else if elapsed >= 0. && elapsed < f.cooldown_duration {
+                (elapsed / f.cooldown_duration) as f32
+            } else {
+                return;
+            };
             flags |= vertex_flags::COOLDOWN_SWIPE;
             if f.cooldown_reverse {
                 flags |= vertex_flags::COOLDOWN_REVERSE;
@@ -196,11 +254,7 @@ pub(super) fn emit(
             if owner.statusbar_bar_id == Some(f.id) {
                 fill = status_fill(owner);
             }
-            if f.texture.is_none()
-                && f.texture_file_data_id.is_none()
-                && f.color_texture.is_none()
-                && f.gradient.is_none()
-            {
+            if !has_content(f) {
                 return;
             }
             srv(f, lookup)
@@ -214,21 +268,31 @@ pub(super) fn emit(
     {
         rect = snap_border(rect);
     }
-    let masks: [_; 2] = std::array::from_fn(|i| {
+    if rotation == 0. && f.snap_to_pixel_grid {
+        flags |= vertex_flags::SNAP_PIXEL_GRID;
+    }
+    let masks: [_; 3] = std::array::from_fn(|i| {
         let mask = s.widgets.get(*f.mask_textures.get(i)?)?;
         let r = screen_rect(s, mask);
         if r.width <= 0. || r.height <= 0. {
             return None;
         }
-        Some((mask, r, srv(mask, lookup)?))
+        let id = srv(mask, lookup)?;
+        let nat = mask
+            .texture_source_dimensions
+            .map(|(w, h)| [w as f32, h as f32])
+            .or_else(|| lookup.dimensions(id).map(|[w, h]| [w as f32, h as f32]))
+            .unwrap_or([
+                r.width / mask.effective_scale,
+                r.height / mask.effective_scale,
+            ]);
+        Some((mask, r, id, nat))
     });
-    let ids = masks.map(|m| m.map(|(_, _, id)| id));
-    if ids[0].is_some() {
-        flags |= vertex_flags::MASK0_LUMINANCE;
-    }
-    if ids[1].is_some() {
-        flags |= vertex_flags::MASK1_LUMINANCE;
-    }
+    let ids = masks.map(|m| m.map(|(_, _, id, _)| id));
+    let mask_wrap =
+        masks.map(|m| m.map_or([TexWrapMode::Clamp; 2], |(mf, ..)| [mf.wrap_h, mf.wrap_v]));
+    let texel_snapping_bias = f.texel_snapping_bias.clamp(0.0, 1.0);
+    let filter_mode = f.tex_filter;
     let (l, r, t, b) = f.texture_slice_margins;
     let natural_size = f.texture_source_dimensions.or_else(|| {
         let [width, height] = lookup.dimensions(texture?)?;
@@ -291,10 +355,18 @@ pub(super) fn emit(
                 let local = [x / rect.width, y / rect.height];
                 let dx = x - rect.width * 0.5;
                 let dy = y - rect.height * 0.5;
-                let position = [
+                let mut position = [
                     center[0] + cos * dx - sin * dy,
                     center[1] + sin * dx + cos * dy,
                 ];
+                if let Some([ul, ll, ur, lr]) = f.vertex_offsets {
+                    // Interpolate the four WoW corner offsets across slice seams.
+                    let [u, v] = local;
+                    position[0] +=
+                        mix(mix(ul.0, ur.0, u), mix(ll.0, lr.0, u), v) * f.effective_scale;
+                    position[1] -=
+                        mix(mix(ul.1, ur.1, u), mix(ll.1, lr.1, u), v) * f.effective_scale;
+                }
                 let cu = (x - xs[col]) / (xs[col + 1] - xs[col]);
                 let cv = (y - ys[row]) / (ys[row + 1] - ys[row]);
                 let mut tex_coords = if free_uv {
@@ -324,15 +396,38 @@ pub(super) fn emit(
                     local_uv: local,
                     mask0_uv: mask_uv(masks[0], position),
                     mask1_uv: mask_uv(masks[1], position),
+                    mask2_uv: mask_uv(masks[2], position),
                     desat_and_progress: [desat, progress],
                     tex_slot: texture.map_or(-1, |id| id as i32),
                     mask0_slot: ids[0].map_or(-1, |id| id as i32),
                     mask1_slot: ids[1].map_or(-1, |id| id as i32),
+                    mask2_slot: ids[2].map_or(-1, |id| id as i32),
                     flags: flags | blend as u32,
                     cell_bounds: bounds,
+                    texel_snapping_bias,
                 }
             });
-            list.push_rich_quad(vertices, blend, clip, address(tile_u, tile_v), texture, ids);
+            let wrap_u = if tile_u {
+                TexWrapMode::Repeat
+            } else {
+                f.wrap_h
+            };
+            let wrap_v = if tile_v {
+                TexWrapMode::Repeat
+            } else {
+                f.wrap_v
+            };
+            list.push_wow_quad(
+                vertices,
+                blend,
+                clip,
+                address(tile_u, tile_v),
+                texture,
+                ids,
+                filter_mode,
+                [wrap_u, wrap_v],
+                mask_wrap,
+            );
         }
     }
 }
@@ -383,6 +478,41 @@ pub(super) fn cooldown_edge(
         }
     }
 }
+pub(super) fn cooldown_bling(
+    f: &Frame,
+    now: f64,
+    rect: UiRect,
+    clip: [i32; 4],
+    list: &mut StrataDrawList,
+    lookup: &mut Lookup<'_>,
+) {
+    if !f.cooldown_draw_bling || f.cooldown_duration <= 0. {
+        return;
+    }
+    let rate = if f.cooldown_mod_rate > 0. {
+        f.cooldown_mod_rate
+    } else {
+        1.
+    };
+    let age = now - (f.cooldown_start + f.cooldown_duration / rate);
+    if !(0.0..0.35).contains(&age) {
+        return;
+    }
+    list.push_quad(
+        rect,
+        [1., 0.88, 0.59, (1. - age / 0.35) as f32 * f.effective_alpha],
+        UiBlendMode::Add,
+        clip,
+        f.cooldown_bling_texture
+            .as_deref()
+            .and_then(|p| lookup.resolve(p)),
+        [0., 1., 0., 1.],
+        0.,
+        TexAddressMode::Clamp,
+        false,
+    );
+}
+
 pub(super) fn backdrop(
     f: &Frame,
     r: UiRect,
@@ -391,22 +521,52 @@ pub(super) fn backdrop(
     lookup: &mut Lookup<'_>,
 ) {
     let bd = &f.backdrop;
-    let fill = if bd.enabled {
-        rgba(bd.bg_color, f.effective_alpha)
-    } else {
-        [0.04, 0.04, 0.06, 0.95 * f.effective_alpha]
-    };
-    list.push_quad(
-        r,
-        fill,
-        UiBlendMode::Blend,
-        clip,
-        bd.bg_file.as_deref().and_then(|p| lookup.resolve(p)),
-        [0., 1., 0., 1.],
-        0.,
-        TexAddressMode::Clamp,
-        false,
-    );
+    if !bd.enabled {
+        list.push_solid_rect(
+            r,
+            [0.04, 0.04, 0.06, 0.95 * f.effective_alpha],
+            UiBlendMode::Blend,
+            clip,
+        );
+    } else if bd.bg_file.is_some() || bd.edge_file.is_none() {
+        let (left, right, top, bottom) = if bd.inset_sides == (0., 0., 0., 0.) {
+            (bd.insets, bd.insets, bd.insets, bd.insets)
+        } else {
+            bd.inset_sides
+        };
+        let k = f.effective_scale;
+        let bg = UiRect::new(
+            r.x + left * k,
+            r.y + top * k,
+            r.width - (left + right) * k,
+            r.height - (top + bottom) * k,
+        );
+        let tile_size = if bd.tile_size > 0. {
+            bd.tile_size
+        } else {
+            bd.edge_size
+        } * k;
+        let tile = bd.tile && tile_size > 0.;
+        if bg.width > 0. && bg.height > 0. {
+            let srv = bd.bg_file.as_deref().and_then(|p| lookup.resolve(p));
+            let mut vertices = super::rect_vertices(bg, [rgba(bd.bg_color, f.effective_alpha); 4]);
+            for v in &mut vertices {
+                v.tex_slot = srv.map_or(-1, |s| s as i32);
+                if tile {
+                    v.tex_coords[0] *= bg.width / tile_size;
+                    v.tex_coords[1] *= bg.height / tile_size;
+                }
+            }
+            list.push_rich_quad(
+                vertices,
+                UiBlendMode::Blend,
+                clip,
+                address(tile, tile),
+                srv,
+                [None; 2],
+            );
+        }
+    }
     let w = if bd.enabled {
         bd.edge_size * f.effective_scale
     } else {
@@ -421,6 +581,45 @@ pub(super) fn backdrop(
     } else {
         [0.6, 0.6, 0.6, f.effective_alpha]
     };
+    if bd.edge_file.as_deref().is_some_and(|p| !p.is_empty()) {
+        // Cap corners at half the frame so small frames never draw overlapping pieces.
+        let x = axis_edges(r.width, w, w);
+        let y = axis_edges(r.height, w, w);
+        for (col, (i, j)) in [
+            (0, 1),
+            (2, 1),
+            (1, 0),
+            (1, 2),
+            (0, 0),
+            (2, 0),
+            (0, 2),
+            (2, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let width = x[i + 1] - x[i];
+            let height = y[j + 1] - y[j];
+            if width <= 0. || height <= 0. {
+                continue;
+            }
+            let vertices = CORNERS.map(|[u, v]| {
+                let position = [r.x + x[i] + width * u, r.y + y[j] + height * v];
+                let mut vertex = super::colored_vertex(position, tint);
+                vertex.cell_bounds = [col as f32 / 8., 0., (col + 1) as f32 / 8., 1.];
+                vertex.tex_coords = match col {
+                    0 | 1 => [u, v * if bd.tile_edge { height / w } else { 1. }],
+                    2 | 3 => [v, (1. - u) * if bd.tile_edge { width / w } else { 1. }],
+                    _ => [u, v],
+                };
+                vertex.tex_slot = srv.map_or(-1, |id| id as i32);
+                vertex
+            });
+            let address = address(false, col < 4 && bd.tile_edge);
+            list.push_rich_quad(vertices, UiBlendMode::Blend, clip, address, srv, [None; 2]);
+        }
+        return;
+    }
     for edge in [
         UiRect::new(r.x, r.y, r.width, w),
         UiRect::new(r.x, r.y + r.height - w, r.width, w),

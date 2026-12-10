@@ -13,6 +13,7 @@ pub(crate) const RETAIL_UI_DEFAULTS: &[(&str, &str, u32)] = &[
 pub struct CVarStorage {
     pub temporary: BTreeMap<String, String>,
     defaults: BTreeMap<String, (String, String)>,
+    epoch: std::cell::Cell<u64>,
 }
 impl CVarStorage {
     pub fn register(&mut self, name: &str, default: &str) {
@@ -119,6 +120,11 @@ impl CVarStorage {
                     "timemgralarmtime" => Some("0".into()),
                     "flaggedtutorials" => Some(String::new()),
                     "threatwarning" => Some("3".to_owned()),
+                    "contrast" => Some("50".to_owned()),
+                    "brightness" => Some("50".to_owned()),
+                    "gamma" => Some("1.0".to_owned()),
+                    "colorblindsimulator" => Some("0".to_owned()),
+                    "colorblindweaknessfactor" => Some("0.5".to_owned()),
                     _ => None,
                 },
             })
@@ -140,6 +146,7 @@ impl CVarStorage {
             .or_else(|| self.default_value(provider, name))
     }
     pub fn set(&self, world: &mut WorldState, name: &str, value: String) {
+        self.epoch.set(self.epoch.get().wrapping_add(1));
         if let Some((_, v)) = world
             .cvars
             .iter_mut()
@@ -149,6 +156,9 @@ impl CVarStorage {
         } else {
             world.cvars.insert(name.to_owned(), value);
         }
+    }
+    pub fn epoch(&self) -> u64 {
+        self.epoch.get()
     }
     pub fn bool_value(value: &str) -> bool {
         cached_integer_nonzero(value)

@@ -261,12 +261,34 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
     account::install(lua)?;
     xp::install(lua)?;
     lua.register_function("strsplit", strings::strsplit)?;
+    lua.register_function("strsplittable", strings::strsplittable)?;
     lua.register_function("strjoin", strings::strjoin)?;
+    lua.register_function("strtrim", strings::strtrim)?;
+    lua.register_function("strconcat", strings::strconcat)?;
+    lua.register_function("strlenutf8", strings::strlenutf8)?;
     lua.register_function("nop", |_| Ok(0))?;
     lua.register_function("GetInventorySlotInfo", inventory::slot_info)?;
     lua.register_function("EnumerateFrames", crate::c_api::ui::enumerate_frames)?;
     lua.register_function("GetRealmName", |s| "EmulatedRealm".into_stack(s))?;
     lua.register_function("IsGMClient", |s| false.into_stack(s))?;
+    lua.register_function("ClearTarget", |s| {
+        let had = sim_mut(s)?.world.target_guid.take().is_some();
+        if had {
+            let _ = crate::lua_api::frame::event(s, "PLAYER_TARGET_CHANGED", &[]);
+        }
+        had.into_stack(s)
+    })?;
+    lua.register_function("SetUIVisibility", |s| {
+        let visible = Option::<bool>::from_stack(s, 1)?.unwrap_or(true);
+        let id = sim(s)?.widgets.get_id_by_name("UIParent");
+        if let Some(id) = id {
+            let mut host = sim_mut(s)?;
+            if let Some(f) = host.widgets.get_mut(id) {
+                f.visible = visible;
+            }
+        }
+        Ok(0)
+    })?;
     let set = lua.get_global_val("setfenv");
     registry_set(lua.state_mut(), "engine.setfenv", set);
     let catalog = sim(lua.state_mut())?.catalog.clone();
@@ -291,7 +313,8 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
     let strings = sim(lua.state_mut())?.data_provider.all_global_strings();
     if let DataLookup::Found { value, .. } = strings {
         for (key, text) in value {
-            let value = create_string(lua.state_mut(), &text);
+            let decoded = unescape_global_string(&text);
+            let value = create_string(lua.state_mut(), &decoded);
             lua.set_global_val(&key, value)?;
         }
     }
@@ -306,7 +329,9 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
         ("globalString", |s| {
             let key = String::from_stack(s, 1)?;
             let value = match sim(s)?.data_provider.global_string(&key) {
-                DataLookup::Found { value, .. } => Some(value.to_string()),
+                DataLookup::Found { value, .. } => {
+                    Some(unescape_global_string(&value).into_owned())
+                }
                 _ => None,
             };
             value.into_stack(s)
@@ -349,4 +374,99 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
         registry_set(lua.state_mut(), key, val);
     }
     Ok(())
+}
+
+/// Decode Lua-style escapes stored in `GlobalStrings.db2` (such as `\32`, `\n`, `\"`, `\\`)
+/// while preserving literal single backslashes inside texture paths like `Interface\Common\spacer`.
+fn unescape_global_string(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains('\\') {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                    continue;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                    continue;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                    continue;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                b'\'' => {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                b'0'..=b'9' => {
+                    let mut value: u32 = 0;
+                    let mut consumed = 0;
+                    while consumed < 3 && i + 1 + consumed < bytes.len() {
+                        let d = bytes[i + 1 + consumed];
+                        if !d.is_ascii_digit() {
+                            break;
+                        }
+                        let next = value * 10 + u32::from(d - b'0');
+                        if next > 127 {
+                            break;
+                        }
+                        value = next;
+                        consumed += 1;
+                    }
+                    if consumed > 0 {
+                        out.push(value as u8 as char);
+                        i += 1 + consumed;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod unescape_tests {
+    use super::unescape_global_string;
+
+    #[test]
+    fn decodes_global_string_lua_escapes_and_preserves_paths() {
+        assert_eq!(unescape_global_string("说：\\32"), "说： ");
+        assert_eq!(
+            unescape_global_string("第一行\\n第二行\\\"引用\\\"\\\\斜杠"),
+            "第一行\n第二行\"引用\"\\斜杠"
+        );
+        assert_eq!(
+            unescape_global_string("|TInterface\\Common\\spacer:12:11:-1:-1|t"),
+            "|TInterface\\Common\\spacer:12:11:-1:-1|t"
+        );
+        assert_eq!(
+            unescape_global_string("|TInterface\\\\FriendsFrame\\\\UI-Toast.tga:16:16|t"),
+            "|TInterface\\FriendsFrame\\UI-Toast.tga:16:16|t"
+        );
+    }
 }

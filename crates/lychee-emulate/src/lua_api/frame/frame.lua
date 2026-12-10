@@ -67,30 +67,36 @@ local function fields(f)
     if not data[k] then data[k]={scripts={},hooks={}} end
     return data[k]
 end
-local function callScript(f,name,fn,...)
-    if fn and (name~="OnSizeChanged" or host.layoutScriptAllowed(f,fn)) then fn(f,...) end
+local function callScript(f,name,fn,isolated,...)
+    if fn and (name~="OnSizeChanged" or host.layoutScriptAllowed(f,fn)) then
+        if isolated then secureCall(fn,f,...) else fn(f,...) end
+    end
 end
 local function runScript(f,name,main,hooks,...)
+    local entrySecure=isSecure()
     local d=fields(f)
     local before=d.precall and d.precall[name]
     local after=d.postcall and d.postcall[name]
-    callScript(f,name,before,...)
+    callScript(f,name,before,entrySecure,...)
     if main and name=="OnAttributeChanged" and d.protectedAttributeOwner==f and d.scripts[name]==main then
         secureCall(main,f,...)
     else
-        callScript(f,name,main,...)
+        callScript(f,name,main,entrySecure,...)
     end
     if hooks then
-        for i=1,#hooks do callScript(f,name,hooks[i],...) end
+        for i=1,#hooks do callScript(f,name,hooks[i],entrySecure,...) end
     end
-    callScript(f,name,after,...)
+    callScript(f,name,after,entrySecure,...)
+end
+local function makeDispatchWrapper(name,main,hooks)
+    return function(self,...) runScript(self,name,main,hooks,...) end
 end
 local function handler(f,name,main,hooks)
     local d=fields(f)
     if not hooks and not (d.precall and d.precall[name]) and not (d.postcall and d.postcall[name]) then
         if not main or name~="OnSizeChanged" then return main end
     end
-    return function(self,...) runScript(self,name,main,hooks,...) end
+    return secureCall(makeDispatchWrapper,name,main,hooks)
 end
 local function bind(f,name,main,hooks)
     host.bind(f,name,handler(f,name,main,hooks))
@@ -216,8 +222,12 @@ function Frame:ChildUpdate(scriptId,message)
         end
     end
 end
-function Frame:SetBackdrop(v) host.guard(self);fields(self).backdrop=v end
+function Frame:SetBackdrop(v) host.guard(self);fields(self).backdrop=v;host.backdrop(self,"set",v) end
 function Frame:GetBackdrop() return fields(self).backdrop end
+function Frame:SetBackdropColor(r,g,b,a) host.guard(self);fields(self).BackdropColor={r,g,b,a};host.backdrop(self,"color",r,g,b,a) end
+function Frame:GetBackdropColor() local v=fields(self).BackdropColor;if v then return unpack(v) end end
+function Frame:SetBackdropBorderColor(r,g,b,a) host.guard(self);fields(self).BackdropBorderColor={r,g,b,a};host.backdrop(self,"border",r,g,b,a) end
+function Frame:GetBackdropBorderColor() local v=fields(self).BackdropBorderColor;if v then return unpack(v) end end
 local function stored(methods,name,default)
     methods["Set"..name]=function(self,...) host.guard(self);fields(self)[name]={...} end
     methods["Get"..name]=function(self)
@@ -225,11 +235,12 @@ local function stored(methods,name,default)
         if v then return unpack(v) end
     end
 end
-for _,n in ipairs({"BackdropColor","BackdropBorderColor","HitRectInsets","ClampRectInsets","ID","ResizeBounds"}) do stored(Frame,n) end
+for _,n in ipairs({"HitRectInsets","ClampRectInsets","ID","ResizeBounds"}) do stored(Frame,n) end
 stored(Frame,"HyperlinksEnabled",{false})
 host.native("Frame",Frame)
 local Texture=copy(Region)
 for _,name in ipairs({"Texture","Atlas","Rotation","DrawLayer"}) do property(Texture,name) end
+function Texture:SetTexture(path,hWrap,vWrap,filterMode) host.property(self,"Texture",path,hWrap,vWrap,filterMode) end
 for _,name in ipairs({"TexCoord","VertexColor","BlendMode","HorizTile","VertTile","Desaturated","ColorTexture"}) do stored(Texture,name) end
 function Texture:AddMaskTexture(m) local d=fields(self);d.masks=d.masks or {};table.insert(d.masks,m) end
 function Texture:RemoveMaskTexture(m) local t=fields(self).masks or {};for i,v in ipairs(t) do if v==m then table.remove(t,i);return end end end
@@ -238,7 +249,6 @@ function Texture:GetMaskTexture(i) return (fields(self).masks or {})[i] end
 host.native("Texture",Texture)
 function Texture:SetAtlas(name,useSize) host.property(self,"Atlas",name,useSize) end
 local Line=copy(Texture)
-for _,name in ipairs({"StartPoint","EndPoint","Thickness"}) do stored(Line,name) end
 local function font_methods(methods)
     property(methods,"Text",nil,nil,false)
     function methods:SetText(value)
@@ -362,11 +372,11 @@ local function anim_methods(tbl,names)
     for name in names:gmatch("%S+") do tbl[name]=function(self,...) return host.animation(self,name,...) end end
 end
 anim_methods(group,"SetLooping GetLooping SetToFinalAlpha GetToFinalAlpha Play Stop Pause Finish IsPlaying IsPaused IsDone GetDuration GetProgress GetElapsed GetAnimations SetSpeedMultiplier GetSpeedMultiplier")
-anim_methods(anim,"SetDuration GetDuration SetStartDelay GetStartDelay SetEndDelay GetEndDelay SetFromAlpha GetFromAlpha SetToAlpha GetToAlpha SetOrder GetOrder GetElapsed GetProgress GetTarget GetParent GetRegionParent SetSmoothing GetSmoothing")
+anim_methods(anim,"SetDuration GetDuration SetStartDelay GetStartDelay SetEndDelay GetEndDelay SetFromAlpha GetFromAlpha SetToAlpha GetToAlpha SetFromPercent GetFromPercent SetToPercent GetToPercent SetOrder GetOrder GetElapsed GetProgress GetTarget GetParent GetRegionParent SetSmoothing GetSmoothing")
 function group:Restart() self:Stop(); self:Play() end
 types.AnimationGroup=group
 for name in ("Animation Alpha Translation Scale Rotation LineTranslation LineScale Path FlipBook VertexColor TextureCoordTranslation RadialProgress"):gmatch("%S+") do types[name]=anim end
-local function texture_slot(methods,key)
+local function texture_slot(methods,key,fill)
     methods["Set"..key]=function(self,texture)
         host.guard(self)
         if texture==nil then host.attach(self,key,nil);return end
@@ -377,7 +387,7 @@ local function texture_slot(methods,key)
             else
                 child:SetTexture(texture)
             end
-            if key~="ThumbTexture" and child:GetNumPoints()==0 then child:SetAllPoints(self) end
+            if fill~=false and key~="ThumbTexture" and child:GetNumPoints()==0 then child:SetAllPoints(self) end
             texture=child
         end
         assert(texture:IsObjectType("Texture"),"expected texture")
@@ -402,7 +412,7 @@ for _,slot in ipairs({"Normal","Pushed","Highlight","Disabled","Checked","Disabl
 end
 for key in ("ColorAlphaTexture ColorAlphaThumbTexture ColorValueTexture ColorValueThumbTexture ColorWheelTexture ColorWheelThumbTexture"):gmatch("%S+") do
     types.ColorSelect["Get"..key]=function(self) return host.attach(self,key) end
-    texture_slot(types.ColorSelect,key)
+    texture_slot(types.ColorSelect,key,false)
 end
 function types.ColorSelect:ClearColorWheelTexture() self:SetColorWheelTexture(nil) end
 texture_slot(StatusBar,"StatusBarTexture");texture_slot(Slider,"ThumbTexture")
@@ -486,7 +496,36 @@ local function xml(op,self,a,b,c)
             local f=_G[name]
             if f and f:IsShown() then f:Hide();closed=true end
         end
+        if not closed and type(CloseWindows)=="function" then
+            if secureCall(CloseWindows) then closed=true end
+        end
+        if not closed and type(ToggleGameMenu)=="function" then
+            secureCall(ToggleGameMenu)
+            closed=true
+        end
         return closed
+    elseif op=="binding" then
+        if self=="ENTER" or self=="/" or self=="OPENCHATSLASH" then
+            local prefix=self=="OPENCHATSLASH" and "/" or ""
+            if type(ChatFrame_OpenChat)=="function" then
+                secureCall(ChatFrame_OpenChat,prefix)
+                return true
+            elseif type(ChatFrameUtil)=="table" and type(ChatFrameUtil.OpenChat)=="function" then
+                secureCall(ChatFrameUtil.OpenChat,prefix)
+                return true
+            end
+            return false
+        end
+        local toggle=_G[self]
+        if type(toggle)=="function" then
+            if self=="ToggleCharacter" then
+                secureCall(toggle,"PaperDollFrame")
+            else
+                secureCall(toggle)
+            end
+            return true
+        end
+        return false
     elseif op=="intrinsicScript" then
         local d=fields(self)
         d[c]=d[c] or {}

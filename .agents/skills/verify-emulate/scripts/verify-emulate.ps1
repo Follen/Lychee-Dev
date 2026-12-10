@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('doctor','arch-gates','drive-slice','drive-replay','drive-rurutia','drive-six-products','drive-headed-smoke','drive-visual-diff','cleanup')]
+    [ValidateSet('doctor','arch-gates','drive-slice','drive-replay','drive-rurutia','drive-six-products','drive-render-pipeline','drive-headed-smoke','drive-visual-diff','cleanup')]
     [string]$Action,
     [string]$WorkDir = (Join-Path $env:TEMP 'lychee-emulate-verify-work'),
     [string]$ProofDir = (Join-Path $env:TEMP 'lychee-emulate-verify-proof'),
@@ -226,6 +226,92 @@ switch ($Action) {
             [ordered]@{ product=$product; snapshot=$r.data.snapshot_commit; boot=$r.data.status.boot_mode; elapsed_ms=$r.elapsed_ms; eval_result=$r.data.eval_result; lua_errors=$r.data.lua_errors }
         }
         Save-Json 'six-products.json' $results
+    }
+    drive-render-pipeline {
+        $instance = Join-Path $work 'render-pipeline'
+        Copy-Bindings $instance $products
+        $pipeEval = @'
+local f = CreateFrame("Frame", "VerifyRenderPipelineFrame", UIParent)
+f:SetSize(64, 64)
+f:SetPoint("TOPLEFT", 16, -16)
+local t = f:CreateTexture(nil, "ARTWORK")
+t:SetAllPoints()
+t:SetTexture(134400, "MIRROR", "CLAMPTOWHITE", "NEAREST")
+t:SetTexelSnappingBias(0.75)
+t:SetDesaturated(true)
+t:SetVertexColor(0, 1, 0, 1)
+t:SetBlendMode("ADD")
+local m1 = f:CreateMaskTexture(); m1:SetAllPoints(); m1:SetTexture(134400, "REPEAT", "CLAMP")
+local m2 = f:CreateMaskTexture(); m2:SetAllPoints(); m2:SetTexture(134400, "CLAMPTOBLACK", "MIRROR")
+local m3 = f:CreateMaskTexture(); m3:SetAllPoints(); m3:SetTexture(134400); m3:SetTextureSliceMargins(8, 8, 8, 8)
+t:AddMaskTexture(m1); t:AddMaskTexture(m2); t:AddMaskTexture(m3)
+local fs = f:CreateFontString(nil, "OVERLAY")
+fs:SetPoint("CENTER")
+fs:SetFont("Fonts\\FRIZQT__.TTF", 14, "OUTLINE, MONOCHROME, SLUG")
+fs:SetText("RenderPipe")
+local defC, defB, defG = GetCVar("contrast"), GetCVar("brightness"), GetCVar("gamma")
+SetCVar("contrast", "75"); SetCVar("brightness", "60"); SetCVar("gamma", "1.6")
+SetCVar("colorblindSimulator", "1"); SetCVar("colorblindWeaknessFactor", "0.8")
+return tonumber(defC) == 50 and tonumber(defB) == 50 and tonumber(defG) == 1
+    and tonumber(GetCVar("contrast")) == 75 and tonumber(GetCVar("colorblindSimulator")) == 1
+    and t:GetNumMaskTextures() == 3 and A_Admin == nil
+'@
+        $results = foreach ($product in $products) {
+            $r = Invoke-ReadOnlyRun $instance "render-pipe-$product" @('--channel',$product,'--frames','2','--eval',$pipeEval)
+            Check ($r.data.status.boot_mode -eq 'full_game' -and $r.data.snapshot_commit -and $r.data.status.blizzard_addons_loaded -gt 0) "No bound Base UI for render pipeline on $product"
+            [ordered]@{ product=$product; snapshot=$r.data.snapshot_commit; boot=$r.data.status.boot_mode; elapsed_ms=$r.elapsed_ms; eval_result=$r.data.eval_result; lua_errors=$r.data.lua_errors }
+        }
+        Save-Json 'render-pipeline-six-builds.json' $results
+
+        Copy-Bindings $hostHome 'retail'
+        $sid = 'verify-rpipe-' + [guid]::NewGuid().ToString('N')
+        Add-Content -LiteralPath $sessions -Value $sid
+        $started = Invoke-Emu @('start','--session',$sid,'--addon',$lychee,'--channel','retail','--viewport','1600x900','--ui-scale','1.0') 'render-pipeline-start'
+        try {
+            Check ($started.status.boot_mode -eq 'full_game' -and !$started.status.lua_error_count) 'Render pipeline session failed full_game boot'
+            $null = Invoke-CheckedApply $sid 'render-pipeline-open' @('--slash','/dev','--eval','LycheeToolkitWindow:IsShown() and A_Admin == nil')
+
+            $basePng = Join-Path $proof 'render-pipeline-base.png'
+            $null = Invoke-Emu @('screenshot','--session',$sid,'--adapter','warp','--out',$basePng) 'render-pipeline-base-capture'
+            $baseM = Get-Content -LiteralPath "$basePng.manifest.json" -Raw | ConvertFrom-Json
+            Check ($baseM.missing_assets -is [array] -and !$baseM.missing_assets.Count) 'Unresolved textures in render-pipeline-base.png'
+
+            $null = Invoke-CheckedApply $sid 'render-pipeline-post-cvars' @('--eval','SetCVar("contrast","80"); SetCVar("brightness","65"); SetCVar("gamma","1.8"); SetCVar("colorblindSimulator","1"); SetCVar("colorblindWeaknessFactor","1.0"); return GetCVar("colorblindSimulator") == "1"')
+            $postPng = Join-Path $proof 'render-pipeline-post.png'
+            $null = Invoke-Emu @('screenshot','--session',$sid,'--adapter','warp','--out',$postPng) 'render-pipeline-post-capture'
+            $postM = Get-Content -LiteralPath "$postPng.manifest.json" -Raw | ConvertFrom-Json
+            Check ($postM.missing_assets -is [array] -and !$postM.missing_assets.Count) 'Unresolved textures in render-pipeline-post.png'
+            Check ($baseM.pixel_sha256 -cne $postM.pixel_sha256) 'Post-processing CVars did not alter rendered GPU pixels'
+
+            $postDiff = Invoke-Emu @('visual-diff','--reference',$basePng,'--candidate',$postPng,'--heatmap',(Join-Path $proof 'render-pipeline-post-heatmap.png')) 'render-pipeline-post-diff'
+            Check ($postDiff.comparable -and !$postDiff.passed -and $postDiff.regions[0].different -gt 0) 'Post-process visual diff did not detect expected pixel shift'
+
+            $null = Invoke-CheckedApply $sid 'render-pipeline-reset-cvars' @('--eval','SetCVar("contrast","50"); SetCVar("brightness","50"); SetCVar("gamma","1.0"); SetCVar("colorblindSimulator","0"); return true')
+
+            $stepActions = @(1..10 | ForEach-Object { @{ op='step_clock'; delta_us=16667 } })
+            $swStep = [Diagnostics.Stopwatch]::StartNew()
+            $null = Invoke-CheckedApply $sid 'render-pipeline-perf-step' @('--actions-json',(ConvertTo-Json -InputObject $stepActions -Compress),'--eval','true')
+            $swStep.Stop()
+
+            $moveActions = @(1..10 | ForEach-Object { @{ op='dispatch_input'; input=@{ kind='mouse_move'; x=(400 + $_ * 20); y=300 } } })
+            $swMove = [Diagnostics.Stopwatch]::StartNew()
+            $null = Invoke-CheckedApply $sid 'render-pipeline-perf-move' @('--actions-json',(ConvertTo-Json -InputObject $moveActions -Compress),'--eval','true')
+            $swMove.Stop()
+
+            Save-Json 'render-pipeline-perf.json' ([ordered]@{
+                viewport = '1600x900'
+                step_clock_10_ms = $swStep.ElapsedMilliseconds
+                mouse_move_10_ms = $swMove.ElapsedMilliseconds
+                base_sha256 = $baseM.pixel_sha256
+                post_sha256 = $postM.pixel_sha256
+                post_diff_pixels = $postDiff.regions[0].different
+            })
+        } finally {
+            $stopped = Invoke-Emu @('stop','--session',$sid) 'render-pipeline-stop'
+            Check ($stopped.stopped -and $stopped.pid -eq $started.pid) "Host $sid did not acknowledge stop"
+            $process = Get-Process -Id $started.pid -ErrorAction SilentlyContinue
+            if ($process) { Check ($process.WaitForExit(10000)) "Host $sid remained alive after stop" }
+        }
     }
     drive-headed-smoke {
         Copy-Bindings $hostHome 'retail'

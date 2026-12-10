@@ -157,8 +157,10 @@ fn sliced_texture_and_dual_masks_share_screen_space() {
     let v = b.vertices[0];
     assert!(v.mask0_uv.iter().all(|v| (v - 0.1).abs() < 1e-6));
     assert!(v.mask1_uv.iter().all(|v| (v - 0.2).abs() < 1e-6));
-    let flags = vertex_flags::MASK0_LUMINANCE | vertex_flags::MASK1_LUMINANCE;
-    assert_eq!(v.flags & flags, flags);
+    // Verified from Wow.exe ui.bls PERM 1: MaskTexture samples alpha only (never luminance).
+    let lum_flags = vertex_flags::MASK0_LUMINANCE | vertex_flags::MASK1_LUMINANCE;
+    assert_eq!(v.flags & lum_flags, 0);
+    assert_ne!(v.flags & vertex_flags::SNAP_PIXEL_GRID, 0);
 }
 #[test]
 fn cooldown_uses_manual_clock_and_changes_fingerprint() {
@@ -510,4 +512,248 @@ fn same_level_siblings_paint_in_frame_order() {
         .filter_map(|r| r.texture_srv_id)
         .collect();
     assert_eq!(slots, [1, 2]);
+}
+
+#[test]
+fn wow_render_pipeline_three_masks_wraps_filters_font_flags_and_post_process_across_all_builds() {
+    for (alias, version, iface) in [
+        ("retail", "12.0.5", 120005),
+        ("forever", "1.60.1", 16001),
+        ("classic", "5.5.0", 50500),
+        ("titan", "3.80.0", 38000),
+        ("classic-era", "1.15.8", 11508),
+        ("anniversary", "2.5.5", 20505),
+    ] {
+        let mut e = support::env_for_channel(alias, version, iface);
+        // Default CVars must yield an identity post-process pass (zero extra GPU pass).
+        let default_scene = e.emit_scene(&mut |_| None);
+        assert!(
+            default_scene.post_process.is_identity(),
+            "{alias}: default post_process must be identity: {:?}",
+            default_scene.post_process
+        );
+
+        e.exec(
+            r#"
+            local f = CreateFrame("Frame", "RenderPipeTest", UIParent)
+            f:SetSize(64, 64)
+            f:SetPoint("TOPLEFT", 10, -10)
+            local t = f:CreateTexture(nil, "ARTWORK")
+            t:SetAllPoints()
+            t:SetTexture("base_tex", "MIRROR", "CLAMPTOWHITE", "NEAREST")
+            t:SetTexelSnappingBias(0.75)
+            local m1 = f:CreateMaskTexture()
+            m1:SetAllPoints()
+            m1:SetTexture("mask_a", "REPEAT", "CLAMP")
+            local m2 = f:CreateMaskTexture()
+            m2:SetAllPoints()
+            m2:SetTexture("mask_b", "CLAMPTOBLACK", "MIRROR")
+            local m3 = f:CreateMaskTexture()
+            m3:SetAllPoints()
+            m3:SetTexture("mask_c")
+            m3:SetTextureSliceMargins(8, 8, 8, 8)
+            t:AddMaskTexture(m1)
+            t:AddMaskTexture(m2)
+            t:AddMaskTexture(m3)
+
+            local fs = f:CreateFontString(nil, "OVERLAY")
+            fs:SetPoint("CENTER")
+            fs:SetFont("Fonts\\FRIZQT__.TTF", 14, "OUTLINE, MONOCHROME, SLUG")
+            fs:SetText("Hello")
+
+            SetCVar("contrast", "75")
+            SetCVar("brightness", "60")
+            SetCVar("gamma", "2.0")
+            SetCVar("colorblindSimulator", "2")
+            SetCVar("colorblindWeaknessFactor", "0.8")
+        "#,
+        )
+        .unwrap();
+
+        let scene = e.emit_scene(&mut |name| match name {
+            "base_tex" => Some(1),
+            "mask_a" => Some(2),
+            "mask_b" => Some(3),
+            "mask_c" => Some(4),
+            _ => None,
+        });
+        let run = scene
+            .strata_batches
+            .iter()
+            .flat_map(|b| &b.runs)
+            .find(|r| r.texture_srv_id == Some(1))
+            .expect("base_tex run missing");
+        assert_eq!(run.mask0_srv_id, Some(2));
+        assert_eq!(run.mask1_srv_id, Some(3));
+        assert_eq!(run.mask2_srv_id, Some(4));
+        assert_eq!(run.filter_mode, TexFilterMode::Nearest);
+        assert_eq!(run.wrap_u, TexWrapMode::Mirror);
+        assert_eq!(run.wrap_v, TexWrapMode::ClampToWhite);
+        assert_eq!(run.mask_wrap[0], [TexWrapMode::Repeat, TexWrapMode::Clamp]);
+        assert_eq!(
+            run.mask_wrap[1],
+            [TexWrapMode::ClampToBlack, TexWrapMode::Mirror]
+        );
+        assert_eq!(
+            run.mask_wrap[2],
+            [
+                TexWrapMode::ClampToBlackAdditive,
+                TexWrapMode::ClampToBlackAdditive
+            ]
+        );
+
+        let vert = scene
+            .strata_batches
+            .iter()
+            .flat_map(|b| &b.vertices)
+            .find(|v| v.tex_slot == 1)
+            .expect("base_tex vertex missing");
+        assert!((vert.texel_snapping_bias - 0.75).abs() < 1e-5);
+
+        let tr = scene
+            .strata_batches
+            .iter()
+            .flat_map(|b| &b.text_runs)
+            .find(|tr| tr.text == "Hello")
+            .expect("Hello text run missing");
+        assert!(tr.monochrome);
+        assert_eq!(tr.outline, FontOutlineMode::Outline);
+
+        assert!(!scene.post_process.is_identity());
+        assert!((scene.post_process.contrast - 1.5).abs() < 1e-4);
+        assert!((scene.post_process.brightness - 0.1).abs() < 1e-4);
+        assert!((scene.post_process.gamma - 0.5).abs() < 1e-4);
+        assert_eq!(scene.post_process.colorblind_mode, 2);
+        assert!((scene.post_process.colorblind_strength - 0.8).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn visual_epoch_stays_stable_on_idle_ticks_and_redundant_setters() {
+    let mut s = EmulateSession::new(SessionConfig::default(), None, None).unwrap();
+    s.fire_startup_events().unwrap();
+    s.eval_addon_lua(
+        r#"
+        VisFrame = CreateFrame("Frame", "VisFrame", UIParent)
+        VisFrame:SetSize(120, 40)
+        VisFrame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 20, -20)
+        VisLabel = VisFrame:CreateFontString(nil, "OVERLAY")
+        VisLabel:SetPoint("CENTER")
+        VisLabel:SetText("Stable")
+        VisLabel:SetTextColor(1, 1, 1, 1)
+
+        HidFrame = CreateFrame("Frame", "HidFrame", UIParent)
+        HidFrame:SetSize(80, 30)
+        HidFrame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 10, -10)
+        HidLabel = HidFrame:CreateFontString(nil, "OVERLAY")
+        HidLabel:SetText("Hidden")
+        HidFrame:Hide()
+
+        VisFrame:SetScript("OnUpdate", function()
+            VisFrame:ClearAllPoints()
+            VisFrame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 20, -20)
+            VisLabel:SetText("Stable")
+            VisLabel:SetTextColor(1, 1, 1, 1)
+            HidLabel:SetText("MutatedHidden" .. tostring(GetTime()))
+        end)
+        "#,
+    )
+    .unwrap();
+    let _ = s.snapshot_scene();
+    s.step_clock(16_667).unwrap();
+
+    let baseline = s.visual_epoch();
+    for _ in 0..5 {
+        s.step_clock(16_667).unwrap();
+    }
+    assert_eq!(
+        s.visual_epoch(),
+        baseline,
+        "idle OnUpdate with identical anchor/text and hidden-frame edits must not advance visual_epoch"
+    );
+
+    s.eval_addon_lua(r#"VisFrame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 48, -20)"#)
+        .unwrap();
+    assert_ne!(
+        s.visual_epoch(),
+        baseline,
+        "moving a visible frame must advance visual_epoch"
+    );
+
+    let before_show = s.visual_epoch();
+    s.eval_addon_lua("HidFrame:Show()").unwrap();
+    assert_ne!(
+        s.visual_epoch(),
+        before_show,
+        "showing a previously hidden frame must advance visual_epoch"
+    );
+}
+
+#[test]
+fn scroll_offset_updates_visual_and_hit_without_marking_subtree_layout_dirty() {
+    let mut e = support::env();
+    e.exec(
+        r#"
+        local sf = CreateFrame("ScrollFrame", "PerfScroll", UIParent)
+        sf:SetSize(200, 100)
+        sf:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 10, -10)
+        local child = CreateFrame("Frame", "PerfScrollChild", sf)
+        child:SetSize(200, 400)
+        sf:SetScrollChild(child)
+        local btn = CreateFrame("Button", "PerfScrollBtn", child)
+        btn:SetSize(180, 30)
+        btn:SetPoint("TOPLEFT", child, "TOPLEFT", 10, -120)
+        btn:EnableMouse(true)
+        "#,
+    )
+    .unwrap();
+    let _ = e.emit_scene(&mut |_| None);
+    let epoch_before = e.state.borrow().visual_epoch();
+
+    e.exec("PerfScroll:SetVerticalScroll(100)").unwrap();
+    assert!(
+        !e.state.borrow().widgets.has_pending_layout_work(),
+        "SetVerticalScroll must not mark the scrolled subtree rect-dirty"
+    );
+    assert_ne!(
+        e.state.borrow().visual_epoch(),
+        epoch_before,
+        "SetVerticalScroll must advance visual_epoch"
+    );
+    let scene = e.emit_scene(&mut |_| None);
+    let hit = scene
+        .hit_regions
+        .iter()
+        .find(|r| r.name.as_deref() == Some("PerfScrollBtn"))
+        .expect("scrolled button should be visible inside clip");
+    assert!((hit.rect.y - 30.0).abs() < 1.5, "got {:?}", hit.rect);
+}
+
+#[test]
+fn active_on_update_cache_skips_hidden_frames_and_refreshes_on_show_hide() {
+    let mut s = EmulateSession::new(SessionConfig::default(), None, None).unwrap();
+    s.fire_startup_events().unwrap();
+    s.eval_addon_lua(
+        r#"
+        _G.HiddenTicks = 0
+        _G.VisibleTicks = 0
+        HidTickFrame = CreateFrame("Frame", "HidTickFrame", UIParent)
+        HidTickFrame:Hide()
+        HidTickFrame:SetScript("OnUpdate", function() _G.HiddenTicks = _G.HiddenTicks + 1 end)
+
+        VisTickFrame = CreateFrame("Frame", "VisTickFrame", UIParent)
+        VisTickFrame:SetScript("OnUpdate", function() _G.VisibleTicks = _G.VisibleTicks + 1 end)
+        "#,
+    )
+    .unwrap();
+    s.step_clock(16_667).unwrap();
+    s.step_clock(16_667).unwrap();
+    assert_eq!(s.eval_addon_lua("return _G.HiddenTicks").unwrap(), "0");
+    assert_eq!(s.eval_addon_lua("return _G.VisibleTicks").unwrap(), "2");
+
+    s.eval_addon_lua("HidTickFrame:Show(); VisTickFrame:Hide()")
+        .unwrap();
+    s.step_clock(16_667).unwrap();
+    assert_eq!(s.eval_addon_lua("return _G.HiddenTicks").unwrap(), "1");
+    assert_eq!(s.eval_addon_lua("return _G.VisibleTicks").unwrap(), "2");
 }

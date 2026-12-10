@@ -111,6 +111,14 @@ fn is_mode(s: &mut LuaState, wanted: u8) -> LuaResult<u32> {
     matched.into_stack(s)
 }
 pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
+    lua.register_function("SetCursor", |s| {
+        let cursor = match stack_val(s, 1) {
+            Val::Num(id) => Some(id.to_string()),
+            value => val_to_string(s, value).filter(|name| !name.is_empty()),
+        };
+        sim_mut(s)?.custom_cursor = cursor;
+        true.into_stack(s)
+    })?;
     lua.register_function("GetCursorPosition", |s| {
         let pos = sim(s)?.cursor_position();
         pos.into_stack(s)
