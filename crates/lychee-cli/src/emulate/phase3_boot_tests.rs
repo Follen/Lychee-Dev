@@ -31,6 +31,7 @@ fn open(channel: &str, mount: Option<&Path>) -> WowLuaEnv {
 }
 
 #[test]
+#[ignore = "requires local WoW client and cached channel snapshots"]
 fn phase3_six_product_game_boot() {
     let mut failures = Vec::new();
     for channel in [
@@ -123,6 +124,7 @@ fn run_addon(toc: &Path, slash: &str) -> WowLuaEnv {
 }
 
 #[test]
+#[ignore = "requires local WoW client and cached channel snapshots"]
 fn phase3_rurutiasuite() {
     let path = Path::new(
         r"D:\Game\World of Warcraft\_retail_\Interface\AddOns\RurutiaSuite\RurutiaSuite_Mainline.toc",
@@ -171,6 +173,7 @@ fn phase3_rurutiasuite() {
 }
 
 #[test]
+#[ignore = "requires local WoW client and cached channel snapshots"]
 fn phase3_lychee_workbench() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addon/Lychee Dev.toc");
     let mut env = run_addon(&path, "/dev");
