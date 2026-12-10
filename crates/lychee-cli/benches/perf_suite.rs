@@ -174,6 +174,8 @@ fn main() -> Result<()> {
         lua_workload(&mut suite, small)?;
     }
     source_workloads(&mut suite, &root, &cache)?;
+    #[cfg(feature = "emulate")]
+    emulate_and_vm_workloads(&mut suite)?;
     if suite.results.is_empty() {
         return Err(format!("no workload matches {:?}", suite.args.filter).into());
     }
@@ -922,6 +924,97 @@ fn source_workloads(suite: &mut Suite, root: &Path, cache: &Path) -> Result<()> 
                     || !c.signatures.is_empty()
                     || !c.declarations.is_empty()));
                 Ok((pages.len() + refs.len() + ctx.len(), Digest::json(out)?))
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "emulate")]
+fn emulate_and_vm_workloads(suite: &mut Suite) -> Result<()> {
+    use lychee_emulate::{EmulateSession, SessionConfig};
+    if suite.selected("emulate_session_boot") {
+        suite.measure(
+            "emulate_session_boot",
+            "frames",
+            || {
+                let mut s = EmulateSession::new(SessionConfig::default(), None, None)?;
+                s.eval_addon_lua(
+                    "local root = CreateFrame('Frame', 'BenchRoot', UIParent)\n\
+                     root:SetSize(400, 300); root:SetPoint('CENTER')\n\
+                     for i = 1, 32 do\n\
+                       local f = CreateFrame('Button', 'BenchBtn'..i, root)\n\
+                       f:SetSize(80, 20); f:SetPoint('TOPLEFT', root, 'TOPLEFT', (i%4)*90, -math.floor(i/4)*24)\n\
+                       local fs = f:CreateFontString(nil, 'OVERLAY'); fs:SetText('Item '..i)\n\
+                     end",
+                )?;
+                let scene = s.snapshot_scene();
+                let count = s.frames_summary().len();
+                let runs: usize = scene.strata_batches.iter().map(|d| d.runs.len() + d.text_runs.len()).sum();
+                Ok((count, runs, scene.hit_regions.len()))
+            },
+            |(count, runs, hits)| {
+                assert!(*count >= 33);
+                assert!(*runs > 0);
+                Ok((*count, Digest::json(&(count, runs, hits))?))
+            },
+        )?;
+    }
+    if suite.selected("emulate_layout_scene_emit") {
+        let mut s = EmulateSession::new(SessionConfig::default(), None, None)?;
+        s.eval_addon_lua(
+            "BenchPanel = CreateFrame('Frame', 'BenchPanel', UIParent)\n\
+             BenchPanel:SetSize(800, 600); BenchPanel:SetPoint('CENTER')\n\
+             BenchItems = {}\n\
+             for i = 1, 256 do\n\
+               local f = CreateFrame('Frame', nil, BenchPanel)\n\
+               f:SetSize(40, 18); f:SetPoint('TOPLEFT', BenchPanel, 'TOPLEFT', (i%16)*48, -math.floor(i/16)*22)\n\
+               local t = f:CreateTexture(nil, 'ARTWORK'); t:SetAllPoints(f); t:SetColorTexture(0.2, 0.4, 0.8, 0.9)\n\
+               local fs = f:CreateFontString(nil, 'OVERLAY'); fs:SetAllPoints(f); fs:SetText('R'..i)\n\
+               BenchItems[i] = f\n\
+             end",
+        )?;
+        let mut toggle = false;
+        suite.measure(
+            "emulate_layout_scene_emit",
+            "draw_runs",
+            || {
+                toggle = !toggle;
+                let w = if toggle { 1920 } else { 2560 };
+                let h = if toggle { 1080 } else { 1440 };
+                s.set_viewport(w, h);
+                let scene = s.snapshot_scene();
+                let runs: usize = scene.strata_batches.iter().map(|d| d.runs.len() + d.text_runs.len()).sum();
+                let hits = s.inspect_point(w as f32 / 2.0, h as f32 / 2.0).len();
+                Ok((runs, hits))
+            },
+            |(runs, hits)| {
+                assert!(*runs >= 256);
+                Ok((*runs, Digest::json(&(runs, hits))?))
+            },
+        )?;
+    }
+    if suite.selected("lua_vm_compute_table_gc") {
+        let mut s = EmulateSession::new(SessionConfig::default(), None, None)?;
+        let script = "\
+            local acc = 0\n\
+            local t = {}\n\
+            for i = 1, 20000 do\n\
+              local k = 'k' .. (i % 256)\n\
+              local prev = t[k] or 0\n\
+              t[k] = prev + (i % 17)\n\
+              acc = (acc + t[k] * 3 + i) % 1000000007\n\
+            end\n\
+            local sum = 0\n\
+            for i = 0, 255 do sum = (sum + (t['k'..i] or 0)) % 1000000007 end\n\
+            return tostring(acc) .. ':' .. tostring(sum)";
+        suite.measure(
+            "lua_vm_compute_table_gc",
+            "iterations",
+            || Ok(s.eval_addon_lua(script)?),
+            |out| {
+                assert!(out.contains(':'), "unexpected VM output: {out}");
+                Ok((20_000, Digest::json(out)?))
             },
         )?;
     }
