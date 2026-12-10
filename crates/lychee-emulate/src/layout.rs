@@ -893,18 +893,42 @@ pub fn frame_position_from_anchor(
     }
 }
 
+/// Measure in device pixels, then return the local coordinates used by frame layout and Lua.
+pub(crate) fn font_string_metrics(
+    f: &crate::widget::Frame,
+    text: &str,
+    max_width: Option<f32>,
+    measurer: &dyn crate::TextMeasurer,
+) -> crate::TextMetrics {
+    let scale = f.effective_scale.max(f32::EPSILON);
+    let m = measurer.measure(&crate::TextMeasureRequest {
+        text,
+        font_key: f.font.as_deref().unwrap_or("default"),
+        font_height: (f.font_size * scale * f.text_scale as f32).max(1.),
+        line_spacing: f.text_line_spacing * scale,
+        justify_h: f.justify_h,
+        max_width: max_width.map(|w| w * scale),
+        word_wrap: f.word_wrap && max_width.is_some(),
+    });
+    crate::TextMetrics {
+        width: m.width / scale,
+        height: m.height / scale,
+        baseline: m.baseline / scale,
+        ..m
+    }
+}
+
 pub(crate) fn measure_font_string(
     f: &mut crate::widget::Frame,
     measurer: &dyn crate::TextMeasurer,
 ) {
     let wrap = f.text_width_is_constrained() && f.width > 0.;
-    let measured = measurer.measure(&crate::TextMeasureRequest {
-        text: f.text.as_deref().unwrap_or_default(),
-        font_key: f.font.as_deref().unwrap_or_default(),
-        font_height: f.font_size,
-        max_width: wrap.then_some(f.width),
-        word_wrap: f.word_wrap && wrap,
-    });
+    let measured = font_string_metrics(
+        f,
+        f.text.as_deref().unwrap_or_default(),
+        wrap.then_some(f.width),
+        measurer,
+    );
     if !wrap {
         f.width = measured.width;
         f.width_is_text_auto = true;

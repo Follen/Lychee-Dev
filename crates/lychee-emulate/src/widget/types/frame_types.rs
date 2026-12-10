@@ -271,7 +271,7 @@ pub struct ModelWidgetState {
 }
 
 /// Text justification for FontStrings.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum TextJustify {
     /// Left/Top alignment.
     Left,

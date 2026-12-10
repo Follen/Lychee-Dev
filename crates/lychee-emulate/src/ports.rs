@@ -472,6 +472,8 @@ pub struct TextMeasureRequest<'a> {
     pub text: &'a str,
     pub font_key: &'a str,
     pub font_height: f32,
+    pub line_spacing: f32,
+    pub justify_h: crate::widget::TextJustify,
     pub max_width: Option<f32>,
     pub word_wrap: bool,
 }
@@ -490,47 +492,46 @@ pub trait TextMeasurer {
     fn measure(&self, req: &TextMeasureRequest<'_>) -> TextMetrics;
     /// Position within the laid-out string at a UTF-8 boundary, relative to its origin.
     fn caret(&self, req: &TextMeasureRequest<'_>, byte: usize) -> crate::UiRect {
-        let mut start = 0;
-        let mut y = 0.;
-        let line_height = self
-            .measure(&TextMeasureRequest {
-                text: "M",
+        use crate::widget::TextJustify;
+        let measure_line = |text| {
+            self.measure(&TextMeasureRequest {
+                text,
                 word_wrap: false,
                 ..req.clone()
             })
-            .height;
-        for (offset, ch) in req
-            .text
-            .char_indices()
-            .take_while(|(offset, _)| *offset < byte)
-        {
-            let end = offset + ch.len_utf8();
-            if ch == '\n' {
-                start = end;
-                y += line_height;
-            } else if req.word_wrap
-                && offset > start
-                && req.max_width.is_some_and(|width| {
-                    self.measure(&TextMeasureRequest {
-                        text: &req.text[start..end],
-                        word_wrap: false,
-                        ..req.clone()
-                    })
-                    .width
-                        > width
-                })
+        };
+        let line_height = measure_line("M").height;
+        let mut y = 0.;
+        let mut start = 0;
+        let mut end = req.text.len();
+        for (offset, ch) in req.text.char_indices() {
+            let newline = ch == '\n';
+            if newline
+                || (req.word_wrap
+                    && offset > start
+                    && req.max_width.is_some_and(|width| {
+                        measure_line(&req.text[start..offset + ch.len_utf8()]).width > width
+                    }))
             {
-                start = offset;
-                y += line_height;
+                if byte < offset || (newline && byte == offset) {
+                    end = offset;
+                    break;
+                }
+                start = offset + usize::from(newline);
+                y += line_height + req.line_spacing.max(0.);
             }
         }
-        let x = self
-            .measure(&TextMeasureRequest {
-                text: req.text.get(start..byte).unwrap_or(""),
-                word_wrap: false,
-                ..req.clone()
-            })
-            .width;
+        let mut x = measure_line(req.text.get(start..byte).unwrap_or("")).width;
+        if let Some(width) = req.max_width
+            && req.justify_h != TextJustify::Left
+        {
+            let slack = width - measure_line(&req.text[start..end]).width;
+            x += if req.justify_h == TextJustify::Center {
+                slack * 0.5
+            } else {
+                slack
+            };
+        }
         crate::UiRect::new(x, y, 1., line_height)
     }
 }
@@ -571,7 +572,7 @@ impl TextMeasurer for FallbackTextMeasurer {
         lines = lines.saturating_sub(1).max(1);
         TextMetrics {
             width: max_w,
-            height: line_h * lines as f32,
+            height: line_h * lines as f32 + req.line_spacing.max(0.) * (lines - 1) as f32,
             line_count: lines,
             baseline: req.font_height * 0.8,
         }

@@ -68,6 +68,65 @@ fn paint_order_markup_and_utf16_slots() {
     assert_eq!((icons[1].utf16_index, icons[1].texture_srv_id), (4, 18));
 }
 #[test]
+fn fontstring_spacing_updates_layout_and_scales_into_the_scene() {
+    let mut env = support::env();
+    env.exec(
+        r#"local f=UIParent:CreateFontString(nil,"ARTWORK")
+        f:SetPoint("CENTER"); f:SetScale(1.5); f:SetText("A\nB")
+        local before=f:GetStringHeight()
+        f:SetSpacing(6)
+        assert(f:GetSpacing()==6 and f:GetStringHeight()==before+6)"#,
+    )
+    .unwrap();
+    let scene = env.emit_scene(&mut |_| None);
+    let run = scene
+        .strata_batches
+        .iter()
+        .flat_map(|b| &b.text_runs)
+        .find(|r| r.text == "A\nB")
+        .unwrap();
+    assert_eq!(run.line_spacing, 9.);
+}
+#[test]
+fn axis_aligned_thin_border_textures_keep_one_physical_pixel() {
+    let mut env = support::env();
+    env.exec(
+        r#"local f=CreateFrame("Frame",nil,UIParent)
+        f:SetPoint("TOPLEFT",10.2,-10.2); f:SetSize(30,20)
+        for _,edge in ipairs({"TOP","BOTTOM","LEFT","RIGHT"}) do
+            local t=f:CreateTexture(); t:SetTexture("white"); t:SetPoint(edge)
+            if edge=="TOP" or edge=="BOTTOM" then t:SetSize(30,0.53) else t:SetSize(0.53,20) end
+        end"#,
+    )
+    .unwrap();
+    let scene = env.emit_scene(&mut |_| Some(1));
+    let verts: Vec<_> = scene
+        .strata_batches
+        .iter()
+        .flat_map(|b| &b.vertices)
+        .collect();
+    let mut edges = Vec::new();
+    let (quads, remainder) = verts.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    for quad in quads {
+        let [x, y] = quad[0].position;
+        let [right, bottom] = quad[2].position;
+        assert_eq!([x, y, right, bottom].map(f32::fract), [0.; 4]);
+        edges.push([x as i32, y as i32, (right - x) as i32, (bottom - y) as i32]);
+    }
+    edges.sort();
+    assert_eq!(
+        edges,
+        [
+            [10, 10, 1, 20],
+            [10, 10, 30, 1],
+            [10, 29, 30, 1],
+            [39, 10, 1, 20]
+        ]
+    );
+}
+
+#[test]
 fn sliced_texture_and_dual_masks_share_screen_space() {
     let mut e = support::env();
     e.exec(r#"f=CreateFrame('Frame',nil,UIParent);f:SetSize(80,60);f:SetPoint('TOPLEFT',10,-10)

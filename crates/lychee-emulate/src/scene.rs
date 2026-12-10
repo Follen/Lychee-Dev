@@ -194,6 +194,8 @@ pub struct TextDrawRun {
     pub font_key: String,
     pub font_height: f32,
     #[serde(default)]
+    pub line_spacing: f32,
+    #[serde(default)]
     pub color_spans: Vec<TextColorSpan>,
     pub color: [f32; 4],
     pub shadow_offset: [f32; 2],
@@ -568,6 +570,7 @@ mod tests {
 
         let before_run = list.runs.len();
         list.text_runs.push(TextDrawRun {
+            line_spacing: 0.,
             before_run,
             color_spans: vec![],
             frame_id: 2,

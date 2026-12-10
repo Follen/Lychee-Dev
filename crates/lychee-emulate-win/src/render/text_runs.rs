@@ -37,7 +37,7 @@ impl Page {
         let mut y = self.row[1];
         if x + w > self.size[0] {
             x = 0;
-            y += self.row_height;
+            y += self.row_height + 1;
         }
         if y + h > self.size[1] {
             return None;
@@ -50,7 +50,7 @@ impl Page {
             let at = (y as usize + n) * stride + x as usize;
             self.coverage[at..at + row.len()].copy_from_slice(row);
         }
-        self.row = [x + w, y];
+        self.row = [x + w + 1, y];
         self.row_height = self.row_height.max(h);
         let [pw, ph] = self.size.map(|v| v as f32);
         Some(Sprite {

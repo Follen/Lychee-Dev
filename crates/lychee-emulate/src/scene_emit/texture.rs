@@ -80,6 +80,22 @@ fn mask_uv(mask: Option<(&Frame, UiRect, u32)>, [x, y]: [f32; 2]) -> [f32; 2] {
         )
     })
 }
+fn is_hairline(size: f32) -> bool {
+    size > 0. && size < 1.5
+}
+fn snap_border(rect: UiRect) -> UiRect {
+    let axis = |start: f32, size: f32| {
+        if is_hairline(size) {
+            // Both edges of a narrow strip can round to the same pixel boundary.
+            ((start + size * 0.5).floor(), 1.)
+        } else {
+            (start.round(), (start + size).round() - start.round())
+        }
+    };
+    let (x, w) = axis(rect.x, rect.width);
+    let (y, h) = axis(rect.y, rect.height);
+    UiRect::new(x, y, w, h)
+}
 fn axis_edges(size: f32, first: f32, last: f32) -> [f32; 4] {
     let scale = (size / (first + last)).min(1.);
     [0., first * scale, size - last * scale, size]
@@ -190,6 +206,14 @@ pub(super) fn emit(
             srv(f, lookup)
         }
     };
+    if rotation == 0.
+        && matches!(f.widget_type, WidgetType::Texture | WidgetType::Line)
+        && (is_hairline(rect.width) || is_hairline(rect.height))
+        && rect.width > 0.
+        && rect.height > 0.
+    {
+        rect = snap_border(rect);
+    }
     let masks: [_; 2] = std::array::from_fn(|i| {
         let mask = s.widgets.get(*f.mask_textures.get(i)?)?;
         let r = screen_rect(s, mask);
@@ -404,7 +428,11 @@ pub(super) fn backdrop(
         UiRect::new(r.x + r.width - w, r.y + w, w, r.height - 2. * w),
     ] {
         list.push_quad(
-            edge,
+            if is_hairline(w) {
+                snap_border(edge)
+            } else {
+                edge
+            },
             tint,
             UiBlendMode::Blend,
             clip,

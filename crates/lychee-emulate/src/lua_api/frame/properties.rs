@@ -351,16 +351,13 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
             .widgets
             .get(index)
             .ok_or_else(|| runtime_error("unknown font string"))?;
-        let width = s
-            .text_measurer
-            .measure(&crate::TextMeasureRequest {
-                text: frame.text.as_deref().unwrap_or(""),
-                font_key: frame.font.as_deref().unwrap_or(""),
-                font_height: frame.font_size,
-                max_width: None,
-                word_wrap: false,
-            })
-            .width;
+        let width = crate::layout::font_string_metrics(
+            frame,
+            frame.text.as_deref().unwrap_or_default(),
+            None,
+            s.text_measurer.as_ref(),
+        )
+        .width;
         if let Some(frame) = s.widgets.get_mut(index) {
             frame.width = width;
             frame.width_is_text_auto = true;
@@ -431,6 +428,7 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
             "UserPlaced":user_placed:bool,
             "Rotation":rotation:f32,
             "WordWrap":word_wrap:bool,
+            "Spacing":text_line_spacing:f32,
             "IgnoreParentScale":ignore_parent_scale:bool,
             "IgnoreParentAlpha":ignore_parent_alpha:bool,
             "Toplevel":toplevel:bool,
@@ -599,21 +597,20 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         | "NumLines"
         | "Truncated" => {
             let unbounded = matches!(key.as_str(), "LineHeight" | "UnboundedStringWidth");
-            let req = crate::TextMeasureRequest {
-                text: if key == "LineHeight" {
-                    "M"
-                } else {
-                    f.text.as_deref().unwrap_or("")
-                },
-                font_key: f.font.as_deref().unwrap_or(""),
-                font_height: f.font_size * f.text_scale as f32,
-                max_width: (!unbounded && f.text_width_is_constrained()).then_some(f.width),
-                word_wrap: !unbounded && f.word_wrap,
+            let text = if key == "LineHeight" {
+                "M"
+            } else {
+                f.text.as_deref().unwrap_or("")
             };
-            let m = sim.text_measurer.measure(&req);
+            let m = crate::layout::font_string_metrics(
+                f,
+                text,
+                (!unbounded && f.text_width_is_constrained() && f.width > 0.).then_some(f.width),
+                sim.text_measurer.as_ref(),
+            );
             match key.as_str() {
                 "StringWidth" | "UnboundedStringWidth" => push!(m.width),
-                "NumLines" => push!(if req.text.is_empty() { 0 } else { m.line_count }),
+                "NumLines" => push!(if text.is_empty() { 0 } else { m.line_count }),
                 "Truncated" => push!(
                     f.max_lines != 0 && m.line_count > f.max_lines
                         || f.width > 0. && !f.word_wrap && m.width > f.width

@@ -86,19 +86,17 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
         }
 
         for t in &strata.text_runs {
-            let wrap_width = if t.word_wrap {
-                t.rect.width.max(1.0)
-            } else {
-                t.rect.width.max(4096.0)
-            };
             out.text.push(win_scene::TextDrawRun {
                 color_spans: t.color_spans.clone(),
                 before_run: base_run + t.before_run.min(strata.runs.len()),
                 text: t.text.clone(),
                 font_key: t.font_key.clone(),
-                size: t.font_height.round().max(1.0),
+                size: t.font_height.max(1.0),
                 origin: [t.rect.x.round(), t.rect.y.round()],
-                wrap_width,
+                wrap_width: t.rect.width.max(1.),
+                word_wrap: t.word_wrap,
+                justify_h: lychee_emulate::widget::TextJustify::from_wow_str(&t.justify_h),
+                line_spacing: t.line_spacing,
                 color: t.color,
                 shadow_offset: t.shadow_offset,
                 shadow_color: t.shadow_color,
@@ -128,8 +126,7 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
     out
 }
 
-/// Align `TextDrawRun` origins inside their WoW layout boxes using real DirectWrite metrics
-/// (`justify_h`: `LEFT`/`CENTER`/`RIGHT`, `justify_v`: `TOP`/`MIDDLE`/`BOTTOM`).
+/// Position text vertically in its frame. DirectWrite aligns each line horizontally.
 pub fn align_text_runs_with_renderer(
     src: &lychee_emulate::FrameScene,
     win_scene: &mut win_scene::FrameScene,
@@ -143,13 +140,6 @@ pub fn align_text_runs_with_renderer(
             };
             dst_idx += 1;
             if let Ok(m) = renderer.measure_text(run) {
-                let x = if t.justify_h.eq_ignore_ascii_case("CENTER") {
-                    t.rect.x + (t.rect.width - m.width) * 0.5
-                } else if t.justify_h.eq_ignore_ascii_case("RIGHT") {
-                    t.rect.x + (t.rect.width - m.width)
-                } else {
-                    t.rect.x
-                };
                 let y = if t.justify_v.eq_ignore_ascii_case("MIDDLE") {
                     t.rect.y + (t.rect.height - m.height) * 0.5
                 } else if t.justify_v.eq_ignore_ascii_case("BOTTOM") {
@@ -157,10 +147,7 @@ pub fn align_text_runs_with_renderer(
                 } else {
                     t.rect.y
                 };
-                run.origin = [x.round(), y.round()];
-                if !t.word_wrap {
-                    run.wrap_width = m.width.max(t.rect.width).max(1.0) + 4.0;
-                }
+                run.origin[1] = y.round();
             }
         }
     }
@@ -183,7 +170,10 @@ pub fn append_editbox_caret_and_selection(
         font_key: ov.font_key.clone(),
         size: ov.font_height.max(1.0),
         origin: [ov.rect.x, ov.rect.y],
-        wrap_width: 4096.0,
+        wrap_width: ov.rect.width.max(1.),
+        word_wrap: false,
+        justify_h: lychee_emulate::widget::TextJustify::Left,
+        line_spacing: 0.,
         color: ov.color,
         shadow_offset: [0.0, 0.0],
         shadow_color: [0.0, 0.0, 0.0, 0.0],
@@ -198,7 +188,10 @@ pub fn append_editbox_caret_and_selection(
         }
         match renderer.measure_text(&sample_run(s.to_owned())) {
             Ok(m) => (m.advance.max(m.width), m.height.max(line_height)),
-            Err(_) => (s.chars().count() as f32 * ov.font_height * 0.55, line_height),
+            Err(_) => (
+                s.chars().count() as f32 * ov.font_height * 0.55,
+                line_height,
+            ),
         }
     };
 
@@ -442,6 +435,7 @@ mod tests {
             text: "😀\u{fffc}".into(),
             font_key: "test".into(),
             font_height: 12.,
+            line_spacing: 0.,
             color: [1.; 4],
             shadow_offset: [0.; 2],
             shadow_color: [0.; 4],

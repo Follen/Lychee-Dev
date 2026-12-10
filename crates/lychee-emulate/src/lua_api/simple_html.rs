@@ -68,6 +68,8 @@ pub(crate) fn measure_document_height(state: &LuaState, id: u64) -> f32 {
                     .or(frame.font.as_deref())
                     .unwrap_or_default(),
                 font_height: style.map_or(frame.font_size, |s| s.font_size),
+                line_spacing: frame.text_line_spacing,
+                justify_h: frame.justify_h,
                 max_width: (width > 0.).then_some(width),
                 word_wrap: true,
             });

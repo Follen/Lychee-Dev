@@ -170,6 +170,8 @@ impl Frame {
             text: input.text.as_deref().unwrap_or_default(),
             font_key: input.font.as_deref().unwrap_or_default(),
             font_height: input.settings.font_size,
+            line_spacing: input.settings.spacing,
+            justify_h: input.settings.justify_h,
             max_width: Some(width),
             word_wrap: input.settings.word_wrap,
         })

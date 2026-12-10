@@ -69,10 +69,6 @@ float3 decode_srgb(float3 v) {
     return v <= 0.04045 ? v / 12.92 : pow(max((v + 0.055) / 1.055, 0), 2.4);
 }
 
-float3 quantize_display_rgb(float3 v) {
-    return floor(saturate(v) * 255 + 0.5) / 255;
-}
-
 float coverage(float4 mask, bool luminance) {
     return luminance ? min(mask.a, dot(mask.rgb, REC709)) : mask.a;
 }
@@ -88,25 +84,30 @@ float4 sample_base(Pixel p) {
     uint width, height, levels;
     base_texture.GetDimensions(0, width, height, levels);
     float2 span = p.uv_rect.zw - p.uv_rect.xy;
-    // Compute derivatives before wrapping so tile seams do not select a coarser mip.
-    float2 texels = span * float2(width, height);
-    float rho = max(length(ddx(p.uv) * texels), length(ddy(p.uv) * texels));
-    float lod = clamp(log2(max(rho, 1.0)), 0, levels - 1);
     float2 tile = float2(
         (address_mode & 1) ? frac(p.uv.x) : saturate(p.uv.x),
         (address_mode & 2) ? frac(p.uv.y) : saturate(p.uv.y));
     float2 uv = p.uv_rect.xy + tile * span;
+    if (resources & GLYPH_COVERAGE) {
+        float2 size = float2(width, height);
+        int2 pixel = clamp(floor(uv * size), round(p.uv_rect.xy * size), round(p.uv_rect.zw * size) - 1);
+        return float4(1, 1, 1, base_texture.Load(int3(pixel, 0)).r);
+    }
+    // Compute derivatives before wrapping so tile seams do not select a coarser mip.
+    float2 texels = span * float2(width, height);
+    float rho = max(length(ddx(p.uv) * texels), length(ddy(p.uv) * texels));
+    float lod = clamp(log2(max(rho, 1.0)), 0, levels - 1);
     uint level = (uint)lod;
     float4 low = sample_mip(uv, p.uv_rect, level);
     if (frac(lod) > 0) {
         low = lerp(low, sample_mip(uv, p.uv_rect, level + 1), frac(lod));
     }
-    return (resources & GLYPH_COVERAGE) ? float4(1, 1, 1, decode_srgb(low.rrr).r) : low;
+    return low;
 }
 
 float4 ps_main(Pixel p) : SV_TARGET {
     float4 texel = (resources & BASE) ? sample_base(p) : 1;
-    float3 display = quantize_display_rgb(encode_srgb(texel.rgb) * p.tint.rgb);
+    float3 display = saturate(encode_srgb(texel.rgb) * p.tint.rgb);
     float3 rgb = decode_srgb(display);
     rgb = lerp(rgb, dot(rgb, REC709), saturate(p.desaturation));
 

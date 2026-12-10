@@ -26,6 +26,8 @@ pub(crate) fn flush(state: &mut LuaState) -> LuaResult<()> {
                 text: &text[..end],
                 font_key: input.font.as_deref().unwrap_or(""),
                 font_height: input.settings.font_size,
+                line_spacing: input.settings.spacing,
+                justify_h: input.settings.justify_h,
                 max_width: Some(width),
                 word_wrap: input.settings.word_wrap,
             });
@@ -34,6 +36,8 @@ pub(crate) fn flush(state: &mut LuaState) -> LuaResult<()> {
                 text: last_line,
                 font_key: input.font.as_deref().unwrap_or(""),
                 font_height: input.settings.font_size,
+                line_spacing: input.settings.spacing,
+                justify_h: input.settings.justify_h,
                 max_width: Some(width),
                 word_wrap: input.settings.word_wrap,
             });

@@ -17,6 +17,7 @@ fn text_run(f: &Frame, rect: UiRect, clip: [i32; 4], before_run: usize) -> TextD
         text: String::new(),
         font_key: f.font.clone().unwrap_or_else(|| "default".into()),
         font_height: (f.font_size * f.effective_scale * f.text_scale as f32).max(1.),
+        line_spacing: f.text_line_spacing * f.effective_scale,
         color: rgba(f.text_color, f.effective_alpha),
         color_spans: vec![],
         shadow_color: rgba(f.shadow_color, f.effective_alpha),
@@ -32,7 +33,8 @@ fn text_run(f: &Frame, rect: UiRect, clip: [i32; 4], before_run: usize) -> TextD
             TextOutline::ThickOutline => FontOutlineMode::ThickOutline,
         },
         monochrome: false,
-        word_wrap: f.word_wrap,
+        word_wrap: f.word_wrap
+            && (f.widget_type != WidgetType::FontString || f.text_width_is_constrained()),
         inline_icons: vec![],
     }
 }
@@ -241,20 +243,16 @@ pub(crate) fn edit_caret(
     let req = TextMeasureRequest {
         text,
         font_key: f.font.as_deref().unwrap_or("default"),
-        font_height: (f.font_size * f.effective_scale).max(1.),
+        font_height: (f.font_size * f.effective_scale * f.text_scale as f32).max(1.),
+        line_spacing: f.text_line_spacing * f.effective_scale,
+        justify_h: f.justify_h,
         max_width: Some(rect.width),
         word_wrap: f.editbox_multi_line && f.word_wrap,
     };
     let metrics = s.text_measurer.measure(&req);
     let mut caret = s.text_measurer.caret(&req, byte_cursor);
-    let (x, y) = (rect.width - metrics.width, rect.height - metrics.height);
-    caret.x += (rect.x
-        + match f.justify_h.as_h_str() {
-            "CENTER" => x / 2.,
-            "RIGHT" => x,
-            _ => 0.,
-        })
-    .round();
+    let y = rect.height - metrics.height;
+    caret.x += rect.x.round();
     caret.y += (rect.y
         + match f.justify_v.as_v_str() {
             "MIDDLE" => y / 2.,
@@ -447,6 +445,8 @@ fn html_rows(
                 text: &row.text,
                 font_key: &row.font_key,
                 font_height: row.font_height,
+                line_spacing: row.line_spacing,
+                justify_h: crate::widget::TextJustify::from_wow_str(&row.justify_h),
                 max_width: Some(rect.width),
                 word_wrap: true,
             })
@@ -483,16 +483,11 @@ pub(crate) fn clicked_link(
             text: &row.text,
             font_key: &row.font_key,
             font_height: row.font_height,
+            line_spacing: row.line_spacing,
+            justify_h: crate::widget::TextJustify::from_wow_str(&row.justify_h),
             max_width: Some(row.rect.width),
             word_wrap: true,
         };
-        let width = s.text_measurer.measure(&req).width;
-        let origin = row.rect.x
-            + match row.justify_h.as_str() {
-                "RIGHT" => rect.width - width,
-                "CENTER" => (rect.width - width) / 2.,
-                _ => 0.,
-            };
         for link in block.anchors {
             let mut hit_down = false;
             let mut hit_up = false;
@@ -527,7 +522,7 @@ pub(crate) fn clicked_link(
                     rect.width - a.x
                 };
                 let cell = UiRect::new(
-                    origin + a.x.min(if a.y == b.y { b.x } else { a.x }),
+                    row.rect.x.round() + a.x.min(if a.y == b.y { b.x } else { a.x }),
                     row.rect.y + a.y,
                     width,
                     a.height,

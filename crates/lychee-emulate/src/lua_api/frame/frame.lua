@@ -257,6 +257,7 @@ local function font_methods(methods)
     end
 end
 local FontString=copy(Region);font_methods(FontString)
+property(FontString,"Spacing")
 function FontString:ClearText() self:SetText("") end
 for _,name in ipairs({"LineHeight","UnboundedStringWidth","NumLines"}) do property(FontString,name,nil,nil,false) end
 property(FontString,"Truncated",nil,"IsTruncated",false)
@@ -284,6 +285,7 @@ local CheckButton=copy(Button)
 function CheckButton:SetChecked(v) fields(self).checked=not not v end
 function CheckButton:GetChecked() return not not fields(self).checked end
 local EditBox=copy(Frame);font_methods(EditBox)
+property(EditBox,"Spacing")
 EditBox.SetEnabled, EditBox.IsEnabled = Button.SetEnabled, Button.IsEnabled
 EditBox.Enable, EditBox.Disable = Button.Enable, Button.Disable
 function EditBox:SetNumber(value) self:SetText(tostring(value)) end

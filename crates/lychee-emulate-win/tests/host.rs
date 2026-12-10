@@ -27,6 +27,9 @@ fn run(text: &str) -> TextDrawRun {
         size: 22.,
         origin: [4., 4.],
         wrap_width: 84.,
+        word_wrap: true,
+        justify_h: lychee_emulate::widget::TextJustify::Left,
+        line_spacing: 0.,
         color: [1.; 4],
         shadow_offset: [1., 2.],
         shadow_color: [0., 0., 0., 1.],
@@ -75,6 +78,121 @@ fn directwrite_measures_and_rasterizes_in_memory_latin_cjk_and_icons() {
     let a = engine.rasterize(&r).unwrap();
     assert!(a.icons[0].1[0] > 0.);
 }
+// Leftmost ink and first painted row of each line, relative to the layout origin.
+fn painted_lines(atlas: &lychee_emulate_win::text::GlyphAtlas) -> Vec<(i32, i32)> {
+    let mut lines: Vec<(i32, i32)> = Vec::new();
+    let mut new_line = true;
+    for (y, row) in atlas
+        .coverage
+        .chunks_exact(atlas.size[0] as usize)
+        .enumerate()
+    {
+        if let Some(x) = row.iter().position(|&v| v > 32) {
+            let left = x as i32 + atlas.offset[0] as i32;
+            if new_line {
+                lines.push((left, y as i32 + atlas.offset[1] as i32));
+            } else {
+                let line = lines.last_mut().unwrap();
+                line.0 = line.0.min(left);
+            }
+            new_line = false;
+        } else {
+            new_line = true;
+        }
+    }
+    lines
+}
+
+#[test]
+fn multiline_alignment_and_spacing_move_the_rasterized_lines() {
+    use lychee_emulate::widget::TextJustify::{Center, Left, Right};
+    let mut engine = TextEngine::new().unwrap();
+    engine.load_font("ui", &font_bytes()).unwrap();
+    let mut r = run("MMMMM\nMM");
+    r.wrap_width = 180.;
+    let widths = ["MMMMM", "MM"].map(|text| {
+        engine
+            .measure_text(&TextDrawRun {
+                text: text.into(),
+                ..r.clone()
+            })
+            .unwrap()
+            .width
+    });
+    for wrap in [false, true] {
+        r.word_wrap = wrap;
+        r.justify_h = Left;
+        r.line_spacing = 0.;
+        let natural = engine.measure_text(&r).unwrap();
+        let left = painted_lines(&engine.rasterize(&r).unwrap());
+        assert_eq!(left.len(), 2);
+        for (alignment, fraction) in [(Center, 0.5), (Right, 1.)] {
+            r.justify_h = alignment;
+            let lines = painted_lines(&engine.rasterize(&r).unwrap());
+            assert_eq!(lines.len(), 2);
+            for i in 0..2 {
+                let shift = (r.wrap_width - widths[i]) * fraction;
+                assert!(
+                    ((lines[i].0 - left[i].0) as f32 - shift).abs() <= 1.,
+                    "{lines:?}"
+                );
+            }
+        }
+        r.line_spacing = 7.;
+        let spaced = engine.measure_text(&r).unwrap();
+        assert!((spaced.height - natural.height - 7.).abs() < 0.01);
+        let lines = painted_lines(&engine.rasterize(&r).unwrap());
+        assert_eq!(lines.len(), 2);
+        assert_eq!([lines[0].1, lines[1].1], [left[0].1, left[1].1 + 7]);
+    }
+}
+
+#[test]
+fn outlines_have_partial_coverage_outside_monochrome_ink() {
+    let mut engine = TextEngine::new().unwrap();
+    engine.load_font("ui", &font_bytes()).unwrap();
+    let mut r = run("M");
+    r.monochrome = true;
+    for style in [FontOutline::Outline, FontOutline::ThickOutline] {
+        r.outline = style;
+        let atlas = engine.rasterize(&r).unwrap();
+        let stroke = atlas.stroke.unwrap();
+        assert!(
+            stroke
+                .iter()
+                .zip(atlas.coverage)
+                .any(|(&edge, ink)| ink == 0 && (1..255).contains(&edge))
+        );
+    }
+}
+
+#[test]
+fn warp_preserves_directwrite_coverage_per_pixel() {
+    use lychee_emulate_win::render::D3D11UiRenderer;
+    let mut gpu = D3D11UiRenderer::new([128, 96], RendererAdapter::Warp).unwrap();
+    let mut engine = TextEngine::new().unwrap();
+    let bytes = font_bytes();
+    engine.load_font("ui", &bytes).unwrap();
+    gpu.load_font("ui", &bytes).unwrap();
+    let mut r = run("中Aa");
+    r.shadow_color[3] = 0.;
+    let atlas = engine.rasterize(&r).unwrap();
+    let x = (r.origin[0] + atlas.offset[0]).round() as usize;
+    let y = (r.origin[1] + atlas.offset[1]).round() as usize;
+    gpu.render(&FrameScene {
+        text: vec![r],
+        ..Default::default()
+    })
+    .unwrap();
+    let output = gpu.readback_rgba8().unwrap();
+    let width = atlas.size[0] as usize;
+    assert!(atlas.coverage.iter().any(|v| (64..=192).contains(v)));
+    for (i, &alpha) in atlas.coverage.iter().enumerate() {
+        let actual = output[4 * ((y + i / width) * 128 + x + i % width) + 3];
+        assert_eq!(actual, alpha, "coverage at atlas pixel {i}");
+    }
+}
+
 #[test]
 fn gpu_composites_glyph_atlas_shadow_stroke_and_inline_icon() {
     use lychee_emulate_win::render::D3D11UiRenderer;

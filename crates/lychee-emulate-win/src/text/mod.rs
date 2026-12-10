@@ -1,7 +1,10 @@
 //! DirectWrite shapes and wraps text from an in-memory font collection.
 //! A software Direct2D target produces one coverage value per pixel.
 use crate::scene::{FontOutline, InlineIcon, TextDrawRun};
-use std::{cell::RefCell, collections::HashMap, ffi::c_void, marker::PhantomData, rc::Rc, sync::Arc};
+use lychee_emulate::widget::TextJustify;
+use std::{
+    cell::RefCell, collections::HashMap, ffi::c_void, marker::PhantomData, rc::Rc, sync::Arc,
+};
 use windows::{
     Win32::{
         Foundation::{BOOL, E_INVALIDARG, RPC_E_CHANGED_MODE},
@@ -40,6 +43,9 @@ struct TextCacheKey {
     text: String,
     size_bits: u32,
     wrap_bits: u32,
+    word_wrap: bool,
+    justify_h: TextJustify,
+    spacing_bits: u32,
     outline: u8,
     monochrome: bool,
 }
@@ -54,6 +60,9 @@ impl TextCacheKey {
             text: run.text.clone(),
             size_bits: run.size.to_bits(),
             wrap_bits: run.wrap_width.to_bits(),
+            word_wrap: run.word_wrap,
+            justify_h: run.justify_h,
+            spacing_bits: run.line_spacing.to_bits(),
             outline: match run.outline {
                 FontOutline::None => 0,
                 FontOutline::Outline => 1,
@@ -76,7 +85,7 @@ pub struct TextEngine {
     metrics_cache: RefCell<HashMap<TextCacheKey, TextMetrics>>,
     raster_cache: RefCell<HashMap<TextCacheKey, Arc<GlyphAtlas>>>,
     scratch: RefCell<Option<ScratchSurface>>,
-    crisp_params: Option<IDWriteRenderingParams>,
+    crisp_params: IDWriteRenderingParams,
     loader: IDWriteInMemoryFontFileLoader,
     factory: IDWriteFactory5,
     d2d: ID2D1Factory,
@@ -148,18 +157,17 @@ impl TextEngine {
             let wic = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let d2d = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             factory.RegisterFontFileLoader(&loader)?;
-            let crisp_params: Option<IDWriteRenderingParams> = factory
+            let crisp_params = factory
                 .CreateCustomRenderingParams(
                     1.8,
-                    0.5,
-                    0.5,
+                    0.0,
+                    0.0,
                     0.0,
                     DWRITE_PIXEL_GEOMETRY_FLAT,
-                    DWRITE_RENDERING_MODE1_NATURAL,
+                    DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
                     DWRITE_GRID_FIT_MODE_ENABLED,
-                )
-                .ok()
-                .and_then(|p| p.cast().ok());
+                )?
+                .cast()?;
             Ok(Self {
                 fonts: HashMap::new(),
                 metrics_cache: RefCell::new(HashMap::new()),
@@ -202,14 +210,6 @@ impl TextEngine {
         }
     }
     fn layout(&self, run: &TextDrawRun) -> Result<(IDWriteTextLayout, TextMetrics)> {
-        self.layout_wrapped(run, run.wrap_width < 4000.)
-    }
-
-    fn layout_wrapped(
-        &self,
-        run: &TextDrawRun,
-        wrap: bool,
-    ) -> Result<(IDWriteTextLayout, TextMetrics)> {
         let (family, collection) = self
             .fonts
             .get(&run.font_key)
@@ -219,6 +219,7 @@ impl TextEngine {
             || run.size <= 0.
             || !run.wrap_width.is_finite()
             || run.wrap_width <= 0.
+            || !run.line_spacing.is_finite()
         {
             return Err(E_INVALIDARG.into());
         }
@@ -231,14 +232,19 @@ impl TextEngine {
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 run.size,
-                w!("en-US"),
+                w!("zh-CN"),
             )?;
-            let wrapping = if wrap {
-                DWRITE_WORD_WRAPPING_WHOLE_WORD
+            let wrapping = if run.word_wrap {
+                DWRITE_WORD_WRAPPING_WRAP
             } else {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             };
             format.SetWordWrapping(wrapping)?;
+            format.SetTextAlignment(match run.justify_h {
+                TextJustify::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                TextJustify::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                TextJustify::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })?;
             let layout = self
                 .factory
                 .CreateTextLayout(&utf16, &format, run.wrap_width, 1e7)?;
@@ -261,7 +267,22 @@ impl TextEngine {
             layout.GetMetrics(&mut m)?;
             let mut lines = vec![DWRITE_LINE_METRICS::default(); m.lineCount as usize];
             layout.GetLineMetrics(Some(&mut lines), &mut 0)?;
-            let baseline = lines.first().map_or(0., |line| line.baseline);
+            let mut baseline = lines.first().map_or(0., |line| line.baseline);
+            if run.line_spacing > 0. && lines.len() > 1 {
+                baseline = lines.iter().map(|l| l.baseline).fold(0., f32::max);
+                let descent = lines
+                    .iter()
+                    .map(|l| l.height - l.baseline)
+                    .fold(0., f32::max);
+                layout.SetLineSpacing(
+                    DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                    baseline + descent + run.line_spacing,
+                    baseline,
+                )?;
+                layout.GetMetrics(&mut m)?;
+                // FontString spacing separates baselines. The last line has no following gap.
+                m.height -= run.line_spacing;
+            }
             Ok((
                 layout,
                 TextMetrics {
@@ -316,14 +337,11 @@ impl TextEngine {
             layout.SetMaxHeight(m.height.max(1.))?;
             let over = layout.GetOverhangMetrics()?;
             let pad = radius as f32 + 1.;
-            let x = pad + over.left.max(0.).ceil();
+            // Overhangs are signed distances from the layout box, including alignment.
+            let x = pad + over.left.ceil();
             let y = pad + over.top.max(0.).ceil();
-            let ink_right = if run.wrap_width >= 4000.0 {
-                m.width + over.right.max(0.)
-            } else {
-                (run.wrap_width + over.right).max(m.width + over.right.max(0.))
-            };
-            let width = (x + ink_right.max(1.) + pad).ceil() as u32;
+            let ink_right = run.wrap_width + over.right;
+            let width = (x + ink_right + pad).ceil().max(1.) as u32;
             let height = (y + m.height + over.bottom.max(0.) + pad).ceil() as u32;
             if width > 16384 || height > 16384 || width as u64 * height as u64 > 32 * 1024 * 1024 {
                 return Err(Error::new(
@@ -337,8 +355,12 @@ impl TextEngine {
                 None => true,
             };
             if needs_alloc {
-                let sw = width.max(scratch_ref.as_ref().map_or(1024, |s| s.size[0])).min(16384);
-                let sh = height.max(scratch_ref.as_ref().map_or(256, |s| s.size[1])).min(16384);
+                let sw = width
+                    .max(scratch_ref.as_ref().map_or(1024, |s| s.size[0]))
+                    .min(16384);
+                let sh = height
+                    .max(scratch_ref.as_ref().map_or(256, |s| s.size[1]))
+                    .min(16384);
                 let bitmap = self.wic.CreateBitmap(
                     sw,
                     sh,
@@ -358,9 +380,6 @@ impl TextEngine {
                         ..Default::default()
                     },
                 )?;
-                if let Some(ref params) = self.crisp_params {
-                    target.SetTextRenderingParams(params);
-                }
                 let brush = target.CreateSolidColorBrush(
                     &D2D1_COLOR_F {
                         r: 1.,
@@ -384,9 +403,7 @@ impl TextEngine {
                     .target
                     .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_ALIASED);
             } else {
-                if let Some(ref params) = self.crisp_params {
-                    surface.target.SetTextRenderingParams(params);
-                }
+                surface.target.SetTextRenderingParams(&self.crisp_params);
                 surface
                     .target
                     .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -453,7 +470,9 @@ impl TextEngine {
             Ok(GlyphAtlas {
                 size: [width, height],
                 rgba: (!run.color_spans.is_empty()).then(|| {
-                    bgra.as_chunks::<4>().0.iter()
+                    bgra.as_chunks::<4>()
+                        .0
+                        .iter()
                         .flat_map(|p| {
                             let straight = |c: u8| {
                                 ((u32::from(c) * 255) / u32::from(p[3].max(1))).min(255) as u8
@@ -479,6 +498,13 @@ impl Drop for TextEngine {
     }
 }
 fn dilate(mask: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+    // Only the 1px and 2px outline styles reach here. Compute the radial weights once.
+    let kernel: [[u8; 3]; 3] = std::array::from_fn(|dy| {
+        std::array::from_fn(|dx| {
+            let distance = (dx as f32).hypot(dy as f32);
+            ((r as f32 + 1. - distance).clamp(0., 1.) * 255.).round() as u8
+        })
+    });
     let mut stroke = vec![0; w * h];
     for y in 0..h {
         for x in 0..w {
@@ -488,12 +514,18 @@ fn dilate(mask: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
             }
             for j in y.saturating_sub(r)..=(y + r).min(h - 1) {
                 for i in x.saturating_sub(r)..=(x + r).min(w - 1) {
-                    if i.abs_diff(x).pow(2) + j.abs_diff(y).pow(2) <= r * r {
-                        stroke[j * w + i] = stroke[j * w + i].max(value);
-                    }
+                    let weight = kernel[j.abs_diff(y)][i.abs_diff(x)];
+                    let alpha = (u16::from(value) * u16::from(weight) + 127) / 255;
+                    stroke[j * w + i] = stroke[j * w + i].max(alpha as u8);
                 }
             }
         }
+    }
+    // Ink is drawn over this mask. Keep their combined coverage equal to the dilation.
+    for (outer, &ink) in stroke.iter_mut().zip(mask) {
+        let remaining = u16::from(255 - ink);
+        let ring = u16::from(*outer - ink) * 255 + remaining / 2;
+        *outer = ring.checked_div(remaining).unwrap_or(0) as u8;
     }
     stroke
 }
@@ -521,19 +553,21 @@ impl DirectWriteTextMeasurer {
 
 impl DirectWriteTextMeasurer {
     fn request_run(req: &lychee_emulate::TextMeasureRequest<'_>) -> TextDrawRun {
-        let wrap = req.word_wrap && req.max_width.is_some();
         TextDrawRun {
             color_spans: vec![],
             before_run: 0,
             text: req.text.into(),
             font_key: req.font_key.into(),
-            size: req.font_height.round().max(1.),
+            size: req.font_height.max(1.),
             origin: [0.; 2],
-            wrap_width: if wrap {
-                req.max_width.unwrap_or(1.).max(1.)
+            wrap_width: req.max_width.unwrap_or(1e7).max(1.),
+            word_wrap: req.word_wrap && req.max_width.is_some(),
+            justify_h: if req.max_width.is_some() {
+                req.justify_h
             } else {
-                1e7
+                TextJustify::Left
             },
+            line_spacing: req.line_spacing,
             color: [1.; 4],
             shadow_offset: [0.; 2],
             shadow_color: [0.; 4],
@@ -551,7 +585,7 @@ impl lychee_emulate::TextMeasurer for DirectWriteTextMeasurer {
         byte: usize,
     ) -> lychee_emulate::UiRect {
         let run = Self::request_run(req);
-        if let Ok((layout, _)) = self.engine.layout_wrapped(&run, req.word_wrap) {
+        if let Ok((layout, _)) = self.engine.layout(&run) {
             let (mut x, mut y) = (0., 0.);
             let mut hit = DWRITE_HIT_TEST_METRICS::default();
             let prefix = req.text.get(..byte).unwrap_or(req.text);
@@ -564,13 +598,8 @@ impl lychee_emulate::TextMeasurer for DirectWriteTextMeasurer {
         lychee_emulate::FallbackTextMeasurer.caret(req, byte)
     }
     fn measure(&self, req: &lychee_emulate::TextMeasureRequest<'_>) -> lychee_emulate::TextMetrics {
-        let wrap = req.word_wrap && req.max_width.is_some();
         let run = Self::request_run(req);
-        let metrics = if wrap && run.wrap_width >= 4000. {
-            self.engine.layout_wrapped(&run, true).map(|(_, m)| m)
-        } else {
-            self.engine.measure_text(&run)
-        };
+        let metrics = self.engine.measure_text(&run);
         metrics.map_or_else(
             |_| lychee_emulate::FallbackTextMeasurer.measure(req),
             |m| lychee_emulate::TextMetrics {
@@ -600,6 +629,8 @@ mod measurer_tests {
             text: "WWW",
             font_key: "ui",
             font_height: 20.,
+            justify_h: TextJustify::Left,
+            line_spacing: 0.,
             max_width: None,
             word_wrap: false,
         };

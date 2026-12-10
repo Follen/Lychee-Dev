@@ -1809,20 +1809,42 @@ struct SessionFonts {
     target_arch = "x86_64",
     target_env = "msvc"
 ))]
-impl lychee_emulate::TextMeasurer for SessionFonts {
-    fn measure(&self, req: &lychee_emulate::TextMeasureRequest<'_>) -> lychee_emulate::TextMetrics {
+impl SessionFonts {
+    fn font_engine(
+        &self,
+        key: &str,
+    ) -> std::cell::RefMut<'_, lychee_emulate_win::DirectWriteTextMeasurer> {
         let mut engine = self.engine.borrow_mut();
-        if !engine.has_font(req.font_key)
+        if !engine.has_font(key)
             && let Ok((bytes, _)) = resolve_font_bytes_for_key(
-                req.font_key,
+                key,
                 self.channel,
                 self.explicit.as_deref(),
                 &self.addon_roots,
             )
         {
-            let _ = engine.load_font_bytes(req.font_key, &bytes);
+            let _ = engine.load_font_bytes(key, &bytes);
         }
-        engine.measure(req)
+        engine
+    }
+}
+
+#[cfg(all(
+    feature = "emulate-render",
+    windows,
+    target_arch = "x86_64",
+    target_env = "msvc"
+))]
+impl lychee_emulate::TextMeasurer for SessionFonts {
+    fn measure(&self, req: &lychee_emulate::TextMeasureRequest<'_>) -> lychee_emulate::TextMetrics {
+        self.font_engine(req.font_key).measure(req)
+    }
+    fn caret(
+        &self,
+        req: &lychee_emulate::TextMeasureRequest<'_>,
+        byte: usize,
+    ) -> lychee_emulate::UiRect {
+        self.font_engine(req.font_key).caret(req, byte)
     }
 }
 
