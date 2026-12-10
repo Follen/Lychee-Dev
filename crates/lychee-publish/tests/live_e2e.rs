@@ -82,6 +82,24 @@ fn resolve_account(platform: PlatformId, env_key: &str) -> String {
     );
 }
 
+#[tokio::test]
+#[ignore = "requires a saved Blackbox session and LYCHEEDEV_LIVE_E2E=1"]
+async fn live_e2e_blackbox_image_upload_grant() {
+    let prefix = require_live_opt_in();
+    let account = resolve_account(PlatformId::Blackbox, "LYCHEEDEV_E2E_BLACKBOX_ACCOUNT");
+    let session = default_session_store()
+        .load(PlatformId::Blackbox, &account)
+        .unwrap()
+        .expect("saved Blackbox session");
+    let client = Blackbox::with_session(session).unwrap();
+    let (host, key) = client
+        .probe_image_upload_grant(&format!("{prefix}.png"), 68)
+        .await
+        .unwrap();
+    assert_eq!(host, "wow.max-c.com");
+    assert!(key.starts_with("wow/img/"));
+}
+
 fn export_cassettes_if_requested(name: &str, entries: &[lychee_publish::CassetteEntry]) {
     if let Ok(dir) = std::env::var("LYCHEEDEV_E2E_CASSETTE_DIR")
         && !dir.trim().is_empty()
