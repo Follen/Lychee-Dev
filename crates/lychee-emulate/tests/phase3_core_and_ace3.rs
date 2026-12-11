@@ -2643,3 +2643,81 @@ fn six_product_widget_inheritance_clear_point_and_cvar_info() -> LuaResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn six_product_shared_cvars_and_hot_path_c_apis() -> LuaResult<()> {
+    for (channel, profile) in channel_profiles() {
+        let mut env = environment_with(profile, Files::default(), Arc::new(FallbackIntlProvider))?;
+        env.exec(
+            r#"
+            for _, name in ipairs({
+                "useUiScale", "uiscale", "colorblindMode", "WeatherDensity",
+                "ActionButtonUseKeyDown", "lockActionBars", "countdownForCooldowns",
+                "UberTooltips", "chatMouseScroll", "Sound_EnableSFX", "Sound_MasterVolume",
+                "nameplateGlobalScale", "nameplateMotionSpeed", "scriptErrors",
+                "timeMgrUseMilitaryTime", "showTutorials", "questPOI",
+            }) do
+                local v, def = C_CVar.GetCVarInfo(name)
+                assert(v ~= nil and def ~= nil, "missing shared CVar " .. name)
+                assert(C_CVar.GetCVar(name) == v, "C_CVar.GetCVar mismatch for " .. name)
+            end
+
+            local cd = C_Spell.GetSpellCooldown(133)
+            assert(type(cd) == "table" and cd.startTime == 0 and cd.isEnabled == true)
+            assert(C_Spell.GetSpellCharges(133) == nil)
+            assert(C_Spell.GetSpellDescription(133) == "")
+            assert(type(C_Spell.GetSpellPowerCost(133)) == "table")
+            assert(C_Spell.GetSpellCastCount(133) == 0)
+            assert(C_Spell.GetOverrideSpell(133) == 133 and C_Spell.GetBaseSpell(133) == 133)
+            local usable, oom = C_Spell.IsSpellUsable(133)
+            assert(usable == false and oom == false)
+            assert(C_SpellBook.GetNumSpellBookSkillLines() == 0)
+            assert(C_SpellBook.FindSpellOverrideByID(133) == 133)
+
+            local acd = C_ActionBar.GetActionCooldown(1)
+            assert(type(acd) == "table" and acd.duration == 0 and acd.modRate == 1)
+            assert(C_ActionBar.GetActionDisplayCount(1) == "")
+
+            assert(C_Item.DoesItemExist({ bagID = 0, slotIndex = 1 }) == false)
+            assert(C_Item.IsLocked({ bagID = 0, slotIndex = 1 }) == false)
+            assert(C_Item.GetItemMaxStackSizeByID(6948) == 1)
+            assert(type(C_Item.GetItemStats("item:6948")) == "table")
+            local start, dur = C_Item.GetItemCooldown(6948)
+            assert(start == 0 and dur == 0)
+
+            assert(C_UnitAuras.GetBuffDataByIndex("player", 1) == nil)
+            assert(C_UnitAuras.GetDebuffDataByIndex("player", 1) == nil)
+
+            assert(C_QuestLog.IsOnQuest(42) == false)
+            assert(C_QuestLog.GetNumQuestWatches() == 0)
+            assert(C_QuestLog.AddQuestWatch(42) == true)
+            assert(C_QuestLog.GetNumQuestWatches() == 1 and C_QuestLog.GetQuestIDForQuestWatchIndex(1) == 42)
+            assert(C_QuestLog.RemoveQuestWatch(42) == true and C_QuestLog.GetNumQuestWatches() == 0)
+            assert(type(C_QuestLog.GetQuestObjectives(42)) == "table")
+
+            assert(C_Map.HasUserWaypoint() == false and C_Map.GetUserWaypoint() == nil)
+            local w, h = C_Map.GetMapWorldSize(1)
+            assert(w == 0 and h == 0)
+            local minX, maxX, minY, maxY = C_Map.GetMapRectOnMap(1, 1)
+            assert(minX == 0 and maxX == 1 and minY == 0 and maxY == 1)
+
+            assert(C_PvP.IsRatedArena() == false)
+            assert(C_PvP.IsRatedBattleground() == false)
+            assert(C_PvP.IsRatedSoloRBG() == false)
+            "#,
+        )?;
+        if matches!(channel, "retail" | "forever") {
+            env.exec(
+                r#"
+                local layouts = C_EditMode.GetLayouts()
+                assert(type(layouts) == "table" and type(layouts.layouts) == "table")
+                assert(type(C_Traits.GetTreeNodes(1)) == "table")
+                assert(type(C_TooltipInfo.GetUnit) == "function")
+                assert(type(C_TooltipInfo.GetSpellByID) == "function")
+                assert(type(C_TooltipInfo.GetHyperlink) == "function")
+                "#,
+            )?;
+        }
+    }
+    Ok(())
+}

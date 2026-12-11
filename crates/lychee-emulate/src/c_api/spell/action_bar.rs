@@ -158,6 +158,20 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             "IsAttackAction" => |s| predicate(s, |a| a.attack),
             "GetActionBarPage" => page,
             "FindSpellActionButtons" => spell_slots,
+            "GetActionCooldown" => |s| {
+                let _slot = slot(s)?;
+                lua_obj!(s, {
+                    "startTime" => 0.0,
+                    "duration" => 0.0,
+                    "isEnabled" => true,
+                    "modRate" => 1.0,
+                    "isOnGCD" => false,
+                    "activeCategory" => 0,
+                })
+                .into_stack(s)
+            },
+            "GetActionCharges" => |_| Ok(0),
+            "GetActionDisplayCount" => |s| "".into_stack(s),
         })?;
     }
     if source_family(s)?.is_mainline_family() {

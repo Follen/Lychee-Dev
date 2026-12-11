@@ -16,6 +16,65 @@ use lychee_lua_vm::vm::state::LuaState;
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_QuestLog", {
         "GetMaxNumQuests" => sim_get!(gameplay.quest_log.capacity.unwrap_or(25)),
+        "IsOnQuest" => sim_get!(|h, id: i32| {
+            h.gameplay
+                .quest_log
+                .entries
+                .iter()
+                .any(|e| e.quest_id == Some(id))
+        }),
+        "GetInfo" => quest_log_info,
+        "GetQuestObjectives" => |s| crate::lua_api::methods::create_table(s).into_stack(s),
+        "GetTitleForQuestID" => sim_get!(|h, id: i32| {
+            h.gameplay
+                .quest_log
+                .entries
+                .iter()
+                .find(|e| e.quest_id == Some(id))
+                .map(|e| e.title.clone())
+        }),
+        "IsComplete" => sim_get!(|h, id: i32| {
+            h.gameplay
+                .quest_log
+                .entries
+                .iter()
+                .any(|e| e.quest_id == Some(id) && e.is_complete)
+        }),
+        "GetLogIndexForQuestID" => sim_get!(|h, id: i32| {
+            h.gameplay
+                .quest_log
+                .entries
+                .iter()
+                .position(|e| e.quest_id == Some(id))
+                .map(|i| (i + 1) as u32)
+        }),
+        "GetNumQuestWatches" => sim_get!(gameplay.quest_log.watches.len() as u32),
+        "GetQuestIDForQuestWatchIndex" => sim_get!(|h, index: u32| {
+            index
+                .checked_sub(1)
+                .and_then(|i| h.gameplay.quest_log.watches.get(i as usize))
+                .copied()
+        }),
+        "AddQuestWatch" => |s| {
+            let id = u32::from_stack(s, 1)?;
+            let mut h = sim_mut(s)?;
+            if !h.gameplay.quest_log.watches.contains(&id) {
+                h.gameplay.quest_log.watches.push(id);
+            }
+            drop(h);
+            true.into_stack(s)
+        },
+        "RemoveQuestWatch" => |s| {
+            let id = u32::from_stack(s, 1)?;
+            let mut h = sim_mut(s)?;
+            let before = h.gameplay.quest_log.watches.len();
+            h.gameplay.quest_log.watches.retain(|&q| q != id);
+            let removed = h.gameplay.quest_log.watches.len() != before;
+            drop(h);
+            removed.into_stack(s)
+        },
+        "IsQuestTrivial" => |s| false.into_stack(s),
+        "GetTrivialRange" => |s| 0_u32.into_stack(s),
     })?;
     c_ns!(state, "C_TaskQuest", {
         "GetQuestsOnMap" => |s| {
@@ -188,6 +247,47 @@ fn get_available_quests(state: &mut LuaState) -> LuaResult<u32> {
     let rows = s.gameplay.available_quests.clone();
     drop(s);
     json_to_lua_value(state, serde_json::Value::Array(rows)).into_stack(state)
+}
+
+fn quest_log_info(state: &mut LuaState) -> LuaResult<u32> {
+    let index = Option::<i32>::from_stack(state, 1)?
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|n| usize::try_from(n).ok());
+    let row = index.and_then(|i| {
+        sim(state)
+            .ok()?
+            .gameplay
+            .quest_log
+            .entries
+            .get(i)
+            .cloned()
+    });
+    let Some((idx, row)) = index.zip(row) else {
+        return Ok(0);
+    };
+    let info = serde_json::json!({
+        "title": row.title,
+        "questLogIndex": idx + 1,
+        "questID": row.quest_id.unwrap_or(0),
+        "level": row.level,
+        "difficultyLevel": row.level,
+        "suggestedGroup": 0,
+        "frequency": 0,
+        "isHeader": row.quest_id.is_none(),
+        "isCollapsed": row.is_collapsed,
+        "startEvent": false,
+        "isTask": row.is_task,
+        "isBounty": row.is_bounty,
+        "isStory": row.is_story,
+        "isScaling": false,
+        "isOnMap": row.is_on_map,
+        "hasLocalPOI": row.has_local_poi,
+        "isHidden": false,
+        "isAutoComplete": false,
+        "overridesSortOrder": false,
+        "readyForTranslation": true,
+    });
+    json_to_lua_value(state, info).into_stack(state)
 }
 
 fn get_active_quests(state: &mut LuaState) -> LuaResult<u32> {

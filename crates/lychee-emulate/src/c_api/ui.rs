@@ -30,7 +30,18 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             }),
         })?;
         c_ns!(state, "C_FrameManager", { "GetFrameVisibilityState" => managed_frame_visibility })?;
-        c_ns!(state, "C_EditMode", { "GetEditModeDefaultLayout" => |s| 0.into_stack(s) })?;
+        c_ns!(state, "C_EditMode", {
+            "GetEditModeDefaultLayout" => |s| 0.into_stack(s),
+            "GetLayouts" => |s| {
+                let layouts = crate::lua_api::methods::create_table(s);
+                let out = lua_obj!(s, { "activeLayout" => 1 });
+                crate::lua_api::methods::table_set(s, out, "layouts", layouts);
+                out.into_stack(s)
+            },
+            "SaveLayouts" => |_| Ok(0),
+            "SetActiveLayout" => |_| Ok(0),
+            "ConvertStringToLayoutInfo" => |_| Ok(0),
+        })?;
     }
     c_ns!(state, "C_ScriptedAnimations", {
         "GetAllScriptedAnimationEffects" => get_all_scripted_animation_effects,

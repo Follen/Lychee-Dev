@@ -86,6 +86,54 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "IsUsableItem" => inventory::usable,
         "IsItemInRange" => inventory::in_range,
         "RequestLoadItemDataByID" => request_load_item_data_by_id,
+        "GetItemQualityByID" => get_item_quality_by_id,
+        "GetItemQuality" => get_item_quality,
+        "GetItemLink" => get_item_link,
+        "GetItemLinkByGUID" => |_| Ok(0),
+        "GetItemStats" => |s| {
+            let existing = crate::bridge::stack_val(s, 2);
+            if matches!(existing, Val::Table(_)) {
+                existing.into_stack(s)
+            } else {
+                crate::lua_api::methods::create_table(s).into_stack(s)
+            }
+        },
+        "GetItemSubClassInfo" => |s| ("", false).into_stack(s),
+        "GetItemMaxStackSizeByID" => |s| {
+            item_id(s).map(|_| 1_u32).into_stack(s)
+        },
+        "GetItemInventoryTypeByID" => get_item_inventory_type_by_id,
+        "GetItemCooldown" => inventory::item_cooldown,
+        "GetCurrentItemLevel" => |s| {
+            item_location_id(s, 1).map(|_| 1_u32).into_stack(s)
+        },
+        "GetDetailedItemLevelInfo" => |s| {
+            if item_id(s).is_some() {
+                (1_u32, false, 1_u32).into_stack(s)
+            } else {
+                Ok(0)
+            }
+        },
+        "DoesItemExist" => |s| item_location_id(s, 1).is_some().into_stack(s),
+        "IsItemDataCachedByID" => |s| {
+            let cached = item_id(s).is_some_and(|id| {
+                sim(s).ok().is_some_and(|h| {
+                    matches!(
+                        h.data_provider.item_tooltip(crate::ItemTooltipQuery::Item(id)),
+                        DataLookup::Found { .. }
+                    )
+                })
+            });
+            cached.into_stack(s)
+        },
+        "IsLocked" => is_item_location_locked,
+        "ItemHasRange" => |s| false.into_stack(s),
+        "IsItemKeystoneByID" => |s| false.into_stack(s),
+        "IsBoundToAccountUntilEquip" => |s| false.into_stack(s),
+        "IsItemBindToAccountUntilEquip" => |s| false.into_stack(s),
+        "GetItemFamily" => |s| item_id(s).map(|_| 0_u32).into_stack(s),
+        "GetItemGem" => |_| Ok(0),
+        "GetItemUpgradeInfo" => |_| Ok(0),
     })?;
     Ok(())
 }
@@ -253,4 +301,90 @@ fn item_spell(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         Ok(0)
     }
+}
+
+fn item_location_bag_slot(state: &mut LuaState, idx: i32) -> Option<(i32, usize)> {
+    let Val::Table(t) = crate::bridge::stack_val(state, idx) else {
+        return None;
+    };
+    let bag = crate::lua_api::methods::table_get(state, Val::Table(t), "bagID").as_number()?;
+    let slot = crate::lua_api::methods::table_get(state, Val::Table(t), "slotIndex").as_number()?;
+    (slot >= 1.0).then_some((bag as i32, slot as usize))
+}
+
+fn item_location_id(state: &mut LuaState, idx: i32) -> Option<u32> {
+    let Val::Table(t) = crate::bridge::stack_val(state, idx) else {
+        return None;
+    };
+    if let Some((bag, slot)) = item_location_bag_slot(state, idx) {
+        let s = sim(state).ok()?;
+        return s
+            .bags
+            .get(&bag)?
+            .get(slot.checked_sub(1)?)?
+            .map(|(id, _)| id);
+    }
+    if let Some(equip) =
+        crate::lua_api::methods::table_get(state, Val::Table(t), "equipmentSlotIndex").as_number()
+    {
+        let s = sim(state).ok()?;
+        return s.equipment.get("player")?.get(&(equip as u32)).copied();
+    }
+    None
+}
+
+fn get_item_quality_by_id(state: &mut LuaState) -> LuaResult<u32> {
+    let Some(id) = item_id(state) else {
+        return Ok(0);
+    };
+    let quality = match sim(state)?.data_provider.item_vendor_value(id) {
+        DataLookup::Found { value: (q, _), .. } => Some(q),
+        _ => None,
+    };
+    quality.into_stack(state)
+}
+
+fn get_item_quality(state: &mut LuaState) -> LuaResult<u32> {
+    let Some(id) = item_location_id(state, 1) else {
+        return Ok(0);
+    };
+    let quality = match sim(state)?.data_provider.item_vendor_value(id) {
+        DataLookup::Found { value: (q, _), .. } => Some(q),
+        _ => None,
+    };
+    quality.into_stack(state)
+}
+
+fn get_item_link(state: &mut LuaState) -> LuaResult<u32> {
+    let Some(id) = item_location_id(state, 1) else {
+        return Ok(0);
+    };
+    let link = match sim(state)?
+        .data_provider
+        .item_tooltip(crate::ItemTooltipQuery::Item(id))
+    {
+        DataLookup::Found { value, .. } => value.link,
+        _ => None,
+    };
+    link.into_stack(state)
+}
+
+fn get_item_inventory_type_by_id(state: &mut LuaState) -> LuaResult<u32> {
+    let Some(id) = item_id(state) else {
+        return Ok(0);
+    };
+    let inv_type = match sim(state)?.data_provider.instant_item(id) {
+        DataLookup::Found { value, .. } => Some(u32::from(value.inventory_type)),
+        _ => None,
+    };
+    inv_type.into_stack(state)
+}
+
+fn is_item_location_locked(state: &mut LuaState) -> LuaResult<u32> {
+    let locked = item_location_bag_slot(state, 1).is_some_and(|(bag, slot)| {
+        sim(state)
+            .ok()
+            .is_some_and(|s| s.gameplay.inventory.locked_slots.contains(&(bag, slot)))
+    });
+    locked.into_stack(state)
 }

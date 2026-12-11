@@ -76,6 +76,37 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             drop(t);
             config.into_stack(s)
         },
+        "GetConfigInfo" => |s| {
+            let id = i32::from_stack(s, 1)?;
+            let t = talents_state(s)?;
+            let info = t.configs.get(&id).map(|cfg| {
+                let mut tree_ids = Vec::new();
+                if let Some(&tree) = t.tree_by_spec.get(&cfg.spec) {
+                    tree_ids.push(tree);
+                }
+                for &(cfg_id, tree_id) in t.tree_info.keys() {
+                    if cfg_id == cfg.id && !tree_ids.contains(&tree_id) {
+                        tree_ids.push(tree_id);
+                    }
+                }
+                serde_json::json!({
+                    "ID": cfg.id,
+                    "name": cfg.name,
+                    "type": 1,
+                    "treeIDs": tree_ids,
+                    "usesSharedActionBars": cfg.uses_shared_action_bars,
+                })
+            });
+            drop(t);
+            match info {
+                Some(row) => crate::lua_api::encoding::json_to_lua_value(s, row).into_stack(s),
+                None => Ok(0),
+            }
+        },
+        "GetTreeNodes" => |s| create_table(s).into_stack(s),
+        "GetNodeInfo" => |_| Ok(0),
+        "GetDefinitionInfo" => |_| Ok(0),
+        "GetSubTreeInfo" => |_| Ok(0),
     })?;
     c_ns!(state, "C_ClassTalents", {
         "GetConfigIDsBySpecID" => c_class_talents_get_config_ids_by_spec_id,

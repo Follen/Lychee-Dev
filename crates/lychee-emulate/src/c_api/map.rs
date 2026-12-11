@@ -106,6 +106,40 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             let factory = table_get_static(s, Val::Table(s.global), "CreateVector2D");
             call_function_state(s, factory, &[Val::Num(x), Val::Num(y)])?.into_stack(s)
         },
+        "GetAreaInfo" => |s| {
+            let id = u32::from_stack(s, 1)?;
+            let name = match sim(s)?.data_provider.map_info(id) {
+                DataLookup::Found { value, .. } => value
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                _ => None,
+            };
+            name.into_stack(s)
+        },
+        "GetMapWorldSize" => |s| (0.0_f64, 0.0_f64).into_stack(s),
+        "GetMapRectOnMap" => |s| (0.0_f64, 1.0_f64, 0.0_f64, 1.0_f64).into_stack(s),
+        "HasUserWaypoint" => sim_get!(gameplay.user_waypoint.is_some()),
+        "GetUserWaypoint" => |s| {
+            use crate::lua_api::methods::{call_function_state, table_get_static, table_set};
+            use lychee_lua_vm::Val;
+            let wp = sim(s)?.gameplay.user_waypoint;
+            let Some((map_id, x, y)) = wp else {
+                return Ok(0);
+            };
+            let factory = table_get_static(s, Val::Table(s.global), "CreateVector2D");
+            let pos = if factory.is_nil() {
+                lua_obj!(s, { "x" => x, "y" => y })
+            } else {
+                call_function_state(s, factory, &[Val::Num(x), Val::Num(y)])?
+            };
+            let out = lua_obj!(s, { "uiMapID" => map_id });
+            table_set(s, out, "position", pos);
+            out.into_stack(s)
+        },
+        "CanSetUserWaypointOnMap" => sim_get!(|h, map: u32| {
+            matches!(h.data_provider.map_info(map), DataLookup::Found { .. })
+        }),
     })?;
     Ok(())
 }

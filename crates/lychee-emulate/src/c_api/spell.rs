@@ -57,6 +57,18 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             spellbook_contains(s, Option::<bool>::from_stack(s, 3)?.unwrap_or(false))
         },
         "IsSpellKnownOrInSpellBook" => |s| spellbook_contains(s, true),
+        "GetNumSpellBookSkillLines" => |s| {
+            let count = u32::from(!sim(s)?.gameplay.known_spells.is_empty());
+            count.into_stack(s)
+        },
+        "GetSpellBookSkillLineInfo" => get_spellbook_skill_line_info,
+        "GetSpellBookItemInfo" => get_spellbook_item_info,
+        "GetSpellBookItemType" => get_spellbook_item_type,
+        "GetSpellBookItemDescription" => |s| "".into_stack(s),
+        "FindSpellBookSlotForSpell" => find_spellbook_slot_for_spell,
+        "FindSpellOverrideByID" => get_override_spell,
+        "IsSpellBookItemPassive" => |s| false.into_stack(s),
+        "IsSpellBookItemLowRank" => |s| false.into_stack(s),
     })?;
     c_ns!(state, "C_Spell", {
         "GetSpellLevelLearned" => get_spell_level_learned,
@@ -67,6 +79,28 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             matches!(h.data_provider.spell_name(id), DataLookup::Found { .. })
         }),
         "RequestLoadSpellData" => request_load_spell_data,
+        "GetSpellCooldown" => get_spell_cooldown,
+        "GetSpellCharges" => |_| Ok(0),
+        "GetSpellDescription" => |s| "".into_stack(s),
+        "GetSpellLink" => get_spell_link,
+        "GetSpellPowerCost" => |s| crate::lua_api::methods::create_table(s).into_stack(s),
+        "GetSpellSubtext" => |_| Ok(0),
+        "GetSpellDisplayCount" => |s| "".into_stack(s),
+        "GetSpellCastCount" => |s| 0_u32.into_stack(s),
+        "GetSpellIDForSpellIdentifier" => get_spell_id_for_identifier,
+        "GetOverrideSpell" => get_override_spell,
+        "GetBaseSpell" => get_base_spell,
+        "IsSpellUsable" => is_spell_usable,
+        "IsSpellPassive" => |s| false.into_stack(s),
+        "IsSpellInRange" => |_| Ok(0),
+        "IsSpellImportant" => |s| false.into_stack(s),
+        "IsSpellHarmful" => |s| false.into_stack(s),
+        "IsSpellDataCached" => is_spell_data_cached,
+        "IsCurrentSpell" => |s| false.into_stack(s),
+        "SpellHasRange" => |s| false.into_stack(s),
+        "PickupSpell" => pickup_spell,
+        "EnableSpellRangeCheck" => |_| Ok(0),
+        "IsPressHoldReleaseSpell" => |s| false.into_stack(s),
     })?;
     if family.is_mainline_family() || family == crate::SourceFamily::Mists {
         c_ns!(state, "C_SpellActivationOverlay", { "IsSpellOverlayed" => is_spell_overlayed })?;
@@ -154,16 +188,19 @@ fn get_spell_name(state: &mut LuaState) -> LuaResult<u32> {
     v.into_stack(state)
 }
 
-fn get_spell_info(state: &mut LuaState) -> LuaResult<u32> {
-    let raw = stack_val(state, 1);
-    let spell_id = match raw {
-        Val::Num(n) if n.is_finite() && n > 0.0 => Some(n as u32),
+fn spell_id_arg(state: &LuaState, idx: i32) -> Option<u32> {
+    let raw = stack_val(state, idx);
+    match raw {
+        Val::Num(n) if n.is_finite() && n > 0.0 && n <= f64::from(u32::MAX) => Some(n as u32),
         Val::Str(_) => val_to_string(state, raw)
             .and_then(|text| text.trim().parse::<u32>().ok())
             .filter(|&id| id > 0),
         _ => None,
-    };
-    let Some(id) = spell_id else {
+    }
+}
+
+fn get_spell_info(state: &mut LuaState) -> LuaResult<u32> {
+    let Some(id) = spell_id_arg(state, 1) else {
         return Ok(0);
     };
     let s = sim(state)?;
@@ -193,6 +230,183 @@ fn get_spell_info(state: &mut LuaState) -> LuaResult<u32> {
     let name_val = create_string(state, &name);
     table_set(state, info, "name", name_val);
     info.into_stack(state)
+}
+
+fn get_spell_cooldown(state: &mut LuaState) -> LuaResult<u32> {
+    let Some(_id) = spell_id_arg(state, 1) else {
+        return Ok(0);
+    };
+    lua_obj!(state, {
+        "startTime" => 0.0,
+        "duration" => 0.0,
+        "isEnabled" => true,
+        "modRate" => 1.0,
+        "isOnGCD" => false,
+        "activeCategory" => 0,
+    })
+    .into_stack(state)
+}
+
+fn get_spell_link(state: &mut LuaState) -> LuaResult<u32> {
+    let Some(id) = spell_id_arg(state, 1) else {
+        return Ok(0);
+    };
+    let name = match sim(state)?.data_provider.spell_name(id) {
+        DataLookup::Found { value, .. } => value.to_string(),
+        _ => return Ok(0),
+    };
+    format!("|cff71d5ff|Hspell:{id}:0|h[{name}]|h|r").into_stack(state)
+}
+
+fn get_spell_id_for_identifier(state: &mut LuaState) -> LuaResult<u32> {
+    let Some(id) = spell_id_arg(state, 1) else {
+        return Ok(0);
+    };
+    let exists = matches!(
+        sim(state)?.data_provider.spell_name(id),
+        DataLookup::Found { .. }
+    );
+    if exists { id.into_stack(state) } else { Ok(0) }
+}
+
+fn get_override_spell(state: &mut LuaState) -> LuaResult<u32> {
+    let Some(id) = spell_id_arg(state, 1) else {
+        return Ok(0);
+    };
+    let mapped = sim(state)?
+        .gameplay
+        .spellbook_overrides
+        .get(&(0, id))
+        .copied()
+        .unwrap_or(id);
+    mapped.into_stack(state)
+}
+
+fn get_base_spell(state: &mut LuaState) -> LuaResult<u32> {
+    let Some(id) = spell_id_arg(state, 1) else {
+        return Ok(0);
+    };
+    let base = sim(state)?
+        .gameplay
+        .spellbook_overrides
+        .iter()
+        .find_map(|(&(bank, base), &mapped)| (bank == 0 && mapped == id).then_some(base))
+        .unwrap_or(id);
+    base.into_stack(state)
+}
+
+fn is_spell_usable(state: &mut LuaState) -> LuaResult<u32> {
+    let usable = spell_id_arg(state, 1).is_some_and(|id| {
+        sim(state)
+            .ok()
+            .is_some_and(|s| s.gameplay.known_spells.contains_key(&id))
+    });
+    (usable, false).into_stack(state)
+}
+
+fn is_spell_data_cached(state: &mut LuaState) -> LuaResult<u32> {
+    let cached = spell_id_arg(state, 1).is_some_and(|id| {
+        sim(state)
+            .ok()
+            .is_some_and(|s| matches!(s.data_provider.spell_name(id), DataLookup::Found { .. }))
+    });
+    cached.into_stack(state)
+}
+
+fn pickup_spell(state: &mut LuaState) -> LuaResult<u32> {
+    if let Some(spell_id) = spell_id_arg(state, 1) {
+        crate::lua_api::globals::cursor::place(
+            state,
+            Some(crate::lua_api::globals::cursor::Cursor::Spell {
+                spell_id,
+                book_slot: 0,
+            }),
+        )?;
+    }
+    Ok(0)
+}
+
+fn get_spellbook_skill_line_info(state: &mut LuaState) -> LuaResult<u32> {
+    let index = Option::<u32>::from_stack(state, 1)?.unwrap_or(0);
+    let count = sim(state)?.gameplay.known_spells.len() as u32;
+    if index != 1 || count == 0 {
+        return Ok(0);
+    }
+    let info = lua_obj!(state, {
+        "iconID" => 136243_u32,
+        "itemIndexOffset" => 0_u32,
+        "numSpellBookItems" => count,
+        "isGuild" => false,
+        "shouldHide" => false,
+    });
+    let name = create_string(state, "General");
+    table_set(state, info, "name", name);
+    info.into_stack(state)
+}
+
+fn spellbook_slot_spell(state: &LuaState, slot: u32, bank: u32) -> LuaResult<Option<u32>> {
+    let idx = some_or_return!(slot.checked_sub(1), Ok(None)) as usize;
+    let s = sim(state)?;
+    let id = match bank {
+        0 => s.gameplay.known_spells.keys().nth(idx).copied(),
+        1 => s.gameplay.pet_known_spells.iter().nth(idx).copied(),
+        _ => None,
+    };
+    Ok(id)
+}
+
+fn get_spellbook_item_info(state: &mut LuaState) -> LuaResult<u32> {
+    let slot = Option::<u32>::from_stack(state, 1)?.unwrap_or(0);
+    let bank = Option::<u32>::from_stack(state, 2)?.unwrap_or(0);
+    let Some(spell_id) = spellbook_slot_spell(state, slot, bank)? else {
+        return Ok(0);
+    };
+    let s = sim(state)?;
+    let name = match s.data_provider.spell_name(spell_id) {
+        DataLookup::Found { value, .. } => value.to_string(),
+        _ => format!("Spell {spell_id}"),
+    };
+    let icon = match s.data_provider.spell_icon(spell_id) {
+        DataLookup::Found { value, .. } => value,
+        _ => 136243,
+    };
+    drop(s);
+    let info = lua_obj!(state, {
+        "itemType" => 1_u32,
+        "actionID" => spell_id,
+        "spellID" => spell_id,
+        "iconID" => icon,
+        "isPassive" => false,
+        "isOffSpec" => false,
+    });
+    let name_val = create_string(state, &name);
+    table_set(state, info, "name", name_val);
+    info.into_stack(state)
+}
+
+fn get_spellbook_item_type(state: &mut LuaState) -> LuaResult<u32> {
+    let slot = Option::<u32>::from_stack(state, 1)?.unwrap_or(0);
+    let bank = Option::<u32>::from_stack(state, 2)?.unwrap_or(0);
+    let Some(spell_id) = spellbook_slot_spell(state, slot, bank)? else {
+        return Ok(0);
+    };
+    (1_u32, spell_id, spell_id).into_stack(state)
+}
+
+fn find_spellbook_slot_for_spell(state: &mut LuaState) -> LuaResult<u32> {
+    let Some(spell_id) = spell_id_arg(state, 1) else {
+        return Ok(0);
+    };
+    let pos = sim(state)?
+        .gameplay
+        .known_spells
+        .keys()
+        .position(|&id| id == spell_id)
+        .map(|i| (i + 1) as u32);
+    match pos {
+        Some(slot) => (slot, 0_u32).into_stack(state),
+        None => Ok(0),
+    }
 }
 
 fn request_load_spell_data(state: &mut LuaState) -> LuaResult<u32> {

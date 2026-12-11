@@ -66,8 +66,12 @@ fn get_cvar_info(state: &mut LuaState) -> LuaResult<u32> {
             crate::cvars::RETAIL_UI_DEFAULTS
                 .iter()
                 .find(|(key, _, _)| {
-                    s.profile.source_family == crate::SourceFamily::Mainline
-                        && key.eq_ignore_ascii_case(&name)
+                    s.profile.source_family.is_mainline_family() && key.eq_ignore_ascii_case(&name)
+                })
+                .or_else(|| {
+                    crate::cvars::STANDARD_CVAR_DEFAULTS
+                        .iter()
+                        .find(|(key, _, _)| key.eq_ignore_ascii_case(&name))
                 })
                 .map_or(0, |entry| entry.2)
         }

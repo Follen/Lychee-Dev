@@ -237,6 +237,9 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         },
         "IsActiveBattlefield" => sim_get!(gameplay.group_finder.battlefields.values().any(|b| b.status == "active")),
         "IsMatchConsideredArena" => sim_get!(gameplay.arena.considered_arena),
+        "IsRatedArena" => sim_get!(gameplay.arena.considered_arena),
+        "IsRatedBattleground" => |s| false.into_stack(s),
+        "IsRatedSoloRBG" => |s| false.into_stack(s),
         "IsMatchActive" => sim_get!(|h| matches!(h.gameplay.arena.match_state, 1..=4)),
         "IsMatchComplete" => sim_get!(gameplay.arena.match_state == 5),
         "RequestCrowdControlSpell" => |s| {

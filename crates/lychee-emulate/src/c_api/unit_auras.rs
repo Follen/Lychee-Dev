@@ -90,7 +90,9 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 .or_default()
                 .insert(id.into())
         }),
-        "GetAuraDataByIndex" => |state| get_aura_data_by_index_query(state, true),
+        "GetAuraDataByIndex" => |state| get_aura_data_by_index_query(state, true, None),
+        "GetBuffDataByIndex" => |state| get_aura_data_by_index_query(state, true, Some(false)),
+        "GetDebuffDataByIndex" => |state| get_aura_data_by_index_query(state, true, Some(true)),
         "GetAuraDataByAuraInstanceID" => get_aura_data_by_aura_instance_id,
         "GetAuraDataBySpellName" => |state| get_player_aura_by_spell_id_query(state, true, false),
     })?;
@@ -156,12 +158,16 @@ fn get_name_plates(state: &mut LuaState) -> LuaResult<u32> {
     result.into_stack(state)
 }
 
-fn get_aura_data_by_index_query(state: &mut LuaState, by_index: bool) -> LuaResult<u32> {
+fn get_aura_data_by_index_query(
+    state: &mut LuaState,
+    by_index: bool,
+    force_harmful: Option<bool>,
+) -> LuaResult<u32> {
     let s = sim(state)?;
     let key = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
     let n = f64::from_stack(state, 2)?;
     let filter = Option::<String>::from_stack(state, 3)?.unwrap_or_default();
-    let harmful = filter.split('|').any(|v| v == "HARMFUL");
+    let harmful = force_harmful.unwrap_or_else(|| filter.split('|').any(|v| v == "HARMFUL"));
     let aura = s
         .world
         .auras
@@ -188,7 +194,7 @@ fn get_aura_data_by_index_query(state: &mut LuaState, by_index: bool) -> LuaResu
 }
 
 fn get_aura_data_by_aura_instance_id(state: &mut LuaState) -> LuaResult<u32> {
-    get_aura_data_by_index_query(state, false)
+    get_aura_data_by_index_query(state, false, None)
 }
 
 fn should_spell_aura_be_secret(state: &mut LuaState) -> LuaResult<u32> {
