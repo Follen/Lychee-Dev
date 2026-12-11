@@ -1,6 +1,6 @@
 //! WDC3–WDC5 indexing and direct projected Arrow decoding.
 
-use crate::binary::{Cursor, cstr_lossy, product, range, sign_extend, u16, u32, u64};
+use crate::binary::{Cursor, cstr_bytes, product, range, sign_extend, u16, u32, u64};
 use crate::{
     Error, Result,
     dbd::{Definition, Field, Kind},
@@ -8,9 +8,9 @@ use crate::{
 };
 use arrow::array::{
     ArrayRef, Float64Builder, Int64Array, Int64Builder, ListArray, NullBufferBuilder, RecordBatch,
-    RecordBatchOptions, StringBuilder, UInt64Array, UInt64Builder,
+    RecordBatchOptions, StringArray, StringBuilder, UInt64Array, UInt64Builder,
 };
-use arrow::buffer::OffsetBuffer;
+use arrow::buffer::{Buffer, MutableBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{Field as ArrowField, Schema};
 use bytes::Bytes;
 use datafusion_execution::memory_pool::MemoryReservation;
@@ -23,7 +23,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     io::Write,
     ops::Range,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 const MAX_ROWS: usize = 16_000_000;
@@ -329,6 +329,23 @@ impl Rows {
             Self::Unkeyed(rows) => rows.len(),
         }
     }
+}
+
+fn keyed_range(rows: &[(u32, Location)], lo: u64, hi: u64) -> &[(u32, Location)] {
+    let Some((&(first, _), &(last, _))) = rows.first().zip(rows.last()) else {
+        return rows;
+    };
+    let first = u64::from(first);
+    if u64::from(last) - first + 1 == rows.len() as u64 {
+        let from = lo.saturating_sub(first).min(rows.len() as u64) as usize;
+        let end = hi
+            .saturating_add(1)
+            .saturating_sub(first)
+            .min(rows.len() as u64) as usize;
+        return &rows[from..end.max(from)];
+    }
+    let tail = &rows[rows.partition_point(|r| u64::from(r.0) < lo)..];
+    &tail[..tail.partition_point(|r| u64::from(r.0) <= hi)]
 }
 
 /// Indexed DB2 binary. Field values are decoded only when requested.
@@ -989,6 +1006,41 @@ impl Scalar {
     }
 }
 
+fn plain_strings<'a>(
+    strings: impl ExactSizeIterator<Item = Result<&'a [u8]>>,
+    budget: Option<&MemoryReservation>,
+) -> Result<ArrayRef> {
+    let rows = strings.len();
+    charge(budget, (rows + 1) * 4)?;
+    let mut offsets = Vec::with_capacity(rows + 1);
+    offsets.push(0i32);
+    let mut values = Vec::new();
+    for raw in strings {
+        let raw = raw?;
+        let repaired;
+        let bytes = if raw.is_ascii() {
+            raw
+        } else {
+            repaired = String::from_utf8_lossy(raw);
+            repaired.as_bytes()
+        };
+        let end = values.len() + bytes.len();
+        offsets.push(i32::try_from(end).map_err(|_| Error::Limit("Arrow strings"))?);
+        if end > values.capacity() {
+            let next = end.max(values.capacity() * 2).max(8);
+            charge(budget, next - values.capacity())?;
+            values.reserve_exact(next - values.len());
+        }
+        values.extend_from_slice(bytes);
+    }
+    // SAFETY: each slice is independently valid UTF-8. Offsets start at zero
+    // and record the checked end of each slice in the owned values buffer.
+    let array = unsafe {
+        StringArray::new_unchecked(OffsetBuffer::new(offsets.into()), values.into(), None)
+    };
+    Ok(Arc::new(array))
+}
+
 fn append_text(b: &mut StringBuilder, v: &str, budget: Option<&MemoryReservation>) -> Result<()> {
     if v.len() > i32::MAX as usize - b.values_slice().len() {
         return Err(Error::Limit("Arrow strings"));
@@ -1030,10 +1082,96 @@ pub struct Table {
     db: Db2,
     definition: Definition,
     inline: Vec<Option<usize>>,
+    fixed_scalars: Vec<FixedScalar>,
     overlay: Overlay<Fields>,
     // Overlay owns the payloads. Its ordered keys let range scans seek to the first patch.
     overlay_ids: Box<[u64]>,
     effective_rows: usize,
+    buffers: Arc<Mutex<Vec<MutableBuffer>>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FixedScalar {
+    Id,
+    Uint(usize),
+    Text(usize),
+    Other,
+}
+
+impl FixedScalar {
+    fn bind(field: &Field, store: Option<&Storage>) -> Self {
+        if field.identity && field.kind == Kind::Uint {
+            return Self::Id;
+        }
+        if let Some(s) = store
+            && !field.identity
+            && field.elements.is_none()
+            && s.codec == 0
+            && s.bits == 32
+            && s.offset.is_multiple_of(8)
+        {
+            let at = s.offset / 8;
+            match field.kind {
+                Kind::Uint if field.bits == 32 => return Self::Uint(at),
+                Kind::String | Kind::Locstring => return Self::Text(at),
+                _ => {}
+            }
+        }
+        Self::Other
+    }
+}
+
+fn fixed_word(record: &[u8], at: usize) -> Result<u32> {
+    record
+        .get(at..)
+        .and_then(|s| s.first_chunk::<4>())
+        .copied()
+        .map(u32::from_le_bytes)
+        .ok_or(Error::Invalid("WDC packed field extent"))
+}
+
+const BATCH_ROWS: usize = 1024;
+// Wide scans produce many equally sized primitive arrays. Retain only freed
+// allocations, never decoded rows. A live RecordBatch exclusively owns its bytes.
+const WORD_PAGE_BYTES: usize = BATCH_ROWS * 4 * size_of::<u64>();
+const MAX_FREE_PAGES: usize = (8 << 20) / WORD_PAGE_BYTES;
+
+struct WordBuffer {
+    data: MutableBuffer,
+    pool: Weak<Mutex<Vec<MutableBuffer>>>,
+}
+
+impl WordBuffer {
+    fn take(rows: usize, pool: &Arc<Mutex<Vec<MutableBuffer>>>) -> Self {
+        let (page, pool) = if rows == BATCH_ROWS {
+            let free = pool.lock().ok().and_then(|mut pages| pages.pop());
+            (free, Arc::downgrade(pool))
+        } else {
+            (None, Weak::new())
+        };
+        Self {
+            data: page
+                .unwrap_or_else(|| MutableBuffer::from_len_zeroed(rows * 4 * size_of::<u64>())),
+            pool,
+        }
+    }
+}
+
+impl AsRef<[u8]> for WordBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+}
+
+impl Drop for WordBuffer {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.upgrade()
+            && let Ok(mut buffers) = pool.lock()
+            && buffers.len() < MAX_FREE_PAGES
+        {
+            buffers.push(std::mem::take(&mut self.data));
+        }
+    }
 }
 
 impl Db2 {
@@ -1072,8 +1210,20 @@ impl Db2 {
         if next != self.meta.field_count && next != self.fields.len() && !counts_relations {
             return Err(Error::Invalid("DBD and WDC field counts disagree"));
         }
+        let fixed_scalars = if self.sparse {
+            Vec::new()
+        } else {
+            definition
+                .fields
+                .iter()
+                .zip(&inline)
+                .map(|(f, i)| FixedScalar::bind(f, i.and_then(|n| self.fields.get(n))))
+                .collect()
+        };
         Ok(Table {
+            fixed_scalars,
             effective_rows: self.rows.len(),
+            buffers: Arc::default(),
             db: self,
             definition,
             inline,
@@ -1095,9 +1245,9 @@ impl Db2 {
         &self.bytes[span]
     }
 
-    fn text(&self, row: &Location, offset: usize, pointer: u64) -> Result<Cow<'_, str>> {
+    fn text_bytes(&self, row: &Location, offset: usize, pointer: u64) -> Result<&[u8]> {
         if pointer == 0 {
-            return Ok(Cow::Borrowed(""));
+            return Ok(&[]);
         }
         let row_start =
             (row.ordinal as i64 - self.meta.physical_row_count as i64) * self.meta.stride as i64;
@@ -1118,7 +1268,13 @@ impl Db2 {
             ));
         }
         let start = section.strings.end - (section.string_end - target);
-        cstr_lossy(&self.bytes[start..section.strings.end])
+        cstr_bytes(&self.bytes[start..section.strings.end])
+    }
+
+    fn text(&self, row: &Location, offset: usize, pointer: u64) -> Result<Cow<'_, str>> {
+        Ok(String::from_utf8_lossy(
+            self.text_bytes(row, offset, pointer)?,
+        ))
     }
 }
 
@@ -1310,8 +1466,23 @@ impl Table {
         budget: &MemoryReservation,
         max_rows: usize,
     ) -> Result<Vec<RecordBatch>> {
-        const BATCH: usize = 1024;
         let projection = scan.projection.as_deref();
+        if let Rows::Keyed(base) = &self.db.rows
+            && (!effective || self.overlay_ids.is_empty())
+            && let [(lo, hi)] = ranges
+            && scan.ids.is_none()
+        {
+            let rows = keyed_range(base, *lo, *hi);
+            let rows = &rows[..rows.len().min(scan.limit.unwrap_or(usize::MAX))];
+            if rows.len() <= BATCH_ROWS && rows.len() <= max_rows && !self.db.sparse {
+                if rows.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if let Some(batch) = self.fixed_range_batch(rows, projection, schema, budget)? {
+                    return Ok(vec![batch]);
+                }
+            }
+        }
         // Workers own disjoint output batches. Streamed reads keep their original
         // backpressure and only collected, wide base scans take this path.
         if let Rows::Keyed(base) = &self.db.rows
@@ -1321,9 +1492,9 @@ impl Table {
             && schema.fields.len() >= 8
         {
             let n = base.len().min(scan.limit.unwrap_or(usize::MAX));
-            if n >= 4 * BATCH && n <= max_rows {
+            if n >= 4 * BATCH_ROWS && n <= max_rows {
                 let parallel = base[..n]
-                    .par_chunks(BATCH)
+                    .par_chunks(BATCH_ROWS)
                     .map(|chunk| {
                         let rows: Vec<_> = chunk
                             .iter()
@@ -1349,7 +1520,7 @@ impl Table {
             self.scan_rows(scan, ranges, effective),
             projection,
             Arc::clone(schema),
-            BATCH,
+            BATCH_ROWS,
             budget,
             |batch, work| {
                 count += batch.num_rows();
@@ -1363,6 +1534,61 @@ impl Table {
             },
         )?;
         Ok(batches)
+    }
+
+    fn fixed_range_batch(
+        &self,
+        rows: &[(u32, Location)],
+        projection: Option<&[usize]>,
+        schema: &Arc<Schema>,
+        budget: &MemoryReservation,
+    ) -> Result<Option<RecordBatch>> {
+        if (0..schema.fields.len()).any(|out| {
+            let i = projection.map_or(out, |p| p[out]);
+            matches!(self.fixed_scalars[i], FixedScalar::Other)
+        }) {
+            return Ok(None);
+        }
+        let work = budget.new_empty();
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields.len());
+        for out in 0..schema.fields.len() {
+            let i = projection.map_or(out, |p| p[out]);
+            let scalar = self.fixed_scalars[i];
+            let at = match scalar {
+                FixedScalar::Id => {
+                    charge(Some(&work), rows.len() * 8)?;
+                    columns.push(Arc::new(UInt64Array::from_iter_values(
+                        rows.iter().map(|r| u64::from(r.0)),
+                    )));
+                    continue;
+                }
+                FixedScalar::Text(at) | FixedScalar::Uint(at) => at,
+                FixedScalar::Other => return Ok(None),
+            };
+            let words = rows
+                .iter()
+                .map(|(_, loc)| Ok((loc, fixed_word(self.db.record(loc), at)?)));
+            match scalar {
+                FixedScalar::Text(_) => columns.push(plain_strings(
+                    words.map(|r| {
+                        let (loc, pointer) = r?;
+                        self.db.text_bytes(loc, at, u64::from(pointer))
+                    }),
+                    Some(&work),
+                )?),
+                FixedScalar::Uint(_) => {
+                    charge(Some(&work), rows.len() * 8)?;
+                    let values = words
+                        .map(|v| v.map(|(_, n)| u64::from(n)))
+                        .collect::<Result<Vec<_>>>()?;
+                    columns.push(Arc::new(UInt64Array::from(values)));
+                }
+                _ => return Ok(None),
+            }
+        }
+        let batch = RecordBatch::try_new(Arc::clone(schema), columns)?;
+        work.try_resize(batch.get_array_memory_size())?;
+        Ok(Some(batch))
     }
 
     fn batch(
@@ -1395,6 +1621,21 @@ impl Table {
         while let Some(&(selected, _)) = remaining.first() {
             let index = prefix.next().unwrap_or(selected);
             let field = &self.definition.fields[index];
+            if selected == index
+                && records.base_count == rows.len()
+                && let Some(group) = remaining.first_chunk::<4>()
+                && remaining.get(4).is_none_or(|&(i, _)| i > index + 3)
+                && let Some(at) = self.u32_group(index, group, sparse_offset)
+            {
+                let columns = records.four_u32_columns(at)?;
+                arrays.extend(group.iter().zip(columns).map(|(&(_, out), col)| (out, col)));
+                remaining = &remaining[4..];
+                if index < sparse_end {
+                    prefix.nth(2);
+                    sparse_offset += 128;
+                }
+                continue;
+            }
             let n = remaining.partition_point(|&(i, _)| i == index);
             let (outputs, rest) = remaining.split_at(n);
             remaining = rest;
@@ -1417,15 +1658,41 @@ impl Table {
                 && field.elements.is_none()
                 && records.base_count == rows.len()
             {
-                charge(budget, ((rows.len() + 1) * 4).next_multiple_of(64))?;
-                let mut builder = StringBuilder::with_capacity(rows.len(), 0);
-                for tail in &mut records.tails {
-                    store.sparse_strings(tail, sparse_offset, 1, |raw| {
-                        append_text(&mut builder, &String::from_utf8_lossy(raw), budget)
-                    })?;
+                if store.codec != 0 || !sparse_offset.is_multiple_of(8) {
+                    return Err(Error::Invalid("WDC sparse string storage"));
                 }
-                arrays.push((*output, Arc::new(builder.finish()) as ArrayRef));
+                let strings = records.tails.iter_mut().map(|tail| {
+                    let bytes = tail
+                        .get(sparse_offset / 8..)
+                        .ok_or(Error::Invalid("WDC sparse string offset"))?;
+                    let end =
+                        memchr::memchr(0, bytes).ok_or(Error::Invalid("WDC sparse string"))?;
+                    *tail = &bytes[end + 1..];
+                    Ok(&bytes[..end])
+                });
+                arrays.push((*output, plain_strings(strings, budget)?));
                 sparse_offset = 0;
+                continue;
+            }
+            if let [(_, output)] = outputs
+                && let Some(reader) = &reader
+                && matches!(field.kind, Kind::String | Kind::Locstring)
+                && field.elements.is_none()
+                && records.base_count == rows.len()
+            {
+                let at = reader.offset / 8;
+                let strings = rows.iter().zip(&records.tails).map(|((_, row), tail)| {
+                    let Row::Base(loc) = row else {
+                        unreachable!("all rows are base records")
+                    };
+                    let raw = tail
+                        .get(at..)
+                        .and_then(|s| s.first_chunk::<4>())
+                        .ok_or(Error::Invalid("WDC packed field extent"))?;
+                    self.db
+                        .text_bytes(loc, at, u64::from(u32::from_le_bytes(*raw)))
+                });
+                arrays.push((*output, plain_strings(strings, budget)?));
                 continue;
             }
             if let [(_, output)] = outputs
@@ -1464,6 +1731,40 @@ impl Table {
             arrays.into_iter().map(|(_, array)| array).collect(),
             &RecordBatchOptions::new().with_row_count(Some(rows.len())),
         )?)
+    }
+
+    // Adjacent plain words can share one bounds check and one visit to the
+    // source record. Other projections and packed layouts use their own readers.
+    fn u32_group(
+        &self,
+        start: usize,
+        selected: &[(usize, usize); 4],
+        sparse_bit: usize,
+    ) -> Option<usize> {
+        let first = &self.db.fields[self.inline[start]?];
+        let bit = if self.db.sparse {
+            sparse_bit
+        } else {
+            first.offset
+        };
+        if !bit.is_multiple_of(8) {
+            return None;
+        }
+        for (lane, &(i, _)) in selected.iter().enumerate() {
+            let f = &self.definition.fields[i];
+            let store = &self.db.fields[self.inline[i]?];
+            if i != start + lane
+                || f.identity
+                || f.kind != Kind::Uint
+                || f.bits != 32
+                || f.elements.is_some()
+                || store.codec != 0
+                || (!self.db.sparse && (store.bits != 32 || store.offset != bit + 32 * lane))
+            {
+                return None;
+            }
+        }
+        Some(bit / 8)
     }
 
     fn selected<'a>(
@@ -1540,16 +1841,11 @@ impl Table {
         effective: bool,
     ) -> Box<dyn Iterator<Item = (u64, Row<'_>)> + '_> {
         let base: Box<dyn Iterator<Item = _>> = match &self.db.rows {
-            Rows::Keyed(rows) => {
-                let first = rows.partition_point(|r| u64::from(r.0) < lo);
-                let tail = &rows[first..];
-                let end = tail.partition_point(|r| u64::from(r.0) <= hi);
-                Box::new(
-                    tail[..end]
-                        .iter()
-                        .map(|(id, row)| (u64::from(*id), Row::Base(row))),
-                )
-            }
+            Rows::Keyed(rows) => Box::new(
+                keyed_range(rows, lo, hi)
+                    .iter()
+                    .map(|(id, row)| (u64::from(*id), Row::Base(row))),
+            ),
             Rows::Unkeyed(rows) if lo == 0 && (!effective || self.overlay.get(0).is_none()) => {
                 Box::new(rows.iter().map(|row| (0, Row::Base(row))))
             }
@@ -1669,8 +1965,28 @@ impl Table {
 
     fn json_row(&self, id: u64, row: &Row<'_>, projection: Option<&[usize]>) -> Result<Fields> {
         let mut values = Fields::new();
+        let base = match row {
+            Row::Base(loc) if !self.fixed_scalars.is_empty() => Some((loc, self.db.record(loc))),
+            _ => None,
+        };
         for (i, field) in self.definition.project(projection)?.enumerate() {
             let idx = projection.map_or(i, |p| p[i]);
+            if let Some((loc, record)) = base {
+                let value = match self.fixed_scalars[idx] {
+                    FixedScalar::Id => Some(Value::from(id)),
+                    FixedScalar::Uint(at) => Some(Value::from(fixed_word(record, at)?)),
+                    FixedScalar::Text(at) => Some(Value::from(self.db.text(
+                        loc,
+                        at,
+                        u64::from(fixed_word(record, at)?),
+                    )?)),
+                    FixedScalar::Other => None,
+                };
+                if let Some(value) = value {
+                    values.insert(field.name.clone(), value);
+                    continue;
+                }
+            }
             let mut value = Value::Null;
             if field.elements.is_some() {
                 let mut items = Vec::new();
@@ -1881,6 +2197,39 @@ struct BatchRows<'a> {
 }
 
 impl<'a> BatchRows<'a> {
+    fn four_u32_columns(&self, at: usize) -> Result<[ArrayRef; 4]> {
+        let n = self.tails.len();
+        charge(self.budget, n * 4 * 8)?;
+        if n == 0 {
+            return Ok(std::array::from_fn(|_| {
+                Arc::new(UInt64Array::from(Vec::<u64>::new())) as ArrayRef
+            }));
+        }
+        let mut page = WordBuffer::take(n, &self.table.buffers);
+        let values = page.data.typed_data_mut::<u64>();
+        let (a, rest) = values.split_at_mut(n);
+        let (b, rest) = rest.split_at_mut(n);
+        let (c, d) = rest.split_at_mut(n);
+        for ((((a, b), c), d), tail) in a.iter_mut().zip(b).zip(c).zip(d).zip(&self.tails) {
+            let words = tail
+                .get(at..)
+                .and_then(|bytes| bytes.first_chunk::<16>())
+                .ok_or(Error::Invalid("WDC packed field extent"))?
+                .as_chunks::<4>()
+                .0;
+            *a = u64::from(u32::from_le_bytes(words[0]));
+            *b = u64::from(u32::from_le_bytes(words[1]));
+            *c = u64::from(u32::from_le_bytes(words[2]));
+            *d = u64::from(u32::from_le_bytes(words[3]));
+        }
+        let bytes = Bytes::from_owner(page);
+        Ok(std::array::from_fn(|column| {
+            let start = column * n * 8;
+            let buf = Buffer::from(bytes.slice(start..start + n * 8));
+            Arc::new(UInt64Array::new(ScalarBuffer::new(buf, 0, n), None)) as ArrayRef
+        }))
+    }
+
     fn new(
         table: &'a Table,
         rows: &'a [(u64, Row<'a>)],

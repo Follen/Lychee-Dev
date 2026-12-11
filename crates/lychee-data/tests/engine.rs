@@ -180,6 +180,76 @@ fn graph_shares_one_fanout_limit_across_array_elements() {
 }
 
 #[test]
+fn edits_and_projections_do_not_change_shared_graph_rows() {
+    let catalog = tables([
+        ("Actor", fixed_table(ACTOR, &[&[1, 8, 41]])),
+        ("Kind", fixed_table(KIND, &[&[8, 17]])),
+    ]);
+    let expand = || catalog.expand_entity("Kind", &Id(8), 1, false).unwrap();
+    drop(expand());
+    let mut changed = expand();
+    changed.entities[0].fields.clear();
+    changed.entities[0].links[0].entities[0].fields.clear();
+    let projected = catalog
+        .expand_entity_with_options(
+            "Kind",
+            &Id(8),
+            1,
+            false,
+            &graph::ExpandOptions {
+                columns: Some(vec!["ID".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(projected.entities[0].fields.len(), 1);
+    let fresh = expand();
+    assert_eq!(fresh.entities[0].fields["Value"], 17);
+    assert_eq!(fresh.entities[0].links[0].entities[0].fields["Flags"], 41);
+    let json = serde_json::to_value(&fresh).unwrap();
+    let restored: graph::Expansion = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap(), json);
+}
+
+#[test]
+fn retained_arrow_column_survives_later_db2_scans() {
+    let def = "COLUMNS\nuint ID\nuint A\nuint B\nuint C\nuint D\nLAYOUT AABBCCDD\n$id$ID<u32>\nA<u32>\nB<u32>\nC<u32>\nD<u32>";
+    let records: Vec<_> = (1..=2048)
+        .map(|id| [id, id + 100, id + 200, id + 300, id + 400])
+        .collect();
+    let refs: Vec<_> = records.iter().map(|words| words.as_slice()).collect();
+    let table = fixed_table(def, &refs);
+    let scan = |start| {
+        table
+            .scan(
+                &db2::Scan {
+                    projection: Some(vec![4, 2, 1, 3]),
+                    ids: Some((start..start + 1024).collect()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap()
+            .0
+    };
+    let first = scan(1);
+    let saved = Arc::clone(first.column(0));
+    drop(first);
+    for start in [1025, 1, 1025] {
+        let batch = scan(start);
+        assert_eq!(column::<UInt64Array>(&batch, 0).value(0), start + 400);
+        assert_eq!(
+            column::<UInt64Array>(&batch, 1).value(1023),
+            start + 1023 + 200
+        );
+    }
+    drop(table);
+    let saved = saved.as_any().downcast_ref::<UInt64Array>().unwrap();
+    assert_eq!(saved.value(0), 401);
+    assert_eq!(saved.value(1023), 1424);
+}
+
+#[test]
 fn reverse_links_match_bounded_table_reads_in_both_views() {
     // The file has logical record IDs, but the DBD has no identity column.
     let schema =

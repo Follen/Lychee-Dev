@@ -2,13 +2,17 @@
 
 use crate::binary::{array, cstr};
 use crate::{Error, Result};
+use bytes::{Buf, Bytes, BytesMut};
 use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
 };
 
 /// Supported public listfile publishing formats.
@@ -100,7 +104,7 @@ const POOLS: [&str; 7] = [
     "listfile-pf-fonts.dat",
 ];
 
-const TEXT_BLOCK_BYTES: usize = 256 * 1024;
+const TEXT_BLOCK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct Row {
@@ -217,7 +221,8 @@ enum Segment {
     Indexed(Block),
     // Strictly increasing IDs need only one seek point per 64 records.
     Ordered {
-        lines: String,
+        lines: Bytes,
+        canonical: OnceLock<String>,
         seeks: Vec<(u32, usize)>,
         count: usize,
         last: u32,
@@ -225,39 +230,39 @@ enum Segment {
 }
 
 impl Segment {
-    fn ordered(chunk: &[u8], limits: &Limits) -> Option<Self> {
+    fn ordered(chunk: &mut BytesMut, limits: &Limits) -> Option<Self> {
         if !chunk.is_ascii() || memchr::memchr(0, chunk).is_some() {
             return None;
         }
-        let text = std::str::from_utf8(chunk).ok()?;
         let mut seeks = Vec::new();
         let (mut last, mut count) = (0, 0usize);
-        for line in text.lines() {
-            let (id, path) = split_id(line)?;
-            // The common case is already trimmed; unusual whitespace uses the
-            // importer below, including its full Unicode trimming rules.
-            if path.as_bytes().first().is_some_and(|b| *b <= b' ')
-                || path.as_bytes().last().is_some_and(|b| *b <= b' ')
-            {
-                return None;
-            }
+        let mut start = 0;
+        let ends = memchr::memchr_iter(b'\n', chunk)
+            .chain((!chunk.is_empty() && chunk.last() != Some(&b'\n')).then_some(chunk.len()));
+        for end in ends {
+            let line = &chunk[start..end];
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let (id, at) = decimal_prefix(line)?;
+            let path = &line[at..];
             if id <= last
-                || path.is_empty()
-                || path.starts_with('"')
                 || path.len() > limits.path_bytes
+                || *path.first()? <= b' '
+                || path[0] == b'"'
+                || *path.last()? <= b' '
             {
                 return None;
             }
             if count.is_multiple_of(64) {
-                seeks.push((id, line.as_ptr() as usize - text.as_ptr() as usize));
+                seeks.push((id, start));
             }
+            start = end + 1;
             last = id;
             count += 1;
         }
-        let mut bytes = chunk.to_vec();
-        normalize_ascii(&mut bytes);
+        let lines = std::mem::take(chunk).freeze();
         Some(Self::Ordered {
-            lines: String::from_utf8(bytes).ok()?,
+            lines,
+            canonical: OnceLock::new(),
             seeks,
             count,
             last,
@@ -281,6 +286,20 @@ impl Segment {
     fn text(&self) -> &str {
         match self {
             Self::Indexed(b) => &b.paths,
+            Self::Ordered {
+                lines, canonical, ..
+            } => canonical.get_or_init(|| {
+                let mut bytes = lines.to_vec();
+                normalize_ascii(&mut bytes);
+                // SAFETY: ordered segments contain only ASCII.
+                unsafe { String::from_utf8_unchecked(bytes) }
+            }),
+        }
+    }
+
+    fn raw(&self) -> &[u8] {
+        match self {
+            Self::Indexed(b) => b.paths.as_bytes(),
             Self::Ordered { lines, .. } => lines,
         }
     }
@@ -301,7 +320,8 @@ impl Segment {
                     path: &b.paths[r.path.clone()],
                 }))
             }
-            Self::Ordered { lines, seeks, .. } => {
+            Self::Ordered { seeks, .. } => {
+                let lines = self.text();
                 let slice = if let Some(id) = id {
                     let stop = seeks.partition_point(|&(start, _)| start <= id);
                     let start = seeks[stop.saturating_sub(1)].1;
@@ -322,7 +342,24 @@ impl Segment {
 }
 
 fn normalize_ascii(bytes: &mut [u8]) {
-    for b in bytes {
+    const LANES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = LANES * 0x80;
+    let (words, tail) = bytes.as_chunks_mut::<8>();
+    for word in words {
+        let raw = u64::from_ne_bytes(*word);
+        // Clearing the high bits keeps additions independent in each byte.
+        // Only original ASCII lanes may change, including on UTF-8 input.
+        let low = raw & !HIGH;
+        let upper = (low + LANES * (0x80 - b'A') as u64)
+            & !(low + LANES * (0x7f - b'Z') as u64)
+            & !raw
+            & HIGH;
+        let slash = low ^ (LANES * u64::from(b'\\'));
+        let slash_match = !(slash + LANES * 0x7f) & !raw & HIGH;
+        *word =
+            ((raw | (upper >> 2)) ^ ((slash_match >> 7) * u64::from(b'\\' ^ b'/'))).to_ne_bytes();
+    }
+    for b in tail {
         *b = if *b == b'\\' {
             b'/'
         } else {
@@ -386,15 +423,22 @@ fn deserialize_entries<'de, D: serde::Deserializer<'de>>(
     Ok(vec![Segment::Indexed(block)])
 }
 
-fn split_id(line: &str) -> Option<(u32, &str)> {
+fn decimal_prefix(line: &[u8]) -> Option<(u32, usize)> {
     // Up to nine decimal digits fit in u32 without an overflow check.
     let mut id = 0;
-    for (i, &b) in line.as_bytes().iter().take(10).enumerate() {
+    for (i, &b) in line.iter().take(10).enumerate() {
         match b {
-            b';' | b',' if i != 0 => return Some((id, &line[i + 1..])),
+            b';' | b',' if i != 0 => return Some((id, i + 1)),
             b'0'..=b'9' if i < 9 => id = id * 10 + u32::from(b - b'0'),
             _ => break,
         }
+    }
+    None
+}
+
+fn split_id(line: &str) -> Option<(u32, &str)> {
+    if let Some((id, at)) = decimal_prefix(line.as_bytes()) {
+        return Some((id, &line[at..]));
     }
     let (id, path) = line.trim_start_matches('\u{feff}').split_once([';', ','])?;
     Some((id.trim().parse().ok()?, path))
@@ -440,33 +484,57 @@ pub(crate) fn text_entry(line: &str) -> Option<(u32, Cow<'_, str>)> {
 impl Listfile {
     /// Read the ID/path pairs from community CSV or wow.export text.
     pub fn parse_text(format: Format, bytes: &[u8], limits: &Limits) -> Result<Self> {
+        Self::check_text(format, bytes.len(), limits)?;
+        let buffer = if bytes.len() >= 4 * TEXT_BLOCK_BYTES {
+            let mut buffer = BytesMut::zeroed(bytes.len());
+            buffer
+                .par_chunks_mut(TEXT_BLOCK_BYTES)
+                .zip(bytes.par_chunks(TEXT_BLOCK_BYTES))
+                .for_each(|(dst, src)| dst.copy_from_slice(src));
+            buffer
+        } else {
+            BytesMut::from(bytes)
+        };
+        Self::parse_chunks(format, buffer, limits)
+    }
+
+    /// Import a file read into memory, retaining its allocation for ordered text.
+    pub fn parse_owned_text(format: Format, bytes: Vec<u8>, limits: &Limits) -> Result<Self> {
+        Self::check_text(format, bytes.len(), limits)?;
+        Self::parse_chunks(format, Bytes::from(bytes).into(), limits)
+    }
+
+    fn check_text(format: Format, len: usize, limits: &Limits) -> Result<()> {
         if format == Format::WowexportBinary {
             return Err(Error::Invalid("text listfile kind"));
         }
-        if bytes.len() > limits.bytes {
+        if len > limits.bytes {
             return Err(Error::Limit("listfile bytes"));
         }
-        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        Ok(())
+    }
+
+    fn parse_chunks(format: Format, mut rest: BytesMut, limits: &Limits) -> Result<Self> {
+        if rest.starts_with(b"\xef\xbb\xbf") {
+            rest.advance(3);
+        }
         let mut chunks = Vec::new();
-        let mut rest = bytes;
         while rest.len() > TEXT_BLOCK_BYTES {
             let Some(end) = rest[TEXT_BLOCK_BYTES..].iter().position(|&b| b == b'\n') else {
                 break;
             };
-            let (chunk, tail) = rest.split_at(TEXT_BLOCK_BYTES + end + 1);
-            chunks.push(chunk);
-            rest = tail;
+            chunks.push(rest.split_to(TEXT_BLOCK_BYTES + end + 1));
         }
         chunks.push(rest);
         let accepted = AtomicUsize::new(0);
         let rejected = AtomicUsize::new(0);
-        let parse = |chunk: &[u8]| -> Result<Segment> {
-            let (segment, count) = if let Some(segment) = Segment::ordered(chunk, limits) {
+        let parse = |mut chunk: BytesMut| -> Result<Segment> {
+            let (segment, count) = if let Some(segment) = Segment::ordered(&mut chunk, limits) {
                 let count = segment.len();
                 (segment, count)
             } else {
                 let mut block = Block::default();
-                rejected.fetch_add(block.parse_lines(chunk, limits)?, Relaxed);
+                rejected.fetch_add(block.parse_lines(&chunk, limits)?, Relaxed);
                 let count = block.rows.len();
                 block.canonicalize();
                 (Segment::Indexed(block), count)
@@ -477,7 +545,7 @@ impl Listfile {
             Ok(segment)
         };
         let mut entries = if chunks.len() == 1 {
-            vec![parse(bytes)?]
+            chunks.into_iter().map(parse).collect::<Result<Vec<_>>>()?
         } else {
             chunks
                 .into_par_iter()
@@ -588,15 +656,44 @@ impl Listfile {
         let finder = path
             .as_deref()
             .filter(|_| query.file_id.is_none())
-            .map(|path| memchr::memmem::Finder::new(path.as_bytes()));
+            .map(|path| {
+                // Directory prefixes recur throughout listfiles. Test the leaf first.
+                let leaf = path.rsplit('/').next().unwrap_or(path);
+                let stable = leaf
+                    .as_bytes()
+                    .split(|b| b.is_ascii_alphabetic() || !b.is_ascii())
+                    .max_by_key(|s| s.len())
+                    .unwrap_or_default();
+                let raw = stable.len() >= 3;
+                (
+                    memchr::memmem::Finder::new(if raw { stable } else { leaf.as_bytes() }),
+                    raw,
+                )
+            });
+        let candidate = |block: &Segment| {
+            finder.as_ref().is_none_or(|(f, raw)| {
+                f.find(if *raw {
+                    block.raw()
+                } else {
+                    block.text().as_bytes()
+                })
+                .is_some()
+            })
+        };
+        let candidates = finder
+            .as_ref()
+            .filter(|_| blocks.len() >= 4)
+            .map(|_| blocks.par_iter().map(&candidate).collect::<Vec<_>>());
         let mut matches = blocks
             .iter()
-            .filter(|block| {
-                finder
-                    .as_ref()
-                    .is_none_or(|f| f.find(block.text().as_bytes()).is_some())
+            .enumerate()
+            .filter(|(i, block)| {
+                if let Some(found) = &candidates {
+                    return found[*i];
+                }
+                candidate(block)
             })
-            .flat_map(|b| b.entries(query.file_id))
+            .flat_map(|(_, b)| b.entries(query.file_id))
             .filter(|e| {
                 path.as_deref().is_none_or(|p| p == e.path)
                     && needle.as_deref().is_none_or(|n| e.path.contains(n))

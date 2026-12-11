@@ -16,6 +16,7 @@ pub(super) struct DirectScan {
     scan: Scan,
     ranges: Vec<(u64, u64)>,
     schema: SchemaRef,
+    count_batch: std::sync::OnceLock<RecordBatch>,
 }
 
 struct Tokens<'a>(&'a [Token]);
@@ -204,6 +205,7 @@ impl DirectScan {
             },
             ranges,
             schema: Arc::new(schema),
+            count_batch: Default::default(),
         })
     }
 
@@ -231,10 +233,18 @@ impl DirectScan {
                 return Err(Error::Limit("SQL result rows"));
             }
             report.rows = rows;
-            vec![RecordBatch::try_new(
-                Arc::clone(&self.schema),
-                vec![Arc::new(Int64Array::from(vec![rows as i64]))],
-            )?]
+            // A prepared count reads immutable table metadata. The one-cell
+            // Arrow representation has the same lifetime as the prepared scan.
+            let batch = if let Some(batch) = self.count_batch.get() {
+                batch
+            } else {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&self.schema),
+                    vec![Arc::new(Int64Array::from(vec![rows as i64]))],
+                )?;
+                self.count_batch.get_or_init(|| batch)
+            };
+            vec![batch.clone()]
         } else {
             let pool: Arc<dyn MemoryPool> = Arc::new(StrictMemoryPool::new(memory));
             let budget = MemoryConsumer::new("SQL returned batches").register(&pool);

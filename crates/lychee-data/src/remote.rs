@@ -685,7 +685,7 @@ pub fn search_listfile(
     }
     let bytes = lychee_core::read_bounded(source, limits.bytes)?;
     let Some(path) = cache.filter(|_| format != listfile::Format::WowexportBinary) else {
-        return Ok(listfile::Listfile::parse_text(format, &bytes, &limits)?.search(query));
+        return Ok(listfile::Listfile::parse_owned_text(format, bytes, &limits)?.search(query));
     };
     let digest = source_fingerprint_bytes(&bytes);
     if let Some(encoded) = SearchIndexBuilder::sorted_text(&bytes, &limits, digest)
@@ -695,7 +695,7 @@ pub fn search_listfile(
         cache_index(&path, &encoded);
         return Ok(matches);
     }
-    let list = listfile::Listfile::parse_text(format, &bytes, &limits)?;
+    let list = listfile::Listfile::parse_owned_text(format, bytes, &limits)?;
     Ok(search_and_cache(list, query, Some(&path), digest))
 }
 

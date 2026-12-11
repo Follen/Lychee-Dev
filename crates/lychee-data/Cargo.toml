@@ -27,7 +27,7 @@ rayon = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 salsa20 = "0.10"
 schemars.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 snap = "1"
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros"] }

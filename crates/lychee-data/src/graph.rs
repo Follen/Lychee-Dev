@@ -11,27 +11,34 @@ use arrow::{
     datatypes::{Float64Type, Int64Type, UInt64Type},
 };
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool, UnboundedMemoryPool};
+use rayon::iter::Either;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-enum ReverseIndexState {
-    SeenOnce,
-    Built(Option<Arc<ReverseIndex>>),
+#[derive(Default)]
+struct ColumnIndex {
+    used: AtomicBool,
+    index: OnceLock<Option<ReverseIndex>>,
 }
 
 type Load = dyn Fn() -> Result<Table> + Send + Sync;
-type ReverseIndexes = HashMap<(usize, bool), ReverseIndexState>;
 
 struct Slot {
+    name: String,
+    number: usize,
     definition: Definition,
     load: Option<Box<Load>>,
-    opened: Mutex<Option<Arc<Table>>>,
-    reverse_indexes: Mutex<ReverseIndexes>,
+    opened: OnceLock<Arc<Table>>,
+    loading: Mutex<()>,
+    reverse_indexes: OnceLock<Vec<[ColumnIndex; 2]>>,
 }
 
 #[derive(Clone)]
@@ -191,7 +198,14 @@ impl ReverseIndex {
         }
     }
 
-    fn rows(&self, table: &Table, value: &Value, effective: bool) -> Result<Vec<(RowKey, Fields)>> {
+    fn rows(
+        &self,
+        table: &Table,
+        value: &Value,
+        effective: bool,
+        cache: &RowCache,
+        slot: &Slot,
+    ) -> Result<GraphRows> {
         let slice = match self {
             Self::Int(map) => value.as_i64().and_then(|v| map.get(&v)),
             Self::Uint(map) => value.as_u64().and_then(|v| map.get(&v)),
@@ -205,10 +219,12 @@ impl ReverseIndex {
         let mut rows = Vec::with_capacity(matches.len());
         for row in matches {
             let fields = match row {
-                IndexedRow::Id(id) => table
-                    .row(*id, effective)?
+                IndexedRow::Id(id) => cache
+                    .read(slot, table, *id, effective)?
                     .ok_or(Error::Invalid("indexed DB2 row"))?,
-                IndexedRow::Unkeyed(_, fields) => fields.as_ref().clone(),
+                IndexedRow::Unkeyed(_, fields) => {
+                    EntityRow::new(&slot.name, 0, fields.as_ref().clone())
+                }
             };
             rows.push((row.key(), fields));
         }
@@ -227,10 +243,152 @@ impl std::fmt::Debug for Slot {
 /// Case-insensitive table registry. DBD metadata can be registered before file I/O.
 #[derive(Debug, Default)]
 pub struct Catalog {
-    slots: BTreeMap<String, Slot>,
+    slots: BTreeMap<String, Arc<Slot>>,
     table_names: BTreeSet<String>,
-    // Group by originating definition to preserve catalog order across registrations.
-    hops_by_source: HashMap<String, BTreeMap<String, Vec<Hop>>>,
+    hops_by_source: HashMap<String, Vec<PlannedHop>>,
+    rows: RowCache,
+}
+
+type GraphRows = Vec<(RowKey, Arc<EntityRow>)>;
+
+#[derive(Debug, Default)]
+struct RowCache(Mutex<Vec<Option<CachedRow>>>);
+
+#[derive(Debug)]
+struct CachedRow {
+    slot: usize,
+    effective: bool,
+    row: Arc<EntityRow>,
+}
+
+impl RowCache {
+    fn read(
+        &self,
+        slot: &Slot,
+        table: &Table,
+        id: u64,
+        effective: bool,
+    ) -> Result<Option<Arc<EntityRow>>> {
+        const SLOTS: usize = 256;
+        let bucket = ((id ^ (id >> 32)) as usize)
+            .wrapping_add(slot.number.wrapping_mul(97))
+            .wrapping_add(usize::from(effective) * 53)
+            % SLOTS;
+        let cached = self
+            .0
+            .lock()
+            .map_err(|_| Error::Invalid("graph row cache"))?;
+        if let Some(Some(hit)) = cached.get(bucket)
+            && hit.slot == slot.number
+            && hit.effective == effective
+            && hit.row.id == id
+        {
+            return Ok(Some(Arc::clone(&hit.row)));
+        }
+        drop(cached);
+        let Some(fields) = table.row(id, effective)? else {
+            return Ok(None);
+        };
+        // Restrict admission to small scalar rows so wide arrays and long text
+        // cannot pin arbitrarily large decoded payloads in the catalog.
+        let small = fields.len() <= 32
+            && fields.iter().all(|(key, value)| {
+                key.len() <= 128
+                    && match value {
+                        Value::String(s) => s.len() <= 256,
+                        Value::Array(_) | Value::Object(_) => false,
+                        _ => true,
+                    }
+            });
+        let row = EntityRow::new(&slot.name, id, fields);
+        if small {
+            let mut cached = self
+                .0
+                .lock()
+                .map_err(|_| Error::Invalid("graph row cache"))?;
+            if cached.is_empty() {
+                cached.resize_with(SLOTS, || None);
+            }
+            cached[bucket] = Some(CachedRow {
+                slot: slot.number,
+                effective,
+                row: Arc::clone(&row),
+            });
+        }
+        Ok(Some(row))
+    }
+
+    fn by_id(&self, slot: &Slot, table: &Table, id: u64, effective: bool) -> Result<GraphRows> {
+        if id == 0 {
+            return Ok(slot.wrap_rows(table.rows_by_id(id, MAX_MATCHES + 1, effective)?));
+        }
+        Ok(self
+            .read(slot, table, id, effective)?
+            .into_iter()
+            .map(|row| (RowKey::Id(id), row))
+            .collect())
+    }
+}
+
+impl Slot {
+    fn wrap_rows(&self, rows: Vec<(RowKey, Fields)>) -> GraphRows {
+        rows.into_iter()
+            .map(|(key, fields)| (key, EntityRow::new(&self.name, u64::from(key), fields)))
+            .collect()
+    }
+}
+
+#[derive(Debug)]
+struct PlannedHop {
+    hop: Arc<Hop>,
+    target: OnceLock<(Arc<Slot>, Option<usize>)>,
+    source_identity: bool,
+}
+
+impl PlannedHop {
+    fn resolve(&self, catalog: &Catalog) -> Result<(&Slot, Option<usize>)> {
+        let resolved = if let Some(resolved) = self.target.get() {
+            resolved
+        } else {
+            let slot = catalog
+                .slots
+                .get(&self.hop.table)
+                .ok_or_else(|| Error::Missing(format!("table {}", self.hop.table)))?;
+            self.target.get_or_init(|| {
+                (
+                    Arc::clone(slot),
+                    slot.definition.column(&self.hop.remote_field),
+                )
+            })
+        };
+        Ok((&resolved.0, resolved.1))
+    }
+
+    fn insert(edges: &mut Vec<Self>, source: &str, hop: Hop, source_identity: bool) {
+        // Definitions can arrive in any order. Preserve the catalog's ordering
+        // by originating definition, then by declaration order within it.
+        let origin_name = if hop.direction == Direction::Outgoing {
+            source
+        } else {
+            &hop.table
+        };
+        let at = edges.partition_point(|e| {
+            let name = if e.hop.direction == Direction::Outgoing {
+                source
+            } else {
+                &e.hop.table
+            };
+            name <= origin_name
+        });
+        edges.insert(
+            at,
+            Self {
+                hop: Arc::new(hop),
+                source_identity,
+                target: OnceLock::new(),
+            },
+        );
+    }
 }
 
 impl Catalog {
@@ -288,19 +446,25 @@ impl Catalog {
         }
         self.slots.insert(
             name.clone(),
-            Slot {
+            Arc::new(Slot {
+                name: name.clone(),
+                number: self.slots.len(),
                 definition,
                 load,
-                opened: Mutex::new(opened),
-                reverse_indexes: Mutex::default(),
-            },
+                opened: opened.map_or_else(OnceLock::new, OnceLock::from),
+                loading: Mutex::new(()),
+                reverse_indexes: OnceLock::new(),
+            }),
         );
         let definition = &self.slots[&name].definition;
         // Incoming edges can be registered before their destination's column spelling is known.
         if let Some(sources) = self.hops_by_source.get_mut(&name) {
-            for hop in sources.values_mut().flatten() {
-                if let Some(i) = definition.column(&hop.field) {
-                    hop.field.clone_from(&definition.fields[i].name);
+            for edge in sources {
+                if let Some(i) = definition.column(&edge.hop.field) {
+                    Arc::make_mut(&mut edge.hop)
+                        .field
+                        .clone_from(&definition.fields[i].name);
+                    edge.source_identity = definition.fields[i].identity;
                 }
             }
         }
@@ -309,32 +473,32 @@ impl Catalog {
                 continue;
             };
             let target = key.table.to_ascii_lowercase();
-            self.hops_by_source
-                .entry(name.clone())
-                .or_default()
-                .entry(name.clone())
-                .or_default()
-                .push(Hop {
+            PlannedHop::insert(
+                self.hops_by_source.entry(name.clone()).or_default(),
+                &name,
+                Hop {
                     direction: Direction::Outgoing,
                     table: target.clone(),
                     field: field.name.clone(),
                     remote_field: key.column.clone(),
-                });
+                },
+                field.identity,
+            );
             let target_field = self.slots.get(&target).and_then(|slot| {
                 let def = &slot.definition;
-                def.column(&key.column).map(|i| &def.fields[i].name)
+                def.column(&key.column).map(|i| &def.fields[i])
             });
-            self.hops_by_source
-                .entry(target)
-                .or_default()
-                .entry(name.clone())
-                .or_default()
-                .push(Hop {
+            PlannedHop::insert(
+                self.hops_by_source.entry(target.clone()).or_default(),
+                &target,
+                Hop {
                     direction: Direction::Incoming,
                     table: name.clone(),
-                    field: target_field.unwrap_or(&key.column).clone(),
+                    field: target_field.map_or(&key.column, |f| &f.name).clone(),
                     remote_field: field.name.clone(),
-                });
+                },
+                target_field.is_some_and(|f| f.identity),
+            );
         }
         Ok(())
     }
@@ -347,22 +511,37 @@ impl Catalog {
     }
 
     pub(crate) fn opened(&self, normalized: &str) -> Option<Arc<Table>> {
-        self.slots.get(normalized)?.opened.try_lock().ok()?.clone()
+        self.slots.get(normalized)?.opened.get().cloned()
     }
 
     /// Load a registered table on demand, or return an explicit missing-data error.
     pub fn table(&self, name: &str) -> Result<Arc<Table>> {
         let slot = self
-            .slots
-            .get(name)
-            .or_else(|| self.slots.get(&name.to_ascii_lowercase()))
+            .slot(name)
             .ok_or_else(|| Error::Missing(format!("table {name}")))?;
-        let mut opened = slot
-            .opened
+        Self::open(slot, name).cloned()
+    }
+
+    fn slot(&self, name: &str) -> Option<&Arc<Slot>> {
+        let mut buf = [0; 64];
+        if let Some(bytes) = buf.get_mut(..name.len()) {
+            bytes.copy_from_slice(name.as_bytes());
+            bytes.make_ascii_lowercase();
+            return self.slots.get(std::str::from_utf8(bytes).ok()?);
+        }
+        self.slots.get(&name.to_ascii_lowercase())
+    }
+
+    fn open<'a>(slot: &'a Slot, name: &str) -> Result<&'a Arc<Table>> {
+        if let Some(table) = slot.opened.get() {
+            return Ok(table);
+        }
+        let _loading = slot
+            .loading
             .lock()
             .map_err(|_| Error::Invalid("catalog table lock"))?;
-        if let Some(table) = &*opened {
-            return Ok(Arc::clone(table));
+        if let Some(table) = slot.opened.get() {
+            return Ok(table);
         }
         let load = slot
             .load
@@ -372,55 +551,52 @@ impl Catalog {
         if table.definition() != &slot.definition {
             return Err(Error::Invalid("registered DBD changed during load"));
         }
-        let table = Arc::new(table);
-        *opened = Some(Arc::clone(&table));
-        Ok(table)
+        Ok(slot.opened.get_or_init(|| Arc::new(table)))
     }
 
     /// Resolve a schema without loading its binary data.
     pub fn definition(&self, name: &str) -> Option<&Definition> {
-        self.slots
-            .get(name)
-            .or_else(|| self.slots.get(&name.to_ascii_lowercase()))
-            .map(|slot| &slot.definition)
+        self.slot(name).map(|slot| &slot.definition)
     }
 
     fn foreign_key_rows(
         &self,
-        name: &str,
+        slot: &Slot,
         table: &Table,
         column: usize,
         value: &Value,
         effective: bool,
-    ) -> Result<Vec<(RowKey, Fields)>> {
+    ) -> Result<GraphRows> {
         // Defer building a full-table inverted index until a second lookup targets the same
         // (column, effective) pair, so single-parent bounded lookups stop at MAX_MATCHES + 1
         // without scanning the entire target table.
         let field = &table.definition().fields[column];
-        let index = {
-            let mut indexes = self.slots[name]
-                .reverse_indexes
-                .lock()
-                .map_err(|_| Error::Invalid("catalog index lock"))?;
-            match indexes.get_mut(&(column, effective)) {
-                None => {
-                    indexes.insert((column, effective), ReverseIndexState::SeenOnce);
-                    None
-                }
-                Some(state @ ReverseIndexState::SeenOnce) => {
-                    let built = ReverseIndex::build(table, column, effective)
-                        .ok()
-                        .map(Arc::new);
-                    *state = ReverseIndexState::Built(built.clone());
-                    built
-                }
-                Some(ReverseIndexState::Built(built)) => built.clone(),
-            }
-        };
+        let indexes = slot.reverse_indexes.get_or_init(|| {
+            (0..slot.definition.fields.len())
+                .map(|_| Default::default())
+                .collect()
+        });
+        let state = &indexes[column][usize::from(effective)];
+        let index = state
+            .index
+            .get()
+            .or_else(|| {
+                state.used.swap(true, Ordering::Relaxed).then(|| {
+                    state
+                        .index
+                        .get_or_init(|| ReverseIndex::build(table, column, effective).ok())
+                })
+            })
+            .and_then(Option::as_ref);
         match index {
-            Some(index) => index.rows(table, value, effective),
+            Some(index) => index.rows(table, value, effective, &self.rows, slot),
             // A projected scan can encounter a bad cell beyond the bounded lookup's last match.
-            None => table.foreign_key_rows(&field.name, value, MAX_MATCHES + 1, effective),
+            None => Ok(slot.wrap_rows(table.foreign_key_rows(
+                &field.name,
+                value,
+                MAX_MATCHES + 1,
+                effective,
+            )?)),
         }
     }
 
@@ -454,17 +630,31 @@ impl Catalog {
         query: &EntityQuery,
         depth: u8,
         effective: bool,
-        extra: Option<Hop>,
+        extra: Option<PlannedHop>,
         options: &ExpandOptions,
     ) -> Result<Expansion> {
         if !(1..=3).contains(&depth) {
             return Err(Error::Invalid("graph depth"));
         }
-        let name = table.to_ascii_lowercase();
-        let table = self.table(&name)?;
+        let slot = self
+            .slot(table)
+            .ok_or_else(|| Error::Missing(format!("table {table}")))?;
+        let name = &slot.name;
+        let table = Self::open(slot, name)?;
         let matches = match query {
-            EntityQuery::Id(id) => table.rows_by_id(*id, MAX_MATCHES + 1, effective)?,
-            EntityQuery::Search(text) => table.search_rows(text, MAX_MATCHES + 1, effective)?,
+            EntityQuery::Id(id) if *id != 0 => Either::Left(
+                self.rows
+                    .read(slot, table, *id, effective)?
+                    .map(|row| (RowKey::Id(*id), row))
+                    .into_iter(),
+            ),
+            EntityQuery::Id(id) => {
+                Either::Right(self.rows.by_id(slot, table, *id, effective)?.into_iter())
+            }
+            EntityQuery::Search(text) => Either::Right(
+                slot.wrap_rows(table.search_rows(text, MAX_MATCHES + 1, effective)?)
+                    .into_iter(),
+            ),
         };
         let mut entities = Vec::with_capacity(matches.len().min(MAX_MATCHES));
         let include_tables = options.include_tables.as_ref().map(|tables| {
@@ -481,8 +671,9 @@ impl Catalog {
             catalog: self,
             effective,
             budget: MAX_NODES,
-            ancestors: Vec::new(),
-            expanded_depth: BTreeMap::new(),
+            ancestors: [None; 3],
+            path_len: 0,
+            expanded_depth: Some(BTreeMap::new()),
             reported_unavailable: BTreeSet::new(),
             truncated_reasons: BTreeSet::new(),
             extra: extra.as_ref().map(|hop| (name.as_str(), hop)),
@@ -491,6 +682,15 @@ impl Catalog {
             direction: options.direction.clone(),
             include_gaps: options.include_gaps,
         };
+        let available_hops: Vec<_> = traversal
+            .hops(name)
+            .filter(|edge| traversal.allows_hop(&edge.hop))
+            .map(|edge| Arc::clone(&edge.hop))
+            .collect();
+        // Within one edge, array values deduplicate their own children.
+        if depth == 1 && matches.len() == 1 && available_hops.len() <= 1 {
+            traversal.expanded_depth = None;
+        }
         let root_gaps = if options.include_gaps {
             table.metadata().gaps.clone()
         } else {
@@ -501,17 +701,12 @@ impl Catalog {
                 .truncated_reasons
                 .insert(format!("root match limit {MAX_MATCHES} reached"));
         }
-        for (id, fields) in matches.into_iter().take(MAX_MATCHES) {
+        for (id, fields) in matches.take(MAX_MATCHES) {
             if traversal.budget_exhausted() {
                 break;
             }
-            entities.push(traversal.node(&name, id, fields, depth, &root_gaps)?);
+            entities.push(traversal.node(name, id, fields, depth, &root_gaps)?);
         }
-        let available_hops = traversal
-            .hops(&name)
-            .filter(|hop| traversal.allows_hop(hop))
-            .cloned()
-            .collect();
         let unmatched_columns = traversal
             .columns
             .into_iter()
@@ -538,7 +733,7 @@ impl Catalog {
         self.hops_by_source
             .get(&table.to_ascii_lowercase())
             .into_iter()
-            .flat_map(|sources| sources.values().flatten().cloned())
+            .flat_map(|edges| edges.iter().map(|e| (*e.hop).clone()))
             .collect()
     }
 
@@ -581,11 +776,15 @@ impl Catalog {
             _ => None,
         };
         let extra = sibling.and_then(|sibling| {
-            Some(Hop {
-                direction: Direction::Outgoing,
-                table: sibling.to_ascii_lowercase(),
-                field: identity_field(self.definition(table)?)?,
-                remote_field: identity_field(self.definition(sibling)?)?,
+            Some(PlannedHop {
+                source_identity: true,
+                target: OnceLock::new(),
+                hop: Arc::new(Hop {
+                    direction: Direction::Outgoing,
+                    table: sibling.to_ascii_lowercase(),
+                    field: identity_field(self.definition(table)?)?,
+                    remote_field: identity_field(self.definition(sibling)?)?,
+                }),
             })
         });
         self.expand(table, query, depth, effective, extra, options)
@@ -625,11 +824,12 @@ struct Traversal<'a> {
     catalog: &'a Catalog,
     effective: bool,
     budget: usize,
-    ancestors: Vec<(&'a str, RowKey)>,
-    expanded_depth: BTreeMap<(&'a str, RowKey), u8>,
+    ancestors: [Option<(&'a str, RowKey)>; 3],
+    path_len: usize,
+    expanded_depth: Option<BTreeMap<(&'a str, RowKey), u8>>,
     reported_unavailable: BTreeSet<(String, String)>,
     truncated_reasons: BTreeSet<String>,
-    extra: Option<(&'a str, &'a Hop)>,
+    extra: Option<(&'a str, &'a PlannedHop)>,
     include_tables: Option<&'a BTreeSet<String>>,
     columns: Option<Vec<ColumnSpec<'a>>>,
     direction: Option<Direction>,
@@ -651,15 +851,10 @@ impl<'a> Traversal<'a> {
             .insert(format!("max links per hop ({MAX_MATCHES}) reached"));
     }
 
-    fn hops(&self, name: &str) -> impl Iterator<Item = &'a Hop> + use<'a> {
-        let registered = self
-            .catalog
-            .hops_by_source
-            .get(name)
-            .into_iter()
-            .flat_map(|sources| sources.values().flatten());
+    fn hops(&self, name: &str) -> impl Iterator<Item = &'a PlannedHop> + use<'a> {
+        let registered = self.catalog.hops_by_source.get(name).into_iter().flatten();
         let extra = self.extra.and_then(|(table, hop)| {
-            (name == table && !registered.clone().any(|h| h == hop)).then_some(hop)
+            (name == table && !registered.clone().any(|h| h.hop == hop.hop)).then_some(hop)
         });
         registered.chain(extra)
     }
@@ -671,32 +866,29 @@ impl<'a> Traversal<'a> {
                 .is_none_or(|tables| tables.contains(&hop.table))
     }
 
-    fn project_fields(&mut self, table: &str, fields: Fields) -> Fields {
+    fn project_fields(&mut self, table: &str, row: &mut Arc<EntityRow>) {
         let Some(columns) = self.columns.as_deref_mut() else {
-            return fields;
+            return;
         };
-        fields
-            .into_iter()
-            .filter(|(name, _)| {
-                let mut keep = false;
-                for spec in columns.iter_mut() {
-                    if spec.column.eq_ignore_ascii_case(name)
-                        && spec.table.is_none_or(|t| t.eq_ignore_ascii_case(table))
-                    {
-                        spec.matched = true;
-                        keep = true;
-                    }
+        Arc::make_mut(row).fields.retain(|name, _| {
+            let mut keep = false;
+            for spec in columns.iter_mut() {
+                if spec.column.eq_ignore_ascii_case(name)
+                    && spec.table.is_none_or(|t| t.eq_ignore_ascii_case(table))
+                {
+                    spec.matched = true;
+                    keep = true;
                 }
-                keep
-            })
-            .collect()
+            }
+            keep
+        });
     }
 
     fn node(
         &mut self,
         name: &'a str,
         key: RowKey,
-        fields: Fields,
+        mut row: Arc<EntityRow>,
         remaining: u8,
         gaps: &[Gap],
     ) -> Result<Entity> {
@@ -704,16 +896,15 @@ impl<'a> Traversal<'a> {
         let id = u64::from(key);
         let node_key = (name, key);
         // A ref-only entity carries only the public ID, which cannot identify an unkeyed row.
-        if let RowKey::Id(_) = key {
-            if self
-                .expanded_depth
+        if let RowKey::Id(_) = key
+            && let Some(visited) = &mut self.expanded_depth
+        {
+            if visited
                 .get(&node_key)
                 .is_some_and(|&depth| depth >= remaining)
             {
                 return Ok(Entity {
-                    table: name.into(),
-                    id,
-                    fields: Fields::new(),
+                    row: EntityRow::new(name, id, Fields::new()),
                     available_hops: Vec::new(),
                     links: Vec::new(),
                     ref_only: true,
@@ -721,21 +912,22 @@ impl<'a> Traversal<'a> {
                     gaps: Vec::new(),
                 });
             }
-            self.expanded_depth.insert(node_key, remaining);
+            visited.insert(node_key, remaining);
         }
         let mut links = Vec::new();
         if remaining > 0 {
             let hops = self.hops(name);
-            let source_definition = self.catalog.definition(name);
-            self.ancestors.push(node_key);
-            for hop in hops {
+            self.ancestors[self.path_len] = Some(node_key);
+            self.path_len += 1;
+            for edge in hops {
+                let hop = &edge.hop;
                 if !self.allows_hop(hop) {
                     continue;
                 }
                 if self.budget_exhausted() {
                     break;
                 }
-                let Some(value) = fields.get(&hop.field).filter(|v| !v.is_null()) else {
+                let Some(value) = row.fields.get(&hop.field).filter(|v| !v.is_null()) else {
                     continue;
                 };
                 let values = value
@@ -748,7 +940,10 @@ impl<'a> Traversal<'a> {
                     gap_summary: GapSummary::default(),
                     gaps: Vec::new(),
                 };
-                match self.catalog.table(&hop.table) {
+                let target = edge.resolve(self.catalog).and_then(|(slot, column)| {
+                    Ok((slot, column, Catalog::open(slot, &hop.table)?))
+                });
+                match target {
                     Err(Error::Missing(problem)) => {
                         if self
                             .reported_unavailable
@@ -758,13 +953,12 @@ impl<'a> Traversal<'a> {
                         }
                     }
                     Err(error) => return Err(error),
-                    Ok(target) => {
+                    Ok((slot, remote_index, target)) => {
                         linked.gap_summary = target.metadata().gap_summary.clone();
                         if self.include_gaps {
                             linked.gaps = target.metadata().gaps.clone();
                         }
-                        let Some(remote_index) = target.definition().column(&hop.remote_field)
-                        else {
+                        let Some(remote_index) = remote_index else {
                             let problem = format!("missing column {}", hop.remote_field);
                             if self
                                 .reported_unavailable
@@ -777,8 +971,6 @@ impl<'a> Traversal<'a> {
                             }
                             continue;
                         };
-                        let source_is_identity = source_definition
-                            .is_some_and(|def| def.column(&hop.field) == def.identity());
                         let remote = &target.definition().fields[remote_index];
                         let mut link_seen = BTreeSet::new();
                         if values.len() > MAX_MATCHES {
@@ -791,19 +983,25 @@ impl<'a> Traversal<'a> {
                                     .map(i128::from)
                                     .or_else(|| value.as_i64().map(i128::from));
                                 if let Some(target_id) = number.and_then(|n| remote.record_id(n)) {
-                                    target.rows_by_id(target_id, MAX_MATCHES + 1, self.effective)?
+                                    self.catalog.rows.by_id(
+                                        slot,
+                                        target,
+                                        target_id,
+                                        self.effective,
+                                    )?
                                 } else {
                                     Vec::new()
                                 }
                             } else {
                                 if value.as_u64() == Some(0)
-                                    && !(hop.direction == Direction::Incoming && source_is_identity)
+                                    && !(hop.direction == Direction::Incoming
+                                        && edge.source_identity)
                                 {
                                     continue;
                                 }
                                 self.catalog.foreign_key_rows(
-                                    &hop.table,
-                                    &target,
+                                    slot,
+                                    target,
                                     remote_index,
                                     value,
                                     self.effective,
@@ -824,7 +1022,7 @@ impl<'a> Traversal<'a> {
                                     break 'values;
                                 }
                                 let child_key = (hop.table.as_str(), child_id);
-                                if self.ancestors.contains(&child_key)
+                                if self.ancestors[..self.path_len].contains(&Some(child_key))
                                     || (values.len() > 1 && !link_seen.insert(child_id))
                                 {
                                     continue;
@@ -851,12 +1049,11 @@ impl<'a> Traversal<'a> {
                     links.push(linked);
                 }
             }
-            self.ancestors.pop();
+            self.path_len -= 1;
         }
+        self.project_fields(name, &mut row);
         Ok(Entity {
-            table: name.into(),
-            id,
-            fields: self.project_fields(name, fields),
+            row,
             available_hops: Vec::new(),
             links,
             ref_only: false,
@@ -926,7 +1123,7 @@ pub struct Hop {
 /// Resolved entities or an explicit missing target for a hop.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Link {
-    pub hop: Hop,
+    pub hop: Arc<Hop>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entities: Vec<Entity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -937,13 +1134,43 @@ pub struct Link {
     pub gaps: Vec<Gap>,
 }
 
-/// One linked row, its outgoing and incoming edges, and coverage.
+/// Decoded fields and identity shared by references to an immutable database row.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Entity {
+pub struct EntityRow {
     pub table: String,
     pub id: u64,
     #[serde(default, skip_serializing_if = "Fields::is_empty")]
     pub fields: Fields,
+}
+
+impl EntityRow {
+    fn new(table: &str, id: u64, fields: Fields) -> Arc<Self> {
+        Arc::new(Self {
+            table: table.to_owned(),
+            id,
+            fields,
+        })
+    }
+}
+
+impl std::ops::Deref for Entity {
+    type Target = EntityRow;
+    fn deref(&self) -> &EntityRow {
+        &self.row
+    }
+}
+
+impl std::ops::DerefMut for Entity {
+    fn deref_mut(&mut self) -> &mut EntityRow {
+        Arc::make_mut(&mut self.row)
+    }
+}
+
+/// One linked row, its outgoing and incoming edges, and coverage.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Entity {
+    #[serde(flatten)]
+    pub row: Arc<EntityRow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_hops: Vec<Hop>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -962,7 +1189,7 @@ pub struct Expansion {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmatched_columns: Vec<String>,
     pub entities: Vec<Entity>,
-    pub available_hops: Vec<Hop>,
+    pub available_hops: Vec<Arc<Hop>>,
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated_reason: Option<String>,

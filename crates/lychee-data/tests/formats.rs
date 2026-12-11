@@ -532,7 +532,7 @@ fn blp2_gpu_converts_palette_and_bgra_base_level() {
 }
 #[test]
 fn listfile_ordered_text_matches_its_sorted_entry_representation() {
-    let csv = (1..=300)
+    let csv = (1..=12_000)
         .map(|n| format!("{};Directory\\File_{n}.BLP\r\n", 3 * n))
         .collect::<String>();
     let list = listfile::Listfile::parse_text(
@@ -555,5 +555,16 @@ fn listfile_ordered_text_matches_its_sorted_entry_representation() {
             materialized.search(&query),
             "id={id:?}"
         );
+    }
+    for path in ["DIRECTORY\\FILE_9701.BLP", "directory/file_00.blp", "BlP"] {
+        for limit in [0, 1, 10] {
+            let query = listfile::Query {
+                path: Some(path.into()),
+                extension: Some(".blp".into()),
+                limit,
+                ..Default::default()
+            };
+            assert_eq!(list.search(&query), materialized.search(&query));
+        }
     }
 }

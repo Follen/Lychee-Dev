@@ -42,20 +42,13 @@ pub(crate) fn u64(at: &[u8], n: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(array(at, n)?))
 }
 
-fn cstr_bytes(bytes: &[u8]) -> Result<&[u8]> {
-    let end = bytes
-        .iter()
-        .position(|&value| value == 0)
-        .ok_or(Error::Invalid("unterminated string"))?;
+pub(crate) fn cstr_bytes(bytes: &[u8]) -> Result<&[u8]> {
+    let end = memchr::memchr(0, bytes).ok_or(Error::Invalid("unterminated string"))?;
     Ok(&bytes[..end])
 }
 
 pub(crate) fn cstr(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(cstr_bytes(bytes)?).map_err(|_| Error::Invalid("UTF-8 string"))
-}
-
-pub(crate) fn cstr_lossy(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>> {
-    Ok(String::from_utf8_lossy(cstr_bytes(bytes)?))
 }
 
 /// Byte cursor for packed headers with sequential fields.

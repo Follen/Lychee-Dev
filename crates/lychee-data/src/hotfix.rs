@@ -172,20 +172,11 @@ pub fn parse_dbcache(raw: Bytes) -> Result<Cache> {
     } else {
         version
     };
-    let mut entries = Vec::new();
-    let mut by_table = HashMap::<_, TableHistory>::new();
-    walk(&raw, layout, |entry| {
-        by_table
-            .entry(entry.table_hash)
-            .or_default()
-            .indices
-            .push(entries.len());
-        entries.push(entry);
-    })?;
-    let entries = Entries {
-        tables: OnceLock::from(by_table),
-        records: entries,
-    };
+    // Bound the initial allocation for captures with unusually large payloads.
+    let capacity = ((raw.len() - 44) / (24 + (layout as usize - 7) * 4)).min(16_384);
+    let mut records = Vec::with_capacity(capacity);
+    walk(&raw, layout, |entry| records.push(entry))?;
+    let entries = Entries::from(records);
     Ok(Cache {
         version,
         layout,
@@ -219,15 +210,20 @@ struct CapturedRows<T> {
 #[derive(Debug)]
 struct BoundCapture {
     records: Arc<[(u32, Option<Bytes>)]>,
-    values: Vec<OnceLock<Fields>>,
-    layout: RowLayout,
+    layout: Arc<RowLayout>,
+    values: OnceLock<Vec<OnceLock<Fields>>>,
 }
 
 impl<T> CapturedRows<T> {
     fn value(&self, index: usize) -> Option<&T> {
         let (id, bytes) = &self.data.records[index];
         let bytes = bytes.as_ref()?;
-        let fields = self.data.values[index].get_or_init(|| {
+        let values = self.data.values.get_or_init(|| {
+            (0..self.data.records.len())
+                .map(|_| OnceLock::new())
+                .collect()
+        });
+        let fields = values[index].get_or_init(|| {
             self.data
                 .layout
                 .decode(bytes, *id)
@@ -293,11 +289,14 @@ impl<T> Overlay<T> {
             return Some(patch.as_ref());
         }
         let rows = self.captured.as_ref()?;
-        let index = rows
-            .data
-            .records
-            .binary_search_by_key(&u32::try_from(id).ok()?, |r| r.0)
-            .ok()?;
+        let records = &rows.data.records;
+        let id = u32::try_from(id).ok()?;
+        let offset = id.checked_sub(records.first()?.0)? as usize;
+        let index = if records.get(offset).is_some_and(|r| r.0 == id) {
+            offset
+        } else {
+            records.binary_search_by_key(&id, |r| r.0).ok()?
+        };
         Some(rows.value(index))
     }
 
@@ -380,36 +379,51 @@ impl TableIndex {
             });
         // Stable sorting keeps the capture order for tied pushes.
         indices.sort_by_key(|&i| records[i].push);
-        let mut winners = HashMap::new();
+        let mut winners = Vec::new();
         let mut invalid_status = false;
         indices.retain(|&i| {
             if invalid_status {
                 return false;
             }
             let row = &records[i];
-            match row.status {
-                Status::Valid if !row.payload.is_empty() => {
-                    winners.insert(row.record_id, Some(i));
-                    return true;
+            let update = match row.status {
+                Status::Valid if !row.payload.is_empty() => Some(i),
+                Status::NotPublic => return false,
+                Status::Other(5..) => {
+                    invalid_status = true;
+                    return false;
                 }
-                Status::NotPublic => {}
-                Status::Other(5..) => invalid_status = true,
-                _ if preserve_keys => {}
-                _ => {
-                    winners.insert(row.record_id, None);
-                }
+                _ if preserve_keys => return false,
+                _ => None,
+            };
+            if let Some((id, previous)) = winners.last_mut()
+                && *id == row.record_id
+            {
+                *previous = update;
+            } else {
+                winners.push((row.record_id, update));
             }
-            false
+            update.is_some()
         });
-        let mut winners: Vec<_> = winners
+        if !winners.is_sorted_by_key(|r| r.0) {
+            winners.sort_by_key(|r| r.0);
+            winners.dedup_by(|later, earlier| {
+                if later.0 == earlier.0 {
+                    earlier.1 = later.1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        let winners = winners
             .into_iter()
             .map(|(id, i)| (id, i.map(|i| records[i].payload.clone())))
             .collect();
-        winners.sort_unstable_by_key(|r| r.0);
         Self {
             payloads: indices,
             invalid_status,
-            winners: winners.into(),
+            winners,
             bound: OnceLock::new(),
         }
     }
@@ -455,17 +469,20 @@ impl Cache {
         if table.invalid_status {
             return Err(Error::Invalid("XFTH status"));
         }
-        let rows = Arc::new(BoundCapture {
-            records: Arc::clone(&table.winners),
-            values: (0..table.winners.len()).map(|_| OnceLock::new()).collect(),
-            layout,
-        });
-        // A capture normally binds to one layout per table. Other definitions still
-        // validate independently, without growing a cache for arbitrary caller input.
+        let layout = Arc::new(layout);
+        let open = || {
+            Arc::new(BoundCapture {
+                records: Arc::clone(&table.winners),
+                layout: Arc::clone(&layout),
+                values: OnceLock::new(),
+            })
+        };
+        // The first handle releases its decoded fields when the caller drops it.
+        // Repeated bindings share another handle to the same validated layout.
         if table.bound.get().is_none() {
-            let _ = table.bound.set((schema.clone(), Arc::clone(&rows)));
+            let _ = table.bound.set((schema.clone(), open()));
         }
-        Ok(Overlay::from_capture(rows))
+        Ok(Overlay::from_capture(open()))
     }
 }
 
