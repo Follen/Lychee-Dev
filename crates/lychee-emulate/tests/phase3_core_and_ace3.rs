@@ -2585,3 +2585,61 @@ fn native_namespace_tree_contains_no_lua_files() {
         }
     }
 }
+
+#[test]
+fn six_product_widget_inheritance_clear_point_and_cvar_info() -> LuaResult<()> {
+    for (channel, profile) in channel_profiles() {
+        let mut env = environment_with(profile, Files::default(), Arc::new(FallbackIntlProvider))?;
+        env.exec(
+            r#"
+            assert(type(C_CVar.GetCVarInfo) == "function", "C_CVar.GetCVarInfo missing")
+            local f = CreateFrame("Frame", nil, UIParent)
+            f:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 10, -10)
+            f:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", -10, -10)
+            assert(f:GetNumPoints() == 2, "expected 2 points")
+            f:ClearPoint("TOPRIGHT")
+            assert(f:GetNumPoints() == 1 and f:GetPoint(1) == "TOPLEFT", "ClearPoint failed: " .. tostring(f:GetNumPoints()) .. "," .. tostring(f:GetPoint(1)))
+            f:SetScript("OnShow", function() end)
+            f:ClearScripts()
+            assert(f:GetScript("OnShow") == nil, "ClearScripts failed")
+            assert(type(f.RegisterUnitEventCallback) == "function", "RegisterUnitEventCallback missing")
+            f:SetHyperlinkPropagateToParent(true)
+            assert(f:DoesHyperlinkPropagateToParent() == true, "DoesHyperlinkPropagateToParent failed")
+
+            local fs = f:CreateFontString(nil, "OVERLAY")
+            local tex = f:CreateTexture(nil, "ARTWORK")
+            for _, r in ipairs({ fs, tex }) do
+                for _, m in ipairs({
+                    "AdjustPointsOffset", "ClearPoint", "ClearPointsOffset", "ClearScripts",
+                    "CollapsesLayout", "SetCollapsesLayout", "EnableMouse", "EnableMouseMotion",
+                    "CanPropagateMouseClicks", "CanPropagateMouseMotion", "GetDebugName",
+                    "GetSourceLocation", "IsAnchoringSecret",
+                }) do
+                    assert(type(r[m]) == "function", "missing Region method " .. m)
+                end
+            end
+
+            local eb = CreateFrame("EditBox", nil, UIParent)
+            eb:SetText("line1\nline2")
+            assert(eb:GetNumLines() == 2, "EditBox:GetNumLines expected 2, got " .. tostring(eb:GetNumLines()))
+            eb:SetIndentedWordWrap(true)
+            assert(eb:GetIndentedWordWrap() == true, "EditBox:GetIndentedWordWrap expected true, got " .. tostring(eb:GetIndentedWordWrap()))
+            "#,
+        )?;
+        if matches!(channel, "retail" | "forever") {
+            env.exec(
+                r#"
+                local f = CreateFrame("Frame", nil, UIParent)
+                for _, m in ipairs({
+                    "AddAccessRestrictions", "CanBeAccessedInContext",
+                    "HasAnyAccessRestrictions", "HasAccessConstraints",
+                    "HasAnyForbiddenAspects", "IsRolesetFiltered",
+                }) do
+                    assert(type(f[m]) == "function", "missing 12.x Frame method " .. m)
+                end
+                "#,
+            )?;
+        }
+    }
+    Ok(())
+}

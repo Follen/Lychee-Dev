@@ -195,10 +195,16 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             GetDisplayText => widgets_editbox::get_display_text,
             GetHighlightColor => frame_value!(|f| f.editbox_highlight_color),
             GetHistoryLines => widgets_editbox::get_history_lines,
+            GetIndentedWordWrap => text_attributes::get_indented_word_wrap,
             GetInputLanguage => widgets_editbox::get_input_language,
             GetMaxBytes => widgets_editbox::get_max_bytes,
             GetMaxLetters => widgets_editbox::get_max_letters,
             GetNumLetters => frame_value!(|f| f.text.as_ref().map(|t| t.chars().count()).unwrap_or(0) as f64),
+            GetNumLines => frame_value!(|f| {
+                f.text
+                    .as_deref()
+                    .map_or(0, |t| if t.is_empty() { 0 } else { t.lines().count().max(1) }) as f64
+            }),
             GetNumber => widgets_editbox::get_number,
             GetScaledDesiredHeight => frame_value!(|f| f.height),
             GetScaledDesiredWidth => widgets_editbox::get_desired_width,
@@ -225,6 +231,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetCountInvisibleLetters => widgets_editbox::set_count_invisible_letters,
             SetHighlightColor => widgets_editbox::set_highlight_color,
             SetHistoryLines => widgets_editbox::set_history_lines,
+            SetIndentedWordWrap => text_attributes::set_indented_word_wrap,
             SetMaxBytes => widgets_editbox::set_max_bytes,
             SetMaxLetters => widgets_editbox::set_max_letters,
             SetMultiLine => widgets_editbox::set_multi_line,
@@ -271,8 +278,6 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             TryApplyDefaultText => text_attributes::try_apply_default_text,
         },
         "Frame" => reg_methods! {
-            HasAnyForbiddenAspects @ 120000 => text_attributes::has_any_forbidden_aspects,
-            HasAccessConstraints @ 120000 => text_attributes::has_access_constraints,
             GetOnUpdateMode => |s| {
                     let id = frame_id(s, 1)?;
                     let mode = borrow_state(s)?
@@ -292,18 +297,6 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
                     }
                     Ok(0)
                 },
-            CanPropagateMouseClicks => |s| core_state::push_frame_bool(s, |f| f.propagate_mouse_clicks),
-            CanPropagateMouseMotion => |s| core_state::push_frame_bool(s, |f| f.propagate_mouse_motion),
-            SetPropagateMouseMotion => |s| {
-                    core_state::set_propagation(s, "SetPropagateMouseMotion", |f, v| {
-                        f.propagate_mouse_motion = v
-                    })
-                },
-            SetPropagateMouseClicks => |s| {
-                    core_state::set_propagation(s, "SetPropagateMouseClicks", |f, v| {
-                        f.propagate_mouse_clicks = v
-                    })
-                },
             GetRaisedFrameLevel => core_state::get_raised_frame_level,
             Lower => core_state::lower,
             Raise => core_state::raise,
@@ -311,42 +304,29 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             IsGamePadButtonEnabled => core_state::is_game_pad_button_enabled,
             EnableGamePadStick => core_state::enable_game_pad_stick,
             EnableGamePadButton => core_state::enable_game_pad_button,
-            SetMouseClickEnabled => core_state::set_mouse_click_enabled,
-            SetMouseMotionEnabled => core_state::set_mouse_motion_enabled,
-            EnableMouseMotion => core_state::enable_mouse_motion,
-            EnableMouseWheel => core_state::enable_mouse_wheel,
             EnableKeyboard => core_state::enable_keyboard,
-            EnableMouse => core_state::enable_mouse,
-            SetPassThroughButtons => text_attributes::set_pass_through_buttons,
-            SetHitRectInsets => text_attributes::set_hit_rect_insets,
             GetID => frame_value!(|f| f.user_id as f64),
             SetID => core_state::set_id,
             AbortDrag => hierarchy_anchors::abort_drag,
             AddStaticEventMethod => text_attributes::add_static_event_method,
-            AdjustPointsOffset => hierarchy_anchors::adjust_points_offset,
             CanChangeAttribute => text_attributes::can_change_protected_state,
-            CanChangeProtectedState => text_attributes::can_change_protected_state,
-            ClearPointsOffset => hierarchy_anchors::clear_points_offset,
-            CollapsesLayout => core_state::collapses_layout,
             DesaturateHierarchy => core_state::desaturate_hierarchy,
             DisableDrawLayer => |s| core_state::toggle_draw_layer(s, false),
             DoesClipChildren => frame_value!(|f| f.clips_children),
             DoesHyperlinkPropagateToParent => frame_value!(|frame| frame.propagate_hyperlinks_to_parent),
+            SetHyperlinkPropagateToParent => |s| text_attributes::set_visual_tree_flag(s, |f| &mut f.propagate_hyperlinks_to_parent),
             EnableDrawLayer => |s| core_state::toggle_draw_layer(s, true),
             EnableRegenerateOnResponse => text_attributes::enable_regenerate_on_response,
             ForceUpdateTimers => animations::force_update_timers,
             GetAlphaGradient @ 120000 => core_state::get_alpha_gradient,
             GetBoundsRect => hierarchy_anchors::get_bounds_rect,
             GetClampRectInsets => hierarchy_anchors::get_clamp_rect_insets,
-            GetDebugName => core_state::get_debug_name,
             GetDontSavePosition => frame_value!(|frame| frame.dont_save_position),
             GetEffectivelyFlattensRenderLayers => core_state::get_effectively_flattens_render_layers,
             GetFlattensRenderLayers => frame_value!(|frame| frame.flattens_render_layers),
             GetFrameLevel => frame_value!(|f| f.frame_level as f64),
             GetFrameStrata => core_state::get_frame_strata,
             GetHighestFrameLevel => core_state::get_highest_frame_level,
-            GetHitRectInsets => frame_value!(|f| f.hit_rect_insets),
-            GetMotionScriptsWhileDisabled => frame_value!(|f| f.motion_scripts_while_disabled),
             GetNumPoints => frame_value!(secret_origin::require_geometry_readable, |f| f.anchors.len() as i32),
             GetOrCreateGroup => animations::get_or_create_group,
             GetParentKey => hierarchy_anchors::get_parent_key,
@@ -360,11 +340,8 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             HasAlphaGradient => core_state::has_alpha_gradient,
             HasFixedFrameLevel => core_state::has_fixed_frame_level,
             HasFixedFrameStrata => core_state::has_fixed_frame_strata,
-            HasSecretValues => text_attributes::has_secret_values,
             InterceptStartDrag => hierarchy_anchors::intercept_start_drag,
-            IsAnchoringRestricted => text_attributes::is_anchoring_restricted,
             IsClampedToScreen => hierarchy_anchors::is_clamped_to_screen,
-            IsCollapsed => core_state::is_collapsed,
             IsDragging => hierarchy_anchors::is_dragging,
             IsFrameBuffer => core_state::is_frame_buffer,
             IsHighlightLocked => frame_value!(|frame| frame.highlight_locked),
@@ -374,12 +351,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             IsIgnoringChildrenForBounds => frame_value!(|frame| frame.ignoring_children_for_bounds),
             IsKeyboardEnabled => frame_value!(|frame| frame.keyboard_enabled),
             IsMenuOpen => core_state::is_menu_open,
-            IsMouseClickEnabled => frame_value!(|frame| frame.mouse_enabled),
-            IsMouseEnabled => frame_value!(|frame| frame.mouse_enabled || frame.mouse_motion_enabled),
-            IsMouseMotionEnabled => frame_value!(|frame| frame.mouse_motion_enabled),
-            IsMouseWheelEnabled => frame_value!(|frame| frame.mouse_wheel_enabled),
             IsMovable => frame_value!(|f| f.movable),
-            IsPreventingSecretValues => frame_value!(|f| f.prevent_secret_values),
             AddRoleset => text_attributes::add_roleset,
             SetRolesets => text_attributes::set_rolesets,
             RemoveRoleset => text_attributes::remove_roleset,
@@ -403,7 +375,6 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetClampRectInsets => hierarchy_anchors::set_clamp_rect_insets,
             SetClampedToScreen => hierarchy_anchors::set_clamped_to_screen,
             SetClipsChildren => |s| text_attributes::set_visual_tree_flag(s, |f| &mut f.clips_children),
-            SetCollapsesLayout => core_state::set_collapses_layout,
             SetDefaultCallback => |s| text_attributes::set_callback_field(s, "defaultCallback", 2),
             SetDefaultText => animations::set_default_text,
             SetDefaultText => |s| text_attributes::set_callback_field_or_delegate(s, "SetDefaultText", "defaultText", 2),
@@ -417,13 +388,10 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetItemButtonScale => animations::set_item_button_scale,
             SetMaxResize => hierarchy_anchors::set_max_resize,
             SetMinResize => hierarchy_anchors::set_min_resize,
-            SetMotionScriptsWhileDisabled => text_attributes::set_motion_scripts_while_disabled,
             SetMovable => hierarchy_anchors::set_movable,
             SetOnClickHandler => text_attributes::set_on_click_handler,
             SetOnEnterHandler => |s| text_attributes::set_callback_field(s, "onEnterHandler", 2),
             SetOwningDialog => animations::set_owning_dialog,
-            SetPointsOffset => hierarchy_anchors::set_points_offset,
-            SetPreventSecretValues => text_attributes::set_prevent_secret_values,
             SetResizable => hierarchy_anchors::set_resizable,
             SetResizeBounds => hierarchy_anchors::set_resize_bounds,
             SetRoundLayoutToNearestPixel => core_state::set_round_layout,
@@ -434,7 +402,6 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetUserPlaced => hierarchy_anchors::set_user_placed,
             SetUsingParentLevel => core_state::set_using_parent_level,
             SetupMenu => text_attributes::setup_menu,
-            ShouldButtonPassThrough => core_state::should_button_pass_through,
             StartMoving => hierarchy_anchors::start_moving,
             StartSizing => hierarchy_anchors::start_sizing,
             StopMovingOrSizing => hierarchy_anchors::stop_moving_or_sizing,
@@ -685,6 +652,50 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
                     object.into_stack(s)
                 },
             HasScript => text_attributes::has_script,
+            HasAnyForbiddenAspects @ 120000 => text_attributes::has_any_forbidden_aspects,
+            HasAccessConstraints @ 120000 => text_attributes::has_access_constraints,
+            HasSecretValues => text_attributes::has_secret_values,
+            IsPreventingSecretValues => frame_value!(|f| f.prevent_secret_values),
+            SetPreventSecretValues => text_attributes::set_prevent_secret_values,
+            CanChangeProtectedState => text_attributes::can_change_protected_state,
+            IsAnchoringRestricted => text_attributes::is_anchoring_restricted,
+            IsAnchoringSecret => frame_value!(|f| !f.secret_anchor_points.is_empty()),
+            GetDebugName => core_state::get_debug_name,
+            GetSourceLocation => |s| "".into_stack(s),
+            AdjustPointsOffset => hierarchy_anchors::adjust_points_offset,
+            ClearPoint => hierarchy_anchors::clear_point,
+            ClearPointsOffset => hierarchy_anchors::clear_points_offset,
+            SetPointsOffset => hierarchy_anchors::set_points_offset,
+            CollapsesLayout => core_state::collapses_layout,
+            SetCollapsesLayout => core_state::set_collapses_layout,
+            IsCollapsed => core_state::is_collapsed,
+            CanPropagateMouseClicks => |s| core_state::push_frame_bool(s, |f| f.propagate_mouse_clicks),
+            CanPropagateMouseMotion => |s| core_state::push_frame_bool(s, |f| f.propagate_mouse_motion),
+            SetPropagateMouseMotion => |s| {
+                    core_state::set_propagation(s, "SetPropagateMouseMotion", |f, v| {
+                        f.propagate_mouse_motion = v
+                    })
+                },
+            SetPropagateMouseClicks => |s| {
+                    core_state::set_propagation(s, "SetPropagateMouseClicks", |f, v| {
+                        f.propagate_mouse_clicks = v
+                    })
+                },
+            EnableMouse => core_state::enable_mouse,
+            EnableMouseMotion => core_state::enable_mouse_motion,
+            EnableMouseWheel => core_state::enable_mouse_wheel,
+            SetMouseClickEnabled => core_state::set_mouse_click_enabled,
+            SetMouseMotionEnabled => core_state::set_mouse_motion_enabled,
+            IsMouseEnabled => frame_value!(|frame| frame.mouse_enabled || frame.mouse_motion_enabled),
+            IsMouseClickEnabled => frame_value!(|frame| frame.mouse_enabled),
+            IsMouseMotionEnabled => frame_value!(|frame| frame.mouse_motion_enabled),
+            IsMouseWheelEnabled => frame_value!(|frame| frame.mouse_wheel_enabled),
+            SetPassThroughButtons => text_attributes::set_pass_through_buttons,
+            ShouldButtonPassThrough => core_state::should_button_pass_through,
+            GetHitRectInsets => frame_value!(|f| f.hit_rect_insets),
+            SetHitRectInsets => text_attributes::set_hit_rect_insets,
+            GetMotionScriptsWhileDisabled => frame_value!(|f| f.motion_scripts_while_disabled),
+            SetMotionScriptsWhileDisabled => text_attributes::set_motion_scripts_while_disabled,
             SetRoundLayoutToNearestPixel => core_state::set_round_layout,
             GetRoundLayoutToNearestPixel => core_state::get_round_layout,
             SetAlphaGradient => core_state::set_gradient_colors,
@@ -849,10 +860,10 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
     }
     let version = {
         let sim = super::sim(state)?;
-        if sim.profile.source_family == crate::SourceFamily::Mainline {
-            sim.profile.interface_version
-        } else {
-            0
+        match sim.profile.source_family {
+            crate::SourceFamily::Mainline => sim.profile.interface_version,
+            crate::SourceFamily::Forever => 120_107,
+            _ => 0,
         }
     };
     for &(name, func, minimum) in methods {

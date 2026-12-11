@@ -127,6 +127,17 @@ function Region:HookScript(name,fn)
     bind(self,name,d.scripts[name],hooks)
     d.hooks[name]=hooks
 end
+function Region:ClearScripts()
+    host.checkScriptBinding(self)
+    local d=fields(self)
+    local names={}
+    for name in pairs(d.scripts) do names[name]=true end
+    for name in pairs(d.hooks) do names[name]=true end
+    d.scripts={}
+    d.hooks={}
+    for name in pairs(names) do host.bind(self,name,nil) end
+end
+property(Region,"Protected","Protected","IsProtected",false)
 local function dispatch(f,name,...)
     local d=fields(f)
     runScript(f,name,d.scripts[name],d.hooks[name],...)
@@ -136,17 +147,26 @@ function Region:GetAnimationGroups() return host.animation(self,"GetAnimationGro
 host.native("Region",Region)
 local Frame=copyMethods(Region)
 for _,name in ipairs({"FrameLevel","FrameStrata","Movable","Resizable","ClampedToScreen","UserPlaced","Toplevel"}) do property(Frame,name) end
-for key,names in pairs({Mouse={"IsMouseEnabled","EnableMouse"},Wheel={"IsMouseWheelEnabled","EnableMouseWheel"},Keyboard={"IsKeyboardEnabled","EnableKeyboard"}}) do
+for key,names in pairs({Keyboard={"IsKeyboardEnabled","EnableKeyboard"}}) do
     property(Frame,key,key,names[1],names[2])
 end
 property(Frame,"PropagateKeyboardInput")
-property(Frame,"Protected","Protected","IsProtected",false)
 function Frame:SetForbidden() host.property(self,"Forbidden",true) end
 function Frame:RegisterEvent(name) return host.events(self,"register",name) end
 function Frame:UnregisterEvent(name) host.events(self,"remove",name) end
 function Frame:RegisterEventCallback(name,fn)
     if type(fn)~="function" then return false end
     local permitted=host.events(self,"callback",name)
+    local d=fields(self);d.callbacks=d.callbacks or {}
+    if not d.callbacks[name] then
+        self:HookScript("OnEvent",function(owner,event,...) if event==name then d.callbacks[name](owner,...) end end)
+    end
+    d.callbacks[name]=fn
+    return permitted
+end
+function Frame:RegisterUnitEventCallback(name,fn,...)
+    if type(fn)~="function" then return false end
+    local permitted=host.events(self,"unit",name,...)
     local d=fields(self);d.callbacks=d.callbacks or {}
     if not d.callbacks[name] then
         self:HookScript("OnEvent",function(owner,event,...) if event==name then d.callbacks[name](owner,...) end end)
@@ -238,7 +258,7 @@ local function stored(methods,name,default)
         if v then return unpack(v) end
     end
 end
-for _,n in ipairs({"HitRectInsets","ClampRectInsets","ID","ResizeBounds"}) do stored(Frame,n) end
+for _,n in ipairs({"ClampRectInsets","ID","ResizeBounds"}) do stored(Frame,n) end
 stored(Frame,"HyperlinksEnabled",{false})
 host.native("Frame",Frame)
 local Texture=copyMethods(Region)

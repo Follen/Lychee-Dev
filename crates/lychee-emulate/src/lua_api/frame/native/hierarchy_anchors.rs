@@ -42,6 +42,50 @@ pub(super) fn get_line_endpoint(state: &mut LuaState, is_start: bool) -> LuaResu
     Ok(4)
 }
 
+pub(super) fn clear_point(state: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id_from_stack(state, 1)?;
+    if !can_change_protected_state_for(state, id) {
+        emit_addon_action_blocked(state, id, "ClearPoint");
+        return Ok(0);
+    }
+    let Some(point_name) = val_to_string(state, stack_val(state, 2)) else {
+        return Ok(0);
+    };
+    let Some(point) = AnchorPoint::from_str(&point_name) else {
+        return Ok(0);
+    };
+    let mut sim = borrow_state_mut(state)?;
+    let mut removed_targets = Vec::new();
+    let mut remaining_targets = std::collections::HashSet::new();
+    let mut changed = false;
+    if let Some(frame) = sim.widgets.get_mut_visual(id) {
+        let before = frame.anchors.len();
+        frame.anchors.retain(|anchor| {
+            if anchor.point == point {
+                if let Some(tid) = anchor.relative_to_id {
+                    removed_targets.push(tid as u64);
+                }
+                false
+            } else {
+                if let Some(tid) = anchor.relative_to_id {
+                    remaining_targets.insert(tid as u64);
+                }
+                true
+            }
+        });
+        changed = frame.anchors.len() != before;
+    }
+    if changed {
+        for tid in removed_targets {
+            if !remaining_targets.contains(&tid) {
+                sim.widgets.remove_anchor_dependent(tid, id);
+            }
+        }
+        sim.widgets.mark_anchor_rect_dirty(id);
+    }
+    Ok(0)
+}
+
 pub(super) fn clear_points_offset(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     if !can_change_protected_state_for(state, id) {

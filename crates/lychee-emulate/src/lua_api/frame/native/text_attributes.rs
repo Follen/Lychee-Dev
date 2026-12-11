@@ -582,8 +582,14 @@ pub(super) fn try_apply_default_text(state: &mut LuaState) -> LuaResult<u32> {
 
 pub(super) fn set_indented_word_wrap(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
-    let text_type = val_to_string(state, stack_val(state, 2)).unwrap_or_default();
-    let enabled = matches!(stack_val(state, 3), Val::Bool(true));
+    let (text_type, enabled) = match stack_val(state, 2) {
+        Val::Bool(b) => (String::new(), b),
+        Val::Nil => (String::new(), false),
+        val => (
+            val_to_string(state, val).unwrap_or_default(),
+            strict_bool_arg(state, 3),
+        ),
+    };
     let fields = get_or_create_frame_fields(state, id);
     let key = format!("__indented_word_wrap_{text_type}");
     table_set(state, fields, &key, Val::Bool(enabled));

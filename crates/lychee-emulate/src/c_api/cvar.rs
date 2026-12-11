@@ -6,9 +6,7 @@ use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    if source_family(state)?.is_mainline_family() {
-        c_ns!(state, "C_CVar", { "GetCVarInfo" => get_cvar_info })?;
-    }
+    c_ns!(state, "C_CVar", { "GetCVarInfo" => get_cvar_info })?;
     if source_family(state)? == crate::SourceFamily::Forever {
         c_ns!(state, "C_CVar", {
             "SetTempCVar" => |s| {
