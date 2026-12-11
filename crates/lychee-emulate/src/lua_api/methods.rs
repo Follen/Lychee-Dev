@@ -8,6 +8,24 @@ use lychee_lua_vm::vm::{
 };
 use lychee_lua_vm::{LuaResult, Val, runtime_error};
 mod hot_static_literals;
+
+pub(super) fn copy_plain_entries(state: &mut LuaState) -> LuaResult<u32> {
+    let Val::Table(source) = crate::bridge::stack_val(state, 1) else {
+        return Err(runtime_error("expected bootstrap table"));
+    };
+    let Some(copy) = state
+        .gc
+        .tables
+        .get(source)
+        .and_then(Table::copy_plain_entries)
+    else {
+        return Ok(0);
+    };
+    let copy = state.gc.alloc_table(copy);
+    state.push(Val::Table(copy));
+    Ok(1)
+}
+
 /// Get a numeric-keyed value from a table.
 pub fn table_get_num(state: &LuaState, table: GcRef<Table>, key: f64) -> Val {
     state

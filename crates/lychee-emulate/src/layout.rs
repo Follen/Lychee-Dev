@@ -197,70 +197,35 @@ fn resolve_multi_anchor_edges(
     screen_height: f32,
     cache: &mut LayoutCache,
 ) -> AnchorEdges {
-    let mut targets = empty_anchor_point_targets();
-
+    let mut target = |anchor: &Anchor| {
+        let relative_rect = match anchor.relative_to_id.map(|id| id as u64) {
+            Some(id) if Some(id) != frame.parent_id => {
+                compute_frame_rect_cached(registry, id, screen_width, screen_height, cache).rect
+            }
+            _ => parent_rect,
+        };
+        resolve_anchor_target(registry, frame, anchor, relative_rect)
+    };
+    if let [top_left, bottom_right] = frame.anchors.as_slice()
+        && top_left.point == AnchorPoint::TopLeft
+        && bottom_right.point == AnchorPoint::BottomRight
+    {
+        let (left, top) = target(top_left);
+        let (right, bottom) = target(bottom_right);
+        return AnchorEdges {
+            left_x: Some(left),
+            top_y: Some(top),
+            right_x: Some(right),
+            bottom_y: Some(bottom),
+            center_x: None,
+            center_y: None,
+        };
+    }
+    let mut targets = AnchorPointTargets([None; 9]);
     for anchor in &frame.anchors {
-        resolve_multi_anchor_target(
-            &mut targets,
-            registry,
-            anchor,
-            parent_rect,
-            frame,
-            crate::UiSize {
-                width: screen_width,
-                height: screen_height,
-            },
-            cache,
-        );
+        set_anchor_target(&mut targets, anchor.point, target(anchor));
     }
-
     anchor_point_targets_to_edges(targets)
-}
-
-fn empty_anchor_point_targets() -> AnchorPointTargets {
-    AnchorPointTargets([None; 9])
-}
-
-fn resolve_multi_anchor_relative_rect(
-    registry: &WidgetRegistry,
-    anchor: &crate::widget::Anchor,
-    parent_rect: LayoutRect,
-    screen_width: f32,
-    screen_height: f32,
-    cache: &mut LayoutCache,
-) -> LayoutRect {
-    if let Some(rel_id) = anchor.relative_to_id {
-        return compute_frame_rect_cached(
-            registry,
-            rel_id as u64,
-            screen_width,
-            screen_height,
-            cache,
-        )
-        .rect;
-    }
-    parent_rect
-}
-
-fn resolve_multi_anchor_target(
-    targets: &mut AnchorPointTargets,
-    registry: &WidgetRegistry,
-    anchor: &crate::widget::Anchor,
-    parent_rect: LayoutRect,
-    frame: &crate::widget::Frame,
-    viewport: crate::UiSize,
-    cache: &mut LayoutCache,
-) {
-    let relative_rect = resolve_multi_anchor_relative_rect(
-        registry,
-        anchor,
-        parent_rect,
-        viewport.width,
-        viewport.height,
-        cache,
-    );
-    let target = resolve_anchor_target(registry, frame, anchor, relative_rect);
-    set_anchor_target(targets, anchor.point, target);
 }
 
 fn resolve_anchor_target(
@@ -341,6 +306,21 @@ fn compute_rect_from_edges(
     parent_rect: LayoutRect,
     scale: f32,
 ) -> LayoutRect {
+    if let (Some(left), Some(right), Some(top), Some(bottom)) =
+        (edges.left_x, edges.right_x, edges.top_y, edges.bottom_y)
+    {
+        let (x, end_x) = if left > right {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        let (y, end_y) = if top > bottom {
+            (bottom, top)
+        } else {
+            (top, bottom)
+        };
+        return LayoutRect::new(x, y, end_x - x, end_y - y);
+    }
     let horizontal = resolve_axis_layout(
         edges.left_x,
         edges.right_x,
@@ -473,9 +453,12 @@ fn resolve_single_anchor(
     let width = registry.round_layout_dimension(frame, frame.width) * eff_scale;
     let height = registry.round_layout_dimension(frame, intrinsic_layout_height(frame)) * eff_scale;
 
-    let relative_rect = anchor.relative_to_id.map_or(parent_rect, |rel_id| {
-        compute_frame_rect_cached(registry, rel_id as u64, screen_width, screen_height, cache).rect
-    });
+    let relative_rect = match anchor.relative_to_id.map(|id| id as u64) {
+        Some(id) if Some(id) != frame.parent_id => {
+            compute_frame_rect_cached(registry, id, screen_width, screen_height, cache).rect
+        }
+        _ => parent_rect,
+    };
     let (target_x, target_y) = resolve_anchor_target(registry, frame, anchor, relative_rect);
     let (frame_x, frame_y) =
         frame_position_from_anchor(anchor.point, target_x, target_y, width, height);

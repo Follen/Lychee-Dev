@@ -106,11 +106,17 @@ pub(crate) fn dispatch(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(n)
 }
-pub(crate) fn bind(state: &mut LuaState, namespace: &str, method: &str) -> LuaResult<()> {
+pub(crate) fn bind(
+    state: &mut LuaState,
+    table: Val,
+    namespace: &str,
+    method: &'static str,
+) -> LuaResult<()> {
     let path = format!("{namespace}.{method}");
-    let name = create_string(state, &path);
-    let wrap = registry_get(state, "api.wrap");
-    call_function_state(state, wrap, &[name, Val::Bool(true)])?;
+    let path = create_string(state, &path);
+    let key = Val::Str(state.gc.intern_string_static(method.as_bytes()));
+    let bind = registry_get(state, "api.bind");
+    call_function_state(state, bind, &[table, key, path, Val::Bool(true)])?;
     Ok(())
 }
 pub(crate) fn wrap(state: &mut LuaState, path: &str) -> LuaResult<()> {
@@ -175,14 +181,20 @@ pub(crate) fn install(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {
         LuaApiMut,
         vm::closure::{Closure, RustClosure},
     };
-    let chunk = lua.load_bytes(include_bytes!("stub_api.lua"), "@engine/stub_api.lua")?;
+    let chunk = lua.load_bytes(
+        include_bytes!(concat!(env!("OUT_DIR"), "/stub_api.luac")),
+        "@engine/stub_api.lua",
+    )?;
     let dispatch = Val::Function(
         lua.state_mut()
             .gc
             .alloc_closure(Closure::Rust(RustClosure::new(dispatch, "StubApi"))),
     );
     let result = lua.call_function(&chunk, &[dispatch])?;
-    for (key, value) in ["api.wrap", "api.clear"].into_iter().zip(result) {
+    for (key, value) in ["api.wrap", "api.clear", "api.bind"]
+        .into_iter()
+        .zip(result)
+    {
         registry_set(lua.state_mut(), key, value);
     }
     Ok(())

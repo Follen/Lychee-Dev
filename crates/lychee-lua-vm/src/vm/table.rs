@@ -156,13 +156,33 @@ pub enum TaintKey {
     Int(i64),
 }
 
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug)]
 struct SlotTaint {
     strings: std::collections::HashMap<Vec<u8>, String>,
     integers: std::collections::HashMap<i64, String>,
 }
 
 impl Table {
+    /// Snapshot the entries of a plain table into independent, writable storage.
+    /// Hosts should use normal Lua reads for tables with access or iteration policies.
+    pub fn copy_plain_entries(&self) -> Option<Self> {
+        if self.metatable.is_some()
+            || self.backing.is_some()
+            || self.slot_taint.is_some()
+            || self.security_flags != 0
+            || self.read_only
+        {
+            return None;
+        }
+        Some(Self {
+            array: self.array.clone(),
+            nodes: self.nodes.clone(),
+            last_free: self.last_free,
+            log2_size: self.log2_size,
+            ..Self::new()
+        })
+    }
+
     /// Creates an empty table with no array or hash part.
     pub fn new() -> Self {
         Self {
@@ -268,6 +288,10 @@ impl Table {
             .integers
             .get(&key)
             .map(std::string::String::as_str)
+    }
+
+    pub(crate) fn has_slot_taint(&self) -> bool {
+        self.slot_taint.is_some()
     }
 
     pub(crate) fn slot_taint(&self, key: Val, strings: &Arena<LuaString>) -> Option<&str> {

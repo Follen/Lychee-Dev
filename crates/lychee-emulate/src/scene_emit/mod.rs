@@ -55,7 +55,9 @@ pub(crate) fn resolve_layout(s: &mut SimState) {
     }
     let mut pass = s.widgets.layout_pass.take();
     let ids = &mut pass.ids;
-    if s.widgets.take_all_layout_cleared() {
+    let full_layout = s.widgets.take_all_layout_cleared();
+    let full_redraw = full_layout && s.widgets.full_redraw_pending_without_source();
+    if full_layout {
         ids.clear();
         visit_visible(s, &mut pass.visible_stack, |id| ids.push(id));
         ids.sort_unstable();
@@ -113,12 +115,17 @@ pub(crate) fn resolve_layout(s: &mut SimState) {
         };
         if moved {
             any_moved = true;
-            s.widgets.mark_visual_dirty(id);
+            if !full_redraw {
+                s.widgets.mark_visual_dirty(id);
+            }
         }
         s.widgets.note_layout_size(id);
     }
     *s.widgets.layout_pass.get_mut() = pass;
     if any_moved {
+        if full_redraw {
+            s.widgets.bump_visual_epoch();
+        }
         s.widgets.bump_hit_epoch_only();
     }
 }

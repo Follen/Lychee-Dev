@@ -337,7 +337,10 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
             v.into_stack(s)
         })?;
     }
-    lua.exec(include_str!("../compat/enums.lua"))?;
+    lua.exec_bytes(
+        include_bytes!(concat!(env!("OUT_DIR"), "/enums.luac")),
+        "=(string)",
+    )?;
     let strings = sim(lua.state_mut())?.data_provider.all_global_strings();
     if let DataLookup::Found { value, .. } = strings {
         for (key, text) in value {
@@ -392,7 +395,10 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
         "offline",
         Val::Bool(offline),
     );
-    let boot = lua.load_bytes(include_bytes!("globals.lua"), "@engine/globals.lua")?;
+    let boot = lua.load_bytes(
+        include_bytes!(concat!(env!("OUT_DIR"), "/globals.luac")),
+        "@engine/globals.lua",
+    )?;
     let result = lua.call_function(&boot, &[Val::Table(host.gc_ref())])?;
     registry_set(lua.state_mut(), "engine.globals.host", Val::Nil);
     for (key, val) in ["slash.dispatch", "event.callbacks"]

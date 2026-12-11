@@ -46,13 +46,14 @@ impl WidgetRegistry {
     /// Called whenever layout resolution writes a frame's rect: queue OnSizeChanged
     /// when the resolved size differs from the last size reported to scripts.
     pub(crate) fn note_layout_size(&mut self, id: u64) {
-        let size = self.resolved_size(id);
-        let Some(frame) = self.widgets.get_mut(&id) else {
-            return;
-        };
-        if !supports_scripts(frame.widget_type) {
+        if !self
+            .get(id)
+            .is_some_and(|frame| supports_scripts(frame.widget_type))
+        {
             return;
         }
+        let size = self.resolved_size(id);
+        let frame = self.widgets.get_mut(&id).expect("registered frame");
         let (old_width, old_height) = frame.reported_size;
         if (size.0 - old_width).abs() <= SIZE_EPSILON && (size.1 - old_height).abs() <= SIZE_EPSILON
         {

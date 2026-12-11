@@ -558,7 +558,6 @@ impl WowLuaEnv {
         let mut s = self.state.borrow_mut();
         s.viewport = size;
         s.widgets.set_layout_physical_height(size.height);
-        s.widgets.clear_all_layout_rects();
         s.widgets.invalidate_editbox_presentations();
         Ok(())
     }

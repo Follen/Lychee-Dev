@@ -181,7 +181,7 @@ pub(crate) fn register_namespace(
     let table = ensure_namespace(state, namespace)?;
     for &(name, native) in methods {
         table_set_rust_fn_static(state, table, name, native)?;
-        crate::lua_api::stub_api::bind(state, namespace, name)?;
+        crate::lua_api::stub_api::bind(state, lychee_lua_vm::Val::Table(table), namespace, name)?;
     }
     Ok(())
 }

@@ -312,11 +312,6 @@ pub(super) fn emit(
     if rect.width <= 0. || rect.height <= 0. || sw <= 0. || sh <= 0. {
         return;
     }
-    let xs = axis_edges(rect.width, l * f.effective_scale, r * f.effective_scale);
-    let ys = axis_edges(rect.height, t * f.effective_scale, b * f.effective_scale);
-    let us = axis_edges(sw, l, r);
-    let vs = axis_edges(sh, t, b);
-    let (sin, cos) = (-rotation).sin_cos();
     let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
     let blend = blend(f);
     let desat = if owner.statusbar_bar_id == Some(f.id) {
@@ -324,6 +319,64 @@ pub(super) fn emit(
     } else {
         f32::from(f.desaturated)
     };
+    let base = UiVertex {
+        desat_and_progress: [desat, progress],
+        tex_slot: texture.map_or(-1, |id| id as i32),
+        mask0_slot: ids[0].map_or(-1, |id| id as i32),
+        mask1_slot: ids[1].map_or(-1, |id| id as i32),
+        mask2_slot: ids[2].map_or(-1, |id| id as i32),
+        flags: flags | blend as u32,
+        cell_bounds: [0., 0., 1., 1.],
+        texel_snapping_bias,
+        ..UiVertex::default()
+    };
+    // Emit an ordinary full texture as one quad without building a nine-slice grid.
+    if rotation == 0.
+        && f.texture_slice_margins == (0., 0., 0., 0.)
+        && fill == [0., 0., 1., 1.]
+        && f.texture_slice_mode != 1
+        && !f.horiz_tile
+        && !f.vert_tile
+        && f.mask_textures.is_empty()
+        && f.vertex_offsets.is_none()
+        && f.tex_coords_quad.is_none()
+        && f.cooldown_tex_coord_range
+            .or(f.tex_coords)
+            .or(f.atlas_tex_coords)
+            .is_none()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && sw.is_finite()
+        && sh.is_finite()
+    {
+        let vertices = CORNERS.map(|[u, v]| UiVertex {
+            position: [
+                center[0] + (u * rect.width - rect.width * 0.5),
+                center[1] + (v * rect.height - rect.height * 0.5),
+            ],
+            tex_coords: [u, v],
+            local_uv: [u, v],
+            color: shade(f, [u, v], color),
+            ..base
+        });
+        list.push_wow_quad(
+            vertices,
+            blend,
+            clip,
+            TexAddressMode::Clamp,
+            texture,
+            ids,
+            filter_mode,
+            [f.wrap_h, f.wrap_v],
+            mask_wrap,
+        );
+        return;
+    }
+    let xs = axis_edges(rect.width, l * f.effective_scale, r * f.effective_scale);
+    let ys = axis_edges(rect.height, t * f.effective_scale, b * f.effective_scale);
+    let us = axis_edges(sw, l, r);
+    let vs = axis_edges(sh, t, b);
+    let (sin, cos) = (-rotation).sin_cos();
     for row in 0..3 {
         for col in 0..3 {
             let x0 = xs[col].max(fill[0] * rect.width);
@@ -397,14 +450,8 @@ pub(super) fn emit(
                     mask0_uv: mask_uv(masks[0], position),
                     mask1_uv: mask_uv(masks[1], position),
                     mask2_uv: mask_uv(masks[2], position),
-                    desat_and_progress: [desat, progress],
-                    tex_slot: texture.map_or(-1, |id| id as i32),
-                    mask0_slot: ids[0].map_or(-1, |id| id as i32),
-                    mask1_slot: ids[1].map_or(-1, |id| id as i32),
-                    mask2_slot: ids[2].map_or(-1, |id| id as i32),
-                    flags: flags | blend as u32,
                     cell_bounds: bounds,
-                    texel_snapping_bias,
+                    ..base
                 }
             });
             let wrap_u = if tile_u {

@@ -86,6 +86,7 @@ fn rk(stack: &[Val], base: usize, constants: &[Val], field: u32) -> Val {
 /// Numbers pass through. Strings are parsed via Lua 5.1 rules
 /// (decimal, hex with `0x` prefix, leading/trailing whitespace OK).
 /// Returns `None` if the value is not coercible.
+#[inline]
 pub(crate) fn coerce_to_number(val: Val, gc: &Gc) -> Option<f64> {
     match val {
         Val::Num(n) => Some(n),
@@ -95,6 +96,22 @@ pub(crate) fn coerce_to_number(val: Val, gc: &Gc) -> Option<f64> {
         }
         _ => None,
     }
+}
+
+#[inline]
+fn lua_mod(x: f64, y: f64) -> f64 {
+    if x > 0.0 && x < y && y.is_finite() {
+        return x;
+    }
+    let (dividend, divisor) = (x as u32, y as u32);
+    if divisor != 0 && f64::from(divisor) == y && dividend != 0 && f64::from(dividend) == x {
+        return f64::from(if divisor.is_power_of_two() {
+            dividend & (divisor - 1)
+        } else {
+            dividend % divisor
+        });
+    }
+    (x / y).floor().mul_add(-y, x)
 }
 
 use super::table::number_to_int_key as exact_integer_number;
@@ -152,7 +169,7 @@ fn try_plain_table_get_ref(
     {
         return false;
     }
-    if !result.is_nil() {
+    if table.has_slot_taint() && !result.is_nil() {
         propagate_slot_read_taint(state, table_ref, key);
     }
     state.stack_set(result_reg, result);
@@ -1257,7 +1274,7 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                 OpCode::Sub => arithmetic!(Sub, |x, y| x - y),
                 OpCode::Mul => arithmetic!(Mul, |x, y| x * y),
                 OpCode::Div => arithmetic!(Div, |x, y| x / y),
-                OpCode::Mod => arithmetic!(Mod, |x, y| (x / y).floor().mul_add(-y, x)),
+                OpCode::Mod => arithmetic!(Mod, |x, y| lua_mod(x, y)),
                 OpCode::Pow => arithmetic!(Pow, |x, y| x.powf(y)),
 
                 OpCode::Unm => {

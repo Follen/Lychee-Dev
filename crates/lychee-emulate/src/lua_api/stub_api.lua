@@ -1,36 +1,42 @@
-local dispatch=...
-local pack=function(...) return {n=select("#",...),...} end
-local function location(path)
-    local ns,key=path:match("^([^.]+)%.(.+)$")
-    if not ns then return _G,path end
-    if not _G[ns] then _G[ns]={} end
-    return _G[ns],key
-end
-local wrappers={}
-local created={}
-local function wrap(path,boot)
-    local ns=path:match("^([^.]+)%.")
-    if ns and not _G[ns] then created[ns]=true end
-    local t,k=location(path)
-    if wrappers[path] then t[k]=wrappers[path].fn;return end
-    local original=t[k]
-    assert(boot or original==nil,"cannot replace an unregistered function")
-    local function dispatcher(...)
-        local r=pack(dispatch(path,boot,...))
-        if r[1] then return unpack(r,2,r.n) end
-        if original then return original(...) end
+local dispatch = ...
+local function pack(...) return {n=select("#",...),...} end
+local registered, synthetic, created = {}, {}, {}
+
+local function bind(t, key, path, boot)
+    local fn = registered[path]
+    if not fn then
+        local original = t[key]
+        assert(boot or original == nil, "cannot replace an unregistered function")
+        fn = function(...)
+            local r = pack(dispatch(path, boot, ...))
+            if r[1] then return unpack(r, 2, r.n) end
+            if original then return original(...) end
+        end
+        registered[path] = fn
+        if not original then synthetic[path] = true end
     end
-    wrappers[path]={fn=dispatcher,original=original}
-    t[k]=dispatcher
+    t[key] = fn
 end
+
+local function wrap(path)
+    local ns, key = path:match("^([^.]+)%.(.+)$")
+    if not ns then return bind(_G, path, path) end
+    if not _G[ns] then
+        _G[ns] = {}
+        created[ns] = true
+    end
+    bind(_G[ns], key, path)
+end
+
 local function clear(path)
-    local w=wrappers[path]
-    if w and not w.original then
-        local ns = path:match("^([^.]+)%.")
+    if synthetic[path] then
+        local ns, key = path:match("^([^.]+)%.(.+)$")
         local t = ns and _G[ns] or _G
-        local k = path:match("%.([^.]+)$") or path
-        if t[k]==w.fn then t[k]=nil end
-        if created[ns] and next(t)==nil and _G[ns]==t then _G[ns]=nil; created[ns]=nil end
+        key = key or path
+        if t[key] == registered[path] then t[key] = nil end
+        if created[ns] and next(t) == nil and _G[ns] == t then
+            _G[ns], created[ns] = nil, nil
+        end
     end
 end
-return wrap,clear
+return wrap, clear, bind

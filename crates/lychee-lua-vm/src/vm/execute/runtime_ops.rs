@@ -5,7 +5,7 @@ use crate::table_security::{
     BOOLEAN_TEST, INDEXED_ASSIGNMENT, OperandSite, TableAccess, checked_order_operand,
     checked_truthiness, is_secret_value, secret_violation,
 };
-use crate::vm::value::{append_lua_number_bytes, lua_number_string_len};
+use crate::vm::value::{append_lua_number_bytes, fixed_number_bytes, lua_number_string_len};
 
 use super::super::state::GettableOrigin;
 use super::{
@@ -184,6 +184,14 @@ pub(super) fn vm_concat(
 ) -> LuaResult<()> {
     let mut total = c - b + 1;
     let mut last = c;
+    if total == 2 {
+        let lhs = state.stack_get(base + b);
+        let rhs = state.stack_get(base + c);
+        if let Some(result) = short_concat(&mut state.gc, lhs, rhs) {
+            state.stack_set(base + b, result);
+            return Ok(());
+        }
+    }
 
     while total > 1 {
         let top = base + last + 1;
@@ -253,6 +261,43 @@ fn concat_via_metamethod(
         reg,
         "concatenate",
     ))
+}
+
+fn short_concat(gc: &mut Gc, lhs: Val, rhs: Val) -> Option<Val> {
+    fn bytes<'a>(gc: &'a Gc, value: Val, digits: &'a mut [u8; 16]) -> Option<&'a [u8]> {
+        match value {
+            Val::Str(r) => Some(gc.string_arena.get(r)?.data()),
+            Val::Num(n) => fixed_number_bytes(n, digits),
+            _ => None,
+        }
+    }
+    let indexed = match (lhs, rhs) {
+        (Val::Str(prefix), Val::Num(n)) if n.is_sign_positive() && f64::from(n as u32) == n => {
+            let index = n as u32;
+            if let Some(result) =
+                gc.strings
+                    .indexed_name(prefix, index, &mut gc.string_arena, gc.current_white)
+            {
+                return Some(Val::Str(result));
+            }
+            Some((prefix, index))
+        }
+        _ => None,
+    };
+    let mut left_digits = [0; 16];
+    let mut right_digits = [0; 16];
+    let left = bytes(gc, lhs, &mut left_digits)?;
+    let right = bytes(gc, rhs, &mut right_digits)?;
+    let mut buffer = [0; 64];
+    let joined = buffer.get_mut(..left.len().checked_add(right.len())?)?;
+    let (prefix, suffix) = joined.split_at_mut(left.len());
+    prefix.copy_from_slice(left);
+    suffix.copy_from_slice(right);
+    let result = gc.intern_string(joined);
+    if let Some((prefix, index)) = indexed {
+        gc.strings.remember_indexed_name(prefix, index, result);
+    }
+    Some(Val::Str(result))
 }
 
 fn count_concat_run(state: &LuaState, top: usize, total: usize) -> usize {
@@ -564,7 +609,11 @@ fn handle_table_settable(
     if table.is_read_only() {
         return Err(runtime_error_simple("attempt to modify a read-only table"));
     }
-    let value = crate::table_security::wrap_table_value(state, table_ref, value);
+    let value = if table.security_flags == 0 {
+        value
+    } else {
+        crate::table_security::wrap_table_value(state, table_ref, value)
+    };
     let table = state
         .gc
         .tables

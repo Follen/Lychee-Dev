@@ -695,6 +695,11 @@ impl WidgetRegistry {
         self.mark_all_visual_dirty();
     }
 
+    pub(crate) fn full_redraw_pending_without_source(&self) -> bool {
+        self.current_dirty_source.borrow().is_none()
+            && self.render_dirty_ids.borrow().contains(&u64::MAX)
+    }
+
     pub(crate) fn take_all_layout_cleared(&mut self) -> bool {
         std::mem::replace(&mut self.all_layout_cleared, false)
     }

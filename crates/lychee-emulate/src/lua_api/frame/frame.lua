@@ -14,6 +14,9 @@ local function copy(source)
     for k,v in pairs(source) do out[k]=v end
     return out
 end
+local copyPlainEntries = host.copyMethods
+host.copyMethods = nil
+local function copyMethods(source) return copyPlainEntries(source) or copy(source) end
 local Region = {}
 local function property(methods, name, key, getter, setter)
     methods[getter or ("Get"..name)] = function(self) return host.property(self,key or name) end
@@ -131,7 +134,7 @@ end
 function Region:CreateAnimationGroup(name,template) return host.create("AnimationGroup",name,self,template) end
 function Region:GetAnimationGroups() return host.animation(self,"GetAnimationGroups") end
 host.native("Region",Region)
-local Frame=copy(Region)
+local Frame=copyMethods(Region)
 for _,name in ipairs({"FrameLevel","FrameStrata","Movable","Resizable","ClampedToScreen","UserPlaced","Toplevel"}) do property(Frame,name) end
 for key,names in pairs({Mouse={"IsMouseEnabled","EnableMouse"},Wheel={"IsMouseWheelEnabled","EnableMouseWheel"},Keyboard={"IsKeyboardEnabled","EnableKeyboard"}}) do
     property(Frame,key,key,names[1],names[2])
@@ -238,7 +241,7 @@ end
 for _,n in ipairs({"HitRectInsets","ClampRectInsets","ID","ResizeBounds"}) do stored(Frame,n) end
 stored(Frame,"HyperlinksEnabled",{false})
 host.native("Frame",Frame)
-local Texture=copy(Region)
+local Texture=copyMethods(Region)
 for _,name in ipairs({"Texture","Atlas","Rotation","DrawLayer"}) do property(Texture,name) end
 function Texture:SetTexture(path,hWrap,vWrap,filterMode) host.property(self,"Texture",path,hWrap,vWrap,filterMode) end
 for _,name in ipairs({"TexCoord","VertexColor","BlendMode","HorizTile","VertTile","Desaturated","ColorTexture"}) do stored(Texture,name) end
@@ -248,7 +251,7 @@ function Texture:GetNumMaskTextures() return #(fields(self).masks or {}) end
 function Texture:GetMaskTexture(i) return (fields(self).masks or {})[i] end
 host.native("Texture",Texture)
 function Texture:SetAtlas(name,useSize) host.property(self,"Atlas",name,useSize) end
-local Line=copy(Texture)
+local Line=copyMethods(Texture)
 local function font_methods(methods)
     property(methods,"Text",nil,nil,false)
     function methods:SetText(value)
@@ -266,14 +269,14 @@ local function font_methods(methods)
         methods["Get"..name]=function(self) return host.property(self,name) end
     end
 end
-local FontString=copy(Region);font_methods(FontString)
+local FontString=copyMethods(Region);font_methods(FontString)
 property(FontString,"Spacing")
 function FontString:ClearText() self:SetText("") end
 for _,name in ipairs({"LineHeight","UnboundedStringWidth","NumLines"}) do property(FontString,name,nil,nil,false) end
 property(FontString,"Truncated",nil,"IsTruncated",false)
 function FontString:SetTextToFit(value) self:SetText(value);host.property(self,"FitText",true) end
 FontString.SetDrawLayer,FontString.GetDrawLayer=Texture.SetDrawLayer,Texture.GetDrawLayer
-local Button=copy(Frame);font_methods(Button)
+local Button=copyMethods(Frame);font_methods(Button)
 for _,name in ipairs({"NormalTexture","PushedTexture","HighlightTexture","DisabledTexture","CheckedTexture","DisabledCheckedTexture","ButtonState","FontString"}) do stored(Button,name) end
 function Button:SetEnabled(on) host.property(self,"Enabled",not not on) end
 function Button:IsEnabled() return host.property(self,"Enabled") end
@@ -291,10 +294,10 @@ function Button:SetText(value)
     local label=self:GetFontString()
     if label then label:SetText(value) end
 end
-local CheckButton=copy(Button)
+local CheckButton=copyMethods(Button)
 function CheckButton:SetChecked(v) fields(self).checked=not not v end
 function CheckButton:GetChecked() return not not fields(self).checked end
-local EditBox=copy(Frame);font_methods(EditBox)
+local EditBox=copyMethods(Frame);font_methods(EditBox)
 property(EditBox,"Spacing")
 EditBox.SetEnabled, EditBox.IsEnabled = Button.SetEnabled, Button.IsEnabled
 EditBox.Enable, EditBox.Disable = Button.Enable, Button.Disable
@@ -305,7 +308,7 @@ function EditBox:SetFocus() host.focus(self,true) end
 function EditBox:ClearFocus() host.focus(self,false) end
 property(EditBox,"Focus","Focus","HasFocus",false)
 function EditBox:Insert(text) local pos=self:GetCursorPosition();local old=self:GetText() or "";self:SetText(old:sub(1,pos)..text..old:sub(pos+1));self:SetCursorPosition(pos+#text);dispatch(self,"OnTextChanged",false) end
-local Slider=copy(Frame)
+local Slider=copyMethods(Frame)
 Slider.SetEnabled, Slider.IsEnabled = Button.SetEnabled, Button.IsEnabled
 Slider.Enable, Slider.Disable = Button.Enable, Button.Disable
 local function slider_methods(methods,prefix)
@@ -315,8 +318,8 @@ local function slider_methods(methods,prefix)
     property(methods,"Value",prefix.."Value","GetValue",false)
 end
 slider_methods(Slider,"");property(Slider,"ValueStep");property(Slider,"Orientation");stored(Slider,"ThumbTexture")
-local StatusBar=copy(Frame);slider_methods(StatusBar,"Bar");stored(StatusBar,"StatusBarTexture");stored(StatusBar,"StatusBarColor");property(StatusBar,"ReverseFill")
-local ScrollFrame=copy(Frame)
+local StatusBar=copyMethods(Frame);slider_methods(StatusBar,"Bar");stored(StatusBar,"StatusBarTexture");stored(StatusBar,"StatusBarColor");property(StatusBar,"ReverseFill")
+local ScrollFrame=copyMethods(Frame)
 for _,n in ipairs({"VerticalScroll","HorizontalScroll"}) do property(ScrollFrame,n) end
 function ScrollFrame:SetScrollChild(f) host.guard(self);host.attach(self,"ScrollChild",f);fields(self).scrollChild=f end
 function ScrollFrame:GetScrollChild() return fields(self).scrollChild end
@@ -331,16 +334,16 @@ end
 function ScrollFrame:UpdateScrollChildRect()
     dispatch(self,"OnScrollRangeChanged",self:GetHorizontalScrollRange(),self:GetVerticalScrollRange())
 end
-local Cooldown=copy(Frame)
+local Cooldown=copyMethods(Frame)
 for _,n in ipairs({"DrawSwipe","DrawEdge","DrawBling","Reverse","HideCountdownNumbers"}) do property(Cooldown,n) end
 function Cooldown:SetCooldown(start,duration) host.property(self,"CooldownStart",start);host.property(self,"CooldownDuration",duration) end
 function Cooldown:GetCooldownTimes() return host.property(self,"CooldownStart")*1000,host.property(self,"CooldownDuration")*1000 end
 function Cooldown:GetCooldownTimeRemaining() return host.property(self,"CooldownRemaining") end
 function Cooldown:Clear() self:SetCooldown(0,0) end
-local Minimap=copy(Frame)
+local Minimap=copyMethods(Frame)
 for _,n in ipairs({"MaskTexture","PlayerTexture","BlipTexture","IconTexture"}) do property(Minimap,n) end
 stored(Minimap,"Zoom",{0})
-local Tooltip=copy(Frame)
+local Tooltip=copyMethods(Frame)
 function Tooltip:SetOwner(f,anchor)
     host.guard(self);assert(f and f~=self,"invalid tooltip owner")
     if self:GetOwner()~=f then self:Hide() end
@@ -351,22 +354,22 @@ for name in ("ClearLines AddLine AddDoubleLine NumLines GetLeftLine GetRightLine
 end
 Tooltip.GetNumLines=Tooltip.NumLines
 function Tooltip:SetText(text,...) self:ClearLines();self:AddLine(text,...) end
-local MessageFrame=copy(Frame);font_methods(MessageFrame)
+local MessageFrame=copyMethods(Frame);font_methods(MessageFrame)
 function MessageFrame:AddMessage(text,...) local d=fields(self);d.messages=d.messages or {};table.insert(d.messages,{text,...}) end
 function MessageFrame:GetNumMessages() return #(fields(self).messages or {}) end
 function MessageFrame:GetMessageInfo(i) local m=(fields(self).messages or {})[i];if m then return unpack(m) end end
 function MessageFrame:Clear() fields(self).messages={} end
-local HTML=copy(Frame);font_methods(HTML)
+local HTML=copyMethods(Frame);font_methods(HTML)
 for k in ("GetTextData GetContentHeight GetHyperlinksEnabled SetHyperlinksEnabled GetHyperlinkFormat SetHyperlinkFormat GetFont SetFont GetTextColor SetTextColor"):gmatch("%S+") do
     HTML[k]=function(self,...) return host.html(self,k,...) end
 end
-local Font=copy(FontString)
-local types={Model=copy(Frame),ColorSelect=copy(Frame),MovieFrame=copy(Frame),Checkout=copy(Frame),QuestPOIFrame=copy(Frame),UnitPositionFrame=copy(Frame),Frame=Frame,Button=Button,CheckButton=CheckButton,FontString=FontString,Texture=Texture,Line=Line,MaskTexture=Texture,EditBox=EditBox,Slider=Slider,StatusBar=StatusBar,ScrollFrame=ScrollFrame,Cooldown=Cooldown,Minimap=Minimap,GameTooltip=Tooltip,MessageFrame=MessageFrame,ScrollingMessageFrame=MessageFrame,SimpleHTML=HTML,Font=Font,FontFamily=Font}
+local Font=copyMethods(FontString)
+local types={Model=copyMethods(Frame),ColorSelect=copyMethods(Frame),MovieFrame=copyMethods(Frame),Checkout=copyMethods(Frame),QuestPOIFrame=copyMethods(Frame),UnitPositionFrame=copyMethods(Frame),Frame=Frame,Button=Button,CheckButton=CheckButton,FontString=FontString,Texture=Texture,Line=Line,MaskTexture=Texture,EditBox=EditBox,Slider=Slider,StatusBar=StatusBar,ScrollFrame=ScrollFrame,Cooldown=Cooldown,Minimap=Minimap,GameTooltip=Tooltip,MessageFrame=MessageFrame,ScrollingMessageFrame=MessageFrame,SimpleHTML=HTML,Font=Font,FontFamily=Font}
 for kind,methods in pairs(types) do host.native(kind,methods) end
-types.ModelScene=copy(types.Model);types.PlayerModel=copy(types.Model);host.native("PlayerModel",types.PlayerModel);types.DressUpModel=types.PlayerModel;types.TabardModel=types.PlayerModel;types.CinematicModel=types.PlayerModel;host.native("MapFrame",types.QuestPOIFrame);types.ScenarioPOIFrame=copy(types.QuestPOIFrame)
-local group=copy(Region)
+types.ModelScene=copyMethods(types.Model);types.PlayerModel=copyMethods(types.Model);host.native("PlayerModel",types.PlayerModel);types.DressUpModel=types.PlayerModel;types.TabardModel=types.PlayerModel;types.CinematicModel=types.PlayerModel;host.native("MapFrame",types.QuestPOIFrame);types.ScenarioPOIFrame=copyMethods(types.QuestPOIFrame)
+local group=copyMethods(Region)
 function group:CreateAnimation(kind,name,template) return host.create(kind or "Animation",name,self,template) end
-local anim=copy(Region)
+local anim=copyMethods(Region)
 host.native("Animation",anim)
 local function anim_methods(tbl,names)
     for name in names:gmatch("%S+") do tbl[name]=function(self,...) return host.animation(self,name,...) end end
@@ -416,8 +419,8 @@ for key in ("ColorAlphaTexture ColorAlphaThumbTexture ColorValueTexture ColorVal
 end
 function types.ColorSelect:ClearColorWheelTexture() self:SetColorWheelTexture(nil) end
 texture_slot(StatusBar,"StatusBarTexture");texture_slot(Slider,"ThumbTexture")
-types.ControlPoint=copy(Region);host.native("ControlPoint",types.ControlPoint)
-types.Path=copy(anim)
+types.ControlPoint=copyMethods(Region);host.native("ControlPoint",types.ControlPoint)
+types.Path=copyMethods(anim)
 function types.Path:CreateControlPoint(name) return host.create("ControlPoint",name,self) end
 local metas={}
 for name,methods in pairs(types) do metas[name]={__index=methods} end
@@ -456,7 +459,7 @@ end
 -- XML with useForbiddenObjectTable keeps independent fields behind the same native identity.
 -- Only declarations from Blizzard XML can bind a method across these two tables.
 local privateTypes={}
-for name, methods in pairs(types) do privateTypes[name]=copy(methods) end
+for name, methods in pairs(types) do privateTypes[name]=copyMethods(methods) end
 privateObject=function(object)
     if publicObjects[object] then return object end
     if privateObjects[object] then return privateObjects[object] end

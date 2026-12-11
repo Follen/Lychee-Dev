@@ -97,13 +97,18 @@ fn is_in_global_environment(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(crate) fn init_secure_env(state: &mut LuaState) -> LuaResult<()> {
+    use lychee_lua_vm::vm::closure::{Closure, RustClosure};
     let init = state.load(
         r#"
+        local copyPlainEntries=...
         local env={}
         for k,v in pairs(_G) do
             if k~="_G" then
                 if type(v)=="table" and rawget(v,0)==nil then
-                    local copy={};for key,val in pairs(v) do copy[key]=val end
+                    local copy=copyPlainEntries(v)
+                    if not copy then
+                        copy={};for key,val in pairs(v) do copy[key]=val end
+                    end
                     env[k]=copy
                 else env[k]=v end
             end
@@ -112,7 +117,15 @@ pub(crate) fn init_secure_env(state: &mut LuaState) -> LuaResult<()> {
         return env
     "#,
     )?;
-    let env = super::methods::call_function_state(state, Val::Function(init.gc_ref()), &[])?;
+    let copy = state.gc.alloc_closure(Closure::Rust(RustClosure::new(
+        super::methods::copy_plain_entries,
+        "copyPlainEntries",
+    )));
+    let env = super::methods::call_function_state(
+        state,
+        Val::Function(init.gc_ref()),
+        &[Val::Function(copy)],
+    )?;
     if super::sim(state)?
         .profile
         .source_family

@@ -3,6 +3,9 @@ use super::super::SimState;
 
 impl SimState {
     pub(crate) fn raised_frame_level(&self, id: u64) -> u64 {
+        if self.top_levels.is_empty() {
+            return 0;
+        }
         std::iter::successors(self.widgets.get(id), |f| {
             f.parent_id.and_then(|id| self.widgets.get(id))
         })

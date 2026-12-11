@@ -24,7 +24,6 @@
 use std::any::Any;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::io::Write as _;
 
 use super::closure::Closure;
 use super::gc::arena::GcRef;
@@ -430,6 +429,28 @@ fn lua_integer_len(int: i64) -> usize {
     digits + usize::from(int < 0)
 }
 
+/// Writes an integer rendered in fixed notation by Lua's %.14g formatter.
+pub(crate) fn fixed_number_bytes(n: f64, buffer: &mut [u8; 16]) -> Option<&[u8]> {
+    if n == 0.0 {
+        return Some(if n.is_sign_negative() { b"-0" } else { b"0" });
+    }
+    let mut value = lua_fixed_integer(n)?.unsigned_abs();
+    let mut start = buffer.len();
+    loop {
+        start -= 1;
+        buffer[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    if n.is_sign_negative() {
+        start -= 1;
+        buffer[start] = b'-';
+    }
+    Some(&buffer[start..])
+}
+
 pub(crate) fn lua_number_string_len(n: f64) -> usize {
     if n.is_nan() {
         return 4;
@@ -467,8 +488,8 @@ pub(crate) fn append_lua_number_bytes(buffer: &mut Vec<u8>, n: f64) {
         }
         return;
     }
-    if let Some(int) = lua_fixed_integer(n) {
-        let _ = write!(buffer, "{int}");
+    if let Some(bytes) = fixed_number_bytes(n, &mut [0; 16]) {
+        buffer.extend_from_slice(bytes);
         return;
     }
 

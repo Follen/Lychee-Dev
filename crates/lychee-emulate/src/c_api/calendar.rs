@@ -344,7 +344,7 @@ pub(super) fn native(
     func: lychee_lua_vm::RustFn,
 ) -> LuaResult<()> {
     crate::bridge::table_set_rust_fn_static(state, table, name, func)?;
-    crate::lua_api::stub_api::bind(state, "C_Calendar", name)
+    crate::lua_api::stub_api::bind(state, Val::Table(table), "C_Calendar", name)
 }
 fn existing_guid_for_unit(host: &crate::SimState, token: &str) -> Option<String> {
     host.world.units.get(token).map(|u| u.guid.clone())

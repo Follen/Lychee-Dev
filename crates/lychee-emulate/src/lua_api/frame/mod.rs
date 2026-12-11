@@ -736,6 +736,7 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
         ("attach", attachment as RustFn),
         ("animation", super::animation_runtime::method as RustFn),
         ("native", native::register as RustFn),
+        ("copyMethods", super::methods::copy_plain_entries as RustFn),
         ("create", create as RustFn),
         ("isPublicObject", |s| {
             let value = stack_val(s, 1);
@@ -779,7 +780,10 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
         "hasForbiddenAspects",
         Val::Bool(has_aspects),
     );
-    let boot = lua.load_bytes(include_bytes!("frame.lua"), "@engine/frame.lua")?;
+    let boot = lua.load_bytes(
+        include_bytes!(concat!(env!("OUT_DIR"), "/frame.luac")),
+        "@engine/frame.lua",
+    )?;
     let result = lua.call_function(&boot, &[Val::Table(host.gc_ref())])?;
     registry_set(lua.state_mut(), "engine.frame.host", Val::Nil);
     registry_set(lua.state_mut(), "frame.metatables", result[0]);

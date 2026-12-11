@@ -143,9 +143,20 @@ const MIN_STR_TAB_SIZE: usize = 32;
 /// of strings the table accepts before doubling; spare slots terminate probes.
 pub struct StringTable {
     slots: Vec<InternSlot>,
+    indexed_names: Vec<Option<IndexedName>>,
     count: usize,
     used: usize,
 }
+
+/// Weak results for repeated names such as a widget prefix followed by an index.
+#[derive(Clone, Copy)]
+struct IndexedName {
+    prefix: GcRef<LuaString>,
+    index: u32,
+    result: GcRef<LuaString>,
+}
+
+const INDEXED_NAME_SLOTS: usize = 512;
 
 #[derive(Clone, Copy)]
 enum InternSlot {
@@ -162,19 +173,58 @@ enum InternSlot {
 /// `luaS_newlstr` does `changewhite` for the same reason). Sweeps reset
 /// survivors to `current_white`, so the other white always means dead.
 #[inline]
-fn resurrect_if_dead(arena: &mut Arena<LuaString>, r: GcRef<LuaString>, current_white: Color) {
-    if arena.color(r) == Some(current_white.other_white()) {
+fn resurrect_if_dead(
+    arena: &mut Arena<LuaString>,
+    r: GcRef<LuaString>,
+    current_white: Color,
+) -> Option<GcRef<LuaString>> {
+    if arena.color(r)? == current_white.other_white() {
         arena.set_color(r, current_white);
     }
+    Some(r)
 }
 
 impl StringTable {
     pub fn new() -> Self {
         Self {
             slots: vec![InternSlot::Empty; MIN_STR_TAB_SIZE * 2],
+            indexed_names: Vec::new(),
             count: 0,
             used: 0,
         }
+    }
+
+    pub(crate) fn indexed_name(
+        &self,
+        prefix: GcRef<LuaString>,
+        index: u32,
+        arena: &mut Arena<LuaString>,
+        white: Color,
+    ) -> Option<GcRef<LuaString>> {
+        let slot = (prefix.index() ^ index) as usize % INDEXED_NAME_SLOTS;
+        let entry = self.indexed_names.get(slot).copied().flatten()?;
+        if entry.prefix != prefix || entry.index != index || arena.get(prefix).is_none() {
+            return None;
+        }
+        resurrect_if_dead(arena, entry.result, white)
+    }
+
+    pub(crate) fn remember_indexed_name(
+        &mut self,
+        prefix: GcRef<LuaString>,
+        index: u32,
+        result: GcRef<LuaString>,
+    ) {
+        let entry = IndexedName {
+            prefix,
+            index,
+            result,
+        };
+        let slot = (prefix.index() ^ index) as usize % INDEXED_NAME_SLOTS;
+        if self.indexed_names.is_empty() {
+            self.indexed_names.resize(INDEXED_NAME_SLOTS, None);
+        }
+        self.indexed_names[slot] = Some(entry);
     }
 
     /// Interns a string: returns the existing `GcRef` if the same content
@@ -235,7 +285,7 @@ impl StringTable {
                 InternSlot::String(h, r)
                     if h == hash && arena.get(r).is_some_and(|s| s.data() == data.as_ref()) =>
                 {
-                    resurrect_if_dead(arena, r, current_white);
+                    let _ = resurrect_if_dead(arena, r, current_white);
                     return r;
                 }
                 InternSlot::String(..) => {}
@@ -559,6 +609,28 @@ mod tests {
         assert_eq!(r1, r2, "same content should return same GcRef");
         assert_eq!(table.count(), 1, "should not allocate twice");
         assert_eq!(arena.len(), 1);
+    }
+
+    #[test]
+    fn indexed_names_revive_unswept_results_and_miss_after_slot_reuse() {
+        let mut arena = Arena::new();
+        let mut strings = StringTable::new();
+        let prefix = strings.intern(b"frame", &mut arena, Color::White1);
+        let old = strings.intern(b"frame1", &mut arena, Color::White0);
+        strings.remember_indexed_name(prefix, 1, old);
+        assert_eq!(
+            strings.indexed_name(prefix, 1, &mut arena, Color::White1),
+            Some(old)
+        );
+        assert_eq!(arena.color(old), Some(Color::White1));
+        strings.remove(old, &arena);
+        arena.free(old);
+        let other = strings.intern(b"other", &mut arena, Color::White1);
+        assert_eq!(old.index(), other.index());
+        assert_eq!(
+            strings.indexed_name(prefix, 1, &mut arena, Color::White1),
+            None
+        );
     }
 
     #[test]

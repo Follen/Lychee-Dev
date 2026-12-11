@@ -18,6 +18,9 @@ serde_json.workspace = true
 thiserror = "2"
 tracing = "0.1"
 
+[build-dependencies]
+lychee-lua-vm = { path = "../lychee-lua-vm" }
+
 [dev-dependencies]
 proptest.workspace = true
 lychee-source = { path = "../lychee-source" }

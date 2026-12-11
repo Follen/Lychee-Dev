@@ -8,6 +8,7 @@ use lychee_lua_vm::{CancelHandle, Lua, LuaApi, LuaApiMut, Val};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     path::{Path, PathBuf},
     rc::Rc,
@@ -138,6 +139,8 @@ enum InputSource {
     Fragment(String),
 }
 
+type SnapshotHits = ((u64, u64), Vec<HitRegion>);
+
 pub struct EmulateSession {
     config: SessionConfig,
     env: WowLuaEnv,
@@ -146,6 +149,7 @@ pub struct EmulateSession {
     roots: BTreeMap<String, PathBuf>,
     saved_variables_output: Option<PathBuf>,
     free_nameplates: Vec<u64>,
+    snapshot_hits: RefCell<Option<SnapshotHits>>,
     generation: u64,
     revision: u64,
     requested_mode: BlizzardBootMode,
@@ -185,7 +189,10 @@ impl EmulateSession {
         state.cache_policy = cache;
         let mut env = WowLuaEnv::new(state)?;
         if env.state.borrow().boot_mode == BlizzardBootMode::OfflineMinimal {
-            env.exec(include_str!("compat/offline.lua"))?;
+            env.lua.exec_bytes(
+                include_bytes!(concat!(env!("OUT_DIR"), "/offline.luac")),
+                "=(string)",
+            )?;
         }
         env.lua.set_instruction_budget(config.instruction_budget);
         env.exec(&format!("math.randomseed({})", config.deterministic_seed))?;
@@ -201,6 +208,7 @@ impl EmulateSession {
             catalog_override: None,
             saved_variables_output: None,
             free_nameplates: Vec::new(),
+            snapshot_hits: RefCell::default(),
             inputs: Vec::new(),
             generation: 1,
             revision: 0,
@@ -1191,7 +1199,15 @@ impl EmulateSession {
         scene
     }
     pub fn snapshot_scene(&self) -> FrameScene {
-        self.stamp_scene(self.env.emit_scene_interned())
+        let scene = self.env.emit_scene_interned();
+        let epoch = (self.revision, self.env.state.borrow().widgets.hit_epoch());
+        let mut cache = self.snapshot_hits.borrow_mut();
+        if cache.as_ref().is_none_or(|(saved, _)| *saved != epoch) {
+            let (saved, hits) = cache.get_or_insert_with(Default::default);
+            *saved = epoch;
+            hits.clone_from(&scene.hit_regions);
+        }
+        self.stamp_scene(scene)
     }
     pub fn snapshot_scene_with_resolver(
         &self,
@@ -1227,7 +1243,13 @@ impl EmulateSession {
     pub fn inspect_point(&self, x: f32, y: f32) -> Vec<HitRegion> {
         let mut s = self.env.state.borrow_mut();
         scene_emit::resolve_layout(&mut s);
-        hit_test_regions(&scene_emit::hit_regions(&s), UiPoint { x, y }, false)
+        let mut cache = self.snapshot_hits.borrow_mut();
+        let epoch = (self.revision, s.widgets.hit_epoch());
+        if cache.as_ref().is_none_or(|(saved, _)| *saved != epoch) {
+            *cache = Some((epoch, scene_emit::hit_regions(&s)));
+        }
+        let (_, regions) = cache.as_ref().expect("hit regions populated");
+        hit_test_regions(regions, UiPoint { x, y }, false)
             .into_iter()
             .cloned()
             .collect()

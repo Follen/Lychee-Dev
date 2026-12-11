@@ -28,6 +28,49 @@ fn send(
     r
 }
 #[test]
+fn default_texture_quad_matches_explicit_identity_uvs() {
+    let mut env = support::env();
+    env.exec(
+        r#"local f=CreateFrame("Frame",nil,UIParent)
+        f:SetSize(45.25,17.5); f:SetPoint("CENTER",3,-7); f:SetScale(1.25)
+        Tex=f:CreateTexture(); Tex:SetAllPoints(); Tex:SetColorTexture(0.2,0.4,0.8,0.9)
+        Tex:SetVertexColor(0.3,0.7,1); Tex:SetTexelSnappingBias(0.75)"#,
+    )
+    .unwrap();
+    let plain = env.emit_scene(&mut |_| None);
+    assert!(
+        plain
+            .strata_batches
+            .iter()
+            .any(|batch| batch.vertices.len() >= 4)
+    );
+    env.exec("Tex:SetTexCoord(0,1,0,1)").unwrap();
+    assert_eq!(
+        env.emit_scene(&mut |_| None).strata_batches,
+        plain.strata_batches
+    );
+}
+
+#[test]
+fn point_inspection_tracks_scene_mutations_and_viewport_changes() {
+    let mut session = EmulateSession::new(SessionConfig::default(), None, None).unwrap();
+    session.eval_addon_lua("Hit = CreateFrame('Button', 'Hit', UIParent); Hit:SetSize(40, 40); Hit:SetPoint('CENTER'); Hit:EnableMouse(true)").unwrap();
+    let is_hit = |s: &EmulateSession, x, y| {
+        s.inspect_point(x, y)
+            .iter()
+            .any(|r| r.name.as_deref() == Some("Hit"))
+    };
+    session.snapshot_scene();
+    assert!(is_hit(&session, 1280.0, 720.0));
+    session.set_viewport(800, 600);
+    assert!(!is_hit(&session, 1280.0, 720.0));
+    assert!(is_hit(&session, 400.0, 300.0));
+    session.snapshot_scene();
+    session.eval_addon_lua("Hit:Hide()").unwrap();
+    assert!(!is_hit(&session, 400.0, 300.0));
+}
+
+#[test]
 fn paint_order_markup_and_utf16_slots() {
     let mut e = support::env();
     e.exec(r#"local f=CreateFrame("Frame",nil,UIParent);f:SetSize(160,60);f:SetPoint("TOPLEFT")
