@@ -46,7 +46,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 strip = "symbols"
 codegen-units = 1
