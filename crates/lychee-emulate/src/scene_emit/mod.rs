@@ -124,7 +124,7 @@ pub(crate) fn resolve_layout(s: &mut SimState) {
     }
     pass.cache.reset(s.widgets.slot_capacity());
     let mut any_moved = false;
-    let mut any_pinned_height_changed = false;
+    let mut resized_pinned_texts = Vec::new();
     for &id in ids.iter() {
         let layout = layout::compute_frame_rect_cached(
             &s.widgets,
@@ -136,7 +136,8 @@ pub(crate) fn resolve_layout(s: &mut SimState) {
         let moved = if let Some(f) = s.widgets.get_mut_layout(id) {
             if f.widget_type == WidgetType::FontString
                 && f.has_pinned_horizontal_span()
-                && (f.height <= 0. || f.height_is_text_auto)
+                && !f.has_pinned_vertical_span()
+                && f.explicit_height().is_none()
                 && layout.rect.width > 0.
             {
                 let pinned_w = layout.rect.width / f.effective_scale.max(f32::EPSILON);
@@ -149,7 +150,7 @@ pub(crate) fn resolve_layout(s: &mut SimState) {
                 if (f.height - measured.height).abs() > 0.01 {
                     f.height = measured.height;
                     f.height_is_text_auto = true;
-                    any_pinned_height_changed = true;
+                    resized_pinned_texts.push(id);
                 }
             }
             let prev_rect = f.layout_rect;
@@ -168,9 +169,24 @@ pub(crate) fn resolve_layout(s: &mut SimState) {
         }
         s.widgets.note_layout_size(id);
     }
-    if any_pinned_height_changed {
+    if !resized_pinned_texts.is_empty() {
+        // Pull in transitive anchor dependents of resized pinned FontStrings so siblings
+        // anchored to their bottom/center settle in the same layout pass.
+        for &tid in &resized_pinned_texts {
+            s.widgets.mark_rect_dirty(tid);
+        }
+        let mut settle_ids = Vec::new();
+        s.widgets
+            .collect_dirty_layout_ids(&mut settle_ids, &mut pass.visited);
+        s.widgets.clear_layout_work();
+        settle_ids.extend_from_slice(ids);
+        settle_ids.sort_unstable();
+        settle_ids.dedup();
         pass.cache.reset(s.widgets.slot_capacity());
-        for &id in ids.iter() {
+        for &id in &settle_ids {
+            if !s.widgets.is_ancestor_visible(id) {
+                continue;
+            }
             let layout = layout::compute_frame_rect_cached(
                 &s.widgets,
                 id,
@@ -209,16 +225,27 @@ pub(crate) fn screen_rect(s: &SimState, f: &Frame) -> UiRect {
     layout::apply_scroll_offsets(&s.widgets, f.id, f.layout_rect.unwrap_or_default())
 }
 
-pub(crate) fn clip_rect(s: &SimState, f: &Frame) -> Option<UiRect> {
+/// Stage 3 post-layout clip state for `id`, computed from resolved ancestor
+/// `screen_rect`s and viewport bounds on the same layout revision.
+pub(crate) fn clip_state(s: &SimState, id: u64) -> crate::widget::ClipState {
+    let Some(mut child) = s.widgets.get(id) else {
+        return crate::widget::ClipState::FullyClipped;
+    };
     let mut clip = UiRect::new(0., 0., s.viewport.width, s.viewport.height);
-    let mut child = f;
-    while let Some(parent) = child.parent_id.and_then(|id| s.widgets.get(id)) {
+    while let Some(parent) = child.parent_id.and_then(|pid| s.widgets.get(pid)) {
         if parent.clips_children || parent.scroll_child_id == Some(child.id) {
-            clip = clip.intersect(&screen_rect(s, parent))?;
+            let Some(next) = clip.intersect(&screen_rect(s, parent)) else {
+                return crate::widget::ClipState::FullyClipped;
+            };
+            clip = next;
         }
         child = parent;
     }
-    Some(clip)
+    crate::widget::ClipState::Visible(clip)
+}
+
+pub(crate) fn clip_rect(s: &SimState, f: &Frame) -> Option<UiRect> {
+    clip_state(s, f.id).visible_rect()
 }
 pub(crate) fn scissor(r: UiRect) -> [i32; 4] {
     [

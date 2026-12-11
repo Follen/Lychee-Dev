@@ -88,20 +88,10 @@ impl SimState {
         if !(p.x >= min_x && p.x < max_x && p.y >= min_y && p.y < max_y) {
             return false;
         }
-        let mut ancestor = f.parent_id;
-        while let Some(aid) = ancestor {
-            let Some(af) = self.widgets.get(aid) else {
-                break;
-            };
-            if af.clips_children || af.widget_type == WidgetType::ScrollFrame {
-                let ar = screen_rect(self, af);
-                if !ar.contains(p) {
-                    return false;
-                }
-            }
-            ancestor = af.parent_id;
-        }
-        true
+        let Some(clip) = scene_emit::clip_state(self, id).visible_rect() else {
+            return false;
+        };
+        clip.contains(p)
     }
     pub(crate) fn mouse_foci(&self) -> Vec<u64> {
         let Some(p) = self.pointer.position else {

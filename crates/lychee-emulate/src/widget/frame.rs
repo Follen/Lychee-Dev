@@ -793,6 +793,29 @@ impl Frame {
                 .any(|anchor| anchor.point.pins_right_edge())
     }
 
+    /// Opposing vertical edges override auto-measured text height.
+    pub(crate) fn has_pinned_vertical_span(&self) -> bool {
+        self.anchors
+            .iter()
+            .any(|anchor| anchor.point.pins_top_edge())
+            && self
+                .anchors
+                .iter()
+                .any(|anchor| anchor.point.pins_bottom_edge())
+    }
+
+    /// Explicit authored width (`SetWidth`/`SetSize`/XML), distinct from auto-measured text width.
+    #[inline]
+    pub(crate) fn explicit_width(&self) -> Option<f32> {
+        (!self.width_is_text_auto && self.width > 0.).then_some(self.width)
+    }
+
+    /// Explicit authored height (`SetHeight`/`SetSize`/XML), distinct from auto-measured text height.
+    #[inline]
+    pub(crate) fn explicit_height(&self) -> Option<f32> {
+        (!self.height_is_text_auto && self.height > 0.).then_some(self.height)
+    }
+
     pub(crate) fn text_width_is_constrained(&self) -> bool {
         !self.width_is_text_auto || self.has_pinned_horizontal_span()
     }

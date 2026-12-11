@@ -1005,18 +1005,18 @@ pub(crate) fn measure_font_string(
     f: &mut crate::widget::Frame,
     measurer: &dyn crate::TextMeasurer,
 ) {
-    let wrap = !f.width_is_text_auto && f.width > 0.;
+    let explicit_w = f.explicit_width();
     let measured = font_string_metrics(
         f,
         f.text.as_deref().unwrap_or_default(),
-        wrap.then_some(f.width),
+        explicit_w,
         measurer,
     );
-    if !wrap {
+    if explicit_w.is_none() {
         f.width = measured.width;
         f.width_is_text_auto = true;
     }
-    if f.height <= 0. || f.height_is_text_auto {
+    if f.explicit_height().is_none() {
         f.height = measured.height;
         f.height_is_text_auto = true;
     }

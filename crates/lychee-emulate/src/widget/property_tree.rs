@@ -5,7 +5,26 @@
 //! top-down pass, keeping visibility strictly decoupled from `effective_alpha`
 //! and geometry-dependent clipping strictly in Stage 3 (post-layout).
 
+use crate::UiRect;
 use crate::fx_hash::FxHashMap;
+
+/// Stage 3 post-layout clip state for a widget (explicitly distinguishes an
+/// empty clipped intersection from "unclipped").
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClipState {
+    Visible(UiRect),
+    FullyClipped,
+}
+
+impl ClipState {
+    #[inline]
+    pub fn visible_rect(self) -> Option<UiRect> {
+        match self {
+            Self::Visible(rect) => Some(rect),
+            Self::FullyClipped => None,
+        }
+    }
+}
 
 /// Resolved pre-layout properties for a single widget.
 #[derive(Clone, Copy, Debug, PartialEq)]

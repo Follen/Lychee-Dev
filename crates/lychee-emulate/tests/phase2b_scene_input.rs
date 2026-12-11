@@ -1274,3 +1274,93 @@ fn pinned_fontstring_height_show_effective_alpha_spell_info_and_linear_interval_
     )
     .unwrap();
 }
+
+#[test]
+fn per_axis_fontstring_dependent_settling_and_post_layout_clip_state() {
+    let mut e = support::env();
+    e.resize(UiSize {
+        width: 800.,
+        height: 600.,
+    })
+    .unwrap();
+
+    // 1. Explicit-height + auto-width FontString preserves explicit height and computes auto width.
+    // 2. Sibling anchored to BOTTOMLEFT of a dual-anchored wrapping FontString settles in the same pass.
+    // 3. Non-scroll-child sibling of ScrollFrame (like a scrollbar outside viewport) is NOT clipped by IsMouseOver,
+    //    while a descendant of scroll_child outside ScrollFrame viewport IS clipped.
+    e.exec(
+        r#"
+        local card = CreateFrame("Frame", "Phase2Card", UIParent)
+        card:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 40, -40)
+        card:SetSize(220, 200)
+
+        local eh = card:CreateFontString("Phase2ExplicitH", "OVERLAY")
+        eh:SetFont("Fonts\\FRIZQT__.TTF", 12, "")
+        eh:SetPoint("TOPLEFT", card, "TOPLEFT", 0, 0)
+        eh:SetHeight(32)
+        eh:SetText("ExplicitHeightAutoWidth")
+
+        local body = card:CreateFontString("Phase2WrapBody", "OVERLAY")
+        body:SetFont("Fonts\\FRIZQT__.TTF", 12, "")
+        body:SetWordWrap(true)
+        body:SetPoint("TOPLEFT", card, "TOPLEFT", 10, -40)
+        body:SetPoint("TOPRIGHT", card, "TOPRIGHT", -10, -40)
+        body:SetText("Short")
+
+        local below = CreateFrame("Frame", "Phase2BelowBody", card)
+        below:SetSize(100, 20)
+        below:SetPoint("TOPLEFT", body, "BOTTOMLEFT", 0, -4)
+
+        local sf = CreateFrame("ScrollFrame", "Phase2SF", UIParent)
+        sf:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 300, -40)
+        sf:SetSize(150, 100)
+        local sc = CreateFrame("Frame", "Phase2SC", sf)
+        sc:SetSize(150, 400)
+        sf:SetScrollChild(sc)
+        local clippedItem = CreateFrame("Frame", "Phase2ClippedItem", sc)
+        clippedItem:SetSize(100, 20)
+        clippedItem:SetPoint("TOPLEFT", sc, "TOPLEFT", 10, -250)
+
+        -- Scrollbar is a child of ScrollFrame, NOT its scroll_child, placed outside right edge.
+        local sb = CreateFrame("Frame", "Phase2ScrollBar", sf)
+        sb:SetSize(16, 100)
+        sb:SetPoint("TOPLEFT", sf, "TOPRIGHT", 4, 0)
+        "#,
+    )
+    .unwrap();
+    let _ = e.emit_scene(&mut |_| None);
+    e.exec("PHASE2_BELOW_TOP_SHORT = Phase2BelowBody:GetTop()")
+        .unwrap();
+
+    // Now grow body text to multiple wrapped lines WITHOUT touching Phase2BelowBody directly.
+    e.exec(
+        r#"
+        Phase2WrapBody:SetText("This is a much longer wrapped description that must expand to multiple lines inside the 200px pinned width and push the anchored sibling downward in the same pass.")
+        "#,
+    )
+    .unwrap();
+    let _ = e.emit_scene(&mut |_| None);
+
+    let mut c = MemoryClipboard::default();
+    // Move pointer over scrollbar (x=460, y=80) -> NOT clipped because sb is not scroll_child.
+    send(&mut e, MouseMove { x: 460., y: 80. }, &mut c);
+    e.exec(
+        r#"
+        assert(math.abs(Phase2ExplicitH:GetHeight() - 32) < 0.5, "explicit height preserved")
+        assert(Phase2ExplicitH:GetWidth() > 40, "auto width measured on explicit-height FontString, got " .. tostring(Phase2ExplicitH:GetWidth()))
+        local belowTopLong = Phase2BelowBody:GetTop()
+        assert(belowTopLong < PHASE2_BELOW_TOP_SHORT - 8, "sibling anchored to wrapped FontString must move down in same pass: short=" .. tostring(PHASE2_BELOW_TOP_SHORT) .. " long=" .. tostring(belowTopLong))
+        assert(Phase2ScrollBar:IsMouseOver(), "non-scroll-child sibling of ScrollFrame must not be clipped by ScrollFrame viewport")
+        "#,
+    )
+    .unwrap();
+
+    // Move pointer over clippedItem's off-viewport screen coordinates (x=320, y=300) -> MUST be clipped!
+    send(&mut e, MouseMove { x: 320., y: 300. }, &mut c);
+    e.exec(
+        r#"
+        assert(not Phase2ClippedItem:IsMouseOver(), "scroll_child descendant outside ScrollFrame viewport must be clipped")
+        "#,
+    )
+    .unwrap();
+}

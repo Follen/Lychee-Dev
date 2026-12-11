@@ -86,6 +86,14 @@ impl AnchorPoint {
     pub fn pins_right_edge(&self) -> bool {
         matches!(self, Self::TopRight | Self::Right | Self::BottomRight)
     }
+
+    pub fn pins_top_edge(&self) -> bool {
+        matches!(self, Self::TopLeft | Self::Top | Self::TopRight)
+    }
+
+    pub fn pins_bottom_edge(&self) -> bool {
+        matches!(self, Self::BottomLeft | Self::Bottom | Self::BottomRight)
+    }
 }
 
 /// An anchor defines how a widget is positioned relative to another widget.
