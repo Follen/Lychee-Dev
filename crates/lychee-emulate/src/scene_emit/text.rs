@@ -9,6 +9,11 @@ use crate::{
 };
 
 fn text_run(f: &Frame, rect: UiRect, clip: [i32; 4], before_run: usize) -> TextDrawRun {
+    let is_font_string = f.widget_type == WidgetType::FontString;
+    let constrained = f.text_width_is_constrained() && rect.width > 0.;
+    let max_lines = if is_font_string { f.max_lines } else { 0 };
+    let word_wrap = f.word_wrap && (!is_font_string || (constrained && max_lines != 1));
+    let truncate_ellipsis = is_font_string && constrained && (!f.word_wrap || max_lines > 0);
     TextDrawRun {
         frame_id: f.id,
         rect,
@@ -33,8 +38,9 @@ fn text_run(f: &Frame, rect: UiRect, clip: [i32; 4], before_run: usize) -> TextD
             TextOutline::ThickOutline => FontOutlineMode::ThickOutline,
         },
         monochrome: f.font_monochrome,
-        word_wrap: f.word_wrap
-            && (f.widget_type != WidgetType::FontString || f.text_width_is_constrained()),
+        word_wrap,
+        max_lines,
+        truncate_ellipsis,
         inline_icons: vec![],
     }
 }
@@ -83,6 +89,8 @@ pub(super) fn cooldown_countdown(
     run.justify_h = "CENTER".into();
     run.justify_v = "MIDDLE".into();
     run.word_wrap = false;
+    run.max_lines = 0;
+    run.truncate_ellipsis = false;
     if !run.text.is_empty() {
         list.text_runs.push(run);
     }

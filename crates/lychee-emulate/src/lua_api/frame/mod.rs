@@ -486,7 +486,11 @@ fn rect(state: &mut LuaState) -> LuaResult<u32> {
     native::secret_origin::require_geometry_readable(state, index)?;
     let sim = sim(state)?;
     let viewport = sim.viewport;
-    let r = crate::layout::compute_frame_rect(&sim.widgets, index, viewport.width, viewport.height);
+    let r = crate::layout::apply_scroll_offsets(
+        &sim.widgets,
+        index,
+        crate::layout::compute_frame_rect(&sim.widgets, index, viewport.width, viewport.height),
+    );
     let scale = if matches!(stack_val(state, 2), Val::Bool(true)) {
         1.0
     } else {
@@ -763,6 +767,7 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
         ("anchor", anchor),
         ("parent", parent),
         ("property", properties::property),
+        ("mouseOver", properties::mouse_over),
         ("point", properties::get_point),
         ("visible", properties::visibility),
         ("backdrop", backdrop_method),

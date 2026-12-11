@@ -68,6 +68,8 @@ struct TextStyleKey {
     size_bits: u32,
     wrap_bits: u32,
     word_wrap: bool,
+    max_lines: u32,
+    truncate_ellipsis: bool,
     justify_h: TextJustify,
     spacing_bits: u32,
     outline: u8,
@@ -86,6 +88,8 @@ impl<'a> TextCacheKey<'a> {
                 size_bits: run.size.to_bits(),
                 wrap_bits: run.wrap_width.to_bits(),
                 word_wrap: run.word_wrap,
+                max_lines: run.max_lines,
+                truncate_ellipsis: run.truncate_ellipsis,
                 justify_h: run.justify_h,
                 spacing_bits: run.line_spacing.to_bits(),
                 outline: run.outline as u8,
@@ -384,6 +388,15 @@ impl TextEngine {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             };
             format.SetWordWrapping(wrapping)?;
+            if run.truncate_ellipsis {
+                let sign = self.factory.CreateEllipsisTrimmingSign(&format)?;
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                format.SetTrimming(&trimming, &sign)?;
+            }
             format.SetTextAlignment(match run.justify_h {
                 TextJustify::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 TextJustify::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -412,20 +425,32 @@ impl TextEngine {
             let mut lines = vec![DWRITE_LINE_METRICS::default(); m.lineCount as usize];
             layout.GetLineMetrics(Some(&mut lines), &mut 0)?;
             let mut baseline = lines.first().map_or(0., |line| line.baseline);
+            let mut uniform_step = None;
             if run.line_spacing > 0. && lines.len() > 1 {
                 baseline = lines.iter().map(|l| l.baseline).fold(0., f32::max);
                 let descent = lines
                     .iter()
                     .map(|l| l.height - l.baseline)
                     .fold(0., f32::max);
-                layout.SetLineSpacing(
-                    DWRITE_LINE_SPACING_METHOD_UNIFORM,
-                    baseline + descent + run.line_spacing,
-                    baseline,
-                )?;
+                let step = baseline + descent + run.line_spacing;
+                uniform_step = Some(step);
+                layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, step, baseline)?;
                 layout.GetMetrics(&mut m)?;
                 // FontString spacing separates baselines. The last line has no following gap.
                 m.height -= run.line_spacing;
+            }
+            if run.max_lines > 0 && lines.len() > run.max_lines as usize {
+                let keep = run.max_lines as usize;
+                m.height = if let Some(step) = uniform_step {
+                    (step * keep as f32 - run.line_spacing).max(1.)
+                } else {
+                    lines[..keep]
+                        .iter()
+                        .map(|l| l.height)
+                        .sum::<f32>()
+                        .max(1.)
+                };
+                m.lineCount = run.max_lines;
             }
             let box_height = m.height.max(1.);
             layout.SetMaxHeight(box_height)?;
@@ -469,9 +494,18 @@ impl TextEngine {
             // Overhangs are signed distances from the layout box, including alignment.
             let x = pad + over.left.ceil();
             let y = pad + over.top.max(0.).ceil();
-            let ink_right = run.wrap_width + over.right;
+            let ink_right = if run.truncate_ellipsis {
+                (run.wrap_width + over.right).min(run.wrap_width + 1.)
+            } else {
+                run.wrap_width + over.right
+            };
             let width = (x + ink_right + pad).ceil().max(1.) as u32;
-            let height = (y + m.height + over.bottom.max(0.) + pad).ceil() as u32;
+            let clip_bottom = if run.max_lines > 0 {
+                m.height + 1.
+            } else {
+                m.height + over.bottom.max(0.)
+            };
+            let height = (y + clip_bottom + pad).ceil().max(1.) as u32;
             if width > 16384 || height > 16384 || width as u64 * height as u64 > 32 * 1024 * 1024 {
                 return Err(Error::new(
                     E_INVALIDARG,
@@ -568,11 +602,16 @@ impl TextEngine {
                 D2D1_ANTIALIAS_MODE_ALIASED,
             );
             surface.target.Clear(Some(&D2D1_COLOR_F::default()));
+            let draw_options = if run.truncate_ellipsis || run.max_lines > 0 {
+                D2D1_DRAW_TEXT_OPTIONS_CLIP
+            } else {
+                D2D1_DRAW_TEXT_OPTIONS_NONE
+            };
             surface.target.DrawTextLayout(
                 D2D_POINT_2F { x, y },
                 &layout,
                 &foreground,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                draw_options,
             );
             surface.target.PopAxisAlignedClip();
             surface.target.EndDraw(None, None)?;
@@ -697,6 +736,8 @@ impl DirectWriteTextMeasurer {
             origin: [0.; 2],
             wrap_width: f32::from_bits(key.style.wrap_bits),
             word_wrap: key.style.word_wrap,
+            max_lines: key.style.max_lines,
+            truncate_ellipsis: key.style.truncate_ellipsis,
             justify_h: key.style.justify_h,
             line_spacing: f32::from_bits(key.style.spacing_bits),
             color: [1.; 4],

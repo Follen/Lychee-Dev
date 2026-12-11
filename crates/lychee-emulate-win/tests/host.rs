@@ -28,6 +28,8 @@ fn run(text: &str) -> TextDrawRun {
         origin: [4., 4.],
         wrap_width: 84.,
         word_wrap: true,
+        max_lines: 0,
+        truncate_ellipsis: false,
         justify_h: lychee_emulate::widget::TextJustify::Left,
         line_spacing: 0.,
         color: [1.; 4],
@@ -612,4 +614,44 @@ fn dropping_foreground_job_ends_host_and_detached_host_survives() {
             assert_eq!(code, 0);
         }
     }
+}
+
+#[test]
+fn directwrite_truncates_single_line_with_ellipsis_and_caps_max_lines() {
+    let mut engine = TextEngine::new().unwrap();
+    engine.load_font("ui", &font_bytes()).unwrap();
+
+    let long = "隐藏解锁模式菜单按钮，显示微缩地图按钮";
+    let mut untruncated = run(long);
+    untruncated.wrap_width = 140.;
+    untruncated.word_wrap = false;
+    untruncated.truncate_ellipsis = false;
+    let wide_atlas = engine.rasterize(&untruncated).unwrap();
+
+    let mut truncated = untruncated.clone();
+    truncated.max_lines = 1;
+    truncated.truncate_ellipsis = true;
+    let clipped_atlas = engine.rasterize(&truncated).unwrap();
+
+    assert!(
+        wide_atlas.size[0] > 180,
+        "untruncated string should overflow 140px: {:?}",
+        wide_atlas.size
+    );
+    assert!(
+        clipped_atlas.size[0] <= 146,
+        "ellipsis-trimmed atlas must stay within wrap_width (+pad): {:?}",
+        clipped_atlas.size
+    );
+    assert_eq!(painted_lines(&clipped_atlas).len(), 1);
+
+    let mut multi = run("Line 1\nLine 2\nLine 3\nLine 4");
+    multi.wrap_width = 180.;
+    multi.word_wrap = true;
+    multi.max_lines = 2;
+    multi.truncate_ellipsis = true;
+    let m = engine.measure_text(&multi).unwrap();
+    assert_eq!(m.lines, 2);
+    let capped = engine.rasterize(&multi).unwrap();
+    assert_eq!(painted_lines(&capped).len(), 2);
 }

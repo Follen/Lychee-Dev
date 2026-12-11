@@ -408,12 +408,8 @@ fn hooksecurefunc(state: &mut LuaState) -> LuaResult<u32> {
     if state.gc.tables.is_frozen(table) {
         return Err(runtime_error("attempt to modify a frozen table"));
     }
-    let original = state
-        .gc
-        .tables
-        .get(table)
-        .ok_or_else(|| runtime_error("hook table missing"))?
-        .get(key, &state.gc.string_arena);
+    state.prepare_table_fields(table)?;
+    let original = state.gettable(Val::Table(table), key)?;
     if !matches!(original, Val::Function(_)) {
         return Err(runtime_error("hook target must be a function"));
     }
@@ -430,6 +426,7 @@ fn hooksecurefunc(state: &mut LuaState) -> LuaResult<u32> {
         .get_mut(table)
         .ok_or_else(|| runtime_error("hook table missing"))?
         .raw_set(key, wrapper, &state.gc.string_arena)?;
+    state.gc.barrier_back(table);
     Ok(0)
 }
 
@@ -1069,5 +1066,29 @@ mod tests {
             state.call_stack[state.ci].taint.as_deref(),
             Some("CallerAddon")
         );
+    }
+
+    #[test]
+    fn hooksecurefunc_resolves_metatable_inherited_methods() {
+        let mut lua = Lua::new_with(StdLib::BASE | StdLib::DEBUG).expect("lua init");
+        lua.exec(
+            r#"
+            local proto = {
+                calls = 0,
+                DoWork = function(self, delta)
+                    self.calls = self.calls + delta
+                    return self.calls
+                end,
+            }
+            local obj = setmetatable({ calls = 1 }, { __index = proto })
+            local hooked = 0
+            hooksecurefunc(obj, "DoWork", function(_, delta)
+                hooked = hooked + delta
+            end)
+            assert(obj:DoWork(4) == 5)
+            assert(hooked == 4)
+            "#,
+        )
+        .expect("hooksecurefunc on metatable-inherited method should succeed");
     }
 }

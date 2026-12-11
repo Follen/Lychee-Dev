@@ -163,6 +163,54 @@ impl HitGrid {
             .or(local)
             .map(|i| self.regions[i].frame_id)
     }
+
+    pub(crate) fn pick_all(&self, p: UiPoint, eligible: impl Fn(&HitRegion) -> bool) -> Vec<u64> {
+        let contains = |i: usize| {
+            let r = &self.regions[i];
+            let [l, t, rr, b] = r.scissor_rect;
+            r.rect.contains(p)
+                && p.x >= l as f32
+                && p.y >= t as f32
+                && p.x < rr as f32
+                && p.y < b as f32
+                && eligible(r)
+        };
+        let mut indices = Vec::new();
+        if let Some(cell) = self.cells.get(&Self::cell(p.x, p.y)) {
+            indices.extend(cell.iter().copied().filter(|&i| contains(i)));
+        }
+        indices.extend(self.large.iter().copied().filter(|&i| contains(i)));
+        indices.sort_unstable_by(|a, b| b.cmp(a));
+        indices.dedup();
+        let mut frames = Vec::with_capacity(indices.len());
+        for i in indices {
+            let id = self.regions[i].frame_id;
+            if !frames.contains(&id) {
+                frames.push(id);
+            }
+        }
+        frames
+    }
+
+    pub(crate) fn pick_propagated(
+        &self,
+        p: UiPoint,
+        s: &SimState,
+        eligible: impl Fn(&widget::Frame) -> bool,
+        propagates: impl Fn(&widget::Frame) -> bool,
+    ) -> Vec<u64> {
+        let mut out = Vec::new();
+        for id in self.pick_all(p, |r| s.widgets.get(r.frame_id).is_some_and(&eligible)) {
+            let Some(frame) = s.widgets.get(id) else {
+                continue;
+            };
+            out.push(id);
+            if !propagates(frame) {
+                break;
+            }
+        }
+        out
+    }
 }
 pub(crate) fn focused(s: &SimState) -> Option<u64> {
     s.widgets

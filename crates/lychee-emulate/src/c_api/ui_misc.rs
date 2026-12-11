@@ -190,11 +190,13 @@ c_ns_fns! { system, "C_System";
 }
 
 fn get_frame_stack(state: &mut LuaState) -> LuaResult<u32> {
-    let hovered = sim(state)?.hovered_frame();
+    let ids = sim(state)?.frame_stack();
     let array = create_table(state);
-    if let (Some(id), Val::Table(t)) = (hovered, array) {
-        let frame = frame_ref(state, id)?;
-        table_set_num(state, t, 1., frame);
+    if let Val::Table(t) = array {
+        for (idx, id) in ids.into_iter().enumerate() {
+            let frame = frame_ref(state, id)?;
+            table_set_num(state, t, (idx + 1) as f64, frame);
+        }
     }
     array.into_stack(state)
 }

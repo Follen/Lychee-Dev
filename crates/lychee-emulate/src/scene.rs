@@ -312,6 +312,10 @@ pub struct TextDrawRun {
     #[serde(default = "default_true")]
     pub word_wrap: bool,
     #[serde(default)]
+    pub max_lines: u32,
+    #[serde(default)]
+    pub truncate_ellipsis: bool,
+    #[serde(default)]
     pub inline_icons: Vec<SceneInlineIcon>,
 }
 
@@ -719,7 +723,13 @@ impl FrameScene {
                 {
                     h.update(&f.to_le_bytes());
                 }
-                h.update(&[tr.outline as u8, tr.monochrome as u8, tr.word_wrap as u8]);
+                h.update(&[
+                    tr.outline as u8,
+                    tr.monochrome as u8,
+                    tr.word_wrap as u8,
+                    tr.truncate_ellipsis as u8,
+                ]);
+                h.update(&tr.max_lines.to_le_bytes());
                 h.update(tr.text.as_bytes());
                 h.update(&[0]);
                 for span in &tr.color_spans {
@@ -783,6 +793,8 @@ mod tests {
             justify_h: "LEFT".into(),
             justify_v: "MIDDLE".into(),
             word_wrap: false,
+            max_lines: 0,
+            truncate_ellipsis: false,
             inline_icons: Vec::new(),
         });
 

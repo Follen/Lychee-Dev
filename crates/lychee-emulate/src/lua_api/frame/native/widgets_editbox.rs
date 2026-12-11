@@ -233,8 +233,10 @@ pub(super) fn resize_wrath_history_from_stack(state: &mut LuaState, id: u64) -> 
 
 pub(super) fn clear_history(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
-    if let Some(frame) = borrow_state_mut(state)?.widgets.get_mut_visual(id) {
-        if borrow_state(state)?.profile.source_family == crate::SourceFamily::WrathTitan {
+    let mut sim = borrow_state_mut(state)?;
+    let is_wrath = sim.profile.source_family == crate::SourceFamily::WrathTitan;
+    if let Some(frame) = sim.widgets.get_mut_visual(id) {
+        if is_wrath {
             frame.clear_wrath_history();
         } else {
             frame.editbox_history.clear();

@@ -54,16 +54,52 @@ pub(crate) fn method(state: &mut LuaState) -> LuaResult<u32> {
         let s = sim(state)?;
         let target = s.anim_frame_to_anim.get(&id).and_then(|(g, i)| {
             let group = s.animation_groups.get(g)?;
-            resolve_anim_target_id(
-                &s.widgets,
-                group.owner_frame_id,
-                group.animations.get(*i)?.child_key.as_deref(),
-            )
+            let a = group.animations.get(*i)?;
+            a.target_frame_id.or_else(|| {
+                resolve_anim_target_id(&s.widgets, group.owner_frame_id, a.child_key.as_deref())
+            })
         });
         drop(s);
         return target
             .map(|id| frame::reference(state, id))
             .into_stack(state);
+    }
+    if op == "SetTarget" {
+        let target_id = if matches!(value, Val::Nil) {
+            None
+        } else {
+            Some(frame::id(state, value)?)
+        };
+        let mut s = sim_mut(state)?;
+        if let Some((g, i)) = s.anim_frame_to_anim.get(&id).copied()
+            && let Some(group) = s.animation_groups.get_mut(&g)
+            && let Some(a) = group.animations.get_mut(i)
+        {
+            a.target_frame_id = target_id;
+        }
+        return Ok(0);
+    }
+    if op == "SetTargetKey" || op == "SetChildKey" {
+        let key = Option::<String>::from_stack(state, 3)?;
+        let mut s = sim_mut(state)?;
+        if let Some((g, i)) = s.anim_frame_to_anim.get(&id).copied()
+            && let Some(group) = s.animation_groups.get_mut(&g)
+            && let Some(a) = group.animations.get_mut(i)
+        {
+            a.child_key = key;
+            a.target_frame_id = None;
+        }
+        return Ok(0);
+    }
+    if op == "GetTargetKey" || op == "GetChildKey" {
+        let key = {
+            let s = sim(state)?;
+            s.anim_frame_to_anim
+                .get(&id)
+                .and_then(|(g, i)| s.animation_groups.get(g)?.animations.get(*i))
+                .and_then(|a| a.child_key.clone())
+        };
+        return key.into_stack(state);
     }
     let number = if matches!(
         op.as_str(),
@@ -348,9 +384,9 @@ fn advance_group(state: &mut LuaState, id: u64, dt: f64) -> LuaResult<()> {
             {
                 continue;
             }
-            let Some(id) =
+            let Some(id) = a.target_frame_id.or_else(|| {
                 resolve_anim_target_id(widgets, group.owner_frame_id, a.child_key.as_deref())
-            else {
+            }) else {
                 continue;
             };
             let Some(frame) = widgets.get(id) else {

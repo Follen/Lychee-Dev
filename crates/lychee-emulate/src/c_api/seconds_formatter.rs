@@ -127,8 +127,8 @@ fn format_seconds(s: &mut LuaState, zero: bool) -> LuaResult<u32> {
     };
     let intervals = [1., 60., 3600., 86400.];
     let interval = |n: f64| -> LuaResult<usize> {
-        if (0.0..=3.0).contains(&n) && n.fract() == 0. {
-            Ok(n as usize)
+        if n.is_finite() {
+            Ok((n.floor() as i64).clamp(0, 3) as usize)
         } else {
             Err(runtime_error("invalid interval curve result"))
         }

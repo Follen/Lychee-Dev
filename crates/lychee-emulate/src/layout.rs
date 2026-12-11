@@ -25,6 +25,54 @@ fn scroll_edge_offset(child: &crate::widget::Frame, parent: &crate::widget::Fram
     }
 }
 
+/// Cumulative scroll offset contributed by all ancestor ScrollFrames, in screen pixels.
+fn cumulative_scroll_offset(registry: &WidgetRegistry, id: u64) -> (f32, f32) {
+    let mut x = 0.0;
+    let mut y = 0.0;
+    let mut current_id = id;
+    while let Some(child) = registry.get(current_id) {
+        let Some(parent) = child.parent_id.and_then(|pid| registry.get(pid)) else {
+            break;
+        };
+        let (dx, dy) = scroll_edge_offset(child, parent);
+        x += dx;
+        y += dy;
+        current_id = parent.id;
+    }
+    (x, y)
+}
+
+/// Resolve an anchor's relative frame rect, accounting for scroll offset differences
+/// when a frame outside a ScrollFrame (e.g. a dropdown menu or tooltip) anchors to a scrolled child.
+fn relative_anchor_rect(
+    registry: &WidgetRegistry,
+    frame: &crate::widget::Frame,
+    anchor: &Anchor,
+    parent_rect: LayoutRect,
+    screen_width: f32,
+    screen_height: f32,
+    cache: &mut LayoutCache,
+) -> LayoutRect {
+    match anchor.relative_to_id.map(|id| id as u64) {
+        Some(target_id) if Some(target_id) != frame.parent_id => {
+            let mut rect = compute_frame_rect_cached(
+                registry,
+                target_id,
+                screen_width,
+                screen_height,
+                cache,
+            )
+            .rect;
+            let (tx, ty) = cumulative_scroll_offset(registry, target_id);
+            let (fx, fy) = cumulative_scroll_offset(registry, frame.id);
+            rect.x -= tx - fx;
+            rect.y -= ty - fy;
+            rect
+        }
+        _ => parent_rect,
+    }
+}
+
 /// Translate presentation geometry without changing logical anchors or layout.
 /// Each designated scroll-child edge contributes once, including nested views.
 pub fn apply_scroll_offsets(
@@ -198,12 +246,15 @@ fn resolve_multi_anchor_edges(
     cache: &mut LayoutCache,
 ) -> AnchorEdges {
     let mut target = |anchor: &Anchor| {
-        let relative_rect = match anchor.relative_to_id.map(|id| id as u64) {
-            Some(id) if Some(id) != frame.parent_id => {
-                compute_frame_rect_cached(registry, id, screen_width, screen_height, cache).rect
-            }
-            _ => parent_rect,
-        };
+        let relative_rect = relative_anchor_rect(
+            registry,
+            frame,
+            anchor,
+            parent_rect,
+            screen_width,
+            screen_height,
+            cache,
+        );
         resolve_anchor_target(registry, frame, anchor, relative_rect)
     };
     if let [top_left, bottom_right] = frame.anchors.as_slice()
@@ -453,12 +504,15 @@ fn resolve_single_anchor(
     let width = registry.round_layout_dimension(frame, frame.width) * eff_scale;
     let height = registry.round_layout_dimension(frame, intrinsic_layout_height(frame)) * eff_scale;
 
-    let relative_rect = match anchor.relative_to_id.map(|id| id as u64) {
-        Some(id) if Some(id) != frame.parent_id => {
-            compute_frame_rect_cached(registry, id, screen_width, screen_height, cache).rect
-        }
-        _ => parent_rect,
-    };
+    let relative_rect = relative_anchor_rect(
+        registry,
+        frame,
+        anchor,
+        parent_rect,
+        screen_width,
+        screen_height,
+        cache,
+    );
     let (target_x, target_y) = resolve_anchor_target(registry, frame, anchor, relative_rect);
     let (frame_x, frame_y) =
         frame_position_from_anchor(anchor.point, target_x, target_y, width, height);
@@ -1008,7 +1062,7 @@ pub(crate) fn measure_font_string(
     f: &mut crate::widget::Frame,
     measurer: &dyn crate::TextMeasurer,
 ) {
-    let wrap = f.text_width_is_constrained() && f.width > 0.;
+    let wrap = !f.width_is_text_auto && f.width > 0.;
     let measured = font_string_metrics(
         f,
         f.text.as_deref().unwrap_or_default(),

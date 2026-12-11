@@ -13,7 +13,7 @@ use crate::{
     widget::{Frame, WidgetType},
 };
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]
 enum ColorSelectDragTarget {
@@ -24,13 +24,15 @@ enum ColorSelectDragTarget {
 #[derive(Default)]
 pub(crate) struct PointerState {
     pub(super) hover: Option<u64>,
+    hover_chain: Vec<u64>,
     pub(super) hovered_hyperlink: Option<(u64, String, String)>,
     pub(super) slider: Option<u64>,
     color_select: Option<(u64, ColorSelectDragTarget)>,
     size_origin: Option<(UiPoint, (f32, f32))>,
     position: Option<UiPoint>,
     last_click: Option<(u64, MouseButton, u64, UiPoint)>,
-    pressed: BTreeMap<MouseButton, (u64, UiPoint)>,
+    buttons_down: BTreeSet<MouseButton>,
+    pressed: BTreeMap<MouseButton, (Vec<u64>, UiPoint)>,
     drag: Option<(MouseButton, u64)>,
 }
 
@@ -61,13 +63,75 @@ impl SimState {
         self.pointer.hover
     }
     pub(crate) fn is_hovered(&self, id: u64) -> bool {
-        self.pointer.hover == Some(id)
+        self.pointer.hover == Some(id) || self.pointer.hover_chain.contains(&id)
+    }
+    pub(crate) fn is_mouse_over(&self, id: u64, offsets: (f32, f32, f32, f32)) -> bool {
+        let Some(p) = self.pointer.position else {
+            return false;
+        };
+        if !self.widgets.is_ancestor_visible(id) {
+            return false;
+        }
+        let Some(f) = self.widgets.get(id) else {
+            return false;
+        };
+        let r = screen_rect(self, f);
+        if r.width <= 0. || r.height <= 0. {
+            return false;
+        }
+        let (top, bottom, left, right) = offsets;
+        let k = f.effective_scale;
+        let min_x = r.x + left * k;
+        let max_x = r.x + r.width + right * k;
+        let min_y = r.y - top * k;
+        let max_y = r.y + r.height - bottom * k;
+        if !(p.x >= min_x && p.x < max_x && p.y >= min_y && p.y < max_y) {
+            return false;
+        }
+        let mut ancestor = f.parent_id;
+        while let Some(aid) = ancestor {
+            let Some(af) = self.widgets.get(aid) else {
+                break;
+            };
+            if af.clips_children || af.widget_type == WidgetType::ScrollFrame {
+                let ar = screen_rect(self, af);
+                if !ar.contains(p) {
+                    return false;
+                }
+            }
+            ancestor = af.parent_id;
+        }
+        true
+    }
+    pub(crate) fn mouse_foci(&self) -> Vec<u64> {
+        let Some(p) = self.pointer.position else {
+            return Vec::new();
+        };
+        let grid = self.hit_grid();
+        grid.pick_propagated(
+            p,
+            self,
+            |f| f.mouse_enabled || f.mouse_motion_enabled,
+            |f| f.propagate_mouse_motion || f.propagate_mouse_clicks,
+        )
+    }
+    pub(crate) fn frame_stack(&self) -> Vec<u64> {
+        let Some(p) = self.pointer.position else {
+            return Vec::new();
+        };
+        self.hit_grid().pick_all(p, |_| true)
     }
     pub(crate) fn is_pressed(&self, id: u64) -> bool {
         self.pointer
             .pressed
             .values()
-            .any(|&(pressed, _)| pressed == id)
+            .any(|(pressed, _)| pressed.contains(&id))
+    }
+    pub(crate) fn is_mouse_button_down(&self, button: Option<MouseButton>) -> bool {
+        match button {
+            Some(button) => self.pointer.buttons_down.contains(&button),
+            None => !self.pointer.buttons_down.is_empty(),
+        }
     }
 }
 
@@ -145,15 +209,48 @@ fn move_frame(state: &mut LuaState, from: UiPoint, to: UiPoint) -> LuaResult<()>
         return Ok(());
     }
     let mut s = sim_mut(state)?;
-    if let Some(f) = s.widgets.get_mut_for_anchor_edit(id)
+    let (clamped, before) = match s.widgets.get(id) {
+        Some(f) if f.is_moving => (
+            f.effective_screen_clamp(s.widgets.retail_clamp),
+            screen_rect(&s, f),
+        ),
+        _ => return Ok(()),
+    };
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let k = if let Some(f) = s.widgets.get_mut_for_anchor_edit(id)
         && f.is_moving
     {
         let k = f.effective_scale.max(f32::EPSILON);
         for a in &mut f.anchors {
-            a.x_offset += (to.x - from.x) / k;
-            a.y_offset -= (to.y - from.y) / k;
+            a.x_offset += dx / k;
+            a.y_offset -= dy / k;
         }
         s.widgets.mark_anchor_rect_dirty(id);
+        k
+    } else {
+        return Ok(());
+    };
+    if clamped {
+        scene_emit::resolve_layout(&mut s);
+        let after = s
+            .widgets
+            .get(id)
+            .map(|f| screen_rect(&s, f))
+            .unwrap_or(before);
+        let actual_dx = after.x - before.x;
+        let actual_dy = after.y - before.y;
+        let excess_x = dx - actual_dx;
+        let excess_y = dy - actual_dy;
+        if (excess_x.abs() > 0.01 || excess_y.abs() > 0.01)
+            && let Some(f) = s.widgets.get_mut_for_anchor_edit(id)
+        {
+            for a in &mut f.anchors {
+                a.x_offset -= excess_x / k;
+                a.y_offset += excess_y / k;
+            }
+            s.widgets.mark_anchor_rect_dirty(id);
+        }
     }
     Ok(())
 }
@@ -336,21 +433,33 @@ fn wheel(
 }
 
 fn refresh_hover(state: &mut LuaState, grid: &HitGrid, p: UiPoint) -> LuaResult<Option<u64>> {
-    let target = hit(&*sim(state)?, grid, p, |f| f.mouse_motion_enabled);
-    let old = {
+    let new_chain = grid.pick_propagated(
+        p,
+        &*sim(state)?,
+        |f| f.mouse_motion_enabled,
+        |f| f.propagate_mouse_motion,
+    );
+    let target = new_chain.first().copied();
+    let old_chain = {
         let mut s = sim_mut(state)?;
-        let old = std::mem::replace(&mut s.pointer.hover, target);
-        if old != target {
+        let changed = s.pointer.hover_chain != new_chain;
+        let old = std::mem::replace(&mut s.pointer.hover_chain, new_chain.clone());
+        s.pointer.hover = target;
+        if changed {
             s.bump_visual_epoch();
         }
         old
     };
-    if old != target {
-        if let Some(id) = old {
-            frame::fire(state, id, "OnLeave", &[Val::Bool(true)])?;
+    if old_chain != new_chain {
+        for &id in &old_chain {
+            if !new_chain.contains(&id) {
+                frame::fire(state, id, "OnLeave", &[Val::Bool(true)])?;
+            }
         }
-        if let Some(id) = target {
-            frame::fire(state, id, "OnEnter", &[Val::Bool(true)])?;
+        for &id in &new_chain {
+            if !old_chain.contains(&id) {
+                frame::fire(state, id, "OnEnter", &[Val::Bool(true)])?;
+            }
         }
     }
     Ok(target)
@@ -380,6 +489,23 @@ fn click(state: &mut LuaState, id: u64, button: MouseButton, down: bool) -> LuaR
     Ok(())
 }
 
+fn raise_toplevel_ancestor(s: &mut SimState, id: u64) {
+    let top = std::iter::successors(s.widgets.get(id), |f| {
+        f.parent_id.and_then(|pid| s.widgets.get(pid))
+    })
+    .take_while(|f| !matches!(f.name.as_deref(), Some("UIParent" | "WorldFrame")))
+    .find(|f| f.toplevel && f.visible)
+    .map(|f| f.id);
+    if let Some(top_id) = top {
+        s.top_level_visibility(top_id, true);
+    }
+}
+
+fn is_descendant_of(s: &SimState, id: u64, ancestor: u64) -> bool {
+    std::iter::successors(Some(id), |&cur| s.widgets.get(cur)?.parent_id)
+        .any(|cur| cur == ancestor)
+}
+
 fn button_edge(
     state: &mut LuaState,
     grid: &HitGrid,
@@ -387,38 +513,73 @@ fn button_edge(
     button: MouseButton,
     down: bool,
 ) -> LuaResult<bool> {
-    let target = hit(&*sim(state)?, grid, p, |f| {
-        f.mouse_enabled
-            && !f
-                .pass_through_buttons
-                .iter()
-                .any(|b| b.eq_ignore_ascii_case(button.wow_name()))
-    });
+    let targets = grid.pick_propagated(
+        p,
+        &*sim(state)?,
+        |f| {
+            f.mouse_enabled
+                && !f
+                    .pass_through_buttons
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(button.wow_name()))
+        },
+        |f| f.propagate_mouse_clicks,
+    );
     let released_capture = sim(state)?.pointer.pressed.contains_key(&button);
     let value = create_string(state, button.wow_name());
     if down {
-        if let Some(id) = target {
+        sim_mut(state)?.pointer.buttons_down.insert(button);
+        frame::event(state, "GLOBAL_MOUSE_DOWN", &[value])?;
+        if button == MouseButton::Left {
+            let blur = {
+                let s = sim(state)?;
+                super::focused(&s).filter(|&fid| {
+                    !targets
+                        .iter()
+                        .any(|&tid| tid == fid || is_descendant_of(&s, tid, fid))
+                })
+            };
+            if let Some(focused_id) = blur {
+                super::set_focus(state, focused_id, false)?;
+            }
+        }
+        if !targets.is_empty() {
             {
                 let mut s = sim_mut(state)?;
-                s.pointer.pressed.insert(button, (id, p));
+                if let Some(&top_target) = targets.first() {
+                    raise_toplevel_ancestor(&mut s, top_target);
+                }
+                s.pointer.pressed.insert(button, (targets.clone(), p));
                 s.bump_visual_epoch();
             }
-            let kind = sim(state)?.widgets.get(id).unwrap().widget_type;
-            if button == MouseButton::Left {
-                match kind {
-                    WidgetType::EditBox => place_caret(state, id, p)?,
-                    WidgetType::Slider => {
-                        sim_mut(state)?.pointer.slider = Some(id);
-                        slide(state, id, p)?;
+            for &id in &targets {
+                let kind = {
+                    let s = sim(state)?;
+                    if !s.widgets.is_ancestor_visible(id) {
+                        continue;
                     }
-                    WidgetType::ColorSelect => begin_color_select(state, id, p)?,
-                    _ => {}
+                    let Some(f) = s.widgets.get(id) else {
+                        continue;
+                    };
+                    f.widget_type
+                };
+                if button == MouseButton::Left {
+                    match kind {
+                        WidgetType::EditBox => place_caret(state, id, p)?,
+                        WidgetType::Slider => {
+                            sim_mut(state)?.pointer.slider = Some(id);
+                            slide(state, id, p)?;
+                        }
+                        WidgetType::ColorSelect => begin_color_select(state, id, p)?,
+                        _ => {}
+                    }
                 }
+                frame::fire(state, id, "OnMouseDown", &[value])?;
+                click(state, id, button, true)?;
             }
-            frame::fire(state, id, "OnMouseDown", &[value])?;
-            click(state, id, button, true)?;
         }
     } else {
+        sim_mut(state)?.pointer.buttons_down.remove(&button);
         if button == MouseButton::Left {
             let mut s = sim_mut(state)?;
             s.pointer.slider = None;
@@ -437,44 +598,49 @@ fn button_edge(
             sim_mut(state)?.pointer.drag = None;
             // A sizing grip may stop its owner in either script. Deliver the release first.
             if sim(state)?.active_size_frame.is_some()
-                && let Some((grip, _)) = pressed.take()
+                && let Some((grips, _)) = pressed.take()
             {
-                frame::fire(state, grip, "OnMouseUp", &[value])?;
+                for grip in grips {
+                    frame::fire(state, grip, "OnMouseUp", &[value])?;
+                }
             }
             stop_drag(state, id, value)?;
         }
-        if let Some((id, down_pos)) = pressed {
-            frame::fire(state, id, "OnMouseUp", &[value])?;
-            if Some(id) == target && drag.is_none() {
-                let link = crate::scene_emit::clicked_link(&*sim(state)?, id, down_pos, p);
-                if let Some((target, label)) = link {
-                    let target = create_string(state, &target);
-                    let label = create_string(state, &label);
-                    frame::fire(state, id, "OnHyperlinkClick", &[target, label, value])?;
-                }
-                click(state, id, button, false)?;
-                let mut s = sim_mut(state)?;
-                if s.widgets.get(id).is_some_and(|f| {
-                    enabled(f)
-                        && matches!(f.widget_type, WidgetType::Button | WidgetType::CheckButton)
-                }) {
-                    let now = s.clock.now_us;
-                    let double = s.pointer.last_click.is_some_and(|(prev, b, t, last)| {
-                        prev == id
-                            && b == button
-                            && now.saturating_sub(t) <= 500_000
-                            && (last.x - p.x).hypot(last.y - p.y) <= 4.
-                    });
-                    s.pointer.last_click = (!double).then_some((id, button, now, p));
-                    drop(s);
-                    if double {
-                        frame::fire(state, id, "OnDoubleClick", &[value])?;
+        if let Some((pressed_ids, down_pos)) = pressed {
+            for id in pressed_ids {
+                frame::fire(state, id, "OnMouseUp", &[value])?;
+                if targets.contains(&id) && drag.is_none() {
+                    let link = crate::scene_emit::clicked_link(&*sim(state)?, id, down_pos, p);
+                    if let Some((target, label)) = link {
+                        let target = create_string(state, &target);
+                        let label = create_string(state, &label);
+                        frame::fire(state, id, "OnHyperlinkClick", &[target, label, value])?;
+                    }
+                    click(state, id, button, false)?;
+                    let mut s = sim_mut(state)?;
+                    if s.widgets.get(id).is_some_and(|f| {
+                        enabled(f)
+                            && matches!(f.widget_type, WidgetType::Button | WidgetType::CheckButton)
+                    }) {
+                        let now = s.clock.now_us;
+                        let double = s.pointer.last_click.is_some_and(|(prev, b, t, last)| {
+                            prev == id
+                                && b == button
+                                && now.saturating_sub(t) <= 500_000
+                                && (last.x - p.x).hypot(last.y - p.y) <= 4.
+                        });
+                        s.pointer.last_click = (!double).then_some((id, button, now, p));
+                        drop(s);
+                        if double {
+                            frame::fire(state, id, "OnDoubleClick", &[value])?;
+                        }
                     }
                 }
             }
         }
+        frame::event(state, "GLOBAL_MOUSE_UP", &[value])?;
     }
-    Ok(target.is_some() || !down && released_capture)
+    Ok(!targets.is_empty() || !down && released_capture)
 }
 
 fn stop_drag(state: &mut LuaState, id: u64, button: Val) -> LuaResult<()> {
@@ -523,7 +689,7 @@ pub(super) fn dispatch(state: &mut LuaState, event: &HostInputEvent) -> LuaResul
             if let Some(link) = old.hovered_hyperlink {
                 fire_link(state, "OnHyperlinkLeave", &link)?;
             }
-            if let Some(id) = old.hover {
+            for id in old.hover_chain {
                 frame::fire(state, id, "OnLeave", &[Val::Bool(true)])?;
             }
             if let Some((b, id)) = old.drag {
@@ -553,14 +719,17 @@ pub(super) fn dispatch(state: &mut LuaState, event: &HostInputEvent) -> LuaResul
             refresh_link(state, hover, p)?;
             let drag = {
                 let s = sim(state)?;
-                s.pointer.pressed.iter().find_map(|(button, (id, start))| {
-                    let f = s.widgets.get(*id)?;
-                    (s.pointer.drag.is_none()
-                        && (p.x - start.x).hypot(p.y - start.y) >= 4.
-                        && f.registered_drag_buttons
+                s.pointer.pressed.iter().find_map(|(button, (ids, start))| {
+                    if s.pointer.drag.is_some() || (p.x - start.x).hypot(p.y - start.y) < 4. {
+                        return None;
+                    }
+                    ids.iter().copied().find_map(|id| {
+                        let f = s.widgets.get(id)?;
+                        f.registered_drag_buttons
                             .iter()
-                            .any(|k| k.eq_ignore_ascii_case(button.wow_name())))
-                    .then_some((*button, *id))
+                            .any(|k| k.eq_ignore_ascii_case(button.wow_name()))
+                            .then_some((*button, id))
+                    })
                 })
             };
             if let Some((button, id)) = drag {

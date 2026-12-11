@@ -76,12 +76,21 @@ fn refresh_frame_roleset_filter(sim: &mut SimState, id: u64) {
     if frame.roleset_filtered == filtered {
         return;
     }
+    let parent_eff_alpha = frame
+        .parent_id
+        .and_then(|pid| sim.widgets.get(pid))
+        .map_or(1.0, |p| p.effective_alpha);
+    let mut visibility_changed = false;
     if let Some(frame) = sim.widgets.get_mut(id) {
         frame.roleset_filtered = filtered;
         let visible = frame.is_displayed();
         if visible != previous {
+            visibility_changed = true;
             sim.top_level_visibility(id, visible);
         }
+    }
+    if visibility_changed {
+        sim.widgets.propagate_effective_alpha(id, parent_eff_alpha);
     }
     sim.widgets.mark_visual_dirty(id);
 }

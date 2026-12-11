@@ -322,12 +322,37 @@ impl WidgetRegistry {
     /// Record a scroll offset change: invalidates `HitGrid` and visual output
     /// without re-running layout on the entire scrolled subtree.
     pub fn mark_scroll_dirty(&mut self, id: u64) {
-        if self.widgets.contains_key(&id) {
+        if let Some(scroll_child) = self.widgets.get(&id).map(|f| f.scroll_child_id) {
             self.hit_grid_dirty_ids.insert(id);
             if self.is_ancestor_visible(id) {
                 self.hit_epoch = self.hit_epoch.wrapping_add(1);
             }
             self.record_visual_dirty(id);
+            if let Some(child_root) = scroll_child {
+                let mut subtree = HashSet::new();
+                let mut stack = vec![child_root];
+                while let Some(cur) = stack.pop() {
+                    if !subtree.insert(cur) {
+                        continue;
+                    }
+                    if let Some(f) = self.widgets.get(&cur) {
+                        stack.extend(f.children.iter().copied());
+                    }
+                }
+                let mut external = Vec::new();
+                for &node in &subtree {
+                    if let Some(deps) = self.anchor_dependents.get(&node) {
+                        for &dep in deps {
+                            if !subtree.contains(&dep) {
+                                external.push(dep);
+                            }
+                        }
+                    }
+                }
+                for dep in external {
+                    self.mark_rect_dirty(dep);
+                }
+            }
         }
     }
 
@@ -797,11 +822,11 @@ impl WidgetRegistry {
     ///
     /// Prefer `SimState::set_frame_visible` which also updates the OnUpdate cache.
     pub fn set_visible(&mut self, id: u64, visible: bool) {
-        let parent_visible = self
-            .widgets
-            .get(&id)
-            .and_then(|f| f.parent_id)
-            .is_none_or(|pid| self.is_ancestor_visible(pid));
+        let parent_id = self.widgets.get(&id).and_then(|f| f.parent_id);
+        let parent_visible = parent_id.is_none_or(|pid| self.is_ancestor_visible(pid));
+        let parent_eff_alpha = parent_id
+            .and_then(|pid| self.widgets.get(&pid))
+            .map_or(1.0, |p| p.effective_alpha);
         if let Some(f) = self.widgets.get_mut(&id)
             && f.visible != visible
         {
@@ -816,6 +841,7 @@ impl WidgetRegistry {
             }
             self.render_dirty_ids.borrow_mut().insert(id);
             self.record_dirty_source(id);
+            self.propagate_effective_alpha(id, parent_eff_alpha);
         }
     }
 

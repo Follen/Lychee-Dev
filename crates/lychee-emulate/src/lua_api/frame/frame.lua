@@ -28,7 +28,7 @@ for _,name in ipairs({"Width","Height","Alpha","Scale","IgnoreParentScale","Igno
 for _,name in ipairs({"Name","ObjectType","EffectiveScale","EffectiveAlpha","NumPoints"}) do property(Region,name,name,nil,false) end
 function Region:GetSize() return self:GetWidth(),self:GetHeight() end
 function Region:SetSize(w,h) self:SetWidth(w);self:SetHeight(h) end
-function Region:IsMouseOver() return host.property(self,"MouseOver") end
+function Region:IsMouseOver(t,b,l,r) return host.mouseOver(self,t,b,l,r) end
 function Region:IsMouseMotionFocus() return host.property(self,"MouseOver") end
 if host.hasForbiddenAspects then
     Region.AddSecretAspect = host.addSecretAspect
@@ -61,7 +61,7 @@ function Region:IsShown() local shown=host.visible(self);return shown end
 function Region:IsVisible() local _,visible=host.visible(self);return visible end
 function Region:Show() host.visible(self,true) end
 function Region:Hide() host.visible(self,false) end
-function Region:SetShown(show) if show==nil then show=false end;host.visible(self,show) end
+function Region:SetShown(show) host.visible(self,show,true) end
 
 -- Key by native identity so a shallow copy of a frame sees its original scripts.
 local data={}
@@ -111,7 +111,7 @@ function Region:SetScript(name,fn)
     bind(self,name,fn,d.hooks[name])
     d.scripts[name]=fn
     if name=="OnAttributeChanged" then
-        d.protectedAttributeOwner = isSecure() and host.property(self,"Protected") and self or nil
+        d.protectedAttributeOwner = isSecure() and self or nil
     end
 end
 function Region:GetScript(name)
@@ -375,7 +375,7 @@ local function anim_methods(tbl,names)
     for name in names:gmatch("%S+") do tbl[name]=function(self,...) return host.animation(self,name,...) end end
 end
 anim_methods(group,"SetLooping GetLooping SetToFinalAlpha GetToFinalAlpha Play Stop Pause Finish IsPlaying IsPaused IsDone GetDuration GetProgress GetElapsed GetAnimations SetSpeedMultiplier GetSpeedMultiplier")
-anim_methods(anim,"SetDuration GetDuration SetStartDelay GetStartDelay SetEndDelay GetEndDelay SetFromAlpha GetFromAlpha SetToAlpha GetToAlpha SetFromPercent GetFromPercent SetToPercent GetToPercent SetOrder GetOrder GetElapsed GetProgress GetTarget GetParent GetRegionParent SetSmoothing GetSmoothing")
+anim_methods(anim,"SetDuration GetDuration SetStartDelay GetStartDelay SetEndDelay GetEndDelay SetFromAlpha GetFromAlpha SetToAlpha GetToAlpha SetFromPercent GetFromPercent SetToPercent GetToPercent SetOrder GetOrder GetElapsed GetProgress SetTarget GetTarget SetTargetKey GetTargetKey SetChildKey GetChildKey GetParent GetRegionParent SetSmoothing GetSmoothing")
 function group:Restart() self:Stop(); self:Play() end
 types.AnimationGroup=group
 for name in ("Animation Alpha Translation Scale Rotation LineTranslation LineScale Path FlipBook VertexColor TextureCoordTranslation RadialProgress"):gmatch("%S+") do types[name]=anim end

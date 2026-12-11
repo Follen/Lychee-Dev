@@ -168,5 +168,63 @@ pub(super) fn install_modifier_keys(lua: &mut Lua) -> LuaResult<()> {
         }
         let down = sim(s)?.gameplay.keyboard.pressed.contains(&key);
         down.into_stack(s)
+    })?;
+    lua.register_function("IsMouseButtonDown", |s| {
+        let arg = stack_val(s, 1);
+        let button = match arg {
+            Val::Nil => None,
+            Val::Num(n) => match n as i64 {
+                1 => Some(crate::MouseButton::Left),
+                2 => Some(crate::MouseButton::Right),
+                3 => Some(crate::MouseButton::Middle),
+                4 => Some(crate::MouseButton::Button4),
+                5 => Some(crate::MouseButton::Button5),
+                _ => return false.into_stack(s),
+            },
+            Val::Str(_) => {
+                let name = String::from_stack(s, 1)?;
+                if name.eq_ignore_ascii_case("LeftButton") || name == "1" {
+                    Some(crate::MouseButton::Left)
+                } else if name.eq_ignore_ascii_case("RightButton") || name == "2" {
+                    Some(crate::MouseButton::Right)
+                } else if name.eq_ignore_ascii_case("MiddleButton") || name == "3" {
+                    Some(crate::MouseButton::Middle)
+                } else if name.eq_ignore_ascii_case("Button4") || name == "4" {
+                    Some(crate::MouseButton::Button4)
+                } else if name.eq_ignore_ascii_case("Button5") || name == "5" {
+                    Some(crate::MouseButton::Button5)
+                } else {
+                    return false.into_stack(s);
+                }
+            }
+            _ => return false.into_stack(s),
+        };
+        let down = sim(s)?.is_mouse_button_down(button);
+        down.into_stack(s)
+    })?;
+    lua.register_function("GetMouseFoci", |s| {
+        let ids = sim(s)?.mouse_foci();
+        let array = create_table(s);
+        if let Val::Table(t) = array {
+            for (idx, id) in ids.into_iter().enumerate() {
+                let frame = crate::lua_api::frame::reference(s, id);
+                table_set_num(s, t, (idx + 1) as f64, frame);
+            }
+        }
+        array.into_stack(s)
+    })?;
+    lua.register_function("GetMouseFocus", |s| {
+        let top = sim(s)?.mouse_foci().into_iter().next();
+        match top {
+            Some(id) => crate::lua_api::frame::reference(s, id).into_stack(s),
+            None => Val::Nil.into_stack(s),
+        }
+    })?;
+    lua.register_function("GetCurrentKeyBoardFocus", |s| {
+        let focused = crate::input_dispatch::focused(&*sim(s)?);
+        match focused {
+            Some(id) => crate::lua_api::frame::reference(s, id).into_stack(s),
+            None => Val::Nil.into_stack(s),
+        }
     })
 }

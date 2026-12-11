@@ -62,13 +62,17 @@ fn get_cvar_info(state: &mut LuaState) -> LuaResult<u32> {
     let provider = &*s.data_provider;
     let flags = match provider.cvar_meta(&name) {
         crate::DataLookup::Found { value, .. } => value.flags,
-        _ if s.cvars.is_registered(&name) => crate::cvars::RETAIL_UI_DEFAULTS
-            .iter()
-            .find(|(key, _, _)| {
-                s.profile.source_family == crate::SourceFamily::Mainline
-                    && key.eq_ignore_ascii_case(&name)
-            })
-            .map_or(0, |entry| entry.2),
+        _ if s.cvars.is_registered(&name)
+            || s.cvars.default_value(provider, &name).is_some() =>
+        {
+            crate::cvars::RETAIL_UI_DEFAULTS
+                .iter()
+                .find(|(key, _, _)| {
+                    s.profile.source_family == crate::SourceFamily::Mainline
+                        && key.eq_ignore_ascii_case(&name)
+                })
+                .map_or(0, |entry| entry.2)
+        }
         _ => return Ok(0),
     };
     let value = s.cvars.get(&s.world, provider, &name);

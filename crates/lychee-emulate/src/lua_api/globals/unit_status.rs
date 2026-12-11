@@ -426,5 +426,15 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
             s.push(Val::Num(n));
         }
         Ok(5)
+    })?;
+    lua.register_function("NotifyInspect", |_| Ok(0))?;
+    lua.register_function("ClearInspectPlayer", |_| Ok(0))?;
+    lua.register_function("CanInspect", |s| false.into_stack(s))?;
+    lua.register_function("GetFramerate", |s| 60.0_f64.into_stack(s))?;
+    lua.register_function("GetNetStats", |s| {
+        for n in [0.0_f64, 0.0, 15.0, 18.0] {
+            s.push(Val::Num(n));
+        }
+        Ok(4)
     })
 }

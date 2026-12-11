@@ -124,6 +124,7 @@ pub(crate) fn resolve_layout(s: &mut SimState) {
     }
     pass.cache.reset(s.widgets.slot_capacity());
     let mut any_moved = false;
+    let mut any_pinned_height_changed = false;
     for &id in ids.iter() {
         let layout = layout::compute_frame_rect_cached(
             &s.widgets,
@@ -133,6 +134,24 @@ pub(crate) fn resolve_layout(s: &mut SimState) {
             &mut pass.cache,
         );
         let moved = if let Some(f) = s.widgets.get_mut_layout(id) {
+            if f.widget_type == WidgetType::FontString
+                && f.has_pinned_horizontal_span()
+                && (f.height <= 0. || f.height_is_text_auto)
+                && layout.rect.width > 0.
+            {
+                let pinned_w = layout.rect.width / f.effective_scale.max(f32::EPSILON);
+                let measured = layout::font_string_metrics(
+                    f,
+                    f.text.as_deref().unwrap_or_default(),
+                    Some(pinned_w),
+                    s.text_measurer.as_ref(),
+                );
+                if (f.height - measured.height).abs() > 0.01 {
+                    f.height = measured.height;
+                    f.height_is_text_auto = true;
+                    any_pinned_height_changed = true;
+                }
+            }
             let prev_rect = f.layout_rect;
             let prev_valid = f.rect_valid;
             f.layout_rect = Some(layout.rect);
@@ -148,6 +167,34 @@ pub(crate) fn resolve_layout(s: &mut SimState) {
             }
         }
         s.widgets.note_layout_size(id);
+    }
+    if any_pinned_height_changed {
+        pass.cache.reset(s.widgets.slot_capacity());
+        for &id in ids.iter() {
+            let layout = layout::compute_frame_rect_cached(
+                &s.widgets,
+                id,
+                s.viewport.width,
+                s.viewport.height,
+                &mut pass.cache,
+            );
+            let moved = if let Some(f) = s.widgets.get_mut_layout(id) {
+                let prev_rect = f.layout_rect;
+                let prev_valid = f.rect_valid;
+                f.layout_rect = Some(layout.rect);
+                f.rect_valid = layout.rect_valid;
+                prev_rect != Some(layout.rect) || prev_valid != layout.rect_valid
+            } else {
+                false
+            };
+            if moved {
+                any_moved = true;
+                if !full_redraw {
+                    s.widgets.mark_visual_dirty(id);
+                }
+            }
+            s.widgets.note_layout_size(id);
+        }
     }
     *s.widgets.layout_pass.get_mut() = pass;
     if any_moved {

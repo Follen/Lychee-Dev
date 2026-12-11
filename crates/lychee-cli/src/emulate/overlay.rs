@@ -40,6 +40,8 @@ fn label(text: String, size: f32, width: f32) -> TextDrawRun {
         origin: [0.; 2],
         wrap_width: width.max(1.),
         word_wrap: false,
+        max_lines: 0,
+        truncate_ellipsis: false,
         justify_h: TextJustify::Left,
         line_spacing: 1.,
         color_spans: Vec::new(),

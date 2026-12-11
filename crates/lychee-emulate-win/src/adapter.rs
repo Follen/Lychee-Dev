@@ -94,6 +94,8 @@ pub fn to_render_scene(src: &lychee_emulate::FrameScene) -> win_scene::FrameScen
                 origin: [t.rect.x.round(), t.rect.y.round()],
                 wrap_width: t.rect.width.max(1.),
                 word_wrap: t.word_wrap,
+                max_lines: t.max_lines,
+                truncate_ellipsis: t.truncate_ellipsis,
                 justify_h: lychee_emulate::widget::TextJustify::from_wow_str(&t.justify_h),
                 line_spacing: t.line_spacing,
                 color: t.color,
@@ -171,6 +173,8 @@ pub fn append_editbox_caret_and_selection(
         origin: [ov.rect.x, ov.rect.y],
         wrap_width: ov.rect.width.max(1.),
         word_wrap: false,
+        max_lines: 0,
+        truncate_ellipsis: false,
         justify_h: lychee_emulate::widget::TextJustify::Left,
         line_spacing: 0.,
         color: ov.color,
@@ -489,6 +493,8 @@ mod tests {
                 justify_h: "CENTER".into(),
                 justify_v: "MIDDLE".into(),
                 word_wrap: false,
+                max_lines: 0,
+                truncate_ellipsis: false,
                 inline_icons: vec![],
             });
             let mut scene = to_render_scene(&src);
@@ -542,6 +548,8 @@ mod tests {
             justify_h: "LEFT".into(),
             justify_v: "TOP".into(),
             word_wrap: false,
+            max_lines: 0,
+            truncate_ellipsis: false,
             inline_icons: vec![SceneInlineIcon {
                 uv_rect: [0., 0., 1., 1.],
                 utf16_index: 2,

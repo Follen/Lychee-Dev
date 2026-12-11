@@ -3,7 +3,8 @@ use crate::c_api::source_family;
 pub(crate) mod action_bar;
 mod action_bar_pages;
 use crate::DataLookup;
-use crate::bridge::{FromStack, IntoStack};
+use crate::bridge::{FromStack, IntoStack, stack_val};
+use crate::lua_api::methods::{create_string, table_set, val_to_string};
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
@@ -61,6 +62,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "GetSpellLevelLearned" => get_spell_level_learned,
         "GetSpellTexture" => get_spell_texture,
         "GetSpellName" => get_spell_name,
+        "GetSpellInfo" => get_spell_info,
         "DoesSpellExist" => sim_get!(|h, id: u32| {
             matches!(h.data_provider.spell_name(id), DataLookup::Found { .. })
         }),
@@ -150,6 +152,47 @@ fn get_spell_name(state: &mut LuaState) -> LuaResult<u32> {
     };
     drop(s);
     v.into_stack(state)
+}
+
+fn get_spell_info(state: &mut LuaState) -> LuaResult<u32> {
+    let raw = stack_val(state, 1);
+    let spell_id = match raw {
+        Val::Num(n) if n.is_finite() && n > 0.0 => Some(n as u32),
+        Val::Str(_) => val_to_string(state, raw)
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .filter(|&id| id > 0),
+        _ => None,
+    };
+    let Some(id) = spell_id else {
+        return Ok(0);
+    };
+    let s = sim(state)?;
+    let data = &*s.data_provider;
+    let name = match data.spell_name(id) {
+        DataLookup::Found { value, .. } => Some(value.to_string()),
+        _ => None,
+    };
+    let icon = match data.spell_icon(id) {
+        DataLookup::Found { value, .. } => Some(value),
+        _ => None,
+    };
+    drop(s);
+    if name.is_none() && icon.is_none() {
+        return Ok(0);
+    }
+    let name = name.unwrap_or_else(|| format!("Spell {id}"));
+    let icon_id = icon.unwrap_or(136243);
+    let info = lua_obj!(state, {
+        "iconID" => icon_id,
+        "originalIconID" => icon_id,
+        "castTime" => 0,
+        "minRange" => 0,
+        "maxRange" => 0,
+        "spellID" => id,
+    });
+    let name_val = create_string(state, &name);
+    table_set(state, info, "name", name_val);
+    info.into_stack(state)
 }
 
 fn request_load_spell_data(state: &mut LuaState) -> LuaResult<u32> {

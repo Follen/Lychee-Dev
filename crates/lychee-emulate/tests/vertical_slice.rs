@@ -959,6 +959,8 @@ fn expanded_c_apis_data_provider_and_catalog_tracking() {
 
         assert(C_StringUtil.StripHyperlinks("|cffff0000|Hspell:133|h[Fireball]|h|r", false, true) == "[Fireball]")
         assert(C_Spell.GetSpellName(133) == "Fireball")
+        local spellInfo = C_Spell.GetSpellInfo(133)
+        assert(type(spellInfo) == "table" and spellInfo.name == "Fireball" and spellInfo.spellID == 133 and type(spellInfo.iconID) == "number")
         assert(C_Spell.DoesSpellExist(133) == true)
         assert(GetSpellInfo(133) == "Fireball")
 

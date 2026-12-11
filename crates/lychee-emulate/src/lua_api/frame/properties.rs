@@ -138,9 +138,20 @@ pub(super) fn guard(state: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(0)
 }
+pub(super) fn mouse_over(state: &mut LuaState) -> LuaResult<u32> {
+    let index = super::super::methods::frame_id_from_stack(state, 1)?;
+    let offset = |slot: i32| -> LuaResult<f32> {
+        Ok(Option::<f64>::from_stack(state, slot)?.unwrap_or(0.0) as f32)
+    };
+    let offsets = (offset(2)?, offset(3)?, offset(4)?, offset(5)?);
+    let over = sim(state)?.is_mouse_over(index, offsets);
+    state.push(Val::Bool(over));
+    Ok(1)
+}
 pub(super) fn visibility(state: &mut LuaState) -> LuaResult<u32> {
     let index = super::super::methods::frame_id_from_stack(state, 1)?;
-    if !stack_val(state, 2).is_nil() {
+    let explicit_set = matches!(stack_val(state, 3), Val::Bool(true));
+    if explicit_set || !stack_val(state, 2).is_nil() {
         guard(state)?;
         let value = stack_val(state, 2);
         let secret = lychee_lua_vm::table_security::is_secret_value(state, value);
@@ -272,6 +283,27 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         if aspect != 0 {
             native::secret_origin::require_aspect_readable(state, index, aspect)?;
         }
+    }
+    if set && matches!(key.as_str(), "Width" | "Height") {
+        let raw = stack_val(state, 3);
+        let value = lychee_lua_vm::table_security::unwrap_secret(state, raw)?;
+        let next = match value {
+            Val::Num(n) => n as f32,
+            _ => return Err(runtime_error("expected number")),
+        };
+        let mut sim = sim_mut(state)?;
+        let f = sim.widgets.get_mut_layout(index).unwrap();
+        let changed = if key == "Width" {
+            let auto_cleared = std::mem::replace(&mut f.width_is_text_auto, false);
+            set_changed(&mut f.width, next) || auto_cleared
+        } else {
+            let auto_cleared = std::mem::replace(&mut f.height_is_text_auto, false);
+            set_changed(&mut f.height, next) || auto_cleared
+        };
+        if changed {
+            sim.widgets.mark_rect_dirty(index);
+        }
+        return Ok(0);
     }
     if set && matches!(key.as_str(), "Atlas" | "Texture" | "StatusBarTextureAsset") {
         let raw = stack_val(state, 3);
@@ -684,10 +716,29 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
             } else {
                 f.text.as_deref().unwrap_or("")
             };
+            let bound_width = if !unbounded && f.text_width_is_constrained() {
+                if f.has_pinned_horizontal_span() {
+                    let resolved = crate::layout::compute_frame_rect(
+                        &sim.widgets,
+                        index,
+                        sim.viewport.width,
+                        sim.viewport.height,
+                    )
+                    .width
+                        / f.effective_scale.max(f32::EPSILON);
+                    (resolved > 0.).then_some(resolved)
+                } else if f.width > 0. {
+                    Some(f.width)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let m = crate::layout::font_string_metrics(
                 f,
                 text,
-                (!unbounded && f.text_width_is_constrained() && f.width > 0.).then_some(f.width),
+                bound_width,
                 sim.text_measurer.as_ref(),
             );
             match key.as_str() {
@@ -695,7 +746,8 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
                 "NumLines" => push!(if text.is_empty() { 0 } else { m.line_count }),
                 "Truncated" => push!(
                     f.max_lines != 0 && m.line_count > f.max_lines
-                        || f.width > 0. && !f.word_wrap && m.width > f.width
+                        || bound_width
+                            .is_some_and(|w| (!f.word_wrap || f.max_lines == 1) && m.width > w + 0.5)
                 ),
                 _ => push!(m.height),
             }

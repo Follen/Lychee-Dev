@@ -1116,7 +1116,8 @@ impl EmulateSession {
             saved_variables.save_to_dir(dir)?;
         }
         let enabled_overrides = self.env.addon_enabled_overrides();
-        let next = self.build_reload_candidate_with_state(saved_variables, &enabled_overrides)?;
+        let next =
+            self.build_reload_candidate_with_state(saved_variables, &enabled_overrides, false)?;
         *self = next;
         Ok(true)
     }
@@ -1124,13 +1125,14 @@ impl EmulateSession {
     pub fn build_reload_candidate(&mut self) -> Result<Self, SessionError> {
         let saved_variables = self.env.capture_all_saved_variables();
         let enabled_overrides = self.env.addon_enabled_overrides();
-        self.build_reload_candidate_with_state(saved_variables, &enabled_overrides)
+        self.build_reload_candidate_with_state(saved_variables, &enabled_overrides, true)
     }
 
     fn build_reload_candidate_with_state(
         &self,
         saved_variables: crate::saved_vars::SavedVariables,
         enabled_overrides: &BTreeMap<String, bool>,
+        reject_startup_lua_errors: bool,
     ) -> Result<Self, SessionError> {
         let source = self
             .base
@@ -1178,7 +1180,7 @@ impl EmulateSession {
             }
         }
         next.fire_startup_events()?;
-        if !next.env.state.borrow().lua_errors.is_empty() {
+        if reject_startup_lua_errors && !next.env.state.borrow().lua_errors.is_empty() {
             return Err(SessionError::Lua(next.lua_errors().join("\n")));
         }
         next.saved_variables_output = self.saved_variables_output.clone();

@@ -240,7 +240,7 @@ fn hit_grid_clips_and_dispatches_hover_click_and_wheel() {
  for _,name in ipairs({'OnEnter','OnLeave','PreClick','OnClick','PostClick','OnMouseWheel'}) do
  child:SetScript(name,function(self,arg) if name=='OnEnter' then assert(self:IsMouseOver()) end;if name=='OnLeave' then assert(not self:IsMouseOver()) end;if name=='OnMouseWheel' then assert(arg==-2) end;table.insert(log,name) end) end"#).unwrap();
     let scene = e.emit_scene(&mut |_| None);
-    let grid = HitGrid::new(&scene.hit_regions);
+    let grid = HitGrid::from_scene(&scene);
     let id = |n| e.state.borrow().widgets.get_id_by_name(n);
     assert_eq!(
         grid.hit_test(UiPoint { x: 39., y: 30. }, false),
@@ -803,4 +803,467 @@ fn active_on_update_cache_skips_hidden_frames_and_refreshes_on_show_hide() {
     s.step_clock(16_667).unwrap();
     s.assert_lua("return _G.HiddenTicks", "1");
     s.assert_lua("return _G.VisibleTicks", "2");
+}
+
+#[test]
+fn mouse_over_foci_global_mouse_focus_clamp_toplevel_and_propagation() {
+    let mut e = support::env();
+    e.resize(UiSize {
+        width: 640.,
+        height: 400.,
+    })
+    .unwrap();
+    e.exec(
+        r#"
+        _G.LOG = {}
+        local function rec(s) table.insert(_G.LOG, s) end
+
+        -- Global mouse event watcher
+        local evf = CreateFrame("Frame", "GlobalMouseWatcher", UIParent)
+        evf:RegisterEvent("GLOBAL_MOUSE_DOWN")
+        evf:RegisterEvent("GLOBAL_MOUSE_UP")
+        evf:SetScript("OnEvent", function(_, ev, btn) rec(ev .. ":" .. tostring(btn)) end)
+
+        -- Parent container + child button (IsMouseOver should be true on BOTH when hovering child)
+        MenuBox = CreateFrame("Frame", "MenuBox", UIParent)
+        MenuBox:SetPoint("TOPLEFT", 10, -10)
+        MenuBox:SetSize(120, 80)
+        MenuBox:EnableMouse(true)
+        MenuItem = CreateFrame("Button", "MenuItem", MenuBox)
+        MenuItem:SetPoint("TOPLEFT", MenuBox, "TOPLEFT", 10, -10)
+        MenuItem:SetSize(80, 24)
+        MenuItem:EnableMouse(true)
+
+        -- EditBox for focus / outside-click blur / GetCurrentKeyBoardFocus / ClearHistory
+        SearchBox = CreateFrame("EditBox", "SearchBox", UIParent)
+        SearchBox:SetPoint("TOPLEFT", 200, -10)
+        SearchBox:SetSize(120, 24)
+        SearchBox:AddHistoryLine("hello")
+        SearchBox:ClearHistory()
+        SearchBox:SetScript("OnEditFocusLost", function() rec("BLUR") end)
+
+        -- Two overlapping toplevel windows
+        WinA = CreateFrame("Frame", "WinA", UIParent)
+        WinA:SetPoint("TOPLEFT", 10, -120)
+        WinA:SetSize(100, 100)
+        WinA:SetToplevel(true)
+        WinA:EnableMouse(true)
+        WinB = CreateFrame("Frame", "WinB", UIParent)
+        WinB:SetPoint("TOPLEFT", 30, -120)
+        WinB:SetSize(100, 100)
+        WinB:SetToplevel(true)
+        WinB:EnableMouse(true)
+
+        -- Propagating overlay above underlying button
+        UnderBtn = CreateFrame("Button", "UnderBtn", UIParent)
+        UnderBtn:SetPoint("TOPLEFT", 350, -10)
+        UnderBtn:SetSize(80, 40)
+        UnderBtn:EnableMouse(true)
+        UnderBtn:SetScript("OnEnter", function() rec("UNDER_ENTER") end)
+        UnderBtn:SetScript("OnLeave", function() rec("UNDER_LEAVE") end)
+        UnderBtn:SetScript("OnMouseDown", function(_, b) rec("UNDER_DOWN:" .. b) end)
+        UnderBtn:SetScript("OnMouseUp", function(_, b) rec("UNDER_UP:" .. b) end)
+
+        OverFrame = CreateFrame("Frame", "OverFrame", UIParent)
+        OverFrame:SetPoint("TOPLEFT", 350, -10)
+        OverFrame:SetSize(80, 40)
+        OverFrame:SetFrameLevel(UnderBtn:GetFrameLevel() + 5)
+        OverFrame:EnableMouse(true)
+        OverFrame:SetPropagateMouseClicks(true)
+        OverFrame:SetPropagateMouseMotion(true)
+        OverFrame:SetScript("OnEnter", function() rec("OVER_ENTER") end)
+        OverFrame:SetScript("OnLeave", function() rec("OVER_LEAVE") end)
+        OverFrame:SetScript("OnMouseDown", function(_, b) rec("OVER_DOWN:" .. b) end)
+
+        -- Clamped movable frame
+        ClampWin = CreateFrame("Frame", "ClampWin", UIParent)
+        ClampWin:SetPoint("TOPLEFT", 20, -240)
+        ClampWin:SetSize(100, 60)
+        ClampWin:SetMovable(true)
+        ClampWin:SetClampedToScreen(true)
+        ClampWin:EnableMouse(true)
+        ClampWin:RegisterForDrag("LeftButton")
+        ClampWin:SetScript("OnDragStart", function(self) self:StartMoving() end)
+        ClampWin:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
+
+        -- NotifyInspect global can be hooked cleanly
+        hooksecurefunc("NotifyInspect", function() rec("INSPECT_HOOK") end)
+        NotifyInspect("player")
+        "#,
+    )
+    .unwrap();
+    let _ = e.emit_scene(&mut |_| None);
+    let mut c = MemoryClipboard::default();
+
+    // 1. Hover child button: MenuBox:IsMouseOver() is true, MenuItem:IsMouseMotionFocus() is true,
+    //    MenuBox:IsMouseMotionFocus() is false, and offsets work.
+    send(&mut e, MouseMove { x: 30., y: 25. }, &mut c);
+    e.exec(
+        r#"
+        assert(MenuItem:IsMouseOver(), "child should be IsMouseOver")
+        assert(MenuBox:IsMouseOver(), "parent container must also be IsMouseOver")
+        assert(MenuItem:IsMouseMotionFocus(), "child is topmost focus")
+        assert(not MenuBox:IsMouseMotionFocus(), "parent is not topmost motion focus")
+        assert(MenuBox:IsMouseOver(0, 0, -25, 0), "left inset expansion")
+        assert(not MenuItem:IsMouseOver(0, 0, 50, 0), "shrunk left bound excludes cursor")
+        assert(GetMouseFocus() == MenuItem, "GetMouseFocus returns topmost")
+        local foci = GetMouseFoci()
+        assert(#foci >= 1 and foci[1] == MenuItem, "GetMouseFoci returns stack")
+        local stack = C_System.GetFrameStack()
+        assert(#stack >= 2, "GetFrameStack returns full visible frame stack")
+        "#,
+    )
+    .unwrap();
+
+    // 2. Focus EditBox, verify GetCurrentKeyBoardFocus + IsMouseButtonDown + outside click blur
+    send(
+        &mut e,
+        MouseDown {
+            button: MouseButton::Left,
+            x: 210.,
+            y: 20.,
+        },
+        &mut c,
+    );
+    e.exec(
+        r#"
+        assert(IsMouseButtonDown(), "any mouse button down")
+        assert(IsMouseButtonDown("LeftButton"), "LeftButton down")
+        assert(IsMouseButtonDown(1), "button index 1 down")
+        assert(not IsMouseButtonDown("RightButton"), "RightButton not down")
+        assert(GetCurrentKeyBoardFocus() == SearchBox, "EditBox should be focused")
+        "#,
+    )
+    .unwrap();
+    send(
+        &mut e,
+        MouseUp {
+            button: MouseButton::Left,
+            x: 210.,
+            y: 20.,
+        },
+        &mut c,
+    );
+    e.exec("assert(not IsMouseButtonDown())").unwrap();
+    // Click outside EditBox -> blurs EditBox
+    send(
+        &mut e,
+        MouseClick {
+            button: MouseButton::Left,
+            x: 15.,
+            y: 15.,
+        },
+        &mut c,
+    );
+    e.exec("assert(GetCurrentKeyBoardFocus() == nil, 'outside click must blur EditBox')")
+        .unwrap();
+
+    // 3. Click WinA (which is behind WinB because WinB showed later) -> WinA raises to top!
+    send(
+        &mut e,
+        MouseClick {
+            button: MouseButton::Left,
+            x: 15.,
+            y: 150.,
+        },
+        &mut c,
+    );
+    let scene = e.emit_scene(&mut |_| None);
+    let grid = HitGrid::from_scene(&scene);
+    let win_a_id = e.state.borrow().widgets.get_id_by_name("WinA");
+    assert_eq!(
+        grid.hit_test(UiPoint { x: 40., y: 150. }, false),
+        win_a_id,
+        "clicking lower toplevel window should raise it above overlap"
+    );
+
+    // 4. Mouse motion + click propagation through OverFrame into UnderBtn
+    send(&mut e, MouseMove { x: 370., y: 20. }, &mut c);
+    send(
+        &mut e,
+        MouseClick {
+            button: MouseButton::Left,
+            x: 370.,
+            y: 20.,
+        },
+        &mut c,
+    );
+    send(&mut e, MouseMove { x: 5., y: 5. }, &mut c);
+    e.exec(
+        r#"
+        local joined = table.concat(_G.LOG, ",")
+        assert(joined:find("INSPECT_HOOK"), "NotifyInspect hook fired: " .. joined)
+        assert(joined:find("GLOBAL_MOUSE_DOWN:LeftButton"), "GLOBAL_MOUSE_DOWN fired: " .. joined)
+        assert(joined:find("GLOBAL_MOUSE_UP:LeftButton"), "GLOBAL_MOUSE_UP fired: " .. joined)
+        assert(joined:find("BLUR"), "outside click fired OnEditFocusLost: " .. joined)
+        assert(joined:find("OVER_ENTER") and joined:find("UNDER_ENTER"), "motion propagated: " .. joined)
+        assert(joined:find("OVER_LEAVE") and joined:find("UNDER_LEAVE"), "leave propagated: " .. joined)
+        assert(joined:find("OVER_DOWN:LeftButton") and joined:find("UNDER_DOWN:LeftButton"), "click down propagated: " .. joined)
+        assert(joined:find("UNDER_UP:LeftButton"), "click up propagated: " .. joined)
+        "#,
+    )
+    .unwrap();
+
+    // 5. Clamped drag past left edge keeps rect >= 0 and does not accumulate off-screen drift
+    send(
+        &mut e,
+        MouseDown {
+            button: MouseButton::Left,
+            x: 50.,
+            y: 260.,
+        },
+        &mut c,
+    );
+    send(&mut e, MouseMove { x: 30., y: 260. }, &mut c);
+    send(&mut e, MouseMove { x: -200., y: 260. }, &mut c);
+    send(&mut e, MouseMove { x: -160., y: 260. }, &mut c);
+    send(
+        &mut e,
+        MouseUp {
+            button: MouseButton::Left,
+            x: -160.,
+            y: 260.,
+        },
+        &mut c,
+    );
+    e.exec(
+        r#"
+        local left = ClampWin:GetLeft()
+        assert(left >= 20, "moving back right by 40px after clamping at left edge should move immediately, got left=" .. tostring(left))
+        "#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn saved_vars_load_from_wtf_readonly_tolerates_non_utf8_and_bom() {
+    let dir = std::env::temp_dir().join(format!(
+        "lychee_sv_non_utf8_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // UTF-8 BOM + valid Lua + a non-UTF-8 byte inside a comment/string
+    let mut raw = vec![0xEF, 0xBB, 0xBF];
+    raw.extend_from_slice(b"MyAddonDB = { label = \"ok");
+    raw.push(0xFF);
+    raw.extend_from_slice(b"\" }\n");
+    std::fs::write(dir.join("MyAddon.lua"), &raw).unwrap();
+
+    let mut sv = lychee_emulate::saved_vars::SavedVariables::default();
+    let loaded = sv.load_from_wtf_readonly(&dir, None).unwrap();
+    assert_eq!(loaded, 1);
+    let image = sv.image("MyAddon", false).expect("loaded image");
+    assert!(image.starts_with("MyAddonDB = "), "BOM should be stripped: {image:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn popup_anchored_to_scrolled_child_tracks_scroll_offset_and_retail_fct_cvars_exist() {
+    let mut e = support::env();
+    e.resize(UiSize {
+        width: 640.,
+        height: 480.,
+    })
+    .unwrap();
+    e.exec(
+        r#"
+        -- Retail floating combat text CVars must be discoverable via C_CVar.GetCVarInfo
+        for _, name in ipairs({
+            "floatingCombatTextCombatDamage_v2",
+            "floatingCombatTextCombatLogPeriodicSpells_v2",
+            "floatingCombatTextPetMeleeDamage_v2",
+            "floatingCombatTextPetSpellDamage_v2",
+            "floatingCombatTextCombatHealing_v2",
+            "floatingCombatTextCombatHealingAbsorbTarget_v2",
+            "floatingCombatTextSpellMechanics_v2",
+            "floatingCombatTextSpellMechanicsOther_v2",
+            "WorldTextScale_v2",
+            "SpellQueueWindow",
+        }) do
+            local cur, def = C_CVar.GetCVarInfo(name)
+            assert(cur ~= nil and def ~= nil, "missing CVar info for " .. name)
+        end
+
+        -- Popup parented to UIParent anchored below a button inside a scrolled ScrollFrame
+        local sf = CreateFrame("ScrollFrame", "DropScroll", UIParent)
+        sf:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 20, -20)
+        sf:SetSize(300, 200)
+        local child = CreateFrame("Frame", "DropScrollChild", sf)
+        child:SetSize(300, 600)
+        sf:SetScrollChild(child)
+        local btn = CreateFrame("Button", "DropScrollBtn", child)
+        btn:SetSize(180, 30)
+        btn:SetPoint("TOPLEFT", child, "TOPLEFT", 10, -200)
+        btn:EnableMouse(true)
+
+        sf:SetVerticalScroll(120)
+
+        local menu = CreateFrame("Frame", "DropScrollMenu", UIParent)
+        menu:SetSize(180, 120)
+        menu:SetPoint("TOPLEFT", btn, "BOTTOMLEFT", 0, -2)
+        menu:EnableMouse(true)
+        "#,
+    )
+    .unwrap();
+    let scene = e.emit_scene(&mut |_| None);
+    let btn = scene
+        .hit_regions
+        .iter()
+        .find(|r| r.name.as_deref() == Some("DropScrollBtn"))
+        .expect("scrolled button");
+    let menu = scene
+        .hit_regions
+        .iter()
+        .find(|r| r.name.as_deref() == Some("DropScrollMenu"))
+        .expect("popup menu");
+    // Button is at y = 20 + 200 - 120 = 100 (height 30 -> bottom 130); menu must sit at y = 132.
+    assert!(
+        (menu.rect.y - (btn.rect.y + btn.rect.height + 2.0)).abs() < 1.5,
+        "menu should sit 2px below scrolled button: btn={:?}, menu={:?}",
+        btn.rect,
+        menu.rect
+    );
+
+    // Scrolling further moves both GetRect()/GetBottom() and the open menu with the button
+    e.exec(
+        r#"
+        local b1 = DropScrollBtn:GetBottom()
+        DropScroll:SetVerticalScroll(160)
+        local b2 = DropScrollBtn:GetBottom()
+        assert(math.abs((b2 - b1) - 40) < 1.5, "GetBottom() must reflect scroll offset: " .. tostring(b1) .. " -> " .. tostring(b2))
+        "#,
+    )
+    .unwrap();
+    let scene2 = e.emit_scene(&mut |_| None);
+    let btn2 = scene2
+        .hit_regions
+        .iter()
+        .find(|r| r.name.as_deref() == Some("DropScrollBtn"))
+        .expect("scrolled button 2");
+    let menu2 = scene2
+        .hit_regions
+        .iter()
+        .find(|r| r.name.as_deref() == Some("DropScrollMenu"))
+        .expect("popup menu 2");
+    assert!(
+        (menu2.rect.y - (btn2.rect.y + btn2.rect.height + 2.0)).abs() < 1.5,
+        "menu should follow button on scroll update: btn2={:?}, menu2={:?}",
+        btn2.rect,
+        menu2.rect
+    );
+}
+
+#[test]
+fn pinned_fontstring_height_show_effective_alpha_spell_info_and_linear_interval_curve() {
+    let mut e = support::env();
+    e.resize(UiSize {
+        width: 800.,
+        height: 600.,
+    })
+    .unwrap();
+
+    // 1. Bug A: dual-anchored FontString inside a resized tooltip must re-measure auto height
+    //    at its anchor-resolved pinned width rather than wrapping at a stale narrow auto width.
+    e.exec(
+        r#"
+        local tt = CreateFrame("Frame", "BugATooltip", UIParent)
+        tt:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 100, -100)
+        tt:SetSize(40, 24)
+        local tx = tt:CreateFontString("BugATooltipText", "OVERLAY")
+        tx:SetFont("Fonts\\FRIZQT__.TTF", 12, "")
+        tx:SetWordWrap(true)
+        tx:SetJustifyV("MIDDLE")
+        tx:SetPoint("TOPLEFT", tt, "TOPLEFT", 8, -8)
+        tx:SetPoint("TOPRIGHT", tt, "TOPRIGHT", -8, -8)
+        tx:SetText("A")
+        "#,
+    )
+    .unwrap();
+    let _ = e.emit_scene(&mut |_| None);
+    e.exec(
+        r#"
+        BugATooltip:SetSize(260, 44)
+        BugATooltipText:SetText("Hold the chosen modifier key and scroll the mouse wheel to cycle overlapping frames in Unlock Mode.")
+        "#,
+    )
+    .unwrap();
+    let scene = e.emit_scene(&mut |_| None);
+    e.exec(
+        r#"
+        local ttL, ttB, ttW, ttH = BugATooltip:GetRect()
+        local txL, txB, txW, txH = BugATooltipText:GetRect()
+        assert(math.abs(txW - 244) < 1.5, "expected pinned width 244, got " .. tostring(txW))
+        assert(txH < 60, "wrapped height must reflect pinned 244px width, not stale 1-char width; got " .. tostring(txH))
+        assert(txB >= ttB - 20, "tooltip text bottom must stay near tooltip box, got txB=" .. tostring(txB) .. " ttB=" .. tostring(ttB))
+        "#,
+    )
+    .unwrap();
+    assert!(
+        scene
+            .strata_batches
+            .iter()
+            .flat_map(|b| &b.text_runs)
+            .any(|run| {
+                run.text.contains("Hold the chosen modifier")
+                    && run.rect.height < 60.0
+                    && run.rect.y >= 100.0
+                    && run.rect.y <= 144.0
+            }),
+        "rendered tooltip TextDrawRun must stay inside the tooltip box"
+    );
+
+    // 2. Bug B: Showing a previously hidden child frame must restore effective_alpha on it and its descendants.
+    e.exec(
+        r#"
+        local root = CreateFrame("Frame", "BugBRoot", UIParent)
+        root:SetSize(200, 100)
+        root:SetAlpha(0.0)
+        local header = CreateFrame("Frame", "BugBHeader", root)
+        header:SetSize(200, 50)
+        header:Hide()
+        local child = CreateFrame("Frame", "BugBHeaderChild", header)
+        child:SetSize(100, 20)
+        root:SetAlpha(0.95)
+        assert(header:GetEffectiveAlpha() == 0, "hidden header starts at 0 effective alpha")
+        header:Show()
+        assert(math.abs(header:GetEffectiveAlpha() - 0.95) < 0.001, "showing header must restore effective alpha, got " .. tostring(header:GetEffectiveAlpha()))
+        assert(math.abs(child:GetEffectiveAlpha() - 0.95) < 0.001, "showing header must restore descendant effective alpha, got " .. tostring(child:GetEffectiveAlpha()))
+        header:Hide()
+        assert(header:GetEffectiveAlpha() == 0 and child:GetEffectiveAlpha() == 0, "hiding header must zero effective alpha")
+        header:Show()
+        assert(math.abs(child:GetEffectiveAlpha() - 0.95) < 0.001, "re-showing header must restore descendant effective alpha")
+        "#,
+    )
+    .unwrap();
+
+    // 3. Bug C: C_Spell.GetSpellInfo exists and tolerates unknown IDs and non-numeric spell names.
+    e.exec(
+        r#"
+        assert(type(C_Spell.GetSpellInfo) == "function", "C_Spell.GetSpellInfo must be registered")
+        assert(C_Spell.GetSpellInfo("NonexistentSpellName") == nil)
+        assert(C_Spell.GetSpellInfo(99999999) == nil)
+        assert(C_Spell.GetSpellInfo(nil) == nil)
+        "#,
+    )
+    .unwrap();
+
+    // 4. Bug D: SecondsFormatter with a default linear curve must floor/clamp intermediate interval values.
+    e.exec(
+        r#"
+        local curve = C_CurveUtil.CreateCurve()
+        curve:AddPoint(61, 1)
+        curve:AddPoint(3601, 2)
+        curve:AddPoint(86401, 3)
+        local fmt = C_StringUtil.CreateSecondsFormatter()
+        fmt:SetMinInterval(0)
+        fmt:SetMaxIntervalCurve(curve)
+        fmt:SetDesiredUnitCount(1)
+        local out120 = fmt:Format(120)
+        local out1800 = fmt:Format(1800)
+        assert(type(out120) == "string" and #out120 > 0, "expected formatted 120s, got " .. tostring(out120))
+        assert(type(out1800) == "string" and #out1800 > 0, "expected formatted 1800s, got " .. tostring(out1800))
+        "#,
+    )
+    .unwrap();
 }

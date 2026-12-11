@@ -82,7 +82,7 @@ impl SavedVariables {
                 }
                 let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("");
                 validate_name(name)?;
-                loaded.push((name.to_owned(), character, fs::read_to_string(&path)?));
+                loaded.push((name.to_owned(), character, read_lua_text(&path)?));
             }
         }
         let count = loaded.len();
@@ -121,7 +121,7 @@ impl SavedVariables {
                 }
                 let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("");
                 validate_name(name)?;
-                loaded.push((name.to_owned(), character, fs::read_to_string(path)?));
+                loaded.push((name.to_owned(), character, read_lua_text(&path)?));
             }
         }
         let count = loaded.len();
@@ -222,6 +222,16 @@ impl SavedVariables {
         }
         image
     }
+}
+
+fn read_lua_text(path: &Path) -> io::Result<String> {
+    let bytes = fs::read(path)?;
+    let mut text = String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    Ok(text)
 }
 
 fn check_unlinked(path: &Path) -> io::Result<()> {

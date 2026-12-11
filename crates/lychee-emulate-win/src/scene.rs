@@ -144,6 +144,8 @@ pub struct TextDrawRun {
     pub origin: [f32; 2],
     pub wrap_width: f32,
     pub word_wrap: bool,
+    pub max_lines: u32,
+    pub truncate_ellipsis: bool,
     pub justify_h: lychee_emulate::widget::TextJustify,
     pub line_spacing: f32,
     pub color_spans: Vec<lychee_emulate::scene::TextColorSpan>,
