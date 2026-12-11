@@ -422,6 +422,29 @@ fn wheel(
     Ok(true)
 }
 
+/// Reconcile active hover targets after layout/visibility changes without pointer motion
+/// (e.g., when a page switch or popup dismissal hides the currently hovered button).
+pub(crate) fn reconcile_hover(state: &mut LuaState) -> LuaResult<()> {
+    let check = {
+        let s = sim(state)?;
+        let Some(p) = s.pointer.position else {
+            return Ok(());
+        };
+        let stale = s
+            .pointer
+            .hover_chain
+            .iter()
+            .any(|&id| !s.widgets.is_ancestor_visible(id));
+        stale.then_some(p)
+    };
+    let Some(p) = check else {
+        return Ok(());
+    };
+    let grid = sim(state)?.hit_grid();
+    let _ = refresh_hover(state, &grid, p)?;
+    Ok(())
+}
+
 fn refresh_hover(state: &mut LuaState, grid: &HitGrid, p: UiPoint) -> LuaResult<Option<u64>> {
     let new_chain = grid.pick_propagated(
         p,
@@ -447,7 +470,7 @@ fn refresh_hover(state: &mut LuaState, grid: &HitGrid, p: UiPoint) -> LuaResult<
             }
         }
         for &id in &new_chain {
-            if !old_chain.contains(&id) {
+            if !old_chain.contains(&id) && sim(state)?.widgets.is_ancestor_visible(id) {
                 frame::fire(state, id, "OnEnter", &[Val::Bool(true)])?;
             }
         }
@@ -533,16 +556,29 @@ fn button_edge(
                 super::set_focus(state, focused_id, false)?;
             }
         }
-        if !targets.is_empty() {
+        // Re-validate targets after GLOBAL_MOUSE_DOWN / OnEditFocusLost re-entry so
+        // frames hidden during those callbacks neither capture press nor receive OnMouseDown/Up.
+        let live_targets: Vec<u64> = {
+            let s = sim(state)?;
+            targets
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    s.widgets.is_ancestor_visible(id)
+                        && s.widgets.get(id).is_some_and(|f| f.mouse_enabled)
+                })
+                .collect()
+        };
+        if !live_targets.is_empty() {
             {
                 let mut s = sim_mut(state)?;
-                if let Some(&top_target) = targets.first() {
+                if let Some(&top_target) = live_targets.first() {
                     raise_toplevel_ancestor(&mut s, top_target);
                 }
-                s.pointer.pressed.insert(button, (targets.clone(), p));
+                s.pointer.pressed.insert(button, (live_targets.clone(), p));
                 s.bump_visual_epoch();
             }
-            for &id in &targets {
+            for &id in &live_targets {
                 let kind = {
                     let s = sim(state)?;
                     if !s.widgets.is_ancestor_visible(id) {
@@ -565,7 +601,9 @@ fn button_edge(
                     }
                 }
                 frame::fire(state, id, "OnMouseDown", &[value])?;
-                click(state, id, button, true)?;
+                if sim(state)?.widgets.is_ancestor_visible(id) {
+                    click(state, id, button, true)?;
+                }
             }
         }
     } else {

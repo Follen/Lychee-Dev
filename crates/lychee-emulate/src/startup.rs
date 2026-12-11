@@ -47,6 +47,7 @@ pub fn advance(state: &mut LuaState, delta: u64) -> LuaResult<()> {
         }
         crate::scene_emit::resolve_layout(&mut s);
     }
+    crate::input_dispatch::mouse::reconcile_hover(state)?;
     let sizes = sim_mut(state)?.widgets.drain_size_changes();
     for (id, (w, h)) in sizes {
         frame::fire_async(

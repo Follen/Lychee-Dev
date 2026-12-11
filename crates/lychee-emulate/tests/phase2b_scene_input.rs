@@ -1364,3 +1364,108 @@ fn per_axis_fontstring_dependent_settling_and_post_layout_clip_state() {
     )
     .unwrap();
 }
+
+#[test]
+fn hover_reconciles_when_hidden_reentry_filters_targets_and_press_capture_delivers_off_rect() {
+    let mut e = support::env();
+    e.resize(UiSize {
+        width: 640.,
+        height: 480.,
+    })
+    .unwrap();
+    e.exec(
+        r#"
+        _G.P3LOG = {}
+        local function rec(tag) _G.P3LOG[#_G.P3LOG + 1] = tag end
+
+        -- 1. Hovered button that gets hidden programmatically must fire OnLeave on next frame
+        HoverBtn = CreateFrame("Button", "HoverBtn", UIParent)
+        HoverBtn:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 20, -20)
+        HoverBtn:SetSize(80, 30)
+        HoverBtn:EnableMouse(true)
+        HoverBtn:SetScript("OnEnter", function() rec("HOVER_ENTER") end)
+        HoverBtn:SetScript("OnLeave", function() rec("HOVER_LEAVE") end)
+
+        -- 2. Button hidden inside GLOBAL_MOUSE_DOWN must NOT receive OnMouseDown or OnMouseUp
+        DismissBtn = CreateFrame("Button", "DismissBtn", UIParent)
+        DismissBtn:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 140, -20)
+        DismissBtn:SetSize(80, 30)
+        DismissBtn:EnableMouse(true)
+        DismissBtn:SetScript("OnMouseDown", function() rec("DISMISS_DOWN") end)
+        DismissBtn:SetScript("OnMouseUp", function() rec("DISMISS_UP") end)
+        local watcher = CreateFrame("Frame", nil, UIParent)
+        watcher:RegisterEvent("GLOBAL_MOUSE_DOWN")
+        watcher:SetScript("OnEvent", function()
+            if DismissBtn:IsShown() and DismissBtn:IsMouseOver() then
+                DismissBtn:Hide()
+                rec("HIDDEN_ON_GLOBAL_DOWN")
+            end
+        end)
+
+        -- 3. Off-rect release delivers OnMouseUp (press capture) without OnClick
+        CapBtn = CreateFrame("Button", "CapBtn", UIParent)
+        CapBtn:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 260, -20)
+        CapBtn:SetSize(80, 30)
+        CapBtn:EnableMouse(true)
+        CapBtn:SetScript("OnMouseDown", function() rec("CAP_DOWN") end)
+        CapBtn:SetScript("OnMouseUp", function() rec("CAP_UP") end)
+        CapBtn:SetScript("OnClick", function() rec("CAP_CLICK") end)
+        "#,
+    )
+    .unwrap();
+    let _ = e.emit_scene(&mut |_| None);
+    let mut c = MemoryClipboard::default();
+
+    // 1. Hover HoverBtn, hide it programmatically, advance 1 frame -> OnLeave must fire!
+    send(&mut e, MouseMove { x: 40., y: 35. }, &mut c);
+    e.exec("HoverBtn:Hide()").unwrap();
+    e.advance_us(16_667).unwrap();
+
+    // 2. Click DismissBtn -> GLOBAL_MOUSE_DOWN hides it -> no DISMISS_DOWN / DISMISS_UP!
+    send(&mut e, MouseMove { x: 160., y: 35. }, &mut c);
+    send(
+        &mut e,
+        MouseClick {
+            button: MouseButton::Left,
+            x: 160.,
+            y: 35.,
+        },
+        &mut c,
+    );
+
+    // 3. Press CapBtn, move far away, release -> CAP_DOWN + CAP_UP, NO CAP_CLICK!
+    send(&mut e, MouseMove { x: 280., y: 35. }, &mut c);
+    send(
+        &mut e,
+        MouseDown {
+            button: MouseButton::Left,
+            x: 280.,
+            y: 35.,
+        },
+        &mut c,
+    );
+    send(&mut e, MouseMove { x: 500., y: 400. }, &mut c);
+    send(
+        &mut e,
+        MouseUp {
+            button: MouseButton::Left,
+            x: 500.,
+            y: 400.,
+        },
+        &mut c,
+    );
+
+    e.exec(
+        r#"
+        local joined = table.concat(_G.P3LOG, ",")
+        assert(joined:find("HOVER_ENTER"), "expected HOVER_ENTER: " .. joined)
+        assert(joined:find("HOVER_LEAVE"), "hiding hovered frame must reconcile OnLeave: " .. joined)
+        assert(joined:find("HIDDEN_ON_GLOBAL_DOWN"), "watcher must hide DismissBtn: " .. joined)
+        assert(not joined:find("DISMISS_DOWN"), "hidden target must not get OnMouseDown: " .. joined)
+        assert(not joined:find("DISMISS_UP"), "hidden target must not get OnMouseUp: " .. joined)
+        assert(joined:find("CAP_DOWN") and joined:find("CAP_UP"), "press-capture must deliver OnMouseUp off-rect: " .. joined)
+        assert(not joined:find("CAP_CLICK"), "off-rect release must not fire OnClick: " .. joined)
+        "#,
+    )
+    .unwrap();
+}
