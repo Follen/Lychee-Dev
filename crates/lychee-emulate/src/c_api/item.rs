@@ -104,7 +104,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             item_id(s).map(|_| 1_u32).into_stack(s)
         },
         "GetItemInventoryTypeByID" => get_item_inventory_type_by_id,
-        "GetItemCooldown" => inventory::item_cooldown,
+        "GetItemCooldown" => inventory::c_item_cooldown,
         "GetCurrentItemLevel" => |s| {
             item_location_id(s, 1).map(|_| 1_u32).into_stack(s)
         },
@@ -116,6 +116,18 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             }
         },
         "DoesItemExist" => |s| item_location_id(s, 1).is_some().into_stack(s),
+        "DoesItemExistByID" => |s| {
+            let exists = item_id(s).is_some_and(|id| {
+                sim(s).ok().is_some_and(|h| {
+                    matches!(
+                        h.data_provider.item_tooltip(crate::ItemTooltipQuery::Item(id)),
+                        DataLookup::Found { .. }
+                    ) || matches!(h.data_provider.item_icon(id), DataLookup::Found { .. })
+                        || matches!(h.data_provider.instant_item(id), DataLookup::Found { .. })
+                })
+            });
+            exists.into_stack(s)
+        },
         "IsItemDataCachedByID" => |s| {
             let cached = item_id(s).is_some_and(|id| {
                 sim(s).ok().is_some_and(|h| {

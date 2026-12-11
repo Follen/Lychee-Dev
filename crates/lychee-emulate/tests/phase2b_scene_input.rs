@@ -1469,3 +1469,59 @@ fn hover_reconciles_when_hidden_reentry_filters_targets_and_press_capture_delive
     )
     .unwrap();
 }
+
+#[test]
+fn mouse_reentry_skips_disabled_propagated_parent_and_hidden_onclick_after_mouseup() {
+    let mut e = support::env();
+    e.resize(UiSize {
+        width: 640.,
+        height: 480.,
+    })
+    .unwrap();
+    let mut c = MemoryClipboard::default();
+    e.exec(
+        r#"
+        _G.RLOG = {}
+        local parent = CreateFrame("Frame", "PropParent", UIParent)
+        parent:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 20, -20)
+        parent:SetSize(120, 60)
+        parent:EnableMouse(true)
+        parent:SetScript("OnMouseDown", function() table.insert(_G.RLOG, "PARENT_DOWN") end)
+
+        local child = CreateFrame("Frame", "PropChild", parent)
+        child:SetAllPoints(parent)
+        child:EnableMouse(true)
+        child:SetPropagateMouseClicks(true)
+        child:SetScript("OnMouseDown", function()
+            table.insert(_G.RLOG, "CHILD_DOWN")
+            parent:EnableMouse(false)
+        end)
+
+        local hideBtn = CreateFrame("Button", "HideOnUpBtn", UIParent)
+        hideBtn:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 180, -20)
+        hideBtn:SetSize(100, 50)
+        hideBtn:EnableMouse(true)
+        hideBtn:SetScript("OnMouseUp", function(self)
+            table.insert(_G.RLOG, "HIDE_UP")
+            self:Hide()
+        end)
+        hideBtn:SetScript("OnClick", function() table.insert(_G.RLOG, "HIDE_CLICK") end)
+        "#,
+    )
+    .unwrap();
+    let _ = e.emit_scene(&mut |_| None);
+
+    send(&mut e, MouseClick { button: MouseButton::Left, x: 50., y: 40. }, &mut c);
+    send(&mut e, MouseClick { button: MouseButton::Left, x: 210., y: 40. }, &mut c);
+
+    e.exec(
+        r#"
+        local joined = table.concat(_G.RLOG, ",")
+        assert(joined:find("CHILD_DOWN"), "child must receive OnMouseDown: " .. joined)
+        assert(not joined:find("PARENT_DOWN"), "disabled propagated parent must not receive OnMouseDown: " .. joined)
+        assert(joined:find("HIDE_UP"), "button must receive OnMouseUp: " .. joined)
+        assert(not joined:find("HIDE_CLICK"), "button hidden during OnMouseUp must not receive OnClick: " .. joined)
+        "#,
+    )
+    .unwrap();
+}

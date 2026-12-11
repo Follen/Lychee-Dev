@@ -233,9 +233,17 @@ fn get_spell_info(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn get_spell_cooldown(state: &mut LuaState) -> LuaResult<u32> {
-    let Some(_id) = spell_id_arg(state, 1) else {
+    let Some(id) = spell_id_arg(state, 1) else {
         return Ok(0);
     };
+    let exists = {
+        let s = sim(state)?;
+        s.gameplay.known_spells.contains_key(&id)
+            || matches!(s.data_provider.spell_name(id), DataLookup::Found { .. })
+    };
+    if !exists {
+        return Ok(0);
+    }
     lua_obj!(state, {
         "startTime" => 0.0,
         "duration" => 0.0,

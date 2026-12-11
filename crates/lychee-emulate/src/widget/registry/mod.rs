@@ -323,6 +323,35 @@ impl WidgetRegistry {
         self.visibility_epoch = self.visibility_epoch.wrapping_add(1);
     }
 
+    /// Sync `PropertyTree` scroll/visibility properties for a scroll-child subtree
+    /// and invalidate any external frames anchored to descendants of that subtree.
+    pub fn sync_scroll_child_subtree(&mut self, child_root: u64) {
+        self.sync_property_subtree(child_root);
+        let mut subtree = HashSet::new();
+        let mut stack = vec![child_root];
+        while let Some(cur) = stack.pop() {
+            if !subtree.insert(cur) {
+                continue;
+            }
+            if let Some(f) = self.widgets.get(&cur) {
+                stack.extend(f.children.iter().copied());
+            }
+        }
+        let mut external = Vec::new();
+        for &node in &subtree {
+            if let Some(deps) = self.anchor_dependents.get(&node) {
+                for &dep in deps {
+                    if !subtree.contains(&dep) {
+                        external.push(dep);
+                    }
+                }
+            }
+        }
+        for dep in external {
+            self.mark_rect_dirty(dep);
+        }
+    }
+
     /// Record a scroll offset change: invalidates `HitGrid` and visual output
     /// without re-running layout on the entire scrolled subtree.
     pub fn mark_scroll_dirty(&mut self, id: u64) {
@@ -333,30 +362,7 @@ impl WidgetRegistry {
             }
             self.record_visual_dirty(id);
             if let Some(child_root) = scroll_child {
-                self.sync_property_subtree(child_root);
-                let mut subtree = HashSet::new();
-                let mut stack = vec![child_root];
-                while let Some(cur) = stack.pop() {
-                    if !subtree.insert(cur) {
-                        continue;
-                    }
-                    if let Some(f) = self.widgets.get(&cur) {
-                        stack.extend(f.children.iter().copied());
-                    }
-                }
-                let mut external = Vec::new();
-                for &node in &subtree {
-                    if let Some(deps) = self.anchor_dependents.get(&node) {
-                        for &dep in deps {
-                            if !subtree.contains(&dep) {
-                                external.push(dep);
-                            }
-                        }
-                    }
-                }
-                for dep in external {
-                    self.mark_rect_dirty(dep);
-                }
+                self.sync_scroll_child_subtree(child_root);
             }
         }
     }

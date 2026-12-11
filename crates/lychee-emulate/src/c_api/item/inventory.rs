@@ -78,6 +78,28 @@ pub(super) fn item_cooldown(state: &mut LuaState) -> LuaResult<u32> {
     drop(s);
     (start, duration, 1).into_stack(state)
 }
+pub(super) fn c_item_cooldown(state: &mut LuaState) -> LuaResult<u32> {
+    let Some(id) = super::item_id(state) else {
+        return Ok(0);
+    };
+    let s = sim(state)?;
+    let now = s.clock.seconds();
+    let is_mainline = s.profile.source_family.is_mainline_family();
+    let (start, duration) = s
+        .gameplay
+        .inventory
+        .cooldowns
+        .get(&id)
+        .copied()
+        .filter(|(start, duration)| now < start + duration)
+        .unwrap_or_default();
+    drop(s);
+    if is_mainline {
+        (start, duration, true).into_stack(state)
+    } else {
+        (start, duration, 1).into_stack(state)
+    }
+}
 pub(super) fn usable(state: &mut LuaState) -> LuaResult<u32> {
     let id =
         super::item_id(state).ok_or_else(|| lychee_lua_vm::runtime_error("expected itemInfo"))?;

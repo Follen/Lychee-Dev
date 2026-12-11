@@ -2602,6 +2602,10 @@ fn six_product_widget_inheritance_clear_point_and_cvar_info() -> LuaResult<()> {
             f:SetScript("OnShow", function() end)
             f:ClearScripts()
             assert(f:GetScript("OnShow") == nil, "ClearScripts failed")
+            _G.__unitCbFired = 0
+            f:RegisterUnitEventCallback("UNIT_HEALTH", function() _G.__unitCbFired = _G.__unitCbFired + 1 end, "player")
+            f:ClearScripts()
+            f:RegisterUnitEventCallback("UNIT_HEALTH", function() _G.__unitCbFired = _G.__unitCbFired + 1 end, "player")
             assert(type(f.RegisterUnitEventCallback) == "function", "RegisterUnitEventCallback missing")
             f:SetHyperlinkPropagateToParent(true)
             assert(f:DoesHyperlinkPropagateToParent() == true, "DoesHyperlinkPropagateToParent failed")
@@ -2626,6 +2630,12 @@ fn six_product_widget_inheritance_clear_point_and_cvar_info() -> LuaResult<()> {
             assert(eb:GetIndentedWordWrap() == true, "EditBox:GetIndentedWordWrap expected true, got " .. tostring(eb:GetIndentedWordWrap()))
             "#,
         )?;
+        env.state.borrow_mut().events.push(lychee_emulate::event::Event {
+            name: "UNIT_HEALTH".into(),
+            args: vec![lychee_emulate::event::EventArg::String("player".into())],
+        });
+        env.advance_us(1)?;
+        env.exec(r#"assert(_G.__unitCbFired == 1, "expected RegisterUnitEventCallback to fire after ClearScripts, got " .. tostring(_G.__unitCbFired))"#)?;
         if matches!(channel, "retail" | "forever") {
             env.exec(
                 r#"
@@ -2662,8 +2672,7 @@ fn six_product_shared_cvars_and_hot_path_c_apis() -> LuaResult<()> {
                 assert(C_CVar.GetCVar(name) == v, "C_CVar.GetCVar mismatch for " .. name)
             end
 
-            local cd = C_Spell.GetSpellCooldown(133)
-            assert(type(cd) == "table" and cd.startTime == 0 and cd.isEnabled == true)
+            assert(C_Spell.GetSpellCooldown(99999999) == nil, "unknown spell cooldown must be nil")
             assert(C_Spell.GetSpellCharges(133) == nil)
             assert(C_Spell.GetSpellDescription(133) == "")
             assert(type(C_Spell.GetSpellPowerCost(133)) == "table")
@@ -2679,11 +2688,12 @@ fn six_product_shared_cvars_and_hot_path_c_apis() -> LuaResult<()> {
             assert(C_ActionBar.GetActionDisplayCount(1) == "")
 
             assert(C_Item.DoesItemExist({ bagID = 0, slotIndex = 1 }) == false)
+            assert(C_Item.DoesItemExistByID(6948) == false)
             assert(C_Item.IsLocked({ bagID = 0, slotIndex = 1 }) == false)
             assert(C_Item.GetItemMaxStackSizeByID(6948) == 1)
             assert(type(C_Item.GetItemStats("item:6948")) == "table")
-            local start, dur = C_Item.GetItemCooldown(6948)
-            assert(start == 0 and dur == 0)
+            local start, dur, enable = C_Item.GetItemCooldown("item:6948")
+            assert(start == 0 and dur == 0 and (enable == true or enable == 1))
 
             assert(C_UnitAuras.GetBuffDataByIndex("player", 1) == nil)
             assert(C_UnitAuras.GetDebuffDataByIndex("player", 1) == nil)

@@ -135,6 +135,7 @@ function Region:ClearScripts()
     for name in pairs(d.hooks) do names[name]=true end
     d.scripts={}
     d.hooks={}
+    d.callbacks=nil
     for name in pairs(names) do host.bind(self,name,nil) end
 end
 property(Region,"Protected","Protected","IsProtected",false)

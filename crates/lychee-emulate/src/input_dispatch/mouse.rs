@@ -584,7 +584,7 @@ fn button_edge(
                     if !s.widgets.is_ancestor_visible(id) {
                         continue;
                     }
-                    let Some(f) = s.widgets.get(id) else {
+                    let Some(f) = s.widgets.get(id).filter(|f| f.mouse_enabled) else {
                         continue;
                     };
                     f.widget_type
@@ -601,7 +601,12 @@ fn button_edge(
                     }
                 }
                 frame::fire(state, id, "OnMouseDown", &[value])?;
-                if sim(state)?.widgets.is_ancestor_visible(id) {
+                let still_live = {
+                    let s = sim(state)?;
+                    s.widgets.is_ancestor_visible(id)
+                        && s.widgets.get(id).is_some_and(|f| f.mouse_enabled)
+                };
+                if still_live {
                     click(state, id, button, true)?;
                 }
             }
@@ -637,12 +642,27 @@ fn button_edge(
         if let Some((pressed_ids, down_pos)) = pressed {
             for id in pressed_ids {
                 frame::fire(state, id, "OnMouseUp", &[value])?;
-                if targets.contains(&id) && drag.is_none() {
+                let still_clickable = targets.contains(&id)
+                    && drag.is_none()
+                    && {
+                        let s = sim(state)?;
+                        s.widgets.is_ancestor_visible(id)
+                            && s.widgets.get(id).is_some_and(|f| f.mouse_enabled)
+                    };
+                if still_clickable {
                     let link = crate::scene_emit::clicked_link(&*sim(state)?, id, down_pos, p);
                     if let Some((target, label)) = link {
                         let target = create_string(state, &target);
                         let label = create_string(state, &label);
                         frame::fire(state, id, "OnHyperlinkClick", &[target, label, value])?;
+                    }
+                    let still_live = {
+                        let s = sim(state)?;
+                        s.widgets.is_ancestor_visible(id)
+                            && s.widgets.get(id).is_some_and(|f| f.mouse_enabled)
+                    };
+                    if !still_live {
+                        continue;
                     }
                     click(state, id, button, false)?;
                     let mut s = sim_mut(state)?;

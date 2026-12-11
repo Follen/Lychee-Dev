@@ -628,10 +628,10 @@ fn attachment(state: &mut LuaState) -> LuaResult<u32> {
     }
     if key == "ScrollChild" {
         if let Some(old) = old_scroll_child.filter(|&old| Some(old) != child) {
-            s.widgets.sync_property_subtree(old);
+            s.widgets.sync_scroll_child_subtree(old);
         }
         if let Some(c) = child {
-            s.widgets.sync_property_subtree(c);
+            s.widgets.sync_scroll_child_subtree(c);
         }
     }
     Ok(0)
