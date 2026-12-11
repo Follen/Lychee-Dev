@@ -7,13 +7,14 @@ use crate::{
     hotfix::{Fields, Overlay},
 };
 use arrow::array::{
-    ArrayRef, Float64Builder, Int64Builder, ListArray, NullBufferBuilder, RecordBatch,
-    RecordBatchOptions, StringBuilder, UInt64Builder,
+    ArrayRef, Float64Builder, Int64Array, Int64Builder, ListArray, NullBufferBuilder, RecordBatch,
+    RecordBatchOptions, StringBuilder, UInt64Array, UInt64Builder,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{Field as ArrowField, Schema};
 use bytes::Bytes;
 use datafusion_execution::memory_pool::MemoryReservation;
+use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -262,6 +263,9 @@ pub fn bit_unpack(record: &[u8], offset: usize, width: usize) -> Result<u64> {
     }
     let byte_off = offset >> 3;
     let bit_shift = offset & 7;
+    if width == 32 && bit_shift == 0 {
+        return u32(record, byte_off).map(u64::from);
+    }
     let mask = if width == 64 {
         u64::MAX
     } else {
@@ -965,19 +969,7 @@ impl Scalar {
             (Self::Int(b), Cell::Int(v)) => b.append_value(v),
             (Self::Uint(b), Cell::Uint(v)) => b.append_value(v),
             (Self::Float(b), Cell::Float(v)) => b.append_value(v),
-            (Self::Text(b), Cell::Text(v)) => {
-                if v.len() > i32::MAX as usize - b.values_slice().len() {
-                    return Err(Error::Limit("Arrow strings"));
-                }
-                let required = b.values_slice().len() + v.len();
-                let capacity = b.values_capacity();
-                if required > capacity {
-                    // Arrow 60's StringBuilder extends a Vec<u8> from a slice.
-                    let next = required.max(capacity * 2).max(8);
-                    charge(budget, next - capacity)?;
-                }
-                b.append_value(v);
-            }
+            (Self::Text(b), Cell::Text(v)) => append_text(b, &v, budget)?,
             (Self::Int(b), Cell::Null) => b.append_null(),
             (Self::Uint(b), Cell::Null) => b.append_null(),
             (Self::Float(b), Cell::Null) => b.append_null(),
@@ -995,6 +987,21 @@ impl Scalar {
             Self::Text(mut b) => Arc::new(b.finish()),
         }
     }
+}
+
+fn append_text(b: &mut StringBuilder, v: &str, budget: Option<&MemoryReservation>) -> Result<()> {
+    if v.len() > i32::MAX as usize - b.values_slice().len() {
+        return Err(Error::Limit("Arrow strings"));
+    }
+    let required = b.values_slice().len() + v.len();
+    let capacity = b.values_capacity();
+    if required > capacity {
+        // Arrow 60's StringBuilder extends a Vec<u8> from a slice.
+        let next = required.max(capacity * 2).max(8);
+        charge(budget, next - capacity)?;
+    }
+    b.append_value(v);
+    Ok(())
 }
 
 enum Row<'a> {
@@ -1026,6 +1033,7 @@ pub struct Table {
     overlay: Overlay<Fields>,
     // Overlay owns the payloads. Its ordered keys let range scans seek to the first patch.
     overlay_ids: Box<[u64]>,
+    effective_rows: usize,
 }
 
 impl Db2 {
@@ -1065,6 +1073,7 @@ impl Db2 {
             return Err(Error::Invalid("DBD and WDC field counts disagree"));
         }
         Ok(Table {
+            effective_rows: self.rows.len(),
             db: self,
             definition,
             inline,
@@ -1116,7 +1125,19 @@ impl Db2 {
 impl Table {
     /// Install a resolved hotfix index for effective reads.
     pub fn set_overlay(&mut self, patches: Overlay<Fields>) {
-        self.overlay_ids = patches.ids().collect();
+        let mut count = self.db.rows.len();
+        self.overlay_ids = patches
+            .presence()
+            .map(|(id, present)| {
+                let replaced = match &self.db.rows {
+                    Rows::Unkeyed(rows) if id == 0 => rows.len(),
+                    _ => usize::from(self.location(id, false).is_some()),
+                };
+                count = count - replaced + usize::from(present);
+                id
+            })
+            .collect();
+        self.effective_rows = count;
         self.overlay = patches;
     }
 
@@ -1167,9 +1188,13 @@ impl Table {
         effective && matches!(self.overlay.get(id.into()), Some(None))
     }
 
-    /// Exact readable row count for an unfiltered view with no active patches.
-    pub(crate) fn unfiltered_row_count(&self, effective: bool) -> Option<usize> {
-        (!effective || self.overlay_ids.is_empty()).then_some(self.db.rows.len())
+    /// Exact readable row count, including logical copies and active patches.
+    pub(crate) fn unfiltered_row_count(&self, effective: bool) -> usize {
+        if effective {
+            self.effective_rows
+        } else {
+            self.db.rows.len()
+        }
     }
 
     /// Direct non-zero logical record IDs in scan order without JSON serialization.
@@ -1225,21 +1250,43 @@ impl Table {
         effective: bool,
         batch_size: usize,
         budget: &MemoryReservation,
-        mut emit: impl FnMut(RecordBatch, MemoryReservation) -> Result<()>,
+        emit: impl FnMut(RecordBatch, MemoryReservation) -> Result<()>,
     ) -> Result<()> {
         let projection = scan.projection.as_deref();
         let schema = Arc::new(self.definition.arrow_schema(projection)?);
+        let rows = self.scan_rows(scan, ranges, effective);
+        self.decode_batches(rows, projection, schema, batch_size, budget, emit)
+    }
+
+    fn scan_rows<'a>(
+        &'a self,
+        scan: &Scan,
+        ranges: &'a [(u64, u64)],
+        effective: bool,
+    ) -> impl Iterator<Item = (u64, Row<'a>)> + 'a {
         let rows = if ranges.is_empty() {
             self.selected(scan.ids.as_deref(), effective)
         } else {
             Box::new(
                 ranges
                     .iter()
-                    .flat_map(|&(lo, hi)| self.range_rows(lo, hi, effective)),
+                    .flat_map(move |&(lo, hi)| self.range_rows(lo, hi, effective)),
             )
         };
-        let mut rows = rows.take(scan.limit.unwrap_or(usize::MAX));
-        let mut batch = Vec::with_capacity(batch_size);
+        rows.take(scan.limit.unwrap_or(usize::MAX))
+    }
+
+    fn decode_batches<'a>(
+        &'a self,
+        mut rows: impl Iterator<Item = (u64, Row<'a>)>,
+        projection: Option<&[usize]>,
+        schema: Arc<Schema>,
+        batch_size: usize,
+        budget: &MemoryReservation,
+        mut emit: impl FnMut(RecordBatch, MemoryReservation) -> Result<()>,
+    ) -> Result<()> {
+        let mut batch =
+            Vec::with_capacity(batch_size.min(rows.size_hint().1.unwrap_or(batch_size)));
         loop {
             batch.extend(rows.by_ref().take(batch_size));
             if batch.is_empty() {
@@ -1252,6 +1299,70 @@ impl Table {
             batch.clear();
         }
         Ok(())
+    }
+
+    pub(crate) fn collect_batches(
+        &self,
+        scan: &Scan,
+        ranges: &[(u64, u64)],
+        effective: bool,
+        schema: &Arc<Schema>,
+        budget: &MemoryReservation,
+        max_rows: usize,
+    ) -> Result<Vec<RecordBatch>> {
+        const BATCH: usize = 1024;
+        let projection = scan.projection.as_deref();
+        // Workers own disjoint output batches. Streamed reads keep their original
+        // backpressure and only collected, wide base scans take this path.
+        if let Rows::Keyed(base) = &self.db.rows
+            && (!effective || self.overlay_ids.is_empty())
+            && scan.ids.is_none()
+            && ranges.is_empty()
+            && schema.fields.len() >= 8
+        {
+            let n = base.len().min(scan.limit.unwrap_or(usize::MAX));
+            if n >= 4 * BATCH && n <= max_rows {
+                let parallel = base[..n]
+                    .par_chunks(BATCH)
+                    .map(|chunk| {
+                        let rows: Vec<_> = chunk
+                            .iter()
+                            .map(|(id, loc)| (u64::from(*id), Row::Base(loc)))
+                            .collect();
+                        let work = budget.new_empty();
+                        let batch =
+                            self.batch(&rows, projection, Arc::clone(schema), Some(&work))?;
+                        work.try_resize(batch.get_array_memory_size())?;
+                        Ok((batch, work))
+                    })
+                    .collect::<Result<Vec<_>>>();
+                // Serial decoding preserves the first error and precise budget
+                // behavior when several scratch reservations cannot coexist.
+                if let Ok(batches) = parallel {
+                    return Ok(batches.into_iter().map(|(batch, _)| batch).collect());
+                }
+            }
+        }
+        let mut batches = Vec::new();
+        let mut count = 0;
+        self.decode_batches(
+            self.scan_rows(scan, ranges, effective),
+            projection,
+            Arc::clone(schema),
+            BATCH,
+            budget,
+            |batch, work| {
+                count += batch.num_rows();
+                if count > max_rows {
+                    return Err(Error::Limit("SQL result rows"));
+                }
+                drop(work);
+                budget.try_grow(batch.get_array_memory_size())?;
+                batches.push(batch);
+                Ok(())
+            },
+        )?;
+        Ok(batches)
     }
 
     fn batch(
@@ -1289,6 +1400,43 @@ impl Table {
             remaining = rest;
             let store = self.inline[index].map(|i| &self.db.fields[i]);
             let sparse = store.filter(|_| index < sparse_end);
+            let inline_string =
+                sparse.is_some() && matches!(field.kind, Kind::String | Kind::Locstring);
+            let reader = store
+                .filter(|_| {
+                    !outputs.is_empty()
+                        && !inline_string
+                        && !field.identity
+                        && records.base_count != 0
+                })
+                .map(|store| InlineColumn::new(field, store, sparse.map(|_| sparse_offset)))
+                .transpose()?;
+            if let [(_, output)] = outputs
+                && let Some(store) = sparse
+                && inline_string
+                && field.elements.is_none()
+                && records.base_count == rows.len()
+            {
+                charge(budget, ((rows.len() + 1) * 4).next_multiple_of(64))?;
+                let mut builder = StringBuilder::with_capacity(rows.len(), 0);
+                for tail in &mut records.tails {
+                    store.sparse_strings(tail, sparse_offset, 1, |raw| {
+                        append_text(&mut builder, &String::from_utf8_lossy(raw), budget)
+                    })?;
+                }
+                arrays.push((*output, Arc::new(builder.finish()) as ArrayRef));
+                sparse_offset = 0;
+                continue;
+            }
+            if let [(_, output)] = outputs
+                && let Some(array) = records.integer_array(field, reader.as_ref())?
+            {
+                arrays.push((*output, array));
+                if let Some(store) = sparse {
+                    sparse_offset = store.sparse_next(sparse_offset, field)?;
+                }
+                continue;
+            }
             let mut columns = outputs
                 .iter()
                 .map(|_| BatchColumn::new(field, rows.len(), budget))
@@ -1299,14 +1447,8 @@ impl Table {
                 records.sparse_strings(index, store, sparse_offset, &mut columns)?;
                 sparse_offset = 0;
             } else {
-                if !columns.is_empty() {
-                    let reader = store
-                        .filter(|_| !field.identity && records.base_count != 0)
-                        .map(|store| InlineColumn::new(field, store, sparse.map(|_| sparse_offset)))
-                        .transpose()?;
-                    for column in &mut columns {
-                        records.fill_column(index, reader.as_ref(), column)?;
-                    }
+                for column in &mut columns {
+                    records.fill_column(index, reader.as_ref(), column)?;
                 }
                 if let Some(store) = sparse {
                     sparse_offset = store.sparse_next(sparse_offset, field)?;
@@ -1376,10 +1518,14 @@ impl Table {
         }
         match &self.db.rows {
             Rows::Keyed(rows) => {
-                let i = rows
-                    .binary_search_by_key(&u32::try_from(id).ok()?, |r| r.0)
-                    .ok()?;
-                Some(&rows[i].1)
+                let key = u32::try_from(id).ok()?;
+                let offset = key.checked_sub(rows.first()?.0)? as usize;
+                let pair = rows.get(offset).filter(|r| r.0 == key).or_else(|| {
+                    rows.binary_search_by_key(&key, |r| r.0)
+                        .ok()
+                        .map(|i| &rows[i])
+                })?;
+                Some(&pair.1)
             }
             Rows::Unkeyed(rows) if id == 0 => rows.first(),
             Rows::Unkeyed(_) => None,
@@ -1565,6 +1711,14 @@ impl Table {
         limit: usize,
         effective: bool,
     ) -> Result<Vec<(RowKey, Fields)>> {
+        if matches!(self.db.rows, Rows::Keyed(_)) {
+            if limit != 0
+                && let Some(row) = self.location(id, effective)
+            {
+                return Ok(vec![(RowKey::Id(id), self.json_row(id, &row, None)?)]);
+            }
+            return Ok(Vec::new());
+        }
         self.selected(Some(&[id]), effective)
             .take(limit)
             .map(|(id, row)| Ok((self.row_key(id, &row), self.json_row(id, &row, None)?)))
@@ -1800,6 +1954,57 @@ impl<'a> BatchRows<'a> {
         Ok(())
     }
 
+    fn integer_array(
+        &self,
+        field: &Field,
+        reader: Option<&InlineColumn<'_>>,
+    ) -> Result<Option<ArrayRef>> {
+        if field.elements.is_some() || !matches!(field.kind, Kind::Uint | Kind::Int) {
+            return Ok(None);
+        }
+        let rows = self.rows.len();
+        if field.identity {
+            charge(self.budget, rows * 8)?;
+            return Ok(Some(if field.kind == Kind::Uint {
+                Arc::new(UInt64Array::from_iter_values(
+                    self.rows.iter().map(|(id, _)| *id),
+                ))
+            } else {
+                let mut ids = Vec::with_capacity(rows);
+                for (id, _) in self.rows {
+                    ids.push(field.signed_id(*id)?);
+                }
+                Arc::new(Int64Array::from(ids))
+            }));
+        }
+        let Some(reader) = reader else {
+            return Ok(None);
+        };
+        let NumberReader::Bits(width @ (8 | 16 | 32 | 64)) = reader.numbers else {
+            return Ok(None);
+        };
+        if self.base_count != rows || !reader.offset.is_multiple_of(8) {
+            return Ok(None);
+        }
+        charge(self.budget, rows * 8)?;
+        let at = reader.offset / 8;
+        let bits = usize::from(field.bits);
+        let array: ArrayRef = if field.kind == Kind::Uint {
+            let mask = u64::MAX >> (64 - bits);
+            let mut values = Vec::with_capacity(rows);
+            aligned_values(&self.tails, at, width, |raw| values.push(raw & mask))?;
+            Arc::new(UInt64Array::from(values))
+        } else {
+            let sign_bits = reader.value_bits.min(bits).max(1);
+            let mut signed = Vec::with_capacity(rows);
+            aligned_values(&self.tails, at, width, |raw| {
+                signed.push(sign_extend(raw, sign_bits))
+            })?;
+            Arc::new(Int64Array::from(signed))
+        };
+        Ok(Some(array))
+    }
+
     fn fill_column(
         &self,
         index: usize,
@@ -1807,9 +2012,31 @@ impl<'a> BatchRows<'a> {
         column: &mut BatchColumn,
     ) -> Result<()> {
         if let Some(reader) = reader
-            && reader.fill_primitive(column, self)?
+            && column.list.is_none()
+            && self.base_count == self.rows.len()
         {
-            return Ok(());
+            if let Scalar::Text(builder) = &mut column.scalar {
+                // InlineColumn already validated the fixed 32-bit string pointer.
+                let at = reader.offset / 8;
+                for ((_, row), tail) in self.rows.iter().zip(&self.tails) {
+                    let Row::Base(loc) = row else {
+                        unreachable!("all rows are base records")
+                    };
+                    let raw = tail
+                        .get(at..)
+                        .and_then(|s| s.first_chunk::<4>())
+                        .ok_or(Error::Invalid("WDC packed field extent"))?;
+                    let value = self
+                        .table
+                        .db
+                        .text(loc, at, u64::from(u32::from_le_bytes(*raw)))?;
+                    append_text(builder, &value, self.budget)?;
+                }
+                return Ok(());
+            }
+            if reader.fill_aligned_float(column, self)? {
+                return Ok(());
+            }
         }
         for (i, (id, row)) in self.rows.iter().enumerate() {
             let present = match (reader, row) {
@@ -1943,37 +2170,21 @@ impl<'a> InlineColumn<'a> {
         Ok(())
     }
 
-    fn fill_primitive(&self, column: &mut BatchColumn, rows: &BatchRows<'_>) -> Result<bool> {
+    fn fill_aligned_float(&self, column: &mut BatchColumn, rows: &BatchRows<'_>) -> Result<bool> {
         let NumberReader::Bits(width @ (8 | 16 | 32 | 64)) = self.numbers else {
             return Ok(false);
         };
-        if column.list.is_some()
-            || rows.base_count != rows.tails.len()
-            || !self.offset.is_multiple_of(8)
-        {
+        if !self.offset.is_multiple_of(8) {
             return Ok(false);
         }
         let at = self.offset / 8;
-        let bits = usize::from(self.field.bits);
-        match &mut column.scalar {
-            Scalar::Uint(b) => {
-                let mask = u64::MAX >> (64 - bits);
-                aligned_values(&rows.tails, at, width, |raw| b.append_value(raw & mask))?;
-            }
-            Scalar::Int(b) => {
-                let sign_bits = self.value_bits.min(bits).max(1);
-                aligned_values(&rows.tails, at, width, |raw| {
-                    b.append_value(sign_extend(raw, sign_bits))
-                })?;
-            }
-            Scalar::Float(b) => {
-                aligned_values(&rows.tails, at, width, |raw| {
-                    let value = f64::from(f32::from_bits(raw as u32));
-                    b.append_option(value.is_finite().then_some(value));
-                })?;
-            }
-            Scalar::Text(_) => return Ok(false),
-        }
+        let Scalar::Float(b) = &mut column.scalar else {
+            return Ok(false);
+        };
+        aligned_values(&rows.tails, at, width, |raw| {
+            let value = f64::from(f32::from_bits(raw as u32));
+            b.append_option(value.is_finite().then_some(value));
+        })?;
         Ok(true)
     }
 }

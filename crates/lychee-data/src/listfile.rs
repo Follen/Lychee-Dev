@@ -85,7 +85,7 @@ pub struct Listfile {
         deserialize_with = "deserialize_entries"
     )]
     #[schemars(with = "Vec<Entry>")]
-    entries: Vec<Block>,
+    entries: Vec<Segment>,
     pub rejected: usize,
 }
 
@@ -123,13 +123,6 @@ mod borrowed {
 }
 
 impl Block {
-    fn entries(&self) -> impl Iterator<Item = borrowed::Entry<'_>> {
-        self.rows.iter().map(|row| borrowed::Entry {
-            id: row.id,
-            path: &self.paths[row.path.clone()],
-        })
-    }
-
     fn add(&mut self, id: u32, path: &str, limits: &Limits) -> Result<bool> {
         let trimmed = path.trim();
         if id == 0 || trimmed.is_empty() || path.len() > limits.path_bytes || path.contains('\0') {
@@ -157,13 +150,7 @@ impl Block {
 
     fn canonicalize(&mut self) {
         let mut bytes = std::mem::take(&mut self.paths).into_bytes();
-        for b in &mut bytes {
-            *b = if *b == b'\\' {
-                b'/'
-            } else {
-                b.to_ascii_lowercase()
-            };
-        }
+        normalize_ascii(&mut bytes);
         self.paths = String::from_utf8(bytes).expect("ASCII normalization preserves UTF-8");
         self.sort();
     }
@@ -225,6 +212,125 @@ impl Block {
     }
 }
 
+#[derive(Clone)]
+enum Segment {
+    Indexed(Block),
+    // Strictly increasing IDs need only one seek point per 64 records.
+    Ordered {
+        lines: String,
+        seeks: Vec<(u32, usize)>,
+        count: usize,
+        last: u32,
+    },
+}
+
+impl Segment {
+    fn ordered(chunk: &[u8], limits: &Limits) -> Option<Self> {
+        if !chunk.is_ascii() || memchr::memchr(0, chunk).is_some() {
+            return None;
+        }
+        let text = std::str::from_utf8(chunk).ok()?;
+        let mut seeks = Vec::new();
+        let (mut last, mut count) = (0, 0usize);
+        for line in text.lines() {
+            let (id, path) = split_id(line)?;
+            // The common case is already trimmed; unusual whitespace uses the
+            // importer below, including its full Unicode trimming rules.
+            if path.as_bytes().first().is_some_and(|b| *b <= b' ')
+                || path.as_bytes().last().is_some_and(|b| *b <= b' ')
+            {
+                return None;
+            }
+            if id <= last
+                || path.is_empty()
+                || path.starts_with('"')
+                || path.len() > limits.path_bytes
+            {
+                return None;
+            }
+            if count.is_multiple_of(64) {
+                seeks.push((id, line.as_ptr() as usize - text.as_ptr() as usize));
+            }
+            last = id;
+            count += 1;
+        }
+        let mut bytes = chunk.to_vec();
+        normalize_ascii(&mut bytes);
+        Some(Self::Ordered {
+            lines: String::from_utf8(bytes).ok()?,
+            seeks,
+            count,
+            last,
+        })
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Indexed(b) => b.rows.len(),
+            Self::Ordered { count, .. } => *count,
+        }
+    }
+
+    fn bounds(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::Indexed(b) => Some((b.rows.first()?.id, b.rows.last()?.id)),
+            Self::Ordered { seeks, last, .. } => Some((seeks.first()?.0, *last)),
+        }
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Self::Indexed(b) => &b.paths,
+            Self::Ordered { lines, .. } => lines,
+        }
+    }
+
+    fn entries(&self, id: Option<u32>) -> impl Iterator<Item = borrowed::Entry<'_>> {
+        use rayon::iter::Either;
+        match self {
+            Self::Indexed(b) => {
+                let rows = if let Some(id) = id {
+                    let from = b.rows.partition_point(|r| r.id < id);
+                    let tail = &b.rows[from..];
+                    &tail[..tail.partition_point(|r| r.id == id)]
+                } else {
+                    &b.rows
+                };
+                Either::Left(rows.iter().map(|r| borrowed::Entry {
+                    id: r.id,
+                    path: &b.paths[r.path.clone()],
+                }))
+            }
+            Self::Ordered { lines, seeks, .. } => {
+                let slice = if let Some(id) = id {
+                    let stop = seeks.partition_point(|&(start, _)| start <= id);
+                    let start = seeks[stop.saturating_sub(1)].1;
+                    &lines[start..seeks.get(stop).map_or(lines.len(), |&(_, end)| end)]
+                } else {
+                    lines
+                };
+                Either::Right(slice.lines().filter_map(move |line| {
+                    let (key, path) = split_id(line)?;
+                    id.is_none_or(|id| id == key).then(|| borrowed::Entry {
+                        id: key,
+                        path: path.trim(),
+                    })
+                }))
+            }
+        }
+    }
+}
+
+fn normalize_ascii(bytes: &mut [u8]) {
+    for b in bytes {
+        *b = if *b == b'\\' {
+            b'/'
+        } else {
+            b.to_ascii_lowercase()
+        };
+    }
+}
+
 fn normalize(path: &str) -> Cow<'_, str> {
     let path = path.trim();
     if path
@@ -238,12 +344,12 @@ fn normalize(path: &str) -> Cow<'_, str> {
 }
 
 fn serialize_entries<S: serde::Serializer>(
-    blocks: &[Block],
+    blocks: &[Segment],
     ser: S,
 ) -> std::result::Result<S::Ok, S::Error> {
     use serde::ser::SerializeSeq;
-    let mut seq = ser.serialize_seq(Some(blocks.iter().map(|b| b.rows.len()).sum()))?;
-    for entry in blocks.iter().flat_map(Block::entries) {
+    let mut seq = ser.serialize_seq(Some(blocks.iter().map(Segment::len).sum()))?;
+    for entry in blocks.iter().flat_map(|b| b.entries(None)) {
         seq.serialize_element(&entry)?;
     }
     seq.end()
@@ -253,7 +359,7 @@ impl std::fmt::Debug for Listfile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let entries = std::fmt::from_fn(|f| {
             f.debug_list()
-                .entries(self.entries.iter().flat_map(Block::entries))
+                .entries(self.entries.iter().flat_map(|b| b.entries(None)))
                 .finish()
         });
         f.debug_struct("Listfile")
@@ -266,7 +372,7 @@ impl std::fmt::Debug for Listfile {
 
 fn deserialize_entries<'de, D: serde::Deserializer<'de>>(
     de: D,
-) -> std::result::Result<Vec<Block>, D::Error> {
+) -> std::result::Result<Vec<Segment>, D::Error> {
     let entries = Vec::<Entry>::deserialize(de)?;
     let mut block = Block::default();
     for Entry { id, path } in entries {
@@ -277,7 +383,7 @@ fn deserialize_entries<'de, D: serde::Deserializer<'de>>(
         block.push(id, path);
     }
     block.canonicalize();
-    Ok(vec![block])
+    Ok(vec![Segment::Indexed(block)])
 }
 
 fn split_id(line: &str) -> Option<(u32, &str)> {
@@ -354,17 +460,21 @@ impl Listfile {
         chunks.push(rest);
         let accepted = AtomicUsize::new(0);
         let rejected = AtomicUsize::new(0);
-        let parse = |chunk: &[u8]| -> Result<Block> {
-            let mut block = Block::default();
-            let invalid = block.parse_lines(chunk, limits)?;
-            // Charge the original row count before dropping duplicate pairs.
-            let count = block.rows.len();
+        let parse = |chunk: &[u8]| -> Result<Segment> {
+            let (segment, count) = if let Some(segment) = Segment::ordered(chunk, limits) {
+                let count = segment.len();
+                (segment, count)
+            } else {
+                let mut block = Block::default();
+                rejected.fetch_add(block.parse_lines(chunk, limits)?, Relaxed);
+                let count = block.rows.len();
+                block.canonicalize();
+                (Segment::Indexed(block), count)
+            };
             if accepted.fetch_add(count, Relaxed) + count > limits.entries {
                 return Err(Error::Limit("listfile entries"));
             }
-            rejected.fetch_add(invalid, Relaxed);
-            block.canonicalize();
-            Ok(block)
+            Ok(segment)
         };
         let mut entries = if chunks.len() == 1 {
             vec![parse(bytes)?]
@@ -374,29 +484,29 @@ impl Listfile {
                 .map(parse)
                 .collect::<Result<Vec<_>>>()?
         };
-        entries.retain(|block| !block.rows.is_empty());
+        entries.retain(|block| block.len() != 0);
         if entries.is_empty() {
             return Err(Error::Invalid("empty listfile"));
         }
         // A globally ordered file can keep its independently sorted blocks in place.
         if !entries
             .windows(2)
-            .all(|w| w[0].rows.last().unwrap().id < w[1].rows[0].id)
+            .all(|w| w[0].bounds().unwrap().1 < w[1].bounds().unwrap().0)
         {
             let mut merged = Block {
-                paths: String::with_capacity(entries.iter().map(|b| b.paths.len()).sum()),
-                rows: Vec::with_capacity(entries.iter().map(|b| b.rows.len()).sum()),
+                paths: String::with_capacity(entries.iter().map(|b| b.text().len()).sum()),
+                rows: Vec::with_capacity(entries.iter().map(Segment::len).sum()),
             };
-            for block in entries {
-                let base = merged.paths.len();
-                merged.paths.push_str(&block.paths);
-                merged.rows.extend(block.rows.into_iter().map(|row| Row {
-                    id: row.id,
-                    path: base + row.path.start..base + row.path.end,
-                }));
+            for entry in entries.iter().flat_map(|b| b.entries(None)) {
+                let start = merged.paths.len();
+                merged.paths.push_str(entry.path);
+                merged.rows.push(Row {
+                    id: entry.id,
+                    path: start..merged.paths.len(),
+                });
             }
             merged.sort();
-            entries = vec![merged];
+            entries = vec![Segment::Indexed(merged)];
         }
         Ok(Self {
             format,
@@ -453,7 +563,7 @@ impl Listfile {
         block.canonicalize();
         Ok(Self {
             format: Format::WowexportBinary,
-            entries: vec![block],
+            entries: vec![Segment::Indexed(block)],
             rejected,
         })
     }
@@ -470,44 +580,40 @@ impl Listfile {
             // ID ranges of distinct blocks do not overlap.
             let i = self
                 .entries
-                .partition_point(|b| b.rows.last().is_none_or(|r| r.id < id));
+                .partition_point(|b| b.bounds().is_none_or(|(_, last)| last < id));
             self.entries.get(i..=i).unwrap_or(&[])
         } else {
             &self.entries[..]
         };
-        let mut matches = blocks.iter().flat_map(|block| {
-            let rows = if let Some(id) = query.file_id {
-                let start = block.rows.partition_point(|row| row.id < id);
-                let found = &block.rows[start..];
-                &found[..found.partition_point(|row| row.id == id)]
-            } else {
-                &block.rows
-            };
-            rows.iter().filter_map(|row| {
-                if path
-                    .as_deref()
-                    .is_some_and(|p| block.paths.as_bytes()[row.path.clone()] != *p.as_bytes())
-                {
-                    return None;
-                }
-                let value = &block.paths[row.path.clone()];
-                (needle.as_deref().is_none_or(|n| value.contains(n))
+        let finder = path
+            .as_deref()
+            .filter(|_| query.file_id.is_none())
+            .map(|path| memchr::memmem::Finder::new(path.as_bytes()));
+        let mut matches = blocks
+            .iter()
+            .filter(|block| {
+                finder
+                    .as_ref()
+                    .is_none_or(|f| f.find(block.text().as_bytes()).is_some())
+            })
+            .flat_map(|b| b.entries(query.file_id))
+            .filter(|e| {
+                path.as_deref().is_none_or(|p| p == e.path)
+                    && needle.as_deref().is_none_or(|n| e.path.contains(n))
                     && extension.as_ref().is_none_or(|ext| {
-                        value
+                        e.path
                             .rsplit('/')
                             .next()
                             .and_then(|name| name.rsplit_once('.'))
                             .is_some_and(|(_, suffix)| suffix == ext)
-                    }))
-                .then_some((row.id, value))
-            })
-        });
+                    })
+            });
         let entries = matches
             .by_ref()
             .take(query.limit)
-            .map(|(id, path)| Entry {
-                id,
-                path: path.to_owned(),
+            .map(|e| Entry {
+                id: e.id,
+                path: e.path.to_owned(),
             })
             .collect();
         Matches {

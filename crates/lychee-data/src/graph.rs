@@ -201,19 +201,18 @@ impl ReverseIndex {
                 .and_then(|bits| map.get(&bits)),
             Self::Str(map) => value.as_str().and_then(|s| map.get(s)),
         };
-        slice
-            .into_iter()
-            .flatten()
-            .map(|row| {
-                let fields = match row {
-                    IndexedRow::Id(id) => table
-                        .row(*id, effective)?
-                        .ok_or(Error::Invalid("indexed DB2 row"))?,
-                    IndexedRow::Unkeyed(_, fields) => fields.as_ref().clone(),
-                };
-                Ok((row.key(), fields))
-            })
-            .collect()
+        let matches = slice.map(Vec::as_slice).unwrap_or_default();
+        let mut rows = Vec::with_capacity(matches.len());
+        for row in matches {
+            let fields = match row {
+                IndexedRow::Id(id) => table
+                    .row(*id, effective)?
+                    .ok_or(Error::Invalid("indexed DB2 row"))?,
+                IndexedRow::Unkeyed(_, fields) => fields.as_ref().clone(),
+            };
+            rows.push((row.key(), fields));
+        }
+        Ok(rows)
     }
 }
 
@@ -347,11 +346,16 @@ impl Catalog {
             .map(|(name, slot)| (name.as_str(), &slot.definition))
     }
 
+    pub(crate) fn opened(&self, normalized: &str) -> Option<Arc<Table>> {
+        self.slots.get(normalized)?.opened.try_lock().ok()?.clone()
+    }
+
     /// Load a registered table on demand, or return an explicit missing-data error.
     pub fn table(&self, name: &str) -> Result<Arc<Table>> {
         let slot = self
             .slots
-            .get(&name.to_ascii_lowercase())
+            .get(name)
+            .or_else(|| self.slots.get(&name.to_ascii_lowercase()))
             .ok_or_else(|| Error::Missing(format!("table {name}")))?;
         let mut opened = slot
             .opened
@@ -376,7 +380,8 @@ impl Catalog {
     /// Resolve a schema without loading its binary data.
     pub fn definition(&self, name: &str) -> Option<&Definition> {
         self.slots
-            .get(&name.to_ascii_lowercase())
+            .get(name)
+            .or_else(|| self.slots.get(&name.to_ascii_lowercase()))
             .map(|slot| &slot.definition)
     }
 
@@ -461,7 +466,7 @@ impl Catalog {
             EntityQuery::Id(id) => table.rows_by_id(*id, MAX_MATCHES + 1, effective)?,
             EntityQuery::Search(text) => table.search_rows(text, MAX_MATCHES + 1, effective)?,
         };
-        let mut entities = Vec::new();
+        let mut entities = Vec::with_capacity(matches.len().min(MAX_MATCHES));
         let include_tables = options.include_tables.as_ref().map(|tables| {
             tables
                 .iter()
@@ -476,7 +481,7 @@ impl Catalog {
             catalog: self,
             effective,
             budget: MAX_NODES,
-            ancestors: BTreeSet::new(),
+            ancestors: Vec::new(),
             expanded_depth: BTreeMap::new(),
             reported_unavailable: BTreeSet::new(),
             truncated_reasons: BTreeSet::new(),
@@ -504,8 +509,8 @@ impl Catalog {
         }
         let available_hops = traversal
             .hops(&name)
-            .into_iter()
             .filter(|hop| traversal.allows_hop(hop))
+            .cloned()
             .collect();
         let unmatched_columns = traversal
             .columns
@@ -620,8 +625,8 @@ struct Traversal<'a> {
     catalog: &'a Catalog,
     effective: bool,
     budget: usize,
-    ancestors: BTreeSet<(String, RowKey)>,
-    expanded_depth: BTreeMap<(String, RowKey), u8>,
+    ancestors: Vec<(&'a str, RowKey)>,
+    expanded_depth: BTreeMap<(&'a str, RowKey), u8>,
     reported_unavailable: BTreeSet<(String, String)>,
     truncated_reasons: BTreeSet<String>,
     extra: Option<(&'a str, &'a Hop)>,
@@ -631,7 +636,7 @@ struct Traversal<'a> {
     include_gaps: bool,
 }
 
-impl Traversal<'_> {
+impl<'a> Traversal<'a> {
     fn budget_exhausted(&mut self) -> bool {
         if self.budget > 0 {
             return false;
@@ -646,15 +651,17 @@ impl Traversal<'_> {
             .insert(format!("max links per hop ({MAX_MATCHES}) reached"));
     }
 
-    fn hops(&self, name: &str) -> Vec<Hop> {
-        let mut hops = self.catalog.hops(name);
-        if let Some((table, hop)) = self.extra
-            && name == table
-            && !hops.contains(hop)
-        {
-            hops.push(hop.clone());
-        }
-        hops
+    fn hops(&self, name: &str) -> impl Iterator<Item = &'a Hop> + use<'a> {
+        let registered = self
+            .catalog
+            .hops_by_source
+            .get(name)
+            .into_iter()
+            .flat_map(|sources| sources.values().flatten());
+        let extra = self.extra.and_then(|(table, hop)| {
+            (name == table && !registered.clone().any(|h| h == hop)).then_some(hop)
+        });
+        registered.chain(extra)
     }
 
     fn allows_hop(&self, hop: &Hop) -> bool {
@@ -687,7 +694,7 @@ impl Traversal<'_> {
 
     fn node(
         &mut self,
-        name: &str,
+        name: &'a str,
         key: RowKey,
         fields: Fields,
         remaining: u8,
@@ -695,7 +702,7 @@ impl Traversal<'_> {
     ) -> Result<Entity> {
         self.budget -= 1;
         let id = u64::from(key);
-        let node_key = (name.to_owned(), key);
+        let node_key = (name, key);
         // A ref-only entity carries only the public ID, which cannot identify an unkeyed row.
         if let RowKey::Id(_) = key {
             if self
@@ -714,14 +721,14 @@ impl Traversal<'_> {
                     gaps: Vec::new(),
                 });
             }
-            self.expanded_depth.insert(node_key.clone(), remaining);
+            self.expanded_depth.insert(node_key, remaining);
         }
         let mut links = Vec::new();
         if remaining > 0 {
             let hops = self.hops(name);
             let source_definition = self.catalog.definition(name);
-            let inserted_ancestor = self.ancestors.insert(node_key.clone());
-            for hop in &hops {
+            self.ancestors.push(node_key);
+            for hop in hops {
                 if !self.allows_hop(hop) {
                     continue;
                 }
@@ -805,13 +812,20 @@ impl Traversal<'_> {
                             if rows.len() > MAX_MATCHES {
                                 self.mark_link_limit();
                             }
+                            if values.len() == 1 {
+                                linked.entities.reserve_exact(
+                                    rows.len()
+                                        .min(MAX_MATCHES - linked.entities.len())
+                                        .min(self.budget),
+                                );
+                            }
                             for (child_id, row) in rows {
                                 if self.budget_exhausted() {
                                     break 'values;
                                 }
-                                let child_key = (hop.table.clone(), child_id);
+                                let child_key = (hop.table.as_str(), child_id);
                                 if self.ancestors.contains(&child_key)
-                                    || !link_seen.insert(child_id)
+                                    || (values.len() > 1 && !link_seen.insert(child_id))
                                 {
                                     continue;
                                 }
@@ -837,9 +851,7 @@ impl Traversal<'_> {
                     links.push(linked);
                 }
             }
-            if inserted_ancestor {
-                self.ancestors.remove(&node_key);
-            }
+            self.ancestors.pop();
         }
         Ok(Entity {
             table: name.into(),

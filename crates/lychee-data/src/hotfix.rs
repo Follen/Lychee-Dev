@@ -64,7 +64,7 @@ pub struct Cache {
 pub struct Entries {
     records: Vec<Entry>,
     #[serde(skip)]
-    tables: OnceLock<HashMap<u32, TableIndex>>,
+    tables: OnceLock<HashMap<u32, TableHistory>>,
 }
 
 impl From<Vec<Entry>> for Entries {
@@ -173,12 +173,24 @@ pub fn parse_dbcache(raw: Bytes) -> Result<Cache> {
         version
     };
     let mut entries = Vec::new();
-    walk(&raw, layout, |entry| entries.push(entry))?;
+    let mut by_table = HashMap::<_, TableHistory>::new();
+    walk(&raw, layout, |entry| {
+        by_table
+            .entry(entry.table_hash)
+            .or_default()
+            .indices
+            .push(entries.len());
+        entries.push(entry);
+    })?;
+    let entries = Entries {
+        tables: OnceLock::from(by_table),
+        records: entries,
+    };
     Ok(Cache {
         version,
         layout,
         build,
-        entries: entries.into(),
+        entries,
     })
 }
 
@@ -200,18 +212,40 @@ pub struct Overlay<T> {
 
 #[derive(Debug, Clone)]
 struct CapturedRows<T> {
+    data: Arc<BoundCapture>,
+    project: fn(&Fields) -> &T,
+}
+
+#[derive(Debug)]
+struct BoundCapture {
     records: Arc<[(u32, Option<Bytes>)]>,
-    values: Vec<OnceLock<T>>,
-    layout: Arc<RowLayout>,
-    decode: fn(&RowLayout, &[u8], u32) -> T,
+    values: Vec<OnceLock<Fields>>,
+    layout: RowLayout,
 }
 
 impl<T> CapturedRows<T> {
     fn value(&self, index: usize) -> Option<&T> {
-        let (id, payload) = &self.records[index];
-        payload
-            .as_ref()
-            .map(|bytes| self.values[index].get_or_init(|| (self.decode)(&self.layout, bytes, *id)))
+        let (id, bytes) = &self.data.records[index];
+        let bytes = bytes.as_ref()?;
+        let fields = self.data.values[index].get_or_init(|| {
+            self.data
+                .layout
+                .decode(bytes, *id)
+                .expect("immutable XFTH row was validated with this layout")
+        });
+        Some((self.project)(fields))
+    }
+}
+
+impl Overlay<Fields> {
+    fn from_capture(data: Arc<BoundCapture>) -> Self {
+        Self {
+            captured: Some(CapturedRows {
+                data,
+                project: |fields| fields,
+            }),
+            ..Self::default()
+        }
     }
 }
 
@@ -260,6 +294,7 @@ impl<T> Overlay<T> {
         }
         let rows = self.captured.as_ref()?;
         let index = rows
+            .data
             .records
             .binary_search_by_key(&u32::try_from(id).ok()?, |r| r.0)
             .ok()?;
@@ -268,11 +303,22 @@ impl<T> Overlay<T> {
 
     /// Iterate over patch IDs in ascending order, including tombstones.
     pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
-        let captured = self
-            .captured
-            .iter()
-            .flat_map(|rows| rows.records.iter().map(|r| (u64::from(r.0), ())));
-        merge_ordered(captured, self.patches.keys().map(|&id| (id, ()))).map(|(id, ())| id)
+        self.presence().map(|(id, _)| id)
+    }
+
+    pub(crate) fn presence(&self) -> impl Iterator<Item = (u64, bool)> + '_ {
+        let captured = self.captured.iter().flat_map(|rows| {
+            rows.data
+                .records
+                .iter()
+                .map(|(id, bytes)| (u64::from(*id), bytes.is_some()))
+        });
+        merge_ordered(
+            captured,
+            self.patches
+                .iter()
+                .map(|(&id, value)| (id, value.is_some())),
+        )
     }
 
     /// Merge strictly ascending unique base rows with the resolved updates using one pass.
@@ -290,7 +336,8 @@ impl<T> Overlay<T> {
         mut patch_value: impl FnMut(&'a T) -> R + 'a,
     ) -> impl Iterator<Item = (u64, R)> + 'a {
         let captured = self.captured.iter().flat_map(|rows| {
-            rows.records
+            rows.data
+                .records
                 .iter()
                 .enumerate()
                 .map(move |(i, r)| (u64::from(r.0), rows.value(i)))
@@ -309,12 +356,19 @@ pub type Fields = Map<String, Value>;
 // A valid push -1 entry disables deletions for these cached-key tables.
 const CACHED_KEY_TABLES: [u32; 2] = [3744420815, 35137211];
 
+#[derive(Debug, Clone, Default)]
+struct TableHistory {
+    indices: Vec<usize>,
+    resolved: OnceLock<TableIndex>,
+}
+
 #[derive(Debug, Clone)]
 struct TableIndex {
     // All valid payloads before the first invalid status, in push and capture order.
     payloads: Vec<usize>,
     invalid_status: bool,
     winners: Arc<[(u32, Option<Bytes>)]>,
+    bound: OnceLock<(Definition, Arc<BoundCapture>)>,
 }
 
 impl TableIndex {
@@ -356,34 +410,44 @@ impl TableIndex {
             payloads: indices,
             invalid_status,
             winners: winners.into(),
+            bound: OnceLock::new(),
         }
     }
 }
 
 impl Entries {
     fn table(&self, hash: u32) -> Option<&TableIndex> {
-        self.tables
+        let history = self
+            .tables
             .get_or_init(|| {
-                let mut tables = HashMap::<_, Vec<usize>>::new();
+                let mut tables = HashMap::<_, TableHistory>::new();
                 for (i, entry) in self.records.iter().enumerate() {
-                    tables.entry(entry.table_hash).or_default().push(i);
+                    tables.entry(entry.table_hash).or_default().indices.push(i);
                 }
                 tables
-                    .into_iter()
-                    .map(|(hash, indices)| (hash, TableIndex::new(&self.records, hash, indices)))
-                    .collect()
             })
-            .get(&hash)
+            .get(&hash)?;
+        Some(
+            history
+                .resolved
+                .get_or_init(|| TableIndex::new(&self.records, hash, history.indices.clone())),
+        )
     }
 }
 
 impl Cache {
     /// Validate every payload in push order. Decode winning fields on first access.
     pub fn overlay(&self, table_hash: u32, schema: &Definition) -> Result<Overlay<Fields>> {
-        let layout = RowLayout::new(schema)?;
         let Some(table) = self.entries.table(table_hash) else {
+            schema.validate()?;
             return Ok(Overlay::default());
         };
+        if let Some((definition, rows)) = table.bound.get()
+            && definition == schema
+        {
+            return Ok(Overlay::from_capture(Arc::clone(rows)));
+        }
+        let layout = RowLayout::new(schema)?;
         for &i in &table.payloads {
             let row = &self.entries[i];
             layout.check(&row.payload, row.record_id)?;
@@ -391,19 +455,17 @@ impl Cache {
         if table.invalid_status {
             return Err(Error::Invalid("XFTH status"));
         }
-        Ok(Overlay {
-            patches: BTreeMap::new(),
-            captured: Some(CapturedRows {
-                records: table.winners.clone(),
-                values: (0..table.winners.len()).map(|_| OnceLock::new()).collect(),
-                layout: Arc::new(layout),
-                decode: |layout, bytes, id| {
-                    layout
-                        .decode(bytes, id)
-                        .expect("immutable XFTH row was validated with this layout")
-                },
-            }),
-        })
+        let rows = Arc::new(BoundCapture {
+            records: Arc::clone(&table.winners),
+            values: (0..table.winners.len()).map(|_| OnceLock::new()).collect(),
+            layout,
+        });
+        // A capture normally binds to one layout per table. Other definitions still
+        // validate independently, without growing a cache for arbitrary caller input.
+        if table.bound.get().is_none() {
+            let _ = table.bound.set((schema.clone(), Arc::clone(&rows)));
+        }
+        Ok(Overlay::from_capture(rows))
     }
 }
 

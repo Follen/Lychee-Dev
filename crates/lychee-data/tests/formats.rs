@@ -530,3 +530,30 @@ fn blp2_gpu_converts_palette_and_bgra_base_level() {
         );
     }
 }
+#[test]
+fn listfile_ordered_text_matches_its_sorted_entry_representation() {
+    let csv = (1..=300)
+        .map(|n| format!("{};Directory\\File_{n}.BLP\r\n", 3 * n))
+        .collect::<String>();
+    let list = listfile::Listfile::parse_text(
+        listfile::Format::CommunityCsv,
+        csv.as_bytes(),
+        &Default::default(),
+    )
+    .unwrap();
+    let materialized: listfile::Listfile =
+        serde_json::from_value(serde_json::to_value(&list).unwrap()).unwrap();
+    for id in (0..=902).map(Some).chain([None]) {
+        let query = listfile::Query {
+            file_id: id,
+            query: Some("DIRECTORY/".into()),
+            limit: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            list.search(&query),
+            materialized.search(&query),
+            "id={id:?}"
+        );
+    }
+}

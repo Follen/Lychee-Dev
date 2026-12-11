@@ -78,6 +78,8 @@ use std::{
     },
 };
 
+mod direct;
+
 type DfResult<T> = datafusion_common::Result<T>;
 
 /// Tracks outstanding reservations and remembers if infallible growth exceeded the query budget.
@@ -336,6 +338,7 @@ type Reports = Arc<Mutex<Vec<ScanReport>>>;
 /// A SQL planner sharing the same static and effective tables as the graph.
 #[derive(Debug)]
 pub struct Engine {
+    last_scan: Mutex<Option<(String, Arc<direct::DirectScan>)>>,
     catalog: Arc<Catalog>,
     default_effective: bool,
 }
@@ -346,11 +349,13 @@ impl Engine {
         Self {
             catalog,
             default_effective: false,
+            last_scan: Mutex::default(),
         }
     }
 
     /// Configure whether unqualified table names resolve to `effective` instead of `static`.
     pub fn with_default_effective(mut self, default_effective: bool) -> Self {
+        self.last_scan = Mutex::default();
         self.default_effective = default_effective;
         self
     }
@@ -387,6 +392,12 @@ impl Engine {
     ) -> Result<(Output, usize)> {
         if query.text.len() > 256 << 10 || query.memory_bytes == 0 {
             return Err(Error::Limit("SQL query"));
+        }
+        if delivery.is_none()
+            && let Some(output) = self.direct(query, include_gaps).await?
+        {
+            let rows = output.batches.iter().map(RecordBatch::num_rows).sum();
+            return Ok((output, rows));
         }
         let context = Planner {
             catalog: &self.catalog,
@@ -1640,8 +1651,10 @@ impl ExecutionPlan for ScanExec {
                 }
                 Ok(())
             };
-            let result = if count_rows && let Some(rows) = db.unfiltered_row_count(effective) {
-                let rows = rows.min(scan.limit.unwrap_or(usize::MAX));
+            let result = if count_rows {
+                let rows = db
+                    .unfiltered_row_count(effective)
+                    .min(scan.limit.unwrap_or(usize::MAX));
                 if rows == 0 {
                     Ok(())
                 } else {

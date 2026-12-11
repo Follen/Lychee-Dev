@@ -2169,3 +2169,63 @@ fn wdc3_rejects_duplicate_zero_ids_without_relations() {
         Err(Error::Invalid("duplicate WDC ID"))
     ));
 }
+#[tokio::test]
+async fn direct_reads_match_datafusion_schema_batches_and_scan_evidence() {
+    let engine = sql::Engine::new(catalog());
+    for text in [
+        "SELECT COUNT(*) FROM Actor",
+        "select COUNT(*) As Total FROM static.Actor;",
+        "SELECT * FROM Actor",
+        "SELECT ID, KindID FROM Actor WHERE ID >= 1 AND ID < 5",
+        "SELECT Flags FROM Actor WHERE ID = 3 LIMIT 1",
+        "SELECT KindID FROM Actor WHERE ID >= 0",
+        "SELECT KindID FROM Actor WHERE ID > 4294967295",
+        "SELECT ID FROM effective.Actor LIMIT 2",
+        "SELECT ID FROM Actor WHERE ID >= 3 AND ID < 4",
+        "SELECT ID FROM Actor WHERE ID BETWEEN 1 AND 2",
+        "SELECT Flags, ID FROM Actor LIMIT 2",
+        "SELECT ID FROM Actor ORDER BY ID DESC LIMIT 1",
+        "SELECT ID FROM Actor LIMIT 0",
+    ] {
+        let mut query = statement(text);
+        let fast = engine.query(&query).await.unwrap();
+        // Supplying bindings uses DataFusion's parameter-aware planner.
+        query.parameters.insert("unused".into(), json!(1));
+        let reference = engine.query(&query).await.unwrap();
+        assert_eq!(fast.schema, reference.schema, "{text}");
+        assert_eq!(fast.batches, reference.batches, "{text}");
+        assert_eq!(
+            serde_json::to_value(&fast.scans).unwrap(),
+            serde_json::to_value(&reference.scans).unwrap(),
+            "{text}"
+        );
+        assert!(
+            fast.scans
+                .iter()
+                .zip(&reference.scans)
+                .all(|(a, b)| a.id_ranges == b.id_ranges),
+            "{text}: {:?} != {:?}",
+            fast.scans,
+            reference.scans
+        );
+    }
+    let q = statement("SELECT COUNT(*) FROM Actor");
+    let first = engine.query(&q).await.unwrap();
+    let effective = engine.with_default_effective(true).query(&q).await.unwrap();
+    assert!(!first.scans[0].effective && effective.scans[0].effective);
+}
+#[test]
+fn cached_xfth_binding_tracks_the_definition_and_capture() {
+    let mut cache = hotfix::parse_dbcache(cache_fixture(7, 7, &[(5, 1, 42)])).unwrap();
+    let mut schema = definition(KIND);
+    let first = cache.overlay(17, &schema).unwrap();
+    schema.fields[1].name = "Renamed".into();
+    let renamed = cache.overlay(17, &schema).unwrap();
+    assert_eq!(renamed.get(5).flatten().unwrap()["Renamed"], 42);
+    cache.entries[0].record_id = 6;
+    assert!(matches!(
+        cache.overlay(17, &schema),
+        Err(Error::Invalid("XFTH inline ID"))
+    ));
+    assert_eq!(first.get(5).flatten().unwrap()["Value"], 42);
+}
