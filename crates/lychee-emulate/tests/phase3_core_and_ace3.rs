@@ -2704,6 +2704,11 @@ fn six_product_shared_cvars_and_hot_path_c_apis() -> LuaResult<()> {
             assert(C_PvP.IsRatedArena() == false)
             assert(C_PvP.IsRatedBattleground() == false)
             assert(C_PvP.IsRatedSoloRBG() == false)
+
+            assert(type(SendChatMessage) == "function")
+            assert(type(C_ChatInfo.SendChatMessage) == "function")
+            assert(type(C_ChatInfo.SendAddonMessageLogged) == "function")
+            assert(C_Item.GetItemClassInfo(2) == "Weapon" and GetItemClassInfo(4) == "Armor")
             "#,
         )?;
         if matches!(channel, "retail" | "forever") {

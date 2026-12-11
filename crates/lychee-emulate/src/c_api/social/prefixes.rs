@@ -39,11 +39,26 @@ impl AddonMessagePrefixes {
     }
 }
 
-c_ns_fns! { register, "C_ChatInfo";
-    "RegisterAddonMessagePrefix" => register_prefix,
-    "SendAddonMessage" => send_message,
-    "IsAddonMessagePrefixRegistered" => is_prefix_registered,
-    "GetRegisteredAddonMessagePrefixes" => get_registered_prefixes,
+pub(super) fn register(state: &mut LuaState) -> LuaResult<()> {
+    crate::c_api::register_namespace(
+        state,
+        "C_ChatInfo",
+        c_methods! {
+            "RegisterAddonMessagePrefix" => register_prefix,
+            "SendAddonMessage" => send_message,
+            "SendAddonMessageLogged" => send_message,
+            "SendChatMessage" => send_chat_message,
+            "IsAddonMessagePrefixRegistered" => is_prefix_registered,
+            "GetRegisteredAddonMessagePrefixes" => get_registered_prefixes,
+        },
+    )?;
+    use lychee_lua_vm::LuaApiMut;
+    state.register_function("SendChatMessage", send_chat_message)?;
+    Ok(())
+}
+
+fn send_chat_message(_state: &mut LuaState) -> LuaResult<u32> {
+    Ok(0)
 }
 
 fn read_prefix(state: &LuaState) -> LuaResult<Vec<u8>> {

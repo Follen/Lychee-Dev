@@ -99,6 +99,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             }
         },
         "GetItemSubClassInfo" => |s| ("", false).into_stack(s),
+        "GetItemClassInfo" => get_item_class_info,
         "GetItemMaxStackSizeByID" => |s| {
             item_id(s).map(|_| 1_u32).into_stack(s)
         },
@@ -135,6 +136,10 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "GetItemGem" => |_| Ok(0),
         "GetItemUpgradeInfo" => |_| Ok(0),
     })?;
+    {
+        use lychee_lua_vm::LuaApiMut;
+        state.register_function("GetItemClassInfo", get_item_class_info)?;
+    }
     Ok(())
 }
 fn get_currency_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -378,6 +383,36 @@ fn get_item_inventory_type_by_id(state: &mut LuaState) -> LuaResult<u32> {
         _ => None,
     };
     inv_type.into_stack(state)
+}
+
+fn get_item_class_info(state: &mut LuaState) -> LuaResult<u32> {
+    const CLASSES: &[&str] = &[
+        "Consumable",
+        "Container",
+        "Weapon",
+        "Gem",
+        "Armor",
+        "Reagent",
+        "Projectile",
+        "Tradeskill",
+        "Item Enhancement",
+        "Recipe",
+        "Currency",
+        "Quiver",
+        "Quest",
+        "Key",
+        "Permanent",
+        "Miscellaneous",
+        "Glyph",
+        "Battle Pets",
+        "WoW Token",
+        "Profession",
+    ];
+    let class_id = Option::<i32>::from_stack(state, 1)?;
+    let name = class_id
+        .and_then(|id| usize::try_from(id).ok())
+        .and_then(|idx| CLASSES.get(idx).copied());
+    name.into_stack(state)
 }
 
 fn is_item_location_locked(state: &mut LuaState) -> LuaResult<u32> {
