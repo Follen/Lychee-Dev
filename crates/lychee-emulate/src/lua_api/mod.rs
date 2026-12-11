@@ -583,7 +583,10 @@ pub(crate) fn sim_mut(state: &LuaState) -> LuaResult<RefMut<'_, SimState>> {
 }
 pub(crate) fn ensure_namespace(state: &mut LuaState, name: &str) -> LuaResult<GcRef<Table>> {
     match state.try_global_val(name)? {
-        Val::Table(t) => Ok(t),
+        Val::Table(t) => {
+            state.prepare_table_fields(t)?;
+            Ok(t)
+        }
         Val::Nil => {
             let t = state.gc.alloc_table(Table::new());
             state.set_global_val(name, Val::Table(t))?;

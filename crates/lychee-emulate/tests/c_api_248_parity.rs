@@ -424,3 +424,29 @@ fn race_info_round_trips_player_race_ids_and_factions() -> LuaResult<()> {
     "#,
     )
 }
+
+#[test]
+fn classic_calendar_deferred_lookup_preserves_all_day_event_queries() -> LuaResult<()> {
+    for first in ["GetNumPendingInvites", "GetEventIndexInfo"] {
+        let mut env = environment("forever", 16_001, Files::default())?;
+        env.exec(&format!(
+            r#"
+            assert(type(C_Calendar['{first}']) == 'function')
+            for _, name in ipairs({{
+                'GetNumPendingInvites',
+                'GetEventIndexInfo',
+                'GetNumDayEvents',
+                'GetDayEvent',
+            }}) do
+                assert(type(C_Calendar[name]) == 'function', 'missing ' .. name)
+            end
+            assert(type(C_Calendar.GetNumPendingInvites()) == 'number')
+            assert(type(C_Calendar.GetNumDayEvents(0, 1)) == 'number')
+            assert(C_Calendar.GetDayEvent(0, 1, 1) == nil)
+            assert(C_Calendar.GetEventIndexInfo(1, 0, 1) == nil)
+        "#
+        ))
+        .unwrap_or_else(|e| panic!("first lookup {first}: {e}"));
+    }
+    Ok(())
+}

@@ -193,8 +193,12 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     if family.is_mainline_family() {
         register_modeled_calendar_surface(state)?;
     }
-    c_ns!(state, "C_Calendar", { "GetNumPendingInvites" => day_event_queries::query_num_pending_invites })?;
-    register_calendar_day_event_queries(state)
+    c_ns!(state, "C_Calendar", {
+        "GetNumPendingInvites" => day_event_queries::query_num_pending_invites,
+        "GetEventIndexInfo" => query_event_index_info,
+        "GetNumDayEvents" => day_event_queries::query_num_day_events,
+        "GetDayEvent" => day_event_queries::query_day_event,
+    })
 }
 
 fn register_modeled_calendar_surface(state: &mut LuaState) -> LuaResult<()> {
@@ -244,28 +248,6 @@ fn register_editable_surface(state: &mut LuaState, namespace: Namespace) -> LuaR
     editable_type::register(state, namespace)?;
     editable_texture::register(state, namespace)?;
     editable_flags::register(state, namespace)
-}
-
-fn register_calendar_day_event_queries(state: &mut LuaState) -> LuaResult<()> {
-    let namespace = ensure_namespace(state, "C_Calendar")?;
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "GetEventIndexInfo",
-        query_event_index_info,
-    )?;
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "GetNumDayEvents",
-        day_event_queries::query_num_day_events,
-    )?;
-    table_set_rust_fn_static(
-        state,
-        namespace,
-        "GetDayEvent",
-        day_event_queries::query_day_event,
-    )
 }
 
 fn read_query_arguments(state: &LuaState) -> LuaResult<(f64, Option<f64>, Option<f64>)> {
