@@ -16,8 +16,8 @@ pub(super) fn copy_plain_entries(state: &mut LuaState) -> LuaResult<u32> {
     let Some(copy) = state
         .gc
         .tables
-        .get(source)
-        .and_then(Table::copy_plain_entries)
+        .get_mut(source)
+        .and_then(Table::snapshot_plain_entries)
     else {
         return Ok(0);
     };

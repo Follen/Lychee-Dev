@@ -91,6 +91,31 @@ fn nested_watchdog_restores_the_outer_deadline_on_ok_and_err() -> LuaResult<()> 
 }
 
 #[test]
+fn numeric_loop_stops_at_each_instruction_budget_boundary() -> LuaResult<()> {
+    let mut lua = Lua::new()?;
+    const SOURCE: &str =
+        "local t = {} for i=1,80 do local k='x'..(i%5); t[k]=(t[k] or 0)+i*3 end result=t.x0";
+    lua.reset_instruction_count();
+    lua.exec(SOURCE)?;
+    let expected: f64 = lua.global("result")?;
+    let total = lua.instruction_count();
+    for limit in [31, 255, 256, 257, total - 1] {
+        lua.reset_instruction_count();
+        lua.set_instruction_budget(Some(limit));
+        assert!(
+            matches!(lua.exec(SOURCE), Err(LuaError::Runtime(e)) if e.message == "instruction budget exceeded")
+        );
+        assert_eq!(lua.instruction_count(), limit);
+    }
+    lua.reset_instruction_count();
+    lua.set_instruction_budget(Some(total));
+    lua.exec(SOURCE)?;
+    assert_eq!(lua.global::<f64>("result")?, expected);
+    assert_eq!(lua.instruction_count(), total);
+    Ok(())
+}
+
+#[test]
 fn instruction_budget_counts_dispatches_across_calls_and_coroutines() -> LuaResult<()> {
     let mut lua = Lua::new()?;
     lua.set_instruction_budget(Some(0));

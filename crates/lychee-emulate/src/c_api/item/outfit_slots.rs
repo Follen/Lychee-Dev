@@ -6,16 +6,17 @@ use crate::{
 };
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
-    let weapon_options = if source_family(state)? == crate::SourceFamily::Forever {
-        "GetOptionsForSlot"
-    } else {
-        "GetWeaponOptionsForSlot"
-    };
+    let weapon_options: &[crate::c_api::NativeMethod] =
+        if source_family(state)? == crate::SourceFamily::Forever {
+            &[("GetOptionsForSlot", get_weapon_options)]
+        } else {
+            &[("GetWeaponOptionsForSlot", get_weapon_options)]
+        };
+    crate::c_api::register_namespace(state, "C_TransmogOutfitInfo", weapon_options)?;
     crate::c_api::register_namespace(
         state,
         "C_TransmogOutfitInfo",
         &[
-            (weapon_options, get_weapon_options),
             ("IsSlotWeaponSlot", is_weapon),
             ("SlotHasSecondary", has_secondary),
             ("GetCollectionInfoForSlotAndOption", get_collection),

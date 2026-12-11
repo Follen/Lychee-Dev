@@ -190,7 +190,6 @@ pub struct CalendarSelection {
 
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     let family = source_family(state)?;
-    calendar_state_mut(state)?.event_types = event_types::default_event_types(family);
     if family.is_mainline_family() {
         register_modeled_calendar_surface(state)?;
     }

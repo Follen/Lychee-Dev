@@ -73,17 +73,18 @@ fn apply(sim: &mut SimState, locale: u32, datacenter: u32, now: u32) -> bool {
     if !can_change(sim) {
         return false;
     }
-    let input = &mut sim.gameplay.guild.preferences;
+    let guild = &mut sim.gameplay.guild;
+    let input = &mut guild.preferences;
     let change_locale = locale != 0 && locale != input.locale;
     let change_datacenter = datacenter != 0 && datacenter != input.datacenter;
     if change_locale
-        && (!sim.gameplay.guild.locale_changes
+        && (!guild.locale_changes
             || !cooldown_expired(now, input.locale_changed, input.cooldown_days))
     {
         return false;
     }
     if change_datacenter
-        && (!sim.gameplay.guild.datacenter_changes
+        && (!guild.datacenter_changes
             || !cooldown_expired(now, input.datacenter_changed, input.cooldown_days))
     {
         return false;

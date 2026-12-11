@@ -301,7 +301,8 @@ fn purchase(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn purchase_tab(host: &mut SimState, bank: i32) -> bool {
-    let model = &mut host.gameplay.bank;
+    let gameplay = &mut *host.gameplay;
+    let model = &mut gameplay.bank;
     if !usable(model, bank) || !model.purchasable_bank_types.contains(&bank) {
         return false;
     }
@@ -309,7 +310,7 @@ fn purchase_tab(host: &mut SimState, bank: i32) -> bool {
         return false;
     };
     let cost = offer.tab_cost;
-    if host.gameplay.inventory.money < cost || !offer.can_afford {
+    if gameplay.inventory.money < cost || !offer.can_afford {
         return false;
     }
     let Some(tab) = model
@@ -319,7 +320,7 @@ fn purchase_tab(host: &mut SimState, bank: i32) -> bool {
     else {
         return false;
     };
-    host.gameplay.inventory.money -= cost;
+    gameplay.inventory.money -= cost;
     model.purchased_bank_tabs.entry(bank).or_default().push(tab);
     model.next_bank_tabs.remove(&bank);
     model.purchasable_bank_types.remove(&bank);

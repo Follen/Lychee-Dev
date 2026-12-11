@@ -44,6 +44,51 @@ impl Default for ZonePvp {
         }
     }
 }
+/// Builds profile-specific gameplay data on first use. UI-only sessions do not
+/// allocate inventories, calendar defaults or other gameplay collections.
+pub struct SessionGameplay {
+    family: crate::SourceFamily,
+    data: std::cell::OnceCell<Box<GameplayState>>,
+}
+
+impl SessionGameplay {
+    pub(crate) fn new(family: crate::SourceFamily) -> Self {
+        Self {
+            family,
+            data: Default::default(),
+        }
+    }
+
+    pub(crate) fn initialized(&self) -> Option<&GameplayState> {
+        self.data.get().map(Box::as_ref)
+    }
+
+    fn for_family(family: crate::SourceFamily) -> Box<GameplayState> {
+        Box::new(GameplayState {
+            video_options: super::video_options::VideoOptions::for_family(family),
+            calendar: super::calendar::CalendarState {
+                event_types: super::calendar::event_types::default_event_types(family),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+}
+
+impl std::ops::Deref for SessionGameplay {
+    type Target = GameplayState;
+    fn deref(&self) -> &Self::Target {
+        self.data.get_or_init(|| Self::for_family(self.family))
+    }
+}
+
+impl std::ops::DerefMut for SessionGameplay {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.data.get_or_init(|| Self::for_family(self.family));
+        self.data.get_mut().expect("initialized above")
+    }
+}
+
 #[derive(Default)]
 pub struct GameplayState {
     pub behavioral_messaging_receipts: Vec<super::behavioral_messaging::BehavioralMessagingReceipt>,

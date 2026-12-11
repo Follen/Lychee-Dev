@@ -36,15 +36,43 @@ fn file_data_slot(lookup: &mut Lookup<'_>, id: i64) -> Option<u32> {
     lookup.resolve(std::str::from_utf8(&path.get_ref()[..path.position() as usize]).ok()?)
 }
 
+type DrawKey = (
+    crate::widget::FrameStrata,
+    u64,
+    i32,
+    i32,
+    u64,
+    bool,
+    DrawLayer,
+    i32,
+    u64,
+);
+type DrawItem = (
+    DrawKey,
+    u64,
+    u64,
+    UiRect,
+    UiRect,
+    Option<color_select::Part>,
+);
+
+#[derive(Default)]
+pub(crate) struct SceneScratch {
+    slots: FxHashMap<String, u32>,
+    order: Vec<DrawItem>,
+    stack: Vec<(u64, f32, f32, UiRect)>,
+}
+
 fn visit_visible(s: &SimState, stack: &mut Vec<u64>, mut visit: impl FnMut(u64)) {
     stack.clear();
     stack.extend(s.widgets.root_ids());
+    stack.reverse();
     while let Some(id) = stack.pop() {
         if let Some(f) = s.widgets.get(id)
             && f.is_displayed()
         {
             visit(id);
-            stack.extend_from_slice(&f.children);
+            stack.extend(f.children.iter().rev().copied());
         }
     }
 }
@@ -203,7 +231,7 @@ fn push_children_top_down(
         None
     };
     let is_scroll = parent.widget_type == WidgetType::ScrollFrame;
-    for &child_id in &parent.children {
+    for &child_id in parent.children.iter().rev() {
         let is_scroll_child = parent.scroll_child_id == Some(child_id);
         let child_clip = if let Some(c) = clipped {
             c
@@ -400,12 +428,11 @@ fn emit_scene_inner(
     let mut scene = FrameScene::empty(0, 0, s.viewport.width as u32, s.viewport.height as u32, 1.);
     scene.post_process = read_post_process(s);
     let root_clip = UiRect::new(0., 0., s.viewport.width, s.viewport.height);
-    let mut order = Vec::with_capacity(512);
-    let mut stack: Vec<(u64, f32, f32, UiRect)> = s
-        .widgets
-        .root_ids()
-        .map(|id| (id, 0.0, 0.0, root_clip))
-        .collect();
+    let mut scratch = std::mem::take(&mut s.scene_scratch);
+    let SceneScratch { order, stack, .. } = &mut scratch;
+    stack.extend(s.widgets.root_ids().map(|id| (id, 0., 0., root_clip)));
+    let mut quad_counts = [0; 10];
+    let mut text_counts = [0; 10];
     while let Some((id, scroll_dx, scroll_dy, clip)) = stack.pop() {
         let Some(f) = s.widgets.get(id) else {
             continue;
@@ -424,7 +451,7 @@ fn emit_scene_inner(
             if include_hit_regions && let Some(hr) = hit_region_from_rect(f, rect, clip) {
                 scene.hit_regions.push(hr);
             }
-            push_children_top_down(s, f, rect, scroll_dx, scroll_dy, clip, &mut stack);
+            push_children_top_down(s, f, rect, scroll_dx, scroll_dy, clip, stack);
             if f.is_mask || f.effective_alpha <= 0. {
                 continue;
             }
@@ -509,7 +536,7 @@ fn emit_scene_inner(
                 if include_hit_regions && let Some(hr) = hit_region_from_rect(f, rect, clip) {
                     scene.hit_regions.push(hr);
                 }
-                push_children_top_down(s, f, rect, scroll_dx, scroll_dy, clip, &mut stack);
+                push_children_top_down(s, f, rect, scroll_dx, scroll_dy, clip, stack);
             }
             if f.is_mask
                 || (owner.widget_type == WidgetType::ColorSelect
@@ -554,6 +581,12 @@ fn emit_scene_inner(
                 f.draw_sub_layer,
                 f.region_order,
             );
+            let strata = owner.frame_strata.as_index();
+            if f.widget_type == WidgetType::FontString {
+                text_counts[strata] += 1;
+            } else {
+                quad_counts[strata] += 1;
+            }
             order.push((key, id, owner.id, rect, clip, None));
         }
     }
@@ -561,7 +594,14 @@ fn emit_scene_inner(
         sort_hit_regions(s, &mut scene.hit_regions);
     }
     order.sort_unstable_by_key(|(key, _, _, _, _, part)| (*key, *part));
-    for ((strata, ..), id, owner, rect, clip, part) in order {
+    for (index, batch) in scene.strata_batches.iter_mut().enumerate() {
+        let quads = quad_counts[index];
+        batch.vertices.reserve_exact(quads * 4);
+        batch.indices.reserve_exact(quads * 6);
+        batch.runs.reserve_exact(quads);
+        batch.text_runs.reserve_exact(text_counts[index]);
+    }
+    for ((strata, ..), id, owner, rect, clip, part) in order.drain(..) {
         let f = s.widgets.get(id).unwrap();
         let owner = s.widgets.get(owner).unwrap();
         let clip = scissor(clip);
@@ -621,13 +661,15 @@ fn emit_scene_inner(
             _ => {}
         }
     }
+    s.scene_scratch = scratch;
     scene
 }
 impl WowLuaEnv {
     /// Produce the dense, one-based path table consumed by a deferred host uploader.
     pub fn emit_scene_interned(&self) -> FrameScene {
-        let mut slots = FxHashMap::default();
-        let mut scene = self.emit_scene(&mut |path| {
+        let mut state = self.state.borrow_mut();
+        let mut slots = std::mem::take(&mut state.scene_scratch.slots);
+        let mut scene = emit_scene(&mut state, &mut |path| {
             if let Some(&slot) = slots.get(path) {
                 return Some(slot);
             }
@@ -636,9 +678,10 @@ impl WowLuaEnv {
             Some(slot)
         });
         scene.texture_table.resize_with(slots.len(), String::new);
-        for (path, slot) in slots {
+        for (path, slot) in slots.drain() {
             scene.texture_table[slot as usize - 1] = path;
         }
+        state.scene_scratch.slots = slots;
         scene
     }
     pub fn emit_scene_with_lookup(&self, lookup: &mut dyn SceneTextureLookup) -> FrameScene {

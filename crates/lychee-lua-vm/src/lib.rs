@@ -356,11 +356,7 @@ impl Lua {
     /// does a direct table lookup.
     #[allow(dead_code)]
     fn get_global_val(&mut self, name: &str) -> Val {
-        let key_ref = self.state.gc.intern_string(name.as_bytes());
-        let Some(global_table) = self.state.gc.tables.get(self.state.global) else {
-            return Val::Nil;
-        };
-        global_table.get_str(key_ref, &self.state.gc.string_arena)
+        self.state.get_global_val(name)
     }
 
     /// Sets a value in the global table by name.

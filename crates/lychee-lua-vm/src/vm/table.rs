@@ -30,6 +30,54 @@ impl Node {
     }
 }
 
+#[cfg(not(feature = "send"))]
+use std::rc::Rc as SharedNodes;
+#[cfg(feature = "send")]
+use std::sync::Arc as SharedNodes;
+
+/// Ordinary tables own their hash allocation. Independent host snapshots can
+/// share it until either table writes, while keeping separate GC identities.
+#[derive(Clone)]
+enum Nodes {
+    Owned(Vec<Node>),
+    Shared(SharedNodes<Vec<Node>>),
+}
+
+impl Default for Nodes {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl Nodes {
+    fn share(&mut self) {
+        if let Self::Owned(nodes) = self
+            && !nodes.is_empty()
+        {
+            *self = Self::Shared(SharedNodes::new(std::mem::take(nodes)));
+        }
+    }
+}
+
+impl std::ops::Deref for Nodes {
+    type Target = [Node];
+    fn deref(&self) -> &[Node] {
+        match self {
+            Self::Owned(nodes) => nodes,
+            Self::Shared(nodes) => nodes,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Nodes {
+    fn deref_mut(&mut self) -> &mut [Node] {
+        match self {
+            Self::Owned(nodes) => nodes,
+            Self::Shared(nodes) => SharedNodes::make_mut(nodes).as_mut_slice(),
+        }
+    }
+}
+
 // Hash helpers
 
 /// Compute the PUC-Rio number hash: reinterpret `(n + 1.0)` bits as
@@ -98,6 +146,9 @@ const MAXBITS: u8 = 26;
 /// Maximum array part size: `2^MAXBITS`.
 const MAXASIZE: usize = 1 << MAXBITS;
 
+/// Constructor for the fields of a named, deferred host table.
+pub type FieldLoader = fn(&mut super::state::LuaState, GcRef<Table>, &'static str) -> LuaResult<()>;
+
 /// A Lua table with array + hash parts.
 ///
 /// The array part stores values for integer keys `1..=n`. The hash part
@@ -107,7 +158,7 @@ pub struct Table {
     /// Array part: values for integer keys 1..=array.len().
     array: Vec<Val>,
     /// Hash part: open-addressing with collision chaining.
-    nodes: Vec<Node>,
+    nodes: Nodes,
     /// Next free position scan point (scans backward from here).
     last_free: u32,
     /// log2 of nodes.len(). 0 when hash part is empty.
@@ -144,6 +195,7 @@ pub struct Table {
     pub(crate) security_flags: u8,
     /// Shallow write protection; unlike GC Frozen, does not pin or skip tracing.
     read_only: bool,
+    field_loader: Option<(&'static str, FieldLoader)>,
 }
 
 /// Key type for the per-slot taint map.
@@ -175,6 +227,7 @@ impl Table {
             return None;
         }
         Some(Self {
+            field_loader: self.field_loader,
             array: self.array.clone(),
             nodes: self.nodes.clone(),
             last_free: self.last_free,
@@ -183,11 +236,17 @@ impl Table {
         })
     }
 
+    /// Shallow snapshot for hosts building many independent method tables.
+    pub fn snapshot_plain_entries(&mut self) -> Option<Self> {
+        self.nodes.share();
+        self.copy_plain_entries()
+    }
+
     /// Creates an empty table with no array or hash part.
     pub fn new() -> Self {
         Self {
             array: Vec::new(),
-            nodes: Vec::new(),
+            nodes: Nodes::default(),
             last_free: 0,
             log2_size: 0,
             metatable: None,
@@ -196,6 +255,7 @@ impl Table {
             slot_taint: None,
             security_flags: 0,
             read_only: false,
+            field_loader: None,
         }
     }
 
@@ -208,11 +268,33 @@ impl Table {
         let size = if hash_size == 0 { 0 } else { 1u32 << log2_size };
         Self {
             array: vec![Val::Nil; array_size],
-            nodes: vec![Node::empty(); size as usize],
+            nodes: Nodes::Owned(vec![Node::empty(); size as usize]),
             last_free: size,
             log2_size,
             ..Self::new()
         }
+    }
+
+    /// Install a host constructor for the contents of this still-empty table.
+    pub fn defer_fields(&mut self, name: &'static str, loader: FieldLoader) {
+        self.field_loader = Some((name, loader));
+    }
+
+    pub fn deferred_fields_name(&self) -> Option<&'static str> {
+        self.field_loader.map(|(name, _)| name)
+    }
+
+    pub(crate) fn field_loader(&self) -> Option<(&'static str, FieldLoader)> {
+        self.field_loader
+    }
+
+    pub(crate) fn finish_field_load(&mut self, mut fields: Table) {
+        std::mem::swap(&mut self.array, &mut fields.array);
+        std::mem::swap(&mut self.nodes, &mut fields.nodes);
+        self.last_free = fields.last_free;
+        self.log2_size = fields.log2_size;
+        self.flags = 0;
+        self.field_loader = None;
     }
 
     /// Protects this table's entries without affecting descendants or GC lifetime.
@@ -339,7 +421,7 @@ impl Table {
     /// key entries (skips free nodes).
     pub fn hash_entries(&self) -> Vec<(Val, Val)> {
         let mut entries = Vec::new();
-        for node in &self.nodes {
+        for node in self.nodes.iter() {
             if !node.key.is_nil() {
                 entries.push((node.key, node.value));
             }
@@ -427,7 +509,7 @@ impl Table {
     where
         F: FnMut(Val, Val),
     {
-        for node in &self.nodes {
+        for node in self.nodes.iter() {
             if !node.key.is_nil() {
                 visit(node.key, node.value);
             }
@@ -661,7 +743,7 @@ impl Table {
             }
             let actual_size = 1u32 << log2;
             let new_nodes = vec![Node::empty(); actual_size as usize];
-            let old = core::mem::replace(&mut self.nodes, new_nodes);
+            let old = core::mem::replace(&mut self.nodes, Nodes::Owned(new_nodes));
             self.log2_size = log2;
             self.last_free = actual_size;
             old
@@ -682,7 +764,7 @@ impl Table {
 
         // Step 4: Re-insert all old hash entries (backward for chain
         // ordering compatibility with PUC-Rio).
-        for node in old_nodes.into_iter().rev() {
+        for node in old_nodes.iter().copied().rev() {
             if !node.value.is_nil() {
                 // Try to place integer keys back into the (possibly larger)
                 // array part first via raw_set.
@@ -1056,14 +1138,60 @@ impl Table {
         if self.read_only {
             return Err(runtime_error("attempt to modify a read-only table"));
         }
-        // Invalidate metamethod cache for `__` keys.
         if let Val::Str(r) = key
-            && let Some(s) = strings.get(r)
-            && s.data().starts_with(b"__")
+            && let Some(string) = strings.get(r)
         {
-            self.flags = 0;
+            if self.flags != 0 && string.data().starts_with(b"__") {
+                self.flags = 0;
+            }
+            // Existing string slots never resize. Both the hash and identity
+            // are already determined by interning.
+            if !self.nodes.is_empty() {
+                let home = string.hash() as usize & (self.nodes.len() - 1);
+                if let Some(index) =
+                    self.find_node(home, |k| matches!(k, Val::Str(stored) if stored == r))
+                {
+                    self.nodes[index].value = value;
+                    return Ok(0);
+                }
+            }
         }
         self.raw_set_impl(key, value, strings, true)
+    }
+
+    /// Replace an existing non-nil string field with a number without growing
+    /// the table or creating any new GC edges. The caller checks frame taint.
+    #[inline]
+    pub(crate) fn update_clean_number(
+        &mut self,
+        key: GcRef<LuaString>,
+        number: f64,
+        strings: &Arena<LuaString>,
+    ) -> bool {
+        if self.security_flags != 0
+            || self.read_only
+            || self.slot_taint.is_some()
+            || self.field_loader.is_some()
+            || self.nodes.is_empty()
+        {
+            return false;
+        }
+        let Some(string) = strings.get(key) else {
+            return false;
+        };
+        let home = string.hash() as usize & (self.nodes.len() - 1);
+        let Some(index) = self.find_node(home, |k| matches!(k, Val::Str(stored) if stored == key))
+        else {
+            return false;
+        };
+        if self.nodes[index].value.is_nil() {
+            return false;
+        }
+        self.nodes[index].value = Val::Num(number);
+        if self.flags != 0 && string.data().starts_with(b"__") {
+            self.flags = 0;
+        }
+        true
     }
 
     /// Inner implementation of `raw_set`. The `allow_rehash` flag
@@ -1137,7 +1265,7 @@ impl Table {
             return false;
         }
 
-        self.nodes = vec![Node::empty(); 2];
+        self.nodes = Nodes::Owned(vec![Node::empty(); 2]);
         self.last_free = 2;
         self.log2_size = 1;
         let bucket = self.main_position(&key, strings);

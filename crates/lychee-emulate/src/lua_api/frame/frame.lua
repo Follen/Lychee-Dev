@@ -441,7 +441,7 @@ function CreateForbiddenFrame(kind,name,parent,template,id)
     if frame and id then frame:SetID(id) end
     return frame
 end
-for name,methods in pairs(types) do
+local function installTypeMethods(methods)
     function methods:IsObjectType(t)
         local own=self:GetObjectType()
         return t==own or t=="Region" or (t=="Frame" and self.RegisterEvent~=nil) or (t=="Button" and own=="CheckButton")
@@ -459,7 +459,14 @@ end
 -- XML with useForbiddenObjectTable keeps independent fields behind the same native identity.
 -- Only declarations from Blizzard XML can bind a method across these two tables.
 local privateTypes={}
-for name, methods in pairs(types) do privateTypes[name]=copyMethods(methods) end
+local installed={}
+for name, methods in pairs(types) do
+    if not installed[methods] then
+        installTypeMethods(methods)
+        installed[methods]=true
+    end
+    privateTypes[name]=copyMethods(methods)
+end
 privateObject=function(object)
     if publicObjects[object] then return object end
     if privateObjects[object] then return privateObjects[object] end

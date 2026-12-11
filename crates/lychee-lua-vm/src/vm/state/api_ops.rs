@@ -12,6 +12,40 @@ use crate::vm::gc::arena::GcRef;
 use crate::vm::metatable::{MAXTAGLOOP, TMS, fasttm, gettmbyobj, val_raw_equal};
 
 impl LuaState {
+    /// Populate a deferred host table before its contents become observable.
+    #[inline]
+    pub fn prepare_table_fields(&mut self, table: GcRef<Table>) -> LuaResult<()> {
+        if let Some((name, load)) = self.gc.tables.get(table).and_then(Table::field_loader) {
+            // Build away from the published table. A failed constructor can be
+            // retried without exposing a partially constructed namespace.
+            let staging = self.gc.alloc_table(Table::new());
+            let top = self.top;
+            self.push(Val::Table(staging));
+            let result = load(self, staging, name);
+            self.top = top;
+            result?;
+            if self.gc.tables.is_frozen(table) {
+                self.gc.freeze_table(staging);
+                self.gc
+                    .tables
+                    .clear_flag(staging, crate::vm::gc::arena::Flag::Frozen);
+            }
+            let entries = self
+                .gc
+                .tables
+                .get_mut(staging)
+                .map(std::mem::take)
+                .ok_or_else(|| crate::runtime_error("missing deferred entries"))?;
+            self.gc
+                .tables
+                .get_mut(table)
+                .ok_or_else(|| crate::runtime_error("missing deferred table"))?
+                .finish_field_load(entries);
+            self.gc.barrier_back(table);
+        }
+        Ok(())
+    }
+
     /// Metamethod-aware table index: `t[key]` with `__index` chain.
     ///
     /// Equivalent to PUC-Rio's `lua_gettable`. Follows `__index` metamethods
@@ -29,6 +63,7 @@ impl LuaState {
         for _ in 0..MAXTAGLOOP {
             current = checked_secret_table_read(self, current, None)?;
             let method = if let Val::Table(r) = current {
+                self.prepare_table_fields(r)?;
                 contents_secret |= table_wraps_contents(self, r);
                 let value = self
                     .gc
@@ -64,6 +99,7 @@ impl LuaState {
         let mut current = t;
         for _ in 0..MAXTAGLOOP {
             let method = if let Val::Table(r) = current {
+                self.prepare_table_fields(r)?;
                 let existing = self
                     .gc
                     .tables

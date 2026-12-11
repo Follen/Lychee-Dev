@@ -67,14 +67,13 @@ fn set_ability(state: &mut LuaState) -> LuaResult<u32> {
 
 fn set_unlocked_ability(sim: &mut SimState, slot: usize, index: usize, ability: u32) -> Option<()> {
     let catalog = super::abilities::catalog(sim)?;
-    let loadout = sim.gameplay.pets.loadout[slot].as_mut()?;
+    let pets = &mut sim.gameplay.pets;
+    let loadout = pets.loadout[slot].as_mut()?;
     let selected = loadout.abilities.get_mut(index)?;
     if *selected == ability {
         return None;
     }
-    let pet = sim
-        .gameplay
-        .pets
+    let pet = pets
         .entries
         .iter()
         .find(|pet| pet.is_collected && pet.pet_id == loadout.id)?;

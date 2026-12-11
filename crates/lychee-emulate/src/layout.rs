@@ -543,6 +543,42 @@ fn resolve_uncached_frame_layout(
     let parent_rect = resolve_parent_rect(registry, frame, screen_width, screen_height, cache);
     let scale = frame.effective_scale;
     let layout_scale = authored_layout_scale(registry, frame);
+    if let Some(parent) = frame.parent_id
+        && matches!(
+            frame.widget_type,
+            WidgetType::Texture | WidgetType::FontString
+        )
+        && frame.anim_scale.is_none()
+        && frame.anim_offset_x == 0.
+        && frame.anim_offset_y == 0.
+        && !frame.effective_screen_clamp(registry.retail_clamp)
+        && let [first, last] = frame.anchors.as_slice()
+        && first.point == AnchorPoint::TopLeft
+        && last.point == AnchorPoint::BottomRight
+        && [first, last].iter().all(|a| {
+            a.relative_point == a.point
+                && a.relative_to_id.map(|id| id as u64) == Some(parent)
+                && a.x_offset == 0.
+                && a.y_offset == 0.
+        })
+        && parent_rect.width >= 0.
+        && parent_rect.height >= 0.
+    {
+        // Preserve the two rounded edge subtractions performed by the general solver.
+        let rect = LayoutRect::new(
+            parent_rect.x,
+            parent_rect.y,
+            (parent_rect.x + parent_rect.width) - parent_rect.x,
+            (parent_rect.y + parent_rect.height) - parent_rect.y,
+        );
+        let (rect_valid, anchor_invalidated) = cached_target_rect_status(registry, parent, cache);
+        return CachedFrameLayout {
+            rect,
+            rect_valid,
+            anchor_invalidated,
+            eff_scale: scale,
+        };
+    }
     let mut base_rect = resolve_frame_layout_rect(
         registry,
         frame,

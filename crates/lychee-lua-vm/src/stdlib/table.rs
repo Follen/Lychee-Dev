@@ -299,6 +299,7 @@ pub fn tab_remove(state: &mut LuaState) -> LuaResult<u32> {
 
 pub fn tab_foreach(state: &mut LuaState) -> LuaResult<u32> {
     let tref = check_table(state, "foreach", 0)?;
+    state.prepare_table_fields(tref)?;
     let func_val @ Val::Function(_) = arg(state, 1) else {
         return Err(bad_argument("foreach", 2, "function expected"));
     };

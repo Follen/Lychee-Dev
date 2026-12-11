@@ -49,7 +49,7 @@ pub trait LuaApiMut: LuaApi {
     where
         Self: Sized,
     {
-        let val = self.get_global_val(name);
+        let val = self.try_global_val(name)?;
         V::from_lua(val, self)
     }
 
@@ -65,12 +65,23 @@ pub trait LuaApiMut: LuaApi {
     /// Reads a value from the global table for trusted embedding code.
     /// Lua-facing global reads must use the checked VM access path.
     fn get_global_val(&mut self, name: &str) -> Val {
+        self.try_global_val(name).unwrap_or(Val::Nil)
+    }
+
+    /// Raw embedding lookup that also reports failures from host-declared fields.
+    fn try_global_val(&mut self, name: &str) -> LuaResult<Val> {
         let state = self.state_mut();
-        let key_ref = state.gc.intern_string(name.as_bytes());
-        let Some(global_table) = state.gc.tables.get(state.global) else {
-            return Val::Nil;
-        };
-        global_table.get_str(key_ref, &state.gc.string_arena)
+        let key = state.gc.intern_string(name.as_bytes());
+        let global = state.global;
+        let value = state
+            .gc
+            .tables
+            .get(global)
+            .map_or(Val::Nil, |t| t.get_str(key, &state.gc.string_arena));
+        if let Val::Table(table) = value {
+            state.prepare_table_fields(table)?;
+        }
+        Ok(value)
     }
 
     /// Sets a value in the global table by name.

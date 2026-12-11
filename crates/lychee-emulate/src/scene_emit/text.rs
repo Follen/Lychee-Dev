@@ -500,7 +500,7 @@ fn html_rows(
             row.font_height = st.font_size * f.effective_scale;
             let (r, g, b, a) = st.text_color;
             row.color = [r, g, b, a * f.effective_alpha];
-            row.justify_h.clone_from(&st.justify_h);
+            row.justify_h = st.justify_h.clone().into();
         }
         markup(s, &block.text, &mut row, f.effective_scale, lookup);
         let height = s
@@ -549,7 +549,13 @@ fn extract_wow_links(
         prefix.text.clear();
         prefix.color_spans.clear();
         prefix.inline_icons.clear();
-        markup(s, &raw[..label_start], &mut prefix, scale, &mut |_: &str| None);
+        markup(
+            s,
+            &raw[..label_start],
+            &mut prefix,
+            scale,
+            &mut |_: &str| None,
+        );
         let disp_start = prefix.text.len();
         prefix.text.clear();
         markup(
@@ -714,7 +720,9 @@ pub(crate) fn clicked_link(
                     rect.height - (messages.len() - i) as f32 * h
                 };
                 row.rect.height = h;
-                markup(s, &msg.text, &mut row, f.effective_scale, &mut |_: &str| None);
+                markup(s, &msg.text, &mut row, f.effective_scale, &mut |_: &str| {
+                    None
+                });
                 if let Some(hit) =
                     hit_test_wow_links_in_row(s, &msg.text, &row, f.effective_scale, down, up)
                 {

@@ -98,8 +98,9 @@ pub struct SoundRequest {
 
 pub struct SimState {
     pub profile: RuntimeProfile,
-    pub gameplay: crate::GameplayState,
+    pub gameplay: crate::c_api::gameplay::SessionGameplay,
     pub widgets: WidgetRegistry,
+    pub(crate) scene_scratch: crate::scene_emit::SceneScratch,
     pub templates: XmlTemplateStore,
     pub world: WorldState,
     pub(crate) pending_timers: bool,
@@ -293,18 +294,14 @@ impl SimState {
             _ => 1429,
         };
         let catalog = source.api_catalog().unwrap_or_default();
-        let gameplay = crate::GameplayState {
-            video_options: crate::c_api::video_options::VideoOptions::for_family(
-                profile.source_family,
-            ),
-            ..Default::default()
-        };
+        let gameplay = crate::c_api::gameplay::SessionGameplay::new(profile.source_family);
         Ok(Self {
             boot_mode,
             catalog,
             modules: Default::default(),
             profile,
             widgets,
+            scene_scratch: Default::default(),
             templates,
             world,
             pending_timers: false,
@@ -444,10 +441,15 @@ impl WowLuaEnv {
         let catalog = self.state.borrow().catalog.clone();
         let mut gaps = Vec::new();
         for (ns, names) in &catalog.namespaces {
-            let table = state.get_global_val(ns);
+            let table = methods::table_get(state, Val::Table(state.global), ns);
+            let pending = crate::c_api::pending_methods(state, table);
             for name in names {
                 let method = name.rsplit('.').next().unwrap_or(name);
-                if !matches!(methods::table_get(state, table, method), Val::Function(_)) {
+                let present = match &pending {
+                    Some(methods) => methods.iter().any(|(name, _)| *name == method),
+                    None => matches!(methods::table_get(state, table, method), Val::Function(_)),
+                };
+                if !present {
                     gaps.push(format!("{ns}.{method}"));
                 }
             }
@@ -580,7 +582,7 @@ pub(crate) fn sim_mut(state: &LuaState) -> LuaResult<RefMut<'_, SimState>> {
         .map_err(|_| runtime_error("simulation is busy"))
 }
 pub(crate) fn ensure_namespace(state: &mut LuaState, name: &str) -> LuaResult<GcRef<Table>> {
-    match state.get_global_val(name) {
+    match state.try_global_val(name)? {
         Val::Table(t) => Ok(t),
         Val::Nil => {
             let t = state.gc.alloc_table(Table::new());

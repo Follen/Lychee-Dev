@@ -61,6 +61,7 @@ fn store(s: &mut LuaState) -> LuaResult<u32> {
     let index = some_or_return!(tab_index(key.0), Ok(0));
     let mut host = borrow_state_mut(s)?;
     let crate::SimState { gameplay, bags, .. } = &mut *host;
+    let gameplay: &mut crate::GameplayState = gameplay;
     let bank = &mut gameplay.guild.bank;
     let tab = some_or_return!(bank.tabs.get_mut(index), Ok(0));
     if !tab.is_viewable || tab.remaining_withdrawals == 0 {

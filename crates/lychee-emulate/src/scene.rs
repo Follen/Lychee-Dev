@@ -307,8 +307,8 @@ pub struct TextDrawRun {
     pub shadow_color: [f32; 4],
     pub outline: FontOutlineMode,
     pub monochrome: bool,
-    pub justify_h: String,
-    pub justify_v: String,
+    pub justify_h: std::borrow::Cow<'static, str>,
+    pub justify_v: std::borrow::Cow<'static, str>,
     #[serde(default = "default_true")]
     pub word_wrap: bool,
     #[serde(default)]
@@ -707,7 +707,7 @@ impl FrameScene {
                 for f in tr.color {
                     h.update(&f.to_le_bytes());
                 }
-                for s in [&tr.font_key, &tr.justify_h, &tr.justify_v] {
+                for s in [tr.font_key.as_str(), &tr.justify_h, &tr.justify_v] {
                     h.update(s.as_bytes());
                     h.update(&[0]);
                 }
@@ -756,7 +756,12 @@ mod tests {
     fn append_run_does_not_merge_same_key_quads_across_text_boundary() {
         let mut list = StrataDrawList::default();
         let scissor = [0, 0, 200, 200];
-        list.push_solid_rect(UiRect::new(0.0, 0.0, 100.0, 100.0), [1.0, 0.0, 0.0, 1.0], UiBlendMode::Blend, scissor);
+        list.push_solid_rect(
+            UiRect::new(0.0, 0.0, 100.0, 100.0),
+            [1.0, 0.0, 0.0, 1.0],
+            UiBlendMode::Blend,
+            scissor,
+        );
         assert_eq!(list.runs.len(), 1);
 
         let before_run = list.runs.len();
@@ -775,14 +780,19 @@ mod tests {
             shadow_color: [0.0, 0.0, 0.0, 0.0],
             outline: FontOutlineMode::None,
             monochrome: false,
-            justify_h: "LEFT".to_owned(),
-            justify_v: "MIDDLE".to_owned(),
+            justify_h: "LEFT".into(),
+            justify_v: "MIDDLE".into(),
             word_wrap: false,
             inline_icons: Vec::new(),
         });
 
         // Second quad has identical blend/scissor/texture key; must NOT merge into run 0 across text.
-        list.push_solid_rect(UiRect::new(20.0, 20.0, 60.0, 60.0), [0.0, 1.0, 0.0, 1.0], UiBlendMode::Blend, scissor);
+        list.push_solid_rect(
+            UiRect::new(20.0, 20.0, 60.0, 60.0),
+            [0.0, 1.0, 0.0, 1.0],
+            UiBlendMode::Blend,
+            scissor,
+        );
         assert_eq!(list.runs.len(), 2);
         assert_eq!(list.text_runs[0].before_run, 1);
         assert_eq!(list.runs[0].index_count, 6);

@@ -76,6 +76,45 @@ fn has_native_member(state: &mut LuaState, namespace: &str) -> bool {
 }
 
 #[test]
+fn deferred_namespace_reflection_and_secure_identity() -> LuaResult<()> {
+    use lychee_emulate::lua_api::methods::{registry_get, table_get_static};
+    let mut env = environment("retail", 120_107, Files::default())?;
+    let state = env.lua.state_mut();
+    let secure = registry_get(state, "addon.secure");
+    let public = Val::Table(state.global);
+    let Val::Table(shell) = table_get_static(state, public, "C_ChromieTime") else {
+        panic!("missing namespace")
+    };
+    assert_eq!(
+        state.gc.tables.get(shell).unwrap().deferred_fields_name(),
+        Some("C_ChromieTime")
+    );
+    state.set_global_val("ProbeSecure", secure)?;
+    env.exec(
+        r#"
+        local ns = rawget(_G, "C_ChromieTime")
+        local seen = false
+        for k,v in pairs(_G) do
+            if k == "C_ChromieTime" then assert(rawequal(ns, v)); seen = true end
+        end
+        assert(seen)
+        local saved = rawget(ns, "CloseUI")
+        assert(type(saved) == "function")
+        rawset(ns, "CloseUI", nil)
+        local secure = rawget(ProbeSecure, "C_ChromieTime")
+        assert(not rawequal(secure, ns))
+        assert(rawequal(rawget(secure, "CloseUI"), saved))
+        assert(ns.CloseUI == nil)
+        local count = 0
+        for k,v in pairs(secure) do count = count + 1 end
+        assert(count == 4)
+        collectgarbage()
+        assert(rawequal(secure.CloseUI, saved))
+    "#,
+    )
+}
+
+#[test]
 fn all_246_ordinary_namespaces_have_native_members_across_six_profiles() -> LuaResult<()> {
     let mut ordinary: BTreeSet<_> = include_str!("fixtures/upstream-rust-namespaces.txt")
         .lines()

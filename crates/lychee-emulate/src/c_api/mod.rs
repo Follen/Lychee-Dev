@@ -173,11 +173,92 @@ pub(crate) fn set_table_array(
         crate::lua_api::methods::table_set_num(state, array, index as f64, value);
     }
 }
+type NativeMethod = (&'static str, RustFn);
+
+/// Profile-selected declarations shared by independent public and secure tables.
+#[derive(Default)]
+struct PendingNamespaces(
+    std::collections::BTreeMap<&'static str, std::borrow::Cow<'static, [NativeMethod]>>,
+);
+
+fn declarations(state: &mut LuaState) -> LuaResult<&mut PendingNamespaces> {
+    let lychee_lua_vm::Val::Userdata(handle) =
+        crate::lua_api::methods::registry_get(state, "api.pending")
+    else {
+        return Err(lychee_lua_vm::runtime_error(
+            "missing namespace declarations",
+        ));
+    };
+    state
+        .gc
+        .userdata
+        .get_mut(handle)
+        .and_then(|u| u.downcast_mut::<PendingNamespaces>())
+        .ok_or_else(|| lychee_lua_vm::runtime_error("invalid namespace declarations"))
+}
+
+pub(crate) fn pending_methods(
+    state: &mut LuaState,
+    value: lychee_lua_vm::Val,
+) -> Option<std::borrow::Cow<'static, [NativeMethod]>> {
+    let lychee_lua_vm::Val::Table(table) = value else {
+        return None;
+    };
+    let name = state.gc.tables.get(table)?.deferred_fields_name()?;
+    declarations(state).ok()?.0.get(name).cloned()
+}
+
+fn materialize(
+    state: &mut LuaState,
+    table: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
+    name: &'static str,
+) -> LuaResult<()> {
+    let methods = declarations(state)?
+        .0
+        .get(name)
+        .cloned()
+        .ok_or_else(|| lychee_lua_vm::runtime_error("missing native methods"))?;
+    for &(method, native) in methods.iter() {
+        table_set_rust_fn_static(state, table, method, native)?;
+        crate::lua_api::stub_api::bind(state, lychee_lua_vm::Val::Table(table), name, method)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn register_namespace(
     state: &mut LuaState,
-    namespace: &str,
-    methods: &[(&'static str, RustFn)],
+    namespace: &'static str,
+    methods: &'static [NativeMethod],
 ) -> LuaResult<()> {
+    use crate::lua_api::methods::{table_get_static, table_set_static};
+    use lychee_lua_vm::{Val, vm::table::Table};
+    if namespace.starts_with("C_") {
+        let global = Val::Table(state.global);
+        let entry = table_get_static(state, global, namespace);
+        let deferred = match entry {
+            Val::Nil => {
+                let mut shell = Table::new();
+                shell.defer_fields(namespace, materialize);
+                let shell = state.gc.alloc_table(shell);
+                table_set_static(state, global, namespace, Val::Table(shell));
+                true
+            }
+            Val::Table(table) => state
+                .gc
+                .tables
+                .get(table)
+                .is_some_and(|t| t.deferred_fields_name().is_some()),
+            _ => false,
+        };
+        if deferred {
+            declarations(state)?
+                .0
+                .entry(namespace)
+                .and_modify(|existing| existing.to_mut().extend_from_slice(methods))
+                .or_insert(std::borrow::Cow::Borrowed(methods));
+            return Ok(());
+        }
+    }
     let table = ensure_namespace(state, namespace)?;
     for &(name, native) in methods {
         table_set_rust_fn_static(state, table, name, native)?;
@@ -193,6 +274,16 @@ fn source_family(state: &LuaState) -> LuaResult<SourceFamily> {
 pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> {
     crate::lua_api::stub_api::install(lua)?;
     let state = lua.state_mut();
+    let pending = state
+        .gc
+        .alloc_userdata(lychee_lua_vm::vm::value::Userdata::new(Box::new(
+            PendingNamespaces::default(),
+        )));
+    crate::lua_api::methods::registry_set(
+        state,
+        "api.pending",
+        lychee_lua_vm::Val::Userdata(pending),
+    );
     secure_transfer::install_inbox(state)?;
     if profile.source_family.is_mainline_family() {
         install_all!(state;

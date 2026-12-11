@@ -76,6 +76,7 @@ impl Table {
             Some(key),
             crate::table_security::TableAccess::IndexedAssignment,
         )?;
+        state.prepare_table_fields(self.0)?;
         let value = crate::table_security::wrap_table_value(state, self.0, value);
         let table = state
             .gc

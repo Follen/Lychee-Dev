@@ -1,5 +1,6 @@
 //! Register-based Lua bytecode dispatch, call frames and upvalue lifetime.
 
+mod numeric_loop;
 mod runtime_ops;
 
 use crate::error::{LuaError, LuaResult, RuntimeError};
@@ -159,6 +160,9 @@ fn try_plain_table_get_ref(
         return false;
     }
     let result = table.get(key, &state.gc.string_arena);
+    if result.is_nil() && table.field_loader().is_some() {
+        return false;
+    }
     if result.is_nil()
         && let Some(mt) = table.metatable()
         && state
@@ -926,6 +930,25 @@ impl LuaState {
 
 use crate::runtime_error as runtime_error_simple;
 
+#[inline]
+fn check_cancel(state: &mut LuaState, proto: &Proto, pc: usize) -> LuaResult<()> {
+    if state.cancel.is_cancelled() {
+        state.call_stack[state.ci].saved_pc = pc;
+        return Err(runtime_error(proto, pc, "interrupted!"));
+    }
+    Ok(())
+}
+
+/// Conditional opcodes consume the following JMP without dispatching it.
+#[inline]
+fn conditional_jump(state: &mut LuaState, proto: &Proto, pc: usize) -> LuaResult<usize> {
+    let offset = Instruction::from_raw(proto.code[pc]).sbx();
+    if offset < 0 {
+        check_cancel(state, proto, pc)?;
+    }
+    Ok((pc + 1).wrapping_add_signed(offset as isize))
+}
+
 /// Executes the current Lua function in the given state.
 ///
 /// Assumes a Lua closure has been set up via `precall` and the current
@@ -975,6 +998,7 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
         };
 
         let mut pc = state.call_stack[state.ci].saved_pc;
+        check_cancel(state, &proto, pc + 1)?;
 
         loop {
             if pc >= proto.code.len() {
@@ -989,9 +1013,8 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
             let instr = Instruction::from_raw(proto.code[pc]);
             pc += 1;
 
-            if state.cancel.is_cancelled() {
-                state.call_stack[state.ci].saved_pc = pc;
-                return Err(runtime_error(&proto, pc, "interrupted!"));
+            if state.instruction_count & 255 == 0 {
+                check_cancel(state, &proto, pc)?;
             }
 
             // Host watchdog polling is independent of Lua-editable hooks.
@@ -1087,7 +1110,9 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                 ($event:ident, |$x:ident, $y:ident| $value:expr) => {{
                     let left = rk(&state.stack, base, &proto.constants, instr.b());
                     let right = rk(&state.stack, base, &proto.constants, instr.c());
-                    if let (Some($x), Some($y)) = (
+                    if let (Val::Num($x), Val::Num($y)) = (left, right) {
+                        state.stack_set(ra, Val::Num($value));
+                    } else if let (Some($x), Some($y)) = (
                         coerce_to_number(left, &state.gc),
                         coerce_to_number(right, &state.gc),
                     ) {
@@ -1451,8 +1476,7 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                     // with the +1 to avoid usize underflow on the intermediate.
                     let expected = a != 0;
                     if equal == expected {
-                        let jump_instr = Instruction::from_raw(proto.code[pc]);
-                        pc = ((pc as i64) + i64::from(jump_instr.sbx()) + 1) as usize;
+                        pc = conditional_jump(state, &proto, pc)?;
                     } else {
                         pc += 1;
                     }
@@ -1470,8 +1494,7 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                     };
                     let expected = a != 0;
                     if result == expected {
-                        let jump_instr = Instruction::from_raw(proto.code[pc]);
-                        pc = ((pc as i64) + i64::from(jump_instr.sbx()) + 1) as usize;
+                        pc = conditional_jump(state, &proto, pc)?;
                     } else {
                         pc += 1;
                     }
@@ -1486,8 +1509,7 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                         reg: Some(a),
                     };
                     if checked_truthiness(state, val, BOOLEAN_TEST, Some(site))? == c {
-                        let jump_instr = Instruction::from_raw(proto.code[pc]);
-                        pc = ((pc as i64) + i64::from(jump_instr.sbx()) + 1) as usize;
+                        pc = conditional_jump(state, &proto, pc)?;
                     } else {
                         pc += 1;
                     }
@@ -1504,8 +1526,7 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                     };
                     if checked_truthiness(state, rb, BOOLEAN_TEST, Some(site))? == c {
                         state.stack_set(ra, rb);
-                        let jump_instr = Instruction::from_raw(proto.code[pc]);
-                        pc = ((pc as i64) + i64::from(jump_instr.sbx()) + 1) as usize;
+                        pc = conditional_jump(state, &proto, pc)?;
                     } else {
                         pc += 1;
                     }
@@ -1513,6 +1534,9 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
 
                 OpCode::Jmp => {
                     let sbx = instr.sbx();
+                    if sbx < 0 {
+                        check_cancel(state, &proto, pc)?;
+                    }
                     pc = ((pc as i64) + i64::from(sbx)) as usize;
                 }
 
@@ -1551,6 +1575,17 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                 }
 
                 OpCode::ForLoop => {
+                    check_cancel(state, &proto, pc)?;
+                    if let Some(advanced) = numeric_loop::advance(state, ra, instr, &mut pc) {
+                        if advanced
+                            && !METERED
+                            && state.hook.hook_mask & (MASK_LINE | MASK_COUNT) == 0
+                            && option_env!("LUA_DEBUG_VM").is_none()
+                        {
+                            numeric_loop::run(state, &proto, base, &mut pc);
+                        }
+                        continue;
+                    }
                     if let Some((idx, limit, step)) = integer_for_loop_state(state, ra)
                         && let Some(next_idx) = idx.checked_add(step)
                     {
@@ -1596,6 +1631,7 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                 }
 
                 OpCode::TForLoop => {
+                    check_cancel(state, &proto, pc)?;
                     let cb = ra + 3;
                     // Set up: R(A+3) = R(A), R(A+4) = R(A+1), R(A+5) = R(A+2)
                     state.stack_set(cb + 2, state.stack_get(ra + 2));
@@ -1623,6 +1659,7 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                 }
 
                 OpCode::Call => {
+                    check_cancel(state, &proto, pc)?;
                     let b = instr.b();
                     let c = instr.c();
 
@@ -1658,6 +1695,7 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                 }
 
                 OpCode::TailCall => {
+                    check_cancel(state, &proto, pc)?;
                     let b = instr.b();
 
                     if b != 0 {

@@ -112,11 +112,45 @@ pub(crate) fn bind(
     namespace: &str,
     method: &'static str,
 ) -> LuaResult<()> {
+    use lychee_lua_vm::vm::closure::{Closure, LuaClosure, Upvalue};
+    let registered = registry_get(state, "api.registered");
     let path = format!("{namespace}.{method}");
-    let path = create_string(state, &path);
-    let key = Val::Str(state.gc.intern_string_static(method.as_bytes()));
-    let bind = registry_get(state, "api.bind");
-    call_function_state(state, bind, &[table, key, path, Val::Bool(true)])?;
+    let mut wrapper = table_get(state, registered, &path);
+    if wrapper.is_nil() {
+        let original = table_get_static(state, table, method);
+        let path_value = create_string(state, &path);
+        let Val::Function(template) = registry_get(state, "api.dispatcher") else {
+            return Err(runtime_error("missing API dispatcher"));
+        };
+        let template = state
+            .gc
+            .closures
+            .get(template)
+            .and_then(Closure::as_lua)
+            .ok_or_else(|| runtime_error("invalid API dispatcher"))?;
+        let mut closure = LuaClosure {
+            proto: template.proto.clone(),
+            env: template.env,
+            upvalues: template.upvalues.clone(),
+        };
+        for (key, slot) in closure
+            .proto
+            .upvalue_names
+            .iter()
+            .zip(&mut closure.upvalues)
+        {
+            let value = match key.as_str() {
+                "path" => path_value,
+                "original" => original,
+                "boot" => Val::Bool(true),
+                _ => continue,
+            };
+            *slot = state.gc.alloc_upvalue(Upvalue::new_closed(value));
+        }
+        wrapper = Val::Function(state.gc.alloc_closure(Closure::Lua(closure)));
+        table_set(state, registered, &path, wrapper);
+    }
+    table_set_static(state, table, method, wrapper);
     Ok(())
 }
 pub(crate) fn wrap(state: &mut LuaState, path: &str) -> LuaResult<()> {
@@ -191,7 +225,7 @@ pub(crate) fn install(lua: &mut lychee_lua_vm::Lua) -> LuaResult<()> {
             .alloc_closure(Closure::Rust(RustClosure::new(dispatch, "StubApi"))),
     );
     let result = lua.call_function(&chunk, &[dispatch])?;
-    for (key, value) in ["api.wrap", "api.clear", "api.bind"]
+    for (key, value) in ["api.wrap", "api.clear", "api.registered", "api.dispatcher"]
         .into_iter()
         .zip(result)
     {

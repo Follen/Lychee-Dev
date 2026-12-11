@@ -474,6 +474,7 @@ pub(super) fn vm_gettable(
                     Some(key),
                     TableAccess::Index,
                 )?;
+                state.prepare_table_fields(table_ref)?;
                 contents_secret |= crate::table_security::table_wraps_contents(state, table_ref);
                 let table = state
                     .gc
@@ -582,7 +583,7 @@ fn handle_table_settable(
     key: Val,
     value: Val,
 ) -> LuaResult<SettableStep> {
-    let table = state
+    let mut table = state
         .gc
         .tables
         .get(table_ref)
@@ -594,6 +595,14 @@ fn handle_table_settable(
             Some(key),
             TableAccess::IndexedAssignment,
         )?;
+    }
+    if table.field_loader().is_some() {
+        state.prepare_table_fields(table_ref)?;
+        table = state
+            .gc
+            .tables
+            .get(table_ref)
+            .ok_or_else(|| crate::runtime_error("table has been collected"))?;
     }
     let mut existing_meta_slot = false;
     if let Some(mt) = table.metatable() {

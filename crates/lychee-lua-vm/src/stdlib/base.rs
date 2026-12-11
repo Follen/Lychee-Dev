@@ -541,6 +541,7 @@ pub fn lua_rawget(state: &mut LuaState) -> LuaResult<u32> {
         return Err(bad_argument("rawget", 1, "table expected"));
     };
     check_table_access(state, table_ref, Some(key), TableAccess::Index)?;
+    state.prepare_table_fields(table_ref)?;
 
     let result = state
         .gc
@@ -565,6 +566,7 @@ pub fn lua_rawset(state: &mut LuaState) -> LuaResult<u32> {
         return Err(bad_argument("rawset", 1, "table expected"));
     };
     check_table_access(state, table_ref, Some(key), TableAccess::IndexedAssignment)?;
+    state.prepare_table_fields(table_ref)?;
 
     if state.gc.tables.is_frozen(table_ref) {
         return Err(crate::error::runtime_error(
@@ -733,6 +735,7 @@ pub fn lua_next(state: &mut LuaState) -> LuaResult<u32> {
         return Err(bad_argument("next", 1, "table expected"));
     };
     check_table_access(state, table_ref, Some(key), TableAccess::Iterate)?;
+    state.prepare_table_fields(table_ref)?;
 
     let result = state
         .gc

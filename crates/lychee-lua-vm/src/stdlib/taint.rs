@@ -502,7 +502,7 @@ fn secureexecuterange(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn collect_secure_range_entries(
-    state: &LuaState,
+    state: &mut LuaState,
     table_ref: crate::vm::gc::arena::GcRef<Table>,
 ) -> LuaResult<Vec<(Val, Val)>> {
     crate::table_security::check_table_access(
@@ -511,6 +511,7 @@ fn collect_secure_range_entries(
         None,
         crate::table_security::TableAccess::Iterate,
     )?;
+    state.prepare_table_fields(table_ref)?;
     let table = state
         .gc
         .tables

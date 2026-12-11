@@ -327,10 +327,9 @@ impl EmulateSession {
         s.ui_reload_requested
             || !s.events.is_empty()
             || s.pending_timers
-            || s.gameplay
-                .timed_signal_maps
-                .values()
-                .any(|map| !map.signals.is_empty())
+            || s.gameplay.initialized().is_some_and(|gameplay| {
+                gameplay.timed_signal_maps.values().any(|map| !map.signals.is_empty())
+            })
             || s.animation_groups.values().any(|g| g.playing && !g.paused)
             || !s.active_on_update_ids().is_empty()
             || s.widgets.cooldown_ids().any(|id| {

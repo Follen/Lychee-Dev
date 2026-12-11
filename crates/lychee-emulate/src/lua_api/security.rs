@@ -97,35 +97,77 @@ fn is_in_global_environment(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 pub(crate) fn init_secure_env(state: &mut LuaState) -> LuaResult<()> {
-    use lychee_lua_vm::vm::closure::{Closure, RustClosure};
-    let init = state.load(
-        r#"
-        local copyPlainEntries=...
-        local env={}
-        for k,v in pairs(_G) do
-            if k~="_G" then
-                if type(v)=="table" and rawget(v,0)==nil then
-                    local copy=copyPlainEntries(v)
-                    if not copy then
-                        copy={};for key,val in pairs(v) do copy[key]=val end
-                    end
-                    env[k]=copy
-                else env[k]=v end
-            end
-        end
-        env._G=env
-        return env
-    "#,
-    )?;
-    let copy = state.gc.alloc_closure(Closure::Rust(RustClosure::new(
-        super::methods::copy_plain_entries,
-        "copyPlainEntries",
-    )));
-    let env = super::methods::call_function_state(
-        state,
-        Val::Function(init.gc_ref()),
-        &[Val::Function(copy)],
-    )?;
+    use lychee_lua_vm::{
+        runtime_error,
+        table_security::{TableAccess, check_table_access},
+        vm::table::Table,
+    };
+    let global = state.global;
+    let global_key = Val::Str(state.gc.intern_string_static(b"_G"));
+    let globals = state
+        .gc
+        .tables
+        .get(global)
+        .ok_or_else(|| runtime_error("missing global table"))?;
+    let root = state.gc.alloc_table(Table::with_sizes(
+        globals.array_len(),
+        globals.hash_size() as usize,
+    ));
+    let env = Val::Table(root);
+    let mut previous = Val::Nil;
+    while let Some((key, value)) = state
+        .gc
+        .tables
+        .get(global)
+        .ok_or_else(|| runtime_error("missing global table"))?
+        .next(previous, &state.gc.string_arena)?
+    {
+        previous = key;
+        let value = if key == global_key {
+            env
+        } else if let Val::Table(table) = value {
+            let marker = Val::Num(0.);
+            check_table_access(state, table, Some(marker), TableAccess::Index)?;
+            let source = state
+                .gc
+                .tables
+                .get(table)
+                .ok_or_else(|| runtime_error("missing global namespace"))?;
+            if !source.get(marker, &state.gc.string_arena).is_nil() {
+                value
+            } else if let Some(copy) = state
+                .gc
+                .tables
+                .get_mut(table)
+                .and_then(Table::snapshot_plain_entries)
+            {
+                Val::Table(state.gc.alloc_table(copy))
+            } else {
+                check_table_access(state, table, None, TableAccess::Iterate)?;
+                let source = state
+                    .gc
+                    .tables
+                    .get(table)
+                    .ok_or_else(|| runtime_error("missing global namespace"))?;
+                let mut copy = Table::with_sizes(source.array_len(), source.hash_size() as usize);
+                let mut previous = Val::Nil;
+                while let Some((field, contents)) = source.next(previous, &state.gc.string_arena)? {
+                    copy.raw_set(field, contents, &state.gc.string_arena)?;
+                    previous = field;
+                }
+                Val::Table(state.gc.alloc_table(copy))
+            }
+        } else {
+            value
+        };
+        state
+            .gc
+            .tables
+            .get_mut(root)
+            .ok_or_else(|| runtime_error("missing secure environment"))?
+            .raw_set(key, value, &state.gc.string_arena)?;
+    }
+    state.gc.barrier_back(root);
     if super::sim(state)?
         .profile
         .source_family
