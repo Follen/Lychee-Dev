@@ -491,6 +491,16 @@ pub fn builtin_records_for_api(api: &[ApiRecord]) -> Vec<ApiRecord> {
     build_builtin_records(api.iter().any(|r| r.kind == ApiKind::Predicate))
 }
 
+pub(crate) fn shared_builtin_records(api: &[ApiRecord]) -> &'static [ApiRecord] {
+    static REGULAR: OnceLock<Vec<ApiRecord>> = OnceLock::new();
+    static SECRET: OnceLock<Vec<ApiRecord>> = OnceLock::new();
+    if api.iter().any(|r| r.kind == ApiKind::Predicate) {
+        SECRET.get_or_init(|| build_builtin_records(true))
+    } else {
+        REGULAR.get_or_init(|| build_builtin_records(false))
+    }
+}
+
 fn build_builtin_records(include_secret_builtins: bool) -> Vec<ApiRecord> {
     BUILTINS
         .iter()

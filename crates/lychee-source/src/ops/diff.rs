@@ -152,8 +152,8 @@ pub fn diff_with(
             summary,
             before_location: left_entry.and_then(|e| e.location.clone()),
             after_location: right_entry.and_then(|e| e.location.clone()),
-            before: left_entry.map(ManifestEntry::located_value),
-            after: right_entry.map(ManifestEntry::located_value),
+            before: left_entry.map(|e| e.located_value()),
+            after: right_entry.map(|e| e.located_value()),
             security_changed,
         }) {
             break;
@@ -282,6 +282,7 @@ fn diff_sets(label: &str, left: &BTreeSet<String>, right: &BTreeSet<String>) -> 
     Some(format!("{label}: {}", items.join(", ")))
 }
 
+#[derive(Debug)]
 struct ManifestEntry {
     value: Value,
     location: Option<Location>,
@@ -308,7 +309,7 @@ impl ManifestEntry {
     }
 }
 
-type Manifest = BTreeMap<(String, String), ManifestEntry>;
+type Manifest = BTreeMap<(String, String), Arc<ManifestEntry>>;
 
 struct Scope<'a> {
     topic: Option<&'a str>,
@@ -330,36 +331,102 @@ impl Scope<'_> {
     }
 }
 
-// Walk two sorted posting lists. Equal rows cancel. Equal keys can have multiple
-// variants in either order; callers reconstruct all variants of every touched key.
-fn changed_rows<K: Ord + Copy, V: Eq + Copy>(
-    before: impl Iterator<Item = (K, V)>,
-    after: impl Iterator<Item = (K, V)>,
-    mut touched: impl FnMut(K, V),
+/// The archive already orders postings by key. Retain their ordinals and the
+/// differences against the most recent revision; subsequent filters and pages
+/// can use those ordinals without reopening unchanged XML or API declarations.
+#[derive(Debug, Default)]
+pub(crate) struct DiffIndex {
+    api: Section,
+    xml: Section,
+    members: Section,
+    parents: Section,
+    entries: Mutex<BTreeMap<(String, String), Arc<ManifestEntry>>>,
+}
+
+type Project = fn(&SnapshotFile, usize) -> Option<(&str, &str, &[u8])>;
+type Changes = Arc<[(bool, usize)]>;
+
+#[derive(Debug, Default)]
+struct Section {
+    rows: OnceLock<Vec<usize>>,
+    previous: Mutex<Option<(blake3::Hash, Changes)>>,
+}
+
+impl Section {
+    fn ordinals(
+        &self,
+        index: &SnapshotFile,
+        len: fn(&SnapshotFile) -> usize,
+        project: Project,
+    ) -> &[usize] {
+        self.rows.get_or_init(|| {
+            (0..len(index))
+                .filter(|&id| project(index, id).is_some())
+                .collect()
+        })
+    }
+}
+
+fn changed_section<'a>(
+    before: &'a SnapshotFile,
+    after: &'a SnapshotFile,
+    slot: fn(&DiffIndex) -> &Section,
+    len: fn(&SnapshotFile) -> usize,
+    project: Project,
+    mut touched: impl FnMut(&'a str, &'a str),
 ) {
-    let (mut left, mut right) = (before.peekable(), after.peekable());
-    while let (Some(&(old_key, old)), Some(&(new_key, new))) = (left.peek(), right.peek()) {
-        match old_key.cmp(&new_key) {
-            Ordering::Less => {
-                touched(old_key, old);
-                left.next();
-            }
-            Ordering::Greater => {
-                touched(new_key, new);
-                right.next();
-            }
-            Ordering::Equal => {
-                if old != new {
-                    touched(old_key, old);
-                    touched(new_key, new);
+    let (left, right) = (slot(&before.diff), slot(&after.diff));
+    let prior = left
+        .previous
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|(digest, _)| *digest == after.digest())
+        .map(|(_, rows)| Arc::clone(rows));
+    let changed = prior.unwrap_or_else(|| {
+        let postings =
+            |index: &'a SnapshotFile, &id: &usize| project(index, id).map(|row| (row, id));
+        let mut a = left
+            .ordinals(before, len, project)
+            .iter()
+            .filter_map(|id| postings(before, id))
+            .peekable();
+        let mut b = right
+            .ordinals(after, len, project)
+            .iter()
+            .filter_map(|id| postings(after, id))
+            .peekable();
+        let mut changed = Vec::new();
+        while let (Some(&((x, xt, xb), i)), Some(&((y, yt, yb), j))) = (a.peek(), b.peek()) {
+            match x.cmp(y) {
+                Ordering::Less => {
+                    changed.push((false, i));
+                    a.next();
                 }
-                left.next();
-                right.next();
+                Ordering::Greater => {
+                    changed.push((true, j));
+                    b.next();
+                }
+                Ordering::Equal => {
+                    if xt != yt || xb != yb {
+                        changed.extend([(false, i), (true, j)]);
+                    }
+                    a.next();
+                    b.next();
+                }
             }
         }
-    }
-    for (key, value) in left.chain(right) {
-        touched(key, value);
+        changed.extend(a.map(|(_, i)| (false, i)));
+        changed.extend(b.map(|(_, i)| (true, i)));
+        let changed: Changes = changed.into();
+        *left.previous.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((after.digest(), Arc::clone(&changed)));
+        changed
+    });
+    for &(right, id) in changed.iter() {
+        if let Some((key, tag, _)) = project(if right { after } else { before }, id) {
+            touched(key, tag);
+        }
     }
 }
 
@@ -381,38 +448,55 @@ fn diff_api(
     left: &mut Manifest,
     right: &mut Manifest,
 ) -> Result<()> {
-    fn rows<'a>(
-        index: &'a SnapshotFile,
-        scope: &'a Scope<'_>,
-    ) -> impl Iterator<Item = (&'a str, (&'a str, &'a [u8]))> {
-        index.symbols().iter().filter_map(|row| {
-            let id = row.api.as_ref()?.to_native();
-            let (kind, name) = (row.kind.as_str(), row.name.as_str());
-            // Namespace lookup aliases refer to the same function record.
-            (kind != "namespace" && scope.category(kind) && scope.name(name))
-                .then(|| (name, (kind, index.api_bytes(id))))
-        })
-    }
     let mut keys = BTreeSet::new();
-    // Compare the archived declarations themselves: the same Lua bytes can have
-    // different extracted metadata in snapshots built with different analyzers.
-    changed_rows(
-        rows(before, scope),
-        rows(after, scope),
-        |name, (kind, _)| {
-            keys.insert((kind, name));
+    changed_section(
+        before,
+        after,
+        |d| &d.api,
+        |i| i.symbols().len(),
+        |index, id| {
+            let row = &index.symbols()[id];
+            let api = row.api.as_ref()?.to_native();
+            (row.kind != "namespace")
+                .then(|| (row.name.as_str(), row.kind.as_str(), index.api_bytes(api)))
+        },
+        |name, kind| {
+            if scope.category(kind) && scope.name(name) {
+                keys.insert((kind, name));
+            }
         },
     );
     for (kind, name) in keys {
         for (index, manifest) in [(before, &mut *left), (after, &mut *right)] {
-            let entries = named_symbols(index, name)
-                .filter(|row| row.kind.as_str() == kind)
-                .filter_map(|row| row.api.as_ref())
-                .map(|id| index.api_at(id.to_native() as usize))
-                .collect::<Result<Vec<_>>>()?;
-            if !entries.is_empty() {
-                manifest.insert((kind.into(), name.into()), api_entry(entries)?);
-            }
+            let key = (kind.to_owned(), name.to_owned());
+            let cached = index
+                .diff
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned();
+            let entry = if let Some(cached) = cached {
+                cached
+            } else {
+                let entries = named_symbols(index, name)
+                    .filter(|row| row.kind.as_str() == kind)
+                    .filter_map(|row| row.api.as_ref())
+                    .map(|id| index.api_at(id.to_native() as usize))
+                    .collect::<Result<Vec<_>>>()?;
+                if entries.is_empty() {
+                    continue;
+                }
+                let entry = Arc::new(api_entry(entries)?);
+                index
+                    .diff
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.clone(), Arc::clone(&entry));
+                entry
+            };
+            manifest.insert(key, entry);
         }
     }
     Ok(())
@@ -506,17 +590,21 @@ fn diff_templates(
     left: &mut Manifest,
     right: &mut Manifest,
 ) -> Result<()> {
-    fn files(index: &SnapshotFile) -> impl Iterator<Item = (&str, &[u8])> {
-        index
-            .files()
-            .iter()
-            .filter(|f| Topic::from(&f.topic) == Topic::Xml)
-            .map(|f| (f.path.as_str(), f.bytes.as_slice()))
-    }
     let mut paths = BTreeSet::new();
-    changed_rows(files(before), files(after), |path, _| {
-        paths.insert(path);
-    });
+    changed_section(
+        before,
+        after,
+        |d| &d.xml,
+        SnapshotFile::file_count,
+        |index, id| {
+            let file = &index.files()[id];
+            (Topic::from(&file.topic) == Topic::Xml)
+                .then(|| (file.path.as_str(), "", file.bytes.as_slice()))
+        },
+        |path, _| {
+            paths.insert(path);
+        },
+    );
     if paths.is_empty() {
         return Ok(());
     }
@@ -590,23 +678,21 @@ fn template_entries(
             .unzip();
         manifest.insert(
             ("xml_template".into(), name),
-            ManifestEntry {
+            Arc::new(ManifestEntry {
                 value: Value::Array(variants),
                 template_lines: positions,
                 declaration_locations: Vec::new(),
                 location,
-            },
+            }),
         );
     }
     Ok(())
 }
 
-fn mixin_edges(index: &SnapshotFile) -> impl Iterator<Item = &crate::index::ArchivedEdgeRow> {
-    index.edges().iter().filter(|row| {
-        row.kind == 3
-            && Topic::from(&index.files()[row.file.to_native() as usize].topic) == Topic::Lua
-            && row.from.as_str() != "<file>"
-    })
+fn is_mixin_edge(index: &SnapshotFile, row: &crate::index::ArchivedEdgeRow) -> bool {
+    row.kind == 3
+        && row.from.as_str() != "<file>"
+        && Topic::from(&index.files()[row.file.to_native() as usize].topic) == Topic::Lua
 }
 
 fn diff_mixins(
@@ -616,30 +702,42 @@ fn diff_mixins(
     left: &mut Manifest,
     right: &mut Manifest,
 ) -> Result<()> {
-    fn symbols(index: &SnapshotFile) -> impl Iterator<Item = (&str, ())> {
-        index
-            .symbols()
-            .iter()
-            .filter(|row| {
-                Topic::from(&row.topic) == Topic::Lua && row.kind.as_str() != "assignment"
-            })
-            .map(|row| (row.name.as_str(), ()))
-    }
-    fn edges(index: &SnapshotFile) -> impl Iterator<Item = (&str, &str)> {
-        mixin_edges(index).map(|row| (row.to.as_str(), row.from.as_str()))
-    }
     let mut names = BTreeSet::new();
-    changed_rows(symbols(before), symbols(after), |symbol, ()| {
-        let base = symbol.split_once('.').map_or(symbol, |(base, _)| base);
-        if base.ends_with("Mixin") && scope.name(base) {
-            names.insert(base);
-        }
-    });
-    changed_rows(edges(before), edges(after), |_, from| {
-        if scope.name(from) {
-            names.insert(from);
-        }
-    });
+    changed_section(
+        before,
+        after,
+        |d| &d.members,
+        |i| i.symbols().len(),
+        |index, id| {
+            let row = &index.symbols()[id];
+            let name = row.name.as_str();
+            let base = name.split_once('.').map_or(name, |(base, _)| base);
+            (Topic::from(&row.topic) == Topic::Lua
+                && row.kind != "assignment"
+                && base.ends_with("Mixin"))
+            .then_some((name, base, &[]))
+        },
+        |_, base| {
+            if scope.name(base) {
+                names.insert(base);
+            }
+        },
+    );
+    changed_section(
+        before,
+        after,
+        |d| &d.parents,
+        |i| i.edges().len(),
+        |index, id| {
+            let edge = &index.edges()[id];
+            is_mixin_edge(index, edge).then(|| (edge.to.as_str(), edge.from.as_str(), &[][..]))
+        },
+        |_, from| {
+            if scope.name(from) {
+                names.insert(from);
+            }
+        },
+    );
     if !names.is_empty() {
         mixin_entries(before, &names, left)?;
         mixin_entries(after, &names, right)?;
@@ -684,8 +782,13 @@ fn mixin_entries(
         }
     }
     // Only include Lua mixin inheritance edges (exclude XML frames from `mixin` category).
-    for row in mixin_edges(index) {
-        if names.contains(row.from.as_str()) {
+    let lookup = lookups(index);
+    for name in names {
+        for row in lookup
+            .outgoing(index, name)
+            .map(|id| &index.edges()[id])
+            .filter(|row| is_mixin_edge(index, row))
+        {
             let loc = files.get(row.file.to_native() as usize).map(|f| Location {
                 path: f.path.as_str().into(),
                 line: row.line.to_native() as usize,
@@ -700,12 +803,12 @@ fn mixin_entries(
     for (name, (location, shape)) in mixins {
         manifest.insert(
             ("mixin".into(), name),
-            ManifestEntry {
+            Arc::new(ManifestEntry {
                 value: serde_json::to_value(shape)?,
                 template_lines: Vec::new(),
                 declaration_locations: Vec::new(),
                 location,
-            },
+            }),
         );
     }
     Ok(())
@@ -715,6 +818,45 @@ fn mixin_entries(
 mod tests {
     use super::*;
     use crate::index::Snapshot;
+
+    #[test]
+    fn diff_postings_follow_the_compared_revision_and_current_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = |member: &str| {
+            let path = dir.path().join(member);
+            Snapshot::build(
+                member,
+                vec![(
+                    "Main.lua".into(),
+                    format!("function TestMixin:{member}() end").into_bytes(),
+                )],
+            )
+            .unwrap()
+            .publish(&path)
+            .unwrap();
+            SnapshotFile::open(&path).unwrap()
+        };
+        let a = snapshot("Old");
+        let b = snapshot("New");
+        let c = snapshot("Other");
+        for (after, member) in [(&b, "New"), (&c, "Other"), (&b, "New")] {
+            let empty = diff_with(
+                &a,
+                after,
+                &DiffOptions {
+                    filter: Some("Absent".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(empty.changes.items.is_empty());
+            let full = diff(&a, after, 0, None).unwrap();
+            assert_eq!(
+                full.changes.items[0].after,
+                Some(serde_json::json!([format!("member:{member}")]))
+            );
+        }
+    }
 
     #[test]
     fn adding_variants_retains_the_definitions_in_unchanged_files() {

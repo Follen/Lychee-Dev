@@ -1,6 +1,5 @@
 //! Agent-facing queries, version comparison, and addon validation.
 use std::{
-    borrow::Cow,
     collections::{BTreeSet, HashSet, VecDeque},
     env, fs,
     hash::{BuildHasher, RandomState},
@@ -38,18 +37,26 @@ const MAX_LINES: usize = 500;
 
 // Entries contain only owned metadata and row numbers, so reopening the same verified
 // archive can reuse them without extending an mmap's lifetime.
+type InterfaceVersions = VecDeque<((ProductId, String), Vec<u32>)>;
+
 #[derive(Default)]
 struct Lookups {
+    interfaces: Mutex<InterfaceVersions>,
+    lines: OnceLock<Vec<OnceLock<FileLines>>>,
     files: OnceLock<FileOrder>,
     predicates: OnceLock<bool>,
     builtins: OnceLock<Vec<ApiRecord>>,
     builtin_typedefs: OnceLock<Vec<ApiRecord>>,
     builtin_names: OnceLock<HashSet<String>>,
+    builtin_folded: OnceLock<Vec<String>>,
+    api_records: OnceLock<Vec<OnceLock<Box<ApiRecord>>>>,
     names: OnceLock<FoldedNames>,
     outgoing: OnceLock<EdgeBuckets>,
     methods: OnceLock<EdgeBuckets>,
     registrations: OnceLock<RegistrationsCsr>,
-    events: OnceLock<Vec<context::DocumentedEvent>>,
+    events: OnceLock<context::EventIndex>,
+    usage: Mutex<context::UsagePostings>,
+    bundles: Mutex<context::ApiBundles>,
     flow_api: OnceLock<Vec<ApiRecord>>,
 }
 
@@ -68,6 +75,20 @@ fn lookups(index: &SnapshotFile) -> Arc<Lookups> {
 }
 
 impl Lookups {
+    fn api_record(&self, index: &SnapshotFile, id: u32) -> Result<&ApiRecord> {
+        let rows = self.api_records.get_or_init(|| {
+            (0..index.coverage().api_records)
+                .map(|_| OnceLock::new())
+                .collect()
+        });
+        let slot = &rows[id as usize];
+        if let Some(record) = slot.get() {
+            return Ok(record);
+        }
+        let record = Box::new(index.api_at(id as usize)?);
+        Ok(slot.get_or_init(|| record))
+    }
+
     fn has_predicates(&self, index: &SnapshotFile) -> bool {
         *self.predicates.get_or_init(|| {
             index
@@ -115,6 +136,11 @@ impl Lookups {
             let mut order: Vec<_> = (0..penalties.len()).collect();
             order.sort_by_key(|&i| penalties[i]);
             FileOrder {
+                allowed: index
+                    .files()
+                    .iter()
+                    .map(|f| path_allowed_for_query(f.path.as_str(), None))
+                    .collect(),
                 penalties,
                 order,
                 grams: Mutex::default(),
@@ -342,6 +368,7 @@ impl RegistrationsCsr {
 type CandidateBlocks = Arc<[OnceLock<Vec<usize>>]>;
 
 struct FileOrder {
+    allowed: Vec<bool>,
     penalties: Vec<usize>,
     order: Vec<usize>,
     grams: Mutex<VecDeque<([u8; 8], CandidateBlocks)>>,
@@ -425,9 +452,12 @@ fn rows_at<'a>(index: &'a SnapshotFile, start: usize, name: &[u8]) -> &'a [Archi
 
 // Store each distinct spelling once in a contiguous search buffer. Row numbers
 // still refer to the original, case-sensitive order.
+type NamePostings = VecDeque<(String, Arc<[usize]>)>;
+
 struct FoldedNames {
     text: Vec<u8>,
     starts: Vec<(usize, usize)>,
+    postings: Mutex<NamePostings>,
 }
 
 impl FoldedNames {
@@ -455,7 +485,11 @@ impl FoldedNames {
             text.push(0);
             row += group.len();
         }
-        let built = Self { text, starts };
+        let built = Self {
+            text,
+            starts,
+            postings: Mutex::default(),
+        };
         if persist && let Some(path) = Self::cache_path(digest) {
             built.save(&path, digest);
         }
@@ -501,7 +535,11 @@ impl FoldedNames {
         } else if !text.is_empty() {
             return None;
         }
-        Some(Self { text, starts })
+        Some(Self {
+            text,
+            starts,
+            postings: Mutex::default(),
+        })
     }
 
     fn save(&self, path: &Path, digest: blake3::Hash) {
@@ -522,6 +560,18 @@ impl FoldedNames {
     }
 
     fn matching(&self, folded: &str, mut visit: impl FnMut(usize)) {
+        let cached = self
+            .postings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(needle, _)| needle == folded)
+            .map(|(_, ids)| Arc::clone(ids));
+        if let Some(ids) = cached {
+            ids.iter().copied().for_each(visit);
+            return;
+        }
+        let mut ids = Vec::new();
         let finder = memchr::memmem::Finder::new(folded.as_bytes());
         let mut offset = 0;
         while let Some(pos) = finder.find(&self.text[offset..]) {
@@ -534,9 +584,18 @@ impl FoldedNames {
                 .map_or(self.text.len(), |&(start, _)| start);
             // A literal NUL in a query can also match a separator.
             if offset + pos + folded.len() < end {
-                visit(self.starts[next - 1].1);
+                let id = self.starts[next - 1].1;
+                visit(id);
+                if ids.len() <= 8192 {
+                    ids.push(id);
+                }
             }
             offset = end;
+        }
+        if ids.len() <= 8192 {
+            let mut postings = self.postings.lock().unwrap_or_else(|e| e.into_inner());
+            postings.truncate(31);
+            postings.push_front((folded.into(), ids.into()));
         }
     }
 }
@@ -746,35 +805,51 @@ pub(crate) fn kind_rank(kind: &str) -> usize {
     }
 }
 
-// Start directly at the requested line, preserving Document's final empty line.
-fn utf8_lines_from(bytes: &[u8], skip: usize) -> Option<impl Iterator<Item = &str>> {
-    let raw = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    let text = std::str::from_utf8(raw).ok()?;
-    let mut ends = memchr::memchr2_iter(b'\n', b'\r', raw)
-        .filter(|&i| raw[i] != b'\r' || raw.get(i + 1) != Some(&b'\n'));
-    let mut start = match skip.checked_sub(1) {
-        None => 0,
-        Some(n) => ends.nth(n).map_or(raw.len() + 1, |i| i + 1),
-    };
-    Some(
-        ends.chain(std::iter::once(raw.len()))
-            .map_while(move |end| {
-                let line = text.get(start..end)?;
-                start = end + 1;
-                Some(line.trim_end_matches('\r'))
-            }),
-    )
+struct FileLines {
+    starts: Vec<usize>,
+    encoding: Option<EncodingWarning>,
+    hash: OnceLock<String>,
 }
 
-fn raw_line_at(bytes: &[u8], line_no: usize) -> Option<Cow<'_, str>> {
-    let skip = line_no.checked_sub(1)?;
-    if let Some(mut lines) = utf8_lines_from(bytes, skip) {
-        return lines.next().map(Cow::Borrowed);
+impl FileLines {
+    fn new(bytes: &[u8]) -> Self {
+        let bom = usize::from(bytes.starts_with(b"\xef\xbb\xbf")) * 3;
+        let starts: Vec<_> = std::iter::once(bom)
+            .chain(
+                memchr::memchr2_iter(b'\r', b'\n', bytes)
+                    .filter(|&i| bytes[i] != b'\r' || bytes.get(i + 1) != Some(&b'\n'))
+                    .map(|i| i + 1),
+            )
+            .collect();
+        let encoding = std::str::from_utf8(&bytes[bom..]).err().map(|err| {
+            let offset = bom + err.valid_up_to();
+            EncodingWarning {
+                line: starts.partition_point(|&start| start <= offset),
+                zero_based_byte_offset: offset,
+            }
+        });
+        Self {
+            starts,
+            encoding,
+            hash: OnceLock::new(),
+        }
     }
-    Document::new(bytes.to_vec())
-        .lines()
-        .nth(skip)
-        .map(|line| Cow::Owned(line.into()))
+
+    fn raw<'a>(&self, bytes: &'a [u8], row: usize) -> Option<&'a [u8]> {
+        let start = *self.starts.get(row)?;
+        let end = self.starts.get(row + 1).copied().unwrap_or(bytes.len());
+        let raw = &bytes[start..end];
+        let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+        Some(raw.strip_suffix(b"\r").unwrap_or(raw))
+    }
+}
+
+impl Lookups {
+    fn lines(&self, index: &SnapshotFile, id: usize) -> &FileLines {
+        self.lines
+            .get_or_init(|| (0..index.file_count()).map(|_| OnceLock::new()).collect())[id]
+            .get_or_init(|| FileLines::new(index.files()[id].bytes.as_slice()))
+    }
 }
 
 /// Detect `local X = X` / `local X = SomeTable.X` upvalue caches or function-indented
@@ -791,10 +866,14 @@ pub(crate) fn is_local_noise_declaration(
     if Topic::from(&file.topic) != Topic::Lua {
         return false;
     }
-    let Some(text) = raw_line_at(file.bytes.as_slice(), line) else {
+    let lookup = lookups(index);
+    let Some(raw) = line
+        .checked_sub(1)
+        .and_then(|row| lookup.lines(index, file_id).raw(file.bytes.as_slice(), row))
+    else {
         return false;
     };
-    let text = text.as_ref();
+    let text = String::from_utf8_lossy(raw);
     let indented = text.starts_with([' ', '\t']);
     let trimmed = text.trim();
     let Some(rest) = trimmed.strip_prefix("local ") else {
@@ -1249,14 +1328,19 @@ pub fn query(index: &SnapshotFile, request: &Query) -> Result<Page<Hit>> {
             MatchLayer::Body => unreachable!(),
         }
         if include_builtins {
-            for record in lookup.builtin_api(index) {
+            let lowercase = lookup.builtin_folded.get_or_init(|| {
+                lookup
+                    .builtin_api(index)
+                    .map(|r| r.name.to_ascii_lowercase())
+                    .collect()
+            });
+            for (record, lower) in lookup.builtin_api(index).zip(lowercase) {
                 let name = &record.name;
                 let sub = match layer {
                     MatchLayer::Exact if name == needle => 0,
                     MatchLayer::Prefix if name != needle && name.starts_with(needle) => 0,
                     MatchLayer::Declaration
-                        if !name.starts_with(needle)
-                            && name.to_ascii_lowercase().contains(&folded) =>
+                        if !name.starts_with(needle) && lower.contains(&folded) =>
                     {
                         declaration_match_rank(name, needle, &folded)
                     }
@@ -1343,19 +1427,28 @@ pub fn query(index: &SnapshotFile, request: &Query) -> Result<Page<Hit>> {
         if regex.is_none() && !matches(bytes) {
             continue;
         }
-        let doc = Document::new(bytes.to_vec());
-        for (row, line) in doc.lines().enumerate() {
-            let line_no = row + 1;
-            let raw_start = doc.raw_offset(doc.line_start(line_no).unwrap_or(0));
-            let raw_end = doc
-                .line_start(line_no + 1)
-                .map_or(doc.raw().len(), |start| doc.raw_offset(start));
-            let raw = &doc.raw()[raw_start..raw_end];
-            let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
-            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let lines = lookup.lines(index, file_id);
+        let mut next = 0;
+        while next < lines.starts.len() {
+            let row = if regex.is_some() {
+                next
+            } else {
+                let start = lines.starts[next];
+                let Some(found) = finder.find(&bytes[start..]) else {
+                    break;
+                };
+                lines
+                    .starts
+                    .partition_point(|&offset| offset <= start + found)
+                    - 1
+            };
+            next = row + 1;
+            let line_no = next;
+            let raw = lines.raw(bytes, row).unwrap_or_default();
             if !matches(raw) || matched_lines.contains(&(file_id as u32, line_no)) {
                 continue;
             }
+            let line = String::from_utf8_lossy(raw);
             if topic == Topic::Api
                 && !exact_matched_names.is_empty()
                 && line.contains(&api_name_boilerplate)
@@ -1424,27 +1517,31 @@ pub fn inspect(index: &SnapshotFile, path: &str, first: usize, last: usize) -> R
             "`<builtin>` is a synthetic client catalog, not a source file in the snapshot; query symbols with `source context <Symbol>`",
         ));
     }
-    let bytes = index
-        .file(path)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no source file {path}")))?;
-    let want = (last - first + 1).min(MAX_LINES + 1);
-    let mut lines = Vec::with_capacity(want);
-    let encoding = if let Some(source) = utf8_lines_from(bytes, first - 1) {
-        lines.extend(source.take(want).map(str::to_owned));
-        None
-    } else {
-        let doc = Document::new(bytes.to_vec());
-        lines.extend(doc.lines().skip(first - 1).take(want).map(str::to_owned));
-        doc.warning()
-    };
+    let id = index
+        .files()
+        .binary_search_by(|f| f.path.as_str().cmp(path))
+        .map_err(|_| io::Error::new(io::ErrorKind::NotFound, format!("no source file {path}")))?;
+    let bytes = index.files()[id].bytes.as_slice();
+    let lookup = lookups(index);
+    let source = lookup.lines(index, id);
+    let end = last
+        .min(first.saturating_add(MAX_LINES))
+        .min(source.starts.len());
+    let mut lines: Vec<_> = (first - 1..end)
+        .filter_map(|row| source.raw(bytes, row))
+        .map(|line| String::from_utf8_lossy(line).into_owned())
+        .collect();
     let truncated = lines.len() > MAX_LINES;
     lines.truncate(MAX_LINES);
     Ok(Inspection {
         path: path.into(),
         first_line: first,
         lines,
-        hash: blake3::hash(bytes).to_hex().to_string(),
-        encoding,
+        hash: source
+            .hash
+            .get_or_init(|| blake3::hash(bytes).to_hex().to_string())
+            .clone(),
+        encoding: source.encoding.clone(),
         truncated,
     })
 }
@@ -1492,24 +1589,21 @@ pub fn refs(index: &SnapshotFile, request: &RefQuery) -> Result<Page<Relationshi
         targets.insert(resolved.target.clone());
     }
     let edges = index.edges();
-    let mut collected: Vec<(usize, Relationship)> = Vec::new();
-    let push_edge = |edge: &crate::index::ArchivedEdgeRow,
-                     collected: &mut Vec<(usize, Relationship)>|
-     -> Result<()> {
-        let file = index
-            .files()
-            .get(edge.file.to_native() as usize)
-            .ok_or_else(|| invalid("reference file is outside the archive"))?;
-        if !path_allowed_for_query(file.path.as_str(), request.product) {
-            return Ok(());
+    let files = lookup.files(index);
+    let mut collected = Vec::new();
+    let accept = |id: usize| -> Result<bool> {
+        let edge = &edges[id];
+        let file = edge.file.to_native() as usize;
+        if !request.product.map_or_else(
+            || files.allowed[file],
+            |p| path_matches_product(index.files()[file].path.as_str(), p),
+        ) {
+            return Ok(false);
         }
-        let relation =
-            decode_edge(edge, file).ok_or_else(|| invalid("unknown relationship encoding"))?;
-        if request.kind.is_none_or(|kind| relation.kind == kind) {
-            let penalty = path_penalty(&relation.location.path);
-            collected.push((penalty, relation));
-        }
-        Ok(())
+        let kind = crate::index::edge_kind(edge.kind)
+            .filter(|_| crate::index::edge_confidence(edge.confidence).is_some())
+            .ok_or_else(|| invalid("unknown relationship encoding"))?;
+        Ok(request.kind.is_none_or(|wanted| wanted == kind))
     };
     let mut ids = Vec::new();
     for target in &targets {
@@ -1526,7 +1620,9 @@ pub fn refs(index: &SnapshotFile, request: &RefQuery) -> Result<Page<Relationshi
     ids.sort_unstable();
     ids.dedup();
     for id in ids {
-        push_edge(&edges[id], &mut collected)?;
+        if accept(id)? {
+            collected.push(id);
+        }
     }
     // Widget method aliases (`Frame:SetPoint`, `StatusBar:SetValue`, `SimpleScriptRegionResizingAPI.SetPoint`)
     // are invoked as `<instance>:SetPoint(...)` in Lua; fall back to matching `*.<method>` call edges
@@ -1539,13 +1635,18 @@ pub fn refs(index: &SnapshotFile, request: &RefQuery) -> Result<Page<Relationshi
         && (widgets::canonical_widget(owner).is_some() || widgets::class_widget(owner).is_some())
     {
         for id in lookup.method_calls(index, method) {
-            push_edge(&edges[id], &mut collected)?;
+            if accept(id)? {
+                collected.push(id);
+            }
         }
     }
     if request.product.is_none() {
-        collected.sort_by_key(|(penalty, _)| *penalty);
+        collected.sort_by_key(|&id| files.penalties[edges[id].file.to_native() as usize]);
     }
-    for (_, relation) in collected {
+    for id in collected {
+        let edge = &edges[id];
+        let relation = decode_edge(edge, &index.files()[edge.file.to_native() as usize])
+            .ok_or_else(|| invalid("unknown relationship encoding"))?;
         if !page.add(relation) {
             break;
         }
@@ -1736,11 +1837,12 @@ mod boundary_tests {
             "\u{feff}a\r\n中\n",
         ] {
             let document = super::Document::new(text.as_bytes().to_vec());
+            let lines = super::FileLines::new(text.as_bytes());
             for skip in 0..=text.len() + 1 {
                 assert!(
-                    super::utf8_lines_from(text.as_bytes(), skip)
-                        .unwrap()
-                        .eq(document.lines().skip(skip)),
+                    (skip..lines.starts.len())
+                        .filter_map(|i| lines.raw(text.as_bytes(), i))
+                        .eq(document.lines().skip(skip).map(str::as_bytes)),
                     "skip {skip} in {text:?}"
                 );
             }

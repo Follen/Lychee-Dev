@@ -1,5 +1,5 @@
 //! Raw source bytes and their corresponding parser input.
-use std::str;
+use std::sync::OnceLock;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -14,11 +14,19 @@ pub struct EncodingWarning {
 /// An owned document retaining byte identity through lossy UTF-8 decoding.
 #[derive(Debug, Clone)]
 pub struct Document {
-    bytes: Vec<u8>,
+    source: Source,
     bom: usize,
-    text: String,
-    replacements: Vec<Replacement>,
-    line_starts: Vec<usize>,
+    line_starts: OnceLock<Vec<usize>>,
+}
+
+#[derive(Debug, Clone)]
+enum Source {
+    Utf8(String),
+    Repaired {
+        bytes: Vec<u8>,
+        text: String,
+        replacements: Vec<Replacement>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -36,71 +44,89 @@ impl Document {
         } else {
             0
         };
-        let mut replacements = Vec::new();
-        let data = &bytes[bom..];
-        let text = if let Ok(valid) = str::from_utf8(data) {
-            valid.to_owned()
-        } else {
-            let mut text = String::with_capacity(data.len());
-            let mut consumed = bom;
-            for chunk in data.utf8_chunks() {
-                text.push_str(chunk.valid());
-                consumed += chunk.valid().len();
-                if !chunk.invalid().is_empty() {
-                    replacements.push(Replacement {
-                        text_start: text.len(),
-                        raw_start: consumed,
-                        raw_end: consumed + chunk.invalid().len(),
-                    });
-                    consumed += chunk.invalid().len();
-                    text.push('\u{fffd}');
+        let source = match String::from_utf8(bytes) {
+            Ok(text) => Source::Utf8(text),
+            Err(error) => {
+                let bytes = error.into_bytes();
+                let mut replacements = Vec::new();
+                let mut text = String::with_capacity(bytes.len() - bom);
+                let mut consumed = bom;
+                for chunk in bytes[bom..].utf8_chunks() {
+                    text.push_str(chunk.valid());
+                    consumed += chunk.valid().len();
+                    if !chunk.invalid().is_empty() {
+                        replacements.push(Replacement {
+                            text_start: text.len(),
+                            raw_start: consumed,
+                            raw_end: consumed + chunk.invalid().len(),
+                        });
+                        consumed += chunk.invalid().len();
+                        text.push('\u{fffd}');
+                    }
+                }
+                Source::Repaired {
+                    bytes,
+                    text,
+                    replacements,
                 }
             }
-            text
         };
-        let raw = text.as_bytes();
-        let line_starts = std::iter::once(0)
-            .chain(raw.iter().enumerate().filter_map(|(i, byte)| {
-                (*byte == b'\n' || (*byte == b'\r' && raw.get(i + 1) != Some(&b'\n')))
-                    .then_some(i + 1)
-            }))
-            .collect();
         Self {
-            bytes,
+            source,
             bom,
-            text,
-            replacements,
-            line_starts,
+            line_starts: OnceLock::new(),
         }
+    }
+
+    fn line_starts(&self) -> &[usize] {
+        self.line_starts.get_or_init(|| {
+            let raw = self.text().as_bytes();
+            std::iter::once(0)
+                .chain(raw.iter().enumerate().filter_map(|(i, byte)| {
+                    (*byte == b'\n' || (*byte == b'\r' && raw.get(i + 1) != Some(&b'\n')))
+                        .then_some(i + 1)
+                }))
+                .collect()
+        })
     }
 
     /// Original bytes including any BOM or malformed UTF-8.
     pub fn raw(&self) -> &[u8] {
-        &self.bytes
+        match &self.source {
+            Source::Utf8(s) => s.as_bytes(),
+            Source::Repaired { bytes, .. } => bytes,
+        }
     }
 
     /// Original bytes, consuming this document.
     pub fn into_raw(self) -> Vec<u8> {
-        self.bytes
+        match self.source {
+            Source::Utf8(s) => s.into_bytes(),
+            Source::Repaired { bytes, .. } => bytes,
+        }
     }
 
     /// BLAKE3 digest of the original bytes.
     pub fn hash(&self) -> String {
-        blake3::hash(&self.bytes).to_hex().to_string()
+        blake3::hash(self.raw()).to_hex().to_string()
     }
 
     /// Parser text with the BOM removed and malformed sequences replaced.
     pub fn text(&self) -> &str {
-        &self.text
+        match &self.source {
+            Source::Utf8(s) => &s[self.bom..],
+            Source::Repaired { text, .. } => text,
+        }
     }
 
     /// Translate any byte offset in parser input back to the original byte stream.
     pub fn raw_offset(&self, text_offset: usize) -> usize {
         let offset = text_offset.min(self.text().len());
-        let prior = self
-            .replacements
-            .partition_point(|entry| entry.text_start <= offset);
-        let Some(entry) = prior.checked_sub(1).and_then(|i| self.replacements.get(i)) else {
+        let Source::Repaired { replacements, .. } = &self.source else {
+            return self.bom + offset;
+        };
+        let prior = replacements.partition_point(|entry| entry.text_start <= offset);
+        let Some(entry) = prior.checked_sub(1).and_then(|i| replacements.get(i)) else {
             return self.bom + offset;
         };
         let delta = offset - entry.text_start;
@@ -113,20 +139,20 @@ impl Document {
 
     /// One-based line for a byte offset in parser text.
     pub fn line(&self, text_offset: usize) -> usize {
-        self.line_starts
+        self.line_starts()
             .partition_point(|offset| *offset <= text_offset)
     }
 
     /// Byte start of a one-based line.
     pub fn line_start(&self, line: usize) -> Option<usize> {
-        self.line_starts.get(line.checked_sub(1)?).copied()
+        self.line_starts().get(line.checked_sub(1)?).copied()
     }
 
     /// Logical lines without CRLF, CR, or LF terminators.
     pub fn lines(&self) -> impl Iterator<Item = &str> {
-        self.line_starts.iter().enumerate().map(|(i, &start)| {
+        self.line_starts().iter().enumerate().map(|(i, &start)| {
             let end = self
-                .line_starts
+                .line_starts()
                 .get(i + 1)
                 .copied()
                 .unwrap_or_else(|| self.text().len());
@@ -136,7 +162,10 @@ impl Document {
 
     /// Retrieve the first encoding warning while leaving the text usable.
     pub fn warning(&self) -> Option<EncodingWarning> {
-        self.replacements.first().map(|entry| EncodingWarning {
+        let Source::Repaired { replacements, .. } = &self.source else {
+            return None;
+        };
+        replacements.first().map(|entry| EncodingWarning {
             line: self.line(entry.text_start),
             zero_based_byte_offset: entry.raw_start,
         })

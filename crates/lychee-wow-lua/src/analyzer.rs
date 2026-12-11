@@ -622,21 +622,41 @@ pub enum GlobalsMode {
     Strict,
 }
 
+/// A parsed source unit, ready to assemble in addon load order.
+pub struct ParsedUnit<'a> {
+    input: &'a LuaUnit,
+    doc: Document,
+    tree: Result<LuaSyntaxTree, usize>,
+}
+
+impl<'a> From<&'a LuaUnit> for ParsedUnit<'a> {
+    fn from(input: &'a LuaUnit) -> Self {
+        let doc = Document::new(input.bytes.clone());
+        let tree = syntax::parse(doc.text());
+        Self { input, doc, tree }
+    }
+}
+
 /// Decoded addon units and their original (pre-rewrite) syntax trees in load order.
 pub struct ParsedLua<'a> {
-    units: &'a [LuaUnit],
+    units: Vec<&'a LuaUnit>,
     docs: Vec<Document>,
     trees: Vec<Result<LuaSyntaxTree, usize>>,
 }
 
+impl<'a> FromIterator<ParsedUnit<'a>> for ParsedLua<'a> {
+    fn from_iter<I: IntoIterator<Item = ParsedUnit<'a>>>(parsed: I) -> Self {
+        let (units, docs, trees) = parsed
+            .into_iter()
+            .map(|u| (u.input, u.doc, u.tree))
+            .collect();
+        Self { units, docs, trees }
+    }
+}
+
 impl<'a> ParsedLua<'a> {
     pub fn new(units: &'a [LuaUnit]) -> Self {
-        let docs: Vec<_> = units
-            .iter()
-            .map(|unit| Document::new(unit.bytes.clone()))
-            .collect();
-        let trees = docs.iter().map(|doc| syntax::parse(doc.text())).collect();
-        Self { units, docs, trees }
+        units.iter().map(ParsedUnit::from).collect()
     }
 
     pub fn referenced_names(&self, frames: &[Frame]) -> BTreeSet<String> {
@@ -885,7 +905,7 @@ impl WowLuaAnalyzer {
         binding_filter: Option<&dyn Fn(&str) -> bool>,
     ) -> (Analysis, AddonBindings) {
         let mut bindings = AddonBindings::new();
-        let units = parsed.units;
+        let units = &parsed.units;
         if units.is_empty() {
             return (Analysis::default(), bindings);
         }

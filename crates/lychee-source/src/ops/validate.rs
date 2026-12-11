@@ -11,7 +11,7 @@ use std::{
 use lychee_wow_lua::{
     analyzer::{
         AddonBindings, Confidence, Diagnostic, GlobalEnv, GlobalsMode, LoadOrderIssue, Location,
-        ParsedLua, PreparedApi,
+        ParsedLua, ParsedUnit, PreparedApi,
     },
     builtins,
     flow::{FlowOptions, analyze_flow_with},
@@ -160,12 +160,42 @@ pub fn validate_matrix(
         .collect()
 }
 
-fn addon_documents(addon: &AddonTree) -> BTreeMap<String, Document> {
-    addon
+struct AddonDocuments {
+    files: BTreeMap<String, Document>,
+    digest: blake3::Hash,
+}
+
+fn addon_documents(addon: &AddonTree) -> Arc<AddonDocuments> {
+    static LAST: Mutex<Option<Arc<AddonDocuments>>> = Mutex::new(None);
+    let previous = LAST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(previous) = previous
+        && previous.files.len() == addon.files.len()
+        && previous
+            .files
+            .iter()
+            .zip(&addon.files)
+            .all(|((old_path, doc), (path, bytes))| old_path == path && doc.raw() == bytes)
+    {
+        return previous;
+    }
+    let mut hash = blake3::Hasher::new();
+    let files = addon
         .files
         .iter()
-        .map(|(path, bytes)| (path.clone(), Document::new(bytes.clone())))
-        .collect()
+        .map(|(path, bytes)| {
+            for part in [path.as_bytes(), bytes.as_slice()] {
+                hash.update(&(part.len() as u64).to_le_bytes());
+                hash.update(part);
+            }
+            (path.clone(), Document::new(bytes.clone()))
+        })
+        .collect();
+    let current = Arc::new(AddonDocuments {
+        files,
+        digest: hash.finalize(),
+    });
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&current));
+    current
 }
 
 fn product_interfaces(product: ProductId) -> &'static [u32] {
@@ -178,12 +208,13 @@ fn product_interfaces(product: ProductId) -> &'static [u32] {
 
 fn validate_prepared(
     addon: &AddonTree,
-    docs: &BTreeMap<String, Document>,
+    source: &AddonDocuments,
     index: &SnapshotFile,
     target: &ValidateTarget,
     options: &ValidateDetail,
     fixed_interfaces: &[u32],
 ) -> Result<Validation> {
+    let docs = &source.files;
     let mut context = LoadContext::from(target.product);
     if let Some(locale) = &options.text_locale {
         context.text_locale = locale.clone();
@@ -248,11 +279,7 @@ fn validate_prepared(
             field(&interface.to_le_bytes());
         }
         field(&[options.globals_mode as u8]);
-        field(&(addon.files.len() as u64).to_le_bytes());
-        for (path, bytes) in &addon.files {
-            field(path.as_bytes());
-            field(bytes);
-        }
+        field(source.digest.as_bytes());
         field(&(addon.sibling_addons.len() as u64).to_le_bytes());
         for name in addon.sibling_addons.iter().chain(&options.global_strings) {
             field(name.as_bytes());
@@ -389,20 +416,22 @@ fn validate_prepared(
             frames.extend(xml.frames.iter().cloned());
         }
     }
-    let units: Vec<_> = closure
-        .steps
-        .iter()
-        .filter_map(|step| match step {
-            LoadStep::Lua(path) => Some(LuaUnit {
-                namespace: path.split('/').next().map(str::to_owned),
-                ..LuaUnit::file(path.clone(), docs.get(path)?.raw().to_vec())
-            }),
-            LoadStep::Inline { path, script } => Some(inline_unit(
-                path,
-                closure.xml.get(path)?.scripts.get(*script)?,
-            )),
-        })
-        .collect();
+    let units = std::cell::LazyCell::new(|| {
+        closure
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                LoadStep::Lua(path) => Some(LuaUnit {
+                    namespace: path.split('/').next().map(str::to_owned),
+                    ..LuaUnit::file(path.clone(), docs.get(path)?.raw().to_vec())
+                }),
+                LoadStep::Inline { path, script } => Some(inline_unit(
+                    path,
+                    closure.xml.get(path)?.scripts.get(*script)?,
+                )),
+            })
+            .collect::<Vec<_>>()
+    });
     let needs_binding = |name: &str| {
         let root = name.split('.').next().unwrap_or(name);
         snapshot.documented_c_namespaces.contains(root)
@@ -415,113 +444,149 @@ fn validate_prepared(
             blake3::hash(manifest.as_bytes())
         ))
     });
-    let cached = result_key.and_then(|key| {
+    let previous = result_key.and_then(|key| {
         let memory = snapshot.previous.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, entry)) = memory.as_ref().filter(|(old, _)| *old == key) {
-            return Some(Arc::clone(entry));
-        }
-        drop(memory);
-        let loaded = Arc::new(read_checked(compiled_path.as_deref()?, key)?);
-        *snapshot.previous.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((key, Arc::clone(&loaded)));
-        Some(loaded)
+        memory
+            .as_ref()
+            .filter(|(old, _)| *old == key)
+            .map(|(_, entry)| Arc::clone(entry))
     });
-    let env;
-    let (mut analysis, mut addon_bindings, load_order) = if let Some(entry) = cached
-        && let Some(result) = entry.restore(&units)
-    {
-        frames.clone_from(&entry.environment.frames);
-        env = GlobalEnv {
-            globals: entry.environment.globals.clone(),
-            members: entry.environment.members.clone(),
-            ..GlobalEnv::default()
-        };
-        result
+    let prepared = if let Some(previous) = previous {
+        previous
     } else {
-        snapshot.load_referenced_frames(index, &units, &mut frames);
-        let parsed = ParsedLua::new(&units);
-        let referenced = parsed.referenced_names(&frames);
-        let mut compilation_env = snapshot.global_env(index, &referenced);
-        snapshot.save_exports(index);
-        for path in &closure.files {
-            if path.to_ascii_lowercase().ends_with(".lua")
-                && let Some(doc) = docs.get(path)
-            {
-                if is_primary(path) {
-                    lychee_wow_lua::analyzer::collect_global_writes(
-                        doc.text(),
-                        &mut compilation_env,
-                    );
-                } else {
-                    let exports = lychee_wow_lua::analyzer::lua_environment(doc.text());
-                    compilation_env.globals.extend(exports.globals);
-                    for (owner, members) in exports.members {
-                        compilation_env
-                            .members
-                            .entry(owner)
-                            .or_default()
-                            .extend(members);
+        let restored = result_key
+            .zip(compiled_path.as_deref())
+            .and_then(|(key, path)| {
+                let entry: CompiledDiagnostics = read_checked(path, key)?;
+                let (analysis, bindings, load_order) = entry.restore(&units)?;
+                let env = GlobalEnv {
+                    globals: entry.environment.globals,
+                    members: entry.environment.members,
+                    ..Default::default()
+                };
+                Some(AddonAnalysis {
+                    analysis,
+                    bindings,
+                    load_order,
+                    env,
+                    frames: entry.environment.frames,
+                })
+            });
+        let fresh = if let Some(restored) = restored {
+            restored
+        } else {
+            snapshot.load_referenced_frames(index, &units, &mut frames);
+            let parsed: ParsedLua = units
+                .par_iter()
+                .map(ParsedUnit::from)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect();
+            let referenced = parsed.referenced_names(&frames);
+            let mut compilation_env = snapshot.global_env(index, &referenced);
+            snapshot.save_exports(index);
+            for path in &closure.files {
+                if path.to_ascii_lowercase().ends_with(".lua")
+                    && let Some(doc) = docs.get(path)
+                {
+                    if is_primary(path) {
+                        lychee_wow_lua::analyzer::collect_global_writes(
+                            doc.text(),
+                            &mut compilation_env,
+                        );
+                    } else {
+                        let exports = lychee_wow_lua::analyzer::lua_environment(doc.text());
+                        compilation_env.globals.extend(exports.globals);
+                        for (owner, members) in exports.members {
+                            compilation_env
+                                .members
+                                .entry(owner)
+                                .or_default()
+                                .extend(members);
+                        }
                     }
                 }
             }
-        }
-        compilation_env.saved_variables = saved_variables;
-        compilation_env
-            .global_strings
-            .clone_from(&options.global_strings);
-        let analyzer = WowLuaAnalyzer::with_prepared_api(
-            Arc::clone(&snapshot.api),
-            frames.clone(),
-            compilation_env,
-        )
-        .with_globals_mode(options.globals_mode);
-        let mut load_order = Vec::new();
-        let (analysis, bindings) = rayon::in_place_scope(|scope| {
-            scope.spawn(|_| load_order = parsed.check_load_order(|unit| is_primary(&unit.path)));
-            analyzer.analyze_parsed(
-                &parsed,
-                &referenced,
-                (!options.include_analysis).then_some(&needs_binding),
+            compilation_env.saved_variables = saved_variables;
+            compilation_env
+                .global_strings
+                .clone_from(&options.global_strings);
+            let analyzer = WowLuaAnalyzer::with_prepared_api(
+                Arc::clone(&snapshot.api),
+                frames.clone(),
+                compilation_env,
             )
-        });
-        env = analyzer.into_environment();
+            .with_globals_mode(options.globals_mode);
+            let mut load_order = Vec::new();
+            let (analysis, bindings) = rayon::in_place_scope(|scope| {
+                scope
+                    .spawn(|_| load_order = parsed.check_load_order(|unit| is_primary(&unit.path)));
+                analyzer.analyze_parsed(
+                    &parsed,
+                    &referenced,
+                    (!options.include_analysis).then_some(&needs_binding),
+                )
+            });
+            let env = analyzer.into_environment();
+            if let Some(key) = result_key {
+                let mut environment = FileExports {
+                    globals: env.globals.clone(),
+                    ..Default::default()
+                };
+                if !closure.xml.is_empty() {
+                    environment.members.clone_from(&env.members);
+                    environment.frames.clone_from(&frames);
+                }
+                let entry =
+                    CompiledDiagnostics::capture(&analysis, &bindings, &load_order, environment);
+                if let Some(path) = &compiled_path {
+                    write_checked(path, key, &entry);
+                }
+            }
+            let mut bindings = bindings;
+            if options.include_analysis {
+                let addon_paths: BTreeSet<_> = units.iter().map(|u| u.path.as_str()).collect();
+                for symbol in &analysis.symbols {
+                    if needs_binding(&symbol.name)
+                        && symbol.definition.as_ref().is_some_and(|definition| {
+                            addon_paths.contains(definition.path.as_str())
+                        })
+                    {
+                        bindings
+                            .entry(symbol.location.clone())
+                            .or_default()
+                            .insert(symbol.name.clone());
+                    }
+                }
+            }
+            AddonAnalysis {
+                analysis,
+                bindings,
+                load_order,
+                env,
+                frames,
+            }
+        };
+        let fresh = Arc::new(fresh);
         if let Some(key) = result_key {
-            let mut environment = FileExports {
-                globals: env.globals.clone(),
-                ..Default::default()
-            };
-            if !closure.xml.is_empty() {
-                environment.members.clone_from(&env.members);
-                environment.frames.clone_from(&frames);
-            }
-            let entry =
-                CompiledDiagnostics::capture(&analysis, &bindings, &load_order, environment);
-            if let Some(path) = &compiled_path {
-                write_checked(path, key, &entry);
-            }
             *snapshot.previous.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((key, Arc::new(entry)));
+                Some((key, Arc::clone(&fresh)));
         }
-        (analysis, bindings, load_order)
+        fresh
     };
-    let mut unresolved = std::mem::take(&mut analysis.unresolved);
-    unresolved.retain(|edge| is_primary(&edge.location.path));
-    if options.include_analysis {
-        let addon_paths: BTreeSet<_> = units.iter().map(|u| u.path.as_str()).collect();
-        for symbol in &analysis.symbols {
-            if needs_binding(&symbol.name)
-                && symbol
-                    .definition
-                    .as_ref()
-                    .is_some_and(|definition| addon_paths.contains(definition.path.as_str()))
-            {
-                addon_bindings
-                    .entry(symbol.location.clone())
-                    .or_default()
-                    .insert(symbol.name.clone());
-            }
-        }
-    }
+    let AddonAnalysis {
+        analysis,
+        bindings: addon_bindings,
+        load_order,
+        env,
+        frames,
+    } = prepared.as_ref();
+    let mut unresolved: Vec<_> = analysis
+        .unresolved
+        .iter()
+        .filter(|e| is_primary(&e.location.path))
+        .cloned()
+        .collect();
     let bound = |edge: &Relationship, name: &str| {
         addon_bindings
             .get(&edge.location)
@@ -534,20 +599,20 @@ fn validate_prepared(
             if !is_primary(&edge.location.path) {
                 continue;
             }
-            if edge.kind == RelationshipKind::Call
-                && (edge.confidence != Confidence::Exact
-                    || edge
-                        .parser_offset
-                        .is_some_and(|byte| guards.is_guarded(byte, &edge.to)))
-            {
+            if edge.kind == RelationshipKind::Call && edge.confidence != Confidence::Exact {
                 continue;
             }
+            let guarded = || {
+                edge.parser_offset
+                    .is_some_and(|byte| guards.is_guarded(byte, &edge.to))
+            };
             if edge.kind == RelationshipKind::Call
                 && !edge.to.contains('.')
+                && let Some(replacement) = builtins::removed_global_replacement(&edge.to)
                 && !bound(edge, &edge.to)
                 && !snapshot.calls.contains(edge.to.as_str())
                 && !env.globals.contains(edge.to.as_str())
-                && let Some(replacement) = builtins::removed_global_replacement(&edge.to)
+                && !guarded()
             {
                 if deprecated_reported.insert((
                     edge.location.path.clone(),
@@ -573,10 +638,11 @@ fn validate_prepared(
                 }
                 RelationshipKind::Call
                     if let Some((receiver, _)) = edge.to.split_once('.')
-                        && !bound(edge, receiver)
-                        && !bound(edge, &edge.to)
                         && snapshot.documented_c_namespaces.contains(receiver)
                         && !snapshot.calls.contains(edge.to.as_str())
+                        && !bound(edge, receiver)
+                        && !bound(edge, &edge.to)
+                        && !guarded()
                         && !snapshot.blizzard_c_calls(index).contains(edge.to.as_str()) =>
                 {
                     Some("api-unavailable")
@@ -596,17 +662,17 @@ fn validate_prepared(
     if !closure.xml.is_empty() {
         check_xml_mixins_and_handlers(
             &closure,
-            &analysis,
-            &frames,
+            analysis,
+            frames,
             snapshot.exports(index).mixin_parents.clone(),
-            &env,
+            env,
             &snapshot.calls,
             &is_primary,
             &mut issue,
         );
     }
     for lo in load_order {
-        issue("load-order", &lo.path, lo.line, lo.detail);
+        issue("load-order", &lo.path, lo.line, lo.detail.clone());
     }
     let mut diagnostics: Vec<Diagnostic> = analysis
         .facts
@@ -626,7 +692,7 @@ fn validate_prepared(
             api,
             &FlowOptions {
                 include_unknown: options.include_unknown_flow,
-                frames,
+                frames: frames.clone(),
             },
         );
         report
@@ -640,7 +706,13 @@ fn validate_prepared(
         manifest,
         closure,
         diagnostics,
-        analysis: options.include_analysis.then_some(analysis),
+        analysis: options.include_analysis.then(|| {
+            let mut analysis = Arc::try_unwrap(prepared)
+                .map(|v| v.analysis)
+                .unwrap_or_else(|v| v.analysis.clone());
+            analysis.unresolved.clear();
+            analysis
+        }),
         issues,
         unresolved,
         flow,
@@ -658,8 +730,16 @@ struct EnvironmentKey {
 }
 
 // Entries live only in this process, so the analyzer/schema version is fixed for their lifetime.
+struct AddonAnalysis {
+    analysis: Analysis,
+    bindings: AddonBindings,
+    load_order: Vec<LoadOrderIssue>,
+    env: GlobalEnv,
+    frames: Vec<Frame>,
+}
+
 struct SnapshotEnvironment {
-    previous: Mutex<Option<(blake3::Hash, Arc<CompiledDiagnostics>)>>,
+    previous: Mutex<Option<(blake3::Hash, Arc<AddonAnalysis>)>>,
     api: Arc<PreparedApi>,
     addons: OnceLock<BTreeSet<String>>,
     documented_c_namespaces: BTreeSet<String>,
@@ -1249,6 +1329,12 @@ fn snapshot_interfaces(
     context: &LoadContext,
     product: ProductId,
 ) -> Vec<u32> {
+    let lookup = lookups(index);
+    let key = (product, context.text_locale.clone());
+    let mut recent = lookup.interfaces.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, versions)) = recent.iter().find(|(k, _)| *k == key) {
+        return versions.clone();
+    }
     let mut versions = BTreeSet::new();
     for id in blizzard_manifests(index, product).into_values().flatten() {
         let file = &index.files()[id];
@@ -1259,7 +1345,10 @@ fn snapshot_interfaces(
             }
         }
     }
-    versions.into_iter().collect()
+    let versions: Vec<_> = versions.into_iter().collect();
+    recent.truncate(7);
+    recent.push_front((key, versions.clone()));
+    versions
 }
 
 fn snapshot_addon_names(index: &SnapshotFile) -> BTreeSet<String> {

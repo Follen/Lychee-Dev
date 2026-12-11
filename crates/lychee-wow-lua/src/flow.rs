@@ -7,7 +7,8 @@
 //! secret, and secrets passed to `NotAllowed`/`AllowedWhenUntainted` functions are
 //! errors. Protected frames reject layout and attribute changes during combat.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
 };
@@ -97,12 +98,16 @@ pub struct FlowOptions {
 impl FlowFinding {
     /// Whether the finding proves a restricted use rather than a gap in reasoning.
     pub fn is_confirmed(&self) -> bool {
-        match self.kind {
-            FindingKind::Combat => true,
-            FindingKind::SecretArgument | FindingKind::SecretOperation => {
-                self.state == ValueState::Secret
-            }
-            FindingKind::Boundary => false,
+        self.kind.confirmed(self.state)
+    }
+}
+
+impl FindingKind {
+    fn confirmed(self, state: ValueState) -> bool {
+        match self {
+            Self::Combat => true,
+            Self::SecretArgument | Self::SecretOperation => state == ValueState::Secret,
+            Self::Boundary => false,
         }
     }
 }
@@ -144,11 +149,58 @@ const ACCESS_WHEN_TRUE: &[&str] = &["canaccessvalue", "canaccesstable", "canacce
 /// Predicates whose false result proves the argument is accessible.
 const ACCESS_WHEN_FALSE: &[&str] = &["issecretvalue", "issecrettable", "hasanysecretvalues"];
 
+/// A single table or frame is the usual case. Joined references retain their
+/// numeric order because equal-severity findings keep their first evidence.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+enum ObjectIds {
+    #[default]
+    Empty,
+    One(usize),
+    Many(Rc<Vec<usize>>),
+}
+
+impl std::ops::Deref for ObjectIds {
+    type Target = [usize];
+
+    fn deref(&self) -> &[usize] {
+        match self {
+            Self::Empty => &[],
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(ids) => ids,
+        }
+    }
+}
+
+impl ObjectIds {
+    fn union(&mut self, other: &Self) {
+        if self.is_empty() {
+            self.clone_from(other);
+            return;
+        }
+        if other.is_empty() || self == other {
+            return;
+        }
+        if let Self::Many(ids) = self
+            && let Self::One(id) = other
+        {
+            if let Err(at) = ids.binary_search(id) {
+                Rc::make_mut(ids).insert(at, *id);
+            }
+            return;
+        }
+        let mut ids = self.to_vec();
+        ids.extend_from_slice(other);
+        ids.sort_unstable();
+        ids.dedup();
+        *self = Self::Many(Rc::new(ids));
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Abstract {
     state: ValueState,
     truthy: Option<bool>,
-    objects: BTreeSet<usize>,
+    objects: ObjectIds,
     integer: Option<i64>,
     open_tail: bool,
     callable: Option<usize>,
@@ -194,7 +246,7 @@ impl Abstract {
         keep_agreement(&mut self.integer, &other.integer);
         keep_agreement(&mut self.callable, &other.callable);
         keep_agreement(&mut self.literal, &other.literal);
-        self.objects.extend(&other.objects);
+        self.objects.union(&other.objects);
         self.join_state(&other)
     }
 
@@ -209,7 +261,7 @@ impl Abstract {
 
     fn object(id: usize) -> Self {
         Self {
-            objects: [id].into(),
+            objects: ObjectIds::One(id),
             truthy: Some(true),
             ..Self::default()
         }
@@ -250,11 +302,42 @@ impl Abstract {
 
 enum AssignmentTarget {
     Name(String),
-    Field(BTreeSet<usize>, FieldKey),
+    Field(ObjectIds, FieldKey),
     Unsupported,
 }
 
-type Scope = Rc<BTreeMap<String, usize>>;
+#[derive(Debug, Clone, Default)]
+struct Scopes(Option<Rc<Scope>>);
+
+#[derive(Debug, Clone)]
+struct Scope {
+    parent: Scopes,
+    names: BTreeMap<String, usize>,
+}
+
+impl Scopes {
+    fn push(&mut self) {
+        self.0 = Some(Rc::new(Scope {
+            parent: self.clone(),
+            names: BTreeMap::new(),
+        }));
+    }
+
+    fn pop(&mut self) {
+        self.0 = self.0.take().and_then(|scope| scope.parent.0.clone());
+    }
+
+    fn binding(&self, name: &str) -> Option<usize> {
+        let mut scope = self.0.as_deref();
+        while let Some(current) = scope {
+            if let Some(&id) = current.names.get(name) {
+                return Some(id);
+            }
+            scope = current.parent.0.as_deref();
+        }
+        None
+    }
+}
 
 // Keep object ranges together for table iteration. Wide ranges split into shared
 // hash buckets so a branch copies and rejoins just the path to the field it wrote.
@@ -399,16 +482,31 @@ impl<K: Clone + Ord + Hash> Page<K> {
 }
 
 #[derive(Debug, Clone, Default)]
-struct Heap<K>(Rc<BTreeMap<usize, Rc<Page<K>>>>);
+struct Heap<K, const WIDTH: usize = OBJECTS_PER_PAGE> {
+    pages: Rc<BTreeMap<usize, Rc<Page<K>>>>,
+    // A callback usually writes only one or two cells before its state rejoins its caller.
+    edits: Option<BTreeMap<(usize, K), Option<Abstract>>>,
+}
 
-impl<K: Ord + Clone + Hash> Heap<K> {
-    fn get(&self, key: &(usize, K)) -> Option<&Abstract> {
-        self.0.get(&(key.0 / OBJECTS_PER_PAGE))?.get(key)
+impl<K: Ord + Clone + Hash, const WIDTH: usize> Heap<K, WIDTH> {
+    fn get(&self, key: (usize, K)) -> Option<&Abstract> {
+        if let Some(value) = self.edits.as_ref().and_then(|edits| edits.get(&key)) {
+            return value.as_ref();
+        }
+        let (id, key) = key;
+        self.pages.get(&(id / WIDTH))?.get(&(id % WIDTH, key))
     }
     fn insert(&mut self, key: (usize, K), value: Abstract) {
-        let page = Rc::make_mut(&mut self.0)
-            .entry(key.0 / OBJECTS_PER_PAGE)
-            .or_default();
+        if let Some(edits) = &mut self.edits {
+            edits.insert(key, Some(value));
+            if edits.len() > MAX_LEAF_ENTRIES {
+                self.materialize();
+            }
+            return;
+        }
+        let (id, key) = key;
+        let page = Rc::make_mut(&mut self.pages).entry(id / WIDTH).or_default();
+        let key = (id % WIDTH, key);
         let hash = if matches!(**page, Page::Branch(_)) {
             key_hash(&key)
         } else {
@@ -416,50 +514,94 @@ impl<K: Ord + Clone + Hash> Heap<K> {
         };
         Rc::make_mut(page).insert(key, value, hash, 0);
     }
-    fn remove(&mut self, key: &(usize, K)) -> Option<Abstract> {
-        let page = Rc::make_mut(&mut self.0).get_mut(&(key.0 / OBJECTS_PER_PAGE))?;
-        Rc::make_mut(page).remove(key, key_hash(key))
+    fn remove(&mut self, key: (usize, K)) -> Option<Abstract> {
+        if self.edits.is_some() {
+            let previous = self.get(key.clone()).cloned()?;
+            if let Some(edits) = &mut self.edits {
+                edits.insert(key, None);
+            }
+            return Some(previous);
+        }
+        let (id, key) = key;
+        let page = Rc::make_mut(&mut self.pages).get_mut(&(id / WIDTH))?;
+        let key = (id % WIDTH, key);
+        Rc::make_mut(page).remove(&key, key_hash(&key))
     }
-    fn same_through(&self, other: &Self, max_id: usize) -> bool {
-        // The joined heap contains every old entry. Ignore callback-private allocations.
-        other
-            .0
-            .range(..=max_id / OBJECTS_PER_PAGE)
-            .all(|(id, page)| {
-                Page::changed_leaves(page, self.0.get(id), &mut |entries| {
-                    entries
-                        .iter()
-                        .take_while(|((object, _), _)| *object <= max_id)
-                        .all(|(key, value)| self.get(key) == Some(value))
-                })
-            })
+    fn materialize(&mut self) {
+        for (key, value) in self.edits.take().into_iter().flatten() {
+            match value {
+                Some(value) => self.insert(key, value),
+                None => {
+                    self.remove(key);
+                }
+            }
+        }
     }
 
-    fn merge(&mut self, other: Self) {
-        if Rc::ptr_eq(&self.0, &other.0) {
+    fn same_through(&self, other: &Self, max_id: usize) -> bool {
+        if self.edits.is_some() || other.edits.is_some() {
+            let (mut a, mut b) = (self.clone(), other.clone());
+            a.materialize();
+            b.materialize();
+            return a.same_through(&b, max_id);
+        }
+        // The joined heap contains every old entry. Ignore callback-private allocations.
+        other.pages.range(..=max_id / WIDTH).all(|(id, page)| {
+            let previous = self.pages.get(id);
+            Page::changed_leaves(page, previous, &mut |entries| {
+                entries
+                    .iter()
+                    .take_while(|((object, _), _)| *object <= max_id - id * WIDTH)
+                    .all(|(key, value)| previous.and_then(|p| p.get(key)) == Some(value))
+            })
+        })
+    }
+
+    fn merge(&mut self, mut other: Self) {
+        if Rc::ptr_eq(&self.pages, &other.pages) {
+            if self.edits.is_some() || other.edits.is_some() {
+                let keys: BTreeSet<_> = self
+                    .edits
+                    .iter()
+                    .chain(&other.edits)
+                    .flat_map(|edits| edits.keys().cloned())
+                    .collect();
+                for key in keys {
+                    let (a, b) = (self.get(key.clone()), other.get(key.clone()));
+                    if a == b {
+                        continue;
+                    }
+                    let value = match (a, b) {
+                        (Some(a), Some(b)) => a.clone().join(b.clone()),
+                        (Some(v), None) | (None, Some(v)) => v.clone().join(Abstract::nil()),
+                        (None, None) => continue,
+                    };
+                    if Some(&value) != a {
+                        self.insert(key, value);
+                    }
+                }
+            }
             return;
         }
-        let pages = Rc::make_mut(&mut self.0);
+        self.materialize();
+        other.materialize();
+        let pages = Rc::make_mut(&mut self.pages);
         for (id, left) in pages.iter_mut() {
-            if !other.0.contains_key(id) {
+            if !other.pages.contains_key(id) {
                 Page::merge(left, Rc::default(), 0);
             }
         }
-        for (id, right) in Rc::unwrap_or_clone(other.0) {
+        for (id, right) in Rc::unwrap_or_clone(other.pages) {
             Page::merge(pages.entry(id).or_default(), right, 0);
         }
     }
 }
-impl Heap<FieldKey> {
+impl Heap<FieldKey, 1> {
     fn object_fields(&self, id: usize) -> impl Iterator<Item = (&(usize, FieldKey), &Abstract)> {
         let mut fields = Vec::new();
-        if let Some(page) = self.0.get(&(id / OBJECTS_PER_PAGE)) {
+        if let Some(page) = self.pages.get(&id) {
             Page::changed_leaves(page, None, &mut |entries| {
-                fields.extend(
-                    entries
-                        .range((id, FieldKey::Any)..)
-                        .take_while(|((object, _), _)| *object == id),
-                );
+                fields.extend(entries);
                 true
             });
             if matches!(**page, Page::Branch(_)) {
@@ -467,15 +609,25 @@ impl Heap<FieldKey> {
                 fields.sort_unstable_by_key(|&(key, _)| key);
             }
         }
+        if let Some(edits) = &self.edits {
+            fields.retain(|((_, key), _)| !edits.contains_key(&(id, key.clone())));
+            fields.extend(
+                edits
+                    .range((id, FieldKey::Any)..)
+                    .take_while(|((owner, _), _)| *owner == id)
+                    .filter_map(|(key, value)| value.as_ref().map(|v| (key, v))),
+            );
+            fields.sort_unstable_by(|(a, _), (b, _)| a.1.cmp(&b.1));
+        }
         fields.into_iter()
     }
 }
 
 #[derive(Debug, Clone, Default)]
 struct State {
-    scopes: Vec<Scope>,
+    scopes: Scopes,
     locals: Heap<()>,
-    fields: Heap<FieldKey>,
+    fields: Heap<FieldKey, 1>,
     opaque_objects: BTreeMap<usize, Abstract>,
     varargs: Vec<Abstract>,
     combat_possible: bool,
@@ -501,14 +653,12 @@ impl State {
         self.lookup_in(&self.scopes, path)
     }
 
-    fn lookup_in(&self, scopes: &[Scope], path: &str) -> Option<Abstract> {
+    fn lookup_in(&self, scopes: &Scopes, path: &str) -> Option<Abstract> {
         let mut parts = path.split('.');
         let root = parts.next()?;
         let mut value = scopes
-            .iter()
-            .rev()
-            .find_map(|scope| scope.get(root))
-            .and_then(|id| self.locals.get(&(*id, ())))
+            .binding(root)
+            .and_then(|id| self.locals.get((id, ())))
             .cloned()
             .or_else(|| self.global(root))?;
         for key in parts {
@@ -528,13 +678,13 @@ impl State {
 
     fn read(&self, name: &str) -> Option<Abstract> {
         self.binding(name)
-            .and_then(|id| self.locals.get(&(id, ())))
+            .and_then(|id| self.locals.get((id, ())))
             .cloned()
             .or_else(|| self.global(name))
     }
 
     fn object_field(&self, id: usize, key: &FieldKey) -> Option<Abstract> {
-        let read = |key| self.fields.get(&(id, key)).cloned();
+        let read = |key| self.fields.get((id, key)).cloned();
         let values = match key {
             FieldKey::Any => self
                 .fields
@@ -574,7 +724,7 @@ impl State {
     fn write_field(&mut self, id: usize, key: FieldKey, value: Abstract, weak: bool) {
         let value = if weak || matches!(key, FieldKey::Any | FieldKey::ArrayElement) {
             self.fields
-                .get(&(id, key.clone()))
+                .get((id, key.clone()))
                 .cloned()
                 .unwrap_or_else(Abstract::nil)
                 .join(value)
@@ -596,9 +746,9 @@ impl State {
         for i in indices.into_iter().rev() {
             let key = (id, FieldKey::Integer(i));
             let previous = if weak {
-                self.fields.get(&key).cloned()
+                self.fields.get(key.clone()).cloned()
             } else {
-                self.fields.remove(&key)
+                self.fields.remove(key)
             };
             if let Some(previous) = previous {
                 let next = i
@@ -626,16 +776,12 @@ impl State {
     }
 
     fn binding(&self, name: &str) -> Option<usize> {
-        self.scopes
-            .iter()
-            .rev()
-            .find_map(|scope| scope.get(name))
-            .copied()
+        self.scopes.binding(name)
     }
 
     fn local(&mut self, id: usize, name: String, value: Abstract) {
-        if let Some(scope) = self.scopes.last_mut() {
-            Rc::make_mut(scope).insert(name, id);
+        if let Some(scope) = &mut self.scopes.0 {
+            Rc::make_mut(scope).names.insert(name, id);
             self.locals.insert((id, ()), value);
         }
     }
@@ -675,7 +821,7 @@ struct Function {
     location: Location,
     params: Vec<String>,
     variadic: bool,
-    captured: Vec<Scope>,
+    captured: Scopes,
 }
 
 #[derive(Default)]
@@ -785,23 +931,362 @@ pub fn analyze_flow(units: &[LuaUnit], api: &[ApiRecord]) -> FlowReport {
     analyze_flow_with(units, api, &FlowOptions::default())
 }
 
+type BlockItems<T> = RefCell<BTreeMap<(usize, usize), Rc<[T]>>>;
+
+/// Rowan red nodes belong to their creating thread. Each run supplies fresh bindings.
+struct Program {
+    doc: Document,
+    body: Option<LuaBlock>,
+    error: Option<(usize, String)>,
+    registrations: BlockItems<Registration>,
+    tables: RefCell<BTreeMap<usize, Option<LiteralTable>>>,
+    blocks: BlockItems<Instruction>,
+    calls: RefCell<BTreeMap<(usize, usize), Rc<CallSite>>>,
+}
+
+#[derive(Clone)]
+struct LiteralTable {
+    fields: Rc<Page<FieldKey>>,
+    steps: usize,
+}
+
+impl LiteralTable {
+    fn compile(table: &emmylua_parser::LuaTableExpr) -> Option<Self> {
+        let mut fields = Heap::<FieldKey, 1>::default();
+        let (mut sequence, mut steps) = (0, 0);
+        for field in table.get_fields() {
+            if steps >= MAX_STEPS {
+                return None;
+            }
+            let value = match field.get_value_expr()? {
+                LuaExpr::LiteralExpr(literal) => literal_value(&literal)?,
+                _ => return None,
+            };
+            let key = if field.is_value_field() {
+                sequence += 1;
+                FieldKey::Integer(sequence)
+            } else {
+                match field.get_field_key()? {
+                    LuaIndexKey::Name(t) => FieldKey::Name(t.get_text().into()),
+                    LuaIndexKey::String(t) => FieldKey::Name(t.get_value()),
+                    LuaIndexKey::Integer(t) => match t.get_number_value() {
+                        emmylua_parser::NumberResult::Int(n) => FieldKey::Integer(n),
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+            };
+            fields.insert((0, key), value);
+            steps += 1;
+        }
+        Some(Self {
+            fields: fields.pages.get(&0)?.clone(),
+            steps,
+        })
+    }
+}
+
+fn literal_value(lit: &emmylua_parser::LuaLiteralExpr) -> Option<Abstract> {
+    Some(match lit.get_literal()? {
+        LuaLiteralToken::Nil(_) => Abstract::nil(),
+        LuaLiteralToken::Bool(t) => Abstract {
+            truthy: Some(t.get_text() == "true"),
+            ..Default::default()
+        },
+        LuaLiteralToken::Number(t) => Abstract {
+            truthy: Some(true),
+            integer: match t.get_number_value() {
+                emmylua_parser::NumberResult::Int(n) => Some(n),
+                _ => None,
+            },
+            ..Default::default()
+        },
+        LuaLiteralToken::String(t) => Abstract {
+            truthy: Some(true),
+            literal: Some(t.get_value()),
+            ..Default::default()
+        },
+        _ => return None,
+    })
+}
+
+struct CallSite {
+    prefix: Option<LuaExpr>,
+    path: Option<String>,
+    receiver: Option<LuaExpr>,
+    method: Option<String>,
+    explicit_owner: Option<String>,
+    args: Vec<LuaExpr>,
+}
+
+impl CallSite {
+    fn new(call: &LuaCallExpr) -> Self {
+        let prefix = call.get_prefix_expr();
+        let path = prefix.as_ref().and_then(syntax::path);
+        let member = match &prefix {
+            Some(LuaExpr::IndexExpr(index)) if call.is_colon_call() => Some(index),
+            _ => None,
+        };
+        let receiver = member.and_then(|index| index.get_prefix_expr());
+        let method = member
+            .and_then(|index| index.get_index_key())
+            .and_then(syntax::key_name);
+        let args = syntax::args(call);
+        let explicit_owner = if member.is_none() {
+            args.first().and_then(syntax::path)
+        } else {
+            None
+        };
+        Self {
+            prefix,
+            path,
+            receiver,
+            method,
+            explicit_owner,
+            args,
+        }
+    }
+}
+
+struct Instruction {
+    stat: LuaStat,
+    fast: Option<SimpleStatement>,
+    repeat: usize,
+}
+
+/// Predecoded side-effect-free operands. Re-enter the ordinary evaluator for
+/// shadowed methods, tainted arithmetic, or a budget boundary inside a statement.
+enum SimpleStatement {
+    Arithmetic {
+        dest: String,
+        source: String,
+    },
+    Method {
+        receiver: String,
+        name: String,
+        args: Vec<Abstract>,
+        offset: usize,
+    },
+}
+
+impl SimpleStatement {
+    fn compile(stat: &LuaStat) -> Option<Self> {
+        match stat {
+            LuaStat::AssignStat(assign) => {
+                let (vars, exprs) = assign.get_var_and_expr_list();
+                let ([var], [LuaExpr::BinaryExpr(binary)]) = (&vars[..], &exprs[..]) else {
+                    return None;
+                };
+                let LuaExpr::NameExpr(dest) = var.to_expr() else {
+                    return None;
+                };
+                if !matches!(
+                    binary.get_op_token()?.get_text(),
+                    "+" | "-" | "*" | "/" | "%" | "^"
+                ) {
+                    return None;
+                }
+                let (LuaExpr::NameExpr(source), LuaExpr::LiteralExpr(value)) =
+                    binary.get_exprs()?
+                else {
+                    return None;
+                };
+                literal_value(&value)?;
+                Some(Self::Arithmetic {
+                    dest: dest.get_name_text()?,
+                    source: source.get_name_text()?,
+                })
+            }
+            LuaStat::CallExprStat(stat) => {
+                let call = stat.get_call_expr()?;
+                if !call.is_colon_call() {
+                    return None;
+                }
+                let LuaExpr::IndexExpr(index) = call.get_prefix_expr()? else {
+                    return None;
+                };
+                let LuaExpr::NameExpr(owner) = index.get_prefix_expr()? else {
+                    return None;
+                };
+                let LuaIndexKey::Name(name) = index.get_index_key()? else {
+                    return None;
+                };
+                let args = call
+                    .get_args_list()?
+                    .get_args()
+                    .map(|arg| match arg {
+                        LuaExpr::LiteralExpr(lit) => literal_value(&lit),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?;
+                Some(Self::Method {
+                    receiver: owner.get_name_text()?,
+                    name: name.get_text().into(),
+                    args,
+                    offset: syntax::start(&call),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn run(&self, vm: &mut Interpreter<'_>, state: &mut State) -> bool {
+        match self {
+            Self::Arithmetic { dest, source } => {
+                if vm.steps + 3 > MAX_STEPS {
+                    return false;
+                }
+                let Some(cell) = state.binding(source) else {
+                    return false;
+                };
+                if !state
+                    .locals
+                    .get((cell, ()))
+                    .is_some_and(|v| v.state == ValueState::Clean)
+                {
+                    return false;
+                }
+                vm.steps += 3;
+                state.assign(dest.clone(), Abstract::default());
+            }
+            Self::Method {
+                receiver,
+                name,
+                args,
+                offset,
+            } => {
+                let cost = args.len() + 2;
+                if cost > MAX_STEPS - vm.steps {
+                    return false;
+                }
+                let Some(owner) = state.read(receiver) else {
+                    return false;
+                };
+                if state.field(&owner, &name.as_str().into()).is_some() {
+                    return false;
+                }
+                vm.steps += cost;
+                let unit = &vm.units[vm.unit];
+                let loc = source_location(
+                    &unit.path,
+                    &vm.programs[vm.unit].doc,
+                    &unit.inline_lines,
+                    *offset,
+                );
+                vm.method_call(receiver, name, &owner, args, state, &loc);
+            }
+        }
+        true
+    }
+}
+
+type Registration = (String, Option<String>);
+
+impl Program {
+    fn parse(bytes: &[u8]) -> Rc<Self> {
+        let doc = Document::new(bytes.to_vec());
+        let (body, error) = match syntax::parse(doc.text()) {
+            Ok(tree) => (
+                tree.get_chunk_node().get_block(),
+                tree.get_errors().first().map(|e| {
+                    (
+                        u32::from(e.range.start()) as usize,
+                        format!("Lua syntax error: {}", e.message),
+                    )
+                }),
+            ),
+            Err(offset) => (None, Some((offset, syntax::COMPLEXITY_LIMIT.into()))),
+        };
+        Rc::new(Self {
+            doc,
+            body,
+            error,
+            registrations: RefCell::default(),
+            tables: RefCell::default(),
+            blocks: RefCell::default(),
+            calls: RefCell::default(),
+        })
+    }
+
+    fn load(bytes: &[u8]) -> Rc<Self> {
+        const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+        type Entry = (blake3::Hash, Rc<Program>);
+        thread_local! { static RECENT: RefCell<VecDeque<Entry>> = const { RefCell::new(VecDeque::new()) }; }
+        if bytes.len() > MAX_SOURCE_BYTES {
+            return Self::parse(bytes);
+        }
+        let key = blake3::hash(bytes);
+        RECENT.with_borrow_mut(|entries| {
+            if let Some((_, program)) = entries.iter().find(|(digest, _)| *digest == key) {
+                return Rc::clone(program);
+            }
+            let program = Self::parse(bytes);
+            let mut size = bytes.len();
+            let keep = entries
+                .iter()
+                .take(63)
+                .take_while(|(_, p)| {
+                    size += p.doc.raw().len();
+                    size <= MAX_SOURCE_BYTES
+                })
+                .count();
+            entries.truncate(keep);
+            entries.push_front((key, Rc::clone(&program)));
+            program
+        })
+    }
+
+    fn registrations(&self, body: &LuaBlock) -> Rc<[Registration]> {
+        let span = (syntax::start(body), syntax::end(body));
+        self.registrations
+            .borrow_mut()
+            .entry(span)
+            .or_insert_with(|| {
+                let mut declarations = BTreeMap::new();
+                body.descendants::<LuaCallExpr>()
+                    .filter_map(|call| {
+                        if !call.is_colon_call() {
+                            return None;
+                        }
+                        let LuaExpr::IndexExpr(index) = call.get_prefix_expr()? else {
+                            return None;
+                        };
+                        let method = index.get_index_key().and_then(syntax::key_name)?;
+                        if !matches!(method.as_str(), "RegisterEvent" | "RegisterUnitEvent") {
+                            return None;
+                        }
+                        let path = syntax::path(&index.get_prefix_expr()?)?;
+                        let resolved = resolve_captured_path(&call, body, path, &mut declarations)?;
+                        let event = call
+                            .get_args_list()
+                            .and_then(|list| list.get_args().next())
+                            .and_then(|e| syntax::literal_string(&e));
+                        Some((resolved, event))
+                    })
+                    .collect()
+            })
+            .clone()
+    }
+}
+
 /// Analyze modeled function calls and event callbacks without executing Lua.
 pub fn analyze_flow_with(
     units: &[LuaUnit],
     api: &[ApiRecord],
     options: &FlowOptions,
 ) -> FlowReport {
-    let docs: Vec<_> = units
+    let programs: Vec<_> = units
         .iter()
-        .map(|unit| Document::new(unit.bytes.clone()))
+        .map(|unit| Program::load(&unit.bytes))
         .collect();
     let mut analysis = Interpreter {
         units,
-        docs: &docs,
+        programs: &programs,
+        count_only: (!options.include_unknown).then(BTreeSet::new),
         ..Interpreter::default()
     };
     let documented: BTreeSet<_> = api.iter().map(|r| r.name.as_str()).collect();
-    let extra = builtins::builtin_records_for_api(api);
+    let extra = builtins::shared_builtin_records(api);
     for record in api.iter().chain(
         extra
             .iter()
@@ -833,7 +1318,8 @@ pub fn analyze_flow_with(
     for (index, unit) in units.iter().enumerate() {
         analysis.steps = 0;
         analysis.unit = index;
-        state.scopes = vec![Scope::default()];
+        state.scopes = Scopes::default();
+        state.scopes.push();
         state.combat_possible = false;
         state.varargs.clear();
         if let Some(name) = &unit.namespace {
@@ -872,14 +1358,19 @@ pub fn analyze_flow_with(
                 if event {
                     params.push("event".into());
                 }
-                analysis.functions.push(Function {
+                analysis.functions.push(Rc::new(Function {
                     unit: index,
                     body: Some(block),
                     params,
                     variadic: true,
-                    captured: Vec::new(),
-                    location: source_location(&unit.path, &docs[index], &unit.inline_lines, 0),
-                });
+                    captured: Scopes::default(),
+                    location: source_location(
+                        &unit.path,
+                        &programs[index].doc,
+                        &unit.inline_lines,
+                        0,
+                    ),
+                }));
                 analysis.handlers.push(Handler {
                     receiver: Some(receiver),
                     id,
@@ -897,15 +1388,10 @@ pub fn analyze_flow_with(
     }
     analysis.collect_deferred_registrations(&state);
     analysis.dispatch(&mut state, 0);
-    let report = FlowReport {
+    FlowReport {
         findings: analysis.findings.into_values().collect(),
         limited: analysis.limited,
-        unknown_count: 0,
-    };
-    if options.include_unknown {
-        report
-    } else {
-        report.confirmed()
+        unknown_count: analysis.count_only.map_or(0, |keys| keys.len()),
     }
 }
 
@@ -920,20 +1406,22 @@ type FindingKey = (FindingKind, Location, String, ValueState);
 #[derive(Default)]
 struct Interpreter<'a> {
     units: &'a [LuaUnit],
-    docs: &'a [Document],
+    programs: &'a [Rc<Program>],
     calls: BTreeMap<&'a str, Option<&'a ApiRecord>>,
     events: BTreeMap<&'a str, Option<&'a ApiRecord>>,
     structs: BTreeMap<&'a str, &'a ApiRecord>,
     object_types: BTreeSet<&'a str>,
     protected_templates: BTreeSet<String>,
+    methods: BTreeMap<&'static str, BTreeMap<String, Option<&'a ApiRecord>>>,
     objects: BTreeMap<usize, ObjectInfo>,
     aspects: BTreeMap<usize, BTreeSet<String>>,
-    functions: Vec<Function>,
+    functions: Vec<Rc<Function>>,
     registrations: BTreeMap<usize, BTreeSet<String>>,
     dynamic_registrations: BTreeSet<usize>,
     handlers: Vec<Handler>,
     unresolved_frames: BTreeMap<(usize, String), usize>,
     findings: BTreeMap<FindingKey, FlowFinding>,
+    count_only: Option<BTreeSet<FindingKey>>,
     unit: usize,
     steps: usize,
     depth: usize,
@@ -1035,47 +1523,25 @@ impl Interpreter<'_> {
     }
 
     fn collect_deferred_registrations(&mut self, state: &State) {
-        let mut declarations = BTreeMap::new();
         for function in &self.functions {
-            let Some(body) = &function.body else {
-                continue;
-            };
-            for call in body.descendants::<LuaCallExpr>() {
-                if !call.is_colon_call() {
+            let Some(body) = &function.body else { continue };
+            let registrations = self.programs[function.unit].registrations(body);
+            for (resolved, event) in registrations.iter() {
+                let root = resolved.split('.').next().unwrap_or(resolved);
+                if function.params.iter().any(|p| p == root) {
                     continue;
                 }
-                let Some(LuaExpr::IndexExpr(index_expr)) = call.get_prefix_expr() else {
-                    continue;
-                };
-                let Some(method) = index_expr.get_index_key().and_then(syntax::key_name) else {
-                    continue;
-                };
-                if !matches!(method.as_str(), "RegisterEvent" | "RegisterUnitEvent") {
-                    continue;
-                }
-                let Some(path) = index_expr.get_prefix_expr().and_then(|e| syntax::path(&e)) else {
-                    continue;
-                };
-                let Some(resolved) =
-                    resolve_captured_path(&call, body, function, path, &mut declarations)
-                else {
-                    continue;
-                };
                 let Some(receiver) = state
-                    .lookup_in(&function.captured, &resolved)
+                    .lookup_in(&function.captured, resolved)
                     .and_then(|v| v.sole_object())
                 else {
                     continue;
                 };
-                let event = call
-                    .get_args_list()
-                    .and_then(|list| list.get_args().next())
-                    .and_then(|expr| syntax::literal_string(&expr));
                 if let Some(event) = event {
                     self.registrations
                         .entry(receiver)
                         .or_default()
-                        .insert(event);
+                        .insert(event.clone());
                 } else {
                     self.dynamic_registrations.insert(receiver);
                 }
@@ -1114,6 +1580,8 @@ impl Interpreter<'_> {
                         self.steps = 0;
                     }
                     let mut detached = shared.clone();
+                    detached.fields.edits.get_or_insert_with(BTreeMap::new);
+                    detached.locals.edits.get_or_insert_with(BTreeMap::new);
                     detached.combat_possible =
                         !matches!(run.as_slice(), [event] if event == "PLAYER_REGEN_ENABLED");
                     let mut args: Vec<Abstract> = handler
@@ -1243,30 +1711,14 @@ impl Interpreter<'_> {
     }
 
     fn parse_block(&mut self, index: usize) -> Option<LuaBlock> {
-        match syntax::parse(self.docs[index].text()) {
-            Ok(tree) => {
-                if let Some(error) = tree.get_errors().first() {
-                    self.limited = true;
-                    let unit = &self.units[index];
-                    let location = source_location(
-                        &unit.path,
-                        &self.docs[index],
-                        &unit.inline_lines,
-                        u32::from(error.range.start()) as usize,
-                    );
-                    self.boundary(&location, &format!("Lua syntax error: {}", error.message));
-                }
-                tree.get_chunk_node().get_block()
-            }
-            Err(offset) => {
-                self.limited = true;
-                let unit = &self.units[index];
-                let location =
-                    source_location(&unit.path, &self.docs[index], &unit.inline_lines, offset);
-                self.boundary(&location, syntax::COMPLEXITY_LIMIT);
-                None
-            }
+        let program = &self.programs[index];
+        if let Some((offset, message)) = &program.error {
+            self.limited = true;
+            let unit = &self.units[index];
+            let location = source_location(&unit.path, &program.doc, &unit.inline_lines, *offset);
+            self.boundary(&location, message);
         }
+        program.body.clone()
     }
 
     fn location(&self, node: &impl LuaAstNode) -> Location {
@@ -1274,7 +1726,7 @@ impl Interpreter<'_> {
         let input = &self.units[unit];
         source_location(
             &input.path,
-            &self.docs[unit],
+            &self.programs[unit].doc,
             &input.inline_lines,
             syntax::start(node),
         )
@@ -1301,6 +1753,12 @@ impl Interpreter<'_> {
     /// Record one finding per sink, keeping the shortest propagation chain.
     fn finding(&mut self, location: &Location, kind: FindingKind, subject: &str, value: &Abstract) {
         let key = (kind, location.clone(), subject.to_owned(), value.state);
+        if let Some(unknown) = &mut self.count_only
+            && !kind.confirmed(value.state)
+        {
+            unknown.insert(key);
+            return;
+        }
         let mut chain = value.chain.clone();
         let sink = FlowStep {
             location: location.clone(),
@@ -1351,17 +1809,60 @@ impl Interpreter<'_> {
 
     fn block(&mut self, block: &LuaBlock, state: &mut State) -> Control {
         let mut result = Control::next();
-        for stat in block.get_stats() {
+        let instructions = self.programs[self.unit]
+            .blocks
+            .borrow_mut()
+            .entry((syntax::start(block), syntax::end(block)))
+            .or_insert_with(|| {
+                let mut code: Vec<_> = block
+                    .get_stats()
+                    .map(|stat| Instruction {
+                        fast: SimpleStatement::compile(&stat),
+                        stat,
+                        repeat: 1,
+                    })
+                    .collect();
+                // Repeated clean arithmetic has the same abstract result after its first
+                // assignment. Keep the original statements for taint and budget fallbacks.
+                for i in (1..code.len()).rev() {
+                    if let (
+                        Some(SimpleStatement::Arithmetic { dest: a, source: b }),
+                        Some(SimpleStatement::Arithmetic { dest: c, source: d }),
+                    ) = (&code[i - 1].fast, &code[i].fast)
+                        && a == c
+                        && b == d
+                    {
+                        code[i - 1].repeat += code[i].repeat;
+                    }
+                }
+                code.into()
+            })
+            .clone();
+        let mut cursor = 0;
+        while let Some(instruction) = instructions.get(cursor) {
+            cursor += 1;
             if !result.continues {
                 break;
             }
-            if !self.tick(&stat) {
-                let location = self.location(&stat);
+            let stat = &instruction.stat;
+            if !self.tick(stat) {
+                let location = self.location(stat);
                 self.boundary(&location, "remaining statements are unknown");
                 break;
             }
-            let location = self.location(&stat);
-            let next = self.statement(stat, state, &location);
+            if instruction
+                .fast
+                .as_ref()
+                .is_some_and(|op| op.run(self, state))
+            {
+                // Each following arithmetic statement consumes one statement and three expressions.
+                let skipped = (instruction.repeat - 1).min((MAX_STEPS - self.steps) / 4);
+                cursor += skipped;
+                self.steps += 4 * skipped;
+                continue;
+            }
+            let location = self.location(stat);
+            let next = self.statement(stat.clone(), state, &location);
             result.continues = next.continues;
             result.merge_exits(next);
         }
@@ -1369,7 +1870,7 @@ impl Interpreter<'_> {
     }
 
     fn scoped(&mut self, block: Option<LuaBlock>, state: &mut State) -> Control {
-        state.scopes.push(Scope::default());
+        state.scopes.push();
         let mut result = block.map_or_else(Control::next, |block| self.block(&block, state));
         result.pop_scope(state);
         result
@@ -1382,7 +1883,7 @@ impl Interpreter<'_> {
                     .get_local_name_list()
                     .filter_map(|n| n.get_name_token())
                     .collect();
-                let mut values = self.values(local.get_value_exprs().collect(), state);
+                let mut values = self.values(&local.get_value_exprs().collect::<Vec<_>>(), state);
                 adjust_values(&mut values, names.len());
                 for (name, value) in names.into_iter().zip(values) {
                     let name = name.get_text();
@@ -1399,7 +1900,7 @@ impl Interpreter<'_> {
                         (self.assignment_target(&expr, state), expr)
                     })
                     .collect();
-                let mut values = self.values(exprs, state);
+                let mut values = self.values(&exprs, state);
                 adjust_values(&mut values, targets.len());
                 for ((target, expr), value) in targets.into_iter().zip(values).rev() {
                     self.store(target, &expr, value, state, location);
@@ -1433,7 +1934,7 @@ impl Interpreter<'_> {
             }
             LuaStat::ReturnStat(stat) => {
                 let values = self
-                    .values(stat.get_expr_list().collect(), state)
+                    .values(&stat.get_expr_list().collect::<Vec<_>>(), state)
                     .into_iter()
                     .map(|v| v.step(location, "return"))
                     .collect();
@@ -1524,7 +2025,7 @@ impl Interpreter<'_> {
                     .unwrap_or_default()
             }
             _ => {
-                let values = self.values(exprs.to_vec(), state);
+                let values = self.values(exprs, state);
                 return Abstract::derived(&values, location, "iterate");
             }
         };
@@ -1581,7 +2082,7 @@ impl Interpreter<'_> {
         let mut after_loop = None;
         let mut iteration = state.clone();
         for pass in 0..2 {
-            iteration.scopes.push(Scope::default());
+            iteration.scopes.push();
             for (name, value) in &bindings {
                 iteration.local(self.object(), name.clone(), value.clone());
             }
@@ -1819,7 +2320,7 @@ impl Interpreter<'_> {
         match target {
             AssignmentTarget::Name(name) => state.assign(name, value),
             AssignmentTarget::Field(ids, key) => {
-                for id in ids {
+                for &id in ids.iter() {
                     state.write_field(id, key.clone(), value.clone(), false);
                 }
             }
@@ -1827,7 +2328,7 @@ impl Interpreter<'_> {
         }
     }
 
-    fn values(&mut self, items: Vec<LuaExpr>, state: &mut State) -> Vec<Abstract> {
+    fn values(&mut self, items: &[LuaExpr], state: &mut State) -> Vec<Abstract> {
         let mut values = Vec::new();
         let length = items.len();
         for (i, item) in items.iter().enumerate() {
@@ -1862,33 +2363,18 @@ impl Interpreter<'_> {
             return self.boundary(&self.location(expr), "unvisited expression");
         }
         match expr {
-            LuaExpr::LiteralExpr(lit) => match lit.get_literal() {
-                Some(LuaLiteralToken::Dots(_)) => state
-                    .varargs
-                    .first()
-                    .cloned()
-                    .map(Abstract::scalar)
-                    .unwrap_or_else(Abstract::nil),
-                Some(LuaLiteralToken::Nil(_)) => Abstract::nil(),
-                Some(LuaLiteralToken::Bool(token)) => Abstract {
-                    truthy: Some(token.get_text() == "true"),
-                    ..Abstract::default()
-                },
-                Some(LuaLiteralToken::Number(token)) => Abstract {
-                    truthy: Some(true),
-                    integer: match token.get_number_value() {
-                        emmylua_parser::NumberResult::Int(n) => Some(n),
-                        _ => None,
-                    },
-                    ..Abstract::default()
-                },
-                Some(LuaLiteralToken::String(token)) => Abstract {
-                    truthy: Some(true),
-                    literal: Some(token.get_value()),
-                    ..Abstract::default()
-                },
-                _ => Abstract::default(),
-            },
+            LuaExpr::LiteralExpr(lit) => literal_value(lit).unwrap_or_else(|| {
+                if matches!(lit.get_literal(), Some(LuaLiteralToken::Dots(_))) {
+                    state
+                        .varargs
+                        .first()
+                        .cloned()
+                        .map(Abstract::scalar)
+                        .unwrap_or_else(Abstract::nil)
+                } else {
+                    Abstract::default()
+                }
+            }),
             LuaExpr::NameExpr(name) => name
                 .get_name_text()
                 .map(|name| {
@@ -1942,6 +2428,20 @@ impl Interpreter<'_> {
             LuaExpr::TableExpr(table) => {
                 let location = self.location(expr);
                 let id = self.object();
+                let literal = self.programs[self.unit]
+                    .tables
+                    .borrow_mut()
+                    .entry(syntax::start(table))
+                    .or_insert_with(|| LiteralTable::compile(table))
+                    .clone();
+                if let Some(literal) =
+                    literal.filter(|t| t.steps <= MAX_STEPS.saturating_sub(self.steps))
+                {
+                    state.fields.materialize();
+                    Rc::make_mut(&mut state.fields.pages).insert(id, literal.fields);
+                    self.steps += literal.steps;
+                    return Abstract::object(id);
+                }
                 let mut sequence = 0;
                 let mut fields = table.get_fields().peekable();
                 while let Some(field) = fields.next() {
@@ -1950,7 +2450,7 @@ impl Interpreter<'_> {
                     };
                     if field.is_value_field() {
                         let values = if fields.peek().is_none() {
-                            self.values(vec![expr], state)
+                            self.values(std::slice::from_ref(&expr), state)
                         } else {
                             vec![self.value(&expr, state)]
                         };
@@ -2149,7 +2649,7 @@ impl Interpreter<'_> {
                     self.boundary(location, "write through an unresolved object");
                 }
                 let weak = objects.len() > 1;
-                for id in objects {
+                for &id in objects.iter() {
                     state.write_field(id, key.clone(), value.clone(), weak);
                 }
             }
@@ -2179,14 +2679,14 @@ impl Interpreter<'_> {
             }
         }
         let index = self.functions.len();
-        self.functions.push(Function {
+        self.functions.push(Rc::new(Function {
             unit: self.unit,
             body: closure.get_block(),
             location: self.location(&closure),
             params,
             variadic,
             captured: state.scopes.clone(),
-        });
+        }));
         Abstract {
             callable: Some(index),
             truthy: Some(true),
@@ -2206,12 +2706,12 @@ impl Interpreter<'_> {
             let unknown = self.boundary(location, "call depth limit");
             return vec![unknown.repeated()];
         }
-        let function = self.functions[index].clone();
+        let function = Rc::clone(&self.functions[index]);
         self.depth += 1;
         let previous_unit = std::mem::replace(&mut self.unit, function.unit);
-        let previous_scopes = std::mem::replace(&mut state.scopes, function.captured);
+        let previous_scopes = std::mem::replace(&mut state.scopes, function.captured.clone());
         let previous_varargs = std::mem::take(&mut state.varargs);
-        state.scopes.push(Scope::default());
+        state.scopes.push();
         let mut args = args;
         let count = function.params.len();
         let rest = if args.len() > count {
@@ -2224,16 +2724,17 @@ impl Interpreter<'_> {
                 .collect()
         };
         adjust_values(&mut args, count);
-        for (name, value) in function.params.into_iter().zip(args) {
+        for (name, value) in function.params.iter().zip(args) {
             let value = value.step(location, &format!("pass parameter {name}"));
-            state.local(self.object(), name, value);
+            state.local(self.object(), name.clone(), value);
         }
         if function.variadic {
             state.varargs = rest;
         }
         let result = function
             .body
-            .map_or_else(Control::next, |body| self.block(&body, state));
+            .as_ref()
+            .map_or_else(Control::next, |body| self.block(body, state));
         let values = result.finish(state);
         state.scopes = previous_scopes;
         state.varargs = previous_varargs;
@@ -2250,20 +2751,16 @@ impl Interpreter<'_> {
             ];
         }
         let location = self.location(call);
-        let prefix = call.get_prefix_expr();
-        let path = prefix.as_ref().and_then(syntax::path);
-        let member = match &prefix {
-            Some(LuaExpr::IndexExpr(index)) if call.is_colon_call() => Some(index),
-            _ => None,
-        };
-        let receiver = member
-            .and_then(|index| index.get_prefix_expr())
-            .map(|expr| self.value(&expr, state));
-        let method = member
-            .and_then(|index| index.get_index_key())
-            .and_then(syntax::key_name);
-        let target = match (&method, &receiver, &prefix) {
-            (Some(method), Some(value), _) => state.field(value, &method.as_str().into()),
+        let site = self.programs[self.unit]
+            .calls
+            .borrow_mut()
+            .entry((syntax::start(call), syntax::end(call)))
+            .or_insert_with(|| Rc::new(CallSite::new(call)))
+            .clone();
+        let receiver = site.receiver.as_ref().map(|expr| self.value(expr, state));
+        let method = site.method.as_deref();
+        let target = match (method, &receiver, &site.prefix) {
+            (Some(method), Some(value), _) => state.field(value, &method.into()),
             (_, _, Some(expr)) => Some(self.value(expr, state)),
             _ => None,
         }
@@ -2271,15 +2768,12 @@ impl Interpreter<'_> {
         let name = target
             .native
             .as_deref()
-            .or(path.as_deref())
+            .or(site.path.as_deref())
             .unwrap_or("<dynamic call>");
-        let expressions = syntax::args(call);
         let explicit = name.rsplit_once('.').filter(|(owner, _)| {
-            member.is_none()
-                && expressions.first().and_then(syntax::path).as_deref() == Some(owner)
-                && !self.calls.contains_key(name)
+            site.explicit_owner.as_deref() == Some(owner) && !self.calls.contains_key(name)
         });
-        let mut args = self.values(expressions, state);
+        let mut args = self.values(&site.args, state);
         if let Some(id) = target.callable {
             if let Some(receiver) = receiver {
                 args.insert(0, receiver);
@@ -2295,7 +2789,7 @@ impl Interpreter<'_> {
             let owner = name
                 .rsplit_once('.')
                 .map_or("<receiver>", |(owner, _)| owner);
-            return self.method_call(owner, &method, &receiver, &args, state, &location);
+            return self.method_call(owner, method, &receiver, &args, state, &location);
         }
         if let Some((owner, method)) = explicit
             && let Some((receiver, rest)) = args.split_first()
@@ -2384,7 +2878,7 @@ impl Interpreter<'_> {
             "table.insert" | "tinsert" if (2..=3).contains(&args.len()) => {
                 let table = &args[0];
                 let value = &args[args.len() - 1];
-                for &id in &table.objects {
+                for &id in table.objects.iter() {
                     state.write_field(id, FieldKey::ArrayElement, value.clone(), true);
                     if let [_, pos, _] = args {
                         if let Some(i) = pos
@@ -2401,7 +2895,7 @@ impl Interpreter<'_> {
             }
             "table.sort" | "sort" => {
                 if let Some(table) = args.first() {
-                    for &id in &table.objects {
+                    for &id in table.objects.iter() {
                         let element = state.permute_array(id);
                         if args.len() == 1
                             && let Some(element) = element
@@ -2415,7 +2909,7 @@ impl Interpreter<'_> {
             "setmetatable" => {
                 let mut unknown = self.boundary(location, "unknown metatable");
                 if let Some(table) = args.first() {
-                    for &id in &table.objects {
+                    for &id in table.objects.iter() {
                         state.opaque_objects.insert(id, unknown.clone());
                     }
                     unknown.objects.clone_from(&table.objects);
@@ -2540,7 +3034,7 @@ impl Interpreter<'_> {
         let mut borders = BTreeSet::new();
         let mut open = table.objects.is_empty();
         let mut elements = Vec::new();
-        for &id in &table.objects {
+        for &id in table.objects.iter() {
             for ((_, key), value) in state.fields.object_fields(id) {
                 match key {
                     FieldKey::Integer(n) => {
@@ -2549,7 +3043,7 @@ impl Interpreter<'_> {
                         // tables can also have different final slots.
                         if *n > 0
                             && n.checked_add(1)
-                                .and_then(|i| state.fields.get(&(id, FieldKey::Integer(i))))
+                                .and_then(|i| state.fields.get((id, FieldKey::Integer(i))))
                                 .is_none_or(|next| next.truthy != Some(true))
                         {
                             borders.insert(*n);
@@ -2595,7 +3089,7 @@ impl Interpreter<'_> {
                 element
             };
             // Removing a non-final item shifts each following element down a slot.
-            for &id in &table.objects {
+            for &id in table.objects.iter() {
                 let fields: BTreeSet<_> = state
                     .fields
                     .object_fields(id)
@@ -2691,10 +3185,16 @@ impl Interpreter<'_> {
             .unwrap_or_default();
         info.protected |= receiver_value.protected;
         let record = info.widget.and_then(|widget| {
-            let qualified = widgets::resolve_method(widget, method, |q| {
+            let methods = self.methods.entry(widget).or_default();
+            if let Some(&record) = methods.get(method) {
+                return record;
+            }
+            let record = widgets::resolve_method(widget, method, |q| {
                 self.calls.get(q).is_some_and(Option::is_some)
-            })?;
-            self.calls.get(qualified.as_str()).copied().flatten()
+            })
+            .and_then(|q| self.calls.get(q.as_str()).copied().flatten());
+            methods.insert(method.into(), record);
+            record
         });
         if info.protected
             && builtins::PROTECTED_FRAME_METHODS.contains(&method)
@@ -2711,10 +3211,8 @@ impl Interpreter<'_> {
         self.creation_result(method, args, info.protected)
             .or(result)
             .unwrap_or_else(|| {
-                let inputs: Vec<_> = std::iter::once(receiver_value.clone())
-                    .chain(args.iter().cloned())
-                    .collect();
-                self.dynamic_call(state, location, &format!("{owner}:{method}"), &inputs)
+                let inputs = std::iter::once(receiver_value).chain(args);
+                self.dynamic_call(state, location, &format!("{owner}:{method}"), inputs)
             })
     }
 
@@ -2760,12 +3258,12 @@ impl Interpreter<'_> {
         }
         for source in sources {
             let snapshot = state.fields.clone();
-            for &object in &target.objects {
+            for &object in target.objects.iter() {
                 if source.objects.is_empty() && source.state != ValueState::Clean {
                     let unknown = self.boundary(location, "unresolved mixin source");
                     state.opaque_objects.insert(object, unknown);
                 }
-                for &source_id in &source.objects {
+                for &source_id in source.objects.iter() {
                     let weak = target.objects.len() > 1 || source.objects.len() > 1;
                     for ((_, field), value) in snapshot.object_fields(source_id) {
                         state.write_field(
@@ -2784,21 +3282,27 @@ impl Interpreter<'_> {
         vec![target]
     }
 
-    fn dynamic_call(
+    fn dynamic_call<'v>(
         &mut self,
         state: &mut State,
         location: &Location,
         name: &str,
-        args: &[Abstract],
+        args: impl IntoIterator<Item = &'v Abstract>,
     ) -> Vec<Abstract> {
         let detail = format!("dynamic or unmodeled call {name}");
         let boundary = self.boundary(location, &detail);
-        for id in args.iter().flat_map(|value| value.objects.iter().copied()) {
-            if !self.objects.contains_key(&id) {
-                state.opaque_objects.insert(id, boundary.clone());
+        let mut origin = None;
+        for arg in args {
+            if origin.is_none() && arg.state != ValueState::Clean {
+                origin = Some(arg);
+            }
+            for &id in arg.objects.iter() {
+                if !self.objects.contains_key(&id) {
+                    state.opaque_objects.insert(id, boundary.clone());
+                }
             }
         }
-        let value = match args.iter().find(|value| value.state != ValueState::Clean) {
+        let value = match origin {
             Some(origin) => Abstract {
                 state: ValueState::Unknown,
                 chain: origin.chain.clone(),
@@ -3160,9 +3664,8 @@ fn block_declarations(block: &LuaBlock) -> BlockDeclarations {
 fn resolve_captured_path(
     call: &LuaCallExpr,
     body: &LuaBlock,
-    function: &Function,
     mut current_path: String,
-    declarations: &mut BTreeMap<(usize, usize, usize), BlockDeclarations>,
+    declarations: &mut BTreeMap<(usize, usize), BlockDeclarations>,
 ) -> Option<String> {
     let mut search_before = syntax::start(call);
     let body_syntax = body.syntax();
@@ -3182,7 +3685,7 @@ fn resolve_captured_path(
         for ancestor in &ancestors {
             if let Some(block) = LuaBlock::cast(ancestor.clone()) {
                 let scope = declarations
-                    .entry((function.unit, syntax::start(&block), syntax::end(&block)))
+                    .entry((syntax::start(&block), syntax::end(&block)))
                     .or_insert_with(|| block_declarations(&block));
                 if let Some(entries) = scope.get(root) {
                     let visible =
@@ -3234,7 +3737,7 @@ fn resolve_captured_path(
             search_before = next_before;
             continue;
         }
-        return (!function.params.iter().any(|param| param == root)).then_some(current_path);
+        return Some(current_path);
     }
     None
 }
@@ -3310,7 +3813,7 @@ mod tests {
         for i in 0..1024 {
             wide.insert((1, FieldKey::Integer(i)), Abstract::object(2));
         }
-        narrow.remove(&(1, FieldKey::Integer(0)));
+        narrow.remove((1, FieldKey::Integer(0)));
         narrow.insert((1, FieldKey::Integer(7)), Abstract::object(3));
 
         for (mut left, right) in [(wide.clone(), narrow.clone()), (narrow, wide)] {
@@ -3320,10 +3823,10 @@ mod tests {
                 let ((_, key), value) = fields.next().unwrap();
                 assert_eq!(key, &FieldKey::Integer(i));
                 if i == 7 {
-                    assert_eq!(value.objects, [2, 3].into());
+                    assert_eq!(&*value.objects, &[2, 3]);
                     assert_eq!(value.truthy, Some(true));
                 } else {
-                    assert_eq!(value.objects, [2].into());
+                    assert_eq!(&*value.objects, &[2]);
                     assert_eq!(value.truthy, None);
                 }
             }
@@ -3333,6 +3836,66 @@ mod tests {
             after.insert((2, FieldKey::Any), Abstract::object(4));
             assert!(left.same_through(&after, 1));
             assert!(!left.same_through(&after, 2));
+        }
+    }
+
+    #[test]
+    fn predecoded_arithmetic_matches_ast_at_every_budget_boundary() {
+        let units = [LuaUnit::file(
+            "Budget.lua".into(),
+            b"local x = 1\nx = x + 1\nx = x - 2\nx = x * 3\nreturn x".to_vec(),
+        )];
+        let programs = [Program::parse(&units[0].bytes)];
+        let body = programs[0].body.as_ref().unwrap();
+        let run = |remaining: usize| {
+            let mut vm = Interpreter {
+                units: &units,
+                programs: &programs,
+                steps: MAX_STEPS - remaining,
+                ..Default::default()
+            };
+            let mut state = State::default();
+            state.scopes.push();
+            let values = vm.block(body, &mut state).finish(&mut state);
+            (vm.steps, vm.limited, vm.findings, values)
+        };
+        let optimized: Vec<_> = (0..24).map(run).collect();
+        for code in programs[0].blocks.borrow_mut().values_mut() {
+            for instruction in Rc::get_mut(code).unwrap() {
+                instruction.fast = None;
+            }
+        }
+        let reference: Vec<_> = (0..24).map(run).collect();
+        assert_eq!(optimized, reference);
+    }
+
+    #[test]
+    fn callback_delta_matches_materialized_branches() {
+        let mut original = Heap::<FieldKey, 1>::default();
+        for i in 0..64 {
+            original.insert((1, FieldKey::Integer(i)), Abstract::object(i as usize));
+        }
+        let mut a = original.clone();
+        let mut b = original;
+        a.edits = Some(BTreeMap::new());
+        b.edits = Some(BTreeMap::new());
+        a.remove((1, FieldKey::Integer(7)));
+        b.remove((1, FieldKey::Integer(7)));
+        a.insert((1, FieldKey::Integer(12)), Abstract::nil());
+        b.insert((3, FieldKey::ArrayElement), Abstract::object(2));
+        let mut expected = a.clone();
+        let mut right = b.clone();
+        expected.materialize();
+        right.materialize();
+        expected.merge(right);
+        a.merge(b);
+        for id in [1, 3] {
+            let fields = |heap: &Heap<FieldKey, 1>| {
+                heap.object_fields(id)
+                    .map(|((_, key), value)| (key.clone(), value.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(fields(&a), fields(&expected));
         }
     }
 

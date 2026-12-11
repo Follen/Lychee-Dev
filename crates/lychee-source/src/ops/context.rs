@@ -99,125 +99,12 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
         &mut truncated_sections,
     )?;
     let targets = resolved.targets;
-    let target_set: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
-    let mut ids = BTreeSet::new();
-    let mut is_namespace_query = false;
-    for name in &targets {
-        for row in named_rows(index, &map, name) {
-            if let Some(required_kind) = resolved.required_api_kind
-                && row.kind != required_kind
-            {
-                continue;
-            }
-            if let Some(id) = row.api.as_ref() {
-                ids.insert(id.to_native());
-                is_namespace_query |= row.kind == "namespace";
-            }
-        }
-    }
-    // API order is the original archive order, including stable ties in namespace truncation.
-    let mut signatures = ids
-        .into_iter()
-        .map(|id| index.api_at(id as usize))
-        .collect::<Result<Vec<_>>>()?;
-    signatures.extend(
-        lookup
-            .builtin_api(index)
-            .filter(|r| {
-                target_set.contains(r.name.as_str())
-                    && resolved
-                        .required_api_kind
-                        .is_none_or(|kind| api_kind_str(r.kind) == kind)
-                    && !has_snapshot_api(index, &map, &r.name)
-            })
-            .cloned(),
-    );
+    let api = api_bundle(index, &lookup, &map, &targets, resolved.required_api_kind)?;
+    let is_namespace_query = api.is_namespace;
+    let signatures = &api.signatures;
+    notes.extend(api.notes.iter().cloned());
+    truncated_sections.extend(api.truncated.iter().copied());
     let mut truncated = !truncated_sections.is_empty();
-
-    let mut namespace_truncated = false;
-
-    if is_namespace_query && signatures.len() > MAX_NAMESPACE_ITEMS {
-        let total = signatures.len();
-        signatures.sort_by(|a, b| (&a.name, a.line).cmp(&(&b.name, b.line)));
-        signatures.truncate(MAX_NAMESPACE_ITEMS);
-        truncated = true;
-        namespace_truncated = true;
-        truncated_sections.insert("signatures");
-        let ns_label = targets.first().map_or(normalized.as_str(), String::as_str);
-        notes.push(format!(
-            "Namespace {ns_label} truncated to {MAX_NAMESPACE_ITEMS} of {total} functions; query {ns_label}.<Function> for details"
-        ));
-    }
-
-    let mut types = Vec::new();
-    let mut seen_types: BTreeSet<String> = signatures
-        .iter()
-        .filter(|record| {
-            matches!(
-                record.kind,
-                ApiKind::Structure
-                    | ApiKind::Enumeration
-                    | ApiKind::Callback
-                    | ApiKind::ScriptObject
-                    | ApiKind::Constants
-            )
-        })
-        .map(|record| record.name.clone())
-        .collect();
-    let mut pending: VecDeque<String> = signatures
-        .iter()
-        .flat_map(types_used)
-        .map(str::to_owned)
-        .collect();
-    while let Some(name) = pending.pop_front() {
-        if !seen_types.insert(name.clone()) {
-            continue;
-        }
-        if namespace_truncated && types.len() >= MAX_NAMESPACE_TYPES {
-            truncated = true;
-            truncated_sections.insert("types");
-            break;
-        }
-        if let Some(id) = named_rows(index, &map, &name)
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.kind.as_str(),
-                    "structure" | "enumeration" | "callback" | "script_object" | "constants"
-                )
-            })
-            .filter_map(|r| r.api.as_ref().map(|id| id.to_native()))
-            .max()
-        {
-            let mut cloned = index.api_at(id as usize)?;
-            let (field_limit, keep_fields) = if namespace_truncated {
-                (MAX_NAMESPACE_TYPE_FIELDS, MAX_NAMESPACE_TYPE_FIELDS)
-            } else {
-                (MAX_TYPE_FIELDS, TRUNCATED_TYPE_FIELDS)
-            };
-            if cloned.fields.len() > field_limit {
-                let total = cloned.fields.len();
-                cloned.fields.truncate(keep_fields);
-                truncated = true;
-                truncated_sections.insert("types");
-                notes.push(format!(
-                    "{} truncated to {} of {} fields",
-                    cloned.name, keep_fields, total
-                ));
-            }
-            if !namespace_truncated {
-                pending.extend(types_used(&cloned).map(str::to_owned));
-            }
-            types.push(cloned);
-        } else if let Some(typedef) = builtins::builtin_typedef(&name) {
-            types.push(typedef);
-        }
-    }
-
-    // Attach SecretPredicatesDocumentation explanations for referenced security predicates.
-    let predicates =
-        collect_referenced_predicates(index, &lookup, &map, &signatures, &types, &target_set)?;
-
     let decl_layer = match resolved.resolution {
         ContextResolution::Exact | ContextResolution::Alias => MatchLayer::Exact,
         ContextResolution::Ambiguous | ContextResolution::Fuzzy | ContextResolution::NotFound => {
@@ -240,10 +127,10 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
             if is_noise_declaration(index, row, target) {
                 continue;
             }
+            if row.kind == "namespace" && !seen_namespaces.insert(row.name.as_str()) {
+                continue;
+            }
             if let Some(mut h) = hit(index, row, None, decl_layer) {
-                if h.kind == "namespace" && !seen_namespaces.insert(h.name.clone()) {
-                    continue;
-                }
                 if h.topic == Topic::Xml
                     && h.end_line <= h.line
                     && let Some(true_end) = xml_frame_end_line(index, &h.path, &h.name, h.line)
@@ -307,75 +194,17 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
     }
 
     // Collect, rank, and diversify usage examples.
-    let mut candidates = Vec::new();
-    let mut edge_targets: Vec<&str> = targets.iter().map(String::as_str).collect();
-    if resolved.resolution == ContextResolution::Alias
-        && !edge_targets.contains(&normalized.as_str())
-    {
-        edge_targets.push(normalized.as_str());
-    }
-    for &target in &edge_targets {
-        let edges = index.edges();
-        let start = edges.partition_point(|e| e.to.as_str() < target);
-        let exact_end = start + edges[start..].partition_point(|e| e.to == target);
-        let namespace_prefix = format!("{target}.");
-        let mut members = &edges[exact_end..];
-        if signatures
-            .iter()
-            .any(|r| r.namespace.as_deref() == Some(target))
-        {
-            members =
-                &members[members.partition_point(|e| e.to.as_str() < namespace_prefix.as_str())..];
-        }
-        for edge in edges[start..exact_end].iter().chain(
-            members
-                .iter()
-                .take_while(|e| e.to.as_str().starts_with(&namespace_prefix)),
-        ) {
-            candidates.extend(ranked_usage(index, edge, |path| {
-                request
-                    .product
-                    .is_none_or(|product| path_matches_product(path, product))
-            })?);
-        }
-    }
-    // For resolved widget aliases (`Frame:SetPoint` -> `SimpleScriptRegionResizingAPI.SetPoint`),
-    // fall back to `*.<method>` call edges when no direct qualified edges exist.
-    if candidates.is_empty()
-        && max > 0
-        && matches!(
-            resolved.resolution,
-            ContextResolution::Exact | ContextResolution::Alias
-        )
-        && let Some(method) = std::iter::once(normalized.as_str())
-            .chain(targets.iter().map(String::as_str))
-            .find_map(|sym| {
-                let (owner, method) = sym.split_once('.')?;
-                (!method.contains('.')
-                    && (widgets::canonical_widget(owner).is_some()
-                        || widgets::class_widget(owner).is_some()))
-                .then_some(method)
-            })
-    {
-        for id in lookup.method_calls(index, method) {
-            let edge = &index.edges()[id];
-            candidates.extend(ranked_usage(index, edge, |path| {
-                path_allowed_for_query(path, request.product)
-            })?);
-        }
-    }
-    // When product was not explicitly pinned, still drop deprecated/glue/other-flavor examples
-    // whenever canonical gameplay UI callers exist.
-    if request.product.is_none() && candidates.iter().any(|(rank, _, _)| rank.0 == 0) {
-        candidates.retain(|(rank, _, _)| rank.0 == 0);
-    }
-    candidates
-        .sort_by(|(left, _, a), (right, _, b)| (left, &a.location).cmp(&(right, &b.location)));
-    candidates.dedup_by(|(_, _, a), (_, _, b)| {
-        a.location.path == b.location.path && a.location.line == b.location.line
-    });
+    let candidates = usage_postings(
+        index,
+        &lookup,
+        request,
+        &normalized,
+        &targets,
+        resolved.resolution,
+        signatures,
+    )?;
     let available = candidates.len();
-    let selected = diversify_examples(candidates, max);
+    let selected = diversify_examples(index, &candidates, max);
     if selected.len() < available {
         truncated = true;
         truncated_sections.insert("examples");
@@ -384,7 +213,10 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
     let mut examples = Vec::new();
     let mut example_scopes: Vec<(u32, String, usize)> = Vec::new();
     let mut paths = BTreeSet::new();
-    for (file_id, edge) in selected {
+    for row in selected {
+        let file_id = row.file.to_native();
+        let edge = decode_edge(row, &index.files()[file_id as usize])
+            .ok_or_else(|| invalid("unknown relationship encoding"))?;
         let path = &edge.location.path;
         let row = edge.location.line;
         let snippet = inspect(
@@ -402,7 +234,7 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
     let mut related_events = collect_related_events(
         index,
         &lookup,
-        &signatures,
+        signatures,
         &targets,
         is_namespace_query,
         &example_scopes,
@@ -485,9 +317,9 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
         name: resolved.name,
         resolution: resolved.resolution,
         candidates: resolved.candidates,
-        signatures,
-        types,
-        predicates,
+        signatures: signatures.clone(),
+        types: api.types.clone(),
+        predicates: api.predicates.clone(),
         declarations,
         definitions,
         related_events,
@@ -499,6 +331,177 @@ pub fn context(index: &SnapshotFile, request: &ContextQuery) -> Result<Context> 
         truncated_sections: truncated_sections.into_iter().map(str::to_owned).collect(),
         coverage: index.coverage(),
     })
+}
+
+/// API declarations and their transitive types are properties of the resolved
+/// symbols in this snapshot. Aliases and different usage limits share the bundle.
+#[derive(Default)]
+pub(super) struct ApiBundle {
+    signatures: Vec<ApiRecord>,
+    types: Vec<ApiRecord>,
+    predicates: Vec<ApiRecord>,
+    notes: Vec<String>,
+    truncated: BTreeSet<&'static str>,
+    is_namespace: bool,
+}
+
+pub(super) type ApiBundles = VecDeque<((Vec<String>, Option<&'static str>), Arc<ApiBundle>)>;
+
+fn api_bundle(
+    index: &SnapshotFile,
+    lookup: &Lookups,
+    map: &fst::Map<&[u8]>,
+    targets: &[String],
+    kind: Option<&'static str>,
+) -> Result<Arc<ApiBundle>> {
+    {
+        let recent = lookup.bundles.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, bundle)) = recent
+            .iter()
+            .find(|((names, k), _)| names == targets && *k == kind)
+        {
+            return Ok(Arc::clone(bundle));
+        }
+    }
+    let mut notes = Vec::new();
+    let mut truncated_sections = BTreeSet::new();
+    let target_set: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
+    let mut ids = BTreeSet::new();
+    let mut is_namespace_query = false;
+    for name in targets {
+        for row in named_rows(index, map, name) {
+            if let Some(required_kind) = kind
+                && row.kind != required_kind
+            {
+                continue;
+            }
+            if let Some(id) = row.api.as_ref() {
+                ids.insert(id.to_native());
+                is_namespace_query |= row.kind == "namespace";
+            }
+        }
+    }
+    // API order is the original archive order, including stable ties in namespace truncation.
+    let mut signatures = ids
+        .into_iter()
+        .map(|id| lookup.api_record(index, id))
+        .collect::<Result<Vec<_>>>()?;
+    signatures.extend(lookup.builtin_api(index).filter(|r| {
+        target_set.contains(r.name.as_str())
+            && kind.is_none_or(|kind| api_kind_str(r.kind) == kind)
+            && !has_snapshot_api(index, map, &r.name)
+    }));
+
+    let mut namespace_truncated = false;
+
+    if is_namespace_query && signatures.len() > MAX_NAMESPACE_ITEMS {
+        let total = signatures.len();
+        signatures.sort_by(|a, b| (&a.name, a.line).cmp(&(&b.name, b.line)));
+        signatures.truncate(MAX_NAMESPACE_ITEMS);
+        namespace_truncated = true;
+        truncated_sections.insert("signatures");
+        let ns_label = targets.first().map_or("", String::as_str);
+        notes.push(format!(
+            "Namespace {ns_label} truncated to {MAX_NAMESPACE_ITEMS} of {total} functions; query {ns_label}.<Function> for details"
+        ));
+    }
+
+    let signatures: Vec<_> = signatures.into_iter().cloned().collect();
+    let mut types = Vec::new();
+    let mut seen_types: BTreeSet<String> = signatures
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.kind,
+                ApiKind::Structure
+                    | ApiKind::Enumeration
+                    | ApiKind::Callback
+                    | ApiKind::ScriptObject
+                    | ApiKind::Constants
+            )
+        })
+        .map(|record| record.name.clone())
+        .collect();
+    let mut pending: VecDeque<String> = signatures
+        .iter()
+        .flat_map(types_used)
+        .map(str::to_owned)
+        .collect();
+    while let Some(name) = pending.pop_front() {
+        if !seen_types.insert(name.clone()) {
+            continue;
+        }
+        if namespace_truncated && types.len() >= MAX_NAMESPACE_TYPES {
+            truncated_sections.insert("types");
+            break;
+        }
+        if let Some(id) = named_rows(index, map, &name)
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.kind.as_str(),
+                    "structure" | "enumeration" | "callback" | "script_object" | "constants"
+                )
+            })
+            .filter_map(|r| r.api.as_ref().map(|id| id.to_native()))
+            .max()
+        {
+            let record = lookup.api_record(index, id)?;
+            let (field_limit, keep_fields) = if namespace_truncated {
+                (MAX_NAMESPACE_TYPE_FIELDS, MAX_NAMESPACE_TYPE_FIELDS)
+            } else {
+                (MAX_TYPE_FIELDS, TRUNCATED_TYPE_FIELDS)
+            };
+            let total = record.fields.len();
+            let cloned = if total > field_limit {
+                truncated_sections.insert("types");
+                notes.push(format!(
+                    "{} truncated to {} of {} fields",
+                    record.name, keep_fields, total
+                ));
+                ApiRecord {
+                    kind: record.kind,
+                    name: record.name.clone(),
+                    namespace: record.namespace.clone(),
+                    system: record.system.clone(),
+                    path: record.path.clone(),
+                    line: record.line,
+                    documentation: record.documentation.clone(),
+                    arguments: record.arguments.clone(),
+                    returns: record.returns.clone(),
+                    payload: record.payload.clone(),
+                    fields: record.fields[..keep_fields].to_vec(),
+                    security: record.security.clone(),
+                    attributes: record.attributes.clone(),
+                }
+            } else {
+                record.clone()
+            };
+            if !namespace_truncated {
+                pending.extend(types_used(&cloned).map(str::to_owned));
+            }
+            types.push(cloned);
+        } else if let Some(typedef) = builtins::builtin_typedef(&name) {
+            types.push(typedef);
+        }
+    }
+
+    // Attach SecretPredicatesDocumentation explanations for referenced security predicates.
+    let predicates =
+        collect_referenced_predicates(index, lookup, map, &signatures, &types, &target_set)?;
+
+    let bundle = Arc::new(ApiBundle {
+        signatures,
+        types,
+        predicates,
+        notes,
+        truncated: truncated_sections,
+        is_namespace: is_namespace_query,
+    });
+    let mut recent = lookup.bundles.lock().unwrap_or_else(|e| e.into_inner());
+    recent.truncate(7);
+    recent.push_front(((targets.to_vec(), kind), Arc::clone(&bundle)));
+    Ok(bundle)
 }
 
 struct ResolvedContext {
@@ -710,7 +713,7 @@ fn collect_referenced_predicates(
             .filter_map(|r| r.api.as_ref().map(|id| id.to_native()))
             .collect();
         for id in ids {
-            pool.push(index.api_at(id as usize)?);
+            pool.push(lookup.api_record(index, id)?.clone());
         }
     } else {
         // Snapshots built before predicate indexing still contain the documentation file.
@@ -755,76 +758,206 @@ fn xml_frame_end_line(index: &SnapshotFile, path: &str, name: &str, line: usize)
         .map(|frame| frame.end_line.max(frame.line))
 }
 
-type RankedUsage = ((usize, usize, usize, usize), u32, Relationship);
+type RankedUsage = ((usize, bool, bool, bool), usize);
+pub(super) type UsagePostings = VecDeque<((String, Option<ProductId>, bool), Arc<[usize]>)>;
+
+/// Reuse the ordered edge numbers for other example limits and flow requests.
+/// The eventual selection, source snippets and flow report are request-specific.
+fn usage_postings(
+    index: &SnapshotFile,
+    lookup: &Lookups,
+    request: &ContextQuery,
+    normalized: &str,
+    targets: &[String],
+    resolution: ContextResolution,
+    signatures: &[ApiRecord],
+) -> Result<Arc<[usize]>> {
+    let fallback = request.examples != Some(0);
+    let key = (request.name.trim().to_owned(), request.product, fallback);
+    {
+        let recent = lookup.usage.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, ids)) = recent.iter().find(|(k, _)| *k == key) {
+            return Ok(Arc::clone(ids));
+        }
+    }
+    let mut candidates = Vec::new();
+    let mut edge_targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+    if resolution == ContextResolution::Alias && !edge_targets.contains(&normalized) {
+        edge_targets.push(normalized);
+    }
+    for &target in &edge_targets {
+        let edges = index.edges();
+        let start = edges.partition_point(|e| e.to.as_str() < target);
+        let exact_end = start + edges[start..].partition_point(|e| e.to == target);
+        let namespace_prefix = format!("{target}.");
+        let mut members = exact_end;
+        if signatures
+            .iter()
+            .any(|r| r.namespace.as_deref() == Some(target))
+        {
+            members +=
+                edges[members..].partition_point(|e| e.to.as_str() < namespace_prefix.as_str());
+        }
+        for id in (start..exact_end).chain(
+            (members..edges.len())
+                .take_while(|&i| edges[i].to.as_str().starts_with(&namespace_prefix)),
+        ) {
+            candidates.extend(ranked_usage(index, lookup.files(index), id, |path| {
+                request
+                    .product
+                    .is_none_or(|product| path_matches_product(path, product))
+            })?);
+        }
+    }
+    // For resolved widget aliases (`Frame:SetPoint` -> `SimpleScriptRegionResizingAPI.SetPoint`),
+    // fall back to `*.<method>` call edges when no direct qualified edges exist.
+    if candidates.is_empty()
+        && fallback
+        && matches!(
+            resolution,
+            ContextResolution::Exact | ContextResolution::Alias
+        )
+        && let Some(method) = std::iter::once(normalized)
+            .chain(targets.iter().map(String::as_str))
+            .find_map(|sym| {
+                let (owner, method) = sym.split_once('.')?;
+                (!method.contains('.')
+                    && (widgets::canonical_widget(owner).is_some()
+                        || widgets::class_widget(owner).is_some()))
+                .then_some(method)
+            })
+    {
+        for id in lookup.method_calls(index, method) {
+            candidates.extend(ranked_usage(index, lookup.files(index), id, |path| {
+                path_allowed_for_query(path, request.product)
+            })?);
+        }
+    }
+    // When product was not explicitly pinned, still drop deprecated/glue/other-flavor examples
+    // whenever canonical gameplay UI callers exist.
+    if request.product.is_none() && candidates.iter().any(|(rank, _)| rank.0 == 0) {
+        candidates.retain(|(rank, _)| rank.0 == 0);
+    }
+    let edges = index.edges();
+    candidates.sort_by_key(|(rank, id)| {
+        let row = &edges[*id];
+        (
+            *rank,
+            row.file.to_native(),
+            row.line.to_native(),
+            row.byte.as_ref().map(|b| b.to_native()),
+        )
+    });
+    candidates.dedup_by_key(|(_, id)| (edges[*id].file, edges[*id].line));
+    let ids: Arc<[usize]> = candidates.into_iter().map(|(_, id)| id).collect();
+    let mut recent = lookup.usage.lock().unwrap_or_else(|e| e.into_inner());
+    recent.truncate(7);
+    recent.push_front((key, Arc::clone(&ids)));
+    Ok(ids)
+}
 
 fn ranked_usage(
     index: &SnapshotFile,
-    edge: &ArchivedEdgeRow,
+    files: &FileOrder,
+    edge_id: usize,
     allowed: impl FnOnce(&str) -> bool,
 ) -> Result<Option<RankedUsage>> {
-    let file = index
-        .files()
-        .get(edge.file.to_native() as usize)
-        .ok_or_else(|| invalid("reference file is outside the archive"))?;
+    let edge = &index.edges()[edge_id];
+    let id = edge.file.to_native() as usize;
+    let file = &index.files()[id];
     if Topic::from(&file.topic) == Topic::Api || !allowed(file.path.as_str()) {
         return Ok(None);
     }
-    let relation =
-        decode_edge(edge, file).ok_or_else(|| invalid("unknown relationship encoding"))?;
-    let rank = (
-        path_penalty(&relation.location.path),
-        usize::from(relation.from == "<file>"),
-        usize::from(relation.kind != RelationshipKind::Call),
-        usize::from(!relation.from.contains('.')),
-    );
-    Ok(Some((rank, edge.file.to_native(), relation)))
+    let kind = crate::index::edge_kind(edge.kind)
+        .filter(|_| crate::index::edge_confidence(edge.confidence).is_some())
+        .ok_or_else(|| invalid("unknown relationship encoding"))?;
+    Ok(Some((
+        (
+            files.penalties[id],
+            edge.from == "<file>",
+            kind != RelationshipKind::Call,
+            !edge.from.as_str().contains('.'),
+        ),
+        edge_id,
+    )))
 }
 
-fn diversify_examples(candidates: Vec<RankedUsage>, max: usize) -> Vec<(u32, Relationship)> {
+fn diversify_examples<'a>(
+    index: &'a SnapshotFile,
+    candidates: &[usize],
+    max: usize,
+) -> Vec<&'a ArchivedEdgeRow> {
     let mut chosen = Vec::with_capacity(max);
     let mut seen_addons = BTreeSet::new();
-    let mut per_file = BTreeMap::<String, usize>::new();
+    let mut per_file = BTreeMap::<u32, usize>::new();
     let mut deferred = Vec::new();
-    for (_, file_id, rel) in candidates {
-        let addon = addon_bucket(&rel.location.path);
-        if chosen.len() < max && seen_addons.insert(addon) {
-            *per_file.entry(rel.location.path.clone()).or_default() += 1;
-            chosen.push((file_id, rel));
+    for &edge_id in candidates {
+        let edge = &index.edges()[edge_id];
+        if chosen.len() == max {
+            return chosen;
+        }
+        let id = edge.file.to_native();
+        let path = index.files()[id as usize].path.as_str();
+        let mut parts = path.split('/');
+        let first = parts.next().unwrap_or(path);
+        let addon = if first.eq_ignore_ascii_case("Interface") {
+            parts.nth(1).unwrap_or(first)
         } else {
-            deferred.push((file_id, rel));
+            first
+        };
+        if seen_addons.insert(addon) {
+            *per_file.entry(id).or_default() += 1;
+            chosen.push(edge);
+        } else {
+            deferred.push(edge);
         }
     }
-    for (file_id, rel) in deferred {
-        if chosen.len() >= max {
+    for edge in deferred {
+        if chosen.len() == max {
             break;
         }
-        let count = per_file.entry(rel.location.path.clone()).or_default();
+        let count = per_file.entry(edge.file.to_native()).or_default();
         if *count < 2 {
             *count += 1;
-            chosen.push((file_id, rel));
+            chosen.push(edge);
         }
     }
     chosen
 }
 
-fn addon_bucket(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("Interface") {
-        parts[2].to_owned()
-    } else {
-        parts.first().copied().unwrap_or(path).to_owned()
-    }
-}
-
 #[derive(Deserialize)]
-pub(super) struct DocumentedEvent {
+struct DocumentedEvent {
     name: String,
     namespace: Option<String>,
     system: Option<String>,
 }
 
+#[derive(Default)]
+pub(super) struct EventIndex {
+    names: Vec<String>,
+    namespaces: BTreeMap<String, Vec<usize>>,
+    systems: BTreeMap<String, Vec<usize>>,
+}
+
+impl EventIndex {
+    fn matching<'a>(
+        &'a self,
+        groups: &BTreeMap<String, Vec<usize>>,
+        keys: BTreeSet<&str>,
+    ) -> Vec<&'a str> {
+        let mut ids: Vec<_> = keys
+            .into_iter()
+            .filter_map(|key| groups.get(key))
+            .flatten()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter().map(|id| self.names[id].as_str()).collect()
+    }
+}
+
 impl Lookups {
-    fn documented_events(&self, index: &SnapshotFile) -> Result<&[DocumentedEvent]> {
+    fn documented_events(&self, index: &SnapshotFile) -> Result<&EventIndex> {
         if let Some(events) = self.events.get() {
             return Ok(events);
         }
@@ -835,10 +968,18 @@ impl Lookups {
             .filter_map(|r| r.api.as_ref().map(|id| id.to_native()))
             .collect();
         ids.sort_unstable();
-        let events = ids
-            .into_iter()
-            .map(|id| Ok(serde_json::from_slice(index.api_bytes(id))?))
-            .collect::<Result<_>>()?;
+        let mut events = EventIndex::default();
+        for id in ids {
+            let event: DocumentedEvent = serde_json::from_slice(index.api_bytes(id))?;
+            let row = events.names.len();
+            events.names.push(event.name);
+            if let Some(ns) = event.namespace {
+                events.namespaces.entry(ns).or_default().push(row);
+            }
+            if let Some(system) = event.system {
+                events.systems.entry(system).or_default().push(row);
+            }
+        }
         Ok(self.events.get_or_init(|| events))
     }
 }
@@ -853,10 +994,10 @@ fn collect_related_events(
 ) -> Result<Vec<String>> {
     let documented = lookup.documented_events(index)?;
     let mut events = BTreeSet::new();
-    let target_set: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
     let sig_namespaces: BTreeSet<&str> = signatures
         .iter()
         .filter_map(|r| r.namespace.as_deref())
+        .chain(targets.iter().map(String::as_str))
         .collect();
     let sig_systems: BTreeSet<&str> = signatures
         .iter()
@@ -864,15 +1005,7 @@ fn collect_related_events(
         .collect();
 
     // 1. Direct API-documented events: only include system/namespace events when small or directly matching tokens.
-    let ns_events: Vec<&str> = documented
-        .iter()
-        .filter(|r| {
-            r.namespace
-                .as_deref()
-                .is_some_and(|ns| target_set.contains(ns) || sig_namespaces.contains(ns))
-        })
-        .map(|r| r.name.as_str())
-        .collect();
+    let ns_events = documented.matching(&documented.namespaces, sig_namespaces);
     if is_namespace_query || ns_events.len() <= MAX_RELATED_EVENTS {
         for ev in ns_events {
             events.insert(ev.to_owned());
@@ -880,15 +1013,7 @@ fn collect_related_events(
     }
 
     if events.len() <= MAX_RELATED_EVENTS {
-        let sys_events: Vec<&str> = documented
-            .iter()
-            .filter(|r| {
-                r.system
-                    .as_deref()
-                    .is_some_and(|sys| sig_systems.contains(sys))
-            })
-            .map(|r| r.name.as_str())
-            .collect();
+        let sys_events = documented.matching(&documented.systems, sig_systems);
         if sys_events.len() <= MAX_RELATED_EVENTS {
             for ev in sys_events {
                 if events.len() > MAX_RELATED_EVENTS {

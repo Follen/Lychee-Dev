@@ -985,6 +985,8 @@ fn record_verified_in_process(digest: blake3::Hash) {
 pub struct SnapshotFile {
     map: Mmap,
     digest: blake3::Hash,
+    pub(crate) diff: crate::ops::DiffIndex,
+    coverage: OnceLock<Coverage>,
     _backing: File,
 }
 
@@ -1026,6 +1028,8 @@ impl SnapshotFile {
             return Ok(Self {
                 map,
                 digest,
+                diff: Default::default(),
+                coverage: OnceLock::new(),
                 _backing: backing,
             });
         }
@@ -1063,6 +1067,8 @@ impl SnapshotFile {
         Ok(Self {
             map,
             digest,
+            diff: Default::default(),
+            coverage: OnceLock::new(),
             _backing: backing,
         })
     }
@@ -1111,23 +1117,27 @@ impl SnapshotFile {
 
     /// File counts and parser gaps in the archived revision.
     pub fn coverage(&self) -> Coverage {
-        let mut coverage = Coverage {
-            files: self.content().files.len(),
-            api_records: self.content().api.len(),
-            ..Coverage::default()
-        };
-        for file in self.content().files.iter() {
-            match file.topic {
-                ArchivedTopic::Lua | ArchivedTopic::Api => coverage.lua_files += 1,
-                ArchivedTopic::Xml => coverage.xml_files += 1,
-                ArchivedTopic::Toc => coverage.toc_files += 1,
-                ArchivedTopic::Asset => {}
-            }
-            coverage.syntax_issues += file.syntax_issues.to_native() as usize;
-            coverage.metadata_issues += file.metadata_issues.to_native() as usize;
-            coverage.encoding_issues += usize::from(file.encoding_warning);
-        }
-        coverage
+        self.coverage
+            .get_or_init(|| {
+                let mut coverage = Coverage {
+                    files: self.content().files.len(),
+                    api_records: self.content().api.len(),
+                    ..Coverage::default()
+                };
+                for file in self.content().files.iter() {
+                    match file.topic {
+                        ArchivedTopic::Lua | ArchivedTopic::Api => coverage.lua_files += 1,
+                        ArchivedTopic::Xml => coverage.xml_files += 1,
+                        ArchivedTopic::Toc => coverage.toc_files += 1,
+                        ArchivedTopic::Asset => {}
+                    }
+                    coverage.syntax_issues += file.syntax_issues.to_native() as usize;
+                    coverage.metadata_issues += file.metadata_issues.to_native() as usize;
+                    coverage.encoding_issues += usize::from(file.encoding_warning);
+                }
+                coverage
+            })
+            .clone()
     }
 
     pub(crate) fn symbols(&self) -> &[ArchivedSymbolRow] {
@@ -1203,7 +1213,7 @@ macro_rules! archive_tags {
         fn $encode(value: $ty) -> u8 {
             match value { $($ty::$variant => $tag),+ }
         }
-        fn $decode(tag: u8) -> Option<$ty> {
+        pub(crate) fn $decode(tag: u8) -> Option<$ty> {
             match tag { $($tag => Some($ty::$variant),)+ _ => None }
         }
     }
