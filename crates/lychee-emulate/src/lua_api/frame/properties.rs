@@ -608,17 +608,9 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
         } else if !changed {
             return Ok(0);
         } else if matches!(key.as_str(), "Alpha" | "IgnoreParentAlpha") {
-            let a = f
-                .parent_id
-                .and_then(|p| sim.widgets.get(p))
-                .map_or(1., |p| p.effective_alpha);
-            sim.widgets.propagate_effective_alpha(index, a);
+            sim.widgets.sync_property_subtree(index);
         } else if matches!(key.as_str(), "Scale" | "IgnoreParentScale") {
-            let s = f
-                .parent_id
-                .and_then(|p| sim.widgets.get(p))
-                .map_or(1., |p| p.effective_scale);
-            sim.widgets.propagate_effective_scale(index, s);
+            sim.widgets.sync_property_subtree(index);
             sim.widgets.mark_rect_dirty(index);
         } else if matches!(key.as_str(), "VerticalScroll" | "HorizontalScroll") {
             sim.widgets.mark_scroll_dirty(index);

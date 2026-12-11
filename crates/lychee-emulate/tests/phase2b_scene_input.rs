@@ -1213,7 +1213,8 @@ fn pinned_fontstring_height_show_effective_alpha_spell_info_and_linear_interval_
         "rendered tooltip TextDrawRun must stay inside the tooltip box"
     );
 
-    // 2. Bug B: Showing a previously hidden child frame must restore effective_alpha on it and its descendants.
+    // 2. Stage 1 PropertyTree: visibility (`displayed`) is strictly decoupled from `effective_alpha`,
+    //    so hiding/showing/reparenting/roleset filtering never leaves a frame stuck at 0 effective alpha.
     e.exec(
         r#"
         local root = CreateFrame("Frame", "BugBRoot", UIParent)
@@ -1225,14 +1226,20 @@ fn pinned_fontstring_height_show_effective_alpha_spell_info_and_linear_interval_
         local child = CreateFrame("Frame", "BugBHeaderChild", header)
         child:SetSize(100, 20)
         root:SetAlpha(0.95)
-        assert(header:GetEffectiveAlpha() == 0, "hidden header starts at 0 effective alpha")
+        assert(not header:IsVisible() and not child:IsVisible(), "hidden subtree must report IsVisible()==false")
+        assert(math.abs(header:GetEffectiveAlpha() - 0.95) < 0.001, "hidden header keeps pure inherited alpha, got " .. tostring(header:GetEffectiveAlpha()))
         header:Show()
-        assert(math.abs(header:GetEffectiveAlpha() - 0.95) < 0.001, "showing header must restore effective alpha, got " .. tostring(header:GetEffectiveAlpha()))
-        assert(math.abs(child:GetEffectiveAlpha() - 0.95) < 0.001, "showing header must restore descendant effective alpha, got " .. tostring(child:GetEffectiveAlpha()))
+        assert(header:IsVisible() and child:IsVisible(), "showing header restores IsVisible()==true")
+        assert(math.abs(header:GetEffectiveAlpha() - 0.95) < 0.001, "showing header must have 0.95 effective alpha, got " .. tostring(header:GetEffectiveAlpha()))
+        assert(math.abs(child:GetEffectiveAlpha() - 0.95) < 0.001, "showing header must keep descendant effective alpha, got " .. tostring(child:GetEffectiveAlpha()))
         header:Hide()
-        assert(header:GetEffectiveAlpha() == 0 and child:GetEffectiveAlpha() == 0, "hiding header must zero effective alpha")
+        assert(not header:IsVisible() and not child:IsVisible(), "hiding header must hide descendants")
+        child:SetIgnoreParentAlpha(true)
+        child:SetAlpha(0.4)
+        assert(math.abs(child:GetEffectiveAlpha() - 0.4) < 0.001, "ignore_parent_alpha overrides parent alpha")
+        child:SetIgnoreParentAlpha(false)
         header:Show()
-        assert(math.abs(child:GetEffectiveAlpha() - 0.95) < 0.001, "re-showing header must restore descendant effective alpha")
+        assert(math.abs(child:GetEffectiveAlpha() - 0.95 * 0.4) < 0.001, "re-showing header restores multiplied alpha")
         "#,
     )
     .unwrap();

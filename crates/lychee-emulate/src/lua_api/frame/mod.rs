@@ -601,6 +601,11 @@ fn attachment(state: &mut LuaState) -> LuaResult<u32> {
         Some(id(state, v)?)
     };
     let mut s = sim_mut(state)?;
+    let old_scroll_child = if key == "ScrollChild" {
+        s.widgets.get(owner).and_then(|f| f.scroll_child_id)
+    } else {
+        None
+    };
     let f = s
         .widgets
         .get_mut(owner)
@@ -616,10 +621,18 @@ fn attachment(state: &mut LuaState) -> LuaResult<u32> {
         return Ok(0);
     }
     if let Some(c) = child {
-        f.children_keys.insert(key, c);
+        f.children_keys.insert(key.clone(), c);
         s.widgets.add_child(owner, c);
     } else {
         f.children_keys.remove(&key);
+    }
+    if key == "ScrollChild" {
+        if let Some(old) = old_scroll_child.filter(|&old| Some(old) != child) {
+            s.widgets.sync_property_subtree(old);
+        }
+        if let Some(c) = child {
+            s.widgets.sync_property_subtree(c);
+        }
     }
     Ok(0)
 }

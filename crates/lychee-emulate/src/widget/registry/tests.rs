@@ -128,7 +128,7 @@ fn add_child_reparents_child_and_updates_effective_alpha() {
     registry.register(child);
 
     registry.add_child(1, 3);
-    registry.propagate_all_effective_alpha();
+    registry.sync_all_properties();
     assert_eq!(
         registry
             .get(3)
@@ -184,7 +184,7 @@ fn propagate_all_updates_rooted_effective_scale() {
     registry.register(parent);
     registry.register(child);
     registry.add_child(1, 2);
-    registry.propagate_all_effective_scale();
+    registry.sync_all_properties();
 
     assert_eq!(
         registry

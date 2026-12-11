@@ -88,6 +88,8 @@ pub struct WidgetRegistry {
     rect_resolver: Option<fn(&WidgetRegistry, u64) -> Option<super::LayoutRect>>,
     /// Script-capable frames whose resolved size changed since the last OnSizeChanged dispatch.
     size_changed_ids: FxHashSet<u64>,
+    /// Stage 1 pre-layout property tree (displayed, effective_alpha, effective_scale, scroll_offset).
+    property_tree: super::PropertyTree,
 }
 
 impl Default for WidgetRegistry {
@@ -158,6 +160,7 @@ impl WidgetRegistry {
             layout_pass: Default::default(),
             rect_resolver: None,
             size_changed_ids: FxHashSet::default(),
+            property_tree: super::PropertyTree::default(),
         }
     }
 
@@ -216,6 +219,7 @@ impl WidgetRegistry {
             self.add_child(parent, id);
         } else {
             self.root_ids.insert(id);
+            self.sync_property_subtree(id);
         }
         for child in children {
             self.add_child(id, child);
@@ -329,6 +333,7 @@ impl WidgetRegistry {
             }
             self.record_visual_dirty(id);
             if let Some(child_root) = scroll_child {
+                self.sync_property_subtree(child_root);
                 let mut subtree = HashSet::new();
                 let mut stack = vec![child_root];
                 while let Some(cur) = stack.pop() {
@@ -566,13 +571,9 @@ impl WidgetRegistry {
 
     /// Add a child to a parent widget.
     pub fn add_child(&mut self, parent_id: u64, child_id: u64) {
-        let Some(parent) = self.widgets.get(&parent_id) else {
-            return;
-        };
-        if !self.widgets.contains_key(&child_id) {
+        if !self.widgets.contains_key(&parent_id) || !self.widgets.contains_key(&child_id) {
             return;
         }
-        let (parent_eff_alpha, parent_eff_scale) = (parent.effective_alpha, parent.effective_scale);
         // Reparenting under a descendant would make visibility and scale walks cyclic.
         let mut ancestor = Some(parent_id);
         while let Some(id) = ancestor {
@@ -593,8 +594,7 @@ impl WidgetRegistry {
         if new_link {
             self.copy_window_movement_context(child_id, Some(parent_id));
         }
-        self.propagate_effective_alpha(child_id, parent_eff_alpha);
-        self.propagate_effective_scale(child_id, parent_eff_scale);
+        self.sync_property_subtree(child_id);
     }
 
     pub fn detach_child(&mut self, id: u64) {
@@ -608,8 +608,7 @@ impl WidgetRegistry {
                 frame.parent_id = None;
             }
             self.root_ids.insert(id);
-            self.propagate_effective_scale(id, 1.);
-            self.propagate_effective_alpha(id, 1.);
+            self.sync_property_subtree(id);
             self.mark_rect_dirty(id);
         }
     }
@@ -822,11 +821,11 @@ impl WidgetRegistry {
     ///
     /// Prefer `SimState::set_frame_visible` which also updates the OnUpdate cache.
     pub fn set_visible(&mut self, id: u64, visible: bool) {
-        let parent_id = self.widgets.get(&id).and_then(|f| f.parent_id);
-        let parent_visible = parent_id.is_none_or(|pid| self.is_ancestor_visible(pid));
-        let parent_eff_alpha = parent_id
-            .and_then(|pid| self.widgets.get(&pid))
-            .map_or(1.0, |p| p.effective_alpha);
+        let parent_visible = self
+            .widgets
+            .get(&id)
+            .and_then(|f| f.parent_id)
+            .is_none_or(|pid| self.is_ancestor_visible(pid));
         if let Some(f) = self.widgets.get_mut(&id)
             && f.visible != visible
         {
@@ -841,7 +840,7 @@ impl WidgetRegistry {
             }
             self.render_dirty_ids.borrow_mut().insert(id);
             self.record_dirty_source(id);
-            self.propagate_effective_alpha(id, parent_eff_alpha);
+            self.sync_property_subtree(id);
         }
     }
 
@@ -852,102 +851,120 @@ impl WidgetRegistry {
     /// filtered frame is never visible, regardless of its shown state. Alpha does
     /// NOT affect visibility — a frame with alpha=0 is still "visible" and
     /// receives OnUpdate, events, etc.
+    #[inline]
     pub fn is_ancestor_visible(&self, id: u64) -> bool {
-        let mut current_id = id;
-        loop {
-            let Some(f) = self.widgets.get(&current_id) else {
-                return false;
-            };
-            if !f.is_displayed() {
-                return false;
-            }
-            match f.parent_id {
-                Some(parent_id) => {
-                    current_id = parent_id;
-                }
-                None => return true,
-            }
-        }
+        self.property_tree.get(id).is_some_and(|p| p.displayed)
     }
 
-    /// Recompute `effective_alpha` for a frame and propagate to all descendants.
-    ///
-    /// Visible frames inherit their parent's effective alpha unless they
-    /// explicitly ignore it. Hidden frames always resolve to 0.0.
-    /// Also marks frames as visually dirty when their effective_alpha changes,
-    /// so cached quad snapshots with baked-in alpha are invalidated.
-    pub fn propagate_effective_alpha(&mut self, id: u64, parent_effective_alpha: f32) {
-        let Some(f) = self.widgets.get_mut(&id) else {
+    /// Read the resolved Stage 1 pre-layout properties for a widget in O(1).
+    #[inline]
+    pub fn pre_layout_properties(&self, id: u64) -> super::PreLayoutProperties {
+        self.property_tree
+            .get(id)
+            .unwrap_or(super::PreLayoutProperties::MISSING)
+    }
+
+    #[inline]
+    pub fn property_epoch(&self) -> u64 {
+        self.property_tree.epoch()
+    }
+
+    /// Recompute Stage 1 [`PreLayoutProperties`] (`displayed`, `effective_alpha`,
+    /// `effective_scale`, `scroll_offset`) for `root_id` and its descendants in a
+    /// single top-down pass.
+    pub fn sync_property_subtree(&mut self, root_id: u64) {
+        let Some((parent_props, scroll_edge)) = self.widgets.get(&root_id).map(|f| {
+            let Some(pid) = f.parent_id else {
+                return (super::PreLayoutProperties::ROOT, (0.0f32, 0.0f32));
+            };
+            let parent_props = self
+                .property_tree
+                .get(pid)
+                .unwrap_or(super::PreLayoutProperties::ROOT);
+            let edge = self
+                .widgets
+                .get(&pid)
+                .filter(|p| {
+                    p.widget_type == super::WidgetType::ScrollFrame
+                        && p.scroll_child_id == Some(root_id)
+                })
+                .map_or((0.0, 0.0), |p| {
+                    (p.scroll_horizontal as f32, p.scroll_vertical as f32)
+                });
+            (parent_props, edge)
+        }) else {
             return;
         };
-        let eff = if f.is_displayed() {
-            if f.ignore_parent_alpha {
+
+        let mut stack = vec![(root_id, parent_props, scroll_edge)];
+        let mut any_changed = false;
+        while let Some((id, parent_props, (edge_dx, edge_dy))) = stack.pop() {
+            let Some(f) = self.widgets.get_mut(&id) else {
+                continue;
+            };
+            let displayed = parent_props.displayed && f.is_displayed();
+            let effective_alpha = if f.ignore_parent_alpha {
                 f.alpha
             } else {
-                parent_effective_alpha * f.alpha
+                parent_props.effective_alpha * f.alpha
+            };
+            let effective_scale = if f.ignore_parent_scale {
+                f.scale
+            } else {
+                parent_props.effective_scale * f.scale
+            };
+            let scroll_offset = (
+                parent_props.scroll_offset.0 + edge_dx * effective_scale,
+                parent_props.scroll_offset.1 + edge_dy * effective_scale,
+            );
+            f.effective_alpha = effective_alpha;
+            f.effective_scale = effective_scale;
+            let next = super::PreLayoutProperties {
+                displayed,
+                effective_alpha,
+                effective_scale,
+                scroll_offset,
+            };
+            let is_scroll = f.widget_type == super::WidgetType::ScrollFrame;
+            let scroll_child_id = f.scroll_child_id;
+            let scroll_h = f.scroll_horizontal as f32;
+            let scroll_v = f.scroll_vertical as f32;
+            let child_count = f.children.len();
+            if child_count > 0 {
+                stack.reserve(child_count);
+                for &child_id in f.children.iter().rev() {
+                    let child_edge = if is_scroll && scroll_child_id == Some(child_id) {
+                        (scroll_h, scroll_v)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    stack.push((child_id, next, child_edge));
+                }
             }
-        } else {
-            0.0
-        };
-        let became_dirty = (eff - f.effective_alpha).abs() > f32::EPSILON;
-        f.effective_alpha = eff;
-        let children: Vec<u64> = f.children.clone();
-        let _ = f;
-        if became_dirty {
-            if self.is_ancestor_visible(id) {
-                self.bump_visual_epoch();
+            let _ = f;
+            let prev = self.property_tree.set(id, next);
+            if prev.is_some_and(|p| next.visual_changed(p)) {
+                any_changed = true;
+                if next.displayed || prev.is_some_and(|p| p.displayed) {
+                    self.bump_visual_epoch();
+                }
+                if next.displayed && prev.is_some_and(|p| next.transform_changed(p)) {
+                    self.hit_epoch = self.hit_epoch.wrapping_add(1);
+                }
+                self.render_dirty_ids.borrow_mut().insert(id);
+                self.record_dirty_source(id);
             }
-            self.render_dirty_ids.borrow_mut().insert(id);
-            self.record_dirty_source(id);
         }
-        for child_id in children {
-            self.propagate_effective_alpha(child_id, eff);
+        if any_changed {
+            self.property_tree.bump_epoch();
         }
     }
 
-    /// Propagate effective_alpha for ALL frames from root. Called once at startup
-    /// to initialize effective_alpha after all frames are created and parented.
-    pub fn propagate_all_effective_alpha(&mut self) {
-        self.propagate_all_roots(|registry, id| registry.propagate_effective_alpha(id, 1.0));
-    }
-
-    /// Propagate effective_scale for ALL frames from root. Called once at startup.
-    pub fn propagate_all_effective_scale(&mut self) {
-        self.propagate_all_roots(|registry, id| registry.propagate_effective_scale(id, 1.0));
-    }
-
-    fn propagate_all_roots(&mut self, mut propagate: impl FnMut(&mut Self, u64)) {
-        let root_ids: Vec<_> = self
-            .iter_ids()
-            .filter(|&id| self.get(id).is_some_and(|f| f.parent_id.is_none()))
-            .collect();
+    /// Recompute Stage 1 [`PreLayoutProperties`] for every root subtree.
+    pub fn sync_all_properties(&mut self) {
+        let root_ids: Vec<u64> = self.root_ids.iter().copied().collect();
         for id in root_ids {
-            propagate(self, id);
-        }
-    }
-
-    /// Recompute `effective_scale` for a frame and propagate to all descendants.
-    ///
-    /// Frames that ignore parent scale use only their own scale. All other
-    /// frames inherit the parent's effective scale.
-    pub fn propagate_effective_scale(&mut self, id: u64, parent_effective_scale: f32) {
-        let Some(f) = self.widgets.get_mut(&id) else {
-            return;
-        };
-        let eff = if f.ignore_parent_scale {
-            f.scale
-        } else {
-            parent_effective_scale * f.scale
-        };
-        let became_dirty = (eff - f.effective_scale).abs() > f32::EPSILON;
-        f.effective_scale = eff;
-        let children: Vec<u64> = f.children.clone();
-        let _ = f;
-        if became_dirty {
-            self.record_visual_dirty(id);
-        }
-        for child_id in children {
-            self.propagate_effective_scale(child_id, eff);
+            self.sync_property_subtree(id);
         }
     }
 

@@ -19,11 +19,10 @@ pub(super) fn set_alpha_from_boolean(state: &mut LuaState) -> LuaResult<u32> {
     if !changed {
         return Ok(0);
     }
-    let parent_eff = parent_effective_alpha(&sim, id);
     if let Some(frame) = sim.widgets.get_mut_visual(id) {
         frame.alpha = new_alpha;
     }
-    sim.widgets.propagate_effective_alpha(id, parent_eff);
+    sim.widgets.sync_property_subtree(id);
     Ok(0)
 }
 
@@ -38,24 +37,14 @@ pub(super) fn set_ignore_parent_alpha(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id(state, 1)?;
     let ignore = arg_bool(state, 2);
     let mut sim = borrow_state_mut(state)?;
-    let parent_eff = parent_effective_alpha(&sim, id);
     if let Some(frame) = sim.widgets.get_mut_visual(id) {
         frame.ignore_parent_alpha = ignore;
     }
-    sim.widgets.propagate_effective_alpha(id, parent_eff);
+    sim.widgets.sync_property_subtree(id);
     Ok(0)
 }
 
 frame_get!(get_ignore_parent_alpha, |f| f.ignore_parent_alpha);
-
-pub(super) fn parent_effective_alpha(sim: &crate::lua_api::SimState, id: u64) -> f32 {
-    sim.widgets
-        .get(id)
-        .and_then(|f| f.parent_id)
-        .and_then(|pid| sim.widgets.get(pid))
-        .map(|p| p.effective_alpha)
-        .unwrap_or(1.0)
-}
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/core_state/identity.rs, GPL-3.0-only).
 
@@ -289,15 +278,10 @@ pub(super) fn apply_scale_change(state: &LuaState, id: u64, scale: f32) -> LuaRe
         return Ok(());
     }
 
-    let parent_eff_scale = frame
-        .parent_id
-        .and_then(|parent_id| sim.widgets.get(parent_id))
-        .map(|parent| parent.effective_scale)
-        .unwrap_or(1.0);
     if let Some(frame) = sim.widgets.get_mut_visual(id) {
         frame.scale = scale;
     }
-    sim.widgets.propagate_effective_scale(id, parent_eff_scale);
+    sim.widgets.sync_property_subtree(id);
     sim.widgets.mark_rect_dirty(id);
     Ok(())
 }
@@ -377,17 +361,10 @@ pub(super) fn set_ignore_parent_scale(state: &mut LuaState) -> LuaResult<u32> {
     if !changed {
         return Ok(0);
     }
-    let parent_eff_scale = sim
-        .widgets
-        .get(id)
-        .and_then(|f| f.parent_id)
-        .and_then(|pid| sim.widgets.get(pid))
-        .map(|p| p.effective_scale)
-        .unwrap_or(1.0);
     if let Some(frame) = sim.widgets.get_mut_visual(id) {
         frame.ignore_parent_scale = ignore;
     }
-    sim.widgets.propagate_effective_scale(id, parent_eff_scale);
+    sim.widgets.sync_property_subtree(id);
     sim.widgets.mark_rect_dirty(id);
     Ok(0)
 }

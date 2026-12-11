@@ -6,6 +6,7 @@ pub(crate) mod editbox;
 mod editbox_history;
 mod frame;
 mod frame_size;
+pub mod property_tree;
 mod registry;
 pub mod types;
 
@@ -14,6 +15,7 @@ pub use atlas::NineSliceAtlasInfo;
 pub use clamp_geometry::{ClampGeometryAuxWord, ClampInsetAccessInput};
 pub use editbox::EditBoxPresentation;
 pub use frame::Frame;
+pub use property_tree::{PreLayoutProperties, PropertyTree};
 pub use registry::{AnchorCyclePath, RenderDirtyBatch, RenderDirtySource, WidgetRegistry};
 pub(crate) const UNTRUSTED_LAYOUT_SCRIPT_EXECUTION: u64 = 8;
 pub use types::{Anchor, AnchorPoint, DrawLayer, FrameStrata, WidgetType, frame_types::*};

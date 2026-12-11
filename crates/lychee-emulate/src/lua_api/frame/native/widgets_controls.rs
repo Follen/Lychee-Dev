@@ -750,6 +750,7 @@ pub(super) fn set_item_button_scale(state: &mut LuaState) -> LuaResult<u32> {
         if let Some(frame) = sim.widgets.get_mut_visual(count_id) {
             frame.scale = scale as f32;
         }
+        sim.widgets.sync_property_subtree(count_id);
     }
     Ok(0)
 }

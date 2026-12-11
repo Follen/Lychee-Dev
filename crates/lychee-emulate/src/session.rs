@@ -279,7 +279,7 @@ impl EmulateSession {
             && let Some(root) = s.widgets.get_mut(id)
         {
             root.scale = scale;
-            s.widgets.propagate_effective_scale(id, 1.);
+            s.widgets.sync_property_subtree(id);
             s.widgets.clear_all_layout_rects();
         }
         Ok(())

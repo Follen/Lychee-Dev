@@ -65,11 +65,12 @@ pub(super) fn get(state: &mut LuaState, owner: u64, index: u32, right: bool) -> 
         cache.resize(row + 1, 0);
     }
     cache[row] = id;
+    let has_text = text.is_some();
     if let Some(widget) = s.widgets.get_mut_visual(id) {
         widget.text = text;
         widget.text_color = Color::rgb(r, g, b);
-        widget.visible = widget.text.is_some();
     }
+    s.widgets.set_visible(id, has_text);
     drop(s);
     Ok(frame::reference(state, id))
 }

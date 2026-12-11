@@ -538,6 +538,9 @@ fn apply_properties(
         if let Some(v) = text {
             f.text = Some(v);
         }
+        if xml.hidden.is_some() || xml.alpha.is_some() || xml.scale.is_some() {
+            s.widgets.sync_property_subtree(id);
+        }
     }
     geometry(
         state,

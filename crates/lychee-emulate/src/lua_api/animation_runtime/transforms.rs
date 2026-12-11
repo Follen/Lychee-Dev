@@ -199,7 +199,6 @@ impl TargetProperties {
         let offset = self
             .offset
             .filter(|p| *p != [frame.anim_offset_x, frame.anim_offset_y]);
-        let parent_id = frame.parent_id;
         let scale = self.scale.filter(|s| *s != FrameScale::read(frame));
         let line = self.line.filter(|l| Some(*l) != LineGeometry::read(frame));
         let rotation = self.rotation.filter(|r| *r != frame.rotation);
@@ -222,10 +221,7 @@ impl TargetProperties {
         }
         if let Some(alpha) = alpha {
             widgets.get_mut_layout(id).unwrap().alpha = alpha;
-            let inherited = parent_id
-                .and_then(|p| widgets.get(p))
-                .map_or(1., |p| p.effective_alpha);
-            widgets.propagate_effective_alpha(id, inherited);
+            widgets.sync_property_subtree(id);
         }
         if scale.is_some() || line.is_some() || offset.is_some() {
             let f = widgets.get_mut_layout(id).unwrap();
@@ -240,11 +236,7 @@ impl TargetProperties {
                 let changed = f.scale != scale.scale;
                 f.scale = scale.scale;
                 if changed {
-                    let inherited = f
-                        .parent_id
-                        .and_then(|p| widgets.get(p))
-                        .map_or(1., |p| p.effective_scale);
-                    widgets.propagate_effective_scale(id, inherited);
+                    widgets.sync_property_subtree(id);
                 }
             }
             widgets.mark_rect_dirty(id);

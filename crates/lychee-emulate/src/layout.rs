@@ -13,33 +13,11 @@ use layout_line::resolve_line_frame_rect;
 pub use layout_render_eligibility::{frame_has_layout_anchor, frame_has_render_layout};
 pub use layout_slider_thumb::{has_sized_slider_thumb_binding, resolved_slider_thumb_rect};
 
-/// Offset contributed by the designated scroll-child edge, in screen pixels.
-fn scroll_edge_offset(child: &crate::widget::Frame, parent: &crate::widget::Frame) -> (f32, f32) {
-    if parent.widget_type == WidgetType::ScrollFrame && parent.scroll_child_id == Some(child.id) {
-        (
-            parent.scroll_horizontal as f32 * child.effective_scale,
-            parent.scroll_vertical as f32 * child.effective_scale,
-        )
-    } else {
-        (0.0, 0.0)
-    }
-}
-
 /// Cumulative scroll offset contributed by all ancestor ScrollFrames, in screen pixels.
+/// Read in O(1) from the Stage 1 [`crate::widget::PropertyTree`].
+#[inline]
 fn cumulative_scroll_offset(registry: &WidgetRegistry, id: u64) -> (f32, f32) {
-    let mut x = 0.0;
-    let mut y = 0.0;
-    let mut current_id = id;
-    while let Some(child) = registry.get(current_id) {
-        let Some(parent) = child.parent_id.and_then(|pid| registry.get(pid)) else {
-            break;
-        };
-        let (dx, dy) = scroll_edge_offset(child, parent);
-        x += dx;
-        y += dy;
-        current_id = parent.id;
-    }
-    (x, y)
+    registry.pre_layout_properties(id).scroll_offset
 }
 
 /// Resolve an anchor's relative frame rect, accounting for scroll offset differences
@@ -74,68 +52,33 @@ fn relative_anchor_rect(
 }
 
 /// Translate presentation geometry without changing logical anchors or layout.
-/// Each designated scroll-child edge contributes once, including nested views.
+/// Reads the Stage 1 [`crate::widget::PropertyTree`] scroll offset in O(1).
+#[inline]
 pub fn apply_scroll_offsets(
     registry: &WidgetRegistry,
     id: u64,
     mut rect: LayoutRect,
 ) -> LayoutRect {
-    let mut current_id = id;
-    while let Some(child) = registry.get(current_id) {
-        let Some(parent) = child.parent_id.and_then(|id| registry.get(id)) else {
-            break;
-        };
-        let (x, y) = scroll_edge_offset(child, parent);
-        rect.x -= x;
-        rect.y -= y;
-        current_id = parent.id;
-    }
+    let (x, y) = registry.pre_layout_properties(id).scroll_offset;
+    rect.x -= x;
+    rect.y -= y;
     rect
 }
 
-/// Cumulative presentation offsets for one traversal of an unchanged registry.
-/// Descendants reuse their ancestors' offsets rather than walking to the root.
+/// Thin adapter retained for callers that previously cached ancestor scroll walks.
+/// Stage 1 [`crate::widget::PropertyTree`] now maintains `scroll_offset` in O(1).
 #[derive(Default)]
-pub struct ScrollOffsetCache {
-    offsets: FxHashMap<u64, (f32, f32)>,
-    missing: Vec<u64>,
-}
+pub struct ScrollOffsetCache;
 
 impl ScrollOffsetCache {
+    #[inline]
     pub fn apply(
         &mut self,
         registry: &WidgetRegistry,
         id: u64,
-        mut rect: LayoutRect,
+        rect: LayoutRect,
     ) -> LayoutRect {
-        self.missing.clear();
-        let mut current_id = id;
-        while !self.offsets.contains_key(&current_id) {
-            let Some(frame) = registry.get(current_id) else {
-                break;
-            };
-            self.missing.push(current_id);
-            let Some(parent_id) = frame.parent_id else {
-                break;
-            };
-            current_id = parent_id;
-        }
-
-        let mut total = self.offsets.get(&current_id).copied().unwrap_or_default();
-        for &frame_id in self.missing.iter().rev() {
-            let frame = registry
-                .get(frame_id)
-                .expect("frame collected from registry");
-            if let Some(parent) = frame.parent_id.and_then(|id| registry.get(id)) {
-                let (x, y) = scroll_edge_offset(frame, parent);
-                total.0 += x;
-                total.1 += y;
-            }
-            self.offsets.insert(frame_id, total);
-        }
-        rect.x -= total.0;
-        rect.y -= total.1;
-        rect
+        apply_scroll_offsets(registry, id, rect)
     }
 }
 

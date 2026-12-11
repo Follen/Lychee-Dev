@@ -60,7 +60,7 @@ type DrawItem = (
 pub(crate) struct SceneScratch {
     slots: FxHashMap<String, u32>,
     order: Vec<DrawItem>,
-    stack: Vec<(u64, f32, f32, UiRect)>,
+    stack: Vec<(u64, UiRect)>,
 }
 
 fn visit_visible(s: &SimState, stack: &mut Vec<u64>, mut visit: impl FnMut(u64)) {
@@ -258,13 +258,10 @@ fn hit_region_from_rect(f: &Frame, mut rect: UiRect, clip: UiRect) -> Option<Hit
 
 #[inline]
 fn push_children_top_down(
-    s: &SimState,
     parent: &Frame,
     parent_rect: UiRect,
-    scroll_dx: f32,
-    scroll_dy: f32,
     clip: UiRect,
-    stack: &mut Vec<(u64, f32, f32, UiRect)>,
+    stack: &mut Vec<(u64, UiRect)>,
 ) {
     if parent.children.is_empty() {
         return;
@@ -277,7 +274,6 @@ fn push_children_top_down(
     } else {
         None
     };
-    let is_scroll = parent.widget_type == WidgetType::ScrollFrame;
     for &child_id in parent.children.iter().rev() {
         let is_scroll_child = parent.scroll_child_id == Some(child_id);
         let child_clip = if let Some(c) = clipped {
@@ -290,41 +286,29 @@ fn push_children_top_down(
         } else {
             clip
         };
-        let (cdx, cdy) = if is_scroll && is_scroll_child {
-            let scale = s.widgets.get(child_id).map_or(1.0, |c| c.effective_scale);
-            (
-                scroll_dx + parent.scroll_horizontal as f32 * scale,
-                scroll_dy + parent.scroll_vertical as f32 * scale,
-            )
-        } else {
-            (scroll_dx, scroll_dy)
-        };
-        stack.push((child_id, cdx, cdy, child_clip));
+        stack.push((child_id, child_clip));
     }
 }
 
 pub(crate) fn hit_regions(s: &SimState) -> Vec<HitRegion> {
     let mut regions = Vec::new();
     let root_clip = UiRect::new(0., 0., s.viewport.width, s.viewport.height);
-    let mut stack: Vec<(u64, f32, f32, UiRect)> = s
-        .widgets
-        .root_ids()
-        .map(|id| (id, 0.0, 0.0, root_clip))
-        .collect();
-    while let Some((id, scroll_dx, scroll_dy, clip)) = stack.pop() {
+    let mut stack: Vec<(u64, UiRect)> = s.widgets.root_ids().map(|id| (id, root_clip)).collect();
+    while let Some((id, clip)) = stack.pop() {
         let Some(f) = s.widgets.get(id) else {
             continue;
         };
-        if !f.is_displayed() {
+        let props = s.widgets.pre_layout_properties(id);
+        if !props.displayed {
             continue;
         }
         let mut rect = f.layout_rect.unwrap_or_default();
-        rect.x -= scroll_dx;
-        rect.y -= scroll_dy;
+        rect.x -= props.scroll_offset.0;
+        rect.y -= props.scroll_offset.1;
         if let Some(region) = hit_region_from_rect(f, rect, clip) {
             regions.push(region);
         }
-        push_children_top_down(s, f, rect, scroll_dx, scroll_dy, clip, &mut stack);
+        push_children_top_down(f, rect, clip, &mut stack);
     }
     sort_hit_regions(s, &mut regions);
     regions
@@ -477,13 +461,15 @@ fn emit_scene_inner(
     let root_clip = UiRect::new(0., 0., s.viewport.width, s.viewport.height);
     let mut scratch = std::mem::take(&mut s.scene_scratch);
     let SceneScratch { order, stack, .. } = &mut scratch;
-    stack.extend(s.widgets.root_ids().map(|id| (id, 0., 0., root_clip)));
+    stack.extend(s.widgets.root_ids().map(|id| (id, root_clip)));
     let mut quad_counts = [0; 10];
     let mut text_counts = [0; 10];
-    while let Some((id, scroll_dx, scroll_dy, clip)) = stack.pop() {
+    while let Some((id, clip)) = stack.pop() {
         let Some(f) = s.widgets.get(id) else {
             continue;
         };
+        let props = s.widgets.pre_layout_properties(id);
+        let (scroll_dx, scroll_dy) = props.scroll_offset;
         let region = matches!(
             f.widget_type,
             WidgetType::Texture | WidgetType::Line | WidgetType::FontString
@@ -492,14 +478,14 @@ fn emit_scene_inner(
         rect.x -= scroll_dx;
         rect.y -= scroll_dy;
         if !region {
-            if !f.is_displayed() {
+            if !props.displayed {
                 continue;
             }
             if include_hit_regions && let Some(hr) = hit_region_from_rect(f, rect, clip) {
                 scene.hit_regions.push(hr);
             }
-            push_children_top_down(s, f, rect, scroll_dx, scroll_dy, clip, stack);
-            if f.is_mask || f.effective_alpha <= 0. {
+            push_children_top_down(f, rect, clip, stack);
+            if f.is_mask || props.effective_alpha <= 0. {
                 continue;
             }
             if f.widget_type == WidgetType::ColorSelect {
@@ -583,7 +569,7 @@ fn emit_scene_inner(
                 if include_hit_regions && let Some(hr) = hit_region_from_rect(f, rect, clip) {
                     scene.hit_regions.push(hr);
                 }
-                push_children_top_down(s, f, rect, scroll_dx, scroll_dy, clip, stack);
+                push_children_top_down(f, rect, clip, stack);
             }
             if f.is_mask
                 || (owner.widget_type == WidgetType::ColorSelect

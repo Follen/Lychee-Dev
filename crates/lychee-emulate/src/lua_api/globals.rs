@@ -311,9 +311,7 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
         let id = sim(s)?.widgets.get_id_by_name("UIParent");
         if let Some(id) = id {
             let mut host = sim_mut(s)?;
-            if let Some(f) = host.widgets.get_mut(id) {
-                f.visible = visible;
-            }
+            host.widgets.set_visible(id, visible);
         }
         Ok(0)
     })?;

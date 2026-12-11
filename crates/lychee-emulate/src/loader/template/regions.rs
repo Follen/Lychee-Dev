@@ -234,6 +234,9 @@ fn apply_texture(
         if let Some(g) = gradient {
             f.gradient = Some(g);
         }
+        if t.hidden.is_some() || t.alpha.is_some() {
+            s.widgets.sync_property_subtree(id);
+        }
     }
     if let Some(group) = &t.animations {
         for g in &group.animations {
@@ -330,6 +333,9 @@ fn apply_text(
         f.word_wrap = t.word_wrap.unwrap_or(f.word_wrap);
         f.text_line_spacing = t.spacing.unwrap_or(f.text_line_spacing);
         f.font_string_smooth_scaling = t.smooth_scaling.unwrap_or(f.font_string_smooth_scaling);
+        if t.hidden.is_some() || t.alpha.is_some() {
+            s.widgets.sync_property_subtree(id);
+        }
     }
     if let Some(scripts) = &t.scripts {
         bind_scripts(state, obj, scripts, ctx)?;

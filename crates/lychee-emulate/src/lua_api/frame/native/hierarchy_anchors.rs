@@ -461,10 +461,7 @@ pub(super) fn reparent_widget(
         recalculate_strata_level(widgets, child_id);
     }
 
-    let parent_eff_alpha = parent_props.map(|(_, _, alpha, _)| alpha).unwrap_or(1.0);
-    let parent_eff_scale = parent_props.map(|(_, _, _, scale)| scale).unwrap_or(1.0);
-    widgets.propagate_effective_alpha(child_id, parent_eff_alpha);
-    widgets.propagate_effective_scale(child_id, parent_eff_scale);
+    widgets.sync_property_subtree(child_id);
 
     if !same_parent {
         attach_to_new_parent(widgets, child_id, new_parent_id);
