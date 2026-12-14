@@ -1,7 +1,7 @@
 schema = "lycheedev.emulate.sources.v1"
 
 [target]
-license = "GPL-3.0-only"
+license = "AGPL-3.0-only"
 platform = "x86_64-pc-windows-msvc"
 calibration_channel = "retail"
 calibration_build = "12.1.7.71319"

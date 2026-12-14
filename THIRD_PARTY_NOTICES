@@ -1,8 +1,8 @@
 THIRD-PARTY NOTICES for Lychee Dev Toolkit
 ============================================
 
-Lychee Dev Toolkit is distributed under the GNU General Public License v3.0
-(GPL-3.0-only). See LICENSE for the full text.
+Lychee Dev Toolkit is distributed under the GNU Affero General Public License
+v3.0 (AGPL-3.0-only). See LICENSE for the full text.
 
 The canonical package notice file is mirrored at
 packages/npm/lycheedev/THIRD_PARTY_NOTICES and provenance metadata is tracked
