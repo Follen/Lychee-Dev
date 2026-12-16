@@ -794,7 +794,7 @@ mod tests {
         ("ptr2", "Standard", "Mainline", "12.1.8.92"),
         ("beta", "Standard", "Mainline", "12.1.8.93"),
         ("classic-ptr", "Mists", "Mists", "5.5.4.94"),
-        ("classic-beta", "Mists", "Mists", "5.5.4.95"),
+        ("forever-ptr", "Camelot", "Camelot", "1.60.2.71347"),
         ("classic-era-ptr", "Vanilla", "Vanilla", "1.15.9.96"),
     ];
 

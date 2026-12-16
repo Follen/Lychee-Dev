@@ -141,7 +141,7 @@ Publishing commands accept the 6 live products below. `source`, `data`, `asset`,
 | `forever` | `_forever_` | `wowf` | `无限服`, `国服无限服`, `forever`, `wowf`, `_forever_` |
 | `anniversary` | `_anniversary_` | `wow_anniversary` | `周年服`, `20周年服`, `tbc`, `anniversary`, `_anniversary_` |
 
-Additional test channels for `source`, `data`, `asset`, and `emulate`: `ptr` (`_ptr_`), `ptr2` (`_xptr_`), `beta` (`_beta_`), `classic-ptr` (`_classic_ptr_`), `classic-beta` (`_classic_beta_`), and `classic-era-ptr` (`_classic_era_ptr_`).
+Additional test channels for `source`, `data`, `asset`, and `emulate`: `ptr` (`_ptr_`), `ptr2` (`_xptr_`), `beta` (`_beta_`), `classic-ptr` (`_classic_ptr_`), `forever-ptr` (`_classic_beta_`, CDN `wow_classic_beta`, aliases `forever ptr`, `forever_ptr`, `无限服ptr`), and `classic-era-ptr` (`_classic_era_ptr_`).
 
 ### Common workflows
 
@@ -372,7 +372,7 @@ cargo install --path crates/lychee-cli --locked
 | `forever` | `_forever_` | `wowf` | `无限服`、`国服无限服`、`forever`、`wowf`、`_forever_` |
 | `anniversary` | `_anniversary_` | `wow_anniversary` | `周年服`、`20周年服`、`tbc`、`anniversary`、`_anniversary_` |
 
-`source`、`data`、`asset` 与 `emulate` 额外支持的 6 个测试频道：`ptr`（`_ptr_`）、`ptr2`（`_xptr_`）、`beta`（`_beta_`）、`classic-ptr`（`_classic_ptr_`）、`classic-beta`（`_classic_beta_`）、`classic-era-ptr`（`_classic_era_ptr_`）。
+`source`、`data`、`asset` 与 `emulate` 额外支持的 6 个测试频道：`ptr`（`_ptr_`）、`ptr2`（`_xptr_`）、`beta`（`_beta_`）、`classic-ptr`（`_classic_ptr_`）、`forever-ptr`（`_classic_beta_`，CDN `wow_classic_beta`，别名 `forever ptr`、`forever_ptr`、`无限服ptr`、`国服无限服ptr`、`无限服测试服`）、`classic-era-ptr`（`_classic_era_ptr_`）。
 
 ### 常用工作流示例
 

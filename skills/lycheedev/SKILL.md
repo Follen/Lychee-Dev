@@ -98,7 +98,8 @@ lycheedev publish plan --request release.json
   runs strictly offline.
 
 Source and data also support `ptr`, `ptr2`, `beta`, `classic-ptr`,
-`classic-beta`, and `classic-era-ptr`. Publishing uses the six products in
+`forever-ptr` (alias `forever ptr`, folder `_classic_beta_`, CDN `wow_classic_beta`),
+and `classic-era-ptr`. Publishing uses the six products in
 the alias table. Use `source sync --ref <branch>` and `source query --ref
 <branch> <symbol>` for an explicit Git revision. Compare channels with
 `source diff --from retail --to ptr`, or select refs with `--before-ref` and

@@ -55,8 +55,8 @@ fn distinct_non_utf8_installations_have_distinct_state() {
 
 #[test]
 fn every_ptr_and_beta_alias_resolves_only_as_a_channel() {
-    use ChannelId::{Beta, ClassicBeta, ClassicEraPtr, ClassicPtr, Ptr, Ptr2};
-    for id in [Ptr, Ptr2, Beta, ClassicPtr, ClassicBeta, ClassicEraPtr] {
+    use ChannelId::{Beta, ClassicEraPtr, ClassicPtr, ForeverPtr, Ptr, Ptr2};
+    for id in [Ptr, Ptr2, Beta, ClassicPtr, ForeverPtr, ClassicEraPtr] {
         let spec = ChannelCatalog::ALL
             .channels
             .iter()

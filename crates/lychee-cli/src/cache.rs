@@ -1757,6 +1757,12 @@ mod tests {
                 .id,
             ChannelId::Forever
         );
+        assert_eq!(
+            infer_product_from_path(Path::new(r"WoW/_classic_beta_/Interface/AddOns"))
+                .unwrap()
+                .id,
+            ChannelId::ForeverPtr
+        );
         assert!(infer_product_from_path(Path::new(r"D:\Game\World of Warcraft")).is_none());
     }
 

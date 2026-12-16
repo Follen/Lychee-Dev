@@ -348,8 +348,8 @@ catalog! {
         Beta("beta", "_beta_", "wow_beta", "beta") Retail ["测试beta", "正式服beta", "retail-beta"];
         ClassicPtr("classic-ptr", "_classic_ptr_", "wow_classic_ptr", "classic_ptr")
             Classic ["classic_ptr", "怀旧服ptr"];
-        ClassicBeta("classic-beta", "_classic_beta_", "wow_classic_beta", "classic_beta")
-            Classic ["classic_beta", "怀旧服beta"];
+        ForeverPtr("forever-ptr", "_classic_beta_", "wow_classic_beta", "forever_ptr")
+            Forever ["forever ptr", "forever_ptr", "无限服ptr", "国服无限服ptr", "无限服测试服"];
         ClassicEraPtr("classic-era-ptr", "_classic_era_ptr_", "wow_classic_era_ptr", "classic_era_ptr")
             ClassicEra ["classic_era_ptr", "60怀旧ptr"];
     }
@@ -429,5 +429,30 @@ mod channel_tests {
             }
         }
         assert_eq!(resolve_channel("ptr").unwrap().as_product(), None);
+    }
+
+    #[test]
+    fn forever_ptr_aliases_map_to_forever_family_and_wow_classic_beta_cdn() {
+        for alias in [
+            "forever ptr",
+            "FOREVER PTR",
+            "forever-ptr",
+            "forever_ptr",
+            "无限服ptr",
+            "国服无限服ptr",
+            "无限服测试服",
+            "wow_classic_beta",
+            "_classic_beta_",
+        ] {
+            let spec = resolve_channel(alias).unwrap();
+            assert_eq!(spec.id, ChannelId::ForeverPtr, "{alias}");
+            assert_eq!(spec.product, None);
+            assert_eq!(spec.source_family, ProductId::Forever);
+            assert_eq!(spec.folder, "_classic_beta_");
+            assert_eq!(spec.cdn, "wow_classic_beta");
+            assert_eq!(spec.source_ref, "forever_ptr");
+            assert!(resolve_product(alias).is_err(), "{alias}");
+        }
+        assert!(resolve_channel("classic-beta").is_err());
     }
 }

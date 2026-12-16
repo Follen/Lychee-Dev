@@ -61,7 +61,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         use lychee_core::ChannelId::*;
         let v = matches!(
             sim(s)?.profile.channel,
-            Ptr | Ptr2 | Beta | ClassicPtr | ClassicBeta | ClassicEraPtr
+            Ptr | Ptr2 | Beta | ClassicPtr | ForeverPtr | ClassicEraPtr
         );
         v.into_stack(s)
     })?;

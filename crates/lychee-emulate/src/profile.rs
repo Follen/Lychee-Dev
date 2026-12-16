@@ -142,11 +142,9 @@ impl RuntimeProfile {
             ChannelId::Retail | ChannelId::Ptr | ChannelId::Ptr2 | ChannelId::Beta => {
                 SourceFamily::Mainline
             }
-            ChannelId::Classic | ChannelId::ClassicPtr | ChannelId::ClassicBeta => {
-                SourceFamily::Mists
-            }
+            ChannelId::Classic | ChannelId::ClassicPtr => SourceFamily::Mists,
             ChannelId::Titan => SourceFamily::WrathTitan,
-            ChannelId::Forever => SourceFamily::Forever,
+            ChannelId::Forever | ChannelId::ForeverPtr => SourceFamily::Forever,
             ChannelId::ClassicEra | ChannelId::ClassicEraPtr => SourceFamily::ClassicEra,
             ChannelId::Anniversary => SourceFamily::Anniversary,
         };
