@@ -1437,8 +1437,13 @@ impl Compiler {
                 (self.exp2rk(e1, line)?, c)
             }
         };
-        self.free_expr(e2);
-        self.free_expr(e1);
+        if b > c {
+            self.free_expr(e1);
+            self.free_expr(e2);
+        } else {
+            self.free_expr(e2);
+            self.free_expr(e1);
+        }
         e1.info = self.emit_abc(op, 0, b, c, line) as i32;
         e1.kind = ExprKind::Relocable;
         Ok(())
@@ -1456,8 +1461,13 @@ impl Compiler {
     ) -> LuaResult<()> {
         let mut b = self.exp2rk(e1, line)?;
         let mut c = self.exp2rk(e2, line)?;
-        self.free_expr(e2);
-        self.free_expr(e1);
+        if b > c {
+            self.free_expr(e1);
+            self.free_expr(e2);
+        } else {
+            self.free_expr(e2);
+            self.free_expr(e1);
+        }
         let mut cond = cond;
         // For GT/GE (cond=0, non-EQ), swap operands and set cond=1.
         // This matches PUC-Rio's codecomp: the caller passes swapped

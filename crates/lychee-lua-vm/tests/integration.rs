@@ -1838,3 +1838,33 @@ fn not_and_false_expression() {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout.trim(), "true");
 }
+
+#[test]
+fn arith_const_lhs_with_large_constant_pool_preserves_registers() {
+    // Regression: when a function's constant pool exceeds 256 entries,
+    // `const <op> expr` allocates a higher temp register for the LHS constant
+    // than the RHS expression (`b > c`). `code_arith` must free `e1` before `e2`
+    // (matching PUC-Rio lcode.c `codearith`) so temporary registers do not collide.
+    let mut src = String::from("local t = {}\n");
+    for i in 0..300 {
+        src.push_str(&format!("t[{i}] = \"c_{i}\"\n"));
+    }
+    src.push_str(
+        r#"
+local v = 5
+local bits = {}
+local pows = {}
+for k = 0, 7 do
+    local p = 2 ^ (7 - k)
+    pows[k + 1] = p
+    bits[k + 1] = math.floor(v / (2 ^ (7 - k))) % 2
+end
+print(table.concat(pows, ","))
+print(table.concat(bits, ""))
+"#,
+    );
+    let (stdout, stderr, code) = run_rilua(&src);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let lines: Vec<&str> = stdout.trim().lines().collect();
+    assert_eq!(lines, vec!["128,64,32,16,8,4,2,1", "00000101"]);
+}
