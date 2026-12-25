@@ -104,6 +104,7 @@ pub(crate) mod macros;
 mod major_factions;
 pub(crate) mod map;
 mod nameplate_manager;
+pub(crate) mod offline_contracts;
 pub(crate) mod on_update;
 mod paper_doll;
 mod perks_activities;
@@ -217,15 +218,13 @@ fn materialize(
     table: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
     name: &'static str,
 ) -> LuaResult<()> {
-    let methods = declarations(state)?
-        .0
-        .get(name)
-        .cloned()
-        .ok_or_else(|| lychee_lua_vm::runtime_error("missing native methods"))?;
-    for &(method, native) in methods.iter() {
-        table_set_rust_fn_static(state, table, method, native)?;
-        crate::lua_api::stub_api::bind(state, lychee_lua_vm::Val::Table(table), name, method)?;
+    if let Some(methods) = declarations(state)?.0.get(name).cloned() {
+        for &(method, native) in methods.iter() {
+            table_set_rust_fn_static(state, table, method, native)?;
+            crate::lua_api::stub_api::bind(state, lychee_lua_vm::Val::Table(table), name, method)?;
+        }
     }
+    offline_contracts::materialize_missing(state, table, name)?;
     Ok(())
 }
 
@@ -419,5 +418,6 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
         economy_extended::install, runtime_utils_extended::install,
         gameplay_systems_extended::install,
     );
+    offline_contracts::register_shells(state, profile.channel)?;
     Ok(())
 }

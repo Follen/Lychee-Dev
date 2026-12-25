@@ -211,3 +211,59 @@ fn unit_2c_gameplay_systems_behavior() {
         .expect("eval");
     assert_eq!(out, "ok");
 }
+
+#[test]
+fn unit_3_offline_contract_engine_state_and_isolation() {
+    let mut s = session_for("retail", 120107);
+    s.fire_startup_events().expect("startup");
+    let out = s
+        .eval_addon_lua(
+            r#"
+            -- Long-tail namespaces like C_Commentator, C_Housing, C_VoiceChat, C_Garrison are now live & stateful
+            assert(type(C_Commentator) == "table" and type(C_Commentator.GetMode) == "function")
+            assert(type(C_Commentator.SetCameraCollision) == "function")
+            C_Commentator.SetCameraCollision(true)
+            assert(C_Commentator.GetCameraCollision() == true)
+            C_Commentator.SetCameraCollision(false)
+            assert(C_Commentator.GetCameraCollision() == false)
+
+            -- C_HousingDecor, C_CatalogShop, C_ArtifactUI, C_TransmogOutfitInfo available on retail
+            assert(type(C_HousingDecor) == "table" and type(C_CatalogShop) == "table")
+            assert(type(C_TransmogOutfitInfo) == "table" and type(C_ArtifactUI) == "table")
+
+            -- Forever-only namespace must NOT leak into retail
+            assert(C_SwingTimer == nil and C_BlizzCon2026 == nil and C_Reincarnation == nil)
+            return "ok"
+            "#,
+        )
+        .expect("eval");
+    assert_eq!(out, "ok");
+
+    // Verify Classic isolates MODERN namespaces cleanly
+    let mut classic = session_for("classic", 50504);
+    classic.fire_startup_events().expect("classic startup");
+    let out_c = classic
+        .eval_addon_lua(
+            r#"
+            assert(C_Housing == nil and C_HousingDecor == nil and C_AzeriteEssence == nil)
+            assert(type(C_Commentator) == "table" and type(C_PvP) == "table")
+            return "ok"
+            "#,
+        )
+        .expect("eval classic");
+    assert_eq!(out_c, "ok");
+
+    // Verify Forever PTR has forever-only namespaces + modern namespaces
+    let mut fp = session_for("forever-ptr", 16001);
+    fp.fire_startup_events().expect("fp startup");
+    let out_fp = fp
+        .eval_addon_lua(
+            r#"
+            assert(type(C_SwingTimer) == "table" and type(C_Commentator) == "table")
+            assert(type(C_TransmogCollection) == "table" and type(C_PvP) == "table")
+            return "ok"
+            "#,
+        )
+        .expect("eval fp");
+    assert_eq!(out_fp, "ok");
+}

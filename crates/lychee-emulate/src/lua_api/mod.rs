@@ -478,17 +478,23 @@ impl WowLuaEnv {
     }
     /// Documented functions that this VM has no implementation for.
     pub fn api_gaps(&mut self) -> Vec<String> {
+        let ch = self.state.borrow().profile.channel;
         let state = self.lua.state_mut();
         let catalog = self.state.borrow().catalog.clone();
         let mut gaps = Vec::new();
         for (ns, names) in &catalog.namespaces {
             let table = methods::table_get(state, Val::Table(state.global), ns);
             let pending = crate::c_api::pending_methods(state, table);
+            let is_deferred = matches!(table, Val::Table(t) if state.gc.tables.get(t).is_some_and(|tb| tb.deferred_fields_name().is_some()));
             for name in names {
                 let method = name.rsplit('.').next().unwrap_or(name);
-                let present = match &pending {
-                    Some(methods) => methods.iter().any(|(name, _)| *name == method),
-                    None => matches!(methods::table_get(state, table, method), Val::Function(_)),
+                let present = if is_deferred {
+                    pending
+                        .as_ref()
+                        .is_some_and(|methods| methods.iter().any(|(name, _)| *name == method))
+                        || crate::c_api::offline_contracts::has_contract(ch, ns, method)
+                } else {
+                    matches!(methods::table_get(state, table, method), Val::Function(_))
                 };
                 if !present {
                     gaps.push(format!("{ns}.{method}"));
