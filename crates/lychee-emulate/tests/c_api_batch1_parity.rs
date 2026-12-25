@@ -188,3 +188,74 @@ fn unit_1b_unit_auras_spell_and_spellbook_behavior() {
         .expect("eval");
     assert_eq!(out, "ok");
 }
+
+#[test]
+fn unit_1c_container_currency_player_item_behavior() {
+    use lychee_emulate::AdminAction;
+    let mut s = session_for("retail", 120107, Files::default());
+    s.fire_startup_events().expect("startup");
+    s.apply_actions(&[
+        AdminAction::SetBagSlot {
+            bag: 0,
+            slot: 1,
+            item_id: Some(6948),
+            count: 5,
+            item_link: None,
+            quality: Some(1),
+        },
+        AdminAction::SetCurrency {
+            currency_id: 1553,
+            quantity: 250,
+            name: Some("Azerite".into()),
+            max_quantity: Some(1000),
+        },
+    ])
+    .expect("seed");
+    let out = s
+        .eval_addon_lua(
+            r#"
+            -- C_Container
+            assert(C_Container.PlayerHasHearthstone() == 6948)
+            assert(C_Container.UseHearthstone() == true)
+            local d, md = C_Container.GetContainerItemDurability(0, 1)
+            assert(d == 100 and md == 100)
+            C_Container.SplitContainerItem(0, 1, 2)
+            assert(C_Container.GetContainerItemInfo(0, 1).stackCount == 3)
+
+            -- C_CurrencyInfo
+            assert(C_CurrencyInfo.GetCoinText(123456) == "12 Gold, 34 Silver, 56 Copper")
+            assert(C_CurrencyInfo.GetCoinIcon(123456) == 133784)
+            assert(C_CurrencyInfo.GetAzeriteCurrencyID() == 1553)
+            assert(C_CurrencyInfo.GetCurrencyIDFromLink("|cffffffff|Hcurrency:1553|h[Azerite]|h|r") == 1553)
+            C_CurrencyInfo.SetCurrencyBackpackByID(1553, true)
+            assert(C_CurrencyInfo.GetBackpackCurrencyInfo(1).currencyTypesID == 1553)
+            C_CurrencyInfo.SetCurrencyFilter(2)
+            assert(C_CurrencyInfo.GetCurrencyFilter() == 2)
+
+            -- C_PlayerInfo
+            local clsName, clsFile, clsID = C_PlayerInfo.GetClass({guid = UnitGUID("player")})
+            assert(type(clsFile) == "string" and clsID >= 1)
+            assert(C_PlayerInfo.HasVisibleInvSlot(1) == true and C_PlayerInfo.HasVisibleInvSlot(99) == false)
+            local chData = C_PlayerInfo.GetPlayerCharacterData()
+            assert(type(chData) == "table" and type(chData.name) == "string")
+
+            -- C_Item
+            local loc = {bagID = 0, slotIndex = 1}
+            assert(C_Item.GetItemID(loc) == 6948)
+            assert(C_Item.GetStackCount(loc) == 3)
+            local guid = C_Item.GetItemGUID(loc)
+            assert(type(guid) == "string" and C_Item.GetItemIDByGUID(guid) == 6948)
+            assert(C_Item.IsItemGUIDInInventory(guid) == true)
+            C_Item.LockItem(loc)
+            assert(C_Item.IsLocked(loc) == true)
+            C_Item.UnlockItem(loc)
+            assert(C_Item.IsLocked(loc) == false)
+            assert(C_Item.GetItemInventorySlotKey(1) == "INVTYPE_HEAD")
+            C_Item.EquipItemByName(6948, 16)
+            assert(C_Item.IsEquippedItem(6948) == true)
+            return "ok"
+            "#,
+        )
+        .expect("eval");
+    assert_eq!(out, "ok");
+}

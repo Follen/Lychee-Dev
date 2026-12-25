@@ -7,6 +7,7 @@ use crate::lua_api::encoding::json_to_lua_value;
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
+mod extended;
 mod inventory;
 pub(crate) use inventory::inventory_token;
 mod outfit_slots;
@@ -152,6 +153,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         use lychee_lua_vm::LuaApiMut;
         state.register_function("GetItemClassInfo", get_item_class_info)?;
     }
+    extended::install(state)?;
     Ok(())
 }
 fn get_currency_info(state: &mut LuaState) -> LuaResult<u32> {
