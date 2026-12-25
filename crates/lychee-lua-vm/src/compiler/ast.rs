@@ -148,12 +148,16 @@ pub enum Expr {
         method: String,
         args: Vec<Self>,
         span: Span,
+        /// Line of the opening argument-list token (PUC-Rio `funcargs` line).
+        call_line: u32,
     },
     /// Function call: `func(args)`.
     Call {
         func: Box<Self>,
         args: Vec<Self>,
         span: Span,
+        /// Line of the opening argument-list token (PUC-Rio `funcargs` line).
+        call_line: u32,
     },
     /// Function definition: `function(params) ... end`.
     FuncDef { body: FuncBody, span: Span },
@@ -391,6 +395,7 @@ mod tests {
             func: Box::new(Expr::Name("print".into(), Span::new(1, 1))),
             args: vec![Expr::Str(b"hello".to_vec(), Span::new(1, 7))],
             span: Span::new(1, 1),
+            call_line: 1,
         };
         assert_eq!(e.span(), Span::new(1, 1));
     }

@@ -868,12 +868,21 @@ fn boot_session(
     } else {
         "blizzard"
     };
-    // Local snapshots can have non-hex identities. Only a digest enters the file name.
+    // Include compiler ABI, XML ABI, channel, build/interface, boot scope, and snapshot commit
+    // so upgrades or cross-channel PTR/live sessions never collide or serve stale bytecode.
+    let key_input = format!(
+        "{}/{}/{}/{}/{}/{scope}/{commit}",
+        BYTECODE_ABI,
+        XmlPack::ABI,
+        channel.as_str(),
+        profile.build_number,
+        profile.interface_version,
+    );
     let path = default_emulate_cache_dir()?.join("bytecode").join(format!(
         "{BYTECODE_ABI}-{}-{}-{scope}-{}.lbc",
         XmlPack::ABI,
         channel.as_str(),
-        blake3::hash(commit.as_bytes()).to_hex()
+        blake3::hash(key_input.as_bytes()).to_hex()
     ));
     let policy = if lychee_core::is_read_only_mode() {
         lychee_emulate::BytecodeCachePolicy::ReadOnly(path.clone())

@@ -374,27 +374,82 @@ fn val_to_string_bytes(val: Val, gc: &Gc, buffer: &mut Vec<u8>) {
     }
 }
 
-/// Propagate the current call frame's taint to a table slot.
-///
-/// Called after every raw table write when `state.taint_mode` is active.
-/// Only writes taint when the active call chain is tainted (`Some`). Secure
-/// frames (taint = `None`) do not clear existing taint — that is handled
-/// separately by explicit `clear_slot_taint_str` calls.
-///
-/// Key dispatch: `Val::Str` → `set_slot_taint_str`, integer-valued
-/// `Val::Num` → `set_slot_taint_int`. Other key types are ignored (they
-/// are rare and not tracked by WoW's taint system).
+/// Slot taint of a VM store: the innermost taint on the active call stack.
+/// A store made while the entire stack is secure clears any previous slot tag.
 pub(crate) fn propagate_slot_taint(state: &mut LuaState, table_ref: GcRef<Table>, key: Val) {
     if !state.taint_mode {
         return;
     }
-    let Some(taint) = state.call_stack[..=state.ci]
-        .iter()
-        .rev()
-        .find_map(|ci| ci.taint.as_deref())
-    else {
+    let writer = crate::api::stack_taint_origin(state).map(str::to_owned);
+    settle_slot_taint(state, table_ref, key, writer);
+}
+
+/// Slot taint of a store that a native makes for its caller: the innermost
+/// taint of the live stack. The native's own frame carries none.
+pub(crate) fn propagate_caller_slot_taint(state: &mut LuaState, table_ref: GcRef<Table>, key: Val) {
+    if !state.taint_mode {
+        return;
+    }
+    let writer = crate::api::stack_taint_origin(state).map(str::to_owned);
+    settle_slot_taint(state, table_ref, key, writer);
+}
+
+/// Give a stored slot the taint of its writer. A store without taint clears an
+/// old tag, as the client copies the NULL tag of the value.
+pub(crate) fn settle_slot_taint(
+    state: &mut LuaState,
+    table_ref: GcRef<Table>,
+    key: Val,
+    writer: Option<String>,
+) {
+    match writer {
+        Some(taint) => write_slot_taint(state, table_ref, key, &taint),
+        None => clear_secure_slot_taint(state, table_ref, key),
+    }
+}
+
+/// Clear a tag only when the whole stack is secure: an unstamped callee of a
+/// tainted caller runs tainted in the client, so its store keeps the tag.
+fn clear_secure_slot_taint(state: &mut LuaState, table_ref: GcRef<Table>, key: Val) {
+    if !slot_is_tagged(state, table_ref, key) || !crate::api::state_is_secure(state) {
+        return;
+    }
+    enum ResolvedKey {
+        Str(Vec<u8>),
+        Int(i64),
+        Other,
+    }
+    let resolved = match key {
+        Val::Str(r) => state
+            .gc
+            .string_arena
+            .get(r)
+            .map_or(ResolvedKey::Other, |s| ResolvedKey::Str(s.data().to_vec())),
+        Val::Num(n) => super::super::table::number_to_int_key(n)
+            .map_or(ResolvedKey::Other, ResolvedKey::Int),
+        _ => ResolvedKey::Other,
+    };
+    let Some(table) = state.gc.tables.get_mut(table_ref) else {
         return;
     };
+    match resolved {
+        ResolvedKey::Str(bytes) => table.clear_slot_taint_str(&bytes),
+        ResolvedKey::Int(k) => table.clear_slot_taint_int(k),
+        ResolvedKey::Other => {}
+    }
+}
+
+fn slot_is_tagged(state: &LuaState, table_ref: GcRef<Table>, key: Val) -> bool {
+    let Some(table) = state.gc.tables.get(table_ref) else {
+        return false;
+    };
+    if !table.has_slot_taint() {
+        return false;
+    }
+    table.slot_taint(key, &state.gc.string_arena).is_some()
+}
+
+fn write_slot_taint(state: &mut LuaState, table_ref: GcRef<Table>, key: Val, taint: &str) {
     let Some(table) = state.gc.tables.get_mut(table_ref) else {
         return;
     };

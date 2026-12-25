@@ -562,6 +562,18 @@ pub fn lua_rawset(state: &mut LuaState) -> LuaResult<u32> {
     let key = arg(state, 1);
     let value = arg(state, 2);
 
+    rawset_for_caller(state, table_val, key, value)?;
+
+    state.push_result(table_val)
+}
+
+/// `rawset` with its checks and the slot taint of the caller.
+pub(crate) fn rawset_for_caller(
+    state: &mut LuaState,
+    table_val: Val,
+    key: Val,
+    value: Val,
+) -> LuaResult<()> {
     let Val::Table(table_ref) = table_val else {
         return Err(bad_argument("rawset", 1, "table expected"));
     };
@@ -587,9 +599,8 @@ pub fn lua_rawset(state: &mut LuaState) -> LuaResult<u32> {
     // Write barrier: table was mutated.
     state.gc.barrier_back(table_ref);
 
-    execute::propagate_slot_taint(state, table_ref, key);
-
-    state.push_result(table_val)
+    execute::propagate_caller_slot_taint(state, table_ref, key);
+    Ok(())
 }
 
 /// Implements Lua's `rawequal(v1, v2)`.

@@ -8,7 +8,9 @@ use crate::conversion::{FromLua, IntoLua};
 use crate::error::{LuaError, LuaResult, RuntimeError};
 use crate::handles::{AnyUserData, Function, Table};
 use crate::vm::closure::{Closure, RustClosure, RustFn};
+use crate::vm::gc::arena::GcRef;
 use crate::vm::state::LuaState;
+use crate::vm::table::Table as VmTable;
 use crate::vm::value::Val;
 
 /// Read-only API trait for Lua operations.
@@ -403,4 +405,30 @@ pub fn stack_taint_origin(state: &LuaState) -> Option<&str> {
         .take(state.ci + 1)
         .rev()
         .find_map(|frame| frame.taint.as_deref())
+}
+
+/// `rawset` for a host native: the same checks, and the slot taint of the caller.
+pub fn rawset_for_caller(state: &mut LuaState, table: Val, key: Val, value: Val) -> LuaResult<()> {
+    crate::stdlib::base::rawset_for_caller(state, table, key, value)
+}
+
+/// Slot taint after a host native raw-wrote a slot on behalf of its caller.
+pub fn taint_stored_slot(state: &mut LuaState, table_ref: GcRef<VmTable>, key: Val) {
+    crate::vm::execute::propagate_caller_slot_taint(state, table_ref, key);
+}
+
+/// Slot taint after a `__newindex` native raw-wrote the slot: that of the frame
+/// that assigned, as for a store without a metamethod.
+pub fn taint_newindex_store(state: &mut LuaState, table_ref: GcRef<VmTable>, key: Val) {
+    if !state.taint_mode {
+        return;
+    }
+    let writer = state.ci.saturating_sub(1);
+    let writer = state.call_stack[writer].taint.clone();
+    crate::vm::execute::settle_slot_taint(state, table_ref, key, writer);
+}
+
+/// A host native read of a slot: its tag taints the running call, as a Lua read does.
+pub fn taint_from_slot(state: &mut LuaState, table_ref: GcRef<VmTable>, key: Val) {
+    crate::vm::execute::propagate_slot_read_taint(state, table_ref, key);
 }

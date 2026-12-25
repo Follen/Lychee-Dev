@@ -372,8 +372,10 @@ impl Table {
             .map(std::string::String::as_str)
     }
 
-    pub(crate) fn has_slot_taint(&self) -> bool {
-        self.slot_taint.is_some()
+    pub fn has_slot_taint(&self) -> bool {
+        self.slot_taint
+            .as_ref()
+            .is_some_and(|tags| !tags.strings.is_empty() || !tags.integers.is_empty())
     }
 
     pub(crate) fn slot_taint(&self, key: Val, strings: &Arena<LuaString>) -> Option<&str> {
@@ -404,6 +406,13 @@ impl Table {
     pub fn clear_slot_taint_str(&mut self, key: &[u8]) {
         if let Some(map) = self.slot_taint.as_mut() {
             map.strings.remove(key);
+        }
+    }
+
+    /// Clear the taint tag for an integer key (mark as secure).
+    pub fn clear_slot_taint_int(&mut self, key: i64) {
+        if let Some(map) = self.slot_taint.as_mut() {
+            map.integers.remove(&key);
         }
     }
 
