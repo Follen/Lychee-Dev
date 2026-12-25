@@ -17,6 +17,7 @@ mod cinematic_list;
 mod combat_misc;
 mod configuration_warnings;
 mod district_utils;
+mod economy_extended;
 mod encounter_events;
 mod encounter_warnings;
 mod event_toast_manager;
@@ -413,6 +414,7 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
         zone_ability::install, activities::install, addons::install, color::install, cvar::install,
         game_rules::install, item::install, map::install, quest::install, social::install,
         spell::install, tooltip_info::install, ui::install, unit_auras::install,
+        economy_extended::install,
     );
     Ok(())
 }
