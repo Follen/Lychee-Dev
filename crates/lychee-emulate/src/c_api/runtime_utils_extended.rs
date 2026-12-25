@@ -326,7 +326,7 @@ fn install_string_util(
                     create_table(s).into_stack(s)
                 }
             },
-            "CreateNumericRuleFormatter" => |s| create_table(s).into_stack(s),
+            "CreateNumericRuleFormatter" => create_numeric_rule_formatter,
             "DeclineName" => |s| {
                 let name = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
                 name.into_stack(s)
@@ -777,4 +777,190 @@ fn install_high_freq_globals(state: &mut LuaState) -> LuaResult<()> {
         state.register_function(name, func)?;
     }
     Ok(())
+}
+
+#[derive(Clone, Default)]
+struct NumericRuleBreakpoint {
+    threshold: f64,
+    format: String,
+    divisor: Option<f64>,
+}
+
+#[derive(Clone, Default)]
+struct NumericRuleFormatter {
+    rules: Vec<NumericRuleBreakpoint>,
+}
+
+fn parse_numeric_rule(state: &mut LuaState, val: Val) -> Option<NumericRuleBreakpoint> {
+    let Val::Table(t_ref) = val else {
+        return None;
+    };
+    let threshold =
+        crate::lua_api::methods::table_get_static(state, Val::Table(t_ref), "threshold")
+            .as_number()
+            .unwrap_or(0.0);
+    let fmt_val = crate::lua_api::methods::table_get_static(state, Val::Table(t_ref), "format");
+    let format = val_to_string(state, fmt_val).unwrap_or_else(|| "%s".to_owned());
+    let divisor = crate::lua_api::methods::table_get_static(state, Val::Table(t_ref), "divisor")
+        .as_number()
+        .filter(|d| *d != 0.0);
+    Some(NumericRuleBreakpoint {
+        threshold,
+        format,
+        divisor,
+    })
+}
+
+fn rule_formatter_mut(state: &mut LuaState) -> LuaResult<&mut NumericRuleFormatter> {
+    let Val::Userdata(id) = stack_val(state, 1) else {
+        return Err(lychee_lua_vm::runtime_error(
+            "expected NumericRuleFormatter",
+        ));
+    };
+    state
+        .gc
+        .userdata
+        .get_mut(id)
+        .and_then(|u| u.downcast_mut::<NumericRuleFormatter>())
+        .ok_or_else(|| lychee_lua_vm::runtime_error("expected NumericRuleFormatter"))
+}
+
+fn push_numeric_rule_formatter(
+    state: &mut LuaState,
+    object: NumericRuleFormatter,
+) -> LuaResult<u32> {
+    use crate::bridge::table_set_rust_fn_static;
+    use crate::lua_api::methods::{
+        call_function_state, create_string, table_get, table_set_static,
+    };
+    use lychee_lua_vm::vm::value::Userdata;
+
+    let metatable = lychee_lua_vm::stdlib::new_metatable(state, "NumericRuleFormatter")?;
+    if table_get(state, Val::Table(metatable), "__index") == Val::Nil {
+        table_set_static(
+            state,
+            Val::Table(metatable),
+            "__index",
+            Val::Table(metatable),
+        );
+        for &(name, method) in c_methods! {
+            "SetBreakpoints" => |s| {
+                let mut parsed = Vec::new();
+                if let Val::Table(tbl) = stack_val(s, 2) {
+                    let len = s
+                        .gc
+                        .tables
+                        .get(tbl)
+                        .map_or(0, |t| t.len(&s.gc.string_arena));
+                    for i in 1..=len {
+                        if let Some(v) = s.gc.tables.get(tbl).map(|t| t.get_int(i as i64))
+                            && let Some(rule) = parse_numeric_rule(s, v)
+                        {
+                            parsed.push(rule);
+                        }
+                    }
+                }
+                parsed.sort_by(|a, b| b.threshold.total_cmp(&a.threshold));
+                rule_formatter_mut(s)?.rules = parsed;
+                Ok(0)
+            },
+            "AddBreakpoint" => |s| {
+                if let Some(rule) = parse_numeric_rule(s, stack_val(s, 2)) {
+                    let fmt = rule_formatter_mut(s)?;
+                    fmt.rules.push(rule);
+                    fmt.rules
+                        .sort_by(|a, b| b.threshold.total_cmp(&a.threshold));
+                }
+                Ok(0)
+            },
+            "ClearBreakpoints" => |s| {
+                rule_formatter_mut(s)?.rules.clear();
+                Ok(0)
+            },
+            "ResetBreakpoints" => |s| {
+                rule_formatter_mut(s)?.rules.clear();
+                Ok(0)
+            },
+            "GetBreakpoints" => |s| {
+                let rows: Vec<serde_json::Value> = {
+                    let Val::Userdata(id) = stack_val(s, 1) else {
+                        return Err(lychee_lua_vm::runtime_error("expected NumericRuleFormatter"));
+                    };
+                    let fmt = s
+                        .gc
+                        .userdata
+                        .get(id)
+                        .and_then(|u| u.downcast_ref::<NumericRuleFormatter>())
+                        .ok_or_else(|| lychee_lua_vm::runtime_error("expected NumericRuleFormatter"))?;
+                    fmt.rules
+                        .iter()
+                        .map(|r| {
+                            serde_json::json!({
+                                "threshold": r.threshold,
+                                "format": r.format,
+                                "divisor": r.divisor,
+                            })
+                        })
+                        .collect()
+                };
+                json_to_lua_value(s, serde_json::Value::Array(rows)).into_stack(s)
+            },
+            "Copy" => |s| {
+                let cloned = {
+                    let Val::Userdata(id) = stack_val(s, 1) else {
+                        return Err(lychee_lua_vm::runtime_error("expected NumericRuleFormatter"));
+                    };
+                    s.gc.userdata
+                        .get(id)
+                        .and_then(|u| u.downcast_ref::<NumericRuleFormatter>())
+                        .ok_or_else(|| lychee_lua_vm::runtime_error("expected NumericRuleFormatter"))?
+                        .clone()
+                };
+                push_numeric_rule_formatter(s, cloned)
+            },
+            "FormatNumber" => |s| {
+                let raw = lychee_lua_vm::table_security::unwrap_secret(s, stack_val(s, 2))?;
+                let num = raw.as_number().unwrap_or(0.0);
+                let matched = {
+                    let Val::Userdata(id) = stack_val(s, 1) else {
+                        return Err(lychee_lua_vm::runtime_error("expected NumericRuleFormatter"));
+                    };
+                    let fmt = s
+                        .gc
+                        .userdata
+                        .get(id)
+                        .and_then(|u| u.downcast_ref::<NumericRuleFormatter>())
+                        .ok_or_else(|| lychee_lua_vm::runtime_error("expected NumericRuleFormatter"))?;
+                    fmt.rules
+                        .iter()
+                        .find(|r| num >= r.threshold)
+                        .or_else(|| fmt.rules.last())
+                        .cloned()
+                };
+                if let Some(rule) = matched {
+                    let scaled = rule.divisor.map_or(num, |d| num / d);
+                    let str_tbl = s.get_global_val("string");
+                    let fmt_fn = table_get(s, str_tbl, "format");
+                    if matches!(fmt_fn, Val::Function(_)) {
+                        let fmt_str = create_string(s, &rule.format);
+                        if let Ok(res) = call_function_state(s, fmt_fn, &[fmt_str, Val::Num(scaled)]) {
+                            return res.into_stack(s);
+                        }
+                    }
+                    return format!("{scaled:.1}").into_stack(s);
+                }
+                format!("{num}").into_stack(s)
+            },
+        } {
+            table_set_rust_fn_static(state, metatable, name, method)?;
+        }
+    }
+    let ud = state
+        .gc
+        .alloc_userdata(Userdata::with_metatable(Box::new(object), metatable));
+    lua_values!(state, Val::Userdata(ud))
+}
+
+fn create_numeric_rule_formatter(state: &mut LuaState) -> LuaResult<u32> {
+    push_numeric_rule_formatter(state, NumericRuleFormatter::default())
 }

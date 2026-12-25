@@ -338,6 +338,16 @@ fn gate_phase10_p2_cross_channel_isolation_and_behavioral_fidelity() {
             assert(C_TradeSkillUI.GetCraftingOperationInfo(370543).recipeID == 370543)
             local qt = C_TooltipInfo.GetQuestLogItem("reward", 1, 80001)
             assert(qt ~= nil and qt.id == 80001)
+            -- 12.x Housing item class (Auctionator) + StatusBar:SetTimerDuration & NumericRuleFormatter (BigWigs)
+            assert(C_Item.GetItemClassInfo(20) == "Housing", "Enum.ItemClass.Housing (20) must return Housing")
+            local bar = CreateFrame("StatusBar", nil, UIParent)
+            local dur = C_DurationUtil.CreateDuration()
+            dur:SetTimeFromStart(0, 10)
+            bar:SetTimerDuration(dur, 0, 1)
+            assert(bar:GetTimerDuration() == dur, "StatusBar:SetTimerDuration must store duration object")
+            local fmt = C_StringUtil.CreateNumericRuleFormatter()
+            fmt:SetBreakpoints({ { threshold = 0, format = "%.1fs" } })
+            assert(fmt:FormatNumber(4.5) == "4.5s", "NumericRuleFormatter must format numbers with breakpoints")
             return "p2_ok"
             "#,
         )

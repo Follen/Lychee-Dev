@@ -420,6 +420,7 @@ fn get_item_class_info(state: &mut LuaState) -> LuaResult<u32> {
         "Battle Pets",
         "WoW Token",
         "Profession",
+        "Housing",
     ];
     let class_id = Option::<i32>::from_stack(state, 1)?;
     let name = class_id

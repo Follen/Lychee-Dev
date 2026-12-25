@@ -792,6 +792,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetStatusBarColor => widgets_controls::set_status_bar_color,
             SetStatusBarDesaturated => widgets_controls::set_desaturated,
             SetStatusBarDesaturation => widgets_controls::set_desaturation,
+            SetTimerDuration => widgets_controls::set_timer_duration,
             SetToTargetValue => widgets_controls::set_to_target_value,
         },
         "Texture" => reg_methods! {
