@@ -1447,7 +1447,9 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                         pc,
                         reg: (!is_k(field)).then_some(field as usize),
                     };
-                    let equal = if let Some(equal) = checked_secret_equality(
+                    let equal = if let (Val::Str(left), Val::Str(right)) = (b_val, c_val) {
+                        left == right
+                    } else if let Some(equal) = checked_secret_equality(
                         state,
                         (b_val, Some(operand(instr.b()))),
                         (c_val, Some(operand(instr.c()))),

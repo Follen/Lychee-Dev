@@ -489,7 +489,21 @@ fn checked_secret_bool(
 
 /// Evaluate truthiness without allowing a tainted caller to inspect a secret boolean.
 /// Other opaque secret values retain their previous userdata truthiness.
+#[inline(always)]
 pub(crate) fn checked_truthiness(
+    state: &LuaState,
+    value: Val,
+    op: &str,
+    site: Option<OperandSite<'_>>,
+) -> LuaResult<bool> {
+    if !matches!(value, Val::Userdata(_)) {
+        return Ok(value.is_truthy());
+    }
+    checked_truthiness_userdata(state, value, op, site)
+}
+
+#[cold]
+fn checked_truthiness_userdata(
     state: &LuaState,
     value: Val,
     op: &str,
@@ -500,7 +514,20 @@ pub(crate) fn checked_truthiness(
 
 /// Compare wrapped booleans and nil before userdata identity reveals a secret.
 /// `None` delegates other values to the existing raw/metamethod path.
+#[inline(always)]
 pub(crate) fn checked_secret_equality(
+    state: &LuaState,
+    left: (Val, Option<OperandSite<'_>>),
+    right: (Val, Option<OperandSite<'_>>),
+) -> LuaResult<Option<bool>> {
+    if !matches!(left.0, Val::Userdata(_)) && !matches!(right.0, Val::Userdata(_)) {
+        return Ok(None);
+    }
+    checked_secret_equality_userdata(state, left, right)
+}
+
+#[cold]
+fn checked_secret_equality_userdata(
     state: &LuaState,
     (left, left_site): (Val, Option<OperandSite<'_>>),
     (right, right_site): (Val, Option<OperandSite<'_>>),
@@ -542,7 +569,20 @@ fn checked_secret_nil(
 /// Resolve a wrapped table only for ordinary Lua indexing. Fields returned
 /// by the table or its __index chain remain plain Lua values; this is not
 /// recursive secret propagation or a native-verified information-flow policy.
+#[inline(always)]
 pub(crate) fn checked_secret_table_read(
+    state: &LuaState,
+    value: Val,
+    site: Option<OperandSite<'_>>,
+) -> LuaResult<Val> {
+    if !matches!(value, Val::Userdata(_)) {
+        return Ok(value);
+    }
+    checked_secret_table_read_userdata(state, value, site)
+}
+
+#[cold]
+fn checked_secret_table_read_userdata(
     state: &LuaState,
     value: Val,
     site: Option<OperandSite<'_>>,
@@ -556,7 +596,20 @@ pub(crate) fn checked_secret_table_read(
 /// Inspect only wrapped booleans and numbers before order comparisons.
 /// Lua still rejects ordering booleans; numeric payloads use ordinary Lua
 /// ordering only after the stack-wide secure-caller check.
+#[inline(always)]
 pub(crate) fn checked_order_operand(
+    state: &LuaState,
+    value: Val,
+    site: Option<OperandSite<'_>>,
+) -> LuaResult<Val> {
+    if !matches!(value, Val::Userdata(_)) {
+        return Ok(value);
+    }
+    checked_order_operand_userdata(state, value, site)
+}
+
+#[cold]
+fn checked_order_operand_userdata(
     state: &LuaState,
     value: Val,
     site: Option<OperandSite<'_>>,
@@ -569,7 +622,16 @@ pub(crate) fn checked_order_operand(
 
 /// Unwrap to the original value for trusted host APIs, preserving table and
 /// ordinary-key identity.
+#[inline(always)]
 pub fn unwrap_secret(state: &LuaState, value: Val) -> LuaResult<Val> {
+    if !matches!(value, Val::Userdata(_)) {
+        return Ok(value);
+    }
+    unwrap_secret_userdata(state, value)
+}
+
+#[cold]
+fn unwrap_secret_userdata(state: &LuaState, value: Val) -> LuaResult<Val> {
     let Some(payload) = secret_payload(state, value) else {
         return Ok(value);
     };
