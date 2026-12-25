@@ -568,6 +568,7 @@ pub struct GameplayState {
     pub map_banners: BTreeMap<u32, Vec<Value>>,
     pub map_links: BTreeMap<u32, Vec<Value>>,
     pub economy: super::economy_extended::EconomyState,
+    pub runtime_utils: super::runtime_utils_extended::RuntimeUtilsState,
 }
 
 /// One supplied `SelfResurrectOption` record.

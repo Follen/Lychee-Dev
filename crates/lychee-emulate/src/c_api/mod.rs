@@ -115,6 +115,7 @@ pub(crate) mod quest;
 mod recent_allies;
 pub(crate) mod reputation;
 pub(crate) mod roleset;
+mod runtime_utils_extended;
 mod scenario;
 mod seconds_formatter;
 mod secrets;
@@ -414,7 +415,7 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
         zone_ability::install, activities::install, addons::install, color::install, cvar::install,
         game_rules::install, item::install, map::install, quest::install, social::install,
         spell::install, tooltip_info::install, ui::install, unit_auras::install,
-        economy_extended::install,
+        economy_extended::install, runtime_utils_extended::install,
     );
     Ok(())
 }

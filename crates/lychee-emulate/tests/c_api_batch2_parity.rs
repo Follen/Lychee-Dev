@@ -108,3 +108,57 @@ fn unit_2a_economy_crafting_sockets_bank_mail_behavior() {
         .expect("eval");
     assert_eq!(out, "ok");
 }
+
+#[test]
+fn unit_2b_runtime_utils_and_globals_behavior() {
+    let mut s = session_for("retail", 120107);
+    s.fire_startup_events().expect("startup");
+    let out = s
+        .eval_addon_lua(
+            r#"
+            -- C_Secrets
+            assert(C_Secrets.CanCompareUnitTokens("player", "target") == true)
+            assert(C_Secrets.ShouldUnitComparisonBeSecret("player", "target") == false)
+            assert(C_Secrets.GetPowerTypeSecrecy(0) == 0)
+            assert(C_Secrets.ShouldSpellCooldownBeSecret(133) == false)
+
+            -- C_StringUtil
+            assert(C_StringUtil.BreakUpLargeNumbers(1234567) == "1,234,567")
+            C_StringUtil.SetEuropeanNumbers(true)
+            assert(C_StringUtil.IsEuropeanNumbers() == true)
+            assert(C_StringUtil.BreakUpLargeNumbers(1234567) == "1.234.567")
+            assert(C_StringUtil.AbbreviateNumbers(1500000) == "1.5M")
+            assert(C_StringUtil.CaseAccentInsensitiveParse("Arthas") == "arthas")
+            assert(C_StringUtil.LocalizedClassList(false).MAGE == "Mage")
+
+            -- C_GameRules
+            assert(C_GameRules.IsStandard() == true)
+            assert(C_GameRules.IsClassAllowedForGameMode(8) == true)
+            C_GameRules.SetSDHDToggleValue(true, 0)
+            assert(C_GameRules.IsSDHDToggleEnabled() == true)
+            C_GameRules.SetAlreadyShownOnce(true)
+            assert(C_GameRules.ShouldShowGameModeSplashScreen() == false)
+
+            -- C_Intl
+            assert(C_Intl.ToUpper("lychee") == "LYCHEE")
+            assert(C_Intl.ToTitle("hello world") == "Hello World")
+            assert(C_Intl.Length("你好") == 2)
+            assert(C_Intl.SelectPlural(1, 0) == "one")
+            assert(C_Intl.SelectPlural(5, 0) == "other")
+            assert(C_Intl.ParseNumber("1,234.5") == 1234.5)
+            assert(C_Intl.GetCurrencyFractionDigits("JPY") == 0)
+
+            -- High-freq globals
+            local guid = UnitGUID("player")
+            local cname, cfile = UnitClassFromGUID(guid)
+            assert(cfile == "MAGE" and cname == "MAGE", "class=" .. tostring(cname) .. "/" .. tostring(cfile) .. " guid=" .. tostring(guid))
+            assert(UnitCreatureType("player") == "Humanoid", "ctype=" .. tostring(UnitCreatureType("player")))
+            assert(UnitIsInteractable("player") == false)
+            assert(UnitIsPlayerControlledOrGroupMember("player") == true)
+            assert(UnitIsBossMob("boss1") == true)
+            return "ok"
+            "#,
+        )
+        .expect("eval");
+    assert_eq!(out, "ok");
+}
