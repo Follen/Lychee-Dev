@@ -1108,6 +1108,19 @@ impl EmulateSession {
             "masked_names_enabled": game.masked_names_enabled,
             "self_found_units": game.self_found_units,
             "forever_experience_preset": game.forever_experience_preset,
+            "mounts_count": game.systems.mounts.len(),
+            "usable_toys_count": game.usable_toys.len(),
+            "transmog_favorites_count": game.systems.favorite_transmog_appearances.len(),
+            "trait_committed_ranks_count": game.talents.committed_ranks.len(),
+            "completed_quests_count": game.quest_log.completed_quests.len(),
+            "auction_bids_count": game.auction_bids.len(),
+            "auction_replicate_count": game.auction_replicate_items.len(),
+            "loot_rolls_count": game.loot_rolls.len(),
+            "lfg_search_results_count": game.group_finder.search_results.len(),
+            "guild_members_count": game.guild.members.len(),
+            "gossip_open": game.systems.gossip_open,
+            "trade_skill_open": game.economy.trade_skill_open,
+            "offline_domain_count": game.offline_domain.len(),
         });
         if let Some(target) = snapshot.as_object_mut() {
             if let serde_json::Value::Object(map) = fields {

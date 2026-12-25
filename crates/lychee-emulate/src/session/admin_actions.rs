@@ -1506,6 +1506,280 @@ impl EmulateSession {
             SetForeverExperiencePreset { preset } => {
                 s.gameplay.forever_experience_preset = *preset;
             }
+            SetMount {
+                mount_id,
+                name,
+                spell_id,
+                icon,
+                is_collected,
+                is_favorite,
+                is_usable,
+            } => {
+                s.gameplay.systems.mounts.insert(
+                    *mount_id,
+                    crate::c_api::gameplay_systems_extended::MountRecord {
+                        mount_id: *mount_id,
+                        name: name.clone(),
+                        spell_id: *spell_id,
+                        icon: *icon,
+                        is_collected: *is_collected,
+                        is_favorite: *is_favorite,
+                        is_usable: *is_usable,
+                    },
+                );
+                emit!("NEW_MOUNT_ADDED", mount_id);
+            }
+            SetToyCollected {
+                item_id,
+                collected,
+                needs_fanfare,
+            } => {
+                if *collected {
+                    s.gameplay.usable_toys.insert(*item_id);
+                } else {
+                    s.gameplay.usable_toys.remove(item_id);
+                }
+                if *needs_fanfare {
+                    s.gameplay.toy_fanfare.insert(*item_id);
+                } else {
+                    s.gameplay.toy_fanfare.remove(item_id);
+                }
+                emit!("TOYS_UPDATED", item_id, collected);
+            }
+            SetTransmogFavorite {
+                appearance_id,
+                favorite,
+            } => {
+                if *favorite {
+                    s.gameplay
+                        .systems
+                        .favorite_transmog_appearances
+                        .insert(*appearance_id);
+                } else {
+                    s.gameplay
+                        .systems
+                        .favorite_transmog_appearances
+                        .remove(appearance_id);
+                }
+                emit!("TRANSMOG_COLLECTION_UPDATED");
+            }
+            SetTraitNodeRank {
+                config_id,
+                node_id,
+                rank,
+                max_rank,
+                selection_entry_id,
+            } => {
+                let t = &mut s.gameplay.talents;
+                t.node_max_ranks.insert(*node_id, (*max_rank).max(*rank));
+                if *rank == 0 {
+                    t.committed_ranks.remove(&(*config_id, *node_id));
+                } else {
+                    t.committed_ranks.insert((*config_id, *node_id), *rank);
+                }
+                if let Some(eid) = selection_entry_id {
+                    t.committed_selections.insert((*config_id, *node_id), *eid);
+                }
+                emit!("TRAIT_CONFIG_UPDATED", config_id);
+            }
+            SetTraitCurrency {
+                currency_id,
+                quantity,
+                spent,
+            } => {
+                s.gameplay
+                    .talents
+                    .currency_balances
+                    .insert(*currency_id, (*quantity, *spent));
+                emit!("TRAIT_TREE_CURRENCY_INFO_UPDATED", currency_id);
+            }
+            SetQuestObjective {
+                quest_id,
+                text,
+                objective_type,
+                num_fulfilled,
+                num_required,
+                finished,
+            } => {
+                let obj = serde_json::json!({
+                    "text": text,
+                    "type": if objective_type.is_empty() { "monster" } else { objective_type.as_str() },
+                    "numFulfilled": num_fulfilled,
+                    "numRequired": num_required,
+                    "finished": finished,
+                });
+                s.gameplay
+                    .quest_log
+                    .quest_objectives
+                    .entry(*quest_id)
+                    .or_default()
+                    .push(obj);
+                emit!("QUEST_LOG_UPDATE");
+            }
+            SetQuestCompleted {
+                quest_id,
+                completed,
+                account_wide,
+            } => {
+                if *completed {
+                    s.gameplay.quest_log.completed_quests.insert(*quest_id);
+                    if *account_wide {
+                        s.gameplay
+                            .quest_log
+                            .account_completed_quests
+                            .insert(*quest_id);
+                    }
+                } else {
+                    s.gameplay.quest_log.completed_quests.remove(quest_id);
+                    if *account_wide {
+                        s.gameplay
+                            .quest_log
+                            .account_completed_quests
+                            .remove(quest_id);
+                    }
+                }
+                emit!("QUEST_LOG_UPDATE");
+            }
+            AddAuctionBid {
+                auction_id,
+                item_id,
+                item_level,
+                quantity,
+                bid_amount,
+                buyout_amount,
+                bidder,
+            } => {
+                s.gameplay
+                    .auction_bids
+                    .push(crate::c_api::auction_house::BidAuction {
+                        auction_id: *auction_id,
+                        item_id: *item_id,
+                        item_level: *item_level,
+                        quantity: *quantity,
+                        bid_amount: *bid_amount,
+                        buyout_amount: *buyout_amount,
+                        time_left: 3,
+                        time_left_seconds: 43200,
+                        bidder: bidder.clone(),
+                    });
+                emit!("BIDS_UPDATED");
+            }
+            AddAuctionReplicateItem {
+                name,
+                texture,
+                count,
+                quality_id,
+                item_link,
+                time_left,
+            } => {
+                s.gameplay
+                    .auction_replicate_items
+                    .push(crate::c_api::auction_house::ReplicateItem {
+                        name: name.clone(),
+                        texture: *texture,
+                        count: *count,
+                        quality_id: *quality_id,
+                        usable: true,
+                        level: 1,
+                        level_type: String::new(),
+                        item_link: item_link.clone(),
+                        time_left: *time_left,
+                        battle_pet: None,
+                    });
+                emit!("REPLICATE_ITEM_LIST_UPDATE");
+            }
+            SetEncounterLoot { slots } => {
+                s.gameplay.pending_loot = Some(slots.clone());
+                emit!("LOOT_OPENED", false);
+            }
+            SetLootRoll {
+                roll_id,
+                duration_sec,
+            } => {
+                if *duration_sec <= 0.0 {
+                    s.gameplay.loot_rolls.remove(roll_id);
+                } else {
+                    s.gameplay.loot_rolls.insert(*roll_id, *duration_sec);
+                    emit!("START_LOOT_ROLL", roll_id, duration_sec);
+                }
+            }
+            SetLfgSearchResults {
+                result_ids,
+                active_listing,
+            } => {
+                s.gameplay.group_finder.search_results.clone_from(result_ids);
+                if active_listing.is_some() {
+                    s.gameplay
+                        .group_finder
+                        .active_listing
+                        .clone_from(active_listing);
+                    emit!("LFG_LIST_ACTIVE_ENTRY_UPDATE");
+                }
+                emit!("LFG_LIST_SEARCH_RESULTS_RECEIVED");
+            }
+            SetGuildMember {
+                name,
+                guid,
+                rank_index,
+                online,
+            } => {
+                let rec = crate::c_api::club::GuildMember {
+                    name: name.clone(),
+                    guid: guid.clone(),
+                    rank_index: *rank_index,
+                    online: *online,
+                };
+                if let Some(existing) = s.gameplay.guild.members.iter_mut().find(|m| m.name == *name)
+                {
+                    *existing = rec;
+                } else {
+                    s.gameplay.guild.members.push(rec);
+                }
+                emit!("GUILD_ROSTER_UPDATE");
+            }
+            SetGossipOptions { open, options } => {
+                s.gameplay.systems.gossip_open = *open;
+                s.gameplay.systems.gossip_options.clone_from(options);
+                if *open {
+                    emit!("GOSSIP_SHOW");
+                } else {
+                    emit!("GOSSIP_CLOSED");
+                }
+            }
+            SetProfessionState {
+                skill_line_id,
+                child_skill_line_id,
+                bank_money,
+                bank_tabs,
+            } => {
+                if let Some(id) = skill_line_id {
+                    s.gameplay.economy.trade_skill_open = Some(*id);
+                }
+                if let Some(cid) = child_skill_line_id {
+                    s.gameplay.economy.trade_skill_child_line = *cid;
+                }
+                if let Some((bt, amt)) = bank_money {
+                    s.gameplay.economy.bank_money.insert(*bt, *amt);
+                }
+                if let Some((bt, tabs)) = bank_tabs {
+                    s.gameplay.economy.bank_tabs.insert(*bt, *tabs);
+                }
+            }
+            SetOfflineDomainValue {
+                namespace,
+                key,
+                value,
+            } => {
+                if let Some(v) = value {
+                    s.gameplay
+                        .offline_domain
+                        .insert((namespace.clone(), key.clone()), v.clone());
+                } else {
+                    s.gameplay
+                        .offline_domain
+                        .remove(&(namespace.clone(), key.clone()));
+                }
+            }
             _ => return Err(invalid("expected a gameplay action")),
         }
         drop(state);

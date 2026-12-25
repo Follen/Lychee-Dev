@@ -882,6 +882,135 @@ pub enum AdminAction {
         #[serde(default)]
         preset: Option<u32>,
     },
+    SetMount {
+        mount_id: u32,
+        name: String,
+        #[serde(default)]
+        spell_id: u32,
+        #[serde(default)]
+        icon: u32,
+        #[serde(default = "default_true")]
+        is_collected: bool,
+        #[serde(default)]
+        is_favorite: bool,
+        #[serde(default = "default_true")]
+        is_usable: bool,
+    },
+    SetToyCollected {
+        item_id: u32,
+        #[serde(default = "default_true")]
+        collected: bool,
+        #[serde(default)]
+        needs_fanfare: bool,
+    },
+    SetTransmogFavorite {
+        appearance_id: u32,
+        #[serde(default = "default_true")]
+        favorite: bool,
+    },
+    SetTraitNodeRank {
+        config_id: i32,
+        node_id: u32,
+        rank: u32,
+        #[serde(default = "default_count_u32")]
+        max_rank: u32,
+        #[serde(default)]
+        selection_entry_id: Option<u32>,
+    },
+    SetTraitCurrency {
+        currency_id: u32,
+        quantity: u32,
+        #[serde(default)]
+        spent: u32,
+    },
+    SetQuestObjective {
+        quest_id: i32,
+        text: String,
+        #[serde(default)]
+        objective_type: String,
+        #[serde(default)]
+        num_fulfilled: u32,
+        #[serde(default = "default_count_u32")]
+        num_required: u32,
+        #[serde(default)]
+        finished: bool,
+    },
+    SetQuestCompleted {
+        quest_id: u32,
+        #[serde(default = "default_true")]
+        completed: bool,
+        #[serde(default)]
+        account_wide: bool,
+    },
+    AddAuctionBid {
+        auction_id: i32,
+        item_id: i32,
+        #[serde(default)]
+        item_level: i32,
+        #[serde(default = "default_count_i32")]
+        quantity: i32,
+        bid_amount: i64,
+        #[serde(default)]
+        buyout_amount: i64,
+        #[serde(default)]
+        bidder: Option<String>,
+    },
+    AddAuctionReplicateItem {
+        name: String,
+        #[serde(default)]
+        texture: u32,
+        #[serde(default = "default_count_u32")]
+        count: u32,
+        #[serde(default = "default_count_i32")]
+        quality_id: i32,
+        #[serde(default)]
+        item_link: Option<String>,
+        #[serde(default = "default_count_i32")]
+        time_left: i32,
+    },
+    SetEncounterLoot {
+        slots: Vec<Option<(u32, u32)>>,
+    },
+    SetLootRoll {
+        roll_id: u32,
+        duration_sec: f64,
+    },
+    SetLfgSearchResults {
+        #[serde(default)]
+        result_ids: Vec<u32>,
+        #[serde(default)]
+        active_listing: Option<serde_json::Value>,
+    },
+    SetGuildMember {
+        name: String,
+        #[serde(default)]
+        guid: Option<String>,
+        #[serde(default)]
+        rank_index: i32,
+        #[serde(default = "default_true")]
+        online: bool,
+    },
+    SetGossipOptions {
+        open: bool,
+        #[serde(default)]
+        options: Vec<serde_json::Value>,
+    },
+    SetProfessionState {
+        #[serde(default)]
+        skill_line_id: Option<u32>,
+        #[serde(default)]
+        child_skill_line_id: Option<u32>,
+        #[serde(default)]
+        bank_money: Option<(u32, u64)>,
+        #[serde(default)]
+        bank_tabs: Option<(u32, u32)>,
+    },
+    SetOfflineDomainValue {
+        namespace: String,
+        key: String,
+        #[serde(default)]
+        value: Option<serde_json::Value>,
+    },
 }
 
 fn default_one_f64() -> f64 {
@@ -997,6 +1126,22 @@ impl AdminAction {
             SetMaskedNames { .. } => "set_masked_names",
             SetUnitSelfFound { .. } => "set_unit_self_found",
             SetForeverExperiencePreset { .. } => "set_forever_experience_preset",
+            SetMount { .. } => "set_mount",
+            SetToyCollected { .. } => "set_toy_collected",
+            SetTransmogFavorite { .. } => "set_transmog_favorite",
+            SetTraitNodeRank { .. } => "set_trait_node_rank",
+            SetTraitCurrency { .. } => "set_trait_currency",
+            SetQuestObjective { .. } => "set_quest_objective",
+            SetQuestCompleted { .. } => "set_quest_completed",
+            AddAuctionBid { .. } => "add_auction_bid",
+            AddAuctionReplicateItem { .. } => "add_auction_replicate_item",
+            SetEncounterLoot { .. } => "set_encounter_loot",
+            SetLootRoll { .. } => "set_loot_roll",
+            SetLfgSearchResults { .. } => "set_lfg_search_results",
+            SetGuildMember { .. } => "set_guild_member",
+            SetGossipOptions { .. } => "set_gossip_options",
+            SetProfessionState { .. } => "set_profession_state",
+            SetOfflineDomainValue { .. } => "set_offline_domain_value",
         }
     }
 

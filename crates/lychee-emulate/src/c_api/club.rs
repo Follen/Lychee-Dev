@@ -9,6 +9,7 @@ use lychee_lua_vm::{
 };
 use model::{Club, Invitation, Member, OWNER};
 mod invitations;
+pub(crate) use model::GuildMember;
 pub(super) mod model;
 mod unread;
 gameplay_view!(clubs_state, clubs_state_mut: model::ClubState => clubs);

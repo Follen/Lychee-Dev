@@ -1138,7 +1138,23 @@ fn action_catalog() -> Value {
                 {"op":"set_predicted_cast_cost","cost":250.0},
                 {"op":"set_masked_names","enabled":true},
                 {"op":"set_unit_self_found","unit":"player","self_found":true},
-                {"op":"set_forever_experience_preset","preset":1}
+                {"op":"set_forever_experience_preset","preset":1},
+                {"op":"set_mount","mount_id":460,"name":"Grand Expedition Yak","spell_id":122708,"icon":656169,"is_collected":true},
+                {"op":"set_toy_collected","item_id":19019,"collected":true,"needs_fanfare":false},
+                {"op":"set_transmog_favorite","appearance_id":900,"favorite":true},
+                {"op":"set_trait_node_rank","config_id":1,"node_id":500,"rank":1,"max_rank":2},
+                {"op":"set_trait_currency","currency_id":1,"quantity":10,"spent":2},
+                {"op":"set_quest_objective","quest_id":80001,"text":"Slay 5 Nerubians","num_fulfilled":3,"num_required":5},
+                {"op":"set_quest_completed","quest_id":80001,"completed":true,"account_wide":true},
+                {"op":"add_auction_bid","auction_id":7,"item_id":2770,"bid_amount":300,"buyout_amount":500},
+                {"op":"add_auction_replicate_item","name":"Copper Ore","count":20,"quality_id":1},
+                {"op":"set_encounter_loot","slots":[[19019,1]]},
+                {"op":"set_loot_roll","roll_id":9,"duration_sec":60.0},
+                {"op":"set_lfg_search_results","result_ids":[101,102]},
+                {"op":"set_guild_member","name":"Ada","rank_index":1,"online":true},
+                {"op":"set_gossip_options","open":true,"options":[{"gossipOptionID":1,"name":"Train"}]},
+                {"op":"set_profession_state","skill_line_id":171,"bank_money":[0,50000]},
+                {"op":"set_offline_domain_value","namespace":"C_Commentator","key":"camera_collision","value":true}
             ]
     });
     json!({

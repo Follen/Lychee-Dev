@@ -445,3 +445,167 @@ fn phase6_5_ptr2_and_forever_ptr_state_writers_end_to_end() {
         .expect("fptr probe");
     assert_eq!(fptr_probe, "true");
 }
+
+#[test]
+fn phase6_5_full_upstream_collections_traits_economy_and_offline_domain_admin_parity() {
+    let profile = RuntimeProfile::from_channel_alias(
+        "retail",
+        "12.1.7",
+        71586,
+        120107,
+        "enUS",
+        AlignmentLevel::InterfaceOnly,
+    )
+    .expect("retail profile");
+    let mut session = EmulateSession::new(
+        SessionConfig {
+            profile,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .expect("session");
+
+    session
+        .apply_initial_actions(&[
+            AdminAction::SetMount {
+                mount_id: 460,
+                name: "Grand Expedition Yak".into(),
+                spell_id: 122708,
+                icon: 656169,
+                is_collected: true,
+                is_favorite: true,
+                is_usable: true,
+            },
+            AdminAction::SetToyCollected {
+                item_id: 19019,
+                collected: true,
+                needs_fanfare: true,
+            },
+            AdminAction::SetTransmogFavorite {
+                appearance_id: 900,
+                favorite: true,
+            },
+            AdminAction::SetTraitNodeRank {
+                config_id: 1,
+                node_id: 500,
+                rank: 1,
+                max_rank: 2,
+                selection_entry_id: Some(77),
+            },
+            AdminAction::SetTraitCurrency {
+                currency_id: 1,
+                quantity: 10,
+                spent: 2,
+            },
+            AdminAction::SetQuestObjective {
+                quest_id: 80001,
+                text: "Slay 5 Nerubians".into(),
+                objective_type: "monster".into(),
+                num_fulfilled: 3,
+                num_required: 5,
+                finished: false,
+            },
+            AdminAction::SetQuestCompleted {
+                quest_id: 80002,
+                completed: true,
+                account_wide: true,
+            },
+            AdminAction::AddAuctionBid {
+                auction_id: 7,
+                item_id: 2770,
+                item_level: 1,
+                quantity: 1,
+                bid_amount: 300,
+                buyout_amount: 500,
+                bidder: Some("Ada".into()),
+            },
+            AdminAction::AddAuctionReplicateItem {
+                name: "Copper Ore".into(),
+                texture: 134400,
+                count: 20,
+                quality_id: 1,
+                item_link: Some("|cffffffff|Hitem:2770|h[Copper Ore]|h|r".into()),
+                time_left: 3,
+            },
+            AdminAction::SetEncounterLoot {
+                slots: vec![Some((19019, 1))],
+            },
+            AdminAction::SetLootRoll {
+                roll_id: 9,
+                duration_sec: 45.0,
+            },
+            AdminAction::SetLfgSearchResults {
+                result_ids: vec![101, 102],
+                active_listing: Some(serde_json::json!({"activityID": 1200, "name": "Weekly +10"})),
+            },
+            AdminAction::SetGuildInfo {
+                name: Some("Lychee Raiders".into()),
+                motd: None,
+                faction: None,
+            },
+            AdminAction::SetGuildMember {
+                name: "Ada".into(),
+                guid: Some("Player-1-0002".into()),
+                rank_index: 1,
+                online: true,
+            },
+            AdminAction::SetGossipOptions {
+                open: true,
+                options: vec![serde_json::json!({"gossipOptionID": 1, "name": "Train"})],
+            },
+            AdminAction::SetProfessionState {
+                skill_line_id: Some(171),
+                child_skill_line_id: Some(2871),
+                bank_money: Some((0, 50000)),
+                bank_tabs: Some((0, 3)),
+            },
+            AdminAction::SetOfflineDomainValue {
+                namespace: "C_Commentator".into(),
+                key: "camera_collision".into(),
+                value: Some(serde_json::json!(true)),
+            },
+        ])
+        .expect("apply initial");
+    session.fire_startup_events().expect("startup");
+
+    let check = r#"
+        assert(A_Admin == nil, "A_Admin must remain excluded from addon _G")
+        local mName, mSpell, _, _, _, _, mFav, _, _, _, mColl = C_MountJournal.GetMountInfoByID(460)
+        assert(mName == "Grand Expedition Yak" and mSpell == 122708 and mFav == true and mColl == true)
+        assert(C_ToyBoxInfo.NeedsFanfare(19019) == true)
+        assert(C_TransmogCollection.GetIsAppearanceFavorite(900) == true)
+        assert(C_Traits.CanRefundRank(1, 500) == true and C_Traits.CanPurchaseRank(1, 500) == true)
+        assert(C_Traits.GetMaxAvailableTraitCurrency(1, false) == 12)
+        assert(C_QuestLog.GetNumQuestObjectives(80001) == 1)
+        assert(C_QuestLog.IsQuestFlaggedCompleted(80002) == true)
+        assert(C_QuestLog.IsQuestFlaggedCompletedOnAccount(80002) == true)
+        assert(C_AuctionHouse.GetNumBids() == 1)
+        assert(C_AuctionHouse.GetNumReplicateItems() == 1)
+        assert(C_Loot.GetLootRollDuration(9) == 45)
+        local n, res = C_LFGList.GetSearchResults()
+        assert(n == 2 and res[1] == 101 and C_LFGList.HasActiveEntryInfo() == true)
+        assert(UnitIsInMyGuild("Ada") == true)
+        assert(#C_GossipInfo.GetOptions() == 1)
+        assert(C_TradeSkillUI.GetBaseProfessionInfo().professionID == 171)
+        assert(C_Bank.FetchDepositedMoney(0) == 50000 and C_Bank.FetchNumPurchasedBankTabs(0) == 3)
+        assert(C_Commentator.GetCameraCollision() == true)
+        return "ok"
+    "#;
+    assert_eq!(session.eval_addon_lua(check).expect("eval"), "ok");
+
+    let probe = session
+        .probe_restricted_lua(
+            "A_Admin.mounts_count == 1 and A_Admin.usable_toys_count == 1 and A_Admin.transmog_favorites_count == 1 and A_Admin.trait_committed_ranks_count == 1 and A_Admin.completed_quests_count == 1 and A_Admin.auction_bids_count == 1 and A_Admin.auction_replicate_count == 1 and A_Admin.loot_rolls_count == 1 and A_Admin.lfg_search_results_count == 2 and A_Admin.guild_members_count == 1 and A_Admin.gossip_open == true and A_Admin.trade_skill_open == 171 and A_Admin.offline_domain_count == 1",
+        )
+        .expect("probe");
+    assert_eq!(probe, "true");
+
+    // Atomic reload must preserve all seeded world state including offline_domain!
+    session.reload_atomic().expect("atomic reload");
+    assert_eq!(
+        session.eval_addon_lua(check).expect("eval after reload"),
+        "ok"
+    );
+}
