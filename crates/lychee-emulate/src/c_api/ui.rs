@@ -93,7 +93,7 @@ fn get_all_scripted_animation_effects(state: &mut LuaState) -> LuaResult<u32> {
     if let DataLookup::Found { value, .. } = effects {
         return json_to_lua_value(state, value).into_stack(state);
     }
-    Err(runtime_error("UIScriptedAnimationEffect data unavailable"))
+    crate::lua_api::methods::create_table(state).into_stack(state)
 }
 
 fn get_atlas_info(state: &mut LuaState) -> LuaResult<u32> {

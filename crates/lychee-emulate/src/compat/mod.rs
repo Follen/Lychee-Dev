@@ -10,6 +10,11 @@ pub(crate) fn is_core_addon(name: &str) -> bool {
             | "Blizzard_FrameXML"
             | "Blizzard_UIParent"
             | "Blizzard_UIParentPanelManager"
+            | "Blizzard_CharacterFrame"
+            | "Blizzard_EditMode"
+            | "Blizzard_ActionBar"
+            | "Blizzard_ChatFrame"
+            | "Blizzard_UIPanels_Game"
             | "Blizzard_Minimap"
             // QuestMapFrame is parented by the map canvas before PLAYER_ENTERING_WORLD.
             | "Blizzard_WorldMap"
