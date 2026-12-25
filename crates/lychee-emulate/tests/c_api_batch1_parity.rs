@@ -259,3 +259,73 @@ fn unit_1c_container_currency_player_item_behavior() {
         .expect("eval");
     assert_eq!(out, "ok");
 }
+
+#[test]
+fn unit_1d_action_bar_and_tooltip_info_behavior() {
+    use lychee_emulate::AdminAction;
+    let mut s = session_for("retail", 120107, Files::default());
+    s.fire_startup_events().expect("startup");
+    s.apply_actions(&[
+        AdminAction::SetKnownSpell {
+            spell_id: 133,
+            known: true,
+            spell_bank: 0,
+            override_spell_id: None,
+        },
+        AdminAction::SetSpellCooldown {
+            spell_id: 133,
+            start_time: Some(2.0),
+            duration: 15.0,
+        },
+        AdminAction::SetPetActionSlot {
+            slot: 1,
+            name: Some("Bite".into()),
+            texture: None,
+            is_token: false,
+            is_active: false,
+            auto_cast_allowed: true,
+            auto_cast_enabled: false,
+            spell_id: Some(17253),
+        },
+        AdminAction::SetAchievementEarned {
+            achievement_id: 42,
+            earned: true,
+        },
+    ])
+    .expect("seed");
+    let out = s
+        .eval_addon_lua(
+            r#"
+            -- PutActionInSlot via PickupSpell + C_ActionBar
+            C_Spell.PickupSpell(133)
+            C_ActionBar.PutActionInSlot(1)
+            assert(C_ActionBar.GetSpell(1) == 133)
+            assert(C_ActionBar.HasSpellActionButtons(133) == true)
+            assert(C_ActionBar.IsOnBarOrSpecialBar(133) == true)
+            local cd = C_ActionBar.GetActionCooldown(1)
+            assert(type(cd) == "table" and cd.duration == 15, "cd=" .. tostring(cd) .. " dur=" .. tostring(cd and cd.duration))
+            assert(C_ActionBar.GetActionCooldownDuration(1) ~= nil, "cd_dur nil")
+            assert(C_ActionBar.IsAutoCastPetAction(1) == true)
+            assert(C_ActionBar.IsEnabledAutoCastPetAction(1) == false)
+            C_ActionBar.ToggleAutoCastPetAction(1)
+            assert(C_ActionBar.IsEnabledAutoCastPetAction(1) == true)
+            assert(C_ActionBar.HasPetActionPetBarIndices(17253) == true)
+            assert(C_ActionBar.GetBonusBarIndexForSlot(73) == 7)
+
+            -- C_TooltipInfo
+            local ach = C_TooltipInfo.GetAchievementByID(42)
+            assert(type(ach) == "table" and ach.lines[2].leftText == "Completed")
+            local sb = C_TooltipInfo.GetSpellBookItem(1, 0)
+            assert(type(sb) == "table" and sb.id == 133)
+            local pet = C_TooltipInfo.GetPetAction(1)
+            assert(type(pet) == "table" and pet.lines[1].leftText == "Bite")
+            local item = C_TooltipInfo.GetInventoryItemByID(6948)
+            assert(type(item) == "table" and item.id == 6948)
+            local mm = C_TooltipInfo.GetMinimapMouseover()
+            assert(type(mm) == "table" and #mm.lines >= 1)
+            return "ok"
+            "#,
+        )
+        .expect("eval");
+    assert_eq!(out, "ok");
+}

@@ -2,6 +2,7 @@
 
 use crate::c_api::source_family;
 mod comparison;
+mod extended;
 use crate::{
     DataLookup, ItemTooltipQuery,
     bridge::IntoStack,
@@ -32,6 +33,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             "GetSpellByID" => spell_by_id,
             "GetHyperlink" => hyperlink_tooltip,
         })?;
+        extended::install(s)?;
     }
     if matches!(
         sim(s)?.profile.channel,
