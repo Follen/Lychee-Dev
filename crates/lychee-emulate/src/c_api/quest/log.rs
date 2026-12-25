@@ -4,7 +4,7 @@ use crate::{
     lua_api::{methods::create_string, sim, sim_mut},
 };
 use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, Val, vm::state::LuaState};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub struct QuestLog {
     pub capacity: Option<u32>,
@@ -14,9 +14,15 @@ pub struct QuestLog {
     pub visible_poi_quests: Vec<i32>,
     pub timers: BTreeMap<u32, f64>,
     pub watches: Vec<u32>,
+    pub world_watches: Vec<(u32, u32)>,
     pub auto_popups: Vec<(u32, String)>,
     pub entries: Vec<QuestLogEntry>,
     pub selected: Option<i32>,
+    pub abandon_quest_id: Option<i32>,
+    pub completed_quests: BTreeSet<u32>,
+    pub account_completed_quests: BTreeSet<u32>,
+    pub disabled_session_quests: BTreeSet<u32>,
+    pub quest_objectives: BTreeMap<i32, Vec<serde_json::Value>>,
     pub portrait_givers: BTreeMap<i32, QuestLogPortrait>,
 }
 /// Header and campaign rows occupy a display index but have no quest portrait.

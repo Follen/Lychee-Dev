@@ -329,3 +329,105 @@ fn unit_1d_action_bar_and_tooltip_info_behavior() {
         .expect("eval");
     assert_eq!(out, "ok");
 }
+
+#[test]
+fn unit_1e_map_chat_traits_party_quest_behavior() {
+    use lychee_emulate::AdminAction;
+    let mut s = session_for("retail", 120107, Files::default());
+    s.fire_startup_events().expect("startup");
+    s.apply_actions(&[
+        AdminAction::SetQuestLogEntry {
+            quest_id: 7,
+            title: "Kobold Camp Cleanup".into(),
+            level: 2,
+            is_complete: true,
+            is_story: false,
+            is_bounty: false,
+            is_task: false,
+            is_on_map: true,
+        },
+        AdminAction::SetGroup {
+            is_raid: false,
+            leader: Some("player".into()),
+            members: vec![lychee_emulate::world::GroupMemberSpec {
+                unit: "party1".into(),
+                name: "Thrall".into(),
+                class_file: "SHAMAN".into(),
+                level: 70,
+                role: Some("HEALER".into()),
+                online: true,
+                health: Some(1000),
+                max_health: Some(1000),
+            }],
+        },
+    ])
+    .expect("seed");
+    let out = s
+        .eval_addon_lua(
+            r#"
+            -- C_Map waypoint lifecycle + hyperlink round-trip
+            assert(C_Map.SetUserWaypoint({ uiMapID = 84, position = { x = 0.5, y = 0.25 } }) == true)
+            assert(C_Map.HasUserWaypoint() == true)
+            local link = C_Map.GetUserWaypointHyperlink()
+            assert(link:find("worldmap:84:5000:2500", 1, true) ~= nil)
+            local parsed = C_Map.GetUserWaypointFromHyperlink(link)
+            assert(parsed and parsed.uiMapID == 84 and math.abs(parsed.position.x - 0.5) < 0.001)
+            local pos = C_Map.GetUserWaypointPositionForMap(84)
+            assert(pos and math.abs(pos.y - 0.25) < 0.001)
+            assert(C_Map.IsCityMap(84) == true)
+            C_Map.ClearUserWaypoint()
+            assert(C_Map.HasUserWaypoint() == false)
+
+            -- C_ChatInfo
+            local col = C_ChatInfo.GetColorForChatType("GUILD")
+            assert(col and col.g == 1.0)
+            local rep = C_ChatInfo.ReplaceIconAndGroupExpressions("Pull {skull}", false, false)
+            assert(rep:find("UI-RaidTargetingIcon_8", 1, true) ~= nil)
+            assert(C_ChatInfo.IsValidCombatFilterName("Raid") == true)
+            assert(C_ChatInfo.IsValidCombatFilterName("") == false)
+            assert(C_ChatInfo.PerformEmote("dance") == true)
+
+            -- C_Traits staged purchase -> commit -> reset
+            assert(C_Traits.CanEditConfig(1) == true)
+            assert(C_Traits.PurchaseRank(1, 500) == true)
+            assert(C_Traits.ConfigHasStagedChanges(1) == true)
+            local purchases, refunds, swaps = C_Traits.GetStagedChanges(1)
+            assert(#purchases == 1 and purchases[1] == 500 and #refunds == 0 and #swaps == 0)
+            assert(C_Traits.CommitConfig(1) == true)
+            assert(C_Traits.ConfigHasStagedChanges(1) == false)
+            assert(C_Traits.CanRefundRank(1, 500) == true)
+            assert(C_Traits.ResetTree(1, 1) == true)
+            assert(C_Traits.ConfigHasStagedChanges(1) == true)
+            assert(C_Traits.RollbackConfig(1) == true)
+            assert(C_Traits.ConfigHasStagedChanges(1) == false)
+
+            -- C_PartyInfo
+            assert(C_PartyInfo.GetMinLevel() == 70)
+            assert(C_PartyInfo.DoCountdown(5) == true)
+            assert(C_PartyInfo.SetLootMethod(1) == true)
+            C_PartyInfo.ConvertToRaid()
+            assert(C_PartyInfo.SetEveryoneIsAssistant(true) == true)
+            C_PartyInfo.DoReadyCheck()
+            C_PartyInfo.ConfirmReadyCheck(true)
+            C_PartyInfo.LeaveParty()
+
+            -- C_QuestLog
+            assert(C_QuestLog.GetQuestIDForLogIndex(1) == 7)
+            assert(C_QuestLog.GetTitleForLogIndex(1) == "Kobold Camp Cleanup")
+            assert(C_QuestLog.ReadyForTurnIn(7) == true)
+            assert(C_QuestLog.AddWorldQuestWatch(9001, 1) == true)
+            assert(C_QuestLog.GetNumWorldQuestWatches() == 1)
+            assert(C_QuestLog.GetQuestIDForWorldQuestWatchIndex(1) == 9001)
+            assert(C_QuestLog.RemoveWorldQuestWatch(9001) == true)
+            C_QuestLog.SetSelectedQuest(7)
+            assert(C_QuestLog.GetSelectedQuest() == 7)
+            C_QuestLog.SetAbandonQuest()
+            assert(C_QuestLog.GetAbandonQuest() == 7)
+            C_QuestLog.AbandonQuest()
+            assert(C_QuestLog.IsOnQuest(7) == false)
+            return "ok"
+            "#,
+        )
+        .expect("eval");
+    assert_eq!(out, "ok");
+}

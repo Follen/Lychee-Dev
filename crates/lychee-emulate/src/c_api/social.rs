@@ -1,6 +1,8 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/globals/mod.rs, GPL-3.0-only).
 use crate::c_api::source_family;
+mod chat_extended;
 pub(crate) mod guild;
+mod party_extended;
 mod prefixes;
 use crate::bridge::{FromStack, IntoStack, stack_val};
 use crate::lua_api::encoding::json_to_lua_value;
@@ -57,6 +59,8 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             },
         })?;
     }
+    chat_extended::install(state)?;
+    party_extended::install(state)?;
     Ok(())
 }
 fn candidates(

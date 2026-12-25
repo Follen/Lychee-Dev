@@ -37,6 +37,13 @@ pub struct Talents {
     pub has_starter_build: bool,
     pub is_starter_build_active: bool,
     pub edit_restricted: bool,
+    pub committed_ranks: BTreeMap<(i32, u32), u32>,
+    pub staged_ranks: BTreeMap<(i32, u32), i32>,
+    pub committed_selections: BTreeMap<(i32, u32), u32>,
+    pub staged_selections: BTreeMap<(i32, u32), u32>,
+    pub node_max_ranks: BTreeMap<u32, u32>,
+    pub currency_balances: BTreeMap<u32, (u32, u32)>,
+    pub cascade_history: Vec<(i32, u32, u32)>,
 }
 fn active(state: &LuaState) -> LuaResult<Option<TalentConfig>> {
     let t = &*talents_state(state)?;
@@ -48,8 +55,10 @@ fn push_array(state: &mut LuaState, ids: impl IntoIterator<Item = i32>) -> Val {
     lua_array!(state, id in ids => Val::Num(id.into()))
 }
 mod configs;
+mod traits_extended;
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     configs::install(state)?;
+    traits_extended::install(state)?;
     c_ns!(state, "C_Traits", {
         "GetTreeInfo" => |s| {
             lua_args!(s; config: i32, id: u32);

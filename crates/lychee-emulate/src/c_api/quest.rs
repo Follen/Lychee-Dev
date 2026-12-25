@@ -1,5 +1,6 @@
 use crate::c_api::source_family;
 pub(crate) mod campaign;
+mod extended;
 pub(crate) mod line;
 pub(crate) mod log;
 pub(crate) mod offer;
@@ -24,7 +25,17 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 .any(|e| e.quest_id == Some(id))
         }),
         "GetInfo" => quest_log_info,
-        "GetQuestObjectives" => |s| crate::lua_api::methods::create_table(s).into_stack(s),
+        "GetQuestObjectives" => |s| {
+            let qid = Option::<i32>::from_stack(s, 1)?.unwrap_or(0);
+            let rows = sim(s)?
+                .gameplay
+                .quest_log
+                .quest_objectives
+                .get(&qid)
+                .cloned()
+                .unwrap_or_default();
+            json_to_lua_value(s, serde_json::Value::Array(rows)).into_stack(s)
+        },
         "GetTitleForQuestID" => sim_get!(|h, id: i32| {
             h.gameplay
                 .quest_log
@@ -76,6 +87,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "IsQuestTrivial" => |s| false.into_stack(s),
         "GetTrivialRange" => |s| 0_u32.into_stack(s),
     })?;
+    extended::install(state)?;
     c_ns!(state, "C_TaskQuest", {
         "GetQuestsOnMap" => |s| {
             let map = u32::from_stack(s, 1)?;

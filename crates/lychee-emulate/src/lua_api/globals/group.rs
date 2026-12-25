@@ -27,6 +27,15 @@ pub struct Group {
     pub loot_method: Option<u32>,
     pub party_loot_master: Option<u32>,
     pub raid_loot_master: Option<u32>,
+    pub restrict_pings: u32,
+    pub abandon_vote_active: bool,
+    pub abandon_vote_response: Option<bool>,
+    pub abandon_vote_responses_count: u32,
+    pub abandon_vote_cooldown: f64,
+    pub abandon_shutdown_time: f64,
+    pub delve_in_progress: bool,
+    pub delve_complete: bool,
+    pub pending_invites: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]

@@ -557,6 +557,16 @@ pub struct GameplayState {
     pub merchant: crate::lua_api::globals::merchant::MerchantFilter,
     pub merchant_items: Vec<Value>,
     pub map_textures: BTreeMap<u32, Vec<Value>>,
+    pub chat_logging: bool,
+    pub combat_logging: bool,
+    pub combat_logging_advanced: bool,
+    pub chat_messaging_lockdown: bool,
+    pub chat_lines: BTreeMap<u32, (String, String, String, bool)>,
+    pub active_chat_channels: Vec<(u32, String, u32, bool)>,
+    pub cautionary_messages: BTreeMap<u32, String>,
+    pub map_bounty_sets: BTreeMap<u32, u32>,
+    pub map_banners: BTreeMap<u32, Vec<Value>>,
+    pub map_links: BTreeMap<u32, Vec<Value>>,
 }
 
 /// One supplied `SelfResurrectOption` record.
