@@ -46,8 +46,11 @@ pub struct XmlTemplateStore {
     chain_cache: HashMap<String, Arc<Vec<Arc<TemplateEntry>>>>,
     lifecycle_cache: HashMap<String, (bool, bool)>,
     textures: HashMap<String, TextureXml>,
+    texture_names: HashMap<String, String>,
     font_strings: HashMap<String, FontStringXml>,
+    font_string_names: HashMap<String, String>,
     animation_groups: HashMap<String, AnimationGroupXml>,
+    anim_group_names: HashMap<String, String>,
     pub(super) animations: HashMap<String, AnimationXml>,
 }
 
@@ -70,8 +73,11 @@ impl XmlTemplateStore {
             chain_cache: HashMap::new(),
             lifecycle_cache: HashMap::new(),
             textures: HashMap::new(),
+            texture_names: HashMap::new(),
             font_strings: HashMap::new(),
+            font_string_names: HashMap::new(),
             animation_groups: HashMap::new(),
+            anim_group_names: HashMap::new(),
             animations: HashMap::new(),
         }
     }
@@ -211,33 +217,47 @@ impl XmlTemplateStore {
     }
 
     pub fn register_texture_template(&mut self, name: &str, texture: TextureXml) {
+        self.texture_names
+            .insert(name.to_ascii_lowercase(), name.to_owned());
         self.textures.insert(name.to_owned(), texture);
     }
 
     pub fn get_texture_template(&self, name: &str) -> Option<&TextureXml> {
-        self.textures.get(name)
+        self.textures.get(name).or_else(|| {
+            let key = self.texture_names.get(&name.to_ascii_lowercase())?;
+            self.textures.get(key)
+        })
     }
 
     pub fn register_font_string_template(&mut self, name: &str, font_string: FontStringXml) {
+        self.font_string_names
+            .insert(name.to_ascii_lowercase(), name.to_owned());
         self.font_strings.insert(name.to_owned(), font_string);
     }
 
     pub fn get_font_string_template(&self, name: &str) -> Option<&FontStringXml> {
-        self.font_strings.get(name)
+        self.font_strings.get(name).or_else(|| {
+            let key = self.font_string_names.get(&name.to_ascii_lowercase())?;
+            self.font_strings.get(key)
+        })
     }
 
     pub fn register_anim_group_template(&mut self, name: &str, group: AnimationGroupXml) {
+        self.anim_group_names
+            .insert(name.to_ascii_lowercase(), name.to_owned());
         self.animation_groups.insert(name.to_owned(), group);
     }
 
     pub fn get_anim_group_template(&self, name: &str) -> Option<&AnimationGroupXml> {
-        self.animation_groups.get(name)
+        self.animation_groups.get(name).or_else(|| {
+            let key = self.anim_group_names.get(&name.to_ascii_lowercase())?;
+            self.animation_groups.get(key)
+        })
     }
 
     pub fn collect_anim_group_mixins(&self, group: &AnimationGroupXml) -> Vec<String> {
         collect_inherited_mixins(group.inherits.as_deref(), group.mixin.as_deref(), |name| {
-            self.animation_groups
-                .get(name)
+            self.get_anim_group_template(name)
                 .and_then(|p| p.mixin.clone())
         })
     }
@@ -248,7 +268,8 @@ impl XmlTemplateStore {
         own_mixin: Option<&str>,
     ) -> Vec<String> {
         collect_inherited_mixins(inherits, own_mixin, |name| {
-            self.font_strings.get(name).and_then(|p| p.mixin.clone())
+            self.get_font_string_template(name)
+                .and_then(|p| p.mixin.clone())
         })
     }
 
@@ -256,7 +277,7 @@ impl XmlTemplateStore {
         collect_inherited_mixins(
             texture.inherits.as_deref(),
             texture.mixin.as_deref(),
-            |name| self.textures.get(name).and_then(|p| p.mixin.clone()),
+            |name| self.get_texture_template(name).and_then(|p| p.mixin.clone()),
         )
     }
 

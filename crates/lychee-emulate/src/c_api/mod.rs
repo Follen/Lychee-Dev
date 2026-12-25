@@ -364,14 +364,7 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
         cinematic_list::install(state)?;
         talking_head::install(state)?;
     }
-    if profile.source_family == SourceFamily::Forever
-        || matches!(
-            profile.channel,
-            lychee_core::ChannelId::Ptr | lychee_core::ChannelId::Ptr2
-        )
-    {
-        inventory_misc::wow_token_ui(state)?;
-    }
+    inventory_misc::wow_token_ui(state)?;
     install_all!(state;
         curve::register, timer::install, date_time::register,
         string_encoding::register_c_string_util,

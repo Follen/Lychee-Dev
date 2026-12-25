@@ -222,6 +222,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             IsNumeric => widgets_editbox::is_numeric,
             IsNumericFullRange => widgets_editbox::is_numeric_full_range,
             IsPassword => widgets_editbox::is_password,
+            IsReadOnly @ 120200 => widgets_editbox::is_read_only,
             IsSecureText => widgets_editbox::is_secure_text,
             ResetInputMode => widgets_editbox::reset_input_mode,
             SetAlphabeticOnly => widgets_editbox::set_alphabetic_only,
@@ -238,6 +239,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetNumeric => widgets_editbox::set_numeric,
             SetNumericFullRange => widgets_editbox::set_numeric_full_range,
             SetPassword => widgets_editbox::set_password,
+            SetReadOnly @ 120200 => widgets_editbox::set_read_only,
             SetSecureText => widgets_editbox::set_secure_text,
             SetSecurityDisablePaste => widgets_editbox::set_security_disable_paste,
             SetSecurityDisableSetText => widgets_editbox::set_security_disable_set_text,
@@ -707,6 +709,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetParentKey => hierarchy_anchors::set_parent_key,
             ClearParentKey => hierarchy_anchors::clear_parent_key,
             GetPointByName => hierarchy_anchors::get_point_by_name,
+            GetWindow @ 120200 => core_state::get_window,
             CanBeAccessedInContext @ 120000 => text_attributes::can_be_accessed_in_context,
             HasAnyAccessRestrictions @ 120000 => text_attributes::has_any_access_restrictions,
             AddAccessRestrictions @ 120000 => text_attributes::add_access_restrictions,
@@ -806,6 +809,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             GetTextureFilePath => widgets_texture::get_texture_file_path,
             GetTextureSliceMargins => widgets_texture::get_texture_slice_margins,
             GetTextureSliceMode => frame_value!(|f| f.texture_slice_mode as f64),
+            GetTextureSliceShrinkMode @ 120200 => frame_value!(|f| f.texture_slice_shrink_mode as f64),
             GetThickness => widgets_texture::get_thickness,
             GetVertTile => frame_value!(|f| f.vert_tile),
             GetVertexColor => widgets_texture::get_vertex_color,
@@ -837,6 +841,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetSpriteSheetCell => widgets_texture::set_sprite_sheet_cell,
             SetTexelSnappingBias => widgets_texture::set_texel_snapping_bias,
             SetTextureSliceMode => widgets_texture::set_texture_slice_mode,
+            SetTextureSliceShrinkMode @ 120200 => widgets_texture::set_texture_slice_shrink_mode,
             SetThickness => widgets_texture::set_thickness,
             SetVertTile => widgets_texture::set_vert_tile,
             SetVertexColor => widgets_texture::set_vertex_color,
@@ -858,18 +863,35 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
     if methods.is_empty() {
         return Ok(0);
     }
-    let version = {
+    let (version, channel) = {
         let sim = super::sim(state)?;
-        match sim.profile.source_family {
+        let version = match sim.profile.source_family {
             crate::SourceFamily::Mainline => sim.profile.interface_version,
             crate::SourceFamily::Forever => 120_107,
             _ => 0,
-        }
+        };
+        (version, sim.profile.channel)
     };
     for &(name, func, minimum) in methods {
         if version >= minimum {
             crate::bridge::table_set_rust_fn_static(state, mt, name, func)?;
         }
+    }
+    if kind == "Region"
+        && (version >= 120_200 || channel == lychee_core::ChannelId::ForeverPtr)
+    {
+        crate::bridge::table_set_rust_fn_static(state, mt, "Signal", region_signal)?;
+    }
+    Ok(0)
+}
+
+fn region_signal(state: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id(state, 1)?;
+    let arg = stack_val(state, 2);
+    if matches!(arg, Val::Nil) {
+        super::fire(state, id, "OnSignal", &[])?;
+    } else {
+        super::fire(state, id, "OnSignal", &[arg])?;
     }
     Ok(0)
 }

@@ -96,6 +96,21 @@ c_ns_fns! { install, "C_StableInfo", when |family| family.is_mainline_family();
     },
     "GetNumStableSlots" => sim_get!(gameplay.stable.slots),
     "GetNextStableSlotCost" => sim_get!(gameplay.stable.slot_cost),
+    "BuyStableSlot" => |s| {
+        let bought = {
+            let mut h = crate::lua_api::sim_mut(s)?;
+            if h.gameplay.stable.at_master {
+                h.gameplay.stable.slots = h.gameplay.stable.slots.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if bought {
+            crate::lua_api::frame::event(s, "PET_STABLE_UPDATE", &[])?;
+        }
+        Ok(0)
+    },
     "IsAtStableMaster" => sim_get!(gameplay.stable.at_master),
     "IsBonusPetSlotAvailable" => sim_get!(gameplay.stable.bonus),
     "IsPetFavorite" => sim_get!(|h, slot: u32| {

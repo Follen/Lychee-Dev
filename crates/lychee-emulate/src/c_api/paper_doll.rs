@@ -1,5 +1,4 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_paper_doll_info.rs, GPL-3.0-only).
-use crate::c_api::source_family;
 use crate::{
     bridge::{FromStack, IntoStack},
     lua_api::methods::*,
@@ -81,8 +80,52 @@ fn cancel_enchantment(s: &mut LuaState) -> LuaResult<u32> {
     }
     Ok(0)
 }
+fn cursor_can_go_in_slot(s: &mut LuaState) -> LuaResult<u32> {
+    let slot = u32::from_stack(s, 1)?;
+    let sim = borrow_state(s)?;
+    let compatible = match &sim.gameplay.cursor {
+        Some(crate::lua_api::globals::cursor::Cursor::Item { item_id, .. }) => {
+            match sim.data_provider.instant_item(*item_id) {
+                crate::DataLookup::Found { value, .. } => {
+                    inventory_type_matches_slot(value.inventory_type, slot)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    drop(sim);
+    compatible.into_stack(s)
+}
+
+fn inventory_type_matches_slot(inv_type: u8, slot: u32) -> bool {
+    match slot {
+        1 => inv_type == 1,
+        2 => inv_type == 2,
+        3 => inv_type == 3,
+        4 => inv_type == 4,
+        5 => matches!(inv_type, 5 | 20),
+        6 => inv_type == 6,
+        7 => inv_type == 7,
+        8 => inv_type == 8,
+        9 => inv_type == 9,
+        10 => inv_type == 10,
+        11 | 12 => inv_type == 11,
+        13 | 14 => inv_type == 12,
+        15 => inv_type == 16,
+        16 => matches!(inv_type, 13 | 15 | 17 | 21 | 26),
+        17 => matches!(inv_type, 13 | 14 | 22 | 23),
+        18 => matches!(inv_type, 15 | 25 | 26 | 28),
+        19 => inv_type == 19,
+        _ => false,
+    }
+}
+
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
-    let family = source_family(s)?;
+    let (family, channel) = {
+        let host = borrow_state(s)?;
+        (host.profile.source_family, host.profile.channel)
+    };
     if family != crate::SourceFamily::WrathTitan {
         c_ns!(s, "C_PaperDollInfo", {
             "GetMinItemLevel" => sim_get!(|sim| sim
@@ -101,7 +144,16 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
                 offhand(s)?.is_some_and(|v| v.class_id == 4 && v.subclass_id == 6)
             }),
             "CancelTemporaryEnchantment" => cancel_enchantment,
-        })?
+        })?;
+        if channel == lychee_core::ChannelId::Beta {
+            c_ns!(s, "C_PaperDollInfo", {
+                "CanCursorCanGoInSlot" => cursor_can_go_in_slot,
+            })?;
+        } else {
+            c_ns!(s, "C_PaperDollInfo", {
+                "CursorCanGoInSlot" => cursor_can_go_in_slot,
+            })?;
+        }
     } else {
         c_ns!(s, "C_PaperDollInfo", {
             "GetInspectGuildInfo" => sim_get!(|host| {

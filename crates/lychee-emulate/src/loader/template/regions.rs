@@ -337,6 +337,11 @@ fn apply_text(
             s.widgets.sync_property_subtree(id);
         }
     }
+    if let Some(group) = &t.animations {
+        for g in &group.animations {
+            animations::group(state, id, g, ctx)?;
+        }
+    }
     if let Some(scripts) = &t.scripts {
         bind_scripts(state, obj, scripts, ctx)?;
     }

@@ -68,6 +68,27 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 .then(|| "CharacterSelect".to_owned())
         })),
     })?;
+    let channel = sim(state)?.profile.channel;
+    if matches!(
+        channel,
+        lychee_core::ChannelId::Retail
+            | lychee_core::ChannelId::Ptr
+            | lychee_core::ChannelId::Ptr2
+            | lychee_core::ChannelId::Forever
+            | lychee_core::ChannelId::ForeverPtr
+    ) {
+        c_ns!(state, "C_GameRules", {
+            "GetForeverExperiencePreset" => sim_get!(gameplay.forever_experience_preset),
+        })?;
+    }
+    if matches!(
+        channel,
+        lychee_core::ChannelId::Ptr2 | lychee_core::ChannelId::ForeverPtr
+    ) {
+        c_ns!(state, "C_GameRules", {
+            "IsHonorSystemEnabled" => sim_get!(|h| h.gameplay.honor_system_enabled || !h.hardcore_realm),
+        })?;
+    }
     c_ns!(state, "C_Glue", { "IsOnGlueScreen" => |s| false.into_stack(s) })?;
     {
         let mut host = sim_mut(state)?;

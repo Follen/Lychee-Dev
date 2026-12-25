@@ -446,6 +446,8 @@ pub struct GameplayState {
     pub spirit_health_regen: f64,
     pub spirit_mana_regen: f64,
     pub watching_honor: bool,
+    pub honor_system_enabled: bool,
+    pub forever_experience_preset: Option<u32>,
     pub active_world_pvp: bool,
     pub spell_confirmations: BTreeMap<u32, serde_json::Value>,
     pub azerite: Option<super::artifact::Azerite>,
