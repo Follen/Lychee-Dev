@@ -51,6 +51,12 @@ fn remove_unit(s: &mut SimState, token: &str) {
         if s.world.target_guid.as_ref() == Some(&unit.guid) {
             s.world.target_guid = None;
         }
+        if s.world.focus_guid.as_ref() == Some(&unit.guid) {
+            s.world.focus_guid = None;
+        }
+        if s.world.mouseover_guid.as_ref() == Some(&unit.guid) {
+            s.world.mouseover_guid = None;
+        }
     }
     s.world.auras.remove(token);
     s.gameplay.unit_status.remove(token);
@@ -941,6 +947,557 @@ impl EmulateSession {
                         text: text.clone(),
                     },
                 );
+            }
+            SetMovementState {
+                moving,
+                speed,
+                mounted,
+                flying,
+                swimming,
+                falling,
+                stealthed,
+            } => {
+                let m = &mut s.gameplay.movement;
+                let mount_changed = mounted.is_some_and(|v| v != m.mounted);
+                let stealth_changed = stealthed.is_some_and(|v| v != m.stealthed);
+                if let Some(v) = moving {
+                    m.moving = *v;
+                }
+                if let Some(v) = speed {
+                    m.speed = *v;
+                }
+                if let Some(v) = mounted {
+                    m.mounted = *v;
+                }
+                if let Some(v) = flying {
+                    m.flying = *v;
+                }
+                if let Some(v) = swimming {
+                    m.swimming = *v;
+                }
+                if let Some(v) = falling {
+                    m.falling = *v;
+                }
+                if let Some(v) = stealthed {
+                    m.stealthed = *v;
+                }
+                if mount_changed {
+                    emit!("PLAYER_MOUNT_DISPLAY_CHANGED");
+                }
+                if stealth_changed {
+                    emit!("UPDATE_STEALTH");
+                }
+            }
+            SetShapeshiftForm {
+                active_index,
+                forms,
+            } => {
+                if let Some(specs) = forms {
+                    s.gameplay.shapes.forms = specs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, spec)| crate::lua_api::globals::shapeshift::ShapeshiftForm {
+                            name: spec.name.clone(),
+                            texture: spec.texture.clone(),
+                            spell_id: spec.spell_id,
+                            is_active: *active_index == (i as u32 + 1),
+                            is_castable: spec.is_castable,
+                        })
+                        .collect();
+                    emit!("UPDATE_SHAPESHIFT_FORMS");
+                } else {
+                    for (i, form) in s.gameplay.shapes.forms.iter_mut().enumerate() {
+                        form.is_active = *active_index == (i as u32 + 1);
+                    }
+                }
+                emit!("UPDATE_SHAPESHIFT_FORM");
+            }
+            SetFocus { unit_guid } => {
+                s.world.focus_guid = unit_guid.clone();
+                emit!("PLAYER_FOCUS_CHANGED");
+            }
+            SetMouseover { unit_guid } => {
+                s.world.mouseover_guid = unit_guid.clone();
+                emit!("UPDATE_MOUSEOVER_UNIT");
+            }
+            SetKnownSpell {
+                spell_id,
+                known,
+                spell_bank,
+                override_spell_id,
+            } => {
+                if *known {
+                    s.gameplay.known_spells.insert(*spell_id, *spell_bank);
+                    s.gameplay
+                        .spellbook_entries
+                        .entry(*spell_bank)
+                        .or_default()
+                        .insert(*spell_id);
+                } else {
+                    s.gameplay.known_spells.remove(spell_id);
+                    if let Some(set) = s.gameplay.spellbook_entries.get_mut(spell_bank) {
+                        set.remove(spell_id);
+                    }
+                }
+                if let Some(ov) = override_spell_id {
+                    s.gameplay
+                        .spellbook_overrides
+                        .insert((*spell_bank, *spell_id), *ov);
+                }
+                emit!("SPELLS_CHANGED");
+            }
+            SetSpellCooldown {
+                spell_id,
+                start_time,
+                duration,
+            } => {
+                let start = start_time.unwrap_or_else(|| s.clock.seconds());
+                if *duration <= 0.0 {
+                    s.gameplay.spell_cooldowns.remove(spell_id);
+                } else {
+                    s.gameplay
+                        .spell_cooldowns
+                        .insert(*spell_id, (start, *duration));
+                }
+                emit!("SPELL_UPDATE_COOLDOWN");
+            }
+            SetSpellCharges {
+                spell_id,
+                current_charges,
+                max_charges,
+                cooldown_start_time,
+                cooldown_duration,
+                charge_mod_rate,
+            } => {
+                let start = cooldown_start_time.unwrap_or_else(|| {
+                    if *cooldown_duration > 0.0 {
+                        s.clock.seconds()
+                    } else {
+                        0.0
+                    }
+                });
+                s.gameplay.spell_charges.insert(
+                    *spell_id,
+                    crate::c_api::gameplay::SpellChargeState {
+                        current_charges: *current_charges,
+                        max_charges: *max_charges,
+                        cooldown_start_time: start,
+                        cooldown_duration: *cooldown_duration,
+                        charge_mod_rate: *charge_mod_rate,
+                    },
+                );
+                emit!("SPELL_UPDATE_CHARGES");
+            }
+            SetQuestLogEntry {
+                quest_id,
+                title,
+                level,
+                is_complete,
+                is_story,
+                is_bounty,
+                is_task,
+                is_on_map,
+            } => {
+                let entry = crate::c_api::quest::log::QuestLogEntry {
+                    title: title.clone(),
+                    level: *level,
+                    is_collapsed: false,
+                    is_complete: *is_complete,
+                    is_on_map: *is_on_map,
+                    has_local_poi: *is_on_map,
+                    is_task: *is_task,
+                    is_bounty: *is_bounty,
+                    is_story: *is_story,
+                    quest_id: Some(*quest_id),
+                };
+                if let Some(slot) = s
+                    .gameplay
+                    .quest_log
+                    .entries
+                    .iter_mut()
+                    .find(|q| q.quest_id == Some(*quest_id))
+                {
+                    *slot = entry;
+                } else {
+                    s.gameplay.quest_log.entries.push(entry);
+                }
+                emit!("QUEST_LOG_UPDATE");
+            }
+            SetReputationFaction {
+                faction_id,
+                name,
+                reaction,
+                standing,
+                bottom,
+                top,
+                is_watched,
+                is_account_wide,
+            } => {
+                let row = crate::c_api::reputation::ReputationFaction {
+                    faction_id: *faction_id,
+                    name: Some(name.clone()),
+                    reaction: *reaction,
+                    bottom: *bottom,
+                    top: *top,
+                    standing: *standing,
+                    is_account_wide: *is_account_wide,
+                    ..Default::default()
+                };
+                if let Some(existing) = s
+                    .gameplay
+                    .reputation
+                    .factions
+                    .iter_mut()
+                    .find(|f| f.faction_id == *faction_id)
+                {
+                    *existing = row;
+                } else {
+                    s.gameplay.reputation.factions.push(row);
+                }
+                if *is_watched {
+                    s.gameplay.reputation.watched_faction_id = Some(*faction_id);
+                }
+                emit!("UPDATE_FACTION");
+            }
+            SetMajorFactionRenown {
+                faction_id,
+                name,
+                renown_level,
+                max_level,
+                reputation_earned,
+                level_threshold,
+                is_unlocked,
+            } => {
+                let old = s
+                    .gameplay
+                    .renown
+                    .rows
+                    .get(faction_id)
+                    .map(|r| r.renown_level)
+                    .unwrap_or(0);
+                let row = s.gameplay.renown.rows.entry(*faction_id).or_default();
+                row.faction_id = *faction_id;
+                row.name.clone_from(name);
+                row.renown_level = *renown_level;
+                row.max_level = *max_level;
+                row.renown_reputation_earned = *reputation_earned;
+                row.renown_level_threshold = *level_threshold;
+                row.is_unlocked = *is_unlocked;
+                emit!("MAJOR_FACTION_RENOWN_LEVEL_CHANGED", faction_id, renown_level, old);
+            }
+            SetCombatStats {
+                unit,
+                armor,
+                defense_base,
+                defense_bonus,
+                dodge,
+                parry,
+                block,
+                hit,
+                spell_hit,
+                crit,
+                haste,
+                attack_power,
+                bonus_healing,
+            } => {
+                let guid = s
+                    .world
+                    .units
+                    .get(unit)
+                    .map(|u| u.guid.clone())
+                    .unwrap_or_else(|| unit.clone());
+                let st = s.gameplay.combat_stats.entry(guid).or_default();
+                if let Some(a) = armor {
+                    st.armor = [*a, *a, 0, 0, 0];
+                }
+                if let Some(b) = defense_base {
+                    st.defense.0 = *b;
+                }
+                if let Some(b) = defense_bonus {
+                    st.defense.1 = *b;
+                }
+                if let Some(v) = dodge {
+                    st.dodge = *v;
+                }
+                if let Some(v) = parry {
+                    st.parry = *v;
+                }
+                if let Some(v) = block {
+                    st.block = *v;
+                }
+                if let Some(v) = hit {
+                    st.hit = *v;
+                }
+                if let Some(v) = spell_hit {
+                    st.spell_hit = *v;
+                }
+                if let Some(v) = crit {
+                    st.crit = *v;
+                }
+                if let Some(v) = haste {
+                    st.haste = *v;
+                }
+                if let Some(v) = attack_power {
+                    st.attack = [*v, 0.0, 0.0];
+                }
+                if let Some(v) = bonus_healing {
+                    st.bonus_healing = *v;
+                }
+                emit!("COMBAT_RATING_UPDATE");
+            }
+            SetPetActionSlot {
+                slot,
+                name,
+                texture,
+                is_token,
+                is_active,
+                auto_cast_allowed,
+                auto_cast_enabled,
+                spell_id,
+            } => {
+                let idx = usize::try_from(slot.checked_sub(1).unwrap_or(usize::MAX as u32))
+                    .unwrap_or(usize::MAX);
+                if idx >= s.gameplay.pet_bar.slots.len() {
+                    return Err(invalid("pet action slot must be in 1..=10"));
+                }
+                s.gameplay.pet_bar.slots[idx] = crate::lua_api::globals::pet_bar::PetActionSlot {
+                    has_action: name.is_some() || spell_id.is_some(),
+                    name: name.clone(),
+                    texture: texture.clone(),
+                    is_token: *is_token,
+                    is_active: *is_active,
+                    auto_cast_allowed: *auto_cast_allowed,
+                    auto_cast_enabled: *auto_cast_enabled,
+                    spell_id: *spell_id,
+                    ..Default::default()
+                };
+                emit!("PET_BAR_UPDATE");
+            }
+            SetGuildBankTab {
+                tab,
+                name,
+                icon,
+                is_viewable,
+                can_deposit,
+                withdrawal_limit,
+                remaining_withdrawals,
+            } => {
+                let idx = usize::try_from(tab.checked_sub(1).unwrap_or(usize::MAX as u32))
+                    .unwrap_or(usize::MAX);
+                if idx >= 8 {
+                    return Err(invalid("guild bank tab must be in 1..=8"));
+                }
+                let tabs = &mut s.gameplay.guild.bank.tabs;
+                if tabs.len() <= idx {
+                    tabs.resize_with(idx + 1, Default::default);
+                }
+                tabs[idx] = crate::c_api::guild_bank::storage::GuildBankTab {
+                    name: name.clone(),
+                    icon: icon.clone(),
+                    is_viewable: *is_viewable,
+                    can_deposit: *can_deposit,
+                    withdrawal_limit: *withdrawal_limit,
+                    remaining_withdrawals: *remaining_withdrawals,
+                    is_filtered: false,
+                };
+                emit!("GUILDBANK_UPDATE_TABS");
+            }
+            SetGuildBankItem {
+                tab,
+                slot,
+                item_id,
+                count,
+            } => {
+                if *count == 0 || *item_id == 0 {
+                    s.gameplay.guild.bank.items.remove(&(*tab, *slot));
+                } else {
+                    s.gameplay
+                        .guild
+                        .bank
+                        .items
+                        .insert((*tab, *slot), (*item_id, *count));
+                }
+                emit!("GUILDBANKBAGSLOTS_CHANGED");
+            }
+            AddAuctionBrowseResult {
+                auction_id,
+                item_id,
+                item_level,
+                min_price,
+                total_quantity,
+                contains_owner_item,
+            } => {
+                s.gameplay
+                    .auction_browse_results
+                    .push(crate::c_api::auction_house::AuctionBrowseResult {
+                        auction_id: *auction_id,
+                        item_id: *item_id,
+                        item_level: *item_level,
+                        min_price: *min_price,
+                        total_quantity: *total_quantity,
+                        contains_owner_item: *contains_owner_item,
+                    });
+                emit!("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED");
+            }
+            SetPlayerInteraction {
+                interaction_type,
+                open,
+            } => {
+                if *open {
+                    s.gameplay
+                        .active_player_interactions
+                        .insert(*interaction_type);
+                    emit!("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", interaction_type);
+                    if *interaction_type == 17 {
+                        emit!("MAIL_SHOW");
+                    } else if *interaction_type == 10 {
+                        s.gameplay.guild.bank.open = true;
+                        emit!("GUILDBANKFRAME_OPENED");
+                    }
+                } else {
+                    s.gameplay
+                        .active_player_interactions
+                        .remove(interaction_type);
+                    emit!("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", interaction_type);
+                    if *interaction_type == 17 {
+                        emit!("MAIL_CLOSED");
+                    } else if *interaction_type == 10 {
+                        s.gameplay.guild.bank.open = false;
+                        emit!("GUILDBANKFRAME_CLOSED");
+                    }
+                }
+            }
+            SetGuildInfo {
+                name,
+                motd,
+                faction,
+            } => {
+                if let Some(n) = name {
+                    s.gameplay.guild.name = if n.is_empty() { None } else { Some(n.clone()) };
+                }
+                if let Some(m) = motd {
+                    s.gameplay.guild.motd.clone_from(m);
+                }
+                if let Some(f) = faction {
+                    s.gameplay.guild.faction = Some(*f);
+                }
+                emit!("PLAYER_GUILD_UPDATE", "player");
+                emit!("GUILD_ROSTER_UPDATE");
+            }
+            SetWeeklyVaultActivity {
+                id,
+                activity_type,
+                index,
+                threshold,
+                progress,
+                level,
+                has_rewards,
+                can_claim,
+            } => {
+                let row = crate::c_api::weekly_rewards::GreatVaultActivity {
+                    activity_type: *activity_type,
+                    id: *id,
+                    activity_tier_id: 0,
+                    index: *index,
+                    threshold: *threshold,
+                    progress: *progress,
+                    level: *level,
+                    rewards: Vec::new(),
+                    raid_string: None,
+                };
+                if let Some(existing) = s
+                    .gameplay
+                    .weekly
+                    .activities
+                    .iter_mut()
+                    .find(|a| a.activity_type == *activity_type && a.index == *index)
+                {
+                    *existing = row;
+                } else {
+                    s.gameplay.weekly.activities.push(row);
+                }
+                if let Some(v) = has_rewards {
+                    s.gameplay.weekly.has_rewards = *v;
+                }
+                if let Some(v) = can_claim {
+                    s.gameplay.weekly.can_claim = *v;
+                }
+                emit!("WEEKLY_REWARDS_UPDATE");
+            }
+            SetAchievementEarned {
+                achievement_id,
+                earned,
+            } => {
+                s.gameplay.achievements.available.insert(*achievement_id);
+                if *earned {
+                    s.gameplay.achievements.earned.insert(*achievement_id);
+                    emit!("ACHIEVEMENT_EARNED", achievement_id, false);
+                } else {
+                    s.gameplay.achievements.earned.remove(achievement_id);
+                }
+            }
+            SetMacro { name, icon, body } => {
+                let entry = crate::c_api::macros::MacroInfo {
+                    name: name.clone(),
+                    icon: icon.clone(),
+                    body: body.clone(),
+                };
+                if let Some(existing) = s.gameplay.macros.iter_mut().find(|m| m.name == *name) {
+                    *existing = entry;
+                } else {
+                    s.gameplay.macros.push(entry);
+                }
+                emit!("UPDATE_MACROS");
+            }
+            SetKeyBinding { key, command } => {
+                if let Some(cmd) = command.as_ref().filter(|c| !c.is_empty()) {
+                    s.gameplay.bindings.insert(key.clone(), cmd.clone());
+                } else {
+                    s.gameplay.bindings.remove(key);
+                }
+                emit!("UPDATE_BINDINGS");
+            }
+            SetMawBuffs { spell_ids } => {
+                s.gameplay.maw_buffs.clone_from(spell_ids);
+                emit!("JAILERS_TOWER_LEVEL_UPDATE");
+            }
+            SetDueler { guid, real_level } => {
+                s.gameplay.dueler = guid.as_ref().map(|g| (g.clone(), real_level.unwrap_or(60)));
+                if s.gameplay.dueler.is_some() {
+                    emit!("DUEL_INBOUNDS");
+                } else {
+                    emit!("DUEL_FINISHED");
+                }
+            }
+            SetIncomingResurrection { unit, active } => {
+                s.gameplay
+                    .unit_status
+                    .entry(unit.clone())
+                    .or_default()
+                    .incoming_resurrection = *active;
+                if *active {
+                    s.gameplay.incoming_resurrections.insert(unit.clone());
+                } else {
+                    s.gameplay.incoming_resurrections.remove(unit);
+                }
+                emit!("INCOMING_RESURRECT_CHANGED", unit);
+            }
+            SetPredictedCastCost { cost } => {
+                s.gameplay.predicted_cast_cost = *cost;
+                emit!("UNIT_POWER_UPDATE", "player");
+            }
+            SetMaskedNames { enabled } => {
+                s.gameplay.masked_names_enabled = *enabled;
+            }
+            SetUnitSelfFound { unit, self_found } => {
+                if *self_found {
+                    s.gameplay.self_found_units.insert(unit.clone());
+                } else {
+                    s.gameplay.self_found_units.remove(unit);
+                }
+            }
+            SetForeverExperiencePreset { preset } => {
+                s.gameplay.forever_experience_preset = *preset;
             }
             _ => return Err(invalid("expected a gameplay action")),
         }

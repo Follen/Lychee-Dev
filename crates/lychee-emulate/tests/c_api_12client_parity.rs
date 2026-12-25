@@ -129,8 +129,52 @@ fn retail_ptr_ptr2_beta_isolation() {
             assert(C_ChatInfo.IsSendableAddonMessageType("RAID") == true)
             assert(C_ChatInfo.IsSendableAddonMessageType("NOT_A_CHANNEL") == false)
             assert(C_GameRules.IsHonorSystemEnabled() == true)
-            assert(secureget({ k = 42 }, "k") == 42)
-            assert(hasallsecretcaps(123) == true)
+
+            -- Real 12.2.0 Enum.SecretCapability bitmask propagation & all vs any checks.
+            local SC = Enum.SecretCapability
+            assert(SC.Scalar == 2 and SC.Index == 4 and SC.Format == 8 and SC.Toggle == 16 and SC.Color == 32 and SC.Asset == 64)
+            -- Non-secret values return false for both hasallsecretcaps and hasanysecretcaps.
+            assert(hasallsecretcaps(123, SC.Scalar) == false)
+            assert(hasanysecretcaps(123, SC.Scalar) == false)
+
+            -- Type-valid subset: number keeps Scalar|Format, drops Toggle; string keeps Format, drops Scalar|Toggle; bool keeps Toggle, drops Scalar.
+            local sNum, sStr, sBool = secretwrapwithcaps(SC.Scalar + SC.Format + SC.Toggle, 42, "hi", true)
+            assert(issecretvalue(sNum) and issecretvalue(sStr) and issecretvalue(sBool))
+            assert(hasallsecretcaps(sNum, SC.Scalar + SC.Format) == true)
+            assert(hasallsecretcaps(sNum, SC.Scalar + SC.Toggle) == false)
+            assert(hasanysecretcaps(sNum, SC.Scalar + SC.Toggle) == true)
+            assert(hasanysecretcaps(sNum, SC.Toggle) == false)
+
+            assert(hasallsecretcaps(sStr, SC.Format) == true)
+            assert(hasanysecretcaps(sStr, SC.Scalar + SC.Toggle) == false)
+
+            assert(hasallsecretcaps(sBool, SC.Toggle) == true)
+            assert(hasanysecretcaps(sBool, SC.Scalar + SC.Format) == false)
+
+            -- Already-secret values are returned unchanged (do not gain new caps).
+            local sNumAgain = secretwrapwithcaps(SC.Color, sNum)
+            assert(hasanysecretcaps(sNumAgain, SC.Color) == false)
+            assert(hasallsecretcaps(sNumAgain, SC.Scalar) == true)
+
+            -- Real secureget taint barrier: reading a tainted slot directly taints the caller,
+            -- whereas secureget(t, "k") reads the value while keeping issecure() == true.
+            local shared = {}
+            local function taintWrite()
+                forceinsecure()
+                shared.tainted = 42
+            end
+            securecallfunction(taintWrite)
+            assert(issecure() == true)
+            local safeVal = secureget(shared, "tainted")
+            assert(safeVal == 42 and issecure() == true, "secureget must not leak slot taint")
+
+            local leakedTaint = nil
+            securecallfunction(function()
+                local _ = shared.tainted
+                leakedTaint = issecure()
+            end)
+            assert(leakedTaint == false, "direct table read must taint caller for contrast")
+
             assert(UnitHasIncomingResurrection("player") == false)
             assert(UnitPredictedPowerCost("player") == 0)
 

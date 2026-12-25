@@ -2,6 +2,7 @@
 Enum.HouseSettingFlags=Enum.HouseSettingFlags or {None=0,HouseAccessAnyone=1,HouseAccessNeighbors=2,HouseAccessGuild=4,HouseAccessFriends=8,HouseAccessParty=16,PlotAccessAnyone=32,PlotAccessNeighbors=64,PlotAccessGuild=128,PlotAccessFriends=256,PlotAccessParty=512,BlueprintExportAnyone=1024,BlueprintExportNeighbors=2048,BlueprintExportGuild=4096,BlueprintExportFriends=8192,BlueprintExportParty=16384}
 Enum.OnUpdateMode=Enum.OnUpdateMode or {Disabled=0,RunWhenVisible=1,RunWhenVisibleOnce=2,RunOnce=3,RunAlways=4}
 Enum.UnitAuraSoundTrigger=Enum.UnitAuraSoundTrigger or {Added=0,ApplicationsIncreased=1,Removed=2}
+Enum.SecretCapability=Enum.SecretCapability or {Scalar=2,Index=4,Format=8,Toggle=16,Color=32,Asset=64}
 Enum.InvalidPlotScreenshotReason = Enum.InvalidPlotScreenshotReason or {None=0,OutOfBounds=1,Facing=2,NoNeighborhoodFound=3,NoActivePlayer=4}
 Enum.NeighborhoodOwnerType = Enum.NeighborhoodOwnerType or {None=0,Guild=1,Charter=2}
 Enum.GameMode = Enum.GameMode or {Standard=1, Plunderstorm=2, WoWHack=3}

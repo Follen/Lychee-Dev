@@ -43,7 +43,6 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         state.register_function("hasanysecretcaps", has_any_secret_caps)?;
         state.register_function("secretwrapwithcaps", secret_wrap_with_caps)?;
         state.register_function("GetNumBossTokens", |s| 8_u32.into_stack(s))?;
-        state.register_function("UnitHasIncomingResurrection", unit_has_incoming_resurrection)?;
         state.register_function("UnitPredictedPowerCost", unit_predicted_power_cost)?;
         state.register_function("UnitPowerAfterPredictedCost", unit_power_after_predicted_cost)?;
     }
@@ -86,28 +85,51 @@ fn secure_get(state: &mut LuaState) -> LuaResult<u32> {
             "bad argument #1 to 'secureget' (table expected)",
         ));
     };
-    let val = state
-        .gc
-        .tables
-        .get(tid)
-        .map_or(Val::Nil, |t| t.get(key_val, &state.gc.string_arena));
+    let val = lychee_lua_vm::table_security::secure_raw_get(state, tid, key_val)?;
     val.into_stack(state)
+}
+
+fn parse_secret_caps_mask(state: &LuaState, index: i32, fn_name: &str) -> LuaResult<u64> {
+    let raw = stack_val(state, index);
+    if !lychee_lua_vm::api::state_is_secure(state)
+        && lychee_lua_vm::table_security::is_secret_value(state, raw)
+    {
+        return Err(lychee_lua_vm::runtime_error(format!(
+            "bad argument #{index} to '{fn_name}' (secret value not allowed)"
+        )));
+    }
+    let Val::Num(n) = raw else {
+        return Err(lychee_lua_vm::runtime_error(format!(
+            "bad argument #{index} to '{fn_name}' (number expected)"
+        )));
+    };
+    if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n > u64::MAX as f64 {
+        return Err(lychee_lua_vm::runtime_error(format!(
+            "bad argument #{index} to '{fn_name}' (invalid SecretCapability mask)"
+        )));
+    }
+    Ok(n as u64)
 }
 
 fn has_all_secret_caps(state: &mut LuaState) -> LuaResult<u32> {
     let val = stack_val(state, 1);
-    let is_secret = lychee_lua_vm::table_security::is_secret_value(state, val);
-    // Non-secret values have all capabilities; secret values have none unless untainted.
-    let result = !is_secret || lychee_lua_vm::api::state_is_secure(state);
+    let mask = parse_secret_caps_mask(state, 2, "hasallsecretcaps")?;
+    let result = lychee_lua_vm::table_security::secret_caps(state, val)
+        .is_some_and(|caps| (caps & mask) == mask);
     result.into_stack(state)
 }
 
 fn has_any_secret_caps(state: &mut LuaState) -> LuaResult<u32> {
-    has_all_secret_caps(state)
+    let val = stack_val(state, 1);
+    let mask = parse_secret_caps_mask(state, 2, "hasanysecretcaps")?;
+    let result = lychee_lua_vm::table_security::secret_caps(state, val)
+        .is_some_and(|caps| (caps & mask) != 0);
+    result.into_stack(state)
 }
 
 fn secret_wrap_with_caps(state: &mut LuaState) -> LuaResult<u32> {
     // Signature: secretwrapwithcaps(caps, value1, ...) -> wrapped values.
+    let mask = parse_secret_caps_mask(state, 1, "secretwrapwithcaps")?;
     let argc = state.top.saturating_sub(state.base);
     if argc <= 1 {
         return Ok(0);
@@ -115,10 +137,10 @@ fn secret_wrap_with_caps(state: &mut LuaState) -> LuaResult<u32> {
     let mut out = Vec::with_capacity(argc - 1);
     for i in 2..=argc {
         let v = stack_val(state, i as i32);
-        let wrapped = if lychee_lua_vm::table_security::is_secret_value(state, v) || v.is_nil() {
+        let wrapped = if lychee_lua_vm::table_security::is_secret_value(state, v) {
             v
         } else {
-            lychee_lua_vm::table_security::wrap_secret(state, v)?
+            lychee_lua_vm::table_security::wrap_secret_with_caps(state, v, mask)?
         };
         out.push(wrapped);
     }
@@ -126,12 +148,6 @@ fn secret_wrap_with_caps(state: &mut LuaState) -> LuaResult<u32> {
         state.push(*v);
     }
     Ok(out.len() as u32)
-}
-
-fn unit_has_incoming_resurrection(state: &mut LuaState) -> LuaResult<u32> {
-    let unit = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
-    let has = sim(state)?.gameplay.incoming_resurrections.contains(&unit);
-    has.into_stack(state)
 }
 
 fn predicted_cost_for(host: &crate::SimState, unit: &str) -> f64 {

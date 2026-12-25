@@ -98,6 +98,10 @@ pub struct AuraRecord {
 pub struct WorldState {
     pub in_combat: bool,
     pub target_guid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_guid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouseover_guid: Option<String>,
     pub zone_name: String,
     pub subzone_name: String,
     pub units: BTreeMap<String, UnitRecord>,
@@ -118,6 +122,8 @@ impl Default for WorldState {
         Self {
             in_combat: false,
             target_guid: None,
+            focus_guid: None,
+            mouseover_guid: None,
             zone_name: "Dornogal".to_owned(),
             subzone_name: "Foundation Hall".to_owned(),
             units,
@@ -225,6 +231,18 @@ pub struct GroupMemberSpec {
     pub health: Option<i64>,
     #[serde(default)]
     pub max_health: Option<i64>,
+}
+
+/// One shapeshift/stance bar entry supplied by the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ShapeshiftFormSpec {
+    pub name: String,
+    #[serde(default)]
+    pub texture: String,
+    #[serde(default)]
+    pub spell_id: u32,
+    #[serde(default = "default_true")]
+    pub is_castable: bool,
 }
 
 /// Typed `A_Admin` / CLI `apply` / Workbench panel transaction action.
@@ -616,6 +634,282 @@ pub enum AdminAction {
         #[serde(default)]
         api: Option<String>,
     },
+    // --- Phase 6.5: Upstream wow-ui-sim A_Admin parity + local extensions ---
+    SetMovementState {
+        #[serde(default)]
+        moving: Option<bool>,
+        #[serde(default)]
+        speed: Option<f64>,
+        #[serde(default)]
+        mounted: Option<bool>,
+        #[serde(default)]
+        flying: Option<bool>,
+        #[serde(default)]
+        swimming: Option<bool>,
+        #[serde(default)]
+        falling: Option<bool>,
+        #[serde(default)]
+        stealthed: Option<bool>,
+    },
+    SetShapeshiftForm {
+        /// 1-based active form index (0 = caster/no active form).
+        active_index: u32,
+        #[serde(default)]
+        forms: Option<Vec<ShapeshiftFormSpec>>,
+    },
+    SetFocus {
+        #[serde(default)]
+        unit_guid: Option<String>,
+    },
+    SetMouseover {
+        #[serde(default)]
+        unit_guid: Option<String>,
+    },
+    SetKnownSpell {
+        spell_id: u32,
+        #[serde(default = "default_true")]
+        known: bool,
+        #[serde(default)]
+        spell_bank: u32,
+        #[serde(default)]
+        override_spell_id: Option<u32>,
+    },
+    SetSpellCooldown {
+        spell_id: u32,
+        #[serde(default)]
+        start_time: Option<f64>,
+        duration: f64,
+    },
+    SetSpellCharges {
+        spell_id: u32,
+        current_charges: u32,
+        max_charges: u32,
+        #[serde(default)]
+        cooldown_start_time: Option<f64>,
+        #[serde(default)]
+        cooldown_duration: f64,
+        #[serde(default = "default_one_f64")]
+        charge_mod_rate: f64,
+    },
+    SetQuestLogEntry {
+        quest_id: i32,
+        title: String,
+        #[serde(default = "default_level")]
+        level: i32,
+        #[serde(default)]
+        is_complete: bool,
+        #[serde(default)]
+        is_story: bool,
+        #[serde(default)]
+        is_bounty: bool,
+        #[serde(default)]
+        is_task: bool,
+        #[serde(default = "default_true")]
+        is_on_map: bool,
+    },
+    SetReputationFaction {
+        faction_id: i32,
+        name: String,
+        #[serde(default = "default_reaction")]
+        reaction: i32,
+        #[serde(default)]
+        standing: i32,
+        #[serde(default)]
+        bottom: i32,
+        #[serde(default = "default_rep_top")]
+        top: i32,
+        #[serde(default)]
+        is_watched: bool,
+        #[serde(default)]
+        is_account_wide: bool,
+    },
+    SetMajorFactionRenown {
+        faction_id: i64,
+        name: String,
+        renown_level: i32,
+        #[serde(default = "default_max_renown")]
+        max_level: i32,
+        #[serde(default)]
+        reputation_earned: i32,
+        #[serde(default = "default_renown_threshold")]
+        level_threshold: i32,
+        #[serde(default = "default_true")]
+        is_unlocked: bool,
+    },
+    SetCombatStats {
+        #[serde(default = "default_player_unit")]
+        unit: String,
+        #[serde(default)]
+        armor: Option<i32>,
+        #[serde(default)]
+        defense_base: Option<i32>,
+        #[serde(default)]
+        defense_bonus: Option<i32>,
+        #[serde(default)]
+        dodge: Option<f64>,
+        #[serde(default)]
+        parry: Option<f64>,
+        #[serde(default)]
+        block: Option<f64>,
+        #[serde(default)]
+        hit: Option<f64>,
+        #[serde(default)]
+        spell_hit: Option<f64>,
+        #[serde(default)]
+        crit: Option<f64>,
+        #[serde(default)]
+        haste: Option<f64>,
+        #[serde(default)]
+        attack_power: Option<f64>,
+        #[serde(default)]
+        bonus_healing: Option<f64>,
+    },
+    SetPetActionSlot {
+        slot: u32,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        texture: Option<String>,
+        #[serde(default)]
+        is_token: bool,
+        #[serde(default)]
+        is_active: bool,
+        #[serde(default)]
+        auto_cast_allowed: bool,
+        #[serde(default)]
+        auto_cast_enabled: bool,
+        #[serde(default)]
+        spell_id: Option<u32>,
+    },
+    SetGuildBankTab {
+        tab: u32,
+        name: String,
+        #[serde(default)]
+        icon: String,
+        #[serde(default = "default_true")]
+        is_viewable: bool,
+        #[serde(default = "default_true")]
+        can_deposit: bool,
+        #[serde(default = "default_withdrawals")]
+        withdrawal_limit: i32,
+        #[serde(default = "default_withdrawals")]
+        remaining_withdrawals: i32,
+    },
+    SetGuildBankItem {
+        tab: i32,
+        slot: i32,
+        item_id: u32,
+        #[serde(default = "default_count_u32")]
+        count: u32,
+    },
+    AddAuctionBrowseResult {
+        #[serde(default)]
+        auction_id: Option<i64>,
+        item_id: i32,
+        #[serde(default)]
+        item_level: i32,
+        min_price: i64,
+        #[serde(default = "default_count_i32")]
+        total_quantity: i32,
+        #[serde(default)]
+        contains_owner_item: bool,
+    },
+    SetPlayerInteraction {
+        interaction_type: i32,
+        open: bool,
+    },
+    SetGuildInfo {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        motd: Option<String>,
+        #[serde(default)]
+        faction: Option<u32>,
+    },
+    SetWeeklyVaultActivity {
+        id: u32,
+        activity_type: i32,
+        index: i32,
+        threshold: i32,
+        progress: i32,
+        #[serde(default)]
+        level: i32,
+        #[serde(default)]
+        has_rewards: Option<bool>,
+        #[serde(default)]
+        can_claim: Option<bool>,
+    },
+    SetAchievementEarned {
+        achievement_id: i32,
+        #[serde(default = "default_true")]
+        earned: bool,
+    },
+    SetMacro {
+        name: String,
+        #[serde(default)]
+        icon: String,
+        body: String,
+    },
+    SetKeyBinding {
+        key: String,
+        #[serde(default)]
+        command: Option<String>,
+    },
+    SetMawBuffs {
+        spell_ids: Vec<u32>,
+    },
+    SetDueler {
+        #[serde(default)]
+        guid: Option<String>,
+        #[serde(default)]
+        real_level: Option<u32>,
+    },
+    SetIncomingResurrection {
+        unit: String,
+        active: bool,
+    },
+    SetPredictedCastCost {
+        cost: f64,
+    },
+    SetMaskedNames {
+        enabled: bool,
+    },
+    SetUnitSelfFound {
+        unit: String,
+        self_found: bool,
+    },
+    SetForeverExperiencePreset {
+        #[serde(default)]
+        preset: Option<u32>,
+    },
+}
+
+fn default_one_f64() -> f64 {
+    1.0
+}
+fn default_reaction() -> i32 {
+    4
+}
+fn default_rep_top() -> i32 {
+    3000
+}
+fn default_max_renown() -> i32 {
+    25
+}
+fn default_renown_threshold() -> i32 {
+    2500
+}
+fn default_player_unit() -> String {
+    "player".to_owned()
+}
+fn default_withdrawals() -> i32 {
+    -1
+}
+fn default_count_u32() -> u32 {
+    1
+}
+fn default_count_i32() -> i32 {
+    1
 }
 
 impl AdminAction {
@@ -675,6 +969,34 @@ impl AdminAction {
             SetCVar { .. } => "set_c_var",
             StubApi { .. } => "stub_api",
             ClearApiStub { .. } => "clear_api_stub",
+            SetMovementState { .. } => "set_movement_state",
+            SetShapeshiftForm { .. } => "set_shapeshift_form",
+            SetFocus { .. } => "set_focus",
+            SetMouseover { .. } => "set_mouseover",
+            SetKnownSpell { .. } => "set_known_spell",
+            SetSpellCooldown { .. } => "set_spell_cooldown",
+            SetSpellCharges { .. } => "set_spell_charges",
+            SetQuestLogEntry { .. } => "set_quest_log_entry",
+            SetReputationFaction { .. } => "set_reputation_faction",
+            SetMajorFactionRenown { .. } => "set_major_faction_renown",
+            SetCombatStats { .. } => "set_combat_stats",
+            SetPetActionSlot { .. } => "set_pet_action_slot",
+            SetGuildBankTab { .. } => "set_guild_bank_tab",
+            SetGuildBankItem { .. } => "set_guild_bank_item",
+            AddAuctionBrowseResult { .. } => "add_auction_browse_result",
+            SetPlayerInteraction { .. } => "set_player_interaction",
+            SetGuildInfo { .. } => "set_guild_info",
+            SetWeeklyVaultActivity { .. } => "set_weekly_vault_activity",
+            SetAchievementEarned { .. } => "set_achievement_earned",
+            SetMacro { .. } => "set_macro",
+            SetKeyBinding { .. } => "set_key_binding",
+            SetMawBuffs { .. } => "set_maw_buffs",
+            SetDueler { .. } => "set_dueler",
+            SetIncomingResurrection { .. } => "set_incoming_resurrection",
+            SetPredictedCastCost { .. } => "set_predicted_cast_cost",
+            SetMaskedNames { .. } => "set_masked_names",
+            SetUnitSelfFound { .. } => "set_unit_self_found",
+            SetForeverExperiencePreset { .. } => "set_forever_experience_preset",
         }
     }
 

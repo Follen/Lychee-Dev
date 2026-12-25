@@ -232,14 +232,30 @@ pub fn set_table_security(state: &mut LuaState, table: GcRef<Table>, option: u32
 
 /// Inspect only VM-owned wrappers, not arbitrary host userdata.
 pub fn is_secret_value(state: &LuaState, value: Val) -> bool {
+    secret_caps(state, value).is_some()
+}
+
+/// Returns the capability bitmask (`Enum.SecretCapability`) of a live secret wrapper,
+/// or `None` if `value` is not a VM-owned secret value.
+pub fn secret_caps(state: &LuaState, value: Val) -> Option<u64> {
     let Val::Userdata(reference) = value else {
-        return false;
+        return None;
     };
-    state
-        .gc
-        .userdata
-        .get(reference)
-        .is_some_and(|value| value.secret_value().is_some())
+    state.gc.userdata.get(reference)?.secret_caps()
+}
+
+/// Filter `caps` to the type-valid `Enum.SecretCapability` subset for `value`.
+/// Scalar=2, Index=4, Format=8, Toggle=16, Color=32, Asset=64.
+pub fn type_valid_secret_caps(value: Val, caps: u64) -> u64 {
+    const NUMBER_CAPS: u64 = 2 | 4 | 8 | 32 | 64;
+    const STRING_CAPS: u64 = 8 | 64;
+    const BOOL_CAPS: u64 = 16;
+    match value {
+        Val::Num(_) => caps & NUMBER_CAPS,
+        Val::Str(_) => caps & STRING_CAPS,
+        Val::Bool(_) => caps & BOOL_CAPS,
+        _ => 0,
+    }
 }
 
 /// Wrap without changing an already wrapped value. Returned values must be
@@ -251,6 +267,40 @@ pub fn wrap_secret(state: &mut LuaState, value: Val) -> LuaResult<Val> {
     Ok(Val::Userdata(
         state.gc.alloc_userdata(Userdata::secret(value)),
     ))
+}
+
+/// Wrap `value` as a secret carrying the type-valid subset of `caps`.
+/// Values that are already secret are returned unchanged (preserving existing caps).
+pub fn wrap_secret_with_caps(state: &mut LuaState, value: Val, caps: u64) -> LuaResult<Val> {
+    if is_secret_value(state, value) {
+        return Ok(value);
+    }
+    let filtered = type_valid_secret_caps(value, caps);
+    Ok(Val::Userdata(
+        state
+            .gc
+            .alloc_userdata(Userdata::secret_with_caps(value, filtered)),
+    ))
+}
+
+/// Perform a raw table lookup with a taint barrier (`secureget`).
+///
+/// Enforces table access security and `SecretWrapContents`, while ensuring slot
+/// taint from the looked-up field never propagates to the caller's execution frame.
+pub fn secure_raw_get(state: &mut LuaState, table: GcRef<Table>, key: Val) -> LuaResult<Val> {
+    let caller_ci = state.ci.saturating_sub(1);
+    let saved_caller_taint = state.call_stack.get(caller_ci).and_then(|ci| ci.taint.clone());
+    check_table_access(state, table, Some(key), TableAccess::Index)?;
+    let raw = state
+        .gc
+        .tables
+        .get(table)
+        .map_or(Val::Nil, |t| t.get(key, &state.gc.string_arena));
+    let wrapped = wrap_table_value(state, table, raw);
+    if let Some(ci) = state.call_stack.get_mut(caller_ci) {
+        ci.taint = saved_caller_taint;
+    }
+    Ok(wrapped)
 }
 
 /// Create a secret result from a boolean computed by trusted Rust host code.

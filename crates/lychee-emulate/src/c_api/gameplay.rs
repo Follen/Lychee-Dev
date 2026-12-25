@@ -89,6 +89,18 @@ impl std::ops::DerefMut for SessionGameplay {
     }
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovementState {
+    pub moving: bool,
+    pub speed: f64,
+    pub mounted: bool,
+    pub flying: bool,
+    pub swimming: bool,
+    pub falling: bool,
+    pub stealthed: bool,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpellChargeState {
@@ -521,6 +533,7 @@ pub struct GameplayState {
     pub predicted_cast_cost: f64,
     pub spell_cooldowns: BTreeMap<u32, (f64, f64)>,
     pub spell_charges: BTreeMap<u32, SpellChargeState>,
+    pub movement: MovementState,
     pub blocked_auras: BTreeMap<String, BTreeSet<u64>>,
     pub preloaded_maps: BTreeSet<u32>,
     pub instance_difficulty: Option<u32>,

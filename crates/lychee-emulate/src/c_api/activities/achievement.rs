@@ -20,6 +20,36 @@ pub struct Achievements {
     pub superceding: BTreeMap<i32, Vec<i32>>,
 }
 pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
+    s.register_function("GetAchievementInfo", |s| {
+        let id = i32::from_stack(s, 1)?;
+        let (known, completed, is_guild) = {
+            let h = sim(s)?;
+            let a = &h.gameplay.achievements;
+            let completed = a.earned.contains(&id);
+            let known = completed || a.available.contains(&id);
+            (known, completed, a.guild.contains(&id))
+        };
+        if !known {
+            return Ok(0);
+        }
+        lua_values!(
+            s,
+            id,
+            format!("Achievement #{id}"),
+            10_u32,
+            completed,
+            if completed { 1_u32 } else { 0_u32 },
+            if completed { 1_u32 } else { 0_u32 },
+            if completed { 26_u32 } else { 0_u32 },
+            "",
+            0_u32,
+            134400_u32,
+            "",
+            is_guild,
+            completed,
+            "",
+        )
+    })?;
     s.register_function("GetNumCompletedAchievements", |s| {
         let guild = Option::<bool>::from_stack(s, 1)?.unwrap_or_default();
         let h = sim(s)?;

@@ -1052,10 +1052,18 @@ fn action_catalog() -> Value {
                 {"op":"set_unit_health","unit":"player","current":80,"max":100},
                 {"op":"set_unit_power","unit":"player","power_type":0,"current":50,"max":100},
                 {"op":"set_target","unit_guid":null},
-                {"op":"set_specialization","spec_index":1}
+                {"op":"set_specialization","spec_index":1},
+                {"op":"set_movement_state","moving":true,"speed":14.0,"mounted":true,"flying":true},
+                {"op":"set_shapeshift_form","active_index":1,"forms":[{"name":"Bear Form","spell_id":5487,"texture":"132276"}]},
+                {"op":"set_focus","unit_guid":"Player-1-0002"},
+                {"op":"set_mouseover","unit_guid":"Creature-0-0-0-0-1-0001"},
+                {"op":"set_combat_stats","unit":"player","armor":1200,"dodge":12.5,"parry":8.0,"hit":6.0}
             ],
             "combat": [
                 {"op":"set_combat","in_combat":true},
+                {"op":"set_known_spell","spell_id":116,"known":true},
+                {"op":"set_spell_cooldown","spell_id":116,"duration":15.0},
+                {"op":"set_spell_charges","spell_id":108853,"current_charges":2,"max_charges":3,"cooldown_duration":12.0},
                 {"op":"combat_log_event","subevent":"SPELL_DAMAGE","source_guid":"Player-1","source_name":"Ada","dest_guid":"Creature-1","dest_name":"Warden","spell_id":116,"spell_name":"Frostbolt","amount":42},
                 {"op":"simulate_combat_tick","step":1},
                 {"op":"apply_aura","unit":"player","spell_id":1459,"name":"Arcane Intellect","applications":1,"duration_sec":60,"is_helpful":true},
@@ -1086,15 +1094,30 @@ fn action_catalog() -> Value {
                 {"op":"set_equipment_slot","slot":16,"item_id":19019},
                 {"op":"set_currency","currency_id":2003,"quantity":10},
                 {"op":"set_merchant","open":true},
-                {"op":"add_owned_auction","auction_id":1,"item_id":2770,"quantity":1,"buyout_amount":500}
+                {"op":"add_owned_auction","auction_id":1,"item_id":2770,"quantity":1,"buyout_amount":500},
+                {"op":"add_auction_browse_result","item_id":2770,"min_price":450,"total_quantity":5},
+                {"op":"set_guild_bank_tab","tab":1,"name":"Consumables"},
+                {"op":"set_guild_bank_item","tab":1,"slot":1,"item_id":6948,"count":2}
+            ],
+            "progression": [
+                {"op":"set_quest_log_entry","quest_id":80001,"title":"Defend Dornogal","level":80},
+                {"op":"set_reputation_faction","faction_id":2590,"name":"Council of Dornogal","reaction":6,"standing":4500,"is_watched":true},
+                {"op":"set_major_faction_renown","faction_id":2590,"name":"Council of Dornogal","renown_level":12},
+                {"op":"set_weekly_vault_activity","id":1,"activity_type":1,"index":1,"threshold":1,"progress":1,"level":10,"has_rewards":true,"can_claim":true},
+                {"op":"set_achievement_earned","achievement_id":19574,"earned":true}
             ],
             "social": [
                 {"op":"add_mail_message","sender":"Ada","subject":"Ready check"},
+                {"op":"set_guild_info","name":"Lychee Raiders","motd":"Raid at 8pm"},
+                {"op":"set_player_interaction","interaction_type":17,"open":true},
                 {"op":"receive_chat_message","event":"CHAT_MSG_PARTY","message":"Ready","sender":"Ada"},
                 {"op":"receive_addon_message","prefix":"DEMO","message":"hello"}
             ],
             "ui": [
                 {"op":"set_action_slot","slot":1,"action_type":"spell","id":116},
+                {"op":"set_pet_action_slot","slot":1,"name":"Growl","spell_id":2649,"auto_cast_allowed":true,"auto_cast_enabled":true},
+                {"op":"set_macro","name":"Kick","icon":"134400","body":"/cast Counterspell"},
+                {"op":"set_key_binding","key":"SHIFT-1","command":"ACTIONBUTTON1"},
                 {"op":"set_cooldown_viewer","cooldown_id":1,"spell_id":116},
                 {"op":"set_c_var","name":"uiScale","value":"1"},
                 {"op":"dispatch_input","input":{"kind":"mouse_move","x":100,"y":80}},
@@ -1108,7 +1131,14 @@ fn action_catalog() -> Value {
                 {"op":"stub_api","api":"UnitLevel","returns":[80]},
                 {"op":"clear_api_stub","api":"UnitLevel"},
                 {"op":"set_secrecy","stats":true},
-                {"op":"set_game_rule","name":"Demo","integer":1}
+                {"op":"set_game_rule","name":"Demo","integer":1},
+                {"op":"set_maw_buffs","spell_ids":[300101]},
+                {"op":"set_dueler","guid":"Player-1-0099","real_level":60},
+                {"op":"set_incoming_resurrection","unit":"player","active":true},
+                {"op":"set_predicted_cast_cost","cost":250.0},
+                {"op":"set_masked_names","enabled":true},
+                {"op":"set_unit_self_found","unit":"player","self_found":true},
+                {"op":"set_forever_experience_preset","preset":1}
             ]
     });
     json!({

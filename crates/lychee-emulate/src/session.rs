@@ -709,13 +709,11 @@ impl EmulateSession {
                 let (aura_id, was_added) = {
                     let mut guard = self.env.state.borrow_mut();
                     let now_sec = guard.clock.seconds();
-                    let existing = guard
-                        .world
-                        .auras
-                        .get_mut(unit)
-                        .and_then(|list| list.iter_mut().find(|a| a.spell_id == *spell_id));
+                    let existing = guard.world.auras.get_mut(unit).and_then(|list| {
+                        list.iter_mut()
+                            .find(|a| a.spell_id == *spell_id && *applications > a.applications)
+                    });
                     if let Some(record) = existing {
-                        let old_apps = record.applications;
                         let aid = record.aura_instance_id;
                         record.name.clone_from(name);
                         record.applications = *applications;
@@ -723,7 +721,7 @@ impl EmulateSession {
                         record.expiration_time_sec = now_sec + *duration_sec;
                         record.is_helpful = *is_helpful;
                         record.secret_fields.clone_from(secret_fields);
-                        if emit_events && *applications > old_apps {
+                        if emit_events {
                             crate::c_api::unit_auras::aura_sound::fire_matching(
                                 &mut guard,
                                 crate::c_api::unit_auras::aura_sound::AuraSoundTrigger::ApplicationsIncreased,
@@ -1080,10 +1078,35 @@ impl EmulateSession {
             "aura_sounds": s.gameplay.aura_sounds.registrations,
             "frame_count": s.widgets.iter_ids().count(), "fstack_enabled": s.fstack_enabled,
         });
-        if let (Some(target), serde_json::Value::Object(fields)) =
-            (snapshot.as_object_mut(), fields)
-        {
-            target.extend(fields);
+        let extra_fields = json!({
+            "movement": game.movement,
+            "shapeshift_form": game.shapes.forms.iter().position(|f| f.is_active).map_or(0, |i| i + 1),
+            "known_spells_count": game.known_spells.len(),
+            "spell_cooldowns": game.spell_cooldowns,
+            "spell_charges": game.spell_charges,
+            "quest_count": game.quest_log.entries.len(),
+            "reputation_count": game.reputation.factions.len(),
+            "major_factions_count": game.renown.rows.len(),
+            "active_interactions": game.active_player_interactions,
+            "guild_name": game.guild.name,
+            "macros_count": game.macros.len(),
+            "achievements_earned_count": game.achievements.earned.len(),
+            "weekly_activities_count": game.weekly.activities.len(),
+            "maw_buffs": game.maw_buffs,
+            "dueler": game.dueler,
+            "incoming_resurrections": game.incoming_resurrections,
+            "predicted_cast_cost": game.predicted_cast_cost,
+            "masked_names_enabled": game.masked_names_enabled,
+            "self_found_units": game.self_found_units,
+            "forever_experience_preset": game.forever_experience_preset,
+        });
+        if let Some(target) = snapshot.as_object_mut() {
+            if let serde_json::Value::Object(map) = fields {
+                target.extend(map);
+            }
+            if let serde_json::Value::Object(map) = extra_fields {
+                target.extend(map);
+            }
         }
 
         // Only immutable lookup inputs cross into the probe VM. Provider-only CVar
@@ -1144,8 +1167,11 @@ impl EmulateSession {
             __class_files, __normalize_chord = nil, nil
             local function unit(token)
                 if a.units[token] then return a.units[token] end
-                if token == "target" and a.target_guid then
-                    for _, u in pairs(a.units) do if u.guid == a.target_guid then return u end end
+                local guid = (token == "target" and a.target_guid)
+                    or (token == "focus" and a.focus_guid)
+                    or (token == "mouseover" and a.mouseover_guid)
+                if guid then
+                    for _, u in pairs(a.units) do if u.guid == guid then return u end end
                 end
             end
             for name, field in pairs({UnitHealth="health", UnitHealthMax="max_health",
