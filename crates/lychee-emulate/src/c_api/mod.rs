@@ -90,6 +90,7 @@ mod equipment_set;
 mod friend_list;
 mod game_rules;
 pub(crate) mod gameplay;
+mod gameplay_systems_extended;
 mod group_finder;
 pub(crate) mod guild_bank;
 mod housing;
@@ -416,6 +417,7 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
         game_rules::install, item::install, map::install, quest::install, social::install,
         spell::install, tooltip_info::install, ui::install, unit_auras::install,
         economy_extended::install, runtime_utils_extended::install,
+        gameplay_systems_extended::install,
     );
     Ok(())
 }

@@ -162,3 +162,52 @@ fn unit_2b_runtime_utils_and_globals_behavior() {
         .expect("eval");
     assert_eq!(out, "ok");
 }
+
+#[test]
+fn unit_2c_gameplay_systems_behavior() {
+    let mut s = session_for("retail", 120107);
+    s.fire_startup_events().expect("startup");
+    let out = s
+        .eval_addon_lua(
+            r#"
+            -- C_MountJournal filters & summon/dismiss -> IsMounted linkage
+            assert(C_MountJournal.IsUsingDefaultFilters() == true)
+            C_MountJournal.SetCollectedFilterSetting(1, false)
+            assert(C_MountJournal.GetCollectedFilterSetting(1) == false)
+            assert(C_MountJournal.IsUsingDefaultFilters() == false)
+            C_MountJournal.SetDefaultFilters()
+            assert(C_MountJournal.IsUsingDefaultFilters() == true)
+            C_MountJournal.SummonByID(460)
+            assert(IsMounted() == true)
+            C_MountJournal.Dismiss()
+            assert(IsMounted() == false)
+
+            -- C_TransmogCollection favorites & tooltip toggle
+            C_TransmogCollection.SetIsAppearanceFavorite(900, true)
+            assert(C_TransmogCollection.GetIsAppearanceFavorite(900) == true)
+            C_TransmogCollection.SetShowMissingSourceInItemTooltips(true)
+            assert(C_TransmogCollection.GetShowMissingSourceInItemTooltips() == true)
+
+            -- C_PvP war mode toggle + event
+            assert(C_PvP.CanToggleWarMode() == true)
+            assert(C_PvP.IsWarModeDesired() == false)
+            C_PvP.ToggleWarMode()
+            assert(C_PvP.IsWarModeDesired() == true and C_PvP.IsWarModeActive() == true)
+
+            -- C_LFGList apply & cancel
+            C_LFGList.ApplyToGroup(42)
+            local apps = C_LFGList.GetApplications()
+            assert(#apps == 1 and apps[1] == 42)
+            C_LFGList.CancelApplication(42)
+            assert(#C_LFGList.GetApplications() == 0)
+
+            -- C_MythicPlus & C_ChallengeMode & C_EncounterTimeline
+            assert(C_ChallengeMode.IsChallengeModeActive() == false)
+            assert(#C_MythicPlus.GetCurrentAffixes() == 0)
+            assert(C_EncounterTimeline.HasAnyEvents() == false)
+            return "ok"
+            "#,
+        )
+        .expect("eval");
+    assert_eq!(out, "ok");
+}
