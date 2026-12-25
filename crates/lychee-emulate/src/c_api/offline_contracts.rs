@@ -102,6 +102,9 @@ pub(super) fn materialize_missing(
             continue;
         }
         if !table_get_static(state, table_val, spec.name).is_nil() {
+            if let Ok(mut host) = sim_mut(state) {
+                host.offline_contract_overlaps.insert((ns, spec.name));
+            }
             continue;
         }
         let mut closure = RustClosure::new(dispatch, spec.name);
@@ -114,7 +117,7 @@ pub(super) fn materialize_missing(
 }
 
 /// Returns true if `(ns, method)` is backed by an active offline contract on `ch`.
-pub(crate) fn has_contract(ch: ChannelId, ns: &str, method: &str) -> bool {
+pub fn has_contract(ch: ChannelId, ns: &str, method: &str) -> bool {
     let bit = channel_bit(ch);
     let Ok(span_idx) = NAMESPACE_SPANS.binary_search_by_key(&ns, |s| s.ns) else {
         return false;

@@ -109,21 +109,41 @@ fn gate_all_12_channels_match_classified_baseline_without_regression_or_leaks() 
         );
 
         let mut s = session_for(channel);
+        let ch_id = s.status().profile.channel;
         s.fire_startup_events().expect("startup");
 
-        // Build one Lua verification script checking EVERY documented (ns, fn) in this channel.
+        // Build one Lua verification script checking EVERY documented (ns, fn) in this channel
+        // AND verify strict 0-overlap mutual exclusion between native implementations and offline contracts.
         let mut lua = String::with_capacity(64 * 1024);
         lua.push_str("local bad = {}\n");
         for (ns, fns) in &ch_base.namespaces {
             lua.push_str(&format!("do local t = rawget(_G, {ns:?});\n"));
             for (fn_name, status) in fns {
+                let in_offline = lychee_emulate::has_offline_contract(ch_id, ns, fn_name);
                 match status.as_str() {
-                    "implemented" | "offline_contract" | "restricted_guarded" => {
+                    "implemented" | "restricted_guarded" => {
+                        assert!(
+                            !in_offline,
+                            "{channel} {ns}.{fn_name} is {status} but still present in offline_contracts/specs.rs"
+                        );
+                        lua.push_str(&format!(
+                            "if type(t) ~= 'table' or type(t[{fn_name:?}]) ~= 'function' then bad[#bad+1] = 'missing:{ns}.{fn_name}' end\n"
+                        ));
+                    }
+                    "offline_contract" => {
+                        assert!(
+                            in_offline,
+                            "{channel} {ns}.{fn_name} is marked offline_contract but absent from offline_contracts/specs.rs"
+                        );
                         lua.push_str(&format!(
                             "if type(t) ~= 'table' or type(t[{fn_name:?}]) ~= 'function' then bad[#bad+1] = 'missing:{ns}.{fn_name}' end\n"
                         ));
                     }
                     "not_applicable" | "restricted" => {
+                        assert!(
+                            !in_offline,
+                            "{channel} {ns}.{fn_name} is {status} but present in offline_contracts/specs.rs"
+                        );
                         lua.push_str(&format!(
                             "if type(t) == 'table' and type(t[{fn_name:?}]) == 'function' then bad[#bad+1] = 'leaked:{ns}.{fn_name}' end\n"
                         ));
@@ -139,6 +159,13 @@ fn gate_all_12_channels_match_classified_baseline_without_regression_or_leaks() 
         assert!(
             violations.is_empty(),
             "{channel} coverage gate violations: {violations}"
+        );
+        let overlaps = s.offline_contract_overlaps();
+        assert!(
+            overlaps.is_empty(),
+            "{channel} has {} offline_contracts overlapping native Rust implementations (remove them from specs.rs): {:?}",
+            overlaps.len(),
+            &overlaps[..overlaps.len().min(20)]
         );
     }
 }

@@ -204,6 +204,7 @@ pub struct SimState {
     pub(crate) clamp_inset_access_input: crate::widget::ClampInsetAccessInput,
     pub(crate) next_script: i32,
     pub(crate) construction_depth: u16,
+    pub(crate) offline_contract_overlaps: std::collections::BTreeSet<(&'static str, &'static str)>,
 }
 
 impl SimState {
@@ -410,6 +411,7 @@ impl SimState {
             clamp_inset_access_input: Default::default(),
             construction_depth: 0,
             next_script: 1,
+            offline_contract_overlaps: Default::default(),
         })
     }
 }

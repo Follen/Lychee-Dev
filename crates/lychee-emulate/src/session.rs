@@ -323,6 +323,16 @@ impl EmulateSession {
             && now <= f.cooldown_start + real_duration + bling_tail
     }
 
+    pub fn offline_contract_overlaps(&self) -> Vec<String> {
+        self.env
+            .state
+            .borrow()
+            .offline_contract_overlaps
+            .iter()
+            .map(|(ns, name)| format!("{ns}.{name}"))
+            .collect()
+    }
+
     pub fn has_pending_tick(&self) -> bool {
         let s = self.env.state.borrow();
         let now = s.clock.seconds();

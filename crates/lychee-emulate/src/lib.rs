@@ -51,6 +51,7 @@ pub use world::{
 mod c_api;
 mod compat;
 pub use c_api::gameplay::{AccountRegion, EventSchedule, GameplayState, PetBattleQueueState};
+pub use c_api::offline_contracts::has_contract as has_offline_contract;
 pub mod cvars;
 pub mod loader;
 pub mod lua_api;
