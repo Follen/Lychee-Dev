@@ -1269,14 +1269,88 @@ fn import_live(input: ImportInput) -> Result<ImportOutput> {
     let val: Value = serde_json::from_str(&raw)
         .map_err(|e| CliError::protocol(format!("invalid JSON envelope: {e}")))?;
 
-    // Accept either a full `lycheedev.result.v2` envelope or a raw probe data object.
-    let probe = val
-        .get("data")
-        .and_then(|d| d.get("result").or(Some(d)))
-        .unwrap_or(&val);
+    let (actions, warnings) = parse_live_probe_actions(&val)?;
 
+    Ok(ImportOutput {
+        evidence_kind: EvidenceKind::Emulated,
+        provenance: DataProvenance::LiveProbeFact,
+        probe_lua: None,
+        actions,
+        warnings,
+    })
+}
+
+fn unwrap_live_probe_object(val: &Value) -> Result<Value> {
+    fn decode_result(v: &Value) -> Result<Value> {
+        match v {
+            Value::Object(_) => Ok(v.clone()),
+            Value::String(text) => serde_json::from_str::<Value>(text)
+                .map_err(|e| CliError::protocol(format!("live probe result is not valid JSON: {e}")))
+                .and_then(|parsed| {
+                    if parsed.is_object() {
+                        Ok(parsed)
+                    } else {
+                        Err(CliError::protocol(
+                            "live probe result must be a JSON object",
+                        ))
+                    }
+                }),
+            _ => Err(CliError::protocol(
+                "live probe result must be a JSON object or JSON-encoded object string",
+            )),
+        }
+    }
+
+    if let Some(data) = val.get("data") {
+        // 1. Live exec receipt envelopes: data.receipt.report.result or data.recovered.receipt.report.result.
+        let report = data
+            .get("receipt")
+            .and_then(|r| r.get("report"))
+            .or_else(|| {
+                data.get("recovered")
+                    .and_then(|rec| rec.get("receipt"))
+                    .and_then(|r| r.get("report"))
+            });
+        if let Some(report) = report {
+            if report.get("ok").and_then(Value::as_bool) == Some(false) {
+                let err = report
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("live exec report returned ok=false");
+                return Err(CliError::new(
+                    ExitCode::ExternalOrBusinessFailure,
+                    format!("live exec failed: {err}"),
+                ));
+            }
+            if let Some(res) = report.get("result") {
+                return decode_result(res);
+            }
+            return Err(CliError::protocol(
+                "live exec receipt report is missing `result`",
+            ));
+        }
+        // 2. Direct data.result envelope.
+        if let Some(res) = data.get("result") {
+            return decode_result(res);
+        }
+        // 3. Direct data object.
+        if data.is_object() {
+            return Ok(data.clone());
+        }
+    }
+
+    if val.is_object() {
+        return Ok(val.clone());
+    }
+    Err(CliError::protocol(
+        "expected a JSON object or `lycheedev live exec` receipt envelope",
+    ))
+}
+
+fn parse_live_probe_actions(val: &Value) -> Result<(Vec<AdminAction>, Vec<String>)> {
+    let probe = unwrap_live_probe_object(val)?;
     let mut actions = Vec::new();
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
     let unit = probe
         .get("unit")
         .and_then(Value::as_str)
@@ -1314,16 +1388,11 @@ fn import_live(input: ImportInput) -> Result<ImportOutput> {
         });
     }
     if actions.is_empty() {
-        warnings.push("No recognized unit/combat/uiScale fields found in input JSON.".to_owned());
+        return Err(CliError::protocol(
+            "no recognized unit/combat/uiScale fields found in live probe JSON; expected fields from `lycheedev emulate import --emit-probe`",
+        ));
     }
-
-    Ok(ImportOutput {
-        evidence_kind: EvidenceKind::Emulated,
-        provenance: DataProvenance::LiveProbeFact,
-        probe_lua: None,
-        actions,
-        warnings,
-    })
+    Ok((actions, warnings))
 }
 
 #[cfg(not(all(
@@ -2043,3 +2112,68 @@ mod unsupported {
     target_env = "msvc"
 )))]
 use unsupported::*;
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    #[test]
+    fn parses_live_exec_receipt_report_result_object_and_string() {
+        let envelope = json!({
+            "schema": "lycheedev.result.v2",
+            "ok": true,
+            "data": {
+                "receipt": {
+                    "report": {
+                        "ok": true,
+                        "result": {
+                            "unit": "player",
+                            "health": 85000,
+                            "maxHealth": 100000,
+                            "power": 50000,
+                            "maxPower": 100000,
+                            "inCombat": true,
+                            "uiScale": "0.75"
+                        }
+                    }
+                }
+            }
+        });
+        let (actions, _) = parse_live_probe_actions(&envelope).expect("unwrap live exec receipt");
+        assert_eq!(actions.len(), 4);
+
+        let stringified = json!({
+            "data": {
+                "recovered": {
+                    "receipt": {
+                        "report": {
+                            "ok": true,
+                            "result": "{\"unit\":\"target\",\"health\":42,\"maxHealth\":100}"
+                        }
+                    }
+                }
+            }
+        });
+        let (actions2, _) = parse_live_probe_actions(&stringified).expect("unwrap stringified result");
+        assert_eq!(actions2.len(), 1);
+    }
+
+    #[test]
+    fn rejects_failed_live_report_and_unrecognized_empty_envelope() {
+        let failed = json!({
+            "data": {
+                "receipt": {
+                    "report": {
+                        "ok": false,
+                        "error": "addon lua error"
+                    }
+                }
+            }
+        });
+        let err = parse_live_probe_actions(&failed).unwrap_err();
+        assert!(format!("{err:?}").contains("addon lua error"));
+
+        let empty = json!({ "data": { "unrelated": 123 } });
+        assert!(parse_live_probe_actions(&empty).is_err());
+    }
+}
