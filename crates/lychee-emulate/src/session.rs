@@ -441,6 +441,11 @@ impl EmulateSession {
         std::mem::take(&mut self.env.state.borrow_mut().pending_sounds)
     }
 
+    /// Snapshot all recorded sound triggers (both Lua `PlaySound*` and native `C_UnitAuras.AddAuraSound`).
+    pub fn sound_log(&self) -> Vec<crate::RecordedSound> {
+        self.env.state.borrow().sound_log.clone()
+    }
+
     /// Drain cancellation requests, including handles already delivered to the audio host.
     pub fn take_stopped_sounds(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.env.state.borrow_mut().stopped_sounds)
@@ -701,35 +706,70 @@ impl EmulateSession {
                 is_helpful,
                 secret_fields,
             } => {
-                let aura_id = {
+                let (aura_id, was_added) = {
                     let mut guard = self.env.state.borrow_mut();
-                    let aid = guard.world.next_aura_instance_id;
-                    guard.world.next_aura_instance_id += 1;
                     let now_sec = guard.clock.seconds();
-                    guard
+                    let existing = guard
                         .world
                         .auras
-                        .entry(unit.clone())
-                        .or_default()
-                        .push(AuraRecord {
-                            aura_instance_id: aid,
-                            spell_id: *spell_id,
-                            name: name.clone(),
-                            applications: *applications,
-                            duration_sec: *duration_sec,
-                            expiration_time_sec: now_sec + *duration_sec,
-                            is_helpful: *is_helpful,
-                            secret_fields: secret_fields.clone(),
-                        });
-                    aid
+                        .get_mut(unit)
+                        .and_then(|list| list.iter_mut().find(|a| a.spell_id == *spell_id));
+                    if let Some(record) = existing {
+                        let old_apps = record.applications;
+                        let aid = record.aura_instance_id;
+                        record.name.clone_from(name);
+                        record.applications = *applications;
+                        record.duration_sec = *duration_sec;
+                        record.expiration_time_sec = now_sec + *duration_sec;
+                        record.is_helpful = *is_helpful;
+                        record.secret_fields.clone_from(secret_fields);
+                        if emit_events && *applications > old_apps {
+                            crate::c_api::unit_auras::aura_sound::fire_matching(
+                                &mut guard,
+                                crate::c_api::unit_auras::aura_sound::AuraSoundTrigger::ApplicationsIncreased,
+                                unit,
+                                *spell_id,
+                            );
+                        }
+                        (aid, false)
+                    } else {
+                        let aid = guard.world.next_aura_instance_id;
+                        guard.world.next_aura_instance_id += 1;
+                        guard
+                            .world
+                            .auras
+                            .entry(unit.clone())
+                            .or_default()
+                            .push(AuraRecord {
+                                aura_instance_id: aid,
+                                spell_id: *spell_id,
+                                name: name.clone(),
+                                applications: *applications,
+                                duration_sec: *duration_sec,
+                                expiration_time_sec: now_sec + *duration_sec,
+                                is_helpful: *is_helpful,
+                                secret_fields: secret_fields.clone(),
+                            });
+                        if emit_events {
+                            crate::c_api::unit_auras::aura_sound::fire_matching(
+                                &mut guard,
+                                crate::c_api::unit_auras::aura_sound::AuraSoundTrigger::Added,
+                                unit,
+                                *spell_id,
+                            );
+                        }
+                        (aid, true)
+                    }
                 };
                 if emit_events {
+                    let payload = if was_added {
+                        serde_json::json!({ "addedAuras": [{ "auraInstanceID": aura_id }] })
+                    } else {
+                        serde_json::json!({ "updatedAuraInstanceIDs": [aura_id] })
+                    };
                     self.fire_event(
                         "UNIT_AURA",
-                        &[
-                            serde_json::Value::String(unit.clone()),
-                            serde_json::json!({ "addedAuras": [{ "auraInstanceID": aura_id }] }),
-                        ],
+                        &[serde_json::Value::String(unit.clone()), payload],
                     )?;
                 }
             }
@@ -1035,6 +1075,9 @@ impl EmulateSession {
             "cast": game.cast, "channel": game.channel, "unit_casts": game.unit_casts, "unit_channels": game.unit_channels,
             "nameplates": s.nameplates.keys().collect::<Vec<_>>(), "bindings": game.bindings, "override_bindings": overrides,
             "pending_sounds_count": s.pending_sounds.len(), "lua_errors_count": s.lua_errors.len(),
+            "sounds": s.sound_log,
+            "aura_sounds_count": s.gameplay.aura_sounds.registrations.len(),
+            "aura_sounds": s.gameplay.aura_sounds.registrations,
             "frame_count": s.widgets.iter_ids().count(), "fstack_enabled": s.fstack_enabled,
         });
         if let (Some(target), serde_json::Value::Object(fields)) =

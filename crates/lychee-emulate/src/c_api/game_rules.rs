@@ -195,14 +195,28 @@ fn enqueue_sound(
     }
     let handle = host.next_sound_handle;
     host.next_sound_handle = handle.wrapping_add(1);
+    let clock_sec = host.clock.seconds();
     if host.pending_sounds.len() >= 64 {
         host.pending_sounds.remove(0);
     }
     host.pending_sounds.push(crate::SoundRequest {
         handle,
         sound_kit_id,
+        file: file.clone(),
+        channel: channel.clone(),
+    });
+    host.push_sound_log(crate::RecordedSound {
+        source: crate::SoundSource::Lua,
+        handle,
+        sound_kit_id,
+        sound_file_id: None,
         file,
         channel,
+        clock_sec,
+        aura_sound_id: None,
+        trigger: None,
+        unit_token: None,
+        spell_id: None,
     });
     drop(host);
     (true, handle).into_stack(s)

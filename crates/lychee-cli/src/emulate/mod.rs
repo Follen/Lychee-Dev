@@ -253,6 +253,8 @@ struct RunOutput {
     receipt: Option<ApplyReceipt>,
     prints: Vec<String>,
     lua_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sounds: Vec<lychee_emulate::RecordedSound>,
     coverage: CoverageSummary,
 }
 
@@ -1035,6 +1037,7 @@ fn run(input: RunInput) -> Result<RunOutput> {
         receipt,
         prints: session.prints(),
         lua_errors: session.lua_errors(),
+        sounds: session.sound_log(),
         coverage: session.coverage(),
     })
 }

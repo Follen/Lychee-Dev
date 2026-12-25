@@ -82,7 +82,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "GetSpellCooldown" => get_spell_cooldown,
         "GetSpellCooldownDuration" => get_spell_cooldown_duration,
         "GetSpellChargeDuration" => get_spell_charge_duration,
-        "GetSpellCharges" => |_| Ok(0),
+        "GetSpellCharges" => get_spell_charges,
         "GetSpellDescription" => |s| "".into_stack(s),
         "GetSpellLink" => get_spell_link,
         "GetSpellPowerCost" => |s| crate::lua_api::methods::create_table(s).into_stack(s),
@@ -238,17 +238,21 @@ fn get_spell_cooldown(state: &mut LuaState) -> LuaResult<u32> {
     let Some(id) = spell_id_arg(state, 1) else {
         return Ok(0);
     };
-    let exists = {
+    let (exists, cd) = {
         let s = sim(state)?;
-        s.gameplay.known_spells.contains_key(&id)
-            || matches!(s.data_provider.spell_name(id), DataLookup::Found { .. })
+        let cd = s.gameplay.spell_cooldowns.get(&id).copied();
+        let exists = cd.is_some()
+            || s.gameplay.known_spells.contains_key(&id)
+            || matches!(s.data_provider.spell_name(id), DataLookup::Found { .. });
+        (exists, cd)
     };
     if !exists {
         return Ok(0);
     }
+    let (start_time, duration) = cd.unwrap_or((0.0, 0.0));
     lua_obj!(state, {
-        "startTime" => 0.0,
-        "duration" => 0.0,
+        "startTime" => start_time,
+        "duration" => duration,
         "isEnabled" => true,
         "modRate" => 1.0,
         "isOnGCD" => false,
@@ -258,15 +262,46 @@ fn get_spell_cooldown(state: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn get_spell_cooldown_duration(state: &mut LuaState) -> LuaResult<u32> {
-    let secret = sim(state)?.gameplay.secrecy.cooldowns;
-    let _ = spell_id_arg(state, 1);
-    crate::c_api::duration::push_cooldown(state, 0.0, 0.0, 1.0, secret)
+    let id = spell_id_arg(state, 1);
+    let (secret, start, duration) = {
+        let s = sim(state)?;
+        let (st, dur) = id
+            .and_then(|id| s.gameplay.spell_cooldowns.get(&id).copied())
+            .unwrap_or((0.0, 0.0));
+        (s.gameplay.secrecy.cooldowns, st, dur)
+    };
+    crate::c_api::duration::push_cooldown(state, start, duration, 1.0, secret)
+}
+
+fn get_spell_charges(state: &mut LuaState) -> LuaResult<u32> {
+    let Some(id) = spell_id_arg(state, 1) else {
+        return Ok(0);
+    };
+    let charge = sim(state)?.gameplay.spell_charges.get(&id).cloned();
+    let Some(c) = charge else {
+        return Ok(0);
+    };
+    lua_obj!(state, {
+        "currentCharges" => c.current_charges,
+        "maxCharges" => c.max_charges,
+        "cooldownStartTime" => c.cooldown_start_time,
+        "cooldownDuration" => c.cooldown_duration,
+        "chargeModRate" => c.charge_mod_rate,
+    })
+    .into_stack(state)
 }
 
 fn get_spell_charge_duration(state: &mut LuaState) -> LuaResult<u32> {
-    let secret = sim(state)?.gameplay.secrecy.cooldowns;
-    let _ = spell_id_arg(state, 1);
-    crate::c_api::duration::push_cooldown(state, 0.0, 0.0, 1.0, secret)
+    let id = spell_id_arg(state, 1);
+    let (secret, start, duration, mod_rate) = {
+        let s = sim(state)?;
+        let (st, dur, mr) = id
+            .and_then(|id| s.gameplay.spell_charges.get(&id))
+            .map(|c| (c.cooldown_start_time, c.cooldown_duration, c.charge_mod_rate))
+            .unwrap_or((0.0, 0.0, 1.0));
+        (s.gameplay.secrecy.cooldowns, st, dur, mr)
+    };
+    crate::c_api::duration::push_cooldown(state, start, duration, mod_rate, secret)
 }
 
 fn get_spell_link(state: &mut LuaState) -> LuaResult<u32> {

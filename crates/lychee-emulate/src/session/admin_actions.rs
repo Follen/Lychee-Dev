@@ -282,15 +282,27 @@ impl EmulateSession {
                     return Err(invalid("remove_aura needs an aura_instance_id or spell_id"));
                 }
                 let mut removed = Vec::new();
+                let mut removed_spells = Vec::new();
                 if let Some(auras) = s.world.auras.get_mut(unit) {
                     auras.retain(|a| {
                         let matches = aura_instance_id.is_none_or(|id| a.aura_instance_id == id)
                             && spell_id.is_none_or(|id| a.spell_id == id);
                         if matches {
                             removed.push(a.aura_instance_id);
+                            removed_spells.push(a.spell_id);
                         }
                         !matches
                     });
+                }
+                if emit_events {
+                    for sid in removed_spells {
+                        crate::c_api::unit_auras::aura_sound::fire_matching(
+                            s,
+                            crate::c_api::unit_auras::aura_sound::AuraSoundTrigger::Removed,
+                            unit,
+                            sid,
+                        );
+                    }
                 }
                 emit!(
                     "UNIT_AURA",
@@ -299,7 +311,22 @@ impl EmulateSession {
                 );
             }
             ClearAuras { unit } => {
-                s.world.auras.remove(unit);
+                let removed_spells: Vec<u32> = s
+                    .world
+                    .auras
+                    .remove(unit)
+                    .map(|list| list.into_iter().map(|a| a.spell_id).collect())
+                    .unwrap_or_default();
+                if emit_events {
+                    for sid in removed_spells {
+                        crate::c_api::unit_auras::aura_sound::fire_matching(
+                            s,
+                            crate::c_api::unit_auras::aura_sound::AuraSoundTrigger::Removed,
+                            unit,
+                            sid,
+                        );
+                    }
+                }
                 emit!("UNIT_AURA", unit, json!({"isFullUpdate": true}));
             }
             SetSpecialization { spec_index } => {
@@ -568,6 +595,7 @@ impl EmulateSession {
                     ..Default::default()
                 });
                 s.gameplay.instance_difficulty = Some(*difficulty_id);
+                s.gameplay.aura_sounds.clear();
                 emit!("ZONE_CHANGED_NEW_AREA");
             }
             SetZone {
@@ -578,12 +606,18 @@ impl EmulateSession {
                 y,
                 pvp_territory,
             } => {
+                let map_changed = map_id
+                    .is_some_and(|next| s.unit_maps.get("player").copied() != Some(next));
+                let zone_changed = s.world.zone_name != *zone_name;
                 s.world.zone_name.clone_from(zone_name);
                 if let Some(name) = subzone_name {
                     s.world.subzone_name.clone_from(name);
                 }
                 if let Some(map_id) = map_id {
                     s.unit_maps.insert("player".into(), *map_id);
+                }
+                if map_changed || zone_changed {
+                    s.gameplay.aura_sounds.clear();
                 }
                 if let Some(&id) = s.unit_maps.get("player")
                     && (x.is_some() || y.is_some())

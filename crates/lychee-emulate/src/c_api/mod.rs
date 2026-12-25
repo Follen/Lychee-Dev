@@ -108,6 +108,7 @@ mod perks_activities;
 mod pet_journal;
 mod ping;
 mod player_interaction_manager;
+mod ptr_extensions;
 mod product_choice;
 pub(crate) mod quest;
 mod recent_allies;
@@ -323,15 +324,7 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
             social_misc::social_contract_glue, mac_options::install,
         );
     }
-    if matches!(
-        profile.source_family,
-        SourceFamily::Mainline
-            | SourceFamily::Forever
-            | SourceFamily::Mists
-            | SourceFamily::WrathTitan
-    ) {
-        barber_shop::install(state)?;
-    }
+    barber_shop::install(state)?;
     if matches!(
         profile.source_family,
         SourceFamily::Mainline | SourceFamily::Forever | SourceFamily::Mists
@@ -350,25 +343,35 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
         ui_misc::debug(state)?;
     }
     login::install(state)?;
-    if profile.source_family == SourceFamily::Forever
-        || (profile.source_family == SourceFamily::Mainline && profile.interface_version >= 120_105)
+    account_info::install(state)?;
+    if profile.source_family.is_mainline_family()
+        && profile.channel != lychee_core::ChannelId::Beta
     {
-        account_info::install(state)?;
         weather::install(state)?;
+        aura_container_util::install(state)?;
     }
-    if profile.source_family == SourceFamily::Mists {
+    if profile.source_family.is_classic_family() {
         quest_choice::install(state)?;
     }
     if profile.source_family == SourceFamily::Mainline {
         trophy::install(state)?;
-        cinematic_list::install(state)?;
         talking_head::install(state)?;
+    }
+    if profile.source_family.is_mainline_family() {
+        cinematic_list::install(state)?;
+        click_bindings::install(state)?;
     }
     inventory_misc::wow_token_ui(state)?;
     install_all!(state;
         curve::register, timer::install, date_time::register,
-        string_encoding::register_c_string_util,
+        string_encoding::register_c_string_util, duration::install,
+        ui_misc::log, death_recap::install, cooldown_viewer::install,
+        nameplate_manager::install, ui_misc::key_bindings, combat_misc::combat_text,
+        character_misc::toy_box_info, player_interaction_manager::install, ui_misc::cursor,
     );
+    if profile.channel != lychee_core::ChannelId::Beta {
+        ui_file_asset::install(state)?;
+    }
     if profile.caps.c_intl_public {
         intl::install(state)?;
     }
@@ -380,17 +383,7 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
     {
         swing_timer::install(state)?;
     }
-    if profile.source_family.is_mainline_family() {
-        duration::install(state)?;
-    }
-    if profile.source_family == crate::SourceFamily::Mainline {
-        install_all!(state;
-            aura_container_util::install, ui_misc::log, death_recap::install,
-            click_bindings::install, cooldown_viewer::install, nameplate_manager::install,
-            ui_misc::key_bindings, combat_misc::combat_text, character_misc::toy_box_info,
-            player_interaction_manager::install, ui_misc::cursor, ui_file_asset::install,
-        );
-    }
+    ptr_extensions::install(state)?;
     install_all!(state;
         ui_misc::system, battle_net::install, friend_list::install, club::install,
         perks_activities::install, weekly_rewards::install, scenario::install, delves::install,
@@ -414,7 +407,7 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
         stable::install, encounter_journal::install, class_talents::install,
         specialization::install, engraving::install, chat_type::install, macros::install,
         container::install, combat_audio::install, unit_power_bars::install, paper_doll::install,
-        bank::install, discord::install, voice::install, guild_bank::install, housing::install,
+        bank::install, bank::install_extra, discord::install, voice::install, guild_bank::install, housing::install,
         roleset::install, tts::install, skill_info::install, club_finder::install,
         product_choice::install, abbreviated_number_formatter::register,
         seconds_formatter::install, character_services::install, ui_widget_manager::install,

@@ -236,6 +236,17 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             "IsVoiceChatConnected" => sim_get!(gameplay.voice.connection_ready),
         })?;
     }
+    if matches!(
+        crate::lua_api::sim(state)?.profile.channel,
+        lychee_core::ChannelId::Ptr2 | lychee_core::ChannelId::ForeverPtr
+    ) {
+        c_ns!(state, "C_VoiceChat", {
+            "IsPartyLeaderInVoiceChat" => sim_get!(|h| {
+                h.gameplay.voice.connection_ready && !h.gameplay.voice.channels.is_empty()
+            }),
+            "TryUseHeadsetIcon" => sim_get!(|h| h.gameplay.voice.enabled && h.gameplay.voice.connection_ready),
+        })?;
+    }
     if source_family(state)? == crate::SourceFamily::Forever {
         voice_state_mut(state)?.enabled = false;
     }

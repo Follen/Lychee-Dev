@@ -39,11 +39,31 @@ pub(super) const SURNAME_SEPARATOR: &str = " ";
 
 pub(super) const LINK_SEPARATOR: &str = "-";
 
-c_ns_fns! { name_util, "C_NameUtil";
-    "ReplaceSurnameSeparatorWithLinkSeparator" => lua_call!(|state, full_name: String| {
-        let link_name = full_name.replacen(SURNAME_SEPARATOR, LINK_SEPARATOR, 1);
-        lua_values!(state, &link_name)
-    }),
+pub(super) fn name_util(state: &mut LuaState) -> LuaResult<()> {
+    c_ns!(state, "C_NameUtil", {
+        "ReplaceSurnameSeparatorWithLinkSeparator" => lua_call!(|state, full_name: String| {
+            let link_name = full_name.replacen(SURNAME_SEPARATOR, LINK_SEPARATOR, 1);
+            lua_values!(state, &link_name)
+        }),
+    })?;
+    if sim(state)?.profile.channel == lychee_core::ChannelId::ForeverPtr {
+        c_ns!(state, "C_NameUtil", {
+            "GetMaskedNameNumber" => |s| {
+                let guid = String::from_stack(s, 1)?;
+                let enabled = sim(s)?.gameplay.masked_names_enabled;
+                if !enabled || !guid.starts_with("Player-") {
+                    return Val::Nil.into_stack(s);
+                }
+                let mut hash: u32 = 2166136261;
+                for b in guid.as_bytes() {
+                    hash ^= u32::from(*b);
+                    hash = hash.wrapping_mul(16777619);
+                }
+                ((hash % 9999) + 1).into_stack(s)
+            },
+        })?;
+    }
+    Ok(())
 }
 
 // Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_social_contract_glue.rs, GPL-3.0-only).

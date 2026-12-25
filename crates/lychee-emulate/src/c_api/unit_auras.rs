@@ -9,6 +9,7 @@ use crate::lua_api::methods::{
 use crate::lua_api::sim;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
+pub(crate) mod aura_sound;
 mod control;
 mod death;
 pub(super) mod private;
@@ -18,6 +19,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     death::register(state)?;
     private::install(state)?;
     control::install(state)?;
+    aura_sound::install(state)?;
     c_ns!(state, "C_PlayerInfo", { "GUIDIsPlayer" => guid_is_player })?;
     let family = source_family(state)?;
     if family.is_mainline_family() {
@@ -103,9 +105,58 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         c_ns!(state, "C_UnitAuras", {
             "GetPlayerAuraBySpellID" => |state| get_player_aura_by_spell_id_query(state, false, true),
             "GetUnitAuraBySpellID" => |state| get_player_aura_by_spell_id_query(state, false, false),
+            "GetAuraDurationRemainingByAuraInstanceID" => get_aura_duration_remaining,
+            "DoesAuraHaveExpirationTime" => does_aura_have_expiration_time,
+        })?;
+    }
+    if sim(state)?.profile.channel == lychee_core::ChannelId::ForeverPtr {
+        c_ns!(state, "C_PlayerInfo", {
+            "IsUnitSelfFound" => |s| {
+                let unit = val_to_string(s, stack_val(s, 1)).unwrap_or_default();
+                let found = {
+                    let h = sim(s)?;
+                    h.gameplay.self_found_units.contains(&unit)
+                        || (unit == "player" && h.hardcore_realm && h.gameplay.game_rules.contains_key("22"))
+                };
+                found.into_stack(s)
+            },
         })?;
     }
     Ok(())
+}
+
+fn get_aura_duration_remaining(state: &mut LuaState) -> LuaResult<u32> {
+    let unit = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
+    let aid = f64::from_stack(state, 2)? as u64;
+    let s = sim(state)?;
+    let remaining = s.world.auras.get(&unit).and_then(|list| {
+        list.iter().find(|a| a.aura_instance_id == aid).map(|a| {
+            if a.duration_sec <= 0.0 {
+                0.0
+            } else {
+                (a.expiration_time_sec - s.clock.seconds()).max(0.0)
+            }
+        })
+    });
+    drop(s);
+    match remaining {
+        Some(v) => v.into_stack(state),
+        None => Val::Nil.into_stack(state),
+    }
+}
+
+fn does_aura_have_expiration_time(state: &mut LuaState) -> LuaResult<u32> {
+    let unit = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
+    let aid = f64::from_stack(state, 2)? as u64;
+    let s = sim(state)?;
+    let has = s
+        .world
+        .auras
+        .get(&unit)
+        .and_then(|list| list.iter().find(|a| a.aura_instance_id == aid))
+        .is_some_and(|a| a.duration_sec > 0.0);
+    drop(s);
+    has.into_stack(state)
 }
 fn get_player_mythic_plus_rating_summary(state: &mut LuaState) -> LuaResult<u32> {
     let key = val_to_string(state, stack_val(state, 1)).unwrap_or_default();

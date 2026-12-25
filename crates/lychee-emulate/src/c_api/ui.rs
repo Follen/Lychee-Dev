@@ -61,6 +61,17 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "GetAtlasInfo" => get_atlas_info,
         "GetAtlasExists" => get_atlas_exists,
     })?;
+    if matches!(
+        sim(state)?.profile.channel,
+        lychee_core::ChannelId::Ptr2 | lychee_core::ChannelId::ForeverPtr
+    ) {
+        c_ns!(state, "C_Texture", {
+            "GetBestTitleIconVersion" => |s| {
+                let desired = Option::<u32>::from_stack(s, 2)?.unwrap_or(0);
+                desired.min(2).into_stack(s)
+            },
+        })?;
+    }
     c_ns!(state, "C_XMLUtil", { "GetTemplateInfo" => get_template_info })?;
     c_ns!(state, "C_Widget", {
         "IsFrameWidget" => lua_get!(|state| crate::lua_api::frame::id(state, crate::bridge::stack_val(state, 1))

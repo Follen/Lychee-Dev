@@ -78,7 +78,36 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_ChatInfo", {
         "GetChatTypeName" => get_chat_type_name,
         "IsPartyChannelType" => is_party_channel_type,
-    })
+    })?;
+    let channel = crate::lua_api::sim(state)?.profile.channel;
+    if matches!(
+        channel,
+        lychee_core::ChannelId::Ptr2 | lychee_core::ChannelId::ForeverPtr
+    ) {
+        c_ns!(state, "C_ChatInfo", {
+            "IsSendableAddonMessageType" => is_sendable_addon_message_type,
+        })?;
+    }
+    Ok(())
+}
+
+fn is_sendable_addon_message_type(state: &mut LuaState) -> LuaResult<u32> {
+    let chat_type = crate::lua_api::methods::val_to_string(state, stack_val(state, 1))
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let sendable = matches!(
+        chat_type.as_str(),
+        "PARTY"
+            | "RAID"
+            | "INSTANCE_CHAT"
+            | "GUILD"
+            | "OFFICER"
+            | "WHISPER"
+            | "CHANNEL"
+            | "SAY"
+            | "YELL"
+    );
+    lua_values!(state, sendable)
 }
 /// Inverse of `GetChatTypeIndex`; nil for ids no chat type occupies.
 fn get_chat_type_name(state: &mut LuaState) -> LuaResult<u32> {

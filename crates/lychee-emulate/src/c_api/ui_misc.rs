@@ -121,13 +121,53 @@ c_ns_fns! { debug, "C_Debug";
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/c_key_bindings.rs, GPL-3.0-only).
 
-c_ns_fns! { key_bindings, "C_KeyBindings";
-    "ActivateBindingContext" => activate,
-    "DeactivateBindingContext" => deactivate,
-    "IsBindingContextActive" => is_active,
-    "GetBindingContextForAction" => sim_get!(|h, action: String| {
-        h.gameplay.binding_contexts.get(&action).copied()
-    }),
+pub(super) fn key_bindings(state: &mut LuaState) -> LuaResult<()> {
+    c_ns!(state, "C_KeyBindings", {
+        "ActivateBindingContext" => activate,
+        "DeactivateBindingContext" => deactivate,
+        "IsBindingContextActive" => is_active,
+        "GetBindingContextForAction" => sim_get!(|h, action: String| {
+            h.gameplay.binding_contexts.get(&action).copied()
+        }),
+    })?;
+    let channel = borrow_state(state)?.profile.channel;
+    if matches!(
+        channel,
+        lychee_core::ChannelId::Ptr2 | lychee_core::ChannelId::ForeverPtr
+    ) {
+        c_ns!(state, "C_KeyBindings", {
+            "SetOverrideBindingSignal" => set_override_binding_signal,
+        })?;
+    }
+    Ok(())
+}
+
+fn set_override_binding_signal(state: &mut LuaState) -> LuaResult<u32> {
+    if borrow_state(state)?.world.in_combat {
+        return Ok(0);
+    }
+    let owner = crate::lua_api::methods::frame_id_from_stack(state, 1).unwrap_or(0);
+    let priority = matches!(stack_val(state, 2), Val::Bool(true));
+    let key = String::from_stack(state, 3)?;
+    let arg = Option::<String>::from_stack(state, 5)?.unwrap_or_default();
+    let action = if arg.is_empty() {
+        "SIGNAL".to_owned()
+    } else {
+        format!("SIGNAL:{arg}")
+    };
+    let mut sim = borrow_state_mut(state)?;
+    sim.gameplay
+        .override_bindings
+        .retain(|b| !(b.owner == owner && b.key == key));
+    sim.gameplay
+        .override_bindings
+        .push(crate::lua_api::globals::bindings::OverrideBinding {
+            owner,
+            priority,
+            key,
+            action,
+        });
+    Ok(0)
 }
 fn read_context(state: &LuaState) -> LuaResult<i32> {
     let value = lychee_lua_vm::table_security::unwrap_secret(state, stack_val(state, 1))?;

@@ -1900,7 +1900,6 @@ fn swing_range_tracks_the_selected_forever_target() -> LuaResult<()> {
 fn upstream_namespace_behavior_matches_six_products() -> LuaResult<()> {
     const RETAIL: &[&str] = &["retail"];
     const FOREVER: &[&str] = &["forever"];
-    const MISTS: &[&str] = &["classic"];
     const MODERN: &[&str] = &["retail", "forever"];
     const ALL: &[&str] = &[
         "retail",
@@ -1912,12 +1911,11 @@ fn upstream_namespace_behavior_matches_six_products() -> LuaResult<()> {
     ];
     const NO_WRATH: &[&str] = &["retail", "forever", "classic", "anniversary", "classic-era"];
     const LEGACY: &[&str] = &["forever", "classic", "titan", "anniversary", "classic-era"];
-    const BARBER: &[&str] = &["retail", "forever", "classic", "titan"];
     const MARKET: &[&str] = &["retail", "forever", "classic"];
     let cases = [
         (
             "C_AccountInfo",
-            MODERN,
+            ALL,
             "assert(api.GetIDFromBattleNetAccountGUID('BNetAccount-1-2A')==42)",
         ),
         ("C_AccountStore", ALL, "assert(api.BeginPurchase(24))"),
@@ -1959,7 +1957,7 @@ fn upstream_namespace_behavior_matches_six_products() -> LuaResult<()> {
         ),
         (
             "C_BarberShop",
-            BARBER,
+            ALL,
             "api.SetCameraZoomLevel(2); api.ZoomCamera(1); assert(api.GetCurrentCameraZoom()==3)",
         ),
         ("C_BlackMarket", MARKET, "assert(api.IsViewOnly())"),
@@ -1971,7 +1969,7 @@ fn upstream_namespace_behavior_matches_six_products() -> LuaResult<()> {
         ),
         (
             "C_CinematicList",
-            RETAIL,
+            MODERN,
             "assert(api.GetUICinematicList()[1].title=='Homecoming')",
         ),
         (
@@ -2102,7 +2100,7 @@ fn upstream_namespace_behavior_matches_six_products() -> LuaResult<()> {
         ),
         (
             "C_QuestChoice",
-            MISTS,
+            &["classic", "classic-era", "anniversary", "titan"],
             "assert(api.GetQuestChoiceInfo()==9); api.CloseQuestChoice(); assert(api.GetQuestChoiceInfo()==nil)",
         ),
         (
@@ -2179,8 +2177,8 @@ fn upstream_namespace_behavior_matches_six_products() -> LuaResult<()> {
         ),
         (
             "C_WowTokenUI",
-            FOREVER,
-            "assert(api.ShouldDisplayInAuctionHouse())",
+            ALL,
+            "assert(type(api.StartTokenSell)=='function'); if api.ShouldDisplayInAuctionHouse then assert(api.ShouldDisplayInAuctionHouse()) end",
         ),
     ];
     for (channel, profile) in channel_profiles() {

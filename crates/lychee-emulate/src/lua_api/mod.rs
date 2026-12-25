@@ -88,6 +88,35 @@ impl ResizeAnchor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundSource {
+    Lua,
+    AuraSound,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct RecordedSound {
+    pub source: SoundSource,
+    pub handle: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound_kit_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound_file_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub channel: String,
+    pub clock_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aura_sound_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spell_id: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoundRequest {
     pub handle: u32,
@@ -165,6 +194,7 @@ pub struct SimState {
     pub(crate) active_size_frame: Option<(u64, ResizeAnchor)>,
     pub(crate) custom_cursor: Option<String>,
     pub(crate) pending_sounds: Vec<SoundRequest>,
+    pub(crate) sound_log: Vec<RecordedSound>,
     pub(crate) stopped_sounds: Vec<u32>,
     pub(crate) fstack_enabled: bool,
     pub(crate) next_sound_handle: u32,
@@ -175,6 +205,13 @@ pub struct SimState {
 }
 
 impl SimState {
+    pub(crate) fn push_sound_log(&mut self, record: RecordedSound) {
+        if self.sound_log.len() >= 512 {
+            self.sound_log.remove(0);
+        }
+        self.sound_log.push(record);
+    }
+
     pub(crate) fn bump_visual_epoch(&mut self) {
         self.visual_epoch = self.visual_epoch.wrapping_add(1);
     }
@@ -356,6 +393,7 @@ impl SimState {
             active_size_frame: None,
             custom_cursor: None,
             pending_sounds: Vec::new(),
+            sound_log: Vec::new(),
             stopped_sounds: Vec::new(),
             fstack_enabled: false,
             next_sound_handle: 1,

@@ -152,7 +152,7 @@ script_handlers! {
     OnPlay, OnStop, OnCooldownDone, OnGamePadButtonDown, OnGamePadButtonUp, OnGamePadStick,
     OnModelLoaded, OnModelCleared, OnDressModel, OnTooltipSetDefaultAnchor,
     OnTooltipSetFramestack, OnArrowPressed, OnButtonUpdate, OnError, OnExternalLink,
-    OnMovieFinished, OnRequestNewSize, OnTextSet, OnUiMapChanged,
+    OnMovieFinished, OnRequestNewSize, OnTextSet, OnUiMapChanged, OnSignal,
 }
 
 /// Storage for script handlers (references to Lua functions).

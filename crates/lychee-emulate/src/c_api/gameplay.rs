@@ -89,6 +89,16 @@ impl std::ops::DerefMut for SessionGameplay {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpellChargeState {
+    pub current_charges: u32,
+    pub max_charges: u32,
+    pub cooldown_start_time: f64,
+    pub cooldown_duration: f64,
+    pub charge_mod_rate: f64,
+}
+
 #[derive(Default)]
 pub struct GameplayState {
     pub behavioral_messaging_receipts: Vec<super::behavioral_messaging::BehavioralMessagingReceipt>,
@@ -503,6 +513,14 @@ pub struct GameplayState {
     pub day_time: Option<bool>,
     pub group_buff_alerts: Vec<crate::c_api::unit_auras::settings::VisualAlert>,
     pub hidden_group_buffs: Vec<u32>,
+    pub aura_sounds: super::unit_auras::aura_sound::AuraSoundRegistry,
+    pub dueler: Option<(String, u32)>,
+    pub incoming_resurrections: BTreeSet<String>,
+    pub self_found_units: BTreeSet<String>,
+    pub masked_names_enabled: bool,
+    pub predicted_cast_cost: f64,
+    pub spell_cooldowns: BTreeMap<u32, (f64, f64)>,
+    pub spell_charges: BTreeMap<u32, SpellChargeState>,
     pub blocked_auras: BTreeMap<String, BTreeSet<u64>>,
     pub preloaded_maps: BTreeSet<u32>,
     pub instance_difficulty: Option<u32>,

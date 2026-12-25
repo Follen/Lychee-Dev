@@ -57,4 +57,6 @@ pub mod lua_api;
 pub mod saved_vars;
 pub mod startup;
 pub mod toc;
-pub use lua_api::{CursorShape, ResizeAnchor, SimState, SoundRequest, WowLuaEnv};
+pub use lua_api::{
+    CursorShape, RecordedSound, ResizeAnchor, SimState, SoundRequest, SoundSource, WowLuaEnv,
+};
