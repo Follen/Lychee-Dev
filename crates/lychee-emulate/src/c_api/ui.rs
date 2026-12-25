@@ -60,10 +60,23 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_Texture", {
         "GetAtlasInfo" => get_atlas_info,
         "GetAtlasExists" => get_atlas_exists,
+        "GetAtlasID" => get_atlas_id,
+        "GetAtlasElementID" => get_atlas_element_id,
+        "GetAtlasElements" => get_atlas_elements,
+        "GetFilenameFromFileDataID" => get_filename_from_file_data_id,
+        "ClearTitleIconTexture" => clear_title_icon_texture,
+        "GetTitleIconTexture" => get_title_icon_texture,
+        "IsTitleIconTextureReady" => is_title_icon_texture_ready,
+        "SetTitleIconTexture" => set_title_icon_texture,
+        "SetURLTexture" => set_url_texture,
     })?;
     if matches!(
         sim(state)?.profile.channel,
-        lychee_core::ChannelId::Ptr2 | lychee_core::ChannelId::ForeverPtr
+        lychee_core::ChannelId::Retail
+            | lychee_core::ChannelId::Ptr
+            | lychee_core::ChannelId::Ptr2
+            | lychee_core::ChannelId::Forever
+            | lychee_core::ChannelId::ForeverPtr
     ) {
         c_ns!(state, "C_Texture", {
             "GetBestTitleIconVersion" => |s| {
@@ -139,6 +152,98 @@ fn get_atlas_exists(state: &mut LuaState) -> LuaResult<u32> {
     let result = Val::Bool(matches!(data.atlas_by_name(&key), DataLookup::Found { .. }));
     drop(s);
     result.into_stack(state)
+}
+
+fn get_atlas_id(state: &mut LuaState) -> LuaResult<u32> {
+    let key = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
+    let s = sim(state)?;
+    let id = match s.data_provider.atlas_by_name(&key) {
+        DataLookup::Found { value: a, .. } => a.file_data_id,
+        _ => 0,
+    };
+    drop(s);
+    id.into_stack(state)
+}
+
+fn get_atlas_element_id(state: &mut LuaState) -> LuaResult<u32> {
+    let key = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
+    let s = sim(state)?;
+    let found = matches!(s.data_provider.atlas_by_name(&key), DataLookup::Found { .. });
+    drop(s);
+    let id = if found {
+        // Stable deterministic non-zero element ID derived from atlas name when found.
+        let mut h = 2166136261_u32;
+        for b in key.as_bytes() {
+            h ^= u32::from(b.to_ascii_lowercase());
+            h = h.wrapping_mul(16777619);
+        }
+        h.max(1)
+    } else {
+        0
+    };
+    id.into_stack(state)
+}
+
+fn get_atlas_elements(state: &mut LuaState) -> LuaResult<u32> {
+    crate::lua_api::methods::create_table(state).into_stack(state)
+}
+
+fn get_filename_from_file_data_id(state: &mut LuaState) -> LuaResult<u32> {
+    let file_id = Option::<u32>::from_stack(state, 1)?.unwrap_or(0);
+    let exists = file_id > 0 && sim(state)?.data_provider.has_asset_file_id(file_id);
+    if exists {
+        format!("FileDataID/{file_id}").into_stack(state)
+    } else {
+        "".into_stack(state)
+    }
+}
+
+fn clear_title_icon_texture(state: &mut LuaState) -> LuaResult<u32> {
+    if let Ok(id) = crate::lua_api::frame::id(state, stack_val(state, 1))
+        && let Some(f) = sim_mut(state)?.widgets.get_mut_visual(id)
+    {
+        f.texture = None;
+        f.texture_file_data_id = None;
+    }
+    Ok(0)
+}
+
+fn set_title_icon_texture(state: &mut LuaState) -> LuaResult<u32> {
+    let id = crate::lua_api::frame::id(state, stack_val(state, 1))?;
+    let title_id = val_to_string(state, stack_val(state, 2)).unwrap_or_default();
+    let version = Option::<u32>::from_stack(state, 3)?.unwrap_or(0);
+    if let Some(f) = sim_mut(state)?.widgets.get_mut_visual(id) {
+        f.texture = Some(format!("titleicon:{title_id}:{version}"));
+    }
+    Ok(0)
+}
+
+fn is_title_icon_texture_ready(state: &mut LuaState) -> LuaResult<u32> {
+    let title_id = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
+    (!title_id.is_empty()).into_stack(state)
+}
+
+fn get_title_icon_texture(state: &mut LuaState) -> LuaResult<u32> {
+    let title_id = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
+    let cb = stack_val(state, 3);
+    if matches!(cb, Val::Function(_)) {
+        let ok = !title_id.is_empty();
+        let tex = crate::lua_api::methods::create_string(state, &format!("titleicon:{title_id}"));
+        crate::lua_api::methods::call_function_state(state, cb, &[Val::Bool(ok), tex])?;
+    }
+    Ok(0)
+}
+
+fn set_url_texture(state: &mut LuaState) -> LuaResult<u32> {
+    if sim(state)?.world.in_combat {
+        return Ok(0);
+    }
+    let id = crate::lua_api::frame::id(state, stack_val(state, 1))?;
+    let url = val_to_string(state, stack_val(state, 2)).unwrap_or_default();
+    if let Some(f) = sim_mut(state)?.widgets.get_mut_visual(id) {
+        f.texture = if url.is_empty() { None } else { Some(url) };
+    }
+    Ok(0)
 }
 
 fn get_template_info(state: &mut LuaState) -> LuaResult<u32> {

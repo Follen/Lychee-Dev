@@ -1,13 +1,20 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/globals/mod.rs, GPL-3.0-only).
 use crate::bridge::{IntoStack, stack_val};
-use crate::c_api::source_family;
 use crate::lua_api::methods::val_to_string;
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_CVar", { "GetCVarInfo" => get_cvar_info })?;
-    if source_family(state)? == crate::SourceFamily::Forever {
+    let supports_temp_cvar = matches!(
+        sim(state)?.profile.channel,
+        lychee_core::ChannelId::Retail
+            | lychee_core::ChannelId::Ptr
+            | lychee_core::ChannelId::Ptr2
+            | lychee_core::ChannelId::Forever
+            | lychee_core::ChannelId::ForeverPtr
+    );
+    if supports_temp_cvar {
         c_ns!(state, "C_CVar", {
             "SetTempCVar" => |s| {
                 let name = val_to_string(s, stack_val(s, 1))
@@ -44,6 +51,10 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "GetCVarDefault" => get_c_var_default,
         "SetCVar" => set_c_var,
         "RegisterCVar" => register_c_var,
+        "ResetTestCVars" => |s| {
+            sim_mut(s)?.cvars.temporary.clear();
+            Ok(0)
+        },
     })?;
     Ok(())
 }

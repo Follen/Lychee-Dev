@@ -150,6 +150,8 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         }),
         "GetHeroTalentSpecsForClassSpec" => c_class_talents_get_hero_talent_specs_for_class_spec,
         "GetActiveHeroTalentSpec" => lua_get!(|state| active(state)?.and_then(|c| c.hero_subtree)),
+        "SaveConfig" => c_class_talents_save_config,
+        "ViewLoadout" => c_class_talents_view_loadout,
     })
 }
 fn c_class_talents_update_last_selected_saved_config_id(state: &mut LuaState) -> LuaResult<u32> {
@@ -220,6 +222,41 @@ fn c_class_talents_initialize_view_loadout(state: &mut LuaState) -> LuaResult<u3
     lua_args!(state; spec: u32, _level: u32);
     talents_state_mut(state)?.view_spec = Some(spec);
     true.into_stack(state)
+}
+fn c_class_talents_save_config(state: &mut LuaState) -> LuaResult<u32> {
+    let config_id = i32::from_stack(state, 1)?;
+    let saved = {
+        let mut host = borrow_state_mut(state)?;
+        if host.world.in_combat || host.gameplay.talents.edit_restricted {
+            false
+        } else {
+            let t = &mut host.gameplay.talents;
+            let working = t.working.clone();
+            if let Some(cfg) = t.configs.get_mut(&config_id) {
+                if let Some(w) = working {
+                    cfg.loadout = w;
+                }
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if saved {
+        crate::lua_api::frame::event(state, "TRAIT_CONFIG_UPDATED", &[Val::Num(config_id.into())])?;
+    }
+    saved.into_stack(state)
+}
+fn c_class_talents_view_loadout(state: &mut LuaState) -> LuaResult<u32> {
+    let entries = stack_val(state, 1);
+    let ok = matches!(entries, Val::Table(_));
+    if ok {
+        let mut t = talents_state_mut(state)?;
+        if t.working.is_none() {
+            t.working = Some(configs::Loadout::default());
+        }
+    }
+    ok.into_stack(state)
 }
 fn activate_config(state: &mut LuaState, id: i32) -> LuaResult<i32> {
     let mut host = borrow_state_mut(state)?;
