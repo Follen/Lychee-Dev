@@ -21,10 +21,7 @@ use serde_json::{Value, json};
 use support::{BASE, Fixture, IMAGE_SIZE, ROOT, checksum, frame, sample, state, token};
 
 fn check_bindings(wake: &str, reload: &str) {
-    let permitted = |s: &str| {
-        (1..=12).any(|key| s == format!("ALT-CTRL-F{key}"))
-            || (0..=9).any(|digit| s == format!("ALT-CTRL-{digit}"))
-    };
+    let permitted = |s: &str| (1..=12).any(|key| s == format!("ALT-CTRL-F{key}"));
     let bindings = Bindings {
         wake: wake.into(),
         reload: reload.into(),
@@ -49,10 +46,7 @@ fn check_bindings(wake: &str, reload: &str) {
 
 #[test]
 fn zero_escape_zero_chat_exhausts_the_binding_pairs() {
-    let mut chords: Vec<_> = (1..=12)
-        .map(|key| format!("ALT-CTRL-F{key}"))
-        .chain((0..=9).map(|digit| format!("ALT-CTRL-{digit}")))
-        .collect();
+    let mut chords: Vec<_> = (1..=12).map(|key| format!("ALT-CTRL-F{key}")).collect();
     chords.extend(
         [
             "ESC",
@@ -74,12 +68,7 @@ fn zero_escape_zero_chat_exhausts_the_binding_pairs() {
             "ALT-CTRL-F13",
             "ALT-CTRL-F01",
             "ALT-CTRL-F+1",
-            "ALT-CTRL-10",
-            "ALT-CTRL-01",
-            "ALT-CTRL-+8",
-            "ALT-CTRL-8 ",
             "CTRL-ALT-F1",
-            "CTRL-ALT-8",
             "",
             "ALT-CTRL-F1 ",
         ]

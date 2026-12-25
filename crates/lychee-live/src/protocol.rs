@@ -69,35 +69,25 @@ pub enum AllowedKeyAction {
     Reload,
 }
 
-/// Supported key chords: Ctrl+Alt with a function key (`F1`..`F12`) or digit (`0`..`9`).
-/// Preserves zero-escape / zero-chat / zero-bare-key safety invariants.
+/// The only supported key chord is Ctrl+Alt with a function key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Binding(u16);
+pub struct Binding(u8);
 
 impl Binding {
     pub fn parse(chord: &str) -> io::Result<Self> {
-        let rest = chord
-            .strip_prefix("ALT-CTRL-")
+        let key = chord
+            .strip_prefix("ALT-CTRL-F")
             .ok_or_else(|| invalid("unsupported addon chord"))?;
-        if let Some(fnum) = rest.strip_prefix('F') {
-            let n: u8 = fnum
-                .parse()
-                .map_err(|_| invalid("unsupported addon chord"))?;
-            if !(1..=12).contains(&n) || fnum != n.to_string() {
-                return Err(invalid("unsupported addon chord"));
-            }
-            return Ok(Self(0x6F + u16::from(n)));
+        let n: u8 = key
+            .parse()
+            .map_err(|_| invalid("unsupported addon chord"))?;
+        if !(1..=12).contains(&n) || key != n.to_string() {
+            return Err(invalid("unsupported addon chord"));
         }
-        if rest.len() == 1 {
-            let b = rest.as_bytes()[0];
-            if b.is_ascii_digit() {
-                return Ok(Self(u16::from(b)));
-            }
-        }
-        Err(invalid("unsupported addon chord"))
+        Ok(Self(n))
     }
     pub(crate) fn vk(self) -> u16 {
-        self.0
+        0x6F + u16::from(self.0)
     }
 }
 

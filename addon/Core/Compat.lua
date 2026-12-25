@@ -72,8 +72,7 @@ ns.Compat = {
     ReceiverChord = function(key)
         if (issecretvalue and issecretvalue(key)) or type(key)~="string" then return nil end
         local number=string.match(key,"^F([1-9]%d?)$")
-        local digit=string.match(key,"^[0-9]$")
-        if key~="[" and key~="]" and not digit and not (number and tonumber(number)<=12) then return nil end
+        if key~="[" and key~="]" and not (number and tonumber(number)<=12) then return nil end
         local function down(callback)
             if type(callback)~="function" then return false end
             local ok,value=pcall(callback)

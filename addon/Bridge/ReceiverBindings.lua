@@ -5,7 +5,6 @@ local _, ns = ...
 local actions = { "wake", "reload" }
 local defaults = { wake = "ALT-CTRL-F12", reload = "ALT-CTRL-F11" }
 local fallback = { wake = "ALT-CTRL-F10", reload = "ALT-CTRL-F9" }
-local digitFallback = { wake = "ALT-CTRL-9", reload = "ALT-CTRL-8" }
 local handlers, deferred
 _G.BINDING_HEADER_LYCHEEDEV = "Lychee Dev"
 _G.BINDING_NAME_LYCHEEDEV_WAKE = ns.L.NATIVE_RECEIVER_BINDING_WAKE
@@ -15,10 +14,7 @@ local function actionName(action) return "LYCHEEDEV_" .. string.upper(action) en
 local function validChord(chord)
     if restricted(chord) or type(chord) ~= "string" then return false end
     local key = chord:match("^ALT%-CTRL%-F(%d+)$")
-    if key ~= nil then
-        return tonumber(key) >= 1 and tonumber(key) <= 12 and tostring(tonumber(key)) == key
-    end
-    return chord:match("^ALT%-CTRL%-[0-9]$") ~= nil
+    return key ~= nil and tonumber(key) >= 1 and tonumber(key) <= 12 and tostring(tonumber(key)) == key
 end
 local function noncombat()
     if type(InCombatLockdown) ~= "function" then return nil, "receiver_combat_unavailable" end
@@ -55,7 +51,7 @@ local function installDefaults()
         -- An existing assignment belongs to the user, even if unsupported or
         -- currently masked by another addon's override. Never replace it.
         if not GetBindingKey(actionName(action)) then
-            for _, profile in ipairs({ defaults, fallback, digitFallback }) do
+            for _, profile in ipairs({ defaults, fallback }) do
                 local key = profile[action]
                 local bound, effective = GetBindingAction(key, false), GetBindingAction(key, true)
                 if (not bound or bound == "" or bound == "NONE")
