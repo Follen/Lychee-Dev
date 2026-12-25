@@ -984,7 +984,11 @@ fn emulate_and_vm_workloads(suite: &mut Suite) -> Result<()> {
                 let h = if toggle { 1080 } else { 1440 };
                 s.set_viewport(w, h);
                 let scene = s.snapshot_scene();
-                let runs: usize = scene.strata_batches.iter().map(|d| d.runs.len() + d.text_runs.len()).sum();
+                let runs: usize = scene
+                    .strata_batches
+                    .iter()
+                    .map(|d| d.runs.len() + d.text_runs.len())
+                    .sum();
                 let hits = s.inspect_point(w as f32 / 2.0, h as f32 / 2.0).len();
                 Ok((runs, hits))
             },

@@ -277,7 +277,10 @@ impl XmlTemplateStore {
         collect_inherited_mixins(
             texture.inherits.as_deref(),
             texture.mixin.as_deref(),
-            |name| self.get_texture_template(name).and_then(|p| p.mixin.clone()),
+            |name| {
+                self.get_texture_template(name)
+                    .and_then(|p| p.mixin.clone())
+            },
         )
     }
 

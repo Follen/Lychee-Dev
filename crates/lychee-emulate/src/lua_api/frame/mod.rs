@@ -64,7 +64,9 @@ pub(crate) fn allocate(
         _ if is_animation => WidgetType::Frame,
         "WorldFrame" => WidgetType::WorldFrame,
         "MaskTexture" => WidgetType::Texture,
-        "AnimationGroup" | "Font" | "FontFamily" | "ControlPoint" => WidgetType::Frame,
+        "AnimationGroup" | "Font" | "FontFamily" | "ControlPoint" | "ModelSceneActor" => {
+            WidgetType::Frame
+        }
         _ => WidgetType::from_str(kind)
             .or_else(|| {
                 crate::xml::widget_type_for_profile(kind, &sim(state).ok()?.profile)

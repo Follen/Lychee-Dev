@@ -6,7 +6,9 @@
 
 use crate::bridge::{FromStack, IntoStack, stack_val};
 use crate::lua_api::methods::{table_get, val_to_string};
-use crate::lua_api::{RecordedSound, SimState, SoundRequest, SoundSource, ensure_namespace, sim, sim_mut};
+use crate::lua_api::{
+    RecordedSound, SimState, SoundRequest, SoundSource, ensure_namespace, sim, sim_mut,
+};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 use serde::Serialize;
@@ -188,7 +190,11 @@ fn add_aura_sound(state: &mut LuaState) -> LuaResult<u32> {
     let Val::Num(spell_num) = spell_val else {
         return Val::Nil.into_stack(state);
     };
-    if !spell_num.is_finite() || spell_num.fract() != 0.0 || spell_num < 0.0 || spell_num > u32::MAX as f64 {
+    if !spell_num.is_finite()
+        || spell_num.fract() != 0.0
+        || spell_num < 0.0
+        || spell_num > u32::MAX as f64
+    {
         return Val::Nil.into_stack(state);
     }
     let spell_id = spell_num as u32;
@@ -225,17 +231,20 @@ fn add_aura_sound(state: &mut LuaState) -> LuaResult<u32> {
         _ => return Val::Nil.into_stack(state),
     };
 
-    let id = sim_mut(state)?.gameplay.aura_sounds.add(AuraSoundRegistration {
-        id: 0,
-        trigger,
-        unit_token,
-        spell_id,
-        sound_file_name,
-        sound_file_id,
-        output_channel,
-        throttle_seconds,
-        last_played_sec: None,
-    });
+    let id = sim_mut(state)?
+        .gameplay
+        .aura_sounds
+        .add(AuraSoundRegistration {
+            id: 0,
+            trigger,
+            unit_token,
+            spell_id,
+            sound_file_name,
+            sound_file_id,
+            output_channel,
+            throttle_seconds,
+            last_played_sec: None,
+        });
     (id as f64).into_stack(state)
 }
 

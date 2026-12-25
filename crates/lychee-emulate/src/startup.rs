@@ -86,9 +86,7 @@ pub fn advance(state: &mut LuaState, delta: u64) -> LuaResult<()> {
             let due = mode != OnUpdateMode::Disabled
                 && (!mode.requires_visibility() || host.widgets.is_ancestor_visible(index));
             drop(host);
-            if due
-                && mode.is_one_shot()
-            {
+            if due && mode.is_one_shot() {
                 let mut h = sim_mut(state)?;
                 if let Some(f) = h.widgets.get_mut_layout(index) {
                     f.on_update_mode = OnUpdateMode::Disabled;

@@ -272,7 +272,6 @@ fn open_base_lib(state: &mut LuaState) -> LuaResult<()> {
         state.global,
         &[
             ("print", base::lua_print),
-            ("type", base::lua_type),
             ("tostring", base::lua_tostring),
             ("tonumber", base::lua_tonumber),
             ("assert", base::lua_assert),
@@ -287,7 +286,6 @@ fn open_base_lib(state: &mut LuaState) -> LuaResult<()> {
             ("select", base::lua_select),
             ("unpack", base::lua_unpack),
             ("next", base::lua_next),
-            ("pairs", base::lua_pairs),
             ("ipairs", base::lua_ipairs),
             ("loadstring", base::lua_loadstring),
             ("loadfile", base::lua_loadfile),
@@ -300,6 +298,8 @@ fn open_base_lib(state: &mut LuaState) -> LuaResult<()> {
             ("gcinfo", base::lua_gcinfo),
         ],
     )?;
+    register_table_fn_leaf(state, state.global, "type", base::lua_type)?;
+    register_table_fn_leaf(state, state.global, "pairs", base::lua_pairs)?;
 
     // Global values: _G (self-referential) and _VERSION.
     register_global_val(state, "_G", Val::Table(state.global))?;
@@ -446,6 +446,7 @@ fn open_string_lib(state: &mut LuaState) -> LuaResult<()> {
             ("dump", string::str_dump),
         ],
     )?;
+    register_table_fn_leaf(state, string_table, "sub", string::str_sub_leaf)?;
     // LUA_COMPAT_GFIND: string.gfind = string.gmatch (same closure object).
     // PUC-Rio copies the value via lua_getfield/lua_setfield so gfind == gmatch.
     let gmatch_key = state.gc.intern_string_static(b"gmatch");
@@ -607,7 +608,31 @@ fn register_table_fn(
     name: &str,
     func: RustFn,
 ) -> LuaResult<()> {
-    let closure = Closure::Rust(RustClosure::new(func, name));
+    register_table_fn_with_leaf(state, table_ref, name, func, false)
+}
+
+/// Creates a leaf-eligible `RustClosure` and sets it in an arbitrary table.
+fn register_table_fn_leaf(
+    state: &mut LuaState,
+    table_ref: GcRef<Table>,
+    name: &str,
+    func: RustFn,
+) -> LuaResult<()> {
+    register_table_fn_with_leaf(state, table_ref, name, func, true)
+}
+
+fn register_table_fn_with_leaf(
+    state: &mut LuaState,
+    table_ref: GcRef<Table>,
+    name: &str,
+    func: RustFn,
+    leaf: bool,
+) -> LuaResult<()> {
+    let closure = Closure::Rust(if leaf {
+        RustClosure::new_leaf(func, name)
+    } else {
+        RustClosure::new(func, name)
+    });
     let closure_ref = state.gc.alloc_closure(closure);
 
     let key_ref = state.gc.intern_string(name.as_bytes());

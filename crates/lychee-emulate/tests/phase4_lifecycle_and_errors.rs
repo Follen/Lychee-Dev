@@ -1,7 +1,6 @@
 use lychee_emulate::{
-    ActionPlan, AdminAction, AlignmentLevel, BlizzardBootMode, BytecodeCachePolicy,
-    EmulateSession, FallbackIntlProvider, FallbackTextMeasurer, NullDataProvider, RuntimeProfile,
-    SessionConfig,
+    ActionPlan, AdminAction, AlignmentLevel, BlizzardBootMode, BytecodeCachePolicy, EmulateSession,
+    FallbackIntlProvider, FallbackTextMeasurer, NullDataProvider, RuntimeProfile, SessionConfig,
 };
 use std::{rc::Rc, sync::Arc};
 
@@ -193,8 +192,47 @@ fn callback_errors_and_minimal_ui_primitives_work_across_channels() {
     }]);
 
     let errors = session.lua_errors().join("\n");
-    assert!(!errors.contains("handled_by_pcall"), "pcall leaked: {errors}");
-    assert!(errors.contains("boom_on_update"), "missing OnUpdate error: {errors}");
-    assert!(errors.contains("boom_event_cb"), "missing RegisterEventCallback error: {errors}");
-    assert!(errors.contains("boom_secure_range"), "missing secureexecuterange error: {errors}");
+    assert!(
+        !errors.contains("handled_by_pcall"),
+        "pcall leaked: {errors}"
+    );
+    assert!(
+        errors.contains("boom_on_update"),
+        "missing OnUpdate error: {errors}"
+    );
+    assert!(
+        errors.contains("boom_event_cb"),
+        "missing RegisterEventCallback error: {errors}"
+    );
+    assert!(
+        errors.contains("boom_secure_range"),
+        "missing secureexecuterange error: {errors}"
+    );
+}
+
+#[test]
+fn model_scene_create_actor_and_lifecycle() {
+    let mut session = new_session("retail", 120107, Files::default());
+    session.fire_startup_events().expect("startup");
+    let out = session
+        .eval_addon_lua(
+            r#"
+            local ms = CreateFrame("ModelScene", "TestModelScene", UIParent)
+            local a1 = ms:CreateActor("player")
+            assert(a1 ~= nil and a1:GetObjectType() == "ModelSceneActor")
+            assert(ms:GetNumActors() == 1)
+            assert(ms:GetActorAtIndex(1) == a1)
+            assert(ms:GetActorByTag("player") == a1)
+            assert(ms:GetPlayerActor() == a1)
+            assert(a1:SetModelByFileID(12345) == true)
+            assert(a1:GetModelFileID() == 12345)
+            assert(a1:IsLoaded() == true)
+            ms:SetPaused(true)
+            assert(ms:GetPaused() == true)
+            a1:ApplyFromModelSceneActorInfo()
+            return "ok"
+            "#,
+        )
+        .expect("eval");
+    assert_eq!(out, "ok");
 }

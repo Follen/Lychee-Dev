@@ -276,11 +276,9 @@ pub fn wrap_secret_with_caps(state: &mut LuaState, value: Val, caps: u64) -> Lua
         return Ok(value);
     }
     let filtered = type_valid_secret_caps(value, caps);
-    Ok(Val::Userdata(
-        state
-            .gc
-            .alloc_userdata(Userdata::secret_with_caps(value, filtered)),
-    ))
+    Ok(Val::Userdata(state.gc.alloc_userdata(
+        Userdata::secret_with_caps(value, filtered),
+    )))
 }
 
 /// Perform a raw table lookup with a taint barrier (`secureget`).
@@ -289,7 +287,10 @@ pub fn wrap_secret_with_caps(state: &mut LuaState, value: Val, caps: u64) -> Lua
 /// taint from the looked-up field never propagates to the caller's execution frame.
 pub fn secure_raw_get(state: &mut LuaState, table: GcRef<Table>, key: Val) -> LuaResult<Val> {
     let caller_ci = state.ci.saturating_sub(1);
-    let saved_caller_taint = state.call_stack.get(caller_ci).and_then(|ci| ci.taint.clone());
+    let saved_caller_taint = state
+        .call_stack
+        .get(caller_ci)
+        .and_then(|ci| ci.taint.clone());
     check_table_access(state, table, Some(key), TableAccess::Index)?;
     let raw = state
         .gc

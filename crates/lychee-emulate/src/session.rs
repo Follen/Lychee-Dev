@@ -330,7 +330,10 @@ impl EmulateSession {
             || !s.events.is_empty()
             || s.pending_timers
             || s.gameplay.initialized().is_some_and(|gameplay| {
-                gameplay.timed_signal_maps.values().any(|map| !map.signals.is_empty())
+                gameplay
+                    .timed_signal_maps
+                    .values()
+                    .any(|map| !map.signals.is_empty())
             })
             || s.animation_groups.values().any(|g| g.playing && !g.paused)
             || !s.active_on_update_ids().is_empty()
@@ -586,19 +589,22 @@ impl EmulateSession {
             AdminAction::SetUnitHealth { unit, current, max } => {
                 let max_changed = {
                     let mut guard = self.env.state.borrow_mut();
-                    let entry = guard.world.units.entry(unit.clone()).or_insert_with(|| {
-                        UnitRecord {
-                            guid: format!("Creature-0000-{unit}"),
-                            name: unit.clone(),
-                            class_file: "WARRIOR".to_owned(),
-                            level: 80,
-                            health: *current,
-                            max_health: *max,
-                            power: 0,
-                            max_power: 0,
-                            power_type: 0,
-                        }
-                    });
+                    let entry =
+                        guard
+                            .world
+                            .units
+                            .entry(unit.clone())
+                            .or_insert_with(|| UnitRecord {
+                                guid: format!("Creature-0000-{unit}"),
+                                name: unit.clone(),
+                                class_file: "WARRIOR".to_owned(),
+                                level: 80,
+                                health: *current,
+                                max_health: *max,
+                                power: 0,
+                                max_power: 0,
+                                power_type: 0,
+                            });
                     let prev_max = entry.max_health;
                     entry.health = *current;
                     entry.max_health = *max;
@@ -622,19 +628,22 @@ impl EmulateSession {
             } => {
                 let max_changed = {
                     let mut guard = self.env.state.borrow_mut();
-                    let entry = guard.world.units.entry(unit.clone()).or_insert_with(|| {
-                        UnitRecord {
-                            guid: format!("Creature-0000-{unit}"),
-                            name: unit.clone(),
-                            class_file: "MAGE".to_owned(),
-                            level: 80,
-                            health: 100,
-                            max_health: 100,
-                            power: *current,
-                            max_power: *max,
-                            power_type: *power_type,
-                        }
-                    });
+                    let entry =
+                        guard
+                            .world
+                            .units
+                            .entry(unit.clone())
+                            .or_insert_with(|| UnitRecord {
+                                guid: format!("Creature-0000-{unit}"),
+                                name: unit.clone(),
+                                class_file: "MAGE".to_owned(),
+                                level: 80,
+                                health: 100,
+                                max_health: 100,
+                                power: *current,
+                                max_power: *max,
+                                power_type: *power_type,
+                            });
                     let prev_max = entry.max_power;
                     entry.power_type = *power_type;
                     entry.power = *current;

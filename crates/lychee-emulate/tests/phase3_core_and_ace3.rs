@@ -2628,10 +2628,13 @@ fn six_product_widget_inheritance_clear_point_and_cvar_info() -> LuaResult<()> {
             assert(eb:GetIndentedWordWrap() == true, "EditBox:GetIndentedWordWrap expected true, got " .. tostring(eb:GetIndentedWordWrap()))
             "#,
         )?;
-        env.state.borrow_mut().events.push(lychee_emulate::event::Event {
-            name: "UNIT_HEALTH".into(),
-            args: vec![lychee_emulate::event::EventArg::String("player".into())],
-        });
+        env.state
+            .borrow_mut()
+            .events
+            .push(lychee_emulate::event::Event {
+                name: "UNIT_HEALTH".into(),
+                args: vec![lychee_emulate::event::EventArg::String("player".into())],
+            });
         env.advance_us(1)?;
         env.exec(r#"assert(_G.__unitCbFired == 1, "expected RegisterUnitEventCallback to fire after ClearScripts, got " .. tostring(_G.__unitCbFired))"#)?;
         if matches!(channel, "retail" | "forever") {

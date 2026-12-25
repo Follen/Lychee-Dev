@@ -297,7 +297,13 @@ fn get_spell_charge_duration(state: &mut LuaState) -> LuaResult<u32> {
         let s = sim(state)?;
         let (st, dur, mr) = id
             .and_then(|id| s.gameplay.spell_charges.get(&id))
-            .map(|c| (c.cooldown_start_time, c.cooldown_duration, c.charge_mod_rate))
+            .map(|c| {
+                (
+                    c.cooldown_start_time,
+                    c.cooldown_duration,
+                    c.charge_mod_rate,
+                )
+            })
             .unwrap_or((0.0, 0.0, 1.0));
         (s.gameplay.secrecy.cooldowns, st, dur, mr)
     };

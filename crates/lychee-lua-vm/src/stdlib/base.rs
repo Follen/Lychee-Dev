@@ -90,7 +90,12 @@ pub fn lua_type(state: &mut LuaState) -> LuaResult<u32> {
     check_args("type", state, 1)?;
     let val = arg(state, 0);
     let r = state.gc.type_name_ref(val);
-    state.push_result(Val::Str(r))
+    if state.in_leaf_call() {
+        state.leaf_result(0, Val::Str(r));
+        Ok(1)
+    } else {
+        state.push_result(Val::Str(r))
+    }
 }
 
 /// Implements Lua's `tostring(v)`.
@@ -788,9 +793,15 @@ pub fn lua_pairs(state: &mut LuaState) -> LuaResult<u32> {
         .tables
         .get(state.global)
         .map_or(Val::Nil, |t| t.get_str(next_key, &state.gc.string_arena));
-    state.push(next_fn);
-    state.push(table_val);
-    state.push(Val::Nil);
+    if state.in_leaf_call() {
+        state.leaf_result(0, next_fn);
+        state.leaf_result(1, table_val);
+        state.leaf_result(2, Val::Nil);
+    } else {
+        state.push(next_fn);
+        state.push(table_val);
+        state.push(Val::Nil);
+    }
     Ok(3)
 }
 

@@ -738,8 +738,9 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
                 "NumLines" => push!(if text.is_empty() { 0 } else { m.line_count }),
                 "Truncated" => push!(
                     f.max_lines != 0 && m.line_count > f.max_lines
-                        || bound_width
-                            .is_some_and(|w| (!f.word_wrap || f.max_lines == 1) && m.width > w + 0.5)
+                        || bound_width.is_some_and(
+                            |w| (!f.word_wrap || f.max_lines == 1) && m.width > w + 0.5
+                        )
                 ),
                 _ => push!(m.height),
             }

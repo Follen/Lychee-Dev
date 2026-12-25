@@ -217,7 +217,8 @@ fn phase6_5_admin_actions_initial_runtime_reload_and_probe_parity() {
         actions: vec![],
     };
 
-    plan.validate().expect("all 21 new actions are initial-eligible");
+    plan.validate()
+        .expect("all 21 new actions are initial-eligible");
     session
         .apply_initial_actions(&plan.initial)
         .expect("apply initial actions");

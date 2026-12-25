@@ -69,8 +69,8 @@ pub fn strtrim(state: &mut LuaState) -> LuaResult<u32> {
         state.push(Val::Str(empty));
         return Ok(1);
     };
-    let chars = val_to_string_bytes(state, stack_val(state, 2))
-        .unwrap_or_else(|| b" \t\r\n".to_vec());
+    let chars =
+        val_to_string_bytes(state, stack_val(state, 2)).unwrap_or_else(|| b" \t\r\n".to_vec());
     let mut lookup = [false; 256];
     for &b in &chars {
         lookup[b as usize] = true;
@@ -129,10 +129,9 @@ pub fn strconcat(state: &mut LuaState) -> LuaResult<u32> {
 
 /// `strlenutf8(str)` — count UTF-8 code points (leading bytes != 10xxxxxx).
 pub fn strlenutf8(state: &mut LuaState) -> LuaResult<u32> {
-    let count = val_to_string_bytes(state, stack_val(state, 1))
-        .map_or(0usize, |bytes| {
-            bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count()
-        });
+    let count = val_to_string_bytes(state, stack_val(state, 1)).map_or(0usize, |bytes| {
+        bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count()
+    });
     state.push(Val::Num(count as f64));
     Ok(1)
 }

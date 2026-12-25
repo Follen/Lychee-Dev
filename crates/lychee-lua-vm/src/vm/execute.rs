@@ -685,6 +685,44 @@ impl LuaState {
             }
             Closure::Rust(rust_cl) => {
                 let func = rust_cl.func;
+                let leaf = rust_cl.leaf;
+
+                if leaf && closure_taint.is_none() && self.allows_leaf_call() {
+                    let saved_base = self.base;
+                    let saved_top = self.top;
+                    self.base = func_idx + 1;
+                    self.leaf_call = true;
+                    let call_result = func(self);
+                    self.leaf_call = false;
+                    let n_results = match call_result {
+                        Ok(n) => n,
+                        Err(error) => {
+                            let ci_top = self.top + LUA_MINSTACK;
+                            self.ensure_stack_len(ci_top);
+                            let ci = CallInfo::new(func_idx, func_idx + 1, ci_top, num_results);
+                            self.push_ci(ci);
+                            self.base = func_idx + 1;
+                            return Err(error);
+                        }
+                    };
+                    self.base = saved_base;
+                    if n_results != crate::vm::closure::LEAF_FALLBACK_RESULT {
+                        if num_results == LUA_MULTRET {
+                            self.top = func_idx + n_results as usize;
+                        } else {
+                            let wanted = num_results as usize;
+                            if (n_results as usize) < wanted {
+                                self.ensure_stack_len(func_idx + wanted);
+                                for offset in n_results as usize..wanted {
+                                    self.stack[func_idx + offset] = Val::Nil;
+                                }
+                            }
+                            self.top = func_idx + wanted;
+                        }
+                        return Ok(CallResult::Rust);
+                    }
+                    self.top = saved_top;
+                }
 
                 // Ensure minimum stack for Rust functions.
                 self.ensure_stack_len(self.top + LUA_MINSTACK);
@@ -998,11 +1036,13 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
             }
         };
 
+        let code = proto.code.as_slice();
+        let limit = state.instruction_limit.unwrap_or(u64::MAX);
         let mut pc = state.call_stack[state.ci].saved_pc;
         check_cancel(state, &proto, pc + 1)?;
 
         loop {
-            if pc >= proto.code.len() {
+            if pc >= code.len() {
                 return Err(runtime_error(&proto, pc, "bytecode overrun"));
             }
 
@@ -1011,7 +1051,7 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
             // After this, pc points one past the instruction being executed,
             // matching PUC-Rio's convention where pcRel(pc, p) = (pc - code) - 1
             // gives the current instruction's index.
-            let instr = Instruction::from_raw(proto.code[pc]);
+            let instr = Instruction::from_raw(code[pc]);
             pc += 1;
 
             if state.instruction_count & 255 == 0 {
@@ -1024,10 +1064,7 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                 return Err(error);
             }
 
-            if state
-                .instruction_limit
-                .is_some_and(|limit| state.instruction_count >= limit)
-            {
+            if state.instruction_count >= limit {
                 state.call_stack[state.ci].saved_pc = pc;
                 return Err(crate::runtime_error("instruction budget exceeded"));
             }
@@ -1653,7 +1690,7 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                     if !control.is_nil() {
                         // Save control variable: R(A+2) = R(A+3)
                         state.stack_set(ra + 2, control);
-                        let jump_instr = Instruction::from_raw(proto.code[pc]);
+                        let jump_instr = Instruction::from_raw(code[pc]);
                         pc = ((pc as i64) + i64::from(jump_instr.sbx())) as usize;
                     }
                     pc += 1;
@@ -1842,7 +1879,7 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
 
                     // Process pseudo-instructions for upvalue capture.
                     for _ in 0..nups {
-                        let pseudo = Instruction::from_raw(proto.code[pc]);
+                        let pseudo = Instruction::from_raw(code[pc]);
                         pc += 1;
 
                         match pseudo.opcode() {
@@ -1930,7 +1967,7 @@ fn execute_inner<const METERED: bool>(state: &mut LuaState) -> LuaResult<()> {
                     }
                     if c == 0 {
                         // Next instruction contains the real C value.
-                        c = proto.code[pc] as usize;
+                        c = code[pc] as usize;
                         pc += 1;
                     }
 

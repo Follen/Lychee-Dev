@@ -444,11 +444,7 @@ impl TextEngine {
                 m.height = if let Some(step) = uniform_step {
                     (step * keep as f32 - run.line_spacing).max(1.)
                 } else {
-                    lines[..keep]
-                        .iter()
-                        .map(|l| l.height)
-                        .sum::<f32>()
-                        .max(1.)
+                    lines[..keep].iter().map(|l| l.height).sum::<f32>().max(1.)
                 };
                 m.lineCount = run.max_lines;
             }

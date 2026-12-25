@@ -431,7 +431,11 @@ fn classic_calendar_deferred_lookup_preserves_all_day_event_queries() -> LuaResu
         for first in ["GetNumPendingInvites", "GetEventIndexInfo"] {
             let mut env = environment(channel, interface, Files::default())?;
             assert!(
-                !env.state.borrow().profile.source_family.is_mainline_family(),
+                !env.state
+                    .borrow()
+                    .profile
+                    .source_family
+                    .is_mainline_family(),
                 "{channel} must exercise the non-Mainline deferred C_Calendar path"
             );
             env.exec(&format!(

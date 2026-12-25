@@ -1285,7 +1285,9 @@ fn unwrap_live_probe_object(val: &Value) -> Result<Value> {
         match v {
             Value::Object(_) => Ok(v.clone()),
             Value::String(text) => serde_json::from_str::<Value>(text)
-                .map_err(|e| CliError::protocol(format!("live probe result is not valid JSON: {e}")))
+                .map_err(|e| {
+                    CliError::protocol(format!("live probe result is not valid JSON: {e}"))
+                })
                 .and_then(|parsed| {
                     if parsed.is_object() {
                         Ok(parsed)
@@ -2154,7 +2156,8 @@ mod import_tests {
                 }
             }
         });
-        let (actions2, _) = parse_live_probe_actions(&stringified).expect("unwrap stringified result");
+        let (actions2, _) =
+            parse_live_probe_actions(&stringified).expect("unwrap stringified result");
         assert_eq!(actions2.len(), 1);
     }
 

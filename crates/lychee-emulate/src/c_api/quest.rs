@@ -253,15 +253,7 @@ fn quest_log_info(state: &mut LuaState) -> LuaResult<u32> {
     let index = Option::<i32>::from_stack(state, 1)?
         .and_then(|n| n.checked_sub(1))
         .and_then(|n| usize::try_from(n).ok());
-    let row = index.and_then(|i| {
-        sim(state)
-            .ok()?
-            .gameplay
-            .quest_log
-            .entries
-            .get(i)
-            .cloned()
-    });
+    let row = index.and_then(|i| sim(state).ok()?.gameplay.quest_log.entries.get(i).cloned());
     let Some((idx, row)) = index.zip(row) else {
         return Ok(0);
     };

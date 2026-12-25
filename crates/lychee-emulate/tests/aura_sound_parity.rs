@@ -143,7 +143,9 @@ fn aura_sound_raid_throttle_secret_combat_remove_and_zone_clear() {
                 aura_instance_id: None,
                 spell_id: Some(400001),
             },
-            AdminAction::StepClock { delta_us: 4_990_000 },
+            AdminAction::StepClock {
+                delta_us: 4_990_000,
+            },
             AdminAction::ApplyAura {
                 unit: "player".into(),
                 spell_id: 400001,
@@ -287,8 +289,12 @@ fn aura_sound_raid_throttle_secret_combat_remove_and_zone_clear() {
     let count_before_removed = session.sound_log().len();
     session
         .apply_actions(&[
-            AdminAction::StepClock { delta_us: 6_000_000 },
-            AdminAction::ClearAuras { unit: "raid2".into() },
+            AdminAction::StepClock {
+                delta_us: 6_000_000,
+            },
+            AdminAction::ClearAuras {
+                unit: "raid2".into(),
+            },
             AdminAction::ApplyAura {
                 unit: "raid2".into(),
                 spell_id: 400001,
@@ -323,7 +329,9 @@ fn aura_sound_raid_throttle_secret_combat_remove_and_zone_clear() {
                 y: None,
                 pvp_territory: None,
             },
-            AdminAction::ClearAuras { unit: "raid3".into() },
+            AdminAction::ClearAuras {
+                unit: "raid3".into(),
+            },
             AdminAction::ApplyAura {
                 unit: "raid3".into(),
                 spell_id: 400001,

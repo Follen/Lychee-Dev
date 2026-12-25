@@ -108,8 +108,8 @@ mod perks_activities;
 mod pet_journal;
 mod ping;
 mod player_interaction_manager;
-mod ptr_extensions;
 mod product_choice;
+mod ptr_extensions;
 pub(crate) mod quest;
 mod recent_allies;
 pub(crate) mod reputation;
@@ -344,8 +344,7 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
     }
     login::install(state)?;
     account_info::install(state)?;
-    if profile.source_family.is_mainline_family()
-        && profile.channel != lychee_core::ChannelId::Beta
+    if profile.source_family.is_mainline_family() && profile.channel != lychee_core::ChannelId::Beta
     {
         weather::install(state)?;
         aura_container_util::install(state)?;

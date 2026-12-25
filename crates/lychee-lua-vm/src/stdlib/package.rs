@@ -709,6 +709,7 @@ fn register_table_fn_with_upvalues(
         upvalues,
         name: name.to_string(),
         env: None,
+        leaf: false,
     });
     let closure_ref = state.gc.alloc_closure(closure);
 
@@ -770,6 +771,7 @@ pub fn open_package_lib(state: &mut LuaState) -> LuaResult<()> {
             upvalues: vec![pkg_val],
             name: name.to_string(),
             env: None,
+            leaf: false,
         });
         let closure_ref = state.gc.alloc_closure(closure);
 

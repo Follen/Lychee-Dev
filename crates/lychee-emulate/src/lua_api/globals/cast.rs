@@ -2,7 +2,11 @@
 use crate::{SourceFamily, bridge::stack_val, lua_api::methods::*};
 use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, Val, vm::state::LuaState};
 pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
-    if borrow_state(lua.state_mut())?.profile.source_family.is_mainline_family() {
+    if borrow_state(lua.state_mut())?
+        .profile
+        .source_family
+        .is_mainline_family()
+    {
         globals_table! { lua;
             UnitCastingDuration => |s| cast_duration(s, CastSlot::Casting, false),
             UnitChannelDuration => |s| cast_duration(s, CastSlot::Channeling, false),

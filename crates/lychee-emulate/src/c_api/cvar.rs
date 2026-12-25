@@ -60,9 +60,7 @@ fn get_cvar_info(state: &mut LuaState) -> LuaResult<u32> {
     let provider = &*s.data_provider;
     let flags = match provider.cvar_meta(&name) {
         crate::DataLookup::Found { value, .. } => value.flags,
-        _ if s.cvars.is_registered(&name)
-            || s.cvars.default_value(provider, &name).is_some() =>
-        {
+        _ if s.cvars.is_registered(&name) || s.cvars.default_value(provider, &name).is_some() => {
             crate::cvars::RETAIL_UI_DEFAULTS
                 .iter()
                 .find(|(key, _, _)| {

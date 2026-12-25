@@ -44,7 +44,10 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         state.register_function("secretwrapwithcaps", secret_wrap_with_caps)?;
         state.register_function("GetNumBossTokens", |s| 8_u32.into_stack(s))?;
         state.register_function("UnitPredictedPowerCost", unit_predicted_power_cost)?;
-        state.register_function("UnitPowerAfterPredictedCost", unit_power_after_predicted_cost)?;
+        state.register_function(
+            "UnitPowerAfterPredictedCost",
+            unit_power_after_predicted_cost,
+        )?;
     }
 
     Ok(())
@@ -179,11 +182,7 @@ fn unit_predicted_power_cost(state: &mut LuaState) -> LuaResult<u32> {
 fn unit_power_after_predicted_cost(state: &mut LuaState) -> LuaResult<u32> {
     let unit = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
     let host = sim(state)?;
-    let power = host
-        .world
-        .units
-        .get(&unit)
-        .map_or(0.0, |u| u.power as f64);
+    let power = host.world.units.get(&unit).map_or(0.0, |u| u.power as f64);
     let cost = predicted_cost_for(&host, &unit);
     drop(host);
     (power - cost).into_stack(state)

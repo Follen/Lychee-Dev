@@ -425,8 +425,9 @@ fn clear_secure_slot_taint(state: &mut LuaState, table_ref: GcRef<Table>, key: V
             .string_arena
             .get(r)
             .map_or(ResolvedKey::Other, |s| ResolvedKey::Str(s.data().to_vec())),
-        Val::Num(n) => super::super::table::number_to_int_key(n)
-            .map_or(ResolvedKey::Other, ResolvedKey::Int),
+        Val::Num(n) => {
+            super::super::table::number_to_int_key(n).map_or(ResolvedKey::Other, ResolvedKey::Int)
+        }
         _ => ResolvedKey::Other,
     };
     let Some(table) = state.gc.tables.get_mut(table_ref) else {

@@ -1875,5 +1875,8 @@ print(table.concat(cmp, ","))
     let (stdout, stderr, code) = run_rilua(&src);
     assert_eq!(code, 0, "stderr: {stderr}");
     let lines: Vec<&str> = stdout.trim().lines().collect();
-    assert_eq!(lines, vec!["128,64,32,16,8,4,2,1", "00000101", "gt,gt,eq,lt"]);
+    assert_eq!(
+        lines,
+        vec!["128,64,32,16,8,4,2,1", "00000101", "gt,gt,eq,lt"]
+    );
 }

@@ -48,11 +48,26 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         v.into_stack(s)
     })?;
     lua.register_function("IsResting", sim_global_get!(|host| host.gameplay.resting))?;
-    lua.register_function("IsMounted", sim_global_get!(|host| host.gameplay.movement.mounted))?;
-    lua.register_function("IsFlying", sim_global_get!(|host| host.gameplay.movement.flying))?;
-    lua.register_function("IsSwimming", sim_global_get!(|host| host.gameplay.movement.swimming))?;
-    lua.register_function("IsFalling", sim_global_get!(|host| host.gameplay.movement.falling))?;
-    lua.register_function("IsStealthed", sim_global_get!(|host| host.gameplay.movement.stealthed))?;
+    lua.register_function(
+        "IsMounted",
+        sim_global_get!(|host| host.gameplay.movement.mounted),
+    )?;
+    lua.register_function(
+        "IsFlying",
+        sim_global_get!(|host| host.gameplay.movement.flying),
+    )?;
+    lua.register_function(
+        "IsSwimming",
+        sim_global_get!(|host| host.gameplay.movement.swimming),
+    )?;
+    lua.register_function(
+        "IsFalling",
+        sim_global_get!(|host| host.gameplay.movement.falling),
+    )?;
+    lua.register_function(
+        "IsStealthed",
+        sim_global_get!(|host| host.gameplay.movement.stealthed),
+    )?;
     lua.register_function("GetUnitSpeed", |s| {
         let token = Option::<String>::from_stack(s, 1)?.unwrap_or_else(|| "player".to_owned());
         let host = sim(s)?;

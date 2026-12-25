@@ -2210,11 +2210,12 @@ impl Interpreter<'_> {
                 self.predicate_exists(&a, state) && self.predicate_exists(&b, state)
             }
             _ => syntax::path(expr).is_some_and(|name| {
-                self.resolve_predicate(&name, state).is_some_and(|canonical| {
-                    let c = canonical.as_ref();
-                    self.calls.contains_key(c)
-                        && (ACCESS_WHEN_TRUE.contains(&c) || ACCESS_WHEN_FALSE.contains(&c))
-                })
+                self.resolve_predicate(&name, state)
+                    .is_some_and(|canonical| {
+                        let c = canonical.as_ref();
+                        self.calls.contains_key(c)
+                            && (ACCESS_WHEN_TRUE.contains(&c) || ACCESS_WHEN_FALSE.contains(&c))
+                    })
             }),
         }
     }
@@ -2226,11 +2227,12 @@ impl Interpreter<'_> {
                 .get_prefix_expr()
                 .and_then(|prefix| syntax::path(&prefix))
                 .is_some_and(|name| {
-                    self.resolve_predicate(&name, state).is_some_and(|canonical| {
-                        let c = canonical.as_ref();
-                        self.calls.contains_key(c)
-                            && (ACCESS_WHEN_TRUE.contains(&c) || ACCESS_WHEN_FALSE.contains(&c))
-                    })
+                    self.resolve_predicate(&name, state)
+                        .is_some_and(|canonical| {
+                            let c = canonical.as_ref();
+                            self.calls.contains_key(c)
+                                && (ACCESS_WHEN_TRUE.contains(&c) || ACCESS_WHEN_FALSE.contains(&c))
+                        })
                 })
         })
     }
@@ -2271,9 +2273,8 @@ impl Interpreter<'_> {
             Test::Other => {
                 // Stored boolean predicate local: `local s = issecretvalue(x); if s then return end`.
                 if let Some(var_name) = syntax::path(condition)
-                    && let Some((target_path, accessible_when_true, contents)) = state
-                        .read(&var_name)
-                        .and_then(|v| v.guard_fact.clone())
+                    && let Some((target_path, accessible_when_true, contents)) =
+                        state.read(&var_name).and_then(|v| v.guard_fact.clone())
                     && when_true == accessible_when_true
                 {
                     self.declassify_path(&target_path, state, contents);
@@ -4142,7 +4143,10 @@ mod tests {
             SafeCanAccess()
             SafePcall()
         "#;
-        let units = vec![LuaUnit::file("Safe.lua".into(), safe_source.as_bytes().to_vec())];
+        let units = vec![LuaUnit::file(
+            "Safe.lua".into(),
+            safe_source.as_bytes().to_vec(),
+        )];
         let report = analyze_flow(&units, &api.records);
         assert!(
             report.findings.is_empty(),

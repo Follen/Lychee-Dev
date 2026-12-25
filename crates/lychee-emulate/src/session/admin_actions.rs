@@ -612,8 +612,8 @@ impl EmulateSession {
                 y,
                 pvp_territory,
             } => {
-                let map_changed = map_id
-                    .is_some_and(|next| s.unit_maps.get("player").copied() != Some(next));
+                let map_changed =
+                    map_id.is_some_and(|next| s.unit_maps.get("player").copied() != Some(next));
                 let zone_changed = s.world.zone_name != *zone_name;
                 s.world.zone_name.clone_from(zone_name);
                 if let Some(name) = subzone_name {
@@ -996,13 +996,15 @@ impl EmulateSession {
                     s.gameplay.shapes.forms = specs
                         .iter()
                         .enumerate()
-                        .map(|(i, spec)| crate::lua_api::globals::shapeshift::ShapeshiftForm {
-                            name: spec.name.clone(),
-                            texture: spec.texture.clone(),
-                            spell_id: spec.spell_id,
-                            is_active: *active_index == (i as u32 + 1),
-                            is_castable: spec.is_castable,
-                        })
+                        .map(
+                            |(i, spec)| crate::lua_api::globals::shapeshift::ShapeshiftForm {
+                                name: spec.name.clone(),
+                                texture: spec.texture.clone(),
+                                spell_id: spec.spell_id,
+                                is_active: *active_index == (i as u32 + 1),
+                                is_castable: spec.is_castable,
+                            },
+                        )
                         .collect();
                     emit!("UPDATE_SHAPESHIFT_FORMS");
                 } else {
@@ -1183,7 +1185,12 @@ impl EmulateSession {
                 row.renown_reputation_earned = *reputation_earned;
                 row.renown_level_threshold = *level_threshold;
                 row.is_unlocked = *is_unlocked;
-                emit!("MAJOR_FACTION_RENOWN_LEVEL_CHANGED", faction_id, renown_level, old);
+                emit!(
+                    "MAJOR_FACTION_RENOWN_LEVEL_CHANGED",
+                    faction_id,
+                    renown_level,
+                    old
+                );
             }
             SetCombatStats {
                 unit,
@@ -1327,16 +1334,16 @@ impl EmulateSession {
                 total_quantity,
                 contains_owner_item,
             } => {
-                s.gameplay
-                    .auction_browse_results
-                    .push(crate::c_api::auction_house::AuctionBrowseResult {
+                s.gameplay.auction_browse_results.push(
+                    crate::c_api::auction_house::AuctionBrowseResult {
                         auction_id: *auction_id,
                         item_id: *item_id,
                         item_level: *item_level,
                         min_price: *min_price,
                         total_quantity: *total_quantity,
                         contains_owner_item: *contains_owner_item,
-                    });
+                    },
+                );
                 emit!("AUCTION_HOUSE_BROWSE_RESULTS_UPDATED");
             }
             SetPlayerInteraction {

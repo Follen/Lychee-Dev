@@ -266,6 +266,49 @@ impl StringTable {
         self.intern_bytes(data, hash, arena, current_white)
     }
 
+    /// Interns a slice of an existing interned string without allocating on a hit.
+    pub fn intern_subslice(
+        &mut self,
+        source: GcRef<LuaString>,
+        start: usize,
+        end: usize,
+        arena: &mut Arena<LuaString>,
+        current_white: Color,
+    ) -> Option<GcRef<LuaString>> {
+        let len = end.checked_sub(start)?;
+        let hash = {
+            let s = arena.get(source)?;
+            lua_hash(s.data().get(start..end)?)
+        };
+        let found = {
+            let data = arena.get(source)?.data().get(start..end)?;
+            let mask = self.slots.len() - 1;
+            let mut index = (hash as usize) & mask;
+            loop {
+                match self.slots[index] {
+                    InternSlot::Empty => break None,
+                    InternSlot::Deleted => {}
+                    InternSlot::String(h, r)
+                        if h == hash
+                            && arena
+                                .get(r)
+                                .is_some_and(|s| s.data().len() == len && s.data() == data) =>
+                    {
+                        break Some(r);
+                    }
+                    InternSlot::String(..) => {}
+                }
+                index = (index + 1) & mask;
+            }
+        };
+        if let Some(r) = found {
+            let _ = resurrect_if_dead(arena, r, current_white);
+            return Some(r);
+        }
+        let bytes = arena.get(source)?.data().get(start..end)?.to_vec();
+        Some(self.intern_hashed_owned(bytes, hash, arena, current_white))
+    }
+
     fn intern_bytes<B: AsRef<[u8]> + Into<Box<[u8]>>>(
         &mut self,
         data: B,

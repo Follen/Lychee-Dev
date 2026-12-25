@@ -387,7 +387,7 @@ end
 local Font=copyMethods(FontString)
 local types={Model=copyMethods(Frame),ColorSelect=copyMethods(Frame),MovieFrame=copyMethods(Frame),Checkout=copyMethods(Frame),QuestPOIFrame=copyMethods(Frame),UnitPositionFrame=copyMethods(Frame),Frame=Frame,Button=Button,CheckButton=CheckButton,FontString=FontString,Texture=Texture,Line=Line,MaskTexture=Texture,EditBox=EditBox,Slider=Slider,StatusBar=StatusBar,ScrollFrame=ScrollFrame,Cooldown=Cooldown,Minimap=Minimap,GameTooltip=Tooltip,MessageFrame=MessageFrame,ScrollingMessageFrame=MessageFrame,SimpleHTML=HTML,Font=Font,FontFamily=Font}
 for kind,methods in pairs(types) do host.native(kind,methods) end
-types.ModelScene=copyMethods(types.Model);types.PlayerModel=copyMethods(types.Model);host.native("PlayerModel",types.PlayerModel);types.DressUpModel=types.PlayerModel;types.TabardModel=types.PlayerModel;types.CinematicModel=types.PlayerModel;host.native("MapFrame",types.QuestPOIFrame);types.ScenarioPOIFrame=copyMethods(types.QuestPOIFrame)
+types.ModelScene=copyMethods(types.Model);types.ModelSceneActor=copyMethods(types.Model);types.PlayerModel=copyMethods(types.Model);host.native("PlayerModel",types.PlayerModel);types.DressUpModel=types.PlayerModel;types.TabardModel=types.PlayerModel;types.CinematicModel=types.PlayerModel;host.native("MapFrame",types.QuestPOIFrame);types.ScenarioPOIFrame=copyMethods(types.QuestPOIFrame)
 local group=copyMethods(Region)
 function group:CreateAnimation(kind,name,template) return host.create(kind or "Animation",name,self,template) end
 local anim=copyMethods(Region)
