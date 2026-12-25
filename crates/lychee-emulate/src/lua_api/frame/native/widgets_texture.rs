@@ -368,12 +368,22 @@ frame_visual_set!(
     |frame, mode| frame.texture_slice_mode = mode
 );
 
+frame_visual_set!(
+    set_texture_slice_shrink_mode,
+    |state| match stack_val(state, 2) {
+        Val::Num(n) => n as i32,
+        _ => 0,
+    },
+    |frame, mode| frame.texture_slice_shrink_mode = mode
+);
+
 pub(super) fn clear_texture_slice(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     let mut sim = borrow_state_mut(state)?;
     if let Some(frame) = sim.widgets.get_mut_visual(id) {
         frame.texture_slice_margins = (0.0, 0.0, 0.0, 0.0);
         frame.texture_slice_mode = 0;
+        frame.texture_slice_shrink_mode = 0;
     }
     Ok(0)
 }

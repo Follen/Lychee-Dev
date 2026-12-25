@@ -170,24 +170,94 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_UIColor", { "GetColors" => get_colors })?;
     Ok(())
 }
+const FALLBACK_GLOBAL_COLORS: &[(&str, u32)] = &[
+    ("NORMAL_FONT_COLOR", 0xFFFFD100),
+    ("HIGHLIGHT_FONT_COLOR", 0xFFFFFFFF),
+    ("WHITE_FONT_COLOR", 0xFFFFFFFF),
+    ("BLACK_FONT_COLOR", 0xFF000000),
+    ("RED_FONT_COLOR", 0xFFFF2020),
+    ("DIM_RED_FONT_COLOR", 0xFFD42020),
+    ("GREEN_FONT_COLOR", 0xFF20FF20),
+    ("YELLOW_FONT_COLOR", 0xFFFFFF00),
+    ("ORANGE_FONT_COLOR", 0xFFFF8040),
+    ("GOLD_FONT_COLOR", 0xFFFFD100),
+    ("GRAY_FONT_COLOR", 0xFF808080),
+    ("LIGHTGRAY_FONT_COLOR", 0xFF999999),
+    ("DISABLED_FONT_COLOR", 0xFF808080),
+    ("WARNING_FONT_COLOR", 0xFFFF4800),
+    ("BRIGHTBLUE_FONT_COLOR", 0xFF00B4FF),
+    ("LIGHTBLUE_FONT_COLOR", 0xFF80C0FF),
+    ("BATTLENET_FONT_COLOR", 0xFF82C5FF),
+    ("TRANSMOGRIFY_FONT_COLOR", 0xFFFF80FF),
+    ("PASSIVE_SPELL_FONT_COLOR", 0xFFFFD100),
+    ("FACTION_RED_COLOR", 0xFFCC4C38),
+    ("FACTION_ORANGE_COLOR", 0xFFE67E22),
+    ("FACTION_YELLOW_COLOR", 0xFFF2C94C),
+    ("FACTION_GREEN_COLOR", 0xFF00CC44),
+    ("PLAYER_FACTION_COLOR_HORDE", 0xFFFF2020),
+    ("PLAYER_FACTION_COLOR_ALLIANCE", 0xFF0070DD),
+    ("PVP_SCOREBOARD_HORDE_CELL_COLOR", 0xFFFF4040),
+    ("PVP_SCOREBOARD_ALLIANCE_CELL_COLOR", 0xFF4090FF),
+    ("KYRIAN_BLUE_COLOR", 0xFF68CCEF),
+    ("VENTHYR_RED_COLOR", 0xFFFF4040),
+    ("NIGHT_FAE_BLUE_COLOR", 0xFF3F68FF),
+    ("NECROLORD_GREEN_COLOR", 0xFF40BF40),
+    ("ITEM_POOR_COLOR", 0xFF9D9D9D),
+    ("ITEM_STANDARD_COLOR", 0xFFFFFFFF),
+    ("ITEM_GOOD_COLOR", 0xFF1EFF00),
+    ("ITEM_UNCOMMON_COLOR", 0xFF1EFF00),
+    ("ITEM_SUPERIOR_COLOR", 0xFF0070DD),
+    ("ITEM_RARE_COLOR", 0xFF0070DD),
+    ("ITEM_EPIC_COLOR", 0xFFA335EE),
+    ("ITEM_LEGENDARY_COLOR", 0xFFFF8000),
+    ("ITEM_ARTIFACT_COLOR", 0xFFE6CC80),
+    ("ITEM_WOW_TOKEN_COLOR", 0xFF00CCFF),
+    ("PANEL_BACKGROUND_COLOR", 0xFF202020),
+    ("PAPER_FRAME_EXPANDED_COLOR", 0xFFFFFFFF),
+    ("PAPER_FRAME_COLLAPSED_COLOR", 0xFF808080),
+    ("TUTORIAL_FONT_COLOR", 0xFFFFD100),
+    ("FRIENDS_BNET_NAME_COLOR", 0xFF82C5FF),
+    ("FRIENDS_WOW_NAME_COLOR", 0xFFFDE08B),
+    ("FRIENDS_GRAY_COLOR", 0xFF808080),
+    ("FRIENDS_OFFLINE_COLOR", 0xFF808080),
+    ("PURE_RED_COLOR", 0xFFFF0000),
+    ("PURE_GREEN_COLOR", 0xFF00FF00),
+    ("PURE_BLUE_COLOR", 0xFF0000FF),
+    ("TOOLTIP_DEFAULT_COLOR", 0xFFFFFFFF),
+    ("TOOLTIP_DEFAULT_BACKGROUND_COLOR", 0xFF172136),
+    ("DARKYELLOW_FONT_COLOR", 0xFFFFB400),
+    ("LIGHTYELLOW_FONT_COLOR", 0xFFFFFF9A),
+    ("DIM_GREEN_FONT_COLOR", 0xFF20AA20),
+    ("UNCOMMON_GREEN_COLOR", 0xFF1EFF00),
+    ("RARE_BLUE_COLOR", 0xFF0070DD),
+    ("EPIC_PURPLE_COLOR", 0xFFA335EE),
+    ("LEGENDARY_ORANGE_COLOR", 0xFFFF8000),
+    ("HEIRLOOM_BLUE_COLOR", 0xFF00CCFF),
+    ("ARTIFACT_GOLD_COLOR", 0xFFE6CC80),
+];
+
 fn get_colors(state: &mut LuaState) -> LuaResult<u32> {
     let s = sim(state)?;
     let data = &*s.data_provider;
     let rows = data.all_global_colors();
     drop(s);
-    let DataLookup::Found { value: rows, .. } = rows else {
-        return Ok(0);
+    let list = create_table(state);
+    let Val::Table(listref) = list else {
+        unreachable!()
+    };
+    state.push(list);
+    let rows: Vec<(String, u32)> = match rows {
+        DataLookup::Found { value: rows, .. } if !rows.is_empty() => rows,
+        _ => FALLBACK_GLOBAL_COLORS
+            .iter()
+            .map(|(tag, argb)| ((*tag).to_string(), *argb))
+            .collect(),
     };
     let mixin = state.get_global_val("ColorMixin");
     let mix = state.get_global_val("Mixin");
     if !rows.is_empty() && mixin.is_nil() {
         return Err(runtime_error("unable to find ColorMixin"));
     }
-    let list = create_table(state);
-    let Val::Table(listref) = list else {
-        unreachable!()
-    };
-    state.push(list);
     for (i, (tag, color)) in rows.into_iter().enumerate() {
         let [a, r, g, b] = color.to_be_bytes().map(|c| f64::from(f32::from(c) / 255.));
         let c = lua_record!(state, {

@@ -606,6 +606,29 @@ pub(super) fn set_to_target_value(state: &mut LuaState) -> LuaResult<u32> {
     Ok(0)
 }
 
+pub(super) fn set_timer_duration(state: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id_from_stack(state, 1)?;
+    let duration = stack_val(state, 2);
+    let direction = number_arg(state, 4) as i32;
+    let fields = get_or_create_frame_fields(state, id);
+    table_set_static(state, fields, TIMER_DURATION_FIELD, duration);
+    if let Some((span, elapsed, secret)) = crate::c_api::duration::timing_snapshot(state, duration)
+    {
+        let mut sim = borrow_state_mut(state)?;
+        if let Some(f) = sim.widgets.get_mut_visual(id) {
+            f.statusbar_min = 0.0;
+            f.statusbar_max = span;
+            f.statusbar_value = if direction == 1 {
+                (span - elapsed).max(0.0)
+            } else {
+                elapsed
+            };
+            f.secret_timing = secret;
+        }
+    }
+    Ok(0)
+}
+
 pub(super) fn get_timer_duration(state: &mut LuaState) -> LuaResult<u32> {
     let id = frame_id_from_stack(state, 1)?;
     super::secret_origin::require_timing_readable(state, id)?;

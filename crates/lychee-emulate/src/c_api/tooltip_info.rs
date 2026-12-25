@@ -2,6 +2,7 @@
 
 use crate::c_api::source_family;
 mod comparison;
+mod extended;
 use crate::{
     DataLookup, ItemTooltipQuery,
     bridge::IntoStack,
@@ -21,8 +22,29 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
                 publish(s, ItemTooltipQuery::TradeSkill { recipe, reagent })
             }),
             "GetUnit" => unit_tooltip,
+            "GetUnitAura" => |s| unit_aura_tooltip(s, None),
+            "GetUnitBuff" => |s| unit_aura_tooltip(s, Some(true)),
+            "GetUnitDebuff" => |s| unit_aura_tooltip(s, Some(false)),
+            "GetUnitBuffByAuraInstanceID" => |s| unit_aura_by_id_tooltip(s, Some(true)),
+            "GetUnitDebuffByAuraInstanceID" => |s| unit_aura_by_id_tooltip(s, Some(false)),
+            "GetAction" => action_tooltip,
+            "GetCurrencyByID" => currency_tooltip,
+            "GetEquipmentSet" => equipment_set_tooltip,
             "GetSpellByID" => spell_by_id,
             "GetHyperlink" => hyperlink_tooltip,
+        })?;
+        extended::install(s)?;
+    }
+    if matches!(
+        sim(s)?.profile.channel,
+        lychee_core::ChannelId::Retail
+            | lychee_core::ChannelId::Ptr
+            | lychee_core::ChannelId::Ptr2
+            | lychee_core::ChannelId::Beta
+            | lychee_core::ChannelId::ForeverPtr
+    ) {
+        c_ns!(s, "C_TooltipInfo", {
+            "GetMawBuff" => maw_buff_tooltip,
         })?;
     }
     Ok(())
@@ -93,6 +115,176 @@ fn spell_by_id(s: &mut LuaState) -> LuaResult<u32> {
     let tooltip = serde_json::json!({
         "type": 1,
         "id": id,
+        "lines": [{ "type": 0, "leftText": name }],
+    });
+    json_to_lua_value(s, tooltip).into_stack(s)
+}
+
+fn aura_to_tooltip(s: &mut LuaState, aura: &crate::AuraRecord) -> LuaResult<u32> {
+    let (secret_all, secret_id, secret_name) = {
+        let h = sim(s)?;
+        if h.profile.caps.secret_values_12_0 {
+            let all = crate::c_api::unit_auras::aura_is_secret(&h, aura.spell_id);
+            let id = all || aura.secret_fields.iter().any(|f| f == "spellId");
+            let name = all || aura.secret_fields.iter().any(|f| f == "name");
+            (all, id, name)
+        } else {
+            (false, false, false)
+        }
+    };
+    if !secret_all && !secret_id && !secret_name {
+        let tooltip = serde_json::json!({
+            "type": 7,
+            "id": aura.spell_id,
+            "lines": [
+                { "type": 0, "leftText": aura.name },
+            ],
+        });
+        return json_to_lua_value(s, tooltip).into_stack(s);
+    }
+    let name_val = crate::lua_api::methods::create_string(s, &aura.name);
+    let name_val = if secret_name {
+        lychee_lua_vm::table_security::wrap_secret(s, name_val)?
+    } else {
+        name_val
+    };
+    let line = lua_obj!(s, {
+        "type" => 0_u32,
+        "leftText" => name_val,
+    });
+    let lines = lua_array!(s, v in [line] => v);
+    let id_val = Val::Num(f64::from(aura.spell_id));
+    let id_val = if secret_id {
+        lychee_lua_vm::table_security::wrap_secret(s, id_val)?
+    } else {
+        id_val
+    };
+    lua_obj!(s, {
+        "type" => 7_u32,
+        "id" => id_val,
+        "lines" => lines,
+    })
+    .into_stack(s)
+}
+
+fn unit_aura_tooltip(s: &mut LuaState, force_helpful: Option<bool>) -> LuaResult<u32> {
+    use crate::bridge::FromStack;
+    let unit = crate::lua_api::methods::val_to_string(s, crate::bridge::stack_val(s, 1))
+        .unwrap_or_default();
+    let idx = usize::try_from(i32::from_stack(s, 2)?.saturating_sub(1)).unwrap_or(usize::MAX);
+    let filter = Option::<String>::from_stack(s, 3)?.unwrap_or_default();
+    let helpful = force_helpful.unwrap_or_else(|| !filter.split('|').any(|v| v == "HARMFUL"));
+    let aura = sim(s)?
+        .world
+        .auras
+        .get(&unit)
+        .and_then(|list| list.iter().filter(|a| a.is_helpful == helpful).nth(idx))
+        .cloned();
+    match aura {
+        Some(a) => aura_to_tooltip(s, &a),
+        None => Ok(0),
+    }
+}
+
+fn unit_aura_by_id_tooltip(s: &mut LuaState, force_helpful: Option<bool>) -> LuaResult<u32> {
+    use crate::bridge::FromStack;
+    let unit = crate::lua_api::methods::val_to_string(s, crate::bridge::stack_val(s, 1))
+        .unwrap_or_default();
+    let aid = f64::from_stack(s, 2)? as u64;
+    let aura = sim(s)?
+        .world
+        .auras
+        .get(&unit)
+        .and_then(|list| {
+            list.iter().find(|a| {
+                a.aura_instance_id == aid && force_helpful.is_none_or(|h| a.is_helpful == h)
+            })
+        })
+        .cloned();
+    match aura {
+        Some(a) => aura_to_tooltip(s, &a),
+        None => Ok(0),
+    }
+}
+
+fn action_tooltip(s: &mut LuaState) -> LuaResult<u32> {
+    use crate::bridge::FromStack;
+    use crate::c_api::spell::action_bar::Action;
+    let slot = u32::from_stack(s, 1)?;
+    let action = sim(s)?
+        .gameplay
+        .action_bar
+        .slots
+        .get(&slot)
+        .map(|entry| entry.action.clone());
+    match action {
+        Some(Action::Item(id)) => publish(s, ItemTooltipQuery::Item(id)),
+        Some(Action::Spell(id)) => {
+            let name = match sim(s)?.data_provider.spell_name(id) {
+                DataLookup::Found { value, .. } => value.to_string(),
+                _ => format!("Spell #{id}"),
+            };
+            let tooltip = serde_json::json!({
+                "type": 1,
+                "id": id,
+                "lines": [{ "type": 0, "leftText": name }],
+            });
+            json_to_lua_value(s, tooltip).into_stack(s)
+        }
+        _ => Ok(0),
+    }
+}
+
+fn currency_tooltip(s: &mut LuaState) -> LuaResult<u32> {
+    use crate::bridge::FromStack;
+    let id = u32::from_stack(s, 1)?;
+    let info = sim(s)?.gameplay.currency_info.get(&id).cloned();
+    let Some(info) = info else { return Ok(0) };
+    let name = info
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Currency");
+    let tooltip = serde_json::json!({
+        "type": 5,
+        "id": id,
+        "lines": [{ "type": 0, "leftText": name }],
+    });
+    json_to_lua_value(s, tooltip).into_stack(s)
+}
+
+fn equipment_set_tooltip(s: &mut LuaState) -> LuaResult<u32> {
+    use crate::bridge::FromStack;
+    let id = i32::from_stack(s, 1)?;
+    let set = sim(s)?
+        .gameplay
+        .equipment_manager
+        .sets
+        .iter()
+        .find(|v| v.id == id)
+        .cloned();
+    let Some(set) = set else { return Ok(0) };
+    let tooltip = serde_json::json!({
+        "type": 11,
+        "id": set.id,
+        "lines": [{ "type": 0, "leftText": set.name }],
+    });
+    json_to_lua_value(s, tooltip).into_stack(s)
+}
+
+fn maw_buff_tooltip(s: &mut LuaState) -> LuaResult<u32> {
+    use crate::bridge::FromStack;
+    let idx = usize::try_from(i32::from_stack(s, 1)?.saturating_sub(1)).unwrap_or(usize::MAX);
+    let spell_id = sim(s)?.gameplay.maw_buffs.get(idx).copied();
+    let Some(spell_id) = spell_id else {
+        return Ok(0);
+    };
+    let name = match sim(s)?.data_provider.spell_name(spell_id) {
+        DataLookup::Found { value, .. } => value.to_string(),
+        _ => format!("Anima Power #{spell_id}"),
+    };
+    let tooltip = serde_json::json!({
+        "type": 1,
+        "id": spell_id,
         "lines": [{ "type": 0, "leftText": name }],
     });
     json_to_lua_value(s, tooltip).into_stack(s)

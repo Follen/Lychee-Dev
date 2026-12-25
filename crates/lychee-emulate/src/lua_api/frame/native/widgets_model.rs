@@ -481,6 +481,104 @@ frame_get!(scene_get_fog_color, |f| {
 
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/frame/methods/widgets/model/model_scene_actors.rs, GPL-3.0-only).
 
+pub(super) fn scene_create_actor(state: &mut LuaState) -> LuaResult<u32> {
+    let scene_id = frame_id_from_stack(state, 1)?;
+    let name = widgets_shared::opt_string(state, 2);
+    let template = Option::<String>::from_stack(state, 3)?.filter(|s| !s.trim().is_empty());
+    let tag = name.clone();
+    let actor = crate::loader::template::construct(
+        state,
+        "ModelSceneActor",
+        name,
+        Some(scene_id),
+        template.as_deref(),
+        None,
+    )?;
+    let actor_id = crate::lua_api::frame::id(state, actor)?;
+    let mut sim = borrow_state_mut(state)?;
+    if let Some(scene) = sim.widgets.get_mut_visual(scene_id) {
+        let model = scene.model_state_mut();
+        model.model_scene_actor_ids.push(actor_id);
+        if let Some(tag) = tag.filter(|t| !t.is_empty()) {
+            model
+                .model_scene_actor_tags
+                .retain(|(existing, _)| existing != &tag);
+            model.model_scene_actor_tags.push((tag, actor_id));
+        }
+    }
+    drop(sim);
+    state.push(actor);
+    Ok(1)
+}
+
+pub(super) fn scene_get_player_actor(state: &mut LuaState) -> LuaResult<u32> {
+    let scene_id = frame_id_from_stack(state, 1)?;
+    let tag = widgets_shared::opt_string(state, 2).unwrap_or_else(|| "player".to_string());
+    let actor_id = borrow_state(state)?
+        .widgets
+        .get(scene_id)
+        .and_then(|scene| {
+            let m = scene.model_state();
+            m.model_scene_actor_tags
+                .iter()
+                .find(|(existing, _)| existing == &tag)
+                .map(|(_, id)| *id)
+                .or_else(|| m.model_scene_actor_ids.first().copied())
+        });
+    if let Some(actor_id) = actor_id {
+        let actor = frame_ref(state, actor_id)?;
+        state.push(actor);
+    } else {
+        state.push(Val::Nil);
+    }
+    Ok(1)
+}
+
+frame_visual_set!(
+    scene_set_paused,
+    |state| strict_bool_arg(state, 2),
+    |frame, paused| frame.model_state_mut().model_scene_state.paused = paused
+);
+
+pub(super) fn set_model_by_file_id(state: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id_from_stack(state, 1)?;
+    let file_id = number_arg(state, 2) as i64;
+    let use_cached = strict_bool_arg(state, 3);
+    let mut sim = borrow_state_mut(state)?;
+    if let Some(frame) = sim.widgets.get_mut_visual(id) {
+        let model = frame.model_state_mut();
+        model.model_path = None;
+        model.model_file_id = Some(file_id);
+        model.model_appearance.use_cached_model = use_cached;
+    }
+    drop(sim);
+    state.push(Val::Bool(file_id > 0));
+    Ok(1)
+}
+
+pub(super) fn scene_project_3d_point_to_2d(state: &mut LuaState) -> LuaResult<u32> {
+    state.push(Val::Num(0.0));
+    state.push(Val::Num(0.0));
+    state.push(Val::Num(1.0));
+    Ok(3)
+}
+
+pub(super) fn actor_get_bounding_box(state: &mut LuaState) -> LuaResult<u32> {
+    for v in [-0.5_f64, -0.5, 0.0, 0.5, 0.5, 1.0] {
+        state.push(Val::Num(v));
+    }
+    Ok(6)
+}
+
+pub(super) fn actor_is_loaded(state: &mut LuaState) -> LuaResult<u32> {
+    state.push(Val::Bool(true));
+    Ok(1)
+}
+
+pub(super) fn actor_noop(_state: &mut LuaState) -> LuaResult<u32> {
+    Ok(0)
+}
+
 pub(super) fn scene_get_actor_by_tag(state: &mut LuaState) -> LuaResult<u32> {
     let scene_id = frame_id_from_stack(state, 1)?;
     let Some(tag) = widgets_shared::opt_string(state, 2) else {

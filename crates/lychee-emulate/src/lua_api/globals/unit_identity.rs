@@ -5,7 +5,12 @@ use lychee_lua_vm::table_security;
 
 pub(super) fn unit<'a>(s: &'a SimState, token: &str) -> Option<&'a UnitRecord> {
     s.world.units.get(token).or_else(|| {
-        let guid = s.world.target_guid.as_ref().filter(|_| token == "target")?;
+        let guid = match token {
+            "target" => s.world.target_guid.as_ref(),
+            "focus" => s.world.focus_guid.as_ref(),
+            "mouseover" => s.world.mouseover_guid.as_ref(),
+            _ => None,
+        }?;
         s.world.units.values().find(|u| &u.guid == guid)
     })
 }
@@ -43,6 +48,43 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         v.into_stack(s)
     })?;
     lua.register_function("IsResting", sim_global_get!(|host| host.gameplay.resting))?;
+    lua.register_function(
+        "IsMounted",
+        sim_global_get!(|host| host.gameplay.movement.mounted),
+    )?;
+    lua.register_function(
+        "IsFlying",
+        sim_global_get!(|host| host.gameplay.movement.flying),
+    )?;
+    lua.register_function(
+        "IsSwimming",
+        sim_global_get!(|host| host.gameplay.movement.swimming),
+    )?;
+    lua.register_function(
+        "IsFalling",
+        sim_global_get!(|host| host.gameplay.movement.falling),
+    )?;
+    lua.register_function(
+        "IsStealthed",
+        sim_global_get!(|host| host.gameplay.movement.stealthed),
+    )?;
+    lua.register_function("GetUnitSpeed", |s| {
+        let token = Option::<String>::from_stack(s, 1)?.unwrap_or_else(|| "player".to_owned());
+        let host = sim(s)?;
+        let (cur, run, fly, swim) = if token == "player" {
+            let m = &host.gameplay.movement;
+            let cur = if m.moving {
+                if m.speed > 0.0 { m.speed } else { 7.0 }
+            } else {
+                0.0
+            };
+            (cur, 7.0, 14.0, 4.7222)
+        } else {
+            (0.0, 7.0, 14.0, 4.7222)
+        };
+        drop(host);
+        (cur, run, fly, swim).into_stack(s)
+    })?;
     lua.register_function("UnitRealmRelationship", |s| {
         let token = String::from_stack(s, 1)?;
         let host = sim(s)?;

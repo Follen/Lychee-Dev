@@ -116,10 +116,10 @@ pub(super) fn prepared_node(text: &str, state: &mut SimState) -> Result<Arc<Pars
 }
 
 impl XmlPack {
-    pub const ABI: &'static str = "xml-1";
+    pub const ABI: &'static str = "xml-2";
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut input = unseal(b"LYXML001", bytes)?;
+        let mut input = unseal(b"LYXML002", bytes)?;
         let mut pack = Self::default();
         while !input.is_empty() {
             let (&kind, rest) = input.split_first()?;
@@ -183,7 +183,7 @@ impl XmlPack {
         let mut payload = Vec::new();
         append(&mut payload, 0, &self.documents);
         append(&mut payload, 1, &self.nodes);
-        seal(b"LYXML001", payload)
+        seal(b"LYXML002", payload)
     }
 
     pub(crate) fn save_if_changed(

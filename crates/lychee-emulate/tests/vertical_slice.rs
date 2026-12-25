@@ -4,9 +4,7 @@ use session_assertions::SessionAssertions;
 
 use std::path::PathBuf;
 
-use lychee_emulate::{
-    AdminAction, EmulateSession, HostInputEvent, MouseButton, SessionConfig,
-};
+use lychee_emulate::{AdminAction, EmulateSession, HostInputEvent, MouseButton, SessionConfig};
 
 fn repo_addon_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -20,7 +18,10 @@ fn boot_lychee_dev_session() -> EmulateSession {
     assert_eq!(config.profile.channel.as_str(), "retail");
     assert_eq!(config.profile.interface_version, 120_107);
     assert_eq!(config.profile.locale, "zhCN");
-    assert_eq!((config.viewport_width, config.viewport_height), (2560, 1440));
+    assert_eq!(
+        (config.viewport_width, config.viewport_height),
+        (2560, 1440)
+    );
     assert!((config.ui_scale - 1.0).abs() < f32::EPSILON);
 
     let mut session = EmulateSession::new(config, None, None).expect("create session");
@@ -29,11 +30,23 @@ fn boot_lychee_dev_session() -> EmulateSession {
         .load_addon_dir(&addon_dir, Some(&addon_dir.join("Lychee Dev.toc")))
         .expect("load real Lychee Dev.toc");
     assert_eq!(report.addon_name, "Lychee Dev");
-    assert!(report.files_loaded >= 40, "expected >= 40 files, got {}", report.files_loaded);
-    assert!(report.lua_errors.is_empty(), "load errors: {:?}", report.lua_errors);
+    assert!(
+        report.files_loaded >= 40,
+        "expected >= 40 files, got {}",
+        report.files_loaded
+    );
+    assert!(
+        report.lua_errors.is_empty(),
+        "load errors: {:?}",
+        report.lua_errors
+    );
 
     session.fire_startup_events().expect("fire startup events");
-    assert!(session.lua_errors().is_empty(), "startup errors: {:?}", session.lua_errors());
+    assert!(
+        session.lua_errors().is_empty(),
+        "startup errors: {:?}",
+        session.lua_errors()
+    );
     session
 }
 
@@ -55,7 +68,10 @@ fn real_lychee_dev_addon_boots_isolates_admin_and_opens_events_page() {
     session.assert_lua("LycheeDevInternal.Workbench.IsShown()", "true");
 
     // Click the real "事件" navigation tab using its computed screen rect center.
-    let tab_id = session.frame_by_lua_expression("LycheeToolkitWindow.pageTabs.events").unwrap().frame_id;
+    let tab_id = session
+        .frame_by_lua_expression("LycheeToolkitWindow.pageTabs.events")
+        .unwrap()
+        .frame_id;
     let tab_summary = session
         .frame_by_id_or_name(&tab_id.to_string())
         .expect("events tab summary");
@@ -71,7 +87,11 @@ fn real_lychee_dev_addon_boots_isolates_admin_and_opens_events_page() {
         .expect("click events tab");
 
     session.assert_lua("LycheeDevInternal.Workbench.GetActivePage()", "events");
-    assert!(session.lua_errors().is_empty(), "lua errors: {:?}", session.lua_errors());
+    assert!(
+        session.lua_errors().is_empty(),
+        "lua errors: {:?}",
+        session.lua_errors()
+    );
 }
 
 #[test]
@@ -83,7 +103,10 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
     session.step_frames(12).unwrap();
 
     // --- Gate 2: EditBox focus, IME preedit -> commit, backspace, ASCII filter, Enter ---
-    let edit_id = session.frame_by_lua_expression("LycheeDevInternal.Workbench.GetPage('events').inputPanel.editBox").unwrap().frame_id;
+    let edit_id = session
+        .frame_by_lua_expression("LycheeDevInternal.Workbench.GetPage('events').inputPanel.editBox")
+        .unwrap()
+        .frame_id;
     let edit_rect = session
         .frame_by_id_or_name(&edit_id.to_string())
         .expect("editBox summary")
@@ -162,7 +185,10 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
     );
 
     // --- Gate 1: Button click via real hit-testing ---
-    let btn_id = session.frame_by_lua_expression("LycheeDevInternal.Workbench.GetPage('events').monitorButton").unwrap().frame_id;
+    let btn_id = session
+        .frame_by_lua_expression("LycheeDevInternal.Workbench.GetPage('events').monitorButton")
+        .unwrap()
+        .frame_id;
     let btn_rect = session
         .frame_by_id_or_name(&btn_id.to_string())
         .expect("monitorButton summary")
@@ -186,7 +212,12 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
         }])
         .unwrap();
     assert!(receipt.lua_errors.is_empty());
-    assert_eq!(session.probe_restricted_lua("UnitHealth('player')").unwrap(), "73");
+    assert_eq!(
+        session
+            .probe_restricted_lua("UnitHealth('player')")
+            .unwrap(),
+        "73"
+    );
     let fired: Vec<String> = session.event_trace()[trace_before..]
         .iter()
         .map(|e| e.event.clone())
@@ -252,7 +283,10 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
         .unwrap()
         .value
         .unwrap_or(0.0);
-    assert!(after_wheel > 0.0, "expected wheel scroll > 0, got {after_wheel}");
+    assert!(
+        after_wheel > 0.0,
+        "expected wheel scroll > 0, got {after_wheel}"
+    );
 
     // Slider drag + release outside window bounds cleans up drag capture cleanly.
     session
@@ -273,7 +307,10 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
         .unwrap()
         .value
         .unwrap_or(0.0);
-    assert!(dragged_val > after_wheel, "expected slider drag to increase scroll");
+    assert!(
+        dragged_val > after_wheel,
+        "expected slider drag to increase scroll"
+    );
 
     session
         .dispatch_input(HostInputEvent::MouseUp {
@@ -297,7 +334,11 @@ fn gates_1_2_3_4_real_events_page_interaction_ime_admin_and_scroll() {
         (after_release_move - dragged_val).abs() < 0.01,
         "drag capture must stop after out-of-window MouseUp"
     );
-    assert!(session.lua_errors().is_empty(), "lua errors: {:?}", session.lua_errors());
+    assert!(
+        session.lua_errors().is_empty(),
+        "lua errors: {:?}",
+        session.lua_errors()
+    );
 }
 
 #[test]
@@ -347,7 +388,9 @@ fn gate_3b_nested_framexml_scrollframe_scissor_and_hit_clipping() {
 "#;
     session.load_xml_fragment(xml).unwrap();
     session
-        .eval_addon_lua("DeepClippedButton:SetScript('OnClick', function() _G.DEEP_CLICKED = true end)")
+        .eval_addon_lua(
+            "DeepClippedButton:SetScript('OnClick', function() _G.DEEP_CLICKED = true end)",
+        )
         .unwrap();
 
     // Before scrolling, DeepClippedButton is at y = 100 + 50 + 260 = 410, outside InnerScroll bottom (150 + 200 = 350).
@@ -355,12 +398,16 @@ fn gate_3b_nested_framexml_scrollframe_scissor_and_hit_clipping() {
     assert_eq!(btn_before.scissor_rect, [150, 150, 400, 350]);
     let hits_before = session.inspect_point(btn_before.rect.x + 20.0, btn_before.rect.y + 20.0);
     assert!(
-        hits_before.iter().all(|h| h.name.as_deref() != Some("DeepClippedButton")),
+        hits_before
+            .iter()
+            .all(|h| h.name.as_deref() != Some("DeepClippedButton")),
         "button outside nested scissor must not be clickable"
     );
 
     // Scroll InnerScroll down by 120px so DeepClippedButton moves into [150, 350] scissor rect.
-    session.eval_addon_lua("InnerScroll:SetVerticalScroll(120)").unwrap();
+    session
+        .eval_addon_lua("InnerScroll:SetVerticalScroll(120)")
+        .unwrap();
     let btn_after = session.frame_by_id_or_name("DeepClippedButton").unwrap();
     assert_eq!(btn_after.scissor_rect, [150, 150, 400, 350]);
     assert!(btn_after.rect.y >= 150.0 && btn_after.rect.y + btn_after.rect.height <= 350.0);
@@ -380,7 +427,8 @@ fn gate_5_three_independent_sessions_produce_identical_hashes() {
     let run_once = || {
         let mut s = boot_lychee_dev_session();
         s.run_slash_command("/dev", "").unwrap();
-        s.eval_addon_lua("LycheeDevInternal.Workbench.ShowPage('events')").unwrap();
+        s.eval_addon_lua("LycheeDevInternal.Workbench.ShowPage('events')")
+            .unwrap();
         let receipt = s
             .apply_actions(&[
                 AdminAction::SetUnitHealth {
@@ -391,7 +439,11 @@ fn gate_5_three_independent_sessions_produce_identical_hashes() {
                 AdminAction::StepFrames { frames: 3 },
             ])
             .unwrap();
-        (receipt.world_hash, receipt.event_trace_hash, receipt.scene_hash)
+        (
+            receipt.world_hash,
+            receipt.event_trace_hash,
+            receipt.scene_hash,
+        )
     };
 
     let r1 = run_once();
@@ -452,8 +504,9 @@ fn atomic_hot_reload_keeps_previous_generation_intact_on_syntax_error() {
 #[test]
 fn animation_group_alpha_translation_scale_rotation_and_theme_reveal_work_deterministically() {
     let mut session = boot_lychee_dev_session();
-    session.eval_addon_lua(
-        r#"
+    session
+        .eval_addon_lua(
+            r#"
         local f = CreateFrame("Frame", "AnimTestFrame", UIParent)
         f:SetSize(100, 40)
         f:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 50, -50)
@@ -482,8 +535,8 @@ fn animation_group_alpha_translation_scale_rotation_and_theme_reveal_work_determ
         ag:SetScript("OnFinished", function() _G.ANIM_EVENTS = _G.ANIM_EVENTS .. "F" end)
         ag:Play()
         "#,
-    )
-    .unwrap();
+        )
+        .unwrap();
 
     // At t = 0.0, OnPlay fired and frame starts at alpha 0.
     session.assert_lua("_G.ANIM_EVENTS", "P");
@@ -523,7 +576,10 @@ fn animation_group_alpha_translation_scale_rotation_and_theme_reveal_work_determ
         .unwrap()
         .parse()
         .unwrap();
-    assert!((a_end - 1.0).abs() < 0.01, "expected final alpha 1.0, got {a_end}");
+    assert!(
+        (a_end - 1.0).abs() < 0.01,
+        "expected final alpha 1.0, got {a_end}"
+    );
 
     // Also verify real addon Theme.Reveal 140ms cubic ease-out progression.
     assert!(session.run_slash_command("/dev", "").unwrap());
@@ -549,7 +605,10 @@ fn animation_group_alpha_translation_scale_rotation_and_theme_reveal_work_determ
         .unwrap()
         .parse()
         .unwrap();
-    assert!((win_alpha_end - 1.0).abs() < 0.01, "Theme.Reveal should finish at 1.0");
+    assert!(
+        (win_alpha_end - 1.0).abs() < 0.01,
+        "Theme.Reveal should finish at 1.0"
+    );
 }
 
 #[test]
@@ -629,7 +688,9 @@ fn full_ui_interactions_esc_drag_tab_cursor_tooltip_menu_and_statusbar() {
         .unwrap();
     session.assert_lua("_G.KB_EVENTS", "D:ESCAPE;");
     assert_eq!(
-        session.eval_addon_lua("LycheeToolkitWindow:IsShown()").unwrap(),
+        session
+            .eval_addon_lua("LycheeToolkitWindow:IsShown()")
+            .unwrap(),
         "true",
         "consumed ESC must not close UISpecialFrames window"
     );
@@ -644,7 +705,9 @@ fn full_ui_interactions_esc_drag_tab_cursor_tooltip_menu_and_statusbar() {
         })
         .unwrap();
     assert_eq!(
-        session.eval_addon_lua("LycheeToolkitWindow:IsShown()").unwrap(),
+        session
+            .eval_addon_lua("LycheeToolkitWindow:IsShown()")
+            .unwrap(),
         "false",
         "unconsumed ESC should close UISpecialFrames window"
     );
@@ -731,7 +794,10 @@ fn full_ui_interactions_esc_drag_tab_cursor_tooltip_menu_and_statusbar() {
             .iter()
             .any(|v| (v.color[0] - 0.2).abs() < 0.01 && (v.color[1] - 0.8).abs() < 0.01)
     });
-    assert!(has_green_bar, "StatusBar fill quad should be emitted into scene");
+    assert!(
+        has_green_bar,
+        "StatusBar fill quad should be emitted into scene"
+    );
 }
 
 #[test]
@@ -810,16 +876,15 @@ fn api_stubs_server_event_flow_and_isolation() {
     // Unmatched args fall through to original C_Item.GetItemInfo (which returns nil).
     session.assert_lua("C_Item.GetItemInfo(12345)", "nil");
 
-    session.eval_addon_lua("ORIGINAL_HISTORY = C_MythicPlus.GetRunHistory").unwrap();
+    session
+        .eval_addon_lua("ORIGINAL_HISTORY = C_MythicPlus.GetRunHistory")
+        .unwrap();
     // 3. Sequential returns advance deterministically and clamp on the last entry.
     session
         .apply_actions(&[AdminAction::StubApi {
             api: "C_MythicPlus.GetRunHistory".to_owned(),
             returns: vec![],
-            sequence: vec![
-                vec![serde_json::json!(10)],
-                vec![serde_json::json!(20)],
-            ],
+            sequence: vec![vec![serde_json::json!(10)], vec![serde_json::json!(20)]],
             match_args: None,
             provenance: DataProvenance::SyntheticSeed,
         }])
@@ -843,12 +908,21 @@ fn api_stubs_server_event_flow_and_isolation() {
     session.assert_lua("C_Item.GetItemInfo(19019)", "nil");
     session.assert_lua("C_MythicPlus.GetRunHistory == ORIGINAL_HISTORY", "true");
 
-    session.apply_actions(&[AdminAction::StubApi {
-        api: "C_FixtureOnly.Read".to_owned(), returns: vec![1.into()], sequence: vec![],
-        match_args: None, provenance: DataProvenance::SyntheticSeed,
-    }]).unwrap();
+    session
+        .apply_actions(&[AdminAction::StubApi {
+            api: "C_FixtureOnly.Read".to_owned(),
+            returns: vec![1.into()],
+            sequence: vec![],
+            match_args: None,
+            provenance: DataProvenance::SyntheticSeed,
+        }])
+        .unwrap();
     session.assert_lua("C_FixtureOnly.Read()", "1");
-    session.apply_actions(&[AdminAction::ClearApiStub {api:Some("C_FixtureOnly.Read".into())}]).unwrap();
+    session
+        .apply_actions(&[AdminAction::ClearApiStub {
+            api: Some("C_FixtureOnly.Read".into()),
+        }])
+        .unwrap();
     session.assert_lua("type(C_FixtureOnly)", "nil");
 
     // 6. Invalid API path rejected cleanly.
@@ -864,11 +938,11 @@ fn api_stubs_server_event_flow_and_isolation() {
 
 #[test]
 fn expanded_c_apis_data_provider_and_catalog_tracking() {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
     use lychee_emulate::{
         ApiCatalogOverlay, AtlasEntry, CVarMetaRecord, DataLookup, DataProvenance, DataProvider,
     };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     struct FixtureDataProvider;
     impl DataProvider for FixtureDataProvider {
@@ -931,11 +1005,17 @@ fn expanded_c_apis_data_provider_and_catalog_tracking() {
     );
     overlay.constants.insert(
         "CharCustomizationConsts".to_owned(),
-        BTreeMap::from([("CHAR_CUSTOMIZE_CUSTOM_DISPLAY_OPTION_FIRST".to_owned(), serde_json::json!(5))]),
+        BTreeMap::from([(
+            "CHAR_CUSTOMIZE_CUSTOM_DISPLAY_OPTION_FIRST".to_owned(),
+            serde_json::json!(5),
+        )]),
     );
     overlay.namespaces.insert(
         "C_QuestLog".to_owned(),
-        vec!["GetNumQuestLogEntries".to_owned(), "MissingDocumentedQuery".to_owned()],
+        vec![
+            "GetNumQuestLogEntries".to_owned(),
+            "MissingDocumentedQuery".to_owned(),
+        ],
     );
     session.install_api_catalog(Arc::new(overlay)).unwrap();
 
@@ -1036,7 +1116,11 @@ end)
         "## Interface: 120107\n## Title: OptionalModule\nOptional.lua\n",
     )
     .unwrap();
-    std::fs::write(opt_dir.join("Optional.lua"), "OPTIONAL_MODULE_LOADED = true\n").unwrap();
+    std::fs::write(
+        opt_dir.join("Optional.lua"),
+        "OPTIONAL_MODULE_LOADED = true\n",
+    )
+    .unwrap();
 
     let mut session = EmulateSession::new(SessionConfig::default(), None, None).unwrap();
     session.load_addon_dir(&main_dir, None).unwrap();
@@ -1060,7 +1144,11 @@ end)
         .unwrap();
     assert_eq!(receipt.generation, 2);
     assert_eq!(session.generation(), 2);
-    assert!(session.lua_errors().is_empty(), "{:?}", session.lua_errors());
+    assert!(
+        session.lua_errors().is_empty(),
+        "{:?}",
+        session.lua_errors()
+    );
     assert_eq!(
         session
             .eval_addon_lua(

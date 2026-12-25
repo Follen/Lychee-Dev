@@ -343,6 +343,8 @@ frame_fields! {
     pub texture_slice_margins: (f32, f32, f32, f32),
     /// Manually configured nine-slice mode.
     pub texture_slice_mode: i32,
+    /// Manually configured nine-slice shrink mode (12.2.0+).
+    pub texture_slice_shrink_mode: i32,
     /// Whether this frame receives ALL events (set by RegisterAllEvents).
     pub register_all_events: bool,
     /// Whether this frame clips its children to its bounds.
@@ -508,6 +510,8 @@ frame_fields! {
     pub editbox_alt_arrow_key_mode: bool,
     /// Whether numeric input should use the full range behavior.
     pub editbox_numeric_full_range: bool,
+    /// Whether the editbox rejects user text edits (12.2.0+).
+    pub editbox_read_only: bool,
     /// Whether the text is marked as secure.
     pub editbox_secure_text: bool,
     /// XML-declared host reference for the editbox.

@@ -17,6 +17,7 @@ mod cinematic_list;
 mod combat_misc;
 mod configuration_warnings;
 mod district_utils;
+mod economy_extended;
 mod encounter_events;
 mod encounter_warnings;
 mod event_toast_manager;
@@ -65,7 +66,7 @@ mod character_services;
 mod chat_type;
 mod class_talents;
 mod click_bindings;
-mod club;
+pub(crate) mod club;
 mod club_finder;
 mod color;
 mod combat_audio;
@@ -89,8 +90,9 @@ mod equipment_set;
 mod friend_list;
 mod game_rules;
 pub(crate) mod gameplay;
+pub(crate) mod gameplay_systems_extended;
 mod group_finder;
-mod guild_bank;
+pub(crate) mod guild_bank;
 mod housing;
 mod housing_catalog;
 mod instance_timers;
@@ -98,10 +100,11 @@ mod intl;
 pub(crate) mod item;
 mod legacy;
 mod lobby;
-mod macros;
+pub(crate) mod macros;
 mod major_factions;
 pub(crate) mod map;
 mod nameplate_manager;
+pub(crate) mod offline_contracts;
 pub(crate) mod on_update;
 mod paper_doll;
 mod perks_activities;
@@ -109,10 +112,12 @@ mod pet_journal;
 mod ping;
 mod player_interaction_manager;
 mod product_choice;
+mod ptr_extensions;
 pub(crate) mod quest;
 mod recent_allies;
-mod reputation;
+pub(crate) mod reputation;
 pub(crate) mod roleset;
+mod runtime_utils_extended;
 mod scenario;
 mod seconds_formatter;
 mod secrets;
@@ -139,7 +144,7 @@ pub(crate) mod unit_auras;
 mod unit_power_bars;
 mod voice;
 mod weapon_enchants;
-mod weekly_rewards;
+pub(crate) mod weekly_rewards;
 mod world_loot;
 mod wow_token;
 mod zone_ability;
@@ -213,15 +218,13 @@ fn materialize(
     table: lychee_lua_vm::vm::gc::arena::GcRef<lychee_lua_vm::vm::table::Table>,
     name: &'static str,
 ) -> LuaResult<()> {
-    let methods = declarations(state)?
-        .0
-        .get(name)
-        .cloned()
-        .ok_or_else(|| lychee_lua_vm::runtime_error("missing native methods"))?;
-    for &(method, native) in methods.iter() {
-        table_set_rust_fn_static(state, table, method, native)?;
-        crate::lua_api::stub_api::bind(state, lychee_lua_vm::Val::Table(table), name, method)?;
+    if let Some(methods) = declarations(state)?.0.get(name).cloned() {
+        for &(method, native) in methods.iter() {
+            table_set_rust_fn_static(state, table, method, native)?;
+            crate::lua_api::stub_api::bind(state, lychee_lua_vm::Val::Table(table), name, method)?;
+        }
     }
+    offline_contracts::materialize_missing(state, table, name)?;
     Ok(())
 }
 
@@ -323,15 +326,7 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
             social_misc::social_contract_glue, mac_options::install,
         );
     }
-    if matches!(
-        profile.source_family,
-        SourceFamily::Mainline
-            | SourceFamily::Forever
-            | SourceFamily::Mists
-            | SourceFamily::WrathTitan
-    ) {
-        barber_shop::install(state)?;
-    }
+    barber_shop::install(state)?;
     if matches!(
         profile.source_family,
         SourceFamily::Mainline | SourceFamily::Forever | SourceFamily::Mists
@@ -350,32 +345,34 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
         ui_misc::debug(state)?;
     }
     login::install(state)?;
-    if profile.source_family == SourceFamily::Forever
-        || (profile.source_family == SourceFamily::Mainline && profile.interface_version >= 120_105)
+    account_info::install(state)?;
+    if profile.source_family.is_mainline_family() && profile.channel != lychee_core::ChannelId::Beta
     {
-        account_info::install(state)?;
         weather::install(state)?;
+        aura_container_util::install(state)?;
     }
-    if profile.source_family == SourceFamily::Mists {
+    if profile.source_family.is_classic_family() {
         quest_choice::install(state)?;
     }
     if profile.source_family == SourceFamily::Mainline {
         trophy::install(state)?;
-        cinematic_list::install(state)?;
         talking_head::install(state)?;
     }
-    if profile.source_family == SourceFamily::Forever
-        || matches!(
-            profile.channel,
-            lychee_core::ChannelId::Ptr | lychee_core::ChannelId::Ptr2
-        )
-    {
-        inventory_misc::wow_token_ui(state)?;
+    if profile.source_family.is_mainline_family() {
+        cinematic_list::install(state)?;
+        click_bindings::install(state)?;
     }
+    inventory_misc::wow_token_ui(state)?;
     install_all!(state;
         curve::register, timer::install, date_time::register,
-        string_encoding::register_c_string_util,
+        string_encoding::register_c_string_util, duration::install,
+        ui_misc::log, death_recap::install, cooldown_viewer::install,
+        nameplate_manager::install, ui_misc::key_bindings, combat_misc::combat_text,
+        character_misc::toy_box_info, player_interaction_manager::install, ui_misc::cursor,
     );
+    if profile.channel != lychee_core::ChannelId::Beta {
+        ui_file_asset::install(state)?;
+    }
     if profile.caps.c_intl_public {
         intl::install(state)?;
     }
@@ -387,14 +384,7 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
     {
         swing_timer::install(state)?;
     }
-    if profile.source_family == crate::SourceFamily::Mainline {
-        install_all!(state;
-            aura_container_util::install, duration::install, ui_misc::log, death_recap::install,
-            click_bindings::install, cooldown_viewer::install, nameplate_manager::install,
-            ui_misc::key_bindings, combat_misc::combat_text, character_misc::toy_box_info,
-            player_interaction_manager::install, ui_misc::cursor, ui_file_asset::install,
-        );
-    }
+    ptr_extensions::install(state)?;
     install_all!(state;
         ui_misc::system, battle_net::install, friend_list::install, club::install,
         perks_activities::install, weekly_rewards::install, scenario::install, delves::install,
@@ -418,13 +408,16 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
         stable::install, encounter_journal::install, class_talents::install,
         specialization::install, engraving::install, chat_type::install, macros::install,
         container::install, combat_audio::install, unit_power_bars::install, paper_doll::install,
-        bank::install, discord::install, voice::install, guild_bank::install, housing::install,
+        bank::install, bank::install_extra, discord::install, voice::install, guild_bank::install, housing::install,
         roleset::install, tts::install, skill_info::install, club_finder::install,
         product_choice::install, abbreviated_number_formatter::register,
         seconds_formatter::install, character_services::install, ui_widget_manager::install,
         zone_ability::install, activities::install, addons::install, color::install, cvar::install,
         game_rules::install, item::install, map::install, quest::install, social::install,
         spell::install, tooltip_info::install, ui::install, unit_auras::install,
+        economy_extended::install, runtime_utils_extended::install,
+        gameplay_systems_extended::install,
     );
+    offline_contracts::register_shells(state, profile.channel)?;
     Ok(())
 }

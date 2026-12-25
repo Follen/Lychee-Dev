@@ -242,6 +242,8 @@ xml_options! {
             pub color: Option<ColorXml>,
             #[serde(rename = "Shadow", skip_serializing_if = "Option::is_none")]
             pub shadow: Option<ShadowXml>,
+            #[serde(rename = "Animations", skip_serializing_if = "Option::is_none")]
+            pub animations: Option<AnimationsXml>,
             #[serde(rename = "Scripts", skip_serializing_if = "Option::is_none")]
             pub scripts: Option<ScriptsXml>,
             #[serde(rename = "KeyValues", skip_serializing_if = "Option::is_none")]

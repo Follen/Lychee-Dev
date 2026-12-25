@@ -515,8 +515,7 @@ fn raise_toplevel_ancestor(s: &mut SimState, id: u64) {
 }
 
 fn is_descendant_of(s: &SimState, id: u64, ancestor: u64) -> bool {
-    std::iter::successors(Some(id), |&cur| s.widgets.get(cur)?.parent_id)
-        .any(|cur| cur == ancestor)
+    std::iter::successors(Some(id), |&cur| s.widgets.get(cur)?.parent_id).any(|cur| cur == ancestor)
 }
 
 fn button_edge(
@@ -642,13 +641,11 @@ fn button_edge(
         if let Some((pressed_ids, down_pos)) = pressed {
             for id in pressed_ids {
                 frame::fire(state, id, "OnMouseUp", &[value])?;
-                let still_clickable = targets.contains(&id)
-                    && drag.is_none()
-                    && {
-                        let s = sim(state)?;
-                        s.widgets.is_ancestor_visible(id)
-                            && s.widgets.get(id).is_some_and(|f| f.mouse_enabled)
-                    };
+                let still_clickable = targets.contains(&id) && drag.is_none() && {
+                    let s = sim(state)?;
+                    s.widgets.is_ancestor_visible(id)
+                        && s.widgets.get(id).is_some_and(|f| f.mouse_enabled)
+                };
                 if still_clickable {
                     let link = crate::scene_emit::clicked_link(&*sim(state)?, id, down_pos, p);
                     if let Some((target, label)) = link {

@@ -145,6 +145,78 @@ fn dispatch(state: &mut LuaState, op: Operation) -> LuaResult<u32> {
             state.push(security);
             Ok(6)
         }
+        Operation::GetAddOnName => {
+            let out = addon.map(|a| a.name.clone());
+            drop(s);
+            out.into_stack(state)
+        }
+        Operation::GetAddOnTitle => {
+            let out = addon.map(|a| {
+                a.manifest
+                    .metadata
+                    .get_ignore_ascii_case(&format!("Title-{}", s.profile.locale))
+                    .or_else(|| a.manifest.metadata.get_ignore_ascii_case("Title"))
+                    .cloned()
+                    .unwrap_or_else(|| a.name.clone())
+            });
+            drop(s);
+            out.into_stack(state)
+        }
+        Operation::GetAddOnNotes => {
+            let out = addon.and_then(|a| {
+                a.manifest
+                    .metadata
+                    .get_ignore_ascii_case(&format!("Notes-{}", s.profile.locale))
+                    .or_else(|| a.manifest.metadata.get_ignore_ascii_case("Notes"))
+                    .cloned()
+            });
+            drop(s);
+            out.into_stack(state)
+        }
+        Operation::GetAddOnSecurity => {
+            let out = addon.map(|a| {
+                if a.origin == SourceOrigin::Blizzard {
+                    "SECURE"
+                } else {
+                    "INSECURE"
+                }
+            });
+            drop(s);
+            out.into_stack(state)
+        }
+        Operation::GetAddOnInterfaceVersion => {
+            let ver = addon
+                .and_then(|a| a.manifest.metadata.get_ignore_ascii_case("Interface"))
+                .and_then(|raw| {
+                    raw.split(',')
+                        .filter_map(|p| p.trim().parse::<u32>().ok())
+                        .next()
+                })
+                .unwrap_or(0);
+            drop(s);
+            ver.into_stack(state)
+        }
+        Operation::DoesAddOnHaveLoadError => {
+            let err = s.addons.has_load_error(&name);
+            drop(s);
+            err.into_stack(state)
+        }
+        Operation::IsAddOnDefaultEnabled => {
+            let def = addon.is_some_and(|a| a.default_enabled);
+            drop(s);
+            def.into_stack(state)
+        }
+        Operation::GetAddOnLocalTable => {
+            let resolved = addon.map(|a| (a.name.clone(), a.origin == SourceOrigin::Blizzard));
+            drop(s);
+            match resolved {
+                Some((addon_name, false)) => {
+                    let tbl = crate::loader::addon_private(state, &addon_name);
+                    tbl.into_stack(state)
+                }
+                _ => Val::Nil.into_stack(state),
+            }
+        }
         Operation::GetNumAddOns => unreachable!(),
     }
 }
@@ -164,6 +236,14 @@ enum Operation {
     GetAddOnOptionalDependencies,
     GetAddOnMetadata,
     GetAddOnInfo,
+    GetAddOnName,
+    GetAddOnTitle,
+    GetAddOnNotes,
+    GetAddOnSecurity,
+    GetAddOnInterfaceVersion,
+    DoesAddOnHaveLoadError,
+    IsAddOnDefaultEnabled,
+    GetAddOnLocalTable,
 }
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_AddOnProfiler", {
@@ -205,5 +285,38 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             dispatch(s, Operation::GetAddOnMetadata)
         },
         "GetAddOnInfo" => |s| dispatch(s, Operation::GetAddOnInfo),
+        "GetAddOnName" => |s| dispatch(s, Operation::GetAddOnName),
+        "GetAddOnTitle" => |s| dispatch(s, Operation::GetAddOnTitle),
+        "GetAddOnNotes" => |s| dispatch(s, Operation::GetAddOnNotes),
+        "GetAddOnSecurity" => |s| dispatch(s, Operation::GetAddOnSecurity),
+        "GetAddOnInterfaceVersion" => |s| dispatch(s, Operation::GetAddOnInterfaceVersion),
+        "DoesAddOnHaveLoadError" => |s| dispatch(s, Operation::DoesAddOnHaveLoadError),
+        "IsAddOnDefaultEnabled" => |s| dispatch(s, Operation::IsAddOnDefaultEnabled),
+        "GetAddOnLocalTable" => |s| dispatch(s, Operation::GetAddOnLocalTable),
+        "EnableAllAddOns" => |s| {
+            sim_mut(s)?.addons.set_all_enabled(true);
+            Ok(0)
+        },
+        "DisableAllAddOns" => |s| {
+            sim_mut(s)?.addons.set_all_enabled(false);
+            Ok(0)
+        },
+        "ResetAddOns" => |s| {
+            sim_mut(s)?.addons.reset_addons();
+            Ok(0)
+        },
+        "ResetDisabledAddOns" => |s| {
+            sim_mut(s)?.addons.reset_disabled_addons();
+            Ok(0)
+        },
+        "SaveAddOns" => |s| {
+            sim_mut(s)?.addons.save_addons();
+            Ok(0)
+        },
+        "SetAddonVersionCheck" => |s| {
+            let enabled = !matches!(stack_val(s, 1), Val::Nil | Val::Bool(false));
+            sim_mut(s)?.gameplay.skip_addon_version_check = !enabled;
+            Ok(0)
+        },
     })
 }

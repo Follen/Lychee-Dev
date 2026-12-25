@@ -10,6 +10,12 @@ pub use execution_watchdog::DEFAULT_WATCHDOG_DISPATCH_INTERVAL;
 mod environment_transfer;
 pub use environment_transfer::EnvironmentTransferHook;
 
+/// Receives an error that `secureexecuterange` caught from a callback.
+///
+/// The value is the error object `pcall` would return. It is on the stack, so it
+/// stays alive while the reporter runs, and the traversal continues afterwards.
+pub type CallbackErrorReporter = fn(&mut LuaState, Val);
+
 use super::callinfo::{CallInfo, LUA_MULTRET};
 use super::closure::{Closure, Upvalue};
 use super::gc::Color;
@@ -198,6 +204,28 @@ impl Gc {
         gc.init_tm_names();
         gc.init_type_name_refs();
         gc
+    }
+
+    /// Interns a slice of an interned string, avoiding allocation on a hit.
+    pub fn intern_string_subslice(
+        &mut self,
+        source: GcRef<LuaString>,
+        start: usize,
+        end: usize,
+    ) -> Option<GcRef<LuaString>> {
+        let old_count = self.string_arena.len();
+        let r = self.strings.intern_subslice(
+            source,
+            start,
+            end,
+            &mut self.string_arena,
+            self.current_white,
+        )?;
+        if self.string_arena.len() > old_count {
+            let est = super::gc::collector::EST_STRING_SIZE + end.saturating_sub(start);
+            self.gc_state.track_alloc(est);
+        }
+        Some(r)
     }
 
     /// Interns all 17 metamethod name strings.
@@ -618,6 +646,9 @@ pub struct LuaState {
     /// Optional host conversion of direct values crossing Lua environments.
     pub environment_transfer_hook: Option<EnvironmentTransferHook>,
 
+    /// Host error path for `secureexecuterange`; without it the errors are lost.
+    pub callback_error_reporter: Option<CallbackErrorReporter>,
+
     /// Registry table. Internal storage for the VM.
     pub registry: GcRef<Table>,
 
@@ -702,6 +733,8 @@ pub struct LuaState {
     instruction_budgets: execution_watchdog::ExecutionWatchdogs,
     secret_access_contexts: Option<Box<secret_access::SecretAccessContexts>>,
     pub(crate) has_secret_contents_policy: bool,
+    /// True while a leaf-eligible Rust function runs without a CallInfo frame.
+    pub(crate) leaf_call: bool,
 
     /// Application-specific data, type-erased.
     ///
@@ -778,6 +811,7 @@ impl LuaState {
             global,
             global_slots: None,
             environment_transfer_hook: None,
+            callback_error_reporter: None,
             registry,
             open_upvalues: Vec::new(),
             closure_taint_key: None,
@@ -800,8 +834,33 @@ impl LuaState {
             instruction_budgets: execution_watchdog::ExecutionWatchdogs::default(),
             secret_access_contexts: None,
             has_secret_contents_policy: false,
+            leaf_call: false,
             app_data: None,
         }
+    }
+
+    /// Returns whether a leaf Rust function is currently executing without a frame.
+    #[inline(always)]
+    pub fn in_leaf_call(&self) -> bool {
+        self.leaf_call
+    }
+
+    /// Writes a leaf call result at `base - 1 + offset`.
+    #[inline(always)]
+    pub fn leaf_result(&mut self, offset: usize, value: Val) {
+        let index = self.base - 1 + offset;
+        if index >= self.stack.len() {
+            self.stack.resize(index + 1, Val::Nil);
+        }
+        self.stack[index] = value;
+    }
+
+    /// Whether a leaf Rust call preserves all frame-visible security and hook state.
+    #[inline(always)]
+    pub(crate) fn allows_leaf_call(&self) -> bool {
+        self.hook.hook_mask == 0
+            && self.secret_access_contexts.is_none()
+            && self.call_stack[self.ci].taint.is_none()
     }
 
     /// Include the recovered global name when calling a nil global.

@@ -1437,8 +1437,13 @@ impl Compiler {
                 (self.exp2rk(e1, line)?, c)
             }
         };
-        self.free_expr(e2);
-        self.free_expr(e1);
+        if b > c {
+            self.free_expr(e1);
+            self.free_expr(e2);
+        } else {
+            self.free_expr(e2);
+            self.free_expr(e1);
+        }
         e1.info = self.emit_abc(op, 0, b, c, line) as i32;
         e1.kind = ExprKind::Relocable;
         Ok(())
@@ -1456,8 +1461,13 @@ impl Compiler {
     ) -> LuaResult<()> {
         let mut b = self.exp2rk(e1, line)?;
         let mut c = self.exp2rk(e2, line)?;
-        self.free_expr(e2);
-        self.free_expr(e1);
+        if b > c {
+            self.free_expr(e1);
+            self.free_expr(e2);
+        } else {
+            self.free_expr(e2);
+            self.free_expr(e1);
+        }
         let mut cond = cond;
         // For GT/GE (cond=0, non-EQ), swap operands and set cond=1.
         // This matches PUC-Rio's codecomp: the caller passes swapped
@@ -2491,6 +2501,7 @@ fn compile_expr(compiler: &mut Compiler, expr: &Expr) -> LuaResult<ExprContext> 
             table,
             method,
             args,
+            call_line,
             ..
         } => {
             let mut obj = compile_expr(compiler, table)?;
@@ -2498,14 +2509,19 @@ fn compile_expr(compiler: &mut Compiler, expr: &Expr) -> LuaResult<ExprContext> 
             let k = compiler.string_constant(method.as_bytes())?;
             let mut key = ExprContext::new(ExprKind::K, k as i32);
             compiler.code_self(&mut obj, &mut key, line)?;
-            compile_funcargs(compiler, &mut obj, args, line)?;
+            compile_funcargs(compiler, &mut obj, args, line, *call_line)?;
             Ok(obj)
         }
 
-        Expr::Call { func, args, .. } => {
+        Expr::Call {
+            func,
+            args,
+            call_line,
+            ..
+        } => {
             let mut f = compile_expr(compiler, func)?;
             compiler.exp2nextreg(&mut f, line)?;
-            compile_funcargs(compiler, &mut f, args, line)?;
+            compile_funcargs(compiler, &mut f, args, line, *call_line)?;
             Ok(f)
         }
 
@@ -2530,6 +2546,7 @@ fn compile_funcargs(
     func: &mut ExprContext,
     args: &[Expr],
     line: u32,
+    call_line: u32,
 ) -> LuaResult<()> {
     let base = func.info as u32;
 
@@ -2549,7 +2566,7 @@ fn compile_funcargs(
     } else {
         u32::from(compiler.fs().free_reg) - base
     };
-    let pc = compiler.emit_abc(OpCode::Call, base, b, 2, line);
+    let pc = compiler.emit_abc(OpCode::Call, base, b, 2, call_line);
     func.info = pc as i32;
     func.kind = ExprKind::Call;
     compiler.fs_mut().free_reg = (base + 1) as u8;

@@ -10,6 +10,15 @@ pub fn boot(state: &mut LuaState) -> LuaResult<()> {
     if sim(state)?.started {
         return Ok(());
     }
+    sim_mut(state)?.booting = true;
+    let res = boot_inner(state);
+    if let Ok(mut host) = sim_mut(state) {
+        host.booting = false;
+    }
+    res
+}
+
+fn boot_inner(state: &mut LuaState) -> LuaResult<()> {
     let eager = {
         let s = sim(state)?;
         s.addons.eager(s.boot_mode)
@@ -86,9 +95,7 @@ pub fn advance(state: &mut LuaState, delta: u64) -> LuaResult<()> {
             let due = mode != OnUpdateMode::Disabled
                 && (!mode.requires_visibility() || host.widgets.is_ancestor_visible(index));
             drop(host);
-            if due
-                && mode.is_one_shot()
-            {
+            if due && mode.is_one_shot() {
                 let mut h = sim_mut(state)?;
                 if let Some(f) = h.widgets.get_mut_layout(index) {
                     f.on_update_mode = OnUpdateMode::Disabled;

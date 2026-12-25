@@ -698,6 +698,14 @@ fn validate_prepared(
         report
             .findings
             .retain(|finding| is_primary(&finding.location.path));
+        if report.limited {
+            issue(
+                "flow-budget-limited",
+                &manifest,
+                1,
+                "flow analysis hit the step or depth budget; results may be incomplete".to_owned(),
+            );
+        }
         report
     });
     Ok(Validation {

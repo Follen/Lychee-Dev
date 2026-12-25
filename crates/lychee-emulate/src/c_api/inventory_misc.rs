@@ -114,13 +114,37 @@ c_ns_fns! { new_items, "C_NewItems";
     "ClearAll" => sim_set!(|h| h.gameplay.new_bag_items.clear()),
 }
 
-// Adapted from Osso/wow-ui-sim@41075c91 (c_api/c_wow_token_ui.rs, GPL-3.0-only).
-c_ns_fns! { wow_token_ui, "C_WowTokenUI";
-    "ShouldDisplayInAuctionHouse" => sim_get!(|h| {
-        let host = h;
-        matches!(
-            host.profile.channel,
-            lychee_core::ChannelId::Ptr | lychee_core::ChannelId::Ptr2
-        ) || host.gameplay.wow_token.auction_house_feature_enabled
-    }),
+// Adapted from Osso/wow-ui-sim@38bd13b44 (c_api/c_wow_token_ui.rs, GPL-3.0-only).
+pub(super) fn wow_token_ui(state: &mut LuaState) -> LuaResult<()> {
+    c_ns!(state, "C_WowTokenUI", {
+        "StartTokenSell" => |s| {
+            let guid = String::from_stack(s, 1)?;
+            if guid.starts_with("Item-") {
+                crate::lua_api::sim_mut(s)?
+                    .gameplay
+                    .wow_token
+                    .pending_sell_token = Some(guid);
+            }
+            Ok(0)
+        },
+    })?;
+    let channel = crate::lua_api::sim(state)?.profile.channel;
+    if matches!(
+        channel,
+        lychee_core::ChannelId::Retail
+            | lychee_core::ChannelId::Ptr
+            | lychee_core::ChannelId::Ptr2
+            | lychee_core::ChannelId::Forever
+            | lychee_core::ChannelId::ForeverPtr
+    ) {
+        c_ns!(state, "C_WowTokenUI", {
+            "ShouldDisplayInAuctionHouse" => sim_get!(|h| {
+                matches!(
+                    h.profile.channel,
+                    lychee_core::ChannelId::Ptr | lychee_core::ChannelId::Ptr2
+                ) || h.gameplay.wow_token.auction_house_feature_enabled
+            }),
+        })?;
+    }
+    Ok(())
 }

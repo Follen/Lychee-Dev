@@ -232,14 +232,30 @@ pub fn set_table_security(state: &mut LuaState, table: GcRef<Table>, option: u32
 
 /// Inspect only VM-owned wrappers, not arbitrary host userdata.
 pub fn is_secret_value(state: &LuaState, value: Val) -> bool {
+    secret_caps(state, value).is_some()
+}
+
+/// Returns the capability bitmask (`Enum.SecretCapability`) of a live secret wrapper,
+/// or `None` if `value` is not a VM-owned secret value.
+pub fn secret_caps(state: &LuaState, value: Val) -> Option<u64> {
     let Val::Userdata(reference) = value else {
-        return false;
+        return None;
     };
-    state
-        .gc
-        .userdata
-        .get(reference)
-        .is_some_and(|value| value.secret_value().is_some())
+    state.gc.userdata.get(reference)?.secret_caps()
+}
+
+/// Filter `caps` to the type-valid `Enum.SecretCapability` subset for `value`.
+/// Scalar=2, Index=4, Format=8, Toggle=16, Color=32, Asset=64.
+pub fn type_valid_secret_caps(value: Val, caps: u64) -> u64 {
+    const NUMBER_CAPS: u64 = 2 | 4 | 8 | 32 | 64;
+    const STRING_CAPS: u64 = 8 | 64;
+    const BOOL_CAPS: u64 = 16;
+    match value {
+        Val::Num(_) => caps & NUMBER_CAPS,
+        Val::Str(_) => caps & STRING_CAPS,
+        Val::Bool(_) => caps & BOOL_CAPS,
+        _ => 0,
+    }
 }
 
 /// Wrap without changing an already wrapped value. Returned values must be
@@ -251,6 +267,42 @@ pub fn wrap_secret(state: &mut LuaState, value: Val) -> LuaResult<Val> {
     Ok(Val::Userdata(
         state.gc.alloc_userdata(Userdata::secret(value)),
     ))
+}
+
+/// Wrap `value` as a secret carrying the type-valid subset of `caps`.
+/// Values that are already secret are returned unchanged (preserving existing caps).
+pub fn wrap_secret_with_caps(state: &mut LuaState, value: Val, caps: u64) -> LuaResult<Val> {
+    if is_secret_value(state, value) {
+        return Ok(value);
+    }
+    let filtered = type_valid_secret_caps(value, caps);
+    Ok(Val::Userdata(state.gc.alloc_userdata(
+        Userdata::secret_with_caps(value, filtered),
+    )))
+}
+
+/// Perform a raw table lookup with a taint barrier (`secureget`).
+///
+/// Enforces table access security and `SecretWrapContents`, while ensuring slot
+/// taint from the looked-up field never propagates to the caller's execution frame.
+pub fn secure_raw_get(state: &mut LuaState, table: GcRef<Table>, key: Val) -> LuaResult<Val> {
+    let caller_ci = state.ci.saturating_sub(1);
+    let saved_caller_taint = state
+        .call_stack
+        .get(caller_ci)
+        .and_then(|ci| ci.taint.clone());
+    check_table_access(state, table, Some(key), TableAccess::Index)?;
+    state.prepare_table_fields(table)?;
+    let raw = state
+        .gc
+        .tables
+        .get(table)
+        .map_or(Val::Nil, |t| t.get(key, &state.gc.string_arena));
+    let wrapped = wrap_table_value(state, table, raw);
+    if let Some(ci) = state.call_stack.get_mut(caller_ci) {
+        ci.taint = saved_caller_taint;
+    }
+    Ok(wrapped)
 }
 
 /// Create a secret result from a boolean computed by trusted Rust host code.
@@ -438,7 +490,21 @@ fn checked_secret_bool(
 
 /// Evaluate truthiness without allowing a tainted caller to inspect a secret boolean.
 /// Other opaque secret values retain their previous userdata truthiness.
+#[inline(always)]
 pub(crate) fn checked_truthiness(
+    state: &LuaState,
+    value: Val,
+    op: &str,
+    site: Option<OperandSite<'_>>,
+) -> LuaResult<bool> {
+    if !matches!(value, Val::Userdata(_)) {
+        return Ok(value.is_truthy());
+    }
+    checked_truthiness_userdata(state, value, op, site)
+}
+
+#[cold]
+fn checked_truthiness_userdata(
     state: &LuaState,
     value: Val,
     op: &str,
@@ -449,7 +515,20 @@ pub(crate) fn checked_truthiness(
 
 /// Compare wrapped booleans and nil before userdata identity reveals a secret.
 /// `None` delegates other values to the existing raw/metamethod path.
+#[inline(always)]
 pub(crate) fn checked_secret_equality(
+    state: &LuaState,
+    left: (Val, Option<OperandSite<'_>>),
+    right: (Val, Option<OperandSite<'_>>),
+) -> LuaResult<Option<bool>> {
+    if !matches!(left.0, Val::Userdata(_)) && !matches!(right.0, Val::Userdata(_)) {
+        return Ok(None);
+    }
+    checked_secret_equality_userdata(state, left, right)
+}
+
+#[cold]
+fn checked_secret_equality_userdata(
     state: &LuaState,
     (left, left_site): (Val, Option<OperandSite<'_>>),
     (right, right_site): (Val, Option<OperandSite<'_>>),
@@ -491,7 +570,20 @@ fn checked_secret_nil(
 /// Resolve a wrapped table only for ordinary Lua indexing. Fields returned
 /// by the table or its __index chain remain plain Lua values; this is not
 /// recursive secret propagation or a native-verified information-flow policy.
+#[inline(always)]
 pub(crate) fn checked_secret_table_read(
+    state: &LuaState,
+    value: Val,
+    site: Option<OperandSite<'_>>,
+) -> LuaResult<Val> {
+    if !matches!(value, Val::Userdata(_)) {
+        return Ok(value);
+    }
+    checked_secret_table_read_userdata(state, value, site)
+}
+
+#[cold]
+fn checked_secret_table_read_userdata(
     state: &LuaState,
     value: Val,
     site: Option<OperandSite<'_>>,
@@ -505,7 +597,20 @@ pub(crate) fn checked_secret_table_read(
 /// Inspect only wrapped booleans and numbers before order comparisons.
 /// Lua still rejects ordering booleans; numeric payloads use ordinary Lua
 /// ordering only after the stack-wide secure-caller check.
+#[inline(always)]
 pub(crate) fn checked_order_operand(
+    state: &LuaState,
+    value: Val,
+    site: Option<OperandSite<'_>>,
+) -> LuaResult<Val> {
+    if !matches!(value, Val::Userdata(_)) {
+        return Ok(value);
+    }
+    checked_order_operand_userdata(state, value, site)
+}
+
+#[cold]
+fn checked_order_operand_userdata(
     state: &LuaState,
     value: Val,
     site: Option<OperandSite<'_>>,
@@ -518,7 +623,16 @@ pub(crate) fn checked_order_operand(
 
 /// Unwrap to the original value for trusted host APIs, preserving table and
 /// ordinary-key identity.
+#[inline(always)]
 pub fn unwrap_secret(state: &LuaState, value: Val) -> LuaResult<Val> {
+    if !matches!(value, Val::Userdata(_)) {
+        return Ok(value);
+    }
+    unwrap_secret_userdata(state, value)
+}
+
+#[cold]
+fn unwrap_secret_userdata(state: &LuaState, value: Val) -> LuaResult<Val> {
     let Some(payload) = secret_payload(state, value) else {
         return Ok(value);
     };

@@ -40,6 +40,15 @@ fn object(s: &mut LuaState, at: i32) -> LuaResult<&mut Timing> {
         .and_then(|u| u.downcast_mut::<Timing>())
         .ok_or_else(|| runtime_error("expected LuaDurationObject"))
 }
+/// Read `(span, elapsed, secret)` from a `LuaDurationObject`, if `val` is one.
+pub(crate) fn timing_snapshot(s: &LuaState, val: Val) -> Option<(f64, f64, bool)> {
+    let Val::Userdata(id) = val else {
+        return None;
+    };
+    let timing = *s.gc.userdata.get(id)?.downcast_ref::<Timing>()?;
+    let now = sim(s).ok()?.clock.seconds();
+    Some((timing.span(), timing.elapsed(now), timing.secret))
+}
 /// Transfer native timing directly to a widget. The receiver retains the secrecy bit.
 pub(crate) fn apply_to_cooldown(s: &mut LuaState, id: u64, clear_if_zero: bool) -> LuaResult<()> {
     let timing = *object(s, 2)?;
@@ -74,6 +83,23 @@ pub(crate) fn push_cast(s: &mut LuaState, start: f64, end: f64) -> LuaResult<u32
             start,
             base: (end - start).max(0.),
             ..Timing::default()
+        },
+    )
+}
+pub(crate) fn push_cooldown(
+    s: &mut LuaState,
+    start: f64,
+    duration: f64,
+    mod_rate: f64,
+    secret: bool,
+) -> LuaResult<u32> {
+    push(
+        s,
+        Timing {
+            start,
+            base: duration.max(0.),
+            rate: if mod_rate > 0. { mod_rate } else { 1. },
+            secret,
         },
     )
 }

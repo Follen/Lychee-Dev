@@ -89,6 +89,28 @@ impl std::ops::DerefMut for SessionGameplay {
     }
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovementState {
+    pub moving: bool,
+    pub speed: f64,
+    pub mounted: bool,
+    pub flying: bool,
+    pub swimming: bool,
+    pub falling: bool,
+    pub stealthed: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpellChargeState {
+    pub current_charges: u32,
+    pub max_charges: u32,
+    pub cooldown_start_time: f64,
+    pub cooldown_duration: f64,
+    pub charge_mod_rate: f64,
+}
+
 #[derive(Default)]
 pub struct GameplayState {
     pub behavioral_messaging_receipts: Vec<super::behavioral_messaging::BehavioralMessagingReceipt>,
@@ -349,6 +371,7 @@ pub struct GameplayState {
     pub override_bindings: Vec<crate::lua_api::globals::bindings::OverrideBinding>,
     pub available_unit_roles: BTreeMap<String, [bool; 3]>,
     pub user_waypoint: Option<(u32, f64, f64)>,
+    pub open_world_map_id: Option<u32>,
     pub area_pois: BTreeMap<i32, super::map::area_poi::AreaPoiInfo>,
     pub vignettes: BTreeMap<String, super::map::vignette::Vignette>,
     pub zone_pvp: ZonePvp,
@@ -446,6 +469,8 @@ pub struct GameplayState {
     pub spirit_health_regen: f64,
     pub spirit_mana_regen: f64,
     pub watching_honor: bool,
+    pub honor_system_enabled: bool,
+    pub forever_experience_preset: Option<u32>,
     pub active_world_pvp: bool,
     pub spell_confirmations: BTreeMap<u32, serde_json::Value>,
     pub azerite: Option<super::artifact::Azerite>,
@@ -501,6 +526,29 @@ pub struct GameplayState {
     pub day_time: Option<bool>,
     pub group_buff_alerts: Vec<crate::c_api::unit_auras::settings::VisualAlert>,
     pub hidden_group_buffs: Vec<u32>,
+    pub aura_sounds: super::unit_auras::aura_sound::AuraSoundRegistry,
+    pub dueler: Option<(String, u32)>,
+    pub incoming_resurrections: BTreeSet<String>,
+    pub self_found_units: BTreeSet<String>,
+    pub masked_names_enabled: bool,
+    pub predicted_cast_cost: f64,
+    pub spell_cooldowns: BTreeMap<u32, (f64, f64)>,
+    pub spell_charges: BTreeMap<u32, SpellChargeState>,
+    pub autocast_spells: BTreeSet<u32>,
+    pub disabled_spells: BTreeSet<u32>,
+    pub auto_repeat_spell: Option<u32>,
+    pub private_aura_sounds: BTreeMap<u32, Value>,
+    pub next_private_aura_sound_id: u32,
+    pub show_private_aura_dispel_type: bool,
+    pub aura_data_provider_index: u32,
+    pub altered_form_units: BTreeSet<String>,
+    pub currency_filter: u32,
+    pub backpack_currencies: Vec<u32>,
+    pub unused_currencies: BTreeSet<u32>,
+    pub expanded_currency_headers: BTreeSet<u32>,
+    pub locked_item_guids: BTreeSet<String>,
+    pub xp_user_disabled: bool,
+    pub movement: MovementState,
     pub blocked_auras: BTreeMap<String, BTreeSet<u64>>,
     pub preloaded_maps: BTreeSet<u32>,
     pub instance_difficulty: Option<u32>,
@@ -510,6 +558,20 @@ pub struct GameplayState {
     pub merchant: crate::lua_api::globals::merchant::MerchantFilter,
     pub merchant_items: Vec<Value>,
     pub map_textures: BTreeMap<u32, Vec<Value>>,
+    pub chat_logging: bool,
+    pub combat_logging: bool,
+    pub combat_logging_advanced: bool,
+    pub chat_messaging_lockdown: bool,
+    pub chat_lines: BTreeMap<u32, (String, String, String, bool)>,
+    pub active_chat_channels: Vec<(u32, String, u32, bool)>,
+    pub cautionary_messages: BTreeMap<u32, String>,
+    pub map_bounty_sets: BTreeMap<u32, u32>,
+    pub map_banners: BTreeMap<u32, Vec<Value>>,
+    pub map_links: BTreeMap<u32, Vec<Value>>,
+    pub economy: super::economy_extended::EconomyState,
+    pub runtime_utils: super::runtime_utils_extended::RuntimeUtilsState,
+    pub systems: super::gameplay_systems_extended::GameplaySystemsState,
+    pub offline_domain: BTreeMap<(String, String), Value>,
 }
 
 /// One supplied `SelfResurrectOption` record.

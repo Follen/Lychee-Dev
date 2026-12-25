@@ -1,6 +1,6 @@
 use crate::c_api::source_family;
 mod items;
-pub(super) mod storage;
+pub(crate) mod storage;
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (c_api/guild_bank_capability.rs, lua_api/globals/bank_storage_verbs.rs, GPL-3.0-only).
 use crate::{bridge::FromStack, lua_api::methods::*};
 use lychee_lua_vm::{LuaApiMut, LuaResult, Val, vm::state::LuaState};

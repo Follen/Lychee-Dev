@@ -40,7 +40,7 @@ pub use handles::{AnyUserData, Function, Table, Thread};
 pub use stdlib::StdLib;
 pub use vm::closure::RustFn;
 pub use vm::proto::ProtoRef;
-pub use vm::state::ThreadStatus;
+pub use vm::state::{CallbackErrorReporter, ThreadStatus};
 pub use vm::value::Val;
 
 use vm::callinfo::LUA_MULTRET;
@@ -52,8 +52,12 @@ use vm::state::{Gc, LuaState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Source revision of the upstream rilua interpreter.
-pub const UPSTREAM_REVISION: &str = "dfb33a0df6e0e3d085c461e1506bec27ac0f642e";
+/// Source revision of the upstream rilua interpreter (Osso/rilua + wow-ui-sim pin).
+pub const UPSTREAM_REVISION: &str = "63b189edf5e2997ca758e864ede254b76de2fcfb";
+
+/// Bytecode compiler and serialized chunk ABI tag.
+/// Bump whenever codegen semantics, line attribution, opcode encoding, or dump format changes.
+pub const COMPILER_ABI: &str = "lua51-2";
 
 /// A thread-safe cancellation flag for one Lua interpreter and its coroutines.
 #[derive(Clone, Debug)]

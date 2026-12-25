@@ -7,8 +7,8 @@ use crate::{
 use lychee_lua_vm::{Function, LuaApiMut, LuaResult, runtime_error, vm::state::LuaState};
 use std::{collections::BTreeMap, sync::Arc};
 
-// Bump when the compiler or VM changes its serialized chunk format.
-pub const BYTECODE_ABI: &str = "lua51-1";
+// Derived from lychee-lua-vm so compiler/codegen changes automatically invalidate disk packs.
+pub const BYTECODE_ABI: &str = lychee_lua_vm::COMPILER_ABI;
 
 pub(super) fn seal(magic: &[u8; 8], payload: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(40 + payload.len());
@@ -49,14 +49,22 @@ impl BytecodePack {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut payload = Vec::new();
+        let abi = BYTECODE_ABI.as_bytes();
+        payload.extend_from_slice(&(abi.len() as u16).to_le_bytes());
+        payload.extend_from_slice(abi);
         for (key, value) in self.entries() {
             put_entry(&mut payload, key, value);
         }
-        seal(b"LYBC0001", payload)
+        seal(b"LYBC0002", payload)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut payload = unseal(b"LYBC0001", bytes)?;
+        let mut payload = unseal(b"LYBC0002", bytes)?;
+        let abi_len = u16::from_le_bytes(payload.split_off(..2)?.try_into().ok()?) as usize;
+        let abi = payload.split_off(..abi_len)?;
+        if abi != BYTECODE_ABI.as_bytes() {
+            return None;
+        }
         let mut entries = BTreeMap::new();
         while !payload.is_empty() {
             let (key, value) = take_entry(&mut payload)?;
@@ -102,6 +110,8 @@ pub(super) fn compile(state: &mut LuaState, path: &str, bytes: &[u8]) -> LuaResu
         state.load_bytes(bytes, &chunk_name)?
     } else {
         let mut hash = blake3::Hasher::new();
+        hash.update(BYTECODE_ABI.as_bytes());
+        hash.update(&[0]);
         hash.update(&(path.len() as u64).to_le_bytes());
         hash.update(path.as_bytes());
         hash.update(bytes);
@@ -127,4 +137,41 @@ pub(super) fn compile(state: &mut LuaState, path: &str, bytes: &[u8]) -> LuaResu
         }
     };
     Ok(chunk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytecode_pack_round_trips_and_rejects_legacy_or_mismatched_abi() {
+        let mut pack = BytecodePack::default();
+        let key = *blake3::hash(b"sample.lua").as_bytes();
+        Arc::make_mut(&mut pack.entries).insert(key, Arc::from(&b"\x1bLuaQdummy"[..]));
+        let bytes = pack.to_bytes();
+
+        let decoded = BytecodePack::from_bytes(&bytes).expect("valid LYBC0002 pack");
+        assert_eq!(decoded.entries().len(), 1);
+
+        // Legacy LYBC0001 envelope is rejected automatically.
+        let mut legacy_payload = Vec::new();
+        put_entry(&mut legacy_payload, &key, b"\x1bLuaQdummy");
+        let legacy = seal(b"LYBC0001", legacy_payload);
+        assert!(BytecodePack::from_bytes(&legacy).is_none());
+
+        // Mismatched compiler ABI inside LYBC0002 is rejected automatically.
+        let mut stale_payload = Vec::new();
+        let old_abi = b"lua51-0";
+        stale_payload.extend_from_slice(&(old_abi.len() as u16).to_le_bytes());
+        stale_payload.extend_from_slice(old_abi);
+        put_entry(&mut stale_payload, &key, b"\x1bLuaQdummy");
+        let stale = seal(b"LYBC0002", stale_payload);
+        assert!(BytecodePack::from_bytes(&stale).is_none());
+
+        // Corrupted checksum is rejected automatically.
+        let mut corrupt = bytes;
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xFF;
+        assert!(BytecodePack::from_bytes(&corrupt).is_none());
+    }
 }

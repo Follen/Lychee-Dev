@@ -265,7 +265,7 @@ pub struct AuctionBrowseResult {
     pub contains_owner_item: bool,
 }
 pub type ItemSearchKey = (i32, i32, i32, i32);
-fn extract_item_search_key(state: &mut LuaState, value: Val) -> Option<ItemSearchKey> {
+pub(crate) fn extract_item_search_key(state: &mut LuaState, value: Val) -> Option<ItemSearchKey> {
     if !matches!(value, Val::Table(_)) {
         return None;
     }

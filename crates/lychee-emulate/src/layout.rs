@@ -33,14 +33,9 @@ fn relative_anchor_rect(
 ) -> LayoutRect {
     match anchor.relative_to_id.map(|id| id as u64) {
         Some(target_id) if Some(target_id) != frame.parent_id => {
-            let mut rect = compute_frame_rect_cached(
-                registry,
-                target_id,
-                screen_width,
-                screen_height,
-                cache,
-            )
-            .rect;
+            let mut rect =
+                compute_frame_rect_cached(registry, target_id, screen_width, screen_height, cache)
+                    .rect;
             let (tx, ty) = cumulative_scroll_offset(registry, target_id);
             let (fx, fy) = cumulative_scroll_offset(registry, frame.id);
             rect.x -= tx - fx;
@@ -72,12 +67,7 @@ pub struct ScrollOffsetCache;
 
 impl ScrollOffsetCache {
     #[inline]
-    pub fn apply(
-        &mut self,
-        registry: &WidgetRegistry,
-        id: u64,
-        rect: LayoutRect,
-    ) -> LayoutRect {
+    pub fn apply(&mut self, registry: &WidgetRegistry, id: u64, rect: LayoutRect) -> LayoutRect {
         apply_scroll_offsets(registry, id, rect)
     }
 }

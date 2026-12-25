@@ -1,5 +1,6 @@
 use crate::c_api::source_family;
 pub(crate) mod area_poi;
+mod extended;
 pub(super) mod highlights;
 mod minimap;
 mod navigation;
@@ -141,6 +142,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             matches!(h.data_provider.map_info(map), DataLookup::Found { .. })
         }),
     })?;
+    extended::install(state)?;
     Ok(())
 }
 fn get_explored_map_textures(state: &mut LuaState) -> LuaResult<u32> {

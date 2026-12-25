@@ -74,6 +74,8 @@ pub struct Userdata {
     alloc_seq: u64,
     /// Private, GC-traced payload for opt-in opaque secret wrappers.
     secret_value: Option<Val>,
+    /// WoW 12.2.0 `Enum.SecretCapability` bitmask attached to secret wrappers.
+    secret_caps: u64,
 }
 
 impl Userdata {
@@ -86,6 +88,7 @@ impl Userdata {
             finalized: false,
             alloc_seq: 0,
             secret_value: None,
+            secret_caps: 0,
         }
     }
 
@@ -98,18 +101,28 @@ impl Userdata {
             finalized: false,
             alloc_seq: 0,
             secret_value: None,
+            secret_caps: 0,
         }
     }
 
     pub(crate) fn secret(value: Val) -> Self {
+        Self::secret_with_caps(value, 0)
+    }
+
+    pub(crate) fn secret_with_caps(value: Val, caps: u64) -> Self {
         Self {
             secret_value: Some(value),
+            secret_caps: caps,
             ..Self::new(Box::new(()))
         }
     }
 
     pub(crate) fn secret_value(&self) -> Option<Val> {
         self.secret_value
+    }
+
+    pub(crate) fn secret_caps(&self) -> Option<u64> {
+        self.secret_value.map(|_| self.secret_caps)
     }
 
     /// Returns the allocation sequence number.

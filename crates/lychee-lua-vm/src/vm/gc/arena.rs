@@ -227,42 +227,40 @@ impl<T> Arena<T> {
     ///
     /// Reuses a slot from the free list if available, otherwise appends.
     /// Returns a `GcRef` that is valid until the slot is freed.
+    #[inline(always)]
     pub fn alloc(&mut self, value: T, color: Color) -> GcRef<T> {
         self.len += 1;
-        let color_byte = color_to_byte(color);
-
         if let Some(free_idx) = self.free_head {
-            let entry = &mut self.entries[free_idx as usize];
+            return self.alloc_reused(free_idx, value, color);
+        }
+        let index = self.entries.len() as u32;
+        self.entries.push(Entry {
+            generation: 0,
+            state: EntryState::Occupied { value },
+        });
+        self.colors.push(color_to_byte(color));
+        self.flags.push(0);
+        GcRef {
+            index,
+            generation: 0,
+            _marker: PhantomData,
+        }
+    }
 
-            // Advance the free list head before overwriting the slot.
-            if let EntryState::Free { next_free } = entry.state {
-                self.free_head = next_free;
-            }
-
-            let generation = entry.generation;
-            entry.state = EntryState::Occupied { value };
-            self.colors[free_idx as usize] = color_byte;
-            self.flags[free_idx as usize] = 0;
-
-            GcRef {
-                index: free_idx,
-                generation,
-                _marker: PhantomData,
-            }
-        } else {
-            let index = self.entries.len() as u32;
-            self.entries.push(Entry {
-                generation: 0,
-                state: EntryState::Occupied { value },
-            });
-            self.colors.push(color_byte);
-            self.flags.push(0);
-
-            GcRef {
-                index,
-                generation: 0,
-                _marker: PhantomData,
-            }
+    #[cold]
+    fn alloc_reused(&mut self, free_idx: u32, value: T, color: Color) -> GcRef<T> {
+        let entry = &mut self.entries[free_idx as usize];
+        if let EntryState::Free { next_free } = entry.state {
+            self.free_head = next_free;
+        }
+        let generation = entry.generation;
+        entry.state = EntryState::Occupied { value };
+        self.colors[free_idx as usize] = color_to_byte(color);
+        self.flags[free_idx as usize] = 0;
+        GcRef {
+            index: free_idx,
+            generation,
+            _marker: PhantomData,
         }
     }
 

@@ -269,9 +269,8 @@ impl SnapshotSourceLayer {
             return Ok(false);
         };
         let identity = format!(
-            "api-catalog-v1/{}/{}/{}/{}",
+            "api-catalog-v2/{}/{}/{}",
             profile.channel.as_str(),
-            profile.locale,
             commit,
             profile.interface_version
         );

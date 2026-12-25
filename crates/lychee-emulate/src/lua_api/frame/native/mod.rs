@@ -222,6 +222,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             IsNumeric => widgets_editbox::is_numeric,
             IsNumericFullRange => widgets_editbox::is_numeric_full_range,
             IsPassword => widgets_editbox::is_password,
+            IsReadOnly @ 120200 => widgets_editbox::is_read_only,
             IsSecureText => widgets_editbox::is_secure_text,
             ResetInputMode => widgets_editbox::reset_input_mode,
             SetAlphabeticOnly => widgets_editbox::set_alphabetic_only,
@@ -238,6 +239,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetNumeric => widgets_editbox::set_numeric,
             SetNumericFullRange => widgets_editbox::set_numeric_full_range,
             SetPassword => widgets_editbox::set_password,
+            SetReadOnly @ 120200 => widgets_editbox::set_read_only,
             SetSecureText => widgets_editbox::set_secure_text,
             SetSecurityDisablePaste => widgets_editbox::set_security_disable_paste,
             SetSecurityDisableSetText => widgets_editbox::set_security_disable_set_text,
@@ -538,12 +540,22 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
         "Model" => reg_methods! {
             SetPortraitZoom => widgets_model::set_portrait_zoom,
             SetCamDistanceScale => widgets_model::set_cam_distance_scale,
+            ApplyFromModelSceneActorInfo => widgets_model::actor_noop,
             ApplySpellVisualKit => widgets_model::apply_spell_visual_kit,
+            AttachToMount => widgets_model::actor_noop,
             CanSetUnit => widgets_model::can_set_unit,
             ClearModel => widgets_model::clear_model,
             ClearScene => widgets_model::scene_clear_scene,
+            CreateActor => widgets_model::scene_create_actor,
+            GetActiveBoundingBox => widgets_model::actor_get_bounding_box,
             GetActorAtIndex => widgets_model::scene_get_actor_at_index,
             GetActorByTag => widgets_model::scene_get_actor_by_tag,
+            GetMaxBoundingBox => widgets_model::actor_get_bounding_box,
+            GetPlayerActor => widgets_model::scene_get_player_actor,
+            IsGeoReady => widgets_model::actor_is_loaded,
+            IsLoaded => widgets_model::actor_is_loaded,
+            OnReleased => widgets_model::actor_noop,
+            Project3DPointTo2D => widgets_model::scene_project_3d_point_to_2d,
             GetCameraDistance => widgets_model::get_camera_distance,
             GetCameraFacing => widgets_model::get_camera_facing,
             GetCameraFarClip => widgets_model::scene_get_camera_far_clip,
@@ -602,6 +614,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetCameraRoll => widgets_model::set_camera_roll,
             SetCameraTarget => widgets_model::set_camera_target,
             SetCreature => widgets_model::set_creature,
+            SetDesaturation => widgets_model::actor_noop,
             SetDoBlend => widgets_model::set_do_blend,
             SetFacing => widgets_model::set_facing,
             SetFogColor => widgets_model::scene_set_fog_color,
@@ -620,11 +633,15 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetModel => widgets_model::set_model,
             SetModelAlpha => widgets_model::set_model_alpha,
             SetModelByCreatureDisplayID => widgets_model::set_model_by_creature_display_id,
+            SetModelByFileID => widgets_model::set_model_by_file_id,
             SetModelScale => widgets_model::set_model_scale,
+            SetNormalizeScaleAggressively => widgets_model::actor_noop,
             SetParticleOverrideScale => widgets_model::set_particle_override_scale,
             SetParticlesEnabled => widgets_model::set_particles_enabled,
+            SetPaused => widgets_model::scene_set_paused,
             SetPitch => widgets_model::set_actor_pitch,
             SetPosition => widgets_model::set_position,
+            SetRequestedScale => widgets_model::set_model_scale,
             SetResetCallback => widgets_model::scene_set_reset_callback,
             SetRoll => widgets_model::set_actor_roll,
             SetRotation => widgets_model::set_rotation,
@@ -633,6 +650,8 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetShadowEffect => widgets_model::set_shadow_effect,
             SetSheathed => widgets_model::set_sheathed,
             SetSheathedCategory => widgets_model::set_sheathe_category,
+            SetSpellVisualKit => widgets_model::apply_spell_visual_kit,
+            SetUseCenterForOrigin => widgets_model::actor_noop,
             SetUseGBuffer => widgets_model::set_use_gbuffer,
             SetViewInsets => widgets_model::scene_set_view_insets,
             SetViewTranslation => widgets_model::scene_set_view_translation,
@@ -707,6 +726,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetParentKey => hierarchy_anchors::set_parent_key,
             ClearParentKey => hierarchy_anchors::clear_parent_key,
             GetPointByName => hierarchy_anchors::get_point_by_name,
+            GetWindow @ 120200 => core_state::get_window,
             CanBeAccessedInContext @ 120000 => text_attributes::can_be_accessed_in_context,
             HasAnyAccessRestrictions @ 120000 => text_attributes::has_any_access_restrictions,
             AddAccessRestrictions @ 120000 => text_attributes::add_access_restrictions,
@@ -772,6 +792,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetStatusBarColor => widgets_controls::set_status_bar_color,
             SetStatusBarDesaturated => widgets_controls::set_desaturated,
             SetStatusBarDesaturation => widgets_controls::set_desaturation,
+            SetTimerDuration => widgets_controls::set_timer_duration,
             SetToTargetValue => widgets_controls::set_to_target_value,
         },
         "Texture" => reg_methods! {
@@ -806,6 +827,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             GetTextureFilePath => widgets_texture::get_texture_file_path,
             GetTextureSliceMargins => widgets_texture::get_texture_slice_margins,
             GetTextureSliceMode => frame_value!(|f| f.texture_slice_mode as f64),
+            GetTextureSliceShrinkMode @ 120200 => frame_value!(|f| f.texture_slice_shrink_mode as f64),
             GetThickness => widgets_texture::get_thickness,
             GetVertTile => frame_value!(|f| f.vert_tile),
             GetVertexColor => widgets_texture::get_vertex_color,
@@ -837,6 +859,7 @@ fn methods_for(kind: &str) -> &'static [NativeMethod] {
             SetSpriteSheetCell => widgets_texture::set_sprite_sheet_cell,
             SetTexelSnappingBias => widgets_texture::set_texel_snapping_bias,
             SetTextureSliceMode => widgets_texture::set_texture_slice_mode,
+            SetTextureSliceShrinkMode @ 120200 => widgets_texture::set_texture_slice_shrink_mode,
             SetThickness => widgets_texture::set_thickness,
             SetVertTile => widgets_texture::set_vert_tile,
             SetVertexColor => widgets_texture::set_vertex_color,
@@ -858,18 +881,33 @@ pub(super) fn register(state: &mut LuaState) -> LuaResult<u32> {
     if methods.is_empty() {
         return Ok(0);
     }
-    let version = {
+    let (version, channel) = {
         let sim = super::sim(state)?;
-        match sim.profile.source_family {
+        let version = match sim.profile.source_family {
             crate::SourceFamily::Mainline => sim.profile.interface_version,
             crate::SourceFamily::Forever => 120_107,
             _ => 0,
-        }
+        };
+        (version, sim.profile.channel)
     };
     for &(name, func, minimum) in methods {
         if version >= minimum {
             crate::bridge::table_set_rust_fn_static(state, mt, name, func)?;
         }
+    }
+    if kind == "Region" && (version >= 120_200 || channel == lychee_core::ChannelId::ForeverPtr) {
+        crate::bridge::table_set_rust_fn_static(state, mt, "Signal", region_signal)?;
+    }
+    Ok(0)
+}
+
+fn region_signal(state: &mut LuaState) -> LuaResult<u32> {
+    let id = frame_id(state, 1)?;
+    let arg = stack_val(state, 2);
+    if matches!(arg, Val::Nil) {
+        super::fire(state, id, "OnSignal", &[])?;
+    } else {
+        super::fire(state, id, "OnSignal", &[arg])?;
     }
     Ok(0)
 }

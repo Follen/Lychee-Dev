@@ -139,11 +139,19 @@ end
 local function dispatchCallbacks(event,...)
     local list = callbacks[event]
     if list then
+        local firstErr
         for _,entry in ipairs(list) do
             if entry.unit == nil or entry.unit == (...) then
-                if entry.invoke then entry.invoke(entry.fn,nil,...) else entry.fn(nil,...) end
+                local ok = xpcall(function(...)
+                    if entry.invoke then entry.invoke(entry.fn, nil, ...) else entry.fn(nil, ...) end
+                end, function(msg)
+                    if firstErr == nil then firstErr = msg end
+                    return geterrorhandler()(msg)
+                end, ...)
+                if not ok and firstErr == nil then firstErr = "event callback error" end
             end
         end
+        if firstErr ~= nil then error(firstErr, 0) end
     end
 end
 return slash,dispatchCallbacks

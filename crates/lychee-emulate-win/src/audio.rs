@@ -430,7 +430,11 @@ impl AudioEngine {
             self.queued_plays.fetch_sub(1, Ordering::Relaxed);
             return;
         }
-        let play = Play { handle, bytes, gain };
+        let play = Play {
+            handle,
+            bytes,
+            gain,
+        };
         if self.tx.try_send(Command::Play(play)).is_err() {
             self.queued_plays.fetch_sub(1, Ordering::Relaxed);
         }

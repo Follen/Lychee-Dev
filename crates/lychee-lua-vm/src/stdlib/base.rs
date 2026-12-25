@@ -90,7 +90,12 @@ pub fn lua_type(state: &mut LuaState) -> LuaResult<u32> {
     check_args("type", state, 1)?;
     let val = arg(state, 0);
     let r = state.gc.type_name_ref(val);
-    state.push_result(Val::Str(r))
+    if state.in_leaf_call() {
+        state.leaf_result(0, Val::Str(r));
+        Ok(1)
+    } else {
+        state.push_result(Val::Str(r))
+    }
 }
 
 /// Implements Lua's `tostring(v)`.
@@ -562,6 +567,18 @@ pub fn lua_rawset(state: &mut LuaState) -> LuaResult<u32> {
     let key = arg(state, 1);
     let value = arg(state, 2);
 
+    rawset_for_caller(state, table_val, key, value)?;
+
+    state.push_result(table_val)
+}
+
+/// `rawset` with its checks and the slot taint of the caller.
+pub(crate) fn rawset_for_caller(
+    state: &mut LuaState,
+    table_val: Val,
+    key: Val,
+    value: Val,
+) -> LuaResult<()> {
     let Val::Table(table_ref) = table_val else {
         return Err(bad_argument("rawset", 1, "table expected"));
     };
@@ -587,9 +604,8 @@ pub fn lua_rawset(state: &mut LuaState) -> LuaResult<u32> {
     // Write barrier: table was mutated.
     state.gc.barrier_back(table_ref);
 
-    execute::propagate_slot_taint(state, table_ref, key);
-
-    state.push_result(table_val)
+    execute::propagate_caller_slot_taint(state, table_ref, key);
+    Ok(())
 }
 
 /// Implements Lua's `rawequal(v1, v2)`.
@@ -777,9 +793,15 @@ pub fn lua_pairs(state: &mut LuaState) -> LuaResult<u32> {
         .tables
         .get(state.global)
         .map_or(Val::Nil, |t| t.get_str(next_key, &state.gc.string_arena));
-    state.push(next_fn);
-    state.push(table_val);
-    state.push(Val::Nil);
+    if state.in_leaf_call() {
+        state.leaf_result(0, next_fn);
+        state.leaf_result(1, table_val);
+        state.leaf_result(2, Val::Nil);
+    } else {
+        state.push(next_fn);
+        state.push(table_val);
+        state.push(Val::Nil);
+    }
     Ok(3)
 }
 

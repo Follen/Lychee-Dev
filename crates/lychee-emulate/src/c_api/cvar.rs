@@ -1,14 +1,22 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (src/lua_api/globals/mod.rs, GPL-3.0-only).
 use crate::bridge::{IntoStack, stack_val};
-use crate::c_api::source_family;
 use crate::lua_api::methods::val_to_string;
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_CVar", { "GetCVarInfo" => get_cvar_info })?;
-    if source_family(state)? == crate::SourceFamily::Forever {
+    let supports_temp_cvar = matches!(
+        sim(state)?.profile.channel,
+        lychee_core::ChannelId::Retail
+            | lychee_core::ChannelId::Ptr
+            | lychee_core::ChannelId::Ptr2
+            | lychee_core::ChannelId::Forever
+            | lychee_core::ChannelId::ForeverPtr
+    );
+    if supports_temp_cvar {
         c_ns!(state, "C_CVar", {
+            "AreCVarsLoaded" => |s| true.into_stack(s),
             "SetTempCVar" => |s| {
                 let name = val_to_string(s, stack_val(s, 1))
                     .ok_or_else(|| lychee_lua_vm::runtime_error("expected CVar name"))?;
@@ -38,12 +46,15 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_CVar", {
         "GetCVarBitfield" => get_bitfield,
         "SetCVarBitfield" => set_bitfield,
-        "AreCVarsLoaded" => |s| true.into_stack(s),
         "GetCVar" => get_c_var,
         "GetCVarBool" => get_c_var_bool,
         "GetCVarDefault" => get_c_var_default,
         "SetCVar" => set_c_var,
         "RegisterCVar" => register_c_var,
+        "ResetTestCVars" => |s| {
+            sim_mut(s)?.cvars.temporary.clear();
+            Ok(0)
+        },
     })?;
     Ok(())
 }
@@ -60,9 +71,7 @@ fn get_cvar_info(state: &mut LuaState) -> LuaResult<u32> {
     let provider = &*s.data_provider;
     let flags = match provider.cvar_meta(&name) {
         crate::DataLookup::Found { value, .. } => value.flags,
-        _ if s.cvars.is_registered(&name)
-            || s.cvars.default_value(provider, &name).is_some() =>
-        {
+        _ if s.cvars.is_registered(&name) || s.cvars.default_value(provider, &name).is_some() => {
             crate::cvars::RETAIL_UI_DEFAULTS
                 .iter()
                 .find(|(key, _, _)| {
@@ -105,7 +114,7 @@ fn get_c_var_bool(state: &mut LuaState) -> LuaResult<u32> {
     drop(s);
     value
         .as_deref()
-        .is_some_and(crate::cvars::CVarStorage::bool_value)
+        .map(crate::cvars::CVarStorage::bool_value)
         .into_stack(state)
 }
 

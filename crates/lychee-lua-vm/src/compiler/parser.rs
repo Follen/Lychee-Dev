@@ -881,22 +881,26 @@ impl<'a> Parser<'a> {
                     let span = expr.span();
                     self.advance()?;
                     let (method, _) = self.expect_name()?;
+                    let call_line = self.span.line;
                     let args = self.parse_func_args()?;
                     expr = Expr::MethodCall {
                         table: Box::new(expr),
                         method,
                         args,
                         span,
+                        call_line,
                     };
                 }
                 Token::Char(b'(') | Token::Str(_) | Token::Char(b'{') => {
                     // function call: expr(args) or expr"str" or expr{table}
                     let span = expr.span();
+                    let call_line = self.span.line;
                     let args = self.parse_func_args()?;
                     expr = Expr::Call {
                         func: Box::new(expr),
                         args,
                         span,
+                        call_line,
                     };
                 }
                 _ => break,

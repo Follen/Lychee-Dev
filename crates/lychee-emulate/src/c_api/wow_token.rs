@@ -13,6 +13,7 @@ pub struct TokenMarket {
     pub price: Option<u32>,
     pub guaranteed_price: Option<u32>,
     pub pending_redemption: Option<u32>,
+    pub pending_sell_token: Option<String>,
     pub owned: u32,
     pub price_lock_duration: u32,
     pub remaining_game_time: u32,

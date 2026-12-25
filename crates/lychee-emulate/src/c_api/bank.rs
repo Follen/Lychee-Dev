@@ -460,7 +460,15 @@ c_ns_fns! { install, "C_Bank", when |family| family.is_mainline_family();
         h.gameplay.bank.max_bank_tab_types.contains(&bank_type)
     }),
     "FetchNextPurchasableBankTabData" => next_bank_tab,
-    "ShouldUsePlayerBagsInBank" => should_use_player_bags_in_bank,
     "FetchMaxNumBankTabs" => fetch_max_tabs,
     "BankBagTypeAndIDToInvSlot" => bank_bag_inventory_slot,
+}
+
+pub(super) fn install_extra(state: &mut LuaState) -> LuaResult<()> {
+    if crate::lua_api::sim(state)?.profile.channel != lychee_core::ChannelId::ForeverPtr {
+        c_ns!(state, "C_Bank", {
+            "ShouldUsePlayerBagsInBank" => should_use_player_bags_in_bank,
+        })?;
+    }
+    Ok(())
 }

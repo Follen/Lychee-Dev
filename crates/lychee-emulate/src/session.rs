@@ -149,6 +149,7 @@ pub struct EmulateSession {
     roots: BTreeMap<String, PathBuf>,
     saved_variables_output: Option<PathBuf>,
     free_nameplates: Vec<u64>,
+    world_seed_log: Vec<AdminAction>,
     snapshot_hits: RefCell<Option<SnapshotHits>>,
     generation: u64,
     revision: u64,
@@ -208,6 +209,7 @@ impl EmulateSession {
             catalog_override: None,
             saved_variables_output: None,
             free_nameplates: Vec::new(),
+            world_seed_log: Vec::new(),
             snapshot_hits: RefCell::default(),
             inputs: Vec::new(),
             generation: 1,
@@ -321,6 +323,16 @@ impl EmulateSession {
             && now <= f.cooldown_start + real_duration + bling_tail
     }
 
+    pub fn offline_contract_overlaps(&self) -> Vec<String> {
+        self.env
+            .state
+            .borrow()
+            .offline_contract_overlaps
+            .iter()
+            .map(|(ns, name)| format!("{ns}.{name}"))
+            .collect()
+    }
+
     pub fn has_pending_tick(&self) -> bool {
         let s = self.env.state.borrow();
         let now = s.clock.seconds();
@@ -328,7 +340,10 @@ impl EmulateSession {
             || !s.events.is_empty()
             || s.pending_timers
             || s.gameplay.initialized().is_some_and(|gameplay| {
-                gameplay.timed_signal_maps.values().any(|map| !map.signals.is_empty())
+                gameplay
+                    .timed_signal_maps
+                    .values()
+                    .any(|map| !map.signals.is_empty())
             })
             || s.animation_groups.values().any(|g| g.playing && !g.paused)
             || !s.active_on_update_ids().is_empty()
@@ -437,6 +452,11 @@ impl EmulateSession {
     /// Drain sound requests in playback order.
     pub fn take_pending_sounds(&mut self) -> Vec<SoundRequest> {
         std::mem::take(&mut self.env.state.borrow_mut().pending_sounds)
+    }
+
+    /// Snapshot all recorded sound triggers (both Lua `PlaySound*` and native `C_UnitAuras.AddAuraSound`).
+    pub fn sound_log(&self) -> Vec<crate::RecordedSound> {
+        self.env.state.borrow().sound_log.clone()
     }
 
     /// Drain cancellation requests, including handles already delivered to the audio host.
@@ -549,34 +569,58 @@ impl EmulateSession {
         self.revision += 1;
         Ok(())
     }
-    pub fn apply_actions(&mut self, actions: &[AdminAction]) -> Result<ApplyReceipt, SessionError> {
-        let mut trace_start = self.env.state.borrow().event_trace.len();
-        let mut err_start = self.env.state.borrow().lua_errors.len();
+    /// Apply persistent initial world state before Blizzard UI and addons boot.
+    ///
+    /// Rejects runtime-only actions (such as `step_clock` or `eval_addon_lua`) and
+    /// applies state mutations silently without firing premature runtime events.
+    pub fn apply_initial_actions(&mut self, actions: &[AdminAction]) -> Result<(), SessionError> {
+        for (idx, action) in actions.iter().enumerate() {
+            if !action.is_initial_eligible() {
+                return Err(SessionError::InvalidState(format!(
+                    "initial[{idx}] action `{}` is runtime-only and cannot run before addon load",
+                    action.op_name()
+                )));
+            }
+        }
         for action in actions {
-            match action {
-                AdminAction::SetUnitHealth { unit, current, max } => {
-                    let max_changed =
-                        {
-                            let mut guard = self.env.state.borrow_mut();
-                            let entry =
-                                guard.world.units.entry(unit.clone()).or_insert_with(|| {
-                                    UnitRecord {
-                                        guid: format!("Creature-0000-{unit}"),
-                                        name: unit.clone(),
-                                        class_file: "WARRIOR".to_owned(),
-                                        level: 80,
-                                        health: *current,
-                                        max_health: *max,
-                                        power: 0,
-                                        max_power: 0,
-                                        power_type: 0,
-                                    }
-                                });
-                            let prev_max = entry.max_health;
-                            entry.health = *current;
-                            entry.max_health = *max;
-                            prev_max != *max
-                        };
+            self.apply_single_action(action, false)?;
+            self.world_seed_log.push(action.clone());
+        }
+        self.revision += 1;
+        Ok(())
+    }
+
+    fn apply_single_action(
+        &mut self,
+        action: &AdminAction,
+        emit_events: bool,
+    ) -> Result<(), SessionError> {
+        match action {
+            AdminAction::SetUnitHealth { unit, current, max } => {
+                let max_changed = {
+                    let mut guard = self.env.state.borrow_mut();
+                    let entry =
+                        guard
+                            .world
+                            .units
+                            .entry(unit.clone())
+                            .or_insert_with(|| UnitRecord {
+                                guid: format!("Creature-0000-{unit}"),
+                                name: unit.clone(),
+                                class_file: "WARRIOR".to_owned(),
+                                level: 80,
+                                health: *current,
+                                max_health: *max,
+                                power: 0,
+                                max_power: 0,
+                                power_type: 0,
+                            });
+                    let prev_max = entry.max_health;
+                    entry.health = *current;
+                    entry.max_health = *max;
+                    prev_max != *max
+                };
+                if emit_events {
                     self.fire_event("UNIT_HEALTH", &[serde_json::Value::String(unit.clone())])?;
                     if max_changed {
                         self.fire_event(
@@ -585,35 +629,38 @@ impl EmulateSession {
                         )?;
                     }
                 }
-                AdminAction::SetUnitPower {
-                    unit,
-                    power_type,
-                    current,
-                    max,
-                } => {
-                    let max_changed =
-                        {
-                            let mut guard = self.env.state.borrow_mut();
-                            let entry =
-                                guard.world.units.entry(unit.clone()).or_insert_with(|| {
-                                    UnitRecord {
-                                        guid: format!("Creature-0000-{unit}"),
-                                        name: unit.clone(),
-                                        class_file: "MAGE".to_owned(),
-                                        level: 80,
-                                        health: 100,
-                                        max_health: 100,
-                                        power: *current,
-                                        max_power: *max,
-                                        power_type: *power_type,
-                                    }
-                                });
-                            let prev_max = entry.max_power;
-                            entry.power_type = *power_type;
-                            entry.power = *current;
-                            entry.max_power = *max;
-                            prev_max != *max
-                        };
+            }
+            AdminAction::SetUnitPower {
+                unit,
+                power_type,
+                current,
+                max,
+            } => {
+                let max_changed = {
+                    let mut guard = self.env.state.borrow_mut();
+                    let entry =
+                        guard
+                            .world
+                            .units
+                            .entry(unit.clone())
+                            .or_insert_with(|| UnitRecord {
+                                guid: format!("Creature-0000-{unit}"),
+                                name: unit.clone(),
+                                class_file: "MAGE".to_owned(),
+                                level: 80,
+                                health: 100,
+                                max_health: 100,
+                                power: *current,
+                                max_power: *max,
+                                power_type: *power_type,
+                            });
+                    let prev_max = entry.max_power;
+                    entry.power_type = *power_type;
+                    entry.power = *current;
+                    entry.max_power = *max;
+                    prev_max != *max
+                };
+                if emit_events {
                     self.fire_event(
                         "UNIT_POWER_UPDATE",
                         &[serde_json::Value::String(unit.clone())],
@@ -625,61 +672,86 @@ impl EmulateSession {
                         )?;
                     }
                 }
-                AdminAction::SetCombat { in_combat } => {
-                    let prev = {
-                        let mut guard = self.env.state.borrow_mut();
-                        let p = guard.world.in_combat;
-                        guard.world.in_combat = *in_combat;
-                        p
+            }
+            AdminAction::SetCombat { in_combat } => {
+                let prev = {
+                    let mut guard = self.env.state.borrow_mut();
+                    let p = guard.world.in_combat;
+                    guard.world.in_combat = *in_combat;
+                    p
+                };
+                if emit_events && prev != *in_combat {
+                    let ev = if *in_combat {
+                        "PLAYER_REGEN_DISABLED"
+                    } else {
+                        "PLAYER_REGEN_ENABLED"
                     };
-                    if prev != *in_combat {
-                        let ev = if *in_combat {
-                            "PLAYER_REGEN_DISABLED"
-                        } else {
-                            "PLAYER_REGEN_ENABLED"
-                        };
-                        self.fire_event(ev, &[])?;
-                    }
+                    self.fire_event(ev, &[])?;
                 }
-                AdminAction::CombatLogEvent {
+            }
+            AdminAction::CombatLogEvent {
+                subevent,
+                source_guid,
+                source_name,
+                dest_guid,
+                dest_name,
+                spell_id,
+                spell_name,
+                amount,
+                critical,
+            } => {
+                self.fire_combat_log(
                     subevent,
-                    source_guid,
-                    source_name,
-                    dest_guid,
-                    dest_name,
-                    spell_id,
-                    spell_name,
-                    amount,
-                    critical,
-                } => {
-                    self.fire_combat_log(
-                        subevent,
-                        (source_guid, source_name),
-                        (dest_guid, dest_name),
-                        (*spell_id, spell_name),
-                        *amount,
-                        *critical,
-                    )?;
-                }
-                AdminAction::SimulateCombatTick { step } => self.simulate_combat_tick(*step)?,
-                AdminAction::SetTarget { unit_guid } => {
-                    self.env.state.borrow_mut().world.target_guid = unit_guid.clone();
+                    (source_guid, source_name),
+                    (dest_guid, dest_name),
+                    (*spell_id, spell_name),
+                    *amount,
+                    *critical,
+                )?;
+            }
+            AdminAction::SimulateCombatTick { step } => self.simulate_combat_tick(*step)?,
+            AdminAction::SetTarget { unit_guid } => {
+                self.env.state.borrow_mut().world.target_guid = unit_guid.clone();
+                if emit_events {
                     self.fire_event("PLAYER_TARGET_CHANGED", &[])?;
                 }
-                AdminAction::ApplyAura {
-                    unit,
-                    spell_id,
-                    name,
-                    applications,
-                    duration_sec,
-                    is_helpful,
-                    secret_fields,
-                } => {
-                    let aura_id = {
-                        let mut guard = self.env.state.borrow_mut();
+            }
+            AdminAction::ApplyAura {
+                unit,
+                spell_id,
+                name,
+                applications,
+                duration_sec,
+                is_helpful,
+                secret_fields,
+            } => {
+                let (aura_id, was_added) = {
+                    let mut guard = self.env.state.borrow_mut();
+                    let now_sec = guard.clock.seconds();
+                    let existing = guard.world.auras.get_mut(unit).and_then(|list| {
+                        list.iter_mut()
+                            .find(|a| a.spell_id == *spell_id && *applications > a.applications)
+                    });
+                    if let Some(record) = existing {
+                        let aid = record.aura_instance_id;
+                        record.name.clone_from(name);
+                        record.applications = *applications;
+                        record.duration_sec = *duration_sec;
+                        record.expiration_time_sec = now_sec + *duration_sec;
+                        record.is_helpful = *is_helpful;
+                        record.secret_fields.clone_from(secret_fields);
+                        if emit_events {
+                            crate::c_api::unit_auras::aura_sound::fire_matching(
+                                &mut guard,
+                                crate::c_api::unit_auras::aura_sound::AuraSoundTrigger::ApplicationsIncreased,
+                                unit,
+                                *spell_id,
+                            );
+                        }
+                        (aid, false)
+                    } else {
                         let aid = guard.world.next_aura_instance_id;
                         guard.world.next_aura_instance_id += 1;
-                        let now_sec = guard.clock.seconds();
                         guard
                             .world
                             .auras
@@ -695,55 +767,80 @@ impl EmulateSession {
                                 is_helpful: *is_helpful,
                                 secret_fields: secret_fields.clone(),
                             });
-                        aid
+                        if emit_events {
+                            crate::c_api::unit_auras::aura_sound::fire_matching(
+                                &mut guard,
+                                crate::c_api::unit_auras::aura_sound::AuraSoundTrigger::Added,
+                                unit,
+                                *spell_id,
+                            );
+                        }
+                        (aid, true)
+                    }
+                };
+                if emit_events {
+                    let payload = if was_added {
+                        serde_json::json!({ "addedAuras": [{ "auraInstanceID": aura_id }] })
+                    } else {
+                        serde_json::json!({ "updatedAuraInstanceIDs": [aura_id] })
                     };
                     self.fire_event(
                         "UNIT_AURA",
-                        &[
-                            serde_json::Value::String(unit.clone()),
-                            serde_json::json!({ "addedAuras": [{ "auraInstanceID": aura_id }] }),
-                        ],
+                        &[serde_json::Value::String(unit.clone()), payload],
                     )?;
                 }
-                AdminAction::StepClock { delta_us } => {
-                    self.step_clock(*delta_us)?;
+            }
+            AdminAction::StepClock { delta_us } => {
+                self.step_clock(*delta_us)?;
+            }
+            AdminAction::StepFrames { frames } => {
+                self.step_frames(*frames)?;
+            }
+            AdminAction::DispatchInput { input } => {
+                self.dispatch_input(input.clone())?;
+            }
+            AdminAction::FireEvent { name, args } => {
+                self.fire_event(name, args)?;
+            }
+            AdminAction::EvalAddonLua { code } => {
+                let _ = self.eval_addon_lua(code)?;
+            }
+            AdminAction::SetCVar { name, value } => {
+                if name.eq_ignore_ascii_case("uiScale")
+                    && let Ok(scale) = value.parse()
+                {
+                    self.set_scale(scale)?;
                 }
-                AdminAction::StepFrames { frames } => {
-                    self.step_frames(*frames)?;
+                {
+                    let mut s = self.env.state.borrow_mut();
+                    let SimState { cvars, world, .. } = &mut *s;
+                    cvars.set(world, name, value.clone());
                 }
-                AdminAction::DispatchInput { input } => {
-                    self.dispatch_input(input.clone())?;
-                }
-                AdminAction::FireEvent { name, args } => {
-                    self.fire_event(name, args)?;
-                }
-                AdminAction::EvalAddonLua { code } => {
-                    let _ = self.eval_addon_lua(code)?;
-                }
-
-                AdminAction::SetCVar { name, value } => {
-                    if name.eq_ignore_ascii_case("uiScale")
-                        && let Ok(scale) = value.parse()
-                    {
-                        self.set_scale(scale)?;
-                    }
-                    {
-                        let mut s = self.env.state.borrow_mut();
-                        let SimState { cvars, world, .. } = &mut *s;
-                        cvars.set(world, name, value.clone());
-                    }
+                if emit_events {
                     self.fire_event("CVAR_UPDATE", &[name.clone().into(), value.clone().into()])?;
                     if name.eq_ignore_ascii_case("uiScale") {
                         self.fire_event("UI_SCALE_CHANGED", &[])?;
                     }
                 }
-                AdminAction::StubApi { .. } | AdminAction::ClearApiStub { .. } => {
-                    self.env.apply_stub(action.clone())?
-                }
-                AdminAction::Slash { command, args } => {
-                    self.run_slash_command(command, args)?;
-                }
-                action => self.apply_gameplay_action(action)?,
+            }
+            AdminAction::StubApi { .. } | AdminAction::ClearApiStub { .. } => {
+                self.env.apply_stub(action.clone())?
+            }
+            AdminAction::Slash { command, args } => {
+                self.run_slash_command(command, args)?;
+            }
+            action => self.apply_gameplay_action(action, emit_events)?,
+        }
+        Ok(())
+    }
+
+    pub fn apply_actions(&mut self, actions: &[AdminAction]) -> Result<ApplyReceipt, SessionError> {
+        let mut trace_start = self.env.state.borrow().event_trace.len();
+        let mut err_start = self.env.state.borrow().lua_errors.len();
+        for action in actions {
+            self.apply_single_action(action, true)?;
+            if action.is_initial_eligible() {
+                self.world_seed_log.push(action.clone());
             }
             if self.service_ui_reload()? {
                 trace_start = 0;
@@ -995,12 +1092,53 @@ impl EmulateSession {
             "cast": game.cast, "channel": game.channel, "unit_casts": game.unit_casts, "unit_channels": game.unit_channels,
             "nameplates": s.nameplates.keys().collect::<Vec<_>>(), "bindings": game.bindings, "override_bindings": overrides,
             "pending_sounds_count": s.pending_sounds.len(), "lua_errors_count": s.lua_errors.len(),
+            "sounds": s.sound_log,
+            "aura_sounds_count": s.gameplay.aura_sounds.registrations.len(),
+            "aura_sounds": s.gameplay.aura_sounds.registrations,
             "frame_count": s.widgets.iter_ids().count(), "fstack_enabled": s.fstack_enabled,
         });
-        if let (Some(target), serde_json::Value::Object(fields)) =
-            (snapshot.as_object_mut(), fields)
-        {
-            target.extend(fields);
+        let extra_fields = json!({
+            "movement": game.movement,
+            "shapeshift_form": game.shapes.forms.iter().position(|f| f.is_active).map_or(0, |i| i + 1),
+            "known_spells_count": game.known_spells.len(),
+            "spell_cooldowns": game.spell_cooldowns,
+            "spell_charges": game.spell_charges,
+            "quest_count": game.quest_log.entries.len(),
+            "reputation_count": game.reputation.factions.len(),
+            "major_factions_count": game.renown.rows.len(),
+            "active_interactions": game.active_player_interactions,
+            "guild_name": game.guild.name,
+            "macros_count": game.macros.len(),
+            "achievements_earned_count": game.achievements.earned.len(),
+            "weekly_activities_count": game.weekly.activities.len(),
+            "maw_buffs": game.maw_buffs,
+            "dueler": game.dueler,
+            "incoming_resurrections": game.incoming_resurrections,
+            "predicted_cast_cost": game.predicted_cast_cost,
+            "masked_names_enabled": game.masked_names_enabled,
+            "self_found_units": game.self_found_units,
+            "forever_experience_preset": game.forever_experience_preset,
+            "mounts_count": game.systems.mounts.len(),
+            "usable_toys_count": game.usable_toys.len(),
+            "transmog_favorites_count": game.systems.favorite_transmog_appearances.len(),
+            "trait_committed_ranks_count": game.talents.committed_ranks.len(),
+            "completed_quests_count": game.quest_log.completed_quests.len(),
+            "auction_bids_count": game.auction_bids.len(),
+            "auction_replicate_count": game.auction_replicate_items.len(),
+            "loot_rolls_count": game.loot_rolls.len(),
+            "lfg_search_results_count": game.group_finder.search_results.len(),
+            "guild_members_count": game.guild.members.len(),
+            "gossip_open": game.systems.gossip_open,
+            "trade_skill_open": game.economy.trade_skill_open,
+            "offline_domain_count": game.offline_domain.len(),
+        });
+        if let Some(target) = snapshot.as_object_mut() {
+            if let serde_json::Value::Object(map) = fields {
+                target.extend(map);
+            }
+            if let serde_json::Value::Object(map) = extra_fields {
+                target.extend(map);
+            }
         }
 
         // Only immutable lookup inputs cross into the probe VM. Provider-only CVar
@@ -1061,8 +1199,11 @@ impl EmulateSession {
             __class_files, __normalize_chord = nil, nil
             local function unit(token)
                 if a.units[token] then return a.units[token] end
-                if token == "target" and a.target_guid then
-                    for _, u in pairs(a.units) do if u.guid == a.target_guid then return u end end
+                local guid = (token == "target" and a.target_guid)
+                    or (token == "focus" and a.focus_guid)
+                    or (token == "mouseover" and a.mouseover_guid)
+                if guid then
+                    for _, u in pairs(a.units) do if u.guid == guid then return u end end
                 end
             end
             for name, field in pairs({UnitHealth="health", UnitHealthMax="max_health",
@@ -1151,7 +1292,19 @@ impl EmulateSession {
             self.requested_mode,
             s.cache_policy.clone(),
         )?;
-        {
+        let (
+            saved_world,
+            saved_clock,
+            saved_bags,
+            saved_equipment,
+            saved_overlays,
+            saved_challenge,
+            saved_encounter,
+            saved_pet_battle,
+            saved_unit_maps,
+            saved_unit_positions,
+            saved_hardcore,
+        ) = {
             let mut next_state = next.env.state.borrow_mut();
             next_state.seed_bytecode(&s.chunks);
             next_state.saved_variables = saved_variables;
@@ -1159,10 +1312,195 @@ impl EmulateSession {
             for (name, &enabled) in enabled_overrides {
                 next_state.addons.set_enabled(name, enabled);
             }
-        }
+            (
+                s.world.clone(),
+                s.clock,
+                s.bags.clone(),
+                s.equipment.clone(),
+                s.spell_overlays.clone(),
+                s.challenge_active,
+                s.encounter_active,
+                s.pet_battle,
+                s.unit_maps.clone(),
+                s.unit_map_positions.clone(),
+                s.hardcore_realm,
+            )
+        };
+        let saved_gameplay = s.gameplay.initialized().map(|g| {
+            (
+                g.offline_domain.clone(),
+                g.talents.committed_ranks.clone(),
+                g.talents.committed_selections.clone(),
+                g.talents.currency_balances.clone(),
+                g.talents.node_max_ranks.clone(),
+                g.talents.configs.clone(),
+                g.talents.active_config_id,
+                g.auction_owned.clone(),
+                g.auction_bids.clone(),
+                g.auction_browse_results.clone(),
+                g.auction_favorites.clone(),
+                g.auction_replicate_items.clone(),
+                g.quest_log.clone(),
+                g.known_spells.clone(),
+                g.spellbook_entries.clone(),
+                g.spellbook_overrides.clone(),
+                g.spell_cooldowns.clone(),
+                g.spell_charges.clone(),
+                g.cast.clone(),
+                g.channel.clone(),
+                g.unit_casts.clone(),
+                g.unit_channels.clone(),
+                g.totems.clone(),
+                g.currency_info.clone(),
+                g.backpack_currencies.clone(),
+                g.unused_currencies.clone(),
+                g.currency_filter,
+                g.movement.clone(),
+                g.secrecy.clone(),
+                g.specialization_index,
+                g.loot_spec,
+                g.dueler.clone(),
+                g.incoming_resurrections.clone(),
+                g.maw_buffs.clone(),
+                g.predicted_cast_cost,
+                g.masked_names_enabled,
+                g.self_found_units.clone(),
+                g.forever_experience_preset,
+                g.user_waypoint,
+                g.open_world_map_id,
+                g.economy.clone(),
+                g.systems.clone(),
+                g.runtime_utils.clone(),
+                g.bindings.clone(),
+                g.usable_toys.clone(),
+                g.collected_heirlooms.clone(),
+            )
+        });
         drop(s);
         if let Some(catalog) = &self.catalog_override {
             next.install_api_catalog(catalog.clone())?;
+        }
+        // Restore clock before replaying seed actions so any clock-relative seed
+        // actions do not reset to t = 0, then overlay live pure-Rust runtime state.
+        next.env.state.borrow_mut().clock = saved_clock;
+        if !self.world_seed_log.is_empty() {
+            next.apply_initial_actions(&self.world_seed_log)?;
+        }
+        {
+            let mut next_state = next.env.state.borrow_mut();
+            next_state.clock = saved_clock;
+            let cvars_snapshot = saved_world.cvars.clone();
+            next_state.world = saved_world;
+            for (name, value) in cvars_snapshot {
+                let SimState { cvars, world, .. } = &mut *next_state;
+                cvars.set(world, &name, value);
+            }
+            next_state.bags = saved_bags;
+            next_state.equipment = saved_equipment;
+            next_state.spell_overlays = saved_overlays;
+            next_state.challenge_active = saved_challenge;
+            next_state.encounter_active = saved_encounter;
+            next_state.pet_battle = saved_pet_battle;
+            next_state.unit_maps = saved_unit_maps;
+            next_state.unit_map_positions = saved_unit_positions;
+            next_state.hardcore_realm = saved_hardcore;
+            if let Some((
+                offline_domain,
+                committed_ranks,
+                committed_selections,
+                currency_balances,
+                node_max_ranks,
+                configs,
+                active_config_id,
+                auction_owned,
+                auction_bids,
+                auction_browse_results,
+                auction_favorites,
+                auction_replicate_items,
+                quest_log,
+                known_spells,
+                spellbook_entries,
+                spellbook_overrides,
+                spell_cooldowns,
+                spell_charges,
+                cast,
+                channel,
+                unit_casts,
+                unit_channels,
+                totems,
+                currency_info,
+                backpack_currencies,
+                unused_currencies,
+                currency_filter,
+                movement,
+                secrecy,
+                specialization_index,
+                loot_spec,
+                dueler,
+                incoming_resurrections,
+                maw_buffs,
+                predicted_cast_cost,
+                masked_names_enabled,
+                self_found_units,
+                forever_experience_preset,
+                user_waypoint,
+                open_world_map_id,
+                economy,
+                systems,
+                runtime_utils,
+                bindings,
+                usable_toys,
+                collected_heirlooms,
+            )) = saved_gameplay
+            {
+                let g = &mut next_state.gameplay;
+                g.offline_domain = offline_domain;
+                g.talents.committed_ranks = committed_ranks;
+                g.talents.committed_selections = committed_selections;
+                g.talents.currency_balances = currency_balances;
+                g.talents.node_max_ranks = node_max_ranks;
+                g.talents.configs = configs;
+                g.talents.active_config_id = active_config_id;
+                g.auction_owned = auction_owned;
+                g.auction_bids = auction_bids;
+                g.auction_browse_results = auction_browse_results;
+                g.auction_favorites = auction_favorites;
+                g.auction_replicate_items = auction_replicate_items;
+                g.quest_log = quest_log;
+                g.known_spells = known_spells;
+                g.spellbook_entries = spellbook_entries;
+                g.spellbook_overrides = spellbook_overrides;
+                g.spell_cooldowns = spell_cooldowns;
+                g.spell_charges = spell_charges;
+                g.cast = cast;
+                g.channel = channel;
+                g.unit_casts = unit_casts;
+                g.unit_channels = unit_channels;
+                g.totems = totems;
+                g.currency_info = currency_info;
+                g.backpack_currencies = backpack_currencies;
+                g.unused_currencies = unused_currencies;
+                g.currency_filter = currency_filter;
+                g.movement = movement;
+                g.secrecy = secrecy;
+                g.specialization_index = specialization_index;
+                g.loot_spec = loot_spec;
+                g.dueler = dueler;
+                g.incoming_resurrections = incoming_resurrections;
+                g.maw_buffs = maw_buffs;
+                g.predicted_cast_cost = predicted_cast_cost;
+                g.masked_names_enabled = masked_names_enabled;
+                g.self_found_units = self_found_units;
+                g.forever_experience_preset = forever_experience_preset;
+                g.user_waypoint = user_waypoint;
+                g.open_world_map_id = open_world_map_id;
+                g.economy = economy;
+                g.systems = systems;
+                g.runtime_utils = runtime_utils;
+                g.bindings = bindings;
+                g.usable_toys = usable_toys;
+                g.collected_heirlooms = collected_heirlooms;
+            }
         }
         for input in &self.inputs {
             match input {

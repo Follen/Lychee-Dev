@@ -242,20 +242,37 @@ fn return_hook_error_reaches_protected_caller() -> LuaResult<()> {
 }
 
 #[test]
-fn secure_range_callback_keeps_snapshot_and_reports_its_own_origin() -> LuaResult<()> {
+fn secure_range_callback_traverses_live_and_preserves_caller_and_entry_taint() -> LuaResult<()> {
     Lua::new()?.exec(
         r#"
-        local source = {{v=2}, {v=3}}
+        debug.settaintmode("rw")
+        local source = {{v=2}, {v=3}, {v=5}}
+        local function taint_second() source[2] = {v=30} end
+        debug.setobjecttaint(taint_second, "EntryOwner")
+        taint_second()
+
+        local seen_taints = {}
         local total = 0
-        local function visit(i,v)
-            source[2] = nil
+        local function visit(i, v)
+            seen_taints[i] = tostring((debug.getstacktaint()))
+            if i == 1 then source[3] = nil end
             collectgarbage()
-            if issecure() then total = total + v.v end
+            total = total + v.v
         end
-        local function addon() secureexecuterange(source,visit) end
-        debug.setobjecttaint(addon,"Owner")
+        secureexecuterange(source, visit)
+        assert(issecure())
+        assert(total == 32, total)
+        assert(seen_taints[1] == "nil" and seen_taints[2] == "EntryOwner" and seen_taints[3] == nil)
+
+        local caller_seen = {}
+        local function addon()
+            secureexecuterange({10, 20}, function(i)
+                caller_seen[i] = tostring((debug.getstacktaint()))
+            end)
+        end
+        debug.setobjecttaint(addon, "Owner")
         addon()
-        assert(total == 5)
+        assert(caller_seen[1] == "Owner" and caller_seen[2] == "Owner")
     "#,
     )
 }

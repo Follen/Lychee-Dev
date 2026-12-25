@@ -227,10 +227,11 @@ struct RunInput {
     /// Optional addon-context Lua expression to evaluate (`A_Admin` is unavailable).
     #[arg(long)]
     eval: Option<String>,
-    /// JSON array of admin actions. Discover all operations with `lycheedev emulate inspect --kind actions`.
+    /// JSON array of runtime actions, or `{ "initial": [...], "actions": [...] }` scenario plan.
+    /// Discover all operations with `lycheedev emulate inspect --kind actions`.
     #[arg(long)]
     actions_json: Option<String>,
-    /// Optional path to a JSON file containing an array of `AdminAction` items.
+    /// Optional path to a JSON file containing an `AdminAction` array or `{ "initial", "actions" }` plan.
     #[arg(long)]
     actions_file: Option<PathBuf>,
     /// Number of virtual frames to step after startup/actions.
@@ -252,6 +253,8 @@ struct RunOutput {
     receipt: Option<ApplyReceipt>,
     prints: Vec<String>,
     lua_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sounds: Vec<lychee_emulate::RecordedSound>,
     coverage: CoverageSummary,
 }
 
@@ -308,6 +311,12 @@ struct StartInput {
     #[arg(long)]
     #[serde(default)]
     watch: bool,
+    /// Optional JSON scenario (`{ "initial": [...], "actions": [...] }` or action array) applied at start.
+    #[arg(long)]
+    actions_json: Option<String>,
+    /// Optional path to a JSON file containing an action array or `{ "initial", "actions" }` plan.
+    #[arg(long)]
+    actions_file: Option<PathBuf>,
     /// Deterministic RNG seed.
     #[arg(long, default_value_t = 0x5150_2026)]
     #[serde(default = "default_seed")]
@@ -337,10 +346,11 @@ struct ApplyInput {
     /// Optional optimistic concurrency precondition matching the current session revision.
     #[arg(long)]
     if_revision: Option<u64>,
-    /// JSON array of admin actions. Discover all operations with `lycheedev emulate inspect --kind actions`.
+    /// JSON array of runtime actions, or `{ "initial": [...], "actions": [...] }` scenario plan.
+    /// Discover all operations with `lycheedev emulate inspect --kind actions`.
     #[arg(long)]
     actions_json: Option<String>,
-    /// Optional path to a JSON file containing an array of `AdminAction` items.
+    /// Optional path to a JSON file containing an `AdminAction` array or `{ "initial", "actions" }` plan.
     #[arg(long)]
     actions_file: Option<PathBuf>,
     /// Optional slash command to run inside the session.
@@ -633,26 +643,28 @@ fn profile_for_source(
     source.profile(spec, locale, installed.as_deref())
 }
 
-fn parse_actions(
+fn parse_action_plan(
     actions_json: Option<&str>,
     actions_file: Option<&Path>,
-) -> Result<Vec<AdminAction>> {
+) -> Result<lychee_emulate::ActionPlan> {
     if let (Some(_), Some(_)) = (actions_json, actions_file) {
         return Err(CliError::args(
             "provide at most one of --actions-json or --actions-file",
         ));
     }
-    if let Some(raw) = actions_json {
-        return serde_json::from_str(raw)
-            .map_err(|e| CliError::args(format!("invalid --actions-json: {e}")));
-    }
-    if let Some(path) = actions_file {
+    let plan = if let Some(raw) = actions_json {
+        lychee_emulate::ActionPlan::parse_json(raw)
+            .map_err(|e| CliError::args(format!("invalid --actions-json: {e}")))?
+    } else if let Some(path) = actions_file {
         let content = fs::read_to_string(path)
             .map_err(|e| path_io_error("--actions-file", path, e, "Check the JSON file path."))?;
-        return serde_json::from_str(&content)
-            .map_err(|e| CliError::args(format!("invalid --actions-file JSON: {e}")));
-    }
-    Ok(Vec::new())
+        lychee_emulate::ActionPlan::parse_json(&content)
+            .map_err(|e| CliError::args(format!("invalid --actions-file JSON: {e}")))?
+    } else {
+        lychee_emulate::ActionPlan::default()
+    };
+    plan.validate().map_err(CliError::args)?;
+    Ok(plan)
 }
 
 impl From<lychee_emulate::session::SessionError> for CliError {
@@ -778,6 +790,7 @@ fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
                 locale: &input.display.locale,
                 seed: default_seed(),
                 font: None,
+                initial_actions: &[],
             },
             Arc::new(source),
             provider,
@@ -817,6 +830,7 @@ struct SessionBootArgs<'a> {
     locale: &'a str,
     seed: u32,
     font: Option<&'a Path>,
+    initial_actions: &'a [AdminAction],
 }
 
 fn build_session_from_args(
@@ -868,12 +882,21 @@ fn boot_session(
     } else {
         "blizzard"
     };
-    // Local snapshots can have non-hex identities. Only a digest enters the file name.
+    // Include compiler ABI, XML ABI, channel, build/interface, boot scope, and snapshot commit
+    // so upgrades or cross-channel PTR/live sessions never collide or serve stale bytecode.
+    let key_input = format!(
+        "{}/{}/{}/{}/{}/{scope}/{commit}",
+        BYTECODE_ABI,
+        XmlPack::ABI,
+        channel.as_str(),
+        profile.build_number,
+        profile.interface_version,
+    );
     let path = default_emulate_cache_dir()?.join("bytecode").join(format!(
         "{BYTECODE_ABI}-{}-{}-{scope}-{}.lbc",
         XmlPack::ABI,
         channel.as_str(),
-        blake3::hash(commit.as_bytes()).to_hex()
+        blake3::hash(key_input.as_bytes()).to_hex()
     ));
     let policy = if lychee_core::is_read_only_mode() {
         lychee_emulate::BytecodeCachePolicy::ReadOnly(path.clone())
@@ -939,6 +962,9 @@ fn boot_session(
             )
         })?;
     }
+    if !args.initial_actions.is_empty() {
+        session.apply_initial_actions(args.initial_actions)?;
+    }
     session.fire_startup_events().map_err(|e| {
         let reason = if source.snapshot_commit().is_none() {
             format!(
@@ -964,6 +990,7 @@ fn run(input: RunInput) -> Result<RunOutput> {
     }
     let _restore = RestoreReadOnly(lychee_core::is_read_only_mode());
     lychee_core::set_read_only_mode(true);
+    let plan = parse_action_plan(input.actions_json.as_deref(), input.actions_file.as_deref())?;
     let (mut session, source) = build_session_from_args(SessionBootArgs {
         wtf: Some(&input.wtf),
         saved_vars_dir: input.saved_vars.as_deref(),
@@ -976,12 +1003,12 @@ fn run(input: RunInput) -> Result<RunOutput> {
         locale: &input.display.locale,
         seed: input.seed,
         font: None,
+        initial_actions: &plan.initial,
     })?;
-    let actions = parse_actions(input.actions_json.as_deref(), input.actions_file.as_deref())?;
-    let receipt = if actions.is_empty() {
+    let receipt = if plan.actions.is_empty() {
         None
     } else {
-        Some(session.apply_actions(&actions)?)
+        Some(session.apply_actions(&plan.actions)?)
     };
     if let Some(ref slash) = input.slash {
         let handled = session.run_slash_command(slash, &input.slash_args)?;
@@ -1000,6 +1027,7 @@ fn run(input: RunInput) -> Result<RunOutput> {
     if input.frames > 0 {
         session.step_frames(input.frames)?;
     }
+    let _ = session.service_ui_reload()?;
 
     Ok(RunOutput {
         snapshot_commit: source.snapshot_commit().map(str::to_owned),
@@ -1009,6 +1037,7 @@ fn run(input: RunInput) -> Result<RunOutput> {
         receipt,
         prints: session.prints(),
         lua_errors: session.lua_errors(),
+        sounds: session.sound_log(),
         coverage: session.coverage(),
     })
 }
@@ -1023,10 +1052,18 @@ fn action_catalog() -> Value {
                 {"op":"set_unit_health","unit":"player","current":80,"max":100},
                 {"op":"set_unit_power","unit":"player","power_type":0,"current":50,"max":100},
                 {"op":"set_target","unit_guid":null},
-                {"op":"set_specialization","spec_index":1}
+                {"op":"set_specialization","spec_index":1},
+                {"op":"set_movement_state","moving":true,"speed":14.0,"mounted":true,"flying":true},
+                {"op":"set_shapeshift_form","active_index":1,"forms":[{"name":"Bear Form","spell_id":5487,"texture":"132276"}]},
+                {"op":"set_focus","unit_guid":"Player-1-0002"},
+                {"op":"set_mouseover","unit_guid":"Creature-0-0-0-0-1-0001"},
+                {"op":"set_combat_stats","unit":"player","armor":1200,"dodge":12.5,"parry":8.0,"hit":6.0}
             ],
             "combat": [
                 {"op":"set_combat","in_combat":true},
+                {"op":"set_known_spell","spell_id":116,"known":true},
+                {"op":"set_spell_cooldown","spell_id":116,"duration":15.0},
+                {"op":"set_spell_charges","spell_id":108853,"current_charges":2,"max_charges":3,"cooldown_duration":12.0},
                 {"op":"combat_log_event","subevent":"SPELL_DAMAGE","source_guid":"Player-1","source_name":"Ada","dest_guid":"Creature-1","dest_name":"Warden","spell_id":116,"spell_name":"Frostbolt","amount":42},
                 {"op":"simulate_combat_tick","step":1},
                 {"op":"apply_aura","unit":"player","spell_id":1459,"name":"Arcane Intellect","applications":1,"duration_sec":60,"is_helpful":true},
@@ -1057,15 +1094,30 @@ fn action_catalog() -> Value {
                 {"op":"set_equipment_slot","slot":16,"item_id":19019},
                 {"op":"set_currency","currency_id":2003,"quantity":10},
                 {"op":"set_merchant","open":true},
-                {"op":"add_owned_auction","auction_id":1,"item_id":2770,"quantity":1,"buyout_amount":500}
+                {"op":"add_owned_auction","auction_id":1,"item_id":2770,"quantity":1,"buyout_amount":500},
+                {"op":"add_auction_browse_result","item_id":2770,"min_price":450,"total_quantity":5},
+                {"op":"set_guild_bank_tab","tab":1,"name":"Consumables"},
+                {"op":"set_guild_bank_item","tab":1,"slot":1,"item_id":6948,"count":2}
+            ],
+            "progression": [
+                {"op":"set_quest_log_entry","quest_id":80001,"title":"Defend Dornogal","level":80},
+                {"op":"set_reputation_faction","faction_id":2590,"name":"Council of Dornogal","reaction":6,"standing":4500,"is_watched":true},
+                {"op":"set_major_faction_renown","faction_id":2590,"name":"Council of Dornogal","renown_level":12},
+                {"op":"set_weekly_vault_activity","id":1,"activity_type":1,"index":1,"threshold":1,"progress":1,"level":10,"has_rewards":true,"can_claim":true},
+                {"op":"set_achievement_earned","achievement_id":19574,"earned":true}
             ],
             "social": [
                 {"op":"add_mail_message","sender":"Ada","subject":"Ready check"},
+                {"op":"set_guild_info","name":"Lychee Raiders","motd":"Raid at 8pm"},
+                {"op":"set_player_interaction","interaction_type":17,"open":true},
                 {"op":"receive_chat_message","event":"CHAT_MSG_PARTY","message":"Ready","sender":"Ada"},
                 {"op":"receive_addon_message","prefix":"DEMO","message":"hello"}
             ],
             "ui": [
                 {"op":"set_action_slot","slot":1,"action_type":"spell","id":116},
+                {"op":"set_pet_action_slot","slot":1,"name":"Growl","spell_id":2649,"auto_cast_allowed":true,"auto_cast_enabled":true},
+                {"op":"set_macro","name":"Kick","icon":"134400","body":"/cast Counterspell"},
+                {"op":"set_key_binding","key":"SHIFT-1","command":"ACTIONBUTTON1"},
                 {"op":"set_cooldown_viewer","cooldown_id":1,"spell_id":116},
                 {"op":"set_c_var","name":"uiScale","value":"1"},
                 {"op":"dispatch_input","input":{"kind":"mouse_move","x":100,"y":80}},
@@ -1079,10 +1131,46 @@ fn action_catalog() -> Value {
                 {"op":"stub_api","api":"UnitLevel","returns":[80]},
                 {"op":"clear_api_stub","api":"UnitLevel"},
                 {"op":"set_secrecy","stats":true},
-                {"op":"set_game_rule","name":"Demo","integer":1}
+                {"op":"set_game_rule","name":"Demo","integer":1},
+                {"op":"set_maw_buffs","spell_ids":[300101]},
+                {"op":"set_dueler","guid":"Player-1-0099","real_level":60},
+                {"op":"set_incoming_resurrection","unit":"player","active":true},
+                {"op":"set_predicted_cast_cost","cost":250.0},
+                {"op":"set_masked_names","enabled":true},
+                {"op":"set_unit_self_found","unit":"player","self_found":true},
+                {"op":"set_forever_experience_preset","preset":1},
+                {"op":"set_mount","mount_id":460,"name":"Grand Expedition Yak","spell_id":122708,"icon":656169,"is_collected":true},
+                {"op":"set_toy_collected","item_id":19019,"collected":true,"needs_fanfare":false},
+                {"op":"set_transmog_favorite","appearance_id":900,"favorite":true},
+                {"op":"set_trait_node_rank","config_id":1,"node_id":500,"rank":1,"max_rank":2},
+                {"op":"set_trait_currency","currency_id":1,"quantity":10,"spent":2},
+                {"op":"set_quest_objective","quest_id":80001,"text":"Slay 5 Nerubians","num_fulfilled":3,"num_required":5},
+                {"op":"set_quest_completed","quest_id":80001,"completed":true,"account_wide":true},
+                {"op":"add_auction_bid","auction_id":7,"item_id":2770,"bid_amount":300,"buyout_amount":500},
+                {"op":"add_auction_replicate_item","name":"Copper Ore","count":20,"quality_id":1},
+                {"op":"set_encounter_loot","slots":[[19019,1]]},
+                {"op":"set_loot_roll","roll_id":9,"duration_sec":60.0},
+                {"op":"set_lfg_search_results","result_ids":[101,102]},
+                {"op":"set_guild_member","name":"Ada","rank_index":1,"online":true},
+                {"op":"set_gossip_options","open":true,"options":[{"gossipOptionID":1,"name":"Train"}]},
+                {"op":"set_profession_state","skill_line_id":171,"bank_money":[0,50000]},
+                {"op":"set_offline_domain_value","namespace":"C_Commentator","key":"camera_collision","value":true}
             ]
     });
-    json!({ "schema": schemars::schema_for!(AdminAction), "categories": examples })
+    json!({
+        "schema": schemars::schema_for!(AdminAction),
+        "plan_schema": schemars::schema_for!(lychee_emulate::ActionPlan),
+        "plan_example": {
+            "initial": [
+                {"op":"set_unit_identity","unit":"player","name":"River","class_file":"DRUID","level":80},
+                {"op":"set_specialization","spec_index":2}
+            ],
+            "actions": [
+                {"op":"step_clock","delta_us":100000}
+            ]
+        },
+        "categories": examples
+    })
 }
 
 fn inspect(input: InspectInput) -> Result<InspectOutput> {
@@ -1172,7 +1260,7 @@ fn import_live(input: ImportInput) -> Result<ImportOutput> {
             return Err(CliError::args(format!("invalid unit token `{unit}`")));
         }
         let probe = format!(
-            "return {{ unit = '{unit}', health = UnitHealth('{unit}'), maxHealth = UnitHealthMax('{unit}'), power = UnitPower('{unit}'), maxPower = UnitPowerMax('{unit}'), inCombat = InCombatLockdown(), uiScale = GetCVar('uiScale') }}"
+            "local skip = {{}}; local function safe(k, v) if issecretvalue and issecretvalue(v) then skip[#skip+1] = k; return nil end return v end; local pt = select(1, UnitPowerType('{unit}')); return {{ unit = '{unit}', health = safe('health', UnitHealth('{unit}')), maxHealth = safe('maxHealth', UnitHealthMax('{unit}')), powerType = safe('powerType', pt), power = safe('power', UnitPower('{unit}')), maxPower = safe('maxPower', UnitPowerMax('{unit}')), inCombat = InCombatLockdown(), uiScale = GetCVar('uiScale'), skippedSecretFields = skip }}"
         );
         return Ok(ImportOutput {
             evidence_kind: EvidenceKind::Emulated,
@@ -1197,12 +1285,88 @@ fn import_live(input: ImportInput) -> Result<ImportOutput> {
     let val: Value = serde_json::from_str(&raw)
         .map_err(|e| CliError::protocol(format!("invalid JSON envelope: {e}")))?;
 
-    // Accept either a full `lycheedev.result.v2` envelope or a raw probe data object.
-    let probe = val
-        .get("data")
-        .and_then(|d| d.get("result").or(Some(d)))
-        .unwrap_or(&val);
+    let (actions, warnings) = parse_live_probe_actions(&val)?;
 
+    Ok(ImportOutput {
+        evidence_kind: EvidenceKind::Emulated,
+        provenance: DataProvenance::LiveProbeFact,
+        probe_lua: None,
+        actions,
+        warnings,
+    })
+}
+
+fn unwrap_live_probe_object(val: &Value) -> Result<Value> {
+    fn decode_result(v: &Value) -> Result<Value> {
+        match v {
+            Value::Object(_) => Ok(v.clone()),
+            Value::String(text) => serde_json::from_str::<Value>(text)
+                .map_err(|e| {
+                    CliError::protocol(format!("live probe result is not valid JSON: {e}"))
+                })
+                .and_then(|parsed| {
+                    if parsed.is_object() {
+                        Ok(parsed)
+                    } else {
+                        Err(CliError::protocol(
+                            "live probe result must be a JSON object",
+                        ))
+                    }
+                }),
+            _ => Err(CliError::protocol(
+                "live probe result must be a JSON object or JSON-encoded object string",
+            )),
+        }
+    }
+
+    if let Some(data) = val.get("data") {
+        // 1. Live exec receipt envelopes: data.receipt.report.result or data.recovered.receipt.report.result.
+        let report = data
+            .get("receipt")
+            .and_then(|r| r.get("report"))
+            .or_else(|| {
+                data.get("recovered")
+                    .and_then(|rec| rec.get("receipt"))
+                    .and_then(|r| r.get("report"))
+            });
+        if let Some(report) = report {
+            if report.get("ok").and_then(Value::as_bool) == Some(false) {
+                let err = report
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("live exec report returned ok=false");
+                return Err(CliError::new(
+                    ExitCode::ExternalOrBusinessFailure,
+                    format!("live exec failed: {err}"),
+                ));
+            }
+            if let Some(res) = report.get("result") {
+                return decode_result(res);
+            }
+            return Err(CliError::protocol(
+                "live exec receipt report is missing `result`",
+            ));
+        }
+        // 2. Direct data.result envelope.
+        if let Some(res) = data.get("result") {
+            return decode_result(res);
+        }
+        // 3. Direct data object.
+        if data.is_object() {
+            return Ok(data.clone());
+        }
+    }
+
+    if val.is_object() {
+        return Ok(val.clone());
+    }
+    Err(CliError::protocol(
+        "expected a JSON object or `lycheedev live exec` receipt envelope",
+    ))
+}
+
+fn parse_live_probe_actions(val: &Value) -> Result<(Vec<AdminAction>, Vec<String>)> {
+    let probe = unwrap_live_probe_object(val)?;
     let mut actions = Vec::new();
     let mut warnings = Vec::new();
     let unit = probe
@@ -1210,6 +1374,16 @@ fn import_live(input: ImportInput) -> Result<ImportOutput> {
         .and_then(Value::as_str)
         .unwrap_or("player")
         .to_owned();
+
+    if let Some(skipped) = probe.get("skippedSecretFields").and_then(Value::as_array) {
+        let names: Vec<&str> = skipped.iter().filter_map(Value::as_str).collect();
+        if !names.is_empty() {
+            warnings.push(format!(
+                "Skipped secret fields from live probe (not exported in plaintext): {}",
+                names.join(", ")
+            ));
+        }
+    }
 
     if let (Some(hp), Some(max_hp)) = (
         probe.get("health").and_then(Value::as_i64),
@@ -1225,9 +1399,14 @@ fn import_live(input: ImportInput) -> Result<ImportOutput> {
         probe.get("power").and_then(Value::as_i64),
         probe.get("maxPower").and_then(Value::as_i64),
     ) {
+        let power_type = probe
+            .get("powerType")
+            .and_then(Value::as_i64)
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(0);
         actions.push(AdminAction::SetUnitPower {
             unit: unit.clone(),
-            power_type: 0,
+            power_type,
             current: pw,
             max: max_pw,
         });
@@ -1242,16 +1421,11 @@ fn import_live(input: ImportInput) -> Result<ImportOutput> {
         });
     }
     if actions.is_empty() {
-        warnings.push("No recognized unit/combat/uiScale fields found in input JSON.".to_owned());
+        return Err(CliError::protocol(
+            "no recognized unit/combat/uiScale fields found in live probe JSON; expected fields from `lycheedev emulate import --emit-probe`",
+        ));
     }
-
-    Ok(ImportOutput {
-        evidence_kind: EvidenceKind::Emulated,
-        provenance: DataProvenance::LiveProbeFact,
-        probe_lua: None,
-        actions,
-        warnings,
-    })
+    Ok((actions, warnings))
 }
 
 #[cfg(not(all(
@@ -1704,6 +1878,7 @@ mod render {
                 "provide either --session <id> or --addon <path> for `emulate screenshot`",
             ));
         }
+        let plan = parse_action_plan(input.actions_json.as_deref(), None)?;
         let (mut session, source) = build_session_from_args(SessionBootArgs {
             blizzard_ui: BlizzardUi::Full,
             wtf: None,
@@ -1716,6 +1891,7 @@ mod render {
             locale: &input.locale,
             seed: default_seed(),
             font: input.font.as_deref(),
+            initial_actions: &plan.initial,
         })?;
         if let Some(ref slash) = input.slash {
             let _ = session.run_slash_command(slash, "")?;
@@ -1723,9 +1899,8 @@ mod render {
         if let Some(ref code) = input.eval {
             let _ = session.eval_addon_lua(code)?;
         }
-        let actions = parse_actions(input.actions_json.as_deref(), None)?;
-        if !actions.is_empty() {
-            let _ = session.apply_actions(&actions)?;
+        if !plan.actions.is_empty() {
+            let _ = session.apply_actions(&plan.actions)?;
         } else {
             session.step_frames(12)?;
         }
@@ -1970,3 +2145,69 @@ mod unsupported {
     target_env = "msvc"
 )))]
 use unsupported::*;
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    #[test]
+    fn parses_live_exec_receipt_report_result_object_and_string() {
+        let envelope = json!({
+            "schema": "lycheedev.result.v2",
+            "ok": true,
+            "data": {
+                "receipt": {
+                    "report": {
+                        "ok": true,
+                        "result": {
+                            "unit": "player",
+                            "health": 85000,
+                            "maxHealth": 100000,
+                            "power": 50000,
+                            "maxPower": 100000,
+                            "inCombat": true,
+                            "uiScale": "0.75"
+                        }
+                    }
+                }
+            }
+        });
+        let (actions, _) = parse_live_probe_actions(&envelope).expect("unwrap live exec receipt");
+        assert_eq!(actions.len(), 4);
+
+        let stringified = json!({
+            "data": {
+                "recovered": {
+                    "receipt": {
+                        "report": {
+                            "ok": true,
+                            "result": "{\"unit\":\"target\",\"health\":42,\"maxHealth\":100}"
+                        }
+                    }
+                }
+            }
+        });
+        let (actions2, _) =
+            parse_live_probe_actions(&stringified).expect("unwrap stringified result");
+        assert_eq!(actions2.len(), 1);
+    }
+
+    #[test]
+    fn rejects_failed_live_report_and_unrecognized_empty_envelope() {
+        let failed = json!({
+            "data": {
+                "receipt": {
+                    "report": {
+                        "ok": false,
+                        "error": "addon lua error"
+                    }
+                }
+            }
+        });
+        let err = parse_live_probe_actions(&failed).unwrap_err();
+        assert!(format!("{err:?}").contains("addon lua error"));
+
+        let empty = json!({ "data": { "unrelated": 123 } });
+        assert!(parse_live_probe_actions(&empty).is_err());
+    }
+}

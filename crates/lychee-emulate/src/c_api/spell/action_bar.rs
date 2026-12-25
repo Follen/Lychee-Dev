@@ -10,6 +10,7 @@ use lychee_lua_vm::{
 };
 use std::collections::BTreeMap;
 mod caps;
+mod extended;
 
 #[derive(Clone)]
 pub enum Action {
@@ -158,19 +159,6 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             "IsAttackAction" => |s| predicate(s, |a| a.attack),
             "GetActionBarPage" => page,
             "FindSpellActionButtons" => spell_slots,
-            "GetActionCooldown" => |s| {
-                let _slot = slot(s)?;
-                lua_obj!(s, {
-                    "startTime" => 0.0,
-                    "duration" => 0.0,
-                    "isEnabled" => true,
-                    "modRate" => 1.0,
-                    "isOnGCD" => false,
-                    "activeCategory" => 0,
-                })
-                .into_stack(s)
-            },
-            "GetActionCharges" => |_| Ok(0),
             "GetActionDisplayCount" => |s| "".into_stack(s),
         })?;
     }
@@ -198,6 +186,7 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
             },
         })?;
     }
+    extended::install(s)?;
     Ok(())
 }
 fn slot(s: &LuaState) -> LuaResult<u32> {

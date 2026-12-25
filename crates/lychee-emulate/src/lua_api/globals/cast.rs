@@ -2,7 +2,11 @@
 use crate::{SourceFamily, bridge::stack_val, lua_api::methods::*};
 use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, Val, vm::state::LuaState};
 pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
-    if borrow_state(lua.state_mut())?.profile.source_family == crate::SourceFamily::Mainline {
+    if borrow_state(lua.state_mut())?
+        .profile
+        .source_family
+        .is_mainline_family()
+    {
         globals_table! { lua;
             UnitCastingDuration => |s| cast_duration(s, CastSlot::Casting, false),
             UnitChannelDuration => |s| cast_duration(s, CastSlot::Channeling, false),
@@ -20,9 +24,25 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         s.push(Val::Bool(stopped));
         Ok(1)
     })?;
-    lua.register_function("SpellStopTargeting", |s| {
-        s.push(Val::Bool(false));
+    lua.register_function("SpellIsTargeting", |s| {
+        let targeting = borrow_state(s)?.gameplay.pending_spell.is_some();
+        s.push(Val::Bool(targeting));
         Ok(1)
+    })?;
+    lua.register_function("SpellStopTargeting", |s| {
+        let cleared = borrow_state_mut(s)?.gameplay.pending_spell.take().is_some();
+        s.push(Val::Bool(cleared));
+        Ok(1)
+    })?;
+    lua.register_function("GetSpellBaseCooldown", |s| {
+        let spell_id = stack_val(s, 1).as_number().map(|n| n as u32).unwrap_or(0);
+        if spell_id == 0 {
+            return Ok(0);
+        }
+        // Returns (cooldownMS, gcdMS) matching WoW GetSpellBaseCooldown contract.
+        s.push(Val::Num(0.0));
+        s.push(Val::Num(1500.0));
+        Ok(2)
     })
 }
 #[derive(Clone, Copy)]

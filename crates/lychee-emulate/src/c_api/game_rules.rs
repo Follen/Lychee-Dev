@@ -68,6 +68,27 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
                 .then(|| "CharacterSelect".to_owned())
         })),
     })?;
+    let channel = sim(state)?.profile.channel;
+    if matches!(
+        channel,
+        lychee_core::ChannelId::Retail
+            | lychee_core::ChannelId::Ptr
+            | lychee_core::ChannelId::Ptr2
+            | lychee_core::ChannelId::Forever
+            | lychee_core::ChannelId::ForeverPtr
+    ) {
+        c_ns!(state, "C_GameRules", {
+            "GetForeverExperiencePreset" => sim_get!(gameplay.forever_experience_preset),
+        })?;
+    }
+    if matches!(
+        channel,
+        lychee_core::ChannelId::Ptr2 | lychee_core::ChannelId::ForeverPtr
+    ) {
+        c_ns!(state, "C_GameRules", {
+            "IsHonorSystemEnabled" => sim_get!(|h| h.gameplay.honor_system_enabled || !h.hardcore_realm),
+        })?;
+    }
     c_ns!(state, "C_Glue", { "IsOnGlueScreen" => |s| false.into_stack(s) })?;
     {
         let mut host = sim_mut(state)?;
@@ -174,14 +195,28 @@ fn enqueue_sound(
     }
     let handle = host.next_sound_handle;
     host.next_sound_handle = handle.wrapping_add(1);
+    let clock_sec = host.clock.seconds();
     if host.pending_sounds.len() >= 64 {
         host.pending_sounds.remove(0);
     }
     host.pending_sounds.push(crate::SoundRequest {
         handle,
         sound_kit_id,
+        file: file.clone(),
+        channel: channel.clone(),
+    });
+    host.push_sound_log(crate::RecordedSound {
+        source: crate::SoundSource::Lua,
+        handle,
+        sound_kit_id,
+        sound_file_id: None,
         file,
         channel,
+        clock_sec,
+        aura_sound_id: None,
+        trigger: None,
+        unit_token: None,
+        spell_id: None,
     });
     drop(host);
     (true, handle).into_stack(s)

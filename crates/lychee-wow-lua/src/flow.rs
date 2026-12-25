@@ -122,7 +122,7 @@ impl FlowReport {
     }
 }
 
-const MAX_STEPS: usize = 60_000;
+const MAX_STEPS: usize = 240_000;
 const MAX_CALL_DEPTH: usize = 24;
 const MAX_CHAIN: usize = 32;
 const MAX_EVENT_RUNS: usize = 12;
@@ -206,6 +206,9 @@ struct Abstract {
     callable: Option<usize>,
     literal: Option<String>,
     native: Option<String>,
+    /// `(target_path, root_binding_id, root_version, field_epoch, accessible_when_true, declassify_contents)`
+    /// when this value holds the boolean result of a 1-arg secret/access predicate (e.g. `local s = issecretvalue(x)`).
+    guard_fact: Option<(String, Option<usize>, u64, u64, bool, bool)>,
     event_parameter: bool,
     protected: bool,
     chain: Vec<FlowStep>,
@@ -242,6 +245,7 @@ impl Abstract {
             }
         }
         keep_agreement(&mut self.native, &other.native);
+        keep_agreement(&mut self.guard_fact, &other.guard_fact);
         keep_agreement(&mut self.truthy, &other.truthy);
         keep_agreement(&mut self.integer, &other.integer);
         keep_agreement(&mut self.callable, &other.callable);
@@ -631,6 +635,10 @@ struct State {
     opaque_objects: BTreeMap<usize, Abstract>,
     varargs: Vec<Abstract>,
     combat_possible: bool,
+    active_guard_facts: bool,
+    local_versions: Rc<BTreeMap<usize, u64>>,
+    global_versions: Rc<BTreeMap<String, u64>>,
+    field_write_epoch: u64,
 }
 
 fn merge_values_map<K: Ord>(left: &mut BTreeMap<K, Abstract>, right: BTreeMap<K, Abstract>) {
@@ -672,8 +680,21 @@ impl State {
     }
 
     fn set_global(&mut self, name: String, value: Abstract) {
+        if self.active_guard_facts {
+            let ver = Rc::make_mut(&mut self.global_versions)
+                .entry(name.clone())
+                .or_insert(0);
+            *ver = ver.saturating_add(1);
+        }
         self.fields
             .insert((GLOBAL_TABLE, FieldKey::Name(name)), value);
+    }
+
+    fn root_version(&self, root: &str, binding_id: Option<usize>) -> u64 {
+        match binding_id {
+            Some(id) => self.local_versions.get(&id).copied().unwrap_or(0),
+            None => self.global_versions.get(root).copied().unwrap_or(0),
+        }
     }
 
     fn read(&self, name: &str) -> Option<Abstract> {
@@ -722,6 +743,16 @@ impl State {
     }
 
     fn write_field(&mut self, id: usize, key: FieldKey, value: Abstract, weak: bool) {
+        if self.active_guard_facts {
+            if id != GLOBAL_TABLE {
+                self.field_write_epoch = self.field_write_epoch.saturating_add(1);
+            } else if let FieldKey::Name(ref name) = key {
+                let ver = Rc::make_mut(&mut self.global_versions)
+                    .entry(name.clone())
+                    .or_insert(0);
+                *ver = ver.saturating_add(1);
+            }
+        }
         let value = if weak || matches!(key, FieldKey::Any | FieldKey::ArrayElement) {
             self.fields
                 .get((id, key.clone()))
@@ -783,12 +814,24 @@ impl State {
         if let Some(scope) = &mut self.scopes.0 {
             Rc::make_mut(scope).names.insert(name, id);
             self.locals.insert((id, ()), value);
+            if self.active_guard_facts {
+                let ver = Rc::make_mut(&mut self.local_versions)
+                    .entry(id)
+                    .or_insert(0);
+                *ver = ver.saturating_add(1);
+            }
         }
     }
 
     fn assign(&mut self, name: String, value: Abstract) {
         if let Some(id) = self.binding(&name) {
             self.locals.insert((id, ()), value);
+            if self.active_guard_facts {
+                let ver = Rc::make_mut(&mut self.local_versions)
+                    .entry(id)
+                    .or_insert(0);
+                *ver = ver.saturating_add(1);
+            }
         } else {
             self.set_global(name, value);
         }
@@ -799,6 +842,37 @@ impl State {
         self.fields.merge(other.fields);
         merge_values_map(&mut self.opaque_objects, other.opaque_objects);
         self.combat_possible |= other.combat_possible;
+        self.active_guard_facts |= other.active_guard_facts;
+        if self.active_guard_facts {
+            fn merge_versions<K: Ord + Clone>(
+                left: &mut Rc<BTreeMap<K, u64>>,
+                right: &Rc<BTreeMap<K, u64>>,
+            ) {
+                if Rc::ptr_eq(left, right) || (left.is_empty() && right.is_empty()) {
+                    return;
+                }
+                let left_map = Rc::make_mut(left);
+                for (k, lv) in left_map.iter_mut() {
+                    let rv = right.get(k).copied().unwrap_or(0);
+                    if *lv != rv {
+                        *lv = (*lv).max(rv).saturating_add(1);
+                    }
+                }
+                for (k, &rv) in right.iter() {
+                    left_map
+                        .entry(k.clone())
+                        .or_insert_with(|| rv.saturating_add(1));
+                }
+            }
+            merge_versions(&mut self.local_versions, &other.local_versions);
+            merge_versions(&mut self.global_versions, &other.global_versions);
+            if self.field_write_epoch != other.field_write_epoch {
+                self.field_write_epoch = self
+                    .field_write_epoch
+                    .max(other.field_write_epoch)
+                    .saturating_add(1);
+            }
+        }
         self
     }
 
@@ -2186,6 +2260,19 @@ impl Interpreter<'_> {
         (yes, no)
     }
 
+    /// Resolve a callee name to its canonical builtin/native name, supporting both
+    /// unshadowed globals and localized aliases (`local issecretvalue = issecretvalue`).
+    fn resolve_predicate<'s>(
+        &self,
+        name: &'s str,
+        state: &State,
+    ) -> Option<std::borrow::Cow<'s, str>> {
+        match state.read(name) {
+            None => Some(std::borrow::Cow::Borrowed(name)),
+            Some(val) => val.native.map(std::borrow::Cow::Owned),
+        }
+    }
+
     fn predicate_exists(&self, expr: &LuaExpr, state: &State) -> bool {
         match Test::parse(expr) {
             Test::Truth(e, true) => self.predicate_exists(&e, state),
@@ -2193,10 +2280,12 @@ impl Interpreter<'_> {
                 self.predicate_exists(&a, state) && self.predicate_exists(&b, state)
             }
             _ => syntax::path(expr).is_some_and(|name| {
-                self.calls.contains_key(name.as_str())
-                    && state.read(&name).is_none()
-                    && (ACCESS_WHEN_TRUE.contains(&name.as_str())
-                        || ACCESS_WHEN_FALSE.contains(&name.as_str()))
+                self.resolve_predicate(&name, state)
+                    .is_some_and(|canonical| {
+                        let c = canonical.as_ref();
+                        self.calls.contains_key(c)
+                            && (ACCESS_WHEN_TRUE.contains(&c) || ACCESS_WHEN_FALSE.contains(&c))
+                    })
             }),
         }
     }
@@ -2208,10 +2297,12 @@ impl Interpreter<'_> {
                 .get_prefix_expr()
                 .and_then(|prefix| syntax::path(&prefix))
                 .is_some_and(|name| {
-                    self.calls.contains_key(name.as_str())
-                        && state.read(&name).is_none()
-                        && (ACCESS_WHEN_TRUE.contains(&name.as_str())
-                            || ACCESS_WHEN_FALSE.contains(&name.as_str()))
+                    self.resolve_predicate(&name, state)
+                        .is_some_and(|canonical| {
+                            let c = canonical.as_ref();
+                            self.calls.contains_key(c)
+                                && (ACCESS_WHEN_TRUE.contains(&c) || ACCESS_WHEN_FALSE.contains(&c))
+                        })
                 })
         })
     }
@@ -2250,6 +2341,28 @@ impl Interpreter<'_> {
                 }
             }
             Test::Other => {
+                // Stored boolean predicate local: `local s = issecretvalue(x); if s then return end`.
+                if let Some(var_name) = syntax::path(condition)
+                    && let Some((
+                        target_path,
+                        saved_binding,
+                        saved_root_ver,
+                        saved_field_epoch,
+                        accessible_when_true,
+                        contents,
+                    )) = state.read(&var_name).and_then(|v| v.guard_fact.clone())
+                    && when_true == accessible_when_true
+                {
+                    let root = target_path.split('.').next().unwrap_or(&target_path);
+                    let binding_matches = state.binding(root) == saved_binding;
+                    let version_matches = state.root_version(root, saved_binding) == saved_root_ver;
+                    let field_matches =
+                        !target_path.contains('.') || state.field_write_epoch == saved_field_epoch;
+                    if binding_matches && version_matches && field_matches {
+                        self.declassify_path(&target_path, state, contents);
+                    }
+                    return;
+                }
                 let LuaExpr::CallExpr(call) = condition else {
                     return;
                 };
@@ -2257,19 +2370,24 @@ impl Interpreter<'_> {
                 else {
                     return;
                 };
-                if state.read(&callee).is_some() {
+                let Some(canonical) = self
+                    .resolve_predicate(&callee, state)
+                    .map(|c| c.into_owned())
+                else {
                     return;
-                }
-                if callee == "InCombatLockdown" && !when_true {
+                };
+                if canonical == "InCombatLockdown" && !when_true {
                     state.combat_possible = false;
                     return;
                 }
-                let accessible = (ACCESS_WHEN_TRUE.contains(&callee.as_str()) && when_true)
-                    || (ACCESS_WHEN_FALSE.contains(&callee.as_str()) && !when_true);
-                if accessible && self.calls.contains_key(callee.as_str()) {
+                let accessible = (ACCESS_WHEN_TRUE.contains(&canonical.as_str()) && when_true)
+                    || (ACCESS_WHEN_FALSE.contains(&canonical.as_str()) && !when_true);
+                if accessible && self.calls.contains_key(canonical.as_str()) {
                     let args = syntax::args(call);
-                    let variadic =
-                        matches!(callee.as_str(), "hasanysecretvalues" | "canaccessallvalues");
+                    let variadic = matches!(
+                        canonical.as_str(),
+                        "hasanysecretvalues" | "canaccessallvalues"
+                    );
                     if args.len() == 1 || variadic {
                         for arg in args.iter().rev() {
                             // Earlier arguments were sampled before this call could rebind them.
@@ -2279,13 +2397,50 @@ impl Interpreter<'_> {
                             self.declassify(
                                 arg,
                                 state,
-                                matches!(callee.as_str(), "canaccesstable" | "issecrettable"),
+                                matches!(canonical.as_str(), "canaccesstable" | "issecrettable"),
                             );
                         }
                     }
                 }
             }
         }
+    }
+
+    /// Narrow a guarded plain variable or dotted path (from a stored boolean guard local).
+    fn declassify_path(&self, path: &str, state: &mut State, contents: bool) {
+        if !path.contains('.') {
+            let Some(mut value) = state.read(path) else {
+                return;
+            };
+            if contents && let Some(id) = value.sole_object() {
+                state.declassify(id);
+            }
+            value.state = ValueState::Clean;
+            value.chain.clear();
+            value.omitted_steps = 0;
+            state.assign(path.to_owned(), value);
+            return;
+        }
+        let Some((owner_path, field_name)) = path.rsplit_once('.') else {
+            return;
+        };
+        let Some(owner) = state.lookup(owner_path) else {
+            return;
+        };
+        let Some(owner_id) = owner.sole_object() else {
+            return;
+        };
+        let key = FieldKey::Name(field_name.to_owned());
+        let Some(mut value) = state.object_field(owner_id, &key) else {
+            return;
+        };
+        if contents && let Some(id) = value.sole_object() {
+            state.declassify(id);
+        }
+        value.state = ValueState::Clean;
+        value.chain.clear();
+        value.omitted_steps = 0;
+        state.write_field(owner_id, key, value, false);
     }
 
     /// Narrow a guarded path to clean without inventing writes through unknown tables.
@@ -2565,8 +2720,17 @@ impl Interpreter<'_> {
         } else {
             None
         };
+        let guard_fact = if operator == "not" {
+            value
+                .guard_fact
+                .clone()
+                .map(|(p, b, rv, fe, acc_true, contents)| (p, b, rv, fe, !acc_true, contents))
+        } else {
+            None
+        };
         let value = Abstract {
             truthy,
+            guard_fact,
             ..Abstract::default()
         }
         .join_state(&value);
@@ -2800,7 +2964,28 @@ impl Interpreter<'_> {
         if target.native.is_none() && state.read(root).is_some() {
             return self.dynamic_call(state, &location, name, &args);
         }
-        if let Some(results) = self.builtin_call(name, &args, state, &location) {
+        if let Some(mut results) = self.builtin_call(name, &args, state, &location) {
+            if self.calls.contains_key(name)
+                && (ACCESS_WHEN_TRUE.contains(&name) || ACCESS_WHEN_FALSE.contains(&name))
+                && site.args.len() == 1
+                && !self.may_change_bindings(&site.args[0], state)
+                && let Some(arg_path) = syntax::path(&site.args[0])
+                && let Some(first) = results.first_mut()
+            {
+                let root = arg_path.split('.').next().unwrap_or(&arg_path);
+                let root_binding = state.binding(root);
+                let root_ver = state.root_version(root, root_binding);
+                let field_epoch = state.field_write_epoch;
+                state.active_guard_facts = true;
+                first.guard_fact = Some((
+                    arg_path,
+                    root_binding,
+                    root_ver,
+                    field_epoch,
+                    ACCESS_WHEN_TRUE.contains(&name),
+                    matches!(name, "canaccesstable" | "issecrettable"),
+                ));
+            }
             return results;
         }
         if builtins::PROTECTED_LUA_FUNCTIONS.contains(&name) {
@@ -2933,8 +3118,17 @@ impl Interpreter<'_> {
                 vec![value]
             }
             "CreateFromMixins" | "Mixin" => self.mix(name, args, state, location),
+            "pcall" => {
+                if let Some(fn_id) = args.first().and_then(|v| v.callable) {
+                    let mut out = vec![Abstract::default()];
+                    out.extend(self.run_function(fn_id, args[1..].to_vec(), location, state));
+                    out
+                } else {
+                    self.dynamic_call(state, location, name, args)
+                }
+            }
             "loadstring" | "load" | "getmetatable" | "setfenv" | "getfenv" | "rawset"
-            | "rawget" | "pcall" | "xpcall" => self.dynamic_call(state, location, name, args),
+            | "rawget" | "xpcall" => self.dynamic_call(state, location, name, args),
             "select" if literal(0) == Some("#") => vec![Abstract::default()],
             "select" => {
                 let values = args.get(1..).unwrap_or_default();
@@ -3954,6 +4148,121 @@ mod tests {
                 .any(|f| f.kind == FindingKind::SecretArgument && f.state == ValueState::Secret),
             "expected secret finding on frame B, got {:?}",
             report.findings
+        );
+    }
+
+    #[test]
+    fn localized_secret_predicate_stored_guard_and_known_pcall_narrow_cleanly() {
+        use crate::api_doc::extract_api;
+        let doc = r#"
+            APIDocumentation:AddDocumentationTable({
+                Name = "Test",
+                Type = "System",
+                Namespace = "C_Test",
+                Functions = {
+                    {
+                        Name = "Source",
+                        Type = "Function",
+                        SecretReturns = true,
+                        Returns = { { Name = "secretVal", Type = "string" } },
+                    },
+                    {
+                        Name = "Sink",
+                        Type = "Function",
+                        SecretArguments = "NotAllowed",
+                        Arguments = { { Name = "value", Type = "string" } },
+                    },
+                },
+            })
+            APIDocumentation:AddDocumentationTable({
+                Name = "Globals",
+                Type = "System",
+                Functions = {
+                    {
+                        Name = "issecretvalue",
+                        Type = "Function",
+                        Arguments = { { Name = "value", Type = "any" } },
+                        Returns = { { Name = "isSecret", Type = "bool" } },
+                    },
+                    {
+                        Name = "canaccessvalue",
+                        Type = "Function",
+                        Arguments = { { Name = "value", Type = "any" } },
+                        Returns = { { Name = "canAccess", Type = "bool" } },
+                    },
+                },
+            })
+        "#;
+        let api = extract_api("Api.lua", &Document::new(doc.as_bytes().to_vec()));
+        assert!(api.issues.is_empty(), "{:?}", api.issues);
+
+        let safe_source = r#"
+            local issecretvalue = issecretvalue
+            local canaccessvalue = canaccessvalue
+
+            local function SafeLocalized()
+                local x = C_Test.Source()
+                if issecretvalue(x) then return end
+                C_Test.Sink(x)
+            end
+
+            local function SafeStoredBool()
+                local y = C_Test.Source()
+                local s = issecretvalue(y)
+                if s then return end
+                C_Test.Sink(y)
+            end
+
+            local function SafeCanAccess()
+                local z = C_Test.Source()
+                local ok = canaccessvalue(z)
+                if ok then
+                    C_Test.Sink(z)
+                end
+            end
+
+            local function SafePcall()
+                local helper = function(v) return v end
+                local ok, out = pcall(helper, "plain")
+                if ok then
+                    C_Test.Sink(out)
+                end
+            end
+
+            SafeLocalized()
+            SafeStoredBool()
+            SafeCanAccess()
+            SafePcall()
+        "#;
+        let units = vec![LuaUnit::file(
+            "Safe.lua".into(),
+            safe_source.as_bytes().to_vec(),
+        )];
+        let report = analyze_flow(&units, &api.records);
+        assert!(
+            report.findings.is_empty(),
+            "localized/stored guards and known pcall should not produce false positives: {:?}",
+            report.findings
+        );
+
+        // Contrast: unguarded flow MUST still produce a confirmed SecretArgument finding.
+        let unsafe_source = r#"
+            local issecretvalue = issecretvalue
+            local x = C_Test.Source()
+            C_Test.Sink(x)
+        "#;
+        let unsafe_units = vec![LuaUnit::file(
+            "Unsafe.lua".into(),
+            unsafe_source.as_bytes().to_vec(),
+        )];
+        let unsafe_report = analyze_flow(&unsafe_units, &api.records);
+        assert!(
+            unsafe_report
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::SecretArgument && f.state == ValueState::Secret),
+            "unguarded secret flow must still be caught: {:?}",
+            unsafe_report.findings
         );
     }
 }

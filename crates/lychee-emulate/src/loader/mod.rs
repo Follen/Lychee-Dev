@@ -28,6 +28,8 @@ pub struct Addon {
     pub origin: SourceOrigin,
     pub path: String,
     pub manifest: Manifest,
+    pub(crate) default_enabled: bool,
+    pub(crate) saved_enabled: bool,
     status: Status,
     bootstrapped: bool,
 }
@@ -70,11 +72,15 @@ impl AddonCatalog {
                     .read_file_checked(origin, path)
                     .map_err(|e| runtime_error(format!("{path}: {e:?}")))?;
                 let name = path.rsplit('/').nth(1).unwrap_or(&folder).to_string();
+                let manifest = Manifest::parse(&bytes, profile);
+                let default_enabled = manifest.enabled;
                 let addon = Addon {
                     name: name.clone(),
                     origin,
                     path: path.clone(),
-                    manifest: Manifest::parse(&bytes, profile),
+                    manifest,
+                    default_enabled,
+                    saved_enabled: default_enabled,
                     status: Status::Available,
                     bootstrapped: false,
                 };
@@ -110,6 +116,35 @@ impl AddonCatalog {
         if let Some(addon) = self.entries.get_mut(&name.to_ascii_lowercase()) {
             addon.manifest.enabled = enabled;
         }
+    }
+    pub(crate) fn set_all_enabled(&mut self, enabled: bool) {
+        for addon in self.entries.values_mut() {
+            if addon.origin == SourceOrigin::Addon {
+                addon.manifest.enabled = enabled;
+            }
+        }
+    }
+    pub(crate) fn reset_addons(&mut self) {
+        for addon in self.entries.values_mut() {
+            if addon.origin == SourceOrigin::Addon {
+                addon.manifest.enabled = addon.saved_enabled;
+            }
+        }
+    }
+    pub(crate) fn reset_disabled_addons(&mut self) {
+        for addon in self.entries.values_mut() {
+            if addon.origin == SourceOrigin::Addon {
+                addon.manifest.enabled = addon.default_enabled;
+            }
+        }
+    }
+    pub(crate) fn save_addons(&mut self) {
+        for addon in self.entries.values_mut() {
+            addon.saved_enabled = addon.manifest.enabled;
+        }
+    }
+    pub(crate) fn has_load_error(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|a| a.status == Status::Failed)
     }
     pub fn is_loaded(&self, name: &str) -> bool {
         self.get(name).is_some_and(|a| a.status == Status::Loaded)
@@ -205,7 +240,7 @@ pub fn load(state: &mut LuaState, name: &str) -> LuaResult<()> {
     Ok(())
 }
 
-fn addon_private(state: &mut LuaState, name: &str) -> Val {
+pub(crate) fn addon_private(state: &mut LuaState, name: &str) -> Val {
     let tables = registry_table_or_create(state, "addon.private");
     let existing = table_get(state, tables, name);
     if !existing.is_nil() {
@@ -427,6 +462,8 @@ pub(crate) fn fragment(state: &mut LuaState, xml: &str) -> LuaResult<()> {
         path: "Fragment/Fragment.toc".into(),
         origin: SourceOrigin::Addon,
         manifest: Manifest::parse(&[], &sim(state)?.profile),
+        default_enabled: true,
+        saved_enabled: true,
         status: Status::Loading,
         bootstrapped: false,
     };

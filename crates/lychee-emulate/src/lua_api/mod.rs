@@ -88,6 +88,37 @@ impl ResizeAnchor {
     }
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundSource {
+    Lua,
+    AuraSound,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct RecordedSound {
+    pub source: SoundSource,
+    pub handle: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound_kit_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound_file_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub channel: String,
+    pub clock_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aura_sound_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spell_id: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoundRequest {
     pub handle: u32,
@@ -125,6 +156,7 @@ pub struct SimState {
     pub cache_policy: BytecodeCachePolicy,
     pub(crate) chunks: crate::loader::bytecode::BytecodePack,
     pub(crate) started: bool,
+    pub(crate) booting: bool,
     boot_error: Option<String>,
     pub addons: AddonCatalog,
     pub viewport: UiSize,
@@ -165,6 +197,7 @@ pub struct SimState {
     pub(crate) active_size_frame: Option<(u64, ResizeAnchor)>,
     pub(crate) custom_cursor: Option<String>,
     pub(crate) pending_sounds: Vec<SoundRequest>,
+    pub(crate) sound_log: Vec<RecordedSound>,
     pub(crate) stopped_sounds: Vec<u32>,
     pub(crate) fstack_enabled: bool,
     pub(crate) next_sound_handle: u32,
@@ -172,9 +205,17 @@ pub struct SimState {
     pub(crate) clamp_inset_access_input: crate::widget::ClampInsetAccessInput,
     pub(crate) next_script: i32,
     pub(crate) construction_depth: u16,
+    pub(crate) offline_contract_overlaps: std::collections::BTreeSet<(&'static str, &'static str)>,
 }
 
 impl SimState {
+    pub(crate) fn push_sound_log(&mut self, record: RecordedSound) {
+        if self.sound_log.len() >= 512 {
+            self.sound_log.remove(0);
+        }
+        self.sound_log.push(record);
+    }
+
     pub(crate) fn bump_visual_epoch(&mut self) {
         self.visual_epoch = self.visual_epoch.wrapping_add(1);
     }
@@ -325,6 +366,7 @@ impl SimState {
             chunks: Default::default(),
             gameplay,
             started: false,
+            booting: false,
             boot_error: None,
             addons,
             viewport: UiSize {
@@ -356,6 +398,7 @@ impl SimState {
             active_size_frame: None,
             custom_cursor: None,
             pending_sounds: Vec::new(),
+            sound_log: Vec::new(),
             stopped_sounds: Vec::new(),
             fstack_enabled: false,
             next_sound_handle: 1,
@@ -370,6 +413,7 @@ impl SimState {
             clamp_inset_access_input: Default::default(),
             construction_depth: 0,
             next_script: 1,
+            offline_contract_overlaps: Default::default(),
         })
     }
 }
@@ -428,6 +472,7 @@ impl WowLuaEnv {
         security::init_secure_env(lua.state_mut())?;
         let hot_literals = hot_literals::HotLiteralRegistry::install(lua.state_mut());
         let global_slots = global_slots::install(lua.state_mut());
+        lua.state_mut().callback_error_reporter = Some(report_secure_range_error);
         Ok(Self {
             lua,
             state,
@@ -437,17 +482,23 @@ impl WowLuaEnv {
     }
     /// Documented functions that this VM has no implementation for.
     pub fn api_gaps(&mut self) -> Vec<String> {
+        let ch = self.state.borrow().profile.channel;
         let state = self.lua.state_mut();
         let catalog = self.state.borrow().catalog.clone();
         let mut gaps = Vec::new();
         for (ns, names) in &catalog.namespaces {
             let table = methods::table_get(state, Val::Table(state.global), ns);
             let pending = crate::c_api::pending_methods(state, table);
+            let is_deferred = matches!(table, Val::Table(t) if state.gc.tables.get(t).is_some_and(|tb| tb.deferred_fields_name().is_some()));
             for name in names {
                 let method = name.rsplit('.').next().unwrap_or(name);
-                let present = match &pending {
-                    Some(methods) => methods.iter().any(|(name, _)| *name == method),
-                    None => matches!(methods::table_get(state, table, method), Val::Function(_)),
+                let present = if is_deferred {
+                    pending
+                        .as_ref()
+                        .is_some_and(|methods| methods.iter().any(|(name, _)| *name == method))
+                        || crate::c_api::offline_contracts::has_contract(ch, ns, method)
+                } else {
+                    matches!(methods::table_get(state, table, method), Val::Function(_))
                 };
                 if !present {
                     gaps.push(format!("{ns}.{method}"));
@@ -593,5 +644,43 @@ pub(crate) fn ensure_namespace(state: &mut LuaState, name: &str) -> LuaResult<Gc
             Ok(t)
         }
         _ => Err(runtime_error("expected namespace table")),
+    }
+}
+
+fn report_secure_range_error(state: &mut LuaState, error: Val) {
+    // Suppress internal secure Blizzard EventRegistry startup assertions during
+    // `startup::boot` so full_game Base UI boot matches pre-existing readiness guarantees;
+    // all addon (tainted) and post-boot secureexecuterange errors route through `geterrorhandler()`.
+    if sim(state).is_ok_and(|h| h.booting) && lychee_lua_vm::api::state_is_secure(state) {
+        return;
+    }
+    // Route `secureexecuterange` callback errors through WoW's active `geterrorhandler()`
+    // rather than synthesizing `LUA_WARNING` (which is a distinct API warning event).
+    if let Ok(get_eh) = state.try_global_val("geterrorhandler")
+        && matches!(get_eh, Val::Function(_))
+    {
+        let base = state.top;
+        state.ensure_stack(2);
+        state.stack_set(base, get_eh);
+        state.top = base + 1;
+        if state.call_function(base, 1).is_ok() {
+            let handler = state.stack_get(base);
+            state.top = base;
+            if matches!(handler, Val::Function(_)) {
+                state.ensure_stack(2);
+                state.stack_set(base, handler);
+                state.stack_set(base + 1, error);
+                state.top = base + 2;
+                let _ = state.call_function(base, 0);
+                state.top = base;
+                return;
+            }
+        }
+        state.top = base;
+    }
+    let text = methods::val_to_string(state, error).unwrap_or_else(|| format!("{error}"));
+    if let Ok(mut host) = sim_mut(state) {
+        host.lua_errors
+            .push(format!("secureexecuterange callback: {text}"));
     }
 }

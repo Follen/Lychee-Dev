@@ -48,6 +48,7 @@ frame_properties! { |state| strict_bool_arg(state, 2);
     editbox_secure_text => is_secure_text, set_secure_text;
     editbox_alphabetic_only => is_alphabetic_only, set_alphabetic_only;
     editbox_numeric_full_range => is_numeric_full_range, set_numeric_full_range;
+    editbox_read_only => is_read_only, set_read_only;
     editbox_count_invisible_letters => is_count_invisible_letters, set_count_invisible_letters;
     editbox_alt_arrow_key_mode => get_alt_arrow_key_mode, set_alt_arrow_key_mode;
 }

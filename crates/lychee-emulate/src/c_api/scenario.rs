@@ -1,7 +1,7 @@
 // Adapted from Osso/wow-ui-sim@41075c914c807886967b55ec20cd2d894370fee0 (lua_api/globals/missing_surface/scenario_info.rs, c_api/c_scenario_info, GPL-3.0-only).
 use crate::{
     DataLookup,
-    bridge::{FromStack, stack_val},
+    bridge::{FromStack, IntoStack, stack_val},
     lua_api::methods::*,
 };
 use lychee_lua_vm::{
@@ -98,6 +98,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         "GetInfo" => scenario_details,
         "GetStepInfo" => get_step_info,
         "IsInScenario" => sim_get!(gameplay.scenario.in_scenario),
+        "ShouldShowCriteria" => |s| false.into_stack(s),
     })?;
     c_ns!(state, "C_ScenarioInfo", {
         "GetScenarioInfo" => get_scenario_info,

@@ -1006,6 +1006,7 @@ fn is_common_script_handler(handler_name: &str) -> bool {
             | "OnReceiveDrag"
             | "OnSizeChanged"
             | "OnAttributeChanged"
+            | "OnSignal"
     )
 }
 

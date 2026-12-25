@@ -181,7 +181,13 @@ pub struct RustClosure {
     /// Per-closure environment table (fenv). `None` means use global.
     /// Matches PUC-Rio's `CClosure.env`.
     pub env: Option<GcRef<Table>>,
+    /// Whether the VM may invoke this function without pushing a CallInfo frame
+    /// when caller and closure are untainted and no hooks/secret contexts are active.
+    pub leaf: bool,
 }
+
+/// Sentinel result count requesting fallback to an ordinary framed Rust call.
+pub const LEAF_FALLBACK_RESULT: u32 = u32::MAX;
 
 impl std::fmt::Debug for RustClosure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -201,7 +207,16 @@ impl RustClosure {
             upvalues: Vec::new(),
             name: name.to_string(),
             env: None,
+            leaf: false,
         }
+    }
+
+    /// Creates a new Rust closure eligible for the frame-free leaf call fast path.
+    #[must_use]
+    pub fn new_leaf(func: RustFn, name: &str) -> Self {
+        let mut closure = Self::new(func, name);
+        closure.leaf = true;
+        closure
     }
 }
 

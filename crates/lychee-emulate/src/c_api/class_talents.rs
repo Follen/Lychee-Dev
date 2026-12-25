@@ -37,6 +37,13 @@ pub struct Talents {
     pub has_starter_build: bool,
     pub is_starter_build_active: bool,
     pub edit_restricted: bool,
+    pub committed_ranks: BTreeMap<(i32, u32), u32>,
+    pub staged_ranks: BTreeMap<(i32, u32), i32>,
+    pub committed_selections: BTreeMap<(i32, u32), u32>,
+    pub staged_selections: BTreeMap<(i32, u32), u32>,
+    pub node_max_ranks: BTreeMap<u32, u32>,
+    pub currency_balances: BTreeMap<u32, (u32, u32)>,
+    pub cascade_history: Vec<(i32, u32, u32)>,
 }
 fn active(state: &LuaState) -> LuaResult<Option<TalentConfig>> {
     let t = &*talents_state(state)?;
@@ -48,8 +55,10 @@ fn push_array(state: &mut LuaState, ids: impl IntoIterator<Item = i32>) -> Val {
     lua_array!(state, id in ids => Val::Num(id.into()))
 }
 mod configs;
+mod traits_extended;
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     configs::install(state)?;
+    traits_extended::install(state)?;
     c_ns!(state, "C_Traits", {
         "GetTreeInfo" => |s| {
             lua_args!(s; config: i32, id: u32);
@@ -150,6 +159,8 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         }),
         "GetHeroTalentSpecsForClassSpec" => c_class_talents_get_hero_talent_specs_for_class_spec,
         "GetActiveHeroTalentSpec" => lua_get!(|state| active(state)?.and_then(|c| c.hero_subtree)),
+        "SaveConfig" => c_class_talents_save_config,
+        "ViewLoadout" => c_class_talents_view_loadout,
     })
 }
 fn c_class_talents_update_last_selected_saved_config_id(state: &mut LuaState) -> LuaResult<u32> {
@@ -220,6 +231,41 @@ fn c_class_talents_initialize_view_loadout(state: &mut LuaState) -> LuaResult<u3
     lua_args!(state; spec: u32, _level: u32);
     talents_state_mut(state)?.view_spec = Some(spec);
     true.into_stack(state)
+}
+fn c_class_talents_save_config(state: &mut LuaState) -> LuaResult<u32> {
+    let config_id = i32::from_stack(state, 1)?;
+    let saved = {
+        let mut host = borrow_state_mut(state)?;
+        if host.world.in_combat || host.gameplay.talents.edit_restricted {
+            false
+        } else {
+            let t = &mut host.gameplay.talents;
+            let working = t.working.clone();
+            if let Some(cfg) = t.configs.get_mut(&config_id) {
+                if let Some(w) = working {
+                    cfg.loadout = w;
+                }
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if saved {
+        crate::lua_api::frame::event(state, "TRAIT_CONFIG_UPDATED", &[Val::Num(config_id.into())])?;
+    }
+    saved.into_stack(state)
+}
+fn c_class_talents_view_loadout(state: &mut LuaState) -> LuaResult<u32> {
+    let entries = stack_val(state, 1);
+    let ok = matches!(entries, Val::Table(_));
+    if ok {
+        let mut t = talents_state_mut(state)?;
+        if t.working.is_none() {
+            t.working = Some(configs::Loadout::default());
+        }
+    }
+    ok.into_stack(state)
 }
 fn activate_config(state: &mut LuaState, id: i32) -> LuaResult<i32> {
     let mut host = borrow_state_mut(state)?;

@@ -44,16 +44,20 @@ pub use session::{
     SessionError, SessionStatus,
 };
 pub use world::{
-    AdminAction, ApiStubRule, AuraRecord, CoverageSummary, ManualClock, UnitRecord, WorldState,
+    ActionPlan, AdminAction, ApiStubRule, AuraRecord, CoverageSummary, ManualClock, UnitRecord,
+    WorldState,
 };
 
 mod c_api;
 mod compat;
 pub use c_api::gameplay::{AccountRegion, EventSchedule, GameplayState, PetBattleQueueState};
+pub use c_api::offline_contracts::has_contract as has_offline_contract;
 pub mod cvars;
 pub mod loader;
 pub mod lua_api;
 pub mod saved_vars;
 pub mod startup;
 pub mod toc;
-pub use lua_api::{CursorShape, ResizeAnchor, SimState, SoundRequest, WowLuaEnv};
+pub use lua_api::{
+    CursorShape, RecordedSound, ResizeAnchor, SimState, SoundRequest, SoundSource, WowLuaEnv,
+};

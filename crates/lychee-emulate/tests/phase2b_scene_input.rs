@@ -1037,10 +1037,7 @@ fn mouse_over_foci_global_mouse_focus_clamp_toplevel_and_propagation() {
 
 #[test]
 fn saved_vars_load_from_wtf_readonly_tolerates_non_utf8_and_bom() {
-    let dir = std::env::temp_dir().join(format!(
-        "lychee_sv_non_utf8_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("lychee_sv_non_utf8_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // UTF-8 BOM + valid Lua + a non-UTF-8 byte inside a comment/string
@@ -1054,7 +1051,10 @@ fn saved_vars_load_from_wtf_readonly_tolerates_non_utf8_and_bom() {
     let loaded = sv.load_from_wtf_readonly(&dir, None).unwrap();
     assert_eq!(loaded, 1);
     let image = sv.image("MyAddon", false).expect("loaded image");
-    assert!(image.starts_with("MyAddonDB = "), "BOM should be stripped: {image:?}");
+    assert!(
+        image.starts_with("MyAddonDB = "),
+        "BOM should be stripped: {image:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1511,8 +1511,24 @@ fn mouse_reentry_skips_disabled_propagated_parent_and_hidden_onclick_after_mouse
     .unwrap();
     let _ = e.emit_scene(&mut |_| None);
 
-    send(&mut e, MouseClick { button: MouseButton::Left, x: 50., y: 40. }, &mut c);
-    send(&mut e, MouseClick { button: MouseButton::Left, x: 210., y: 40. }, &mut c);
+    send(
+        &mut e,
+        MouseClick {
+            button: MouseButton::Left,
+            x: 50.,
+            y: 40.,
+        },
+        &mut c,
+    );
+    send(
+        &mut e,
+        MouseClick {
+            button: MouseButton::Left,
+            x: 210.,
+            y: 40.,
+        },
+        &mut c,
+    );
 
     e.exec(
         r#"

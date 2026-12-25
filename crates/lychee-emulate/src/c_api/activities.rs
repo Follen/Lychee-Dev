@@ -65,6 +65,46 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         );
         v.into_stack(s)
     })?;
+    state.register_function("IsPublicTestClient", |s| {
+        use lychee_core::ChannelId::*;
+        let v = matches!(
+            sim(s)?.profile.channel,
+            Ptr | Ptr2 | ClassicPtr | ForeverPtr | ClassicEraPtr
+        );
+        v.into_stack(s)
+    })?;
+    state.register_function("IsPublicBuild", |s| true.into_stack(s))?;
+    state.register_function("IsBetaBuild", |s| {
+        let v = sim(s)?.profile.channel == lychee_core::ChannelId::Beta;
+        v.into_stack(s)
+    })?;
+    let channel = sim(state)?.profile.channel;
+    if matches!(
+        channel,
+        lychee_core::ChannelId::Retail
+            | lychee_core::ChannelId::Ptr
+            | lychee_core::ChannelId::Ptr2
+            | lychee_core::ChannelId::ForeverPtr
+    ) {
+        state.register_function("GetGameFamily", |s| {
+            let gf = sim(s)?
+                .profile
+                .source_family
+                .load_context_family_game()
+                .0
+                .to_ascii_lowercase();
+            gf.into_stack(s)
+        })?;
+        state.register_function("GetGameType", |s| {
+            let gt = sim(s)?
+                .profile
+                .source_family
+                .load_context_family_game()
+                .1
+                .to_ascii_lowercase();
+            gt.into_stack(s)
+        })?;
+    }
     state.register_function("GetWebTicket", sim_get!(gameplay.web_ticket.clone()))?;
     state.register_function(
         "GetBackgroundLoadingStatus",

@@ -7,6 +7,7 @@ use crate::lua_api::encoding::json_to_lua_value;
 use crate::lua_api::{sim, sim_mut};
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
+mod extended;
 mod inventory;
 pub(crate) use inventory::inventory_token;
 mod outfit_slots;
@@ -25,7 +26,6 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     let family = source_family(state)?;
     c_ns!(state, "C_CurrencyInfo", {
         "GetCurrencyInfo" => get_currency_info,
-        "GetCurrencyListSize" => |s| 0_u32.into_stack(s),
         "GetMaxTransferableAmountFromQuantity" => sim_get!(|h, id: Option<u32>, qty: Option<u32>| id.zip(qty).and_then(|(id, n)| {
             h.gameplay
                 .currency_transfer_percent
@@ -152,6 +152,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         use lychee_lua_vm::LuaApiMut;
         state.register_function("GetItemClassInfo", get_item_class_info)?;
     }
+    extended::install(state)?;
     Ok(())
 }
 fn get_currency_info(state: &mut LuaState) -> LuaResult<u32> {
@@ -419,6 +420,7 @@ fn get_item_class_info(state: &mut LuaState) -> LuaResult<u32> {
         "Battle Pets",
         "WoW Token",
         "Profession",
+        "Housing",
     ];
     let class_id = Option::<i32>::from_stack(state, 1)?;
     let name = class_id

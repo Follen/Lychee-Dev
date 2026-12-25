@@ -12,11 +12,13 @@ calibration_ui_scale = 1.0
 [[upstream]]
 id = "rilua"
 repository = "https://github.com/Osso/rilua"
-commit = "dfb33a0df6e0e3d085c461e1506bec27ac0f642e"
+commit = "63b189edf5e2997ca758e864ede254b76de2fcfb"
 license = "MIT OR Apache-2.0"
 original_author = "Daniel S. Reichenbach <daniel@kogito.network> and Osso contributors"
 destination = "crates/lychee-lua-vm"
 modifications = [
+  "Synced through Osso/rilua main (0ac06e2) plus wow-ui-sim pinned revision (63b189e): OP_CALL line tracking (fa791b7), rawset/newindex slot taint clearing, live secureexecuterange traversal with caller+entry taint isolation and callback error reporting.",
+  "Fixed code_arith/code_comp temporary register release order for >255 constant pools (Follen/Lychee-Dev PR #47).",
   "Replace process-global static INTERRUPTED with per-LuaState Arc<AtomicBool> cancel flag for multi-VM isolation.",
   "Remove std::panic::catch_unwind from execution_watchdog.rs using RAII Drop scope guard for panic=abort compatibility.",
   "Separate default watchdog check interval (10_001) from explicit deterministic instruction budget.",
@@ -26,11 +28,12 @@ modifications = [
 [[upstream]]
 id = "wow-ui-sim"
 repository = "https://github.com/Osso/wow-ui-sim"
-commit = "1e975edc010e75632ada2db31d5f74c70950dd99"
+commit = "57247ecb658a850f1c60d4934c975b3e5491bb4b"
 license = "GPL-3.0-only"
 original_author = "Osso / wow-ui-sim contributors"
 destination = "crates/lychee-emulate"
 modifications = [
+  "Base port at 41075c914c807886967b55ec20cd2d894370fee0 plus selective cherry-picks through 57247ecb658a850f1c60d4934c975b3e5491bb4b (PTR C_PaperDollInfo/C_StableInfo/C_WowTokenUI/C_GameRules, IsPublicTestClient, FontString XML animations, case-insensitive region template lookup, 12.2.0/Forever-PTR widget APIs).",
   "Consolidate sim-widget, sim-event, sim-lua-bridge, sim-xml, and pure 2D scene/input logic into crates/lychee-emulate with Lychee Dev naming.",
   "Omit iced, iced-wgpu-patched, iced-dynamic, wgpu, cosmic-text, rodio, wow-ui-sim-dylib, vcpkg static ICU C build, and cascette-rs.",
   "Do not bulk-import 128.70 MiB crates/sim-data and crates/sim-data-profile generated Rust tables; replace with same-build/locale/Hotfix lychee-data projections and lychee-source snapshots.",
