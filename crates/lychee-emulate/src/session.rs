@@ -1316,12 +1316,63 @@ impl EmulateSession {
                 s.hardcore_realm,
             )
         };
+        let saved_gameplay = s.gameplay.initialized().map(|g| {
+            (
+                g.offline_domain.clone(),
+                g.talents.committed_ranks.clone(),
+                g.talents.committed_selections.clone(),
+                g.talents.currency_balances.clone(),
+                g.talents.node_max_ranks.clone(),
+                g.talents.configs.clone(),
+                g.talents.active_config_id,
+                g.auction_owned.clone(),
+                g.auction_bids.clone(),
+                g.auction_browse_results.clone(),
+                g.auction_favorites.clone(),
+                g.auction_replicate_items.clone(),
+                g.quest_log.clone(),
+                g.known_spells.clone(),
+                g.spellbook_entries.clone(),
+                g.spellbook_overrides.clone(),
+                g.spell_cooldowns.clone(),
+                g.spell_charges.clone(),
+                g.cast.clone(),
+                g.channel.clone(),
+                g.unit_casts.clone(),
+                g.unit_channels.clone(),
+                g.totems.clone(),
+                g.currency_info.clone(),
+                g.backpack_currencies.clone(),
+                g.unused_currencies.clone(),
+                g.currency_filter,
+                g.movement.clone(),
+                g.secrecy.clone(),
+                g.specialization_index,
+                g.loot_spec,
+                g.dueler.clone(),
+                g.incoming_resurrections.clone(),
+                g.maw_buffs.clone(),
+                g.predicted_cast_cost,
+                g.masked_names_enabled,
+                g.self_found_units.clone(),
+                g.forever_experience_preset,
+                g.user_waypoint,
+                g.open_world_map_id,
+                g.economy.clone(),
+                g.systems.clone(),
+                g.runtime_utils.clone(),
+                g.bindings.clone(),
+                g.usable_toys.clone(),
+                g.collected_heirlooms.clone(),
+            )
+        });
         drop(s);
         if let Some(catalog) = &self.catalog_override {
             next.install_api_catalog(catalog.clone())?;
         }
-        // Preserve persistent world/character/gameplay state across UI reloads without
-        // replaying side-effecting runtime actions or leaking old Lua VM references.
+        // Restore clock before replaying seed actions so any clock-relative seed
+        // actions do not reset to t = 0, then overlay live pure-Rust runtime state.
+        next.env.state.borrow_mut().clock = saved_clock;
         if !self.world_seed_log.is_empty() {
             next.apply_initial_actions(&self.world_seed_log)?;
         }
@@ -1343,6 +1394,103 @@ impl EmulateSession {
             next_state.unit_maps = saved_unit_maps;
             next_state.unit_map_positions = saved_unit_positions;
             next_state.hardcore_realm = saved_hardcore;
+            if let Some((
+                offline_domain,
+                committed_ranks,
+                committed_selections,
+                currency_balances,
+                node_max_ranks,
+                configs,
+                active_config_id,
+                auction_owned,
+                auction_bids,
+                auction_browse_results,
+                auction_favorites,
+                auction_replicate_items,
+                quest_log,
+                known_spells,
+                spellbook_entries,
+                spellbook_overrides,
+                spell_cooldowns,
+                spell_charges,
+                cast,
+                channel,
+                unit_casts,
+                unit_channels,
+                totems,
+                currency_info,
+                backpack_currencies,
+                unused_currencies,
+                currency_filter,
+                movement,
+                secrecy,
+                specialization_index,
+                loot_spec,
+                dueler,
+                incoming_resurrections,
+                maw_buffs,
+                predicted_cast_cost,
+                masked_names_enabled,
+                self_found_units,
+                forever_experience_preset,
+                user_waypoint,
+                open_world_map_id,
+                economy,
+                systems,
+                runtime_utils,
+                bindings,
+                usable_toys,
+                collected_heirlooms,
+            )) = saved_gameplay
+            {
+                let g = &mut next_state.gameplay;
+                g.offline_domain = offline_domain;
+                g.talents.committed_ranks = committed_ranks;
+                g.talents.committed_selections = committed_selections;
+                g.talents.currency_balances = currency_balances;
+                g.talents.node_max_ranks = node_max_ranks;
+                g.talents.configs = configs;
+                g.talents.active_config_id = active_config_id;
+                g.auction_owned = auction_owned;
+                g.auction_bids = auction_bids;
+                g.auction_browse_results = auction_browse_results;
+                g.auction_favorites = auction_favorites;
+                g.auction_replicate_items = auction_replicate_items;
+                g.quest_log = quest_log;
+                g.known_spells = known_spells;
+                g.spellbook_entries = spellbook_entries;
+                g.spellbook_overrides = spellbook_overrides;
+                g.spell_cooldowns = spell_cooldowns;
+                g.spell_charges = spell_charges;
+                g.cast = cast;
+                g.channel = channel;
+                g.unit_casts = unit_casts;
+                g.unit_channels = unit_channels;
+                g.totems = totems;
+                g.currency_info = currency_info;
+                g.backpack_currencies = backpack_currencies;
+                g.unused_currencies = unused_currencies;
+                g.currency_filter = currency_filter;
+                g.movement = movement;
+                g.secrecy = secrecy;
+                g.specialization_index = specialization_index;
+                g.loot_spec = loot_spec;
+                g.dueler = dueler;
+                g.incoming_resurrections = incoming_resurrections;
+                g.maw_buffs = maw_buffs;
+                g.predicted_cast_cost = predicted_cast_cost;
+                g.masked_names_enabled = masked_names_enabled;
+                g.self_found_units = self_found_units;
+                g.forever_experience_preset = forever_experience_preset;
+                g.user_waypoint = user_waypoint;
+                g.open_world_map_id = open_world_map_id;
+                g.economy = economy;
+                g.systems = systems;
+                g.runtime_utils = runtime_utils;
+                g.bindings = bindings;
+                g.usable_toys = usable_toys;
+                g.collected_heirlooms = collected_heirlooms;
+            }
         }
         for input in &self.inputs {
             match input {

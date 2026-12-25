@@ -609,3 +609,178 @@ fn phase6_5_full_upstream_collections_traits_economy_and_offline_domain_admin_pa
         "ok"
     );
 }
+
+#[test]
+fn phase10_p1_secrecy_combat_restrictions_reload_and_secureget_regressions() {
+    let profile = RuntimeProfile::from_channel_alias(
+        "ptr2",
+        "12.2.0.71601",
+        71601,
+        120200,
+        "enUS",
+        AlignmentLevel::InterfaceOnly,
+    )
+    .expect("ptr2 profile");
+    let mut session = EmulateSession::new(
+        SessionConfig {
+            profile,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .expect("ptr2 session");
+    session
+        .apply_initial_actions(&[
+            AdminAction::SetUnitPower {
+                unit: "player".into(),
+                power_type: 0,
+                current: 800,
+                max: 1000,
+            },
+            AdminAction::SetKnownSpell {
+                spell_id: 116,
+                known: true,
+                override_spell_id: None,
+                spell_bank: 0,
+            },
+            AdminAction::SetActionSlot {
+                slot: 1,
+                action_type: "spell".into(),
+                id: 116,
+                sub_type: None,
+            },
+            AdminAction::SetSecrecy {
+                stats: Some(true),
+                cooldowns: Some(true),
+                auras: Some(true),
+                hide_unit_guid: None,
+                own_unit_guid: None,
+            },
+            AdminAction::SetBagSlot {
+                bag: 0,
+                slot: 1,
+                item_id: Some(6948),
+                count: 5,
+                item_link: None,
+                quality: Some(1),
+            },
+            AdminAction::AddOwnedAuction {
+                auction_id: 77,
+                item_id: 6948,
+                quantity: 1,
+                buyout_amount: 200,
+                status: 0,
+            },
+        ])
+        .expect("init");
+    session.fire_startup_events().expect("startup");
+
+    // Advance clock to t = 50s, then set cooldown at t = 50s and apply secret aura.
+    session
+        .apply_actions(&[
+            AdminAction::StepClock {
+                delta_us: 50_000_000,
+            },
+            AdminAction::SetSpellCooldown {
+                spell_id: 116,
+                start_time: None,
+                duration: 15.0,
+            },
+            AdminAction::ApplyAura {
+                unit: "player".into(),
+                spell_id: 99999,
+                name: "SecretBuff".into(),
+                applications: 3,
+                duration_sec: 20.0,
+                is_helpful: true,
+                secret_fields: vec![
+                    "name".into(),
+                    "spellId".into(),
+                    "applications".into(),
+                    "duration".into(),
+                ],
+            },
+        ])
+        .expect("runtime setup");
+
+    // P1-1: Verify UnitPowerAfterPredictedCost, aura tooltip, aura duration/count, action cooldown all wrap secrets!
+    // P2-4: Verify secureget materializes deferred C_AddOns table!
+    let sec_check = session
+        .eval_addon_lua(
+            r#"
+            assert(issecretvalue(UnitPowerAfterPredictedCost("player")) == true, "UnitPowerAfterPredictedCost must wrap secret")
+            local aura = C_UnitAuras.GetAuraDataByIndex("player", 1, "HELPFUL")
+            assert(aura ~= nil, "expected applied aura")
+            local aid = aura.auraInstanceID
+            local tt = C_TooltipInfo.GetUnitAuraByAuraInstanceID("player", aid)
+            assert(tt ~= nil and issecretvalue(tt.id) == true, "aura tooltip id must be secret")
+            assert(issecretvalue(tt.lines[1].leftText) == true, "aura tooltip name must be secret")
+            assert(issecretvalue(C_UnitAuras.GetAuraBaseDuration("player", aid)) == true, "GetAuraBaseDuration must be secret")
+            assert(issecretvalue(C_UnitAuras.GetAuraApplicationDisplayCount("player", aid, 1, 10)) == true, "GetAuraApplicationDisplayCount must be secret")
+            local cd = C_ActionBar.GetActionCooldown(1)
+            assert(issecretvalue(cd.startTime) == true and issecretvalue(cd.duration) == true, "GetActionCooldown must wrap secret")
+            assert(type(secureget(C_AddOns, "GetNumAddOns")) == "function", "secureget must materialize deferred namespaces")
+            -- Mutate runtime pure-Rust state before reload (offline_domain + traits commit)
+            C_Commentator.SetCameraCollision(true)
+            C_Traits.PurchaseRank(1, 501)
+            C_Traits.CommitConfig(1)
+            return "ok"
+            "#,
+        )
+        .expect("secrecy check");
+    assert_eq!(sec_check, "ok");
+
+    // P1-2: Combat lockdown must block HasRestrictions=true native mutators without changing state or firing events.
+    session
+        .apply_actions(&[AdminAction::SetCombat { in_combat: true }])
+        .expect("enter combat");
+    let combat_check = session
+        .eval_addon_lua(
+            r#"
+            local lfg_fired = false
+            local f = CreateFrame("Frame")
+            f:RegisterEvent("LFG_LIST_SEARCH_RESULTS_RECEIVED")
+            f:SetScript("OnEvent", function() lfg_fired = true end)
+            C_AuctionHouse.CancelAuction(77)
+            assert(C_AuctionHouse.GetNumOwnedAuctions() == 1, "CancelAuction must be blocked in combat")
+            C_CurrencyInfo.SetCurrencyFilter(9)
+            assert(C_CurrencyInfo.GetCurrencyFilter() == 0, "SetCurrencyFilter must be blocked in combat")
+            C_LFGList.Search(2)
+            assert(lfg_fired == false, "C_LFGList.Search must not fire event in combat")
+            local guid = C_Item.GetItemGUID({ bagID = 0, slotIndex = 1 })
+            C_Item.DeleteItem(guid)
+            assert(C_Container.GetContainerItemID(0, 1) == 6948, "DeleteItem must be blocked in combat")
+            return "combat_ok"
+            "#,
+        )
+        .expect("combat check");
+    assert_eq!(combat_check, "combat_ok");
+
+    // P1-4: ReloadUI must preserve runtime Lua mutations (offline_domain, committed traits) AND exact clock/cooldown start time!
+    session
+        .apply_actions(&[
+            AdminAction::SetCombat { in_combat: false },
+            AdminAction::SetSecrecy {
+                stats: Some(false),
+                cooldowns: Some(false),
+                auras: Some(false),
+                hide_unit_guid: None,
+                own_unit_guid: None,
+            },
+        ])
+        .expect("leave combat");
+    session.reload_atomic().expect("atomic reload");
+    let post_reload = session
+        .eval_addon_lua(
+            r#"
+            assert(C_Commentator.GetCameraCollision() == true, "runtime offline_domain must survive reload")
+            assert(C_Traits.CanRefundRank(1, 501) == true, "runtime committed trait must survive reload")
+            local cd = C_Spell.GetSpellCooldown(116)
+            assert(cd.startTime == 50 and cd.duration == 15, "cooldown startTime must preserve t=50s across reload, got " .. tostring(cd.startTime))
+            return "reload_ok"
+            "#,
+        )
+        .expect("post reload");
+    assert_eq!(post_reload, "reload_ok");
+}

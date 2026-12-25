@@ -1260,7 +1260,7 @@ fn import_live(input: ImportInput) -> Result<ImportOutput> {
             return Err(CliError::args(format!("invalid unit token `{unit}`")));
         }
         let probe = format!(
-            "return {{ unit = '{unit}', health = UnitHealth('{unit}'), maxHealth = UnitHealthMax('{unit}'), power = UnitPower('{unit}'), maxPower = UnitPowerMax('{unit}'), inCombat = InCombatLockdown(), uiScale = GetCVar('uiScale') }}"
+            "local skip = {{}}; local function safe(k, v) if issecretvalue and issecretvalue(v) then skip[#skip+1] = k; return nil end return v end; local pt = select(1, UnitPowerType('{unit}')); return {{ unit = '{unit}', health = safe('health', UnitHealth('{unit}')), maxHealth = safe('maxHealth', UnitHealthMax('{unit}')), powerType = safe('powerType', pt), power = safe('power', UnitPower('{unit}')), maxPower = safe('maxPower', UnitPowerMax('{unit}')), inCombat = InCombatLockdown(), uiScale = GetCVar('uiScale'), skippedSecretFields = skip }}"
         );
         return Ok(ImportOutput {
             evidence_kind: EvidenceKind::Emulated,
@@ -1368,12 +1368,22 @@ fn unwrap_live_probe_object(val: &Value) -> Result<Value> {
 fn parse_live_probe_actions(val: &Value) -> Result<(Vec<AdminAction>, Vec<String>)> {
     let probe = unwrap_live_probe_object(val)?;
     let mut actions = Vec::new();
-    let warnings = Vec::new();
+    let mut warnings = Vec::new();
     let unit = probe
         .get("unit")
         .and_then(Value::as_str)
         .unwrap_or("player")
         .to_owned();
+
+    if let Some(skipped) = probe.get("skippedSecretFields").and_then(Value::as_array) {
+        let names: Vec<&str> = skipped.iter().filter_map(Value::as_str).collect();
+        if !names.is_empty() {
+            warnings.push(format!(
+                "Skipped secret fields from live probe (not exported in plaintext): {}",
+                names.join(", ")
+            ));
+        }
+    }
 
     if let (Some(hp), Some(max_hp)) = (
         probe.get("health").and_then(Value::as_i64),
@@ -1389,9 +1399,14 @@ fn parse_live_probe_actions(val: &Value) -> Result<(Vec<AdminAction>, Vec<String
         probe.get("power").and_then(Value::as_i64),
         probe.get("maxPower").and_then(Value::as_i64),
     ) {
+        let power_type = probe
+            .get("powerType")
+            .and_then(Value::as_i64)
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(0);
         actions.push(AdminAction::SetUnitPower {
             unit: unit.clone(),
-            power_type: 0,
+            power_type,
             current: pw,
             max: max_pw,
         });

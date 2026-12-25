@@ -243,19 +243,36 @@ fn get_aura_duration(state: &mut LuaState) -> LuaResult<u32> {
 fn get_aura_base_duration(state: &mut LuaState) -> LuaResult<u32> {
     let unit = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
     let aid = f64::from_stack(state, 2)? as u64;
-    let dur = sim(state)?
-        .world
-        .auras
-        .get(&unit)
-        .and_then(|list| list.iter().find(|a| a.aura_instance_id == aid))
-        .map(|a| a.duration_sec);
-    dur.into_stack(state)
+    let info = {
+        let s = sim(state)?;
+        s.world
+            .auras
+            .get(&unit)
+            .and_then(|list| list.iter().find(|a| a.aura_instance_id == aid))
+            .map(|a| {
+                let secret = s.profile.caps.secret_values_12_0
+                    && (aura_is_secret(&s, a.spell_id)
+                        || a.secret_fields
+                            .iter()
+                            .any(|f| f == "duration" || f == "expirationTime"));
+                (a.duration_sec, secret)
+            })
+    };
+    let Some((dur, secret)) = info else {
+        return Val::Nil.into_stack(state);
+    };
+    let val = if secret {
+        lychee_lua_vm::table_security::wrap_secret(state, Val::Num(dur))?
+    } else {
+        Val::Num(dur)
+    };
+    val.into_stack(state)
 }
 
 fn get_refresh_carry_over_duration(state: &mut LuaState) -> LuaResult<u32> {
     let unit = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
     let aid = f64::from_stack(state, 2)? as u64;
-    let carry = {
+    let info = {
         let s = sim(state)?;
         s.world
             .auras
@@ -263,16 +280,29 @@ fn get_refresh_carry_over_duration(state: &mut LuaState) -> LuaResult<u32> {
             .and_then(|list| list.iter().find(|a| a.aura_instance_id == aid))
             .map(|a| {
                 let rem = (a.expiration_time_sec - s.clock.seconds()).max(0.0);
-                rem.min(a.duration_sec * 0.3)
+                let secret = s.profile.caps.secret_values_12_0
+                    && (aura_is_secret(&s, a.spell_id)
+                        || a.secret_fields
+                            .iter()
+                            .any(|f| f == "duration" || f == "expirationTime"));
+                (rem.min(a.duration_sec * 0.3), secret)
             })
     };
-    carry.into_stack(state)
+    let Some((carry, secret)) = info else {
+        return Val::Nil.into_stack(state);
+    };
+    let val = if secret {
+        lychee_lua_vm::table_security::wrap_secret(state, Val::Num(carry))?
+    } else {
+        Val::Num(carry)
+    };
+    val.into_stack(state)
 }
 
 fn get_refresh_extended_duration(state: &mut LuaState) -> LuaResult<u32> {
     let unit = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
     let aid = f64::from_stack(state, 2)? as u64;
-    let ext = {
+    let info = {
         let s = sim(state)?;
         s.world
             .auras
@@ -280,10 +310,23 @@ fn get_refresh_extended_duration(state: &mut LuaState) -> LuaResult<u32> {
             .and_then(|list| list.iter().find(|a| a.aura_instance_id == aid))
             .map(|a| {
                 let rem = (a.expiration_time_sec - s.clock.seconds()).max(0.0);
-                a.duration_sec + rem.min(a.duration_sec * 0.3)
+                let secret = s.profile.caps.secret_values_12_0
+                    && (aura_is_secret(&s, a.spell_id)
+                        || a.secret_fields
+                            .iter()
+                            .any(|f| f == "duration" || f == "expirationTime"));
+                (a.duration_sec + rem.min(a.duration_sec * 0.3), secret)
             })
     };
-    ext.into_stack(state)
+    let Some((ext, secret)) = info else {
+        return Val::Nil.into_stack(state);
+    };
+    let val = if secret {
+        lychee_lua_vm::table_security::wrap_secret(state, Val::Num(ext))?
+    } else {
+        Val::Num(ext)
+    };
+    val.into_stack(state)
 }
 
 fn get_aura_application_display_count(state: &mut LuaState) -> LuaResult<u32> {
@@ -291,12 +334,19 @@ fn get_aura_application_display_count(state: &mut LuaState) -> LuaResult<u32> {
     let aid = f64::from_stack(state, 2)? as u64;
     let min_c = Option::<u32>::from_stack(state, 3)?.unwrap_or(2);
     let max_c = Option::<u32>::from_stack(state, 4)?.unwrap_or(999);
-    let apps = sim(state)?
-        .world
-        .auras
-        .get(&unit)
-        .and_then(|list| list.iter().find(|a| a.aura_instance_id == aid))
-        .map_or(0, |a| a.applications);
+    let (apps, secret) = {
+        let s = sim(state)?;
+        s.world
+            .auras
+            .get(&unit)
+            .and_then(|list| list.iter().find(|a| a.aura_instance_id == aid))
+            .map_or((0, false), |a| {
+                let sec = s.profile.caps.secret_values_12_0
+                    && (aura_is_secret(&s, a.spell_id)
+                        || a.secret_fields.iter().any(|f| f == "applications"));
+                (a.applications, sec)
+            })
+    };
     let out = if apps < min_c {
         String::new()
     } else if apps > max_c {
@@ -304,7 +354,13 @@ fn get_aura_application_display_count(state: &mut LuaState) -> LuaResult<u32> {
     } else {
         apps.to_string()
     };
-    out.into_stack(state)
+    let val = create_string(state, &out);
+    let val = if secret {
+        lychee_lua_vm::table_security::wrap_secret(state, val)?
+    } else {
+        val
+    };
+    val.into_stack(state)
 }
 
 fn get_aura_dispel_type_color(state: &mut LuaState) -> LuaResult<u32> {

@@ -121,14 +121,50 @@ fn spell_by_id(s: &mut LuaState) -> LuaResult<u32> {
 }
 
 fn aura_to_tooltip(s: &mut LuaState, aura: &crate::AuraRecord) -> LuaResult<u32> {
-    let tooltip = serde_json::json!({
-        "type": 7,
-        "id": aura.spell_id,
-        "lines": [
-            { "type": 0, "leftText": aura.name },
-        ],
+    let (secret_all, secret_id, secret_name) = {
+        let h = sim(s)?;
+        if h.profile.caps.secret_values_12_0 {
+            let all = crate::c_api::unit_auras::aura_is_secret(&h, aura.spell_id);
+            let id = all || aura.secret_fields.iter().any(|f| f == "spellId");
+            let name = all || aura.secret_fields.iter().any(|f| f == "name");
+            (all, id, name)
+        } else {
+            (false, false, false)
+        }
+    };
+    if !secret_all && !secret_id && !secret_name {
+        let tooltip = serde_json::json!({
+            "type": 7,
+            "id": aura.spell_id,
+            "lines": [
+                { "type": 0, "leftText": aura.name },
+            ],
+        });
+        return json_to_lua_value(s, tooltip).into_stack(s);
+    }
+    let name_val = crate::lua_api::methods::create_string(s, &aura.name);
+    let name_val = if secret_name {
+        lychee_lua_vm::table_security::wrap_secret(s, name_val)?
+    } else {
+        name_val
+    };
+    let line = lua_obj!(s, {
+        "type" => 0_u32,
+        "leftText" => name_val,
     });
-    json_to_lua_value(s, tooltip).into_stack(s)
+    let lines = lua_array!(s, v in [line] => v);
+    let id_val = Val::Num(f64::from(aura.spell_id));
+    let id_val = if secret_id {
+        lychee_lua_vm::table_security::wrap_secret(s, id_val)?
+    } else {
+        id_val
+    };
+    lua_obj!(s, {
+        "type" => 7_u32,
+        "id" => id_val,
+        "lines" => lines,
+    })
+    .into_stack(s)
 }
 
 fn unit_aura_tooltip(s: &mut LuaState, force_helpful: Option<bool>) -> LuaResult<u32> {

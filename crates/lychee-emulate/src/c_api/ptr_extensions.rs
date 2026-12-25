@@ -184,6 +184,11 @@ fn unit_power_after_predicted_cost(state: &mut LuaState) -> LuaResult<u32> {
     let host = sim(state)?;
     let power = host.world.units.get(&unit).map_or(0.0, |u| u.power as f64);
     let cost = predicted_cost_for(&host, &unit);
+    let hide = host.profile.caps.secret_values_12_0 && host.gameplay.secrecy.stats;
     drop(host);
-    (power - cost).into_stack(state)
+    let result = Val::Num(power - cost);
+    if hide {
+        return lychee_lua_vm::table_security::wrap_secret(state, result)?.into_stack(state);
+    }
+    result.into_stack(state)
 }

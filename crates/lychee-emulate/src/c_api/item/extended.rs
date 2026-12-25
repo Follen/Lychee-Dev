@@ -443,6 +443,9 @@ fn install_currency(state: &mut LuaState, ch: ChannelId, is_modern: bool) -> Lua
             },
             "GetCurrencyFilter" => sim_get!(gameplay.currency_filter),
             "SetCurrencyFilter" => |s| {
+                if sim(s)?.world.in_combat {
+                    return Ok(0);
+                }
                 let f = Option::<u32>::from_stack(s, 1)?.unwrap_or(0);
                 sim_mut(s)?.gameplay.currency_filter = f;
                 Ok(0)
@@ -970,6 +973,9 @@ fn install_item(
         c_ns!(state, "C_Item", {
             "ConfirmDeleteItem" => |_| Ok(0),
             "DeleteItem" => |s| {
+                if sim(s)?.world.in_combat {
+                    return Ok(0);
+                }
                 let guid = val_to_string(s, stack_val(s, 1)).unwrap_or_default();
                 if let Some((bag, slot, id)) = parse_item_guid(&guid)
                     && slot >= 1

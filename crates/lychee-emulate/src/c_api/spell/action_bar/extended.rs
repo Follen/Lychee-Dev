@@ -275,27 +275,39 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     Ok(())
 }
 
-fn slot_spell_id(state: &LuaState, sl: u32) -> Option<u32> {
-    sim(state)
-        .ok()?
-        .gameplay
-        .action_bar
-        .slots
-        .get(&sl)
-        .and_then(|a| match a.action {
-            Action::Spell(id) => Some(id),
-            _ => None,
-        })
-}
-
 fn get_action_cooldown(state: &mut LuaState) -> LuaResult<u32> {
     let sl = slot(state)?;
-    let (start, dur) = slot_spell_id(state, sl)
-        .and_then(|id| sim(state).ok()?.gameplay.spell_cooldowns.get(&id).copied())
-        .unwrap_or((0.0, 0.0));
+    let (secret, start, dur) = {
+        let s = sim(state)?;
+        let (st, d) = s
+            .gameplay
+            .action_bar
+            .slots
+            .get(&sl)
+            .and_then(|a| match a.action {
+                Action::Spell(id) => s.gameplay.spell_cooldowns.get(&id).copied(),
+                _ => None,
+            })
+            .unwrap_or((0.0, 0.0));
+        (
+            s.profile.caps.secret_values_12_0 && s.gameplay.secrecy.cooldowns,
+            st,
+            d,
+        )
+    };
+    let start_val = if secret {
+        lychee_lua_vm::table_security::wrap_secret(state, Val::Num(start))?
+    } else {
+        Val::Num(start)
+    };
+    let dur_val = if secret {
+        lychee_lua_vm::table_security::wrap_secret(state, Val::Num(dur))?
+    } else {
+        Val::Num(dur)
+    };
     lua_obj!(state, {
-        "startTime" => start,
-        "duration" => dur,
+        "startTime" => start_val,
+        "duration" => dur_val,
         "isEnabled" => true,
         "modRate" => 1.0,
         "isOnGCD" => false,
@@ -306,16 +318,45 @@ fn get_action_cooldown(state: &mut LuaState) -> LuaResult<u32> {
 
 fn get_action_charges(state: &mut LuaState) -> LuaResult<u32> {
     let sl = slot(state)?;
-    let charge = slot_spell_id(state, sl)
-        .and_then(|id| sim(state).ok()?.gameplay.spell_charges.get(&id).cloned());
+    let (secret, charge) = {
+        let s = sim(state)?;
+        let c = s
+            .gameplay
+            .action_bar
+            .slots
+            .get(&sl)
+            .and_then(|a| match a.action {
+                Action::Spell(id) => s.gameplay.spell_charges.get(&id).cloned(),
+                _ => None,
+            });
+        (
+            s.profile.caps.secret_values_12_0 && s.gameplay.secrecy.cooldowns,
+            c,
+        )
+    };
     let Some(c) = charge else {
         return Ok(0);
     };
+    let cur = if secret {
+        lychee_lua_vm::table_security::wrap_secret(state, Val::Num(f64::from(c.current_charges)))?
+    } else {
+        Val::Num(f64::from(c.current_charges))
+    };
+    let st = if secret {
+        lychee_lua_vm::table_security::wrap_secret(state, Val::Num(c.cooldown_start_time))?
+    } else {
+        Val::Num(c.cooldown_start_time)
+    };
+    let dur = if secret {
+        lychee_lua_vm::table_security::wrap_secret(state, Val::Num(c.cooldown_duration))?
+    } else {
+        Val::Num(c.cooldown_duration)
+    };
     lua_obj!(state, {
-        "currentCharges" => c.current_charges,
+        "currentCharges" => cur,
         "maxCharges" => c.max_charges,
-        "cooldownStartTime" => c.cooldown_start_time,
-        "cooldownDuration" => c.cooldown_duration,
+        "cooldownStartTime" => st,
+        "cooldownDuration" => dur,
         "chargeModRate" => c.charge_mod_rate,
     })
     .into_stack(state)

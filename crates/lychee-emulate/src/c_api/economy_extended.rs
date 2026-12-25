@@ -9,7 +9,7 @@ use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct EconomyState {
     pub next_auction_id: i32,
     pub active_commodity_quote: Option<(u32, u32, f64)>,
@@ -128,6 +128,9 @@ fn install_auction_house(state: &mut LuaState, is_modern_non_beta: bool) -> LuaR
             can.into_stack(s)
         },
         "CancelAuction" => |s| {
+            if sim(s)?.world.in_combat {
+                return Ok(0);
+            }
             let id = Option::<i32>::from_stack(s, 1)?.unwrap_or(0);
             let removed = {
                 let mut h = sim_mut(s)?;
@@ -205,6 +208,9 @@ fn install_auction_house(state: &mut LuaState, is_modern_non_beta: bool) -> LuaR
             rem.into_stack(s)
         },
         "PostCommodity" => |s| {
+            if sim(s)?.world.in_combat {
+                return false.into_stack(s);
+            }
             let item_id = read_item_id_from_location(s, 1).unwrap_or(0);
             let dur = Option::<i32>::from_stack(s, 2)?.unwrap_or(1);
             let qty = Option::<i32>::from_stack(s, 3)?.unwrap_or(1);
@@ -231,6 +237,9 @@ fn install_auction_house(state: &mut LuaState, is_modern_non_beta: bool) -> LuaR
         },
         "ConfirmPostCommodity" => |_| Ok(0),
         "PostItem" => |s| {
+            if sim(s)?.world.in_combat {
+                return false.into_stack(s);
+            }
             let item_id = read_item_id_from_location(s, 1).unwrap_or(0);
             let dur = Option::<i32>::from_stack(s, 2)?.unwrap_or(1);
             let qty = Option::<i32>::from_stack(s, 3)?.unwrap_or(1);
@@ -1091,6 +1100,9 @@ fn install_crafting_orders(state: &mut LuaState) -> LuaResult<()> {
             n.into_stack(s)
         },
         "PlaceNewOrder" => |s| {
+            if sim(s)?.world.in_combat {
+                return Ok(0);
+            }
             let mut h = sim_mut(s)?;
             h.gameplay.economy.next_order_id += 1;
             let oid = h.gameplay.economy.next_order_id;

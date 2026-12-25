@@ -371,6 +371,7 @@ pub struct GameplayState {
     pub override_bindings: Vec<crate::lua_api::globals::bindings::OverrideBinding>,
     pub available_unit_roles: BTreeMap<String, [bool; 3]>,
     pub user_waypoint: Option<(u32, f64, f64)>,
+    pub open_world_map_id: Option<u32>,
     pub area_pois: BTreeMap<i32, super::map::area_poi::AreaPoiInfo>,
     pub vignettes: BTreeMap<String, super::map::vignette::Vignette>,
     pub zone_pvp: ZonePvp,

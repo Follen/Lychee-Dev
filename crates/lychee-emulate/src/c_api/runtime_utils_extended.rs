@@ -6,7 +6,7 @@ use lychee_core::ChannelId;
 use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaApiMut, LuaResult, Val};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct RuntimeUtilsState {
     pub european_numbers: bool,
     pub sd_hd_toggle_sd: bool,

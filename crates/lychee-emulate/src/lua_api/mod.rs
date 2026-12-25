@@ -644,11 +644,33 @@ pub(crate) fn ensure_namespace(state: &mut LuaState, name: &str) -> LuaResult<Gc
 }
 
 fn report_secure_range_error(state: &mut LuaState, error: Val) {
+    // Route `secureexecuterange` callback errors through WoW's active `geterrorhandler()`
+    // rather than synthesizing `LUA_WARNING` (which is a distinct API warning event).
+    if let Ok(get_eh) = state.try_global_val("geterrorhandler")
+        && matches!(get_eh, Val::Function(_))
+    {
+        let base = state.top;
+        state.ensure_stack(2);
+        state.stack_set(base, get_eh);
+        state.top = base + 1;
+        if state.call_function(base, 1).is_ok() {
+            let handler = state.stack_get(base);
+            state.top = base;
+            if matches!(handler, Val::Function(_)) {
+                state.ensure_stack(2);
+                state.stack_set(base, handler);
+                state.stack_set(base + 1, error);
+                state.top = base + 2;
+                let _ = state.call_function(base, 0);
+                state.top = base;
+                return;
+            }
+        }
+        state.top = base;
+    }
     let text = methods::val_to_string(state, error).unwrap_or_else(|| format!("{error}"));
     if let Ok(mut host) = sim_mut(state) {
         host.lua_errors
             .push(format!("secureexecuterange callback: {text}"));
     }
-    let msg = methods::create_string(state, &text);
-    let _ = frame::event(state, "LUA_WARNING", &[Val::Num(0.0), msg]);
 }

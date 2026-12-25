@@ -206,9 +206,9 @@ struct Abstract {
     callable: Option<usize>,
     literal: Option<String>,
     native: Option<String>,
-    /// `(target_path, accessible_when_true, declassify_contents)` when this value holds
-    /// the boolean result of a 1-arg secret/access predicate (e.g. `local s = issecretvalue(x)`).
-    guard_fact: Option<(String, bool, bool)>,
+    /// `(target_path, root_binding_id, root_version, field_epoch, accessible_when_true, declassify_contents)`
+    /// when this value holds the boolean result of a 1-arg secret/access predicate (e.g. `local s = issecretvalue(x)`).
+    guard_fact: Option<(String, Option<usize>, u64, u64, bool, bool)>,
     event_parameter: bool,
     protected: bool,
     chain: Vec<FlowStep>,
@@ -635,6 +635,9 @@ struct State {
     opaque_objects: BTreeMap<usize, Abstract>,
     varargs: Vec<Abstract>,
     combat_possible: bool,
+    local_versions: BTreeMap<usize, u64>,
+    global_versions: BTreeMap<String, u64>,
+    field_write_epoch: u64,
 }
 
 fn merge_values_map<K: Ord>(left: &mut BTreeMap<K, Abstract>, right: BTreeMap<K, Abstract>) {
@@ -676,8 +679,17 @@ impl State {
     }
 
     fn set_global(&mut self, name: String, value: Abstract) {
+        let ver = self.global_versions.entry(name.clone()).or_insert(0);
+        *ver = ver.saturating_add(1);
         self.fields
             .insert((GLOBAL_TABLE, FieldKey::Name(name)), value);
+    }
+
+    fn root_version(&self, root: &str, binding_id: Option<usize>) -> u64 {
+        match binding_id {
+            Some(id) => self.local_versions.get(&id).copied().unwrap_or(0),
+            None => self.global_versions.get(root).copied().unwrap_or(0),
+        }
     }
 
     fn read(&self, name: &str) -> Option<Abstract> {
@@ -726,6 +738,12 @@ impl State {
     }
 
     fn write_field(&mut self, id: usize, key: FieldKey, value: Abstract, weak: bool) {
+        if id != GLOBAL_TABLE {
+            self.field_write_epoch = self.field_write_epoch.saturating_add(1);
+        } else if let FieldKey::Name(ref name) = key {
+            let ver = self.global_versions.entry(name.clone()).or_insert(0);
+            *ver = ver.saturating_add(1);
+        }
         let value = if weak || matches!(key, FieldKey::Any | FieldKey::ArrayElement) {
             self.fields
                 .get((id, key.clone()))
@@ -787,12 +805,16 @@ impl State {
         if let Some(scope) = &mut self.scopes.0 {
             Rc::make_mut(scope).names.insert(name, id);
             self.locals.insert((id, ()), value);
+            let ver = self.local_versions.entry(id).or_insert(0);
+            *ver = ver.saturating_add(1);
         }
     }
 
     fn assign(&mut self, name: String, value: Abstract) {
         if let Some(id) = self.binding(&name) {
             self.locals.insert((id, ()), value);
+            let ver = self.local_versions.entry(id).or_insert(0);
+            *ver = ver.saturating_add(1);
         } else {
             self.set_global(name, value);
         }
@@ -803,6 +825,25 @@ impl State {
         self.fields.merge(other.fields);
         merge_values_map(&mut self.opaque_objects, other.opaque_objects);
         self.combat_possible |= other.combat_possible;
+        fn merge_versions<K: Ord>(left: &mut BTreeMap<K, u64>, right: BTreeMap<K, u64>) {
+            for (k, lv) in left.iter_mut() {
+                let rv = right.get(k).copied().unwrap_or(0);
+                if *lv != rv {
+                    *lv = (*lv).max(rv).saturating_add(1);
+                }
+            }
+            for (k, rv) in right {
+                left.entry(k).or_insert_with(|| rv.saturating_add(1));
+            }
+        }
+        merge_versions(&mut self.local_versions, other.local_versions);
+        merge_versions(&mut self.global_versions, other.global_versions);
+        if self.field_write_epoch != other.field_write_epoch {
+            self.field_write_epoch = self
+                .field_write_epoch
+                .max(other.field_write_epoch)
+                .saturating_add(1);
+        }
         self
     }
 
@@ -2273,11 +2314,25 @@ impl Interpreter<'_> {
             Test::Other => {
                 // Stored boolean predicate local: `local s = issecretvalue(x); if s then return end`.
                 if let Some(var_name) = syntax::path(condition)
-                    && let Some((target_path, accessible_when_true, contents)) =
-                        state.read(&var_name).and_then(|v| v.guard_fact.clone())
+                    && let Some((
+                        target_path,
+                        saved_binding,
+                        saved_root_ver,
+                        saved_field_epoch,
+                        accessible_when_true,
+                        contents,
+                    )) = state.read(&var_name).and_then(|v| v.guard_fact.clone())
                     && when_true == accessible_when_true
                 {
-                    self.declassify_path(&target_path, state, contents);
+                    let root = target_path.split('.').next().unwrap_or(&target_path);
+                    let binding_matches = state.binding(root) == saved_binding;
+                    let version_matches =
+                        state.root_version(root, saved_binding) == saved_root_ver;
+                    let field_matches =
+                        !target_path.contains('.') || state.field_write_epoch == saved_field_epoch;
+                    if binding_matches && version_matches && field_matches {
+                        self.declassify_path(&target_path, state, contents);
+                    }
                     return;
                 }
                 let LuaExpr::CallExpr(call) = condition else {
@@ -2641,7 +2696,7 @@ impl Interpreter<'_> {
             value
                 .guard_fact
                 .clone()
-                .map(|(p, acc_true, contents)| (p, !acc_true, contents))
+                .map(|(p, b, rv, fe, acc_true, contents)| (p, b, rv, fe, !acc_true, contents))
         } else {
             None
         };
@@ -2889,8 +2944,15 @@ impl Interpreter<'_> {
                 && let Some(arg_path) = syntax::path(&site.args[0])
                 && let Some(first) = results.first_mut()
             {
+                let root = arg_path.split('.').next().unwrap_or(&arg_path);
+                let root_binding = state.binding(root);
+                let root_ver = state.root_version(root, root_binding);
+                let field_epoch = state.field_write_epoch;
                 first.guard_fact = Some((
                     arg_path,
+                    root_binding,
+                    root_ver,
+                    field_epoch,
                     ACCESS_WHEN_TRUE.contains(&name),
                     matches!(name, "canaccesstable" | "issecrettable"),
                 ));

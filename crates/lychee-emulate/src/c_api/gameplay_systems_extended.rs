@@ -6,7 +6,7 @@ use lychee_lua_vm::vm::state::LuaState;
 use lychee_lua_vm::{LuaResult, Val};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct GameplaySystemsState {
     pub mounts: BTreeMap<u32, MountRecord>,
     pub active_mount_id: Option<u32>,
@@ -396,6 +396,9 @@ fn install_pvp(state: &mut LuaState, is_modern: bool) -> LuaResult<()> {
 fn install_lfg_and_mplus(state: &mut LuaState, is_modern: bool) -> LuaResult<()> {
     c_ns!(state, "C_LFGList", {
         "Search" => |s| {
+            if sim(s)?.world.in_combat {
+                return Ok(0);
+            }
             let _cat = Option::<u32>::from_stack(s, 1)?;
             crate::lua_api::frame::event(s, "LFG_LIST_SEARCH_RESULTS_RECEIVED", &[])?;
             Ok(0)

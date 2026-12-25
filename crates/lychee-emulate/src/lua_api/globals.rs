@@ -298,7 +298,18 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
     lua.register_function("GetInventorySlotInfo", inventory::slot_info)?;
     lua.register_function("EnumerateFrames", crate::c_api::ui::enumerate_frames)?;
     lua.register_function("GetRealmName", |s| "EmulatedRealm".into_stack(s))?;
+    lua.register_function("GetRealmID", |s| 1_u32.into_stack(s))?;
+    lua.register_function("SupportsClipCursor", |s| false.into_stack(s))?;
+    lua.register_function("GetTutorialsEnabled", |s| false.into_stack(s))?;
+    lua.register_function("SaveBindings", |_| Ok(0))?;
+    lua.register_function("LoadBindings", |_| Ok(0))?;
     lua.register_function("IsGMClient", |s| false.into_stack(s))?;
+    {
+        let mut host = sim_mut(lua.state_mut())?;
+        host.cvars.register("softTargetInteract", "1");
+        host.cvars
+            .register("softTargetInteractionTutorialTotalInteractions", "0");
+    }
     lua.register_function("ClearTarget", |s| {
         let had = sim_mut(s)?.world.target_guid.take().is_some();
         if had {

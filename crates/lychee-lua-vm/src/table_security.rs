@@ -292,6 +292,7 @@ pub fn secure_raw_get(state: &mut LuaState, table: GcRef<Table>, key: Val) -> Lu
         .get(caller_ci)
         .and_then(|ci| ci.taint.clone());
     check_table_access(state, table, Some(key), TableAccess::Index)?;
+    state.prepare_table_fields(table)?;
     let raw = state
         .gc
         .tables

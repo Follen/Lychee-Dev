@@ -302,7 +302,7 @@ fn get_player_aura_by_spell_id_query(
     aura_table(state, &aura, false).into_stack(state)
 }
 
-fn aura_is_secret(s: &crate::SimState, spell_id: u32) -> bool {
+pub(crate) fn aura_is_secret(s: &crate::SimState, spell_id: u32) -> bool {
     let mask = match s.data_provider.spell_aura_secrecy_mask(spell_id) {
         DataLookup::Found { value, .. } => value,
         _ => 0,

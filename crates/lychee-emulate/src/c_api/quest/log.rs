@@ -5,7 +5,7 @@ use crate::{
 };
 use lychee_lua_vm::{Lua, LuaApiMut, LuaResult, Val, vm::state::LuaState};
 use std::collections::{BTreeMap, BTreeSet};
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct QuestLog {
     pub capacity: Option<u32>,
     pub gossip_pois: BTreeMap<u32, (u32, serde_json::Value)>,

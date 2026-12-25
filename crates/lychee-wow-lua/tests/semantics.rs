@@ -440,3 +440,59 @@ fn enum_comparisons_and_syntax_errors_remain_actionable() {
             .any(|d| d.code == "syntax-error")
     );
 }
+
+#[test]
+fn stored_secret_guard_is_invalidated_by_reassignment_field_write_and_shadowing() {
+    let records = api();
+    // Positive case (Issue #48): unchanged guarded variable stays clean.
+    let valid_guard = unit(
+        "valid_guard.lua",
+        "local _, x = C_Test.Source()\nlocal ok = not issecretvalue(x)\nif ok then C_Test.Sink(x) end",
+    );
+    assert!(
+        analyze_flow(&[valid_guard], &records)
+            .findings
+            .iter()
+            .all(|f| f.state != ValueState::Secret),
+        "valid stored guard must narrow unmodified variable"
+    );
+
+    // Reassignment after capturing guard must still report Secret violation.
+    let reassigned = unit(
+        "reassigned.lua",
+        "local x = 1\nlocal ok = not issecretvalue(x)\nlocal _, sec = C_Test.Source()\nx = sec\nif ok then C_Test.Sink(x) end",
+    );
+    assert!(
+        analyze_flow(&[reassigned], &records)
+            .findings
+            .iter()
+            .any(|f| f.state == ValueState::Secret),
+        "reassigned local must invalidate stored guard_fact"
+    );
+
+    // Field mutation after capturing guard must still report Secret violation.
+    let mutated_field = unit(
+        "mutated_field.lua",
+        "local t = { hp = 1 }\nlocal ok = not issecretvalue(t.hp)\nlocal _, sec = C_Test.Source()\nt.hp = sec\nif ok then C_Test.Sink(t.hp) end",
+    );
+    assert!(
+        analyze_flow(&[mutated_field], &records)
+            .findings
+            .iter()
+            .any(|f| f.state == ValueState::Secret),
+        "mutated field must invalidate stored guard_fact"
+    );
+
+    // Inner shadowing local must not inherit outer guard_fact.
+    let shadowed = unit(
+        "shadowed.lua",
+        "local x = 1\nlocal ok = not issecretvalue(x)\ndo\n  local _, x = C_Test.Source()\n  if ok then C_Test.Sink(x) end\nend",
+    );
+    assert!(
+        analyze_flow(&[shadowed], &records)
+            .findings
+            .iter()
+            .any(|f| f.state == ValueState::Secret),
+        "shadowed local must not reuse outer guard_fact"
+    );
+}

@@ -5,7 +5,7 @@ use crate::{
     lua_api::sim,
 };
 use lychee_lua_vm::{LuaResult, Val, vm::state::LuaState};
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Secrecy {
     pub stats: bool,
     pub cooldowns: bool,
