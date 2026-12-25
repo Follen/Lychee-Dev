@@ -109,3 +109,82 @@ fn unit_1a_addons_cvar_texture_talents_and_spec_behavior() {
         .expect("eval");
     assert_eq!(out, "ok");
 }
+
+#[test]
+fn unit_1b_unit_auras_spell_and_spellbook_behavior() {
+    use lychee_emulate::AdminAction;
+    let mut s = session_for("retail", 120107, Files::default());
+    s.fire_startup_events().expect("startup");
+    s.apply_actions(&[
+        AdminAction::SetKnownSpell {
+            spell_id: 133,
+            known: true,
+            spell_bank: 0,
+            override_spell_id: None,
+        },
+        AdminAction::SetSpellCooldown {
+            spell_id: 133,
+            start_time: Some(1.0),
+            duration: 12.0,
+        },
+        AdminAction::ApplyAura {
+            unit: "player".into(),
+            spell_id: 642,
+            name: "Divine Shield".into(),
+            applications: 3,
+            duration_sec: 10.0,
+            is_helpful: true,
+            secret_fields: vec![],
+        },
+    ])
+    .expect("seed");
+    let out = s
+        .eval_addon_lua(
+            r#"
+            -- C_UnitAuras
+            local auras = C_UnitAuras.GetUnitAuras("player", "HELPFUL")
+            assert(#auras == 1 and auras[1].spellId == 642)
+            local aid = auras[1].auraInstanceID
+            local ids = C_UnitAuras.GetUnitAuraInstanceIDs("player", "HELPFUL")
+            assert(#ids == 1 and ids[1] == aid)
+            assert(C_UnitAuras.IsAuraFilteredOutByInstanceID("player", aid, "HELPFUL") == false)
+            assert(C_UnitAuras.IsAuraFilteredOutByInstanceID("player", aid, "HARMFUL") == true)
+            assert(type(C_UnitAuras.GetAuraCasterGUID("player", aid)) == "string")
+            assert(C_UnitAuras.GetAuraBaseDuration("player", aid, 642) == 10)
+            assert(C_UnitAuras.GetAuraApplicationDisplayCount("player", aid, 2, 10) == "3")
+            assert(C_UnitAuras.GetAuraApplicationDisplayCount("player", aid, 5, 10) == "")
+            assert(C_UnitAuras.AuraIsBigDefensive(642) == true)
+            assert(C_UnitAuras.GetAuraDuration("player", aid) ~= nil)
+            assert(type(C_UnitAuras.GetAuraDispelTypeColor("player", aid)) == "table")
+            C_UnitAuras.CancelAuraByInstanceID("player", aid)
+            assert(#C_UnitAuras.GetUnitAuras("player", "HELPFUL") == 0)
+
+            -- C_Spell & C_SpellBook
+            assert(C_Spell.GetSpellQueueWindow() == 400)
+            assert(C_Spell.IsAutoAttackSpell(6603) == true)
+            assert(C_Spell.IsRangedAutoAttackSpell(75) == true)
+            C_Spell.SetSpellAutoCastEnabled(133, true)
+            local allowed, enabled = C_Spell.GetSpellAutoCast(133)
+            assert(allowed == true and enabled == true)
+            C_Spell.ToggleSpellAutoCast(133)
+            local _, enabled2 = C_Spell.GetSpellAutoCast(133)
+            assert(enabled2 == false)
+            assert(type(C_Spell.GetSpellLossOfControlCooldownInfo(133)) == "table")
+            assert(C_Spell.GetSpellLossOfControlCooldownDuration(133) ~= nil)
+
+            local slot = C_SpellBook.FindSpellBookSlotForSpell(133)
+            assert(slot == 1)
+            local name = C_SpellBook.GetSpellBookItemName(1, 0)
+            assert(type(name) == "string")
+            local cd = C_SpellBook.GetSpellBookItemCooldown(1, 0)
+            assert(type(cd) == "table" and cd.duration == 12)
+            assert(C_SpellBook.GetSpellBookItemLevelLearned(1, 0) == 0)
+            local lvlSpells = C_SpellBook.GetCurrentLevelSpells(0)
+            assert(#lvlSpells == 1 and lvlSpells[1] == 133)
+            assert(C_SpellBook.HasPetSpells() == nil)
+            return "ok"
+            "#,
+        )
+        .expect("eval");
+    assert_eq!(out, "ok");
+}

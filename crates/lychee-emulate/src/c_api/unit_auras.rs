@@ -13,6 +13,7 @@ pub(crate) mod aura_sound;
 mod control;
 mod death;
 pub(super) mod private;
+mod queries;
 pub(crate) mod settings;
 mod warning;
 pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
@@ -20,6 +21,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     private::install(state)?;
     control::install(state)?;
     aura_sound::install(state)?;
+    queries::install(state)?;
     c_ns!(state, "C_PlayerInfo", { "GUIDIsPlayer" => guid_is_player })?;
     let family = source_family(state)?;
     if family.is_mainline_family() {

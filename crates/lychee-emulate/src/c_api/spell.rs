@@ -2,6 +2,7 @@
 use crate::c_api::source_family;
 pub(crate) mod action_bar;
 mod action_bar_pages;
+mod extended;
 use crate::DataLookup;
 use crate::bridge::{FromStack, IntoStack, stack_val};
 use crate::lua_api::methods::{create_string, table_set, val_to_string};
@@ -107,6 +108,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     if family.is_mainline_family() || family == crate::SourceFamily::Mists {
         c_ns!(state, "C_SpellActivationOverlay", { "IsSpellOverlayed" => is_spell_overlayed })?;
     }
+    extended::install(state)?;
     Ok(())
 }
 fn is_spell_known(state: &mut LuaState) -> LuaResult<u32> {
