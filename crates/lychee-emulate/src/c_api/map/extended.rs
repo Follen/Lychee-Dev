@@ -54,17 +54,22 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         },
         "GetMapPosFromWorldPos" => get_map_pos_from_world_pos,
         "GetWorldPosFromMapPos" => get_world_pos_from_map_pos,
-        "GetBountySetIDForMap" => |s| {
-            let id = Option::<u32>::from_stack(s, 1)?.unwrap_or(0);
-            let set_id = sim(s)?
-                .gameplay
-                .map_bounty_sets
-                .get(&id)
-                .copied()
-                .unwrap_or(0);
-            set_id.into_stack(s)
-        },
     })?;
+
+    if !is_modern {
+        c_ns!(state, "C_Map", {
+            "GetBountySetIDForMap" => |s| {
+                let id = Option::<u32>::from_stack(s, 1)?.unwrap_or(0);
+                let set_id = sim(s)?
+                    .gameplay
+                    .map_bounty_sets
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(0);
+                set_id.into_stack(s)
+            },
+        })?;
+    }
 
     if is_modern {
         c_ns!(state, "C_Map", {
@@ -73,15 +78,16 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             "GetUserWaypointHyperlink" => get_user_waypoint_hyperlink,
             "GetUserWaypointFromHyperlink" => get_user_waypoint_from_hyperlink,
             "GetUserWaypointPositionForMap" => get_user_waypoint_position_for_map,
-            "CloseWorldMapInteraction" => |_| Ok(0),
+            "CloseWorldMapInteraction" => |s| {
+                sim_mut(s)?.gameplay.open_world_map_id = None;
+                Ok(0)
+            },
             "OpenWorldMap" => |s| {
                 let id = Option::<u32>::from_stack(s, 1)?;
                 if sim(s)?.world.in_combat {
                     return Ok(0);
                 }
-                if let Some(map_id) = id {
-                    sim_mut(s)?.unit_maps.insert("player".into(), map_id);
-                }
+                sim_mut(s)?.gameplay.open_world_map_id = id;
                 crate::lua_api::frame::event(s, "WORLD_MAP_OPEN", &[])?;
                 Ok(0)
             },

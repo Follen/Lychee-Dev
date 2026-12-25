@@ -36,10 +36,10 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         "GetShapeshift" => get_shapeshift_tooltip,
         "GetQuestPartyProgress" => get_quest_tooltip,
         "GetQuestLogSpecialItem" => get_quest_log_special_item,
-        "GetQuestLogItem" => get_quest_reward_placeholder,
-        "GetQuestLogCurrency" => get_quest_reward_placeholder,
-        "GetQuestItem" => get_quest_reward_placeholder,
-        "GetQuestCurrency" => get_quest_reward_placeholder,
+        "GetQuestLogItem" => get_quest_reward_tooltip,
+        "GetQuestLogCurrency" => get_quest_reward_currency_tooltip,
+        "GetQuestItem" => get_quest_reward_tooltip,
+        "GetQuestCurrency" => get_quest_reward_currency_tooltip,
         "GetRecipeResultItem" => get_recipe_tooltip,
         "GetRecipeResultItemForOrder" => get_recipe_tooltip,
         "GetRecipeReagentItem" => get_recipe_tooltip,
@@ -53,8 +53,29 @@ pub(super) fn install(s: &mut LuaState) -> LuaResult<()> {
         "GetTotem" => get_totem_tooltip,
         "GetLootItem" => get_loot_slot_tooltip,
         "GetLootCurrency" => get_loot_slot_tooltip,
-        "GetLootRollItem" => |s| Val::Nil.into_stack(s),
-        "GetBuybackItem" => |s| Val::Nil.into_stack(s),
+        "GetLootRollItem" => |s| {
+            let roll_id = Option::<u32>::from_stack(s, 1)?.unwrap_or(0);
+            let link = sim(s)?
+                .gameplay
+                .loot_history
+                .iter()
+                .find(|r| r.roll_id == roll_id)
+                .map(|r| r.item_link.clone());
+            match link {
+                Some(l) => simple_tooltip(s, 0, roll_id, &l),
+                None => Val::Nil.into_stack(s),
+            }
+        },
+        "GetBuybackItem" => |s| {
+            let idx = Option::<u32>::from_stack(s, 1)?.unwrap_or(0);
+            let id = idx
+                .checked_sub(1)
+                .and_then(|i| sim(s).ok()?.gameplay.economy.buyback_items.get(i as usize).copied());
+            match id {
+                Some(item_id) => item_or_fallback(s, item_id),
+                None => Val::Nil.into_stack(s),
+            }
+        },
         "GetCompanionPet" => get_companion_pet_tooltip,
         "GetMinimapMouseover" => get_minimap_mouseover_tooltip,
         "GetWorldCursor" => get_world_cursor_tooltip,
@@ -323,9 +344,58 @@ fn get_quest_log_special_item(s: &mut LuaState) -> LuaResult<u32> {
     }
 }
 
-fn get_quest_reward_placeholder(s: &mut LuaState) -> LuaResult<u32> {
+fn get_quest_reward_tooltip(s: &mut LuaState) -> LuaResult<u32> {
     let _ = aura_to_tooltip;
-    Val::Nil.into_stack(s)
+    let kind = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
+    let idx = Option::<u32>::from_stack(s, 2)?.unwrap_or(0);
+    let qid = Option::<u32>::from_stack(s, 3)?;
+    let info = {
+        let h = sim(s)?;
+        let quest_id = qid
+            .or_else(|| {
+                h.gameplay
+                    .quest_offer
+                    .as_ref()
+                    .map(|o| o.quest_id.max(0) as u32)
+            })
+            .or_else(|| h.gameplay.quest_log.selected.map(|q| q.max(0) as u32));
+        quest_id.filter(|&id| id > 0 && idx > 0).map(|id| {
+            let title = h
+                .gameplay
+                .quest_log
+                .entries
+                .iter()
+                .find(|e| e.quest_id == Some(id as i32))
+                .map_or_else(
+                    || format!("Quest {id} {kind} #{idx}"),
+                    |e| format!("{} ({kind} #{idx})", e.title),
+                );
+            (id, title)
+        })
+    };
+    match info {
+        Some((id, title)) => simple_tooltip(s, 0, id, &title),
+        None => Val::Nil.into_stack(s),
+    }
+}
+
+fn get_quest_reward_currency_tooltip(s: &mut LuaState) -> LuaResult<u32> {
+    let _kind = Option::<String>::from_stack(s, 1)?.unwrap_or_default();
+    let idx = Option::<u32>::from_stack(s, 2)?.unwrap_or(0);
+    let cur = {
+        let h = sim(s)?;
+        idx.checked_sub(1).and_then(|i| {
+            h.gameplay
+                .quest_offer
+                .as_ref()
+                .and_then(|o| o.currencies.get(i as usize))
+                .map(|c| (c.currency_id, c.name.clone()))
+        })
+    };
+    match cur {
+        Some((id, name)) => simple_tooltip(s, 5, id, &name),
+        None => Val::Nil.into_stack(s),
+    }
 }
 
 fn get_recipe_tooltip(s: &mut LuaState) -> LuaResult<u32> {

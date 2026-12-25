@@ -3,6 +3,7 @@ use super::*;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ItemOrigin {
     Bag { bag: i32, slot: u32 },
+    SplitBag { bag: i32, slot: u32 },
     Equipped { slot: u32 },
     GuildBank,
 }
@@ -124,6 +125,37 @@ pub(super) fn install(lua: &mut Lua) -> LuaResult<()> {
         GetCursorInfo => info,
     }?;
     lua.register_function("ClearCursor", |s| {
+        let restore = {
+            let host = borrow_state(s)?;
+            match host.gameplay.cursor {
+                Some(Cursor::Item {
+                    item_id,
+                    stack_count,
+                    origin: ItemOrigin::SplitBag { bag, slot },
+                }) => Some((bag, slot, item_id, stack_count)),
+                _ => None,
+            }
+        };
+        if let Some((bag, slot, item_id, stack_count)) = restore
+            && let Some(idx) = slot.checked_sub(1)
+        {
+            let mut host = borrow_state_mut(s)?;
+            if let Some(entry) = host
+                .bags
+                .get_mut(&bag)
+                .and_then(|slots| slots.get_mut(idx as usize))
+            {
+                match entry {
+                    Some((id, count)) if *id == item_id => {
+                        *count = count.saturating_add(stack_count);
+                    }
+                    None => {
+                        *entry = Some((item_id, stack_count));
+                    }
+                    _ => {}
+                }
+            }
+        }
         place(s, None)?;
         Ok(0)
     })?;

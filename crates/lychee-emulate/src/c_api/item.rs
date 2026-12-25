@@ -26,7 +26,6 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     let family = source_family(state)?;
     c_ns!(state, "C_CurrencyInfo", {
         "GetCurrencyInfo" => get_currency_info,
-        "GetCurrencyListSize" => |s| 0_u32.into_stack(s),
         "GetMaxTransferableAmountFromQuantity" => sim_get!(|h, id: Option<u32>, qty: Option<u32>| id.zip(qty).and_then(|(id, n)| {
             h.gameplay
                 .currency_transfer_percent

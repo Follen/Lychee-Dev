@@ -68,18 +68,23 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             let qid = Option::<i32>::from_stack(s, 1)?.unwrap_or(0);
             (qid > 0).into_stack(s)
         },
-        "GetQuestInfo" => |s| {
-            let qid = Option::<i32>::from_stack(s, 1)?.unwrap_or(0);
-            let title = sim(s)?
-                .gameplay
-                .quest_log
-                .entries
-                .iter()
-                .find(|e| e.quest_id == Some(qid))
-                .map(|e| e.title.clone());
-            title.into_stack(s)
-        },
     })?;
+
+    if !is_modern {
+        c_ns!(state, "C_QuestLog", {
+            "GetQuestInfo" => |s| {
+                let qid = Option::<i32>::from_stack(s, 1)?.unwrap_or(0);
+                let title = sim(s)?
+                    .gameplay
+                    .quest_log
+                    .entries
+                    .iter()
+                    .find(|e| e.quest_id == Some(qid))
+                    .map(|e| e.title.clone());
+                title.into_stack(s)
+            },
+        })?;
+    }
 
     if is_modern {
         c_ns!(state, "C_QuestLog", {

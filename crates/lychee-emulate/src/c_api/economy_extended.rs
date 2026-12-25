@@ -904,10 +904,18 @@ fn install_trade_skill_ui(
                 json_to_lua_value(s, serde_json::json!([164, 165, 171, 182, 185, 186, 197, 202, 333, 356, 393, 755, 773]))
                     .into_stack(s)
             },
-            "GetConcentrationCurrencyID" => |s| 0_u32.into_stack(s),
-            "GetCraftableCount" => |s| 0_u32.into_stack(s),
+            "GetConcentrationCurrencyID" => |s| {
+                let rid = Option::<u32>::from_stack(s, 1)?.unwrap_or(0);
+                let cid = if rid > 0 { 3040_u32 } else { 0_u32 };
+                cid.into_stack(s)
+            },
+            "GetCraftableCount" => |s| {
+                let rid = Option::<u32>::from_stack(s, 1)?.unwrap_or(0);
+                let learned = sim(s)?.gameplay.known_spells.contains_key(&rid);
+                let count = if learned { 1_u32 } else { 0_u32 };
+                count.into_stack(s)
+            },
             "GetRemainingRecasts" => |s| 0_u32.into_stack(s),
-            "GetTradeSkillTexture" => |s| 134400_u32.into_stack(s),
             "GetRecipeInfo" => get_recipe_info,
             "GetRecipeInfoForSkillLineAbility" => get_recipe_info,
             "GetRecipeSchematic" => |s| {
@@ -937,14 +945,65 @@ fn install_trade_skill_ui(
                 })
                 .into_stack(s)
             },
-            "GetRecipeDescription" => |s| "".into_stack(s),
+            "GetRecipeDescription" => |s| {
+                let rid = Option::<u32>::from_stack(s, 1)?.unwrap_or(0);
+                let desc = match sim(s)?.data_provider.spell_name(rid) {
+                    DataLookup::Found { value, .. } => value.to_string(),
+                    _ => String::new(),
+                };
+                desc.into_stack(s)
+            },
             "GetRecipeRequirements" => |s| create_table(s).into_stack(s),
             "GetRecipeQualityItemIDs" => |s| create_table(s).into_stack(s),
             "GetRecipeQualityReagentLink" => |_| Ok(0),
             "GetRecipeItemQualityInfo" => |_| Ok(0),
             "GetQualitiesForRecipe" => |s| create_table(s).into_stack(s),
-            "GetCraftingOperationInfo" => |_| Ok(0),
-            "GetCraftingOperationInfoForOrder" => |_| Ok(0),
+            "GetCraftingOperationInfo" => |s| {
+                let rid = Option::<u32>::from_stack(s, 1)?.unwrap_or(0);
+                if rid == 0 {
+                    return Ok(0);
+                }
+                lua_obj!(s, {
+                    "recipeID" => rid,
+                    "baseDifficulty" => 100,
+                    "bonusDifficulty" => 0,
+                    "baseSkill" => 100,
+                    "bonusSkill" => 0,
+                    "isQualityCraft" => false,
+                    "quality" => 1,
+                    "craftingQuality" => 1,
+                    "craftingQualityID" => 1,
+                    "craftingDataID" => rid,
+                    "lowerSkillThreshold" => 0,
+                    "upperSkillTreshold" => 100,
+                    "guaranteedCraftingQualityID" => 1,
+                    "bonusStats" => create_table(s),
+                })
+                .into_stack(s)
+            },
+            "GetCraftingOperationInfoForOrder" => |s| {
+                let rid = Option::<u32>::from_stack(s, 1)?.unwrap_or(0);
+                if rid == 0 {
+                    return Ok(0);
+                }
+                lua_obj!(s, {
+                    "recipeID" => rid,
+                    "baseDifficulty" => 100,
+                    "bonusDifficulty" => 0,
+                    "baseSkill" => 100,
+                    "bonusSkill" => 0,
+                    "isQualityCraft" => false,
+                    "quality" => 1,
+                    "craftingQuality" => 1,
+                    "craftingQualityID" => 1,
+                    "craftingDataID" => rid,
+                    "lowerSkillThreshold" => 0,
+                    "upperSkillTreshold" => 100,
+                    "guaranteedCraftingQualityID" => 1,
+                    "bonusStats" => create_table(s),
+                })
+                .into_stack(s)
+            },
             "GetCraftingReagentBonusText" => |s| create_table(s).into_stack(s),
             "GetCraftingTargetItems" => |s| create_table(s).into_stack(s),
             "GetDependentReagents" => |s| create_table(s).into_stack(s),
@@ -962,8 +1021,15 @@ fn install_trade_skill_ui(
             "GetProfessionForCursorItem" => |_| Ok(0),
             "GetProfessionInventorySlots" => |s| create_table(s).into_stack(s),
             "GetProfessionNameForSkillLineAbility" => |s| "".into_stack(s),
-            "GetProfessionSlots" => |s| create_table(s).into_stack(s),
-            "GetProfessionSpells" => |s| create_table(s).into_stack(s),
+            "GetProfessionSlots" => |s| {
+                let prof = Option::<u32>::from_stack(s, 1)?.unwrap_or(0);
+                let slots = if prof > 0 { vec![20_u32, 21, 22] } else { vec![] };
+                json_to_lua_value(s, serde_json::json!(slots)).into_stack(s)
+            },
+            "GetProfessionSpells" => |s| {
+                let spells: Vec<u32> = sim(s)?.gameplay.known_spells.keys().copied().collect();
+                json_to_lua_value(s, serde_json::json!(spells)).into_stack(s)
+            },
             "GetReagentDifficultyText" => |s| "".into_stack(s),
             "GetReagentSlotStatus" => |s| (false, "").into_stack(s),
             "GetRecraftItems" => |s| create_table(s).into_stack(s),
@@ -1006,6 +1072,10 @@ fn install_trade_skill_ui(
             "RecraftLimitCategoryValid" => |s| false.into_stack(s),
             "RecraftRecipe" => |s| false.into_stack(s),
             "RecraftRecipeForOrder" => |s| false.into_stack(s),
+        })?;
+    } else {
+        c_ns!(state, "C_TradeSkillUI", {
+            "GetTradeSkillTexture" => |s| 134400_u32.into_stack(s),
         })?;
     }
 

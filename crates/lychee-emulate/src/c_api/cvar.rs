@@ -16,6 +16,7 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     );
     if supports_temp_cvar {
         c_ns!(state, "C_CVar", {
+            "AreCVarsLoaded" => |s| true.into_stack(s),
             "SetTempCVar" => |s| {
                 let name = val_to_string(s, stack_val(s, 1))
                     .ok_or_else(|| lychee_lua_vm::runtime_error("expected CVar name"))?;
@@ -45,7 +46,6 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
     c_ns!(state, "C_CVar", {
         "GetCVarBitfield" => get_bitfield,
         "SetCVarBitfield" => set_bitfield,
-        "AreCVarsLoaded" => |s| true.into_stack(s),
         "GetCVar" => get_c_var,
         "GetCVarBool" => get_c_var_bool,
         "GetCVarDefault" => get_c_var_default,
@@ -114,7 +114,7 @@ fn get_c_var_bool(state: &mut LuaState) -> LuaResult<u32> {
     drop(s);
     value
         .as_deref()
-        .is_some_and(crate::cvars::CVarStorage::bool_value)
+        .map(crate::cvars::CVarStorage::bool_value)
         .into_stack(state)
 }
 

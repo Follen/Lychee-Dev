@@ -43,10 +43,12 @@ fn get_cursor_item(state: &mut LuaState) -> LuaResult<u32> {
         _ => None,
     };
     let location = match origin {
-        Some(ItemOrigin::Bag { bag, slot }) => lua_record!(state, {
-            "bagID" => Val::Num(bag.into()),
-            "slotIndex" => Val::Num(slot.into()),
-        }),
+        Some(ItemOrigin::Bag { bag, slot } | ItemOrigin::SplitBag { bag, slot }) => {
+            lua_record!(state, {
+                "bagID" => Val::Num(bag.into()),
+                "slotIndex" => Val::Num(slot.into()),
+            })
+        }
         Some(ItemOrigin::Equipped { slot }) => {
             lua_record!(state, { "equipmentSlotIndex" => Val::Num(slot.into()) })
         }

@@ -190,37 +190,53 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             (0_u32, 0_u32, cid, 0_u32).into_stack(s)
         },
         "GetTreeCurrencyInfo" => |s| {
-            let _cfg = Option::<i32>::from_stack(s, 1)?;
+            let cfg = Option::<i32>::from_stack(s, 1)?;
             let _tree = Option::<u32>::from_stack(s, 2)?;
             let exclude_staged = Option::<bool>::from_stack(s, 3)?.unwrap_or(false);
             let rows: Vec<serde_json::Value> = {
                 let t = talents_state(s)?;
+                let target_cfg = cfg.or(t.active_config_id).unwrap_or(0);
                 if t.currency_balances.is_empty() {
                     let avail = t
-                        .active_config_id
-                        .and_then(|id| t.configs.get(&id))
+                        .configs
+                        .get(&target_cfg)
+                        .or_else(|| t.active_config_id.and_then(|id| t.configs.get(&id)))
                         .map_or(0, |c| c.available_points);
+                    let staged_delta: i32 = if exclude_staged {
+                        0
+                    } else {
+                        t.staged_ranks
+                            .iter()
+                            .filter_map(|(&(c, _), &d)| (c == target_cfg).then_some(d))
+                            .sum()
+                    };
+                    let adj_qty = ((avail as i32) - staged_delta).max(0) as u32;
+                    let adj_spent = staged_delta.max(0) as u32;
                     vec![serde_json::json!({
                         "traitCurrencyID": 1,
-                        "quantity": avail,
+                        "quantity": adj_qty,
                         "maxQuantity": avail,
-                        "spent": 0,
+                        "spent": adj_spent,
                     })]
                 } else {
                     let staged_delta: i32 = if exclude_staged {
                         0
                     } else {
-                        t.staged_ranks.values().sum()
+                        t.staged_ranks
+                            .iter()
+                            .filter_map(|(&(c, _), &d)| (c == target_cfg).then_some(d))
+                            .sum()
                     };
                     t.currency_balances
                         .iter()
                         .map(|(&cid, &(qty, spent))| {
-                            let adj_spent = (spent as i32 + staged_delta).max(0) as u32;
-                            let adj_qty = qty.saturating_sub(staged_delta.max(0) as u32);
+                            let max_q = qty + spent;
+                            let adj_spent = ((spent as i32) + staged_delta).clamp(0, max_q as i32) as u32;
+                            let adj_qty = max_q.saturating_sub(adj_spent);
                             serde_json::json!({
                                 "traitCurrencyID": cid,
                                 "quantity": adj_qty,
-                                "maxQuantity": qty + spent,
+                                "maxQuantity": max_q,
                                 "spent": adj_spent,
                             })
                         })
@@ -437,6 +453,8 @@ fn rollback_config(state: &mut LuaState) -> LuaResult<u32> {
 
 fn reset_tree(state: &mut LuaState) -> LuaResult<u32> {
     let cfg = Option::<i32>::from_stack(state, 1)?.unwrap_or(0);
+    let tree_id = Option::<u32>::from_stack(state, 2)?;
+    let currency_id = Option::<u32>::from_stack(state, 3)?;
     if sim(state)?.world.in_combat {
         return false.into_stack(state);
     }
@@ -445,16 +463,36 @@ fn reset_tree(state: &mut LuaState) -> LuaResult<u32> {
         drop(t);
         return false.into_stack(state);
     }
-    t.staged_ranks.retain(|&(c, _), _| c != cfg);
+    if let Some(cid) = currency_id
+        && !t.currency_balances.is_empty()
+        && !t.currency_balances.contains_key(&cid)
+    {
+        drop(t);
+        return false.into_stack(state);
+    }
+    let tree_nodes: Option<std::collections::BTreeSet<u32>> = tree_id.and_then(|tid| {
+        t.tree_info
+            .get(&(cfg, tid))
+            .and_then(|v| v.get("nodes"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as u32))
+                    .collect()
+            })
+    });
+    let in_scope = |node: u32| tree_nodes.as_ref().is_none_or(|set| set.contains(&node));
+    t.staged_ranks.retain(|&(c, n), _| c != cfg || !in_scope(n));
     let nodes: Vec<(u32, u32)> = t
         .committed_ranks
         .iter()
-        .filter_map(|(&(c, n), &r)| (c == cfg && r > 0).then_some((n, r)))
+        .filter_map(|(&(c, n), &r)| (c == cfg && r > 0 && in_scope(n)).then_some((n, r)))
         .collect();
     for (n, r) in nodes {
         t.staged_ranks.insert((cfg, n), -(r as i32));
     }
-    t.staged_selections.retain(|&(c, _), _| c != cfg);
+    t.staged_selections
+        .retain(|&(c, n), _| c != cfg || !in_scope(n));
     drop(t);
     crate::lua_api::frame::event(state, "TRAIT_TREE_CHANGED", &[Val::Num(f64::from(cfg))])?;
     true.into_stack(state)

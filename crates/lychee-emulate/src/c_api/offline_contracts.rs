@@ -171,8 +171,8 @@ fn dispatch(state: &mut LuaState) -> LuaResult<u32> {
 
     // Unwrap secret arguments when AllowedWhenUntainted is set.
     let unwrap_secrets = (spec.flags & 2) != 0;
-    let mut args = Vec::with_capacity(nargs.min(8));
-    for i in 1..=nargs.min(8) {
+    let mut args = Vec::with_capacity(nargs.min(16));
+    for i in 1..=nargs.min(16) {
         let raw = stack_val(state, i as i32);
         let val = if unwrap_secrets {
             unwrap_secret(state, raw)?
@@ -227,8 +227,11 @@ fn handle_setter(
     spec: &ContractSpec,
     args: &[Option<Value>],
 ) -> LuaResult<u32> {
-    // Validate required arguments exist for mutators when required args are declared.
-    if !spec.req_args.is_empty() && args.iter().take(spec.req_args.len()).any(Option::is_none) {
+    // Validate required arguments count and presence for mutators.
+    if !spec.req_args.is_empty()
+        && (args.len() < spec.req_args.len()
+            || args.iter().take(spec.req_args.len()).any(Option::is_none))
+    {
         return push_default_returns(state, spec);
     }
     let (key, val) = if args.is_empty() {
@@ -238,6 +241,15 @@ fn handle_setter(
         (
             spec.state_key.to_owned(),
             args[0].clone().unwrap_or(Value::Null),
+        )
+    } else if args.len() >= 3 {
+        let items: Vec<Value> = args
+            .iter()
+            .map(|a| a.clone().unwrap_or(Value::Null))
+            .collect();
+        (
+            spec.state_key.to_owned(),
+            serde_json::json!({ "__tuple": items }),
         )
     } else if let Some(sfx) = args[0].as_ref().and_then(key_suffix) {
         (
@@ -402,6 +414,23 @@ fn handle_query(
         })
     };
     if let Some(val) = found {
+        // Multi-return tuple stored by a multi-argument setter (e.g. SetCamera/GetCamera).
+        if let Value::Object(ref map) = val
+            && let Some(Value::Array(items)) = map.get("__tuple")
+        {
+            let target_len = spec.returns.len().max(items.len());
+            for i in 0..target_len {
+                if let Some(item) = items.get(i) {
+                    let lua_v = json_to_lua_value(state, item.clone());
+                    state.push(lua_v);
+                } else if let Some(&code) = spec.returns.get(i) {
+                    push_one_default(state, code);
+                } else {
+                    state.push(Val::Nil);
+                }
+            }
+            return Ok(target_len as u32);
+        }
         // Predicate membership check against stored array (e.g., AddTrackedX(id) -> IsTrackedX(id)).
         if spec.returns.len() == 1
             && (spec.returns[0] & 1023) == 1
@@ -425,9 +454,27 @@ fn handle_query(
         }
         let lua_v = json_to_lua_value(state, val);
         state.push(lua_v);
-        return Ok(1);
+        for &code in spec.returns.iter().skip(1) {
+            push_one_default(state, code);
+        }
+        return Ok(spec.returns.len().max(1) as u32);
     }
     push_default_returns(state, spec)
+}
+
+fn push_one_default(state: &mut LuaState, code: u16) {
+    if code >= 1024 {
+        state.push(Val::Nil);
+        return;
+    }
+    let v = match code {
+        1 => Val::Bool(false),
+        2 => Val::Num(0.0),
+        3 => create_string(state, ""),
+        4 => create_table(state),
+        _ => Val::Nil,
+    };
+    state.push(v);
 }
 
 fn push_default_returns(state: &mut LuaState, spec: &ContractSpec) -> LuaResult<u32> {

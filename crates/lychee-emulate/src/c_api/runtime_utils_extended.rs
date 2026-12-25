@@ -405,7 +405,6 @@ fn install_game_rules(
         "GetCurrentGameModeRecordID" => |s| 1_u32.into_stack(s),
         "GetDisplayedGameModeRecordIDAtIndex" => |s| 1_u32.into_stack(s),
         "GetGameModeDisplayInfoByRecordID" => |_| Ok(0),
-        "GetGameModeGlueScreenName" => |s| "".into_stack(s),
         "GetGameModePromoGlobalString" => |s| "".into_stack(s),
         "GetNumDisplayedGameModes" => |s| 1_u32.into_stack(s),
         "IsCharacterlessLoginActive" => |s| false.into_stack(s),
@@ -416,32 +415,18 @@ fn install_game_rules(
         "IsGameModeEnabled" => |s| true.into_stack(s),
         "IsMultiActionBarVisibilityForced" => |s| false.into_stack(s),
         "IsPersonalResourceDisplayEnabled" => |s| true.into_stack(s),
-        "IsPlunderstorm" => |s| false.into_stack(s),
-        "IsStandard" => |s| true.into_stack(s),
-        "IsWoWHack" => |s| false.into_stack(s),
     })?;
-
-    if ch != ChannelId::Beta {
-        c_ns!(state, "C_GameRules", {
-            "IsHardcoreActive" => |s| false.into_stack(s),
-            "IsSelfFoundAllowed" => |s| false.into_stack(s),
-        })?;
-    }
 
     if is_modern_non_beta {
         c_ns!(state, "C_GameRules", {
-            "GetForeverExperiencePreset" => |s| {
-                let v = sim(s)?.gameplay.runtime_utils.forever_preset;
-                v.into_stack(s)
-            },
             "SetForeverExperiencePresetPreLogin" => |s| {
                 let v = Option::<u32>::from_stack(s, 1)?;
-                sim_mut(s)?.gameplay.runtime_utils.forever_preset = v;
+                sim_mut(s)?.gameplay.forever_experience_preset = v;
                 Ok(0)
             },
             "SetForeverExperiencePresetPostLogin" => |s| {
                 let v = Option::<u32>::from_stack(s, 1)?;
-                sim_mut(s)?.gameplay.runtime_utils.forever_preset = v;
+                sim_mut(s)?.gameplay.forever_experience_preset = v;
                 Ok(0)
             },
             "IsSDHDToggleEnabled" => |s| {
@@ -458,8 +443,6 @@ fn install_game_rules(
 
     if matches!(ch, ChannelId::Retail | ChannelId::Ptr | ChannelId::Ptr2) {
         c_ns!(state, "C_GameRules", {
-            "IsAccountKeyBindingsEnabled" => |s| true.into_stack(s),
-            "IsRewardsShopEnabled" => |s| false.into_stack(s),
             "SetAlreadyShownOnce" => |s| {
                 let v = Option::<bool>::from_stack(s, 1)?.unwrap_or(false);
                 sim_mut(s)?.gameplay.runtime_utils.splash_already_shown = v;
@@ -469,12 +452,6 @@ fn install_game_rules(
                 let show = !sim(s)?.gameplay.runtime_utils.splash_already_shown;
                 show.into_stack(s)
             },
-        })?;
-    }
-
-    if matches!(ch, ChannelId::Ptr2 | ChannelId::ForeverPtr) {
-        c_ns!(state, "C_GameRules", {
-            "IsHonorSystemEnabled" => |s| true.into_stack(s),
         })?;
     }
     Ok(())

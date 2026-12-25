@@ -30,6 +30,7 @@ struct BaselineCounts {
     documented: usize,
     implemented: usize,
     offline_contract: usize,
+    restricted_guarded: usize,
     restricted: usize,
     not_applicable: usize,
     missing: usize,
@@ -100,6 +101,7 @@ fn gate_all_12_channels_match_classified_baseline_without_regression_or_leaks() 
             ch_base.counts.documented,
             ch_base.counts.implemented
                 + ch_base.counts.offline_contract
+                + ch_base.counts.restricted_guarded
                 + ch_base.counts.restricted
                 + ch_base.counts.not_applicable
                 + ch_base.counts.missing,
@@ -116,7 +118,7 @@ fn gate_all_12_channels_match_classified_baseline_without_regression_or_leaks() 
             lua.push_str(&format!("do local t = rawget(_G, {ns:?});\n"));
             for (fn_name, status) in fns {
                 match status.as_str() {
-                    "implemented" | "offline_contract" => {
+                    "implemented" | "offline_contract" | "restricted_guarded" => {
                         lua.push_str(&format!(
                             "if type(t) ~= 'table' or type(t[{fn_name:?}]) ~= 'function' then bad[#bad+1] = 'missing:{ns}.{fn_name}' end\n"
                         ));
@@ -146,7 +148,7 @@ fn gate_offline_contracts_enforce_combat_restrictions_and_stateful_roundtrip() {
     let mut s = session_for("retail");
     s.fire_startup_events().expect("startup");
 
-    // Out of combat: setter/getter round-trips cleanly.
+    // Out of combat: setter/getter round-trips cleanly (including 7-arg/7-return SetCamera/GetCamera).
     let out = s
         .eval_addon_lua(
             r#"
@@ -154,6 +156,15 @@ fn gate_offline_contracts_enforce_combat_restrictions_and_stateful_roundtrip() {
             assert(C_Commentator.GetCameraCollision() == true)
             C_Commentator.SetCameraCollision(false)
             assert(C_Commentator.GetCameraCollision() == false)
+            -- Multi-arg / multi-return round-trip (P2-3)
+            C_Commentator.SetCamera(10, 20, 30, 1.5, 0.5, 0.25, 75)
+            local x, y, z, yaw, pitch, roll, fov = C_Commentator.GetCamera()
+            assert(x == 10 and y == 20 and z == 30 and yaw == 1.5 and pitch == 0.5 and roll == 0.25 and fov == 75,
+                "SetCamera/GetCamera must round-trip all 7 values")
+            -- Missing required args must not overwrite stored value
+            C_Commentator.SetCamera(99)
+            local x2 = C_Commentator.GetCamera()
+            assert(x2 == 10, "incomplete required args must not clobber stored state")
             return "ok"
             "#,
         )
@@ -176,4 +187,133 @@ fn gate_offline_contracts_enforce_combat_restrictions_and_stateful_roundtrip() {
         )
         .expect("eval combat");
     assert_eq!(out_combat, "ok");
+}
+
+#[test]
+fn gate_phase10_p2_cross_channel_isolation_and_behavioral_fidelity() {
+    // P2-2: Classic-only 0x3f0 methods must NOT leak onto modern channels; AreCVarsLoaded must NOT leak onto classic/beta.
+    for modern in ["retail", "ptr", "forever"] {
+        let mut s = session_for(modern);
+        s.fire_startup_events().expect("startup");
+        let leaked = s
+            .eval_addon_lua(
+                r#"
+                local leaks = {}
+                local checks = {
+                    { C_Container, "GetContainerItemGems" },
+                    { C_Container, "IsBagSlotFlagEnabledOnOtherBankBags" },
+                    { C_Item, "IsDressableItem" },
+                    { C_PlayerInfo, "IsXPUserDisabled" },
+                    { C_TradeSkillUI, "GetTradeSkillTexture" },
+                    { C_Map, "GetBountySetIDForMap" },
+                    { C_QuestLog, "GetQuestInfo" },
+                }
+                for _, pair in ipairs(checks) do
+                    if type(pair[1]) == "table" and pair[1][pair[2]] ~= nil then
+                        leaks[#leaks+1] = pair[2]
+                    end
+                end
+                return table.concat(leaks, ",")
+                "#,
+            )
+            .expect("leak check");
+        assert!(
+            leaked.is_empty(),
+            "{modern} leaked Classic-only APIs: {leaked}"
+        );
+    }
+    for non_temp in ["classic", "beta"] {
+        let mut s = session_for(non_temp);
+        s.fire_startup_events().expect("startup");
+        let leaked = s
+            .eval_addon_lua("return C_CVar.AreCVarsLoaded == nil and 'ok' or 'leaked'")
+            .expect("cvar gate check");
+        assert_eq!(leaked, "ok", "{non_temp} leaked C_CVar.AreCVarsLoaded");
+    }
+
+    // P2-1, P2-6, P2-7, P2-8, P2-9 behavioral checks on retail.
+    let mut s = session_for("retail");
+    s.apply_initial_actions(&[
+        AdminAction::SetCurrency {
+            currency_id: 2032,
+            name: Some("Trader's Tender".into()),
+            quantity: 500,
+            max_quantity: Some(5000),
+        },
+        AdminAction::SetBagSlot {
+            bag: 0,
+            slot: 1,
+            item_id: Some(6948),
+            count: 10,
+            item_link: None,
+            quality: Some(1),
+        },
+        AdminAction::SetTraitCurrency {
+            currency_id: 1,
+            quantity: 10,
+            spent: 0,
+        },
+        AdminAction::SetKnownSpell {
+            spell_id: 370543,
+            known: true,
+            override_spell_id: None,
+            spell_bank: 0,
+        },
+        AdminAction::SetQuestLogEntry {
+            quest_id: 80001,
+            title: "Test Quest".into(),
+            level: 80,
+            is_complete: false,
+            is_on_map: true,
+            is_task: false,
+            is_bounty: false,
+            is_story: false,
+        },
+        AdminAction::SetZone {
+            zone_name: "Dornogal".into(),
+            subzone_name: Some("Forgegrounds".into()),
+            map_id: Some(2339),
+            x: None,
+            y: None,
+            pvp_territory: None,
+        },
+    ])
+    .expect("init");
+    s.fire_startup_events().expect("startup");
+
+    let res = s
+        .eval_addon_lua(
+            r#"
+            -- C_CVar contract: AreCVarsLoaded on retail, GetCVarBool returns nil for unknown CVar
+            assert(C_CVar.AreCVarsLoaded() == true)
+            assert(C_CVar.GetCVarBool("nonexistent_cvar_xyz_123") == nil, "unknown CVar must return nil")
+            -- P2-1: GetCurrencyListSize reflects real currency count (not shadowed hardcoded 0)
+            assert(C_CurrencyInfo.GetCurrencyListSize() == 1, "GetCurrencyListSize must reflect currency list")
+            -- P2-1: Forever experience preset setter and getter share storage
+            C_GameRules.SetForeverExperiencePresetPostLogin(3)
+            assert(C_GameRules.GetForeverExperiencePreset() == 3, "Forever preset getter/setter must share storage")
+            -- P2-6: SplitContainerItem + ClearCursor restores stack count without losing items
+            C_Container.SplitContainerItem(0, 1, 4)
+            assert(C_Container.GetContainerItemInfo(0, 1).stackCount == 6)
+            ClearCursor()
+            assert(C_Container.GetContainerItemInfo(0, 1).stackCount == 10, "ClearCursor must restore split stack")
+            -- P2-7: GetTreeCurrencyInfo isolates staged ranks per config ID
+            C_Traits.PurchaseRank(1, 100)
+            C_Traits.PurchaseRank(2, 200)
+            local c1 = C_Traits.GetTreeCurrencyInfo(1, 1, false)
+            assert(c1[1].spent == 1 and c1[1].quantity == 9, "config 1 currency must ignore config 2 staged ranks")
+            -- P2-8: OpenWorldMap must not overwrite player's current map
+            assert(C_Map.GetBestMapForUnit("player") == 2339)
+            C_Map.OpenWorldMap(84)
+            assert(C_Map.GetBestMapForUnit("player") == 2339, "OpenWorldMap must not mutate player map")
+            -- P2-9: Crafting & quest reward tooltip queries return stateful results
+            assert(C_TradeSkillUI.GetCraftableCount(370543) == 1)
+            assert(C_TradeSkillUI.GetCraftingOperationInfo(370543).recipeID == 370543)
+            local qt = C_TooltipInfo.GetQuestLogItem("reward", 1, 80001)
+            assert(qt ~= nil and qt.id == 80001)
+            return "p2_ok"
+            "#,
+        )
+        .expect("p2 check");
+    assert_eq!(res, "p2_ok");
 }

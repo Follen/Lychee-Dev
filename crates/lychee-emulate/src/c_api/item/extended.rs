@@ -78,9 +78,7 @@ fn install_container(state: &mut LuaState, is_modern: bool) -> LuaResult<()> {
     if is_modern {
         c_ns!(state, "C_Container", {
             "GetContainerItemEquipmentSetInfo" => |s| (false, "").into_stack(s),
-            "GetContainerItemGems" => |s| create_table(s).into_stack(s),
             "GetMaxArenaCurrency" => |s| 0_u32.into_stack(s),
-            "IsBagSlotFlagEnabledOnOtherBankBags" => |s| false.into_stack(s),
             "IsBattlePayItem" => |s| false.into_stack(s),
             "PlayerHasHearthstone" => |s| {
                 let found = sim(s)?
@@ -104,6 +102,11 @@ fn install_container(state: &mut LuaState, is_modern: bool) -> LuaResult<()> {
                         .any(|&(id, _)| id == 6948);
                 has.into_stack(s)
             },
+        })?;
+    } else {
+        c_ns!(state, "C_Container", {
+            "GetContainerItemGems" => |s| create_table(s).into_stack(s),
+            "IsBagSlotFlagEnabledOnOtherBankBags" => |s| false.into_stack(s),
         })?;
     }
     Ok(())
@@ -165,7 +168,7 @@ fn split_container_item(state: &mut LuaState) -> LuaResult<u32> {
         Some(crate::lua_api::globals::cursor::Cursor::Item {
             item_id: split_id,
             stack_count: amount,
-            origin: crate::lua_api::globals::cursor::ItemOrigin::Bag { bag, slot },
+            origin: crate::lua_api::globals::cursor::ItemOrigin::SplitBag { bag, slot },
         }),
     )?;
     Ok(0)
@@ -668,6 +671,9 @@ fn install_player_info(
             "IsReturningCharacter" => |s| false.into_stack(s),
             "IsTradingPostAvailable" => |s| true.into_stack(s),
             "IsTravelersLogAvailable" => |s| true.into_stack(s),
+        })?;
+    } else {
+        c_ns!(state, "C_PlayerInfo", {
             "IsXPUserDisabled" => sim_get!(gameplay.xp_user_disabled),
         })?;
     }
@@ -944,7 +950,6 @@ fn install_item(
             "IsCosmeticItem" => |s| false.into_stack(s),
             "IsCurioItem" => |s| false.into_stack(s),
             "IsDecorItem" => |s| false.into_stack(s),
-            "IsDressableItem" => |s| item_id(s).is_some().into_stack(s),
             "IsDressableItemByID" => |s| item_id(s).is_some().into_stack(s),
             "IsItemBindToAccount" => |s| false.into_stack(s),
             "IsItemConduit" => |s| false.into_stack(s),
@@ -966,6 +971,10 @@ fn install_item(
             "IsItemSpecificToPlayerClass" => |s| false.into_stack(s),
             "IsRelicItem" => |s| false.into_stack(s),
             "ReplaceTradeskillEnchant" => |_| Ok(0),
+        })?;
+    } else {
+        c_ns!(state, "C_Item", {
+            "IsDressableItem" => |s| item_id(s).is_some().into_stack(s),
         })?;
     }
 
