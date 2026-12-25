@@ -1672,9 +1672,8 @@ impl EmulateSession {
                 item_link,
                 time_left,
             } => {
-                s.gameplay
-                    .auction_replicate_items
-                    .push(crate::c_api::auction_house::ReplicateItem {
+                s.gameplay.auction_replicate_items.push(
+                    crate::c_api::auction_house::ReplicateItem {
                         name: name.clone(),
                         texture: *texture,
                         count: *count,
@@ -1685,7 +1684,8 @@ impl EmulateSession {
                         item_link: item_link.clone(),
                         time_left: *time_left,
                         battle_pet: None,
-                    });
+                    },
+                );
                 emit!("REPLICATE_ITEM_LIST_UPDATE");
             }
             SetEncounterLoot { slots } => {
@@ -1707,7 +1707,10 @@ impl EmulateSession {
                 result_ids,
                 active_listing,
             } => {
-                s.gameplay.group_finder.search_results.clone_from(result_ids);
+                s.gameplay
+                    .group_finder
+                    .search_results
+                    .clone_from(result_ids);
                 if active_listing.is_some() {
                     s.gameplay
                         .group_finder
@@ -1729,7 +1732,12 @@ impl EmulateSession {
                     rank_index: *rank_index,
                     online: *online,
                 };
-                if let Some(existing) = s.gameplay.guild.members.iter_mut().find(|m| m.name == *name)
+                if let Some(existing) = s
+                    .gameplay
+                    .guild
+                    .members
+                    .iter_mut()
+                    .find(|m| m.name == *name)
                 {
                     *existing = rec;
                 } else {

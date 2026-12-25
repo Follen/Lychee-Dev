@@ -351,7 +351,11 @@ fn get_action_charge_duration(state: &mut LuaState) -> LuaResult<u32> {
             .get(&sl)
             .and_then(|a| match a.action {
                 Action::Spell(id) => s.gameplay.spell_charges.get(&id).map(|c| {
-                    (c.cooldown_start_time, c.cooldown_duration, c.charge_mod_rate)
+                    (
+                        c.cooldown_start_time,
+                        c.cooldown_duration,
+                        c.charge_mod_rate,
+                    )
                 }),
                 _ => None,
             })
@@ -519,11 +523,7 @@ fn put_action_in_slot(state: &mut LuaState) -> LuaResult<u32> {
                 range_by_guid: Default::default(),
             },
         );
-        crate::lua_api::frame::event(
-            state,
-            "ACTIONBAR_SLOT_CHANGED",
-            &[Val::Num(f64::from(sl))],
-        )?;
+        crate::lua_api::frame::event(state, "ACTIONBAR_SLOT_CHANGED", &[Val::Num(f64::from(sl))])?;
     }
     Ok(0)
 }

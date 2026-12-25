@@ -9,6 +9,7 @@
 //!   and readback for getters/predicates (also seedable via `AdminAction` and preserved across reload).
 //! - Exact Blizzard-documented return shapes (`STRUCT_SPECS`) and nilability.
 
+#[rustfmt::skip]
 mod specs;
 
 use crate::bridge::stack_val;
@@ -188,10 +189,7 @@ fn dispatch(state: &mut LuaState) -> LuaResult<u32> {
     }
 
     // Convert arguments to JSON for offline_domain storage/lookup.
-    let arg_jsons: Vec<Option<Value>> = args
-        .iter()
-        .map(|&v| lua_value_to_json(state, v))
-        .collect();
+    let arg_jsons: Vec<Option<Value>> = args.iter().map(|&v| lua_value_to_json(state, v)).collect();
 
     match spec.op {
         1 => handle_setter(state, spec, &arg_jsons),
@@ -255,9 +253,7 @@ fn handle_setter(
     {
         let mut h = sim_mut(state)?;
         if val.is_null() {
-            h.gameplay
-                .offline_domain
-                .remove(&(spec.ns.to_owned(), key));
+            h.gameplay.offline_domain.remove(&(spec.ns.to_owned(), key));
         } else {
             h.gameplay
                 .offline_domain
@@ -304,11 +300,7 @@ fn handle_toggle(
     push_default_returns(state, spec)
 }
 
-fn handle_add(
-    state: &mut LuaState,
-    spec: &ContractSpec,
-    args: &[Option<Value>],
-) -> LuaResult<u32> {
+fn handle_add(state: &mut LuaState, spec: &ContractSpec, args: &[Option<Value>]) -> LuaResult<u32> {
     let Some(item) = args.first().and_then(|a| a.clone()) else {
         return push_default_returns(state, spec);
     };
@@ -378,9 +370,9 @@ fn handle_clear(
             .remove(&(spec.ns.to_owned(), format!("{}:{sfx}", spec.state_key)));
     } else {
         let prefix = format!("{}:", spec.state_key);
-        h.gameplay.offline_domain.retain(|(ns, k), _| {
-            ns != spec.ns || (k != spec.state_key && !k.starts_with(&prefix))
-        });
+        h.gameplay
+            .offline_domain
+            .retain(|(ns, k), _| ns != spec.ns || (k != spec.state_key && !k.starts_with(&prefix)));
     }
     drop(h);
     push_default_returns(state, spec)

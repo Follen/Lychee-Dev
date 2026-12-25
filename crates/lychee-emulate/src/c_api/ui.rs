@@ -168,7 +168,10 @@ fn get_atlas_id(state: &mut LuaState) -> LuaResult<u32> {
 fn get_atlas_element_id(state: &mut LuaState) -> LuaResult<u32> {
     let key = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
     let s = sim(state)?;
-    let found = matches!(s.data_provider.atlas_by_name(&key), DataLookup::Found { .. });
+    let found = matches!(
+        s.data_provider.atlas_by_name(&key),
+        DataLookup::Found { .. }
+    );
     drop(s);
     let id = if found {
         // Stable deterministic non-zero element ID derived from atlas name when found.

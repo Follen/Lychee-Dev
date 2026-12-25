@@ -388,7 +388,8 @@ fn get_spell_auto_cast(state: &mut LuaState) -> LuaResult<u32> {
         return (false, false).into_stack(state);
     };
     let s = sim(state)?;
-    let allowed = s.gameplay.pet_known_spells.contains(&id) || s.gameplay.autocast_spells.contains(&id);
+    let allowed =
+        s.gameplay.pet_known_spells.contains(&id) || s.gameplay.autocast_spells.contains(&id);
     let enabled = s.gameplay.autocast_spells.contains(&id);
     drop(s);
     (allowed, enabled).into_stack(state)

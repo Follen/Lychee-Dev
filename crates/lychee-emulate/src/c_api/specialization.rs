@@ -261,7 +261,12 @@ fn get_combat_config_id_for_spec_group(s: &mut LuaState) -> LuaResult<u32> {
         if group_index == h.gameplay.talents.active_group.saturating_add(1) {
             h.gameplay.talents.active_config_id
         } else {
-            h.gameplay.talents.configs.keys().nth(group_index.saturating_sub(1) as usize).copied()
+            h.gameplay
+                .talents
+                .configs
+                .keys()
+                .nth(group_index.saturating_sub(1) as usize)
+                .copied()
         }
     };
     cfg.into_stack(s)
@@ -339,8 +344,12 @@ fn get_talent_info(s: &mut LuaState) -> LuaResult<u32> {
     if !matches!(query, Val::Table(_)) {
         return Val::Nil.into_stack(s);
     }
-    let tier = table_get_static(s, query, "tier").as_number().unwrap_or(0.0) as u32;
-    let col = table_get_static(s, query, "column").as_number().unwrap_or(0.0) as u32;
+    let tier = table_get_static(s, query, "tier")
+        .as_number()
+        .unwrap_or(0.0) as u32;
+    let col = table_get_static(s, query, "column")
+        .as_number()
+        .unwrap_or(0.0) as u32;
     if tier == 0 || col == 0 {
         return Val::Nil.into_stack(s);
     }

@@ -241,7 +241,10 @@ fn parse_currency_id_from_link(link: &str) -> Option<u32> {
         .ok()
 }
 
-fn currency_entry_by_index(state: &LuaState, idx: u32) -> LuaResult<Option<(u32, serde_json::Value)>> {
+fn currency_entry_by_index(
+    state: &LuaState,
+    idx: u32,
+) -> LuaResult<Option<(u32, serde_json::Value)>> {
     let i = some_or_return!(idx.checked_sub(1), Ok(None)) as usize;
     let s = sim(state)?;
     Ok(s.gameplay

@@ -143,7 +143,10 @@ fn get_unit_auras(state: &mut LuaState) -> LuaResult<u32> {
     let (auras, secret_flags): (Vec<_>, Vec<bool>) = {
         let s = sim(state)?;
         let list = filtered_auras(&s, &unit, &filter, max_count, sort_rule, sort_dir);
-        let flags = list.iter().map(|a| aura_is_secret(&s, a.spell_id)).collect();
+        let flags = list
+            .iter()
+            .map(|a| aura_is_secret(&s, a.spell_id))
+            .collect();
         (list, flags)
     };
     let out = create_table(state);
@@ -330,14 +333,12 @@ fn cancel_aura_by_instance_id(state: &mut LuaState) -> LuaResult<u32> {
         if s.world.in_combat || unit != "player" {
             None
         } else {
-            let spell_id = s
-                .world
-                .auras
-                .get_mut(&unit)
-                .and_then(|list| {
-                    let pos = list.iter().position(|a| a.aura_instance_id == aid && a.is_helpful)?;
-                    Some(list.remove(pos).spell_id)
-                });
+            let spell_id = s.world.auras.get_mut(&unit).and_then(|list| {
+                let pos = list
+                    .iter()
+                    .position(|a| a.aura_instance_id == aid && a.is_helpful)?;
+                Some(list.remove(pos).spell_id)
+            });
             if let Some(sid) = spell_id {
                 super::aura_sound::fire_matching(
                     &mut s,
@@ -366,8 +367,11 @@ fn cancel_aura_by_instance_id(state: &mut LuaState) -> LuaResult<u32> {
 
 fn aura_is_big_defensive(state: &mut LuaState) -> LuaResult<u32> {
     let id = Option::<u32>::from_stack(state, 1)?.unwrap_or(0);
-    matches!(id, 642 | 871 | 22812 | 48707 | 45438 | 33206 | 116849 | 104773 | 198589 | 363916)
-        .into_stack(state)
+    matches!(
+        id,
+        642 | 871 | 22812 | 48707 | 45438 | 33206 | 116849 | 104773 | 198589 | 363916
+    )
+    .into_stack(state)
 }
 
 fn aura_is_private(state: &mut LuaState) -> LuaResult<u32> {

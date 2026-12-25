@@ -14,7 +14,11 @@ impl lychee_emulate::SourceLayer for EmptyFiles {
     fn list_addon_tocs(&self, _origin: lychee_emulate::SourceOrigin, _addon: &str) -> Vec<String> {
         Vec::new()
     }
-    fn read_file(&self, _origin: lychee_emulate::SourceOrigin, _rel_path: &str) -> Option<Arc<[u8]>> {
+    fn read_file(
+        &self,
+        _origin: lychee_emulate::SourceOrigin,
+        _rel_path: &str,
+    ) -> Option<Arc<[u8]>> {
         None
     }
     fn resolve_case_insensitive(

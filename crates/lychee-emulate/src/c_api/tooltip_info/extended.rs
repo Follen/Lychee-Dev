@@ -107,7 +107,9 @@ fn item_or_fallback(s: &mut LuaState, id: u32) -> LuaResult<u32> {
         return Val::Nil.into_stack(s);
     }
     if matches!(
-        sim(s)?.data_provider.item_tooltip(ItemTooltipQuery::Item(id)),
+        sim(s)?
+            .data_provider
+            .item_tooltip(ItemTooltipQuery::Item(id)),
         DataLookup::Found { .. }
     ) {
         return publish(s, ItemTooltipQuery::Item(id));
