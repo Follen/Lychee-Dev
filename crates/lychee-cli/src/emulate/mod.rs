@@ -227,10 +227,11 @@ struct RunInput {
     /// Optional addon-context Lua expression to evaluate (`A_Admin` is unavailable).
     #[arg(long)]
     eval: Option<String>,
-    /// JSON array of admin actions. Discover all operations with `lycheedev emulate inspect --kind actions`.
+    /// JSON array of runtime actions, or `{ "initial": [...], "actions": [...] }` scenario plan.
+    /// Discover all operations with `lycheedev emulate inspect --kind actions`.
     #[arg(long)]
     actions_json: Option<String>,
-    /// Optional path to a JSON file containing an array of `AdminAction` items.
+    /// Optional path to a JSON file containing an `AdminAction` array or `{ "initial", "actions" }` plan.
     #[arg(long)]
     actions_file: Option<PathBuf>,
     /// Number of virtual frames to step after startup/actions.
@@ -308,6 +309,12 @@ struct StartInput {
     #[arg(long)]
     #[serde(default)]
     watch: bool,
+    /// Optional JSON scenario (`{ "initial": [...], "actions": [...] }` or action array) applied at start.
+    #[arg(long)]
+    actions_json: Option<String>,
+    /// Optional path to a JSON file containing an action array or `{ "initial", "actions" }` plan.
+    #[arg(long)]
+    actions_file: Option<PathBuf>,
     /// Deterministic RNG seed.
     #[arg(long, default_value_t = 0x5150_2026)]
     #[serde(default = "default_seed")]
@@ -337,10 +344,11 @@ struct ApplyInput {
     /// Optional optimistic concurrency precondition matching the current session revision.
     #[arg(long)]
     if_revision: Option<u64>,
-    /// JSON array of admin actions. Discover all operations with `lycheedev emulate inspect --kind actions`.
+    /// JSON array of runtime actions, or `{ "initial": [...], "actions": [...] }` scenario plan.
+    /// Discover all operations with `lycheedev emulate inspect --kind actions`.
     #[arg(long)]
     actions_json: Option<String>,
-    /// Optional path to a JSON file containing an array of `AdminAction` items.
+    /// Optional path to a JSON file containing an `AdminAction` array or `{ "initial", "actions" }` plan.
     #[arg(long)]
     actions_file: Option<PathBuf>,
     /// Optional slash command to run inside the session.
@@ -633,26 +641,28 @@ fn profile_for_source(
     source.profile(spec, locale, installed.as_deref())
 }
 
-fn parse_actions(
+fn parse_action_plan(
     actions_json: Option<&str>,
     actions_file: Option<&Path>,
-) -> Result<Vec<AdminAction>> {
+) -> Result<lychee_emulate::ActionPlan> {
     if let (Some(_), Some(_)) = (actions_json, actions_file) {
         return Err(CliError::args(
             "provide at most one of --actions-json or --actions-file",
         ));
     }
-    if let Some(raw) = actions_json {
-        return serde_json::from_str(raw)
-            .map_err(|e| CliError::args(format!("invalid --actions-json: {e}")));
-    }
-    if let Some(path) = actions_file {
+    let plan = if let Some(raw) = actions_json {
+        lychee_emulate::ActionPlan::parse_json(raw)
+            .map_err(|e| CliError::args(format!("invalid --actions-json: {e}")))?
+    } else if let Some(path) = actions_file {
         let content = fs::read_to_string(path)
             .map_err(|e| path_io_error("--actions-file", path, e, "Check the JSON file path."))?;
-        return serde_json::from_str(&content)
-            .map_err(|e| CliError::args(format!("invalid --actions-file JSON: {e}")));
-    }
-    Ok(Vec::new())
+        lychee_emulate::ActionPlan::parse_json(&content)
+            .map_err(|e| CliError::args(format!("invalid --actions-file JSON: {e}")))?
+    } else {
+        lychee_emulate::ActionPlan::default()
+    };
+    plan.validate().map_err(CliError::args)?;
+    Ok(plan)
 }
 
 impl From<lychee_emulate::session::SessionError> for CliError {
@@ -778,6 +788,7 @@ fn prepare(input: PrepareInput) -> Result<PrepareOutput> {
                 locale: &input.display.locale,
                 seed: default_seed(),
                 font: None,
+                initial_actions: &[],
             },
             Arc::new(source),
             provider,
@@ -817,6 +828,7 @@ struct SessionBootArgs<'a> {
     locale: &'a str,
     seed: u32,
     font: Option<&'a Path>,
+    initial_actions: &'a [AdminAction],
 }
 
 fn build_session_from_args(
@@ -948,6 +960,9 @@ fn boot_session(
             )
         })?;
     }
+    if !args.initial_actions.is_empty() {
+        session.apply_initial_actions(args.initial_actions)?;
+    }
     session.fire_startup_events().map_err(|e| {
         let reason = if source.snapshot_commit().is_none() {
             format!(
@@ -973,6 +988,7 @@ fn run(input: RunInput) -> Result<RunOutput> {
     }
     let _restore = RestoreReadOnly(lychee_core::is_read_only_mode());
     lychee_core::set_read_only_mode(true);
+    let plan = parse_action_plan(input.actions_json.as_deref(), input.actions_file.as_deref())?;
     let (mut session, source) = build_session_from_args(SessionBootArgs {
         wtf: Some(&input.wtf),
         saved_vars_dir: input.saved_vars.as_deref(),
@@ -985,12 +1001,12 @@ fn run(input: RunInput) -> Result<RunOutput> {
         locale: &input.display.locale,
         seed: input.seed,
         font: None,
+        initial_actions: &plan.initial,
     })?;
-    let actions = parse_actions(input.actions_json.as_deref(), input.actions_file.as_deref())?;
-    let receipt = if actions.is_empty() {
+    let receipt = if plan.actions.is_empty() {
         None
     } else {
-        Some(session.apply_actions(&actions)?)
+        Some(session.apply_actions(&plan.actions)?)
     };
     if let Some(ref slash) = input.slash {
         let handled = session.run_slash_command(slash, &input.slash_args)?;
@@ -1009,6 +1025,7 @@ fn run(input: RunInput) -> Result<RunOutput> {
     if input.frames > 0 {
         session.step_frames(input.frames)?;
     }
+    let _ = session.service_ui_reload()?;
 
     Ok(RunOutput {
         snapshot_commit: source.snapshot_commit().map(str::to_owned),
@@ -1091,7 +1108,20 @@ fn action_catalog() -> Value {
                 {"op":"set_game_rule","name":"Demo","integer":1}
             ]
     });
-    json!({ "schema": schemars::schema_for!(AdminAction), "categories": examples })
+    json!({
+        "schema": schemars::schema_for!(AdminAction),
+        "plan_schema": schemars::schema_for!(lychee_emulate::ActionPlan),
+        "plan_example": {
+            "initial": [
+                {"op":"set_unit_identity","unit":"player","name":"River","class_file":"DRUID","level":80},
+                {"op":"set_specialization","spec_index":2}
+            ],
+            "actions": [
+                {"op":"step_clock","delta_us":100000}
+            ]
+        },
+        "categories": examples
+    })
 }
 
 fn inspect(input: InspectInput) -> Result<InspectOutput> {
@@ -1713,6 +1743,7 @@ mod render {
                 "provide either --session <id> or --addon <path> for `emulate screenshot`",
             ));
         }
+        let plan = parse_action_plan(input.actions_json.as_deref(), None)?;
         let (mut session, source) = build_session_from_args(SessionBootArgs {
             blizzard_ui: BlizzardUi::Full,
             wtf: None,
@@ -1725,6 +1756,7 @@ mod render {
             locale: &input.locale,
             seed: default_seed(),
             font: input.font.as_deref(),
+            initial_actions: &plan.initial,
         })?;
         if let Some(ref slash) = input.slash {
             let _ = session.run_slash_command(slash, "")?;
@@ -1732,9 +1764,8 @@ mod render {
         if let Some(ref code) = input.eval {
             let _ = session.eval_addon_lua(code)?;
         }
-        let actions = parse_actions(input.actions_json.as_deref(), None)?;
-        if !actions.is_empty() {
-            let _ = session.apply_actions(&actions)?;
+        if !plan.actions.is_empty() {
+            let _ = session.apply_actions(&plan.actions)?;
         } else {
             session.step_frames(12)?;
         }

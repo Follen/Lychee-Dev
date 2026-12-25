@@ -175,19 +175,19 @@ fn get_colors(state: &mut LuaState) -> LuaResult<u32> {
     let data = &*s.data_provider;
     let rows = data.all_global_colors();
     drop(s);
+    let list = create_table(state);
+    let Val::Table(listref) = list else {
+        unreachable!()
+    };
+    state.push(list);
     let DataLookup::Found { value: rows, .. } = rows else {
-        return Ok(0);
+        return Ok(1);
     };
     let mixin = state.get_global_val("ColorMixin");
     let mix = state.get_global_val("Mixin");
     if !rows.is_empty() && mixin.is_nil() {
         return Err(runtime_error("unable to find ColorMixin"));
     }
-    let list = create_table(state);
-    let Val::Table(listref) = list else {
-        unreachable!()
-    };
-    state.push(list);
     for (i, (tag, color)) in rows.into_iter().enumerate() {
         let [a, r, g, b] = color.to_be_bytes().map(|c| f64::from(f32::from(c) / 255.));
         let c = lua_record!(state, {

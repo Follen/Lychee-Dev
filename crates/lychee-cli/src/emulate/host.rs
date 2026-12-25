@@ -35,6 +35,10 @@ struct HostLaunchSpec {
     headed: bool,
     watch: bool,
     seed: u32,
+    #[serde(default)]
+    initial_actions: Vec<AdminAction>,
+    #[serde(default)]
+    startup_actions: Vec<AdminAction>,
 }
 
 fn validate_session_id(sid: &str) -> Result<()> {
@@ -103,6 +107,7 @@ pub(super) fn start(input: StartInput) -> Result<StartOutput> {
         }
     };
 
+    let plan = parse_action_plan(input.actions_json.as_deref(), input.actions_file.as_deref())?;
     let state_dir = default_emulate_state_dir()?;
     fs::create_dir_all(&state_dir)?;
     let launch_path = state_dir.join(format!("{session_id}.launch.json"));
@@ -128,6 +133,8 @@ pub(super) fn start(input: StartInput) -> Result<StartOutput> {
         headed: input.headed,
         watch: input.watch,
         seed: input.seed,
+        initial_actions: plan.initial,
+        startup_actions: plan.actions,
     };
     write_atomic(
         &launch_path,
@@ -248,7 +255,13 @@ pub(super) fn apply(input: ApplyInput) -> Result<ApplyOutput> {
         return Err(CliError::args("--request-id must not be empty"));
     }
     let desc = load_descriptor(&input.session)?;
-    let actions = parse_actions(input.actions_json.as_deref(), input.actions_file.as_deref())?;
+    let plan = parse_action_plan(input.actions_json.as_deref(), input.actions_file.as_deref())?;
+    if !plan.initial.is_empty() {
+        return Err(CliError::args(
+            "`initial` actions run before addon load during `emulate run` or `emulate start`; pass runtime actions under `actions` or as a JSON array to `emulate apply`",
+        ));
+    }
+    let actions = plan.actions;
     let payload = json!({
         "cmd": "apply",
         "actions": actions,
@@ -422,9 +435,13 @@ pub(crate) fn serve_host_args(args: &[OsString]) -> ExitCode {
         locale: &spec.locale,
         seed: spec.seed,
         font: None,
+        initial_actions: &spec.initial_actions,
     }) else {
         return ExitCode::ExternalOrBusinessFailure;
     };
+    if !spec.startup_actions.is_empty() && session.apply_actions(&spec.startup_actions).is_err() {
+        return ExitCode::ExternalOrBusinessFailure;
+    }
     session.set_fstack(spec.fstack);
     if let Some(dir) = &spec.saved_vars_dir {
         session.set_saved_variables_output(dir.clone());

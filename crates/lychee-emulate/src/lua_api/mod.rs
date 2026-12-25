@@ -428,6 +428,7 @@ impl WowLuaEnv {
         security::init_secure_env(lua.state_mut())?;
         let hot_literals = hot_literals::HotLiteralRegistry::install(lua.state_mut());
         let global_slots = global_slots::install(lua.state_mut());
+        lua.state_mut().callback_error_reporter = Some(report_secure_range_error);
         Ok(Self {
             lua,
             state,
@@ -594,4 +595,14 @@ pub(crate) fn ensure_namespace(state: &mut LuaState, name: &str) -> LuaResult<Gc
         }
         _ => Err(runtime_error("expected namespace table")),
     }
+}
+
+fn report_secure_range_error(state: &mut LuaState, error: Val) {
+    let text = methods::val_to_string(state, error).unwrap_or_else(|| format!("{error}"));
+    if let Ok(mut host) = sim_mut(state) {
+        host.lua_errors
+            .push(format!("secureexecuterange callback: {text}"));
+    }
+    let msg = methods::create_string(state, &text);
+    let _ = frame::event(state, "LUA_WARNING", &[Val::Num(0.0), msg]);
 }

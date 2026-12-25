@@ -387,9 +387,12 @@ pub(crate) fn install(lua: &mut Lua, profile: &RuntimeProfile) -> LuaResult<()> 
     {
         swing_timer::install(state)?;
     }
+    if profile.source_family.is_mainline_family() {
+        duration::install(state)?;
+    }
     if profile.source_family == crate::SourceFamily::Mainline {
         install_all!(state;
-            aura_container_util::install, duration::install, ui_misc::log, death_recap::install,
+            aura_container_util::install, ui_misc::log, death_recap::install,
             click_bindings::install, cooldown_viewer::install, nameplate_manager::install,
             ui_misc::key_bindings, combat_misc::combat_text, character_misc::toy_box_info,
             player_interaction_manager::install, ui_misc::cursor, ui_file_asset::install,

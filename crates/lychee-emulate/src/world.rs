@@ -618,6 +618,129 @@ pub enum AdminAction {
     },
 }
 
+impl AdminAction {
+    /// Returns the snake-case `op` discriminator name for diagnostics.
+    pub const fn op_name(&self) -> &'static str {
+        use AdminAction::*;
+        match self {
+            SetUnitIdentity { .. } => "set_unit_identity",
+            RemoveUnit { .. } => "remove_unit",
+            SetUnitStatus { .. } => "set_unit_status",
+            SetUnitThreat { .. } => "set_unit_threat",
+            RemoveAura { .. } => "remove_aura",
+            ClearAuras { .. } => "clear_auras",
+            SetSpecialization { .. } => "set_specialization",
+            StartCast { .. } => "start_cast",
+            StopCast { .. } => "stop_cast",
+            SetSpellOverlay { .. } => "set_spell_overlay",
+            SetComboPoints { .. } => "set_combo_points",
+            SetStagger { .. } => "set_stagger",
+            SetTotem { .. } => "set_totem",
+            SetActionSlot { .. } => "set_action_slot",
+            SetCooldownViewer { .. } => "set_cooldown_viewer",
+            SetGroup { .. } => "set_group",
+            SetRaidTarget { .. } => "set_raid_target",
+            SetEncounter { .. } => "set_encounter",
+            SetChallengeMode { .. } => "set_challenge_mode",
+            SetInstance { .. } => "set_instance",
+            SetZone { .. } => "set_zone",
+            SpawnNameplate { .. } => "spawn_nameplate",
+            RemoveNameplate { .. } => "remove_nameplate",
+            SetMoney { .. } => "set_money",
+            SetBagSlot { .. } => "set_bag_slot",
+            SetEquipmentSlot { .. } => "set_equipment_slot",
+            SetCurrency { .. } => "set_currency",
+            SetMerchant { .. } => "set_merchant",
+            AddOwnedAuction { .. } => "add_owned_auction",
+            AddMailMessage { .. } => "add_mail_message",
+            ReceiveChatMessage { .. } => "receive_chat_message",
+            ReceiveAddonMessage { .. } => "receive_addon_message",
+            SetLossOfControl { .. } => "set_loss_of_control",
+            ClearLossOfControl { .. } => "clear_loss_of_control",
+            SetSecrecy { .. } => "set_secrecy",
+            SetGameRule { .. } => "set_game_rule",
+            SetUnitHealth { .. } => "set_unit_health",
+            SetUnitPower { .. } => "set_unit_power",
+            SetCombat { .. } => "set_combat",
+            CombatLogEvent { .. } => "combat_log_event",
+            SimulateCombatTick { .. } => "simulate_combat_tick",
+            SetTarget { .. } => "set_target",
+            ApplyAura { .. } => "apply_aura",
+            StepClock { .. } => "step_clock",
+            StepFrames { .. } => "step_frames",
+            DispatchInput { .. } => "dispatch_input",
+            FireEvent { .. } => "fire_event",
+            Slash { .. } => "slash",
+            EvalAddonLua { .. } => "eval_addon_lua",
+            SetCVar { .. } => "set_c_var",
+            StubApi { .. } => "stub_api",
+            ClearApiStub { .. } => "clear_api_stub",
+        }
+    }
+
+    /// Whether this action establishes persistent world state and may run before
+    /// Blizzard UI and addons load (`ActionPlan.initial`).
+    pub const fn is_initial_eligible(&self) -> bool {
+        !matches!(
+            self,
+            Self::CombatLogEvent { .. }
+                | Self::SimulateCombatTick { .. }
+                | Self::ReceiveChatMessage { .. }
+                | Self::ReceiveAddonMessage { .. }
+                | Self::StepClock { .. }
+                | Self::StepFrames { .. }
+                | Self::DispatchInput { .. }
+                | Self::FireEvent { .. }
+                | Self::Slash { .. }
+                | Self::EvalAddonLua { .. }
+        )
+    }
+}
+
+/// Unified scenario plan accepted by `--actions-json` and `--actions-file`.
+///
+/// Accepts either the structured `{ "initial": [...], "actions": [...] }` envelope
+/// or a bare JSON array `[...]` (interpreted as runtime `actions`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ActionPlan {
+    #[serde(default)]
+    pub initial: Vec<AdminAction>,
+    #[serde(default)]
+    pub actions: Vec<AdminAction>,
+}
+
+impl ActionPlan {
+    pub fn parse_json(raw: &str) -> Result<Self, serde_json::Error> {
+        let value: serde_json::Value = serde_json::from_str(raw)?;
+        if value.is_array() {
+            let actions: Vec<AdminAction> = serde_json::from_value(value)?;
+            Ok(Self {
+                initial: Vec::new(),
+                actions,
+            })
+        } else {
+            serde_json::from_value(value)
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (idx, action) in self.initial.iter().enumerate() {
+            if !action.is_initial_eligible() {
+                return Err(format!(
+                    "initial[{idx}] action `{}` is runtime-only and cannot run before addon load; move it to `actions`",
+                    action.op_name()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.initial.is_empty() && self.actions.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CoverageSummary {
     pub emulated_apis_called: u64,

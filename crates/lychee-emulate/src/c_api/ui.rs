@@ -20,7 +20,18 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
             Ok(0)
         },
     })?;
-    c_ns!(state, "C_ModelInfo", { "GetModelSceneInfoByID" => model_scene_info })?;
+    c_ns!(state, "C_ModelInfo", {
+        "GetModelSceneInfoByID" => model_scene_info,
+        "GetModelSceneActorInfoByID" => model_scene_actor_info,
+        "GetModelSceneCameraInfoByID" => model_scene_camera_info,
+        "GetModelSceneActorDisplayInfoByID" => |s| {
+            crate::lua_api::methods::create_table(s).into_stack(s)
+        },
+        "AddActiveModelScene" => |_| Ok(0),
+        "AddActiveModelSceneActor" => |_| Ok(0),
+        "ClearActiveModelScene" => |_| Ok(0),
+        "ClearActiveModelSceneActor" => |_| Ok(0),
+    })?;
     c_ns!(state, "C_SettingsUtil", { "OpenSettingsPanel" => open_settings })?;
     if source_family(state)?.is_mainline_family() {
         c_ns!(state, "C_Widget", { "IsWidget" => is_widget })?;
@@ -80,15 +91,34 @@ fn get_atlas_info(state: &mut LuaState) -> LuaResult<u32> {
     let data = &*s.data_provider;
     let info = data.atlas_by_name(&key);
     drop(s);
-    if let DataLookup::Found { value: a, .. } = info {
-        let v = json_to_lua_value(
-            state,
-            serde_json::json!({"width":a.width,"height":a.height,"file":a.file_data_id,"leftTexCoord":a.left_tex_coord,"rightTexCoord":a.right_tex_coord,"topTexCoord":a.top_tex_coord,"bottomTexCoord":a.bottom_tex_coord,"tilesHorizontally":a.tiles_horizontally,"tilesVertically":a.tiles_vertically}),
-        );
-        state.push(v);
-        return Ok(1);
+    match info {
+        DataLookup::Found { value: a, .. } => {
+            let v = json_to_lua_value(
+                state,
+                serde_json::json!({"width":a.width,"height":a.height,"file":a.file_data_id,"leftTexCoord":a.left_tex_coord,"rightTexCoord":a.right_tex_coord,"topTexCoord":a.top_tex_coord,"bottomTexCoord":a.bottom_tex_coord,"tilesHorizontally":a.tiles_horizontally,"tilesVertically":a.tiles_vertically}),
+            );
+            state.push(v);
+            Ok(1)
+        }
+        DataLookup::Unavailable { .. } => {
+            // Built-in Blizzard_SharedXML SpinnerTemplate atlases when running without a local CASC root.
+            let dims = match key.as_str() {
+                "Spinner_Ring" | "Spinner_Sparks" => Some((142_u32, 142_u32)),
+                "Spinner_Shadow" => Some((196_u32, 196_u32)),
+                _ => None,
+            };
+            if let Some((w, h)) = dims {
+                let v = json_to_lua_value(
+                    state,
+                    serde_json::json!({"width":w,"height":h,"file":0,"leftTexCoord":0.0,"rightTexCoord":1.0,"topTexCoord":0.0,"bottomTexCoord":1.0,"tilesHorizontally":false,"tilesVertically":false}),
+                );
+                state.push(v);
+                return Ok(1);
+            }
+            Ok(0)
+        }
+        DataLookup::NotFound | DataLookup::EncryptedRow { .. } => Ok(0),
     }
-    Ok(0)
 }
 
 fn get_atlas_exists(state: &mut LuaState) -> LuaResult<u32> {
@@ -218,4 +248,63 @@ fn model_scene_info(state: &mut LuaState) -> LuaResult<u32> {
     }
     state.push(Val::Num(0.0));
     Ok(4)
+}
+
+fn model_scene_actor_info(state: &mut LuaState) -> LuaResult<u32> {
+    let actor_id = <i64 as crate::bridge::FromStack>::from_stack(state, 1)?;
+    if actor_id <= 0 {
+        state.push(Val::Nil);
+        return Ok(1);
+    }
+    let tag = crate::lua_api::methods::create_string(state, &format!("actor_{actor_id}"));
+    let pos = crate::lua_api::methods::create_table(state);
+    if let Val::Table(t) = pos {
+        for (i, v) in [0.0, 0.0, 0.0].into_iter().enumerate() {
+            crate::lua_api::methods::table_set_num(state, t, (i + 1) as f64, Val::Num(v));
+        }
+    }
+    let info = lua_record!(state, {
+        "modelActorID" => Val::Num(actor_id as f64),
+        "scriptTag" => tag,
+        "position" => pos,
+        "yaw" => Val::Num(0.0),
+        "pitch" => Val::Num(0.0),
+        "roll" => Val::Num(0.0),
+        "normalizeScaleAggressively" => Val::Bool(false),
+        "useCenterForOriginX" => Val::Bool(false),
+        "useCenterForOriginY" => Val::Bool(false),
+        "useCenterForOriginZ" => Val::Bool(false),
+        "modelActorDisplayID" => Val::Num(0.0),
+    });
+    state.push(info);
+    Ok(1)
+}
+
+fn model_scene_camera_info(state: &mut LuaState) -> LuaResult<u32> {
+    let camera_id = <i64 as crate::bridge::FromStack>::from_stack(state, 1)?;
+    if camera_id <= 0 {
+        state.push(Val::Nil);
+        return Ok(1);
+    }
+    let tag = crate::lua_api::methods::create_string(state, &format!("camera_{camera_id}"));
+    let info = lua_record!(state, {
+        "modelSceneCameraID" => Val::Num(camera_id as f64),
+        "scriptTag" => tag,
+        "cameraType" => Val::Num(0.0),
+        "target" => Val::Num(0.0),
+        "yaw" => Val::Num(0.0),
+        "pitch" => Val::Num(0.0),
+        "roll" => Val::Num(0.0),
+        "zoomDistance" => Val::Num(5.0),
+        "minZoomDistance" => Val::Num(1.0),
+        "maxZoomDistance" => Val::Num(10.0),
+        "zoomedTargetOffset" => Val::Num(0.0),
+        "zoomedYawOffset" => Val::Num(0.0),
+        "zoomedPitchOffset" => Val::Num(0.0),
+        "zoomedRollOffset" => Val::Num(0.0),
+        "flags" => Val::Num(0.0),
+        "readableTag" => tag,
+    });
+    state.push(info);
+    Ok(1)
 }

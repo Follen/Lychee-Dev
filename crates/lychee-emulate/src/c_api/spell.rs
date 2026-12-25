@@ -80,6 +80,8 @@ pub(super) fn install(state: &mut LuaState) -> LuaResult<()> {
         }),
         "RequestLoadSpellData" => request_load_spell_data,
         "GetSpellCooldown" => get_spell_cooldown,
+        "GetSpellCooldownDuration" => get_spell_cooldown_duration,
+        "GetSpellChargeDuration" => get_spell_charge_duration,
         "GetSpellCharges" => |_| Ok(0),
         "GetSpellDescription" => |s| "".into_stack(s),
         "GetSpellLink" => get_spell_link,
@@ -253,6 +255,18 @@ fn get_spell_cooldown(state: &mut LuaState) -> LuaResult<u32> {
         "activeCategory" => 0,
     })
     .into_stack(state)
+}
+
+fn get_spell_cooldown_duration(state: &mut LuaState) -> LuaResult<u32> {
+    let secret = sim(state)?.gameplay.secrecy.cooldowns;
+    let _ = spell_id_arg(state, 1);
+    crate::c_api::duration::push_cooldown(state, 0.0, 0.0, 1.0, secret)
+}
+
+fn get_spell_charge_duration(state: &mut LuaState) -> LuaResult<u32> {
+    let secret = sim(state)?.gameplay.secrecy.cooldowns;
+    let _ = spell_id_arg(state, 1);
+    crate::c_api::duration::push_cooldown(state, 0.0, 0.0, 1.0, secret)
 }
 
 fn get_spell_link(state: &mut LuaState) -> LuaResult<u32> {

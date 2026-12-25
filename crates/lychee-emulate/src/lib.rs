@@ -44,7 +44,8 @@ pub use session::{
     SessionError, SessionStatus,
 };
 pub use world::{
-    AdminAction, ApiStubRule, AuraRecord, CoverageSummary, ManualClock, UnitRecord, WorldState,
+    ActionPlan, AdminAction, ApiStubRule, AuraRecord, CoverageSummary, ManualClock, UnitRecord,
+    WorldState,
 };
 
 mod c_api;

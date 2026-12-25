@@ -14,9 +14,65 @@ Enum.PowerType = Enum.PowerType or {Mana=0, Rage=1, Focus=2, Energy=3, ComboPoin
 TableUtil = { Contains = table.contains }
 GetSpellInfo = C_Spell and C_Spell.GetSpellName
 ColorMixin = {}
+function ColorMixin:OnLoad(r, g, b, a)
+    self:SetRGBA(r, g, b, a)
+end
+function ColorMixin:IsRGBEqualTo(other)
+    return self.r == other.r and self.g == other.g and self.b == other.b
+end
+function ColorMixin:IsEqualTo(other)
+    return self:IsRGBEqualTo(other) and self.a == other.a
+end
+function ColorMixin:GetRGB()
+    return self.r, self.g, self.b
+end
+function ColorMixin:GetRGBAsBytes()
+    return math.floor((self.r or 0) * 255 + 0.5), math.floor((self.g or 0) * 255 + 0.5), math.floor((self.b or 0) * 255 + 0.5)
+end
+function ColorMixin:GetRGBA()
+    return self.r, self.g, self.b, self.a
+end
+function ColorMixin:GetRGBAAsBytes()
+    local r, g, b = self:GetRGBAsBytes()
+    return r, g, b, math.floor((self.a or 1) * 255 + 0.5)
+end
+function ColorMixin:SetRGBA(r, g, b, a)
+    self.r, self.g, self.b, self.a = r or 0, g or 0, b or 0, a or 1
+end
+function ColorMixin:SetRGB(r, g, b)
+    self:SetRGBA(r, g, b, 1)
+end
 function ColorMixin:GenerateHexColor()
-    local function byte(v) return math.floor(v * 255 + 0.5) end
-    return string.format("%02x%02x%02x%02x", byte(self.a), byte(self.r), byte(self.g), byte(self.b))
+    local r, g, b, a = self:GetRGBAAsBytes()
+    return string.format("%02x%02x%02x%02x", a, r, g, b)
+end
+function ColorMixin:GenerateHexColorNoAlpha()
+    local r, g, b = self:GetRGBAsBytes()
+    return string.format("%02x%02x%02x", r, g, b)
+end
+function ColorMixin:GenerateHexColorMarkup()
+    return "|c" .. self:GenerateHexColor()
+end
+function ColorMixin:WrapTextInColorCode(text)
+    return self:GenerateHexColorMarkup() .. tostring(text or "") .. "|r"
+end
+function CreateColor(r, g, b, a)
+    local color = CreateFromMixins(ColorMixin)
+    color:OnLoad(r, g, b, a)
+    return color
+end
+function CreateColorFromBytes(r, g, b, a)
+    return CreateColor((r or 0) / 255, (g or 0) / 255, (b or 0) / 255, (a or 255) / 255)
+end
+function CreateColorFromHexString(hexColor)
+    if type(hexColor) == "string" and #hexColor == 8 then
+        local a = tonumber(hexColor:sub(1, 2), 16) or 255
+        local r = tonumber(hexColor:sub(3, 4), 16) or 255
+        local g = tonumber(hexColor:sub(5, 6), 16) or 255
+        local b = tonumber(hexColor:sub(7, 8), 16) or 255
+        return CreateColorFromBytes(r, g, b, a)
+    end
+    return CreateColor(1, 1, 1, 1)
 end
 
 MenuUtil = {}

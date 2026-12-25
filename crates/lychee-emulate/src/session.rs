@@ -149,6 +149,7 @@ pub struct EmulateSession {
     roots: BTreeMap<String, PathBuf>,
     saved_variables_output: Option<PathBuf>,
     free_nameplates: Vec<u64>,
+    world_seed_log: Vec<AdminAction>,
     snapshot_hits: RefCell<Option<SnapshotHits>>,
     generation: u64,
     revision: u64,
@@ -208,6 +209,7 @@ impl EmulateSession {
             catalog_override: None,
             saved_variables_output: None,
             free_nameplates: Vec::new(),
+            world_seed_log: Vec::new(),
             snapshot_hits: RefCell::default(),
             inputs: Vec::new(),
             generation: 1,
@@ -549,34 +551,55 @@ impl EmulateSession {
         self.revision += 1;
         Ok(())
     }
-    pub fn apply_actions(&mut self, actions: &[AdminAction]) -> Result<ApplyReceipt, SessionError> {
-        let mut trace_start = self.env.state.borrow().event_trace.len();
-        let mut err_start = self.env.state.borrow().lua_errors.len();
+    /// Apply persistent initial world state before Blizzard UI and addons boot.
+    ///
+    /// Rejects runtime-only actions (such as `step_clock` or `eval_addon_lua`) and
+    /// applies state mutations silently without firing premature runtime events.
+    pub fn apply_initial_actions(&mut self, actions: &[AdminAction]) -> Result<(), SessionError> {
+        for (idx, action) in actions.iter().enumerate() {
+            if !action.is_initial_eligible() {
+                return Err(SessionError::InvalidState(format!(
+                    "initial[{idx}] action `{}` is runtime-only and cannot run before addon load",
+                    action.op_name()
+                )));
+            }
+        }
         for action in actions {
-            match action {
-                AdminAction::SetUnitHealth { unit, current, max } => {
-                    let max_changed =
-                        {
-                            let mut guard = self.env.state.borrow_mut();
-                            let entry =
-                                guard.world.units.entry(unit.clone()).or_insert_with(|| {
-                                    UnitRecord {
-                                        guid: format!("Creature-0000-{unit}"),
-                                        name: unit.clone(),
-                                        class_file: "WARRIOR".to_owned(),
-                                        level: 80,
-                                        health: *current,
-                                        max_health: *max,
-                                        power: 0,
-                                        max_power: 0,
-                                        power_type: 0,
-                                    }
-                                });
-                            let prev_max = entry.max_health;
-                            entry.health = *current;
-                            entry.max_health = *max;
-                            prev_max != *max
-                        };
+            self.apply_single_action(action, false)?;
+            self.world_seed_log.push(action.clone());
+        }
+        self.revision += 1;
+        Ok(())
+    }
+
+    fn apply_single_action(
+        &mut self,
+        action: &AdminAction,
+        emit_events: bool,
+    ) -> Result<(), SessionError> {
+        match action {
+            AdminAction::SetUnitHealth { unit, current, max } => {
+                let max_changed = {
+                    let mut guard = self.env.state.borrow_mut();
+                    let entry = guard.world.units.entry(unit.clone()).or_insert_with(|| {
+                        UnitRecord {
+                            guid: format!("Creature-0000-{unit}"),
+                            name: unit.clone(),
+                            class_file: "WARRIOR".to_owned(),
+                            level: 80,
+                            health: *current,
+                            max_health: *max,
+                            power: 0,
+                            max_power: 0,
+                            power_type: 0,
+                        }
+                    });
+                    let prev_max = entry.max_health;
+                    entry.health = *current;
+                    entry.max_health = *max;
+                    prev_max != *max
+                };
+                if emit_events {
                     self.fire_event("UNIT_HEALTH", &[serde_json::Value::String(unit.clone())])?;
                     if max_changed {
                         self.fire_event(
@@ -585,35 +608,35 @@ impl EmulateSession {
                         )?;
                     }
                 }
-                AdminAction::SetUnitPower {
-                    unit,
-                    power_type,
-                    current,
-                    max,
-                } => {
-                    let max_changed =
-                        {
-                            let mut guard = self.env.state.borrow_mut();
-                            let entry =
-                                guard.world.units.entry(unit.clone()).or_insert_with(|| {
-                                    UnitRecord {
-                                        guid: format!("Creature-0000-{unit}"),
-                                        name: unit.clone(),
-                                        class_file: "MAGE".to_owned(),
-                                        level: 80,
-                                        health: 100,
-                                        max_health: 100,
-                                        power: *current,
-                                        max_power: *max,
-                                        power_type: *power_type,
-                                    }
-                                });
-                            let prev_max = entry.max_power;
-                            entry.power_type = *power_type;
-                            entry.power = *current;
-                            entry.max_power = *max;
-                            prev_max != *max
-                        };
+            }
+            AdminAction::SetUnitPower {
+                unit,
+                power_type,
+                current,
+                max,
+            } => {
+                let max_changed = {
+                    let mut guard = self.env.state.borrow_mut();
+                    let entry = guard.world.units.entry(unit.clone()).or_insert_with(|| {
+                        UnitRecord {
+                            guid: format!("Creature-0000-{unit}"),
+                            name: unit.clone(),
+                            class_file: "MAGE".to_owned(),
+                            level: 80,
+                            health: 100,
+                            max_health: 100,
+                            power: *current,
+                            max_power: *max,
+                            power_type: *power_type,
+                        }
+                    });
+                    let prev_max = entry.max_power;
+                    entry.power_type = *power_type;
+                    entry.power = *current;
+                    entry.max_power = *max;
+                    prev_max != *max
+                };
+                if emit_events {
                     self.fire_event(
                         "UNIT_POWER_UPDATE",
                         &[serde_json::Value::String(unit.clone())],
@@ -625,78 +648,82 @@ impl EmulateSession {
                         )?;
                     }
                 }
-                AdminAction::SetCombat { in_combat } => {
-                    let prev = {
-                        let mut guard = self.env.state.borrow_mut();
-                        let p = guard.world.in_combat;
-                        guard.world.in_combat = *in_combat;
-                        p
+            }
+            AdminAction::SetCombat { in_combat } => {
+                let prev = {
+                    let mut guard = self.env.state.borrow_mut();
+                    let p = guard.world.in_combat;
+                    guard.world.in_combat = *in_combat;
+                    p
+                };
+                if emit_events && prev != *in_combat {
+                    let ev = if *in_combat {
+                        "PLAYER_REGEN_DISABLED"
+                    } else {
+                        "PLAYER_REGEN_ENABLED"
                     };
-                    if prev != *in_combat {
-                        let ev = if *in_combat {
-                            "PLAYER_REGEN_DISABLED"
-                        } else {
-                            "PLAYER_REGEN_ENABLED"
-                        };
-                        self.fire_event(ev, &[])?;
-                    }
+                    self.fire_event(ev, &[])?;
                 }
-                AdminAction::CombatLogEvent {
+            }
+            AdminAction::CombatLogEvent {
+                subevent,
+                source_guid,
+                source_name,
+                dest_guid,
+                dest_name,
+                spell_id,
+                spell_name,
+                amount,
+                critical,
+            } => {
+                self.fire_combat_log(
                     subevent,
-                    source_guid,
-                    source_name,
-                    dest_guid,
-                    dest_name,
-                    spell_id,
-                    spell_name,
-                    amount,
-                    critical,
-                } => {
-                    self.fire_combat_log(
-                        subevent,
-                        (source_guid, source_name),
-                        (dest_guid, dest_name),
-                        (*spell_id, spell_name),
-                        *amount,
-                        *critical,
-                    )?;
-                }
-                AdminAction::SimulateCombatTick { step } => self.simulate_combat_tick(*step)?,
-                AdminAction::SetTarget { unit_guid } => {
-                    self.env.state.borrow_mut().world.target_guid = unit_guid.clone();
+                    (source_guid, source_name),
+                    (dest_guid, dest_name),
+                    (*spell_id, spell_name),
+                    *amount,
+                    *critical,
+                )?;
+            }
+            AdminAction::SimulateCombatTick { step } => self.simulate_combat_tick(*step)?,
+            AdminAction::SetTarget { unit_guid } => {
+                self.env.state.borrow_mut().world.target_guid = unit_guid.clone();
+                if emit_events {
                     self.fire_event("PLAYER_TARGET_CHANGED", &[])?;
                 }
-                AdminAction::ApplyAura {
-                    unit,
-                    spell_id,
-                    name,
-                    applications,
-                    duration_sec,
-                    is_helpful,
-                    secret_fields,
-                } => {
-                    let aura_id = {
-                        let mut guard = self.env.state.borrow_mut();
-                        let aid = guard.world.next_aura_instance_id;
-                        guard.world.next_aura_instance_id += 1;
-                        let now_sec = guard.clock.seconds();
-                        guard
-                            .world
-                            .auras
-                            .entry(unit.clone())
-                            .or_default()
-                            .push(AuraRecord {
-                                aura_instance_id: aid,
-                                spell_id: *spell_id,
-                                name: name.clone(),
-                                applications: *applications,
-                                duration_sec: *duration_sec,
-                                expiration_time_sec: now_sec + *duration_sec,
-                                is_helpful: *is_helpful,
-                                secret_fields: secret_fields.clone(),
-                            });
-                        aid
-                    };
+            }
+            AdminAction::ApplyAura {
+                unit,
+                spell_id,
+                name,
+                applications,
+                duration_sec,
+                is_helpful,
+                secret_fields,
+            } => {
+                let aura_id = {
+                    let mut guard = self.env.state.borrow_mut();
+                    let aid = guard.world.next_aura_instance_id;
+                    guard.world.next_aura_instance_id += 1;
+                    let now_sec = guard.clock.seconds();
+                    guard
+                        .world
+                        .auras
+                        .entry(unit.clone())
+                        .or_default()
+                        .push(AuraRecord {
+                            aura_instance_id: aid,
+                            spell_id: *spell_id,
+                            name: name.clone(),
+                            applications: *applications,
+                            duration_sec: *duration_sec,
+                            expiration_time_sec: now_sec + *duration_sec,
+                            is_helpful: *is_helpful,
+                            secret_fields: secret_fields.clone(),
+                        });
+                    aid
+                };
+                if emit_events {
                     self.fire_event(
                         "UNIT_AURA",
                         &[
@@ -705,45 +732,58 @@ impl EmulateSession {
                         ],
                     )?;
                 }
-                AdminAction::StepClock { delta_us } => {
-                    self.step_clock(*delta_us)?;
+            }
+            AdminAction::StepClock { delta_us } => {
+                self.step_clock(*delta_us)?;
+            }
+            AdminAction::StepFrames { frames } => {
+                self.step_frames(*frames)?;
+            }
+            AdminAction::DispatchInput { input } => {
+                self.dispatch_input(input.clone())?;
+            }
+            AdminAction::FireEvent { name, args } => {
+                self.fire_event(name, args)?;
+            }
+            AdminAction::EvalAddonLua { code } => {
+                let _ = self.eval_addon_lua(code)?;
+            }
+            AdminAction::SetCVar { name, value } => {
+                if name.eq_ignore_ascii_case("uiScale")
+                    && let Ok(scale) = value.parse()
+                {
+                    self.set_scale(scale)?;
                 }
-                AdminAction::StepFrames { frames } => {
-                    self.step_frames(*frames)?;
+                {
+                    let mut s = self.env.state.borrow_mut();
+                    let SimState { cvars, world, .. } = &mut *s;
+                    cvars.set(world, name, value.clone());
                 }
-                AdminAction::DispatchInput { input } => {
-                    self.dispatch_input(input.clone())?;
-                }
-                AdminAction::FireEvent { name, args } => {
-                    self.fire_event(name, args)?;
-                }
-                AdminAction::EvalAddonLua { code } => {
-                    let _ = self.eval_addon_lua(code)?;
-                }
-
-                AdminAction::SetCVar { name, value } => {
-                    if name.eq_ignore_ascii_case("uiScale")
-                        && let Ok(scale) = value.parse()
-                    {
-                        self.set_scale(scale)?;
-                    }
-                    {
-                        let mut s = self.env.state.borrow_mut();
-                        let SimState { cvars, world, .. } = &mut *s;
-                        cvars.set(world, name, value.clone());
-                    }
+                if emit_events {
                     self.fire_event("CVAR_UPDATE", &[name.clone().into(), value.clone().into()])?;
                     if name.eq_ignore_ascii_case("uiScale") {
                         self.fire_event("UI_SCALE_CHANGED", &[])?;
                     }
                 }
-                AdminAction::StubApi { .. } | AdminAction::ClearApiStub { .. } => {
-                    self.env.apply_stub(action.clone())?
-                }
-                AdminAction::Slash { command, args } => {
-                    self.run_slash_command(command, args)?;
-                }
-                action => self.apply_gameplay_action(action)?,
+            }
+            AdminAction::StubApi { .. } | AdminAction::ClearApiStub { .. } => {
+                self.env.apply_stub(action.clone())?
+            }
+            AdminAction::Slash { command, args } => {
+                self.run_slash_command(command, args)?;
+            }
+            action => self.apply_gameplay_action(action, emit_events)?,
+        }
+        Ok(())
+    }
+
+    pub fn apply_actions(&mut self, actions: &[AdminAction]) -> Result<ApplyReceipt, SessionError> {
+        let mut trace_start = self.env.state.borrow().event_trace.len();
+        let mut err_start = self.env.state.borrow().lua_errors.len();
+        for action in actions {
+            self.apply_single_action(action, true)?;
+            if action.is_initial_eligible() {
+                self.world_seed_log.push(action.clone());
             }
             if self.service_ui_reload()? {
                 trace_start = 0;
@@ -1151,7 +1191,19 @@ impl EmulateSession {
             self.requested_mode,
             s.cache_policy.clone(),
         )?;
-        {
+        let (
+            saved_world,
+            saved_clock,
+            saved_bags,
+            saved_equipment,
+            saved_overlays,
+            saved_challenge,
+            saved_encounter,
+            saved_pet_battle,
+            saved_unit_maps,
+            saved_unit_positions,
+            saved_hardcore,
+        ) = {
             let mut next_state = next.env.state.borrow_mut();
             next_state.seed_bytecode(&s.chunks);
             next_state.saved_variables = saved_variables;
@@ -1159,10 +1211,47 @@ impl EmulateSession {
             for (name, &enabled) in enabled_overrides {
                 next_state.addons.set_enabled(name, enabled);
             }
-        }
+            (
+                s.world.clone(),
+                s.clock,
+                s.bags.clone(),
+                s.equipment.clone(),
+                s.spell_overlays.clone(),
+                s.challenge_active,
+                s.encounter_active,
+                s.pet_battle,
+                s.unit_maps.clone(),
+                s.unit_map_positions.clone(),
+                s.hardcore_realm,
+            )
+        };
         drop(s);
         if let Some(catalog) = &self.catalog_override {
             next.install_api_catalog(catalog.clone())?;
+        }
+        // Preserve persistent world/character/gameplay state across UI reloads without
+        // replaying side-effecting runtime actions or leaking old Lua VM references.
+        if !self.world_seed_log.is_empty() {
+            next.apply_initial_actions(&self.world_seed_log)?;
+        }
+        {
+            let mut next_state = next.env.state.borrow_mut();
+            next_state.clock = saved_clock;
+            let cvars_snapshot = saved_world.cvars.clone();
+            next_state.world = saved_world;
+            for (name, value) in cvars_snapshot {
+                let SimState { cvars, world, .. } = &mut *next_state;
+                cvars.set(world, &name, value);
+            }
+            next_state.bags = saved_bags;
+            next_state.equipment = saved_equipment;
+            next_state.spell_overlays = saved_overlays;
+            next_state.challenge_active = saved_challenge;
+            next_state.encounter_active = saved_encounter;
+            next_state.pet_battle = saved_pet_battle;
+            next_state.unit_maps = saved_unit_maps;
+            next_state.unit_map_positions = saved_unit_positions;
+            next_state.hardcore_realm = saved_hardcore;
         }
         for input in &self.inputs {
             match input {

@@ -77,6 +77,23 @@ pub(crate) fn push_cast(s: &mut LuaState, start: f64, end: f64) -> LuaResult<u32
         },
     )
 }
+pub(crate) fn push_cooldown(
+    s: &mut LuaState,
+    start: f64,
+    duration: f64,
+    mod_rate: f64,
+    secret: bool,
+) -> LuaResult<u32> {
+    push(
+        s,
+        Timing {
+            start,
+            base: duration.max(0.),
+            rate: if mod_rate > 0. { mod_rate } else { 1. },
+            secret,
+        },
+    )
+}
 fn number(s: &LuaState, i: i32) -> LuaResult<f64> {
     table_security::unwrap_secret(s, stack_val(s, i))?
         .as_number()

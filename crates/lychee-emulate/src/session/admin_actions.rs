@@ -151,6 +151,7 @@ impl EmulateSession {
     pub(super) fn apply_gameplay_action(
         &mut self,
         action: &AdminAction,
+        emit_events: bool,
     ) -> Result<(), SessionError> {
         use AdminAction::*;
         let mut state = self.env.state.borrow_mut();
@@ -367,7 +368,11 @@ impl EmulateSession {
                 }
             }
             SetSpellOverlay { spell_id, active } => {
-                // frame::event applies spell overlay state before invoking any callback.
+                if *active {
+                    s.spell_overlays.insert(*spell_id);
+                } else {
+                    s.spell_overlays.remove(spell_id);
+                }
                 emit!(
                     if *active {
                         "SPELL_ACTIVATION_OVERLAY_GLOW_SHOW"
@@ -514,6 +519,7 @@ impl EmulateSession {
                 group_size,
                 success,
             } => {
+                s.encounter_active = *active;
                 if *active {
                     emit!(
                         "ENCOUNTER_START",
@@ -538,6 +544,7 @@ impl EmulateSession {
                 map_id,
                 level,
             } => {
+                s.challenge_active = *active;
                 s.gameplay.active_challenge_map = active.then_some(*map_id);
                 s.gameplay.keystone = active.then_some((*map_id, *level));
                 emit!(if *active {
@@ -633,20 +640,27 @@ impl EmulateSession {
                     host.nameplates.insert(unit.clone(), id);
                     host.widgets.set_visible(id, true);
                 }
-                if created {
-                    self.env.lua.reset_instruction_count();
-                    let lua = self.env.lua.state_mut();
-                    let object = frame::reference(lua, id);
-                    frame::event(lua, "NAME_PLATE_CREATED", &[object])?;
+                if emit_events {
+                    if created {
+                        self.env.lua.reset_instruction_count();
+                        let lua = self.env.lua.state_mut();
+                        let object = frame::reference(lua, id);
+                        frame::event(lua, "NAME_PLATE_CREATED", &[object])?;
+                    }
+                    return self.fire_event("NAME_PLATE_UNIT_ADDED", &[unit.clone().into()]);
                 }
-                return self.fire_event("NAME_PLATE_UNIT_ADDED", &[unit.clone().into()]);
+                return Ok(());
             }
             RemoveNameplate { unit } => {
                 let Some(id) = s.nameplates.get(unit).copied() else {
                     return Ok(());
                 };
                 drop(state);
-                let result = self.fire_event("NAME_PLATE_UNIT_REMOVED", &[unit.clone().into()]);
+                let result = if emit_events {
+                    self.fire_event("NAME_PLATE_UNIT_REMOVED", &[unit.clone().into()])
+                } else {
+                    Ok(())
+                };
                 let mut host = self.env.state.borrow_mut();
                 host.nameplates.remove(unit);
                 host.widgets.set_visible(id, false);
@@ -897,8 +911,10 @@ impl EmulateSession {
             _ => return Err(invalid("expected a gameplay action")),
         }
         drop(state);
-        for (name, args) in events {
-            self.fire_event(name, &args)?;
+        if emit_events {
+            for (name, args) in events {
+                self.fire_event(name, &args)?;
+            }
         }
         Ok(())
     }
