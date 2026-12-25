@@ -303,6 +303,24 @@ pub(crate) fn install(lua: &mut Lua) -> LuaResult<()> {
     lua.register_function("GetTutorialsEnabled", |s| false.into_stack(s))?;
     lua.register_function("SaveBindings", |_| Ok(0))?;
     lua.register_function("LoadBindings", |_| Ok(0))?;
+    lua.register_function("GetTasksTable", |s| {
+        let ids: Vec<i32> = sim(s)?
+            .gameplay
+            .quest_log
+            .entries
+            .iter()
+            .filter_map(|e| e.is_task.then_some(e.quest_id).flatten())
+            .collect();
+        json_to_lua_value(s, serde_json::json!(ids)).into_stack(s)
+    })?;
+    lua.register_function("GetProfessions", |s| {
+        let prof1 = sim(s)?.gameplay.economy.trade_skill_open;
+        prof1.into_stack(s)?;
+        for _ in 0..4 {
+            s.push(Val::Nil);
+        }
+        Ok(5)
+    })?;
     lua.register_function("IsGMClient", |s| false.into_stack(s))?;
     {
         let mut host = sim_mut(lua.state_mut())?;

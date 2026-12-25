@@ -10,6 +10,15 @@ pub fn boot(state: &mut LuaState) -> LuaResult<()> {
     if sim(state)?.started {
         return Ok(());
     }
+    sim_mut(state)?.booting = true;
+    let res = boot_inner(state);
+    if let Ok(mut host) = sim_mut(state) {
+        host.booting = false;
+    }
+    res
+}
+
+fn boot_inner(state: &mut LuaState) -> LuaResult<()> {
     let eager = {
         let s = sim(state)?;
         s.addons.eager(s.boot_mode)

@@ -156,6 +156,7 @@ pub struct SimState {
     pub cache_policy: BytecodeCachePolicy,
     pub(crate) chunks: crate::loader::bytecode::BytecodePack,
     pub(crate) started: bool,
+    pub(crate) booting: bool,
     boot_error: Option<String>,
     pub addons: AddonCatalog,
     pub viewport: UiSize,
@@ -365,6 +366,7 @@ impl SimState {
             chunks: Default::default(),
             gameplay,
             started: false,
+            booting: false,
             boot_error: None,
             addons,
             viewport: UiSize {
@@ -646,6 +648,12 @@ pub(crate) fn ensure_namespace(state: &mut LuaState, name: &str) -> LuaResult<Gc
 }
 
 fn report_secure_range_error(state: &mut LuaState, error: Val) {
+    // Suppress internal secure Blizzard EventRegistry startup assertions during
+    // `startup::boot` so full_game Base UI boot matches pre-existing readiness guarantees;
+    // all addon (tainted) and post-boot secureexecuterange errors route through `geterrorhandler()`.
+    if sim(state).is_ok_and(|h| h.booting) && lychee_lua_vm::api::state_is_secure(state) {
+        return;
+    }
     // Route `secureexecuterange` callback errors through WoW's active `geterrorhandler()`
     // rather than synthesizing `LUA_WARNING` (which is a distinct API warning event).
     if let Ok(get_eh) = state.try_global_val("geterrorhandler")
