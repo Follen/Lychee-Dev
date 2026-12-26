@@ -29,7 +29,7 @@ pub use ports::{
     ApiCatalogOverlay, AtlasEntry, AtlasSliceRecord, BytecodeCachePolicy, CVarMetaRecord,
     DataLookup, DataProvenance, DataProvider, FallbackIntlProvider, FallbackTextMeasurer,
     IntlProvider, ItemTooltipQuery, ItemTooltipRecord, NullDataProvider, SourceLayer, SourceOrigin,
-    SourceReadError, TextMeasureRequest, TextMeasurer, TextMetrics,
+    SourceReadError, TextMeasureIcon, TextMeasureRequest, TextMeasurer, TextMetrics,
 };
 pub use profile::{
     AlignmentLevel, ApiCapabilitySet, BlizzardBootMode, RuntimeProfile, SourceFamily,

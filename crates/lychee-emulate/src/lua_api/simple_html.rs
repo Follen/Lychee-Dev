@@ -61,17 +61,24 @@ pub(crate) fn measure_document_height(state: &LuaState, id: u64) -> f32 {
                 .simple_html
                 .as_ref()
                 .and_then(|h| h.text_styles.get(&block.role));
+            let font_height = style.map_or(frame.font_size, |s| s.font_size).max(1.);
+            let (stripped, icons) = crate::scene_emit::text::strip_for_measure(
+                &block.text,
+                font_height,
+                frame.effective_scale.max(f32::EPSILON),
+            );
             let metrics = sim.text_measurer.measure(&crate::TextMeasureRequest {
-                text: &block.text,
+                text: &stripped,
                 font_key: style
                     .and_then(|s| s.font.as_deref())
                     .or(frame.font.as_deref())
                     .unwrap_or_default(),
-                font_height: style.map_or(frame.font_size, |s| s.font_size),
+                font_height,
                 line_spacing: frame.text_line_spacing,
                 justify_h: frame.justify_h,
                 max_width: (width > 0.).then_some(width),
                 word_wrap: true,
+                inline_icons: &icons,
             });
             metrics.height + style.map_or(0., |s| s.spacing)
         })

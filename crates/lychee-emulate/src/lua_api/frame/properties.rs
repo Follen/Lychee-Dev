@@ -735,7 +735,17 @@ pub(super) fn property(state: &mut LuaState) -> LuaResult<u32> {
             );
             match key.as_str() {
                 "StringWidth" | "UnboundedStringWidth" => push!(m.width),
-                "NumLines" => push!(if text.is_empty() { 0 } else { m.line_count }),
+                "NumLines" => {
+                    let empty = text.is_empty()
+                        || crate::scene_emit::text::strip_for_measure(
+                            text,
+                            f.font_size.max(1.),
+                            f.effective_scale.max(f32::EPSILON),
+                        )
+                        .0
+                        .is_empty();
+                    push!(if empty { 0 } else { m.line_count })
+                }
                 "Truncated" => push!(
                     f.max_lines != 0 && m.line_count > f.max_lines
                         || bound_width.is_some_and(

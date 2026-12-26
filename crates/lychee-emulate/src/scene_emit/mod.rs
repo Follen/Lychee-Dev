@@ -2,7 +2,7 @@
 // (iced_app/frame_collect, strata_emit and button_vis, GPL-3.0-only).
 mod color_select;
 mod minimap;
-mod text;
+pub(crate) mod text;
 mod texture;
 
 use crate::{

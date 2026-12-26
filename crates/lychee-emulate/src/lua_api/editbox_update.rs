@@ -37,6 +37,7 @@ pub(crate) fn flush(state: &mut LuaState) -> LuaResult<()> {
                 justify_h: input.settings.justify_h,
                 max_width: Some(width),
                 word_wrap: input.settings.word_wrap,
+                inline_icons: &[],
             });
             let last_line = text[..end].rsplit('\n').next().unwrap_or_default();
             let line = s.text_measurer.measure(&TextMeasureRequest {
@@ -47,6 +48,7 @@ pub(crate) fn flush(state: &mut LuaState) -> LuaResult<()> {
                 justify_h: input.settings.justify_h,
                 max_width: Some(width),
                 word_wrap: input.settings.word_wrap,
+                inline_icons: &[],
             });
             let height = input.settings.font_size.max(1.);
             let cursor = (

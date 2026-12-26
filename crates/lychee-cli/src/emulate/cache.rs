@@ -14,6 +14,8 @@ use std::{
 
 fn bundled_layout(name: &str) -> Option<&'static str> {
     Some(match name {
+        "ChrClasses" => include_str!("layouts/ChrClasses.dbd"),
+        "ChrSpecialization" => include_str!("layouts/ChrSpecialization.dbd"),
         "GlobalColor" => include_str!("layouts/GlobalColor.dbd"),
         "GlobalStrings" => include_str!("layouts/GlobalStrings.dbd"),
         "UIScriptedAnimationEffect" => include_str!("layouts/UIScriptedAnimationEffect.dbd"),
@@ -21,6 +23,12 @@ fn bundled_layout(name: &str) -> Option<&'static str> {
         "UiMapArtStyleLayer" => include_str!("layouts/UiMapArtStyleLayer.dbd"),
         "CurrencyTypes" => include_str!("layouts/CurrencyTypes.dbd"),
         "UiMapArt" => include_str!("layouts/UiMapArt.dbd"),
+        "UiTextureAtlas" => include_str!("layouts/UiTextureAtlas.dbd"),
+        "UiTextureAtlasElement" => include_str!("layouts/UiTextureAtlasElement.dbd"),
+        "UiTextureAtlasElementSliceData" => {
+            include_str!("layouts/UiTextureAtlasElementSliceData.dbd")
+        }
+        "UiTextureAtlasMember" => include_str!("layouts/UiTextureAtlasMember.dbd"),
         _ => return None,
     })
 }
@@ -234,7 +242,7 @@ impl ClientDataProvider {
             .ok()
             .map_or("default", |loc| loc.as_str());
         let mut stamp = blake3::Hasher::new_derive_key(
-            "lycheedev emulate projection schema 3 indexed spell names",
+            "lycheedev emulate projection schema 4 bundled ui layouts",
         );
         stamp.update(root.as_os_str().as_encoded_bytes());
         let hotfix = root
@@ -1167,5 +1175,15 @@ mod tests {
         file.pop();
         fs::write(&path, &file).unwrap();
         assert!(read_projection::<SpellNames>(&path).is_none());
+    }
+
+    #[test]
+    fn all_core_ui_dbds_have_valid_bundled_layouts() {
+        for &table in UI_DBDS {
+            let text = bundled_layout(table)
+                .unwrap_or_else(|| panic!("UI_DBDS table {table} missing bundled layout"));
+            lychee_data::dbd::parse(text)
+                .unwrap_or_else(|e| panic!("bundled layout for {table} failed to parse: {e}"));
+        }
     }
 }

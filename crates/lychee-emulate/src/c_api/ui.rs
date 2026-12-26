@@ -109,6 +109,18 @@ fn get_all_scripted_animation_effects(state: &mut LuaState) -> LuaResult<u32> {
     crate::lua_api::methods::create_table(state).into_stack(state)
 }
 
+fn builtin_spinner_atlas_dims(key: &str) -> Option<(u32, u32)> {
+    match key.to_ascii_lowercase().as_str() {
+        "spinner_ring" | "spinner_sparks" => Some((142_u32, 142_u32)),
+        "spinner_shadow" => Some((201_u32, 201_u32)),
+        "plunderstorm-glues-queue-pending-spinner-back"
+        | "plunderstorm-glues-queue-pending-spinner-front-solo"
+        | "plunderstorm-glues-queue-pending-spinner-front-duo"
+        | "plunderstorm-glues-queue-pending-spinner-front-trio" => Some((86_u32, 86_u32)),
+        _ => None,
+    }
+}
+
 fn get_atlas_info(state: &mut LuaState) -> LuaResult<u32> {
     let key = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
     let s = sim(state)?;
@@ -126,12 +138,7 @@ fn get_atlas_info(state: &mut LuaState) -> LuaResult<u32> {
         }
         DataLookup::Unavailable { .. } => {
             // Built-in Blizzard_SharedXML SpinnerTemplate atlases when running without a local CASC root.
-            let dims = match key.as_str() {
-                "Spinner_Ring" | "Spinner_Sparks" => Some((142_u32, 142_u32)),
-                "Spinner_Shadow" => Some((196_u32, 196_u32)),
-                _ => None,
-            };
-            if let Some((w, h)) = dims {
+            if let Some((w, h)) = builtin_spinner_atlas_dims(&key) {
                 let v = json_to_lua_value(
                     state,
                     serde_json::json!({"width":w,"height":h,"file":0,"leftTexCoord":0.0,"rightTexCoord":1.0,"topTexCoord":0.0,"bottomTexCoord":1.0,"tilesHorizontally":false,"tilesVertically":false}),
@@ -149,9 +156,13 @@ fn get_atlas_exists(state: &mut LuaState) -> LuaResult<u32> {
     let key = val_to_string(state, stack_val(state, 1)).unwrap_or_default();
     let s = sim(state)?;
     let data = &*s.data_provider;
-    let result = Val::Bool(matches!(data.atlas_by_name(&key), DataLookup::Found { .. }));
+    let exists = match data.atlas_by_name(&key) {
+        DataLookup::Found { .. } => true,
+        DataLookup::Unavailable { .. } => builtin_spinner_atlas_dims(&key).is_some(),
+        _ => false,
+    };
     drop(s);
-    result.into_stack(state)
+    Val::Bool(exists).into_stack(state)
 }
 
 fn get_atlas_id(state: &mut LuaState) -> LuaResult<u32> {

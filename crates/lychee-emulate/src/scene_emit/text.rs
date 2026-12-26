@@ -96,15 +96,7 @@ pub(super) fn cooldown_countdown(
     }
 }
 
-fn icon(
-    s: &SimState,
-    body: &str,
-    atlas: bool,
-    font: f32,
-    scale: f32,
-    index: u32,
-    lookup: &mut Lookup<'_>,
-) -> Option<SceneInlineIcon> {
+pub(crate) fn icon_dimensions(body: &str, font: f32, scale: f32) -> Option<(f32, f32)> {
     let mut parts = body.trim_start_matches(':').split(':');
     let path = parts.next()?.trim();
     if path.is_empty() {
@@ -117,9 +109,141 @@ fn icon(
     let width = match w {
         Some(w) if w > 0. && h <= 0. => w * height,
         Some(w) if w > 0. => w * scale,
-        Some(_) => font,
-        None => height,
+        _ => height,
     };
+    Some((width.max(1.), height.max(1.)))
+}
+
+fn parse_named_color(raw: &str) -> Option<(&str, usize)> {
+    let rest = raw.strip_prefix("|cn")?;
+    let colon = rest.find(':')?;
+    let name = &rest[..colon];
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    Some((name, 3 + colon + 1))
+}
+
+/// Strip WoW formatting escapes (`|cAARRGGBB`, `|cnNAME:`, `|r`, `|H...|h`, `|h`,
+/// `|W`/`|w`, `|K...|k`, `||`, `|n`) and extract inline `|T...|t` / `|A...|a` icon
+/// dimensions as `\u{fffc}` placeholder slots for layout & string width measurement.
+pub(crate) fn strip_for_measure(
+    raw: &str,
+    font_height: f32,
+    scale: f32,
+) -> (std::borrow::Cow<'_, str>, Vec<TextMeasureIcon>) {
+    if !raw.contains('|') {
+        return (std::borrow::Cow::Borrowed(raw), Vec::new());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut icons = Vec::new();
+    let mut index = 0u32;
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let plain = rest.find('|').unwrap_or(rest.len());
+        out.push_str(&rest[..plain]);
+        index += rest[..plain].encode_utf16().count() as u32;
+        rest = &rest[plain..];
+        if rest.is_empty() {
+            break;
+        }
+        match rest.as_bytes().get(1) {
+            Some(b'c')
+                if rest
+                    .get(2..10)
+                    .is_some_and(|v| v.bytes().all(|b| b.is_ascii_hexdigit())) =>
+            {
+                rest = &rest[10..];
+                continue;
+            }
+            Some(b'c') if rest.as_bytes().get(2) == Some(&b'n') => {
+                if let Some((_, consumed)) = parse_named_color(rest) {
+                    rest = &rest[consumed..];
+                    continue;
+                }
+            }
+            Some(b'r' | b'h' | b'W' | b'w') => {
+                rest = &rest[2..];
+                continue;
+            }
+            Some(b'T' | b'A') => {
+                let atlas = rest.as_bytes()[1] == b'A';
+                if let Some(end) = rest[2..].find(if atlas { "|a" } else { "|t" }) {
+                    if let Some((width, height)) =
+                        icon_dimensions(&rest[2..2 + end], font_height, scale)
+                    {
+                        icons.push(TextMeasureIcon {
+                            utf16_index: index,
+                            width,
+                            height,
+                        });
+                    }
+                    out.push('\u{fffc}');
+                    index += 1;
+                    rest = &rest[end + 4..];
+                    continue;
+                }
+            }
+            Some(b'H') => {
+                if let Some(end) = rest[2..].find("|h") {
+                    rest = &rest[end + 4..];
+                    continue;
+                }
+            }
+            Some(b'K') => {
+                if let Some(end) = rest[2..].find("|k") {
+                    rest = &rest[end + 4..];
+                    continue;
+                }
+            }
+            Some(b'|') => {
+                out.push('|');
+                index += 1;
+                rest = &rest[2..];
+                continue;
+            }
+            Some(b'n') => {
+                out.push('\n');
+                index += 1;
+                rest = &rest[2..];
+                continue;
+            }
+            _ => {}
+        }
+        out.push('|');
+        index += 1;
+        rest = &rest[1..];
+    }
+    (std::borrow::Cow::Owned(out), icons)
+}
+
+fn measure_icons(icons: &[SceneInlineIcon]) -> Vec<TextMeasureIcon> {
+    icons
+        .iter()
+        .map(|ic| TextMeasureIcon {
+            utf16_index: ic.utf16_index,
+            width: ic.width,
+            height: ic.height,
+        })
+        .collect()
+}
+
+fn icon(
+    s: &SimState,
+    body: &str,
+    atlas: bool,
+    font: f32,
+    scale: f32,
+    index: u32,
+    lookup: &mut Lookup<'_>,
+) -> Option<SceneInlineIcon> {
+    let (width, height) = icon_dimensions(body, font, scale)?;
+    let mut parts = body.trim_start_matches(':').split(':');
+    let path = parts.next()?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let numbers = parts.map(|p| p.parse::<f32>().unwrap_or(0.)).skip(2);
     let mut uv_rect = [0., 0., 1., 1.];
     let texture_srv_id = if atlas {
         if let DataLookup::Found { value, .. } = s.data_provider.atlas_by_name(path) {
@@ -223,6 +347,27 @@ fn parse_markup(
                 raw = &raw[10..];
                 continue;
             }
+            Some(b'c') if raw.as_bytes().get(2) == Some(&b'n') => {
+                if let Some((name, consumed)) = parse_named_color(raw) {
+                    close(&mut active, index, run);
+                    if let DataLookup::Found { value: packed, .. } =
+                        s.data_provider.global_color(name)
+                    {
+                        let argb = packed.to_be_bytes();
+                        active = Some((
+                            index,
+                            [
+                                argb[1] as f32 / 255.,
+                                argb[2] as f32 / 255.,
+                                argb[3] as f32 / 255.,
+                                run.color[3] * argb[0] as f32 / 255.,
+                            ],
+                        ));
+                    }
+                    raw = &raw[consumed..];
+                    continue;
+                }
+            }
             Some(b'r') => {
                 close(&mut active, index, run);
                 raw = &raw[2..];
@@ -254,7 +399,13 @@ fn parse_markup(
                     continue;
                 }
             }
-            Some(b'h') => {
+            Some(b'K') => {
+                if let Some(end) = raw[2..].find("|k") {
+                    raw = &raw[end + 4..];
+                    continue;
+                }
+            }
+            Some(b'h' | b'W' | b'w') => {
                 raw = &raw[2..];
                 continue;
             }
@@ -298,7 +449,7 @@ pub(crate) fn edit_caret(
 ) -> UiRect {
     let source_cursor = char_to_byte_index(text, cursor);
     let mut formatted;
-    let (text, byte_cursor) = if text.contains('|') {
+    let (text, icons, byte_cursor) = if text.contains('|') {
         formatted = text_run(f, rect, scissor(rect), 0);
         let pos = parse_markup(
             s,
@@ -308,9 +459,10 @@ pub(crate) fn edit_caret(
             &mut |_: &str| None,
             source_cursor,
         );
-        (formatted.text.as_str(), pos)
+        let icons = measure_icons(&formatted.inline_icons);
+        (formatted.text.as_str(), icons, pos)
     } else {
-        (text, source_cursor)
+        (text, Vec::new(), source_cursor)
     };
     let req = TextMeasureRequest {
         text,
@@ -320,6 +472,7 @@ pub(crate) fn edit_caret(
         justify_h: f.justify_h,
         max_width: Some(rect.width),
         word_wrap: f.editbox_multi_line && f.word_wrap,
+        inline_icons: &icons,
     };
     let metrics = s.text_measurer.measure(&req);
     let mut caret = s.text_measurer.caret(&req, byte_cursor);
@@ -511,6 +664,7 @@ fn html_rows(
             row.justify_h = st.justify_h.clone().into();
         }
         markup(s, &block.text, &mut row, f.effective_scale, lookup);
+        let icons = measure_icons(&row.inline_icons);
         let height = s
             .text_measurer
             .measure(&TextMeasureRequest {
@@ -521,6 +675,7 @@ fn html_rows(
                 justify_h: crate::widget::TextJustify::from_wow_str(&row.justify_h),
                 max_width: Some(rect.width),
                 word_wrap: true,
+                inline_icons: &icons,
             })
             .height;
         row.rect = UiRect::new(rect.x, y, rect.width, height);
@@ -627,6 +782,7 @@ fn hit_test_wow_links_in_row(
     if !raw.contains("|H") || !row.rect.contains(down) || !row.rect.contains(up) {
         return None;
     }
+    let icons = measure_icons(&row.inline_icons);
     let req = TextMeasureRequest {
         text: &row.text,
         font_key: &row.font_key,
@@ -635,6 +791,7 @@ fn hit_test_wow_links_in_row(
         justify_h: crate::widget::TextJustify::from_wow_str(&row.justify_h),
         max_width: row.word_wrap.then_some(row.rect.width),
         word_wrap: row.word_wrap,
+        inline_icons: &icons,
     };
     for (span, target, label) in extract_wow_links(s, raw, row, scale) {
         if hit_test_link_span(s, row, &req, span, down, up) {
@@ -664,6 +821,7 @@ pub(crate) fn clicked_link(
                 if !row.rect.contains(down) || !row.rect.contains(up) {
                     continue;
                 }
+                let icons = measure_icons(&row.inline_icons);
                 let req = TextMeasureRequest {
                     text: &row.text,
                     font_key: &row.font_key,
@@ -672,6 +830,7 @@ pub(crate) fn clicked_link(
                     justify_h: crate::widget::TextJustify::from_wow_str(&row.justify_h),
                     max_width: Some(row.rect.width),
                     word_wrap: true,
+                    inline_icons: &icons,
                 };
                 for link in block.anchors {
                     let mut prefix = row.clone();
