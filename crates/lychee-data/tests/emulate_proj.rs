@@ -570,3 +570,40 @@ fn emulate_proj_atlas_geometry_slices_and_case_insensitive_names() {
     assert_eq!(out.lookup("button-2x").unwrap().width, 24);
     assert!(out.lookup("absent").is_none());
 }
+
+#[test]
+fn emulate_proj_atlas_succeeds_without_element_table() {
+    let mut db = ProjectionDb::default();
+    install(
+        &mut db,
+        "UiTextureAtlas",
+        "ID FileDataID AtlasWidth AtlasHeight UiTextureAtlasSetID UiCanvasID",
+        &[json!([2664, 5413429, 512, 256, 1, 1])],
+    );
+    install(
+        &mut db,
+        "UiTextureAtlasMember",
+        "ID UiTextureAtlasID UiTextureAtlasElementID UiCanvasID CommittedName:str Width Height OverrideWidth OverrideHeight CommittedLeft CommittedRight CommittedTop CommittedBottom CommittedFlags",
+        &[json!([
+            1,
+            2664,
+            999,
+            1,
+            "spinner_shadow",
+            201,
+            201,
+            0,
+            0,
+            0,
+            201,
+            0,
+            201,
+            0
+        ])],
+    );
+    let out = project_atlas(&db, true).unwrap();
+    assert!(out.elements.is_empty());
+    let shadow = out.lookup("Spinner_Shadow").unwrap();
+    assert_eq!(shadow.file_data_id, 5413429);
+    assert_eq!((shadow.width, shadow.height), (201, 201));
+}

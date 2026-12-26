@@ -13,6 +13,7 @@ pub(crate) fn is_core_addon(name: &str) -> bool {
             | "Blizzard_CharacterFrame"
             | "Blizzard_EditMode"
             | "Blizzard_ActionBar"
+            | "Blizzard_MainMenuBarBagButtons"
             | "Blizzard_ChatFrame"
             | "Blizzard_UIPanels_Game"
             | "Blizzard_Minimap"

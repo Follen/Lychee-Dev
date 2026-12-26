@@ -1190,16 +1190,18 @@ pub fn project_atlas(db: &ProjectionDb, effective: bool) -> Result<Atlas> {
             (row.num::<u32>("FileDataID")?, width, height, default_canvas),
         );
     }
-    for row in db
-        .scan("UiTextureAtlasElement", &["ID", "Name"], effective)?
-        .iter()
+    if db.table("UiTextureAtlasElement").is_ok()
+        && let Ok(elements) = db.scan("UiTextureAtlasElement", &["ID", "Name"], effective)
     {
-        result
-            .elements
-            .insert(row.num("ID")?, row.text("Name")?.to_lowercase());
+        for row in elements.iter() {
+            result
+                .elements
+                .insert(row.num("ID")?, row.text("Name")?.to_lowercase());
+        }
     }
-    if db.table("UiTextureAtlasElementSliceData").is_ok() {
-        let slices = db.scan(
+    if !result.elements.is_empty()
+        && db.table("UiTextureAtlasElementSliceData").is_ok()
+        && let Ok(slices) = db.scan(
             "UiTextureAtlasElementSliceData",
             &[
                 "ID",
@@ -1211,7 +1213,8 @@ pub fn project_atlas(db: &ProjectionDb, effective: bool) -> Result<Atlas> {
                 "SliceMode",
             ],
             effective,
-        )?;
+        )
+    {
         for row in slices.ordered(db.table("UiTextureAtlasElementSliceData")?)? {
             let Some(name) = result
                 .elements

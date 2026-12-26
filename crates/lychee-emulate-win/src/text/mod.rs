@@ -132,6 +132,16 @@ impl<'a> TextCacheKey<'a> {
                     TextJustify::Left
                 },
                 spacing_bits: req.line_spacing.to_bits(),
+                icons: req
+                    .inline_icons
+                    .iter()
+                    .map(|i| IconKey {
+                        utf16_index: i.utf16_index,
+                        size: [i.width.to_bits(), i.height.to_bits()],
+                        uv_rect: [0; 4],
+                        texture: 0,
+                    })
+                    .collect(),
                 ..TextStyleKey::default()
             },
         }
@@ -741,7 +751,17 @@ impl DirectWriteTextMeasurer {
             shadow_color: [0.; 4],
             outline: FontOutline::None,
             monochrome: false,
-            inline_icons: Vec::new(),
+            inline_icons: key
+                .style
+                .icons
+                .iter()
+                .map(|i| InlineIcon {
+                    utf16_index: i.utf16_index,
+                    size: i.size.map(f32::from_bits),
+                    uv_rect: i.uv_rect.map(f32::from_bits),
+                    texture_srv_id: i.texture,
+                })
+                .collect(),
             scissor_rect: [0; 4],
         }
     }
@@ -798,6 +818,7 @@ mod measurer_tests {
             line_spacing: 0.,
             max_width: None,
             word_wrap: false,
+            inline_icons: &[],
         };
         let mut run = DirectWriteTextMeasurer::request_run(&TextCacheKey::from_request(&req));
         run.inline_icons.push(InlineIcon {
@@ -849,6 +870,7 @@ mod measurer_tests {
             line_spacing: 0.,
             max_width: None,
             word_wrap: false,
+            inline_icons: &[],
         };
         let latin = measurer.measure(&req);
         assert!(
@@ -869,5 +891,43 @@ mod measurer_tests {
         });
         assert!(cjk.width > 0. && cjk.line_count > 1 && cjk.height > latin.height);
         assert!(latin.baseline > 0. && latin.baseline < latin.height);
+    }
+
+    #[test]
+    fn directwrite_measures_inline_icon_slot_width() {
+        let mut measurer = DirectWriteTextMeasurer::new().unwrap();
+        let font =
+            std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("Fonts/segoeui.ttf");
+        measurer
+            .load_font_bytes("ui", &std::fs::read(font).unwrap())
+            .unwrap();
+        let base = TextMeasureRequest {
+            text: "AB",
+            font_key: "ui",
+            font_height: 16.,
+            justify_h: TextJustify::Left,
+            line_spacing: 0.,
+            max_width: None,
+            word_wrap: false,
+            inline_icons: &[],
+        };
+        let plain = measurer.measure(&base);
+        let icons = [lychee_emulate::TextMeasureIcon {
+            utf16_index: 1,
+            width: 24.,
+            height: 16.,
+        }];
+        let with_icon = measurer.measure(&TextMeasureRequest {
+            text: "A\u{fffc}B",
+            inline_icons: &icons,
+            ..base
+        });
+        let delta = with_icon.width - plain.width;
+        assert!(
+            (delta - 24.).abs() < 2.0,
+            "expected ~24px inline icon advance, got delta={delta} (plain={}, with_icon={})",
+            plain.width,
+            with_icon.width
+        );
     }
 }

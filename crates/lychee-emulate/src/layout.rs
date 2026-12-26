@@ -974,14 +974,17 @@ pub(crate) fn font_string_metrics(
     measurer: &dyn crate::TextMeasurer,
 ) -> crate::TextMetrics {
     let scale = f.effective_scale.max(f32::EPSILON);
+    let font_height = (f.font_size * scale * f.text_scale as f32).max(1.);
+    let (stripped, icons) = crate::scene_emit::text::strip_for_measure(text, font_height, scale);
     let m = measurer.measure(&crate::TextMeasureRequest {
-        text,
+        text: &stripped,
         font_key: f.font.as_deref().unwrap_or("default"),
-        font_height: (f.font_size * scale * f.text_scale as f32).max(1.),
+        font_height,
         line_spacing: f.text_line_spacing * scale,
         justify_h: f.justify_h,
         max_width: max_width.map(|w| w * scale),
         word_wrap: f.word_wrap && max_width.is_some(),
+        inline_icons: &icons,
     });
     crate::TextMetrics {
         width: m.width / scale,

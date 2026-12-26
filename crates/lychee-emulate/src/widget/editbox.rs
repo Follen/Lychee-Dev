@@ -174,6 +174,7 @@ impl Frame {
             justify_h: input.settings.justify_h,
             max_width: Some(width),
             word_wrap: input.settings.word_wrap,
+            inline_icons: &[],
         })
     }
 

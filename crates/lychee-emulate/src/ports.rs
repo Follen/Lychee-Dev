@@ -471,6 +471,14 @@ impl DataProvider for NullDataProvider {
     }
 }
 
+/// Inline texture/atlas placeholder slot inside measured text (`\u{fffc}` at `utf16_index`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextMeasureIcon {
+    pub utf16_index: u32,
+    pub width: f32,
+    pub height: f32,
+}
+
 /// Text measurement request shared between headless layout and DirectWrite rendering.
 #[derive(Debug, Clone)]
 pub struct TextMeasureRequest<'a> {
@@ -481,6 +489,7 @@ pub struct TextMeasureRequest<'a> {
     pub justify_h: crate::widget::TextJustify,
     pub max_width: Option<f32>,
     pub word_wrap: bool,
+    pub inline_icons: &'a [TextMeasureIcon],
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -502,6 +511,7 @@ pub trait TextMeasurer {
             self.measure(&TextMeasureRequest {
                 text,
                 word_wrap: false,
+                inline_icons: &[],
                 ..req.clone()
             })
         };
@@ -548,36 +558,65 @@ pub struct FallbackTextMeasurer;
 impl TextMeasurer for FallbackTextMeasurer {
     fn measure(&self, req: &TextMeasureRequest<'_>) -> TextMetrics {
         let char_w = (req.font_height * 0.55).max(1.0);
-        let line_h = (req.font_height * 1.25).max(1.0);
-        let mut lines = 1u32;
+        let base_line_h = (req.font_height * 1.25).max(1.0);
+        let mut lines = 0u32;
         let mut max_w = 0.0f32;
-        for raw_line in req.text.split('\n') {
+        let mut total_h = 0.0f32;
+        let mut utf16_pos = 0u32;
+        let mut icon_cursor = 0usize;
+        for (line_idx, raw_line) in req.text.split('\n').enumerate() {
+            if line_idx > 0 {
+                utf16_pos += 1;
+            }
             let mut line_w = 0.0f32;
+            let mut cur_line_h = base_line_h;
             for ch in raw_line.chars() {
-                let advance = if ch.is_ascii() {
-                    char_w
+                let (advance, glyph_h) = if ch == '\u{fffc}' {
+                    while icon_cursor < req.inline_icons.len()
+                        && req.inline_icons[icon_cursor].utf16_index < utf16_pos
+                    {
+                        icon_cursor += 1;
+                    }
+                    if let Some(ic) = req
+                        .inline_icons
+                        .get(icon_cursor)
+                        .filter(|ic| ic.utf16_index == utf16_pos)
+                    {
+                        icon_cursor += 1;
+                        (ic.width.max(0.0), ic.height.max(base_line_h))
+                    } else {
+                        (req.font_height, base_line_h)
+                    }
+                } else if ch.is_ascii() {
+                    (char_w, base_line_h)
                 } else {
-                    req.font_height
+                    (req.font_height, base_line_h)
                 };
+                utf16_pos += ch.len_utf16() as u32;
                 if let Some(limit) = req.max_width
                     && req.word_wrap
                     && line_w > 0.0
                     && line_w + advance > limit
                 {
                     max_w = max_w.max(line_w);
+                    total_h += cur_line_h;
                     lines += 1;
                     line_w = advance;
+                    cur_line_h = glyph_h;
                 } else {
                     line_w += advance;
+                    cur_line_h = cur_line_h.max(glyph_h);
                 }
             }
             max_w = max_w.max(line_w);
+            total_h += cur_line_h;
             lines += 1;
         }
-        lines = lines.saturating_sub(1).max(1);
+        lines = lines.max(1);
+        total_h = total_h.max(base_line_h) + req.line_spacing.max(0.) * (lines - 1) as f32;
         TextMetrics {
             width: max_w,
-            height: line_h * lines as f32 + req.line_spacing.max(0.) * (lines - 1) as f32,
+            height: total_h,
             line_count: lines,
             baseline: req.font_height * 0.8,
         }

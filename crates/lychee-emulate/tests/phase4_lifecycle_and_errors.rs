@@ -236,3 +236,109 @@ fn model_scene_create_actor_and_lifecycle() {
         .expect("eval");
     assert_eq!(out, "ok");
 }
+
+#[test]
+fn font_string_measurement_strips_wow_markup_and_measures_inline_icons() {
+    let mut session = new_session("forever", 16001, Files::default());
+    session.fire_startup_events().expect("startup");
+    let out = session
+        .eval_addon_lua(
+            r#"
+            local header = CreateFrame("Frame", "MarkupHeader", UIParent)
+            header:SetSize(800, 60)
+            header:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 10, -10)
+
+            local plain = header:CreateFontString(nil, "OVERLAY")
+            plain:SetFont("Fonts\\ARHei.ttf", 17, "")
+            plain:SetPoint("LEFT", header, "LEFT", 16, 0)
+            plain:SetText("荔枝工具箱")
+
+            local colored = header:CreateFontString(nil, "OVERLAY")
+            colored:SetFont("Fonts\\ARHei.ttf", 17, "")
+            colored:SetPoint("LEFT", header, "LEFT", 16, 0)
+            colored:SetText("|cffE87983荔枝|r|cffFFFFFF工具箱|r")
+
+            local named = header:CreateFontString(nil, "OVERLAY")
+            named:SetFont("Fonts\\ARHei.ttf", 17, "")
+            named:SetPoint("LEFT", header, "LEFT", 16, 0)
+            named:SetText("|cnWHITE_FONT_COLOR:荔枝工具箱|r")
+
+            local linked = header:CreateFontString(nil, "OVERLAY")
+            linked:SetFont("Fonts\\ARHei.ttf", 17, "")
+            linked:SetPoint("LEFT", header, "LEFT", 16, 0)
+            linked:SetText("|Hitem:19019|h荔枝工具箱|h")
+
+            local tabsPlain = CreateFrame("Frame", nil, header)
+            tabsPlain:SetSize(100, 30)
+            tabsPlain:SetPoint("LEFT", plain, "RIGHT", 28, 0)
+
+            local tabsColored = CreateFrame("Frame", nil, header)
+            tabsColored:SetSize(100, 30)
+            tabsColored:SetPoint("LEFT", colored, "RIGHT", 28, 0)
+
+            local eps = 0.01
+            assert(math.abs(colored:GetWidth() - plain:GetWidth()) < eps,
+                "colored GetWidth=" .. colored:GetWidth() .. " plain=" .. plain:GetWidth())
+            assert(math.abs(colored:GetStringWidth() - plain:GetStringWidth()) < eps,
+                "colored GetStringWidth=" .. colored:GetStringWidth() .. " plain=" .. plain:GetStringWidth())
+            assert(math.abs(colored:GetUnboundedStringWidth() - plain:GetUnboundedStringWidth()) < eps)
+            assert(math.abs(named:GetStringWidth() - plain:GetStringWidth()) < eps)
+            assert(math.abs(linked:GetStringWidth() - plain:GetStringWidth()) < eps)
+            assert(math.abs(tabsColored:GetLeft() - tabsPlain:GetLeft()) < eps,
+                "tabsColored left=" .. tabsColored:GetLeft() .. " tabsPlain=" .. tabsPlain:GetLeft())
+
+            local emptyMarkup = header:CreateFontString(nil, "OVERLAY")
+            emptyMarkup:SetFont("Fonts\\ARHei.ttf", 17, "")
+            emptyMarkup:SetText("|cffFFFFFF|r")
+            assert(emptyMarkup:GetStringWidth() == 0, "empty markup width=" .. emptyMarkup:GetStringWidth())
+            assert(emptyMarkup:GetNumLines() == 0, "empty markup lines=" .. emptyMarkup:GetNumLines())
+
+            local multiline = header:CreateFontString(nil, "OVERLAY")
+            multiline:SetFont("Fonts\\ARHei.ttf", 14, "")
+            multiline:SetText("Line1|nLine2")
+            assert(multiline:GetNumLines() == 2, "multiline lines=" .. multiline:GetNumLines())
+
+            local baseAB = header:CreateFontString(nil, "OVERLAY")
+            baseAB:SetFont("Fonts\\ARHei.ttf", 16, "")
+            baseAB:SetText("AB")
+
+            local withIcon = header:CreateFontString(nil, "OVERLAY")
+            withIcon:SetFont("Fonts\\ARHei.ttf", 16, "")
+            withIcon:SetText("A|TInterface\\Icons\\INV_Misc_QuestionMark:16:20|tB")
+            local iconDelta = withIcon:GetStringWidth() - baseAB:GetStringWidth()
+            assert(math.abs(iconDelta - 20) < eps, "icon delta=" .. iconDelta)
+
+            local withPipe = header:CreateFontString(nil, "OVERLAY")
+            withPipe:SetFont("Fonts\\ARHei.ttf", 16, "")
+            withPipe:SetText("||")
+            local singlePipe = header:CreateFontString(nil, "OVERLAY")
+            singlePipe:SetFont("Fonts\\ARHei.ttf", 16, "")
+            singlePipe:SetText("|")
+            assert(math.abs(withPipe:GetStringWidth() - singlePipe:GetStringWidth()) < eps)
+            return "ok"
+            "#,
+        )
+        .expect("eval");
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn spinner_atlas_fallback_is_case_insensitive() {
+    let mut session = new_session("forever", 16001, Files::default());
+    session.fire_startup_events().expect("startup");
+    let out = session
+        .eval_addon_lua(
+            r#"
+            local lower = C_Texture.GetAtlasInfo("spinner_shadow")
+            local mixed = C_Texture.GetAtlasInfo("Spinner_Shadow")
+            assert(lower ~= nil and lower.width == 201 and lower.height == 201)
+            assert(mixed ~= nil and mixed.width == 201 and mixed.height == 201)
+            assert(C_Texture.GetAtlasExists("spinner_shadow") == true)
+            assert(C_Texture.GetAtlasExists("spinner_ring") == true)
+            assert(C_Texture.GetAtlasExists("spinner_sparks") == true)
+            return "ok"
+            "#,
+        )
+        .expect("eval");
+    assert_eq!(out, "ok");
+}
